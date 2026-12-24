@@ -305,6 +305,12 @@ pub fn allocator(q: anytype, d: Def) bool {
     return attrs.contains(.rustc_allocator) or attrs.contains(.rustc_reallocator) or attrs.contains(.rustc_allocator_zeroed);
 }
 
+/// Whether the text of a block only reads the processor. What the compiler puts around it only moves the operands.
+fn asksProcessor(target: ?@import("../../../ir/ssa/mod.zig").convention.Target, machine: *const @import("../../../ir/ssa/mod.zig").Machine) bool {
+    if (target != .sysv and target != .win64) return false;
+    return machine.refs.len == 0 and @import("../../../codegen/x86_64/processor.zig").asks(machine.code[machine.text[0]..machine.text[1]]);
+}
+
 /// What the declaration of a function says, the same for each of its instances.
 const Declaration = struct { allowed: row.Row, trusted: row.Row, seeds: row.Row = 0 };
 pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
@@ -332,6 +338,12 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
     // What a panic does on its way, such as printing under a lock, and how an allocator works are not the caller's
     // business. `caps` sees both.
     if (panics or allocates or has(q, d, .rustc_deallocator)) out.trusted |= ~out.seeds;
+    // `Arguments` keeps the text it was given behind a `NonNull`, which could write. Nobody else sees that field, and
+    // the functions of the type itself only read it. What an impl of a trait does, such as to print, still counts.
+    if (!foreign and q.kind(d) == .assoc_fn) if (q.parent(d)) |impl| if (q.kind(impl) == .impl and q.node(impl).item_impl.trait == .none) {
+        const named = q.types.get(try q.typeOf(impl));
+        if (named == .adt and q.langOf(named.adt.def) == .format_arguments) out.trusted |= row.bit(.state);
+    };
     return out;
 }
 
@@ -540,7 +552,8 @@ pub fn check(queue: anytype) !void {
                 try sink.edges.append(a, if (instance.symbol() != null) sink.jobs + instance.id else instance.id);
             }
         } else if (made.machine) |machine| {
-            if (!machine.register_only) sink.unknown();
+            // What the processor says of itself is not in the arguments, but it is no io.
+            if (asksProcessor(queue.out.target, machine)) sink.seed(.state) else if (!machine.register_only) sink.unknown();
         } else if (made.external != null) {
             sink.bits |= allowed[i];
         } else if (made.bounds) |target| {

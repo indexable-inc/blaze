@@ -22,6 +22,7 @@
 use core::{alloc::Allocator, fmt, iter::{FusedIterator, Walk}, ops::Index};
 
 use blaze_own::AllocFailure;
+use blaze_swiss::At;
 
 use crate::{
     Equivalent, KeyHash,
@@ -39,7 +40,7 @@ pub struct Map<K, V, S, A: Allocator> {
 
 /// What hashes a held entry when the table is made again: its key, by `hasher`.
 #[inline]
-fn by_key<K, V, S: KeyHash<K>>(hasher: &S) -> impl Fn(&(K, V)) -> u64 + '_ {
+pub(crate) fn by_key<K, V, S: KeyHash<K>>(hasher: &S) -> impl Fn(&(K, V)) -> u64 + '_ {
     move |entry| hasher.hash_for::<K>(&entry.0)
 }
 /// What a [`Map`] is made from ([`Map::new`], rule 83 options-struct): every field is written at
@@ -392,12 +393,12 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     /// `value` under `key`: the old value if the key was held (the held key is kept).
     #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        match self.entry(key) {
-            Entry::Occupied(mut entry) => Some(entry.insert(value)),
-            Entry::Vacant(entry) => {
-                entry.insert(value);
-                None
-            }
+        let Map { table, hasher } = self;
+        let hash = hasher.hash_for::<K>(&key);
+        match table.find_or_fill(hash, (key, value), |(key, _), (held, _)| *held == *key, |entry| entry, by_key(&*hasher)) {
+            Ok((index, Some((_, value)))) => Some(core::mem::replace(&mut table.get_mut(index).1, value)),
+            Ok((_, None)) => None,
+            Err(refused) => raw::fail(refused.why),
         }
     }
 
@@ -418,22 +419,6 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
         Some(self.table.remove(index))
     }
 
-    /// An occupied slot or a vacancy ready for insertion. Only a miss can require growth.
-    #[inline]
-    pub(crate) fn try_slot_for<Q: ?Sized + Equivalent<K>>(
-        &mut self,
-        hash: u64,
-        key: &Q,
-    ) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
-        if self.table.growth_left() == 0 {
-            if let Some(index) = self.table.find(hash, |(held, _)| key.equivalent(held)) {
-                return Ok(Ok(index));
-            }
-            self.table.try_reserve(1, by_key(&self.hasher))?;
-        }
-        Ok(self.table.find_or_vacant(hash, |(held, _)| key.equivalent(held)))
-    }
-
     /// The slot of `key`, or else of the entry `make(key)` builds, put now: one hash and one
     /// probe either way (a probe that misses ends at the slot the entry takes), and the owned
     /// key and value made only on a miss. Allocates only on a miss into a full table.
@@ -447,17 +432,24 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
         S: KeyHash<Q>,
     {
         let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
-        match self.try_slot_for(hash, key)? {
-            Ok(index) => Ok(index),
-            Err(vacancy) => {
+        let Map { table, hasher } = self;
+        let placed = table.find_or_fill(
+            hash,
+            key,
+            |key, (held, _)| key.equivalent(held),
+            |key| {
                 let entry = make(key);
                 debug_assert!(
-                    key.equivalent(&entry.0)
-                        && <S as KeyHash<K>>::hash_for::<K>(&self.hasher, &entry.0) == hash,
+                    key.equivalent(&entry.0) && <S as KeyHash<K>>::hash_for::<K>(hasher, &entry.0) == hash,
                     "get_or_insert_with: `make` built a key that is not equal to the one asked"
                 );
-                Ok(self.table.insert_at(vacancy, hash, entry))
-            }
+                entry
+            },
+            by_key(&*hasher),
+        );
+        match placed {
+            Ok((index, _)) => Ok(index),
+            Err(refused) => Err(refused.why),
         }
     }
 
@@ -499,9 +491,9 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     #[inline]
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V, S, A> {
         let hash = self.hasher.hash_for::<K>(&key);
-        match self.table.find(hash, |(held, _)| *held == key) {
-            Some(index) => Entry::Occupied(OccupiedEntry { map: self, index }),
-            None => Entry::Vacant(VacantEntry { map: self, hash, key }),
+        match self.table.find_or_room(hash, |(held, _)| *held == key) {
+            Ok(index) => Entry::Occupied(OccupiedEntry { map: self, index }),
+            Err(vacancy) => Entry::Vacant(VacantEntry { map: self, vacancy, hash, key }),
         }
     }
 }
@@ -518,9 +510,11 @@ pub struct OccupiedEntry<'a, K, V, S, A: Allocator> {
     index: usize,
 }
 
-/// An entry whose key is not held: the key and its hash, to insert.
+/// An entry whose key is not held: the key, its hash and the slot that it takes, unless the map
+/// is full and has to grow first.
 pub struct VacantEntry<'a, K, V, S, A: Allocator> {
     map: &'a mut Map<K, V, S, A>,
+    vacancy: Option<At<SLOTS>>,
     hash: u64,
     key: K,
 }
@@ -613,13 +607,6 @@ impl<'a, K, V, S, A: Allocator> OccupiedEntry<'a, K, V, S, A> {
         &mut map.table.get_mut(index).1
     }
 
-    /// The key, borrowed for as long as the map was: what `Set::get_or_insert` returns.
-    #[inline]
-    pub(crate) fn into_key_ref(self) -> &'a K {
-        let OccupiedEntry { map, index } = self;
-        &map.table.get(index).0
-    }
-
     /// Puts `value` in place of the held one, which it returns.
     #[inline]
     pub fn insert(&mut self, value: V) -> V {
@@ -660,10 +647,11 @@ impl<'a, K, V, S: KeyHash<K>, A: Allocator> VacantEntry<'a, K, V, S, A> {
     /// `value` under the key: the entry, now held.
     #[inline]
     pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V, S, A> {
-        let VacantEntry { map, hash, key } = self;
-        let index = {
-            let Map { table, hasher } = &mut *map;
-            table.insert_unique(hash, (key, value), by_key(&*hasher))
+        let VacantEntry { map, vacancy, hash, key } = self;
+        let Map { table, hasher } = &mut *map;
+        let index = match vacancy {
+            Some(at) => table.insert_at(at, hash, (key, value)),
+            None => table.insert_unique(hash, (key, value), by_key(&*hasher)),
         };
         OccupiedEntry { map, index }
     }

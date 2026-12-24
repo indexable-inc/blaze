@@ -232,7 +232,7 @@ const Object = struct { path: Path, inode: Io.File.INode, mtime: Io.Timestamp, c
 fn eligible(name: Path) bool {
     // A missing file in these caches is a miss. Images manage their own
     // readers, and host records and extents can refer to other files.
-    inline for (.{ "cache", "items", "registry", "certs", "jit", "bodies-1", "checked-bodies-1", "settled-1", "instances-1" }) |tree| if (std.mem.eql(u8, name, tree)) return true;
+    inline for (.{ "cache", "items", "registry", "certs", "jit", "bodies-1", "checked-bodies-1", "settled-1", "instances-1", "native-1", "opt-1" }) |tree| if (std.mem.eql(u8, name, tree)) return true;
     return false;
 }
 

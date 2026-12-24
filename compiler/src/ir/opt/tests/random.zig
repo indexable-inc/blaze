@@ -153,6 +153,18 @@ test "one test in place of several keeps what random programs do" {
     try check(std.testing.allocator, 400, Tests.change);
     try std.testing.expect(Tests.joined > 0);
 }
+
+test "a mask in place of a chain of comparisons keeps what random programs do" {
+    const Pass = struct {
+        var masks: usize = 0;
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            masks += @intFromBool(try @import("../sets.zig").run(a, f, scratch));
+        }
+    };
+    try check(std.testing.allocator, 400, each(Pass.pass));
+    try std.testing.expect(Pass.masks > 40);
+}
+
 test "loops written out keep what random programs do" {
     const Pass = struct {
         var written: usize = 0;

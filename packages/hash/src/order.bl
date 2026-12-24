@@ -33,7 +33,9 @@ use core::{alloc::Allocator, fmt, iter::Walk, ops::Index};
 
 use blaze_own::{AllocFailure, Erased, cap::Vec};
 
-use crate::{DropGuard, Equivalent, KeyHash, cap::u32_usize, raw::RawTable};
+use blaze_swiss::At;
+
+use crate::{DropGuard, Equivalent, KeyHash, cap::u32_usize, raw::{RawTable, SLOTS}};
 
 /// One entry: the key's hash, kept so that the table is rebuilt and searched without the key.
 #[derive(Clone)]
@@ -230,16 +232,11 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     pub fn reserve(&mut self, additional: usize) {
         let OrderMap { entries, table, .. } = self;
         check_room(entries.len(), additional);
-        // Keep the replacement index private until the entries also have room.
-        if let Err(failure) = table.try_reserve_before(
-            additional,
-            entries,
-            |entries, &at| linked(entries.get(u32_usize(at))).hash,
-            |entries, allocator| {
-                let erased = Erased::new(allocator);
-                with alloc = erased.handle() { entries.try_reserve(additional) }
-            },
-        ) {
+        // The entries first: a table refused after them leaves the map as it was, with more room.
+        let erased = Erased::new(table.allocator());
+        let room = with alloc = erased.handle() { entries.try_reserve(additional) };
+        let hashes = entries.iter().enumerate().map(|(at, entry)| (entry.hash, held(at)));
+        if let Err(failure) = room.and_then(|()| table.try_reserve_from(additional, hashes)) {
             crate::raw::fail(failure);
         }
     }
@@ -395,33 +392,44 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
 
     /// [`OrderMap::insert`], with the entry's index.
     pub fn insert_full(&mut self, key: K, value: V) -> (usize, Option<V>) {
-        let (hash, at) = self.find(&key);
-        match at {
-            Some(at) => (at, Some(core::mem::replace(&mut linked(self.entries.get_mut(at)).value, value))),
-            None => (self.push(hash, key, value), None),
+        match self.place(&key) {
+            (_, Ok(at)) => (at, Some(core::mem::replace(&mut linked(self.entries.get_mut(at)).value, value))),
+            (hash, Err(vacancy)) => (self.push(vacancy, hash, key, value), None),
         }
     }
 
     /// The value under `key`, made by `make` and put at the end when the key is new; with the
     /// entry's index.
     pub fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> (usize, &mut V) {
-        let (hash, at) = self.find(&key);
-        let at = match at {
-            Some(at) => at,
-            None => self.push(hash, key, make()),
+        let at = match self.place(&key) {
+            (_, Ok(at)) => at,
+            (hash, Err(vacancy)) => self.push(vacancy, hash, key, make()),
         };
         (at, &mut linked(self.entries.get_mut(at)).value)
     }
 
-    /// A new entry at the end: its index.
-    fn push(&mut self, hash: u64, key: K, value: V) -> usize {
+    /// The hash of `key`, and its index or else the slot of the table that it takes, with room
+    /// for its entry: one probe, but for the growth of a full map.
+    #[inline]
+    fn place(&mut self, key: &K) -> (u64, Result<usize, At<SLOTS>>) {
         if self.entries.len() == self.capacity() {
+            if let (hash, Some(at)) = self.find(key) {
+                return (hash, Ok(at));
+            }
             self.reserve(1);
         }
+        let OrderMap { entries, table, hasher } = self;
+        let hash = hasher.hash_for::<K>(key);
+        let placed = table.find_or_vacant(hash, |&at| entries.get(u32_usize(at)).is_some_and(|entry| *key == entry.key));
+        (hash, placed.map(|slot| u32_usize(*table.get(slot))))
+    }
+
+    /// A new entry at the end, named by the slot that [`Self::place`] found for it: its index.
+    #[inline]
+    fn push(&mut self, vacancy: At<SLOTS>, hash: u64, key: K, value: V) -> usize {
         let OrderMap { entries, table, .. } = self;
         let at = entries.len();
-        let index = held(at);
-        table.insert_unique(hash, index, |&it| linked(entries.get(u32_usize(it))).hash);
+        table.insert_at(vacancy, hash, held(at));
         let erased = Erased::new(table.allocator());
         with alloc = erased.handle() { entries.push(Slot { hash, key, value }); }
         at

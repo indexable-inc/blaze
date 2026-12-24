@@ -32,6 +32,8 @@ pub const Tools = struct {
     digest: [32]u8,
     /// The system libraries that a script may link.
     libraries: []const libraries.Library = &.{},
+    /// Whether the script builds for this machine, which may then answer for a library that `libraries` lacks.
+    machine: bool = false,
 
     /// What a script can start.
     pub const names = native_tool.names ++ [_]S{ "rustc", "pkg-config" } ++ @import("../../base/names.zig").all;
@@ -73,6 +75,10 @@ pub const Broker = struct {
     finder: ?apple_sdk.Finder = null,
     /// The system libraries that it wanted and that are not here, each once. Read it after `finish`.
     missing: std.ArrayList(S) = .empty,
+    /// Whether `pkg-config` answered with a library of this machine, and the `-I` directories of its answers: the C
+    /// compiler may then read them and the system's headers. The script itself never reads them.
+    headers: bool = false,
+    includes: std.ArrayList(S) = .empty,
     /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
     kept: std.heap.ArenaAllocator,
     arena: std.heap.ArenaAllocator,
@@ -213,8 +219,15 @@ pub const Broker = struct {
         const sdk = try b.apple(a, request.cwd, command, why);
         const ran = if (sdk) |one|
             try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
-        else
-            try b.run(a, request.cwd, command, &.{});
+        else if (b.headers and (std.mem.eql(u8, command[0], "cc") or std.mem.eql(u8, command[0], "c++"))) ran: {
+            // After a library of this machine, a compiler reads its headers, and those of the system after Zig's, as
+            // with the SDK. `ar` would take `-idirafter` for its letters.
+            const system = try libraries.present(a, b.io, &libraries.include);
+            var words: std.ArrayList(S) = .empty;
+            try words.appendSlice(a, command);
+            for (system) |dir| try words.appendSlice(a, &.{ "-idirafter", dir });
+            break :ran try b.run(a, request.cwd, words.items, try std.mem.concat(a, S, &.{ system, b.includes.items }));
+        } else try b.run(a, request.cwd, command, &.{});
         try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, std.json.fmt(request.args, .{}), ran.stderr });
         host.Runner.ended(ran.term) catch |err| {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
@@ -276,7 +289,27 @@ pub const Broker = struct {
     }
 
     fn library(b: *Broker, a: A, name: S, args: []const S) !S {
-        const text = switch (try libraries.answer(a, b.o.tools.libraries, args)) {
+        const keep = b.kept.allocator();
+        var have: std.ArrayList(libraries.Library) = .empty;
+        try have.appendSlice(a, b.o.tools.libraries);
+        // What the tool set lacks, this machine may have: each name that the script asked for is in its record.
+        if (b.o.tools.machine) if (try libraries.answer(a, have.items, args) == .missing) {
+            for (try libraries.asks(a, args)) |want| {
+                const found = try libraries.machine(keep, b.io, &libraries.places, want);
+                const asked = libraries.asked(want, found);
+                for (b.asked.items) |old| {
+                    if (std.meta.eql(old, asked)) break;
+                } else {
+                    try b.asked.append(keep, asked);
+                    if (b.o.probes) |records| try records.library(a, asked, want);
+                }
+                const lib = found.library orelse continue;
+                try have.append(a, lib);
+                b.headers = true;
+                try b.includes.appendSlice(keep, try libraries.headers(keep, b.io, lib));
+            }
+        };
+        const text = switch (try libraries.answer(a, have.items, args)) {
             .stdout => |text| {
                 try b.write(a, name, ".out", text);
                 return "0";

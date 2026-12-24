@@ -28,8 +28,8 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use blaze_own::AllocFailure;
-use blaze_swiss::{At, Ctrl, DEAD, EMPTY, Slots, find, find_or_vacant, home, live_tag, vacant};
+use blaze_own::{AllocFailure, Refused};
+use blaze_swiss::{append, At, Ctrl, DEAD, EMPTY, Slots, find, find_or_vacant, home, live_tag, vacant};
 
 /// Slots per group: one control word holds eight tags.
 pub(crate) const SLOTS: usize = 8;
@@ -71,6 +71,14 @@ pub(crate) const WHAT: &str = "blaze_hash table";
 #[track_caller]
 pub(crate) fn fail(failure: AllocFailure) -> ! {
     panic!("blaze_hash: {failure}")
+}
+
+/// The index among all slots of slot `slot` of group `group`, whose low bits are the slot. No
+/// table is so large that the group's bits do not fit ([`groups_for`]).
+#[inline]
+pub(crate) fn index(group: usize, slot: usize) -> usize {
+    const { assert!(SLOTS.is_power_of_two()) };
+    (group << SLOTS.trailing_zeros()) | slot
 }
 
 /// Count partial groups without rounding the numerator past usize::MAX.
@@ -144,6 +152,20 @@ pub(crate) struct Parts<T> {
     pub(crate) groups: usize,
 }
 
+impl<T> Parts<T> {
+    /// The address of slot `slot` of group `group`: its group's address first, as the allocation
+    /// has room for every group, so no product of the two can overflow.
+    ///
+    /// # Safety
+    ///
+    /// `group < groups` and `slot < SLOTS`, in a table that [`allocate`] made for `T`.
+    #[inline]
+    unsafe fn slot(&self, group: usize, slot: usize) -> *mut T {
+        // SAFETY: the caller's contract: the slot lies in the allocation.
+        unsafe { self.slots.as_ptr().cast::<[T; SLOTS]>().add(group).cast::<T>().add(slot) }
+    }
+}
+
 /// What a removal from the group whose word is `word` leaves in the slot, and whether that
 /// gives a slot of room back: [`EMPTY`] and room when the group has an empty slot already, else
 /// [`DEAD`] and none (the module's documentation says why no probe then stops short).
@@ -186,13 +208,15 @@ pub(crate) fn growth_plan(
 #[inline]
 pub(crate) unsafe fn fill<T>(table: Parts<T>, at: At<SLOTS>, hash: u64, value: T) {
     // SAFETY: the exclusive, aligned slot is in bounds and empty by contract.
-    unsafe { table.slots.as_ptr().add(at.index()).write(value) };
+    unsafe { table.slot(at.group, at.slot).write(value) };
+    // The slot's byte is 0, so its tag is added to the word.
+    let word = at.ctrl.0 | u64::from(live_tag(hash)) << (at.slot % SLOTS * 8);
     // SAFETY: the exclusive in-bounds word is current, so all other tags are preserved.
-    unsafe { *table.ctrl.as_ptr().add(at.group) = at.tagged(live_tag(hash)).0 };
+    unsafe { *table.ctrl.as_ptr().add(at.group) = word };
 }
 
 /// Moves the `items` live values of `from` into `to`, each to the first empty slot from its
-/// hash's home, walking `from` in slot order; returns how many it moved. The values are copied
+/// hash's home, walking `from` in slot order. The values are copied
 /// bitwise: once the caller takes `to`, `from`'s slots are never read or dropped again. If
 /// `hash_of` panics part way, `from` still owns every value and `to` owns none (the caller drops
 /// `to`'s block, or leaves it to its arena, without dropping a value in it).
@@ -204,24 +228,27 @@ pub(crate) unsafe fn fill<T>(table: Parts<T>, at: At<SLOTS>, hash: u64, value: T
 /// (`limit(to.groups) >= items`), and does not overlap `from`. Both blocks are exclusively
 /// held. Commit transfers ownership to `to`. On rollback or unwind, discard `to` without
 /// dropping the copies and keep `from` as the sole owner.
-pub(crate) unsafe fn rehash<T>(from: Parts<T>, items: usize, to: Parts<T>, mut hash_of: impl FnMut(&T) -> u64) -> usize {
-    let mut moved = 0;
-    for index in Live::over(from.ctrl, from.groups, items).all(from.ctrl, from.groups) {
-        let value = from.slots.as_ptr().wrapping_add(index);
-        // SAFETY: the walk selects an aligned initialized source slot, borrowed only for hashing.
-        let hash = hash_of(unsafe { &*value });
-        let at = vacant(hash, to.groups, |group| {
-            // SAFETY: `group < to.groups`, `to`'s words, all written.
-            Ctrl::<SLOTS>(unsafe { *to.ctrl.as_ptr().add(group) })
-        });
-        // SAFETY: `at` is an empty slot of `to`, which does not overlap `from`; the value is
-        // copied, never read from `from` again once the caller takes `to`.
-        unsafe { ptr::copy_nonoverlapping(value, to.slots.as_ptr().add(at.index()), 1) };
-        // SAFETY: vacant returned this in-bounds word of the exclusive destination.
-        unsafe { *to.ctrl.as_ptr().add(at.group) = at.tagged(live_tag(hash)).0 };
-        moved += 1;
+pub(crate) unsafe fn rehash<T>(from: Parts<T>, items: usize, to: Parts<T>, mut hash_of: impl FnMut(&T) -> u64) {
+    debug_assert!(items <= limit(to.groups));
+    for group in 0..from.groups {
+        // SAFETY: `group < from.groups`, a word of the source, written when it was made.
+        for slot in Ctrl::<SLOTS>(unsafe { *from.ctrl.as_ptr().add(group) }).live() {
+            // SAFETY: a live slot of the source, so in bounds and initialized.
+            let value = unsafe { from.slot(group, slot) };
+            // SAFETY: as above, borrowed only for hashing.
+            let hash = hash_of(unsafe { &*value });
+            // The new table holds no removed value, and no value equal to this one.
+            let at = append(hash, live_tag(hash), to.groups, |group| {
+                // SAFETY: `group < to.groups`, `to`'s words, all written.
+                Ctrl::<SLOTS>(unsafe { *to.ctrl.as_ptr().add(group) })
+            });
+            // SAFETY: `at` is an empty slot of `to`, which does not overlap `from`; the value is
+            // copied, never read from `from` again once the caller takes `to`.
+            unsafe { ptr::copy_nonoverlapping(value, to.slot(at.group, at.slot), 1) };
+            // SAFETY: append returned this in-bounds word of the exclusive destination.
+            unsafe { *to.ctrl.as_ptr().add(at.group) = at.ctrl.0 };
+        }
     }
-    moved
 }
 
 /// A SwissTable of `T` in `A`.
@@ -354,7 +381,7 @@ impl<T, A: Allocator> RawTable<T, A> {
             return None;
         }
         find(hash, live_tag(hash), self.groups, |group| self.word(group), |at| {
-            let index = at.index();
+            let index = index(at.group, at.slot);
             eq(self.get(index)).then_some(index)
         })
     }
@@ -429,6 +456,42 @@ impl<T, A: Allocator> RawTable<T, A> {
         self.insert_at(at, hash, value)
     }
 
+    /// The slot of the value that `eq` accepts for `asked`, with `asked` given back, or else of
+    /// the value `make` builds of it, put now: one probe either way, as a probe that misses ends
+    /// at the slot the value takes. The table is held from the probe to the write, so the slot
+    /// is still empty when it is filled, whatever `make` does. Only a miss can need growth, which
+    /// hashes the held values by `hasher`; if it is refused `make` was not called.
+    #[inline]
+    pub(crate) fn find_or_fill<C>(
+        &mut self,
+        hash: u64,
+        asked: C,
+        eq: impl Fn(&C, &T) -> bool,
+        make: impl FnOnce(C) -> T,
+        hasher: impl Fn(&T) -> u64,
+    ) -> Result<(usize, Option<C>), Refused<C>> {
+        if self.growth_left == 0 {
+            if let Some(index) = self.find(hash, |held| eq(&asked, held)) {
+                return Ok((index, Some(asked)));
+            }
+            if let Err(why) = self.try_reserve(1, hasher) {
+                return Err(Refused { value: asked, why });
+            }
+        }
+        match self.find_or_vacant(hash, |held| eq(&asked, held)) {
+            Ok(index) => Ok((index, Some(asked))),
+            Err(at) => {
+                let value = make(asked);
+                // SAFETY: the probe just found this slot empty in the current word, and the
+                // table was held exclusively since.
+                unsafe { fill(self.parts(), at, hash, value) };
+                self.items += 1;
+                self.growth_left -= 1;
+                Ok((index(at.group, at.slot), None))
+            }
+        }
+    }
+
     /// The live slot of `hash` whose value `eq` accepts, or else the empty slot an insert of
     /// it takes ([`RawTable::insert_at`]), from one probe. The table has room for one more
     /// (`growth_left > 0`), so the vacancy needs no growth first.
@@ -440,9 +503,18 @@ impl<T, A: Allocator> RawTable<T, A> {
     ) -> Result<usize, At<SLOTS>> {
         debug_assert!(self.growth_left > 0);
         find_or_vacant(hash, live_tag(hash), self.groups, |group| self.word(group), |at| {
-            let index = at.index();
+            let index = index(at.group, at.slot);
             eq(self.get(index)).then_some(index)
         })
+    }
+
+    /// [`RawTable::find_or_vacant`] of any table: a miss in a full one has no slot yet.
+    #[inline]
+    pub(crate) fn find_or_room(&self, hash: u64, eq: impl FnMut(&T) -> bool) -> Result<usize, Option<At<SLOTS>>> {
+        if self.growth_left == 0 {
+            return self.find(hash, eq).ok_or(None);
+        }
+        self.find_or_vacant(hash, eq).map_err(Some)
     }
 
     /// Puts `value` of `hash` in the empty slot `at`, which a [`RawTable::find_or_vacant`] of
@@ -455,7 +527,7 @@ impl<T, A: Allocator> RawTable<T, A> {
                 && self.word(at.group) == at.ctrl && at.ctrl.tag_at(at.slot) == EMPTY,
             "blaze_hash: an insert at a slot that is not this table's vacancy"
         );
-        let index = at.index();
+        let index = index(at.group, at.slot);
         // SAFETY: we own the table exclusively and checked bounds, vacancy and word freshness.
         unsafe { fill(self.parts(), at, hash, value) };
         self.items += 1;
@@ -491,22 +563,39 @@ impl<T, A: Allocator> RawTable<T, A> {
         additional: usize,
         hasher: impl Fn(&T) -> u64,
     ) -> Result<(), AllocFailure> {
-        self.try_reserve_before(additional, &mut (), |_, value| hasher(value), |_, _| Ok(()))
+        match growth_plan(self.items, self.growth_left, self.groups, additional)? {
+            None => Ok(()),
+            Some(capacity) => self.resize(capacity, hasher),
+        }
     }
 
-    /// Reserve companion storage after the last fallible table operation, while the
-    /// old table still owns every slot. The callback must preserve indices and hashes.
-    pub(crate) fn try_reserve_before<C>(
+    /// [`RawTable::try_reserve`] where another container holds the same values in its own order:
+    /// a table that must grow is made again of `values`, each with its hash, and never read.
+    /// A walk of this table instead would ask that container for one hash after another in an
+    /// order that memory does not foresee.
+    pub(crate) fn try_reserve_from(
         &mut self,
         additional: usize,
-        #[blaze::consumes] context: &mut C,
-        hasher: impl Fn(&C, &T) -> u64,
-        before_commit: impl FnOnce(&mut C, &A) -> Result<(), AllocFailure>,
-    ) -> Result<(), AllocFailure> {
-        match growth_plan(self.items, self.growth_left, self.groups, additional)? {
-            None => before_commit(context, &self.alloc),
-            Some(capacity) => self.resize(capacity, context, hasher, before_commit),
+        values: impl ExactSizeIterator<Item = (u64, T)>,
+    ) -> Result<(), AllocFailure>
+    where
+        T: Copy,
+        A: Clone,
+    {
+        let Some(capacity) = growth_plan(self.items, self.growth_left, self.groups, additional)? else {
+            return Ok(());
+        };
+        let mut next = RawTable::try_with_capacity_in(capacity.max(values.len()), self.alloc.clone())?;
+        for (hash, value) in values.take(next.growth_left) {
+            let at = append(hash, live_tag(hash), next.groups, |group| next.word(group));
+            // SAFETY: `next` is held here alone and nothing was removed from it, so `append` named
+            // an empty slot, which it has as `take` allows no more values than it has room for.
+            unsafe { fill(next.parts(), at, hash, value) };
+            next.items += 1;
+            next.growth_left -= 1;
         }
+        *self = next;
+        Ok(())
     }
 
     /// Shrinks to the fewest groups that hold `min` and every value held.
@@ -521,12 +610,7 @@ impl<T, A: Allocator> RawTable<T, A> {
             Err(failure) => fail(failure),
         };
         if groups < self.groups {
-            if let Err(failure) = self.resize(
-                min.max(self.items),
-                &mut (),
-                |_, value| hasher(value),
-                |_, _| Ok(()),
-            ) {
+            if let Err(failure) = self.resize(min.max(self.items), hasher) {
                 fail(failure);
             }
         }
@@ -534,13 +618,7 @@ impl<T, A: Allocator> RawTable<T, A> {
 
     /// Makes the table again with room for `capacity` values, moving every value into the new
     /// allocation by its hash.
-    fn resize<C>(
-        &mut self,
-        capacity: usize,
-        #[blaze::consumes] context: &mut C,
-        hasher: impl Fn(&C, &T) -> u64,
-        before_commit: impl FnOnce(&mut C, &A) -> Result<(), AllocFailure>,
-    ) -> Result<(), AllocFailure> {
+    fn resize(&mut self, capacity: usize, hasher: impl Fn(&T) -> u64) -> Result<(), AllocFailure> {
         let groups = groups_for(capacity)?;
         let growth_left = checked_limit(groups)
             .and_then(|room| room.checked_sub(self.items))
@@ -549,7 +627,6 @@ impl<T, A: Allocator> RawTable<T, A> {
         // can unwind after releasing the block, leaving stale pointers otherwise.
         let (old_ctrl, old_groups) = (self.ctrl, self.groups);
         if groups == 0 {
-            before_commit(context, &self.alloc)?;
             self.ctrl = NonNull::dangling();
             self.slots = NonNull::dangling();
             self.groups = 0;
@@ -566,11 +643,7 @@ impl<T, A: Allocator> RawTable<T, A> {
         // SAFETY: `from` is the table, `held` live; the fresh block was just made by `allocate`
         // for `groups` groups (words empty, checked `limit(groups) >= held`), apart from
         // the table's; the table takes it below only once every value moved.
-        let moved = unsafe {
-            rehash(from, held, Parts { ctrl, slots, groups }, |value| hasher(context, value))
-        };
-        debug_assert_eq!(moved, held);
-        before_commit(context, &grown.table.alloc)?;
+        unsafe { rehash(from, held, Parts { ctrl, slots, groups }, hasher) };
         grown.finish();
         self.ctrl = ctrl;
         self.slots = slots;

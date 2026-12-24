@@ -48,7 +48,14 @@ pub const Metadata = enum { index, name, tag, value, payload, lower, snake, keba
 
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.
-    int: struct { value: u128, suffix: ?ty.Prim, width: ?@FieldType(names.Res, "arbitrary_int") = null, negated: bool = false },
+    int: struct {
+        value: u128,
+        suffix: ?ty.Prim,
+        width: ?@FieldType(names.Res, "arbitrary_int") = null,
+        negated: bool = false,
+        /// Whether it may wrap, by the attributes around it inside the body. See `overflowing.zig`.
+        wraps: ?bool = null,
+    },
     /// Decimal text; parsed once the width is known.
     float: struct { text: ids.Symbol, suffix: ?ty.Prim },
     bool: bool,

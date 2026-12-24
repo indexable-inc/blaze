@@ -79,17 +79,21 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
     if (source.from == .file) return false;
     // A builtin names this definition itself.
     if (c.direct.contains(.{ .buffer = at.buffer, .token = @backingInt(token) })) return true;
+    const call = source.from.call;
+    const t = c.ast(call.buffer);
+    switch (t.get(call.node)) {
+        // What `#[global_allocator]` and `#[alloc_error_handler]` write stands at the item. Its tokens take the item's
+        // context, which names the macro that wrote the item if one did, and that macro did not write the shim.
+        .item_static, .item_fn => return true,
+        else => {},
+    }
     const context = @backingInt(c.view(at.buffer).tokens.context(@backingInt(token)));
     if (context != 0 and context <= c.contexts.items.len) return allows(c, c.contexts.items[context - 1].macro, feature);
     if (passed(c, source, token)) return false;
     // An unmarked token is the caller's own, or output of a builtin. A builtin
     // attribute repeats only what the item itself holds.
-    const call = source.from.call;
-    const t = c.ast(call.buffer);
     const path = switch (t.get(call.node)) {
         .attr => return true,
-        // What `#[global_allocator]` and `#[alloc_error_handler]` write stands at the item.
-        .item_static, .item_fn => return true,
         inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.path,
         else => return false,
     };

@@ -750,3 +750,39 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     }
     try std.testing.expectEqual(4, count);
 }
+
+test "rust.builtin attributes write the allocator shim of a static that a macro wrote, and it needs no gate" {
+    // As a macro that installs a `#[global_allocator]` does: the static's tokens, and so the shim's, are the macro's.
+    const fixture = struct {
+        fn read(_: A, _: Str) anyerror!Str {
+            return
+            \\#[lang="alloc_layout"] struct Shape;
+            \\impl Shape {#[rustc_const_stable(feature="const_alloc_layout_unchecked",since="1.0")] unsafe fn make(a:usize,b:usize)->Self {Shape}}
+            \\struct Boundary;
+            \\impl Shape {#[unstable(feature="ptr_alignment_type")] unsafe fn typed(a:usize,b:Boundary)->Self {Shape}}
+            \\#[stable(feature="global_alloc",since="1.0")] unsafe trait Memory {
+            \\    unsafe fn clear(&self,s:Shape)->*mut u8 { loop{} }
+            \\    unsafe fn give(&self,s:Shape)->*mut u8;
+            \\    unsafe fn take(&self,p:*mut u8,s:Shape);
+            \\    unsafe fn change(&self,p:*mut u8,s:Shape,n:usize)->*mut u8 { loop{} }
+            \\}
+            \\#[rustc_builtin_macro(global_allocator)] pub macro pool($t:tt){}
+            \\macro_rules! install { () => { #[pool] static INSTANCE:Shape=Shape; } }
+            \\install!();
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    const b = c.expansion(c.builtins.attributes.allocator.?) orelse return error.MissingShim;
+    var uses: std.ArrayList(@import("../gates.zig").Use) = .empty;
+    try @import("../gates.zig").uses(a, &c, &uses);
+    for (uses.items) |use| if (use.feature) try std.testing.expect(use.place.buffer != b);
+}

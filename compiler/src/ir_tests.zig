@@ -37,6 +37,7 @@ comptime {
     _ = @import("ir/opt/reductions.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rotate.zig");
+    _ = @import("ir/opt/rule_text.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");

@@ -374,6 +374,20 @@ test "Linux images name the libraries and symbols that the loader binds" {
         var wrong = input;
         wrong.extern_syms = &.{"libz.so!crc32"};
         try testing.expectError(error.UnsupportedLibrary, elf64.emitLinkedElf(a, machine, wrong));
+        // A library that a script or `#[link]` names comes first, once, by its soname.
+        var shared = input;
+        shared.extern_syms = &.{ "z!crc32", "onig_new", "exit" };
+        shared.needed = &.{ .{ .name = "z", .soname = "libz.so.1" }, .{ .name = "onig", .soname = "libonig.so.5" }, .{ .name = "z", .soname = "libz.so.1" } };
+        const linked = try elf64.emitLinkedElf(a, machine, shared);
+        defer a.free(linked);
+        const s = try Reader.init(linked);
+        const table = (try s.section(".dynamic")).?.addr;
+        const dynstr = (try s.section(".dynstr")).?.addr;
+        for ([_][]const u8{ "libz.so.1", "libonig.so.5", "libc.so.6" }, 0..) |name, i| {
+            try testing.expectEqual(elf.DT_NEEDED, try s.word(table + 16 * i));
+            try testing.expectEqualStrings(name, std.mem.sliceTo(try s.data(dynstr + try s.word(table + 16 * i + 8)), 0));
+        }
+        try testing.expect(try s.word(table + 48) != elf.DT_NEEDED);
         wrong = input;
         wrong.entry_offset = site.len;
         try testing.expectError(error.InvalidEntryFn, elf64.emitLinkedElf(a, machine, wrong));

@@ -283,6 +283,7 @@ pub const Store = struct {
         var tools = try self.toolchain(a) orelse return error.CorruptHostStore;
         for (unit.run_env) |v| if (std.mem.eql(u8, v.name, "TARGET")) {
             tools.libraries = host.libraries.of(v.value);
+            tools.machine = host.libraries.here(v.value);
         };
         var reads: std.ArrayList(S) = .empty;
         try reads.appendSlice(a, host.modules.reads(unit));

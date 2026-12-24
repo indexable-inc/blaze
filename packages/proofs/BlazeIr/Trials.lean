@@ -6,7 +6,7 @@ import BlazeIr.Commands
 Each line of the file is a rule in the notation of `compiler/src/ir/opt/tried.zig`:
 
     (sub x (sub x y)) => y
-    (mul x A) => (shl x log2A) if pow2(A)
+    (add (shl x A) (shl x A)) => (shl x (add A 1)) if (cmp_ult A (sub W 1))
     (cmp_ult (lsr x A) B) => (cmp_ult x (shl B A)) if (cmp_eq (lsr (shl B A) A) B)
 
 Of each it says `proved`, `refuted` with values, or `open` with what is left to prove. Run it in `packages/proofs`:
@@ -19,28 +19,6 @@ Of each it says `proved`, `refuted` with values, or `open` with what is left to 
 open Lean Elab Command
 
 namespace BlazeIr
-
-/-! ### Reading -/
-
-/-- A name of the table, `W`, or a number. -/
-def Term.trial (text : String) : Except String Term := Term.parse text fun word =>
-  if word == "W" then some .width
-  else if word.startsWith "0x" then
-    (word.drop 2).toString.toList.foldlM (fun n c => (hexDigit c).map (16 * n + ·)) 0 |>.map .number
-  else word.toNat?.map .number
-where hexDigit (c : Char) : Option Nat :=
-  if c.isDigit then some (c.toNat - 48) else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 87)
-  else if 'A' ≤ c && c ≤ 'F' then some (c.toNat - 55) else none
-
-def Rule.trial (line : String) : Except String Rule := do
-  let [lhs, rest] := line.splitOn " => " | throw "there is no ` => `"
-  let (rhs, guard) ← match rest.splitOn " if " with
-    | [rhs] => pure (rhs, Guard.always)
-    | [rhs, guard] => pure (rhs, ← match Guard.named guard.trimAscii.toString with
-      | some guard => pure guard
-      | none => Guard.nonzero <$> Term.trial guard)
-    | _ => throw "there are two conditions"
-  pure ⟨← Term.trial lhs, ← Term.trial rhs, guard⟩
 
 /-! ### Proving -/
 
@@ -55,9 +33,8 @@ def Term.mapLeaf (f : Leaf → Leaf) : Term → Term
 
 /-- 64 is the width and 63 one less. Said so, a rule has a chance to hold at every width, which is easier to prove. -/
 def Rule.general (r : Rule) : Rule :=
-  let leaf : Leaf → Leaf := fun | .number 0 => .zero | .number 1 => .one | .number 64 => .width | .number 63 => .«W-1» | l => l
-  { lhs := r.lhs.mapLeaf leaf, rhs := r.rhs.mapLeaf leaf
-    guard := match r.guard with | .nonzero t => .nonzero (t.mapLeaf leaf) | g => g }
+  let leaf : Leaf → Leaf := fun | .number 64 => .width | .number 63 => .«W-1» | l => l
+  ⟨r.lhs.mapLeaf leaf, r.rhs.mapLeaf leaf, r.condition.map (·.mapLeaf leaf)⟩
 
 inductive Verdict where
   | proved
@@ -139,8 +116,8 @@ unsafe def main (args : List String) : IO UInt32 := do
   let mut rules := #[]
   for line in lines do
     let line := if line.startsWith "rule " then (line.drop 5).toString else line
-    match Rule.trial line with
-    | .ok rule => rules := rules.push (line, rule)
+    match Line.parse line with
+    | .ok found => rules := rules.push (line, found.rule)
     | .error e => IO.eprintln s!"{line}\n  {e}"; return 2
   initSearchPath (← findSysroot)
   enableInitializersExecution

@@ -105,6 +105,8 @@ pub fn write(a: std.mem.Allocator, w: *Writer, module: *const ssa.Module, f: *co
                 try body.edge(id, end.aux, 0);
             },
             .ret => {
+                // Wasm without its tail-call proposal has no jump to another function.
+                if (end.rhs == ssa.TAIL) return error.UnsupportedWasmControlFlow;
                 if (f.ret_type != .void) try body.get(end.lhs, f.ret_type);
                 if (loop or id + 1 != blocks.len) try w.byte(0x0f);
             },

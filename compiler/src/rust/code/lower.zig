@@ -232,7 +232,7 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
             .unwind_terminate, .unreachable_ => try b.trap(),
             .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
-            .tail_call => return error.GapTailCall,
+            .tail_call => |call| try calls.tail(&c, call, &plan, opts),
             .assert => |check| try @import("dispatch.zig").assertion(&c, c.block, check, opts),
             .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }

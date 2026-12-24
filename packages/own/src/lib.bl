@@ -154,6 +154,8 @@ pub mod fixed;
 // A lookup's answer across a crate: Known, Absent or Unknown (D193 point 5).
 pub mod found;
 pub mod indexed_vec;
+mod inline_text;
+pub use inline_text::Text;
 pub mod ghost;
 pub mod heap4;
 pub mod lists;

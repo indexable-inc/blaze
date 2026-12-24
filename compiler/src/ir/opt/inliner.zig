@@ -17,9 +17,17 @@ const Replacement = union(enum) { none, operation: u32, param: u8, forward: u32 
 /// The most instructions, besides its parameters, of a function that is always worth more than its call.
 const native_size = 10;
 
+/// Whether `f` ends in a tail call somewhere. Inlined, its frame would become the caller's, and the jump would grow
+/// that frame each time instead of reusing it, so such a body is never inlined, nor is a tail call inlined into one.
+fn tails(f: *const ssa.Function) bool {
+    for (f.insts.items(.op), f.insts.items(.rhs)) |op, rhs| if (op == .ret and rhs == ssa.TAIL) return true;
+    return false;
+}
+
 /// A lowered call can leave a jump to its continuation. The linear
 /// remapper can fuse these blocks only in execution order.
 fn nativeResult(f: *const ssa.Function) ?Inst {
+    if (tails(f)) return null;
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return null;
     const n: usize = f.param_count;
     if (f.insts.len < n + 2 or f.insts.len > n + native_size) return null;
@@ -136,7 +144,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
         var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
         sites: while (edges.next(false)) |site| {
             const id = caller.insts.items(.aux)[site];
-            if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site)) continue;
+            if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site) or caller.tailCall(site)) continue;
             const f = &funcs[id];
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
@@ -992,6 +1000,7 @@ fn countOrder(trace: *Trace, c: Call, plain: ?call_graph.Refusal, copied: bool) 
 fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, graphs: []const Graph) ?call_graph.Refusal {
     const caller = &funcs[id];
     const target = caller.insts.items(.aux)[site];
+    if (caller.tailCall(site)) return .tail;
     if (target == id) return .recursion;
     if (target >= graphs.len or funcs[target].blocks.items.len == 0) return .external;
     // `dropPads` takes the pad from a callee that cannot unwind before this looks again.
@@ -1112,6 +1121,7 @@ fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
 fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
     const blocks = f.blocks.items;
     if (blocks.len == 0) return .external;
+    if (tails(f)) return .tail;
     if (blocks.len > 64 or f.insts.len > bodyLimit(asked)) return .size;
     std.debug.assert(blocks[0].inst_start == 0);
     if (f.ret_type.isPair()) {
