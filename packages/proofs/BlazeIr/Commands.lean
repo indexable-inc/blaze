@@ -22,7 +22,7 @@ def Term.uses (l : Leaf) : Term → Bool
   | .low _ a | .not a => a.uses l
 
 def Rule.refutes (r : Rule) (e : Env w) : Bool :=
-  decide (r.guard.holds e) && match r.lhs.eval e with
+  decide (r.applies e) && match r.lhs.eval e with
     | none => false
     | some v => r.rhs.eval e != some v
 
@@ -71,10 +71,10 @@ with sums and comparisons, and the facts about two constants are computed. -/
 macro "rule_64" : tactic => `(tactic| (
   intro e g v h
   obtain ⟨x, y, z, A, B, C⟩ := e
-  have g := Guard.says_of_holds word_64 g
-  simp only [Guard.says] at g
+  simp only [Rule.applies] at g
   try simp only [Term.eval, Leaf.eval, Op.eval, flag, shl_count, lsr_count, asr_count, bind, pure, Option.bind_some,
     Option.getD_some, ne_eq, flag_and, flag_holds word_64, Decidable.not_not] at g
+  try simp only [pow2_said, next_said word_64, last_said word_64, sum_said word_64, high_kept, low_kept, below_said] at g
   simp only [Term.eval, Leaf.eval, Op.eval, field, flag, shl_count, lsr_count, asr_count, bind, pure, Option.bind_some,
     Option.bind_eq_some_iff, Option.ite_none_left_eq_some, Option.ite_none_right_eq_some, Option.some.injEq] at h ⊢
   try simp only [and_assoc, exists_and_left, exists_eq_left'] at h
@@ -116,7 +116,10 @@ elab "prove_rules" table:ident path:str key:str : command => do
   let mut bad := false
   for (line, i) in found.zipIdx.reverse do
     let name := after table s!"_{i}"
-    let some error ← failure (← `(command| theorem $name : ∀ w, Word w → Rule.Holds $(← quoted line.rule) w := by rule))
+    let proof ← match line.proof with
+      | some named => `($(mkIdent (`BlazeIr ++ named.toName)))
+      | none => `(by rule)
+    let some error ← failure (← `(command| theorem $name : ∀ w, Word w → Rule.Holds $(← quoted line.rule) w := $proof))
       | holds ← `(List.forall_mem_cons.2 ⟨$name, $holds⟩)
         continue
     bad := true

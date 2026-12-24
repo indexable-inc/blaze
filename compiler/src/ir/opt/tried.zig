@@ -2,13 +2,10 @@
 //! says what a line of `learned/words.rules` says:
 //!
 //!     rule (add (sub x y) y) => x
-//!     rule (mul x A) => (shl x log2A) if pow2(A)
 //!     rule (lsr (shl (lsr x A) A) B) => (lsr x (add A 3)) if (cmp_eq B (add A 3))
 //!     rule (add (shl x A) (shl y A)) => (shl (add x y) A)
 //!
-//! Beyond the names of the table, a constant can be a number, `W` for the bits of a word, or a term of constants. As a
-//! condition such a term must not be 0.
-//! They come after the table. A rule that is worth it moves there, where the proofs read it.
+//! They come after the table. A line that is worth it moves there as it is, and the proofs read it.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const table = @import("rules.zig");
@@ -22,9 +19,10 @@ const Known = table.Known;
 const Facts = table.Facts;
 const Replacement = table.Replacement;
 
-const Term = union(enum) { leaf: Leaf, word: u64, width, node: struct { head: Head, args: []const Term } };
-const Guard = union(enum) { named: table.Guard, term: Term };
-pub const Rule = struct { text: []const u8, lhs: Term, rhs: Term, when: Guard };
+const Term = table.Term;
+const isConstant = table.isConstant;
+const value = table.place;
+pub const Rule = struct { text: []const u8, lhs: Term, rhs: Term, when: ?Term };
 
 /// Before the first function is optimized, and not changed while workers run.
 pub var rules: std.ArrayList(Rule) = .empty;
@@ -34,15 +32,12 @@ pub fn read(a: A, line: []const u8) error{ NoChoice, OutOfMemory }!Rule {
     const text = try a.dupe(u8, std.mem.trim(u8, line, " \t"));
     const arrow = std.mem.find(u8, text, " => ") orelse return error.NoChoice;
     const rest = text[arrow + 4 ..];
-    const guard = std.mem.find(u8, rest, " if ");
+    const behind = std.mem.find(u8, rest, " if ");
     const rule: Rule = .{
         .text = text,
         .lhs = try whole(a, text[0..arrow]),
-        .rhs = try whole(a, rest[0 .. guard orelse rest.len]),
-        .when = if (guard) |at|
-            if (std.meta.stringToEnum(table.Guard, rest[at + 4 ..])) |named| .{ .named = named } else .{ .term = try whole(a, rest[at + 4 ..]) }
-        else
-            .{ .named = .always },
+        .rhs = try whole(a, rest[0 .. behind orelse rest.len]),
+        .when = if (behind) |at| try whole(a, rest[at + 4 ..]) else null,
     };
     if (rule.lhs != .node or !matches(rule.lhs, true)) return error.NoChoice;
     var bound: std.EnumSet(Leaf) = .empty;
@@ -62,12 +57,7 @@ pub fn read(a: A, line: []const u8) error{ NoChoice, OutOfMemory }!Rule {
         inner += 1;
     }
     if (inner > 1) return error.NoChoice;
-    switch (rule.when) {
-        .named => |named| for ([_]Leaf{ .A, .B, .C }) |leaf| {
-            if (named != .always and std.mem.findScalar(u8, @tagName(named), @tagName(leaf)[0]) != null and !bound.contains(leaf)) return error.NoChoice;
-        },
-        .term => |term| if (!isConstant(term) or !known(term, bound)) return error.NoChoice,
-    }
+    if (rule.when) |when| if (!isConstant(when) or !known(when, bound)) return error.NoChoice;
     return rule;
 }
 
@@ -76,22 +66,13 @@ fn operandsOf(rhs: *const Term) []const Term {
     return if (rhs.* == .node and !isConstant(rhs.*)) rhs.node.args else rhs[0..1];
 }
 
-/// No value of the program is in it.
-fn isConstant(t: Term) bool {
-    return switch (t) {
-        .leaf => |leaf| value(leaf) == null,
-        .word, .width => true,
-        .node => |node| for (node.args) |arg| {
-            if (!isConstant(arg)) break false;
-        } else true,
-    };
-}
-
 fn known(t: Term, bound: std.EnumSet(Leaf)) bool {
     return switch (t) {
-        .leaf => |leaf| for (needs(leaf)) |need| {
-            if (!bound.contains(need)) break false;
-        } else true,
+        .leaf => |leaf| switch (leaf) {
+            .ones, .sign, .smax => true,
+            .log2A => bound.contains(.A),
+            else => bound.contains(leaf),
+        },
         .word, .width => true,
         .node => |node| for (node.args) |arg| {
             if (!known(arg, bound)) break false;
@@ -145,7 +126,7 @@ fn computes(op: Op) bool {
 fn matches(t: Term, top: bool) bool {
     switch (t) {
         .leaf => |leaf| return switch (leaf) {
-            .x, .y, .z, .f, .A, .B, .C, .@"0", .@"1", .ones, .sign, .smax => true,
+            .x, .y, .z, .f, .A, .B, .C, .ones, .sign, .smax => true,
             else => false,
         },
         .word => return true,
@@ -169,37 +150,10 @@ fn leaves(t: Term, to: *std.EnumSet(Leaf)) void {
     }
 }
 
-/// The place of a value among the three, if the leaf is one.
-fn value(leaf: Leaf) ?usize {
-    return switch (leaf) {
-        .x, .f => 0,
-        .y => 1,
-        .z => 2,
-        else => null,
-    };
-}
-
-/// What a match must have found for the leaf to be known.
-fn needs(leaf: Leaf) []const Leaf {
-    return switch (leaf) {
-        .x => &.{.x},
-        .f => &.{.f},
-        .y => &.{.y},
-        .z => &.{.z},
-        .A, .log2A, .@"A-1", .@"A+1", .@"~A", .@"ones>>A", .@"ones<<A" => &.{.A},
-        .B => &.{.B},
-        .C => &.{.C},
-        .@"A+B", .@"A-B", .@"A&B", .@"A|B", .@"B<<A" => &.{ .A, .B },
-        .@"A*B+C" => &.{ .A, .B, .C },
-        .@"A+C" => &.{ .A, .C },
-        .@"0", .@"1", .ones, .sign, .smax, .@"0xff", .@"0xffff", .@"0xffffffff" => &.{},
-    };
-}
-
 fn constant(comptime T: type, leaf: Leaf, k: [3]T) T {
     return switch (leaf) {
         .x, .y, .z, .f => unreachable,
-        inline else => |same| table.constant(T, same, k[0], k[1], k[2]),
+        inline else => |same| table.constantAt(T, .{ .leaf = same }, @bitSizeOf(T), k[0], k[1], k[2]),
     };
 }
 
@@ -278,11 +232,8 @@ const Match = struct {
     }
 };
 
-fn holds(comptime T: type, when: Guard, k: [3]T) bool {
-    return switch (when) {
-        .named => |named| table.allowed(T, named, k[0], k[1], k[2]),
-        .term => |t| (eval(T, t, @splat(0), k) orelse 0) != 0,
-    };
+fn holds(comptime T: type, when: ?Term, k: [3]T) bool {
+    return (eval(T, when orelse return true, @splat(0), k) orelse 0) != 0;
 }
 
 /// The first of these rules whose left side is this head over these arguments.
@@ -321,7 +272,7 @@ pub fn wrong(rule: Rule, tries: usize) ?Wrong {
     var random: std.Random.DefaultPrng = .init(0x2026);
     var numbers: [8]u64 = undefined;
     var n: usize = 0;
-    for ([_]Term{ rule.lhs, rule.rhs, if (rule.when == .term) rule.when.term else .width }) |t| inIt(t, &numbers, &n);
+    for ([_]Term{ rule.lhs, rule.rhs, rule.when orelse .width }) |t| inIt(t, &numbers, &n);
     inline for (.{ u8, u32, u64 }) |T| {
         // A number may be right for words of 64 bits only.
         for (0..if (T == u64 or n == 0) tries else 0) |_| {
@@ -437,11 +388,11 @@ test "a rule from a file is read, matched and doubted like one of the table" {
         try t.expect(wrong(try read(a, rule.text), 300) == null);
     }
     for ([_][]const u8{
-        "(mul x A) => (shl x A-1) if pow2(A)",
-        "(udiv x A) => (lsr x A) if pow2(A)",
-        "(shl (shl x A) B) => (shl x A+B)",
+        "(mul x A) => (shl x (sub A 1)) if (bit_and (cmp_ne A 0) (cmp_eq (bit_and A (sub A 1)) 0))",
+        "(udiv x A) => (lsr x A) if (bit_and (cmp_ne A 0) (cmp_eq (bit_and A (sub A 1)) 0))",
+        "(shl (shl x A) B) => (shl x (add A B))",
         "(cmp_eq (cmp_lt x y) 0) => (cmp_lt y x)",
-        "(cmp_ult (bit_and x A) B) => 1 if A<=B",
+        "(cmp_ult (bit_and x A) B) => 1 if (cmp_ule A B)",
         "(cmp_eq x 1) => x",
         "(select A x y) => x",
         "(gep x 1 A) => x",
@@ -452,7 +403,7 @@ test "a rule from a file is read, matched and doubted like one of the table" {
         "(cmp_ult (bit_and x 15) 15) => 1",
         "(add x 7) => (bit_or x 7) if (cmp_eq W 64)",
         "(add (shl x A) (lsr y A)) => (shl (add x y) A)",
-        "(bit_and (cmp_ult B x) (cmp_ule x A)) => (cmp_ule (sub x B) A-B) if B<=A",
+        "(bit_and (cmp_ult B x) (cmp_ule x A)) => (cmp_ule (sub x B) (sub A B)) if (cmp_ule B A)",
     }) |line| {
         errdefer std.debug.print("{s}\n", .{line});
         try t.expect(wrong(try read(a, line), 20_000) != null);
@@ -468,7 +419,7 @@ test "a rule from a file is read, matched and doubted like one of the table" {
         errdefer std.debug.print("{s}\n", .{line});
         try t.expect(wrong(try read(a, line), 20_000) == null);
     }
-    for ([_][]const u8{ "", "x => x", "(add x W) => x", "(add x A) => x if x", "(add x A) => (add x B)", "(add x A) => (add x (add A B))", "(add x y)", "(add x) => x", "(add x y) => z", "(add x y) => A", "(add x y) => (add x (add x (add x y)))", "(add x y) => (add (sub x 1) (sub y 1))", "(add x y) => (add x (select x y 1))", "(add x y) => (add x (gep x y 1))", "(add x y) => x if pow2(A)", "(call x y) => x", "(add x y) => x if maybe", "(op x y) => x", "(add x y)) => x", "(gep x y z) => x", "(add (low8 x) y) => x", "(add x A+B) => x", "(add x y) => (gep x y 1)" }) |line| {
+    for ([_][]const u8{ "", "x => x", "(add x W) => x", "(add x A) => x if x", "(add x A) => (add x B)", "(add x A) => (add x (add A B))", "(add x y)", "(add x) => x", "(add x y) => z", "(add x y) => A", "(add x y) => (add x (add x (add x y)))", "(add x y) => (add (sub x 1) (sub y 1))", "(add x y) => (add x (select x y 1))", "(add x y) => (add x (gep x y 1))", "(add x y) => x if (cmp_ne A 0)", "(call x y) => x", "(add x y) => x if maybe", "(op x y) => x", "(add x y)) => x", "(gep x y z) => x", "(add (low8 x) y) => x", "(mul x A) => (shl x log2A) if pow2(A)", "(add x y) => (gep x y 1)" }) |line| {
         errdefer std.debug.print("{s}\n", .{line});
         try t.expectError(error.NoChoice, read(a, line));
     }
@@ -481,7 +432,7 @@ test "a function is rewritten by a rule from a file" {
     var bad: []const u8 = "";
     // The table has nothing for x ^ (x & y): only on some machines is x & ~y one instruction.
     for ([_]bool{ false, true }) |with| {
-        if (with) try choices.read(t.allocator, "rule (bit_xor x (bit_and y z)) => (sub x z) if always # a remark\n", &bad);
+        if (with) try choices.read(t.allocator, "rule (bit_xor x (bit_and y z)) => (sub x z) if ones # a remark\n", &bad);
         var b = try ssa.SsaBuilder.init(t.allocator, "f", &.{ .u64, .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());

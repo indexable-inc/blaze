@@ -187,10 +187,11 @@ const Checker = struct {
             if (std.mem.startsWith(u8, line, "rule ") and eq(line["rule ".len..], text)) break;
         } else return error.InvalidProof;
         const lhs, const right = std.mem.cut(u8, text, " => ") orelse return error.InvalidProof;
-        const rhs, const guard = std.mem.cut(u8, right, " if ") orelse .{ right, "" };
+        const rhs, const when = std.mem.cut(u8, right, " if ") orelse .{ right, "ones" };
         const a = if (field(b, "A") == .null) 0 else try number(field(b, "A"));
         const d = if (field(b, "B") == .null) 0 else try number(field(b, "B"));
-        try require(allowed(guard, a, d));
+        var condition = when;
+        try require(try literalTerm(&condition, b, a, d) != 0 and condition.len == 0);
         for ([_]V{ x, y }, [_]S{ lhs, rhs }) |v, expr| {
             var rest = expr;
             try c.match(v, &rest, b, a, d);
@@ -198,11 +199,12 @@ const Checker = struct {
         }
     }
     fn match(c: *Checker, v: V, rest: *S, b: V, a: u64, d: u64) Error!void {
-        const tree = rest.*[0] == '(';
+        const tree = rest.*[0] == '(' and !isConstantTree(rest.*);
         if (tree) rest.* = rest.*[1..];
         const n = std.mem.findAny(u8, rest.*, " )") orelse rest.len;
         const name = rest.*[0..n];
-        rest.* = rest.*[n..];
+        const variable = eq(name, "x") or eq(name, "y") or eq(name, "f");
+        if (tree or variable) rest.* = rest.*[n..];
         if (tree) {
             try require(eq(name, op(v)));
             for (args(v)) |arg| {
@@ -212,41 +214,64 @@ const Checker = struct {
             }
             try require(rest.len != 0 and rest.*[0] == ')');
             rest.* = rest.*[1..];
-        } else if (eq(name, "x") or eq(name, "y") or eq(name, "f")) {
+        } else if (variable) {
             const binding = field(b, name);
             try require(binding == .integer and try c.same(id(v), binding.integer));
             if (eq(name, "f")) try require(std.mem.startsWith(u8, op(v), "cmp_") or ((try c.root(id(v))).bits orelse 2) <= 1);
         } else {
-            try require(try c.constant(id(v)) == try literalTerm(name, b, a, d));
+            try require(try c.constant(id(v)) == try literalTerm(rest, b, a, d));
         }
     }
 };
 
-fn allowed(guard: S, a: u64, d: u64) bool {
-    if (guard.len == 0) return true;
-    if (eq(guard, "pow2(A)")) return a != 0 and a & (a - 1) == 0;
-    if (eq(guard, "A+1<W")) return a < 63;
-    if (eq(guard, "A<B")) return a < d;
-    if (eq(guard, "A<=B")) return a <= d;
-    if (eq(guard, "A!=0")) return a != 0;
-    if (a >= 64 or d >= 64) return false;
-    if (eq(guard, "A+B<W")) return a + d < 64;
-    if (eq(guard, "A,B<W<=A+B")) return a + d >= 64;
-    return eq(guard, "A+B=W") and a + d == 64;
+/// The tree at the start of the text has no value of the program in it.
+fn isConstantTree(text: S) bool {
+    var depth: usize = 0;
+    for (text, 0..) |byte, i| switch (byte) {
+        '(' => depth += 1,
+        ')' => {
+            depth -= 1;
+            if (depth == 0) return true;
+        },
+        'x', 'y', 'z', 'f' => if (text[i - 1] == ' ' and (text[i + 1] == ' ' or text[i + 1] == ')')) return false,
+        else => {},
+    };
+    return false;
 }
 
-fn literalTerm(name: S, b: V, a: u64, d: u64) Error!u64 {
-    if (eq(name, "0")) return 0;
-    if (eq(name, "1")) return 1;
+/// A constant of a rule, which goes from the front of `rest`.
+fn literalTerm(rest: *S, b: V, a: u64, d: u64) Error!u64 {
+    const tree = rest.*[0] == '(';
+    if (tree) rest.* = rest.*[1..];
+    const n = std.mem.findAny(u8, rest.*, " )") orelse rest.len;
+    const name = rest.*[0..n];
+    rest.* = rest.*[n..];
+    if (tree) {
+        var of: [2]u64 = undefined;
+        for (&of) |*to| {
+            try require(rest.len != 0 and rest.*[0] == ' ');
+            rest.* = rest.*[1..];
+            to.* = try literalTerm(rest, b, a, d);
+        }
+        try require(rest.len != 0 and rest.*[0] == ')');
+        rest.* = rest.*[1..];
+        const x, const y = of;
+        if (eq(name, "add")) return x +% y;
+        if (eq(name, "sub")) return x -% y;
+        if (eq(name, "bit_and")) return x & y;
+        if (eq(name, "bit_xor")) return x ^ y;
+        if (eq(name, "cmp_eq")) return @intFromBool(x == y);
+        if (eq(name, "cmp_ne")) return @intFromBool(x != y);
+        if (eq(name, "cmp_ult")) return @intFromBool(x < y);
+        if (eq(name, "cmp_ule")) return @intFromBool(x <= y);
+        return error.Unsupported;
+    }
     if (eq(name, "A") or eq(name, "B")) return number(field(b, name));
+    if (eq(name, "W")) return 64;
     if (eq(name, "ones")) return std.math.maxInt(u64);
     if (eq(name, "sign")) return 1 << 63;
-    if (eq(name, "A+B")) return a +% d;
-    if (eq(name, "A&B")) return a & d;
-    if (eq(name, "A-1")) return a -% 1;
-    if (eq(name, "A+1")) return a +% 1;
     if (eq(name, "log2A")) return @ctz(a);
-    return error.Unsupported;
+    return std.fmt.parseInt(u64, name, 10) catch error.Unsupported;
 }
 
 fn returned(g: V, roots: V) Error!Id {

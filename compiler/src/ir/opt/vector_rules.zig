@@ -11,7 +11,8 @@
 //! (`packages/proofs/BlazeIr`), as it does for words.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Facts = @import("rules.zig").Facts;
+const words = @import("rules.zig");
+const Facts = words.Facts;
 const rule_text = @import("rule_text.zig");
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
@@ -23,7 +24,6 @@ pub const rules = parsed(rule_text.lines(file, .rule));
 pub const inverted_forms = parsed(rule_text.lines(file, .inverse));
 
 const Leaf = enum { x, y, m, A, B, @"0", ones, @"A%W", @"A+B", @"W-1" };
-const Guard = enum { always, @"A%W=0", @"A%W!=0", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A&B=A" };
 pub const Head = enum {
     @"and",
     @"or",
@@ -86,12 +86,12 @@ pub const Head = enum {
 };
 const text = rule_text.Text(Leaf, Head);
 pub const uses = text.uses;
-const Rule = struct { text: []const u8, lhs: text.Term, rhs: text.Term, when: Guard };
+const Rule = struct { text: []const u8, lhs: text.Term, rhs: text.Term, when: ?words.Term };
 
 fn parsed(comptime lines: []const rule_text.Line) [lines.len]Rule {
     @setEvalBranchQuota(100_000);
     var out: [lines.len]Rule = undefined;
-    for (&out, lines) |*r, line| r.* = .{ .text = line.text, .lhs = text.parse(line.lhs), .rhs = text.parse(line.rhs), .when = @field(Guard, line.when) };
+    for (&out, lines) |*r, line| r.* = .{ .text = line.text, .lhs = text.parse(line.lhs), .rhs = text.parse(line.rhs), .when = if (line.when) |when| words.parse(when) else null };
     return out;
 }
 
@@ -238,6 +238,7 @@ const Match = struct {
 
     fn term(m: *Match, comptime t: text.Term, id: Id) bool {
         switch (t) {
+            .word, .width => comptime unreachable,
             .leaf => |leaf| switch (leaf) {
                 .x => return bind(&m.x, id),
                 .y => return bind(&m.y, id),
@@ -283,6 +284,7 @@ const Match = struct {
 
     fn result(m: *const Match, comptime t: text.Term) Found {
         return switch (t) {
+            .word, .width => comptime unreachable,
             .leaf => |leaf| switch (leaf) {
                 .x, .m => .{ .value = m.x },
                 .y => .{ .value = m.y },
@@ -311,16 +313,8 @@ pub fn number(leaf: Leaf, w: u64, a: u64, b: u64) u64 {
     };
 }
 
-pub fn allowed(when: Guard, w: u64, a: u64, b: u64) bool {
-    return switch (when) {
-        .always => true,
-        .@"A%W=0" => a % w == 0,
-        .@"A%W!=0" => a % w != 0,
-        .@"A+B<W" => a < w and b < w and a + b < w,
-        .@"A,B<W<=A+B" => a < w and b < w and a + b >= w,
-        .@"A+B=W" => a < w and b < w and a + b == w,
-        .@"A&B=A" => a & b == a,
-    };
+pub fn allowed(comptime when: ?words.Term, w: u64, a: u64, b: u64) bool {
+    return if (when) |term| words.constantAt(u64, term, w, a, b, 0) != 0 else true;
 }
 
 /// The first rule for `x head y`. A shift has the number of its bits in place of y.
@@ -328,7 +322,7 @@ fn first(f: *const Facts, head: Head, bits: u8, x: Id, y: union(enum) { id: Id, 
     @setEvalBranchQuota(10_000);
     inline for (rules) |rule| if (rule.lhs.node.head == head) {
         const node = rule.lhs.node;
-        // The guard decides too which operand is which.
+        // The condition decides too which operand is which.
         for (0..if (node.head.commutes()) 2 else 1) |order| {
             var m = Match{ .f = f, .width = bits };
             const hit = if (comptime node.head.counts()) counted: {
@@ -406,6 +400,7 @@ fn pairs(f: *const Facts, a: Id, b: Id, even: VectorOp, odd: VectorOp, both: Vec
 pub fn eval(comptime T: type, comptime t: text.Term, x: [2]u64, y: [2]u64, a: T, b: T) ?[2]u64 {
     const bits = @bitSizeOf(T);
     switch (t) {
+        .word, .width => comptime unreachable,
         .leaf => |leaf| return switch (leaf) {
             .x, .m => x,
             .y => y,
