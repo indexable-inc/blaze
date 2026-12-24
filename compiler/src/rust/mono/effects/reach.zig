@@ -917,6 +917,22 @@ const One = struct {
             const lang = c.one.e.q.langOf(d);
             return lang == .maybe_uninit or lang == .manually_drop;
         }
+        pub fn scratch(c: Calls) A {
+            return c.one.a;
+        }
+        /// Adds the types of the fields of a struct, union or enum. False where nobody can say.
+        pub fn fields(c: Calls, t: T, out: *std.ArrayList(T)) error{OutOfMemory}!bool {
+            const x = c.ts().get(t).adt;
+            const q = c.one.e.q;
+            for ((q.adt(x.def) catch |err| return refused(err)).variants) |v| for (v.fields) |field| {
+                const declared = q.typeOf(field) catch |err| return refused(err);
+                try out.append(c.one.a, c.one.instance(declared, x.args) catch |err| return refused(err));
+            };
+            return true;
+        }
+        fn refused(err: anyerror) error{OutOfMemory}!bool {
+            return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        }
         /// A type of the body with what the caller put into it. Null where nobody can say.
         pub fn whole(c: Calls, t: T) error{OutOfMemory}!?T {
             return c.one.instance(t, c.args) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
@@ -1087,7 +1103,7 @@ const One = struct {
                     .{ given[1].term(), given[0].term(), given[2].term() == T.unit };
                 if (rule == .raw_ptr and given[2].term() == T.usize) return;
                 const calls: Calls = .{ .one = o, .args = T.no_args };
-                if (!same or !flow.shows(calls, from, to)) o.own.bits |= row.bit(.state);
+                if (!same or !try flow.shows(calls, from, to)) o.own.bits |= row.bit(.state);
             },
             .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
                 o.own.bits |= row.bit(.state);

@@ -69,6 +69,17 @@ const Sink = struct {
     pub fn isWrapper(self: *const Sink, d: Def) bool {
         return self.wrappers[0] == d or self.wrappers[1] == d;
     }
+    pub fn scratch(self: *const Sink) std.mem.Allocator {
+        return self.a;
+    }
+    /// Adds the types of the fields of a struct, union or enum. False where it has no layout.
+    pub fn fields(self: *const Sink, t: @import("../../types/ty.zig").Ty, out: *std.ArrayList(@import("../../types/ty.zig").Ty)) error{OutOfMemory}!bool {
+        const record = self.records.get(t) orelse return false;
+        if (record.refused != null) return false;
+        try out.appendSlice(self.a, record.fields);
+        if (record.enumeration) |e| for (e.variants) |types| try out.appendSlice(self.a, types);
+        return true;
+    }
     pub fn whole(_: *const Sink, t: @import("../../types/ty.zig").Ty) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
         return t;
     }

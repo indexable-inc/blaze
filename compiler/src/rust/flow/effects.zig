@@ -16,13 +16,14 @@ pub fn globals(b: *const g.Body, r: g.Range) bool {
 /// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
 /// `MaybeUninit<T>` and `ManuallyDrop<T>` show what a `T` does.
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
+/// New bits for a value that holds no address lead nowhere: `AtomicBool::new` makes its cell from a `bool`.
 fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
     const value = try sink.whole(g.operandType(sink.ts(), b.locals, b.projections, c.value) catch return false) orelse return false;
-    return shows(sink, value, try sink.whole(c.ty) orelse return false);
+    return try shows(sink, value, try sink.whole(c.ty) orelse return false);
 }
-pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) bool {
+pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) error{OutOfMemory}!bool {
     const ts = sink.ts();
-    const from = pointee(sink, value) orelse return false;
+    const from = pointee(sink, value) orelse return try addressless(sink, value) and try addressless(sink, made);
     const to = pointee(sink, made) orelse return false;
     if (to.writes and !from.writes) return false;
     const a = unwrapped(sink, from.ty);
@@ -37,6 +38,27 @@ fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
         .adt => |x| if (sink.isNonNull(x.def)) .{ .ty = ts.items(x.args)[0].term(), .writes = true } else null,
         else => null,
     };
+}
+/// Whether no value of the type holds a pointer, a reference or a function. False where nobody can say.
+fn addressless(sink: anytype, whole: ty.Ty) error{OutOfMemory}!bool {
+    const types_max = 512;
+    const ts = sink.ts();
+    const a = sink.scratch();
+    var seen: @import("../map.zig").Map(ty.Ty, void) = .empty;
+    var open: std.ArrayList(ty.Ty) = .empty;
+    try open.append(a, whole);
+    while (open.pop()) |t| {
+        if ((try seen.getOrPut(a, t)).found_existing) continue;
+        if (seen.count() > types_max) return false;
+        switch (ts.get(t)) {
+            .prim => {},
+            inline .array, .slice => |x| try open.append(a, x.elem),
+            .tuple => |x| for (ts.items(x.elems)) |e| try open.append(a, e.term()),
+            .adt => if (!try sink.fields(t, &open)) return false,
+            else => return false,
+        }
+    }
+    return true;
 }
 fn unwrapped(sink: anytype, t: ty.Ty) ty.Ty {
     const ts = sink.ts();

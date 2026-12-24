@@ -186,6 +186,7 @@ test "rust.ext_effects pure pointers check targets and widen only to ordinary po
 
 test "rust.ext_effects a cast that only reads plain values is pure, and one that can write or reach a cell is not" {
     const state = "Forbidden effect state in main -> f";
+    const turn = "#[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; ";
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "fn f(s:&str)->i32{ let p = s as *const str as *const u8; 3 } " ++ entry ++ "/ {} { f(\"a\") }", null },
         .{ "fn f(s:&[u8;2])->i32{ let p = s as *const [u8;2] as *const [i8;2]; 3 } " ++ entry ++ "/ {} { f(&[1,2]) }", null },
@@ -199,6 +200,11 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         .{ "struct Cell(u8); fn f(s:&u8)->i32{ let p = s as *const u8 as *const Cell; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
         .{ "struct Cell(u8); #[lang=\"manually_drop\"] #[repr(transparent)] struct M<T>(T); fn f(s:&M<Cell>)->i32{ let p = s as *const M<Cell> as *const Cell; 3 } " ++ entry ++ "/ {} { f(&M(Cell(1))) }", null },
         .{ "struct Cell(u8); #[lang=\"manually_drop\"] #[repr(transparent)] struct M<T>(T); fn f(s:&M<Cell>)->i32{ let p = s as *const M<Cell> as *const u8; 3 } " ++ entry ++ "/ {} { f(&M(Cell(1))) }", state },
+        .{ turn ++ "struct Cell(u8); struct Slot<T>{ x: [T; 2] } fn f(b:[bool;2])->i32{ let c: Slot<Cell> = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f([true, false]) }", null },
+        .{ turn ++ "enum E { A(u8), B } fn f(b:u16)->i32{ let c: E = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(0) }", null },
+        .{ turn ++ "enum E { A(usize), B(&'static u8) } fn f(b:E)->i32{ let c: [usize; 2] = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(E::A(1)) }", state },
+        .{ turn ++ "struct Held { at: *const u8 } fn f(b:usize)->i32{ let c: Held = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(1) }", state },
+        .{ turn ++ "struct Held { at: *const u8 } fn f(b:&u8)->i32{ let c: Held = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
         .{ "struct Cell(u8); struct M<T>(T); fn f(s:&M<Cell>)->i32{ let p = s as *const M<Cell> as *const Cell; 3 } " ++ entry ++ "/ {} { f(&M(Cell(1))) }", state },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
