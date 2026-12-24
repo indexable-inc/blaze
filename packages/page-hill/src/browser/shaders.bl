@@ -1,0 +1,174 @@
+//! The four signed wave parameters change without rebuilding any program.
+//! Vertex numbers define both triangles of each cell, including the four walls.
+#![forbid(unsafe_code)]
+
+fn part(id: u32) -> &'static str {
+    match id {
+        0 => COMMON,
+        1 => FULL, 2 => MOVE,
+        3 => PLANE, 4 => SHADOW,
+        5 => GRID, 6 => GROUND,
+        7 => EDGE, 8 => WALL,
+        9 => GRAINS, 10 => ORANGE,
+        _ => "",
+    }
+}
+
+const COMMON: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform vec4 wave, camera, clockData, pour;
+uniform sampler2D grains;
+const float span = 2., up = .17;
+const vec2 corners[6] = vec2[6](vec2(0,0),vec2(1,0),vec2(0,1),vec2(1,0),vec2(1,1),vec2(0,1));
+
+vec2 value(vec2 p) {
+    vec2 t = wave.xy * p;
+    return mix(sin(t),cos(t),lessThan(wave.zw,vec2(0)));
+}
+float hill(vec2 p) {
+    vec2 v = value(p);
+    return v.x * v.y + .2 * dot(p,p);
+}
+vec2 grad(vec2 p) {
+    vec2 t = wave.xy * p;
+    vec2 slope = mix(cos(t),sin(t),lessThan(wave.zw,vec2(0)));
+    return wave.zw * slope * value(p).yx + .4 * p;
+}
+vec3 turn(vec3 p) {
+    float s = sin(camera.y), c = cos(camera.y);
+    return vec3(p.x*c-p.y*s,p.x*s+p.y*c,p.z);
+}
+vec4 see(vec3 w) {
+    vec3 p = turn(w);
+    float d = 4.6 - (p.y*-.62 + p.z*.60)*.55;
+    vec2 q = vec2(p.x,p.y*.66 + p.z*1.05 + .05)*camera.z*4.6/d;
+    return vec4(q.x/camera.x,q.y,(-p.z*.5 + p.y*.62)*.35,1.);
+}
+"#;
+
+const FULL: &str = r#"
+void main() {
+    vec2 v = vec2(gl_VertexID<<1&2,gl_VertexID&2);
+    gl_Position = vec4(v*2.-1.,0,1);
+}
+"#;
+
+const MOVE: &str = r#"
+uniform bool start;
+out vec4 o;
+float r(vec2 p) {
+    p = fract(p*vec2(.1031,.1030) + clockData.y*.017);
+    p += dot(p,p.yx+33.33);
+    return fract((p.x+p.y)*p.x*7.13 + p.y*3.7);
+}
+void main() {
+    vec2 k = gl_FragCoord.xy;
+    vec4 g = texelFetch(grains,ivec2(k),0);
+    if (start) g = vec4((vec2(r(k+1.),r(k+53.))*2.-1.)*1.95,0,0);
+    float dt = clockData.x;
+    g.zw += (-grad(g.xy)*1.25 - g.zw*2.1)*dt;
+    g.zw += (vec2(r(k),r(k+91.7))-.5)*.10*sqrt(dt)*3.;
+    g.xy += g.zw*dt;
+    float q = r(k+17.3);
+    if (q < pour.w) {
+        float t = 6.2832*r(k+3.1), d = .13*sqrt(r(k+7.7));
+        g = vec4(pour.xy+vec2(cos(t),sin(t))*d,0,0);
+    } else if (q>.9945 || abs(g.x)>1.99 || abs(g.y)>1.99) {
+        g = vec4((vec2(r(k+5.),r(k+29.))*2.-1.)*1.97,0,0);
+    }
+    o = g;
+}
+"#;
+
+const PLANE: &str = r#"
+out vec2 p;
+void main() {
+    p = (corners[gl_VertexID]*2.-1.)*1.62;
+    gl_Position = see(vec3(p,-.40));
+    gl_Position.z = .9;
+}
+"#;
+
+const SHADOW: &str = r#"
+in vec2 p;
+out vec4 o;
+void main() {
+    vec2 q = abs(p-vec2(.03,-.03))-.985;
+    float d = length(max(q,0.))+min(max(q.x,q.y),0.);
+    float a = exp(-max(d,0.)*7.)*.30 + exp(-max(d,0.)*26.)*.16;
+    o = vec4(0,0,0,a*mix(1.,1.5,camera.w)*(1.-smoothstep(.12,.56,d)));
+}
+"#;
+
+const GRID: &str = r#"
+out vec2 p;
+void main() {
+    int N = int(clockData.w), i = gl_VertexID/6;
+    vec2 at = (vec2(i%N,i/N) + corners[gl_VertexID%6])/float(N)*2.-1.;
+    p = at*span;
+    gl_Position = see(vec3(at,hill(p)*up));
+}
+"#;
+
+const GROUND: &str = r#"
+in vec2 p;
+out vec4 o;
+void main() {
+    vec3 n = normalize(vec3(-grad(p)*up*1.5,1.));
+    float h = hill(p), k = max(dot(n,normalize(vec3(-.55,.62,.85))),0.), e = .05;
+    float lap = hill(p+vec2(e,0)) + hill(p-vec2(e,0))
+              + hill(p+vec2(0,e)) + hill(p-vec2(0,e)) - 4.*h;
+    float ao = clamp(1.-lap/(e*e)*.028,.62,1.12);
+    float w = fwidth(h*6.), l = 1.-smoothstep(0.,max(.00001,w*1.4),abs(fract(h*6.)-.5));
+    vec3 c = mix(vec3(.95,.94,.91),vec3(.42,.42,.43),camera.w)*(.42+.66*k)*ao;
+    o = vec4(c*(1.-.10*l),1.);
+}
+"#;
+
+const EDGE: &str = r#"
+out vec3 n;
+out float z;
+void main() {
+    int N = int(clockData.w), i = gl_VertexID/6, side = i/N;
+    vec2 corner = corners[gl_VertexID%6];
+    float u = (float(i%N)+corner.x)/float(N)*2.-1.;
+    vec2 p = side==0 ? vec2(u,-1) : side==1 ? vec2(1,u) : side==2 ? vec2(-u,1) : vec2(-1,-u);
+    z = corner.y < .5 ? -.40 : hill(p*span)*up;
+    n = turn(vec3(side%2==1 ? vec2(sign(p.x),0) : vec2(0,sign(p.y)),0));
+    gl_Position = see(vec3(p,z));
+}
+"#;
+
+const WALL: &str = r#"
+in vec3 n;
+in float z;
+out vec4 o;
+void main() {
+    float k = max(dot(n,normalize(vec3(-.55,-.45,.75))),0.);
+    vec3 c = mix(vec3(.90,.885,.85),vec3(.36,.36,.37),camera.w);
+    o = vec4(c*(.50+.62*k)*(.78+.22*smoothstep(-.42,.0,z)),1.);
+}
+"#;
+
+const GRAINS: &str = r#"
+out float s;
+void main() {
+    int width = textureSize(grains,0).x;
+    vec4 g = texelFetch(grains,ivec2(gl_VertexID%width,gl_VertexID/width),0);
+    s = length(g.zw);
+    gl_Position = see(vec3(g.xy/span,hill(g.xy)*up+.006));
+    gl_PointSize = clockData.z;
+}
+"#;
+
+const ORANGE: &str = r#"
+in float s;
+out vec4 o;
+void main() {
+    vec3 c = mix(vec3(.80,.24,.0),vec3(1.,.50,.06),clamp(s*1.3,0.,1.));
+    float k = mix(.34,.42,camera.w);
+    o = vec4(c*k,k);
+}
+"#;

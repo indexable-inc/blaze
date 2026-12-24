@@ -1,0 +1,219 @@
+//! Silent mixer controls. A frame uses only the time and the current panel state.
+//! The browser keeps file names local. Neither files nor samples enter the module.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub type Mixer(
+    bpm: i32,
+    running: [bool; 2],
+    level: [i32; 2],
+    cross: i32,
+    second: bool,
+    last: f64,
+    phase: f64,
+    angle: [f64; 2],
+    tick: i32,
+    fade: i32,
+    since: f64,
+    from: i32,
+    adjusting: f64,
+)
+
+// Controls accept only internal selectors and fixed labels.
+fn attr(mut out: impl core::fmt::Write, target: impl core::fmt::Display, name: &str, value: impl core::fmt::Display) -> core::fmt::Result {
+    write!(out, r##"<template data-target="#audio {target}" data-attr="{name}">{value}</template>"##)
+}
+
+fn text(mut out: impl core::fmt::Write, target: impl core::fmt::Display, value: impl core::fmt::Display) -> core::fmt::Result {
+    write!(out, r##"<template data-target="#audio {target}">{value}</template>"##)
+}
+
+const SIDES: [&str; 2] = ["A", "B"];
+
+impl Mixer {
+    /// Zeroed storage is an untouched panel. The first event sets its defaults.
+    pub fn update(mut self, mut out: impl core::fmt::Write, id: u32, value: f32, t: f64) -> core::fmt::Result {
+        if !value.is_finite() || !t.is_finite() { return Ok(()); }
+        if self.bpm == 0 {
+            self.bpm = 128;
+            self.cross = 50;
+            self.level = [85; 2];
+            self.last = t;
+        }
+        let dt = (t - self.last).clamp(0.0, 0.25);
+        self.last = t;
+        if self.running[0] || self.running[1] {
+            self.phase = (self.phase + dt * self.bpm as f64 / 15.0) % 16.0;
+            for i in 0..2 {
+                if self.running[i] { self.angle[i] = (self.angle[i] + 200.0 * dt) % 360.0; }
+            }
+        }
+        if self.adjusting > 0.0 && t >= self.adjusting {
+            self.adjusting = 0.0;
+            attr(mut out, ".display", "class", "display")?;
+        }
+        match id {
+            200 => {
+                let start = !(self.running[0] || self.running[1]);
+                self.running = [start; 2];
+                self.transport(mut out)?;
+            }
+            201 | 202 | 205 => {
+                self.bpm = match id {
+                    201 => self.bpm - 1,
+                    202 => self.bpm + 1,
+                    _ => value as i32,
+                }.clamp(60, 200);
+                text(mut out, ".bpm", self.bpm)?;
+                attr(mut out, "[data-control='205']", "aria-valuenow", self.bpm)?;
+                text(mut out, "[data-control='205']", self.bpm)?;
+            }
+            203 => {
+                self.fade = 0;
+                self.move_cross(mut out, (value as i32).clamp(0, 100))?;
+            }
+            204 => {
+                self.from = self.cross;
+                self.since = t;
+                self.fade = if self.cross <= 50 { 1 } else { -1 };
+            }
+            206 | 207 => {
+                attr(mut out, ".pad, #audio .mute", "aria-pressed", "false")?;
+                attr(mut out, ".track.off", "class", "track")?;
+                if id == 207 { attr(mut out, ".pad[data-default='true']", "aria-pressed", "true")?; }
+            }
+            208 | 209 => {
+                self.second = id == 209;
+                attr(mut out, ".banks button:first-child", "aria-pressed", !self.second)?;
+                attr(mut out, ".banks button:last-child", "aria-pressed", self.second)?;
+                self.console(mut out)?;
+            }
+            210..=229 => self.deck(mut out, id, value, t)?,
+            230..=235 => {
+                let n = id - 228;
+                attr(mut out, format_args!(".track:nth-child({n})"), "class", if value == 0.0 { "track off" } else { "track" })?;
+                attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", value == 0.0)?;
+            }
+            240..=335 => attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", value == 0.0)?,
+            399 => {}
+            _ => return Ok(()),
+        }
+        if self.fade != 0 {
+            let p = ((t - self.since) / 1.2).clamp(0.0, 1.0);
+            let goal = if self.fade > 0 { 100 } else { 0 };
+            let next = self.from + ((goal - self.from) as f64 * p * p * (3.0 - 2.0 * p)) as i32;
+            if next != self.cross { self.move_cross(mut out, next)?; }
+            if p == 1.0 { self.fade = 0; }
+        }
+        self.frame(mut out)
+    }
+
+    fn console(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+        let play = if self.running[0] || self.running[1] { " playing" } else { "" };
+        let bank = if self.second { " second" } else { "" };
+        attr(mut out, ".console", "class", format_args!("console{play}{bank}"))
+    }
+
+    fn move_cross(mut self, mut out: impl core::fmt::Write, x: i32) -> core::fmt::Result {
+        self.cross = x;
+        attr(mut out, ".cross input", "value", x)?;
+        attr(mut out, ".cross input", "aria-valuetext", format_args!("{}% A, {x}% B", 100 - x))?;
+        text(mut out, ".blend", if x <= 50 { "Fade to B" } else { "Fade to A" })
+    }
+
+    fn transport(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+        let active = self.running[0] || self.running[1];
+        self.console(mut out)?;
+        attr(mut out, ".run", "aria-pressed", active)?;
+        text(mut out, ".run span", if active { "Stop" } else { "Play" })?;
+        for i in 0..2 {
+            let name = SIDES[i];
+            let verb = if self.running[i] { "Pause" } else { "Play" };
+            let running = if self.running[i] { " running" } else { "" };
+            attr(mut out, format_args!(".deck-{name}"), "class", format_args!("deck deck-{name}{running}"))?;
+            attr(mut out, format_args!(".deck-{name} .start"), "aria-pressed", self.running[i])?;
+            attr(mut out, format_args!(".deck-{name} .record"), "aria-label", format_args!("{verb} {name}"))?;
+            text(mut out, format_args!(".deck-{name} .start"), format_args!("{verb} {name}"))?;
+        }
+        Ok(())
+    }
+
+    fn deck(mut self, mut out: impl core::fmt::Write, id: u32, value: f32, t: f64) -> core::fmt::Result {
+        let side = ((id - 210) / 10) as usize;
+        if side >= SIDES.len() { return Ok(()); }
+        let name = SIDES[side];
+        match id % 10 {
+            0 => {
+                self.running[side] = !self.running[side];
+                self.transport(mut out)?;
+            }
+            1 => self.level[side] = (value as i32).clamp(0, 100),
+            2..=4 => {
+                let x = (value as i32).clamp(-100, 100);
+                let label = match id % 10 { 2 => "Filter", 3 => "High", _ => "Low" };
+                let unit = if id % 10 == 2 { "%" } else { " dB" };
+                let n = if id % 10 == 2 { x } else { x * 12 / 100 };
+                let angle = x * 138 / 100;
+                attr(mut out, format_args!("[data-control='{id}']"), "style", format_args!("--turn:{angle}deg"))?;
+                attr(mut out, format_args!("[data-control='{id}']"), "aria-valuenow", x)?;
+                attr(mut out, format_args!("[data-control='{id}']"), "aria-valuetext", format_args!("{n}{unit}"))?;
+                attr(mut out, format_args!("[data-control='{id}']"), "title", format_args!("{label} · {n}{unit} · Double-click to centre"))?;
+                attr(mut out, ".display", "class", "display editing")?;
+                text(mut out, ".adjust span", format_args!("{name} · {label}"))?;
+                text(mut out, ".adjust strong", format_args!("{n}{unit}"))?;
+                self.adjusting = t + 1.15;
+            }
+            5 | 6 => {
+                if id % 10 == 6 {
+                    text(mut out, format_args!(".deck-{name} .title"), if side == 0 { "Drums" } else { "Bass" })?;
+                }
+                let rules = if id % 10 == 5 { "display:flex" } else { "" };
+                attr(mut out, format_args!(".deck-{name} .eject"), "style", rules)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn frame(mut self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+        let active = self.running[0] || self.running[1];
+        let tick = if active { 1 + self.phase as i32 } else { 0 };
+        if tick == 0 && self.tick == 0 { return Ok(()); }
+        if tick != self.tick {
+            self.tick = tick;
+            attr(mut out, ".ticks .now", "class", "")?;
+            attr(mut out, ".pad.now", "class", "pad")?;
+            if active {
+                attr(mut out, format_args!(".ticks span:nth-child({})", tick + 1), "class", "now")?;
+                attr(mut out, format_args!(".pad[data-col='{}']", tick - 1), "class", "pad now")?;
+            }
+        }
+        let mut total = 0;
+        for i in 0..2 {
+            let mut level = 0;
+            if self.running[i] {
+                let angle = self.angle[i] as i32;
+                let weight = if i == 0 { 100 - self.cross } else { self.cross };
+                let sway = (math::sin(self.phase * 2.3 + i as f64) * 10.0) as i32;
+                level = (self.level[i] * (90 + sway) * weight / 6000).min(100);
+                total += level;
+                attr(mut out, format_args!(".deck-{} .record i", SIDES[i]), "style", format_args!("transform:rotate({angle}deg)"))?;
+            }
+            attr(mut out, format_args!(".meters div:nth-child({})", i + 1), "style", format_args!("--meter:{level}%"))?;
+        }
+        out.write_str(r##"<template data-target="#audio .scope"><path fill="none" stroke="#ffb066" stroke-width="4" d="M0 42"##)?;
+        for x in 1..=64 {
+            let a = x as f64 * 0.45;
+            let u = math::sin(a - self.phase) * math::sin(a * 0.3 + self.phase) * 0.2;
+            let y = 42 + (u * total as f64) as i32;
+            write!(out, "L{} {y}", x * 400 / 64)?;
+        }
+        out.write_str(r#""/></template>"#)
+    }
+}

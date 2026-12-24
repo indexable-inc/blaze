@@ -1,0 +1,86 @@
+<g xmlns="http://www.w3.org/2000/svg">
+<defs>
+<linearGradient id="city-water" x1="0" x2="1" y1="0" y2=".4">
+ <stop stop-color="#283246"/><stop offset=".13" stop-color="#404c62"/><stop offset=".22" stop-color="#24304a"/><stop offset=".38" stop-color="#48556a"/><stop offset=".52" stop-color="#313b52"/><stop offset=".61" stop-color="#6a6064"/><stop offset=".72" stop-color="#293449"/><stop offset=".9" stop-color="#485569"/><stop offset="1" stop-color="#252e42"/>
+</linearGradient>
+<pattern id="city-ripple" width="52" height="19" patternUnits="userSpaceOnUse">
+ <path opacity=".1" fill="none" stroke="#bbdfff" stroke-width=".65" d="M3 1l7 2m3-1 5 1m5-2 5 2M30 6l8-2 6 1m-2 2 6 1M7 7l5-1 8 1m-5 4 4 1m1-2 11 3 5-1M2 17l6-2 8 1m20-1 5 2m-3-4 8 1"/>
+ <path opacity=".18" stroke="#071925" d="M20 4l8 2m-3 4 16-1M3 11l6 1m10 3 6 1m18-5 8-2"/>
+</pattern>
+<pattern id="city-paving" width="14" height="19" patternUnits="userSpaceOnUse">
+ <rect width="14" height="19" fill="#41434b"/>
+ <path fill="#565761" opacity=".55" d="M1 1h6v3H1zm0 9h9v2H1zm8-4h4v2H9zm0 8h3v3H9z"/>
+</pattern>
+<pattern id="city-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(36)">
+ <rect width="8" height="8" fill="#4b5564"/><rect width="3" height="8" fill="#c6c9c8"/>
+</pattern>
+<pattern id="city-windows" patternUnits="userSpaceOnUse" width="24" height="13">
+ <rect width="24" height="13" fill="#282b38"/>
+ <path fill="none" stroke="#454654" stroke-width="1.3" d="M0 0H24M0 3H24M0 6H24M0 9H24M0 12H24"/>
+ <path stroke="#111821" opacity=".8" stroke-dasharray="2 1" stroke-width="2" d="M0 1.5h24M0 4.5h24M0 7.5h24M0 10.5h24"/>
+ <path stroke="#a39182" opacity=".7" stroke-dasharray="2 1" d="M3 1h6m3 3h6M0 7h2m7 0h9M9 10h6m6-9h2"/>
+ <path stroke="#ffd592" stroke-width="1.3" d="M0 4h2M15 1h2m3 6h2M6 10h2"/>
+</pattern>
+<pattern id="city-gravel" width="12" height="11" patternUnits="userSpaceOnUse">
+ <path fill="#151d2c" opacity=".22" d="M0 0h3v7H0zm5 0h1v5H5zm3 3h3v3H8zm-4 5h7v2H4z"/>
+ <path opacity=".15" stroke="#dae3f9" stroke-width=".5" d="M0 2h6M9 8h3M1 9h2M6 6h1"/>
+</pattern>
+<radialGradient id="city-leaf" cx=".25" cy=".22" r=".84">
+ <stop stop-color="#516544"/><stop offset=".5" stop-color="#273d30"/><stop offset="1" stop-color="#0b181b"/>
+</radialGradient>
+<radialGradient id="city-amber" cx=".25" cy=".28" r=".76">
+ <stop stop-color="#ffbf67"/><stop offset=".32" stop-color="#ff932f"/><stop offset=".78" stop-color="#e87014"/><stop offset="1" stop-color="#c14809"/>
+</radialGradient>
+<radialGradient id="city-lamp">
+ <stop stop-color="#ffd7a7" stop-opacity=".62"/><stop offset=".32" stop-color="#e0a26a" stop-opacity=".21"/><stop offset="1" stop-color="#ebba95" stop-opacity="0"/>
+</radialGradient>
+<filter id="city-shadow" x="-.2" y="-.2" width="1.4" height="1.4"><feGaussianBlur stdDeviation="3"/></filter>
+<filter id="city-bloom" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="500"><feGaussianBlur stdDeviation="8"/></filter>
+<g id="city-tree">
+ <ellipse cx="2" cy="2" rx="5" ry="4" fill="#060e15" opacity=".74"/>
+ <path fill="url(#city-leaf)" d="M-5 0Q-7-3-3-4Q-1-7 2-4Q6-4 5 0Q6 4 2 4Q0 7-3 4Q-6 4-5 0"/>
+ <path stroke="#879357" stroke-width="1.2" opacity=".32" d="M-4 0l2-1m1-2h2M1 2l1-1"/>
+</g>
+<g id="city-car">
+ <path d="M-4-2H4V2H-4Z" fill="#161f2d" stroke="currentColor" stroke-width=".8"/>
+ <path d="M-2-1.6H1V1.6H-2Z" fill="currentColor"/>
+ <path d="M4-1.8v1M4 .8v1" stroke="#ffedd0"/><path d="M-4-1.8v1M-4 .8v1" stroke="#ec482f"/>
+</g>
+<g id="city-boat">
+ <path d="M-4 0L-42-5L-26 0L-44 5Z" opacity=".18" fill="#c6d9e9"/>
+ <path d="M-8-3H4L10 0L4 3H-8Z" fill="#a5abba"/><path fill="#59647a" d="M-6-2H1V2H-6Z"/>
+</g>
+<g id="city-ac">
+ <path d="M0 0h6v5H0z" fill="#252937"/><path d="M-1-2h6v5h-6z" fill="#96969f"/>
+ <circle r="1.6" cx="2" cy=".5" fill="#434656"/><circle r=".4" cx="2" cy=".5" fill="#aeb4bd"/>
+</g>
+<g id="city-light"><circle r="8" fill="url(#city-lamp)"/><circle r=".8" fill="#ffcb8a"/></g>
+<path id="city-river" d="M0 244C32 242 64 240 96 236S160 224 192 217S256 204 288 204S352 207 384 218S448 244 480 262S544 298 576 312S640 335 672 341S736 348 768 349S832 353 864 357S928 368 960 374"/>
+<g id="city-crossing" opacity=".57">
+ <path stroke="#c6c6bf" stroke-dasharray="1 1" stroke-width="3.3" d="M0-5v10"/>
+ <path stroke="#d8d7d2" stroke-width=".7" d="M3 1v4"/>
+</g>
+<g id="city-panels">
+ <path fill="#21364c" d="M-9-6h18v12H-9z"/>
+ <path stroke="#8793a6" stroke-width=".4" d="M-9-2h18M-9 2h18M-6-6V6M0-6V6M6-6V6"/>
+</g>
+<clipPath id="city-border"><path d="M14 50H946V482H14Z"/></clipPath>
+</defs>
+<path d="M14 54H946V488H14Z" fill="#0a0b11" opacity=".42" filter="url(#city-shadow)"/>
+<path d="M14 58H946V486H14Z" fill="#242636"/>
+<g clip-path="url(#city-border)">
+<path d="M14 50H946V482H14Z" fill="url(#city-paving)"/>
+<path fill="#253124" d="M427 380L622 375L619 459L429 463Z"/>
+<path fill="none" stroke="#858477" opacity=".69" stroke-width="2.7" d="M427 425Q547 493 615 385M472 382Q520 449 573 457M539 379Q535 415 484 461M437 426C474 369 603 380 580 426S439 443 437 426Z"/>
+<ellipse cx="525" cy="413" rx="23" ry="11" fill="#485366"/>
+<g fill="none">
+ <use href="#city-river" stroke="#182a21" stroke-width="106"/>
+ <use href="#city-river" stroke="#62645d" stroke-width="71"/>
+ <use href="#city-river" stroke="#999790" stroke-width="61"/>
+ <use href="#city-river" stroke="url(#city-water)" stroke-width="58"/>
+ <use href="#city-river" stroke="url(#city-ripple)" stroke-width="58"/>
+</g>
+<use href="#city-boat" transform="translate(259 207) rotate(-12)"/>
+<use href="#city-boat" transform="translate(786 351) rotate(184)"/>
+</g>
+</g>

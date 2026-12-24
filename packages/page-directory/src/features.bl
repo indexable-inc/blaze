@@ -1,0 +1,54 @@
+//! Every feature points to the revision where its example and limitations were checked.
+const AT: &str = "https://github.com/indexable-inc/blaze/blob/4a7f5171/";
+const ROWS: &str = include_str!("features.txt");
+
+// Code cells contain only identifiers, numbers, punctuation and spaces.
+// Keep the page's two inks, including the package before a double colon.
+fn ink(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
+    let mut code = text;
+    while let Some(first) = code.chars().next() {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let end = code.find(|c: char| word(c) != word(first) || c.is_whitespace() != first.is_whitespace()).unwrap_or(code.len());
+        let token = &code[..end];
+        code = &code[end..];
+        let class = if matches!(token, "blaze" | "for" | "in" | "match") || (!word(first) && !first.is_whitespace()) { "q" }
+            else if word(first) && code.starts_with("::") { "p" } else { "" };
+        if !class.is_empty() { write!(out, r#"<span class="{class}">"#)?; }
+        super::subject(mut *out, token)?;
+        if !class.is_empty() { out.write_str("</span>")?; }
+    }
+    Ok(())
+}
+
+fn toggle(out: &mut impl core::fmt::Write, show: bool) -> core::fmt::Result {
+    let (action, next) = if show { ("Hide", 182) } else { ("Show", 180) };
+    write!(out, r##"<template data-target="#rest button">{action} features and limits</template><template data-target="#rest button" data-attr="aria-expanded">{show}</template><template data-target="#rest button" data-attr="data-control">{next}</template>"##)?;
+    if !show { return out.write_str(r##"<template data-target="#all" data-attr="hidden"></template>"##); }
+    out.write_str(r##"<template data-target="#all" data-remove="hidden"></template><template data-target="#all">"##)?;
+    let mut first = true;
+    for row in ROWS.lines() {
+        if !row.contains('\t') {
+            if !first { out.write_str("</ul></section>")?; }
+            first = false;
+            write!(out, "<section><h3>{row}</h3><ul>")?;
+            continue;
+        }
+        let mut fields = row.split('\t');
+        let code = fields.next().ok_or(core::fmt::Error)?;
+        let what = fields.next().ok_or(core::fmt::Error)?;
+        let but = fields.next().ok_or(core::fmt::Error)?;
+        let path = fields.next().ok_or(core::fmt::Error)?;
+        let label = if path.contains("/tests/") || path.contains("tests.bl") || path.contains("simtest") { "View test" }
+            else if path.contains(".md") { "Read notes" } else { "View source" };
+        out.write_str("<li><pre>")?;
+        ink(mut *out, code)?;
+        out.write_str("</pre><p>")?;
+        super::subject(mut *out, what)?;
+        out.write_str("</p><p class=\"but\">")?;
+        if !but.is_empty() { super::subject(mut *out, but)?; out.write_char(' ')?; }
+        write!(out, r#"<a href="{AT}{path}" aria-label="{label}: "#)?;
+        super::subject(mut *out, what)?;
+        write!(out, "\">{label}</a></p></li>")?;
+    }
+    out.write_str("</ul></section></template>")
+}

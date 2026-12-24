@@ -1,5 +1,6 @@
-//! Orthographic projection of the radial wheel. Order the strips along the
-//! viewing axis and light each curved face in the room, independently of spin.
+//! A radial impeller drawn from the same blade sections in two views.
+//! The interactive view casts rays into a signed field. The SVG projection
+//! sorts the strips along the viewing axis for a flat drawing.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -127,3 +128,305 @@ fn all_blades_have_a_splitter_and_both_faces_fit_the_display() {
         assert!(svg.len() < 256 * 1024);
     }
 }
+
+#[test]
+fn the_rotor_tracks_a_drag_on_either_side_and_coasts_on_release() {
+    let mut state = Motion::default();
+    let mut out = std::string::String::new();
+    state.frame(&mut out, 7, 58, 1.0, false).unwrap();
+    assert!(out.starts_with("[7,"));
+    let start = state.angle;
+    state.pointer(0, 0.5, 0.5, 1.0);
+    assert_eq!(state.angle, start);
+    state.pointer(1, 0.1, 0.5, 1.0);
+    state.pointer(0, 0.2, 0.5, 1.0);
+    let moved = state.angle;
+    assert!(moved > start);
+    state.pointer(2, 0.2, 0.5, 1.0);
+    state.frame(&mut out, 7, 58, 1.016, false).unwrap();
+    assert!(state.angle > moved);
+    state.pointer(1, 0.1, 0.1, 1.0);
+    state.pointer(0, 0.3, 0.1, 1.0);
+    assert!(state.angle < moved);
+}
+
+#[test]
+fn reduced_motion_holds_the_wheel_and_the_model_rejects_bad_inputs() {
+    let mut state = Motion::default();
+    let mut out = std::string::String::new();
+    state.frame(&mut out, 3, 0, 0.0, true).unwrap();
+    assert_eq!(state.angle, 0.3);
+    state.frame(&mut out, 13, 90, 1.0, true).unwrap();
+    assert_eq!(state.angle, 0.3);
+    assert_eq!(state.twist, 90.0);
+    assert!(state.frame(&mut out, 14, 0, 1.0, true).is_err());
+    assert!(state.frame(&mut out, 3, 91, 1.0, true).is_err());
+}
+
+#[test]
+fn a_horizontal_swipe_turns_the_wheel_and_the_frame_settles() {
+    let mut state = Motion::default();
+    let mut out = std::string::String::new();
+    state.frame(&mut out, 7, 58, 0.0, true).unwrap();
+    state.pointer(3, 0.25, 0.5, 1.0);
+    state.frame(&mut out, 7, 58, 0.01, false).unwrap();
+    assert!((state.angle - 0.625).abs() < 1e-8);
+    for i in 1..=300 {
+        out.clear();
+        state.frame(&mut out, 7, 90, i as f64 / 30.0, false).unwrap();
+    }
+    assert_eq!(state.speed, 0.0);
+    assert_eq!(state.twist, 90.0);
+    let mut next = std::string::String::new();
+    state.frame(&mut next, 7, 90, 10.01, false).unwrap();
+    assert_eq!(out, next);
+}
+
+/// The pointer moves in units of the viewport height, so the angular velocity
+/// stays the same when the canvas changes shape. All-zero storage starts idle.
+#[derive(Default)]
+type Motion(
+    ready: bool, down: bool, x: f64, angle: f64, speed: f64,
+    twist: f64, time: f64, wheel: f64, coast: f64,
+)
+
+impl Motion {
+    fn pointer(mut self, event: u32, u: f64, v: f64, aspect: f64) {
+        if !u.is_finite() || !v.is_finite() || !aspect.is_finite() { return; }
+        let sign = if v < 0.44 { -1.0 } else { 1.0 };
+        match event {
+            1 => {
+                self.down = true;
+                self.x = u;
+                self.speed = 0.0;
+                self.wheel = 0.0;
+                self.coast = 0.0;
+            },
+            2 => self.down = false,
+            0 if self.down => {
+                let turn = (u - self.x) * aspect * 2.6 * sign;
+                self.x = u;
+                self.angle += turn;
+                self.speed = self.speed * 0.6 + turn * 24.0;
+            },
+            3 => {
+                self.wheel += u * 1.3 * sign;
+                self.coast = 0.09;
+            },
+            _ => {},
+        }
+    }
+
+    fn frame(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, still: bool) -> core::fmt::Result {
+        let rotor = cad_impeller::impeller(blades, twist).ok_or(core::fmt::Error)?;
+        if !t.is_finite() { return Err(core::fmt::Error); }
+        let elapsed = t - self.time;
+        let dt = if self.ready { elapsed.clamp(0.0, 0.034) } else { 0.016 };
+        if !self.ready {
+            self.ready = true;
+            self.angle += 0.3;
+            self.twist = 58.0;
+            if !self.down { self.speed = 3.4; }
+        } else if elapsed > 0.5 && !self.down && self.speed.abs() < 0.4 {
+            self.speed = 3.2;
+        }
+        self.time = t;
+        if still { self.speed = 0.0; }
+        if self.coast > 0.0 {
+            self.angle += self.wheel;
+            self.speed = self.speed * 0.6 + self.wheel / dt.max(0.004) * 0.4;
+            self.wheel = 0.0;
+            self.coast -= dt;
+        } else if !self.down && self.speed != 0.0 {
+            self.angle += self.speed * dt;
+            self.speed *= math::exp(-dt);
+            if self.speed.abs() < 0.03 { self.speed = 0.0; }
+        }
+        let target = rotor.twist as f64;
+        if self.twist != target {
+            self.twist += (target - self.twist) * (1.0 - math::exp(-dt * 14.0));
+            if still || (target - self.twist).abs() < 0.05 { self.twist = target; }
+        }
+        self.angle %= core::f64::consts::TAU;
+
+        // The same centre sections that make the mesh determine the field's
+        // inlet, splitter, outlet and gauge. The shader rounds their junctions.
+        let inlet = rotor.blade(0, 0.0).ok_or(core::fmt::Error)?;
+        let splitter = rotor.blade(1, 0.0).ok_or(core::fmt::Error)?;
+        let outlet = rotor.blade(0, 1.0).ok_or(core::fmt::Error)?;
+        let radians = self.twist * core::f64::consts::PI / 180.0;
+        write!(out, "[{},{},{},{},{},{},{}]", rotor.blades, radians, self.angle,
+            math::hypot(inlet.root.x, inlet.root.y), math::hypot(splitter.root.x, splitter.root.y),
+            math::hypot(outlet.root.x, outlet.root.y), outlet.half.length())
+    }
+}
+
+// A single triangle spans the frame, including the edge pixels.
+const VERTEX: &str = r#"#version 300 es
+precision highp float;
+out vec2 v;
+void main() {
+    v = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
+    gl_Position = vec4(v * 2. - 1., 0, 1);
+}"#;
+
+const PASTE: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D image;
+in vec2 v;
+out vec4 o;
+void main() { o = texture(image, v); }"#;
+
+/// A signed field in wheel coordinates. March the primary ray to its first
+/// contact, then trace the light and reflected directions from that surface.
+const LOOK: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+uniform float model[7];
+uniform float night;
+uniform vec2 res;
+uniform int passIndex;
+in vec2 v;
+out vec4 o;
+const float PI = 3.14159265;
+
+float hub(float r) { return .075 + .70 * exp(-pow(r / .40, 2.2) * 1.15); }
+float rim(float r) { return .20 + .60 * exp(-pow(max(r - .40, 0.) / .27, 1.7)); }
+
+float joinRound(float x, float y, float k) {
+    float h = max(k - abs(x - y), 0.) / k;
+    return min(x, y) - h * h * k * .25;
+}
+
+// Repeat a tapered section in angle, correcting the width for the spiral's slope.
+float fin(vec3 p, float r, float th, float phase, float start) {
+    float twist = model[1];
+    float lean = smoothstep(.30, .85, p.z) * (1. - smoothstep(.25, .75, r));
+    float sweep = twist * (1.35 * (r - .25) - .55 * lean);
+    float pitch = 2. * PI / model[0];
+    float d = mod(th - sweep - phase + pitch * .5, pitch) - pitch * .5;
+    float slope = twist * 1.35 * r;
+    float width = model[6] + mix(.008, -.001, smoothstep(.1, .75, p.z));
+    float edge = abs(d) * r / sqrt(1. + slope * slope) - width;
+    float top = (p.z - rim(r) + max(start - r, 0.) * 2.) * .6;
+    return max(max(edge, top), max(r - model[5], start - .05 - r));
+}
+
+float field(vec3 p) {
+    float r = length(p.xy);
+    float h = hub(r), slope = (hub(r + .001) - h) / .001;
+    float body = max(max((p.z - h) / sqrt(1. + slope * slope), r - 1.), -p.z);
+    body = max(body, p.z - .735);
+    if (r > 1.25 || p.z > 1.) return max(body, .05);
+    float th = atan(p.y, p.x);
+    float fins = min(fin(p, r, th, 0., model[3] + .02), fin(p, r, th, PI / model[0], model[4]));
+    body = max(joinRound(body, fins, .055), p.z - .86);
+
+    // Raised shaft collar, bored through with a square keyway.
+    float collar = max(r - .155, abs(p.z - .42) - .36);
+    body = joinRound(body, collar, .03);
+    body = max(body, .088 + .02 * smoothstep(.76, .785, p.z) - r);
+    float key = max(abs(p.x) - .026, abs(p.y - .09) - .035);
+    return max(body, -key);
+}
+
+vec3 normalAt(vec3 p) {
+    vec2 k = vec2(1, -1);
+    float e = .0012;
+    return normalize(k.xyy * field(p + k.xyy * e) + k.yyx * field(p + k.yyx * e)
+                   + k.yxy * field(p + k.yxy * e) + k.xxx * field(p + k.xxx * e));
+}
+
+float shadow(vec3 p, vec3 light) {
+    float r = 1., t = .025;
+    for (int i = 0; i < 56; i++) {
+        float d = field(p + light * t);
+        r = min(r, d * 7. / t);
+        t += clamp(d * .55, .007, .09);
+        if (r < .004 || t > 2.2) break;
+    }
+    return smoothstep(0., 1., r);
+}
+
+vec3 room(vec3 r, float b) {
+    float s = smoothstep(.30 - b, .62 + b, dot(r, normalize(vec3(-.75, .35, .95))));
+    float t = smoothstep(.80 - b, .90 + b * .6, dot(r, normalize(vec3(.95, -.25, .55))));
+    float g = smoothstep(-.25, .7, r.z);
+    float slit = (1. - smoothstep(.02, .10 + b, abs(r.y + .55 + r.x * .15))) * smoothstep(0., .3, r.z);
+    return vec3(.13, .137, .15) + vec3(.30, .31, .33) * g + vec3(1.30, 1.26, 1.20) * s
+         + vec3(.75, .85, 1.) * t * .8 + slit * .35;
+}
+
+vec3 metal(vec3 p, vec3 d, vec3 light, mat2 turn) {
+    vec3 n = normalAt(p);
+    float r = length(p.xy);
+    // Concentric tool marks catch the light on the lathed, horizontal faces.
+    vec2 q = p.xy / max(r, 1e-3);
+    float cut = sin(r * 330.) * .055 * smoothstep(.6, .95, n.z) * smoothstep(.17, .22, r);
+    n = normalize(n + vec3(q * cut, 0.));
+    float ao = 0., k = 1.;
+    for (int i = 1; i < 6; i++) {
+        float s = float(i) * .045;
+        ao += (s - field(p + n * s)) * k;
+        k *= .72;
+    }
+    ao = clamp(1. - ao * 3.4, 0., 1.);
+    ao *= ao * .6 + .4;
+    vec3 refl = reflect(d, n);
+    vec3 world = vec3(transpose(turn) * refl.xy, refl.z);
+    float occ = mix(.22, 1., clamp(field(p + refl * .16) / .16, 0., 1.));
+    float shade = shadow(p + n * .004, light);
+    vec3 albedo = vec3(.90, .905, .915);
+    float fresnel = pow(1. - clamp(dot(n, -d), 0., 1.), 5.);
+    vec3 color = albedo * room(world, .26) * occ * mix(.45, 1., ao) * .72
+               + albedo * .30 * ao * (.4 + .6 * n.z)
+               + albedo * max(dot(n, light), 0.) * shade * .36 + fresnel * .25 * ao;
+    color += pow(max(dot(refl, light), 0.), 70.) * shade * .8;
+    color *= mix(1., .9, night);
+    color = color * (1. + color * .15) / (1. + color * .42) * 1.22;
+    return pow(max(color, 0.), vec3(.86));
+}
+
+float halton(int i, int base) {
+    float f = 1., r = 0.;
+    while (i > 0) {
+        f /= float(base);
+        r += f * float(i % base);
+        i /= base;
+    }
+    return r - .5;
+}
+
+void main() {
+    vec2 jit = passIndex == 1 ? vec2(0.) : vec2(halton(passIndex, 2), halton(passIndex, 3));
+    vec2 u = (v * 2. - 1. + jit / res * 2.) * vec2(res.x / res.y, 1.);
+    vec3 f = vec3(0, sin(.83), -cos(.83)), x = vec3(1, 0, 0), y = cross(x, f);
+    vec3 eye = vec3(0, 0, .23) - f * 6.4;
+    vec3 ray = normalize(f * 5. + x * u.x + y * u.y);
+    vec3 light = normalize(vec3(-.62, .42, 1.05));
+    float C = cos(model[2]), S = sin(model[2]);
+    mat2 turn = mat2(C, -S, S, C);
+    eye.xy = turn * eye.xy;
+    ray.xy = turn * ray.xy;
+    light.xy = turn * light.xy;
+    float t = max((1.02 - eye.z) / ray.z, 0.), ground = -eye.z / ray.z;
+    for (int i = 0; i < 130; i++) {
+        vec3 p = eye + ray * t;
+        float h = field(p);
+        if (h < .0009) {
+            o = vec4(metal(p, ray, light, turn), 1.);
+            return;
+        }
+        t += h * .62;
+        if (t > ground) break;
+    }
+
+    vec3 q = eye + ray * ground;
+    float r = length(q.xy);
+    float s = r < 2.6 ? shadow(q + vec3(0, 0, .002), light) : 1.;
+    float ao = mix(.35, 1., smoothstep(.86, 1.32, r));
+    float dim = 1. - mix(.42, 1., s) * mix(.72, 1., ao);
+    float edge = min(min(v.x, 1. - v.x), min(v.y, 1. - v.y));
+    float alpha = clamp(dim * mix(.95, 1.25, night), 0., .92);
+    o = vec4(0, 0, 0, alpha * (1. - smoothstep(1.9, 2.6, r)) * smoothstep(0., .10, edge));
+}"#;
