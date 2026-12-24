@@ -63,7 +63,8 @@ pub const Clause = struct {
     index: u32,
     from: g.Block,
     yes: g.Block = .entry,
-    no: g.Block = .entry,
+    /// Where it fails. What `before(..)` runs on entry has a clause of its own that only has to be harmless.
+    no: ?g.Block = null,
     blocks: Span,
     statements: Span,
     /// Those before it. What it writes is its own.
@@ -1142,7 +1143,7 @@ fn Walk(comptime Q: type) type {
         /// Whether no way leads to the failure of a condition. One that could stop the program in another way, or
         /// that does more than read, is not proved: it would be missed.
         fn settles(w: *W, c: Clause) !bool {
-            if (w.entry[@backingInt(c.no)] != null) return false;
+            if (c.no) |no| if (w.entry[@backingInt(no)] != null) return false;
             for (w.b.statements[c.statements.start..c.statements.end]) |st| switch (st) {
                 .assign => |x| if (@backingInt(x.place.local) < c.locals or w.follows(x.place)) return false,
                 .storage_live, .storage_dead, .fake_read, .ascribe, .mention => {},

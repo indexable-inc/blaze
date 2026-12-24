@@ -2287,9 +2287,6 @@ pub const Queue = struct {
         if (self.out.order) |query| try query.ask(self);
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
-            const key = self.jobs.items[index].key;
-            if (self.dispatch.default_alloc == key) f.heap = .allocate;
-            if (self.dispatch.default_free == key) f.heap = .release;
             if (d.isMade()) continue;
             const data = @import("../items/data.zig");
             if (f.attrs.inlining == .auto) f.attrs.inlining = switch (data.inlining(self.q, d)) {

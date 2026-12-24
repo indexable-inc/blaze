@@ -1723,8 +1723,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (ownLibrary(&u, l.dir)) try writeInputs(a, io, try placeFor(a, io, l.dir, try std.fmt.allocPrint(a, "{s}/target/blaze/{s}.{s}.inputs", .{ l.dir, u.crate_name, name })), s.witness);
     };
     if (l.own.status != 0) return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library };
-    if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
-    const clean = try cleanUnits(a, &l.package.plan, l.report.clean);
+    if (!l.report.starts() and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
+    const clean = try cleanUnits(a, &l.package.plan, l.report.runs);
     var bins: std.ArrayList(usize) = .empty;
     var starts = false;
     for (l.package.plan.units, 0..) |u, i| {
@@ -1774,7 +1774,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var made: std.ArrayList(S) = .empty;
     var started: std.ArrayList(S) = .empty;
     var times = l.times;
-    var status = l.report.status();
+    var status = if (l.report.starts()) 0 else l.report.status();
     var stopped: std.ArrayList(report.Where) = .empty;
     var linked = false;
     var shelf: instances.Shelf = .{ .io = io, .home = home, .own = l.judged };
@@ -1856,7 +1856,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try modules.append(a, out);
     }
     // Nobody notes the archives and the system's libraries that a script asked for.
-    if (status == 0 and !linked and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    // An open condition is told at each build, so this one is not remembered as done.
+    if (status == 0 and l.report.status() == 0 and !linked and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
@@ -3443,6 +3444,38 @@ const Trial = struct {
         try std.testing.expectEqualStrings(try std.mem.join(t.a, " ", wanted.items), try std.mem.join(t.a, " ", ran.items));
     }
 };
+
+test "rust.contracts a program with an open condition starts, and stops where the condition is false" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    // The sample does not meet the only input that breaks it.
+    const text =
+        \\#![feature(register_tool)] #![register_tool(blaze)]
+        \\#[blaze::ensures(|out| *out != 5)] pub fn f(x: u64) -> u64 { if x ^ 0x5555_0000 == 0x1234_5678 { return 5; } x | 1 << 63 }
+        \\#[test] fn holds() { assert_eq!(f(1), 1 | 1 << 63); }
+        \\#[test] fn fails() { f(FAILS); }
+    ;
+    for ([_]struct { S, u8 }{ .{ "2", 0 }, .{ "0x4761_5678", 101 } }) |case| {
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{out.written()});
+        const made = try trial.build(try std.mem.replaceOwned(u8, a, text, "FAILS", case[0]), &out.writer);
+        try t.expect(std.mem.indexOf(u8, out.written(), "so the program checks it at every exit") != null);
+        try t.expectEqual(case[1], try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+    }
+    // A condition with a counterexample starts nothing.
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "#![feature(register_tool)] #![register_tool(blaze)] #[blaze::ensures(|out| *out > 0)] pub fn f(x: u64) -> u64 { x } #[test] fn holds() { f(1); }" });
+    const made = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(1, made.status);
+    try t.expect(std.mem.indexOf(u8, out.written(), "postcondition fails for f(0)") != null);
+}
 
 test "rust.check tests run again only when something they can reach changed, and no failure hides" {
     // Known when this is compiled, so that nothing below is compiled for such a system.

@@ -704,6 +704,8 @@ pub const Crate = struct {
         if (c.table.resolve(d, ns, &.{name}, .scope)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
+            // The type of no value has a name where `!` separates a value from its errors.
+            if (name == @import("../symbols.zig").known("Never") and @import("../edition.zig").enabled(.signature, c.options.edition)) return .{ .prim = .never };
             return defs.integerName(c.text(name));
         }
         return null;

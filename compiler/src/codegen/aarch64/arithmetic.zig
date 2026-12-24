@@ -126,9 +126,65 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
     };
 }
 
-/// The largest constant in the field of a compare, and of a conditional compare.
+/// The largest constant in the field of a sum.
 pub const compare_limit = 4095;
-pub const conditional_limit = 31;
+
+/// A constant in the field of a compare. It subtracts, or adds the negative, and either sets the same flags.
+pub const Field = struct {
+    bits: u12,
+    /// The field counts 4096s.
+    high: bool = false,
+    adds: bool = false,
+    /// The low halves say it.
+    half: bool = false,
+
+    /// For the comparison `v` of its other operand with the constant `k`, behind another compare if `held`.
+    pub fn init(f: *const Function, v: u32, k: u64, held: bool) ?Field {
+        if (place(k, held)) |x| return x;
+        if (place(0 -% k, held)) |x| return .{ .bits = x.bits, .high = x.high, .adds = true };
+        const x = f.insts.get(v);
+        // Zeros above both are as good as nothing above both, but not where the top bit is a sign.
+        if (k >> 32 != 0 or x.op == .cmp_lt or x.op == .cmp_le) return null;
+        const other = if (constantAt(f, x.rhs) == k) x.lhs else x.rhs;
+        if (!inHalf(f, other)) return null;
+        const y = place((1 << 32) - k, held) orelse return null;
+        return .{ .bits = y.bits, .high = y.high, .adds = true, .half = true };
+    }
+
+    fn place(k: u64, held: bool) ?Field {
+        if (k <= @as(u64, if (held) 31 else 4095)) return .{ .bits = @intCast(k) };
+        if (!held and k & 4095 == 0 and k >> 24 == 0) return .{ .bits = @intCast(k >> 12), .high = true };
+        return null;
+    }
+
+    fn word(x: Field, rn: u5) u32 {
+        const w = enc.cmpImm(rn, x.bits) | @as(u32, @intFromBool(x.high)) << 22;
+        return x.finish(w);
+    }
+
+    fn under(x: Field, rn: u5, held: Cond, otherwise: u4) u32 {
+        return x.finish(enc.ccmpImm(rn, @intCast(x.bits), held, otherwise));
+    }
+
+    fn finish(x: Field, w: u32) u32 {
+        return w & ~(@as(u32, @intFromBool(x.half)) << 31 | @as(u32, @intFromBool(x.adds)) << 30);
+    }
+};
+
+fn constantAt(f: *const Function, v: u32) ?u64 {
+    return if (f.insts.items(.op)[v] == .const_u64) f.constValueAt(v) else null;
+}
+
+/// Whether the word `v` ends below bit 32, as its own instruction says.
+fn inHalf(f: *const Function, v: u32) bool {
+    const x = f.insts.get(v);
+    return switch (x.op) {
+        .load8, .load16, .load32, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => true,
+        .bit_and => (constantAt(f, x.rhs) orelse return false) >> 32 == 0,
+        .lsr => x.ty == .u64 and (constantAt(f, x.rhs) orelse return false) -% 32 < 32,
+        else => false,
+    };
+}
 
 /// Compares the two sides of `i` and returns the condition under which it holds, or with `not` does not hold. With
 /// `held` it compares only where that holds, and the condition is false everywhere else.
@@ -142,24 +198,29 @@ pub fn integerFlags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), fu
         .cmp_ule => .ls,
         else => unreachable,
     };
-    const limit: u64 = if (held == null) compare_limit else conditional_limit;
     var cond = if (not) says.invert() else says;
     var lhs = locs[func.insts.items(.lhs)[i]];
     var rhs = locs[func.insts.items(.rhs)[i]];
-    if (lhs.tag == .remat and rhs.tag != .remat and func.constValueAt(lhs.val) <= limit) {
+    if (lhs.tag == .remat and rhs.tag != .remat and field(func, mode, i, lhs, held != null) != null) {
         std.mem.swap(Loc, &lhs, &rhs);
         cond = cond.swap();
     }
     // Neither loads nor constants change the flags.
     const ra = try emitLoadFromLoc(allocator, code, func, mode, lhs, SCR0);
-    if (rhs.tag == .remat and func.constValueAt(rhs.val) <= limit) {
-        const k: u12 = @intCast(func.constValueAt(rhs.val));
-        try code.append(allocator, if (held) |c| enc.ccmpImm(ra, @intCast(k), c, cond.invert().example()) else enc.cmpImm(ra, k));
+    if (field(func, mode, i, rhs, held != null)) |k| {
+        try code.append(allocator, if (held) |c| k.under(ra, c, cond.invert().example()) else k.word(ra));
     } else {
         const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
         try code.append(allocator, if (held) |c| enc.ccmpReg(ra, rb, c, cond.invert().example()) else enc.cmpReg(ra, rb));
     }
     return cond;
+}
+
+/// A verifier knows only the plain one.
+fn field(f: *const Function, mode: CodegenMode, v: u32, loc: Loc, held: bool) ?Field {
+    if (loc.tag != .remat) return null;
+    const x = Field.init(f, v, f.constValueAt(loc.val), held) orelse return null;
+    return if (mode == .native or !(x.high or x.adds)) x else null;
 }
 
 /// The truth value of `i` in its place. Natively the flags say it too, under the condition that comes back.
@@ -385,11 +446,13 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
                 return cond;
             }
         }
-        // The inverse of zero needs no register.
-        for ([_]Loc{ t, f }, [_]Loc{ f, t }, [_]Cond{ cond.invert(), cond }) |ones, other, cc| {
-            if (ones.tag != .remat or func.constValueAt(ones.val) != std.math.maxInt(u64)) continue;
+        // The inverse of zero, and one more than zero, need no register.
+        for ([_]Loc{ t, f }, [_]Loc{ f, t }, [_]Cond{ cond.invert(), cond }) |made, other, cc| {
+            if (made.tag != .remat) continue;
+            const k = func.constValueAt(made.val);
+            if (k != 1 and k != std.math.maxInt(u64)) continue;
             const r = try emit.emitLoadFromLocZero(allocator, code, func, mode, other, SCR0);
-            try code.append(allocator, enc.csinv(rd, r, types.XZR, cc));
+            try code.append(allocator, if (k == 1) enc.csinc(rd, r, XZR, cc) else enc.csinv(rd, r, XZR, cc));
             if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
             return cond;
         }
@@ -422,7 +485,10 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     const how = inst.shift.how;
     const rd = dstRegOr(locs[i], SCR0);
     const rm = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.rhs.id()], SCR0);
-    const word = if (inst.op == .ubfx) enc.ubfx(rd, rm, .{ .first = k, .last = inst.field_end }) else alu: {
+    const word = if (inst.op == .ubfx or inst.op == .sbfx) field: {
+        const range: enc.BitRange = .{ .first = k, .last = inst.field_end };
+        break :field if (inst.op == .ubfx) enc.ubfx(rd, rm, range) else enc.sbfx(rd, rm, range);
+    } else alu: {
         const rn = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.lhs.id()], SCR1);
         break :alu switch (inst.op) {
             .add => enc.addRegShift(rd, rn, rm, how, k),
@@ -430,6 +496,10 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
             .and_ => enc.andRegShift(rd, rn, rm, how, k),
             .orr => enc.orrRegShift(rd, rn, rm, how, k),
             .eor => enc.eorRegShift(rd, rn, rm, how, k),
+            .bic => enc.bicReg(rd, rn, rm),
+            .orn => enc.ornReg(rd, rn, rm),
+            .eon => enc.eonReg(rd, rn, rm),
+            .minus => enc.subReg(rd, rn, rm),
             else => unreachable,
         };
     };

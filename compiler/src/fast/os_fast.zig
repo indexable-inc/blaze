@@ -11,6 +11,9 @@ pub const munmap = std.posix.munmap;
 pub const msync = std.c.msync;
 pub const getenv = std.c.getenv;
 pub extern "c" fn pthread_fchdir_np(fd: c_int) c_int;
+/// For the test that holds the instruction for a square root against them.
+pub extern "c" fn sqrt(x: f64) f64;
+pub extern "c" fn sqrtf(x: f32) f32;
 
 const Mapping = []align(std.heap.page_size_min) const u8;
 

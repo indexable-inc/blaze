@@ -16,11 +16,22 @@ pub const Web = struct {
     worth: u64 = 0,
 };
 
+/// A web and its place, decided before: see `splits.zig`.
+pub const Given = struct {
+    web: u32,
+    place: u8,
+
+    pub const memory: u8 = 255;
+};
+
 /// A move that costs nothing if both ends are in one register. `other` is a value, or a register from `fixed` on.
 pub const Wish = struct {
     value: u32,
     other: u32,
     often: u32,
+    /// The blocks in which `value` and `other` are when it is done.
+    at: u32,
+    other_at: u32,
 
     pub const fixed: u32 = 1 << 31;
 
@@ -47,7 +58,8 @@ pub const Webs = struct {
 };
 
 /// Adds to `wishes` the moves that stay. A value that is `alone` is made anew where it is read or lost, so it joins nobody.
-pub fn build(a: Allocator, f: *const Function, alive: *const Alive, often: []const u32, alone: []const bool, wishes: *std.ArrayListUnmanaged(Wish)) !Webs {
+/// `given` is empty or says for each value which web it belongs to, and two of different ones stay apart.
+pub fn build(a: Allocator, f: *const Function, alive: *const Alive, often: []const u32, alone: []const bool, given: []const Given, wishes: *std.ArrayListUnmanaged(Wish)) !Webs {
     const ops = f.insts.items(.op);
     const webs: Webs = .{ .of = try a.alloc(u32, ops.len), .web = try a.alloc(Web, ops.len) };
     var moves: std.ArrayListUnmanaged(Wish) = .empty;
@@ -59,12 +71,12 @@ pub fn build(a: Allocator, f: *const Function, alive: *const Alive, often: []con
         switch (op) {
             .phi => for (f.phiArgsOf(i)) |inc| {
                 if (inc.value == v or inc.value >= ops.len or alone[inc.value] or alive.of(inc.value).len == 0) continue;
-                try moves.append(a, .{ .value = v, .other = inc.value, .often = often[inc.block] });
+                try moves.append(a, .{ .value = v, .other = inc.value, .often = often[inc.block], .at = alive.home[i], .other_at = inc.block });
             },
             .copy => {
                 const from = f.insts.items(.lhs)[i];
                 if (from >= ops.len or alone[from] or alive.of(from).len == 0) continue;
-                try moves.append(a, .{ .value = v, .other = from, .often = often[alive.home[i]] });
+                try moves.append(a, .{ .value = v, .other = from, .often = often[alive.home[i]], .at = alive.home[i], .other_at = alive.home[i] });
             },
             else => {},
         }
@@ -74,7 +86,8 @@ pub fn build(a: Allocator, f: *const Function, alive: *const Alive, often: []con
         const x = webs.find(m.value);
         const y = webs.find(m.other);
         if (x == y) continue;
-        if (alive_.meet(webs.web[x].spans, webs.web[y].spans)) {
+        const apart = given.len != 0 and !std.meta.eql(given[m.value], given[m.other]);
+        if (apart or alive_.meet(webs.web[x].spans, webs.web[y].spans)) {
             try wishes.append(a, m);
             continue;
         }
@@ -116,7 +129,7 @@ test "a loop's counter is one web with its next value, unless the old one is rea
         const alone = try a.alloc(bool, f.insts.len);
         @memset(alone, false);
         var wishes: std.ArrayListUnmanaged(Wish) = .empty;
-        const webs = try build(a, &f, &alive, try @import("../ir/ssa/mod.zig").frequency.run(a, &f, u32, &.{}, @import("../ir/ssa/mod.zig").frequency.marked), alone, &wishes);
+        const webs = try build(a, &f, &alive, try @import("../ir/ssa/mod.zig").frequency.run(a, &f, u32, &.{}, @import("../ir/ssa/mod.zig").frequency.marked), alone, &.{}, &wishes);
         const ops = f.insts.items(.op);
         const phi: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .phi).?);
         const step: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .sub).?);

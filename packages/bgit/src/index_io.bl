@@ -589,7 +589,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
         }
         let dst = repo_root.join(path);
         if mode != 0o160000 {
-            with alloc = alloc { read_checkout_blob(store, &dst, mode, oid, &mut buf) }?;
+            with alloc = alloc { read_checkout_blob(store, &dst, path, mode, oid, &mut buf) }?;
         }
         // Never probe through a tracked file or symlink that will become a directory.
         if dst.ancestors().any(|p| removals.contains_key(p)) {
@@ -644,8 +644,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
         if unchanged {
             continue;
         }
-        let full = worktree_target(repo_root, path)?;
-        with alloc = alloc { write_blob_to_worktree(store, &full, mode, oid, &mut buf) }?;
+        with alloc = alloc { write_blob_to_worktree(store, repo_root, path, mode, oid, &mut buf) }?;
     }
 
     Ok(())
@@ -694,6 +693,40 @@ fn checkout_preflights_replacements_and_gitlinks() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn checkout_writes_no_link_that_leaves_the_worktree() {
+    use blaze_git::storage::MemStore;
+    use blaze_own::{Erased, Inline};
+
+    let storage = Inline::<65536>::new();
+    let erased = Erased::new(&storage);
+    let alloc = erased.handle();
+    let mut store = MemStore::new(alloc);
+    let old = store.write_object(ObjectKind::Blob, b"old").unwrap();
+    let new = store.write_object(ObjectKind::Blob, b"new").unwrap();
+    let root = std::env::temp_dir().join(format!("bgit-link-checkout-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let _removed = crate::removed::Removed(root.clone());
+    let before = BTreeMap::from([("a".to_owned(), (0o100644, old))]);
+    checkout_tree_to_worktree(&root, &store, &BTreeMap::new(), &before, false, alloc).unwrap();
+    for target in [b"".as_slice(), b"/etc/passwd", b"../out", b"a/../../out"] {
+        let link = store.write_object(ObjectKind::Blob, target).unwrap();
+        let after = BTreeMap::from([("a".to_owned(), (0o100644, new)), ("link".to_owned(), (0o120000, link))]);
+        for force in [false, true] {
+            let refused = checkout_tree_to_worktree(&root, &store, &before, &after, force, alloc).unwrap_err();
+            assert!(matches!(crate::error::bgit_error(&refused), Some(BgitError::SymlinkLeavesWorktree { .. })));
+            assert_eq!(fs::read(root.join("a")).unwrap(), b"old");
+        }
+        assert!(write_symlink_atomic(&root.join("link"), 0, target).is_err());
+        assert!(fs::symlink_metadata(root.join("link")).is_err());
+    }
+    let link = store.write_object(ObjectKind::Blob, b"../a").unwrap();
+    let after = BTreeMap::from([("a".to_owned(), (0o100644, new)), ("d/link".to_owned(), (0o120000, link))]);
+    checkout_tree_to_worktree(&root, &store, &before, &after, false, alloc).unwrap();
+    assert_eq!(fs::read(root.join("d/link")).unwrap(), b"new");
+}
+
 fn checkout_obstruction(path: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, format!(
         "working tree path obstructs checkout: {}", path.display()
@@ -729,6 +762,7 @@ fn check_directory_replacement(
 fn read_checkout_blob<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
     dst: &Path,
+    rel: &str,
     mode: u32,
     oid: Oid,
     buf: &mut CapVec<u8>,
@@ -742,7 +776,7 @@ fn read_checkout_blob<'a, S: ObjectStore<'a> + ?Sized>(
         ));
     }
     if mode == 0o120000 {
-        symlink_target(dst, buf.as_slice())?;
+        symlink_target(dst, link_depth(rel), buf.as_slice())?;
     } else if !matches!(mode, 0o100644 | 0o100755) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid blob mode {mode:o}")));
     }
@@ -752,11 +786,13 @@ fn read_checkout_blob<'a, S: ObjectStore<'a> + ?Sized>(
 /// Materializes a blob or ensures a gitlink directory without reading its foreign commit.
 pub(crate) fn write_blob_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
-    dst: &Path,
+    root: &Path,
+    rel: &str,
     mode: u32,
     oid: Oid,
     buf: &mut CapVec<u8>,
 ) -> io::Result<()> using alloc: Alloc<'a> {
+    let dst = &*worktree_target(root, rel)?;
     if mode == 0o160000 {
         validate_entry_name(dst, mode)?;
         match fs::symlink_metadata(dst) {
@@ -766,9 +802,9 @@ pub(crate) fn write_blob_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
             Err(e) => return Err(e),
         }
     }
-    read_checkout_blob(store, dst, mode, oid, buf)?;
+    read_checkout_blob(store, dst, rel, mode, oid, buf)?;
     if mode == 0o120000 {
-        write_symlink_atomic(dst, buf.as_slice())
+        write_symlink_atomic(dst, link_depth(rel), buf.as_slice())
     } else {
         write_file_atomic_mode(dst, buf.as_slice(), mode & 0o777)
     }
@@ -781,10 +817,15 @@ fn validate_entry_name(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn symlink_target<'a>(path: &Path, bytes: &'a [u8]) -> io::Result<&'a str> {
+/// How many directories of the worktree are above an entry.
+pub(crate) fn link_depth(rel: &str) -> usize {
+    rel.matches('/').count()
+}
+
+fn symlink_target<'a>(path: &Path, depth: usize, bytes: &'a [u8]) -> io::Result<&'a str> {
     validate_entry_name(path, 0o120000)?;
-    if bytes.is_empty() || bytes.contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid symlink target"));
+    if !blaze_git::valid_symlink_target(bytes, depth) {
+        return Err(BgitError::SymlinkLeavesWorktree { path: path.to_path_buf() }.into());
     }
     core::str::from_utf8(bytes).map_err(|source| {
         BgitError::NonUtf8SymlinkTarget { path: path.to_path_buf() }.with_utf8_source(source)
@@ -792,12 +833,12 @@ fn symlink_target<'a>(path: &Path, bytes: &'a [u8]) -> io::Result<&'a str> {
 }
 
 /// Stage the symlink in the destination directory. A bad target or failed
-/// creation must leave the previous file in place.
-pub(crate) fn write_symlink_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// creation must leave the previous file in place. `depth` directories of the worktree are above it.
+pub(crate) fn write_symlink_atomic(path: &Path, depth: usize, bytes: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    let target = symlink_target(path, bytes)?;
+    let target = symlink_target(path, depth, bytes)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     ensure_directory(parent)?;
     for _ in 0..32 {
@@ -840,13 +881,14 @@ fn utf8_failure_keeps_context_and_decoder_offset() {
     let alloc = erased.handle();
     let mut store = MemStore::new(alloc);
     let oid = store.write_object(ObjectKind::Blob, b"a\xff").unwrap();
-    let dst = std::env::temp_dir().join(format!("bgit-invalid-link-{}", std::process::id()));
+    let name = format!("bgit-invalid-link-{}", std::process::id());
+    let dst = std::env::temp_dir().join(&name);
     let mut file = fs::File::create_new(&dst).unwrap();
     let _removed = crate::removed::Removed(dst.clone());
     std::io::Write::write_all(&mut file, b"original").unwrap();
     let mut buf = Scratch::new_in(alloc);
     let err = with alloc = alloc {
-        write_blob_to_worktree(&store, &dst, 0o120000, oid, &mut buf)
+        write_blob_to_worktree(&store, &std::env::temp_dir(), &name, 0o120000, oid, &mut buf)
     }.unwrap_err();
     assert_eq!(fs::read(&dst).unwrap().as_slice(), b"original");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -856,9 +898,9 @@ fn utf8_failure_keeps_context_and_decoder_offset() {
     ));
     let source = err.source().unwrap().downcast_ref::<core::str::Utf8Error>().unwrap();
     assert_eq!(source.valid_up_to(), 1);
-    assert!(write_symlink_atomic(&dst, b"bad\0target").is_err());
+    assert!(write_symlink_atomic(&dst, 0, b"bad\0target").is_err());
     assert_eq!(fs::read(&dst).unwrap().as_slice(), b"original");
-    write_symlink_atomic(&dst, b"replacement").unwrap();
+    write_symlink_atomic(&dst, 0, b"replacement").unwrap();
     assert_eq!(fs::read_link(&dst).unwrap(), PathBuf::from("replacement"));
 }
 

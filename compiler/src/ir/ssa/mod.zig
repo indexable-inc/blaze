@@ -501,8 +501,6 @@ pub const Function = struct {
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
     machine: ?*const Machine = null,
     attrs: Attributes = .{},
-    /// Set by closed-program resolution. Missing metadata forbids elision.
-    heap: enum { ordinary, allocate, release } = .ordinary,
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
@@ -638,10 +636,6 @@ pub const Function = struct {
     }
 
     pub fn callArgsOf(self: *const Function, i: usize) []const ValueId {
-        return self.argumentSlice(i, self.call_args.items);
-    }
-
-    pub fn mutableCallArgs(self: *Function, i: usize) []ValueId {
         return self.argumentSlice(i, self.call_args.items);
     }
 

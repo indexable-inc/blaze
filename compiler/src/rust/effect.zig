@@ -70,22 +70,35 @@ pub fn addWord(bits: *Row, name: []const u8) !void {
 
 /// A trusted clause begins at the returned token. The item reader checks
 /// the string literal after expansion.
-pub fn arguments(symbols: anytype, tokens: anytype, args: anytype, m: Mark) !struct { bits: Row, trust: ?usize = null } {
+pub fn arguments(symbols: anytype, tokens: anytype, args: anytype, m: Mark) !List {
     const start = @backingInt(args.start);
     const end = @backingInt(args.end);
     const tags = tokens.tags;
     if (end - start < 3 or tags[start] != .l_paren or tags[end - 1] != .r_paren) return error.GapEffectArguments;
+    return list(symbols, tokens, start + 1, end - 1, m);
+}
+
+/// The effects that a clause such as `never panic, alloc` names.
+pub fn clause(symbols: anytype, tokens: anytype, words: anytype) !Row {
+    // Only the attribute can say that a promise is trusted.
+    return (try list(symbols, tokens, @backingInt(words.start), @backingInt(words.end), .may)).bits;
+}
+
+const List = struct { bits: Row, trust: ?usize = null };
+
+fn list(symbols: anytype, tokens: anytype, start: usize, end: usize, m: Mark) !List {
+    const tags = tokens.tags;
     var bits: Row = 0;
-    var i: usize = start + 1;
-    while (i < end - 1) : (i += 2) {
+    var i = start;
+    while (i < end) : (i += 2) {
         if (tags[i] != .ident) return error.GapEffectArguments;
         const name = symbols.get(tokens.text.at(i));
         if (std.mem.eql(u8, name, "trusted")) {
-            if (m != .limit or bits == 0 or end - i != 4 or tags[i + 1] != .eq or (tags[i + 2] != .str_lit and tags[i + 2] != .raw_str_lit)) return error.GapEffectArguments;
+            if (m != .limit or bits == 0 or end - i != 3 or tags[i + 1] != .eq or (tags[i + 2] != .str_lit and tags[i + 2] != .raw_str_lit)) return error.GapEffectArguments;
             return .{ .bits = bits, .trust = i };
         }
         try addWord(&bits, name);
-        if (i + 1 < end - 1 and tags[i + 1] != .comma) return error.GapEffectArguments;
+        if (i + 1 < end and tags[i + 1] != .comma) return error.GapEffectArguments;
     }
     return .{ .bits = bits };
 }

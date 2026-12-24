@@ -35,7 +35,7 @@ fn wide(f: *const Function, v: u32) bool {
     for ([_]u32{ f.insts.items(.lhs)[v], f.insts.items(.rhs)[v] }) |x| {
         if (f.insts.items(.op)[x] != .const_u64) continue;
         const k = f.constValueAt(x);
-        if (k > arithmetic.conditional_limit and k <= arithmetic.compare_limit) return true;
+        if (arithmetic.Field.init(f, v, k, true) == null and arithmetic.Field.init(f, v, k, false) != null) return true;
     }
     return false;
 }

@@ -5,13 +5,18 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const random = ssa.testing.random;
 const aarch64 = @import("../aarch64.zig");
 const jit = @import("../jit.zig");
+const x86_64 = @import("../x86_64.zig");
 const regalloc = @import("../regalloc.zig");
+const splits = @import("../splits.zig");
 const fixture = @import("fixture.zig");
 
 /// Runs what `m` is compiled to on each input that ends with a result. A trap would end the test.
 fn compare(a: Allocator, m: *const ssa.Module, run: *const random.Run) !usize {
     var code = try aarch64.compileModule(a, m, .native, .native());
     defer code.deinit(a);
+    // It cannot run here. The checks of the allocation and of its splits still look at it.
+    var other = try x86_64.compileModule(a, m, .native);
+    defer other.deinit(a);
     var compared: usize = 0;
     for (run.input, run.outcome) |input, o| {
         const want = o orelse continue;
@@ -43,6 +48,9 @@ fn asWritten(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
         else => @as(u32, @truncate(r.next())) | @as(u32, @truncate(r.next())),
     };
     defer regalloc.withheld = 0;
+    // Half of them keep each split that was tried.
+    splits.always_in_test = run.seed & 4 != 0;
+    defer splits.always_in_test = false;
     for (m.functions.items) |*f| f.attrs.cold = r.random().boolean();
     return compare(a, m, run);
 }

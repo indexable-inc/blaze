@@ -9,24 +9,92 @@ const expr = @import("expr.zig");
 
 pub fn ty(p: *P) E!t.Index {
     const at = p.at();
-    const first = try parse(p, true);
+    const bar = p.bar;
+    defer p.bar = bar;
+    p.bar = false;
+    return failing(p, at, try set(p));
+}
+
+/// `T ! E` once `T` is read, which is none where nothing stands before the `!`. The errors reach as far as a set can:
+/// `T ! A | B` is `T ! (A | B)`.
+pub fn failing(p: *P, at: t.Token, ok: t.Index) E!t.Index {
+    if (p.tag() != .bang or !signature(p)) return ok;
+    _ = p.bump();
+    if (!opens(p, 0)) return p.fail("the type of the error follows `!`, as in `-> T ! Missing`");
+    const err = if (p.bar) try maybe(p, true) else try set(p);
+    if (p.tag() == .bang) return p.fail("a type has one `!`: put the inner one in parentheses, as in `(T ! A) ! B`");
+    return p.add(at, .{ .ty_fails = .{ .ok = ok, .err = err } });
+}
+
+fn signature(p: *const P) bool {
+    return @import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos));
+}
+
+/// What follows `->`. `! E` would be the type `!` and a name after it.
+pub fn returned(p: *P) E!void {
+    if (p.tag() == .bang and signature(p) and opens(p, 1))
+        return p.fail("write `-> Never ! E` for a function that only gives an error, or leave the arrow out, as in `fn f() ! E`, for one that gives nothing");
+}
+
+/// Whether a type can start at the token, which starts no clause of a signature.
+fn opens(p: *const P, offset: u32) bool {
+    if (paths.clauseAt(p, offset) != null or p.wordAt(offset, "using")) return false;
+    return switch (p.peek(offset)) {
+        .l_paren, .l_bracket, .amp, .amp_amp, .star, .bang, .lt, .colon_colon, .kw_Self, .kw_self, .kw_crate, .kw_super, .kw_dyn, .kw_impl, .kw_fn => true,
+        else => p.identAt(offset),
+    };
+}
+
+/// One type and the `?` after it. Behind a reference both readings make sense, so neither is taken.
+fn maybe(p: *P, plus: bool) E!t.Index {
+    const at = p.at();
+    var inner = try parse(p, plus);
+    while (p.tag() == .question and signature(p)) {
+        switch (p.tree.tag(inner)) {
+            .ty_ref, .ty_ptr => return p.fail("write `(&T)?` for a reference that may be missing, or `&(T?)` for a reference to a value that may be"),
+            .ty_pattern => return p.fail("a range cannot stand before `?` yet: write the integer type, and check the value where there is one"),
+            .ty_impl, .ty_dyn => return p.fail("put the type before `?` in parentheses, as in `(impl Read)?`"),
+            else => {},
+        }
+        _ = p.bump();
+        inner = try p.add(at, .{ .ty_maybe = .{ .ty = inner } });
+    }
+    return inner;
+}
+
+fn set(p: *P) E!t.Index {
+    const at = p.at();
+    const first = try maybe(p, true);
     if (p.tag() != .pipe or !p.tokens.extensions) return first;
+    if (p.tree.promised(first) != .none) return p.fail("a range cannot be one of several types");
     const mark = p.mark();
     try p.push(first);
-    while (p.eat(.pipe)) try p.push(try parse(p, true));
+    while (p.eat(.pipe)) try p.push(try maybe(p, true));
     return p.add(at, .{ .ty_union = .{ .elems = try p.finish(mark) } });
 }
 
 // The closing bar belongs to the closure. A union here needs parentheses.
 pub fn closureParam(p: *P) E!t.Index {
-    return parse(p, true);
+    const at = p.at();
+    p.bar = true;
+    defer p.bar = false;
+    return failing(p, at, try maybe(p, true));
 }
 
 pub fn noPlus(p: *P) E!t.Index {
     return parse(p, false);
 }
 
+/// What a function type or a bound such as `Fn(A) -> T ! E` gives. The `!` and the `?` belong to it and not to what is around it.
+pub fn answer(p: *P) E!t.Index {
+    const at = p.at();
+    return failing(p, at, try maybe(p, false));
+}
+
 pub fn cast(p: *P) E!t.Index {
+    const bar = p.bar;
+    defer p.bar = bar;
+    p.bar = true;
     return noPlus(p);
 }
 
@@ -34,7 +102,10 @@ fn parse(p: *P, plus: bool) E!t.Index {
     try p.enter();
     defer p.leave();
     const at = p.at();
+    const bound = p.bound;
+    p.bound = false;
     const base = try primary(p, plus);
+    if (bound and p.tree.tag(base) == .ty_pattern) return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = p.tree.as(.ty_pattern, base).pat, .bound = p.opt(p.at()) } });
     if (p.tokens.extensions and p.word("via")) return p.fail("use a wrapper type instead of `via`");
     if (plus and p.word("is")) {
         _ = p.bump();
@@ -42,21 +113,30 @@ fn parse(p: *P, plus: bool) E!t.Index {
             _ = p.bump();
             return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = .none, .non_null = @fromBackingInt(@backingInt(p.bump())) } });
         }
-        return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = try patterns.single(p) } });
+        const pat = try patterns.single(p);
+        return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = pat, .bound = if (bound and p.tree.tag(pat) == .pat_range) p.opt(p.at()) else .none } });
     }
     return base;
 }
 
 /// Also used in generic arguments, where a lone literal is a constant.
 pub fn countRange(p: *const P, offset: u32) bool {
-    return p.peek(offset) == .int_lit and
-        (p.peek(offset + 1) == .dot_dot or p.peek(offset + 1) == .dot_dot_eq) and
+    const digits = offset + @intFromBool(p.peek(offset) == .minus);
+    return p.peek(digits) == .int_lit and
+        (p.peek(digits + 1) == .dot_dot or p.peek(digits + 1) == .dot_dot_eq) and
         p.tokens.editionAt(p.pos + offset) == .blaze2027;
+}
+
+/// The type of a parameter or of an answer.
+pub fn signed(p: *P) E!t.Index {
+    p.bound = p.tokens.editionAt(p.pos) == .blaze2027;
+    defer p.bound = false;
+    return bindingType(p);
 }
 
 /// Only a binding or a return has a program point at which to measure a place.
 pub fn bindingType(p: *P) E!t.Index {
-    if (!countRange(p, 0) or p.peek(1) != .dot_dot or p.peek(3) != .dot or
+    if (!countRange(p, 0) or p.tag() == .minus or p.peek(1) != .dot_dot or p.peek(3) != .dot or
         !(p.identAt(2) or p.peek(2) == .kw_self)) return ty(p);
     const at = p.at();
     const start = try p.add(at, .{ .pat_lit = .{ .value = try expr.literal(p) } });
@@ -65,6 +145,7 @@ pub fn bindingType(p: *P) E!t.Index {
     if (p.tree.tag(end) != .expr_method or p.tree.as(.expr_method, end).args.len != 0 or
         p.tree.tag(p.tree.as(.expr_method, end).receiver) != .expr_path)
         return p.fail("write a measure with no arguments, as in 0..xs.len()");
+    if (p.tag() == .bang) return p.fail("a measured range cannot stand before `!` yet: write `usize ! E`");
     const pat = try p.add(at, .{ .pat_range = .{ .start = start, .end = end, .kind = .half_open } });
     return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = pat } });
 }
@@ -161,7 +242,9 @@ fn primary(p: *P, plus: bool) E!t.Index {
         else => {},
     }
     const path = try paths.path(p, .ty);
-    if (!has_binder and p.eat(.bang)) {
+    // Blaze 2027 has no macros of its own that give a type, and there `!` separates a value from its errors.
+    if (!has_binder and p.tag() == .bang and !signature(p)) {
+        _ = p.bump();
         const open = p.at();
         return p.add(at, .{ .ty_macro = .{ .path = path, .open = open, .args = try p.group() } });
     }
@@ -226,7 +309,10 @@ fn function(p: *P, at: t.Token, binder: t.List) E!t.Index {
     const abi: t.OptToken = if (flags.is_extern and (p.tag() == .str_lit or p.tag() == .raw_str_lit)) p.opt(p.bump()) else .none;
     _ = try p.expect(.kw_fn);
     const params = try parameters(p, &flags, .bare, abi);
-    const ret = if (p.eat(.arrow)) try noPlus(p) else t.Index.none;
+    const start = p.at();
+    const arrow = p.eat(.arrow);
+    if (arrow) try returned(p);
+    const ret = if (arrow) try answer(p) else try failing(p, start, .none);
     return p.add(at, .{ .ty_fn = .{ .binder = binder, .flags = flags, .abi = abi, .params = params, .ret = ret } });
 }
 
@@ -281,7 +367,7 @@ pub fn usingParameters(p: *P, params: t.List) E!t.List {
         const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
         _ = try p.expect(.colon);
         try p.push(try p.add(at, .{ .param = .{ .attrs = .{}, .pat = pat, .ty = try ty(p) } }));
-        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or p.tag() == .kw_where or p.tag() == .slash) break;
+        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or p.tag() == .kw_where or p.tag() == .slash or paths.clauseAt(p, 0) != null) break;
     }
     return p.finish(mark);
 }
@@ -338,7 +424,7 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     }
     flags.variadic = p.eat(.dot_dot_dot);
     if (flags.variadic and mode == .keep) return p.fail("write `args: ...` without `move`");
-    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, if (kind == .item and !flags.is_extern) try bindingType(p) else try ty(p));
+    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, if (kind == .item and !flags.is_extern) try signed(p) else try ty(p));
     if (code and p.tree.tag(typ) != .ty_path) {
         if (p.tree.tag(typ) != .ty_impl or p.tree.as(.ty_impl, typ).callback == .none or
             p.tree.as(.ty_fn, p.tree.as(.ty_impl, typ).callback).params.len != 0)

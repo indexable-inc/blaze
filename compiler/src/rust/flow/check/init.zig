@@ -519,7 +519,7 @@ const Analysis = struct {
                     },
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
-                        if (self.divided(v.place)) self.moveFault(v.place, .moved, null);
+                        if (self.divided(v.place)) self.moveFault(v.place, .linear_divided, null);
                         self.read(c.context);
                     },
                 } else {} else self.owe(owed);

@@ -95,12 +95,6 @@ pub const smaxImm = MinMax(0).imm;
 pub const umaxImm = MinMax(1).imm;
 pub const sminImm = MinMax(2).imm;
 pub const uminImm = MinMax(3).imm;
-pub const smaxW = MinMax(0).regW;
-pub const umaxW = MinMax(1).regW;
-pub const sminW = MinMax(2).regW;
-pub const uminW = MinMax(3).regW;
-pub const smaxImmW = MinMax(0).immW;
-pub const umaxImmW = MinMax(1).immW;
 pub const sminImmW = MinMax(2).immW;
 pub const uminImmW = MinMax(3).immW;
 
@@ -538,8 +532,13 @@ pub const BitRange = struct {
     }
 };
 
+/// A range whose first bit comes after its last one means the field that starts at bit 0, moved up over zeros.
 pub inline fn ubfx(rd: u5, rn: u5, range: BitRange) u32 {
     return 0xD340_0000 | (@as(u32, range.first) << 16) | (@as(u32, range.last) << 10) | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn sbfx(rd: u5, rn: u5, range: BitRange) u32 {
+    return ubfx(rd, rn, range) & ~@as(u32, 1 << 30);
 }
 
 pub const LogicalImm64 = struct {
@@ -556,6 +555,40 @@ pub const LogicalImm64 = struct {
         return (@as(u32, self.n) << 22) | (@as(u32, self.immr) << 16) | (@as(u32, self.imms) << 10);
     }
 };
+
+/// The low `size` bytes of `value` in every lane of that size, if one MOVI or MVNI makes them: the same byte everywhere,
+/// bytes that are 0 or 255, or one byte of a half or whole word with zeros, or with ones, around it.
+pub fn moviSplat(rd: u5, value: u64, size: u7) ?u32 {
+    const all: u64 = switch (size) {
+        1 => (value & 0xff) * 0x0101_0101_0101_0101,
+        2 => (value & 0xffff) * 0x0001_0001_0001_0001,
+        4 => (value & 0xffff_ffff) * 0x0000_0001_0000_0001,
+        else => value,
+    };
+    const word = struct {
+        fn of(inverted: u1, cmode: u4, byte: u8, to: u5) u32 {
+            return 0x4f00_0400 | @as(u32, inverted) << 29 | @as(u32, byte >> 5) << 16 | @as(u32, cmode) << 12 | @as(u32, byte & 31) << 5 | to;
+        }
+    }.of;
+    const low: u8 = @truncate(all);
+    if (all == @as(u64, low) * 0x0101_0101_0101_0101) return word(0, 0xe, low, rd);
+    var mask: u8 = 0;
+    for (0..8) |i| switch (@as(u8, @truncate(all >> @intCast(8 * i)))) {
+        0 => {},
+        0xff => mask |= @as(u8, 1) << @intCast(i),
+        else => break,
+    } else return word(1, 0xe, mask, rd);
+    for ([_]u64{ all, ~all }, 0..) |x, inverted| {
+        const whole: u32 = @truncate(x);
+        if (x >> 32 != whole) return null;
+        for (0..4) |i| if (whole & ~(@as(u32, 0xff) << @intCast(8 * i)) == 0)
+            return word(@intCast(inverted), @intCast(2 * i), @truncate(whole >> @intCast(8 * i)), rd);
+        const lane: u16 = @truncate(x);
+        if (whole >> 16 == lane) for (0..2) |i| if (lane & ~(@as(u16, 0xff) << @intCast(8 * i)) == 0)
+            return word(@intCast(inverted), @intCast(8 + 2 * i), @truncate(lane >> @intCast(8 * i)), rd);
+    }
+    return null;
+}
 
 pub fn encodeLogicalImm64(val: u64) ?LogicalImm64 {
     const std = @import("std");
@@ -600,6 +633,19 @@ pub inline fn andRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u3
 
 pub inline fn eorRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u32 {
     return eorReg(rd, rn, rm) | (@as(u32, @backingInt(how)) << 22) | (@as(u32, amount) << 10);
+}
+
+/// AND, ORR and EOR with the inverse of the second register.
+pub inline fn bicReg(rd: u5, rn: u5, rm: u5) u32 {
+    return andReg(rd, rn, rm) | 1 << 21;
+}
+
+pub inline fn ornReg(rd: u5, rn: u5, rm: u5) u32 {
+    return orrReg(rd, rn, rm) | 1 << 21;
+}
+
+pub inline fn eonReg(rd: u5, rn: u5, rm: u5) u32 {
+    return eorReg(rd, rn, rm) | 1 << 21;
 }
 
 pub inline fn andImm(rd: u5, rn: u5, imm: LogicalImm64) u32 {

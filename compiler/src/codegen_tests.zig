@@ -9,10 +9,12 @@ comptime {
     _ = @import("codegen/aarch64/tests/allocation.zig");
     _ = @import("codegen/aarch64/tests/extensions.zig");
     _ = @import("codegen/aarch64/tests/joined.zig");
+    _ = @import("codegen/aarch64/tests/operands.zig");
     _ = @import("codegen/aarch64/tests/peephole.zig");
     _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/alive.zig");
     _ = @import("codegen/assembler.zig");
+    _ = @import("codegen/carries.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/forward.zig");
@@ -31,6 +33,7 @@ comptime {
     _ = @import("codegen/regalloc_check_test.zig");
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/rotations.zig");
+    _ = @import("codegen/splits.zig");
     _ = @import("codegen/tests/execution.zig");
     _ = @import("codegen/tests/fields.zig");
     _ = @import("codegen/tests/instructions.zig");

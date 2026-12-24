@@ -146,6 +146,7 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             // The first element, copied forward over the rest. The range runs into itself, so what is loaded late must be
             // what was stored early: this is no `transferBytes`.
             try values.store(c, arr.elem, base, 0, v);
+            if (n == 1) return;
             if (n * size <= short) {
                 for (1..n) |i| try moveBytes(c, try b.add(base, try b.constU64(i * size)), base, size);
             } else try loopBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true });

@@ -137,7 +137,9 @@ pub fn valid_entry_path(path: &[u8], mode: u32) -> bool {
         })
 }
 
-/// Resolve relative components lexically from the directory containing the link.
+/// Whether a link may be written into a worktree, with this many directories above it.
+/// Relative components are resolved lexically from the directory containing the link.
+/// An object may have any bytes as target: ask this only where a link is written.
 pub fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
     if target.is_empty() || target.len() > MAX_PATH_BYTES || target.starts_with(b"/") {
         return false;

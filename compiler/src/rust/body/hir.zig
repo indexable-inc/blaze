@@ -241,7 +241,11 @@ pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { pa
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
     pub const InputBound = struct { pat: Pat, limit: Expr };
-    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false };
+    /// `before(value)` in the condition `clause`: the value on entry, which `local` keeps.
+    pub const Before = struct { value: Expr, local: Local, clause: u32 };
+    /// `success`: an `ensures` that speaks of the value of a function that can fail. Its closure is a `match` whose
+    /// first arm has the condition. `text`: the condition as it is written, for the program that stops at it.
+    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false, success: bool = false, text: ids.Symbol = .empty };
 
     owner: Def,
     exprs: []const Node,
@@ -262,6 +266,7 @@ pub const Body = struct {
     params: []const Pat,
     /// Independent roots. Flow checks native clauses around value.
     contracts: []const Contract = &.{},
+    befores: []const Before = &.{},
     input_bounds: []const InputBound = &.{},
     output_limit: Opt(Expr) = .none,
     value: Expr,
@@ -288,6 +293,12 @@ pub const Body = struct {
             return order(x.place, y) == .lt;
         }
     };
+
+    /// Whether an exit with `e` gives the value of a function that returns `T ! E`. Every other exit is an error: `fail` or `?`.
+    pub fn succeeds(self: *const Body, e: Opt(Expr)) bool {
+        const node = self.exprs[@backingInt(e.unwrap() orelse return false)];
+        return node == .call and wraps(self.exprs, node.call.callee);
+    }
 
     pub fn hasContracts(self: *const Body) bool {
         return self.contracts.len != 0 or self.input_bounds.len != 0 or self.output_limit != .none;
@@ -356,3 +367,10 @@ pub const Body = struct {
     }
 };
 pub const Param = struct { pat: Pat, ty: Opt(TyNode) };
+
+/// Whether `callee` is the variant that lowering puts around an exit of a function that returns `T ! E`. Nothing that a
+/// program writes has a language item for its path.
+pub fn wraps(exprs: []const Node, callee: Expr) bool {
+    const node = exprs[@backingInt(callee)];
+    return node == .path and node.path.base == .lang and node.path.base.lang == .Ok;
+}

@@ -898,6 +898,23 @@ test "the distance from a word says between which ends the word is" {
     };
 }
 
+test "the largest of 16 bytes is a byte, and nothing clears what stands above it" {
+    const t = std.testing;
+    for ([_]ssa.VectorOp{ .max, .min, .vmask_u8x16, .vpopcnt128 }, [_]u64{ 0xff, 0xff, 0xffff, 0xff }) |op, least| for ([_]u64{ least, least >> 1 }) |mask| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "largest", &.{.ptr}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        try b.ret(try b.bitAnd(try b.v128(op, v, ssa.NONE), try b.constU64(mask)));
+        var f = try b.finish();
+        _ = try @import("../flow.zig").run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, if (mask == least) 0 else 1), std.mem.countScalar(ssa.Op, f.insts.items(.op), .bit_and));
+    };
+}
+
 test "a sum that is not one of its two values says that the other one is not zero" {
     const t = std.testing;
     const a = t.allocator;
