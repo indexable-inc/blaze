@@ -1,5 +1,6 @@
 //! Vectors, strings and maps, each filled and read back.
 use crate::data::{SEED, absorb, fold, mix};
+use own::Text;
 use hash::{FixedState, Map, OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};
 
 type Shared = own::SharedAlloc<'static>;
@@ -29,7 +30,7 @@ pub fn intern(keys: [String]) -> u64 {
     let mut set = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc: heap(), capacity: Some(keys.len()) });
     let mut sum = 0;
     for key in keys {
-        sum += set.insert_full(key.clone()).0 as u64;
+        sum += set.insert_full(Text::new_in(key, heap())).0 as u64;
     }
     fold(sum, set.len() as u64)
 }
@@ -47,7 +48,7 @@ pub fn look_up(map: Map<u64, u64, FixedState, Shared>, n: u64) -> u64 {
 pub fn insert_texts(keys: [String]) -> u64 {
     let mut map = OrderMap::new(OrderMapOpts { hasher: FixedState, alloc: heap(), capacity: Some(keys.len()) });
     for (at, key) in keys.iter().enumerate() {
-        map.insert(key.clone(), at as u64);
+        map.insert(Text::new_in(key, heap()), at as u64);
     }
     let mut sum = fold(map.len() as u64, keys.first().map_or(0, |key| key.len() as u64));
     for (key, value) in map.iter() {
