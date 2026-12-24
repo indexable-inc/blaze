@@ -52,6 +52,15 @@ written: std.StaticBitSet(memory_bytes) = .empty,
 pointers: [memory_bytes / 8]Value = @splat(.unknown),
 /// Where `mem` lies in its page, a multiple of 64. Without it a program learns nothing of the bits of an address.
 place: ?u64 = null,
+watch: ?*Watch = null,
+
+/// Is told what a run does, for a test that compares it with what was claimed of the function.
+pub const Watch = struct {
+    /// Control came to `block`, and its phis have their values.
+    came: *const fn (w: *Watch, f: *const Function, values: []const Value, block: ssa.BlockId, from: ssa.BlockId) void,
+    /// The instruction has run. A store has no value.
+    did: *const fn (w: *Watch, f: *const Function, values: []const Value, inst: ssa.ValueId) void,
+};
 
 pub fn init(a: std.mem.Allocator, module: *const ssa.Module, limits: Limits) Interp {
     return .{ .module = module, .a = a, .fuel = limits.fuel, .depth = limits.depth };
@@ -300,6 +309,7 @@ const Frame = struct {
     fn body(c: *const Frame, block: ssa.BlockId, from: ssa.BlockId) Error!Inst {
         const b = c.f.blocks.items[block];
         var i = try c.phis(b.inst_start + 1, from);
+        if (c.m.watch) |w| w.came(w, c.f, c.vals, block, from);
         while (i < b.inst_end - 1) : (i += 1) {
             if (c.m.fuel == 0) return error.Unknown;
             c.m.fuel -= 1;
@@ -307,6 +317,7 @@ const Frame = struct {
                 c.m.stopped = c.f.insts.items(.op)[i];
             };
             c.vals[i] = try c.inst(i);
+            if (c.m.watch) |w| w.did(w, c.f, c.vals, i);
         }
         if (c.m.fuel == 0) return error.Unknown;
         c.m.fuel -= 1;

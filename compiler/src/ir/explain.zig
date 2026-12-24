@@ -183,6 +183,8 @@ pub const Trace = struct {
     asked: struct { decisions: usize = 0, changed: usize = 0 } = .{},
     enabled: bool = true,
     length: usize = 0,
+    /// The code generator writes the loops of the function here, as text (`opt/loop_text.zig`).
+    loops: ?struct { callees: ssa.CalleeFacts = &.{}, text: S = "" } = null,
     machine: S = "",
     lowered: ?F = null,
 
@@ -199,6 +201,12 @@ pub const Trace = struct {
 
     pub fn get(m: *const ssa.Module, i: usize) ?*Trace {
         return at(m.traces, i);
+    }
+
+    /// For the code generator, which may be asked for the loops alone.
+    pub fn code(m: *const ssa.Module, i: usize) ?*Trace {
+        const t = &(m.traces orelse return null)[i];
+        return if (t.enabled or t.loops != null) t else null;
     }
 
     pub fn at(traces: ?[]Trace, i: usize) ?*Trace {

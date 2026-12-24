@@ -380,6 +380,7 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
     var lowered: ?ssa.Function = null;
     if (!c.strict) {
         try @import("rotations.zig").lower(c.tmp, c.f, &lowered);
+        try @import("low_parts.zig").lower(c.tmp, c.f, &lowered);
         c.counts = try countBits(c.tmp, c.f, &lowered);
     }
     if (lowered) |*l| c.f = l;
@@ -817,7 +818,7 @@ const Lower = struct {
                                 continue;
                             }
                             if (ssa.Neon.decode(x.aux)) |op| {
-                                try floats.vector(c, op, args);
+                                try floats.vector(c, op, x.aux, args);
                                 if (x.ty != .void) try c.emitMove(c.loc[i], register(.rax));
                                 continue;
                             }

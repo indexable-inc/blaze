@@ -74,6 +74,9 @@ last sum fits, which says nothing of the middle. This is one argument to prove, 
 
 After a failed group the old loop gives control back. When groups keep failing, it keeps more and more turns before the next try.
 
+Only a read that a question depends on has to come before the branch. Any other one waits until behind it, where every turn is known to
+happen, so most loops read nothing ahead.
+
 A group may read ahead for one of two reasons, named for each access: a type says that the bytes are there, or they lie in the same aligned
 16 bytes as one that is proved readable. A sum of floats keeps its order unless the program frees it.
 

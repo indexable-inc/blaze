@@ -225,7 +225,7 @@ fn horizontal(c: anytype, op: ssa.VectorOp) !void {
 
 /// Unaligned 128-bit slots. Load all inputs before storing so the result
 /// may alias either source. XMM0..3 are volatile on SysV and Win64.
-pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
+pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
     const a = c.a;
     const b = c.b;
     const count = op.arity();
@@ -317,6 +317,13 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                 .vmla_u32x4 => product_u32x4 ++ "\x66\x0f\xfe\xc3",
                 else => unreachable,
             });
+        },
+        .vwindow => {
+            const by = ssa.VectorOp.turn(aux).?.by;
+            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
+            try c.read(args[1], .rax);
+            // The end of the first moves down, the start of the second up: psrldq xmm0; pslldq xmm1; por.
+            try b.appendSlice(a, "\xf3\x0f\x6f\x08\x66\x0f\x73\xd8" ++ [_]u8{by} ++ "\x66\x0f\x73\xf9" ++ [_]u8{16 - by} ++ "\x66\x0f\xeb\xc1");
         },
         else => {
             if (!op.lanewise()) return error.UnsupportedOp;

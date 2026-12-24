@@ -555,3 +555,28 @@ test "a phi that nothing reads takes no register from the phis beside it" {
         out.deinit(a);
     }
 }
+
+test "one of two ways gives the address of a place in the frame" {
+    const a = testing.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    for ([_]bool{ false, true }) |second| {
+        var b = try ssa.SsaBuilder.init(a, "place", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const given = try b.param(0);
+        const place = try b.stackAlloc(16, 16);
+        try b.store64(place, try b.param(2), 8);
+        const asked = try b.cmp(.cmp_eq, try b.param(1), try b.param(2));
+        const from = if (second) try b.select(.u64, asked, given, place) else try b.select(.u64, asked, place, given);
+        // The question and the pointer have other readers, so neither is part of the choice.
+        try b.ret(try b.add(try b.load64(from, 8), try b.add(asked, given)));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+        var out = try x86.compileModule(a, &m, mode);
+        out.deinit(a);
+    }
+    var out = try arm.compileModule(a, &m, .native, .native());
+    out.deinit(a);
+}
