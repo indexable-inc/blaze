@@ -250,7 +250,7 @@ otp,1404,45,10,0
 output,1304,85,15,0
 own,50199,3475,319,1298
 ownership,616,48,2,0
-page,896,8,5,0
+page,917,10,6,0
 page-cad,432,11,4,0
 page-city,1484,59,7,0
 page-code,156,14,5,0
@@ -258,7 +258,7 @@ page-diagrams,820,39,11,0
 page-directory,321,22,6,0
 page-games,1712,73,8,0
 page-hill,456,25,2,14
-page-lessons,867,46,7,0
+page-lessons,897,47,8,0
 page-mixer,253,10,2,0
 page-ocean,888,31,10,0
 page-play,151,7,3,0
