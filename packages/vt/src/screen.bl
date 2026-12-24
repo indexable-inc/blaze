@@ -693,6 +693,12 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// Advance over a run that fits, deferring a wrap at the last column.
+    pub(crate) fn advance(&mut self, n: usize, limit: usize) {
+        self.pending_wrap = self.x + n == limit;
+        self.x = (self.x + n).min(limit - 1);
+    }
+
     const HOME: Cursor = Cursor {
         x: 0,
         y: 0,
@@ -1310,23 +1316,43 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
     }
 
-    /// Writes text at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
-    /// characters one by one. Does nothing and says so with false where that takes more than one look at the run: a
-    /// character set that maps it, an open link, a wide character in the way, the row's end.
-    pub(crate) fn print_plain(&mut self, run: crate::page::Text<'_>) -> bool {
-        let Some(set) = self.charset.sets.get(self.charset.gl.index()) else { return false };
+    /// The cell shared by all glyphs in a run when no per-character mapping is needed.
+    fn plain_cell(&self) -> Option<Cell> {
+        let set = self.charset.sets.get(self.charset.gl.index())?;
         if self.charset.single_shift.is_some()
             || !matches!(set, Charset::Utf8 | Charset::Ascii)
             || self.cursor.hyperlink != 0
             || self.cursor.y >= self.rows()
             || self.plant.has(VtPlant::StyleFreedWhileNamed)
         {
-            return false;
+            return None;
         }
-        let Ok(n) = u32::try_from(run.len()) else { return false };
         let mut like = Cell::new(0, self.cursor.style_id, Wide::Narrow);
         like.set_protected(self.cursor.protected);
         like.set_semantic(self.cursor.semantic);
+        Some(like)
+    }
+
+    /// The cursor holds the style. Only the cells actually appended take further references.
+    pub(crate) fn append_plain(
+        &mut self, limit: usize, next: impl FnMut(usize) -> Option<(u32, bool)>,
+    ) -> usize {
+        let Some(like) = self.plain_cell() else { return 0 };
+        let r = self.cursor_r();
+        let n = self.pages.append_plain(r, self.cursor.x, limit, like, next);
+        if n != 0 {
+            // As in tell_held, the whole page fits u32.
+            self.styles.add(self.cursor.style_id, u32::try_from(n).unwrap_or(u32::MAX));
+        }
+        n
+    }
+
+    /// Writes text at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
+    /// characters one by one. Does nothing and says so with false where that takes more than one look at the run: a
+    /// character set that maps it, an open link, a wide character in the way, the row's end.
+    pub(crate) fn print_plain(&mut self, run: crate::page::Text<'_>) -> bool {
+        let Some(like) = self.plain_cell() else { return false };
+        let Ok(n) = u32::try_from(run.len()) else { return false };
         let r = self.cursor_r();
         let (styles, ext, links) = (&mut self.styles, &mut self.ext, &mut self.links);
         let done = self.pages.write(r, self.cursor.x, run, like, |cell, n| give_up(styles, ext, links, cell, n));

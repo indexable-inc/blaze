@@ -339,6 +339,41 @@ fn same_printed(whole: &Terminal<'_>, single: &Terminal<'_>, op: usize) {
 }
 
 #[test]
+fn mixed_text_stops_before_the_first_unhandled_character() {
+    for (cols, text, prefix) in [
+        (7, "éx猫🙂aB".as_bytes(), "éx猫🙂a"),
+        (4, "θa🙂B".as_bytes(), "θa🙂"),
+        (3, "θa🙂B".as_bytes(), "θa"),
+        (7, "αb\u{301}中".as_bytes(), "αb"),
+        (7, "漢x\x1b[31mβ".as_bytes(), "漢x"),
+        (7, "π\u{10EEEE}🙂".as_bytes(), "π"),
+        (7, b"\xc3\xa9\xffx", "é"),
+        (7, b"\xc3\xa9\xe2\x82\x1b[0m", "é"),
+        (7, b"\xc3\xa9\xf0\x90\x80", "é"),
+    ] {
+        let mut direct = crate::test_support::term(cols, 3);
+        let mut single = crate::test_support::term(cols, 3);
+        for t in [&mut direct, &mut single] {
+            t.feed(b"\x1b[1;31m");
+        }
+        let taken = crate::Sink::print_utf8(&mut direct, text);
+        assert_eq!(taken, prefix.len());
+        for byte in prefix.as_bytes() {
+            single.feed(core::slice::from_ref(byte));
+        }
+        same_printed(&direct, &single, taken);
+        style_refs(&direct).unwrap();
+        let tail = &text[taken..];
+        direct.feed(tail);
+        for byte in tail {
+            single.feed(core::slice::from_ref(byte));
+        }
+        same_printed(&direct, &single, taken);
+        style_refs(&direct).unwrap();
+    }
+}
+
+#[test]
 fn mixed_rows_match_bytewise_feeds_at_every_split() {
     let mut bytes = "\x1b[1;31mαБz猫🙂\rÉθЖ\x1b[3b\x1b[0m🦊\r\n".as_bytes().to_vec();
     bytes.extend_from_slice(b"\xff\xe2\x82\x1b[44m\xc3\xa9\xc2\n\x1b[0m");

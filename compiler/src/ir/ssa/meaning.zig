@@ -194,6 +194,10 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vmul_u16x8 => wrapping(u16, .mul, x, y),
         .vmul_u32x4 => wrapping(u32, .mul, x, y),
         .vmul_u64x2 => wrapping(u64, .mul, x, y),
+        .vadd_f64x2 => doubles(.fadd, x, y),
+        .vsub_f64x2 => doubles(.fsub, x, y),
+        .vmul_f64x2 => doubles(.fmul, x, y),
+        .vdiv_f64x2 => doubles(.fdiv, x, y),
         .vqadd_u8x16 => @bitCast(split(u8, x) +| split(u8, y)),
         .vqadd_u16x8 => @bitCast(split(u16, x) +| split(u16, y)),
         .vqadd_i8x16 => @bitCast(split(i8, x) +| split(i8, y)),
@@ -265,6 +269,9 @@ fn split(comptime T: type, x: [2]u64) @Vector(16 / @sizeOf(T), T) {
 }
 fn wrapping(comptime T: type, comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
     return @bitCast(lanes(T, 16 / @sizeOf(T), op, split(T, x), split(T, y)));
+}
+fn doubles(comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
+    return .{ binary(op, x[0], y[0]).?, binary(op, x[1], y[1]).? };
 }
 fn ones(comptime T: type, yes: @Vector(16 / @sizeOf(T), bool)) [2]u64 {
     const V = @Vector(16 / @sizeOf(T), T);
