@@ -498,6 +498,17 @@ fn barred(s: *const Store, x: Id, c: u64) bool {
     if (!s.word(x)) return false;
     const id = s.plain(x);
     for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
+    // A signed interval can straddle zero. From its start, the distance to the
+    // first value with low bits c is (c - start) modulo (mask + 1).
+    const bits = checks.made(s.f, id, .bit_and) orelse return false;
+    for ([_][2]Id{ .{ bits.lhs, bits.rhs }, .{ bits.rhs, bits.lhs } }) |pair| {
+        const mask = s.of(pair[1]).single() orelse continue;
+        if (mask & (mask +% 1) != 0) continue;
+        const range = s.of(pair[0]);
+        const start: u64 = @bitCast(range.smin);
+        const span = @as(u64, @bitCast(range.smax)) -% start;
+        if ((c -% start) & mask > span) return true;
+    }
     return false;
 }
 
@@ -560,8 +571,16 @@ pub const Overflow = checks.Overflow;
 const pairs = checks.pairs;
 
 pub fn overflow(s: *const Store, x: ssa.Inst) ?checks.Test {
+    // A loop or a branch that learns about a full word needs a test of that word.
+    const t = s.overflowTest(x) orelse return null;
+    return if (t.sign == checks.word_sign) t else null;
+}
+
+fn overflowTest(s: *const Store, x: ssa.Inst) ?checks.Test {
     if (x.op == .cmp_eq or x.op == .cmp_ne) return .{ .of = s.product(x.lhs, x.rhs) orelse s.product(x.rhs, x.lhs) orelse return null, .truth = x.op == .cmp_ne };
-    return checks.addSub(s.f, x, s.of(x.lhs).single(), s.of(x.rhs).single());
+    const left = s.of(x.lhs);
+    const right = s.of(x.rhs);
+    return checks.addSub(s.f, x, left.single(), right.single(), @max(left.umax, right.umax));
 }
 
 fn product(s: *const Store, high: Id, sign: Id) ?Overflow {
@@ -573,10 +592,15 @@ fn product(s: *const Store, high: Id, sign: Id) ?Overflow {
 }
 
 /// Whether `a op b` overflows, if it is the same whenever control is here.
-fn overflows(s: *const Store, o: Overflow) ?bool {
-    const low, const high = ends(o.op, s.of(o.a), s.of(o.b));
-    if (low >= lowest and high <= highest) return false;
-    return if (high < lowest or low > highest) true else null;
+fn overflows(s: *const Store, t: checks.Test) ?bool {
+    const a = s.of(t.of.a);
+    const b = s.of(t.of.b);
+    const bound: i128 = t.sign;
+    // Only when both original inputs fit does the test concern their mathematical values.
+    if (@min(a.smin, b.smin) < -bound or @max(a.smax, b.smax) >= bound) return null;
+    const low, const high = ends(t.of.op, a, b);
+    if (low >= -bound and high < bound) return false;
+    return if (high < -bound or low >= bound) true else null;
 }
 
 /// The least and the most that the integers give, with a sign.
@@ -913,7 +937,7 @@ pub fn transfer(s: *const Store, id: Id) Range {
         },
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .adds_c, .subs_b => {
             if (s.decide(x.op, x.lhs, x.rhs)) |v| return .exact(@intFromBool(v));
-            if (s.overflow(x)) |test_| if (s.overflows(test_.of)) |v| return .exact(@intFromBool(v == test_.truth));
+            if (s.overflowTest(x)) |test_| if (s.overflows(test_)) |v| return .exact(@intFromBool(v == test_.truth));
             return .upTo(1);
         },
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => return .upTo(1),
