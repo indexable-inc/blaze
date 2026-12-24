@@ -43,4 +43,27 @@ states and the crew loop. At the original strength of 24, some sailors
 are below deck. Increasing the crew brings more of them on deck until
 all 40 are visible. Sail limits and area weights come from `Vessel.sails`.
 Wind changes the sail plan and the crew's balance. The sailor gestures
-repeat every 16 seconds and do not simulate job selection or pathfinding.
+repeat every 16 seconds. The watch chooses jobs and walks the ship
+independently of the poses. Only hands who have reached their stations
+can change the amount of water in the hull or haul in sail.
+
+## Navigation
+
+`deck.bin` contains static ship geometry from the same prototype. It has
+no times, assignments or routes. All numbers are little endian. To recapture
+from `Crew` before the first step, write the following sections in order.
+
+* Write 421 nodes in order. Each has three f64 coordinates, a u16 offset
+  into the edge array and a u16 edge count with bit 15 set for deck nodes.
+* Concatenate each node's outgoing edges in order. Each of the 1,546 edges
+  has a u16 destination, a u16 mode (walk, stair, climb, yard) and f64 cost.
+* Write 53 bytes per node. Bit j, low bit first, is set for a destination
+  deck node j when the prototype's `clear` predicate in `way` permits a
+  straight walk on the same deck. It checks obstacles every quarter metre.
+* For each job write four u16 values giving the first spot index, number
+  of spots, duration in seconds and number of places. Then concatenate the
+  191 spots as a u16 node and three f64 coordinates each.
+
+The reference tests settle 24 hands at 18 m/s, step once at zero time,
+then run at 30 Hz. The second voyage changes wind to 30 m/s at frame 90,
+turns from frames 180 through 299 and drops to 10 m/s at frame 1320.

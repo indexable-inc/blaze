@@ -1,50 +1,43 @@
 //! The print is live WebGL, cropped to the rectangle inside the paper frame.
-use super::{watch, Roster, FIRST, NAMES};
+use super::{Roster, FIRST, NAMES};
+use core::fmt::Write;
+
+type Caption(bytes: [u8;256], len: usize)
+
+impl Write for Caption {
+    fn write_str(mut self, s: &str) -> core::fmt::Result {
+        let end = self.len+s.len();
+        self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
 
 fn caption(out: &mut impl core::fmt::Write, seen: usize, all: Roster, width: f64, h: f64, size: f64) -> core::fmt::Result {
     let limit = (width / (size * super::ADVANCE)) as usize;
+    let mut words = Caption(bytes:[0;256],len:0);
     if seen < FIRST {
-        write!(out, r#"<text x="9" y="{h:.1}">The ship, with {}"#, all.n)?;
-        if limit < 31 + (all.n >= 10) as usize {
-            write!(out, r#"</text><text x="9" y="{:.1}">"#, h + size*1.5)?;
-        } else { out.write_str(" ")?; }
-        return out.write_str("people aboard.</text>");
-    }
-    let mut story = ["", "", "", ""];
-    let i = seen - FIRST;
-    story[0] = NAMES.get(i).ok_or(core::fmt::Error)?;
-    let slot = *all.slots.get(i).ok_or(core::fmt::Error)?;
-    if let Some(job) = watch::TASKS.get(slot) {
-        story[1] = job.doing;
-        story[2] = job.why;
-        if slot == 8 {
-            story[2] = NAMES.get(i ^ 1).ok_or(core::fmt::Error)?;
-            story[3] = "has a story.";
-        }
+        write!(words,"The ship, with {} people aboard.",all.n)?;
     } else {
-        story[1] = "looks around";
-        story[2] = "There’s no urgent work.";
+        let i = seen - FIRST;
+        write!(words,"{} ",NAMES.get(i).ok_or(core::fmt::Error)?)?;
+        all.log.tell(mut words,i)?;
     }
+    let text = core::str::from_utf8(&words.bytes[..words.len]).map_err(|_|core::fmt::Error)?;
     let mut used = 0;
     let mut line = 0;
     write!(out, r#"<text x="9" y="{h:.1}">"#)?;
-    for (i, part) in story.iter().enumerate() {
-        let dot = i == 1;
-        let mut words = part.split_whitespace().peekable();
-        while let Some(word) = words.next() {
-            let end = dot && words.peek().is_none();
-            let n = word.chars().count() + end as usize;
-            if used > 0 && used + 1 + n > limit {
-                line += 1;
-                if line >= 4 { return out.write_str("</text>"); }
-                write!(out, r#"</text><text x="9" y="{:.1}">"#, h + size * 1.5 * line as f64)?;
-                used = 0;
-            }
-            if used != 0 { out.write_str(" ")?; used += 1; }
-            out.write_str(word)?;
-            if end { out.write_str(".")?; }
-            used += n;
+    for word in text.split_whitespace() {
+        let n = word.chars().count();
+        if used > 0 && used + 1 + n > limit {
+            line += 1;
+            if line >= 4 { break; }
+            write!(out, r#"</text><text x="9" y="{:.1}">"#, h + size * 1.5 * line as f64)?;
+            used = 0;
         }
+        if used != 0 { out.write_str(" ")?; used += 1; }
+        out.write_str(word)?;
+        used += n;
     }
     out.write_str("</text>")
 }
