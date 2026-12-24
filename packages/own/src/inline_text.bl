@@ -1,0 +1,252 @@
+//! [`Text`]: an owned text that never changes, in three words. Up to 23 bytes stand in the value
+//! itself and take no allocation, which is most names, keys and words of a program.
+//!
+//! It is the type of a text that is kept: a map's key, a name in a table, a leaf of a document.
+//! [`String`](crate::String) is for a text that grows, [`ThinStr`](crate::ThinStr) for one with
+//! many owners. It compares, orders and hashes as `str` does and borrows as it, so a map with
+//! these keys is asked with a `&str`.
+//!
+//! ```
+//! use blaze_own::{Heap, Text};
+//! let name = Text::new_in("x-forwarded-for", Heap::process().shared());
+//! assert_eq!(name, "x-forwarded-for");
+//! assert_eq!(size_of_val(&name), 24);
+//! ```
+
+use core::{
+    alloc::{Allocator, Layout},
+    borrow::Borrow,
+    cmp::Ordering,
+    fmt,
+    hash::{Hash, Hasher},
+    marker::PhantomData,
+    mem::{offset_of, size_of},
+    ops::Deref,
+    ptr, slice, str,
+};
+
+use crate::AllocFailure;
+
+/// The most bytes in the value itself.
+const INLINE: usize = 23;
+/// [`Text::last`] of a text in a block of its own.
+const APART: u5 = 31;
+/// What stands between the two words of a text apart and the last byte.
+const SPARE: usize = INLINE - 2 * size_of::<usize>();
+
+/// An owned text that never changes, in 24 bytes, of which up to 23 are the text.
+///
+/// A longer one is in a block with the allocator before it, so the value has no room for an
+/// allocator and needs none: `A` may be of any size.
+///
+/// Invariant: with `last <= INLINE` the first `last` bytes of the value are the text, UTF-8, and
+/// the others up to `last` are 0. Else `last` is [`APART`], and `at` points at the `len` bytes of
+/// the text, UTF-8, behind an `A` in a block that this value owns and that `A` allocated by
+/// [`block`]`::<A>(len)`.
+#[repr(C)]
+pub struct Text<A: Allocator> {
+    at: *const u8,
+    len: usize,
+    spare: [u8; SPARE],
+    last: u5,
+    owns: PhantomData<A>,
+}
+
+const _: () = assert!(size_of::<Text<crate::SharedAlloc<'static>>>() == INLINE + 1);
+const _: () = assert!(size_of::<Option<Text<crate::SharedAlloc<'static>>>>() == INLINE + 1);
+const _: () = assert!(offset_of!(Text<crate::SharedAlloc<'static>>, last) == INLINE);
+
+// SAFETY: a `Text` owns its block and the `A` in it alone, as a `Box<(A, str)>` does.
+unsafe impl<A: Allocator + Send> Send for Text<A> {}
+// SAFETY: a `&Text` gives only the text, which never changes, and an `&A` to clone.
+unsafe impl<A: Allocator + Sync> Sync for Text<A> {}
+
+/// The block of a text of `len` bytes apart: an `A`, then the text.
+#[inline]
+fn block<A>(len: usize) -> Option<Layout> {
+    let head = Layout::new::<A>();
+    let size = head.size().checked_add(len)?;
+    Layout::from_size_align(size, head.align()).ok()
+}
+
+impl<A: Allocator> Text<A> {
+    /// `text`, copied. Only one of more than 23 bytes asks `alloc`.
+    #[inline]
+    pub fn try_new_in(text: &str, alloc: A) -> Result<Text<A>, AllocFailure> {
+        let len = text.len();
+        if len > INLINE {
+            return Text::apart(text, alloc);
+        }
+        let mut made = Text { at: ptr::null(), len: 0, spare: [0; SPARE], last: len as u5, owns: PhantomData };
+        // SAFETY: the value is `INLINE + 1` bytes without padding, `len` is at most `INLINE`, so
+        // this writes only the fields before `last`, which take any bytes. `text` is another place.
+        unsafe { ptr::copy_nonoverlapping(text.as_ptr(), (&raw mut made).cast::<u8>(), len) };
+        Ok(made)
+    }
+
+    /// [`Self::try_new_in`], where no memory is a panic that names the allocator.
+    #[inline]
+    #[track_caller]
+    pub fn new_in(text: &str, alloc: A) -> Text<A> {
+        match Text::try_new_in(text, alloc) {
+            Ok(text) => text,
+            Err(failure) => crate::error::fail(failure),
+        }
+    }
+
+    #[inline(never)]
+    fn apart(text: &str, alloc: A) -> Result<Text<A>, AllocFailure> {
+        let len = text.len();
+        let layout = block::<A>(len).ok_or(AllocFailure::CapacityOverflow { what: "Text", len, additional: 0 })?;
+        let base = alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what: "Text", layout })?.cast::<A>();
+        // SAFETY: the block is new, as large and as aligned as `layout`, so it holds an `A` and
+        // then `len` bytes.
+        let at = unsafe {
+            base.write(alloc);
+            let at = base.add(1).cast::<u8>().as_ptr();
+            ptr::copy_nonoverlapping(text.as_ptr(), at, len);
+            at
+        };
+        Ok(Text { at, len, spare: [0; SPARE], last: APART, owns: PhantomData })
+    }
+
+    /// The text.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        let apart = self.is_apart();
+        let at = if apart { self.at } else { (&raw const *self).cast::<u8>() };
+        let len = if apart { self.len } else { usize::from(self.last) };
+        // SAFETY: by the invariant `at` holds `len` bytes of UTF-8, which live and stay as they are
+        // for as long as the value is borrowed.
+        unsafe { str::from_utf8_unchecked(slice::from_raw_parts(at, len)) }
+    }
+
+    /// The bytes of the text.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.as_str().as_bytes()
+    }
+
+    /// The length in bytes.
+    #[inline]
+    pub fn len(&self) -> usize {
+        if self.is_apart() { self.len } else { usize::from(self.last) }
+    }
+
+    /// Whether the text has no byte.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn is_apart(&self) -> bool {
+        u8::from(self.last) == u8::from(APART)
+    }
+
+    /// The `A` before a text apart.
+    #[inline]
+    fn owner(&self) -> *const A {
+        self.at.cast::<A>().wrapping_sub(1)
+    }
+}
+
+impl<A: Allocator> Drop for Text<A> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.is_apart() {
+            free(self);
+        }
+    }
+}
+
+/// Frees the block of a text apart, which is dropped now and not used again.
+#[inline(never)]
+fn free<A: Allocator>(text: &mut Text<A>) {
+    let base = text.owner().cast_mut();
+    // SAFETY: the value owns the block and this is its drop, so the allocator is moved out once.
+    let alloc = unsafe { base.read() };
+    let (Some(layout), Some(base)) = (block::<A>(text.len), ptr::NonNull::new(base)) else {
+        unreachable!("blaze_own: a text apart without a block")
+    };
+    // SAFETY: `alloc` made the block with this layout.
+    unsafe { alloc.deallocate(base.cast(), layout) };
+}
+
+impl<A: Allocator + Clone> Clone for Text<A> {
+    #[inline]
+    fn clone(&self) -> Text<A> {
+        if self.is_apart() {
+            // SAFETY: the `A` lives before the text for as long as the value.
+            let alloc = unsafe { (*self.owner()).clone() };
+            return Text::new_in(self.as_str(), alloc);
+        }
+        Text { at: self.at, len: self.len, spare: self.spare, last: self.last, owns: PhantomData }
+    }
+}
+
+impl_str_traits!(A, B: Allocator, Text<A>, Text<B>);
+
+#[cfg(test)]
+mod tests {
+    use core::hash::BuildHasher;
+    use std::{format, hash::RandomState, string::String, vec::Vec};
+
+    use super::{INLINE, Text};
+    use crate::testing::{Counting, FailAt, TestHeap};
+
+    /// Texts around the border, of characters of one and of three bytes.
+    fn texts() -> Vec<String> {
+        (0..=INLINE + 10).flat_map(|n| [format!("{:x<n$}", ""), format!("{:x<n$}€", ""), format!("€{:x<n$}\0", "")]).collect()
+    }
+
+    #[test]
+    fn it_reads_compares_orders_and_hashes_as_its_str() {
+        let texts = texts();
+        let kept: Vec<Text<TestHeap>> = texts.iter().map(|text| Text::new_in(text, TestHeap)).collect();
+        let state = RandomState::new();
+        for (text, a) in texts.iter().zip(&kept) {
+            assert_eq!(a.as_str(), text);
+            assert_eq!((a.len(), a.is_empty()), (text.len(), text.is_empty()));
+            assert_eq!(state.hash_one(a), state.hash_one(text.as_str()));
+            assert_eq!(a.clone().as_str(), text);
+            for (other, b) in texts.iter().zip(&kept) {
+                assert_eq!(a == b, text == other);
+                assert_eq!(a.cmp(b), text.cmp(other));
+            }
+        }
+    }
+
+    #[test]
+    fn a_moved_text_reads_from_its_new_place() {
+        let mut held: Vec<Text<TestHeap>> = Vec::new();
+        for text in texts() {
+            held.push(Text::new_in(&text, TestHeap));
+        }
+        held.reverse();
+        let mut texts = texts();
+        texts.reverse();
+        assert!(held.iter().map(Text::as_str).eq(texts.iter().map(String::as_str)));
+    }
+
+    #[test]
+    fn only_a_long_text_allocates_and_it_frees_its_block() {
+        let heap = Counting::new(TestHeap);
+        for text in texts() {
+            let before = heap.allocations();
+            let kept = Text::new_in(&text, &heap);
+            let copy = kept.clone();
+            assert_eq!(heap.allocations() - before, if text.len() > INLINE { 2 } else { 0 });
+            drop(kept);
+            assert_eq!(copy.as_str(), text);
+        }
+        heap.assert_empty();
+    }
+
+    #[test]
+    fn a_refused_long_text_is_an_error() {
+        let heap = FailAt::at(TestHeap, 0);
+        assert!(Text::try_new_in("01234567890123456789012", &heap).is_ok(), "a short one asks for nothing");
+        assert!(Text::try_new_in("012345678901234567890123", &heap).is_err());
+    }
+}

@@ -28,7 +28,7 @@ const Wanted = union(enum) {
     demanded: @FieldType(Need, "demanded"),
     address: @FieldType(Need, "address"),
     bounds,
-    machine: struct { code: S, alignment: u32, frame: u32, signature: ty.FnShape },
+    machine: struct { code: S, alignment: u32, frame: u32, text: [2]u32, signature: ty.FnShape },
     table: @FieldType(Need, "table"),
     routine: @FieldType(Need, "routine"),
     static: @FieldType(Need, "static"),
@@ -257,7 +257,7 @@ pub const Kept = struct {
         const x = file.one(k.a, Written, row.rest) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
         const needs = try k.a.alloc(Need, x.needs.len);
         for (x.needs, needs) |from, *to| to.* = switch (from) {
-            .machine => |m| .{ .machine = .{ .code = .{ .code = m.code, .alignment = m.alignment, .frame = m.frame, .refs = &.{} }, .signature = m.signature } },
+            .machine => |m| .{ .machine = .{ .code = .{ .code = m.code, .alignment = m.alignment, .frame = m.frame, .text = m.text, .refs = &.{} }, .signature = m.signature } },
             .site => |s| .{ .site = .{ .site = s.site, .called = s.called } },
             .own_site => |s| blk: {
                 const nodes = try side.nodesOf(&k.reuse.facts, s.item);
@@ -313,7 +313,7 @@ pub const Kept = struct {
         for (x.record.needs, needs) |from, *to| to.* = switch (from) {
             .machine => |m| blk: {
                 if (m.code.refs.len != 0) return false;
-                break :blk .{ .machine = .{ .code = m.code.code, .alignment = m.code.alignment, .frame = m.code.frame, .signature = m.signature } };
+                break :blk .{ .machine = .{ .code = m.code.code, .alignment = m.code.alignment, .frame = m.code.frame, .text = m.code.text, .signature = m.signature } };
             },
             .site => |s| blk: {
                 if (s.site.crate < k.reuse.facts.crates) break :blk .{ .site = .{ .site = s.site, .called = s.called } };

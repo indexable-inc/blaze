@@ -38,7 +38,7 @@ pub const Known = struct {
     /// `a` has to outlive this, and every thread that asks can use it.
     pub fn open(a: A, io: Io, path: S) !Known {
         var out: Known = .{ .a = a, .io = io, .path = path };
-        const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20)) catch |err| return if (err == error.FileNotFound) out else err;
+        const bytes = try publication.read(io, Io.Dir.cwd(), path, a, .@"1") orelse return out;
         // Half written or damaged: as if there were none.
         if (bytes.len < 32 or (bytes.len - 32) % @sizeOf(Row) != 0 or !std.mem.eql(u8, bytes[0..32], &sum(bytes[32..]))) return out;
         const rows = (bytes.len - 32) / @sizeOf(Row);

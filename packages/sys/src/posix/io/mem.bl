@@ -260,6 +260,7 @@ pub(in crate::posix::io) mod on_macos {
     /// # Safety
     ///
     /// With [`MapFlags::FIXED`], nothing still uses any page being replaced.
+    #[blaze::limit(io, trusted = "the flags always name zero pages, never a file")]
     pub unsafe fn mmap_anonymous(
         hint: Option<NonNull<u8>>,
         len: usize,

@@ -79,6 +79,7 @@ pub const Options = struct {
     unit: u32 = 0,
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
+    overflowing: @import("../package/model.zig").Overflowing = .wrong,
     /// Unpacked from a registry's archive. A program can hold a package under test and the published copy of the same
     /// version, which a dev-dependency needs, and their types differ.
     published: bool = false,

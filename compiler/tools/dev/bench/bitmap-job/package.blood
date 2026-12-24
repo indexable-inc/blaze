@@ -1,0 +1,1 @@
+Package { name: "bitmap_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "bitmap" }] }

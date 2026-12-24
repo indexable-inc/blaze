@@ -193,6 +193,8 @@ fn bounds(a: A, scratch: A, ts: ty.Types, measure: ?Def, b: *const h.Body, t: *c
             if (t.expr_ty[@backingInt(expr.binary.lhs)] != t.expr_ty[@backingInt(expr.binary.rhs)]) continue;
             const rhs = b.exprs[r];
             if (rhs == .lit and rhs.lit == .int and !rhs.lit.int.negated and t.resolution[r] == .builtin) {
+                // One that wraps is another number.
+                if ((Domain.of(t.expr_ty[r]) orelse continue).fit(rhs.lit.int.value) == null) continue;
                 try list.append(a, .{ .op = op, .number = rhs.lit.int.value });
             } else if (rhs == .local and Domain.of(t.expr_ty[r]) != null and t.adjust_at[r] == t.adjust_at[r + 1]) {
                 for (b.params, 0..) |id, position| {

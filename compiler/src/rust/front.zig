@@ -722,6 +722,7 @@ pub const Plan = struct {
             .proc_macro_target = u.target.kind == .proc_macro,
             .harness = u.harness,
             .published = u.package.checksum != null,
+            .overflowing = if (u.package.checksum != null) .capped else u.package.overflowing,
         };
     }
 };

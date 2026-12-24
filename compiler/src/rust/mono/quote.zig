@@ -396,7 +396,7 @@ const Encoder = struct {
                     const operand = p.body.exprs[@backingInt(x.value)];
                     if (operand == .lit and operand.lit == .int and operand.lit.int.negated) {
                         const t = try p.queue.normalized(p.info.expr_ty[i], p.args);
-                        return w.print("(int -{d} {s})", .{ operand.lit.int.value, try names.of(p.queue, t) });
+                        return w.print("(int {d} {s})", .{ try written(p, t, operand.lit.int.value, true), try names.of(p.queue, t) });
                     }
                 }
                 try w.print("({s}", .{@tagName(x.op)});
@@ -483,10 +483,15 @@ const Encoder = struct {
         return false;
     }
 
+    /// The number that a written one stands for.
+    fn written(p: *Encoder, t: T, magnitude: u128, negated: bool) !i130 {
+        return (@import("../types/numbers.zig").integer(p.queue.ts, t) orelse return error.InvalidLiteralType).wrapped(magnitude, negated);
+    }
+
     fn literal(p: *Encoder, lit: h.Lit, t: T) anyerror!void {
         const w = p.w;
         switch (lit) {
-            .int => |x| try w.print("(int {d} {s})", .{ x.value, try names.of(p.queue, t) }),
+            .int => |x| try w.print("(int {d} {s})", .{ try written(p, t, x.value, false), try names.of(p.queue, t) }),
             .byte => |x| try w.print("(int {d} u8)", .{x}),
             .bool => |x| try w.print("(bool {})", .{x}),
             .char => |x| try w.print("(char {d})", .{x}),

@@ -4,8 +4,8 @@ import BlazeIr.Meaning
 /-!
 # The compiler's table of rewrites, read from its source
 
-`compiler/src/ir/opt/rules.zig`, and `vector_rules.zig` beside it for vectors, are the only places where a rule is
-written. This file reads their lines.
+`compiler/src/learned/words.rules`, and `vectors.rules` beside it for vectors, are the only places where a rule is
+written. This file reads their lines, as `compiler/src/ir/opt/rule_text.zig` does.
 A name or a shape that `Meaning.lean` does not have is an error.
 -/
 
@@ -16,7 +16,6 @@ namespace BlazeIr
 deriving instance ToExpr for Op
 deriving instance ToExpr for Leaf
 deriving instance ToExpr for Term
-deriving instance ToExpr for Guard
 deriving instance ToExpr for Rule
 
 def Op.named : String → Option Op
@@ -36,34 +35,19 @@ def Op.named : String → Option Op
 def Leaf.named : String → Option Leaf
   | "x" => some .x | "y" => some .y | "z" => some .z | "f" => some .f | "m" => some .m
   | "A" => some .A | "B" => some .B | "C" => some .C
-  | "0" => some .zero | "1" => some .one | "ones" => some .ones | "sign" => some .sign | "smax" => some .smax
-  | "0xff" => some .low8 | "0xffff" => some .low16 | "0xffffffff" => some .low32
-  | "log2A" => some .log2A | "A-1" => some .«A-1» | "A+1" => some .«A+1» | "A+B" => some .«A+B»
-  | "A-B" => some .«A-B» | "~A" => some .«~A» | "A&B" => some .«A&B» | "A|B" => some .«A|B»
-  | "ones>>A" => some .«ones>>A» | "ones<<A" => some .«ones<<A» | "B<<A" => some .«B<<A»
-  | "A*B+C" => some .«A*B+C» | "A+C" => some .«A+C»
-  | "A%W" => some .«A%W» | "W-1" => some .«W-1»
-  | _ => none
+  | "ones" => some .ones | "sign" => some .sign | "smax" => some .smax | "log2A" => some .log2A | "W" => some .width
+  | "A%W" => some .«A%W» | "A+B" => some .«A+B» | "W-1" => some .«W-1»
+  | word => .number <$> if word.startsWith "0x" then (word.drop 2).toString.toList.foldlM (fun n c => (16 * n + ·) <$> digit c) 0 else word.toNat?
+where digit (c : Char) : Option Nat :=
+  if c.isDigit then some (c.toNat - 48) else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 87) else none
 
-def Guard.named : String → Option Guard
-  | "always" => some .always | "pow2(A)" => some .«pow2(A)» | "A+1<W" => some .«A+1<W»
-  | "A+B<W" => some .«A+B<W» | "A,B<W<=A+B" => some .«A,B<W<=A+B» | "A+B=W" => some .«A+B=W»
-  | "A=W-1" => some .«A=W-1» | "A<W" => some .«A<W» | "A<=B<W" => some .«A<=B<W»
-  | "A<B" => some .«A<B» | "A<=B" => some .«A<=B» | "B<=A" => some .«B<=A» | "A!=0" => some .«A!=0»
-  | "A*B+C<2^(W/2)" => some .«A*B+C<2^(W/2)» | "A+C<2^(W/2)" => some .«A+C<2^(W/2)»
-  | "A%W=0" => some .«A%W=0» | "A%W!=0" => some .«A%W!=0» | "A&B=A" => some .«A&B=A»
-  | "B<W,A>>B=ones>>B" => some .«B<W,A>>B=ones>>B»
-  | "B<W,A<<B=ones<<B" => some .«B<W,A<<B=ones<<B»
-  | "A<W,B<=ones>>A" => some .«A<W,B<=ones>>A»
-  | _ => none
-
-/-- One term from the front of the words of a side, and the rest. `other` reads what is no name of a table. -/
-partial def Term.read (other : String → Option Leaf) : List String → Except String (Term × List String)
+/-- One term from the front of the words of a side, and the rest. -/
+partial def Term.read : List String → Except String (Term × List String)
   | "(" :: head :: rest => do
     let mut args := #[]
     let mut rest := rest
     while rest.head?.any (· != ")") do
-      let (arg, after) ← Term.read other rest
+      let (arg, after) ← Term.read rest
       args := args.push arg
       rest := after
     let term : Term ← match head, args with
@@ -82,44 +66,54 @@ partial def Term.read (other : String → Option Leaf) : List String → Except 
     match rest with
     | ")" :: after => pure (term, after)
     | _ => throw "a `)` is missing"
-  | word :: rest => match Leaf.named word <|> other word with
+  | word :: rest => match Leaf.named word with
     | some l => pure (.leaf l, rest)
     | none => throw s!"`{word}` has no meaning in Meaning.lean"
   | [] => throw "a term is missing"
 
-def Term.parse (text : String) (other : String → Option Leaf := fun _ => none) : Except String Term := do
+def Term.parse (text : String) : Except String Term := do
   let words := ((text.replace "(" "( ").replace ")" " )").splitOn " "
-  match ← Term.read other (words.filter (· ≠ "")) with
+  match ← Term.read (words.filter (· ≠ "")) with
   | (term, []) => pure term
   | (_, rest) => throw s!"`{" ".intercalate rest}` is left over"
 
-/-- A line as it stands in the source, and what it says. -/
+/-- What stands behind the key of a line, and what it says. `proof` is the theorem that a line below it names. -/
 structure Line where
   text : String
   rule : Rule
+  proof : Option String := none
 
-/-- `.{ "left", "right" },` or with a guard, as a string in the table and as an enum literal in the tests. -/
-def Line.parse (line : String) : Except String Line := do
-  let bad := throw s!"not a rule: {line}"
-  let (lhs, rhs, guard) ← match line.splitOn "\"" with
-    | [_, l, _, r, ""] => pure (l, r, "always")
-    | [_, l, _, r, " },"] => pure (l, r, "always")
-    | [_, l, _, r, ", .always },"] => pure (l, r, "always")
-    | [_, l, _, r, _, g, " },"] => pure (l, r, g)
+/-- `LEFT => RIGHT`, with ` if CONDITION` behind it where it does not always hold. -/
+def Line.parse (text : String) : Except String Line := do
+  let bad {α : Type} : Except String α := throw s!"not a rule: {text}"
+  let [lhs, rest] := text.splitOn " => " | bad
+  let (rhs, condition) ← match rest.splitOn " if " with
+    | [rhs] => pure (rhs, none)
+    | [rhs, condition] => pure (rhs, some (← Term.parse condition))
     | _ => bad
-  match Guard.named guard with
-  | none => throw s!"the guard `{guard}` has no meaning in Meaning.lean"
-  | some guard => pure ⟨line, ⟨← Term.parse lhs, ← Term.parse rhs, guard⟩⟩
+  pure { text, rule := ⟨← Term.parse lhs, ← Term.parse rhs, condition⟩ }
 
-/-- The lines of rules between the line that starts with `start` and the one that starts with `stop`. -/
-def linesBetween (text start stop : String) : Except String (List Line) := do
-  let lines := (text.splitOn "\n").map (·.trimAscii.toString)
-  let body := ((lines.dropWhile (!·.startsWith start)).drop 1).takeWhile (!·.startsWith stop)
-  let body := body.filter fun l => l ≠ "" && !l.startsWith "//" && l != "inline for (.{"
-  if body.isEmpty then throw s!"no rules after `{start}`"
-  body.mapM fun l => match Line.parse l with
-    | .ok r => .ok r
-    | .error e => .error s!"{l}\n  {e}"
+/-- The lines of a file with this key. `#` starts a remark, and what is known about a rule stands below it, two spaces in. -/
+def linesOf (file key : String) : Except String (List Line) := do
+  let mut found := #[]
+  let mut mine := false
+  for line in file.splitOn "\n" do
+    if line == "" || line.startsWith "#" then continue
+    if line.startsWith "  " then
+      match (line.drop 2).toString.splitOn " " with
+      | ["proof", name] => if mine then found := found.modify (found.size - 1) ({ · with proof := some name })
+      | "saves" :: _ :: _ | ["seen", "all"] => pure ()
+      | _ => throw s!"not known below a rule: {line}"
+      continue
+    let first :: rest := line.splitOn " " | throw s!"a line has a key and a rule: {line}"
+    unless ["rule", "inverse", "wrong"].contains first do throw s!"`{first}` is no key: {line}"
+    mine := first == key
+    if mine then
+      match Line.parse (" ".intercalate rest) with
+      | .ok r => found := found.push r
+      | .error e => throw s!"{line}\n  {e}"
+  if found.isEmpty then throw s!"no line starts with `{key}`"
+  return found.toList
 
 /-- The file at `path` from the root of the repository, which is the first folder above `here` that has it. -/
 partial def source (here : System.FilePath) (path : String) : IO String := do

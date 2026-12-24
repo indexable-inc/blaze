@@ -194,6 +194,9 @@ pub fn idivReg64(b: Buf, a: Allocator, r: Reg) !void {
 pub fn callReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, false, 0xff, 2, r);
 }
+pub fn jmpReg64(b: Buf, a: Allocator, r: Reg) !void {
+    try rr(b, a, false, 0xff, 4, r);
+}
 pub fn jmpRel8(b: Buf, a: Allocator, rel: i8) !void {
     try b.appendSlice(a, &.{0xeb});
     try imm(b, a, rel);

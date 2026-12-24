@@ -301,7 +301,8 @@ pub const Natives = struct {
         const machine = try queue.a.create(ssa.Machine);
         const signature: @import("../types/ty.zig").FnShape = .{ .term = try queue.ts.list(&.{.of(.ty, .unit)}) };
         machine.* = .{ .code = &.{}, .alignment = page, .refs = &.{}, .frame = 0 };
-        const id = queue.ids.get(try assembly.register(queue, machine, signature, 1)).?.id;
+        const key = try assembly.register(queue, machine, signature, 1);
+        const id = queue.ids.get(key).?.id;
         // Data names the code by an import that the code defines.
         link.anchor = try module.internExternSym(queue.a, "\x01archives");
         try module.definitions.append(queue.a, .{ .sym = link.anchor, .at = .{ .code = .{ .function = id, .offset = 0 } } });

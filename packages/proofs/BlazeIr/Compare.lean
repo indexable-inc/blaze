@@ -58,29 +58,25 @@ def Term.map (leaf : Leaf → Leaf) (node : Term → Term) : Term → Term
   | .not a => node (.not (a.map leaf node))
 
 def Rule.map (leaf : Leaf → Leaf) (node : Term → Term) (r : Rule) : Rule :=
-  { r with lhs := r.lhs.map leaf node, rhs := r.rhs.map leaf node }
+  ⟨r.lhs.map leaf node, r.rhs.map leaf node, r.condition.map (·.map leaf node)⟩
 
 /-- What somebody could write in the rest of `Meaning.lean` by mistake, as a change of the rule. A name that no rule
 uses is left out: no value could show the mistake. -/
 def wrongRules : List (String × (Rule → Rule)) :=
-  let leaves : List Leaf := [.one, .ones, .sign, .smax, .low8, .low16, .low32, .log2A, .«A-1», .«A+1», .«A+B», .«A-B»,
-    .«~A», .«A&B», .«A|B», .«ones>>A», .«ones<<A», .«B<<A», .«A*B+C», .«A+C», .«A%W», .«W-1»]
-  let guards : List Guard := [.«pow2(A)», .«A+1<W», .«A+B<W», .«A,B<W<=A+B», .«A+B=W», .«A=W-1», .«A<W», .«A<=B<W»,
-    .«A<B», .«A<=B», .«B<=A», .«A!=0», .«A*B+C<2^(W/2)», .«A+C<2^(W/2)», .«A%W=0», .«A%W!=0», .«A&B=A»,
-    .«B<W,A>>B=ones>>B», .«B<W,A<<B=ones<<B», .«A<W,B<=ones>>A»]
+  let leaves : List Leaf := [.ones, .sign, .smax, .log2A, .width, .«A%W», .«A+B», .«W-1»]
   let node (f : Term → Term) := Rule.map id f
   List.filter (fun (_, f) => (table ++ vectorTable ++ inverses).any fun r => f r != r) <|
-  leaves.map (fun l => (s!"{repr l} is zero", Rule.map (fun k => if k = l then .zero else k) id))
-  ++ guards.map (fun g => (s!"{repr g} always holds", fun r => if r.guard = g then { r with guard := .always } else r))
-  ++ [("select takes the other value", node fun | .select c a b => .select c b a | t => t),
+  leaves.map (fun l => (s!"{repr l} is zero", Rule.map (fun k => if k = l then .number 0 else k) id))
+  ++ [("every condition holds", fun (r : Rule) => { r with condition := none })] ++ (
+  [("select takes the other value", node fun | .select c a b => .select c b a | t => t),
     ("gep has no scale", node fun | .gep p i _ => .op .add p i | t => t),
     ("address has no displacement", node fun | .address p _ => p | t => t),
     ("not changes nothing", node fun | .not a => a | t => t),
-    ("a load of n bits reads one more", node fun | .low n a => .low (n + 1) a | t => t)]
+    ("a load of n bits reads one more", node fun | .low n a => .low (n + 1) a | t => t)] : List (String × (Rule → Rule)))
 
-/-- What the compiler gave for one rule and one choice of values: `none` where the guard refuses them. -/
+/-- What the compiler gave for one rule and one choice of values: `none` where the condition refuses them. -/
 def Rule.sample (r : Rule) (e : Env w) : Option (Option (BitVec w) × Option (BitVec w)) :=
-  if r.guard.holds e then some (r.lhs.eval e, r.rhs.eval e) else none
+  if r.applies e then some (r.lhs.eval e, r.rhs.eval e) else none
 
 structure State where
   commutative : List String := []
@@ -133,7 +129,7 @@ def State.take (s : State) (line : String) : Except String State := do
     let line ← Line.parse (" ".intercalate rest)
     pure { s with rule := some (w, line), rules := (w, line.rule) :: s.rules }
   | x :: y :: z :: a :: b :: c :: result =>
-    let some (w, { text, rule }) := s.rule | throw "values without a rule"
+    let some (w, { text, rule, .. }) := s.rule | throw "values without a rule"
     let v (t : String) : Except String (BitVec w) := do pure (BitVec.ofNat w (← hex t))
     let e : Env w := ⟨← v x, ← v y, ← v z, ← v a, ← v b, ← v c⟩
     let r ← match result with

@@ -19,7 +19,7 @@ All three, measured in turns on one machine, and shown again for every release:
 | | |
 |---|---|
 | One fact store, with a reason for each fact | there: `facts.zig`, `flow.zig` |
-| Scalar rules are data, each proved for all values | there: `rules.zig`, `vector_rules.zig`, proofs in `packages/proofs` |
+| Scalar rules are data, each proved for all values | there: `src/learned/*.rules`, proofs in `packages/proofs` |
 | Control flow is data flow: `Option`, `match` and drop flags dissolve | there: `thread.zig`, `joins.zig` |
 | The front end hands over a loop with its body in it | there for `yields`: [loops](/compiler/design/loops.md) |
 | **One loop form** | **no.** `autovec`, `periodic`, `reductions`, `scev`, `byte_search`, `checked`, `loop_egraph` and `fusion` each match loops of their own shape, more than 6,000 lines |
@@ -93,7 +93,8 @@ Registers, the order of instructions and the way a function is called are one qu
 
 A build has milliseconds. A search has all night. So the search runs apart, and the build looks up what it found.
 
-- Kept as text beside the compiler: a pattern, what replaces it, the name of its proof, and the cycles it saved. Review is a diff.
+- Kept as text beside the compiler (`src/learned/*.rules`): a pattern, what replaces it, when it holds, and below it what it saved, in which
+  programs, and the name of its proof where Lean needs one. Zig and Lean read the same lines. Review is a diff.
 - A choice for a hot function (a schedule, an order, what to inline) is kept the same way, with the shape it is for. A choice can only be
   slow and never wrong, so it needs a measurement and no proof.
 - Half of the programs are never used to find anything. They say whether it was learned or only memorized.

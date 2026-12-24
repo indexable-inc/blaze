@@ -22,6 +22,40 @@ const start_fixture = mono.start_fixture;
 
 const reduced = mono.reduced;
 
+test "rust.mono only statics evaluated for each other count against their limit" {
+    const header = reduced[0..std.mem.find(u8, reduced, "pub const fn identity").?];
+    const Case = struct {
+        /// Of functions, each of which calls the next. The last one reads the first static.
+        calls: u32,
+        /// Of statics and constants in turn, each of which has the value of the next.
+        values: u32,
+        wrong: ?anyerror = null,
+    };
+    const limit = @import("../nesting.zig").limit / 8;
+    for ([_]Case{
+        .{ .calls = 2 * limit, .values = 1 },
+        .{ .calls = 1, .values = limit },
+        .{ .calls = 2 * limit, .values = limit },
+        .{ .calls = 1, .values = limit + 1, .wrong = error.ConstantDepth },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var source: std.Io.Writer.Allocating = .init(arena.allocator());
+        const w = &source.writer;
+        try w.print("{s}\n#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{{f0()}}\n", .{header});
+        for (0..case.calls) |i| try w.print("fn f{d}()->i32{{f{d}()}}\n", .{ i, i + 1 });
+        try w.print("fn f{d}()->i32{{V0}}\n", .{case.calls});
+        for (0..case.values) |i| {
+            try w.print("{s} V{d}:i32=", .{ if (i % 2 == 0) "static" else "const", i });
+            if (i + 1 == case.values) try w.writeAll("7;\n") else try w.print("V{d};\n", .{i + 1});
+        }
+        var out: Product = .{};
+        errdefer std.debug.print("{any}: {?s}\n", .{ case, out.fault });
+        const made = single(arena.allocator(), source.written(), null, &out);
+        if (case.wrong) |wrong| try std.testing.expectError(wrong, made) else try made;
+    }
+}
+
 test "rust.mono reachable function items share dense ids and ignore dead bodies" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -1846,6 +1846,18 @@ test "rust.flow an auto trait rests on an impl of another trait that no lifetime
     });
 }
 
+test "rust.flow an auto trait that an item declares still pays what the impl of the item asks" {
+    const items = " fn need<T:Sy>(_t:T){} auto trait Sy{} trait Param{type State:Sy;} struct Q<D>(D); struct St<D>(D); impl<D:Sy+'static> Param for Q<D>{type State=St<D>;} struct Sys<P:Param>{s:P::State,n:u8} struct Shared{s:Sys<Q<&'static u8>>}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:Shared) {need(x)}" ++ items, 0 },
+        .{ "fn f(x:Shared) {need(move ||{&x;})}" ++ items, 0 },
+        .{ "fn f(x:Sys<Q<&'static u8>>,y:&u8) {need((x,y))}" ++ items, 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a>(x:Sys<Q<&'a u8>>) {need(x)}" ++ items, 1 },
+    });
+}
+
 test "rust.flow a closure's call lifetime is owed to the body around it through what outlives it" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<W:Fn(i32)>(w:W) {sc(|s|sp(s,||w(1)))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 0 },
@@ -2259,6 +2271,28 @@ test "rust.flow a guard in a closure relies on a pointer that the closure did no
         .{ "fn f(o:&mut [i32],l:i32)->i32 {let g=|i:usize|match o[i] {0=>1,c if c<l=>2,_=>3}; 1}", 0 },
         .{ "fn f(mut o:[i32;2],l:i32)->i32 {let g=|i:usize|match o[1] {0=>1,_ if {o[1]=2; true}=>2,_=>3}; 1}", 510 },
         .{ "fn f(o:&mut [i32;2],l:i32)->i32 {let g=|i:usize|match o[1] {0=>1,_ if {o[1]=2; true}=>2,_=>3}; 1}", 510 },
+        // Through more than one pointer, of which the closure captured only what the last one points at.
+        .{ "fn f(o:&&V,l:i32)->i32 {let g=||match o.a {Cmd::Go{to} if to<l=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 0 },
+        .{ "fn f(o:&&&V,l:i32)->i32 {let g=||match o.a {Cmd::Go{to} if to<l=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 0 },
+        .{ "fn f(o:&mut &mut V,l:i32)->i32 {let g=||match o.a {Cmd::Go{to} if to<l=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 0 },
+        .{ "fn f(o:&(&V,u8),l:i32)->i32 {let g=||match o.0.a {Cmd::Go{to} if to<l=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 0 },
+        .{ "fn f(o:&mut &mut V,l:i32)->i32 {let mut g=||match o.a {Cmd::Go{to} if {o.a=Cmd::Stop; true}=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 506 },
+        .{ "fn f<'a>(o:&mut &'a V,n:&'a V)->i32 {let mut g=||match o.a {Cmd::Go{to} if {*o=n; true}=>2,_=>3}; g()} struct V{a:Cmd,b:Cmd} enum Cmd{Go{to:i32},Stop}", 510 },
+    });
+}
+
+test "rust.flow a closure captures what the call behind `*` or an index is on, also when `_` drops the result" {
+    const items = " #[lang=\"index\"] trait Ix{type Output; fn index(&self,i:usize)->&Self::Output;} struct P<T>(T); impl<T> Deref for P<T>{type Target=T; fn deref(&self)->&T{&self.0}} impl<T> Ix for P<T>{type Output=T; fn index(&self,i:usize)->&T{&self.0}} fn eat<T>(_:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(n:P<u32>) {let g=move ||{let _=*n;}; g()}" ++ items, 0 },
+        .{ "fn f(n:&P<(u32,u32)>) {let g=||{let _=n.0;}; g()}" ++ items, 0 },
+        .{ "fn f(n:P<u32>) {let g=||match *n {_=>{}}; g()}" ++ items, 0 },
+        .{ "fn f(n:P<u32>) {let g=||{let _=*n;}; eat(n); g()}" ++ items, 505 },
+        .{ "fn f(n:P<u32>) {let g=move ||{let _=*n;}; eat(n); g()}" ++ items, 382 },
+        .{ "fn f(n:&[i32]) {let g=||{let _=n[0];}; g()}" ++ items, 0 },
+        .{ "fn f(mut n:[i32;2]) {let g=||{let _=n[1];}; n[0]=1; g()}" ++ items, 506 },
+        // The language's own `*` reads nothing.
+        .{ "fn f(n:&u32) {let g=||{let _=*n;}; g()}" ++ items, 0 },
     });
 }
 

@@ -18,6 +18,8 @@ pub const CompiledModule = struct {
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
     /// One for each function, or none at all. The caller keeps them.
     names: []const []const u8 = &.{},
+    /// The libraries of Linux that the image loads besides the C library's and those of `libraries`. The caller keeps them.
+    needed: []const common.Needed = &.{},
     /// What the image loads besides what its imports name: paths for macOS, and for Linux files of
     /// `fast/system_libraries.zig`, of which it names those that it uses. The caller keeps them.
     libraries: []const []const u8 = &.{},

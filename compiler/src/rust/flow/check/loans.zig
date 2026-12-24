@@ -672,7 +672,8 @@ fn Analysis(comptime Q: type) type {
                     try s.edge(v.resume_at);
                     if (v.on_drop) |to| try s.edge(to);
                 },
-                .tail_call => s.refuse(error.GapSuspendedLoan),
+                // Every local ended before: what an argument borrows from one is used after its end.
+                .tail_call => |v| try s.call(v.callee, s.b.operands[v.args.start..][0..v.args.len]),
             }
         }
         fn finish(s: *S, p: g.Place) !*Event {

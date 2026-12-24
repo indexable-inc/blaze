@@ -22,7 +22,7 @@ def Term.uses (l : Leaf) : Term → Bool
   | .low _ a | .not a => a.uses l
 
 def Rule.refutes (r : Rule) (e : Env w) : Bool :=
-  decide (r.guard.holds e) && match r.lhs.eval e with
+  decide (r.applies e) && match r.lhs.eval e with
     | none => false
     | some v => r.rhs.eval e != some v
 
@@ -71,10 +71,10 @@ with sums and comparisons, and the facts about two constants are computed. -/
 macro "rule_64" : tactic => `(tactic| (
   intro e g v h
   obtain ⟨x, y, z, A, B, C⟩ := e
-  have g := Guard.says_of_holds word_64 g
-  simp only [Guard.says] at g
+  simp only [Rule.applies] at g
   try simp only [Term.eval, Leaf.eval, Op.eval, flag, shl_count, lsr_count, asr_count, bind, pure, Option.bind_some,
     Option.getD_some, ne_eq, flag_and, flag_holds word_64, Decidable.not_not] at g
+  try simp only [pow2_said, next_said word_64, last_said word_64, sum_said word_64, high_kept, low_kept, below_said] at g
   simp only [Term.eval, Leaf.eval, Op.eval, field, flag, shl_count, lsr_count, asr_count, bind, pure, Option.bind_some,
     Option.bind_eq_some_iff, Option.ite_none_left_eq_some, Option.ite_none_right_eq_some, Option.some.injEq] at h ⊢
   try simp only [and_assoc, exists_and_left, exists_eq_left'] at h
@@ -90,10 +90,10 @@ macro "rule_64" : tactic => `(tactic| (
 
 /-! ### The commands -/
 
-private def lines (path start stop : String) : CommandElabM (List Line) := do
+private def lines (path key : String) : CommandElabM (List Line) := do
   let file := System.FilePath.mk (← getFileName)
   let here ← IO.FS.realPath (file.parent.getD ".")
-  match linesBetween (← source here path) start stop with
+  match linesOf (← source here path) key with
   | .ok found => return found
   | .error e => throwError "{path}: {e}"
 
@@ -109,15 +109,17 @@ def failure (command : Syntax) : CommandElabM (Option MessageData) := do
 private def after (name : Ident) (part : String) := mkIdent (name.getId.appendAfter part)
 def quoted (r : Rule) := liftTermElabM (PrettyPrinter.delab (toExpr r))
 
-/-- `prove_rules NAME PATH START STOP`: `def NAME`, the lines of the file between the two that start so, and
-`theorem NAME_holds`. -/
-elab "prove_rules" table:ident path:str start:str stop:str : command => do
-  let found ← lines path.getString start.getString stop.getString
+/-- `prove_rules NAME PATH KEY`: `def NAME`, the lines of the file that start with the key, and `theorem NAME_holds`. -/
+elab "prove_rules" table:ident path:str key:str : command => do
+  let found ← lines path.getString key.getString
   let mut holds ← `(fun _ h => nomatch h)
   let mut bad := false
   for (line, i) in found.zipIdx.reverse do
     let name := after table s!"_{i}"
-    let some error ← failure (← `(command| theorem $name : ∀ w, Word w → Rule.Holds $(← quoted line.rule) w := by rule))
+    let proof ← match line.proof with
+      | some named => `($(mkIdent (`BlazeIr ++ named.toName)))
+      | none => `(by rule)
+    let some error ← failure (← `(command| theorem $name : ∀ w, Word w → Rule.Holds $(← quoted line.rule) w := $proof))
       | holds ← `(List.forall_mem_cons.2 ⟨$name, $holds⟩)
         continue
     bad := true
@@ -130,9 +132,9 @@ elab "prove_rules" table:ident path:str start:str stop:str : command => do
   elabCommand (← `(command| theorem $(after table "_holds") : ∀ r ∈ $table, ∀ w, Word w → r.Holds w := $holds))
   logInfo m!"{found.length} rules hold for all values at {widths} bits"
 
-/-- `refuse_rules NAME PATH START STOP`: `def NAME` as above, and `theorem NAME_refused`, that each is wrong. -/
-elab "refuse_rules" planted:ident path:str start:str stop:str : command => do
-  let found ← lines path.getString start.getString stop.getString
+/-- `refuse_rules NAME PATH KEY`: `def NAME` as above, and `theorem NAME_refused`, that each is wrong. -/
+elab "refuse_rules" planted:ident path:str key:str : command => do
+  let found ← lines path.getString key.getString
   let mut refused ← `(fun _ h => nomatch h)
   let mut shown := []
   let mut bad := false

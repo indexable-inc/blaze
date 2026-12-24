@@ -9,6 +9,9 @@ const IdMap = @import("../../map.zig").Map;
 const fold = @import("../../types/fold.zig");
 const Def = @import("../../ids.zig").Def;
 const unions = @import("../unions.zig");
+const numbers = @import("../../types/numbers.zig");
+const integers = numbers.span;
+const integer = numbers.integer;
 const A = std.mem.Allocator;
 const Error = A.Error || error{
     PatternDepth,
@@ -17,10 +20,7 @@ const Error = A.Error || error{
     PatternProduct,
 };
 
-pub const Span = struct {
-    lo: i130,
-    end: i130,
-};
+pub const Span = numbers.Span;
 const Piece = struct {
     span: Span,
     arm: usize,
@@ -33,14 +33,13 @@ const whole: Span = .{ .lo = 0, .end = 1 };
 fn domain(ts: ty.Types, t: ty.Ty) ?Span {
     if (t == ty.Term.unit) return whole;
     const k = ts.get(t);
-    if (k == .arbitrary_int) return integers(k.arbitrary_int.value.bits, k.arbitrary_int.value.signed);
-    if (k != .prim) return null;
+    if (k != .prim) return if (integer(ts, t)) |n| integers(n.bits, n.signed) else null;
     return switch (k.prim) {
         .bool => .{ .lo = 0, .end = 2 },
         .char => .{ .lo = 0, .end = 0x110000 - 0x800 },
         .never => .{ .lo = 0, .end = 0 },
-        .u8, .u16, .u32, .u64, .u128 => integers(width(k.prim), false),
-        .i8, .i16, .i32, .i64, .i128 => integers(width(k.prim), true),
+        .u8, .u16, .u32, .u64, .u128 => integers(numbers.width(k.prim), false),
+        .i8, .i16, .i32, .i64, .i128 => integers(numbers.width(k.prim), true),
         .usize => .{ .lo = 0, .end = (1 << 64) + 1 },
         .isize => .{ .lo = -(1 << 63) - 1, .end = (1 << 63) + 1 },
         .str, .f16, .f32, .f64, .f128 => null,
@@ -49,22 +48,6 @@ fn domain(ts: ty.Types, t: ty.Ty) ?Span {
 
 pub fn listed(ts: ty.Types, t: ty.Ty) bool {
     return domain(ts, t) != null;
-}
-
-pub fn width(p: ty.Prim) u8 {
-    return switch (p) {
-        .u8, .i8 => 8,
-        .u16, .i16 => 16,
-        .u32, .i32 => 32,
-        .u64, .i64, .usize, .isize => 64,
-        .u128, .i128 => 128,
-        .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => 0,
-    };
-}
-
-fn integers(bits: u8, signed: bool) Span {
-    const n = @as(i130, 1) << @intCast(bits);
-    return if (signed) .{ .lo = -@divExact(n, 2), .end = @divExact(n, 2) } else .{ .lo = 0, .end = n };
 }
 
 /// Values of the constants that patterns name. A constant counts as matching nothing until its value
@@ -189,15 +172,8 @@ pub fn position(ts: ty.Types, v: ty.Term) i130 {
     const n = ts.get(v).ct_int;
     const raw = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
     const k = ts.get(n.ty);
-    const bits, const signed = if (k == .arbitrary_int) .{ k.arbitrary_int.value.bits, k.arbitrary_int.value.signed } else switch (k.prim) {
-        .char => return scalar(@intCast(raw)),
-        .i8, .i16, .i32, .i64, .i128, .isize => .{ width(k.prim), true },
-        else => return raw,
-    };
-    if (!signed) return raw;
-    const low = raw & (@as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
-    const span = integers(bits, true);
-    return if (low < span.end) low else @as(i130, low) + 2 * span.lo;
+    if (k == .prim and k.prim == .char) return scalar(@intCast(raw));
+    return (integer(ts, n.ty) orelse return raw).wrapped(raw, false);
 }
 
 fn scalar(x: u21) i130 {
@@ -253,7 +229,8 @@ pub const Matrix = struct {
             .byte => |l| l,
             .float, .str, .byte_str, .c_str => return null,
         };
-        return if (negative) -v else v;
+        const written = if (negative) -v else v;
+        return if (x.lit == .int and !m.bounds.has(written)) m.bounds.wrap(written) else written;
     }
 
     fn emit(m: *Matrix, arm: usize, span: Span) Error!void {
