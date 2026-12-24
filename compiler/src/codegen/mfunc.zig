@@ -57,6 +57,8 @@ pub const Shift = packed struct(u8) {
 
 pub const Float = packed struct(u20) {
     pub const Input = packed struct(u6) {
+        /// Zero uses the regular scratch register. Otherwise the first read fills
+        /// this register and subsequent reads use the copy already there.
         reg: u5 = 0,
         ready: bool = false,
     };

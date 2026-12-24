@@ -133,6 +133,7 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
 /// Inputs retain their ordinary homes. A read can also put the value in a spare
 /// floating register for the rest of a run of consecutive arithmetic instructions.
 fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u32) void {
+    if (end - first < 2) return;
     var used: u32 = 0;
     for (a.locs[first..end]) |loc| {
         if (loc.tag == .reg and loc.val >= fp_base) used |= @as(u32, 1) << @intCast(loc.val - fp_base);
@@ -180,6 +181,7 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u
                 taken |= @as(u32, 1) << reg;
             }
         }
+        std.debug.assert(slots[0].reg == 0 or slots[0].reg != slots[1].reg or m.rows.items(.lhs)[i] == m.rows.items(.rhs)[i]);
         m.rows.items(.fp)[i].left = slots[0];
         m.rows.items(.fp)[i].right = slots[1];
     }
