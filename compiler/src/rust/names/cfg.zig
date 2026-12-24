@@ -180,7 +180,7 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const Error = error{
+pub const Error = error{
     InvalidCfg,
     CfgRecursionLimit,
     EscapedCfgLiteralTooLong,
