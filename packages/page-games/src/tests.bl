@@ -69,6 +69,74 @@ fn other_snakes_keep_moving_while_the_camera_waits_for_restart() {
 }
 
 #[test]
+fn plop_warms_up_once_and_redrawing_the_same_instant_does_not_move_the_pile() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    let mut again = std::string::String::new();
+    let aspect = 342.0/405.0;
+    draw(mut games,&mut image,0,2.0,aspect,true).unwrap();
+    let game = &games.balls[1];
+    assert!((games.games[1][0].t-14.4).abs() < 1e-9);
+    // The first release is step 22, then one every 54 steps. The last
+    // release at step 886 leaves fourteen ticks of growth at first paint.
+    assert!((game.wait-(0.5-14.0*0.016)).abs() < 1e-9);
+    assert!((drop::r_scaled(game.next,game.wait)/drop::R[game.next%9]-0.448).abs() < 1e-9);
+    draw(mut games,&mut again,0,2.0,aspect,true).unwrap();
+    assert!(image == again);
+}
+
+#[test]
+fn plop_only_warns_when_a_settled_ball_stays_above_the_rim() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    draw(mut games,&mut image,0,0.0,1.5,false).unwrap();
+    games.balls[0].add(0.0,-5.7,0,0.0);
+    draw(mut games,&mut image,0,0.016,1.5,false).unwrap();
+    assert_eq!(games.balls[0].high,0.0);
+    games.balls[0].all[0].age = 1.21;
+    games.balls[0].high = 0.18;
+    image.clear();
+    draw(mut games,&mut image,0,0.032,1.5,false).unwrap();
+    assert!(!image.contains("stroke-dasharray"));
+    image.clear();
+    draw(mut games,&mut image,0,0.048,1.5,false).unwrap();
+    assert!(image.contains("stroke-dasharray"));
+    games.balls[0].high = 1.59;
+    draw(mut games,&mut image,0,0.064,1.5,false).unwrap();
+    assert!(games.games[0][0].over > 0.0);
+}
+
+#[test]
+fn plop_separates_almost_coincident_centers_along_a_unit_normal() {
+    let mut b = drop::Balls::default();
+    let mut turn = Turn::default();
+    b.add(0.0,0.0,0,0.0);
+    b.add(0.0001,0.0,1,0.0);
+    b.settle(mut turn,0.0);
+    let distance = b.all[1].x-b.all[0].x;
+    // Each of three constraint passes closes 80 percent of the overlap.
+    assert!((distance-(0.96-(0.96-0.0001)*0.008)).abs() < 1e-9);
+}
+
+#[test]
+fn plop_opposing_keys_hold_the_aim_and_blinks_follow_display_time() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    draw(mut games,&mut image,0,1.0,1.5,false).unwrap();
+    key(mut games,0,1,true);
+    key(mut games,0,2,true);
+    pointer(mut games,0,0,0.9,0.5);
+    games.balls[0].add(0.0,0.0,0,0.0);
+    image.clear();
+    draw(mut games,&mut image,0,1.016,1.5,false).unwrap();
+    assert_eq!(games.balls[0].at,0.0);
+    assert!(!image.contains("ry=\"0.015\""));
+    image.clear();
+    draw(mut games,&mut image,0,4.016,1.5,false).unwrap();
+    assert!(image.contains("ry=\"0.015\""));
+}
+
+#[test]
 fn plop_waits_over_the_last_drop_then_merges_in_draw_order() {
     let mut games = gallery();
     let mut image = std::string::String::new();
