@@ -360,7 +360,7 @@ struct Stage {
 
 #[cfg(target_os = "macos")]
 impl Stage {
-    fn load(scene: &str, alloc: Alloc<'static>) -> Result<Self, VideoError<'_>> {
+    fn load<'a>(scene: &'a str, alloc: Alloc<'static>) -> Result<Self, VideoError<'a>> {
         Self::load_with(scene, alloc, |world| scene::build(world, scene))
     }
 
