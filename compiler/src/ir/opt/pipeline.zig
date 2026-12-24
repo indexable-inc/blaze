@@ -84,28 +84,35 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
     try passes.done("licm", moved);
     passes.begin();
-    const told = to.last and forget(func);
+    const told = to.last and forget(func, .everything);
     try passes.before.check(func, "forget", told);
     if (moved or loops or cheaper or told) try passes.scalar();
+    // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
+    if (told) try passes.narrow(3);
     return passes.stats;
 }
 
-/// Nobody asks any more what the front end knew of a word, so the copies that say it have no readers.
-pub fn forget(f: *Function) bool {
+/// Nobody asks any more what the front end knew of a word, so the copies that say it have no readers. At the very end
+/// nobody asks either which accesses go through one borrow.
+pub fn forget(f: *Function, what: enum { words, everything }) bool {
     const ops = f.insts.items(.op);
     const values = f.insts.items(.lhs);
     var any = false;
-    for (0..ops.len) |i| any = any or ssa.Known.decode(f.insts.get(i)) != null;
+    for (0..ops.len) |i| any = any or says(f.insts.get(i), what == .everything);
     if (!any) return false;
     for (0..ops.len) |user| {
         var inputs = f.operands(user);
         while (inputs.next()) |input| {
             var v = input.value;
-            while (v < ops.len and ops[v] == .copy and ssa.Known.decode(f.insts.get(v)) != null) v = values[v];
+            while (v < ops.len and says(f.insts.get(v), what == .everything)) v = values[v];
             if (v != input.value) input.set(f, @intCast(user), v);
         }
     }
     return true;
+}
+
+fn says(x: ssa.Inst, borrows: bool) bool {
+    return x.op == .copy and (ssa.Known.decode(x) != null or borrows and ssa.Borrow.decode(x) != null);
 }
 
 const Passes = struct {
@@ -240,7 +247,8 @@ const Passes = struct {
             if (!try p.blocks()) continue;
             if (p.hasSlots()) _ = try p.slots();
             try p.scalar();
-            _ = try p.blocks();
+            // A phi with one way in is a copy now, which would be a move of its own in front of the next phi.
+            if (try p.blocks()) try p.scalar();
         }
     }
 
