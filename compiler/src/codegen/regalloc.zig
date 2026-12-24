@@ -128,6 +128,9 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, allow_high: boo
 }
 
 /// Caller registers and argument registers fit the IPRA low-half mask.
+/// Registers that no value gets, by bit. Tests take some away, so that small programs have too few.
+pub threadlocal var withheld: u32 = 0;
+
 pub fn For(comptime Config: type) type {
     return struct {
         const CodegenMode = Config.CodegenMode;
@@ -251,8 +254,6 @@ pub fn For(comptime Config: type) type {
             for (locs, loose, 0..) |*loc, l, i| {
                 if (alive.of(i).len == 0) continue;
                 loc.* = if (l) .{ .tag = .remat, .val = @intCast(i) } else p.where[webs.find(@intCast(i))];
-                // Constants stand alone, and one that found no register needs no slot.
-                if (Config.REMAT_CONSTANTS and mode == .native and func.insts.items(.op)[i] == .const_u64 and loc.tag == .spill) loc.* = .{ .tag = .remat, .val = @intCast(i) };
             }
             const saves = try p.saves(order);
             var result = try finish(mode, p.kept, p.used, frame.has_calls, frame.outgoing, frame.locals, @intCast(p.slots.items.len), locs, saves, alive);
@@ -402,7 +403,7 @@ pub fn For(comptime Config: type) type {
             pool: []const u5,
             kept: []const u5,
             used: u32 = 0,
-            can_save: bool,
+            native: bool,
 
             fn init(a: Allocator, func: *const Function, mode: CodegenMode, alive: *const Alive, often: []const u32, webs: webs_.Webs, moves: []const webs_.Wish, masks: ?[]const u32) !Placing {
                 const n = func.insts.len;
@@ -425,7 +426,7 @@ pub fn For(comptime Config: type) type {
                     .slot_of = try a.alloc(u32, n),
                     .pool = if (mode == .native) Config.NATIVE_CALLER_REGS else Config.CALLER_REGS,
                     .kept = kept,
-                    .can_save = mode == .native and Config.SAVES,
+                    .native = mode == .native,
                 };
                 @memset(self.taken, 0);
                 @memset(self.where, .{});
@@ -581,12 +582,17 @@ pub fn For(comptime Config: type) type {
                     self.where[web] = .{ .tag = .reg, .val = r };
                     self.used |= @as(u32, 1) << r;
                     for (w.spans) |s| self.taken[@as(usize, r) * self.chunks + s.chunk] |= s.bits;
-                } else if (Config.REMAT_CONSTANTS and self.can_save and self.func.insts.items(.op)[web] == .const_u64) {
-                    self.where[web] = .{ .tag = .spill };
-                } else self.where[web] = .{ .tag = .spill, .val = 8 * try self.slot(web) };
+                } else self.where[web] = try self.memory(web);
+            }
+
+            /// Where a value is while no register has it. A constant is made again.
+            fn memory(self: *Placing, web: u32) !Loc {
+                const constant = Config.REMAT_CONSTANTS and self.native and self.func.insts.items(.op)[web] == .const_u64;
+                return if (constant) .{ .tag = .remat, .val = web } else .{ .tag = .spill, .val = 8 * try self.slot(web) };
             }
 
             fn free(self: *const Placing, r: u5, spans: []const alive_.Span) bool {
+                if (@import("builtin").is_test and withheld >> r & 1 != 0) return false;
                 const row = self.taken[@as(usize, r) * self.chunks ..][0..self.chunks];
                 for (spans) |s| if (row[s.chunk] & s.bits != 0) return false;
                 return true;
@@ -595,7 +601,7 @@ pub fn For(comptime Config: type) type {
             /// Behind a call with a landing pad the value is loaded in the pad too, after what the unwinder left in the
             /// register of a result is read.
             fn saveable(self: *const Placing, c: *const Call) bool {
-                return self.can_save and (c.pad == NONE or self.func.insts.items(.op)[self.func.blocks.items[c.pad].inst_start + 1] == .caught);
+                return Config.SAVES and self.native and (c.pad == NONE or self.func.insts.items(.op)[self.func.blocks.items[c.pad].inst_start + 1] == .caught);
             }
 
             fn slot(self: *Placing, web: u32) !u32 {
@@ -637,22 +643,21 @@ pub fn For(comptime Config: type) type {
                     const loc = self.where[web];
                     if (loc.tag != .reg or std.mem.findScalar(u5, self.kept, @intCast(loc.val)) != null) continue;
                     const r: u5 = @intCast(loc.val);
-                    const constant = Config.REMAT_CONSTANTS and self.func.insts.items(.op)[web] == .const_u64;
                     var calls = self.crossed(web);
                     while (calls.next()) |c| {
                         if (c.lost >> @intCast(r) & 1 == 0) continue;
                         const spans = self.webs.web[web].spans;
-                        const place_: Loc = if (constant) .{ .tag = .remat, .val = web } else .{ .tag = .spill, .val = 8 * try self.slot(web) };
+                        const away = try self.memory(web);
                         try all.append(self.a, .{
                             .at = c.at,
                             .register = r,
-                            .place = place_,
+                            .place = away,
                             .load = c.pad == NONE or self.returns(web, c.at),
                         });
                         if (c.pad == NONE) continue;
                         const start = self.func.blocks.items[c.pad].inst_start;
                         if (!alive_.holds(spans, alive_.reads(start))) continue;
-                        try all.append(self.a, .{ .at = start + 1, .register = r, .place = place_, .store = false, .load = true });
+                        try all.append(self.a, .{ .at = start + 1, .register = r, .place = away, .store = false, .load = true });
                     }
                 }
                 std.mem.sort(Save, all.items, {}, Save.before);

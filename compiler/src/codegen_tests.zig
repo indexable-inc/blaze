@@ -39,6 +39,7 @@ comptime {
     _ = @import("codegen/tests/optimizer.zig");
     _ = @import("codegen/tests/parallel.zig");
     _ = @import("codegen/tests/pool.zig");
+    _ = @import("codegen/tests/random.zig");
     _ = @import("codegen/tests/sandbox.zig");
     _ = @import("codegen/tests/targets.zig");
     _ = @import("codegen/tier0_aarch64.zig");

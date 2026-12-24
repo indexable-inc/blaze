@@ -125,27 +125,18 @@ const Emitter = struct {
             };
             const saves = e.allocation.savesAt(i);
             for (saves) |x| if (x.store and x.place.tag == .spill) try emitStoreToLoc(e.allocator, e.code, x.place, x.register);
-            defer_: {
-                if (saves.len == 0) break :defer_;
-                // What loses registers is one instruction of its own.
-                switch (try e.emitSelected(e.machine.get(i), i, blk.inst_end, &held)) {
-                    .done => |next| std.debug.assert(next == i),
-                    .expand => |fused| std.debug.assert(try e.emitInst(b_idx, i, blk.inst_end, fused) == i),
-                }
-                for (saves) |x| if (x.load) {
-                    const r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, x.place, x.register);
-                    std.debug.assert(r == x.register);
-                };
-                continue;
+            const first = i;
+            switch (try e.emitSelected(e.machine.get(i), i, blk.inst_end, &held)) {
+                .done => |last| i = last,
+                .expand => |fused| i = try e.emitInst(b_idx, i, blk.inst_end, fused),
             }
-            const fused = switch (try e.emitSelected(e.machine.get(i), i, blk.inst_end, &held)) {
-                .done => |next_i| {
-                    i = next_i;
-                    continue;
-                },
-                .expand => |f| f,
+            if (saves.len == 0) continue;
+            // What loses registers is one instruction of its own.
+            std.debug.assert(i == first);
+            for (saves) |x| if (x.load) {
+                const r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, x.place, x.register);
+                std.debug.assert(r == x.register);
             };
-            i = try e.emitInst(b_idx, i, blk.inst_end, fused);
         }
         std.debug.assert(held == .zero);
     }

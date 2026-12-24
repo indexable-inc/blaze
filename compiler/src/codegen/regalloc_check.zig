@@ -572,10 +572,36 @@ pub fn For(comptime Isa: type) type {
             return c.s.regs[r];
         }
 
+        /// Like `raw`, for a reader. A value that comes back from where it was saved arrives from a slot that is the home of
+        /// nobody, and a constant is made again. In the home of an operand that is taken for the operand: the constant if
+        /// it is equal, and the value as a guess that the need has proved.
+        fn settled(c: *Self, r: u8) Error!Cell {
+            const cell = try c.raw(r);
+            switch (cell.tag) {
+                .in => if (cell.val == r) return cell,
+                .constant => if (cell.val >= c.const_begin) return cell,
+                else => return cell,
+            }
+            if (cell.tag == .in and c.ofHome(cell.val, null) != null) return cell;
+            const v = c.ofHome(r, if (cell.tag == .constant) cell else null) orelse return cell;
+            if (cell.tag == .in) try c.need(c.block, cell.val, id(v));
+            c.s.regs[r] = id(v);
+            return id(v);
+        }
+
+        /// The operand whose home is `loc`, and that holds what `same` is.
+        fn ofHome(c: *const Self, loc: u32, same: ?Cell) ?u32 {
+            for (c.ids[0..c.n]) |v| {
+                if (c.home(v) == loc and (same == null or c.holds(same.?, id(v)) == true)) return v;
+            }
+            const t = c.twin(loc) orelse return null;
+            return if (same == null or c.holds(same.?, id(t.v)) == true) t.v else null;
+        }
+
         /// An operation, address or branch reads a register.
         fn read(c: *Self, r: u8) Error!u28 {
             if (r == NO or r == ZERO) return 0;
-            const cell = try c.raw(r);
+            const cell = try c.settled(r);
             if (r < 64 and c.in.abi.pinned >> @intCast(r) & 1 != 0) return 0;
             // The search kernel's vectors depend on the path; none is allocated.
             if (r >= FP and r < FLAGS and c.ops[c.first] == .memchr) return 0;
@@ -596,24 +622,13 @@ pub fn For(comptime Isa: type) type {
                         c.s.regs[r] = id(t.v);
                         break :blk t.bit;
                     }
-                    // It came back from where it was saved, which is the home of nobody. That it is this operand is a
-                    // guess, and the need has it proved.
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == r) {
-                        try c.need(c.block, cell.val, id(v));
-                        c.s.regs[r] = id(v);
-                        break :blk @as(u28, 1) << @intCast(k);
-                    };
                     return c.fail(.wrong_value, r, NONE, cell);
                 },
                 .object => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
                 .temp, .mem => if (cell.tag == .temp and cell.val < c.begin * 2) return c.fail(.stale_scratch, r, NONE, cell) else cell.deps,
                 .res => if (cell.val >> 4 < c.begin) return c.fail(.stale_scratch, r, NONE, cell) else FROM_CALL,
                 .constant => blk: {
-                    // One from an earlier operation counts only in the home of an operand with that value.
-                    if (cell.val < c.const_begin) {
-                        for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == r and c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                        return c.fail(.stale_scratch, r, NONE, cell);
-                    }
+                    if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
                     for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
                     if (!c.own_consts and c.own != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
@@ -819,7 +834,7 @@ pub fn For(comptime Isa: type) type {
         fn step(c: *Self, s: Step) Error!void {
             switch (s.kind) {
                 .nop, .jump, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
-                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.raw(s.a) else try c.raw(s.a)),
+                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.settled(s.a) else try c.settled(s.a)),
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
