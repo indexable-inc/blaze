@@ -299,6 +299,7 @@ fn interpret(a: std.mem.Allocator, f: *const ssa.Function, memory: Memory, args:
                 .stack_alloc, .nop => {},
                 .const_u64 => values[i] = .{ x.constVal(), 0 },
                 .param => values[i] = .{ args[x.aux], 0 },
+                .reinterpret => values[i] = .{ ssa.meaning.unary(x.op, f.insts.items(.ty)[x.lhs], x.ty, values[x.lhs][0]) orelse return error.UnexpectedOp, 0 },
                 .select => values[i] = values[if (values[x.lhs][0] != 0) x.rhs else x.aux],
                 .load8, .load16, .load32, .load64, .load128 => {
                     var v: Value = @splat(0);
