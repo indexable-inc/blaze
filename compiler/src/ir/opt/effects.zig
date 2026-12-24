@@ -23,6 +23,7 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
         .cold = f.attrs.cold,
         .noreturn_ = f.attrs.noreturn_,
         .inlining = f.attrs.inlining,
+        .made = made(f),
     };
     for (funcs, 0..) |_, root| {
         if (seen[root]) continue;
@@ -48,6 +49,16 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
         }
     }
     return facts;
+}
+
+fn made(f: *const ssa.Function) u7 {
+    if (f.param_count == 0 or f.convention != .system or f.ret_type.isPair()) return 0;
+    for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, index, i| {
+        if (op != .param or index != 0) continue;
+        const claim = f.borrow(@intCast(i)) orelse return 0;
+        return if (claim.made) @intCast(@min(claim.whole(), 127)) else 0;
+    }
+    return 0;
 }
 
 const PtrOrigin = enum { local, arg0, other };
