@@ -1,0 +1,188 @@
+//! The data of the workloads, the same bytes as the suite's own generators make.
+
+pub use rng::mix;
+
+/// One step of FNV-1a over a word.
+pub fn fold(sum: u64, x: u64) -> u64 { (sum ^ x).wrapping_mul(0x100_0000_01b3) }
+
+pub const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Every bit of `x` reaches all of the sum.
+pub fn absorb(sum: u64, x: u64) -> u64 { mix(fold(sum, x)) }
+
+/// Knuth's MMIX generator.
+#[derive(Clone, Copy)]
+pub type Lcg(pub u64)
+
+impl Lcg {
+    pub fn next(mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+    pub fn high(mut self) -> u64 { self.next() >> 32 }
+    pub fn next31(mut self) -> u64 { self.next() >> 33 }
+}
+
+pub fn words(n: u64) -> Vec<u64> { (0..n).map(mix).collect() }
+
+pub fn bytes(n: u64) -> Vec<u8> { (0..n).map(|i| mix(i) as u8).collect() }
+
+/// The letters a to p in lines of 20 to 83.
+pub fn text(len: usize) -> Vec<u8> {
+    let mut rng = Lcg(12345);
+    let mut left = 0;
+    (0..len).map(|_| {
+        let x = rng.next();
+        if left == 0 {
+            left = 20 + (x >> 58);
+            b'\n'
+        } else {
+            left -= 1;
+            b'a' + (x >> 60) as u8
+        }
+    }).collect()
+}
+
+/// Numbers of 1 to 19 digits, each length as often as the others.
+pub fn decimals(n: u64) -> Vec<String> {
+    (0..n).map(|i| {
+        let digits = 1 + (mix(i ^ 0x9e37_79b9_7f4a_7c15) % 19) as u32;
+        let low = 10u64.pow(digits - 1);
+        (low + mix(i) % (10u64.pow(digits) - low)).to_string()
+    }).collect()
+}
+
+pub fn keys(n: u64) -> Vec<String> { (0..n).map(|i| format!("k{i}")).collect() }
+
+/// A list of `n` objects of four fields.
+pub fn json(n: u64) -> Vec<u8> {
+    let objects: Vec<String> = (0..n).map(|i| format!(
+        "{{\"id\":{},\"name\":\"user{}\",\"ok\":{},\"v\":{}}}",
+        mix(i) % 1_000_000, mix(i + 1) % 10_000, mix(i + 2) & 1 == 0, mix(i + 3) % 100_000_000,
+    )).collect();
+    format!("[{}]", objects.join(",")).into_bytes()
+}
+
+/// Bit `i` is set where `mix(i + from)` is even.
+pub fn bits(n: u64, from: u64) -> Vec<u64> {
+    (0..n.div_ceil(64)).map(|word| {
+        (word * 64..n.min(word * 64 + 64)).fold(0, |bits, i| bits | u64::from(mix(i + from) & 1 == 0) << (i % 64))
+    }).collect()
+}
+
+/// Two texts of `n` lines. The second has another word in every twentieth and one line more.
+pub fn two_texts(n: u64) -> (Vec<u8>, Vec<u8>) {
+    let old: String = (0..n).map(|i| format!("line {i}\n")).collect();
+    let new: String = (0..n).map(|i| format!("line {i}{}\n", if i % 20 == 0 { " changed" } else { "" })).collect();
+    (old.into_bytes(), (new + "extra tail\n").into_bytes())
+}
+
+pub fn chain(n: u64) -> Vec<u64> { (0..n).map(|i| mix(i + 0x517c_c1b7)).collect() }
+
+/// Names as a compiler has them: `sym_`, a number and up to seven letters.
+pub fn symbols(n: u64) -> Vec<String> {
+    (0..n).map(|i| {
+        let h = mix(i + 777);
+        let letters: String = (0..h % 8).map(|k| char::from(b'a' + ((h >> (k * 4)) & 15) as u8)).collect();
+        if letters.is_empty() { format!("sym_{i}") } else { format!("sym_{i}_{letters}") }
+    }).collect()
+}
+
+/// The first eight are searched for by themselves too.
+pub const WORDS: [&str; 16] = [
+    "struct", "enum", "trait", "service", "layer", "impl", "const", "namespace",
+    "match", "while", "return", "break", "continue", "fails", "needs", "provide",
+];
+
+/// Words of a program, ten in a line.
+pub fn source(len: usize) -> Vec<u8> {
+    let mut rng = Lcg(0xfeed_face_cafe_beef);
+    let mut out = String::with_capacity(len + 64);
+    let mut column = 0;
+    while out.len() < len {
+        let r = rng.high();
+        match r % 128 {
+            word @ 0..16 => out.push_str(WORDS[word as usize]),
+            16..40 => out.push_str(&format!("alpha_{}", r & 7)),
+            40..64 => out.push_str(&format!("value_x{}", char::from(b'a' + ((r >> 3) & 7) as u8))),
+            64..88 => out.push_str("node_id"),
+            88..104 => out.push_str("compute_hash"),
+            104..116 => out.push_str("u64"),
+            _ => out.push_str("0x1a2b"),
+        }
+        column = (column + 1) % 10;
+        out.push(if column == 0 { '\n' } else { ' ' });
+    }
+    out.truncate(len);
+    out.into_bytes()
+}
+
+/// Twelve letters and then four bytes of longer characters, again and again.
+pub fn utf8(len: usize) -> Vec<u8> {
+    let mut rng = Lcg(0x3141_5926_5358_9793);
+    let mut out = Vec::with_capacity(len);
+    while out.len() + 16 <= len {
+        let r = rng.high();
+        out.extend((0..12).map(|k| b'a' + ((r + k * 5) % 26) as u8));
+        let low = (r & 31) as u8;
+        out.extend(match r % 3 {
+            0 => [0xc3, 0xa0 + low, 0xc3, 0xa0 + ((r >> 5) & 31) as u8],
+            1 => [0xe4, 0xb8, 0x80 + low, b' '],
+            _ => [0xf0, 0x9f, 0x98, 0x80 + low],
+        });
+    }
+    out.resize(len, b' ');
+    out
+}
+
+/// Whole numbers, decimals, small ones and large ones in turns, half of them negative.
+pub fn floats(n: u64) -> Vec<f64> {
+    (0..n).map(|i| {
+        let h = mix(i.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        let of_bits = |exponent: u64| f64::from_bits(exponent << 52 | h & 0xf_ffff_ffff_ffff);
+        let size = match i & 3 {
+            0 => (h % 1_000_001) as f64,
+            1 => (h % 100_000_000) as f64 / [10.0, 100.0, 1000.0, 10_000.0][(h >> 28 & 3) as usize],
+            2 => of_bits(980 + (h >> 52) % 41),
+            _ => of_bits(1040 + (h >> 52) % 51),
+        };
+        if h >> 63 == 1 { -size } else { size }
+    }).collect()
+}
+
+#[derive(Clone, Copy)]
+pub type Record(
+    pub tag: u8,
+    pub numbers: [u64; 3],
+    pub at: u32,
+    pub len: u8,
+)
+
+/// Records of a tag, three numbers and up to 15 bytes, which are places in `payload`.
+pub type Batch(
+    pub records: Vec<Record>,
+    pub payload: Vec<u8>,
+)
+
+impl Batch {
+    pub fn make(n: u64) -> Batch {
+        let mut batch = Batch { records: Vec::new(), payload: Vec::new() };
+        for i in 0..n {
+            let h = [mix(i * 3), mix(i * 3 + 1), mix(i * 3 + 2)];
+            let (at, len) = (batch.payload.len() as u32, (h[0] >> 56 & 15) as u8);
+            batch.payload.extend((0..u64::from(len)).map(|k| (h[2] >> ((k & 7) * 8) ^ k) as u8));
+            batch.records.push(Record { tag: (h[0] & 31) as u8, numbers: h.map(skewed), at, len });
+        }
+        batch
+    }
+}
+
+/// Half of them take one byte, a quarter two, and one in ten up to nine.
+fn skewed(h: u64) -> u64 {
+    match h % 100 {
+        0..50 => h & 0x7f,
+        50..75 => 0x80 + (h >> 8 & 0x3f7f),
+        75..90 => 0x4000 + (h >> 8 & 0xfff_ffff),
+        _ => h & 0xff_ffff_ffff_ffff,
+    }
+}

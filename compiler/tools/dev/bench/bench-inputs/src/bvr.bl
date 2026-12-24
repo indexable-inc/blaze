@@ -1,0 +1,85 @@
+//! The text of Blood's suite bench/bvr that its zstd row unpacks: lines of code, prose, JSON and notes in turns, 4 MiB.
+const WORDS: &str = "compiler ownership borrow checker value type record field index slot \
+    store entry lookup insert remove update result error report diagnostic \
+    module function parameter argument return branch loop match pattern binding \
+    memory arena buffer slice vector string bytes length offset pointer \
+    reader writer stream frame block header payload checksum verify encode \
+    decode parse render format number decimal integer float sign exponent \
+    table row column key hash bucket probe chain capacity growth \
+    thread task queue channel message signal event handler callback closure \
+    service layer provide needs capability effect option either pair scope \
+    backend frontend driver plugin package import export symbol lineage kind";
+
+/// Knuth's MMIX generator.
+type Lcg(u64)
+
+impl Lcg {
+    fn next(mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+    fn below(mut self, n: u64) -> u64 { (self.next() >> 32) % n }
+    fn number(mut self) -> u64 { rng::mix(self.next()) }
+}
+
+/// One frame of it at the default level.
+fn make() -> Vec<u8> {
+    let mut rng = Lcg(0x243f_6a88_85a3_08d3);
+    let words: Vec<&str> = WORDS.split(' ').filter(|word| !word.is_empty()).collect();
+    let len = 4 << 20;
+    let mut out = String::with_capacity(len + 512);
+    while out.len() < len {
+        let r = rng.next() >> 32;
+        out.push_str(&" ".repeat((r % 9) as usize));
+        out.push_str(&match r % 100 {
+            0..35 => code(mut rng),
+            35..63 => prose(mut rng, &words),
+            63..83 => {
+                let (name, id) = (rng.below(99_991), rng.number());
+                let (v, t, u) = (rng.number(), rng.number(), rng.number());
+                let ok = rng.below(2) == 0;
+                format!("{{\"id\": {id}, \"name\": \"user_{name}\", \"ok\": {ok}, \"v\": {v}, \"t\": {t}, \"u\": {u} }}\n")
+            },
+            83..94 => {
+                let (module, revision, offset, print) = (rng.below(256), rng.number(), rng.number(), rng.number());
+                format!("// module {module}: revision {revision} verified at offset {offset} fingerprint {print}\n")
+            },
+            _ => "}\n".to_owned(),
+        });
+    }
+    let heap = own::Heap::process().shared();
+    zstd::compress_in(&out.as_bytes()[..len], zstd::CompressOpts::DEFAULT, heap).map_or(Vec::new(), |frame| frame.as_slice().to_vec())
+}
+
+fn code(mut rng: Lcg) -> String {
+    let (id, a, b) = (rng.below(99_991), rng.number(), rng.number());
+    match rng.below(8) {
+        0 => format!("let value_{id}: u64 = {a}u64;\n"),
+        1 => format!("fn eval_{id}(x: u64) -> u64 {{ (x ^ {a}) * {b} }}\n"),
+        2 => format!("if slot_{id}.tag == {}u8 {{ recur({b}) }} else {{ break }}\n", a % 256),
+        3 => format!("for i: u64 in 0..{}u64 {{ acc = fold(acc, i ^ {b}) }}\n", a % 1_000_000),
+        4 => format!("const LIMIT_{id}: u64 = {a}u64; // mask {b}\n"),
+        5 => format!("let h: u64 = (acc ^ item.hash()) * {a}u64;\n"),
+        6 => format!("match node_{id} {{ Some {{ value }} => value ^ {a}, None {{}} => {b} }}\n"),
+        _ => format!("return value_{id} ^ {a}u64;\n"),
+    }
+}
+
+/// Six to fifteen words, some of them two in one.
+fn prose(mut rng: Lcg, words: [&str]) -> String {
+    let mut out = String::new();
+    let pick = |n: u64| words.get((n % 100) as usize).copied().unwrap_or("");
+    for at in 0..6 + rng.below(10) {
+        let r = rng.next() >> 32;
+        if at > 0 {
+            out.push(' ');
+        }
+        out.push_str(pick(r));
+        if r % 10 < 5 {
+            out.push('_');
+            out.push_str(pick(rng.next() >> 32));
+        }
+    }
+    let offset = rng.number();
+    out + &format!(" offset {offset}{}\n", if rng.below(5) == 0 { '?' } else { '.' })
+}

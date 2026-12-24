@@ -20,13 +20,25 @@ pub const Program = union(enum) {
     }
 };
 
+/// A directory of Blood's sources that is a package beside its libraries, apps and our jobs.
+pub const Member = struct {
+    dir: S,
+    /// Its package.blood, where Blood has none.
+    manifest: ?S = null,
+};
+
+pub const members = [_]Member{
+    .{ .dir = "bench/1brc" },
+    .{ .dir = "bench/bvr", .manifest = "Package { name: \"bvr_rows\", src: \".\", deps: [Dep { name: \"tls\", caps: [.Fs] }], caps: [.Fs, .Env, .Stdio, .Process] }\n" },
+};
+
 pub const Row = struct {
     suite: S,
     name: S,
     ours: ?Program = null,
     rival: ?Program = null,
     who: S = "Blood",
-    /// Relative to the directory of the inputs.
+    /// Relative to the directory of the inputs. `{scale}` stands for the scale of the run: 0 for the one that only starts.
     args: []const S = &.{"input"},
     /// Ours, where the two programs spell an option differently.
     our_args: ?[]const S = null,
@@ -63,6 +75,11 @@ fn substrate(comptime name: S, comptime job: S, comptime args: []const S, compti
     return .{ .suite = "substrate", .name = name, .ours = .{ .job = job }, .rival = .{ .blood_job = job }, .args = args, .inputs = &.{input}, .scale = scale };
 }
 
+/// A workload that Blood's suite makes the data for: `NAME TURNS`, and no turns is the start.
+fn turning(comptime of: S, comptime name: S, comptime turns: u64) Row {
+    return .{ .suite = of, .name = name, .ours = .{ .job = of }, .rival = .{ .blood_job = of }, .args = &.{ name, "{scale}" }, .scale = turns };
+}
+
 /// One row for each workload that a suite of Blood's names, while we have no program for it.
 fn missing(comptime suite: S, comptime names: []const S, comptime note: S) [names.len]Row {
     var all: [names.len]Row = undefined;
@@ -97,9 +114,9 @@ pub const rows = [_]Row{
     cli("bsort", "by number", "sort-lines", "bsort", &.{ "--parallel=1", "-n", nums }, &.{nums}, 8),
     cli("bsort", "each once", "sort-lines", "bsort", &.{ "--parallel=1", "-u", nums }, &.{nums}, 8),
     cli("bsort", "reversed", "sort-lines", "bsort", &.{ "--parallel=1", "-r", nums }, &.{nums}, 8),
-    cli("bdu", "bytes in all", "disk-usage", "bdu", &.{ "-j", "1", "-sb", "tree" }, &.{"tree"}, 1),
-    cli("bdu", "blocks in all", "disk-usage", "bdu", &.{ "-j", "1", "-sk", "tree" }, &.{"tree"}, 1),
-    with(cli("bdu", "each folder", "disk-usage", "bdu", &.{ "-j", "1", "-b", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
+    with(cli("bdu", "bytes in all", "disk-usage", "bdu", &.{ "-j", "1", "-sb", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-sb", "tree" } }),
+    with(cli("bdu", "blocks in all", "disk-usage", "bdu", &.{ "-j", "1", "-sk", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-sk", "tree" } }),
+    with(cli("bdu", "each folder", "disk-usage", "bdu", &.{ "-j", "1", "-b", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-b", "tree" }, .any_order = true }),
     cli("bhash", "SHA-256", "checksum", "bhash", &.{ "--sha256", log }, &.{log}, 4),
     cli("bhash", "SHA-256 of seven files", "checksum", "bhash", &.{ "--sha256", log, "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt" }, &.{ log, "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt" }, 2),
     cli("bhash", "BLAKE3", "checksum", "bhash", &.{ "--blake3", log }, &.{log}, 8),
@@ -132,6 +149,48 @@ pub const rows = [_]Row{
     substrate("ordered map get", "ordered", &.{ "get", "ordered-get" }, "ordered-get", 1),
     substrate("ordered map remove", "ordered", &.{ "remove", "ordered-remove" }, "ordered-remove", 1),
     substrate("ordered map walk", "ordered", &.{ "walk", "ordered-walk" }, "ordered-walk", 1),
+    // Its suite of 41 loops, whose own checksums both sides print. The scale is how often one runs.
+    turning("bvr", "vec_sum_i64", 300),
+    turning("bvr", "bytes_eq", 600),
+    turning("bvr", "str_split_lines", 200),
+    turning("bvr", "u64_to_str", 5),
+    turning("bvr", "str_to_u64", 100),
+    turning("bvr", "hex_encode", 200),
+    turning("bvr", "hex_decode", 40),
+    turning("bvr", "json_parse", 40),
+    turning("bvr", "blake3_16mb", 40),
+    turning("bvr", "arena_alloc_20k", 200),
+    turning("bvr", "interner_100k", 100),
+    turning("bvr", "bitset_and", 6000),
+    turning("bvr", "map_u64_lookup", 150),
+    turning("bvr", "map_str_insert", 60),
+    turning("bvr", "diff_10k", 30),
+    turning("bvr", "str_push", 80),
+    turning("bvr", "map_count_words", 7),
+    turning("bvr", "vec_sort_str", 30),
+    turning("bvr", "str_join", 4),
+    turning("bvr", "vec_sort_u64", 80),
+    turning("bvr", "bytes_push", 30),
+    turning("bvr", "map_insert_u64", 3),
+    turning("bvr", "vec_index_write", 50),
+    turning("bvr", "vec_push_pop", 10),
+    turning("bvr", "vec_push", 20),
+    turning("bvr", "heapsort", 1),
+    turning("bvr", "nbody", 2),
+    turning("bvr", "particles", 1),
+    turning("bvr", "hashmap", 8),
+    turning("bvr", "ast_enum_fold", 30),
+    turning("bvr", "closure_hof_chain", 100),
+    turning("bvr", "fails_propagate", 20),
+    turning("bvr", "service_dispatch", 10),
+    turning("bvr", "alloc_churn_mixed", 3),
+    turning("bvr", "nested_map_vec_mut", 6),
+    turning("bvr", "bytes_find_any", 20),
+    turning("bvr", "utf8_validate_16mb", 80),
+    turning("bvr", "f64_parse_and_fmt", 20),
+    turning("bvr", "wire_varint_codec", 20),
+    with(turning("bvr", "zstd_decompress", 20), .{ .args = &.{ "zstd_decompress", "{scale}", "zstd-frame" }, .inputs = &.{"zstd-frame"} }),
+    turning("bvr", "sha256_16mb", 60),
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
     ++ missing("compress", &.{ "zstd.decode.bvr", "zstd.encode.bvr", "gzip.decode.text", "gzip.encode.text", "gzip.encode.binary", "gzip.encode.random", "brotli.decode.text" }, "nearest: packages zstd and deflate; brotli is missing") //
@@ -141,12 +200,6 @@ pub const rows = [_]Row{
     ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
     ++ missing("ingress", &.{ "steady", "overload", "storm", "recovery" }, "nearest: packages/net, live and rate") //
     ++ missing("wasm", &.{ "csv_parse", "csv_count", "regex_teddy", "json_ndjson", "blake3_4mb", "sha256_4mb" }, "Blaze has a wasm target; the driver is missing") //
-    ++ missing("bvr", &.{
-        "vec_sum_i64",       "bytes_eq",           "str_split_lines", "u64_to_str",         "str_to_u64",        "hex_encode",        "hex_decode",      "json_parse",    "blake3_16mb",       "arena_alloc_20k", "interner_100k",
-        "bitset_and",        "map_u64_lookup",     "map_str_insert",  "diff_10k",           "str_push",          "map_count_words",   "vec_sort_str",    "str_join",      "vec_sort_u64",      "bytes_push",      "map_insert_u64",
-        "vec_index_write",   "vec_push_pop",       "vec_push",        "heapsort",           "nbody",             "particles",         "hashmap",         "ast_enum_fold", "closure_hof_chain", "fails_propagate", "service_dispatch",
-        "alloc_churn_mixed", "nested_map_vec_mut", "bytes_find_any",  "utf8_validate_16mb", "f64_parse_and_fmt", "wire_varint_codec", "zstd_decompress", "sha256_16mb",
-    }, "Blood measures it only against itself") //
     ++ missing("bsqlite", &.{
         "PK",         "PREPARE",   "COUNT",      "SUM",           "FILTERED_AGG",  "GROUP_BY",     "TOP_K",        "FULL_SORT", "IN_NOT_IN",             "JOIN",           "WINDOW",
         "INDEXED_EQ", "RANGE_SUM", "RANGE_ROWS", "APPEND_INSERT", "RANDOM_INSERT", "PLAIN_UPDATE", "ARITH_UPDATE", "DELETE",    "WAL_AUTOCOMMIT_INSERT", "SPILLED_UPDATE", "CREATE_INDEX",

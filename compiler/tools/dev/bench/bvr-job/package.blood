@@ -1,0 +1,1 @@
+Package { name: "bvr_job", src: ".", caps: [.Fs, .Env, .Stdio, .Process], deps: [Dep { name: "bvr_rows", caps: [.Fs, .Env, .Stdio, .Process], allow_ffi: true }] }

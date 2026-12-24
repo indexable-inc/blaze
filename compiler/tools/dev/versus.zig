@@ -250,7 +250,12 @@ const Bench = struct {
             const to = try d.path(&.{ space, part });
             if (!try d.exists(to)) try d.run(.{ .argv = &.{ "/bin/cp", "-c", "-R", try d.path(&.{ b.blood, "src", part }), to } });
         }
-        try d.write(try d.path(&.{ space, "workspace.blood" }), "Workspace { members: [\"std\", \"pkg/**\", \"apps/*\", \"bench/1brc\", \"jobs/*\"] }\n");
+        var members: S = "Workspace { members: [\"std\", \"pkg/**\", \"apps/*\", \"jobs/*\"";
+        for (table.members) |member| {
+            if (member.manifest) |text| try d.write(try d.path(&.{ space, member.dir, "package.blood" }), text);
+            members = try d.fmt("{s}, \"{s}\"", .{ members, member.dir });
+        }
+        try d.write(try d.path(&.{ space, "workspace.blood" }), try d.fmt("{s}] }}\n", .{members}));
     }
 
     /// One directory for each scale, with the same names in it: both sides get the same arguments at every scale.
@@ -355,13 +360,14 @@ const Bench = struct {
     fn measure(b: *Bench, row: table.Row, programs: [2]S) ![2]Side {
         const d = b.d;
         const scales = [3]u64{ 0, row.scale, 2 * row.scale };
-        const args = [2][]const S{ row.our_args orelse row.args, row.args };
+        var args: [3][2][]const S = undefined;
+        for (scales, &args) |scale, *of| of.* = .{ try b.given(row.our_args orelse row.args, scale), try b.given(row.args, scale) };
         // The answers first. No time counts before both sides give the same one.
-        for (scales) |scale| {
+        for (scales, args) |scale, both| {
             const dir = try b.input(scale, row.inputs);
             var outputs: [2]S = undefined;
             var codes: [2]u8 = undefined;
-            for (programs, args, &outputs, &codes, 0..) |exe, list, *output, *code, side| {
+            for (programs, both, &outputs, &codes, 0..) |exe, list, *output, *code, side| {
                 const file = try d.path(&.{ b.work, try d.fmt("out{d}", .{side}) });
                 code.* = (try b.sample(exe, list, row.locale, dir, file)).code;
                 output.* = file;
@@ -384,7 +390,7 @@ const Bench = struct {
             const dir = try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) });
             for (0..2) |slot| {
                 const side = slot ^ (round % 2);
-                samples[side][at][round] = try b.sample(programs[side], args[side], row.locale, dir, "/dev/null");
+                samples[side][at][round] = try b.sample(programs[side], args[at][side], row.locale, dir, "/dev/null");
             }
         };
         for (&sides, samples, programs) |*side, of, exe| {
@@ -396,6 +402,14 @@ const Bench = struct {
             }) |pair| side.numbers.set(pair[0], @floatFromInt(@max(pair[1], 1)));
         }
         return sides;
+    }
+
+    fn given(b: *Bench, args: []const S, scale: u64) ![]const S {
+        const out = try b.d.a.dupe(S, args);
+        for (out) |*arg| if (r.eql(arg.*, "{scale}")) {
+            arg.* = try b.d.fmt("{d}", .{scale});
+        };
+        return out;
     }
 
     /// The counters are read inside the sandbox, so its own start is not in them.

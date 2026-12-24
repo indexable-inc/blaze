@@ -4,6 +4,7 @@ type Failure = Box<dyn std::error::Error>;
 
 mod ansi;
 mod arrow;
+mod bvr;
 mod cbor;
 mod color;
 mod corpus;
@@ -60,6 +61,7 @@ fn main() -> Result<(), Failure> {
         "words-build" => words::build(scale),
         "words-scan" => words::scan(scale),
         "zstd" => zstd::make(scale),
+        "zstd-frame" => bvr::make(),
         _ => return Err(format!("no input is called {name}").into()),
     };
     std::fs::write(move file, move bytes)?;
