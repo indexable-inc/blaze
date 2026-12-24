@@ -81,21 +81,21 @@ impl Bits {
         }
     }
 
-    /// The bits whose number has none before it, word by word: a run begins at each.
-    fn begins(self) -> impl Iterator<Item = u64> {
+    /// Each bit alongside its predecessor, including across word boundaries.
+    fn neighbors(self) -> impl Iterator<Item = (u64, u64)> {
         let mut before = 0;
         self.words.iter().map(move |&word| {
-            let begins = word & !(word << 1 | before);
+            let previous = word << 1 | before;
             before = word >> 63;
-            begins
+            (word, previous)
         })
     }
 
     /// How many runs there are, or some number above [`MOST_RUNS`]: most bits that look random have that many soon.
     fn count_runs(self) -> usize {
         let mut many = 0;
-        for word in self.begins() {
-            many += word.count_ones() as usize;
+        for (word, previous) in self.neighbors() {
+            many += (word & !previous).count_ones() as usize;
             if many > MOST_RUNS {
                 break;
             }
@@ -105,16 +105,20 @@ impl Bits {
 
     fn runs(self, many: usize) -> Vec<Run> {
         let mut runs = Vec::with_capacity(many);
-        for (word, at) in self.begins().zip(0u16..) {
-            runs.extend(ones(word).map(|bit| Run { first: at << 6 | bit, last: 0 }));
-        }
-        // As many end, in the same order.
-        let mut open = runs.iter_mut();
-        for (at, &word) in self.words.iter().enumerate() {
-            let after = self.words.get(at + 1).map_or(0, |next| next << 63);
-            for (bit, run) in ones(word & !(word >> 1 | after)).zip(open.by_ref()) {
-                run.last = (at as u16) << 6 | bit;
+        let mut open = None;
+        for (at, (word, previous)) in self.neighbors().enumerate() {
+            // A change to one opens a run. A change to zero closes it on the
+            // preceding bit, which exists because the initial state is zero.
+            for bit in ones(word ^ previous) {
+                let low = (at as u16) << 6 | bit;
+                match open.take() {
+                    None => open = Some(low),
+                    Some(first) => runs.push(Run { first, last: low - 1 }),
+                }
             }
+        }
+        if let Some(first) = open {
+            runs.push(Run { first, last: u16::MAX });
         }
         runs
     }
