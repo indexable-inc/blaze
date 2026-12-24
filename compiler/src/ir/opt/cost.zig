@@ -45,17 +45,8 @@ pub const checked_loops = 16;
 pub const rotated_insts = 8;
 pub const rotated_loops = 64;
 
-/// A loop that looks for a byte takes this many turns before vector code goes ahead of it. A run that ends within them
-/// pays four operations before its first turn and nothing for a turn. So a number, a key or white space of up to 16
-/// bytes, and the byte that ends it, is read as before. Vectors from the first byte on are slower there: what they
-/// save is less than what it takes to fill their registers and to find the place in the mask.
-pub const searched_first = 17;
-
 /// How many comparisons one byte may take: a value, a span, or a value that the program computes.
 pub const searched_tests = 3;
-
-/// A loop that more than half of all bytes stop, such as one over digits or the letters of a name, ends soon.
-pub const searched_stops = 128;
 
 /// Each search takes about 90 instructions.
 pub const searched_loops = 8;

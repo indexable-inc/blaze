@@ -319,7 +319,7 @@ const Body = struct {
             .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try b.floating(x),
             .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try b.convert(x),
             .block, .jump, .branch, .ret, .trap, .unwind, .phi, .caught => return error.UnsupportedWasmControlFlow,
-            .param, .nop, .umulh, .smulh, .syscall, .vector, .v128, .load128, .store128, .memchr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedWasmOperation,
+            .param, .nop, .umulh, .smulh, .syscall, .vector, .v128, .load128, .store128, .peek128, .memchr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedWasmOperation,
         }
     }
 

@@ -11,6 +11,8 @@ const Interp = @This();
 pub const Limits = struct { fuel: u32 = 16_384, depth: u32 = 8 };
 const memory_bytes = 4096;
 const object_bytes = 1024;
+/// The smallest page of any target.
+const smallest_page = ssa.smallest_page;
 
 /// Unknown: the program does what this does not model, or ran out of fuel. Trap: the program stops there.
 /// FalseClaim: a copy says of its value what is not so, and `lie` says which. Whoever relied on it made wrong code.
@@ -48,6 +50,8 @@ globals: ?Value.Slot = null,
 written: std.StaticBitSet(memory_bytes) = .empty,
 /// Pointers stored at aligned offsets of `mem`.
 pointers: [memory_bytes / 8]Value = @splat(.unknown),
+/// Where `mem` lies in its page, a multiple of 64. Without it a program learns nothing of the bits of an address.
+place: ?u64 = null,
 
 pub fn init(a: std.mem.Allocator, module: *const ssa.Module, limits: Limits) Interp {
     return .{ .module = module, .a = a, .fuel = limits.fuel, .depth = limits.depth };
@@ -171,11 +175,28 @@ fn packet(aux: u32, l: Value, r: Value) Error!Value {
     const op = ssa.VectorOp.decode(aux) orelse return error.Unknown;
     switch (op) {
         .vwords => return .{ .packet = .{ try l.bits(), try r.bits() } },
-        .vsplat64 => return .{ .packet = @splat(try l.bits()) },
+        .vsplat64, .splat => return .{ .packet = meaning.packet(aux, @splat(try l.bits()), .{ 0, 0 }).? },
+        .shrn => return .{ .word = (meaning.packet(aux, if (l == .packet) l.packet else return error.Unknown, .{ try r.bits(), 0 }) orelse return error.Unknown)[0] },
         else => if (l != .packet or r != .packet) return error.Unknown,
     }
     const both = meaning.packet(aux, l.packet, r.packet) orelse return error.Unknown;
     return if (op.vectorResult()) .{ .packet = both } else .{ .word = both[0] };
+}
+
+/// The bytes that the program may not read are other ones each time.
+fn peek(m: *const Interp, ptr: Value, off: u32) Error!Value {
+    if (ptr != .slot) return error.Unknown;
+    const object = ptr.slot;
+    const place = m.place orelse return error.Unknown;
+    const low = (place +% object.base +% object.off) % smallest_page;
+    if (object.off >= object.size or low + off + 16 > smallest_page) return error.FalseClaim;
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &bytes, @as(u128, m.fuel + 1) *% 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835, .little);
+    for (&bytes, 0..) |*byte, k| {
+        const at = object.off + off + k;
+        if (at < object.size and m.written.isSet(@intCast(object.base + at))) byte.* = m.mem[@intCast(object.base + at)];
+    }
+    return .{ .packet = @bitCast(bytes) };
 }
 
 fn find(m: *const Interp, ptr: Value, needle: Value, len: Value) Error!Value {
@@ -195,6 +216,10 @@ pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) 
         words = .{ l.word, r.word };
     } else if (op == .add) {
         return if (r == .word) m.offset(l, r, 1) else m.offset(r, l, 1);
+    } else if (op == .bit_and and l == .slot and r == .word and m.place != null and (r.word < smallest_page or ~r.word < smallest_page)) {
+        const low = (m.place.? +% l.slot.base +% l.slot.off) % smallest_page;
+        if (r.word < smallest_page) return .{ .word = low & r.word };
+        return .{ .slot = .{ .base = l.slot.base, .size = l.slot.size, .off = l.slot.off -% (low & ~r.word) } };
     } else {
         // Two pointers into one object differ by their offsets, wherever it is.
         if (op != .sub and op != .cmp_eq and op != .cmp_ne and op != .cmp_ult and op != .cmp_ule) return error.Unknown;
@@ -334,6 +359,7 @@ const Frame = struct {
             .atomic_fence => {},
             .atomic_load => return m.ordered(x, v[x.lhs], .unknown),
             .atomic_store, .atomic_rmw_add, .atomic_rmw_xchg => return m.ordered(x, v[x.lhs], v[x.rhs]),
+            .peek128 => return m.peek(v[x.lhs], x.rhs),
             .memchr => return m.find(v[x.lhs], v[x.rhs], v[x.aux]),
             .select => return if (try v[x.lhs].bits() != 0) v[x.rhs] else v[x.aux],
             .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return unary(x.op, tys[x.lhs], x.ty, v[x.lhs]),

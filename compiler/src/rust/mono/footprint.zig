@@ -462,6 +462,7 @@ const Graph = struct {
                 .phi,
                 .ret,
                 .memchr,
+                .peek128,
                 .sfi_load8,
                 .sfi_store8,
                 .sfi_load64,

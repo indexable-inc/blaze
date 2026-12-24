@@ -355,8 +355,8 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         }
                     }
                 },
-                .load8, .load16, .load32, .load64, .load128 => {
-                    if ((op == .load128) != isPacket(ty)) return error.TypeMismatch;
+                .load8, .load16, .load32, .load64, .load128, .peek128 => {
+                    if ((op == .load128 or op == .peek128) != isPacket(ty)) return error.TypeMismatch;
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;

@@ -39,6 +39,7 @@ comptime {
     _ = @import("ir/opt/tests/flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
     _ = @import("ir/opt/tests/random.zig");
+    _ = @import("ir/opt/tests/searches.zig");
     _ = @import("ir/opt/thread.zig");
     _ = @import("ir/opt/transfers.zig");
     _ = @import("ir/opt/vector_rules.zig");

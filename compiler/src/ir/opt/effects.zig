@@ -169,7 +169,7 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                         }
                     }
                 },
-                .load8, .load16, .load32, .load64, .load128, .memchr => {
+                .load8, .load16, .load32, .load64, .load128, .peek128, .memchr => {
                     out.pure = false;
                     out.removable = false;
                 },
@@ -355,7 +355,7 @@ const Graph = struct {
                 break :blk if (Attrs.movable(g.facts, g.f, i)) null else .call;
             },
             .call_indirect => .call,
-            .udiv, .sdiv, .urem, .memchr, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
+            .udiv, .sdiv, .urem, .memchr, .peek128, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
             .load8, .load16, .load32, .load64, .load128, .store8, .store16, .store32, .store64, .store128 => .observable,
             .stack_alloc, .argument_area, .vector, .caught, .syscall => .observable,
             .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => .observable,

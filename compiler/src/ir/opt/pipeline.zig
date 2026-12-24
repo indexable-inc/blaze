@@ -186,8 +186,9 @@ const Passes = struct {
 
     /// Before anything is asked of a loop.
     fn walks(p: *Passes) !void {
+        p.begin();
         const changed = runs(.pointer_walks) and try @import("pointer_walks.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("pointer_walks");
+        try p.done("pointer_walks", changed);
         if (changed) try p.scalar();
     }
 

@@ -345,7 +345,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                         stack = true;
                         if (f.insts.items(.aux)[ci] != ssa.NONE) ok = false;
                     }
-                    if (op == .argument_area or op == .call or op == .call_indirect or op == .syscall or op == .vector or op == .memchr or op == .phi or op == .jump or op == .branch or op == .ret) {
+                    if (op == .argument_area or op == .call or op == .call_indirect or op == .syscall or op == .vector or op == .memchr or op == .peek128 or op == .phi or op == .jump or op == .branch or op == .ret) {
                         ok = false;
                         break;
                     }
