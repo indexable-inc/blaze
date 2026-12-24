@@ -1,6 +1,6 @@
 //! The instruction behind an intrinsic that LLVM has for WebAssembly.
 const std = @import("std");
-const code = @import("wasm_body.zig").code;
+const code = @import("wasm_op.zig");
 const Slot = @import("inline_asm.zig").Slot;
 const A = std.mem.Allocator;
 

@@ -525,6 +525,83 @@ test "wasm converts comparison results and unsigned narrow words directly to flo
     }
 }
 
+test "wasm bit counts keep shared arithmetic and return the word width for zero" {
+    const Bits = @import("../ir/opt.zig").BitCount;
+    const Build = struct {
+        b: *ssa.SsaBuilder,
+        predecessor: ssa.ValueId = ssa.NONE,
+
+        pub fn binary(e: *@This(), op: ssa.Op, x: u32, y: u32) !u32 {
+            return e.b.binop(op, .u64, x, y);
+        }
+        pub fn immediate(e: *@This(), op: ssa.Op, x: u32, value: u64) !u32 {
+            const result = try e.binary(op, x, try e.b.constU64(value));
+            if (op == .sub and value == 1) e.predecessor = result;
+            return result;
+        }
+    };
+    const a = std.testing.allocator;
+    const Case = enum { first, last, shared, zero };
+    for ([_]Case{ .first, .last, .shared, .zero }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "bits", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = if (case == .zero) try b.constU64(0) else try b.param(0);
+        var e = Build{ .b = &b };
+        const n = if (case == .last) try Bits.highest(&e, x) else try Bits.trailing(&e, x);
+        try b.ret(if (case == .shared) try b.add(n, e.predecessor) else n);
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const bytes = try emit(a, &m, &.{"bits"});
+        defer a.free(bytes);
+        if (case == .last) {
+            try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x20, 0, 0x79 }) != null);
+        } else {
+            // i64.clz followed by i64.sub. The subtraction forming x-1
+            // remains shared with the other reader of the predecessor.
+            try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x79, 0x7d }) != null);
+            try std.testing.expectEqual(2, std.mem.countScalar(u8, bytes, 0x7d));
+        }
+        var multiplier = Writer{ .a = a };
+        defer multiplier.deinit();
+        try multiplier.sleb(0x0101_0101_0101_0101);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, multiplier.bytes.items) == null);
+        var interp = ssa.Interp.init(a, &m, .{});
+        const result = try interp.call(0, &.{.{ .word = 0 }});
+        try std.testing.expectEqual(@as(u64, if (case == .shared) 63 else 64), result.word);
+    }
+}
+
+test "wasm bit counts take only the low word and require a truncated product" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |truncated| {
+        var b = try ssa.SsaBuilder.init(a, "ones", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const mask = try b.constU64(std.math.maxInt(u32));
+        const x = try b.bitAnd(try b.param(0), mask);
+        const halves = try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555));
+        const pairs = try b.bitAnd(try b.sub(x, halves), mask);
+        const m4 = try b.constU64(0x3333_3333);
+        const low = try b.bitAnd(pairs, m4);
+        const high = try b.bitAnd(try b.lsr(pairs, try b.constU64(2)), m4);
+        const groups = try b.bitAnd(try b.add(low, high), mask);
+        const sum = try b.bitAnd(try b.add(groups, try b.lsr(groups, try b.constU64(4))), mask);
+        const bytes = try b.bitAnd(sum, try b.constU64(0x0f0f_0f0f));
+        const product = try b.mul(bytes, try b.constU64(0x0101_0101));
+        try b.ret(try b.lsr(if (truncated) try b.bitAnd(product, mask) else product, try b.constU64(24)));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const image_bytes = try emit(a, &m, &.{"ones"});
+        defer a.free(image_bytes);
+        // local.get 0, i32.wrap_i64, i32.popcnt, i64.extend_i32_u.
+        const selected = std.mem.indexOf(u8, image_bytes, "\x20\x00\xa7\x69\xad") != null;
+        try std.testing.expectEqual(truncated, selected);
+    }
+}
+
 test "wasm module exports an i32 wrapper over wide slots with both extensions" {
     const a = std.testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "sum", &.{ .u64, .u64 }, .u64);

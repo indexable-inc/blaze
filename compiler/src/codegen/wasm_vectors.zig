@@ -3,7 +3,7 @@ const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const wasm = @import("wasm.zig");
 const Body = @import("wasm_body.zig").Body;
-const code = @import("wasm_body.zig").code;
+const code = @import("wasm_op.zig");
 const V = ssa.ValueId;
 const Op = ssa.VectorOp;
 
