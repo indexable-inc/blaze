@@ -1,0 +1,68 @@
+use crate::matcher::{How, Matcher, Substitute};
+use crate::search::{Asked, Hand, What};
+
+fn found(patterns: &[&str], how: How, asked: &Asked, text: &[u8]) -> String {
+    let patterns: Vec<String> = patterns.iter().map(|&text| text.to_owned()).collect();
+    let matcher = Matcher::new(&patterns, how).unwrap();
+    let mut hand = Hand::new(asked, &matcher);
+    let mut rest = text;
+    hand.search(mut rest, b"name", true, mut |_: &mut Vec<u8>| Ok(())).unwrap();
+    String::from_utf8_lossy(&hand.out).into_owned()
+}
+
+const LINES: Asked = Asked { what: What::Lines, .. };
+
+#[test]
+fn lines_are_whole_over_the_ends_of_reads() {
+    let text = "one foo\ntwo\na line that is longer than one read\nfoo foo\n\nlast foo";
+    let numbered = Asked { numbers: true, ..LINES };
+    assert_eq!(found(&["foo"], How { .. }, &numbered, text.as_bytes()), "1:one foo\n4:foo foo\n6:last foo\n");
+    assert_eq!(found(&["f.o"], How { .. }, &numbered, text.as_bytes()), "1:one foo\n4:foo foo\n6:last foo\n");
+    let others = Asked { others: true, ..numbered };
+    assert_eq!(found(&["o"], How { .. }, &others, text.as_bytes()), "5:\n");
+    let count = Asked { what: What::CountParts, ..LINES };
+    assert_eq!(found(&["fo+"], How { .. }, &count, text.as_bytes()), "4\n");
+}
+
+#[test]
+fn company_comes_once_and_with_the_right_numbers() {
+    let text = "a\nb\nfoo\nc\nd\ne\nf\nfoo\nfoo\ng\n";
+    let asked = Asked { numbers: true, before: 1, after: 1, ..LINES };
+    let all = "2-b\n3:foo\n4-c\n--\n7-f\n8:foo\n9:foo\n10-g\n";
+    assert_eq!(found(&["foo"], How { .. }, &asked, text.as_bytes()), all);
+    // The line after the last one that counts is one that matches.
+    let two = Asked { most: 2, after: 2, before: 0, ..asked };
+    assert_eq!(found(&["foo"], How { .. }, &two, text.as_bytes()), "3:foo\n4-c\n5-d\n--\n8:foo\n9:foo\n10-g\n");
+}
+
+#[test]
+fn a_byte_that_is_no_text_matches_nothing() {
+    let text = b"foo \xff bar\n\xfffoo\nfoo\xff\nplain\n";
+    let parts = Asked { what: What::Parts, ..LINES };
+    assert_eq!(found(&["foo.*"], How { .. }, &parts, text), "foo \nfoo\nfoo\n");
+    assert_eq!(found(&["[^x]foo"], How { .. }, &parts, text), "");
+    let numbers = Asked { what: What::Parts, numbers: true, ..LINES };
+    assert_eq!(found(&["^foo"], How { .. }, &numbers, text), "1:foo\n3:foo\n");
+    assert_eq!(found(&["foo$"], How { .. }, &numbers, text), "2:foo\n");
+}
+
+#[test]
+fn words_lines_and_places() {
+    let parts = Asked { what: What::Parts, columns: true, offsets: true, ..LINES };
+    let words = How { words: true, .. };
+    assert_eq!(found(&["fo|foo"], words, &parts, b"foob\na foo\n"), "3:7:foo\n");
+    assert_eq!(found(&["foo"], words, &parts, b"foob foo\nfoo_\n"), "6:5:foo\n");
+    let whole = How { lines: true, .. };
+    assert_eq!(found(&["foo", "b"], whole, &LINES, b"foob\nfoo\nb\nbb"), "foo\nb\n");
+    assert_eq!(found(&["a.b"], How { plain: true, fold: true, .. }, &LINES, b"aXb\nA.B\n"), "A.B\n");
+}
+
+#[test]
+fn matches_give_way_to_text() {
+    let patterns = [r"(\w+)=(?P<value>\d+)".to_owned()];
+    let matcher = Matcher::new(&patterns, How { .. }).unwrap();
+    let asked = Asked { substitute: Some(Substitute::new("${value}:$1 $$$9", &matcher)), ..LINES };
+    let mut hand = Hand::new(&asked, &matcher);
+    hand.search(mut b"x a=1, b=22;\nno\n".as_slice(), b"name", true, mut |_: &mut Vec<u8>| Ok(())).unwrap();
+    assert_eq!(hand.out, b"x 1:a $, 22:b $;\n");
+}
