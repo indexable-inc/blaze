@@ -609,6 +609,68 @@ test "carry a scaled counter through a loop with wrapping stores" {
     try scatter(true, std.math.maxInt(u64) - 1);
 }
 
+test "a loop carries a calculation that the previous turn already did" {
+    const a = std.testing.allocator;
+    for (std.enums.values(enum { single, separate, different, skipped })) |case| {
+        var b = try ssa.SsaBuilder.init(a, "rolling", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        try b.declareVar(0, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const work = if (case == .single) head else try b.createBlock();
+        const latch = if (case == .single) head else try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const data = try b.param(0);
+        const n = try b.param(3);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const factor = try b.constU64(0x4000000000000003);
+        const bias = try b.constU64(29);
+        try b.writeVar(0, entry, zero);
+        try b.branch(try b.cmp(.cmp_eq, n, zero), done, head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const next = try b.add(i, one);
+        if (work != head) {
+            if (case == .skipped) try b.branch(try b.cmp(.cmp_eq, i, one), latch, work) else try b.jump(work);
+            try b.sealBlock(work);
+            b.switchToBlock(work);
+        }
+        const x = try b.bitXor(try b.mul(try b.add(i, bias), factor), bias);
+        const y = try b.bitXor(try b.mul(try b.add(next, if (case == .different) factor else bias), factor), bias);
+        try b.store64(data, x, 0);
+        try b.store64(data, y, 8);
+        if (work != latch) {
+            try b.jump(latch);
+            try b.sealBlock(latch);
+            b.switchToBlock(latch);
+        }
+        try b.writeVar(0, latch, next);
+        try b.branch(try b.cmp(.cmp_ne, next, n), head, done);
+        try b.sealBlock(head);
+        try b.sealBlock(done);
+        b.switchToBlock(done);
+        try b.ret(try b.readVar(0, done));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const trials = [_]u64{ 0, 1, 2, 7, 61 };
+        var expected: [trials.len]Outcome = undefined;
+        for (trials, &expected) |count, *want| want.* = (try outcome(a, &m, .{ .n = count, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+        const f = &m.functions.items[0];
+        const carry = case == .single or case == .separate;
+        try std.testing.expectEqual(carry, try loop_lanes.run(a, f, a));
+        try ssa.validateModule(a, &m);
+        const store = std.mem.findScalar(Op, f.insts.items(.op), .store64).?;
+        try std.testing.expectEqual(if (carry) Op.phi else Op.bit_xor, f.insts.items(.op)[f.insts.items(.rhs)[store]]);
+        for (trials, &expected) |count, *want| {
+            const got = (try outcome(a, &m, .{ .n = count, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+            try std.testing.expectEqualDeep(want.*, got);
+        }
+    }
+}
+
 fn scatter(test_first: bool, start: u64) !void {
     const a = std.testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "scatter", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
