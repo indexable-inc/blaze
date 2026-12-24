@@ -70,6 +70,12 @@ pub struct Dcs<'a> {
 pub trait Sink {
     /// A code point to put in a cell (ground).
     fn print(&mut self, c: char);
+    /// Try a prefix at a UTF-8 boundary. The suffix can contain controls or invalid input.
+    /// Return only the bytes of complete characters printed before either, or zero to
+    /// leave decoding to the parser.
+    fn print_utf8(&mut self, _bytes: &[u8]) -> usize {
+        0
+    }
     /// A run of printable ASCII (0x20–0x7E), the ground fast path. The default prints each.
     fn print_ascii(&mut self, run: &[u8]) {
         for &b in run {
@@ -201,6 +207,13 @@ impl Parser {
                         }
                         self.ground_char(char::from(byte), sink);
                     } else {
+                        if !self.utf8.pending() {
+                            let n = sink.print_utf8(rest);
+                            if n != 0 && let Some(remaining) = rest.get(n..) {
+                                rest = remaining;
+                                continue;
+                            }
+                        }
                         rest = self.ground_text(rest, &mut chars, sink);
                         continue;
                     }
