@@ -23,7 +23,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &Budget<'_, '_>) {
     }
     let a = b.fx.shared();
     let value = match prop(node, "value") {
-        Value::Null => Value::Text(crate::proto::text(&name, a)),
+        Value::Null => Value::text(&name, a),
         x => x.clone(),
     };
     arm(v, handler(node, "onClick").map(|h| send(b.cell, &h, value, a)).as_deref());

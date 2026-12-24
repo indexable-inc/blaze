@@ -123,7 +123,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
             if let Some(t) = head.part("label") { t.text(label); }
             if let Some(t) = row.part("detail") { optional_words(t, at(option, "detail").as_str().unwrap_or("")); }
             if let Some(t) = head.part("recommendation") { optional_words(t, if Some(label) == recommended { "Recommended" } else { "" }); }
-            control::arm(row, h.as_deref().map(|h| control::send(b.cell, h, Value::Text(crate::proto::text(label, a)), a)).as_deref());
+            control::arm(row, h.as_deref().map(|h| control::send(b.cell, h, Value::text(label, a), a)).as_deref());
         });
     }
     let (submit, enabled, has_text) = if let Some(response) = v.part("response") {
@@ -132,7 +132,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     } else {
         let action = control::handler(node, "onSubmit")
             .zip(recommended)
-            .map(|(h, value)| control::send(b.cell, &h, Value::Text(crate::proto::text(value, a)), a));
+            .map(|(h, value)| control::send(b.cell, &h, Value::text(value, a), a));
         let enabled = action.is_some();
         (action, enabled, false)
     };

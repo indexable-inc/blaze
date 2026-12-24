@@ -9,7 +9,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{Erased, String, cap, replace_linear};
+use blaze_own::{Erased, Text, cap, replace_linear};
 
 use crate::{ArrayBuilder, Map, Step, Value, path::write_step};
 use crate::map::{INITIAL_ITEMS, MapBuildError, MapBuilder};
@@ -207,7 +207,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
 enum Open<A: Allocator + Clone> {
     List(ArrayBuilder<A>),
     /// A map and the key whose value is due, if one is.
-    Map(MapBuilder<A>, Option<String<A>>),
+    Map(MapBuilder<A>, Option<Text<A>>),
 }
 
 enum Root<A: Allocator> {
@@ -325,7 +325,7 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
     /// The next key of the open map; refused, with the insertion index of the first, when the
     /// map has it. An out-of-sequence key or failed build returns `Err(usize::MAX)`,
     /// which cannot be an insertion index.
-    pub fn key(&mut self, key: String<A>) -> Result<(), usize> {
+    pub fn key(&mut self, key: Text<A>) -> Result<(), usize> {
         if matches!(self.root, Root::AllocFailed | Root::Invalid) {
             return Err(usize::MAX);
         }
@@ -345,7 +345,7 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
     }
 
     /// The next key of the open map, its value to replace an earlier one's under that key.
-    pub fn key_last_wins(&mut self, key: String<A>) {
+    pub fn key_last_wins(&mut self, key: Text<A>) {
         if matches!(self.root, Root::AllocFailed | Root::Invalid) {
             return;
         }

@@ -22,7 +22,7 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Text, Vec};
 
 use crate::{Map, Value, map::{INITIAL_ITEMS, MapBuildError, MapBuilder}};
 
@@ -339,7 +339,7 @@ fn set_planted<A: Allocator + Copy>(
     match parent {
         Value::Map(map) => {
             let key = unescape_token_to_string(last_token, alloc, plant_wrong_unescape_order)?;
-            drop(map.try_insert(key, value)?);
+            drop(map.try_insert(key.into(), value)?);
             Ok(())
         }
         Value::List(list) => {
@@ -593,7 +593,7 @@ fn unescape_token_to_string<A: Allocator + Copy>(
 // ------------------------------------------------------------------------------------------------
 
 struct MergeFrame<A: Allocator> {
-    parent_key: Option<String<A>>,
+    parent_key: Option<Text<A>>,
     target_map: MapBuilder<A>,
     pending_start: usize,
 }
@@ -601,10 +601,10 @@ struct MergeFrame<A: Allocator> {
 // Partition the target in one pass. Scalar replacements keep their position,
 // nested maps rejoin in patch order, and deletions never shift the remaining keys.
 fn merge_frame<A: Allocator + Copy>(
-    parent_key: Option<String<A>>,
+    parent_key: Option<Text<A>>,
     target: Map<A>,
     mut patch: Map<A>,
-    pending: &mut CapVec<(String<A>, Value<A>, Value<A>)>,
+    pending: &mut CapVec<(Text<A>, Value<A>, Value<A>)>,
     storage: A,
 ) -> Result<MergeFrame<A>, PointerError> using alloc: Alloc<'_> {
     let mut target_map = MapBuilder::new(target.len(), storage)?;
@@ -614,7 +614,7 @@ fn merge_frame<A: Allocator + Copy>(
     pending.try_reserve(patch.len().min(INITIAL_ITEMS))?;
     for (_, value) in patch.values_mut() {
         let patch_val = core::mem::replace(value, Value::Null);
-        pending.try_push((String::new_in(storage), patch_val, Value::Null))
+        pending.try_push((Text::default(), patch_val, Value::Null))
             .map_err(|r| PointerError::Alloc(r.why))?;
     }
     let pending = pending.as_mut_slice().get_mut(pending_start..).ok_or(PointerError::InvalidArrayIndex)?;
@@ -1410,7 +1410,7 @@ mod tests {
     };
 
     fn text<A: Allocator + Copy>(s: &str, alloc: A) -> Value<A> {
-        Value::Text(OwnString::from_str_in(s, alloc))
+        Value::text(s, alloc)
     }
 
     fn int<A: Allocator>(n: i64) -> Value<A> {
@@ -1418,7 +1418,7 @@ mod tests {
     }
 
     fn put<A: Allocator + Copy>(m: &mut Map<A>, k: &str, v: Value<A>, alloc: A) {
-        drop(m.insert(OwnString::from_str_in(k, alloc), v));
+        drop(m.insert(blaze_own::Text::new_in(k, alloc), v));
     }
 
     #[test]

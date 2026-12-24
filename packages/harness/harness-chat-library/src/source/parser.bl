@@ -459,7 +459,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                             // that text. Both shapes are the provider's, so neither is an error.
                             Some(Value::Text(s)) => match blaze_json::read_in(s.as_bytes(), JSON, self.alloc) {
                                 Ok(v) => v,
-                                Err(_) => Value::Text(self.s(s)),
+                                Err(_) => Value::text(s, self.alloc),
                             },
                             Some(v) => v.copy_in(self.alloc),
                             None => Value::Null,

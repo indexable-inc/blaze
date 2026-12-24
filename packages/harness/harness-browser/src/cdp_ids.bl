@@ -328,8 +328,8 @@ impl<A: Allocator + Clone> CdpIds<A> {
         Err(IdsPending::Full { max: self.max })
     }
 
-    fn key(&self, k: &str) -> String<A> {
-        String::from_str_in(k, self.alloc.clone())
+    fn key(&self, k: &str) -> blaze_own::Text<A> {
+        blaze_own::Text::new_in(k, self.alloc.clone())
     }
 
     fn write(&self, value: &Value<A>) -> Result<String<A>, Unwritable> {

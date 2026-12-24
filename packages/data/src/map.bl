@@ -13,7 +13,7 @@ use core::alloc::Allocator;
 use core::{fmt, mem, ops::ControlFlow};
 
 use blaze_own::{
-    Alloc, AllocFailure, BTreeMap, Erased, String, cap::Vec, replace_linear, swap_linear,
+    Alloc, AllocFailure, BTreeMap, Erased, Text, cap::Vec, replace_linear, swap_linear,
     planted::{NoPlant, Planted},
 };
 
@@ -28,7 +28,7 @@ pub(crate) fn reverse_linear<#[blaze::linear] T>(mut items: &mut [T]) {
 }
 
 pub struct Map<A: Allocator> {
-    entries: Vec<(String<A>, Value<A>)>,
+    entries: Vec<(Text<A>, Value<A>)>,
     /// Indices into `entries`, sorted by key.
     order: Vec<usize>,
     storage: A,
@@ -48,7 +48,7 @@ impl<A: Allocator> Drop for Map<A> {
 /// Only the builder sees the vacant key slots while the tree owns the keys.
 pub(crate) struct MapBuilder<A: Allocator> {
     map: Map<A>,
-    keys: BTreeMap<String<A>, usize, A>,
+    keys: BTreeMap<Text<A>, usize, A>,
 }
 
 pub(crate) enum MapBuildError {
@@ -79,7 +79,7 @@ impl<A: Allocator + Clone> MapBuilder<A> {
     }
 
     /// Callers discard the entire builder after a failure.
-    pub(crate) fn try_insert(&mut self, key: String<A>, value: Value<A>) -> Result<(), MapBuildError> {
+    pub(crate) fn try_insert(&mut self, key: Text<A>, value: Value<A>) -> Result<(), MapBuildError> {
         if self.map.len() < INITIAL_ITEMS {
             drop(self.map.try_insert(key, value)?);
             return Ok(());
@@ -90,10 +90,9 @@ impl<A: Allocator + Clone> MapBuilder<A> {
             entry.1 = value;
             return Ok(());
         }
-        let storage = self.map.allocator().clone();
         if self.keys.is_empty() {
             for (index, (name, _)) in self.map.entries.as_mut_slice().iter_mut().enumerate() {
-                let name = mem::replace(name, String::new_in(storage.clone()));
+                let name = mem::take(name);
                 let _previous = self.keys.try_insert(name, index).map_err(|r| r.why)?;
             }
             self.map.order.clear();
@@ -101,7 +100,7 @@ impl<A: Allocator + Clone> MapBuilder<A> {
         let _previous = self.keys.try_insert(key, self.map.len()).map_err(|r| r.why)?;
         let erased = Erased::new(&self.map.storage);
         with alloc = Alloc::of(&erased) {
-            self.map.entries.try_push((String::new_in(storage), value)).map_err(|r| r.why)?;
+            self.map.entries.try_push((Text::default(), value)).map_err(|r| r.why)?;
         }
         Ok(())
     }
@@ -127,7 +126,7 @@ pub(crate) const INITIAL_ITEMS: usize = 32;
 /// An insert refused because the key is there: the entry handed back, and where the key was
 /// first (its index in insertion order).
 pub struct Taken<A: Allocator> {
-    pub key: String<A>,
+    pub key: Text<A>,
     pub value: Value<A>,
     pub first: usize,
 }
@@ -207,7 +206,7 @@ impl<A: Allocator> Map<A> {
     }
 
     #[cfg(not(blaze_stage0_rustc))]
-    pub(crate) fn into_entries(mut self) -> impl Iterator<Item = (String<A>, Value<A>)> {
+    pub(crate) fn into_entries(mut self) -> impl Iterator<Item = (Text<A>, Value<A>)> {
         reverse_linear(self.entries.as_mut_slice());
         IntoEntries(self)
     }
@@ -223,14 +222,14 @@ impl<A: Allocator> Map<A> {
 
     /// `key` set to `value`: a new key goes last in insertion order; a present one keeps its
     /// place and its old value is handed back.
-    pub fn insert(&mut self, key: String<A>, value: Value<A>) -> Option<Value<A>> {
-        self.insert_planted(key, value, NoPlant)
+    pub fn insert(&mut self, key: impl Into<Text<A>>, value: Value<A>) -> Option<Value<A>> {
+        self.insert_planted(key.into(), value, NoPlant)
     }
 
     /// As `insert`, leaving the contents and sorted index intact on allocation failure.
     pub(crate) fn try_insert(
         &mut self,
-        key: String<A>,
+        key: Text<A>,
         value: Value<A>,
     ) -> Result<Option<Value<A>>, AllocFailure> {
         match self.find(key.as_str()) {
@@ -247,7 +246,7 @@ impl<A: Allocator> Map<A> {
         }
     }
 
-    fn insert_at(&mut self, slot: usize, key: String<A>, value: Value<A>) {
+    fn insert_at(&mut self, slot: usize, key: Text<A>, value: Value<A>) {
         // Once the index is published the push must not allocate, even on the
         // infallible path where a refused allocation can unwind.
         let erased = Erased::new(&self.storage);
@@ -260,7 +259,7 @@ impl<A: Allocator> Map<A> {
 
     /// The caller has already excluded existing and duplicate keys. Commit
     /// both columns together, sorting once rather than shifting per key.
-    pub(crate) fn append_disjoint(&mut self, more: &mut Vec<(String<A>, Value<A>)>) {
+    pub(crate) fn append_disjoint(&mut self, more: &mut Vec<(Text<A>, Value<A>)>) {
         if more.is_empty() {
             return;
         }
@@ -282,7 +281,7 @@ impl<A: Allocator> Map<A> {
     /// a second time. Shipped code calls [`Map::insert`].
     pub fn insert_planted(
         &mut self,
-        key: String<A>,
+        key: Text<A>,
         value: Value<A>,
         plant: impl Planted<DataPlant>,
     ) -> Option<Value<A>> {
@@ -298,7 +297,8 @@ impl<A: Allocator> Map<A> {
     }
 
     /// `key` set to `value` only if it is not there: the readers' duplicate check.
-    pub fn insert_new(&mut self, key: String<A>, value: Value<A>) -> Result<(), Taken<A>> {
+    pub fn insert_new(&mut self, key: impl Into<Text<A>>, value: Value<A>) -> Result<(), Taken<A>> {
+        let key = key.into();
         match self.find(key.as_str()) {
             Ok((_, first)) => Err(Taken { key, value, first }),
             Err(slot) => {
@@ -358,7 +358,7 @@ impl<A: Allocator> Map<A> {
 
     /// The last entry in insertion order taken out, the sorted index dropped: only for a drop,
     /// which takes every entry and needs no lookup meanwhile.
-    pub(crate) fn pop_for_drop(&mut self) -> Option<(String<A>, Value<A>)> {
+    pub(crate) fn pop_for_drop(&mut self) -> Option<(Text<A>, Value<A>)> {
         self.order.clear();
         self.entries.pop()
     }
@@ -388,7 +388,7 @@ struct IntoEntries<A: Allocator>(Map<A>);
 
 #[cfg(not(blaze_stage0_rustc))]
 impl<A: Allocator> Iterator for IntoEntries<A> {
-    type Item = (String<A>, Value<A>);
+    type Item = (Text<A>, Value<A>);
 
     fn next(&mut self) -> Option<Self::Item> {
         self.0.pop_for_drop()
@@ -427,7 +427,7 @@ impl<'v, A: Allocator, B: Allocator + Clone> MapCopy<'v, A, B> {
     }
 
     pub(crate) fn push(&mut self, key: &str, value: Value<B>) {
-        let key = String::from_str_in(key, self.prefix.storage.clone());
+        let key = Text::new_in(key, self.prefix.storage.clone());
         let erased = Erased::new(&self.prefix.storage);
         with alloc = Alloc::of(&erased) {
             self.prefix.entries.push((key, value));

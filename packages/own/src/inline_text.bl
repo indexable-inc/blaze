@@ -185,6 +185,22 @@ impl<A: Allocator + Clone> Clone for Text<A> {
     }
 }
 
+/// The empty text, which has no allocator.
+impl<A: Allocator> Default for Text<A> {
+    #[inline]
+    fn default() -> Text<A> {
+        Text { at: ptr::null(), len: 0, spare: [0; SPARE], last: 0, owns: PhantomData }
+    }
+}
+
+/// A text that has grown, as one that no longer does: a copy, since no spare room is kept.
+impl<A: Allocator + Clone> From<crate::String<A>> for Text<A> {
+    #[inline]
+    fn from(text: crate::String<A>) -> Text<A> {
+        Text::new_in(text.as_str(), text.allocator().clone())
+    }
+}
+
 impl_str_traits!(A, B: Allocator, Text<A>, Text<B>);
 
 #[cfg(test)]

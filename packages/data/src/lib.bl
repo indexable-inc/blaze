@@ -137,6 +137,6 @@ pub mod __private {
         value: Value<A>,
         alloc: &A,
     ) {
-        map.insert(blaze_own::String::from_str_in(key.as_ref(), alloc.clone()), value);
+        map.insert(blaze_own::Text::new_in(key.as_ref(), alloc.clone()), value);
     }
 }

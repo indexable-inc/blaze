@@ -18,7 +18,7 @@
 use core::{alloc::Allocator, cell::RefCell, fmt};
 
 use blaze_own::{
-    Erased, String, Vec, cap,
+    Erased, String, Text, Vec, cap,
     planted::{NoPlant, Planted, Plants},
 };
 
@@ -250,7 +250,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
                 merge_unknown_into(existing, &child.unknown, alloc.clone());
             } else {
                 state.metadata.unknown.insert(
-                    String::from_str_in(key, alloc),
+                    Text::new_in(key, alloc),
                     Value::Map(child.unknown),
                 );
             }
@@ -372,19 +372,19 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
             for (key, val) in self.map.iter() {
                 if !state.asked.contains(key) {
                     if !plant.has(LossyPlant::DropUnknownFields) {
-                        let entry = (String::from_str_in(key, output.clone()), val.copy_in(output.clone()));
+                        let entry = (Text::new_in(key, output.clone()), val.copy_in(output.clone()));
                         pending.push(entry);
                     }
                 } else if let Some(child) = state.metadata.unknown.get_mut(key) {
                     let moved = core::mem::replace(child, Value::Null);
-                    let name = String::from_str_in(key, output.clone());
+                    let name = Text::new_in(key, output.clone());
                     pending.push((name, moved));
                 }
             }
             // Preserve any nested unknown entry merged under a key not directly in `self.map`.
             for (key, val) in state.metadata.unknown.iter() {
                 if !self.map.contains_key(key) {
-                    let entry = (String::from_str_in(key, output.clone()), val.copy_in(output.clone()));
+                    let entry = (Text::new_in(key, output.clone()), val.copy_in(output.clone()));
                     pending.push(entry);
                 }
             }
@@ -461,13 +461,13 @@ pub fn merge_unknown_into_planted<A: Allocator + Clone>(
             let existing = dst.len();
             for (key, src_val) in src.iter() {
                 if !dst.contains_key(key) {
-                    let entry = (String::from_str_in(key, output.clone()), src_val.copy_in(output.clone()));
+                    let entry = (Text::new_in(key, output.clone()), src_val.copy_in(output.clone()));
                     pending.push(entry);
                 } else if plant.has(LossyPlant::OverwriteOnMerge)
                     && !matches!((dst.get(key), src_val), (Some(Value::Map(_)), Value::Map(_)))
                 {
                     dst.insert(
-                        String::from_str_in(key, output.clone()),
+                        Text::new_in(key, output.clone()),
                         src_val.copy_in(output.clone()),
                     );
                 }

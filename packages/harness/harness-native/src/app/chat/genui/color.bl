@@ -144,7 +144,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         if let Some(p) = c.panel.as_mut().filter(|p| p.node == id && p.sent.as_deref() != Some(p.latest.as_str())) {
             if now - p.last >= PANEL_EVERY {
                 if let Some(h) = &p.change {
-                    live.pending.push((p.cell.clone(), h.clone(), Value::Text(crate::proto::text(&p.latest, a))));
+                    live.pending.push((p.cell.clone(), h.clone(), Value::text(&p.latest, a)));
                 }
                 p.sent = Some(p.latest.clone());
                 p.last = now;
@@ -250,7 +250,7 @@ impl App {
         live.colors.keep(node, &picked);
         drop(live);
         if let Some(h) = change {
-            self.link.ui_event(cell, &h, Value::Text(crate::proto::text(&picked, self.shared)));
+            self.link.ui_event(cell, &h, Value::text(&picked, self.shared));
         }
     }
 
@@ -287,7 +287,7 @@ impl App {
             }
         }
         if let Some((cell, h)) = out {
-            self.link.ui_event(&cell, &h, Value::Text(crate::proto::text(&at, self.shared)));
+            self.link.ui_event(&cell, &h, Value::text(&at, self.shared));
         }
         self.poke();
     }

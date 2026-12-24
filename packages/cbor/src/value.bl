@@ -89,7 +89,7 @@ pub fn read_in<A: Allocator + Copy>(bytes: &[u8], limits: Limits, alloc: A) -> R
             Event::Bool(b) => build.value(Value::Bool(b)),
             Event::Int(n) => build.value(Value::Int(n)),
             Event::Float(x) => build.value(Value::Float(x)),
-            Event::Text(text) => build.value(Value::Text(String::try_from_str_in(text, alloc).map_err(allocation)?)),
+            Event::Text(text) => build.value(Value::Text(blaze_own::Text::try_new_in(text, alloc).map_err(allocation)?)),
             Event::Bytes(bytes) => {
                 let mut out = Vec::new_in(alloc);
                 for chunk in bytes.chunks(MOST_RESERVED) {
@@ -100,7 +100,7 @@ pub fn read_in<A: Allocator + Copy>(bytes: &[u8], limits: Limits, alloc: A) -> R
             Event::StartList { len } => build.start_list(len.min(MOST_RESERVED)),
             Event::StartMap { len } => build.start_map(len.min(MOST_RESERVED)),
             Event::Key(key) => {
-                let key = String::try_from_str_in(key, alloc).map_err(allocation)?;
+                let key = blaze_own::Text::try_new_in(key, alloc).map_err(allocation)?;
                 if build.key(key).is_err() {
                     let why = if build.alloc_failed() { why::ALLOCATION } else { why::KEY_TWICE };
                     return Err(Error { at: item.at, why });

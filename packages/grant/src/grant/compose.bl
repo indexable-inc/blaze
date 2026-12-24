@@ -499,7 +499,7 @@ impl Manifest {
 /// The keys a parameter's form and direction add to its manifest entry; nothing for a plain
 /// one, so a manifest of plain parameters is byte-equal to one written before forms existed.
 pub(crate) fn write_shape<A: Allocator + Clone>(param: &Param, map: &mut Map<A>, a: A) {
-    let key = |k: &str| String::from_str_in(k, a.clone());
+    let key = |k: &str| blaze_own::Text::new_in(k, a.clone());
     match param.form {
         Form::One => {}
         Form::Optional => {

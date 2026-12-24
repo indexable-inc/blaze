@@ -738,7 +738,7 @@ mod tests {
     use super::{Template, TemplateError, TemplateLimits, render_in};
 
     fn text_val<A: Allocator>(s: &str, alloc: A) -> Value<A> {
-        Value::Text(OwnString::from_str_in(s, alloc))
+        Value::text(s, alloc)
     }
 
     fn insert_kv<A: Allocator + Copy>(map: &mut Map<A>, key: &str, val: Value<A>, alloc: A) {

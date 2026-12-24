@@ -306,11 +306,11 @@ impl<'t, 'a> Parser<'t, 'a> {
                             }
                             match self.duplicates {
                                 Duplicates::Refuse => {
-                                    if self.build.key(key).is_err() {
+                                    if self.build.key(key.into()).is_err() {
                                         return Err(self.err(key_at, What::DuplicateKey));
                                     }
                                 }
-                                Duplicates::LastWins => self.build.key_last_wins(key),
+                                Duplicates::LastWins => self.build.key_last_wins(key.into()),
                             }
                             self.skip_ws_and_comments();
                             self.parse_value(Expected::Value)?;
@@ -387,7 +387,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                                 self.finish_value()?;
                             } else {
                                 let key = self.copy_table_col(col_index)?;
-                                self.build.key_last_wins(key);
+                                self.build.key_last_wins(key.into());
                                 self.parse_value(Expected::CellOrEndRow)?;
                             }
                         }
@@ -504,7 +504,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             }
             Some(b'"') => {
                 let s = self.parse_string()?;
-                self.build.value(Value::Text(s));
+                self.build.value(Value::Text(s.into()));
                 self.finish_value()?;
                 Ok(())
             }
@@ -550,7 +550,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                     "inf" => self.build.value(Value::Float(f64::INFINITY)),
                     "nan" => self.build.value(Value::Float(f64::NAN)),
                     "_" => return Err(self.err(at, What::AbsentOutsideTable)),
-                    text => self.build.value(Value::Text(String::from_str_in(text, *self.build.alloc()))),
+                    text => self.build.value(Value::text(text, *self.build.alloc())),
                 }
                 self.finish_value()?;
                 Ok(())

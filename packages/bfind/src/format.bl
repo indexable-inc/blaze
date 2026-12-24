@@ -1453,7 +1453,7 @@ fn facet_entries<'a, const FOLD: bool>(
         if FOLD {
             label.as_mut_str().make_ascii_lowercase();
         }
-        insert_val(&mut entry, "name", Value::Text(label), alloc)?;
+        insert_val(&mut entry, "name", Value::Text(blaze_own::Text::try_new_in(&label, alloc)?), alloc)?;
         insert_u64(&mut entry, "count", count, alloc)?;
         list.try_push(Value::Map(entry)).map_err(|err| err.why)?;
     }
@@ -1556,7 +1556,7 @@ pub(crate) fn insert_val<'a>(
     val: Value<SharedAlloc<'a>>,
     alloc: SharedAlloc<'a>,
 ) -> Result<(), RenderError<'a>> {
-    let key = OwnString::try_from_str_in(key, alloc)?;
+    let key = blaze_own::Text::try_new_in(key, alloc)?;
     map.insert_new(key, val).map_err(|taken| RenderError::Duplicate(taken.key))
 }
 
@@ -1567,7 +1567,7 @@ pub(crate) fn insert_text<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<(), RenderError<'a>> {
     let value = OwnString::try_from_str_in(text, alloc)?;
-    insert_val(map, key, Value::Text(value), alloc)
+    insert_val(map, key, Value::Text(blaze_own::Text::try_new_in(&value, alloc)?), alloc)
 }
 
 pub(crate) fn insert_u64<'a>(

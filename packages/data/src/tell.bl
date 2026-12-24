@@ -5,7 +5,7 @@
 
 use core::{alloc::Allocator, convert::Infallible};
 
-use blaze_own::{String, Vec};
+use blaze_own::{String, Text, Vec};
 use blaze_text::Show;
 use blaze_typed::{Sink, Tell};
 
@@ -41,7 +41,7 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
     }
 
     fn text(&mut self, value: &str) -> Result<(), Infallible> {
-        let text = String::from_str_in(value, self.alloc().clone());
+        let text = Text::new_in(value, self.alloc().clone());
         self.value(Value::Text(text));
         Ok(())
     }
@@ -55,7 +55,7 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
     fn shown<T: Show + ?Sized>(&mut self, value: &T) -> Result<(), Infallible> {
         let mut text = String::new_in(self.alloc().clone());
         value.show(&mut text);
-        self.value(Value::Text(text));
+        self.value(Value::Text(text.into()));
         Ok(())
     }
 
@@ -70,7 +70,7 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
     }
 
     fn key(&mut self, key: &str) -> Result<(), Infallible> {
-        let key = String::from_str_in(key, self.alloc().clone());
+        let key = Text::new_in(key, self.alloc().clone());
         self.key_last_wins(key);
         Ok(())
     }
@@ -78,7 +78,7 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
     fn key_shown<T: Show + ?Sized>(&mut self, key: &T) -> Result<(), Infallible> {
         let mut text = String::new_in(self.alloc().clone());
         key.show(&mut text);
-        self.key_last_wins(text);
+        self.key_last_wins(text.into());
         Ok(())
     }
 

@@ -21,12 +21,12 @@ pub fn read_in<A: Allocator + Clone>(bytes: &[u8], limits: Limits, alloc: A) -> 
             Event::Bool(b) => build.value(Value::Bool(b)),
             Event::Int(n) => build.value(Value::Int(n)),
             Event::Float(f) => build.value(Value::Float(f)),
-            Event::Text(text) => build.value(Value::Text(text.to_string_in(alloc.clone()))),
+            Event::Text(text) => build.value(Value::Text(text.to_text_in(alloc.clone()))),
             Event::StartList => build.start_list(0),
             Event::StartMap => build.start_map(0),
             Event::EndList | Event::EndMap => build.end(),
             Event::Key(key) => {
-                let key = key.to_string_in(alloc.clone());
+                let key = key.to_text_in(alloc.clone());
                 match limits.duplicates {
                     Duplicates::Refuse => {
                         if build.key(key).is_err() {

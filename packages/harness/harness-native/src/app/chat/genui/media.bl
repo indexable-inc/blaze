@@ -201,7 +201,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             // `open:<line>:<path>` opens it at its line (src/open.bl); with an onClick, that hears the path once it opened.
             let target = line.map_or_else(|| path.clone(), |n| format!("{n}:{path}"));
             let action = match handler(node, "onClick") {
-                Some(h) => then(cell, &[(h, Value::Text(crate::proto::text(&path, a)))], Some(&target), None, a),
+                Some(h) => then(cell, &[(h, Value::text(&path, a))], Some(&target), None, a),
                 None => format!("open:{target}"),
             };
             arm(v, Some(&action));

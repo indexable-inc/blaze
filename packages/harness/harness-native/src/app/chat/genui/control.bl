@@ -169,7 +169,7 @@ pub(super) fn then(cell: &str, events: &[(String, Value)], open: Option<&str>, s
     let mut o = crate::proto::Map::new_in(a);
     o.insert(crate::proto::text("send", a), event_list(cell, events, a));
     if let Some(t) = open {
-        o.insert(crate::proto::text("open", a), Value::Text(crate::proto::text(t, a)));
+        o.insert(crate::proto::text("open", a), Value::text(t, a));
     }
     if let Some(n) = shut {
         o.insert(crate::proto::text("shut", a), Value::Int(blaze_data::Int::from_u64(n)));
@@ -962,8 +962,8 @@ fn question_events(spec: &Spec, text: &str, a: crate::proto::H) -> Vec<Out> {
     let answer = if text.trim().is_empty() { spec.recommendation.as_deref() } else { Some(text) };
     let Some(answer) = answer else { return Vec::new() };
     let mut out = Vec::with_capacity(2);
-    out.extend(Out::new(spec, spec.change.as_ref(), Value::Text(crate::proto::text(text, a))));
-    out.extend(Out::new(spec, spec.submit.as_ref(), Value::Text(crate::proto::text(answer, a))));
+    out.extend(Out::new(spec, spec.change.as_ref(), Value::text(text, a)));
+    out.extend(Out::new(spec, spec.submit.as_ref(), Value::text(answer, a)));
     out
 }
 
@@ -1283,7 +1283,7 @@ impl App {
             }
             if let Some(f) = live.field.as_mut().filter(|f| f.spec.k != Kind::Number) {
                 if f.draft.text != f.sent && now - f.last >= TYPE_EVERY {
-                    out.extend(Out::new(&f.spec, f.spec.change.as_ref(), Value::Text(crate::proto::text(&f.draft.text, a))));
+                    out.extend(Out::new(&f.spec, f.spec.change.as_ref(), Value::text(&f.draft.text, a)));
                     f.sent = f.draft.text.clone();
                     f.echoes.push(f.sent.clone());
                     f.last = now;
@@ -1524,7 +1524,7 @@ impl App {
             } else {
                 f.echoes.push(f.draft.text.clone());
                 f.sent = f.draft.text.clone();
-                out.extend(Out::new(&f.spec, f.spec.submit.as_ref(), Value::Text(crate::proto::text(&f.draft.text, a))));
+                out.extend(Out::new(&f.spec, f.spec.submit.as_ref(), Value::text(&f.draft.text, a)));
             }
             f.last = now;
             f.since = now;
@@ -1608,7 +1608,7 @@ fn commit(f: &Field, a: crate::proto::H) -> Option<Out> {
         let was = parse_num(&f.sent, &f.spec);
         return (was != Some(v)).then(|| Out::new(&f.spec, f.spec.change.as_ref(), num_value(v))).flatten();
     }
-    (f.draft.text != f.sent).then(|| Out::new(&f.spec, f.spec.change.as_ref(), Value::Text(crate::proto::text(&f.draft.text, a)))).flatten()
+    (f.draft.text != f.sent).then(|| Out::new(&f.spec, f.spec.change.as_ref(), Value::text(&f.draft.text, a))).flatten()
 }
 
 #[cfg(test)]
@@ -1665,7 +1665,7 @@ mod tests {
             spec: spec.clone(), draft, sent: "intermediate".to_owned(), last: 10.0, since: 10.0,
             adopt: false, echoes: vec!["old".to_owned(), "intermediate".to_owned()], drag: None,
         });
-        let text_val = |s: &str| Value::Text(crate::proto::text(s, a));
+        let text_val = |s: &str| Value::text(s, a);
         let oracle = vec![("change".to_owned(), text_val(&expected)), ("submit".to_owned(), text_val(&expected))];
         assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle, "Send uses the field before debounce");
         assert_eq!(decode(question_events(&spec, &expected, a)), oracle, "Return and Send use the same submission rule");
@@ -1721,13 +1721,13 @@ mod tests {
             editing.draft.insert(" + unsent");
             let expected = editing.draft.text.clone();
             let out = retire_field(&mut live.borrow_mut(), editing, a).ok_or("missing field output")?;
-            assert_eq!(out.value, Value::Text(crate::proto::text(&expected, a)));
+            assert_eq!(out.value, Value::text(&expected, a));
             fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
             let shown = text_node(w, &spec).ok_or("missing text node")?.entity().try_cloned::<&Text>().ok_or("missing Text")?.s.as_str().to_owned();
             let refocused = Field::begin(spec.clone(), shown, 2.0);
             assert_eq!(refocused.draft.text, expected, "{kind} refocus before echo");
             assert!(commit(&refocused, a).is_none(), "blur already flushed these words");
-            blaze_data::pointer::set(&mut ui, "/props/value", Value::Text(crate::proto::text(&expected, a)), a).map_err(|e| e.to_string())?;
+            blaze_data::pointer::set(&mut ui, "/props/value", Value::text(&expected, a), a).map_err(|e| e.to_string())?;
             fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
             assert!(!live.borrow().pending_text.contains_key(&spec.node), "{kind} echo releases its pending binding");
         }

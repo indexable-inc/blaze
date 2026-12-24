@@ -256,8 +256,8 @@ fn build_info_response<'a>(
     );
 
     let mut range = JsonList::with_capacity_in(2, alloc);
-    range.push(Value::Text(blaze_own::text::format(alloc, format_args!("U+{PUA_START:04X}"))));
-    range.push(Value::Text(blaze_own::text::format(alloc, format_args!("U+{PUA_END:04X}"))));
+    range.push(Value::Text(blaze_own::text::format(alloc, format_args!("U+{PUA_START:04X}")).into()));
+    range.push(Value::Text(blaze_own::text::format(alloc, format_args!("U+{PUA_END:04X}")).into()));
     map.insert(JsonText::from_str_in("pua_range", alloc), Value::List(range));
 
     Value::Map(map)
@@ -634,13 +634,13 @@ fn symbol_to_value<'a>(record: &SymbolRecord) -> Value<Alloc<'a>> using alloc: A
     insert_str(&mut map, "name", record.name.as_str());
     insert_u64(&mut map, "codepoint", u64::from(record.codepoint));
     let cp_hex = blaze_own::text::format(alloc, format_args!("U+{:04X}", record.codepoint));
-    map.insert(JsonText::from_str_in("codepoint_hex", alloc), Value::Text(cp_hex));
+    map.insert(JsonText::from_str_in("codepoint_hex", alloc), Value::Text(cp_hex.into()));
 
     let mut utf8 = JsonText::with_capacity_in(4, alloc);
     if let Some(ch) = char::from_u32(record.codepoint) {
         utf8.push(ch);
     }
-    map.insert(JsonText::from_str_in("utf8", alloc), Value::Text(utf8));
+    map.insert(JsonText::from_str_in("utf8", alloc), Value::Text(utf8.into()));
 
     insert_u64(&mut map, "width", u64::from(record.width_cells));
     insert_str(&mut map, "kind", record.source.kind_str());
@@ -1112,7 +1112,7 @@ fn opt_hex_color<'a>(
 fn insert_str<'a>(map: &mut Map<Alloc<'a>>, key: &str, val: &str) using alloc: Alloc<'a> {
     map.insert(
         JsonText::from_str_in(key, alloc),
-        Value::Text(JsonText::from_str_in(val, alloc)),
+        Value::text(val, alloc),
     );
 }
 

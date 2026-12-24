@@ -510,7 +510,7 @@ pub(crate) fn draw_value(tape: &Tape, depth: u32) -> V {
             false => Value::Int(Int::from_u64(tape.int_in(0..=u64::MAX, "u64"))),
         },
         3 => Value::Float(tape.f64_finite("float")),
-        4 => Value::Text(String::from_str_in(&tape.text(0..=8, "text"), heap())),
+        4 => Value::text(&tape.text(0..=8, "text"), heap()),
         5 => {
             let items = tape.vec(0..=4, "list", |t| draw_value(t, depth - 1));
             V::array_from(items, heap())

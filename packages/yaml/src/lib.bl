@@ -586,6 +586,11 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
         Ok(())
     }
 
+    fn deliver_text(&mut self, text: &str) -> Result<(), YamlError> {
+        let text = blaze_own::Text::try_new_in(text, self.alloc).map_err(|why| self.cur.err(YamlWhy::Alloc(why)))?;
+        self.deliver_value(Value::Text(text))
+    }
+
     fn deliver_value(&mut self, val: Value<A>) -> Result<(), YamlError> {
         match self.stack.last_mut() {
             None => {
@@ -782,12 +787,12 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             Some(b'|') => {
                 let text = self.parse_block_scalar(BlockStyle::Literal)?;
                 self.count_node()?;
-                self.deliver_value(Value::Text(text))
+                self.deliver_text(&text)
             }
             Some(b'>') => {
                 let text = self.parse_block_scalar(BlockStyle::Folded)?;
                 self.count_node()?;
-                self.deliver_value(Value::Text(text))
+                self.deliver_text(&text)
             }
             Some(b'"' | b'\'') => {
                 let text = if self.cur.peek() == Some(b'"') {
@@ -806,7 +811,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                 } else {
                     self.finish_inline_tail()?;
                     self.count_node()?;
-                    self.deliver_value(Value::Text(text))
+                    self.deliver_text(&text)
                 }
             }
             Some(_) => {
@@ -854,24 +859,24 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             Some(b'|') => {
                 let text = self.parse_block_scalar(BlockStyle::Literal)?;
                 self.count_node()?;
-                self.deliver_value(Value::Text(text))
+                self.deliver_text(&text)
             }
             Some(b'>') => {
                 let text = self.parse_block_scalar(BlockStyle::Folded)?;
                 self.count_node()?;
-                self.deliver_value(Value::Text(text))
+                self.deliver_text(&text)
             }
             Some(b'"') => {
                 let text = self.parse_double_quoted()?;
                 self.finish_inline_tail()?;
                 self.count_node()?;
-                self.deliver_value(Value::Text(text))
+                self.deliver_text(&text)
             }
             Some(b'\'') => {
                 let text = self.parse_single_quoted()?;
                 self.finish_inline_tail()?;
                 self.count_node()?;
-                self.deliver_value(Value::Text(text))
+                self.deliver_text(&text)
             }
             Some(_) => {
                 if self.cur.at_seq_entry() {
@@ -1118,12 +1123,12 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             Some(b'"') => {
                 let s = self.parse_double_quoted()?;
                 self.count_node()?;
-                self.deliver_value(Value::Text(s))
+                self.deliver_text(&s)
             }
             Some(b'\'') => {
                 let s = self.parse_single_quoted()?;
                 self.count_node()?;
-                self.deliver_value(Value::Text(s))
+                self.deliver_text(&s)
             }
             Some(b',' | b']' | b'}') | None => Err(self.cur.err(YamlWhy::UnexpectedToken)),
             Some(_) => {
@@ -1651,7 +1656,7 @@ fn resolve_core_scalar<A: Allocator>(s: &str, alloc: A) -> Result<Value<A>, Allo
         }
     }
 
-    Ok(Value::Text(String::try_from_str_in(s, alloc)?))
+    Ok(Value::Text(blaze_own::Text::try_new_in(s, alloc)?))
 }
 
 fn is_yaml_decimal_int(s: &str) -> bool {
@@ -2209,10 +2214,10 @@ mod tests {
                     const FLOATS: &[f64] = &[0.0, -0.0, 1.5, -2.25, 1e20, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
                     Value::Float(FLOATS[tape.index(FLOATS.len(), "float")])
                 }
-                _ => Value::Text(OwnString::from_str_in(
+                _ => Value::text(
                     TEXTS[tape.index(TEXTS.len(), "text")],
                     alloc,
-                )),
+                ),
             }
         };
 

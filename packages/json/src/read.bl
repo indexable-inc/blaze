@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 
 use blaze_data::Int;
 use blaze_memchr::simd::{find_byte, find_json_string_special, skip_json_whitespace};
-use blaze_own::String;
+use blaze_own::{String, Text};
 
 use crate::{Error, Expected, Limits, What, number::Number, stack::Stack};
 
@@ -68,6 +68,14 @@ impl<'t> Str<'t> {
         let mut out = String::with_capacity_in(self.decoded_len.min(Self::MAX_RESERVE), alloc);
         self.decode_into(&mut out);
         out
+    }
+
+    /// The decoded text in `alloc`, to keep: one of up to 23 bytes takes no memory of it.
+    pub fn to_text_in<A: Allocator + Clone>(&self, alloc: A) -> Text<A> {
+        match self.as_plain() {
+            Some(text) => Text::new_in(text, alloc),
+            None => self.to_string_in(alloc).into(),
+        }
     }
 }
 

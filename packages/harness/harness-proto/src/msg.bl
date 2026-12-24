@@ -855,10 +855,10 @@ mod tests {
     fn open_record_entries_cannot_smuggle_envelope_tags() -> Result<(), crate::cbor::Error<TestHeap>> {
         let h = TestHeap;
         let mut smuggled = Map::new_in(h);
-        smuggled.insert(wire::text("t", h), Value::Text(wire::text("hello", h)));
-        smuggled.insert(wire::text("op", h), Value::Text(wire::text("shutdown", h)));
-        smuggled.insert(wire::text("reply", h), Value::Text(wire::text("ok", h)));
-        smuggled.insert(wire::text("id", h), Value::Text(wire::text("t1", h)));
+        smuggled.insert(wire::text("t", h), Value::text("hello", h));
+        smuggled.insert(wire::text("op", h), Value::text("shutdown", h));
+        smuggled.insert(wire::text("reply", h), Value::text("ok", h));
+        smuggled.insert(wire::text("id", h), Value::text("t1", h));
 
         let repl = Up::Req(Request::ReplTask { task: smuggled.clone() });
         let decoded_repl: Up<TestHeap> = decode(encode(&repl, h).as_slice(), h)?;

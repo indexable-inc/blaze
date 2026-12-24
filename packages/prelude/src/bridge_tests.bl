@@ -75,7 +75,7 @@ fn std_heap_and_scratch_frame_across_packages() {
     let mut row = Map::new_in(alloc);
     row.insert(
         blaze_own::String::from_str_in("crate", alloc),
-        Value::Text(blaze_own::String::from_str_in("blaze-std", alloc)),
+        Value::text("blaze-std", alloc),
     );
     row.insert(
         blaze_own::String::from_str_in("count", alloc),

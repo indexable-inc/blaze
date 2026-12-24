@@ -27,7 +27,7 @@ pub type Value = blaze_data::Value<Global>;
 /// A JSON object.
 pub type Map = blaze_data::Map<Global>;
 /// A JSON string as a [`Value`] holds it.
-pub type Text = blaze_own::String<Global>;
+pub type Text = blaze_own::Text<Global>;
 /// A JSON array as a [`Value`] holds it.
 pub type List = blaze_own::Vec<Value, Global>;
 
@@ -91,7 +91,7 @@ pub fn text(s: &str) -> Value {
 
 /// A map key, or a string as a value holds it.
 pub fn key(s: &str) -> Text {
-    Text::from_str_in(s, Global)
+    Text::new_in(s, Global)
 }
 
 /// `x` as a value: a number, a `bool`, a `&str` or `String`, an `Option` (`None` is null), a

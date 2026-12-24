@@ -5452,7 +5452,7 @@ impl<'a> World<'a> {
             Value::Int(Int::from_u64(u64::from(slot.table_id.0))),
         );
         let name_val = match slot.name.as_ref() {
-            Some(n) => Value::Text(OwnString::try_from_str_in(n.as_str(), alloc)?),
+            Some(n) => Value::Text(blaze_own::Text::try_new_in(n.as_str(), alloc)?),
             None => Value::Null,
         };
         let _: Option<_> = root.insert(OwnString::try_from_str_in("name", alloc)?, name_val);
@@ -5492,7 +5492,7 @@ impl<'a> World<'a> {
                     };
                     let val = match reflected {
                         Some(v) => v,
-                        None => Value::Text(OwnString::try_from_str_in("<opaque>", alloc)?),
+                        None => Value::Text(blaze_own::Text::try_new_in("<opaque>", alloc)?),
                     };
                     if self.component_ids_by_name(meta.name()).len() == 1 {
                         let _: Option<_> = comps.insert(comp_name, val);
@@ -5629,7 +5629,7 @@ impl<'a> World<'a> {
             );
             let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("name", alloc)?,
-                Value::Text(OwnString::try_from_str_in(meta.name(), alloc)?),
+                Value::Text(blaze_own::Text::try_new_in(meta.name(), alloc)?),
             );
             let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("size", alloc)?,
@@ -5677,7 +5677,7 @@ impl<'a> World<'a> {
                     return Err(EcsError::InvalidSnapshot { reason: "component label formatting failed" }.into());
                 }
                 id_labels
-                    .try_push(Value::Text(OwnString::try_from_str_in(label.0.as_str(), alloc)?))
+                    .try_push(Value::Text(blaze_own::Text::try_new_in(label.0.as_str(), alloc)?))
                     .map_err(|r| ReflectError::Alloc(r.why))?;
             }
             let _: Option<_> = aobj.insert(
@@ -5721,9 +5721,9 @@ impl<'a> World<'a> {
         &self,
         entity: Entity,
         alloc: Alloc<'b>,
-    ) -> Result<OwnString<Alloc<'b>>, EcsError> {
+    ) -> Result<blaze_own::Text<Alloc<'b>>, EcsError> {
         if let Some(name) = self.entity_name(entity) {
-            OwnString::try_from_str_in(name, alloc).map_err(EcsError::Alloc)
+            blaze_own::Text::try_new_in(name, alloc).map_err(EcsError::Alloc)
         } else {
             let mut out = guard(CapString::new(), alloc);
             let mut writer = CapStringWriter::new(&mut out.0, alloc);
@@ -5732,7 +5732,7 @@ impl<'a> World<'a> {
             if let Err(core::fmt::Error) = formatted {
                 return Err(EcsError::InvalidSnapshot { reason: "entity label formatting failed" });
             }
-            OwnString::try_from_str_in(out.0.as_str(), alloc).map_err(EcsError::Alloc)
+            blaze_own::Text::try_new_in(out.0.as_str(), alloc).map_err(EcsError::Alloc)
         }
     }
 

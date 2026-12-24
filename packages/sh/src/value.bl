@@ -1383,7 +1383,7 @@ impl<'a> Value<'a> {
             Value::Date(_) | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) => {
                 let mut text = DataString::new_in(alloc);
                 self.format_cell(&mut text)?;
-                blaze_data::Value::Text(text)
+                blaze_data::Value::Text(text.into())
             }
             Value::Binary(b) => blaze_data::Value::Bytes(DataVec::from_slice_in(b.as_ref(), alloc)),
             Value::Output(o) => {
@@ -1393,7 +1393,7 @@ impl<'a> Value<'a> {
                 for (key, stream) in [("stdout", OutputStream::Stdout), ("stderr", OutputStream::Stderr)] {
                     let mut text = DataString::new_in(alloc);
                     o.write_stream(stream, &mut text, alloc)?;
-                    map.insert(DataString::from_str_in(key, alloc), blaze_data::Value::Text(text));
+                    map.insert(DataString::from_str_in(key, alloc), blaze_data::Value::Text(text.into()));
                 }
                 blaze_data::Value::Map(map)
             }

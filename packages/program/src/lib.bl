@@ -312,7 +312,7 @@ impl ProgramSchema {
                 OptFactValue::Decision(Some(value)) => Value::Bool(value),
                 OptFactValue::Decision(None) => Value::Null,
                 OptFactValue::Evidence(evidence) => {
-                    Value::Text(OwnString::from_str_in(evidence.as_str(), alloc.clone()))
+                    Value::text(evidence.as_str(), alloc.clone())
                 }
                 OptFactValue::Bounds(None) => Value::Null,
                 OptFactValue::Bounds(Some(bounds)) => {
@@ -523,7 +523,7 @@ impl ProgramSchema {
     /// Converts this schema into a format-neutral [`blaze_data::Value`] in `alloc`.
     #[must_use]
     pub fn to_value<A: Allocator + Clone>(&self, alloc: A) -> Value<A> {
-        let mk_str = |s: &str| OwnString::from_str_in(s, alloc.clone());
+        let mk_str = |s: &str| blaze_own::Text::new_in(s, alloc.clone());
 
         let mut inputs_list = OwnVec::with_capacity_in(self.inputs.len(), alloc.clone());
         for field in self.inputs.iter() {
@@ -679,7 +679,7 @@ impl ProgramSchema {
 }
 
 fn field_to_value<A: Allocator + Clone>(field: &FieldSpec, alloc: A) -> Value<A> {
-    let mk_str = |s: &str| OwnString::from_str_in(s, alloc.clone());
+    let mk_str = |s: &str| blaze_own::Text::new_in(s, alloc.clone());
     let mut m = DataMap::new_in(alloc.clone());
     m.insert(mk_str("name"), Value::Text(mk_str(field.name.as_ref())));
     m.insert(mk_str("type"), Value::Text(mk_str(field.type_name.as_ref())));

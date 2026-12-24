@@ -5,7 +5,7 @@
 use core::alloc::Allocator;
 use core::{cmp::Ordering, fmt, ops::ControlFlow};
 
-use blaze_own::{Erased, String, Vec, cap};
+use blaze_own::{Erased, Text, Vec, cap};
 
 use crate::{ArrayBuilder, Map, Order, Visit, Walk, map::MapCopy};
 
@@ -152,7 +152,7 @@ pub enum Value<A: Allocator> {
     Bool(bool),
     Int(Int),
     Float(f64),
-    Text(String<A>),
+    Text(Text<A>),
     Bytes(Vec<u8, A>),
     List(Vec<Value<A>, A>),
     Map(Map<A>),
@@ -211,12 +211,9 @@ impl<A: Allocator> Value<A> {
 /// Owners taken out. `Value` has a `Drop`, so `match v { Value::Map(m) => m, .. }` by value
 /// does not compile; these take the owner and leave an empty one in the same allocator.
 impl<A: Allocator + Clone> Value<A> {
-    pub fn into_text(mut self) -> Option<String<A>> {
+    pub fn into_text(mut self) -> Option<Text<A>> {
         match &mut self {
-            Value::Text(text) => {
-                let empty = String::new_in(text.allocator().clone());
-                Some(core::mem::replace(text, empty))
-            }
+            Value::Text(text) => Some(core::mem::take(text)),
             Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
             | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
         }
@@ -381,7 +378,7 @@ impl<A: Allocator> Value<A> {
                     Value::Bool(b) => Value::Bool(*b),
                     Value::Int(n) => Value::Int(*n),
                     Value::Float(f) => Value::Float(*f),
-                    Value::Text(text) => Value::Text(String::from_str_in(text.as_str(), owner.clone())),
+                    Value::Text(text) => Value::text(text, owner.clone()),
                     Value::Bytes(bytes) => Value::Bytes(Vec::from_slice_in(bytes.as_slice(), owner.clone())),
                     Value::List(list) => {
                         let out = ArrayBuilder::with_capacity(list.len(), owner.clone());

@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, Refused, String, Vec};
+use blaze_own::{AllocFailure, Refused, Text, Vec};
 
 use crate::{Build, Map, Tell, Value};
 
@@ -30,7 +30,7 @@ impl<A: Allocator + Clone> Value<A> {
 
     /// Copy UTF-8 text into the given allocator.
     pub fn text(text: &str, alloc: A) -> Self {
-        Self::Text(String::from_str_in(text, alloc))
+        Self::Text(Text::new_in(text, alloc))
     }
 
     /// Construct an empty list.
@@ -67,7 +67,7 @@ impl<A: Allocator + Clone> Value<A> {
         let iter = entries.into_iter();
         let mut map = Map::with_capacity_in(iter.size_hint().0, alloc.clone());
         for (name, value) in iter {
-            let key = String::from_str_in(name.as_ref(), alloc.clone());
+            let key = Text::new_in(name.as_ref(), alloc.clone());
             drop(map.insert(key, value));
         }
         Self::Map(map)
@@ -159,7 +159,7 @@ impl<A: Allocator + Clone> RecordBuilder<A> {
 
     /// Copy the name and move the value into the record.
     pub fn push_entry(&mut self, name: impl AsRef<str>, value: Value<A>) -> &mut Self {
-        let key = String::from_str_in(name.as_ref(), self.map.allocator().clone());
+        let key = Text::new_in(name.as_ref(), self.map.allocator().clone());
         drop(self.map.insert(key, value));
         self
     }

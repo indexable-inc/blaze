@@ -244,7 +244,7 @@ impl Manifest {
         let mut params = Vec::with_capacity_in(self.params.len(), a.clone());
         for param in self.params {
             let mut map = Map::new_in(a.clone());
-            let key = |k: &str| String::from_str_in(k, a.clone());
+            let key = |k: &str| blaze_own::Text::new_in(k, a.clone());
             map.insert(key("name"), Value::Text(key(param.name)));
             map.insert(key("kind"), Value::Text(key(param.kind.name())));
             map.insert(key("fills_itself"), Value::Bool(param.kind.fills_itself()));

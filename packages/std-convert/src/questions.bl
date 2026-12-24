@@ -201,7 +201,7 @@ impl Decisions {
         for (k, v) in &self.answers {
             ans.insert(
                 OwnString::from_str_in(k, alloc),
-                Value::Text(OwnString::from_str_in(v, alloc)),
+                Value::text(v, alloc),
             );
         }
         root.insert(OwnString::from_str_in("answers", alloc), Value::Map(ans));

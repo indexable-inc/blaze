@@ -498,7 +498,7 @@ fn writers_append_after_existing_bytes() {
     }
     let mut prefix = Vec::new_in(&storage);
     crate::null(&mut prefix);
-    let value = Value::Text(String::from_str_in("a", &stack));
+    let value = Value::text("a", &stack);
     crate::write_into(&value, &mut prefix, &stack);
     assert_eq!(prefix.as_slice(), &[0xf6, 0x61, b'a']);
 }
@@ -604,7 +604,7 @@ fn draw_value<'a>(tape: &Tape, depth: u32, alloc: Alloc<'a>) -> Value<Alloc<'a>>
             1 => f64::from(f32::from_bits(tape.int_in(0..=u32::MAX, "f32 bits"))),
             _ => tape.f64_finite("float"),
         }),
-        4 => Value::Text(String::from_str_in(&tape.text(0..=8, "text"), alloc)),
+        4 => Value::text(&tape.text(0..=8, "text"), alloc),
         5 => Value::Bytes(Vec::from_slice_in(&tape.bytes(0..=8, "bytes"), alloc)),
         6 => {
             let items = tape.vec(0..=4, "list", |t| draw_value(t, depth - 1, alloc));

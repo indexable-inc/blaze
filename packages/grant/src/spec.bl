@@ -507,7 +507,7 @@ fn key_at<A: Allocator + Clone>(bytes: &[u8], at: usize, alloc: A) -> String<A> 
 }
 
 fn text<A: Allocator + Clone>(raw: &str, a: &A) -> Value<A> {
-    Value::Text(String::from_str_in(raw, a.clone()))
+    Value::text(raw, a.clone())
 }
 
 fn opt_int<A: Allocator>(n: Option<u64>) -> Value<A> {

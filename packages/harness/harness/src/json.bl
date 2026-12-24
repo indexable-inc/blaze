@@ -43,7 +43,7 @@ pub fn pretty(v: &Value, a: H) -> String {
 /// `s` as a JSON string, quoted and escaped (serde_json's `to_string` of a `&str`; also a TOML basic string).
 #[must_use]
 pub fn quoted(s: &str, a: H) -> String {
-    line(&Value::Text(crate::proto::text(s, a)), a)
+    line(&Value::text(s, a), a)
 }
 
 /// `v` as one line of compact JSON, keys sorted: returns an error rather than
@@ -71,7 +71,7 @@ fn render(v: &Value, options: blaze_json::WriteOptions, a: H) -> String {
     match blaze_json::to_string_in(v, options, a) {
         Ok(text) => text.as_str().to_owned(),
         Err(e) => {
-            let message = Value::Text(crate::proto::text(&format!("cannot render as JSON: {e}"), a));
+            let message = Value::text(&format!("cannot render as JSON: {e}"), a);
             blaze_json::to_string_in(&message, blaze_json::WriteOptions::COMPACT, a)
                 .map_or_else(|_| "null".to_owned(), |text| text.as_str().to_owned())
         }

@@ -743,7 +743,7 @@ using alloc: Alloc<'_> {
     let mut map = Map::new_in(alloc);
     let _: Option<_> = map.insert(
         OwnString::try_from_str_in("error", alloc)?,
-        Value::Text(OwnString::try_from_str_in(msg, alloc)?),
+        Value::Text(blaze_own::Text::try_new_in(msg, alloc)?),
     );
     match blaze_json::to_string_in(&Value::Map(map), JsonWriteOptions::COMPACT, alloc) {
         Ok(s) => bytes_response(status, CT_JSON, s.as_str().as_bytes()),

@@ -366,16 +366,16 @@ pub fn sign_hs256_in<A: Allocator + Copy>(
     let mut header_map = Map::new_in(alloc);
     header_map.insert(
         String::try_from_str_in("alg", alloc)?,
-        Value::Text(String::try_from_str_in(Alg::Hs256.as_str(), alloc)?),
+        Value::Text(blaze_own::Text::try_new_in(Alg::Hs256.as_str(), alloc)?),
     );
     header_map.insert(
         String::try_from_str_in("typ", alloc)?,
-        Value::Text(String::try_from_str_in("JWT", alloc)?),
+        Value::Text(blaze_own::Text::try_new_in("JWT", alloc)?),
     );
     if let Some(kid_str) = kid {
         header_map.insert(
             String::try_from_str_in("kid", alloc)?,
-            Value::Text(String::try_from_str_in(kid_str, alloc)?),
+            Value::Text(blaze_own::Text::try_new_in(kid_str, alloc)?),
         );
     }
     let header_value = Value::Map(header_map);
@@ -747,7 +747,7 @@ fn parse_json_value_in<A: Allocator + Copy>(
                 if nodes > limits.most_json_nodes {
                     return Err(JwtError::TokenTooLarge);
                 }
-                build.value(Value::Text(text.to_string_in(alloc)));
+                build.value(Value::Text(text.to_text_in(alloc)));
             }
             Event::StartList => {
                 nodes = nodes.saturating_add(1);
@@ -765,7 +765,7 @@ fn parse_json_value_in<A: Allocator + Copy>(
             }
             Event::EndList | Event::EndMap => build.end(),
             Event::Key(key) => {
-                if build.key(key.to_string_in(alloc)).is_err() {
+                if build.key(key.to_text_in(alloc)).is_err() {
                     return Err(JwtError::InvalidJson);
                 }
             }
@@ -1002,7 +1002,7 @@ mod tests {
 
         // Sign a token with exp=1000, nbf=500.
         let mut claims_map = Map::new_in(alloc);
-        claims_map.insert(OwnString::from_str_in("sub", alloc), Value::Text(OwnString::from_str_in("u1", alloc)));
+        claims_map.insert(OwnString::from_str_in("sub", alloc), Value::text("u1", alloc));
         claims_map.insert(OwnString::from_str_in("exp", alloc), Value::Int(Int::from_i64(1_000)));
         claims_map.insert(OwnString::from_str_in("nbf", alloc), Value::Int(Int::from_i64(500)));
         let claims = Value::Map(claims_map);
@@ -1075,7 +1075,7 @@ mod tests {
 
         // Missing exp refused when require_exp is true.
         let mut no_exp_map = Map::new_in(alloc);
-        no_exp_map.insert(OwnString::from_str_in("sub", alloc), Value::Text(OwnString::from_str_in("u2", alloc)));
+        no_exp_map.insert(OwnString::from_str_in("sub", alloc), Value::text("u2", alloc));
         let no_exp_tok = match sign_hs256_in(&Value::Map(no_exp_map), None, b"s", alloc) {
             Ok(t) => t,
             Err(err) => panic!("sign failed: {err}"),
@@ -1123,7 +1123,7 @@ mod tests {
         let leeway = tape.int_in(0u64..=30u64, "leeway");
 
         let mut claims_map = Map::new_in(alloc);
-        claims_map.insert(OwnString::from_str_in("sub", alloc), Value::Text(OwnString::from_str_in(sub, alloc)));
+        claims_map.insert(OwnString::from_str_in("sub", alloc), Value::text(sub, alloc));
         claims_map.insert(OwnString::from_str_in("exp", alloc), Value::Int(Int::from_i64(exp)));
         claims_map.insert(OwnString::from_str_in("nbf", alloc), Value::Int(Int::from_i64(nbf)));
         let claims = Value::Map(claims_map);

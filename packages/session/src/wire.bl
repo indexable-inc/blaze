@@ -35,7 +35,7 @@ pub fn decode<T: Wire>(line: &[u8], move alloc: Alloc<'_>) -> Result<T, WireErro
 
 impl Wire for String {
     fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
-        Value::Text(blaze_own::String::from_str_in(self.as_str(), alloc))
+        Value::text(self.as_str(), alloc)
     }
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         Ok(value.as_str().ok_or(WireError::Expected("text"))?.to_string())
@@ -131,7 +131,7 @@ pub(crate) fn tagged<'a>(name: &str, move body: Json<'a>, move alloc: Alloc<'a>)
 }
 
 pub(crate) fn payload<'a>(name: &str, move mut map: blaze_data::Map<Alloc<'a>>, move alloc: Alloc<'a>) -> Json<'a> {
-    if map.is_empty() { return Value::Text(blaze_own::String::from_str_in(name, alloc)); }
+    if map.is_empty() { return Value::text(name, alloc); }
     if map.len() == 1 {
         if let Some(item) = map.remove("0") { return tagged(name, move item, alloc); }
     }

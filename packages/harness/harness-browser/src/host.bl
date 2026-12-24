@@ -875,7 +875,7 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
         let mut bind = None;
         if is_ui {
             let mut binding = Map::new_in(alloc);
-            binding.insert(Text::from_str_in("name", alloc), Value::Text(Text::from_str_in(BINDING, alloc)));
+            binding.insert(Text::from_str_in("name", alloc), Value::text(BINDING, alloc));
             enable = Some(("Runtime.enable", h.cdp.host_request(view, HostAsk::RuntimeEnable, "Runtime.enable", no_params(alloc))));
             bind = Some(("Runtime.addBinding", h.cdp.host_request(view, HostAsk::AddBinding, "Runtime.addBinding", Value::Map(binding))));
         }

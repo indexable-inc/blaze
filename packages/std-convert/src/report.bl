@@ -347,7 +347,7 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
     let advisories = analysis.crates.iter().flat_map(|c| &c.advisories).map(|site| {
         let mut entry = Map::new_in(alloc);
         for (key, text) in [("file", site.file.as_str()), ("rule", site.rule), ("detail", site.detail)] {
-            entry.insert(OwnString::from_str_in(key, alloc), Value::Text(OwnString::from_str_in(text, alloc)));
+            entry.insert(OwnString::from_str_in(key, alloc), Value::text(text, alloc));
         }
         entry.insert(OwnString::from_str_in("line", alloc), Value::from_in(&site.line, alloc));
         Value::Map(entry)
@@ -361,7 +361,7 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
             let mut entry = Map::new_in(alloc);
             entry.insert(
                 OwnString::from_str_in("package", alloc),
-                Value::Text(OwnString::from_str_in(pkg, alloc)),
+                Value::text(pkg, alloc),
             );
             entry.insert(
                 OwnString::from_str_in("users", alloc),
@@ -372,7 +372,7 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
                 .unwrap_or("unknown");
             entry.insert(
                 OwnString::from_str_in("disposition", alloc),
-                Value::Text(OwnString::from_str_in(disp, alloc)),
+                Value::text(disp, alloc),
             );
             Value::Map(entry)
         });

@@ -411,7 +411,7 @@ pub(super) fn handlers(e: EntityView<'_>, p: &Value, cell: &str, a: crate::proto
     let mut on = crate::proto::Map::new_in(a);
     for (wire, key) in HANDLERS {
         if let Some(h) = at(p, wire).as_str() {
-            on.insert(crate::proto::text(key, a), Value::Text(crate::proto::text(h, a)));
+            on.insert(crate::proto::text(key, a), Value::text(h, a));
         }
     }
     if on.is_empty() {
@@ -420,7 +420,7 @@ pub(super) fn handlers(e: EntityView<'_>, p: &Value, cell: &str, a: crate::proto
         }
         return;
     }
-    on.insert(crate::proto::text("cell", a), Value::Text(crate::proto::text(cell, a)));
+    on.insert(crate::proto::text("cell", a), Value::text(cell, a));
     let want = GenOn { spec: crate::proto::compact(&Value::Map(on), a).as_str().into() };
     if e.try_cloned::<&GenOn>().as_ref() != Some(&want) {
         e.set(want);

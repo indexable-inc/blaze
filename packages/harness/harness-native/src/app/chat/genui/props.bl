@@ -467,7 +467,7 @@ pub(super) fn items(node: &Value, a: crate::proto::H) -> Result<Vec<Item>, Strin
                         return Err(format!("<Menu> items[{i}] has no label: {{label: 'Rename', value: 'rename'}}"));
                     }
                 };
-                let value = m.get("value").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::Text(crate::proto::text(&label, a)));
+                let value = m.get("value").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| Value::text(&label, a));
                 let on = |k: &str| m.get(k) == Some(&Value::Bool(true));
                 let keys = match m.get("keys") {
                     None | Some(Value::Null) => String::new(),

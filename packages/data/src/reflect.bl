@@ -9,7 +9,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, String as OwnString};
+use blaze_own::{AllocFailure, Text};
 
 use crate::{Int, Map, Value};
 
@@ -360,55 +360,55 @@ impl TypeReflect {
     pub fn to_schema_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, AllocFailure> {
         let mut root = Map::new_in(alloc);
         drop(root.try_insert(
-            OwnString::try_from_str_in("kind", alloc)?,
-            Value::Text(OwnString::try_from_str_in("struct", alloc)?),
+            Text::try_new_in("kind", alloc)?,
+            Value::Text(Text::try_new_in("struct", alloc)?),
         )?);
         drop(root.try_insert(
-            OwnString::try_from_str_in("name", alloc)?,
-            Value::Text(OwnString::try_from_str_in(self.name, alloc)?),
+            Text::try_new_in("name", alloc)?,
+            Value::Text(Text::try_new_in(self.name, alloc)?),
         )?);
         drop(root.try_insert(
-            OwnString::try_from_str_in("size", alloc)?,
+            Text::try_new_in("size", alloc)?,
             Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(self.size))),
         )?);
         drop(root.try_insert(
-            OwnString::try_from_str_in("align", alloc)?,
+            Text::try_new_in("align", alloc)?,
             Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(self.align))),
         )?);
         let mut list = crate::ArrayBuilder::try_with_capacity(self.fields.len(), alloc)?;
         for &f in self.fields {
             let mut fobj = Map::new_in(alloc);
             drop(fobj.try_insert(
-                OwnString::try_from_str_in("name", alloc)?,
-                Value::Text(OwnString::try_from_str_in(f.name, alloc)?),
+                Text::try_new_in("name", alloc)?,
+                Value::Text(Text::try_new_in(f.name, alloc)?),
             )?);
             drop(fobj.try_insert(
-                OwnString::try_from_str_in("type", alloc)?,
-                Value::Text(OwnString::try_from_str_in(f.ty_name, alloc)?),
+                Text::try_new_in("type", alloc)?,
+                Value::Text(Text::try_new_in(f.ty_name, alloc)?),
             )?);
             drop(fobj.try_insert(
-                OwnString::try_from_str_in("tag", alloc)?,
-                Value::Text(OwnString::try_from_str_in(f.type_tag.as_str(), alloc)?),
+                Text::try_new_in("tag", alloc)?,
+                Value::Text(Text::try_new_in(f.type_tag.as_str(), alloc)?),
             )?);
             drop(fobj.try_insert(
-                OwnString::try_from_str_in("index", alloc)?,
+                Text::try_new_in("index", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.index))),
             )?);
             drop(fobj.try_insert(
-                OwnString::try_from_str_in("offset", alloc)?,
+                Text::try_new_in("offset", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.offset))),
             )?);
             drop(fobj.try_insert(
-                OwnString::try_from_str_in("size", alloc)?,
+                Text::try_new_in("size", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.size))),
             )?);
             drop(fobj.try_insert(
-                OwnString::try_from_str_in("align", alloc)?,
+                Text::try_new_in("align", alloc)?,
                 Value::Int(Int::from(blaze_own::blaze_int::Cast::<usize, u64>::widen(f.align))),
             )?);
             list.try_push_value(Value::Map(fobj)).map_err(|r| r.why)?;
         }
-        drop(root.try_insert(OwnString::try_from_str_in("fields", alloc)?, list.build())?);
+        drop(root.try_insert(Text::try_new_in("fields", alloc)?, list.build())?);
         Ok(Value::Map(root))
     }
 }

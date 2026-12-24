@@ -188,7 +188,7 @@ using alloc: Alloc<'a> {
     for &(key, value) in entries {
         let _: Option<_> = map.insert(
             OwnString::try_from_str_in(key, alloc)?,
-            Value::Text(OwnString::try_from_str_in(value, alloc)?),
+            Value::Text(blaze_own::Text::try_new_in(value, alloc)?),
         );
     }
     Ok(map)
