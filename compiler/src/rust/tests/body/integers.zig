@@ -39,9 +39,9 @@ test "rust.body a number is refused where its type cannot hold it" {
             // More digits than any type has are refused before there is a type.
             if (width[1] == 128 and !signed) continue;
             for ([_][]const u8{
-                "fn f()->T{N}",             "fn f()->T{NT}",                      "const C:T=N;",
-                "static S:T=N;",            "fn f(x:T){match x{N=>(),_=>()}}",     "fn f(x:T){match x{0..=N=>(),_=>()}}",
-                "fn f(){let x=N;let _:T=x;}", "fn f()->[T;1]{[N]}",               "fn f()->T{(N)}",
+                "fn f()->T{N}",               "fn f()->T{NT}",                   "const C:T=N;",
+                "static S:T=N;",              "fn f(x:T){match x{N=>(),_=>()}}", "fn f(x:T){match x{0..=N=>(),_=>()}}",
+                "fn f(){let x=N;let _:T=x;}", "fn f()->[T;1]{[N]}",              "fn f()->T{(N)}",
             }) |form| {
                 const typed = try std.mem.replaceOwned(u8, a, form, "T", name);
                 errdefer std.debug.print("{s} {s}\n", .{ name, form });
