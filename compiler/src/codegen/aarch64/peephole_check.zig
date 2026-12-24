@@ -274,6 +274,10 @@ const Check = struct {
             return .{ .term = z.term, .is = z.is == is };
         }
         if (code >> 1 == 1) {
+            // A sum with nothing never carries, and to take a value from itself, or nothing from it, never borrows. The
+            // old words may compare such a sum with its one part, which is then the same value.
+            if (f.tag == .flags_add and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = !is };
+            if (f.tag == .flags_sub and (f.a == f.b or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = is };
             if (f.tag == .flags_add) {
                 const t = try c.term(.{ .tag = .carry_add, .a = f.a, .b = f.b });
                 return .{ .term = t, .is = is };

@@ -224,6 +224,21 @@ test "a carry that only a branch reads is the condition of the branch" {
     };
 }
 
+test "a sum with nothing is compared with what it was made of" {
+    const a = std.testing.allocator;
+    for (0..2) |k| {
+        const old = [_]u32{ enc.movz(16, 0, 0), enc.addReg(9, 16, 2), enc.cmpReg(9, 2), enc.cset(0, .cc), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        try std.testing.expectEqualSlices(u32, &.{ enc.movz(16, 0, 0), enc.addsReg(9, 16, 2), enc.cset(0, .cs), enc.RET }, words[0..n]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        try proof.prove(a, in);
+        words[2] = enc.cset(0, if (k == 0) .cc else .eq);
+        try std.testing.expect(try refused(in));
+    }
+}
+
 test "peephole integer, shift and explicitly contracted FP words" {
     const cases = [_]struct { name: []const u8, first: u32, second: u32, fused: u32 }{
         .{ .name = "multiply add", .first = enc.mulReg(0, 1, 2), .second = enc.addReg(0, 3, 0), .fused = 0x9b02_0c20 },
