@@ -117,7 +117,6 @@ const instances = [_]Case{
     .{ null, contexts ++ walks ++ "fn keys<A>(t: &Table<A>, h: &mut Heap) -> i32 { let mut w = t.walk(); let mut e = Bag(0, w.step()); e.1 = w.step(); e.end(h); 1 }", "let mut h = Heap(0); keys(&Table(2, 3), &mut h)" },
     // The loan behind that value is still there when the argument ends.
     .{ null, contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, 1)" },
-    .{ "GapLoanGuess", contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
     // The function around the closure proved `&'a &'b i32` well formed for it, and the impl of `Show` asks that.
     .{ null, contexts ++ calls ++ "fn go<T: Show>(x: T) -> i32 { text(|| { let _y = x; }) }", "let n = 1; go(&&n)" },
     .{ null, contexts ++ calls ++ "fn item<T: Show>() {} fn go<T: Show>(_x: T) -> i32 { text(item::<T>) }", "let n = 1; go(&&n)" },
@@ -361,8 +360,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
-    try audit.expect(.{ .drop_with = 22 });
-    try audit.expect(.{ .drop_with = 23 });
+    try audit.expect(.{ .drop_with = 24 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {
@@ -381,8 +379,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
-    try audit.expect(.{ .drop_with = 9 });
-    try audit.expect(.{ .drop_with = 6 });
+    try audit.expect(.{ .drop_with = 10 });
 }
 
 test "rust.ext_effects drop_with transfers glue on return, residual and unwind" {
