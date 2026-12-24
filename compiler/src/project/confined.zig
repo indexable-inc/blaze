@@ -1020,7 +1020,7 @@ test "rust.check the grant of audio reaches the two services that play, and neve
             try t.expectEqual(audio, sandbox.sandbox_check(pid, "mach-lookup", service, name.ptr) == 0);
         for ([_][:0]const u8{ "com.apple.audio.coreaudiod", "com.apple.audio.SystemSoundServer-OSX", "com.apple.tccd", "com.apple.pasteboard.1", "com.apple.windowserver.active", "com.apple.coreservices.launchservicesd" }) |name|
             try t.expect(sandbox.sandbox_check(pid, "mach-lookup", service, name.ptr) > 0);
-        for ([_][:0]const u8{ "device-microphone", "device-camera", "iokit-open" }) |right|
+        for ([_][:0]const u8{ "device-microphone", "device-camera", "iokit-open-user-client" }) |right|
             try t.expect(sandbox.sandbox_check(pid, right.ptr, no_report) > 0);
     };
 }
