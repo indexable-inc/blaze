@@ -533,6 +533,7 @@ def Guard.says (e : Env w) : Guard → Prop
   | .«A&B=A» => e.A &&& e.B = e.A
   | .«B<W,A>>B=ones>>B» => e.B.toNat < w ∧ (~~~e.A) >>> e.B.toNat = 0#w
   | .«B<W,A<<B=ones<<B» => e.B.toNat < w ∧ (~~~e.A) <<< e.B.toNat = 0#w
+  | .«A<W,B<=ones>>A» => e.A.toNat < w ∧ e.B ≤ BitVec.allOnes w >>> e.A.toNat
   | .nonzero t => (t.eval e).getD 0#w ≠ 0#w
 
 theorem wide_fits {n : Nat} (h : n < 2 ^ (2 * w)) (z : BitVec.ofNat (2 * w) n >>> (w / 2) = 0#(2 * w)) :
@@ -593,7 +594,7 @@ macro "rule" : tactic => `(tactic| (
   -- `f` is 0 or 1, and `m` is 0 or all ones.
   try rcases needs with rfl | rfl
   -- A question about both ends of a range.
-  all_goals try (simp only [within _ g, beyond _ g, flag_and, flag_or] at h ⊢; exact h)
+  all_goals try (simp only [within (a := A) (b := B) _ g, beyond (a := A) (b := B) _ g, flag_and, flag_or]; done)
   all_goals try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
     toNat_last _ W, count_cut W, counts_fit W, sum_count, lt_width, width_le, last_le W, asr_over _ W,
     add_lt, add_lt', le_add, not_lt, le_not, lt_add, add_le, ones_sub, lt_sub, sub_le,

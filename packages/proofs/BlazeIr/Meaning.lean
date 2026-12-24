@@ -149,7 +149,7 @@ def Term.eval (e : Env w) : Term → Option (BitVec w)
 inductive Guard where
   | always | «pow2(A)» | «A+1<W» | «A+B<W» | «A,B<W<=A+B» | «A+B=W» | «A=W-1» | «A<W» | «A<=B<W»
   | «A<B» | «A<=B» | «B<=A» | «A!=0» | «A*B+C<2^(W/2)» | «A+C<2^(W/2)» | «A%W=0» | «A%W!=0» | «A&B=A»
-  | «B<W,A>>B=ones>>B» | «B<W,A<<B=ones<<B»
+  | «B<W,A>>B=ones>>B» | «B<W,A<<B=ones<<B» | «A<W,B<=ones>>A»
   /-- The term of constants is not 0: only rules from a file of trials have it. -/
   | nonzero (t : Term)
   deriving Repr, DecidableEq
@@ -180,6 +180,7 @@ def Guard.holds (e : Env w) (guard : Guard) : Prop :=
   | .«A&B=A» => a &&& b = a
   | .«B<W,A>>B=ones>>B» => b.toNat < w ∧ (~~~a) >>> b.toNat = 0#w
   | .«B<W,A<<B=ones<<B» => b.toNat < w ∧ (~~~a) <<< b.toNat = 0#w
+  | .«A<W,B<=ones>>A» => a.toNat < w ∧ b ≤ BitVec.allOnes w >>> a.toNat
   | .nonzero t => (t.eval e).getD 0#w ≠ 0#w
 
 instance (e : Env w) (g : Guard) : Decidable (g.holds e) := by

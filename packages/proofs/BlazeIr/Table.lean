@@ -54,6 +54,7 @@ def Guard.named : String → Option Guard
   | "A%W=0" => some .«A%W=0» | "A%W!=0" => some .«A%W!=0» | "A&B=A" => some .«A&B=A»
   | "B<W,A>>B=ones>>B" => some .«B<W,A>>B=ones>>B»
   | "B<W,A<<B=ones<<B" => some .«B<W,A<<B=ones<<B»
+  | "A<W,B<=ones>>A" => some .«A<W,B<=ones>>A»
   | _ => none
 
 /-- One term from the front of the words of a side, and the rest. `other` reads what is no name of a table. -/

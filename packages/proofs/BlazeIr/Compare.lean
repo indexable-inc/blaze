@@ -67,7 +67,7 @@ def wrongRules : List (String × (Rule → Rule)) :=
     .«~A», .«A&B», .«A|B», .«ones>>A», .«ones<<A», .«B<<A», .«A*B+C», .«A+C», .«A%W», .«W-1»]
   let guards : List Guard := [.«pow2(A)», .«A+1<W», .«A+B<W», .«A,B<W<=A+B», .«A+B=W», .«A=W-1», .«A<W», .«A<=B<W»,
     .«A<B», .«A<=B», .«B<=A», .«A!=0», .«A*B+C<2^(W/2)», .«A+C<2^(W/2)», .«A%W=0», .«A%W!=0», .«A&B=A»,
-    .«B<W,A>>B=ones>>B», .«B<W,A<<B=ones<<B»]
+    .«B<W,A>>B=ones>>B», .«B<W,A<<B=ones<<B», .«A<W,B<=ones>>A»]
   let node (f : Term → Term) := Rule.map id f
   List.filter (fun (_, f) => (table ++ vectorTable ++ inverses).any fun r => f r != r) <|
   leaves.map (fun l => (s!"{repr l} is zero", Rule.map (fun k => if k = l then .zero else k) id))
