@@ -724,15 +724,23 @@ pub fn compileFunction(
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
-    const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
-    const func = if (lowered) |*f| f else original;
-    if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;
+    var scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
+    const whole = if (lowered) |*f| f else original;
+    if (whole.insts.len == 0 or whole.blocks.items.len == 0) return 0;
+    const split = try regalloc.Splits.run(scratch, whole, mode, callee_clobbers);
+    const func = split.plan.func;
+    if (scalars.len != 0 and split.map.len != 0) {
+        const moved = try scratch.alloc(emit.Scalar, split.plan.func.insts.len);
+        @memset(moved, .ordinary);
+        for (scalars, split.map) |kind, to| moved[to] = kind;
+        scalars = moved;
+    }
     if (trace) |t| if (t.enabled and func != source) try t.lower(func);
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
     var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
     defer machine.deinit(scratch);
     if (mode == .native) selection.prepare(&machine, func);
-    var allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
+    var allocation = try regalloc.settle(scratch, split.plan, mode);
     try @import("../../ir/opt.zig").BitCount.prune(scratch, func, scalars, allocation.use_count);
     const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
     if (vectors.len != 0) try allocation.leaveOut(func, vectors);
