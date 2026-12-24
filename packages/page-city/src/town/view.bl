@@ -1,0 +1,132 @@
+//! Cache a model for each viewport. Rerouting moves only the groups that
+//! hide the path, and never regenerates a building or resamples a tree.
+use super::{Scene,Town,PX,HEADER,STRIDE,LIMIT};
+use super::super::district::{Pos,ZERO};
+use super::lots::{Quad,center};
+
+const GROUPS:usize=2048;
+#[derive(Clone,Copy)]
+type Group(q:Quad,height:f64,first:usize,end:usize,tree:bool,start:f32,target:f32,current:f32)
+const EMPTY:Group=Group {q:[ZERO;4],height:0.0,first:0,end:0,tree:false,start:0.0,target:0.0,current:0.0};
+type Model(a:f64,groups:[Group;GROUPS],count:usize,houses:usize,bridges:usize)
+const NEW:Model=Model {a:0.0,groups:[EMPTY;GROUPS],count:0,houses:0,bridges:0};
+
+type Road(mid:Pos,c:f64,s:f64,len:f64,width:f64)
+
+impl Road {
+    // Project the four corners onto the ground, then test separation on
+    // the road axes, the direction of projection and the four wall normals.
+    fn intersects(self,q:Quad,dx:f64,dy:f64,h:f64)->bool {
+        let reach=h/(1.0-h/5.0);
+        for i in 0..7 {
+            let (a,b)=match i {
+                0=>(self.c,self.s),1=>(-self.s,self.c),2=>(-dy,dx),
+                _=>{
+                    let (p,r)=(q[(i+1)%4],q[(i+2)%4]);
+                    (r.y-p.y,p.x-r.x)
+                }
+            };
+            let radius=(self.c*a+self.s*b).abs()*self.len+(self.c*b-self.s*a).abs()*self.width;
+            let (mut low,mut high)=(f64::MAX,-f64::MAX);
+            for p in q.iter() {
+                let t=(p.x-self.mid.x)*a+(p.y-self.mid.y)*b;
+                low=low.min(t); high=high.max(t);
+            }
+            let offset=reach*(a*dx+b*dy);
+            if low+offset.min(0.0)>=radius || high+offset.max(0.0)<= -radius {return false;}
+        }
+        true
+    }
+}
+
+impl Group {
+    fn cover(self,road:Road)->f32 {
+        let p=center(self.q);
+        if p.distance(road.mid)>road.len+self.height*0.6+0.09 {return 0.0;}
+        let (dx,dy)=((p.x+0.45)/5.0,(p.y+2.15)/5.0);
+        if !road.intersects(self.q,dx,dy,self.height) {return 0.0;}
+        if self.tree {return (self.height+0.002) as f32;}
+        let (mut low,mut high)=(0.0,self.height);
+        for _ in 0..9 {
+            let mid=(low+high)*0.5;
+            if road.intersects(self.q,dx,dy,mid) {high=mid;} else {low=mid;}
+        }
+        (self.height-(low-0.001).max(0.011)).max(0.0) as f32
+    }
+}
+
+impl Town {
+    fn group(mut self,first:usize,q:Quad,tree:bool)->core::fmt::Result {
+        let mut h=0.0f32;
+        let start=HEADER+first*STRIDE;
+        let end=HEADER+self.used*STRIDE;
+        for p in self.data[start..end].chunks_exact(STRIDE) {
+            if p.len()<STRIDE {return Err(core::fmt::Error);}
+            h=h.max(if tree {p[2]+p[6]*0.5} else {p[9]});
+        }
+        let Some(g)=self.model.groups.get_mut(self.model.count) else {return Err(core::fmt::Error);};
+        let roads=self.data[0] as usize;
+        *g=Group(q:q,height:h as f64,first:first-roads,end:self.used-roads,tree:tree,..EMPTY);
+        self.model.count+=1;
+        if !tree {self.model.houses+=1;}
+        Ok(())
+    }
+
+    fn focus(mut self,scene:Scene) {
+        let groups=&mut self.model.groups[..self.model.count];
+        for g in groups.iter_mut() {g.start=g.current;g.target=0.0;}
+        for id in 1..128 {
+            if !self.search.lit[id] {continue;}
+            let s=scene.plan.links[id];
+            if s.width==0 {continue;}
+            let Some(&(x,y))=scene.plan.points.get(s.a) else {continue;};
+            let Some(&(u,v))=scene.plan.points.get(s.b) else {continue;};
+            let (dx,dy)=((u-x) as f64,(y-v) as f64);
+            let l=math::sqrt(dx*dx+dy*dy);
+            if l==0.0 {continue;}
+            let p=Pos(x:(x+u-960) as f64/(2.0*PX),y:(500-y-v) as f64/(2.0*PX));
+            let road=Road(mid:p,c:dx/l,s:dy/l,len:l/(2.0*PX)+0.0074,width:(s.width as f64*0.41/PX).max(0.0114));
+            for g in groups.iter_mut() {g.target=g.target.max(g.cover(road));}
+        }
+    }
+
+    // The packed stream is roads, animated strips, solids, then traffic.
+    // Each street can supply at most one strip. Use the free tail to make
+    // the new strips before moving the solids into place in one copy.
+    fn update(mut self,scene:Scene,age:f64)->core::fmt::Result {
+        let fresh=self.model.a!=scene.plan.a;
+        if fresh {self.construct(scene)?;}
+        if fresh || self.built!=scene.revision {self.focus(scene);}
+        let scratch=LIMIT-128;
+        if self.used>scratch {return Err(core::fmt::Error);}
+        self.used=scratch;
+        self.tracks(scene,age)?;
+        let tracks=self.used-scratch;
+        let start=self.data[0] as usize+tracks;
+        let end=start+self.data[2] as usize;
+        if end>scratch {return Err(core::fmt::Error);}
+        let old=self.data[1] as usize;
+        let data=&mut self.data[HEADER..];
+        if tracks!=old {
+            let src=start-tracks+old;
+            data.copy_within(src*STRIDE..(src+end-start)*STRIDE,start*STRIDE);
+        }
+        data.copy_within(scratch*STRIDE..(scratch+tracks)*STRIDE,(start-tracks)*STRIDE);
+        for g in &mut self.model.groups[..self.model.count] {
+            if g.start==g.target && g.current==g.target {continue;}
+            let t=age*if g.target>g.start {11.0} else {8.5};
+            let k=if age>=1.8 {0.0} else {((1.0+t)*math::exp(-t)) as f32};
+            let next=g.target+(g.start-g.target)*k;
+            let shift=g.current-next;
+            if shift==0.0 {continue;}
+            for p in data[(start+g.first)*STRIDE..(start+g.end)*STRIDE].chunks_exact_mut(STRIDE) {
+                if p.len()<STRIDE {return Err(core::fmt::Error);}
+                if g.tree {p[2]+=shift;} else {p[8]+=shift;p[9]+=shift;}
+            }
+            g.current=next;
+        }
+        self.used=end;
+        self.data[1]=tracks as f32;
+        Ok(())
+    }
+}
