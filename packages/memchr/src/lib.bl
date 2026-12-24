@@ -119,50 +119,78 @@ fn find_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+/// How often a byte is met in text and code, roughly.
+fn commonness(byte: u8) -> u8 {
+    match byte {
+        b' ' | b'e' | b't' => 6,
+        b'a' | b'i' | b'n' | b'o' | b'r' | b's' | 0 => 5,
+        b'c' | b'd' | b'h' | b'l' | b'm' | b'p' | b'u' | b'0' | b'1' | b'\n' => 4,
+        b'b' | b'f' | b'g' | b'v' | b'w' | b'y' | b'2'..=b'9' | b'.' | b',' | b'-' | b'_' | b'/' | b'"' | b'(' | b')' | b':' | b'=' => 3,
+        b'A'..=b'Z' | b'j' | b'k' | b'q' | b'x' | b'z' | b';' | b'<' | b'>' | b'\'' | b'\t' => 2,
+        _ => 1,
+    }
+}
+
+/// The [`commonness`] up to which most blocks of 64 bytes do not have a byte.
+const RARE: u8 = 2;
+
 /// The first start of the needle in the haystack, or 0 for an empty needle.
 #[inline]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    use simd::ByteChunk;
-
     let Some(&first) = needle.first() else { return Some(0) };
     if let [byte] = needle {
         return simd::find_byte(haystack, *byte);
     }
     let last = needle.len() - 1;
     let last_byte = *needle.last()?;
-    // Each pair of loads classifies one full chunk of candidate starts.
+    // A start is where the first byte is, and the last one as far behind it as in the needle.
     let firsts = haystack.get(..haystack.len().checked_sub(last)?)?;
     let lasts = haystack.get(last..)?;
-    let inner = needle.get(1..last)?;
-    let first_byte = ByteChunk::splat(first);
-    let last_byte = ByteChunk::splat(last_byte);
+    let second = needle.get(1);
+    // Of a byte that is in few blocks it is worth asking for it alone. For others the answer cannot be foreseen,
+    // and a wrong guess costs more than to look for both.
+    let swapped = commonness(last_byte) < commonness(first);
+    let (ones, others, one, other) = if swapped { (lasts, firsts, last_byte, first) } else { (firsts, lasts, first, last_byte) };
+    let rare = commonness(one) <= RARE;
 
-    // Short comparisons cost at most one chunk. For longer needles bound
-    // failed comparisons to one chunk of candidates plus the current block.
-    let mut budget = ByteChunk::WIDTH;
+    // For a needle longer than a chunk the comparisons that fail are bounded, too.
+    let mut most_failed = if needle.len() > simd::ByteChunk::WIDTH { simd::ByteChunk::WIDTH } else { usize::MAX };
     let mut at = 0;
-    for (a, b) in firsts.chunks_exact(ByteChunk::WIDTH).zip(lasts.chunks_exact(ByteChunk::WIDTH)) {
-        let a = ByteChunk::load_unaligned(a)?;
-        let b = ByteChunk::load_unaligned(b)?;
-        let mask = a.eq(first_byte).and(b.eq(last_byte)).to_mask();
-        let mut found = None;
-        mask.for_each_set(at, |start| {
-            if found.is_none() && haystack.get(start + 1..start + last) == Some(inner) {
-                found = Some(start);
+    while at < firsts.len() {
+        let mut starts;
+        if let (Some(a), Some(b)) = (ones.get(at..)?.first_chunk::<64>(), others.get(at..)?.first_chunk::<64>()) {
+            if rare && !simd::holds(a, one) {
+                at += 64;
+                continue;
             }
-        });
-        if found.is_some() {
-            return found;
+            starts = simd::positions(a, one) & simd::positions(b, other);
+        } else if let (Some(a), Some(b)) = (ones.last_chunk::<64>(), others.last_chunk::<64>()) {
+            // The last 64 again: the lower bits are of starts that were looked at.
+            starts = simd::positions(a, one) & simd::positions(b, other);
+            let from = firsts.len() - 64;
+            starts &= u64::MAX << (at - from);
+            at = from;
+        } else {
+            // Zeros behind the end may match, and those do not count.
+            let (mut a, mut b) = ([0; 64], [0; 64]);
+            a.get_mut(..ones.len())?.copy_from_slice(ones);
+            b.get_mut(..others.len())?.copy_from_slice(others);
+            starts = simd::positions(&a, one) & simd::positions(&b, other) & ((1 << firsts.len()) - 1);
         }
-        at += ByteChunk::WIDTH;
-        if needle.len() > ByteChunk::WIDTH {
-            budget = budget.saturating_sub(mask.count_ones());
-            if budget == 0 {
-                return Some(at + find_two_way(haystack.get(at..)?, needle)?);
+        while starts != 0 {
+            let start = at + starts.trailing_zeros() as usize;
+            if haystack.get(start + 1) == second && haystack.get(start..start + needle.len()) == Some(needle) {
+                return Some(start);
+            }
+            starts &= starts - 1;
+            most_failed -= 1;
+            if most_failed == 0 {
+                return Some(start + 1 + find_two_way(haystack.get(start + 1..)?, needle)?);
             }
         }
+        at += 64;
     }
-    (at..firsts.len()).find(|&start| haystack.get(start..start + needle.len()) == Some(needle))
+    None
 }
 
 /// The first `needle` in `haystack`.

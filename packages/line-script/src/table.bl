@@ -1,0 +1,215 @@
+//! The arrays of awk: tables from texts to values, which keep the order in which keys came.
+
+use crate::number;
+use crate::value::Value;
+
+pub type Table(
+    /// The numbers of entries plus one, or 0 for a free place. As many as a power of two.
+    places: Vec<u32> = Vec::new(),
+    entries: Vec<Entry> = Vec::new(),
+    /// How many entries are deleted.
+    gone: usize = 0,
+)
+
+type Entry(key: Key, hash: u32, value: Value, live: bool)
+
+/// A whole number, or a text that is none. Every text has one key only.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub type Key { Whole(i64) | Text(Vec<u8>) }
+
+/// A key that somebody else owns.
+#[derive(Clone, Copy)]
+pub type Look<'a> { Whole(i64) | Text(&'a [u8]) }
+
+impl<'a> Look<'a> {
+    /// The key for a text.
+    pub fn of(text: &'a [u8]) -> Look<'a> {
+        let (minus, digits) = text.strip_prefix(b"-").map_or((false, text), |digits| (true, digits));
+        // A number that would be written in another way is another key.
+        let plain = match digits {
+            [b'0'] => !minus,
+            [b'1'..=b'9', ..] => digits.len() <= 17,
+            _ => false,
+        };
+        if !plain || !digits.iter().all(u8::is_ascii_digit) {
+            return Look::Text(text);
+        }
+        let whole = digits.iter().fold(0i64, |sum, digit| sum.wrapping_mul(10).wrapping_add(i64::from(digit - b'0')));
+        Look::Whole(if minus { -whole } else { whole })
+    }
+
+    /// The key for a number, if it is a whole one that is short enough.
+    pub fn whole(number: f64) -> Option<Look<'static>> {
+        number::as_whole(number).filter(|whole| whole.unsigned_abs() < 100_000_000_000_000_000).map(Look::Whole)
+    }
+
+    fn hash(self) -> u32 {
+        let mixed = match self {
+            Look::Whole(whole) => mix(whole.cast_unsigned(), 0x9E37_79B9_7F4A_7C15),
+            Look::Text(text) => {
+                let mut hash = text.len() as u64;
+                for eight in text.chunks(8) {
+                    let mut word = [0u8; 8];
+                    word[..eight.len()].copy_from_slice(eight);
+                    hash = mix(hash ^ u64::from_le_bytes(word), 0xA076_1D64_78BD_642F);
+                }
+                hash
+            },
+        };
+        (mixed ^ mixed >> 32) as u32
+    }
+
+    fn is(self, key: &Key) -> bool {
+        match (self, key) {
+            (Look::Whole(a), Key::Whole(b)) => a == b,
+            (Look::Text(a), Key::Text(b)) => a == b.as_slice(),
+            (Look::Whole(_), Key::Text(_)) | (Look::Text(_), Key::Whole(_)) => false,
+        }
+    }
+
+    fn owned(self) -> Key {
+        match self {
+            Look::Whole(whole) => Key::Whole(whole),
+            Look::Text(text) => Key::Text(text.to_vec()),
+        }
+    }
+}
+
+fn mix(a: u64, b: u64) -> u64 {
+    let both = u128::from(a ^ 0xE703_7ED1_A0B4_28DB) * u128::from(b);
+    (both ^ both >> 64) as u64
+}
+
+impl Key {
+    pub fn push(self, mut out: Vec<u8>) {
+        match self {
+            Key::Whole(whole) => number::push_whole(whole, mut out),
+            Key::Text(text) => out.extend_from_slice(text),
+        }
+    }
+
+    pub fn look(self) -> Look<'_> {
+        match self {
+            Key::Whole(whole) => Look::Whole(whole),
+            Key::Text(text) => Look::Text(text.as_slice()),
+        }
+    }
+}
+
+impl Table {
+    pub fn len(self) -> usize {
+        self.entries.len() - self.gone
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    fn find(self, look: Look<'_>, hash: u32) -> Option<usize> {
+        if self.places.is_empty() {
+            return None;
+        }
+        let mask = self.places.len() - 1;
+        let mut at = hash as usize & mask;
+        loop {
+            let number = self.places[at];
+            if number == 0 {
+                return None;
+            }
+            let entry = &self.entries[number as usize - 1];
+            if entry.hash == hash && entry.live && look.is(&entry.key) {
+                return Some(number as usize - 1);
+            }
+            at = at + 1 & mask;
+        }
+    }
+
+    pub fn has(self, look: Look<'_>) -> bool {
+        self.find(look, look.hash()).is_some()
+    }
+
+    pub fn get(self, look: Look<'_>) -> Option<&Value> {
+        let at = self.find(look, look.hash())?;
+        Some(&self.entries[at].value)
+    }
+
+    /// The value for this key, which is made if there is none.
+    pub fn at(mut self, look: Look<'_>) -> &mut Value {
+        let hash = look.hash();
+        let at = match self.find(look, hash) {
+            Some(at) => at,
+            None => {
+                if (self.entries.len() + 1) * 4 > self.places.len() * 3 {
+                    self.grow();
+                }
+                self.entries.push(Entry { key: look.owned(), hash, value: Value::Unset, live: true });
+                self.place(self.entries.len() - 1);
+                self.entries.len() - 1
+            },
+        };
+        &mut self.entries[at].value
+    }
+
+    /// Puts the entry with this number in the first free place for it.
+    fn place(mut self, number: usize) {
+        let mask = self.places.len() - 1;
+        let mut at = self.entries[number].hash as usize & mask;
+        while self.places[at] != 0 {
+            at = at + 1 & mask;
+        }
+        self.places[at] = u32::try_from(number + 1).unwrap_or(0);
+    }
+
+    fn grow(mut self) {
+        self.entries.retain(|entry| entry.live);
+        self.gone = 0;
+        let count = ((self.entries.len() + 1) * 2).next_power_of_two().max(8);
+        self.places = vec![0; count];
+        for number in 0..self.entries.len() {
+            self.place(number);
+        }
+    }
+
+    pub fn remove(mut self, look: Look<'_>) {
+        if let Some(at) = self.find(look, look.hash()) {
+            let entry = &mut self.entries[at];
+            entry.live = false;
+            entry.value = Value::Unset;
+            self.gone += 1;
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.places.clear();
+        self.entries.clear();
+        self.gone = 0;
+    }
+
+    pub fn keys(self) -> Vec<Key> {
+        self.entries.iter().filter(|entry| entry.live).map(|entry| entry.key.clone()).collect()
+    }
+}
+
+#[test]
+fn keys_come_go_and_keep_their_order() {
+    let mut table = Table { .. };
+    for number in 0..100 {
+        *table.at(Look::of(format!("k{}", number % 40).as_bytes())) = Value::Number(f64::from(number));
+        *table.at(Look::of(number.to_string().as_bytes())) = Value::Number(f64::from(number));
+    }
+    assert_eq!(table.len(), 140);
+    assert_eq!(table.get(Look::Text(b"k7")).unwrap().number(), 87.0);
+    assert_eq!(table.get(Look::Whole(7)).unwrap().number(), 7.0);
+    for number in 0..90 {
+        table.remove(Look::Whole(number));
+    }
+    assert_eq!(table.len(), 50);
+    assert!(!table.has(Look::Whole(5)) && table.has(Look::Whole(95)));
+    assert!(matches!(Look::of(b"007"), Look::Text(_)) && matches!(Look::of(b"-0"), Look::Text(_)) && matches!(Look::of(b"-12"), Look::Whole(-12)));
+    for number in 200..300 {
+        *table.at(Look::Whole(number)) = Value::Unset;
+    }
+    assert_eq!(table.keys().first(), Some(&Key::Text(b"k0".to_vec())));
+    table.clear();
+    assert!(table.is_empty() && table.keys().is_empty());
+}
