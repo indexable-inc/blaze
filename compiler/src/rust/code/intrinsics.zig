@@ -18,7 +18,7 @@ pub const transfer = @import("transfer.zig");
 const measure = @import("measure.zig");
 pub const heap = @import("heap.zig");
 pub const float_calls = @import("float_calls.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, pointer_equal, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, pointer_equal, raw_equal, square_root, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
 pub const Reflection = enum { info, size, signed, vtable, variants, variant_name, fields, field_id, actual, field_name, offset, element, pointee, generics, function, diagnostic_name };
 pub const Binding = union(enum) { reflection: Reflection, simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind, heap: heap.Op, float: float_calls.Op };
 pub const Table = struct {
@@ -216,6 +216,11 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
             const size = (try @import("values.zig").layoutOf(c.ts, c.records, elem)).size;
             try dest.put(c, try @import("arrays.zig").equalBytes(c, try c.operand(args[0]), try c.operand(args[1]), size));
         },
+        .square_root => {
+            if (args.len != 1) return error.CallArity;
+            if (dest.t != try c.operandType(args[0]) or dest.t != Ty.prim(.f32) and dest.t != Ty.prim(.f64)) return error.InvalidIntrinsic;
+            try dest.put(c, try c.b.fsqrt(try c.operand(args[0])));
+        },
         .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => {
             const values = @import("values.zig");
             if (args.len == 0) return error.CallArity;
@@ -294,7 +299,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             if (!@import("places.zig").pointer(f.ts, dest.t)) return error.InvalidCallerLocation;
             try f.callerLocation(dest);
         },
-        .catch_panic => return error.NonConstCall,
+        .catch_panic, .square_root => return error.NonConstCall,
         .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
         .pointer_distance => {
             if (args.len != 2) return error.CallArity;

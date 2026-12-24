@@ -284,7 +284,12 @@ pub const Dispatch = struct {
         // Bounds and promotion items use a crate number past the session's.
         if (d.isMade()) return null;
         const found = try self.ruled(queue, d) orelse return null;
-        return if ((found == .heap or found == .float) and queue.program == null) null else found;
+        if ((found == .heap or found == .float) and queue.program == null) return null;
+        if (found == .square_root) {
+            const float = queue.ts.items(queue.ts.get(callee.constant.ty).fn_def.args)[0].term();
+            if (float != .prim(.f32) and float != .prim(.f64)) return null;
+        }
+        return found;
     }
 
     fn ruled(self: *Dispatch, queue: anytype, d: Def) !?intrinsics.Rule {
