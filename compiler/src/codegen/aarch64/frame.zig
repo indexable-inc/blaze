@@ -63,6 +63,7 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
             const off_words: i7 = @intCast((outgoing_bytes + lr_save_bytes + (p_idx / 2) * 16) / 8);
             try code.append(allocator, enc.stp64(r1, r2, SP, off_words));
         }
+        try savedVectors(allocator, code, allocation, outgoing_bytes, .store);
     }
 
     if (split != 0) try emitSubSp(allocator, code, split);
@@ -127,6 +128,25 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     };
 }
 
+/// The low halves of vector registers that the caller wants back, behind its other registers. A half has its own
+/// eight bytes, two and two together.
+fn savedVectors(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), allocation: *const regalloc.Allocation, outgoing_bytes: u32, way: enum { store, load }) CodegenError!void {
+    var at = outgoing_bytes + allocation.vectorsAt();
+    var left = allocation.saved_vectors;
+    while (left != 0) : (at += 16) {
+        const first: u5 = @intCast(8 + @ctz(left));
+        left &= left - 1;
+        if (left == 0) {
+            const word = if (way == .store) enc.strD(first, SP, @intCast(at / 8)) else enc.ldrD(first, SP, @intCast(at / 8));
+            return code.append(allocator, word);
+        }
+        const second: u5 = @intCast(8 + @ctz(left));
+        left &= left - 1;
+        const offset: i7 = @intCast(at / 8);
+        try code.append(allocator, if (way == .store) enc.stpD(first, second, SP, offset) else enc.ldpD(first, second, SP, offset));
+    }
+}
+
 /// Where `prologue` leaves what the caller needs back, from the frame pointer up.
 pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tables.Frame {
     if (mode.isSfi() or !allocation.has_calls) return null;
@@ -134,6 +154,12 @@ pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tab
     f.save(FP, 0);
     f.save(LR, 8);
     for (allocation.saved_callee[0..allocation.saved_callee_len], 0..) |r, i| f.save(r, @intCast(allocation.lr_save_bytes + i * 8));
+    var left = allocation.saved_vectors;
+    var at = allocation.vectorsAt();
+    while (left != 0) : (left &= left - 1) {
+        f.save(@intCast(tables.arm_vectors + 8 + @ctz(left)), at);
+        at += 8;
+    }
     return f;
 }
 
@@ -168,6 +194,7 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
             const off_words: i7 = @intCast((outgoing_bytes + lr_save_bytes + (rp_idx / 2) * 16) / 8);
             try code.append(allocator, enc.ldp64(r1, r2, SP, off_words));
         }
+        try savedVectors(allocator, code, allocation, outgoing_bytes, .load);
         if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
         if (frame_size != split) try emitAddSp(allocator, code, frame_size - split);
         try code.append(allocator, enc.RET);

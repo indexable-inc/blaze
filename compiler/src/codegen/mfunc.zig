@@ -57,7 +57,7 @@ pub const Float = packed struct(u8) {
     distance: u3 = 0, // possible same-bank consumer in this block
 };
 
-// v16..v31 are promoted stack slots. Zero asks the emitter for a
+// Registers of promoted stack slots. Zero asks the emitter for a
 // temporary, with a load or store if the operand is in memory.
 pub const Vector = packed struct(u56) {
     op: ssa.VectorOp,

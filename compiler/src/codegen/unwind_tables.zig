@@ -13,7 +13,7 @@ pub const Frame = struct {
     /// DWARF's number of the register that finds the frame, and how far above it the caller's stack ends.
     base: u8,
     size: u32,
-    saved: [14]Saved = undefined,
+    saved: [22]Saved = undefined,
     len: u8 = 0,
 
     pub const Saved = struct { reg: u8, below: u32 };
@@ -27,6 +27,9 @@ pub const Frame = struct {
         f.keep(reg, f.size - at);
     }
 };
+
+/// DWARF's number of v0 on ARM. Of v8 to v15 only the low halves are saved, and these numbers stand for them.
+pub const arm_vectors = 64;
 
 pub const Function = struct {
     /// In bytes from the start of the image.
@@ -74,6 +77,8 @@ const uleb = 1;
 const cfa = struct {
     const nop = 0x00;
     const def = 0x0c;
+    /// The register follows, as it has more than six bits.
+    const offset_extended = 0x05;
     /// The register is in the low six bits.
     const offset = 0x80;
 };
@@ -154,8 +159,11 @@ pub fn write(a: A, bytes: *Bytes, base: u32, machine: Machine, personality: u32,
         try o.number(frame.base);
         try o.number(frame.size);
         for (frame.saved[0..frame.len]) |s| {
-            std.debug.assert(s.reg < 64 and s.below % 8 == 0);
-            try o.byte(cfa.offset | s.reg);
+            std.debug.assert(s.below % 8 == 0);
+            if (s.reg < 64) try o.byte(cfa.offset | s.reg) else {
+                try o.byte(cfa.offset_extended);
+                try o.number(s.reg);
+            }
             try o.number(s.below / 8);
         }
         try o.close(record);

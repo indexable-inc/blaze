@@ -23,6 +23,7 @@ const BranchPatch = types.BranchPatch;
 const Move = types.Move;
 const regalloc = @import("regalloc.zig");
 const check = @import("regalloc_decode.zig");
+const vector_homes = @import("../vector_homes.zig");
 const mir = @import("../mfunc.zig");
 const selection = @import("selection.zig");
 const arithmetic = @import("arithmetic.zig");
@@ -81,7 +82,7 @@ const Emitter = struct {
     allocation: regalloc.Allocation,
     machine: *mir.MFunc,
     scalars: []const emit.Scalar,
-    vectors: []const u5,
+    vectors: vector_homes.Given,
     cold: []const bool,
     page_safe: bool,
     dom: ?DomInfo,
@@ -115,7 +116,7 @@ const Emitter = struct {
             if (check.on) try e.marks.append(e.scratch, .{ .inst = i, .pos = fill, .extra = rhss[rhss[i] + 1] });
             i += 3;
         }
-        if (e.mode == .native) selection.block(e.machine, e.func, e.allocation, e.scalars, e.vectors, i, blk.inst_end);
+        if (e.mode == .native) selection.block(e.machine, e.func, e.allocation, e.scalars, &e.vectors, i, blk.inst_end);
         var held: mir.VReg = .zero;
         e.flags = null;
         while (i < blk.inst_end) : (i += 1) {
@@ -604,7 +605,7 @@ const Emitter = struct {
             .code = e.code.items,
             .marks = e.marks.items,
             .starts = block_word_off,
-            .vectors = e.vectors,
+            .vectors = e.vectors.registers,
             .branches = e.branch_patches.items,
             .trapped = e.div_trap_patches.items.len + e.fuel_trap_patches.items.len != 0,
             .calls = e.call_patches.items,
@@ -694,9 +695,9 @@ pub fn compileFunction(
     defer if (loops.function) |*f| f.deinit(scratch);
     if (mode == .native) loops = try @import("../../ir/opt.zig").lowerLoops(scratch, source);
     const looped = if (loops.function) |*f| f else source;
-    var homes = try @import("../vector_homes.zig").lower(scratch, looped);
+    var homes = try vector_homes.lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
-    if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.vector_splits)) if (try @import("../vector_homes.zig").split(scratch, scratch, h, callee_clobbers orelse &.{})) |parted| {
+    if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.vector_splits)) if (try vector_homes.split(scratch, scratch, h, callee_clobbers orelse &.{})) |parted| {
         h.deinit(scratch);
         h.* = parted;
     };
@@ -729,8 +730,8 @@ pub fn compileFunction(
     if (mode == .native) selection.prepare(&machine, func);
     var allocation = try regalloc.settle(scratch, split.plan, mode);
     try @import("../../ir/opt.zig").BitCount.prune(scratch, func, scalars, allocation.use_count);
-    const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
-    if (vectors.len != 0) try allocation.leaveOut(func, vectors);
+    const vectors: vector_homes.Given = if (mode == .native) try vector_homes.registers(scratch, func, allocation.use_count, split.plan.often) else .{};
+    if (vectors.registers.len != 0) try allocation.leaveOut(func, vectors.registers);
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     unwind.frame = frame.unwinding(mode, &allocation);
 
