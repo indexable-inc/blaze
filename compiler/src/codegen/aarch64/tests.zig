@@ -12,6 +12,7 @@ comptime {
     _ = @import("tests/peephole.zig");
     _ = @import("tests/extensions.zig");
     _ = @import("tests/joined.zig");
+    _ = @import("tests/operands.zig");
 }
 
 test "native parallel emission preserves function order and fuses carry and immediate masks" {

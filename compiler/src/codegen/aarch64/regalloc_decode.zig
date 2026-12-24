@@ -287,7 +287,8 @@ fn word(w: u32, pos: u32) ?Step {
 
     if (w & 0x1F000000 == 0x0A000000) {
         if (w & 0xFFE0FFE0 == 0xAA0003E0) return .{ .kind = .move, .rd = gpr(d), .a = gpr(m) };
-        return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 10 & 63 != 0) .arith else .none, .flags_out = w >> 29 & 3 == 3 };
+        // Bit 21 inverts the second register.
+        return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 10 & 63 != 0 or w >> 21 & 1 == 1) .arith else .none, .flags_out = w >> 29 & 3 == 3 };
     }
     if (w & 0x1F200000 == 0x0B000000) {
         const sub = w >> 30 & 1 == 1;

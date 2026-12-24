@@ -27,8 +27,26 @@ fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, 
             // A sum with a constant is one instruction, and the constant would take one too.
             for ([_]u32{ lhs[i], rhs[i] }) |v| if (a.locs[v].tag != .reg and a.locs[v].tag != .spill) return false;
         },
+        .bit_xor => {
+            if (constant(func, rhs[i]) != std.math.maxInt(u64)) return false;
+            if (op != .bit_and and op != .bit_or and op != .bit_xor) return false;
+            // A constant on the other side is a part of the instruction, and would need a register then.
+            if (constant(func, if (rhs[u] == i) lhs[u] else rhs[u]) != null) return false;
+        },
+        .sub => {
+            if (constant(func, lhs[i]) != 0) return false;
+            if (op != .add and (op != .gep or aux[u] != 1 or rhs[u] != i)) return false;
+            if (op == .add and (ops[u - 1] == .adds_c or ops[u - 2] == .adds_c)) return false;
+        },
+        .bit_and => {
+            // The shift is a part of the sum that it goes into, if there is one.
+            if (op != .shl or rhs[u] == i or (a.use_count[u] == 1 and alu(ops[a.single_user[u]]) != null)) return false;
+            const mask = constant(func, rhs[i]) orelse return false;
+            if (mask == 0 or mask & (mask +% 1) != 0 or turn(func, u) == null) return false;
+        },
         .shl, .lsr, .ror => {
             switch (op) {
+                .asr => if (ops[i] != .shl or lhs[u] != i or turn(func, u) == null) return false,
                 .sub => if (rhs[u] != i or ops[i] == .ror) return false,
                 .add => if (ops[i] == .ror) return false,
                 .bit_and, .bit_or, .bit_xor => {},
@@ -46,6 +64,26 @@ fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, 
         else => return false,
     }
     return survive(m, func, a, .{ lhs[i], rhs[i] }, i, u, &.{});
+}
+
+fn constant(f: *const Function, v: u32) ?u64 {
+    return if (f.insts.items(.op)[v] == .const_u64) f.constValueAt(v) else null;
+}
+
+/// By how many bits the shift `v` of a whole word moves it, if that is known and not nothing.
+fn turn(f: *const Function, v: u32) ?u6 {
+    const x = f.insts.get(v);
+    const k = constant(f, x.rhs) orelse return null;
+    return if (x.ty == .u64 and k != 0 and k < 64) @intCast(k) else null;
+}
+
+/// Whether row `i` is an instruction that made one of its operands part of itself.
+fn whole(m: *const mir.MFunc, i: u32) bool {
+    return switch (m.op(i)) {
+        .add, .sub, .and_, .orr, .eor => m.rows.items(.shift)[i].amount != 0,
+        .ubfx, .sbfx, .bic, .orn, .eon, .minus => true,
+        else => false,
+    };
 }
 
 /// How many bytes `u` reads or writes at the address `i`, and nowhere beside it.
@@ -232,7 +270,7 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
     const u = a.single_user[i];
     if (u <= i or u >= end or !canDelay(m, f, a, i, u)) return false;
     // Two shifts can feed one ALU instruction. Claim its shifted operand once.
-    if (m.op(u) != .expand and m.rows.items(.shift)[u].amount != 0) return false;
+    if (whole(m, u)) return false;
     const ops = f.insts.items(.op);
     const lhs = f.insts.items(.lhs);
     const rhs = f.insts.items(.rhs);
@@ -243,7 +281,30 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
             .rhs = reg(rhs[i]),
             .shift = .{ .amount = if (ops[i] == .gep) @intCast(@ctz(f.insts.items(.aux)[i])) else 0 },
         },
-        .shl, .lsr, .ror => .{
+        .bit_xor, .sub => .{
+            .op = switch (ops[u]) {
+                .bit_and => .bic,
+                .bit_or => .orn,
+                .bit_xor => .eon,
+                else => .minus,
+            },
+            .lhs = reg(if (rhs[u] == i) lhs[u] else rhs[u]),
+            .rhs = reg(if (ops[i] == .sub) rhs[i] else lhs[i]),
+        },
+        // The low bits, moved up over zeros: a field that starts at bit 0 and turns down through the end of the word.
+        .bit_and => .{
+            .op = .ubfx,
+            .rhs = reg(lhs[i]),
+            .shift = .{ .amount = 0 -% turn(f, u).? },
+            .field_end = @intCast(@min(@ctz(~f.constValueAt(rhs[i])), 64 - @as(u7, turn(f, u).?)) - 1),
+        },
+        .shl, .lsr, .ror => if (ops[u] == .asr) .{
+            .op = .sbfx,
+            .rhs = reg(lhs[i]),
+            // Up by one number and down by another: a field that ends where the first shift lets it.
+            .shift = .{ .amount = turn(f, u).? -% turn(f, i).? },
+            .field_end = 63 - turn(f, i).?,
+        } else .{
             .op = alu(ops[u]).?,
             .lhs = reg(if (rhs[u] == i) lhs[u] else rhs[u]),
             .rhs = reg(lhs[i]),
@@ -389,7 +450,7 @@ fn change(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []
                 continue;
             },
             .expand => {},
-            .add, .sub, .eor => if (row.shift.amount != 0) continue,
+            .add, .sub, .eor => if (whole(m, v)) continue,
             else => continue,
         }
         if (a.use_count[v] != 1) continue;
@@ -454,7 +515,7 @@ pub fn keepsFlags(m: *const mir.MFunc, f: *const Function, scalars: []const Scal
         else => return false,
     };
     return switch (m.op(i)) {
-        .folded, .add, .sub, .and_, .orr, .eor, .ubfx, .extr, .ldr_index, .str_index, .fp => true,
+        .folded, .add, .sub, .and_, .orr, .eor, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .ldr_index, .str_index, .fp => true,
         .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => false,
         .expand => switch (f.insts.items(.op)[i]) {
             .nop, .const_u64, .stack_alloc, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .copy, .reinterpret => true,
@@ -584,7 +645,7 @@ fn forward(m: *mir.MFunc, a: regalloc.Allocation, scalars: []const Scalar, first
                 if (j != i and j != next) {
                     if (scalars.len != 0 and scalars[j] != .ordinary) continue :search;
                     switch (m.op(j)) {
-                        .add, .sub, .and_, .orr, .eor => if (m.rows.items(.shift)[j].amount != 0) continue :search,
+                        .add, .sub, .and_, .orr, .eor => if (whole(m, j)) continue :search,
                         else => continue :search,
                     }
                 }
@@ -623,12 +684,12 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 v.* = vector(m, f, a, first, i, v.op, vectors);
                 continue;
             },
-            .add, .sub, .and_, .orr, .eor => if (m.rows.items(.shift)[i].amount != 0) {
+            .add, .sub, .and_, .orr, .eor => if (whole(m, i)) {
                 _ = scaled(m, f, a, i, end);
                 continue;
             },
             .expand => {},
-            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .extr, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => continue,
+            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => continue,
         }
         if (joinConditions(m, f, a, scalars, first, i, end)) continue;
         if (joined.isComparison(ops[i]) and share(m, f, a, scalars, &.{i}, end)) continue;
@@ -644,7 +705,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
             var j = i + 1;
             while (j <= c.last) : (j += 1) {
                 if (scalars.len != 0 and scalars[j] != .ordinary) break;
-                if (m.get(j).shift.amount != 0 or m.op(j) == .ubfx) break;
+                if (whole(m, j)) break;
             }
             if (j <= c.last) {
                 m.rows.items(.op)[i] = .expand;

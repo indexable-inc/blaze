@@ -184,7 +184,7 @@ const Emitter = struct {
                 try @import("indexed.zig").indexed(e.allocator, e.code, e.func, e.mode, locs, inst, i);
                 return .{ .done = i };
             },
-            .add, .sub, .and_, .orr, .eor, .ubfx => {
+            .add, .sub, .and_, .orr, .eor, .ubfx, .sbfx, .bic, .orn, .eon, .minus => {
                 try arithmetic.shifted(e.allocator, e.code, e.func, e.mode, locs, inst, i);
                 if (e.mode == .native and (inst.op == .add or inst.op == .sub) and dst.tag == .reg and e.allocation.use_count[i] == 1 and
                     i + 1 < blk_end and e.allocation.single_user[i] == i + 1 and

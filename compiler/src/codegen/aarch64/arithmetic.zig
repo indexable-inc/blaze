@@ -422,7 +422,10 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     const how = inst.shift.how;
     const rd = dstRegOr(locs[i], SCR0);
     const rm = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.rhs.id()], SCR0);
-    const word = if (inst.op == .ubfx) enc.ubfx(rd, rm, .{ .first = k, .last = inst.field_end }) else alu: {
+    const word = if (inst.op == .ubfx or inst.op == .sbfx) field: {
+        const range: enc.BitRange = .{ .first = k, .last = inst.field_end };
+        break :field if (inst.op == .ubfx) enc.ubfx(rd, rm, range) else enc.sbfx(rd, rm, range);
+    } else alu: {
         const rn = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.lhs.id()], SCR1);
         break :alu switch (inst.op) {
             .add => enc.addRegShift(rd, rn, rm, how, k),
@@ -430,6 +433,10 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
             .and_ => enc.andRegShift(rd, rn, rm, how, k),
             .orr => enc.orrRegShift(rd, rn, rm, how, k),
             .eor => enc.eorRegShift(rd, rn, rm, how, k),
+            .bic => enc.bicReg(rd, rn, rm),
+            .orn => enc.ornReg(rd, rn, rm),
+            .eon => enc.eonReg(rd, rn, rm),
+            .minus => enc.subReg(rd, rn, rm),
             else => unreachable,
         };
     };
