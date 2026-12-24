@@ -835,7 +835,9 @@ test "the proof of a split finds each wrong name" {
                 if (originOf(good, x.map, @intCast(v)) == originOf(good, x.map, use.value)) continue;
                 var bad = try good.clone(a);
                 replace(&bad, i, k, @intCast(v));
-                try t.expectError(error.WrongAllocation, splits_check.prove(a, &f, &bad, x.map));
+                var fault: splits_check.Fault = .{};
+                try t.expectError(error.WrongAllocation, splits_check.run(a, &f, &bad, x.map, &fault));
+                try t.expect(fault.what.len != 0);
                 planted += 1;
             };
         }
