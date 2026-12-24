@@ -111,8 +111,9 @@ pub const Alive = struct {
                 .param => 2 * f.blocks.items[0].inst_start,
                 else => 2 * v + 1,
             };
-            // The code before the first instruction makes a parameter, so it goes into the first block like any other.
-            const made = if (op == .param and loops_to_entry) NONE else home[i];
+            // The code before the first instruction makes a parameter, wherever its instruction stands, so it goes into the
+            // first block like any other.
+            const made = if (op != .param) home[i] else if (loops_to_entry) NONE else 0;
             try walk.value(a, &spans, first[i], v, made, start, uses.items, heads[i]);
         }
         first[n] = @intCast(spans.items.len);
@@ -272,4 +273,30 @@ test "a value is alive on the way to its uses and nowhere else" {
     try t.expect(!meet(alive.of(p), alive.of(m)));
     try t.expect(meet(alive.of(p), alive.of(s)));
     try t.expectEqual(1, @popCount(alive.of(m)[0].bits & @as(u64, 1) << @intCast(2 * m + 1)));
+}
+
+test "a parameter is alive from the start, also where its instruction stands in a later block" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "late", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const next = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const twice = try b.mul(x, x);
+    try b.jump(next);
+    b.switchToBlock(next);
+    try b.ret(try b.add(twice, try b.param(1)));
+    const f = try b.finish();
+    const alive = try Alive.init(a, &f);
+    const ops = f.insts.items(.op);
+    const late: u32 = @intCast(std.mem.findScalarLast(ssa.Op, ops, .param).?);
+    const made: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .mul).?);
+    try t.expectEqual(next, alive.home[late]);
+    for (2 * f.blocks.items[entry].inst_start..reads(f.blocks.items[next].inst_start) + 1) |moment| try t.expect(holds(alive.of(late), @intCast(moment)));
+    // Else the product could take its register.
+    try t.expect(meet(alive.of(late), alive.of(made)));
 }

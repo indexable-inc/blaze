@@ -4,6 +4,7 @@
 //!   release zig OUT                         the Zig that blaze fetches, as its makers published it
 //!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN
 //!   release installed BLAZE VERSION DIR     uses an installed blaze as a new user does; DIR is for the packages
+//!   release programs BLAZE                  builds every program of packages/ at full speed
 const std = @import("std");
 const builtin = @import("builtin");
 const pins = @import("pins");
@@ -554,6 +555,66 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
     return bad;
 }
 
+/// The names of the packages that have a program, in order.
+fn withProgram(a: A, io: Io, packages: S) ![]const S {
+    var names: std.ArrayList(S) = .empty;
+    var dir = try cwd().openDir(io, packages, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| if (entry.kind == .directory) {
+        for ([_]S{ "src/main.bl", "src/bin" }) |file| {
+            dir.access(io, try std.fs.path.join(a, &.{ entry.name, file }), .{}) catch |err| if (err == error.FileNotFound) continue else return err;
+            break try names.append(a, try a.dupe(u8, entry.name));
+        }
+    };
+    std.mem.sort(S, names.items, {}, struct {
+        fn before(_: void, x: S, y: S) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.before);
+    return names.items;
+}
+
+/// Packages with a program that cannot be built yet, and why. A name goes as soon as its programs are built on the Mac.
+const waiting = [_][2]S{
+    .{ "fmt", "or_insert of own's BTreeMap drops a value that has to be used up" },
+    .{ "gpu", "casts of pointers inside iterators count as state" },
+    .{ "shell", "sorting values that have to be used up" },
+};
+
+fn whyNot(name: S) ?S {
+    for (waiting) |row| if (std.mem.eql(u8, row[0], name)) return row[1];
+    return null;
+}
+
+/// `blaze check` and the tests of a package make no program at full speed, so a fault there showed only at the user's.
+fn programs(a: A, io: Io, blaze: S) !u8 {
+    const program = try cwd().realPathFileAlloc(io, blaze, a);
+    const repo = std.fs.path.dirname(try cwd().realPathFileAlloc(io, ".", a)) orelse return error.MissingCheckout;
+    const packages = try std.fs.path.join(a, &.{ repo, "packages" });
+    const names = try withProgram(a, io, packages);
+    var bad: usize = 0;
+    for (names) |name| {
+        const from = Io.Timestamp.now(io, .awake);
+        const ran = try execute(a, io, &.{ program, "build", name, "--opt", "speed" }, packages);
+        print("{s} {s} in {d} s\n", .{ name, if (passes(ran)) "built" else "NOT BUILT", from.untilNow(io, .awake).toSeconds() });
+        const why = whyNot(name);
+        if (passes(ran)) {
+            if (why == null or builtin.os.tag != .macos) continue;
+            print("{s} is built now: take it out of `waiting`\n", .{name});
+        } else {
+            print("{any}\n{s}{s}\n", .{ ran.term, tail(ran.stdout), tail(ran.stderr) });
+            if (why) |reason| {
+                print("{s} is known: {s}\n", .{ name, reason });
+                continue;
+            }
+        }
+        bad += 1;
+    }
+    print("{d} of {d} packages are not as expected\n", .{ bad, names.len });
+    return @intFromBool(bad != 0 or names.len == 0);
+}
+
 fn tail(text: S) S {
     return text[text.len -| 3000..];
 }
@@ -578,11 +639,28 @@ pub fn main(init: std.process.Init) !u8 {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
+    } else if (std.mem.eql(u8, command, "programs") and rest.len == 1) {
+        return programs(a, io, rest[0]);
     } else {
-        print("usage: release merge-library | write-library DIR | library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR\n", .{});
+        print("usage: release merge-library | write-library DIR | library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | programs BLAZE\n", .{});
         return 2;
     }
     return 0;
+}
+
+test "release: a package has a program with a main file or a folder of them" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "two/src/bin", "one/src", "none/src" }) |path| try tmp.dir.createDirPath(t.io, path);
+    for ([_]S{ "one/src/main.bl", "none/src/lib.bl", "project.bl" }) |path| try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "" });
+    const names = try withProgram(a, t.io, try tmp.dir.realPathFileAlloc(t.io, ".", a));
+    try t.expectEqual(2, names.len);
+    try t.expectEqualStrings("one", names[0]);
+    try t.expectEqualStrings("two", names[1]);
 }
 
 test "release: standalone ELF requires exact exit, stdout and stderr" {

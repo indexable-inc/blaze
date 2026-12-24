@@ -189,6 +189,7 @@ const contexts =
     \\impl With<&Heap> for Slot { fn end(self, _h: &Heap) { let Slot(_) = self; } }
     \\
 ;
+const both = "#[blaze::linear] struct Both { a: Buf, b: i32 } impl With<&mut Heap> for Both { fn end(self, h: &mut Heap) { let Both { a, b: _ } = self; a.end(h); } } ";
 const pool = "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } ";
 const brands = "struct Dev<'a>(*mut &'a i32); #[blaze::linear] struct Mem<'a>(*mut &'a i32); ";
 const bounded = brands ++ "impl<'a: 'b, 'b> With<&Dev<'b>> for Mem<'a> { fn end(self, _d: &Dev<'b>) { let Mem(_) = self; } } ";
@@ -228,6 +229,10 @@ const teardowns = [_]Case{
     .{ null, "fn other() {} fn f(h: &mut Heap) -> &i32 { let b = Buf(1); other(); free(b, h); other(); &h.0 }", "0" },
     .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); &h.0 }", "0" },
     .{ null, "fn f(h: &mut Heap) -> &i32 { let b = Buf(1); free(b, h); &h.0 }", "0" },
+    // One with a teardown ends as a whole or is taken apart as a whole, also where the rest is only numbers.
+    .{ null, both ++ "fn f(p: Both, h: &mut Heap) { let Both { a, b: _ } = p; free(a, h); }", "0" },
+    .{ "linear_divided", both ++ "fn f(p: Both, h: &mut Heap) { let Both { a, .. } = p; free(a, h); }", "0" },
+    .{ "linear_divided", both ++ "fn f(p: Both, h: &mut Heap) { free(p.a, h); }", "0" },
     // A struct or tuple without a teardown ends field by field.
     .{ null, "struct Two { a: Buf, b: i32 }", "let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0" },
     .{ null, "struct Two { a: Buf, b: Slot }", "let mut h = Heap(0); let _t = (Two { a: Buf(1), b: Slot(2) }, 3); 0" },

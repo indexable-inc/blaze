@@ -56,6 +56,12 @@ fn put<T>(slots: &mut [Option<T>], index: usize, value: T, limit: &'static str) 
     Ok(())
 }
 
+/// What was above `at` is finished. Every `else if` is one level deeper, so no number is enough.
+fn enter<T>(stack: &mut Vec<Option<T>>, at: usize, frame: T) {
+    stack.truncate(at);
+    stack.push(Some(frame));
+}
+
 fn take<T>(slots: &mut [Option<T>], index: usize) -> IrResult<T> {
     slots.get_mut(index).and_then(Option::take).ok_or("missing GPU IR operand or argument")
 }
@@ -65,8 +71,7 @@ fn parent_frame<'a, T>(stack: &'a mut [Option<T>], top: &mut usize) -> IrResult<
     stack.get_mut(*top).and_then(Option::as_mut).ok_or("missing GPU IR parent frame")
 }
 
-/// Keep the token limit, but don't reserve 8192 token slots on the macro
-/// thread's stack for each of twelve possible nested blocks.
+/// At most `N` tokens.
 struct TokBuf<const N: usize> {
     items: Vec<TokenTree>,
     len: usize,
@@ -576,7 +581,7 @@ fn lower_block(
     is_fn_root: bool,
     root_span: Span,
 ) -> IrResult<TokenStream> {
-    let mut stack: [Option<BlockFrame>; 12] = [const { None }; 12];
+    let mut stack: Vec<Option<BlockFrame>> = Vec::new();
     let root = BlockFrame {
         toks: TokBuf::from_stream(root_stream)?,
         pos: 0,
@@ -584,7 +589,7 @@ fn lower_block(
         is_fn_root,
         parent: BlockParent::Root,
     };
-    put(&mut stack, 0, root, "missing GPU IR block root")?;
+    enter(&mut stack, 0, root);
     let mut top: usize = 0;
     let mut match_counter: u32 = 0;
 
@@ -1011,7 +1016,7 @@ fn lower_block(
 
         if let Some(nf) = push_frame {
             top += 1;
-            put(&mut stack, top, nf, "GPU IR nesting limit exceeded")?;
+            enter(&mut stack, top, nf);
         }
     }
 }
@@ -1713,9 +1718,9 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
     let root_buf = TokBuf::<512>::from_stream(tokens.iter().cloned().collect())?;
     let root_len = root_buf.len;
 
-    let mut stack: [Option<ExprFrame>; 20] = [const { None }; 20];
+    let mut stack: Vec<Option<ExprFrame>> = Vec::new();
     let root = ExprFrame::new(root_buf, 0, root_len, ExprKind::Root, root_span);
-    put(&mut stack, 0, root, "missing GPU IR expression root")?;
+    enter(&mut stack, 0, root);
     let mut top: usize = 0;
     // The frame bound alone doesn't bound the depth of generated IR.
     // Postfix chains and left-associative operators nest even in flat input.
@@ -2120,7 +2125,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
 
         if let Some(nf) = next_frame {
             top += 1;
-            put(&mut stack, top, nf, "GPU IR nesting limit exceeded")?;
+            enter(&mut stack, top, nf);
         }
     }
 }
