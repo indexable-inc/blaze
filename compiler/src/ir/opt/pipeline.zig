@@ -320,9 +320,7 @@ const Passes = struct {
 
     fn loops(p: *Passes) !bool {
         p.begin();
-        const laid = runs(.private_layout) and try @import("private_layout.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("private_layout", laid);
-        if (p.func.blocks.items.len < 4) return laid;
+        if (p.func.blocks.items.len < 4) return false;
         p.begin();
         const repeated = runs(.periodic) and try @import("periodic.zig").runWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
         try p.done("periodic", repeated);
@@ -340,7 +338,7 @@ const Passes = struct {
         p.begin();
         const evolved = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("scev", evolved);
-        return laid or repeated or unrolled or joined or evolved;
+        return repeated or unrolled or joined or evolved;
     }
 
     fn divisions(p: *Passes) !bool {

@@ -35,7 +35,6 @@ pub const Pass = enum {
     joins,
     sinking,
     wanted_bits,
-    private_layout,
     pointer_walks,
     /// A loop of a few turns, whose number is known, is written out.
     short_loops,
@@ -59,9 +58,6 @@ pub const Pass = enum {
     inlining,
     transfers,
     tail_cycles,
-    dispatch,
-    local_slots,
-    heap_layout,
     gather,
     /// A copy of a few bytes to where there is room for 32 writes all 32.
     short_copies,
@@ -86,6 +82,8 @@ pub const Pass = enum {
     picks,
     /// `vector_homes`: a vector that lives across a call has a register where no call is.
     vector_splits,
+    /// `codegen/splits.zig`: a word that has no register for its whole life has one where it is read often.
+    splits,
 };
 
 pub const Set = std.EnumSet(Pass);
