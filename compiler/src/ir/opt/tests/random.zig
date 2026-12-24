@@ -125,16 +125,18 @@ test "a local that calls borrow keeps what random programs do" {
 test "loops written out keep what random programs do" {
     const Pass = struct {
         var written: usize = 0;
-        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
-            for (0..3) |_| {
-                if (!try @import("../short_loops.zig").run(a, f, scratch)) break;
+        fn change(a: Allocator, m: *ssa.Module) !void {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer scratch.deinit();
+            for (m.functions.items) |*f| for (0..3) |_| {
+                if (!try @import("../short_loops.zig").run(a, f, m, scratch.allocator())) break;
                 written += 1;
                 // What nobody comes to any more is out of the way of the next round.
-                _ = try @import("../cfg.zig").simplify(a, f, scratch, null);
-            }
+                _ = try @import("../cfg.zig").simplify(a, f, scratch.allocator(), null);
+            };
         }
     };
-    try check(std.testing.allocator, 400, each(Pass.pass));
+    try check(std.testing.allocator, 400, Pass.change);
     try std.testing.expect(Pass.written > 40);
 }
 

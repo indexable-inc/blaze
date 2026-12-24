@@ -232,7 +232,7 @@ const Passes = struct {
         var any = false;
         for (0..3) |_| {
             p.begin();
-            const changed = try @import("short_loops.zig").run(p.allocator, p.func, p.scratch.allocator());
+            const changed = try @import("short_loops.zig").run(p.allocator, p.func, p.module, p.scratch.allocator());
             try p.done("short_loops", changed);
             if (!changed) break;
             any = true;
