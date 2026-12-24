@@ -124,14 +124,14 @@ struct Open<A: Allocator> {
     first: usize,
     last: usize,
     len: usize,
-    keys: BTreeMap<String<A>, usize, A>,
+    keys: Option<BTreeMap<String<A>, usize, A>>,
 }
 
 impl<A: Allocator + Clone> Open<A> {
     /// Small objects need no separate index. For wide objects, bound the cost
     /// of duplicate detection by switching to an ordered index once.
     fn position(&self, key: &str, doc: &Document<'_, A>) -> Option<usize> {
-        if !self.keys.is_empty() { return self.keys.get(key).copied(); }
+        if let Some(keys) = &self.keys { return keys.get(key).copied(); }
         let mut i = self.first;
         while i != 0 {
             let child = doc.slots.get(i)?;
@@ -151,12 +151,14 @@ impl<A: Allocator + Clone> Open<A> {
         self.last = i;
         self.len += 1;
         if self.len >= 16 && doc.slots.get(i)?.key.is_some() {
-            let mut child = if self.keys.is_empty() { self.first } else { i };
+            let mut child = if self.keys.is_none() { self.first } else { i };
+            let alloc = doc.slots.pages.allocator();
+            let keys = self.keys.get_or_insert_with(|| BTreeMap::new_in(alloc.clone()));
             while child != 0 {
                 let slot = doc.slots.get(child)?;
                 let name = slot.key?.read(doc.decoded.as_str())?;
-                let owned = String::from_str_in(name, doc.slots.pages.allocator().clone());
-                let _old = self.keys.insert(owned, child);
+                let owned = String::from_str_in(name, alloc.clone());
+                let _old = keys.insert(owned, child);
                 child = slot.next;
             }
         }
@@ -177,7 +179,7 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
         let mut open: Vec<Open<A>, A> = Vec::new_in(alloc.clone());
         let mut doc = Self {
             slots: Slots { pages: Vec::new_in(alloc.clone()), len: 0 },
-            decoded: String::new_in(alloc.clone()),
+            decoded: String::new_in(alloc),
         };
         let unfinished = Error { at: bytes.len(), what: What::End { expected: Expected::Value } };
         let mut key = None;
@@ -229,7 +231,7 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
                 }
             };
             if matches!(kind, Kind::List(_) | Kind::Map(_)) {
-                open.push(Open { slot: i, first: 0, last: 0, len: 0, keys: BTreeMap::new_in(alloc.clone()) });
+                open.push(Open { slot: i, first: 0, last: 0, len: 0, keys: None });
             }
         }
         Ok(doc)
