@@ -103,6 +103,32 @@ const Pick = struct {
     }
 };
 
+/// The object of the frame that a peek reads from, and how many bytes from its start on the peek reads.
+fn peeked(f: *const Function, i: usize) ?struct { object: Id, bytes: u32 } {
+    var at = f.insts.items(.lhs)[i];
+    var bytes: u64 = @as(u64, f.insts.items(.rhs)[i]) + 16;
+    while (true) {
+        const x = f.insts.get(at);
+        const l, const r, const scale: u64 = switch (x.op) {
+            .stack_alloc => return .{ .object = at, .bytes = std.math.cast(u32, bytes) orelse return null },
+            .copy, .reinterpret => {
+                at = x.lhs;
+                continue;
+            },
+            .add => .{ x.lhs, x.rhs, 1 },
+            .gep => .{ x.lhs, x.rhs, x.aux },
+            else => return null,
+        };
+        const known = for ([2][2]Id{ .{ l, r }, .{ r, l } }) |way| {
+            if (f.insts.items(.op)[way[1]] == .const_u64) break way;
+            if (x.op == .gep) return null;
+        } else return null;
+        const more = std.math.mul(u64, f.constValueAt(known[1]), scale) catch return null;
+        bytes = std.math.add(u64, bytes, more) catch return null;
+        at = known[0];
+    }
+}
+
 /// A home preserves all lanes across calls and freezes a load even if its source is overwritten.
 pub fn lower(a: Allocator, source: *const Function) !?Function {
     const ops = source.insts.items(.op);
@@ -157,6 +183,14 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
         chosen.set(back);
         for (pick.inner) |id| gone.set(id);
     }
+
+    // A peek may read behind an object. In the frame that would be a place of somebody else, so the object gets the room.
+    var room: std.AutoHashMapUnmanaged(Id, u32) = .empty;
+    defer room.deinit(a);
+    for (ops, 0..) |op, k| if (op == .peek128) if (peeked(source, k)) |p| {
+        const known = try room.getOrPutValue(a, p.object, source.insts.items(.lhs)[p.object]);
+        known.value_ptr.* = @max(known.value_ptr.*, p.bytes);
+    };
 
     for (source.blocks.items, out.blocks.items, 0..) |block, *to, n| {
         to.inst_start = @intCast(out.insts.len);
@@ -250,6 +284,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
                 try out.call_args.appendSlice(a, source.callArgsOf(id));
                 x.lhs = start;
             }
+            if (x.op == .stack_alloc) x.lhs = room.get(id) orelse x.lhs;
             b.map.items[id] = @intCast(out.insts.len);
             try b.emit(x);
         }
