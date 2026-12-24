@@ -7,8 +7,9 @@ use crate::{Error, Expected, What, read::unexpected};
 
 pub(crate) struct Number<'t> {
     pub(crate) at: usize,
-    pub(crate) written: &'t str,
-    pub(crate) negative: bool,
+    text: &'t str,
+    end: usize,
+    negative: bool,
     /// Without a fraction and an exponent.
     pub(crate) whole: bool,
     /// All digits before the exponent as one integer, if there are at most 19.
@@ -56,7 +57,7 @@ impl<'t> Number<'t> {
     /// so computing a significand and exponent can disappear without changing the grammar.
     #[inline]
     pub(crate) fn read<N>(
-        text: &'t str, cursor: &mut usize, most: usize, keep: impl FnOnce(Number<'t>) -> N,
+        text: &'t str, cursor: &mut usize, most: usize, keep: impl FnOnce(Number<'t>) -> Result<N, What>,
     ) -> Result<N, Error> {
         let at = *cursor;
         let bytes = text.as_bytes();
@@ -70,6 +71,9 @@ impl<'t> Number<'t> {
             false => unexpected(text, end, Expected::Digit),
         };
         if count == 0 {
+            if !negative {
+                return Err(unexpected(text, at, Expected::Number));
+            }
             return Err(wanted(end));
         }
         if count > 1 && bytes.get(start) == Some(&b'0') {
@@ -107,18 +111,24 @@ impl<'t> Number<'t> {
         if too_long(end) {
             return Err(Error { at, what: What::NumberTooLong { most } });
         }
-        let written = text.get(at..end).ok_or(Error { at, what: What::Utf8 })?;
         *cursor = end;
-        Ok(keep(Number { at, written, negative, whole, digits: value, count, exp10 }))
+        keep(Number { at, text, end, negative, whole, digits: value, count, exp10 })
+            .map_err(|what| Error { at, what })
+    }
+
+    /// Only a document or an exact re-read needs the spelling.
+    #[inline]
+    pub(crate) fn written(&self) -> Option<&'t str> {
+        self.text.get(self.at..self.end)
     }
 
     /// The size of a whole number, if it fits.
     #[inline]
-    pub(crate) fn magnitude(&self) -> Option<u64> {
+    fn magnitude(&self) -> Option<u64> {
         if self.count <= 19 {
             return Some(self.digits);
         }
-        self.written.trim_start_matches('-').parse().ok()
+        self.written()?.trim_start_matches('-').parse().ok()
     }
 
     /// A whole number, if it is in range.
@@ -139,7 +149,7 @@ impl<'t> Number<'t> {
                 return Some(if self.negative { -x } else { x });
             }
         }
-        parse_all(self.written).ok()
+        parse_all(self.written()?).ok()
     }
 }
 
