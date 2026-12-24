@@ -132,7 +132,10 @@ fn work(init: std.process.Init) !u8 {
 }
 
 fn runOne(init: std.process.Init, index: usize) Verdict {
-    testing.allocator_instance = .init(std.heap.page_allocator, .{ .canary = 0xc3a701ba, .check_write_after_free = true });
+    var options: std.heap.SafeAllocator.Options = .{ .canary = 0xc3a701ba, .check_write_after_free = true };
+    // Keep all checks. Capture the history of each allocation only on local runs.
+    if (init.environ_map.get("GITHUB_ACTIONS") != null) options.stack_trace_frames = 0;
+    testing.allocator_instance = .init(std.heap.page_allocator, options);
     testing.io_instance = .init(testing.allocator, .{ .argv0 = .init(init.minimal.args), .environ = init.minimal.environ });
     testing.environ = init.minimal.environ;
     testing.log_level = .warn;

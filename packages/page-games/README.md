@@ -2,6 +2,9 @@
 
 One `page_games::Arcade` keeps the seven previews separate from the seven playable rounds.
 Use `Arcade::default()` for a new gallery. Fresh zeroed WebAssembly storage is also valid.
+Call `seed(mut games, visit)` once before preparing or drawing. The page uses the browser's
+time origin in milliseconds. Reuse a seed to replay a visit with the same inputs and clock.
+The gallery and the playable rounds use independent streams, regardless of scroll order.
 Each call to `draw` advances one round and emits the inside of an SVG with
 `viewBox="0 0 1000 1000" preserveAspectRatio="none"`. Supply monotonic time in seconds
 and the actual width divided by height. Use the same aspect ratio for pointer input.
