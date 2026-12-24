@@ -62,7 +62,11 @@ fn buildBlaze(b: *std.Build) void {
     score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
     const user = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, lib, "blaze-user", "src/main.zig") else b.addExecutable(.{ .name = "blaze-user", .zig_lib_dir = lib, .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true }) });
     // Compile steps without output consumers use -fno-emit-bin.
-    const check = b.step("check", "Typecheck blaze, the programs that scripts run in, and both test suites without linking");
+    const check_all = b.step("check", "Typecheck the compiler and test its tools");
+    const check = b.step("check-native", "Typecheck blaze, the programs that scripts run in, and both test suites without linking");
+    const tools_check = b.step("quick-tools", "Check the maintainer and release tools");
+    check_all.dependOn(check);
+    check_all.dependOn(tools_check);
     confining(b, check, sources, target, optimize);
     const user_step = b.step("user", "Install the optimised, checked blaze that dev commands judges, with the tools that confine scripts");
     user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
@@ -156,8 +160,8 @@ fn buildBlaze(b: *std.Build) void {
     b.step("works", "Ask blaze for three cells, a program and a package of each kind").dependOn(&working.step);
     check.dependOn(&b.addExecutable(.{ .name = "works", .root_module = works }).step);
 
-    const dev_tests = devTool(b, target, &.{ dev_step, try_step, score_step, user_step, check });
-    check.dependOn(dev_tests);
+    const dev_tests = devTool(b, target, &.{ dev_step, try_step, score_step, user_step, tools_check });
+    tools_check.dependOn(dev_tests);
     // Fail on stale manifests and import violations before typechecking large roots.
     const structure = b.step("structure", "Check source lists and import layers without building the compiler");
     const cli_check = b.addExecutable(.{ .name = "blaze", .root_module = main });
@@ -172,15 +176,15 @@ fn buildBlaze(b: *std.Build) void {
     const converter_tests = b.addTest(.{ .name = "to_blaze", .root_module = to_blaze });
     check.dependOn(&converter_tests.step);
     const split_tests = b.addTest(.{ .name = "split", .root_module = split.root_module });
-    check.dependOn(&b.addRunArtifact(split_tests).step);
-    check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "release", .root_module = release })).step);
-    check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "zig-lib", .root_module = zig_lib.root_module })).step);
+    tools_check.dependOn(&b.addRunArtifact(split_tests).step);
+    tools_check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "release", .root_module = release })).step);
+    tools_check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "zig-lib", .root_module = zig_lib.root_module })).step);
     // The order of the parts; it reads the whole tree, so it always runs.
     const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));
     layers.addDirectoryArg(b.path("src"));
     layers.has_side_effects = true;
     structure.dependOn(&layers.step);
-    for ([_][]const u8{ "layers", "lists", "sources" }) |name| {
+    for ([_][]const u8{ "layers", "lists", "sources", "test_runner" }) |name| {
         const root = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}.zig", .{name})), .target = b.graph.host });
         check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = name, .root_module = root })).step);
     }
@@ -189,21 +193,23 @@ fn buildBlaze(b: *std.Build) void {
     lists.has_side_effects = true;
     structure.dependOn(&lists.step);
     // main runs the tests after the merge, so a change waits only for this.
-    const quick = b.step("quick", "Format, layers, cross-system type checks and cache and generated smoke tests");
+    const quick_all = b.step("quick", "Run every pull request check");
+    const quick = b.step("quick-native", "Format, layers, native type checks and cache and generated smoke tests");
+    const cross = b.step("quick-cross", "Typecheck the compiler, tests and tools for every other system");
+    for ([_]*std.Build.Step{ quick, tools_check, cross }) |part| quick_all.dependOn(part);
     quick.dependOn(check);
     quick.dependOn(&b.addRunArtifact(converter_tests).step);
-    quick.dependOn(dev_tests);
     const gate = b.step("gate", "Everything that quick checks, and the correctness tests");
-    gate.dependOn(quick);
+    gate.dependOn(quick_all);
     quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/mcp"), b.path("tools/works"), b.path("tools/to_blaze"), b.path("tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
     const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
     };
-    for (systems) |query| confining(b, quick, sources, b.resolveTargetQuery(query), optimize);
+    for (systems) |query| confining(b, cross, sources, b.resolveTargetQuery(query), optimize);
     // Its lists differ by system, so an error in one can hide from the others.
-    for (systems) |query| quick.dependOn(&b.addExecutable(.{ .name = "release", .root_module = releaseTool(b, b.resolveTargetQuery(query)) }).step);
+    for (systems) |query| cross.dependOn(&b.addExecutable(.{ .name = "release", .root_module = releaseTool(b, b.resolveTargetQuery(query)) }).step);
     for (systems) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
         const foreign = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{root})),
@@ -216,7 +222,7 @@ fn buildBlaze(b: *std.Build) void {
             b.addExecutable(.{ .name = "blaze", .root_module = foreign })
         else
             b.addTest(.{ .name = root, .root_module = foreign });
-        quick.dependOn(&compile.step);
+        cross.dependOn(&compile.step);
     };
     inline for (.{
         .{ "test", "all_tests", "Run compiler correctness tests" },
@@ -243,15 +249,31 @@ fn buildBlaze(b: *std.Build) void {
             check.dependOn(&suite_check.step);
         }
         const run_step = b.step(step, description);
+        // The integration checks build a second copy of the compiler. CI can run them
+        // independently even on a runner that cannot fit both compiles in memory.
+        const suite_step = if (correctness) b.step("test-suite", "Run the compiler test binary") else run_step;
+        if (correctness) run_step.dependOn(suite_step);
         // Zig discovers fuzz targets through its server protocol. Our parallel runner
         // speaks a different protocol and replays the corpus in ordinary runs.
         if (correctness) {
+            // A new backend can typecheck and still disagree with package selection
+            // or the scorer about which targets are supported.
+            const targets = b.addTest(.{
+                .name = "targets",
+                .root_module = tests,
+                .filters = &.{ "rust.package.cfg.test.", "ladder.system.test." },
+            });
+            cross.dependOn(&b.addRunArtifact(targets).step);
             const swarm = b.addTest(.{ .name = "swarm", .root_module = tests, .filters = &.{"test.swarm "} });
             claim(swarm, 5);
             swarm.stack_size = stack_bytes;
             const replay = b.addRunArtifact(swarm);
             quick.dependOn(&replay.step);
-            if (filters.len == 0) run_step.dependOn(&replay.step);
+            const tools = b.step("test-tools", "Run the generated corpus, MCP conversation and maintainer tests");
+            tools.dependOn(&replay.step);
+            tools.dependOn(&greeting.step);
+            tools.dependOn(dev_tests);
+            if (filters.len == 0) run_step.dependOn(tools);
             const simulation = "rust.world cache simulation";
             const smoke = b.addTest(.{
                 .name = "cache-smoke",
@@ -279,19 +301,18 @@ fn buildBlaze(b: *std.Build) void {
         // Compiled code calls routines that a test exports, and finds them with dlsym. ELF hides them from it otherwise.
         binary.rdynamic = true;
         const runner = b.addRunArtifact(binary);
+        if (correctness) {
+            if (b.option([]const u8, "shard", "Run part I/N of the selected compiler tests (1-based)")) |part|
+                runner.addArg(b.fmt("--shard={s}", .{part}));
+        }
         if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         runner.has_side_effects = true;
         for (selected) |filter| runner.addArg(b.fmt("--filter={s}", .{filter}));
         // Timings need the machine to themselves.
         if (bench) runner.setEnvironmentVariable("BLAZE_TEST_JOBS", "1");
         if (correctness) gate.dependOn(&runner.step);
-        run_step.dependOn(&runner.step);
-        // CI runs only this step.
-        if (correctness and filters.len == 0) {
-            binary.step.dependOn(structure);
-            run_step.dependOn(&greeting.step);
-            run_step.dependOn(dev_tests);
-        }
+        suite_step.dependOn(&runner.step);
+        if (correctness and filters.len == 0) binary.step.dependOn(structure);
     }
 }
 
