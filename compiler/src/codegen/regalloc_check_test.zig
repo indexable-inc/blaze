@@ -293,8 +293,8 @@ test "planted allocation faults are all refused" {
     }
 }
 
-/// A loop over more vectors than calls leave registers for.
-fn wide(a: std.mem.Allocator) !ssa.Module {
+/// A loop over more vectors than calls leave registers for. Then it returns, or gives its place to itself with `become`.
+fn wide(a: std.mem.Allocator, become: bool) !ssa.Module {
     const count = 28;
     var m = ssa.Module{};
     errdefer m.deinit(a);
@@ -317,26 +317,31 @@ fn wide(a: std.mem.Allocator) !ssa.Module {
     try b.branch(n, loop, exit);
     b.switchToBlock(exit);
     for (0..count) |v| try b.store128(p, try b.readVar(@intCast(v), exit), @intCast(16 * v));
-    try b.ret(ssa.NONE);
+    if (become) {
+        _ = try b.call(0, .void, &.{ p, try b.constU64(0) });
+        try b.tailRet(null);
+    } else try b.ret(ssa.NONE);
     for ([_]ssa.BlockId{ entry, loop, exit }) |k| try b.sealBlock(k);
     _ = try m.addFunction(a, try b.finish());
     return m;
 }
 
-test "a vector register that the caller wants back and does not get is refused" {
+test "a vector register that the caller wants back and does not get is refused, at a return and at a tail call" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const m = try wide(a);
     const decode = @import("aarch64/regalloc_decode.zig");
-    var planter = Planter(decode){ .a = a };
-    decode.witness = &planter.witness;
-    defer decode.witness = null;
-    var out = try arm.compileModule(a, &m, .native, .native());
-    defer out.deinit(a);
-    // v8 to v15: nothing else is saved here.
-    try testing.expectEqual(8, planter.tried.get(.unsaved_register));
-    try testing.expectEqual(0, planter.missed);
+    for ([_]bool{ false, true }) |become| {
+        const m = try wide(a, become);
+        var planter = Planter(decode){ .a = a };
+        decode.witness = &planter.witness;
+        defer decode.witness = null;
+        var out = try arm.compileModule(a, &m, .native, .native());
+        defer out.deinit(a);
+        // v8 to v15: nothing else is saved here.
+        try testing.expectEqual(8, planter.tried.get(.unsaved_register));
+        try testing.expectEqual(0, planter.missed);
+    }
 }
 
 fn plantAll(a: std.mem.Allocator, m: *const ssa.Module, pad: bool) !void {
