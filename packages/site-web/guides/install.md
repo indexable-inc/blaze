@@ -45,6 +45,11 @@ them under `~/.blaze`. A project's `rust-toolchain.toml` does not change those p
 On macOS and Linux, try `blaze check`, `blaze run` and `blaze test` on a small project.
 A build script that starts a tool such as cmake or perl can still fail on every system.
 
+For Rust projects, a successful `blaze check` can still miss a lint error. Blaze checks
+`overflowing_literals`, but does not enforce `unsafe_code`, `unused_variables` or `unused_must_use`,
+even with `deny` or `forbid` in source or in `[lints.rust]`. Keep a Rust toolchain check in CI
+if you rely on those rules.
+
 ## Windows
 
 The first release with a build for Windows is the one after `0.20261222.2`. In PowerShell, on Windows 10 (1803) or newer:
