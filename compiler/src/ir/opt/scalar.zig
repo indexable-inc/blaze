@@ -211,12 +211,12 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     // One instruction takes the place of one, so an address stays as it is.
                     .address => unreachable,
                     .op => |to| {
-                        std.debug.assert(to.op.isCompare());
                         if (try self.materialize(to.r)) |r| {
                             if (tracing) try self.log.rule(i, insts.get(i), proof, null);
                             self.stats.folded += 1;
-                            insts.set(i, .{ .op = to.op, .ty = .i1, .lhs = to.l.value, .rhs = r });
-                            return self.binary(i, to.op, .i1);
+                            const result: ssa.IrType = if (to.op.isCompare()) .i1 else ty;
+                            insts.set(i, .{ .op = to.op, .ty = result, .lhs = to.l.value, .rhs = r });
+                            return self.binary(i, to.op, result);
                         }
                     },
                 }
