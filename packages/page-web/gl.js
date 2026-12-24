@@ -1,6 +1,6 @@
 // Browser binding for the render graph returned by Blaze. Programs, targets, pass order,
 // geometry, uniforms and which textures to carry across frames all come from the module.
-export function ocean(canvas, wasm, text, patch) {
+export function ocean(canvas, wasm, text, patch, invalidate) {
   const gl = canvas.getContext('webgl2', {antialias:true, powerPreference:'high-performance'});
   if (!gl || !gl.getExtension('EXT_color_buffer_float')) throw Error('This view requires WebGL 2 and floating-point targets.');
   gl.getExtension('OES_texture_float_linear');
@@ -8,6 +8,9 @@ export function ocean(canvas, wasm, text, patch) {
   const decoder = new TextDecoder('utf-8', {fatal:true});
   const night = matchMedia('(prefers-color-scheme: dark)');
   const still = matchMedia('(prefers-reduced-motion: reduce)');
+  // A scroll can change the camera's viewport position without crossing an
+  // intersection boundary. A paused scene has no other frame scheduled.
+  addEventListener('scroll', () => { if (still.matches) invalidate(); }, {passive:true});
   let mouse = 0;
   canvas.addEventListener('pointermove', e => {
     const rect = canvas.getBoundingClientRect();
