@@ -147,6 +147,13 @@ pub fn compare(c: anytype, x: ssa.Inst) !?enc.Cond {
     return cc;
 }
 
+/// xmm0 times xmm1 in lanes of 32 bits. SSE2 multiplies only every second one.
+const product_u32x4 = "\x66\x0f\x70\xd0\xb1" ++
+    "\x66\x0f\xf4\xc1" ++
+    "\x66\x0f\x70\xc9\xb1\x66\x0f\xf4\xd1" ++
+    "\x66\x0f\x70\xc0\x88\x66\x0f\x70\xd2\x88" ++
+    "\x66\x0f\x62\xc2";
+
 /// `op xmm0, xmm1`, without ModRM.
 fn lanewise(op: ssa.VectorOp) []const u8 {
     return switch (op) {
@@ -273,7 +280,7 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
             return enc.addReg64(b, a, .rax, .r10);
         },
         .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
-        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmla_u32x4, .vmla_f64x2, .vpick128 => {
+        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmul_u32x4, .vmla_u32x4, .vmla_f64x2, .vpick128 => {
             try b.appendSlice(a, "\xf3\x0f\x6f\x00");
             try c.read(args[1], .rax);
             try b.appendSlice(a, "\xf3\x0f\x6f\x08");
@@ -301,11 +308,8 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                     "\x66\x0f\xf4\xc1\x66\x0f\xd4\xc2",
                 // Compute odd lanes separately. Discard high products
                 // with PSHUFD, then interleave low dwords and add.
-                .vmla_u32x4 => "\x66\x0f\x70\xd0\xb1" ++
-                    "\x66\x0f\xf4\xc1" ++
-                    "\x66\x0f\x70\xc9\xb1\x66\x0f\xf4\xd1" ++
-                    "\x66\x0f\x70\xc0\x88\x66\x0f\x70\xd2\x88" ++
-                    "\x66\x0f\x62\xc2\x66\x0f\xfe\xc3",
+                .vmul_u32x4 => product_u32x4,
+                .vmla_u32x4 => product_u32x4 ++ "\x66\x0f\xfe\xc3",
                 else => unreachable,
             });
         },
