@@ -147,7 +147,12 @@ fn parse(a: A, args: []const Z) !Job {
         }
     } else return error.HostLibrary;
     try grants.append(a, .{ .path = out, .rights = own, .required = true });
-    while (rest.len != 0 and rest[0].len != 0 and rest[0][0] == '/') : (rest = rest[1..]) try grants.append(a, .{ .path = rest[0], .rights = .read, .required = true });
+    // A script knows by name what it may read, as a `build-reads` path or the directory of a dependency, so the directories
+    // above it are there for it: `realpath` asks of each whether it is a link.
+    while (rest.len != 0 and rest[0].len != 0 and rest[0][0] == '/') : (rest = rest[1..]) {
+        try grants.append(a, .{ .path = rest[0], .rights = .read, .required = true });
+        try known.append(a, rest[0]);
+    }
     try grants.append(a, .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } });
     if (job.forks) try grants.appendSlice(a, &random);
     // It is not there on a system whose programs are all static.
@@ -411,4 +416,16 @@ fn asking(path: Z) !bool {
 
 test {
     _ = @import("linux_acts.zig");
+}
+
+test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const job = try parse(arena.allocator(), &.{ "worker", "1,1,1,1,1", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" });
+    for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
+        for (job.known) |known| {
+            if (std.mem.eql(u8, known, path)) break;
+        } else return error.TestExpectedEqual;
+    }
 }

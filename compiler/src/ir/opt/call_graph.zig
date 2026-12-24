@@ -15,6 +15,8 @@ pub const Refusal = enum {
     never,
     /// It can reach itself.
     recursion,
+    /// A tail call, which gives its own frame to the callee.
+    tail,
     /// More than any call may bring in.
     size,
     /// It calls too many different functions.

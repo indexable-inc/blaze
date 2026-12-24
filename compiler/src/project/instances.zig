@@ -51,10 +51,7 @@ pub const Shelf = struct {
         h.final(&key);
         const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/instances-1/{x:0>2}", .{ s.home, name[0] });
         comptime std.debug.assert(slots == 1 << 8);
-        const bytes: []align(16) const u8 = Io.Dir.cwd().readFileAllocOptions(s.io, path, a, .limited(1 << 30), .@"16", null) catch |err| switch (err) {
-            error.FileNotFound => &.{},
-            else => return err,
-        };
+        const bytes: []align(16) const u8 = try publication.read(s.io, Io.Dir.cwd(), path, a, .@"16") orelse &.{};
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
         const kept = try Kept.open(a, backing, db, &s.past.?, key, bytes, team);
         s.shared.join(kept, .{ .target = product.target, .panic = try root.options.panics(), .code = true, .obligations = db.obligations });

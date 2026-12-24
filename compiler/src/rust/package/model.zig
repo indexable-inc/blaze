@@ -25,7 +25,17 @@ pub const Feature = struct { name: S, values: []const S };
 pub const Target = struct { edition: ?Edition = null, name: S, path: S, kind: enum { lib, bin, proc_macro, build, @"test" }, required: []const S = &.{}, tests: Tests = .harness };
 /// Who runs the tests of a target: the library's harness, no one, or the target's own `main`.
 pub const Tests = enum { harness, none, own };
+/// What is said of a number that its type cannot hold, before the attributes in the code: rustc's lint `overflowing_literals`.
+pub const Overflowing = enum {
+    wrong,
+    /// The manifest lets it wrap.
+    allowed,
+    /// Somebody else maintains the package, so no lint speaks of it, whatever its code says.
+    capped,
+};
 pub const Package = struct {
+    /// Of a package that is not of git or a registry.
+    overflowing: Overflowing = .wrong,
     limit: @import("../effect.zig").PackageLimit = .{},
     name: S,
     version: S,

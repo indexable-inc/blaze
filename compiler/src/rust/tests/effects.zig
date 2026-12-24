@@ -197,6 +197,13 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         .{ "fn f(s:&[u8;2])->i32{ let p = s as *const [u8;2] as *const [i8;2]; 3 } " ++ entry ++ "/ {} { f(&[1,2]) }", null },
         .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; " ++
             "fn f(s:*mut u8)->i32{ let n: N<u8> = unsafe(transmute) { transmute(s) }; let p: *mut u8 = unsafe(transmute) { transmute(n) }; 3 } " ++ entry ++ "/ {} { let mut x = 1u8; f(&mut x) }", null },
+        // The text of a message is behind a pointer that could write, in a field that only its own functions see.
+        .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[lang=\"format_arguments\"] struct Said<'a>{ n: N<u8>, a: &'a u8 } " ++ turn ++
+            "impl<'a> Said<'a> { fn of(s:*const u8, a:&'a u8)->Said<'a>{ Said { n: unsafe(transmute) { transmute(s) }, a } } } fn f(s:&u8)->i32{ Said::of(s, s); 3 } " ++ entry ++ "/ {} { f(&1) }", null },
+        .{ "#[lang=\"non_null\"] struct N<T>(*const T); struct Said<'a>{ n: N<u8>, a: &'a u8 } " ++ turn ++
+            "impl<'a> Said<'a> { fn of(s:*const u8, a:&'a u8)->Said<'a>{ Said { n: unsafe(transmute) { transmute(s) }, a } } } fn f(s:&u8)->i32{ Said::of(s, s); 3 } " ++ entry ++ "/ {} { f(&1) }", "Forbidden effect state in main -> f -> of" },
+        .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[lang=\"format_arguments\"] struct Said<'a>{ n: N<u8>, a: &'a u8 } " ++ turn ++
+            "trait Make<'a> { fn of(s:*const u8, a:&'a u8)->Said<'a>; } impl<'a> Make<'a> for Said<'a> { fn of(s:*const u8, a:&'a u8)->Said<'a>{ Said { n: unsafe(transmute) { transmute(s) }, a } } } fn f(s:&u8)->i32{ Said::of(s, s); 3 } " ++ entry ++ "/ {} { f(&1) }", "Forbidden effect state in main -> f -> of" },
         .{ "struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; " ++
             "fn f(s:*const u8)->i32{ let n = N(s); let p: *mut u8 = unsafe(transmute) { transmute(n) }; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
         .{ "#[rustc_intrinsic] const unsafe(ptr) fn compare_bytes(a:*const u8,b:*const u8,n:usize)->i32; " ++
@@ -236,6 +243,39 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
             try std.testing.expectError(error.EffectViolation, result);
             try std.testing.expectEqualStrings(expected, out.fault.?);
         } else try result;
+    }
+}
+
+test "rust.ext_effects assembly that only asks the processor does no io, and any other may do all" {
+    const io = "Forbidden effect io in f -> <assembly> (limit at entry.rs:7)";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        // As in `core::arch`: rbx is not for a text to name as an operand.
+        .{ "asm!(\"mov {0:r}, rbx\", \"cpuid\", \"xchg {0:r}, rbx\", out(reg) x, inout(\"eax\") 7u32 => _, inout(\"ecx\") 0u32 => _, out(\"edx\") _);", null },
+        .{ "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", null },
+        .{ "asm!(\"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
+        .{ "asm!(\"cpuid\", \"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
+        .{ "asm!(\"rdtsc\", out(\"eax\") x, out(\"edx\") _);", io },
+        // The bytes decide, not the words of the text.
+        .{ "asm!(\".byte 0x0f, 0x01, 0xd0\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", null },
+        .{ "asm!(\".byte 0x0f, 0x05\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .win64 }) |target| {
+            var out: mono.Product = .{ .target = target, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
+            errdefer std.debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+            const source = try std.mem.concat(a, u8, &.{
+                header,  "#[rustc_builtin_macro] macro_rules! asm{()=>{}} #[blaze::limit(io)] fn f()->u32{ let x: u32; unsafe { ",
+                case[0], " } x } ",
+                entry,   "{ f() as i32 }",
+            });
+            const result = rust.compile.single(a, source, null, &out);
+            if (case[1]) |expected| {
+                try std.testing.expectError(error.EffectViolation, result);
+                try std.testing.expectEqualStrings(expected, out.fault.?);
+            } else try result;
+        }
     }
 }
 

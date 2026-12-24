@@ -41,6 +41,9 @@ pub const FnId = u32;
 pub const VarId = u32;
 
 pub const NONE: u32 = std.math.maxInt(u32);
+/// `ret.rhs` after the call whose result it returns: `become`. The backend jumps to the callee instead, which
+/// returns to this function's caller, and refuses a `ret` so marked that does not follow its call.
+pub const TAIL: u32 = 1;
 
 const opcodes = @import("ops.zig");
 pub const IrType = opcodes.IrType;
@@ -76,7 +79,7 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `fn_ptr`: `aux` = target FnId
 /// - `call_indirect`: same argument slice as `call`, `aux` = callee pointer ValueId
 /// - `call`: `lhs` = start in `call_args`, `rhs` = arg count (`0..MAX_PARAMS`), `aux` = callee FnId
-/// - `ret`: `lhs` = return ValueId (or `NONE` for void)
+/// - `ret`: `lhs` = return ValueId (or `NONE` for void), `rhs` = `TAIL` right after the call that it returns
 /// - `syscall`: `lhs` = start in `call_args`, `rhs` = arg count (`0..6`), `aux` = Darwin syscall number or reserved SMULH / VectorOp code
 /// - Pointer atomics use lhs for the address, rhs for the input (CAS expected),
 ///   aux for CAS desired and ty for the access width. RMW and CAS return the old value.
@@ -354,6 +357,8 @@ pub const Machine = struct {
     /// Object fields whose values depend on the final address of a segment.
     fields: []const Field = &.{},
     frame: u32,
+    /// Where the code is that a text in the source stands for, without what the compiler put around it.
+    text: [2]u32 = @splat(0),
     /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
     vendor: bool = false,
     /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
@@ -553,6 +558,14 @@ pub const Function = struct {
 
     pub fn terminator(self: *const Function, blk: BlockId) Inst {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
+    }
+
+    /// Whether call `i` is a tail call: the `ret` right after it is marked and returns what it gives.
+    pub fn tailCall(self: *const Function, i: usize) bool {
+        if (i + 1 >= self.insts.len) return false;
+        const next = self.insts.get(i + 1);
+        if (next.op != .ret or next.rhs != TAIL) return false;
+        return next.lhs == i or next.lhs == NONE and self.insts.items(.ty)[i] == .void;
     }
 
     /// The first instruction of a block that is no part of its entry: behind the phis and what a landing pad takes.

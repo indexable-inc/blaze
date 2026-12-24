@@ -471,7 +471,7 @@ const Check = struct {
             .syscall => try c.call(new, p, s, pos, used, try c.term(.{ .tag = .call, .b = w })),
             .ret => return .{ .end = .ret },
             .trap => return .{ .end = .{ .trap = w } },
-            .call, .push, .pop, .mask, .sp_align => return c.fail(.undecodable),
+            .call, .jump_reg, .push, .pop, .mask, .sp_align => return c.fail(.undecodable),
         }
         return .next;
     }

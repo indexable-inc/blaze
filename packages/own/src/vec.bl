@@ -332,6 +332,17 @@ impl<A: Allocator> Vec<u8, A> {
         Ok(unsafe { Vec::from_raw_parts_in(block.cast(), len, len, alloc) })
     }
 
+    /// Appends `count` zeros.
+    pub fn try_extend_zeroed(&mut self, count: usize) -> Result<(), AllocFailure> {
+        self.try_reserve(count)?;
+        // SAFETY: room was just reserved for the `count` bytes after the last one, and they are written before they count.
+        unsafe {
+            self.buf.ptr().add(self.len).write_bytes(0, count);
+            self.set_len(self.len + count);
+        }
+        Ok(())
+    }
+
     /// Open a zero-pre-zeroing [`crate::ByteCursor`] appending into this vector's spare capacity.
     #[inline]
     pub fn byte_cursor(&mut self) -> crate::ByteCursor<'_, A> {

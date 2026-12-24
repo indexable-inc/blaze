@@ -170,6 +170,7 @@ pub unsafe fn mmap(
 /// # Safety
 ///
 /// Uphold [`mmap`]'s fixed-range ownership and huge-page length requirements.
+#[blaze::limit(io, trusted = "the flags always name zero pages, never a file")]
 pub unsafe fn mmap_anonymous(
     hint: Option<NonNull<u8>>,
     len: usize,

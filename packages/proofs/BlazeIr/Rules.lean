@@ -3,17 +3,17 @@ import BlazeIr.Commands
 /-!
 # Every rewrite of words is right for all values
 
-`table` holds the lines of `rules.zig` as the compiler has them. `table_holds` proves each of them at 8, 16, 32
+`table` holds the lines of `words.rules` as the compiler has them. `table_holds` proves each of them at 8, 16, 32
 and 64 bits. The compiler applies them to words of 64 bits. A line that is added there without a proof is an
 error here, which names the line and, where a search finds one, values that refute it.
 
-`planted_refused` is the other direction: each wrong rule that the test in `rules.zig` plants is refuted here.
+`planted_refused` is the other direction: each `wrong` line of the file is refuted here.
 -/
 
 namespace BlazeIr
 
-prove_rules table "compiler/src/ir/opt/rules.zig" "pub const table = .{" "};"
-refuse_rules planted "compiler/src/ir/opt/rules.zig" "test \"a wrong right side or guard" "}) |bad|"
+prove_rules table "compiler/src/learned/words.rules" "rule"
+refuse_rules planted "compiler/src/learned/words.rules" "wrong"
 
 /-! ### What the matcher relies on -/
 

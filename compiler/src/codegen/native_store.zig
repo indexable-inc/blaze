@@ -44,8 +44,7 @@ pub const Inventory = struct {
     stream: ?struct { context: *anyopaque, emit: *const fn (*anyopaque, pack.Key, pack.Key, S) void } = null,
 
     fn collect(inv: *Inventory, p: *const pack.Store, results: anytype) A.Error!void {
-        // A local pack can contain unrelated rows, or omit the current
-        // ones when it reaches its byte limit. Export from the build.
+        // A local pack can contain unrelated rows. Export from the build.
         if (inv.stream) |sink| {
             var seen: std.AutoHashMapUnmanaged(pack.Key, void) = .empty;
             var w: squeeze.Writer = .{ .by = {}, .a = p.a };

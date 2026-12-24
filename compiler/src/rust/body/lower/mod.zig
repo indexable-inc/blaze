@@ -180,6 +180,8 @@ fn Builder(comptime Names: type) type {
         trace_residual: ?ids.Def = null,
         buffer: ids.Buffer,
         depth: u16 = 0,
+        /// What the attributes around the next number say of one that does not fit.
+        wraps: ?bool = null,
         exprs: List(h.Node) = .empty,
         origins: List(h.Origin) = .empty,
         edition: ids.Edition = undefined,
@@ -215,6 +217,12 @@ fn Builder(comptime Names: type) type {
         }
         pub fn tree(b: *B) *const t.Tree {
             return &b.source().tree;
+        }
+        /// Reads the attributes of a part of the body. The caller puts `wraps` back after it.
+        fn heed(b: *B, attrs: t.List) void {
+            if (attrs.len == 0) return;
+            const src = b.source();
+            if (@import("../overflowing.zig").said(b.symbols, &src.tokens, &src.tree, src.tree.list(attrs))) |x| b.wraps = x;
         }
         pub fn placeOf(b: *B, i: I) Place {
             return .{ .buffer = b.buffer, .node = i };
@@ -581,6 +589,9 @@ fn Builder(comptime Names: type) type {
             defer b.a.free(entries);
             for (nodes, entries[0..nodes.len], 0..) |n, *entry, i| {
                 const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
+                const outside = b.wraps;
+                defer b.wraps = outside;
+                b.heed(f.attrs);
                 const member_id = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
                 entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(member_id), .written = i };
             }
@@ -741,6 +752,9 @@ fn Builder(comptime Names: type) type {
         }
         pub fn statements(b: *B, i: I, x: @FieldType(t.Node, "block")) Error!E {
             const id = try b.push(i, .err);
+            const outside = b.wraps;
+            defer b.wraps = outside;
+            b.heed(x.attrs);
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
             const mark = b.pending_stmts.items.len;
             defer b.pending_stmts.shrinkRetainingCapacity(mark);
@@ -782,12 +796,15 @@ fn Builder(comptime Names: type) type {
             if (stmts.len == 0 and r.terminated) closed.* = true;
             for (stmts, 0..) |n, j| {
                 const last = j + 1 == stmts.len;
+                const outside = b.wraps;
+                defer b.wraps = outside;
                 const stmt: h.Stmt = switch (tr.get(n)) {
                     .stmt_empty => {
                         closed.* = true;
                         continue;
                     },
                     .stmt_let => |s| blk: {
+                        b.heed(s.attrs);
                         var init: h.Opt(E) = .none;
                         var look: h.Look = .moves;
                         if (s.init != .none) {
@@ -819,6 +836,7 @@ fn Builder(comptime Names: type) type {
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
+                        if (!is_macro) b.heed(tr.as(.stmt_expr, n).attrs);
                         const semi = (last and r.terminated) or (if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes);
                         const v = if (is_macro) expanded: {
                             const saved = b.buffer;
@@ -1195,9 +1213,18 @@ fn Builder(comptime Names: type) type {
                     return b.expression(try b.expand(i), condition);
                 },
                 .expr_paren => |x| return b.expression(x.value, condition),
-                .expr_attrs => |x| return b.expression(x.value, condition),
+                .expr_attrs => |x| {
+                    const outside = b.wraps;
+                    defer b.wraps = outside;
+                    b.heed(x.attrs);
+                    return b.expression(x.value, condition);
+                },
                 .expr_path => |x| try b.pathExpr(x.path),
-                .lit => .{ .lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i)) },
+                .lit => blk: {
+                    var lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i));
+                    if (lit == .int) lit.int.wraps = b.wraps;
+                    break :blk .{ .lit = lit };
+                },
                 .expr_binary => |x| .{ .binary = .{ .lhs = try b.expression(x.lhs, condition and x.op == .and_), .rhs = try b.expression(x.rhs, condition and x.op == .and_), .op = x.op } },
                 .expr_unary => |x| blk: {
                     const value = try b.expr(x.value);
@@ -1235,6 +1262,9 @@ fn Builder(comptime Names: type) type {
                     const start = try reserve(h.Arm, b.a, &b.arms, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
                         const arm = tr.as(.arm, n);
+                        const outside = b.wraps;
+                        defer b.wraps = outside;
+                        b.heed(arm.attrs);
                         const v: h.Arm = .{ .pat = try b.pat(arm.pat, .{ .look = look }), .guard = if (arm.guard == .none) .none else .of(try b.expression(arm.guard, true)), .body = try b.expr(arm.body) };
                         b.arms.items[j] = v;
                     }

@@ -940,6 +940,12 @@ fn divided(s: anytype, p: hir.Pat) bool {
     return false;
 }
 
+/// Those of a number in its type, and zeros above them.
+fn lowBits(ts: ty.Types, t: ty.Ty, magnitude: u128, negated: bool) !u128 {
+    const k = @import("../../types/numbers.zig").integer(ts, t) orelse return error.GapNonIntegerPattern;
+    return k.stored(magnitude, negated) & (@as(u128, @import("std").math.maxInt(u128)) >> @intCast(128 - @as(u32, k.bits)));
+}
+
 /// The bits of a literal; null for a named constant and for a float.
 fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
     const node = s.h.exprs[@backingInt(e)];
@@ -947,20 +953,12 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
         const v = s.h.exprs[@backingInt(node.unary.value)];
         if (v == .lit and v.lit == .float) return null;
         if (v != .lit or v.lit != .int) return error.GapPatternExpression;
-        const bits: u8 = switch (s.ts.get(t).prim) {
-            .i8 => 8,
-            .i16 => 16,
-            .i32 => 32,
-            .i64, .isize => 64,
-            .i128 => 128,
-            else => return error.GapNonIntegerPattern,
-        };
-        return (0 -% v.lit.int.value) & (@as(u128, @import("std").math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
+        return try lowBits(s.ts, t, v.lit.int.value, true);
     }
     if (node == .path or node == .const_block) return null;
     if (node != .lit) return error.GapPatternExpression;
     return switch (node.lit) {
-        .int => |v| v.value,
+        .int => |v| try lowBits(s.ts, t, v.value, false),
         .byte => |v| v,
         .char => |v| v,
         .bool => |v| @intFromBool(v),

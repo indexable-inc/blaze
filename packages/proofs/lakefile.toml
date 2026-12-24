@@ -56,12 +56,12 @@ globs = ["BlazeCrypto.*"]
 # Every line of the compiler's tables of rewrites, for all values. The tables are read from the compiler's source.
 [[input_file]]
 name = "rules"
-path = "../../compiler/src/ir/opt/rules.zig"
+path = "../../compiler/src/learned/words.rules"
 text = true
 
 [[input_file]]
 name = "vector_rules"
-path = "../../compiler/src/ir/opt/vector_rules.zig"
+path = "../../compiler/src/learned/vectors.rules"
 text = true
 
 [[lean_lib]]

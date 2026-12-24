@@ -347,7 +347,8 @@ pub const Supervisor = struct {
         var name: [4096]u8 = undefined;
         var target: [4096]u8 = undefined;
         // How a program asks for its own file, and for the path of one that it has open. Here `self` would be the supervisor.
-        const own: ?S = std.mem.cutPrefix(u8, readText(n.pid, path, &name) orelse return .{ .refused = .FAULT }, "/proc/self/");
+        const text = readText(n.pid, path, &name) orelse return .{ .refused = .FAULT };
+        const own: ?S = std.mem.cutPrefix(u8, text, "/proc/self/");
         var buffer: [64]u8 = undefined;
         const length = if (own != null and std.mem.eql(u8, own.?, "exe"))
             linux.readlink(print(&buffer, "/proc/{d}/exe", .{n.pid}), &target, target.len)
@@ -358,7 +359,11 @@ pub const Supervisor = struct {
             .above => return .{ .refused = .INVAL },
             .file => |f| blk: {
                 defer _ = linux.close(f.fd);
-                break :blk linux.syscall4(.readlinkat, fdArg(f.fd), @intFromPtr(""), @intFromPtr(&target), target.len);
+                const got = linux.syscall4(.readlinkat, fdArg(f.fd), @intFromPtr(""), @intFromPtr(&target), target.len);
+                // Asked by our empty name, the kernel says NOENT of a file that is no link. The guest named the file, and
+                // realpath, which asks of every part of a path, takes only INVAL to mean "no link".
+                if (text.len != 0 and linux.errno(got) == .NOENT) return .{ .refused = .INVAL };
+                break :blk got;
             },
         };
         if (linux.errno(length) != .SUCCESS) return .of(length);

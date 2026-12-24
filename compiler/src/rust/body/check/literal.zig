@@ -10,6 +10,7 @@ const ty = @import("../../types/ty.zig");
 const Literal = @import("../../types/query.zig").Literal;
 const Form = union(@import("../../items/literal.zig").Kind) { text, list: T, number };
 const ops = @import("ops.zig");
+const numbers = @import("../../types/numbers.zig");
 
 pub fn convert(c: anytype, e: hir.Expr, expected: ?T, form: Form) anyerror!?T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "literal")) return null;
@@ -36,7 +37,7 @@ pub fn convert(c: anytype, e: hir.Expr, expected: ?T, form: Form) anyerror!?T {
         .number => blk: {
             const negative = node == .unary;
             const x = if (negative) c.b.exprs[@backingInt(node.unary.value)].lit.int else node.lit.int;
-            if (!fits(c.ts, input, x.value, negative)) return c.fault(e, .integer_out_of_range, input, .err);
+            if (!(numbers.integer(c.ts, input) orelse return error.InvalidLiteralSignature).fits(x.value, negative)) return c.fault(e, .integer_out_of_range, input, .err);
             if (negative) _ = try c.expr(node.unary.value, input);
             break :blk .{ .number = if (negative) 0 -% x.value else x.value };
         },
@@ -67,13 +68,4 @@ pub fn convert(c: anytype, e: hir.Expr, expected: ?T, form: Form) anyerror!?T {
         return c.add(.{ .origin = origin, .code = .literal_panic, .name = message });
     }
     return result;
-}
-
-fn fits(ts: ty.Types, input: T, magnitude: u128, negative: bool) bool {
-    const k = ts.get(input);
-    const signed = if (k == .arbitrary_int) k.arbitrary_int.value.signed else ops.class(ts, input) == .signed;
-    if (negative and !signed) return false;
-    const bits: u8 = if (k == .arbitrary_int) k.arbitrary_int.value.bits else @import("../passes/patterns.zig").width(k.prim);
-    const limit = @as(u129, 1) << (bits - @as(u8, @intFromBool(signed)));
-    return magnitude < limit or (negative and magnitude == limit);
 }

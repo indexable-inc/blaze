@@ -25,7 +25,7 @@ pub const CodegenMode = enum {
         return self == .sfi_x86_64_v1_strict;
     }
 };
-pub const CodegenError = error{ WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, NoUnwindTables, AdrOutOfRange, OutOfMemory };
+pub const CodegenError = error{ TailCallLost, WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, NoUnwindTables, AdrOutOfRange, OutOfMemory };
 
 const image = @import("x86_64/module.zig");
 pub const CompiledModule = image.CompiledModule;
@@ -616,11 +616,15 @@ const Lower = struct {
         try common.emitParallelMoves(c.tmp, moves, @backingInt(Reg.rax), c);
     }
     fn finish(c: *Lower) !void {
+        try c.undo();
+        try enc.ret(c.b, c.a);
+    }
+    /// What a return takes back of the prologue, before its `ret` or the jump of a tail call.
+    fn undo(c: *Lower) !void {
         for (c.saves, 0..) |r, j| try enc.loadBase64(c.b, c.a, @fromBackingInt(@intCast(r)), .rbp, c.saved(j));
         try c.vectors(enc.loadRspXmm);
         if (c.alignment > 16) try enc.movReg64(c.b, c.a, .rsp, .rbp) else if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
         if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
-        try enc.ret(c.b, c.a);
     }
     fn vectors(c: *Lower, comptime move: anytype) !void {
         var at = c.vector_base;
@@ -691,7 +695,8 @@ const Lower = struct {
             var fused: ?Cond = null;
             for (blk.inst_start..blk.inst_end) |i| {
                 const x = c.f.insts.get(i);
-                if (check.on and fused == null and x.op != .block) try marks.append(c.tmp, .{ .inst = @intCast(i), .pos = @intCast(b.items.len), .own = c.ownConstant(i) });
+                // The `ret` of a tail call is the jump of its call, and the check reads both as one.
+                if (check.on and fused == null and x.op != .block and !(x.op == .ret and x.rhs == ssa.TAIL)) try marks.append(c.tmp, .{ .inst = @intCast(i), .pos = @intCast(b.items.len), .own = c.ownConstant(i) });
                 if (c.counts.len != 0) switch (c.counts[i]) {
                     .ordinary => {},
                     .dead => continue,
@@ -765,6 +770,11 @@ const Lower = struct {
                     },
                     .trap => try b.appendSlice(a, "\x0f\x0b"),
                     .ret => {
+                        // Its call jumped already. Without the call right before it, the frame would grow.
+                        if (x.rhs == ssa.TAIL) {
+                            if (i == 0 or !c.f.tailCall(i - 1)) return error.TailCallLost;
+                            continue;
+                        }
                         if (c.f.ret_type.isPair()) {
                             if (c.strict or c.f.ret_type.parts() != 2 or !c.f.pairSlot(x.lhs, c.f.ret_type)) return error.UnsupportedOp;
                             const slot = c.loc[x.lhs];
@@ -834,6 +844,20 @@ const Lower = struct {
                         // A callee type names the convention or that there are unnamed arguments, not both.
                         const variadic = x.op == .call_indirect and (c.f.insts.items(.ty)[x.aux] == .variadic_ptr or c.f.callConvention(i) != .system);
                         try scalar.arguments(c, args, if (x.op == .syscall) ssa.convention.of(.sysv) else called, x.op == .syscall, variadic);
+                        if (x.op != .syscall and c.f.tailCall(i)) {
+                            // `become`: the frame is undone, and the callee returns to this function's caller. An
+                            // argument on the stack would lie in the frame.
+                            if (pair or variadic or c.strict or scalar.stacked(c, args, called)) return error.TailCallLost;
+                            try c.undo();
+                            if (x.op == .call_indirect) {
+                                try enc.jmpReg64(b, a, .r11);
+                            } else {
+                                try enc.jmpRel32(b, a, 0);
+                                const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
+                                try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
+                            }
+                            continue;
+                        }
                         if (x.op == .syscall) {
                             try enc.movImm32(b, a, .rax, x.aux);
                             try enc.syscall(b, a);
