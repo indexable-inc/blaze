@@ -401,6 +401,8 @@ const Builder = struct {
                     .goto => |b| @backingInt(b),
                     .return_ => 1 << 32,
                     .canceled => 1 << 33,
+                    // Each tail call is its own way out.
+                    .tail_call => 1 << 34 | @as(u64, @backingInt(x.from)),
                     else => unreachable,
                 };
                 // Only a temporary is written there, and local 0 is what the body returns.
@@ -935,6 +937,37 @@ const Builder = struct {
         const callee: g.Operand = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } };
         try s.invoke(callee, args, if (diverges) null else d, s.h.expr_origins[i]);
     }
+    /// `become f(args)`: the callee and the arguments are read, every local of the function ends, and then the call
+    /// takes the function's place. What they read moves to temporaries first, which no end of a scope ends.
+    fn tailCall(s: *Builder, e: E, o: O) anyerror!void {
+        const i = @backingInt(e);
+        const v = switch (s.h.exprs[i]) {
+            .call => |v| v,
+            else => return error.GapTailCallMethod,
+        };
+        const ft = s.result(v.callee);
+        const tag = s.ts.tag(ft);
+        if (tag != .fn_def and tag != .fn_ptr) return error.GapTailCallCallee;
+        // An item that stands for `F: FnOnce` is called through `call_once`.
+        const r = s.t.resolution[i];
+        if (tag == .fn_def and r == .item and r.item.def != s.ts.get(ft).fn_def.def) return error.GapTailCallCallee;
+        const callee = try s.handed(try s.operand(v.callee), o);
+        const args = try nominal.taking(s, e, v.args, null);
+        for (args.start..args.start + args.len) |at| s.operands.items[at] = try s.handed(s.operands.items[at], o);
+        try s.leave(0, .{ .tail_call = .{ .callee = callee, .args = args } }, o);
+        s.start(try s.block());
+    }
+    /// A temporary that holds `op` until a tail call takes it.
+    fn handed(s: *Builder, op: g.Operand, o: O) !g.Operand {
+        if (op == .constant) return op;
+        const t = try g.operandType(s.ts, s.locals.items, s.projections.items, op);
+        const l = try s.local(t, true, .empty, o);
+        // A panic while the locals end would leave it to nobody.
+        if (s.drops(l)) return error.GapTailCallDrop;
+        if (!s.forever) try s.emit(.{ .storage_live = l }, o);
+        try s.assign(.of(l), .{ .use = op }, o);
+        return s.read(t, .of(l));
+    }
     pub fn invoke(s: *Builder, callee: g.Operand, args: g.Range, result_place: ?P, o: O) !void {
         // A diverging call never reaches the code that coerces its result.
         const dest = result_place orelse try s.temp(T.never, o);
@@ -1315,7 +1348,7 @@ const Builder = struct {
             .let_ => return error.GapLetChain,
             .repeat => |v| try s.repeat(v.value, t, d, o),
             .assign_pat => return error.GapAssignmentPattern,
-            .become_ => return error.GapTailCall,
+            .become_ => |v| try s.tailCall(v, o),
             .asm_ => |v| try @import("assembly.zig").emit(s, v, d, o),
             .format => try @import("format.zig").emit(s, i, d),
             // The sum of one call for each field on the path.

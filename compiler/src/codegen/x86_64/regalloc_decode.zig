@@ -378,7 +378,11 @@ fn instruction(r: *Reader) ?Step {
                 else => null,
             };
         },
-        0xff => return if (m.reg & 7 == 2) .{ .kind = .call_reg, .a = rm } else null,
+        0xff => return switch (m.reg & 7) {
+            2 => .{ .kind = .call_reg, .a = rm },
+            4 => .{ .kind = .jump_reg, .a = rm },
+            else => null,
+        },
         else => return null,
     }
 }

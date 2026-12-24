@@ -195,6 +195,9 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         if (makes(s, value) == 0 and from == .ref and from.ref.mutability == .mut) return borrow(s, .{ .raw = false, .mutability = from.ref.mutability }, try s.project(try s.place(value), .deref), d, o);
         return s.assign(d, .{ .use = try s.operand(value) }, o);
     }
+    // Between two function pointers `as` only coerces, and the checker made the coercion. What can still tell them
+    // apart is an alias that it did not rewrite, as `<i64 as BitOr>::Output` in the pointer that `i64::bitor` becomes.
+    if (from == .fn_ptr and to == .fn_ptr) return s.assign(d, .{ .use = try s.operand(value) }, o);
     const k: g.CastKind = if (to == .ptr) switch (from) {
         .ptr, .ref => .ptr_to_ptr,
         .fn_ptr => .fn_ptr_to_ptr,

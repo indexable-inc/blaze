@@ -82,16 +82,25 @@ pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
     }
     var links = std.mem.find(u8, call.host, "-apple-") != null;
     var foreign: ?S = null;
+    var compiles = false;
+    // Blaze links a program at a fixed address, with no relative relocations to pack. A script that asks whether the
+    // linker packs them, to pass the flag on to the link of its program, hears no, as from an older lld.
+    var packs: ?S = null;
     for (args, 0..) |arg, i| {
         if (equals(arg, &.{ "-V", "-version", "-qversion", "-herror_on_warning", "-print-multi-os-directory", "-print-sysroot" })) return .{ "error: unknown clang option", arg };
-        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM" })) links = false;
+        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM" })) {
+            links = false;
+            compiles = true;
+        }
+        if (std.mem.eql(u8, arg, "-Wl,-z,pack-relative-relocs")) packs = packs orelse arg;
         // A command that names its target may be for another linker.
         const target: S = if (equals(arg, &.{ "-target", "--target" }) and i + 1 < args.len) args[i + 1] else if (starts(arg, &.{"--target="})) |prefix| arg[prefix.len..] else "-apple-";
         if (std.mem.find(u8, target, "-apple-") == null) links = false;
         // The words of GNU's linker and of Windows. Apple's own have one dash.
         if (equals(arg, &.{ "-Wl,-z", "-z" }) or starts(arg, &.{ "-Wl,-z,", "-Wl,-soname,", "-Wl,-M", "-Wl,--" }) != null) foreign = foreign orelse arg;
     }
-    return if (links and foreign != null) .{ "ld: unknown options", foreign.? } else null;
+    if (links and foreign != null) return .{ "ld: unknown options", foreign.? };
+    return if (packs != null and !compiles) .{ "ld.lld: error: unknown -z value", packs.? } else null;
 }
 
 /// What the compiler says of itself instead of compiling. Zig would name directories of this machine, which a script
@@ -380,6 +389,9 @@ test "rust.host native tool lets a link fail for flags of another system's linke
         .{ mac, &.{ "--target=arm64-apple-macosx", "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
         .{ mac, &.{ "-shared", "-Wl,-soname,x", "a.c" }, "ld: unknown options" },
         .{ linux, &.{ "-Wl,-z,relro", "a.c" }, null },
+        .{ linux, &.{ "-fPIE", "-pie", "-Wl,-z,pack-relative-relocs", "-o", "x", "a.c" }, "ld.lld: error: unknown -z value" },
+        .{ linux, &.{ "-Wl,-z,pack-relative-relocs", "-c", "a.c" }, null },
+        .{ mac, &.{ "-Wl,-z,pack-relative-relocs", "a.c" }, "ld: unknown options" },
     }) |row| {
         const got = unknown(row[0], "cc", row[1]);
         try t.expectEqualStrings(row[2] orelse "", if (got) |g| g[0] else "");

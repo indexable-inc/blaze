@@ -43,7 +43,10 @@ pub const LinkInput = struct {
     functions: []const Function = &.{},
     /// `.eh_frame` ends `rodata`.
     unwind: Tables = .{},
+    /// Loaded before the C library's, as a linker orders `-lNAME` before `-lc`. An import `name!symbol` needs its row.
+    needed: []const Needed = &.{},
 };
+pub const Needed = @import("common.zig").Needed;
 /// A name in the symbol table for a part of the code.
 pub const Function = struct { name: []const u8, at: u32, len: u32 };
 
@@ -552,6 +555,15 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     defer versions.deinit(a);
     if (linked) {
         try strings.append(a, 0);
+        // The loader binds a name to the first library in this order that has it: the symbols carry no library.
+        for (input.needed, 0..) |n, i| {
+            for (input.needed[0..i]) |old| {
+                if (std.mem.eql(u8, old.soname, n.soname)) break;
+            } else {
+                try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
+                try strings.print(a, "{s}\x00", .{n.soname});
+            }
+        }
         for (libraries) |library| {
             for (input.extern_syms) |s| {
                 const import = try ssa.Import.parse(s);
@@ -564,7 +576,11 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         var used: [system_libraries.table.len]bool = @splat(false);
         for (symbols, 0..) |*slot, i| {
             const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
-            const from = if (import.library) |file| system_libraries.ofFile(file) orelse return error.UnsupportedLibrary else system_libraries.owner(input.libraries, import.name);
+            const from: ?*const system_libraries.Library = if (import.library) |wanted| system_libraries.ofFile(wanted) orelse blk: {
+                // A library of this machine that a script or `#[link]` named, which has no row: `needed` has its file.
+                for (input.needed) |n| if (std.mem.eql(u8, n.name, wanted)) break :blk null;
+                return error.UnsupportedLibrary;
+            } else system_libraries.owner(input.libraries, import.name);
             const version: ?glibc.Version = if (from) |l| blk: {
                 for (&system_libraries.table, &used) |*library, *is| if (library == l) {
                     is.* = true;
@@ -912,6 +928,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                 .data_pointers = c.data_pointers,
                 .threads = c.threads,
                 .thread_patches = threads.items,
+                .needed = c.needed,
             });
         },
     }
