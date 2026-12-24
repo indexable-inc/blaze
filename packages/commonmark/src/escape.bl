@@ -218,23 +218,14 @@ fn escape_html_scalar<W: StrWrite>(
     s: &str,
     table: &'static [u8; 256],
 ) -> Result<(), W::Error> {
-    let bytes = s.as_bytes();
     let mut mark = 0;
-    let mut i = 0;
-    while i < s.len() {
-        match bytes[i..].iter().position(|&c| table[c as usize] != 0) {
-            Some(pos) => {
-                i += pos;
-            }
-            None => break,
-        }
-        let c = bytes[i];
+    for (i, c) in s.bytes().enumerate() {
         let escape = table[c as usize];
+        if escape == 0 { continue; }
         let escape_seq = HTML_ESCAPES[escape as usize];
         w.write_str(&s[mark..i])?;
         w.write_str(escape_seq)?;
-        i += 1;
-        mark = i; // all escaped characters are ASCII
+        mark = i + 1; // all escaped characters are ASCII
     }
     w.write_str(&s[mark..])
 }

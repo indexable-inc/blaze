@@ -607,10 +607,11 @@ impl<'a, 'b> FirstPass<'a, 'b> {
             self.finish_list(start_ix);
             ItemBody::Paragraph
         };
+        let maybe_title = matches!(body, ItemBody::MaybeDefinitionListTitle);
         let node_ix = self.tree.append(Item {
             start: start_ix,
             end: 0, // will get set later
-            body: body.clone(),
+            body,
         });
         self.tree.push();
 
@@ -640,7 +641,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                 // be a cleaner way
                 self.tree[node_ix].child = None;
                 self.tree.pop();
-                if body == ItemBody::MaybeDefinitionListTitle {
+                if maybe_title {
                     self.finish_list(ix);
                 }
                 self.tree.push();
@@ -671,7 +672,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                             self.tree.append_text(pos, pos + 1, false);
                         }
                         self.pop(ix_setext);
-                        if body == ItemBody::MaybeDefinitionListTitle {
+                        if maybe_title {
                             self.finish_list(ix);
                         }
                         return ix_setext;
