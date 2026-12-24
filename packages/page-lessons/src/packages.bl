@@ -1,0 +1,43 @@
+//! Numeric questions over the prototype's package census of 2026-12-23.
+const DATA: &str = include_str!("snapshot.csv");
+
+fn compare(fields: &[&str; 5], condition: &str) -> Option<bool> {
+    let mut w = condition.split_ascii_whitespace();
+    let key = match w.next()? {
+        ".lines" => 1, ".functions" => 2, ".tests" => 3, ".unsafe" => 4, _ => return None,
+    };
+    let a = fields[key].parse::<u32>().ok()?;
+    let op = w.next()?;
+    let arg = w.next()?;
+    let b = if let Some(k) = arg.strip_suffix('k') { k.parse::<u32>().ok()?.checked_mul(1000)? } else { arg.parse::<u32>().ok()? };
+    if w.next().is_some() { return None; }
+    match op {
+        ">" => Some(a > b), "<" => Some(a < b), "==" => Some(a == b),
+        ">=" => Some(a >= b), "<=" => Some(a <= b), "!=" => Some(a != b),
+        _ => None,
+    }
+}
+
+fn query(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
+    let condition = text.strip_prefix("packages.where(").and_then(|s| s.strip_suffix(')'));
+    if text != "packages" && condition.is_none() {
+        return super::say(mut *out, "ask", false, format_args!("Try packages.where(.tests &gt; 100)"));
+    }
+    let mut count = 0;
+    out.write_str("<template data-target=\"#ask .acts\"></template><template data-target=\"#ask .view\"><table><tr><th>name</th><th>lines</th><th>functions</th><th>tests</th><th>unsafe</th></tr>")?;
+    for line in DATA.lines() {
+        let mut fields = [""; 5];
+        for (slot, field) in fields.iter_mut().zip(line.split(',')) { *slot = field; }
+        if let Some(filter) = condition {
+            if !filter.split("&&").all(|c| compare(&fields, c) == Some(true)) { continue; }
+        }
+        count += 1;
+        if count <= 7 {
+            out.write_str("<tr>")?;
+            for field in fields { write!(out, "<td>{field}</td>")?; }
+            out.write_str("</tr>")?;
+        }
+    }
+    out.write_str("</table></template>")?;
+    super::say(mut *out, "ask", true, format_args!("{count} packages · 23 December 2026"))
+}

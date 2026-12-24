@@ -1,0 +1,65 @@
+use super::*;
+use std::string::String;
+
+fn step(s: &mut Lessons, id: u32, n: u32) -> String {
+    let mut html = String::new();
+    s.update(&mut html, id, n as f32).unwrap();
+    html
+}
+
+#[test]
+fn branches_and_units() {
+    let mut s = Lessons::default();
+    assert!(step(&mut s, 120, 0).contains("moved before"));
+    assert!(step(&mut s, 119, 0).contains("exactly once"));
+    assert!(step(&mut s, 127, 13).contains("52 m"));
+    assert!(step(&mut s, 129, 1).contains("3.25 m/s²"));
+    assert!(step(&mut s, 130, 11).contains("[2, 3, 5, 7]"));
+    assert!(step(&mut s, 117, 2).contains("next(0)"));
+    assert!(step(&mut s, 126, 0).contains("Missing | "));
+    assert!(step(&mut s, 123, 0).contains("can’t write"));
+    assert!(step(&mut s, 116, 0).contains("Blaze today"));
+}
+
+#[test]
+fn all_views_have_the_same_callers() {
+    let mut s = Lessons::default();
+    assert!(step(&mut s, 105, 0).contains("4 definitions changed"));
+    assert!(step(&mut s, 103, 0).contains("amount"));
+    assert!(step(&mut s, 114, 0).contains("5 now"));
+    assert!(step(&mut s, 112, 0).contains("updated 5 definitions"));
+    assert!(step(&mut s, 115, 0).contains("total"));
+    assert!(step(&mut s, 107, 0).contains("still calls"));
+    assert!(step(&mut s, 112, 0).contains("disabled"));
+    step(&mut s, 113, 0);
+    assert!(step(&mut s, 109, 0).contains("2 found"));
+}
+
+#[test]
+fn reject_markup() {
+    let mut s = Lessons::default();
+    let mut html = String::new();
+    s.ask(&mut html, r#"code.item("tax").rename("<script>")"#).unwrap();
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("error"));
+}
+
+#[test]
+fn views_preserve_drafts_and_filters() {
+    let mut s = Lessons::default();
+    assert!(step(&mut s, 106, 0).contains("Percent"));
+    assert!(step(&mut s, 102, 0).contains("rate"));
+    step(&mut s, 112, 0);
+    assert!(step(&mut s, 104, 0).contains("lift"));
+    step(&mut s, 101, 0);
+    assert!(step(&mut s, 108, 0).contains("goods * 19%"));
+    assert!(step(&mut s, 110, 0).contains("23 December 2026"));
+}
+
+#[test]
+fn upgrades_cycle_through_all_three_versions() {
+    let mut s = Lessons::default();
+    step(&mut s, 116, 0);
+    assert!(step(&mut s, 116, 0).contains("Start over"));
+    assert!(step(&mut s, 116, 0).contains("Rust · 58 tokens."));
+}

@@ -1,0 +1,400 @@
+//! Names can change, so every reference in this tiny project uses its definition number.
+const NAMES: [&str; 7] = ["price", "tax", "total", "receipt", "pay", "refund", "gift"];
+const VIEWS: [&str; 4] = ["text", "table", "calls", "changes"];
+const TRIES: [&str; 6] = [
+    r#"code.item("total").rename("amount")"#,
+    r#"code.item("tax").lift(19%, "rate")"#,
+    r#"code.item("tax").remove()"#,
+    r#"code.item("tax").inline()"#,
+    r#"code.where(.using == "bank")"#,
+    "packages.where(.tests > 100 && .lines < 5k)",
+];
+
+#[derive(Clone, Copy, Default, PartialEq)]
+type Name(bytes: [u8; 32], len: usize)
+
+impl Name {
+    fn read(s: &str) -> Result<Name, &'static str> {
+        if s.is_empty() || s.len() > 32 || s.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            || !s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+            return Err("Use lowercase letters, digits and underscores. Start with a letter or underscore. Use up to 32 characters.");
+        }
+        let mut name = Name::default();
+        name.len = s.len();
+        name.bytes[..s.len()].copy_from_slice(s.as_bytes());
+        Ok(name)
+    }
+
+    fn text(self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+type Rows(names: [Name; 7], removed: u8, gift: bool, rate: Name, inline_tax: bool)
+
+impl Rows {
+    fn name(self, i: usize) -> &str {
+        match self.names.get(i) { Some(n) if n.len != 0 => n.text(), Some(_) | None => NAMES.get(i).copied().unwrap_or("") }
+    }
+
+    fn live(self, i: usize) -> bool {
+        (i != 6 || self.gift) && self.removed & (1 << i) == 0
+    }
+
+    fn calls(self, from: usize, to: usize) -> bool {
+        self.live(from) && match from {
+            2 => to == 0 || (to == 1 && !self.inline_tax),
+            3..=6 => to == 2,
+            _ => false,
+        }
+    }
+
+    fn broken(self) -> Option<(usize, usize)> {
+        for i in 0..7 {
+            for j in 0..3 {
+                if self.calls(i, j) && !self.live(j) { return Some((i, j)); }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+type Change(before: Rows, count: usize, undo: usize, undone: bool, action: &'static str)
+
+#[derive(Default)]
+type Project(main: Rows, draft: Rows, changes: [Change; 16], len: usize, mode: usize, pick: u8, selected: bool, operation: &'static str)
+
+fn input(out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
+    out.write_str("<template data-target=\"#ask input\" data-attr=\"value\">")?;
+    super::upgrade::escaped(mut *out, query)?;
+    out.write_str("</template><template data-target=\"#ask .behind\">")?;
+    super::upgrade::tokens(mut *out, query, false)?;
+    out.write_str("</template>")
+}
+
+impl Project {
+    fn changed(self) -> usize {
+        let s = &self.draft;
+        let m = &self.main;
+        (0..7).filter(|&i| s.live(i) != m.live(i) || s.live(i) && (
+            s.name(i) != m.name(i) || i == 1 && s.rate != m.rate ||
+            i == 2 && (s.inline_tax != m.inline_tax || !s.inline_tax && s.rate != m.rate) ||
+            (0..3).any(|j| s.calls(i, j) && s.name(j) != m.name(j))
+        )).count()
+    }
+
+    fn undoable(self) -> Option<usize> {
+        self.changes.iter().take(self.len).rposition(|c| !c.undone && c.undo == 0)
+    }
+
+    fn reset(mut self) {
+        self.draft = self.main;
+        self.operation = "";
+        self.selected = false;
+    }
+
+    fn record(mut self, count: usize, action: &'static str, undo: usize) {
+        let Some(slot) = self.changes.get_mut(self.len) else { return; }; *slot = Change { before: self.main, count, action, undo, undone: false };
+        self.len += 1;
+    }
+
+    fn event(mut self, out: &mut impl core::fmt::Write, id: u32, value: u32) -> core::fmt::Result {
+        if id == 100 { return input(mut *out, TRIES[0]); }
+        if (105..=110).contains(&id) { return self.ask(mut *out, TRIES.get((id - 105) as usize).ok_or(core::fmt::Error)?); }
+        if id == 131 && (1..=7).contains(&value) {
+            let name = self.draft.name(value as usize - 1);
+            return write!(out, "<template data-target=\"#ask input\" data-attr=\"value\">code.item(\"{name}\").rename(\"\")</template><template data-target=\"#ask .behind\">code.item(\"{name}\").rename(\"\")</template>");
+        }
+        if self.len == self.changes.len() && matches!(id, 112 | 114 | 115) {
+            return super::say(mut *out, "ask", false, format_args!("Example history full. Reload to start over."));
+        }
+        let count = self.changed();
+        match id {
+            101..=104 => self.mode = (id - 101) as usize,
+            112 if self.draft.broken().is_none() && !self.operation.is_empty() => {
+                self.record(count, self.operation, 0);
+                self.main = self.draft;
+                self.reset();
+                self.draw(mut *out)?;
+                let plural = if count == 1 { "" } else { "s" };
+                return super::say(mut *out, "ask", true, format_args!("Change {} updated {count} definition{plural} in one transaction.", self.len));
+            }
+            113 => {
+                self.reset();
+                self.draw(mut *out)?;
+                return super::say(mut *out, "ask", true, format_args!("Draft discarded. Main is unchanged."));
+            }
+            114 if !self.main.gift && self.draft.broken().is_none() && self.draft.live(2) => {
+                self.record(1, "someone else added `gift`", 0);
+                self.main.gift = true;
+                self.draft.gift = true;
+                self.draw(mut *out)?;
+                return super::say(mut *out, "ask", true, format_args!("Someone added `gift`, which calls `{}`. Your draft was reapplied to the latest code. Affected definitions · {count} before, {} now.", self.main.name(2), self.changed()));
+            }
+            115 => {
+                if let Some(i) = self.undoable() {
+                    let item = *self.changes.get(i).ok_or(core::fmt::Error)?; self.record(item.count, "undo", i + 1);
+                    self.changes.get_mut(i).ok_or(core::fmt::Error)?.undone = true;
+                    self.main = item.before;
+                    self.reset();
+                    self.draw(mut *out)?;
+                    return super::say(mut *out, "ask", true, format_args!("Change {} reversed change {}. Both appear in the history.", self.len, i + 1));
+                }
+                return super::say(mut *out, "ask", true, format_args!("No changes left to undo."));
+            }
+            _ => {}
+        }
+        self.draw(mut *out)
+    }
+
+    fn ask(mut self, out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
+        input(mut *out, query)?;
+        if query == "code.undo()" { return self.event(mut *out, 115, 0); }
+        if query.starts_with("packages") { return super::packages::query(mut *out, query); }
+        if let Err(reason) = self.edit(query) {
+            return super::say(mut *out, "ask", false, format_args!("error: {reason}"));
+        }
+        self.draw(mut *out)
+    }
+
+    fn edit(mut self, q: &str) -> Result<(), &'static str> {
+        self.selected = false;
+        self.pick = 0;
+        if q == "code" { return Ok(()); }
+        if let Some(filter) = q.strip_prefix("code.where(.").and_then(|s| s.strip_suffix(')')) {
+            let mut parts = filter.split('"');
+            let field = parts.next().unwrap_or("").trim_end_matches(|c| matches!(c, ' ' | '=' | '(')).trim_end_matches(".has");
+            let arg = parts.next().unwrap_or("");
+            for i in 0..7 {
+                let found = match field {
+                    "using" => (i == 4 || i == 5) && (arg.is_empty() || arg == "bank"),
+                    "fails" => (i == 4 || i == 5) && (arg.is_empty() || arg == "Declined"),
+                    "name" => self.draft.name(i) == arg,
+                    "calls" => (0..3).any(|j| self.draft.calls(i, j) && self.draft.name(j) == arg),
+                    _ => return Err("Filter by .using, .fails, .name or .calls."),
+                };
+                if found && self.draft.live(i) { self.pick |= 1 << i; }
+            }
+            self.selected = true;
+            return Ok(());
+        }
+        let (name, op) = q.strip_prefix("code.item(\"").and_then(|s| s.split_once("\")"))
+            .ok_or("Try code.item(\"total\") or code.where(.using == \"bank\").")?;
+        let i = (0..7).find(|&j| self.draft.live(j) && self.draft.name(j) == name)
+            .ok_or("Unknown function. Choose a name in the current view.")?;
+        if op.is_empty() || op == ".users()" {
+            self.selected = true;
+            for j in 0..7 {
+                if if op.is_empty() { i == j } else { self.draft.calls(j, i) } { self.pick |= 1 << j; }
+            }
+            return Ok(());
+        }
+        let verb = if let Some(to) = op.strip_prefix(".rename(\"").and_then(|s| s.strip_suffix("\")")) {
+            if (0..7).any(|j| self.draft.live(j) && self.draft.name(j) == to) || to == "gift" {
+                return Err("A function already has that name. Pick a different one.");
+            }
+            *self.draft.names.get_mut(i).ok_or("Unknown function.")? = Name::read(to)?;
+            "rename"
+        } else if let Some(rate) = op.strip_prefix(".lift(19%,").and_then(|s| s.trim().strip_prefix('"')).and_then(|s| s.strip_suffix("\")")) {
+            if i != 1 || self.draft.rate.len != 0 || rate == "sum" { return Err("Choose a new parameter for the 19% in the tax function."); }
+            self.draft.rate = Name::read(rate)?;
+            "lift"
+        } else if op == ".remove()" {
+            self.draft.removed |= 1 << i;
+            "remove"
+        } else if op == ".inline()" && i == 1 && self.draft.live(2) {
+            self.draft.inline_tax = true;
+            self.draft.removed |= 1 << i;
+            "inline"
+        } else { return Err("Try rename, remove, or inline the tax expression."); };
+        self.operation = if self.operation.is_empty() { verb } else { "multiple edits" };
+        Ok(())
+    }
+}
+
+impl Project {
+    fn draw(self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        let mode = VIEWS.get(self.mode).ok_or(core::fmt::Error)?;
+        for (i, tab) in VIEWS.iter().enumerate() {
+            write!(out, "<template data-target=\"#ask [data-view={tab}]\" data-attr=\"aria-pressed\">{}</template>", i == self.mode)?;
+        }
+        write!(out, "<template data-target=\"#ask .view\" data-attr=\"data-mode\">{mode}</template><template data-target=\"#ask .view\">")?;
+        match self.mode {
+            0 => self.text(mut *out)?,
+            1 => self.table(mut *out)?,
+            2 => self.graph(mut *out)?,
+            _ => {
+                out.write_str("<table><tr><th>change</th><th>operation</th><th>definitions</th></tr>")?;
+                for (i, row) in self.changes.iter().take(self.len).enumerate().rev() {
+                    write!(out, "<tr><td>{}</td><td>{}", i + 1, row.action)?;
+                    if row.undo != 0 { write!(out, " of change {}", row.undo)?; }
+                    write!(out, "</td><td>{}</td></tr>", row.count)?;
+                }
+                out.write_str("<tr><td>0</td><td>initial import</td><td>6</td></tr></table>")?;
+            }
+        }
+        out.write_str("</template><template data-target=\"#ask .acts\">")?;
+        let broken = self.draft.broken();
+        if !self.operation.is_empty() {
+            let disabled = if broken.is_some() { " disabled" } else { "" };
+            write!(out, r#"<button type="button" data-control="112"{disabled}>Apply draft</button><button type="button" data-control="113">Discard</button>"#)?;
+            if !self.main.gift && broken.is_none() && self.draft.live(2) {
+                out.write_str(r#"<button type="button" data-control="114">Simulate another edit to main</button>"#)?;
+            }
+        } else if self.undoable().is_some() {
+            out.write_str(r#"<button type="button" data-control="115">Undo last change</button>"#)?;
+        }
+        out.write_str("</template>")?;
+        if let Some((i, j)) = broken {
+            super::say(mut *out, "ask", false, format_args!("Can’t apply this draft. `{}` still calls `{}`.", self.draft.name(i), self.draft.name(j)))
+        } else if !self.operation.is_empty() {
+            let n = self.changed();
+            let plural = if n == 1 { "" } else { "s" };
+            super::say(mut *out, "ask", true, format_args!("Draft · {n} definition{plural} changed. All calls resolve."))
+        } else if self.selected {
+            super::say(mut *out, "ask", true, format_args!("{} found.", self.pick.count_ones()))
+        } else {
+            let plural = if self.len == 1 { "" } else { "s" };
+            super::say(mut *out, "ask", true, format_args!("Main · {} change{plural}.", self.len))
+        }
+    }
+
+    fn dim(self, i: usize) -> &'static str {
+        if self.selected && self.pick & (1 << i) == 0 { " dim" } else { "" }
+    }
+
+    fn label(self, out: &mut impl core::fmt::Write, i: usize) -> core::fmt::Result {
+        let new = if self.draft.name(i) != self.main.name(i) { " new" } else { "" };
+        let dim = if self.mode == 2 { self.dim(i) } else { "" };
+        write!(out, r#"<b class="n{new}{dim}" data-id="{}" tabindex="0" role="button" title="Rename">{}</b>"#, i + 1, self.draft.name(i))
+    }
+
+    fn reference(self, out: &mut impl core::fmt::Write, i: usize) -> core::fmt::Result {
+        let name = self.draft.name(i);
+        if !self.draft.live(i) {
+            write!(out, "<u class=\"lost\">{name}</u>")
+        } else if name != self.main.name(i) {
+            write!(out, "<u>{name}</u>")
+        } else { out.write_str(name) }
+    }
+
+    fn rate(self, out: &mut impl core::fmt::Write, value: &str) -> core::fmt::Result {
+        if self.draft.rate != self.main.rate { write!(out, "<u>{value}</u>") } else { out.write_str(value) }
+    }
+
+    fn text(self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        let s = &self.draft;
+        out.write_str("<pre>")?;
+        for i in 0..7 {
+            if !s.live(i) { continue; }
+            write!(out, "<span class=\"def{}\"><span class=\"q\">fn</span> ", self.dim(i))?;
+            self.label(mut *out, i)?;
+            let code = match i {
+                0 => "(item: Item) -> Money {\n    item.cost * item.count",
+                1 => "(sum: Money",
+                2 => "(cart: Cart) -> Money {\n    let goods = cart.items.sum(",
+                3 => "(cart: Cart) -> Text {\n    \"To pay: {",
+                4 => "(cart: Cart, card: Card) ! Declined\n    using bank: Bank\n{\n    bank.charge(card, ",
+                5 => "(cart: Cart, card: Card) ! Declined\n    using bank: Bank\n{\n    bank.give_back(card, ",
+                _ => "(cart: Cart) -> bool {\n    ",
+            };
+            super::upgrade::tokens(mut *out, code, false)?;
+            match i {
+                0 => {}
+                1 => {
+                    if s.rate.len != 0 {
+                        self.rate(mut *out, ", ")?;
+                        self.rate(mut *out, s.rate.text())?;
+                        self.rate(mut *out, ": Percent")?;
+                    }
+                    super::upgrade::tokens(mut *out, ") -> Money {\n    sum * ", false)?;
+                    self.rate(mut *out, if s.rate.len == 0 { "19%" } else { s.rate.text() })?;
+                }
+                2 => {
+                    self.reference(mut *out, 0)?;
+                    super::upgrade::tokens(mut *out, "(_))\n    goods + ", false)?;
+                    if s.inline_tax {
+                        out.write_str(if self.main.inline_tax { "goods * 19%" } else { "<u>goods * 19%</u>" })?;
+                    } else {
+                        self.reference(mut *out, 1)?;
+                        out.write_str("(goods")?;
+                        if s.rate.len != 0 { self.rate(mut *out, ", 19%")?; }
+                        out.write_char(')')?;
+                    }
+                }
+                _ => {
+                    self.reference(mut *out, 2)?;
+                    let end = match i { 3 => "(cart)}\"", 6 => "(cart) > 100 EUR", _ => "(cart))?" };
+                    super::upgrade::tokens(mut *out, end, false)?;
+                }
+            }
+            out.write_str("\n<span class=\"q\">}</span></span>")?;
+        }
+        out.write_str("</pre>")
+    }
+
+    fn table(self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        let s = &self.draft;
+        out.write_str("<table><tr><th>name</th><th>parameters</th><th>returns</th><th>errors</th><th>uses</th><th>calls</th><th>called by</th></tr>")?;
+        for i in 0..7 {
+            if !s.live(i) { continue; }
+            write!(out, "<tr class=\"{}\"><td>", self.dim(i))?;
+            self.label(mut *out, i)?;
+            let (args, returns) = match i {
+                0 => ("item", "Money"), 1 => ("sum", "Money"), 2 => ("cart", "Money"),
+                3 => ("cart", "Text"), 4 | 5 => ("cart, card", ""), _ => ("cart", "bool"),
+            };
+            write!(out, "</td><td>{args}")?;
+            if i == 1 && s.rate.len != 0 { out.write_str(", ")?; self.rate(mut *out, s.rate.text())?; }
+            let effects = if i == 4 || i == 5 { "Declined</td><td>bank" } else { "</td><td>" };
+            write!(out, "</td><td>{returns}</td><td>{effects}</td>")?;
+            for reverse in [false, true] {
+                out.write_str("<td>")?;
+                let mut comma = "";
+                for j in 0..7 {
+                    if if reverse { s.calls(j, i) } else { s.calls(i, j) } {
+                        out.write_str(comma)?;
+                        self.reference(mut *out, j)?;
+                        comma = ", ";
+                    }
+                }
+                out.write_str("</td>")?;
+            }
+            out.write_str("</tr>")?;
+        }
+        out.write_str("</table>")
+    }
+
+    fn y(self, i: usize) -> usize {
+        let group = if i < 2 { 0..2 } else if i == 2 { 2..3 } else { 3..7 };
+        let rank = group.clone().filter(|&j| j < i && self.draft.live(j)).count();
+        let count = group.filter(|&j| self.draft.live(j)).count();
+        (rank + 1) * 450 / (count + 1)
+    }
+
+    fn graph(self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        out.write_str(r#"<div class="graph"><svg viewBox="0 0 900 450" preserveAspectRatio="none">"#)?;
+        for i in 2..7 {
+            for j in 0..3 {
+                if !self.draft.calls(i, j) || !self.draft.live(j) { continue; }
+                let (x, end) = if i == 2 { (425, 582) } else { (122, 282) };
+                let mid = (x + end) / 2;
+                let a = self.y(i);
+                let b = self.y(j);
+                let dim = if self.dim(i) == "" { "" } else { self.dim(j) };
+                write!(out, r#"<path class="{dim}" d="M{x} {a}C{mid} {a} {mid} {b} {end} {b}l-7 -4m7 4l-7 4"/>"#)?;
+            }
+        }
+        out.write_str("</svg>")?;
+        for group in [3..7, 2..3, 0..2] {
+            out.write_str("<div>")?;
+            for i in group.start..group.end {
+                if self.draft.live(i) { self.label(mut *out, i)?; }
+            }
+            out.write_str("</div>")?;
+        }
+        out.write_str("</div>")
+    }
+}
