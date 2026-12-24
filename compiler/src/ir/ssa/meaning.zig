@@ -195,6 +195,12 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vhigh_u32x4 => interlaced(u32, x[1], y[1]),
         .vhigh_u64x2 => .{ x[1], y[1] },
         .vsplat64 => .{ x[0], x[0] },
+        .tbl => blk: {
+            const table: [16]u8 = @bitCast(x);
+            var out: [16]u8 = @bitCast(y);
+            for (&out) |*byte| byte.* = if (byte.* < 16) table[byte.*] else 0;
+            break :blk @bitCast(out);
+        },
         .splat => @splat(@as(u64, @as(u8, @truncate(x[0]))) * 0x0101_0101_0101_0101),
         .shrn => if (y[0] == 0 or y[0] > 8) null else blk: {
             const by: @Vector(8, u4) = @splat(@intCast(y[0]));

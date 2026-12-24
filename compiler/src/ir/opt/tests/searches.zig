@@ -9,9 +9,10 @@ const Id = ssa.ValueId;
 
 /// One comparison of the byte.
 const Term = union(enum) { byte: u8, span: [2]u8, bits: u8, needle };
+const most_terms = 12;
 
 const Shape = struct {
-    terms: [3]Term,
+    terms: [most_terms]Term,
     len: usize,
     /// Each comparison has a branch of its own.
     apart: bool,
@@ -25,15 +26,16 @@ const Shape = struct {
     needle: u8,
 
     fn init(r: std.Random) Shape {
-        var s: Shape = .{ .terms = undefined, .len = r.intRangeAtMost(usize, 1, 3), .apart = r.boolean(), .asks_first = r.boolean(), .equal = false, .pointer = r.boolean(), .step = r.int(u8), .needle = r.int(u8) };
+        var s: Shape = .{ .terms = undefined, .len = if (r.boolean()) r.intRangeAtMost(usize, 1, 5) else r.intRangeAtMost(usize, 6, most_terms), .apart = false, .asks_first = r.boolean(), .equal = false, .pointer = r.boolean(), .step = r.int(u8), .needle = r.int(u8) };
         s.equal = s.asks_first and r.boolean();
+        s.apart = s.len <= 3 and r.boolean();
         for (s.terms[0..s.len]) |*t| t.* = switch (r.uintLessThan(u8, 8)) {
             0...2 => .{ .byte = r.int(u8) },
             3...5 => blk: {
                 const x = r.int(u8);
-                break :blk .{ .span = .{ x, x +| r.uintLessThan(u8, if (r.boolean()) 12 else 160) } };
+                break :blk .{ .span = .{ x, x +| r.uintLessThan(u8, if (s.len > 5) 5 else if (r.boolean()) 12 else 160) } };
             },
-            6 => .{ .bits = @as(u8, 0xff) << r.intRangeAtMost(u3, 5, 7) },
+            6 => if (s.len > 5) .{ .byte = r.int(u8) } else .{ .bits = @as(u8, 0xff) << r.intRangeAtMost(u3, 5, 7) },
             else => .needle,
         };
         return s;
@@ -104,6 +106,9 @@ const Shape = struct {
     }
 };
 
+/// How many searches looked the bytes up in tables.
+var tables: usize = 0;
+
 /// Whether the search took the loop.
 fn compare(a: A, seed: u64, loud: bool) !bool {
     errdefer if (loud) std.debug.print("search of seed {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ seed, seed });
@@ -118,6 +123,12 @@ fn compare(a: A, seed: u64, loud: bool) !bool {
     defer arena.deinit();
     if (!try search.run(a, &m.functions.items[after], arena.allocator())) return false;
     try ssa.validateModule(a, &m);
+    const lookup: ssa.VectorOp = .tbl;
+    const insts = m.functions.items[after].insts;
+    for (insts.items(.op), insts.items(.aux)) |op, aux| if (op == .v128 and aux == lookup.encode()) {
+        tables += 1;
+        break;
+    };
 
     var passing: [256]u8 = undefined;
     var stopping: [256]u8 = undefined;
@@ -171,8 +182,10 @@ test "searches for random sets keep what random programs do" {
     }
     const count = @max(600, try number("BLAZE_RANDOM_SEEDS") orelse 0);
     var taken: usize = 0;
+    tables = 0;
     for (0..count) |seed| taken += @intFromBool(try compare(a, seed, true));
-    try std.testing.expect(taken > count / 3);
+    errdefer std.debug.print("{d} taken of {d}, {d} by tables\n", .{ taken, count, tables });
+    try std.testing.expect(taken > count / 4 and tables > count / 20);
 }
 
 test "a search that asks nothing of the page, or looks at bytes that are not its own, is found out" {
