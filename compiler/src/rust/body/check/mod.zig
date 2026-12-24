@@ -1433,7 +1433,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     for (c.b.list(x.fields), x.fields.start..) |f, label| {
         const index = try fieldIndex(c, variant.def, fs, f.name) orelse
             return fieldFault(c, e, .not_a_struct_field, result, d, f.name, try correction(c, fs, c.b.list(x.fields), f.name));
-        if (seen[index]) return fieldFault(c, f.value, .duplicate_field, result, d, f.name, .empty);
+        if (seen[index]) return fieldFault(c, e, .duplicate_field, result, d, f.name, .empty);
         seen[index] = true;
         try fieldValue(c, f.value, try fieldType(c, fs[index], args), d, f.name);
         c.label_indices[label] = index;

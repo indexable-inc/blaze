@@ -389,27 +389,42 @@ const Lane = struct {
     fn fieldFix(l: *Lane, c: *const Crate, f: bodies.stored.Checked.Fault) ![]const Fix {
         const p = f.origin.place;
         if (p.node == .none or c.view(p.buffer).tokens.origin != .file) return &.{};
+        const at = fieldAt(c, f) orelse return &.{};
+        const field = c.ast(p.buffer).as(.expr_struct_field, at.node);
+        if (field.shorthand == .yes) return &.{};
+        const spot = try c.find(p, @backingInt(field.name)) orelse return &.{};
+        if (spot.expanded) return &.{};
+        const replacement = c.text(f.replacement);
+        const edits = try l.keep.alloc(Edit, 1);
+        edits[0] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .text = replacement };
+        const fixes = try l.keep.alloc(Fix, 1);
+        fixes[0] = .{ .name = try std.fmt.allocPrint(l.keep, "use field `{s}`", .{replacement}), .kind = .choice, .edits = edits };
+        return fixes;
+    }
+
+    /// The field of a literal that `f` is about: the one that its type does not have, or the second with its name.
+    fn fieldAt(c: *const Crate, f: bodies.stored.Checked.Fault) ?defs.Place {
+        var before: u32 = switch (f.code) {
+            .not_a_struct_field => 0,
+            .duplicate_field => 1,
+            else => return null,
+        };
+        const p = f.origin.place;
+        if (p.node == .none) return null;
         const tr = c.ast(p.buffer);
-        const fields = if (tr.tag(p.node) == .expr_struct)
-            tr.as(.expr_struct, p.node).fields
-        else if (tr.tag(p.node) == .expr_call)
-            tr.as(.expr_call, p.node).args
-        else
-            return &.{};
+        const fields = switch (tr.tag(p.node)) {
+            .expr_struct => tr.as(.expr_struct, p.node).fields,
+            .expr_call => tr.as(.expr_call, p.node).args,
+            else => return null,
+        };
         for (tr.list(fields)) |node| {
             if (tr.tag(node) != .expr_struct_field) continue;
-            const field = tr.as(.expr_struct_field, node);
-            if (c.symbol(p, field.name) != f.name or field.shorthand == .yes) continue;
-            const spot = try c.find(p, @backingInt(field.name)) orelse return &.{};
-            if (spot.expanded) return &.{};
-            const replacement = c.text(f.replacement);
-            const edits = try l.keep.alloc(Edit, 1);
-            edits[0] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .text = replacement };
-            const fixes = try l.keep.alloc(Fix, 1);
-            fixes[0] = .{ .name = try std.fmt.allocPrint(l.keep, "use field `{s}`", .{replacement}), .kind = .choice, .edits = edits };
-            return fixes;
+            const at: defs.Place = .{ .buffer = p.buffer, .node = node };
+            if (c.symbol(p, tr.as(.expr_struct_field, node).name) != f.name or !c.active(at)) continue;
+            if (before == 0) return at;
+            before -= 1;
         }
-        return &.{};
+        return null;
     }
 
     fn regression(l: *Lane, d: Def, call: S, index: u32, law: bool) ![]const Fix {
@@ -491,7 +506,11 @@ const Lane = struct {
                     .state = f.code.state(),
                     .codes = try typedCodes(l.keep, f.code),
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
-                    .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+                    .at = if (fieldAt(c, f)) |at| .{
+                        .crate = c,
+                        .place = at,
+                        .token = @backingInt(c.ast(at.buffer).as(.expr_struct_field, at.node).name),
+                    } else .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
                     .implied_by = if (f.implied_by == Def.none) null else .{
                         .crate = l.q.db.crates.forReport(f.implied_by.crate),
                         .place = l.q.db.crates.forReport(f.implied_by.crate).column(f.implied_by, .place),
@@ -802,10 +821,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
                     .value => &.{425},
                     .prefix => &.{433},
                     .macro => &.{},
-                } else nameCodes(f.code),
+                } else if (f.first != null) &.{428} else nameCodes(f.code),
                 .right = if (f.choices != null) f.text else "",
                 .reason = if (f.word.len != 0) f.word else if (f.text.len != 0) f.text else @tagName(f.code),
                 .at = .{ .crate = c, .place = f.place, .token = @backingInt(f.token) },
+                .related = if (f.first) |d| .{ .crate = c, .place = c.column(d, .place) } else null,
                 .certain = state.whole and f.code.state() == .wrong,
             });
         }

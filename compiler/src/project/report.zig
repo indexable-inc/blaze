@@ -369,9 +369,12 @@ pub fn describe(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn requiredAt(a: A, w: *Io.Writer, dir: S, f: check.Fault) !void {
-    const conflict = f.cause == .item;
-    const at = (if (conflict) f.related else f.implied_by) orelse return;
-    const label: S = if (conflict) "other impl" else "bound declared";
+    const at = (if (f.cause == .item or f.cause == .names) f.related else f.implied_by) orelse return;
+    const label: S = switch (f.cause) {
+        .item => "other impl",
+        .names => "first defined",
+        else => "bound declared",
+    };
     if (try at.crate.find(at.place, at.token)) |spot| {
         try w.print(" ({s} at {s}:{d})", .{ label, try paths.shown(a, dir, spot.file), spot.line() });
     } else {
@@ -972,6 +975,97 @@ test "project one overlap names both impls across crates" {
     try t.expectEqual(2, row.line);
     try t.expect(std.mem.find(u8, row.message, "other impl at dep.bl:3") != null);
     try t.expect(std.mem.find(u8, out.written(), row.message) != null);
+}
+
+test "project a wrong field of a literal is reported at the field" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, _: S) !S {
+            return error.FileNotFound;
+        }
+    };
+    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const app = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(0),
+        .name = "app",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .source =
+        \\#![feature(no_core, lang_items)]
+        \\#![no_core]
+        \\#[lang = "sized"] pub trait Sized {}
+        \\pub struct P { pub x: u32, pub y: u32 }
+        \\pub fn unknown() -> P {
+        \\    P {
+        \\        x: 1,
+        \\        z: 2,
+        \\        y: 3,
+        \\    }
+        \\}
+        \\pub fn twice(x: u32) -> P {
+        \\    P {
+        \\        x: 1,
+        \\        y:
+        \\            2,
+        \\        x,
+        \\    }
+        \\}
+        ,
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(2, rows.items.items.len);
+    for (rows.items.items, [_]usize{ 8, 17 }, [_]S{ "E0560", "E0062" }) |row, line, code| {
+        try t.expectEqualStrings(code, row.code);
+        try t.expectEqual(line, row.line);
+    }
+}
+
+test "project a second definition is reported at its own place, and names the first" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, path: S) !S {
+            if (!std.mem.endsWith(u8, path, "inner.rs")) return error.FileNotFound;
+            return "pub fn twice() {}\n\npub struct Other;\n\npub fn twice() {}\npub struct Other();\n";
+        }
+    };
+    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const app = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(0),
+        .name = "app",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .source = "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] pub trait Sized {}\nmod inner;\n",
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer std.debug.print("{s}", .{out.written()});
+    // `Other` is a type and a constructor both times: one line for each place.
+    try t.expectEqual(2, rows.items.items.len);
+    for (rows.items.items, [_]usize{ 5, 6 }, [_]S{ "inner.rs:1", "inner.rs:3" }) |row, line, first| {
+        try t.expectEqualStrings("E0428", row.code);
+        try t.expect(std.mem.endsWith(u8, row.file, "inner.rs"));
+        try t.expectEqual(line, row.line);
+        try t.expect(std.mem.find(u8, row.message, "first defined at") != null);
+        try t.expect(std.mem.find(u8, row.message, first) != null);
+    }
 }
 
 test "project rows share the report's deduplication and code selection" {

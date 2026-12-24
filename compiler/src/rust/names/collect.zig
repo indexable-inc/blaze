@@ -551,20 +551,20 @@ const Walk = struct {
             .module, .trait, .enum_ => {
                 try c.table.module(d, ctx.scope);
                 if (kind != .module) c.table.associated(d) else c.table.modules.getPtr(d).?.bare = m.no_implicit_prelude;
-                try c.table.define(scope, .types, bound, d, vis);
+                try w.define(scope, .types, bound, d, vis, p);
             },
-            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, bound, d, vis),
+            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try w.define(scope, .types, bound, d, vis, p),
             .fn_, .static, .const_ => {
-                try c.table.define(scope, .values, bound, d, vis);
+                try w.define(scope, .values, bound, d, vis, p);
                 // Other crates import and call it by this name. What a call becomes is not known here.
                 if (kind == .fn_) if (m.procedural) |as| {
                     if (try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false))
                         c.macros.refused_proc = true;
                     try c.table.sorts.put(c.table.a, d, if (as == .function) .call else .attribute);
-                    try c.table.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis);
+                    try w.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis, p);
                 };
             },
-            .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis),
+            .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try w.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis, p),
             .param_lifetime, .param_const, .param_type => {
                 if (kind == .param_lifetime and reserved(c.text(name))) try c.fault(p, .lifetime_name, c.text(name));
                 // The lifetimes of the item around are `late.Walk.unshadowed`'s.
@@ -586,14 +586,14 @@ const Walk = struct {
                     if (attr) try lexical.requireAttribute(c, p);
                     try c.table.sorts.put(c.table.a, d, if (attr) .both else .call);
                 }
-                if (node == .item_macro) try c.table.define(scope, .macros, bound, d, vis) else {
+                if (node == .item_macro) try w.define(scope, .macros, bound, d, vis, p) else {
                     try w.changes.append(c.work, .{ .name = name, .previous = w.lookup(name) });
                     try c.mark(w.boundary, name, d);
                     if (c.current.parent != null) {
                         const mark = c.view(p.buffer).tokens.context(@backingInt(node.item_macro_rules.name));
                         if (!opaqueMark(c, definition(c, mark))) try c.emitted.add(c, ctx.scope, name, d);
                     }
-                    if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
+                    if (m.macro_export) try w.define(c.table.root, .macros, name, d, .public, p);
                 }
             },
             .impl, .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
@@ -609,7 +609,7 @@ const Walk = struct {
             .item_extern_crate => |x| {
                 const target = try c.externalCrate(name) orelse return c.fault(p, .unresolved_import, c.text(name));
                 const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
-                try c.table.define(scope, .types, alias, target, vis);
+                try w.define(scope, .types, alias, target, vis, p);
                 if (scope == c.table.root and alias != c.table.underscore) try c.table.external(alias, target);
                 if ((m.macro_use or m.macro_names.items.len != 0) and scope != c.table.root)
                     return c.fault(p, .invalid_attribute, "macro_use");
@@ -654,11 +654,19 @@ const Walk = struct {
                 if (ctor) |f| {
                     if (node == .item_struct and node.item_struct.sealed == .yes)
                         try c.table.sealed_ctors.put(c.table.a, f, {});
-                    try c.table.define(scope, .values, bound, f, w.constructorVisibility(f));
+                    try w.define(scope, .values, bound, f, w.constructorVisibility(f), p);
                 }
             },
             else => {},
         }
+    }
+    /// Gives the item at `p` its name, unless another one of the scope has it.
+    fn define(w: *Walk, scope: Def, ns: defs.Namespace, name: Symbol, def: Def, vis: Vis, p: Place) !void {
+        const c = w.c;
+        const first = c.table.taken(scope, ns, name) orelse return c.table.define(scope, ns, name, def, vis);
+        try c.fault(p, .duplicate, c.text(name));
+        // Of another crate where an `extern crate` gave the name.
+        if (first.owner() == c.options.id) c.issues.items[c.issues.items.len - 1].first = first;
     }
     fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, above: Def, prefix: []const Symbol, begin: @import("imports.zig").Start, depth: u32) anyerror!void {
         const c = w.c;
