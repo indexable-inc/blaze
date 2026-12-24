@@ -35,8 +35,6 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
     if matches.flag("footnotes") {
         options |= Extension::ENABLE_FOOTNOTES;
     }
-    let mut page = String::with_capacity(text.len() + text.len() / 2);
-    commonmark::html::push_specified_html(mut page, Parser::new_ext(&text, options));
-    std::io::Write::write_all(mut std::io::stdout(), page.as_bytes())?;
+    commonmark::html::write_specified_html(std::io::stdout().lock(), Parser::new_ext(&text, options))?;
     Ok(0)
 }
