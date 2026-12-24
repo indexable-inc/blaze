@@ -689,7 +689,7 @@ const One = struct {
         switch (q.kind(f.def)) {
             // It puts its arguments into a value.
             .constructor => return,
-            .closure => return o.closure(f.def, f.args),
+            .closure => return o.nested(f.def, f.args, null),
             .fn_, .assoc_fn => {},
             else => return o.lose(),
         }
@@ -795,24 +795,32 @@ const One = struct {
                 .fn_ptr => o.pointed(),
                 else => o.lose(),
             },
+            // A loop that took the walk in place left no instance of this in the program.
+            .iterator, .future_trait => switch (ts.get(self)) {
+                .coroutine => |x| try o.nested(x.def, x.args, .resume_),
+                else => o.lose(),
+            },
             else => o.lose(),
         }
     }
 
-    fn closure(o: *One, d: Def, args: T) !void {
+    /// A closure, or a function of a coroutine: `entry` says which. Both come with the graph of the function that has them.
+    fn nested(o: *One, d: Def, args: T, entry: ?@FieldType(g.Frame, "entry")) !void {
         const q = o.e.q;
-        var owner = q.parent(d) orelse return o.lose();
+        var owner = d;
         while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return o.lose();
         const family = switch ((try flows.stored.graph(q, owner, false)).*) {
             .family => |x| x,
             .fault, .refused => return o.lose(),
         };
         var found: ?*const flows.stored.Stored = null;
-        for (family.children) |*child| if (child.head.owner == d and child.head.frame == null) {
+        for (family.children) |*child| {
+            const is: @TypeOf(entry) = if (child.head.frame) |frame| frame.entry else null;
+            if (child.head.owner != d or is != entry) continue;
             // The copies of an `inline for` share it.
             if (found != null) return o.lose();
             found = child;
-        };
+        }
         const body = found orelse return o.lose();
         try o.scan(&try body.body(o.a), try @import("../../types/query.zig").front(q, o.e.ts, owner, args));
     }
@@ -827,6 +835,10 @@ const One = struct {
         }
         // The table of the object says how it ends.
         if (ts.tag(given[0].term()) == .dynamic) return o.pointed();
+        if (ts.tag(given[0].term()) == .coroutine) {
+            const c = ts.get(given[0].term()).coroutine;
+            return o.nested(c.def, c.args, .drop);
+        }
         const self = try ts.make(.{ .ref = .{ .ty = given[0].term(), .mutability = .mut, .region = .re_erased } });
         const item = o.e.q.lang(.drop_glue).?;
         const origin = dispatch.definitionSite(o.e.q, item).origin;
