@@ -58,7 +58,7 @@ cli,6495,169,25,0
 cli-output,1351,35,2,0
 cli-spec,11205,250,67,0
 clock,249,24,1,0
-cloth,954,55,8,0
+cloth,1029,60,9,0
 code,159,10,1,0
 code-facts,149,12,1,0
 code-store,1422,61,9,0
@@ -264,7 +264,7 @@ page-ocean,890,31,10,0
 page-play,151,7,3,0
 page-relations,668,36,9,0
 page-ship,1013,63,9,0
-page-wasm,757,69,0,70
+page-wasm,786,70,0,70
 parallel,1642,81,11,2
 parquet,325,19,3,0
 parser,30447,1404,323,24
@@ -308,7 +308,7 @@ replay_trace,867,29,2,0
 report,13428,572,116,0
 requests,3579,114,13,0
 rng,385,34,8,0
-roaring,959,67,4,0
+roaring,998,69,6,0
 roots,1880,88,12,0
 route,120,7,3,0
 router,1447,48,7,0

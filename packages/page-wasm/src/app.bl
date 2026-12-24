@@ -21,13 +21,17 @@ pub extern "C" fn choice(current: i32, count: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn animated(view: u32, reduced: u32) -> u32 {
-    (reduced == 0 || view == 8 || view == 47) as u32
+    (reduced == 0 || view == 8 || view == 47 ||
+        view == 6 && browser(|s| s.over || s.motion.active())) as u32
 }
 
 /// Prepare part of a preview when the browser has time to spare.
 /// A first paint can finish the work at any point.
 #[unsafe(no_mangle)]
-pub extern "C" fn prepare(view: u32, w: f64, h: f64) -> u32 {
+pub extern "C" fn prepare(view: u32, w: f64, h: f64, still: u32, coarse: u32) -> u32 {
+    if view == 6 {
+        return browser(|s| linen(mut *s, coarse, still, None) as u32);
+    }
     if !(40..47).contains(&view) || h <= 0.0 || w <= 0.0 { return 1; }
     browser(|s| page_games::prepare(mut s.games, view - 40, w / h) as u32)
 }
@@ -54,6 +58,7 @@ type Browser(
     query: u32, mobile: page_relations::Mobile, width: f64, height: f64,
     city: page_city::Scene, town: page_city::Town,
     sheet: usize, pins: usize, breeze: f64, held: bool, x: f64, y: f64, seconds: f64,
+    motion: cloth::Motion, over: bool,
     blades: u32, twist: u32, rotor: page_cad::Motion, diagrams: page_diagrams::State,
     lessons: page_lessons::Lessons, games: page_games::Arcade, play: page::play::Play, mixer: page_mixer::Mixer,
     search: [u8; 512], size: usize,
@@ -124,11 +129,17 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
                 write!(out,r##"<template data-target="[data-ask][data-value='{i}']" data-attr="aria-checked">{}</template>"##, i == s.query)?;
             }
         },
-        10 => if s.sheet != 0 { super::again(s.sheet, s.pins); },
+        10 => if s.sheet != 0 {
+            super::again(s.sheet, s.pins);
+            s.motion.wake();
+        },
         11 => s.breeze = n.min(10) as f64,
         12 => {
             s.pins = n.clamp(1, 8) as usize;
-            if s.sheet != 0 { super::pin(s.sheet, s.pins); }
+            if s.sheet != 0 {
+                super::pin(s.sheet, s.pins);
+                s.motion.wake();
+            }
         },
         15 => s.blades = n.clamp(3, 13),
         16 => s.twist = n.min(90),
@@ -182,6 +193,11 @@ pub extern "C" fn pointer(view: u32, event: u32, u: f64, v: f64, aspect: f64, t:
             page_diagrams::pointer(mut s.diagrams, view, event, u, v, aspect, t);
         }
         if view != 6 || s.sheet == 0 { return; }
+        if event == 3 {
+            s.over = s.held;
+            return;
+        }
+        s.motion.wake();
         let x = (2.0 * u - 1.0) * aspect / SCALE;
         let y = (1.0 - 2.0 * v) / SCALE;
         if event == 1 {
@@ -191,23 +207,36 @@ pub extern "C" fn pointer(view: u32, event: u32, u: f64, v: f64, aspect: f64, t:
             s.held = false;
         } else if s.held {
             super::drag(s.sheet, x, y, aspect / SCALE - 0.06);
-        } else if (x - s.x).abs() + (y - s.y).abs() < 0.3 {
-            super::brush(s.sheet, x, y, x - s.x, y - s.y);
+        } else if s.over {
+            super::brush(s.sheet, x, y, (x - s.x) * SCALE, (y - s.y) * SCALE);
         }
+        s.over = event != 2 || touch == 0 && cancel == 0;
         s.x = x;
         s.y = y;
     });
 }
 
+/// With no timestamp this is idle work. The first visible frame continues
+/// from the same drape, even if it arrives partway through preparation.
+fn linen(mut s: Browser, coarse: u32, still: u32, now: f64?) -> bool {
+    if s.sheet == 0 { s.sheet = super::new_sheet(coarse, s.pins); }
+    if s.sheet == 0 { return true; }
+    super::access(s.sheet, |sheet| {
+        sheet.wind = if still != 0 { 0.0 } else { s.breeze };
+        if let Some(t) = now {
+            s.motion.frame(mut *sheet, t - s.seconds, still == 0 || s.over);
+            s.seconds = t;
+            true
+        } else {
+            s.motion.settle(mut *sheet)
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn mesh(t: f64, still: u32, coarse: u32) -> usize {
     browser(|s| {
-        if s.sheet == 0 { s.sheet = super::new_sheet(coarse, s.pins); }
-        if s.sheet != 0 {
-            let steps = ((t - s.seconds) * 720.0).clamp(1.0, 14.0) as usize;
-            super::step(s.sheet, steps, if still != 0 { 0.0 } else { s.breeze });
-            s.seconds = t;
-        }
+        linen(mut *s, coarse, still, Some(t));
         s.sheet
     })
 }

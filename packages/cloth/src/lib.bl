@@ -21,7 +21,52 @@ extern crate std;
 mod tests;
 
 /// Seconds in one step.
-const STEP: f64 = 1.0 / 720.0;
+const STEP: f64 = 1.0 / HZ as f64;
+const HZ: usize = 720;
+/// The first drape takes just over two seconds of simulated time. Each
+/// picture samples wind and updates the normals before the next begins.
+const SETTLE: usize = 110;
+const MAX_STEPS: usize = 14;
+
+/// A fixed-step clock shared by idle preparation and visible frames.
+/// In reduced motion only the initial drape and a hand's wake need frames.
+#[derive(Default)]
+type Motion(prepared: usize, remaining: usize, left: f64)
+
+impl Motion {
+    fn active(self) -> bool { self.prepared < SETTLE || self.remaining > 0 }
+
+    /// Spend at most one picture of idle time. Return true once ready.
+    fn settle(mut self, mut sheet: Sheet) -> bool {
+        if self.prepared < SETTLE {
+            sheet.step(MAX_STEPS);
+            self.prepared += 1;
+        }
+        self.prepared == SETTLE
+    }
+
+    /// Let the sheet move for four seconds after the hand lets go.
+    fn wake(mut self) {
+        self.prepared = SETTLE;
+        self.remaining = 4 * HZ;
+    }
+
+    /// Carry fractions of a step between frames, but never catch up a
+    /// whole pause in one frame. Continuous motion includes a held pin.
+    fn frame(mut self, mut sheet: Sheet, elapsed: f64, continuous: bool) {
+        if self.prepared < SETTLE {
+            self.settle(mut sheet);
+            return;
+        }
+        if !continuous && self.remaining == 0 { return; }
+        self.left = (self.left + elapsed.clamp(0.0, 0.034)).min(0.036);
+        let steps = ((self.left / STEP) as usize).min(MAX_STEPS);
+        self.left -= steps as f64 * STEP;
+        self.remaining = self.remaining.saturating_sub(steps);
+        sheet.step(steps);
+    }
+}
+
 /// How wide a sheet is, and how high its pins are.
 const WIDTH: f64 = 1.81;
 const TOP: f64 = 0.80;
