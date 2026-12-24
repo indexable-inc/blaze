@@ -10,7 +10,7 @@ pub use town::{Town, shader};
 const N: usize = PLAN.len();
 const LAST: usize = 96;
 type Closures = [bool; 128];
-type City = [[u32; N]; N];
+type City = [[u32; district::CAP]; district::CAP];
 type Point = (i32, i32);
 
 /// One instance per map. The browser supplies the pointer and clock. The
@@ -18,48 +18,65 @@ type Point = (i32, i32);
 type Scene(
     from: u32, to: u32, closed: Closures, next: bool,
     held: u32, grip: Point, tip: Point, changed: f64, before: Closures, revision: u32,
-    times: [u32; 128],
+    plan: district::Plan, responsive: bool,
 )
 
 impl Scene {
     fn new() -> Self {
-        let city = district::network();
-        let mut times = [0u32; 128];
-        for id in 1..=LAST {
-            let Some(s) = street(id) else { continue; };
-            if s.a < N && s.b < N { times[id] = city[s.a][s.b]; }
-        }
-        Scene(from: 10, to: 48, closed: [false; 128], next: false, times: times,
+        let mut plan=district::plan(district::HOME);
+        // The fixed-size vector plate has a wider first pavement.
+        plan.points[..N].copy_from_slice(&PLAN);
+        Scene(from: 10, to: 48, closed: [false; 128], next: false, plan: plan, responsive: false,
             held: 0, grip: (0,0), tip: (0,0), changed: -1.0, before: [false; 128], revision: 1)
+    }
+
+    /// Rebuild only when the shape changes appreciably. Street identifiers
+    /// belong to this plan, so a new plan starts with all streets open.
+    fn resize(mut self, aspect: f64) {
+        if !(aspect > 0.0) {
+            if self.responsive { self=Scene::new(); }
+            return;
+        }
+        let a=(aspect/2.25).clamp(0.35,1.0);
+        if self.responsive && (a-self.plan.a).abs() <= 0.012 { return; }
+        self.responsive=true;
+        self.plan=district::plan(a);
+        self.from=self.plan.near(480.0-0.8*a*562.5,418.75);
+        self.to=self.plan.near(480.0+0.74*a*562.5,if a>0.7 {137.5} else {261.25});
+        self.held=0;
+        self.next=false;
+        self.closed.fill(false);
+        self.before.fill(false);
+        self.revision=self.revision.wrapping_add(1).max(1);
     }
 
     // Generate the district only once. Closing a street changes connectivity
     // and never resamples the travel times of other streets.
     fn network(self) -> City {
-        let mut city = [[0u32; N]; N];
-        for id in 1..=LAST {
-            let Some(s) = street(id) else { continue; };
-            if self.closed[id] || s.a >= N || s.b >= N { continue; }
-            city[s.a][s.b] = self.times[id];
-            city[s.b][s.a] = self.times[id];
+        let mut city = [[0u32; district::CAP]; district::CAP];
+        for id in 1..128 {
+            let s=self.plan.links[id];
+            if self.closed[id] || s.width==0 || s.a >= district::CAP || s.b >= district::CAP { continue; }
+            city[s.a][s.b] = self.plan.times[id];
+            city[s.b][s.a] = self.plan.times[id];
         }
         city
     }
 
     fn remember(mut self, t: f64) {
         let path = route::fastest(self.network(), self.from as usize, self.to as usize);
-        self.before = visible(self.closed, match &path { Some(way) => way.stops(), None => &[] });
+        self.before = self.plan.visible(self.closed, match &path { Some(way) => way.stops(), None => &[] });
         self.changed = t;
         self.revision = self.revision.wrapping_add(1).max(1);
     }
 
     fn control(mut self, id: u32, n: u32, t: f64) {
         match id {
-            6 if n < 128 && street(n as usize).is_some() => {
+            6 if n < 128 && self.plan.links[n as usize].width != 0 => {
                 self.remember(t);
                 self.closed[n as usize] ^= true;
             }
-            7 if n < N as u32 && n != self.from && n != self.to && junctions()[n as usize] > 1 => {
+            7 if n < district::CAP as u32 && n != self.from && n != self.to && self.plan.degree[n as usize] > 1 => {
                 self.remember(t);
                 if self.next { self.to = n; } else { self.from = n; }
                 self.next = !self.next;
@@ -72,19 +89,20 @@ impl Scene {
     /// Coordinates are in the local view. Keep the offset of the grab from
     /// the base of the pin, so grabbing the bead does not move the junction.
     fn pointer(mut self, kind: u32, x: f64, y: f64, pin: u32, t: f64) {
-        let x = x.clamp(0.0,960.0) as i32;
+        let x = (480.0+(x.clamp(0.0,960.0)-480.0)*self.plan.a/district::HOME) as i32;
         let y = y.clamp(0.0,500.0) as i32;
         if kind == 1 && (pin == 1 || pin == 2) {
             let k = if pin == 1 { self.from } else { self.to };
-            let Some(&p) = PLAN.get(k as usize) else { return; };
+            let Some(&p) = self.plan.points.get(k as usize) else { return; };
             self.held = pin;
             self.grip = (x-p.0,y-p.1);
             self.tip = p;
         }
         if kind == 2 { self.held = 0; }
         if kind != 0 || self.held == 0 { return; }
-        self.tip = ((x-self.grip.0).clamp(14,946),(y-self.grip.1).clamp(50,482));
-        let k = near(self.tip.0 as f64, self.tip.1 as f64);
+        let half=(self.plan.a*562.5) as i32-14;
+        self.tip = ((x-self.grip.0).clamp(480-half,480+half),(y-self.grip.1).clamp(50,482));
+        let k = self.plan.near(self.tip.0 as f64, self.tip.1 as f64);
         if k == self.from || k == self.to { return; }
         self.remember(t);
         if self.held == 1 { self.from = k; } else { self.to = k; }
@@ -367,7 +385,7 @@ fn drive(out: &mut impl core::fmt::Write, city: City, stops: &[usize], t: f64,
     write!(out,r##"Q{x} {y} {} {}Z" dur="{duration:.1}s"/><use href="#city-car"/></g>"##,start.0,start.1)
 }
 
-fn traffic(out: &mut impl core::fmt::Write, city: City, reserved: Closures, stops: &[usize], t: f64, overlay: bool) -> core::fmt::Result {
+fn traffic(out: &mut impl core::fmt::Write, city: City, reserved: Closures, stops: &[usize], t: f64) -> core::fmt::Result {
     for id in 1..=LAST {
         let Some(s) = street(id) else { continue; };
         if s.a >= N || s.b >= N { continue; }
@@ -377,13 +395,11 @@ fn traffic(out: &mut impl core::fmt::Write, city: City, reserved: Closures, stop
         let (dx, dy) = if s.width == 27 { (8,10) } else if s.b == s.a+1 { (0,r) } else { (r,0) };
         let angle = (math::atan2((q.1-p.1) as f64,(q.0-p.0) as f64)*57.29578) as i32;
         for (a,b,turn) in [(p,q,angle),(q,p,angle+180)] {
-            if overlay { break; }
             let (cx,cy) = mix(a,b,1,6);
             let scale = r as f64 / 6.0;
             write!(out, r##"<use href="#city-crossing" transform="translate({cx} {cy}) rotate({turn}) scale(1 {scale:.1})"/>"##)?;
         }
         for sign in [-1, 1] {
-            if overlay { break; }
             let (x, y) = mix(p, q, 3+sign, 6);
             write!(out, r##"<use href="#city-light" x="{}" y="{}"/>"##, x + sign*dx, y + sign*dy)?;
         }
@@ -391,7 +407,7 @@ fn traffic(out: &mut impl core::fmt::Write, city: City, reserved: Closures, stop
         let color = match id % 5 { 0 => "#804138", 1 => "#a19d98", 2 => "#505975", _ => "#3c414e" };
         // Parked cars stand along the kerb, but never on the bridge.
         let (x,y) = mix(p,q,1,2);
-        if !overlay && (river(x)-y).abs() > 40 {
+        if (river(x)-y).abs() > 40 {
             for i in 0..8 {
                 let h = (rng::mix((id*41+i) as u64) % 100) as i32;
                 if h >= (if s.width == 13 { 42 } else { 12 }) { continue; }
@@ -446,39 +462,9 @@ fn roofs(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     out.write_str("</defs>")
 }
 
-// Both the highlighted route and a road block need a clear view.
-fn visible(closed: Closures, stops: &[usize]) -> Closures {
-    let mut seen = closed;
-    for id in 1..=LAST {
-        let Some(s) = street(id) else { continue; };
-        if stops.windows(2).any(|edge| edge == [s.a,s.b] || edge == [s.b,s.a]) {
-            seen[id] = true;
-        }
-    }
-    seen
-}
-
 type Skyline(now: Closures, before: Closures, age: f64)
 
-// Project the top of the lot away from the camera. Check the whole width
-// of the front against the route, including its lean towards the avenue.
-fn clearance(x: i32, y: i32, half: i32, seen: Closures) -> i32 {
-    let mut gap = 160;
-    for id in 1..=LAST {
-        if !seen[id] { continue; }
-        let Some(s) = street(id) else { continue; };
-        let Some(&(a,b)) = PLAN.get(s.a) else { continue; };
-        let Some(&(u,v)) = PLAN.get(s.b) else { continue; };
-        let margin = half + 6;
-        if x < a.min(u)-margin || x > a.max(u)+margin { continue; }
-        let height = if (u-a).abs() < 16 { b.max(v) }
-            else { b + (v-b)*(x.clamp(a.min(u),a.max(u))-a)/(u-a) };
-        if height <= y { gap = gap.min(y-height-7); }
-    }
-    gap.max(2)
-}
-
-fn house(out: &mut impl core::fmt::Write, sky: Skyline, p: Point,
+fn house(out: &mut impl core::fmt::Write, plan: district::Plan, sky: Skyline, p: Point,
     w: i32, d: i32, turn: i32, seed: i32) -> core::fmt::Result {
     let (x,y) = p;
     let side = w/2;
@@ -489,8 +475,8 @@ fn house(out: &mut impl core::fmt::Write, sky: Skyline, p: Point,
         else { 2+seed%4 };
     let z = floors * 664 / 100;
     let full = (z * (1460-y) / (2813-z)).min(y-front-3).max(2);
-    let target = full.min(clearance(x, y-front, side, sky.now));
-    let before = if sky.age < 0.45 { full.min(clearance(x, y-front, side, sky.before)) } else { target };
+    let target = full.min(plan.clearance(x, y-front, side, sky.now));
+    let before = if sky.age < 0.45 { full.min(plan.clearance(x, y-front, side, sky.before)) } else { target };
     let rise = before.max(target);
     let lean = rise * (x-227) / (1460-y) - (turn * rise) / 57;
     let wall = if floors >= 9 { "glass" } else {
@@ -545,10 +531,10 @@ fn division(i: i32, count: i32, length: i32, seed: i32) -> i32 {
     i*length/count + (seed*i*31 % 9)-4
 }
 
-fn buildings(out: &mut impl core::fmt::Write, sky: Skyline) -> core::fmt::Result {
+fn buildings(out: &mut impl core::fmt::Write, plan: district::Plan, sky: Skyline) -> core::fmt::Result {
     parcels(mut |p,w,d,turn,face| {
         if w == 0 { tree(mut out,p.0,p.1) }
-        else { house(mut out,sky,p,w,d,turn,face) }
+        else { house(mut out,plan,sky,p,w,d,turn,face) }
     })
 }
 
@@ -648,14 +634,16 @@ fn light(out: &mut impl core::fmt::Write, stops: &[usize], elapsed: f64) -> core
 </g>"##)
 }
 
-fn controls(out: &mut impl core::fmt::Write, closed: Closures, from: u32, to: u32, held: u32, tip: Point, overlay: bool) -> core::fmt::Result {
-    let count = junctions();
+fn controls(out: &mut impl core::fmt::Write, scene: Scene, overlay: bool) -> core::fmt::Result {
+    let count = scene.plan.degree;
+    let closed = scene.closed;
+    write!(out,r#"<g transform="translate(480 0) scale({:.6} 1) translate(-480 0)">"#,district::HOME/scene.plan.a)?;
     out.write_str(r#"<g stroke="transparent" stroke-width="20" cursor="pointer">"#)?;
-    for id in 1..=LAST {
-        let Some(s) = street(id) else { continue; };
-        if s.a >= N || s.b >= N { continue; }
-        let (x,y) = PLAN[s.a];
-        let (u,v) = PLAN[s.b];
+    for id in 1..128 {
+        let s=scene.plan.links[id]; if s.width==0 { continue; }
+        if s.a >= district::CAP || s.b >= district::CAP { continue; }
+        let (x,y) = scene.plan.points[s.a];
+        let (u,v) = scene.plan.points[s.b];
         let action = if closed[id] { "Open" } else { "Close" };
         if closed[id] {
             let (a,b) = mix((x,y), (u,v), 1, 7);
@@ -670,20 +658,26 @@ fn controls(out: &mut impl core::fmt::Write, closed: Closures, from: u32, to: u3
         write!(out, r#"<path class="city-street" d="M{x} {y}L{u} {v}" data-street="{id}" data-control="6" data-value="{id}" tabindex="0" role="button" aria-pressed="{}" aria-label="{action} street {id}"/>"#, closed[id])?;
     }
     out.write_str(r#"</g><g fill="transparent" cursor="pointer">"#)?;
-    for k in 0..N {
+    for k in 0..district::CAP {
         if count[k] < 2 { continue; }
-        let (x, y) = PLAN[k];
+        let (x, y) = scene.plan.points[k];
         write!(out, r#"<circle cx="{x}" cy="{y}" r="13" data-node="{k}" data-control="7" data-value="{k}" role="button" tabindex="0" aria-label="Intersection {k}"/>"#)?;
     }
     out.write_str("</g>")?;
-    for (pin, node, label) in [(0, from, "Start"), (1, to, "Finish")] {
+    for (pin, node, label) in [(0, scene.from, "Start"), (1, scene.to, "Finish")] {
         let i = node as usize;
-        if i >= N { continue; }
-        let lifted = held == pin + 1;
-        let (x,y) = if lifted { tip } else { PLAN[i] };
+        if i >= district::CAP { continue; }
+        // Pointer capture follows the lifted GPU bead. Leave its invisible
+        // handle on the snapped node so the next grab starts there too.
+        let lifted = !overlay && scene.held == pin + 1;
+        let (x,y) = if lifted { scene.tip } else { scene.plan.points[i] };
         let dx = (x-227)/55;
         let dy = (y-1460)/55;
         let cursor = if lifted { "grabbing" } else { "grab" };
+        if overlay {
+            write!(out,r#"<path data-pin="{pin}" aria-label="{label}" cursor="{cursor}" d="M{x} {y}l{dx} {dy}" stroke="transparent" stroke-linecap="round" stroke-width="36"/>"#)?;
+            continue;
+        }
         let (x,y) = if lifted { (x+dx/3,y+dy/3) } else { (x,y) };
         write!(out, r##"<g data-pin="{pin}" aria-label="{label}" transform="translate({x} {y})" cursor="{cursor}">
 <circle r="25" fill="url(#city-lamp)"/>
@@ -694,7 +688,7 @@ fn controls(out: &mut impl core::fmt::Write, closed: Closures, from: u32, to: u3
 <circle cx="{dx}" cy="{dy}" r="18" fill="transparent"/>
 </g>"##)?;
     }
-    Ok(())
+    out.write_str("</g>")
 }
 
 /// Draw on input changes. Traffic follows its own SVG motion paths, starting
@@ -713,14 +707,14 @@ fn render(out: &mut impl core::fmt::Write, t: f64, scene: Scene, elapsed: f64) -
     out.write_str(r#"<g clip-path="url(#city-border)">"#)?;
     banks(mut out)?;
     pavement(mut out)?;
-    let sky = Skyline(now: visible(scene.closed, stops), before: scene.before, age: elapsed);
-    traffic(mut out, city, sky.now, stops, t, false)?;
+    let sky = Skyline(now: scene.plan.visible(scene.closed, stops), before: scene.before, age: elapsed);
+    traffic(mut out, city, sky.now, stops, t)?;
     out.write_str("</g>")?;
     roofs(mut out)?;
-    buildings(mut out, sky)?;
+    buildings(mut out,scene.plan, sky)?;
     out.write_str(r##"<path d="M14 50H946V482H14Z" filter="url(#city-grain)" style="mix-blend-mode:overlay;pointer-events:none" opacity=".44"/>"##)?;
     light(mut out, stops, elapsed)?;
-    controls(mut out, scene.closed, scene.from, scene.to, scene.held, scene.tip, false)
+    controls(mut out, scene, false)
 }
 
 fn draw(out: &mut impl core::fmt::Write, t: f64, from: u32, to: u32, closed: u32) -> core::fmt::Result {

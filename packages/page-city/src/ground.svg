@@ -1,5 +1,19 @@
 <g xmlns="http://www.w3.org/2000/svg">
 <defs>
+<radialGradient id="city-amber" cx=".25" cy=".28" r=".76">
+ <stop stop-color="#ed8c33"/><stop offset=".45" stop-color="#ee872f"/><stop offset=".85" stop-color="#d77123"/><stop offset="1" stop-color="#b75912"/>
+</radialGradient>
+<radialGradient id="city-lamp">
+ <stop stop-color="#ffd7a7" stop-opacity=".62"/><stop offset=".32" stop-color="#e0a26a" stop-opacity=".21"/><stop offset="1" stop-color="#ebba95" stop-opacity="0"/>
+</radialGradient>
+<g id="city-parked">
+ <path d="M-2.5-1.2h5v2.4h-5Z" fill="#171921" stroke="currentColor" stroke-width=".6"/>
+ <path d="M-1-.9h1.5V1H-1Z" fill="currentColor"/>
+</g>
+<g id="city-car">
+ <use href="#city-parked"/>
+ <path d="M2.5-1v.5M2.5 .5v.5" stroke="#cec6b5"/><path d="M-2.5-1v.5M-2.5 .5v.5" stroke="#973429"/>
+</g>
 <pattern id="city-brick" width="22" height="18" patternUnits="userSpaceOnUse">
  <rect width="22" height="18" fill="#70504b"/>
  <path stroke="#493734" opacity=".75" stroke-width=".5" d="M0 3h22M0 6h22M0 9h22M0 12h22M0 15h22M0 18h22"/>
