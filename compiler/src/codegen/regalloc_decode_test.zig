@@ -106,7 +106,7 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
             if (comptime starts(name, .{ "mulReg", "imulWide" })) extra = .{ .reads = 1, .writes = 5, .sp = false };
             if (comptime starts(name, .{ "div", "idiv" })) extra = .{ .reads = 5, .writes = 5, .sp = false };
             if (comptime named(name, .{"cqo"})) extra = .{ .reads = 1, .writes = 4, .sp = false };
-            if (comptime std.mem.endsWith(u8, name, "Cl64")) extra.reads = 2;
+            if (comptime std.mem.endsWith(u8, name, "Cl64") or std.mem.endsWith(u8, name, "Cl32")) extra.reads = 2;
             if (comptime named(name, .{"storeRspXmm"})) extra.reads = @as(u64, 1) << (FP + @as(u6, vector));
             if (comptime named(name, .{"loadRspXmm"})) extra.writes = @as(u64, 1) << (FP + @as(u6, vector));
             const isa = x86_decode.Decoder{ .code = buf.items };
@@ -164,6 +164,7 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
                 arm.Cond => args[k] = .cc,
                 ssa.IrType.AtomicWidth => args[k] = width,
                 arm_enc.Precision => args[k] = if (flag) .double else .half,
+                arm_enc.ShiftKind => args[k] = if (flag) .ror else .lsl,
                 arm_enc.BitRange => args[k] = arm_enc.BitRange.init(3, 9).?,
                 arm_enc.LogicalImm64 => args[k] = arm_enc.LogicalImm64.lowMask(255).?,
                 else => args[k] = 1,
@@ -260,7 +261,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         .extern_addr => try b.externAddr(try m.internExternSym(a, "symbol")),
         .thread_addr => try b.threadAddr(0),
         .global_addr => try b.globalAddr(try m.addGlobal(a, "global", 8)),
-        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .smulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, if (op.isCompare()) .i1 else ty, try in.x(), try in.y()),
+        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .umulh, .smulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, if (op.isCompare()) .i1 else ty, try in.x(), try in.y()),
         .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, try in.x(), try in.y()),
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (!ty.isFloat()) return null else try b.cmp(op, try in.x(), try in.y()),
         .fneg => if (!ty.isFloat()) return null else try b.fneg(try in.x()),

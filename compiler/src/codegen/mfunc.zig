@@ -39,8 +39,9 @@ pub const Op = enum(u8) {
 
 pub const Shift = packed struct(u8) {
     amount: u6 = 0,
-    right: bool = false,
-    _: u1 = 0,
+    how: Kind = .lsl,
+
+    pub const Kind = enum(u2) { lsl, lsr, asr, ror };
 };
 
 pub const Float = packed struct(u8) {

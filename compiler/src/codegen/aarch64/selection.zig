@@ -29,10 +29,11 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
             };
             if (off != 0 or (aux[i] != 1 and aux[i] != size)) return false;
         },
-        .shl, .lsr => {
+        .shl, .lsr, .ror => {
             switch (op) {
-                .sub => if (rhs[u] != i) return false,
-                .add, .bit_and, .bit_or, .bit_xor => {},
+                .sub => if (rhs[u] != i or ops[i] == .ror) return false,
+                .add => if (ops[i] == .ror) return false,
+                .bit_and, .bit_or, .bit_xor => {},
                 else => return false,
             }
             // A carry chain can consume either of the next two high additions.
@@ -192,11 +193,15 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
             .rhs = reg(rhs[i]),
             .shift = .{ .amount = @intCast(@ctz(f.insts.items(.aux)[i])) },
         },
-        .shl, .lsr => .{
+        .shl, .lsr, .ror => .{
             .op = alu(ops[u]).?,
             .lhs = reg(if (rhs[u] == i) lhs[u] else rhs[u]),
             .rhs = reg(lhs[i]),
-            .shift = .{ .amount = @intCast(f.constValueAt(rhs[i])), .right = ops[i] == .lsr },
+            .shift = .{ .amount = @intCast(f.constValueAt(rhs[i])), .how = switch (ops[i]) {
+                .shl => .lsl,
+                .lsr => .lsr,
+                else => .ror,
+            } },
         },
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => .{
             .op = if (ops[u] == .branch) .cmp_branch else .cmp_select,
@@ -204,7 +209,7 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
         },
         else => unreachable,
     };
-    if (inst.op == .and_ and inst.shift.right and ops[inst.lhs.id()] == .const_u64) {
+    if (inst.op == .and_ and inst.shift.how == .lsr and ops[inst.lhs.id()] == .const_u64) {
         const mask = f.constValueAt(inst.lhs.id());
         const width = @ctz(~mask);
         if (width < 64 and mask & (mask +% 1) == 0) {

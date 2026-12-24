@@ -481,7 +481,7 @@ pub fn For(comptime Config: type) type {
 
         fn canReuseDeadOperand(op: Op) bool {
             return switch (op) {
-                .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .copy => true,
+                .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .copy => true,
                 else => false,
             };
         }

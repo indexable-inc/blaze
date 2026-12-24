@@ -441,6 +441,8 @@ const Graph = struct {
                 .shl,
                 .lsr,
                 .asr,
+                .ror,
+                .ror32,
                 .cmp_eq,
                 .cmp_ne,
                 .cmp_lt,

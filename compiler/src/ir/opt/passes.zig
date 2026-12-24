@@ -45,6 +45,7 @@ pub const Pass = enum {
     proofs,
     // A function that is about to be emitted.
     reductions,
+    rotations,
     byte_search,
     rotation,
     /// The exchange of bytes that a target has one instruction for.
