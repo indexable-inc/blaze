@@ -448,3 +448,64 @@ test "lanes widen a stream and keep scalar order when the two widths overlap" {
         }
     }
 }
+
+test "carry a scaled counter through a loop with wrapping stores" {
+    try scatter(false, 0);
+    try scatter(true, std.math.maxInt(u64) - 1);
+}
+
+fn scatter(test_first: bool, start: u64) !void {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "scatter", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = if (test_first) try b.createBlock() else head;
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const data = try b.param(0);
+    const n = try b.param(3);
+    const one = try b.constU64(1);
+    try b.writeVar(0, entry, try b.constU64(start));
+    if (test_first) try b.jump(head) else try b.branch(try b.cmp(.cmp_eq, n, try b.constU64(start)), done, head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    if (test_first) {
+        try b.branch(try b.cmp(.cmp_ne, i, n), body, done);
+        try b.sealBlock(body);
+        b.switchToBlock(body);
+    }
+    const product = try b.sub(try b.shl(i, try b.constU64(4)), i);
+    const slot = try b.bitAnd(product, try b.constU64(63));
+    try b.store64(try b.gep(data, slot, 8), i, 0);
+    const next = try b.add(i, one);
+    try b.writeVar(0, body, next);
+    if (test_first) try b.jump(head) else try b.branch(try b.cmp(.cmp_ne, next, n), head, done);
+    try b.sealBlock(head);
+    try b.sealBlock(done);
+    b.switchToBlock(done);
+    try b.ret(try b.readVar(0, done));
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[0];
+    const trials = [_]u64{ 0, 1, 3, 64, 71, 256 };
+    var expected: [trials.len]Outcome = undefined;
+    for (trials, &expected) |n_words, *want| want.* = (try outcome(a, &m, .{ .n = n_words, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+    try std.testing.expect(try loop_lanes.run(a, f, a));
+    try ssa.validateModule(a, &m);
+    try std.testing.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .sub));
+    const ops = f.insts.items(.op);
+    const mask = std.mem.findScalar(Op, ops, .bit_and).?;
+    const store = std.mem.findScalar(Op, ops, .store64).?;
+    const scaled = f.insts.items(.lhs)[mask];
+    try std.testing.expectEqual(Op.phi, ops[scaled]);
+    for (f.phiArgsOf(scaled)) |arg| {
+        if (arg.block == body) try std.testing.expect(arg.value > store);
+    }
+    for (trials, &expected) |n_words, *want| {
+        const got = (try outcome(a, &m, .{ .n = n_words, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+        try std.testing.expectEqualDeep(want.*, got);
+    }
+}

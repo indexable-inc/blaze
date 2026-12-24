@@ -111,22 +111,81 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     } else return false;
     const r = try l.know();
     var drafts: std.ArrayList(*Draft) = .empty;
+    var products: std.ArrayList(Product) = .empty;
     for (heads) |head| {
         if (!r.plain(head)) continue;
         const form = try s.create(Form);
         form.* = try r.form(head);
         const d = draft(s, r, form) catch |err| switch (err) {
-            error.No => continue,
+            error.No => {
+                if (runs(.loop_lanes)) if (Product.choose(f, form)) |p| try products.append(s, p);
+                continue;
+            },
             error.OutOfMemory => return error.OutOfMemory,
         };
         try drafts.append(s, d);
     }
     // Only now, as each draft was written about the function as it is.
     for (drafts.items) |d| try d.commit(a, f);
-    if (drafts.items.len == 0) return false;
-    try @import("cfg.zig").rebuildPreds(a, f);
-    return true;
+    if (drafts.items.len != 0) try @import("cfg.zig").rebuildPreds(a, f);
+    if (products.items.len != 0) {
+        var plan = Rewrite{ .a = s, .base = f.insts.len };
+        for (products.items) |p| try p.carry(a, f, &plan);
+        _ = try plan.commit(a, f);
+    }
+    return drafts.items.len != 0 or products.items.len != 0;
 }
+
+const Rewrite = @import("rewrite.zig");
+
+/// A scalar loop can still avoid a multiplication. The form has proved that the word on turn k is
+/// first + k * step, modulo the word size. One more addition gives exactly the word on turn k + 1.
+const Product = struct {
+    head: Block,
+    entry: Block,
+    latch: Block,
+    value: Id,
+    first: u64,
+    step: u64,
+
+    fn choose(f: *const F, form: *const Form) ?Product {
+        if (form.refused != null) return null;
+        const head = form.head;
+        const preds = f.predsOf(head);
+        if (preds.len != 2) return null;
+        const first = form.has(preds[0]);
+        if (first == form.has(preds[1])) return null;
+        const entry = preds[@intFromBool(first)];
+        const latch = preds[@intFromBool(!first)];
+        // Spend at most one extra register. A left shift subtracted from its input can fold
+        // into a single instruction, but a shifted input minus another word cannot.
+        const info = f.blocks.items[latch];
+        var v = info.inst_start + 1;
+        while (v < info.inst_end - 1) : (v += 1) {
+            const x = f.insts.get(v);
+            if (x.ty != .u64 or x.op != .sub or x.lhs <= info.inst_start or x.lhs >= v or f.insts.items(.op)[x.lhs] != .shl) continue;
+            const sum = form.sums.get(v) orelse continue;
+            if (sum.len != 0 or sum.turn.by != null or sum.turn.at == 0 or sum.turn.at > std.math.maxInt(u12)) continue;
+            return .{ .head = head, .entry = entry, .latch = latch, .value = v, .first = sum.at, .step = sum.turn.at };
+        }
+        return null;
+    }
+
+    fn carry(p: Product, a: A, f: *F, plan: *Rewrite) !void {
+        const initial = try plan.emit(ssa.Inst.makeConst(.u64, p.first));
+        try plan.stage(f.blocks.items[p.entry].inst_end - 1, .insert);
+        const start: u32 = @intCast(f.phi_incomings.items.len);
+        const current = try plan.emit(.{ .op = .phi, .ty = .u64, .lhs = start, .rhs = 2, .aux = p.head });
+        try plan.stage(f.blocks.items[p.head].inst_start + 1, .insert);
+        try plan.replace(p.value, current);
+        // Advance after this turn has used the word, so the next one can reuse its register.
+        const delta = try plan.emit(ssa.Inst.makeConst(.u64, p.step));
+        const next = try plan.emit(.{ .op = .add, .ty = .u64, .lhs = current, .rhs = delta });
+        try plan.stage(f.blocks.items[p.latch].inst_end - 1, .insert);
+        try f.phi_incomings.append(a, .{ .block = p.entry, .value = initial });
+        try f.phi_incomings.append(a, .{ .block = p.latch, .value = next });
+    }
+};
 
 /// Lanes for all that the turns do, or a search for the turn that leaves.
 fn draft(a: A, r: *Reader, form: *const Form) Error!*Draft {
