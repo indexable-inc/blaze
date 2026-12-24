@@ -10,7 +10,7 @@
 //! so the effective budget is `min(max_steps, 32 * (text.len() + 1) * state_count)`.
 //! Exhaustion returns [`RegexErrorKind::StepLimitExceeded`] with that effective limit.
 //!
-//! A text of 128 bytes or more is searched by tables first, made while the text is read, and by
+//! A text of 96 bytes or more is searched by tables first, made while the text is read, and by
 //! the threads of the PikeVM only for groups or where a table costs more than it saves. The tables
 //! have the same number of steps again, one for each byte read and each state visited. They never
 //! fail for want of them: the threads then search from the same place, with all of their own steps.

@@ -18,9 +18,10 @@
 //!
 //! # Limits
 //!
-//! A table never holds more than its [`Room`]: a full table is emptied and filled again. The scan gives up, and the threads take over
-//! at the same place, when it has read [`READS`] times the text, when it has to make a step for one
-//! character in eight, or when it has used the caller's steps. So the time stays linear in the text.
+//! A table never holds more than its [`Room`]: a full table is emptied and filled again. The scan
+//! gives up, and the threads take over at the same place, when it has read [`READS`] times the text,
+//! when it has to make a step for one character in eight, or when it has used the caller's steps.
+//! So the time stays linear in the text.
 
 use core::alloc::Allocator;
 
