@@ -3,6 +3,7 @@ comptime {
     _ = @import("codegen/aarch64/asm.zig");
     _ = @import("codegen/aarch64/enc.zig");
     _ = @import("codegen/aarch64/module.zig");
+    _ = @import("codegen/aarch64/peephole_check.zig");
     _ = @import("codegen/aarch64/selection.zig");
     _ = @import("codegen/aarch64/tests.zig");
     _ = @import("codegen/aarch64/tests/allocation.zig");
