@@ -89,6 +89,53 @@ impl<A: Allocator> Patch<'_, A> {
     }
 }
 
+/// The part of an edit run that will appear in the patch.
+enum Part { First(usize), Last(usize), All }
+
+fn segment<'a, T>(old: &'a [T], new: &'a [T], op: Op) -> &'a [T] {
+    match op {
+        Op::Equal { old_start, len, .. } | Op::Delete { old_start, len } => old.get(old_start..old_start + len),
+        Op::Insert { new_start, len } => new.get(new_start..new_start + len),
+    }.unwrap_or(&[])
+}
+
+/// Only split what the reader will see. The script uses byte coordinates on
+/// line boundaries, while hunk headers and context use line coordinates.
+pub(crate) fn text_hunks<'a, A: Allocator + Copy>(
+    old: &'a str, new: &'a str, bytes: &[Op], context: usize, alloc: A, plant: DiffPlant,
+) -> Result<Vec<Hunk<'a, A>, A>, DiffError> {
+    let text = |op: Op| match op {
+        Op::Equal { old_start, len, .. } | Op::Delete { old_start, len } => old.get(old_start..old_start + len),
+        Op::Insert { new_start, len } => new.get(new_start..new_start + len),
+    }.unwrap_or("");
+    let mut ops = Vec::try_with_capacity_in(bytes.len(), alloc).map_err(DiffError::Alloc)?;
+    let (mut left, mut right) = (0, 0);
+    for &op in bytes {
+        let len = super::numbered::line_count(text(op));
+        let lines = match op {
+            Op::Equal { .. } => Op::Equal { old_start: left, new_start: right, len },
+            Op::Delete { .. } => Op::Delete { old_start: left, len },
+            Op::Insert { .. } => Op::Insert { new_start: right, len },
+        };
+        if !matches!(op, Op::Insert { .. }) { left += len; }
+        if !matches!(op, Op::Delete { .. }) { right += len; }
+        ops.try_push(lines).map_err(|r| DiffError::Alloc(r.why))?;
+    }
+    assemble(ops.as_slice(), context, alloc, plant, |at, part| {
+        let run = bytes.get(at).copied().map(text).unwrap_or("");
+        let (mut start, mut count) = (0, usize::MAX);
+        match part {
+            Part::First(n) => count = n,
+            Part::Last(n) => {
+                let tail: usize = super::tokenize::Lines(run).rev().take(n).map(str::len).sum();
+                start = run.len() - tail;
+            }
+            Part::All => {}
+        }
+        super::tokenize::Lines(run.get(start..).unwrap_or("")).take(count)
+    })
+}
+
 /// Build unified diff hunks from line slices and a coalesced edit script `ops`.
 pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
     old_lines: &[&'a str],
@@ -97,6 +144,19 @@ pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
     context: usize,
     alloc: A,
     plant: DiffPlant,
+) -> Result<Vec<Hunk<'a, A>, A>, DiffError> {
+    assemble(ops, context, alloc, plant, |at, part| {
+        let run = ops.get(at).map(|&op| segment(old_lines, new_lines, op)).unwrap_or(&[]);
+        match part {
+            Part::First(n) => run.get(..n),
+            Part::Last(n) => run.get(run.len().saturating_sub(n)..),
+            Part::All => Some(run),
+        }.unwrap_or(&[]).iter().copied()
+    })
+}
+
+fn assemble<'a, A: Allocator + Copy, I: Iterator<Item = &'a str>>(
+    ops: &[Op], context: usize, alloc: A, plant: DiffPlant, rows: impl Fn(usize, Part) -> I,
 ) -> Result<Vec<Hunk<'a, A>, A>, DiffError> {
     let mut hunks = Vec::new_in(alloc);
 
@@ -132,22 +192,28 @@ pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
             (os, ns, 0)
         };
 
-        let (trail_old_start, trail_len) = if let Some(&Op::Equal { old_start, len, .. }) =
+        let trail_len = if let Some(&Op::Equal { len, .. }) =
             ops.get(last_change_op + 1)
         {
-            (old_start, len.min(context))
+            len.min(context)
         } else {
-            (0, 0)
+            0
         };
 
-        let mut lines = Vec::new_in(alloc);
+        // A coalesced script names each input line at most once on either side.
+        // Reserve the actual lines, even when the requested context is unbounded.
+        let body = ops.get(first_change_op..=last_change_op).unwrap_or(&[]);
+        let count = body.iter().fold(lead_len + trail_len, |total, op| match *op {
+            Op::Equal { len, .. } | Op::Delete { len, .. } | Op::Insert { len, .. } => total + len,
+        });
+        let mut lines = Vec::try_with_capacity_in(count, alloc).map_err(DiffError::Alloc)?;
         let mut old_count = 0usize;
         let mut new_count = 0usize;
         let mut last_old_had_lf = true;
         let mut last_new_had_lf = true;
 
-        if let Some(lead_slice) = old_lines.get(lead_old_start..(lead_old_start + lead_len)) {
-            for &raw in lead_slice {
+        if lead_len != 0 {
+            for raw in rows(first_change_op - 1, Part::Last(lead_len)) {
                 let (body, had_lf) = strip_lf(raw);
                 lines.try_push(HunkLine::Context(body)).map_err(|r| DiffError::Alloc(r.why))?;
                 old_count += 1;
@@ -157,53 +223,33 @@ pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
             }
         }
 
-        if let Some(body_ops) = ops.get(first_change_op..=last_change_op) {
-            for op in body_ops {
+        for (offset, op) in body.iter().enumerate() {
+            for raw in rows(first_change_op + offset, Part::All) {
+                let (body, had_lf) = strip_lf(raw);
                 match *op {
-                    Op::Equal { old_start, len, .. } => {
-                        if let Some(slice) = old_lines.get(old_start..(old_start + len)) {
-                            for &raw in slice {
-                                let (body, had_lf) = strip_lf(raw);
-                                lines
-                                    .try_push(HunkLine::Context(body))
-                                    .map_err(|r| DiffError::Alloc(r.why))?;
-                                old_count += 1;
-                                new_count += 1;
-                                last_old_had_lf = had_lf;
-                                last_new_had_lf = had_lf;
-                            }
-                        }
+                    Op::Equal { .. } => {
+                        lines.try_push(HunkLine::Context(body)).map_err(|r| DiffError::Alloc(r.why))?;
+                        old_count += 1;
+                        new_count += 1;
+                        last_old_had_lf = had_lf;
+                        last_new_had_lf = had_lf;
                     }
-                    Op::Delete { old_start, len } => {
-                        if let Some(slice) = old_lines.get(old_start..(old_start + len)) {
-                            for &raw in slice {
-                                let (body, had_lf) = strip_lf(raw);
-                                lines
-                                    .try_push(HunkLine::Delete(body))
-                                    .map_err(|r| DiffError::Alloc(r.why))?;
-                                old_count += 1;
-                                last_old_had_lf = had_lf;
-                            }
-                        }
+                    Op::Delete { .. } => {
+                        lines.try_push(HunkLine::Delete(body)).map_err(|r| DiffError::Alloc(r.why))?;
+                        old_count += 1;
+                        last_old_had_lf = had_lf;
                     }
-                    Op::Insert { new_start, len } => {
-                        if let Some(slice) = new_lines.get(new_start..(new_start + len)) {
-                            for &raw in slice {
-                                let (body, had_lf) = strip_lf(raw);
-                                lines
-                                    .try_push(HunkLine::Insert(body))
-                                    .map_err(|r| DiffError::Alloc(r.why))?;
-                                new_count += 1;
-                                last_new_had_lf = had_lf;
-                            }
-                        }
+                    Op::Insert { .. } => {
+                        lines.try_push(HunkLine::Insert(body)).map_err(|r| DiffError::Alloc(r.why))?;
+                        new_count += 1;
+                        last_new_had_lf = had_lf;
                     }
                 }
             }
         }
 
-        if let Some(trail_slice) = old_lines.get(trail_old_start..(trail_old_start + trail_len)) {
-            for &raw in trail_slice {
+        if trail_len != 0 {
+            for raw in rows(last_change_op + 1, Part::First(trail_len)) {
                 let (body, had_lf) = strip_lf(raw);
                 lines.try_push(HunkLine::Context(body)).map_err(|r| DiffError::Alloc(r.why))?;
                 old_count += 1;
