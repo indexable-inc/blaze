@@ -26,9 +26,15 @@ impl Out {
         if lines.is_empty() {
             return Ok(());
         }
+        self.piece(lines, lines.last() != Some(&self.end))
+    }
+
+    /// Part of a block. Only the last piece can end an unterminated line.
+    /// A replacement can remove all its bytes without removing the line.
+    pub fn piece(mut self, bytes: &[u8], open: bool) -> io::Result<()> {
         self.close();
-        self.bytes(lines)?;
-        self.open = lines.last() != Some(&self.end);
+        self.bytes(bytes)?;
+        self.open = open;
         self.ready()
     }
 
@@ -45,9 +51,7 @@ impl Out {
 
     /// Text that is no line.
     pub fn text(mut self, text: &[u8]) -> io::Result<()> {
-        self.close();
-        self.bytes(text)?;
-        self.ready()
+        self.piece(text, false)
     }
 
     fn close(mut self) {

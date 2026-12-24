@@ -1,0 +1,25 @@
+# Storm view
+
+The ship and water use one clock and the same three wave bands. `render` takes
+a zero-initialized `Voyage` and the current controls. A negative time returns
+the static WebGL render graph. Later calls advance the ship and return frame
+uniforms. A resumed tab advances at most 100 ms. The display flags select night
+with bit 0 and reduced motion with bit 1. The module mask disables the sea,
+physics and crew motion with bits 0, 1 and 2 respectively.
+
+The GPU evaluates a wind-driven wave spectrum, runs a two-dimensional inverse
+FFT and writes displacement, slope and breaking-wave textures. Before drawing
+the surface it samples the displaced water at eleven positions under the hull.
+[The browser binding](/packages/page-web/gl.js) queues at most three samples,
+returning only completed results to `Voyage::soundings`. The ship uses the
+latest sample for heave, pitch, roll and bow spray. The opening pose and
+[crew geometry](/packages/page-ship/README.md) come from the prototype.
+
+Run `blaze test packages/page-ocean` to check the motion, boarding, rendering
+and module controls. For a browser check, [build the page](/packages/page-web/README.md)
+and scroll the storm into view in a browser with WebGL 2 and floating-point
+render targets. With 18 m/s wind the frigate starts with all sails set. Set
+40 sailors and increase wind to 32 m/s. Expect the top sails to furl, foam at
+wave crests and spray when the bow plunges. Go aboard and check that the
+camera follows the helm. Disable physics and verify the deck levels out.
+With reduced motion the view changes immediately and the clock stays still.

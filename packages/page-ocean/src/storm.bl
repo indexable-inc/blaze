@@ -1,0 +1,90 @@
+//! The view and uniforms for the storm. Positions are metres, z points up.
+use math::{cos, sin, sqrt};
+
+fn unit(x: f64, y: f64, z: f64) -> [f64; 3] {
+    let n = sqrt(x*x + y*y + z*z);
+    [x/n, y/n, z/n]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]
+}
+
+fn ramp(lo: f64, hi: f64, x: f64) -> f64 {
+    let a = ((x-lo)/(hi-lo)).clamp(0.0,1.0);
+    a*a*(3.0-2.0*a)
+}
+
+/// A negative clock requests the static render graph. Thereafter the browser
+/// reads the uniforms and returns completed height samples from the GPU.
+fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, _crew: u32, steer: f64,
+    flash: f64, w: f64, h: f64, display: u32, parallax: f64, mouse: f64, aboard: bool,
+    mask: u32) -> core::fmt::Result {
+    if t < 0.0 {
+        return out.write_str(crate::graph::GRAPH);
+    }
+    let wind = if mask & 1 == 0 { wind as f64 } else { 2.5 };
+    let night = display & 1;
+    let dt = ship.advance(t,wind,steer,mask,aboard,mouse,parallax,display & 2 != 0);
+    let wind = ship.wind;
+    let gale = ramp(6.0,27.0,wind);
+    let high = (0.0016 * sqrt(130000.0_f64/9.81) * wind * sqrt(1.0 + 1.6*ramp(12.0,30.0,wind))).max(0.4);
+    let lift = ship.lift.x;
+    let pitch = ship.pitch.x;
+    let roll = ship.roll.x;
+    let ox = ship.east;
+    let oy = ship.north;
+    let speed = ship.speed;
+    let heading = -2.62 + ship.heading;
+    let ca = cos(heading);
+    let sa = sin(heading);
+    let cp = cos(pitch);
+    let sp = sin(pitch);
+    let cr = cos(roll);
+    let sr = sin(roll);
+    let body = [ca*cp,sa*cp,sp,-sa*cr-sp*ca*sr,ca*cr-sp*sa*sr,cp*sr,
+        -sp*ca*cr+sa*sr,-sp*sa*cr-ca*sr,cp*cr];
+    let hull = [body[0],body[3],body[6],body[1],body[4],body[7],body[2],body[5],body[8]];
+    let sun = unit(0.36,0.92,0.15);
+    let a = unit(-sun[1],sun[0],0.0);
+    let b = cross(sun,a);
+    let light = [a[0],b[0],-sun[0],a[1],b[1],-sun[1],a[2],b[2],-sun[2]];
+    let aspect = w.max(1.0)/h.max(1.0);
+    let tall = 0.315*(1.55/aspect).max(1.0);
+    let side = (88.0*tall*aspect/1.14-31.5).max(1.0);
+    let pan = ship.pan;
+    let tilt = ship.tilt;
+    let az = pan*0.35;
+    let close = ramp(0.0,1.0,ship.board);
+    let over = if close > 0.0 { 0.42*(1.0-close*5.0).max(0.0) } else { 9.0 };
+    let aim = ship.aim;
+    let up = ramp(6.0,11.0,aim[2]);
+    let angle = -0.95 + up*0.42 + pan*2.2;
+    let distance = 10.5 - up*0.3;
+    let blend = |a: f64,b: f64| a+(b-a)*close;
+    let x = aim[0]*body[0]+aim[1]*body[3]+aim[2]*body[6];
+    let y = aim[0]*body[1]+aim[1]*body[4]+aim[2]*body[7];
+    let z = aim[0]*body[2]+aim[1]*body[5]+aim[2]*body[8]+lift;
+    let eye = [blend(side-88.0*sin(az),x+cos(angle)*distance),
+        blend(-88.0*cos(az),y+sin(angle)*distance),
+        blend((high*0.62+5.4).max(7.5)-tilt*3.0,(z+3.7-up*1.9).max(high+2.5))];
+    let to = [blend(side+sin(az)*10.0,x),blend(0.0,y),blend(15.2+lift*0.45,z+0.9)];
+    let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);
+    let q = unit(f[1],-f[0],0.0);
+    let up = cross(q,f);
+    let pose = ship.pose;
+    let set = page_ship::sails(pose as f32,wind as f32);
+    let grid = if w < 800.0 { [300,186] } else { [620,384] };
+    let strip = (2*grid[0]+4)*grid[1];
+    let by = [ca*speed*dt,sa*speed*dt];
+    let off = [ox/397.0,oy/397.0,ox/61.0,oy/61.0,ox/9.7,oy/9.7];
+    write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#,eye,f,q,up,sun)?;
+    write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
+    write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"#,body,hull,light,lift)?;
+    write!(out, r#""close":{},"over":{},"lean":[{},{}],"night":{},"#,close,over,-3.0*pan,tilt-0.62,night)?;
+    write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
+    write!(out, r#""gale":{},"blow":{},"bolt":[0,0.3,47,{}],"#,gale,gale,flash)?;
+    write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
+    ship.spray(mut out,gale)?;
+    write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.rate*4.0)
+}

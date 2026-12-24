@@ -1032,7 +1032,10 @@ pub const Body = struct {
                 try w.byte(if (to == .f32) 0xb6 else 0xbb);
             },
             .i64_to_f64, .u64_to_f64 => {
-                if (from != .u64 or !to.isFloat()) return error.WasmTypeMismatch;
+                if (!from.isInt() or !to.isFloat()) return error.WasmTypeMismatch;
+                // SSA interprets the sign at bit 63. A narrow value has zero
+                // high bits, so converting its i32 directly needs no extension.
+                if (from != .u64) return w.byte(if (to == .f32) 0xb3 else 0xb8);
                 const base: u8 = if (to == .f32) 0xb4 else 0xb9;
                 try w.byte(base + @as(u8, @intFromBool(x.op == .u64_to_f64)));
             },

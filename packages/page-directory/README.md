@@ -1,9 +1,11 @@
 # Package directory
 
-The website links to the package folders discovered by `project.packages()`.
-The search also uses subjects from [the shared concepts index](/compiler/tools/dev/homes.txt).
-It matches every word in any order, ignoring ASCII case. A package with no listed
-subject is still searchable by name and folder.
+The shelf shows the groups in [shelf.txt](/packages/page-directory/src/shelf.txt).
+Each row gives a package folder name, group and description, separated by tabs.
+The index joins these rows to `project.packages()` and [shared concepts](/compiler/tools/dev/homes.txt).
+Every package is searchable by name, including packages outside the shelf.
+Search gives priority to package names, then descriptions, subjects and groups.
+It ignores ASCII case and accepts a typo or a swap of adjacent letters in longer words.
 
 From the checkout root, regenerate the snapshot before building the page. The first
 REPL cell returns the project query. The second reads its full result and emits the
@@ -19,3 +21,8 @@ blaze repl < "$directory/index.repl" | sed -n '/^packages\//p' > "$snapshot" &&
 ```
 
 The browser reads the embedded snapshot. It needs no file access or network requests to search.
+Control 181 draws the shelf or results. Hovering or focusing a shelf link supplies
+its `data-about` text to control 183. Controls 180 and 182 expand and collapse
+the feature list. In [features.txt](/packages/page-directory/src/features.txt),
+section headings alternate with tab-separated examples, descriptions, caveats
+and source paths. Each source link points to the revision in `features.bl`.
