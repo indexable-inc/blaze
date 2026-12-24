@@ -28,6 +28,42 @@ fn value(row: &str, i: usize) -> Option<u32> {
     row.split(',').nth(i)?.parse().ok()
 }
 
+/// Dotted words in the code samples. Only known terms reach the markup.
+/// The figures are the same source counts as the interactive query.
+fn hint(out: &mut impl core::fmt::Write, word: &str) -> core::fmt::Result {
+    let language = match word {
+        "using" => Some(("What the caller supplies", "A function lists the resources it needs, such as a directory, a network connection or a clock.", "effects")),
+        "never" => Some(("Forbidden effects", "The compiler checks that neither this function nor its callees can perform the listed actions, such as blocking or allocating memory.", "effects")),
+        "ensures" => Some(("Postcondition", "Every result must satisfy this condition. Blaze checks it at compile time when possible and at runtime otherwise.", "contracts")),
+        _ => None,
+    };
+    if let Some((title, body, guide)) = language {
+        return write!(out, r#"<b>{title}</b><span>{body}</span><a href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/{guide}.md">Read more</a>"#);
+    }
+    let about = match word {
+        "physics" => "Model motion with acceleration, damping and springs.",
+        "ocean" => "Simulate waves as the wind changes.",
+        "npc" => "Give characters competing jobs and let them choose what to do next.",
+        "cloth" => "Simulate how fabric drapes, stretches and tears.",
+        "route" => "Find the fastest route through a street network.",
+        "cad" => "Model solid parts in 3D.",
+        "audio" => "Play and record sound.",
+        _ => return Ok(()),
+    };
+    let row = DATA.lines().find(|line| line.split(',').next() == Some(word)).ok_or(core::fmt::Error)?;
+    let lines = value(row, 1).ok_or(core::fmt::Error)?;
+    let tests = value(row, 3).ok_or(core::fmt::Error)?;
+    let unchecked = value(row, 4).ok_or(core::fmt::Error)?;
+    write!(out, "<b><i>packages/</i>{word}</b><span>{about}</span><i>")?;
+    if lines >= 1000 { write!(out, "{} {:03}", lines/1000, lines%1000)?; }
+    else { write!(out, "{lines}")?; }
+    let unit = if tests == 1 { "test" } else { "tests" };
+    write!(out, " lines, {tests} {unit}, ")?;
+    if unchecked == 0 { out.write_str("no unsafe")?; }
+    else { write!(out, "{unchecked} unsafe")?; }
+    write!(out, r#"</i><a href="https://github.com/indexable-inc/blaze/tree/main/packages/{word}">Read the source</a>"#)
+}
+
 fn compare(row: &str, condition: &str) -> Option<bool> {
     for op in [">=", "<=", "!=", "==", "<", ">"] {
         if let Some((field, arg)) = condition.split_once(op) {

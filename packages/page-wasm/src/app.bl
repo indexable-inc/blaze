@@ -89,6 +89,7 @@ pub extern "C" fn control(id: u32, value: f32, t: f64) -> usize {
                 Ok(())
             },
             180..=183 => page_directory::update(mut *out, id, query),
+            184 => page_lessons::hint(mut *out, query),
             200..=399 => s.mixer.update(mut *out, id, value, t),
             400..=409 => s.play.control(mut *out, mut s.games, id, n != 0, t),
             6..=8 => { s.city.control(id, n, t); Ok(()) },

@@ -4,6 +4,7 @@
 
 mod project;
 mod packages;
+pub use packages::hint;
 mod upgrade;
 #[cfg(test)]
 extern crate std;

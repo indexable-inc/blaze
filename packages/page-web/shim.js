@@ -58,14 +58,65 @@ async function start() {
   }
   const views = new Map();
   const refresh = () => { for (const v of views.values()) v.dirty = true; };
-  function send(id, value = 0, query) {
+  function control(id, value, query) {
     if (query !== undefined) {
       w.search_byte(0, 256);
       new TextEncoder().encode(query).forEach((byte,i) => w.search_byte(i,byte));
     }
-    if (id) patch(text(w.control(id,value,clock())));
+    return text(w.control(id,value,clock()));
+  }
+  function send(id, value = 0, query) {
+    if (id) patch(control(id,value,query));
     refresh();
   }
+  // Blaze supplies the contents. The browser owns focus, hit testing and placement.
+  const card = document.getElementById('card');
+  let owner, dismiss, touch, pageX, pageY;
+  function hideCard() {
+    clearTimeout(dismiss);
+    owner?.removeAttribute('aria-describedby');
+    owner = null;
+    card.hidden = true;
+  }
+  const leaveCard = () => { clearTimeout(dismiss); dismiss = setTimeout(hideCard,140); };
+  function showCard(node,word) {
+    clearTimeout(dismiss);
+    if (owner === node) return;
+    hideCard();
+    card.innerHTML = control(184,0,word);
+    if (!card.firstChild) return;
+    owner = node;
+    pageX = scrollX;
+    pageY = scrollY;
+    node.setAttribute('aria-describedby',card.id);
+    card.hidden = false;
+    const q = node.getBoundingClientRect(), c = card.getBoundingClientRect();
+    const top = q.top - c.height - 12;
+    card.style.left = Math.max(12,Math.min(innerWidth-c.width-12,q.left-18))+'px';
+    card.style.top = Math.max(8,Math.min(innerHeight-c.height-8,top>8?top:q.bottom+12))+'px';
+  }
+  for (const term of document.querySelectorAll('[data-more]')) {
+    const node = term.closest('[data-part]') || term;
+    const show = () => showCard(node,term.dataset.more);
+    node.addEventListener('pointerenter',e => { if (e.pointerType !== 'touch') show(); });
+    node.addEventListener('pointerleave',e => { if (e.pointerType !== 'touch') leaveCard(); });
+    node.addEventListener('focus',() => { if (!touch) show(); });
+    node.addEventListener('blur',leaveCard);
+    node.addEventListener('click',e => {
+      if (touch && owner !== node) { if (node.href) e.preventDefault(); show(); }
+    });
+  }
+  for (const event of ['focusin','pointerenter']) card.addEventListener(event,() => clearTimeout(dismiss));
+  for (const event of ['focusout','pointerleave']) card.addEventListener(event,leaveCard);
+  document.addEventListener('pointerdown',e => {
+    touch = e.pointerType === 'touch';
+    if (!owner?.contains(e.target) && !card.contains(e.target)) hideCard();
+  },true);
+  document.addEventListener('keydown',e => { touch = false; if (e.key === 'Escape') hideCard(); });
+  addEventListener('scroll',() => {
+    if (owner && (scrollX !== pageX || scrollY !== pageY)) hideCard();
+  },{passive:true});
+  addEventListener('resize',hideCard);
   const watch = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const view = views.get(entry.target);
