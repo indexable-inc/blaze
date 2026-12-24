@@ -399,7 +399,7 @@ const Emitter = struct {
                 if (e.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
                 const rd = dstRegOr(dst, SCR0);
                 const patch_idx: u32 = @intCast(e.code.items.len);
-                try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
+                try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP });
                 if (op == .extern_addr) {
                     try e.extern_patches.append(e.allocator, .{ .word_idx = patch_idx, .sym_id = lhs, .rd = rd });
                 } else {

@@ -142,7 +142,7 @@ pub const CompiledModule = struct {
     /// Sorted by slot. `image` counts bytes from the first instruction.
     data_pointers: []const common.DataPointer = &.{},
 
-    /// Patch sites for `.global_addr` and `.thread_addr` (4 reserved instruction words each).
+    /// Patch sites for `.global_addr` and `.thread_addr`, each of `GlobalPatch.words` reserved words.
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,

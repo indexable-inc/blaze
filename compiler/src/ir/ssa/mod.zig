@@ -397,7 +397,7 @@ pub const Machine = struct {
         at: u32,
         kind: union(enum) {
             call: FnId,
-            /// The rest put an address into a register: on aarch64 `register`, in a site of four instructions.
+            /// The rest put an address into a register: on aarch64 `register`, in a site of two instructions.
             function: FnId,
             rodata: u32,
             global: u32,

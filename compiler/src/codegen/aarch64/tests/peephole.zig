@@ -413,11 +413,11 @@ test "peephole preserves every module relocation and reserved word" {
     var functions = [_]t.FnAddrPatch{.{ .word_idx = 3, .target_fn = 9, .rd = 0 }};
     var rodata = [_]t.RodataPatch{.{ .word_idx = 5, .rodata_offset = 24, .rd = 1 }};
     var globals = [_]t.GlobalPatch{.{ .word_idx = 7, .target = .{ .global = 16 }, .rd = 2 }};
-    var externs = [_]t.ExternPatch{.{ .word_idx = 11, .sym_id = 7, .rd = 3 }};
-    var words: [16]u32 = @splat(enc.NOP);
+    var externs = [_]t.ExternPatch{.{ .word_idx = 9, .sym_id = 7, .rd = 3 }};
+    var words: [12]u32 = @splat(enc.NOP);
     words[0] = enc.movReg(0, 0);
     words[2] = enc.movReg(1, 1);
-    words[15] = enc.RET;
+    words[11] = enc.RET;
     const n = try ph.optimize(std.testing.allocator, &words, .strict, .{
         .calls = &calls,
         .functions = &functions,
@@ -425,10 +425,10 @@ test "peephole preserves every module relocation and reserved word" {
         .globals = &globals,
         .externs = &externs,
     });
-    try std.testing.expectEqual(14, n);
-    for (words[0..13]) |w| try std.testing.expectEqual(enc.NOP, w);
-    try std.testing.expectEqual(enc.RET, words[13]);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 5, 9 }, &.{ calls[0].word_idx, functions[0].word_idx, rodata[0].word_idx, globals[0].word_idx, externs[0].word_idx });
+    try std.testing.expectEqual(10, n);
+    for (words[0..9]) |w| try std.testing.expectEqual(enc.NOP, w);
+    try std.testing.expectEqual(enc.RET, words[9]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 5, 7 }, &.{ calls[0].word_idx, functions[0].word_idx, rodata[0].word_idx, globals[0].word_idx, externs[0].word_idx });
 }
 
 test "peephole selects shifted arms only with dead flags and a single entry" {
