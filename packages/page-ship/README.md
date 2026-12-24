@@ -19,10 +19,11 @@ paused, wind at 18 m/s, crew at 24 and physics enabled. Use the original
   Waiting on the GPU makes each height query refer to the same simulation
   step across captures. For every sample set `Crew.big` to 1.32 and run
   `Crew.step(dt, news(dt))` with zero step for the first sample.
-* Record lift, pitch, roll, ox, oy and speed at the first sample for `start`.
-  For `velocity`, subtract its first three values from the corresponding
-  values at the next sample, then multiply each difference by 30. The
-  ocean solver takes over from these initial conditions.
+* Read lift, pitch, roll, ox, oy and speed from the settled scene for `start`.
+  Capture the three spring velocities `vl`, `vp` and `vr` at that same instant,
+  before playback advances. Check the resulting transform in both narrow
+  and wide viewports with reduced motion. Scroll with the hull still visible
+  and check that the camera follows the viewport while the sea stays still.
 * Save the first `Crew.many * Crew.LIMB` floats of `Crew.buf` every third
   sample from 0 through 477. Prefix the concatenated buffers with their
   160 byte offsets and one end offset as little-endian unsigned 32-bit
