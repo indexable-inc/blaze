@@ -330,11 +330,6 @@ pub fn invoke(handle: *GuestHandle, caps: u32, reset_bytes: usize) !Result {
     const value = handle.enter(0);
     return .{ .stdout = ctx.out().slice(), .value = value, .exit_code = @bitCast(@as(u32, @truncate(value))) };
 }
-pub fn runOnce(words: []const u32, caps: u32) !i32 {
-    var h = try loadGuest(words);
-    defer h.deinit();
-    return (try invoke(&h, caps, active)).exit_code;
-}
 
 pub const ExecResult = struct {
     exit_code: u64,
@@ -395,27 +390,6 @@ pub const SfiEngine = struct {
 };
 
 const clock_gettime_nsec_np = @import("../../fast/os_fast.zig").clock_gettime_nsec_np;
-const posix_spawn = @import("../../fast/os_fast.zig").posix_spawn;
-const waitpid = @import("../../fast/os_fast.zig").waitpid;
-pub fn benchPosixSpawnTrue(iters: usize) !u64 {
-    if (!supported) return error.UnsupportedPlatform;
-    if (iters == 0) return error.EmptyBenchmark;
-    const path = "/usr/bin/true";
-    const argv = [_]?[*:0]const u8{ path, null };
-    const start = clock_gettime_nsec_np(.UPTIME_RAW);
-    for (0..iters) |_| {
-        var pid: c_int = undefined;
-        if (posix_spawn(&pid, path, null, null, &argv, argv[1..].ptr) != 0) return error.SpawnFailed;
-        var status: c_int = undefined;
-        while (true) {
-            const rc = waitpid(pid, &status, 0);
-            if (rc == pid) break;
-            if (std.c.errno(rc) != .INTR) return error.WaitFailed;
-        }
-        if (status != 0) return error.ChildFailed;
-    }
-    return (clock_gettime_nsec_np(.UPTIME_RAW) - start) / iters;
-}
 
 test "in-daemon SFI write and fuel exit" {
     if (!supported) return error.SkipZigTest;
