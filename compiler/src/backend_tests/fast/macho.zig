@@ -1,11 +1,9 @@
-const fixture = @import("fixture.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const t = std.testing;
 const a = t.allocator;
 const smp = std.heap.smp_allocator;
 const m = @import("../../codegen/macho_layout.zig");
-const print = std.debug.print;
 const harness = @import("../../codegen/tests/fixture.zig");
 
 const limit = 2 * 1024 * 1024;
@@ -26,16 +24,12 @@ test "production Mach-O delta signs one changed function" {
     defer a.free(base);
     const out = try std.fs.path.join(a, &.{ root, "out" });
     defer a.free(out);
-    const cold_start = fixture.now();
     const layout = try macho.writeDeltaBase(a, t.io, base, &compiled, 0, "delta");
     defer layout.deinit(a);
-    const cold_us = fixture.us(cold_start);
     const native = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
     if (native) try harness.checkExit(&.{base}, 41);
     const code = [_]u32{ 0x52800540, 0xd65f03c0 };
-    const start = fixture.now();
     const stats = try macho.patchDeltaExecutable(a, t.io, base, out, layout, &.{.{ .fn_id = 1, .code = std.mem.asBytes(&code) }});
-    print("\nMach-O cold_us={d:.1} delta_us={d:.1} dirty_pages={d}\n", .{ cold_us, fixture.us(start), stats.dirty_pages });
     try t.expectEqual(1, stats.dirty_pages);
     const dir = std.Io.Dir.cwd();
     const expected = try dir.readFileAlloc(t.io, base, a, .limited(layout.total_size + 1));
