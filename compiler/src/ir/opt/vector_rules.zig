@@ -6,71 +6,24 @@
 //! A shift by lanes becomes one by a number where all the lanes are that number, and two that together go round
 //! become one rotation.
 //!
-//! `ssa.meaning.packet` says what the operations mean, and the test compares each rewrite with it. Lean reads `table`
-//! and `inverses` and proves each line for all values of a lane (`packages/proofs/BlazeIr`), as it does for words.
+//! The rewrites are the lines of `learned/vectors.rules`. `ssa.meaning.packet` says what the operations mean, and the test
+//! compares each line with it. Lean reads the same lines and proves each for all values of a lane
+//! (`packages/proofs/BlazeIr`), as it does for words.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Facts = @import("rules.zig").Facts;
+const words = @import("rules.zig");
+const Facts = words.Facts;
+const rule_text = @import("rule_text.zig");
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const VectorOp = ssa.VectorOp;
 
-/// `x y` any vector, `m` one whose lanes are known to be zero or all ones, `0 ones` such vectors. `A B` are known: in
-/// `and` a vector whose halves are the same, else the number of bits of a shift. W is the width of a lane.
-/// `shl shr sar` shift each lane by the lane of another vector, `shli shri sari roli` by a number in the instruction,
-/// which is neither 0 nor W. `(not x)` is any of the `inverses`. The operands of `and or xor eq` stand in either order.
-pub const table = .{
-    // A shift by lanes that all have one number modulo the width is a shift by that number, and two shifts the same
-    // way are one. Of a number with a sign only copies of the sign are left in the end.
-    .{ "(shl x A)", "x", "A%W=0" },
-    .{ "(shr x A)", "x", "A%W=0" },
-    .{ "(sar x A)", "x", "A%W=0" },
-    .{ "(shl x A)", "(shli x A%W)", "A%W!=0" },
-    .{ "(shr x A)", "(shri x A%W)", "A%W!=0" },
-    .{ "(sar x A)", "(sari x A%W)", "A%W!=0" },
-    .{ "(shli (shli x A) B)", "(shli x A+B)", "A+B<W" },
-    .{ "(shri (shri x A) B)", "(shri x A+B)", "A+B<W" },
-    .{ "(sari (sari x A) B)", "(sari x A+B)", "A+B<W" },
-    .{ "(shli (shli x A) B)", "0", "A,B<W<=A+B" },
-    .{ "(shri (shri x A) B)", "0", "A,B<W<=A+B" },
-    .{ "(sari (sari x A) B)", "(sari x W-1)", "A,B<W<=A+B" },
-    // A library makes a mask of the signs before it reads one, and this was a mask already.
-    .{ "(sari m A)", "m" },
-
-    .{ "(xor x 0)", "x" },
-    .{ "(xor (not x) ones)", "x" },
-    // What a choice between a value and itself leaves.
-    .{ "(xor x (xor x y))", "y" },
-    .{ "(xor x (not x))", "ones" },
-    // No bit is in both shifts, so `or` and `xor` give the same.
-    .{ "(xor (shli x A) (shri x B))", "(roli x A)", "A+B=W" },
-
-    // The library takes the number of bits of a shift modulo the width.
-    .{ "(and A B)", "A", "A&B=A" },
-    .{ "(and x x)", "x" },
-    .{ "(and x ones)", "x" },
-    .{ "(and x 0)", "0" },
-    .{ "(and x (not x))", "0" },
-
-    .{ "(or x x)", "x" },
-    .{ "(or x 0)", "x" },
-    .{ "(or x ones)", "ones" },
-    .{ "(or x (not x))", "ones" },
-    .{ "(or (shli x A) (shri x B))", "(roli x A)", "A+B=W" },
-
-    .{ "(eq m ones)", "m" },
-    // As a signed number all ones is -1, the only one of the two below zero.
-    .{ "(gt 0 m)", "m" },
-};
-
+const file = @embedFile("../../learned/vectors.rules");
+pub const rules = parsed(rule_text.lines(file, .rule));
 /// What `(not x)` on the left of a rule matches.
-pub const inverses = .{
-    .{ "(xor x ones)", "(not x)" },
-    .{ "(eq m 0)", "(not m)" },
-};
+pub const inverted_forms = parsed(rule_text.lines(file, .inverse));
 
 const Leaf = enum { x, y, m, A, B, @"0", ones, @"A%W", @"A+B", @"W-1" };
-const Guard = enum { always, @"A%W=0", @"A%W!=0", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A&B=A" };
 pub const Head = enum {
     @"and",
     @"or",
@@ -131,15 +84,14 @@ pub const Head = enum {
         };
     }
 };
-const text = @import("rule_text.zig").Text(Leaf, Head);
+const text = rule_text.Text(Leaf, Head);
 pub const uses = text.uses;
-const Rule = struct { lhs: text.Term, rhs: text.Term, when: Guard };
-pub const rules = parsed(table);
+const Rule = struct { text: []const u8, lhs: text.Term, rhs: text.Term, when: ?words.Term };
 
-fn parsed(comptime lines: anytype) [lines.len]Rule {
+fn parsed(comptime lines: []const rule_text.Line) [lines.len]Rule {
     @setEvalBranchQuota(100_000);
     var out: [lines.len]Rule = undefined;
-    for (&out, lines) |*r, line| r.* = .{ .lhs = text.parse(line[0]), .rhs = text.parse(line[1]), .when = if (line.len == 3) @field(Guard, line[2]) else .always };
+    for (&out, lines) |*r, line| r.* = .{ .text = line.text, .lhs = text.parse(line.lhs), .rhs = text.parse(line.rhs), .when = if (line.when) |when| words.parse(when) else null };
     return out;
 }
 
@@ -268,7 +220,6 @@ fn inverted(f: *const Facts, id: Id) ?Id {
     }
     return null;
 }
-pub const inverted_forms = parsed(inverses);
 
 const Known = struct { value: u64, id: Id = NONE };
 
@@ -287,6 +238,7 @@ const Match = struct {
 
     fn term(m: *Match, comptime t: text.Term, id: Id) bool {
         switch (t) {
+            .word, .width => comptime unreachable,
             .leaf => |leaf| switch (leaf) {
                 .x => return bind(&m.x, id),
                 .y => return bind(&m.y, id),
@@ -332,6 +284,7 @@ const Match = struct {
 
     fn result(m: *const Match, comptime t: text.Term) Found {
         return switch (t) {
+            .word, .width => comptime unreachable,
             .leaf => |leaf| switch (leaf) {
                 .x, .m => .{ .value = m.x },
                 .y => .{ .value = m.y },
@@ -360,16 +313,8 @@ pub fn number(leaf: Leaf, w: u64, a: u64, b: u64) u64 {
     };
 }
 
-pub fn allowed(when: Guard, w: u64, a: u64, b: u64) bool {
-    return switch (when) {
-        .always => true,
-        .@"A%W=0" => a % w == 0,
-        .@"A%W!=0" => a % w != 0,
-        .@"A+B<W" => a < w and b < w and a + b < w,
-        .@"A,B<W<=A+B" => a < w and b < w and a + b >= w,
-        .@"A+B=W" => a < w and b < w and a + b == w,
-        .@"A&B=A" => a & b == a,
-    };
+pub fn allowed(comptime when: ?words.Term, w: u64, a: u64, b: u64) bool {
+    return if (when) |term| words.constantAt(u64, term, w, a, b, 0) != 0 else true;
 }
 
 /// The first rule for `x head y`. A shift has the number of its bits in place of y.
@@ -377,7 +322,7 @@ fn first(f: *const Facts, head: Head, bits: u8, x: Id, y: union(enum) { id: Id, 
     @setEvalBranchQuota(10_000);
     inline for (rules) |rule| if (rule.lhs.node.head == head) {
         const node = rule.lhs.node;
-        // The guard decides too which operand is which.
+        // The condition decides too which operand is which.
         for (0..if (node.head.commutes()) 2 else 1) |order| {
             var m = Match{ .f = f, .width = bits };
             const hit = if (comptime node.head.counts()) counted: {
@@ -455,6 +400,7 @@ fn pairs(f: *const Facts, a: Id, b: Id, even: VectorOp, odd: VectorOp, both: Vec
 pub fn eval(comptime T: type, comptime t: text.Term, x: [2]u64, y: [2]u64, a: T, b: T) ?[2]u64 {
     const bits = @bitSizeOf(T);
     switch (t) {
+        .word, .width => comptime unreachable,
         .leaf => |leaf| return switch (leaf) {
             .x, .m => x,
             .y => y,
@@ -520,31 +466,15 @@ fn holds(comptime rule: Rule) bool {
 const testing = std.testing;
 
 test "every rewrite rule of vectors means the same on both sides" {
-    inline for (comptime rules ++ inverted_forms, table ++ inverses) |rule, line| {
-        errdefer std.debug.print("rule {s}\n", .{line[0]});
+    inline for (comptime rules ++ inverted_forms) |rule| {
+        errdefer std.debug.print("rule {s}\n", .{rule.text});
         try testing.expect(holds(rule));
     }
 }
 
 test "a wrong rewrite rule of vectors is refused" {
-    const planted = .{
-        .{ "(shl x A)", "(shli x A%W)" },
-        .{ "(shr x A)", "(sari x A%W)", "A%W!=0" },
-        .{ "(shri (shri x A) B)", "(shri x W-1)", "A,B<W<=A+B" },
-        .{ "(sari (sari x A) B)", "0", "A,B<W<=A+B" },
-        .{ "(xor (shli x A) (shri x B))", "(roli x B)", "A+B=W" },
-        .{ "(or (shli x A) (shri x B))", "(roli x A)", "A+B<W" },
-        .{ "(and A B)", "B", "A&B=A" },
-        .{ "(xor x (not x))", "0" },
-        .{ "(eq x ones)", "x" },
-        .{ "(gt 0 x)", "x" },
-        .{ "(gt m 0)", "m" },
-        .{ "(eq x 0)", "(not x)" },
-        .{ "(sari x A)", "x" },
-        .{ "(shri m A)", "m" },
-    };
-    inline for (comptime parsed(planted), planted) |rule, line| {
-        errdefer std.debug.print("accepted {s}\n", .{line[0]});
+    inline for (comptime parsed(rule_text.lines(file, .wrong))) |rule| {
+        errdefer std.debug.print("accepted {s}\n", .{rule.text});
         try testing.expect(!holds(rule));
     }
 }

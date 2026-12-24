@@ -54,21 +54,6 @@ fn alike(f: *const F, to: Block, x: Block, y: Block) bool {
     return true;
 }
 
-/// Whether nothing that the phis of `to` read from `from` is made in one of `blocks`.
-fn outside(f: *const F, to: Block, from: Block, blocks: []const Block) bool {
-    var phi = f.blocks.items[to].inst_start + 1;
-    while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
-        for (f.phiArgsOf(phi)) |arg| {
-            if (arg.block != from) continue;
-            for (blocks) |b| {
-                const info = f.blocks.items[b];
-                if (arg.value >= info.inst_start and arg.value < info.inst_end) return false;
-            }
-        }
-    }
-    return true;
-}
-
 pub fn candidate(f: *const F) bool {
     var found: usize = 0;
     for (0..f.blocks.items.len) |b| {
@@ -132,7 +117,6 @@ fn chain(a: A, f: *F, first: Block, scratch: A) !bool {
     const chosen = blocks[0..n];
     const guard = chosen[n - 2];
     const end = chosen[n - 1];
-    if (!outside(f, last.miss, end, chosen[n - 1 ..])) return false;
     // No subtraction where the values are small anyway.
     const base = if (high < 64) 0 else low;
     var mask: u64 = 0;
@@ -142,12 +126,20 @@ fn chain(a: A, f: *F, first: Block, scratch: A) !bool {
     for (chosen[0 .. n - 2], chosen[1 .. n - 1]) |b, next| jump(f, b, next);
     try thread.arrive(a, f, last.miss, end, guard, &.{}, 0);
 
+    // Each block runs now whatever those before it found.
+    for (chosen[1..]) |b| for (f.blocks.items[b].inst_start + 1..f.blocks.items[b].inst_end - 1) |i| ssa.unsay(f, @intCast(i));
     var plan: Plan = .{ .a = scratch, .base = f.insts.len };
     defer plan.deinit();
     const at_guard = f.blocks.items[guard].inst_end - 1;
+    // There is a way around the last block now, and what it made may be read behind it.
+    const info = f.blocks.items[end];
+    const moved = try scratch.alloc(Id, info.inst_end - info.inst_start - 2);
+    defer scratch.free(moved);
+    for (moved, info.inst_start + 1..) |*to, i| to.* = try plan.emit(f.insts.get(i));
     const from = if (base == 0) start.x else try plan.immediate(.sub, start.x, base);
     const inside = try plan.emit(.{ .op = .cmp_ule, .ty = .i1, .lhs = from, .rhs = try plan.emit(ssa.Inst.makeConst(.u64, high - base)) });
     try plan.stage(at_guard, .insert);
+    for (moved, info.inst_start + 1..) |to, i| try plan.replace(@intCast(i), to);
     const at_end = f.blocks.items[end].inst_end - 1;
     const bits = try plan.binary(.lsr, try plan.emit(ssa.Inst.makeConst(.u64, mask)), from);
     const member = try plan.immediate(.bit_and, bits, 1);
@@ -319,6 +311,63 @@ test "membership in a set of small constants is what the comparisons said, and a
             try t.expectEqual(want, try (try i.run(&f, &.{.{ .word = value }})).bits());
         };
     };
+}
+
+test "what the last question of a chain made is still made on the way around it" {
+    const t = std.testing;
+    // The guard goes past the last question where the word is outside of the range.
+    for ([_]enum { constant, answer, phi, behind }{ .constant, .answer, .phi, .behind }) |read| {
+        errdefer std.debug.print("{t}\n", .{read});
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "set", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const hit = try b.createBlock();
+        const join = try b.createBlock();
+        var here: Block = 0;
+        var number: Id = undefined;
+        var is: Id = undefined;
+        for ([_]u64{ 1, 3, 5, 9 }) |member| {
+            const next = if (member == 9 and read == .phi) join else try b.createBlock();
+            number = try b.constU64(member);
+            is = try b.cmp(.cmp_eq, x, number);
+            try b.writeVar(0, here, number);
+            try b.branch(is, hit, next);
+            b.switchToBlock(next);
+            here = next;
+        }
+        if (read != .phi) {
+            if (read == .behind) {
+                const far = try b.createBlock();
+                try b.branch(try b.cmp(.cmp_ult, try b.param(1), x), far, join);
+                try b.writeVar(0, here, x);
+                b.switchToBlock(far);
+                here = far;
+            }
+            try b.writeVar(0, here, if (read == .answer) try b.reinterpret(is, .u64) else try b.add(number, x));
+            try b.jump(join);
+        }
+        b.switchToBlock(hit);
+        try b.writeVar(0, hit, try b.constU64(700));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        var old = try f.clone(a);
+        try ssa.validateFunc(a, &f, null);
+        try t.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        const m: ssa.Module = .{};
+        for (0..12) |value| for ([_]u64{ 0, 100 }) |other| {
+            const words = [_]ssa.Interp.Value{ .{ .word = value }, .{ .word = other } };
+            var before = ssa.Interp.init(a, &m, .{});
+            var after = ssa.Interp.init(a, &m, .{});
+            try t.expectEqual(try (try before.run(&old, &words)).bits(), try (try after.run(&f, &words)).bits());
+        };
+    }
 }
 
 test "two bounds of a word are one comparison, and say what they said" {

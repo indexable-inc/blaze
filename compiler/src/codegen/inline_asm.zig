@@ -343,7 +343,7 @@ const Maker = struct {
         return if (n == 2) found else error.RegisterConflict;
     }
 
-    fn run(m: *Maker) Error!u32 {
+    fn run(m: *Maker) Error!Made {
         try m.allocate();
         var inputs = false;
         var outputs = m.b.exit != null;
@@ -389,7 +389,9 @@ const Maker = struct {
             if ((p.file == .gp and p.n == in_base) == last) try m.move(p, op.reg.in.?, in_base, true);
         };
 
+        const from = m.o.here();
         try m.write();
+        const text: [2]u32 = .{ from, m.o.here() };
 
         const trap: []const u8 = if (m.arm) "brk #1" else "ud2";
         if (m.b.noreturn_) try m.say("{s}", .{trap});
@@ -426,7 +428,7 @@ const Maker = struct {
             if (m.arm) try m.say("add sp, sp, #{d}\nret", .{size}) else try m.say("add rsp, {d}\nret", .{size});
         }
         try m.o.finish();
-        return size;
+        return .{ .frame = size, .text = text };
     }
 
     /// The text of the block.
@@ -494,9 +496,12 @@ pub fn assembleText(o: *asmr.Output, target: convention.Target, block: Block) Er
     return o.finish();
 }
 
-/// Appends the function to `o`, whose `refs` then name symbols. Returns the size of its frame.
+/// The size of the frame, and where the code of the text is.
+pub const Made = struct { frame: u32, text: [2]u32 };
+
+/// Appends the function to `o`, whose `refs` then name symbols.
 /// After an error, `o.fault` is the statement that it is about, if any.
-pub fn make(o: *asmr.Output, target: convention.Target, block: Block) Error!u32 {
+pub fn make(o: *asmr.Output, target: convention.Target, block: Block) Error!Made {
     var m = try maker(o, target, block);
     return m.run();
 }

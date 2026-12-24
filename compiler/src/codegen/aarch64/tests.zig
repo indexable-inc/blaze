@@ -453,3 +453,41 @@ test "DSE split overwrite emits the same words as writing fresh storage" {
         }
     }
 }
+
+test "native become undoes the frame and jumps to its callee, direct or through x17" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    // 0 and 2 give their arguments swapped to 1, which subtracts. 2 calls through a pointer.
+    for (0..3) |k| {
+        var b = try ssa.SsaBuilder.init(a, "f", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        switch (k) {
+            0 => try b.tailRet(try b.call(1, .u64, &.{ y, x })),
+            1 => try b.ret(try b.sub(x, y)),
+            else => try b.tailRet(try b.callIndirect(try b.fnPtr(1), .u64, &.{ y, x })),
+        }
+        _ = try module.addFunction(a, try b.finish());
+    }
+    var out = try compileModule(a, &module, .native, .native());
+    defer out.deinit(a);
+    const offsets = out.fn_byte_offsets.items;
+    const target = offsets[1] / 4;
+    for ([_]usize{ 0, 2 }) |k| {
+        const start = offsets[k] / 4;
+        const end = if (k + 1 < offsets.len) offsets[k + 1] / 4 else out.code_words;
+        var jumps: usize = 0;
+        for (out.words.items[start..end], start..) |w, pc| {
+            // Neither a call that comes back nor a return.
+            try std.testing.expect(w >> 26 != 0b100101 and w & 0xfffffc1f != 0xd63f0000 and w != enc.RET);
+            if (w == enc.b(@intCast(@as(i64, target) - @as(i64, @intCast(pc)))) or w == enc.br(17)) jumps += 1;
+        }
+        try std.testing.expectEqual(1, jumps);
+    }
+    if (@import("builtin").cpu.arch == .aarch64 and @import("builtin").os.tag.isDarwin()) {
+        try std.testing.expectEqual(5, try @import("../tier0_aarch64.zig").runJitRaw(out.words.items, 3, 8, 0));
+    }
+}

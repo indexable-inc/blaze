@@ -91,11 +91,16 @@ that the loader looks for and the oldest version that is promised. Zig does the 
 - A file is not enough where a library has a function twice. ALSA has 66 of them in an old and a new form, and the loader of
   glibc gives a program that says nothing the *old* one, which returns a value where the new one writes it through a
   pointer. Such a row lists the version that each name means, and the program asks for it, as a linker would.
-- So a program for Linux builds on any machine, without a development package, and the same way everywhere. What the
-  machine that builds has installed is never looked at.
+- So a program for Linux that needs only these builds on any machine, without a development package, and the same way
+  everywhere. What the machine that builds has installed is not looked at for them.
+- A library without a row may come from the machine that builds, on Linux and only for a program for that same machine:
+  `pkg-config` then answers from the machine's `.pc` files. The script's record holds a digest of each one that it asked
+  for, so a change of one runs the script again. Such a program builds only where the library is installed, and links the
+  file that the library names itself (`DT_SONAME`).
 - When the library is missing where the program runs, `blaze run` and `blaze test` say so by name before the start. A built
   program gets the loader's own message.
-- There are no headers. A crate that compiles C against them fails with the header and the library it belongs to.
+- A library with a row has no headers. A crate that compiles C against them fails with the header and the library it
+  belongs to. After an answer from the machine, the C compiler reads the machine's headers, and the script never does.
 - A library whose name or meaning changes between systems gets no row. It is compiled along or written in Blaze.
 - A program of ours that is confined needs the right to the device: `--grant audio`, with sound as an effect of its own.
 

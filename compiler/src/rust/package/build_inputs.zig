@@ -146,6 +146,28 @@ pub fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
     return out.items;
 }
 
+/// Whether the package has the lints of its workspace.
+fn inherits(tables: []const Table) bool {
+    for (tables) |t| if (t.is("lints")) if (t.get("workspace")) |x| return eq(x, "true");
+    return false;
+}
+
+/// `[lints.rust]`, or `[workspace.lints.rust]`. A lint has a level or a table with one.
+fn overflowing(tables: []const Table, of_workspace: bool) m.Overflowing {
+    const name = "overflowing_literals";
+    for (tables) |t| {
+        const path = if (of_workspace) (if (t.path.len != 0 and eq(t.path[0], "workspace")) t.path[1..] else continue) else t.path;
+        if (path.len < 2 or !eq(path[0], "lints") or !eq(path[1], "rust")) continue;
+        const level = switch (path.len) {
+            2 => t.get(name),
+            3 => if (eq(path[2], name)) t.get("level") else null,
+            else => null,
+        } orelse continue;
+        return if (eq(level, "allow") or eq(level, "warn")) .allowed else .wrong;
+    }
+    return .wrong;
+}
+
 pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Table, workspace_dir: S) !m.Package {
     const ws = workspace orelse tables;
     const pkg = try packageTable(a, tables, ws);
@@ -209,12 +231,34 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     }
     p.deps = deps.items;
     p.features = features.items;
+    p.overflowing = overflowing(if (inherits(tables)) ws else tables, inherits(tables));
     p.env = try environment(a, p, pkg);
     return p;
 }
 
 pub fn parse(a: A, src: S, dir: S, workspace: ?S) !m.Package {
     return parseTables(a, try toml.parse(a, src), dir, if (workspace) |s| try toml.parse(a, s) else null, dir);
+}
+
+test "rust.package a manifest lets numbers wrap that their type cannot hold" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const package = "[package]\nname='a'\n";
+    const ws = "[workspace.lints.rust]\noverflowing_literals = 'allow'\n";
+    for ([_]struct { S, ?S, m.Overflowing }{
+        .{ "", null, .wrong },
+        .{ "", ws, .wrong },
+        .{ "[lints.rust]\noverflowing_literals = 'allow'", null, .allowed },
+        .{ "[lints.rust]\noverflowing_literals = 'deny'", null, .wrong },
+        .{ "[lints.rust]\noverflowing_literals = { level = 'warn', priority = 1 }", null, .allowed },
+        .{ "[lints.rust]\nunused = 'allow'", null, .wrong },
+        .{ "[lints.clippy]\noverflowing_literals = 'allow'", null, .wrong },
+        .{ "[lints]\nworkspace = true", ws, .allowed },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[2], (try parse(a, try std.mem.concat(a, u8, &.{ package, case[0] }), "a", case[1])).overflowing);
+    }
 }
 
 test "rust.package inherited and targeted manifest forms" {

@@ -300,6 +300,7 @@ const SIGABRT: u32 = 6;
 /// last cannot fail. Async-signal-safe; safe between `fork` and `exec`.
 /// replaces libc::abort (Linux)
 /// replaces std::process::abort (blaze_sys::posix::signal::abort on both systems)
+#[blaze::limit(io, trusted = "it only ends the process")]
 pub fn abort() -> ! {
     let abrt = SigSet::EMPTY.with(SIGABRT);
     let raise_abrt = || {

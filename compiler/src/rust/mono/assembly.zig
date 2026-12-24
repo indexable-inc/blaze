@@ -44,7 +44,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const abis = try a.alloc([]const u8, x.clobber_abis.len);
     for (x.clobber_abis, abis) |s, *to| to.* = queue.q.text(s);
 
-    const frame = maker.make(&text.o, target, .{
+    const made = maker.make(&text.o, target, .{
         .template = text.template,
         .operands = text.operands,
         .abis = abis,
@@ -53,7 +53,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .exit = if (labels) (try slot(queue, out.?, @intCast((try code.records_api.lookup(&queue.records, out.?)).fields.len - 1))).offset else null,
     }) catch |err| return refuse(queue, &text.o, err);
     const refs = try text.refs(queue, text.o.refs.items, depth);
-    const machine: ssa.Machine = .{ .code = text.o.bytes.items, .alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err), .refs = refs, .frame = frame };
+    const machine: ssa.Machine = .{ .code = text.o.bytes.items, .alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err), .refs = refs, .frame = made.frame, .text = made.text };
     try invoke(queue, r, block, machine, inputs, in, out, depth);
 }
 
@@ -336,7 +336,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     var name: ?[]const u8 = null;
     if (machine.refs.len == 0) {
-        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.register_only), &.{@intFromBool(machine.one != null)}, machine.code });
+        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.register_only), dense.one(&machine.text), &.{@intFromBool(machine.one != null)}, machine.code });
         if (queue.assembled.get(name.?)) |known| {
             if (queue.asks) |asks| try asks.add(.{ .machine = known });
             return known;
@@ -352,12 +352,17 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u3
 }
 
 pub fn register(queue: anytype, m: *const ssa.Machine, sig: ty.FnShape, depth: u32) !T {
+    return registerMade(queue, .{ .machine = m }, sig, depth);
+}
+
+/// A new job for code that no item stands for.
+pub fn registerMade(queue: anytype, made: @import("mod.zig").Job.Made, sig: ty.FnShape, depth: u32) !T {
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
     // Item 0 is the bounds check. The number of a job is unique too.
     const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.append(.{ .key = key, .depth = depth + 1, .made = try queue.ownOf(.{ .machine = m }) });
+    try queue.append(.{ .key = key, .depth = depth + 1, .made = try queue.ownOf(made) });
     return key;
 }
 

@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb549653d5dc78b58256c95bbe9766ab18dda390
+index 0000000000000000000000000000000000000000..0c531b79f0ee1585aaedbcef9612e10396d00457
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+263332dc4835e4da8263ff467b746a784ce8266eafcca6b5581fe3a506cf1b4d
++40af25e18547586f66aa816663f2a698a8888b91659e65f2b10d696f5d2858e6
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -6641,7 +6641,7 @@ index ff675d22f1dc34d56afa04937477d9631fa6b7ea..124c406722d360bfe62ab63a600d7586
  #[cfg(any(all(target_vendor = "fortanix", target_env = "sgx"), test))]
  #[cfg_attr(not(all(target_vendor = "fortanix", target_env = "sgx")), allow(dead_code))]
 diff --git a/std/src/sys/sync/mutex/futex.rs b/std/src/sys/sync/mutex/futex.rs
-index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae00680e7d1 100644
+index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..6099877471de25924bfb34ea78f78403c9d3033b 100644
 --- a/std/src/sys/sync/mutex/futex.rs
 +++ b/std/src/sys/sync/mutex/futex.rs
 @@ -22,6 +22,9 @@ impl Mutex {
@@ -6654,7 +6654,7 @@ index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae0
          self.futex.compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed).is_ok()
      }
  
-@@ -29,6 +32,10 @@ impl Mutex {
+@@ -29,12 +32,18 @@ impl Mutex {
      // Make this a diagnostic item for Miri's concurrency model checker.
      #[cfg_attr(not(test), rustc_diagnostic_item = "sys_mutex_lock")]
      pub fn lock(&self) {
@@ -6665,7 +6665,15 @@ index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae0
          if self.futex.compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed).is_err() {
              self.lock_contended();
          }
-@@ -87,6 +94,11 @@ impl Mutex {
+     }
+ 
++    // The thread waits for a word of this program's own memory. No end is set to that, so no clock is read.
+     #[cold]
++    #[blaze::limit(io, trusted = "it only waits for another thread of this program")]
+     fn lock_contended(&self) {
+         // Spin first to speed things up if the lock is released quickly.
+         let mut state = self.spin();
+@@ -87,6 +96,11 @@ impl Mutex {
      // Make this a diagnostic item for Miri's concurrency model checker.
      #[cfg_attr(not(test), rustc_diagnostic_item = "sys_mutex_unlock")]
      pub unsafe fn unlock(&self) {
@@ -6677,6 +6685,14 @@ index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae0
          if self.futex.swap(UNLOCKED, Release) == CONTENDED {
              // We only wake up one thread. When that thread locks the mutex, it
              // will mark the mutex as CONTENDED (see lock_contended above),
+@@ -97,6 +111,7 @@ impl Mutex {
+     }
+ 
+     #[cold]
++    #[blaze::limit(io, trusted = "it only wakes another thread of this program")]
+     fn wake(&self) {
+         futex_wake(&self.futex);
+     }
 diff --git a/std/src/sys/sync/once/futex.rs b/std/src/sys/sync/once/futex.rs
 index 8f17f065669a80c86fe5537061a093324e6c254b..90b8eb128ccce67e9d6720c402e3c689d4fc1647 100644
 --- a/std/src/sys/sync/once/futex.rs
@@ -7164,8 +7180,36 @@ index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..953e3d39b416223470fb0c65f68ef88d
      *STACK.get_or_init(|| {
          let mut stack = unsafe { libc::sysconf(libc::_SC_THREAD_STACK_MIN) };
          if stack < 0 {
+diff --git a/std/src/sys/thread_local/destructors/linux_like.rs b/std/src/sys/thread_local/destructors/linux_like.rs
+index 5f2e454b99e9e55042b81cbde5c6b134aeb8b517..010a35934224e911d85795430b0cd539a7feaa7c 100644
+--- a/std/src/sys/thread_local/destructors/linux_like.rs
++++ b/std/src/sys/thread_local/destructors/linux_like.rs
+@@ -12,6 +12,9 @@
+ 
+ use crate::mem::transmute;
+ 
++// It only gives the system a function to call when the thread ends. What that function does counts for whoever named it
++// here. It writes only the reason for which it ends the process.
++#[blaze::limit(io, trusted = "it only notes what to run when the thread ends, or ends the process")]
+ pub unsafe fn register(t: *mut u8, dtor: unsafe extern "C" fn(*mut u8)) {
+     /// This is necessary because the __cxa_thread_atexit_impl implementation
+     /// std links to by default may be a C or C++ implementation that was not
+diff --git a/std/src/sys/thread_local/destructors/list.rs b/std/src/sys/thread_local/destructors/list.rs
+index dc767639797fb4999cbe122717404a837c9a3915..ddd5b2e7ca2b5fa8dec244b22549828b597bd428 100644
+--- a/std/src/sys/thread_local/destructors/list.rs
++++ b/std/src/sys/thread_local/destructors/list.rs
+@@ -6,6 +6,9 @@ use crate::sys::thread_local::guard;
+ static DTORS: RefCell<Vec<(*mut u8, unsafe extern "C" fn(*mut u8)), System>> =
+     RefCell::new(Vec::new_in(System));
+ 
++// It only gives the system a function to call when the thread ends. What that function does counts for whoever named it
++// here. It writes only the reason for which it ends the process.
++#[blaze::limit(io, trusted = "it only notes what to run when the thread ends, or ends the process")]
+ pub unsafe fn register(t: *mut u8, dtor: unsafe extern "C" fn(*mut u8)) {
+     let Ok(mut dtors) = DTORS.try_borrow_mut() else {
+         rtabort!("the System allocator may not use TLS with destructors")
 diff --git a/std/src/sys/thread_local/mod.rs b/std/src/sys/thread_local/mod.rs
-index 5d3c23ce046786df18eb89c4c404fa9909311ce3..0bea5a9c4ba066d6a4226befb40d66acec0f75a8 100644
+index 5d3c23ce046786df18eb89c4c404fa9909311ce3..5b555400e75e8d0e045738074de4b00bfa5b5393 100644
 --- a/std/src/sys/thread_local/mod.rs
 +++ b/std/src/sys/thread_local/mod.rs
 @@ -68,6 +68,7 @@ cfg_select! {
@@ -7184,6 +7228,15 @@ index 5d3c23ce046786df18eb89c4c404fa9909311ce3..0bea5a9c4ba066d6a4226befb40d66ac
  pub(crate) mod guard {
      cfg_select! {
          all(target_thread_local, target_vendor = "apple") => {
+@@ -227,6 +229,8 @@ fn abort_on_dtor_unwind(f: impl FnOnce()) {
+     struct DtorUnwindGuard;
+     impl Drop for DtorUnwindGuard {
+         #[inline]
++        // This runs only when a destructor unwinds, and does not return.
++        #[blaze::limit(io, trusted = "it writes why it ends the process, and ends it")]
+         fn drop(&mut self) {
+             // This is not terribly descriptive, but it doesn't need to be as we'll
+             // already have printed a panic message at this point.
 diff --git a/std/src/sys/time/unix.rs b/std/src/sys/time/unix.rs
 index d84256df0cd53a723d85512b25b7aff64b01e811..a0fd0ce3a7ae0b8ae4dfd8bd28f55d4b86841500 100644
 --- a/std/src/sys/time/unix.rs
@@ -7663,10 +7716,10 @@ index 0000000000000000000000000000000000000000..c70af66835f5eb053a624284d37df427
 +}
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4bd706cff19186420e61c238f438eeeef0781ad9
+index 0000000000000000000000000000000000000000..e451235a62c587d81e78d35bfe1aacbf5d640ccf
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,650 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -7711,6 +7764,11 @@ index 0000000000000000000000000000000000000000..4bd706cff19186420e61c238f438eeee
 +}
 +
 +// The scheduler itself uses native std locks and real time.
++// Every hook of a lock, a channel or a thread goes through here, and it does no io for the one that is hooked. What is done
++// here is the work of the harness: it chooses which thread runs, from the seed, in time that it counts itself. It reads a
++// clock, writes a note or ends the process only to throw an attempt away or to report that nobody can go on, and then it
++// does not return. The same holds of `step`. Outside a test no schedule is active.
++#[blaze::limit(io, trusted = "it only chooses which thread of a test runs")]
 +fn with<T>(f: impl FnOnce(&Schedule, MutexGuard<'_, State>, usize) -> T) -> Option<T> {
 +    if !active() {
 +        return None;
@@ -8027,6 +8085,7 @@ index 0000000000000000000000000000000000000000..4bd706cff19186420e61c238f438eeee
 +    }
 +}
 +
++#[blaze::limit(io, trusted = "it only chooses which thread of a test runs")]
 +fn step(change: impl FnOnce(&mut State) -> Wait, timeout: Option<Duration>) -> Option<bool> {
 +    with(|s, mut state, me| {
 +        let wait = change(&mut state);

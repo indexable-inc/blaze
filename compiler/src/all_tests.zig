@@ -145,6 +145,7 @@ comptime {
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
+    _ = @import("project/sonames.zig");
     _ = @import("project/test_folders.zig");
     _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
@@ -217,6 +218,7 @@ comptime {
     _ = @import("rust/host/linux_acts.zig");
     _ = @import("rust/host/linux_answers.zig");
     _ = @import("rust/host/linux_tree.zig");
+    _ = @import("rust/host/linux_worker.zig");
     _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");
     _ = @import("rust/host/modules.zig");
@@ -409,6 +411,7 @@ comptime {
     _ = @import("rust/tests/solve.zig");
     _ = @import("rust/tests/splice.zig");
     _ = @import("rust/tests/syntax/printer.zig");
+    _ = @import("rust/tests/tail.zig");
     _ = @import("rust/tests/types/lifetimes.zig");
     _ = @import("rust/tests/types/outlives.zig");
     _ = @import("rust/tests/types/solve_builtin.zig");

@@ -527,9 +527,10 @@ pub fn Context(comptime Q: type) type {
                     return err;
                 };
                 if (known) |k| k.value_ptr.* = v.*;
-                if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
+                if (column == 0 and c.b.exprs[i] == .lit)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            try @import("integers.zig").checkRanges(c);
             try @import("passing.zig").checkKeeps(c);
             for (c.aliased.items) |*x| {
                 const said = try c.table.resolve(x.ty);
@@ -1432,7 +1433,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     for (c.b.list(x.fields), x.fields.start..) |f, label| {
         const index = try fieldIndex(c, variant.def, fs, f.name) orelse
             return fieldFault(c, e, .not_a_struct_field, result, d, f.name, try correction(c, fs, c.b.list(x.fields), f.name));
-        if (seen[index]) return fieldFault(c, f.value, .duplicate_field, result, d, f.name, .empty);
+        if (seen[index]) return fieldFault(c, e, .duplicate_field, result, d, f.name, .empty);
         seen[index] = true;
         try fieldValue(c, f.value, try fieldType(c, fs[index], args), d, f.name);
         c.label_indices[label] = index;

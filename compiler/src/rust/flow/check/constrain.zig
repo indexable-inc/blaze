@@ -1538,7 +1538,10 @@ pub fn Constraints(comptime Q: type) type {
             }
             if (s.q.kind(tr) == .trait_alias) return s.demand(tr, args, depth + 1);
             if ((try s.q.trait(tr)).flags.auto) {
-                if (!try s.auto().holds(tr, s.ts.items(erased)[0].term(), 0)) try s.conducted(tr, args, depth);
+                const proved = try s.auto().holds(tr, s.ts.items(erased)[0].term(), 0);
+                // What a trait declares of its item can prove this without an impl, but the solver may have
+                // gone through one, and what that impl asks is owed.
+                if (!proved or s.thorough) try s.conducted(tr, args, depth, proved);
                 return;
             }
             if (lang) |item| switch (item) {
@@ -1634,9 +1637,13 @@ pub fn Constraints(comptime Q: type) type {
         }
         /// An auto trait that rests on which lifetimes the type has: an impl whose header says that
         /// two of them are one, say. Every proof below that needs no lifetime ends at its own type.
-        fn conducted(s: *S, tr: Def, args: T, depth: usize) anyerror!void {
+        /// `proved`: only what the impls on the way ask is wanted.
+        fn conducted(s: *S, tr: Def, args: T, depth: usize, proved: bool) anyerror!void {
             const self = s.ts.items(args)[0].term();
-            if (s.ts.tag(self) == .alias) return s.lose(&.{args});
+            if (s.ts.tag(self) == .alias) {
+                if (!proved) try s.lose(&.{args});
+                return;
+            }
             if (try s.select(tr, args, depth) != null) return;
             switch (s.ts.get(self)) {
                 .adt => |v| {
@@ -1648,6 +1655,7 @@ pub fn Constraints(comptime Q: type) type {
                 .coroutine => |v| {
                     const captures = try s.captured(self);
                     try s.each(tr, captures, depth);
+                    if (proved) return;
                     const proof = s.auto();
                     // The locals that it keeps have lifetimes that nobody outside knows.
                     for (s.ts.items(try fold.subst(s.ts, try s.q.held(v.def), v.args))[s.ts.items(captures).len..]) |arg| {
@@ -1658,7 +1666,7 @@ pub fn Constraints(comptime Q: type) type {
                 .tuple => |v| try s.each(tr, v.elems, depth),
                 inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), depth),
                 inline .pattern, .ref, .ptr => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
-                else => try s.lose(&.{args}),
+                else => if (!proved) try s.lose(&.{args}),
             }
         }
         fn each(s: *S, tr: Def, list: T, depth: usize) !void {

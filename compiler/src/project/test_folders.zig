@@ -25,7 +25,9 @@ const foundation = "CFFIXED_USER_HOME";
 /// Windows' own names stay: a container needs LOCALAPPDATA, and gives a program its own.
 pub fn prepare(a: A, io: Io, env: *std.process.Environ.Map, temp: S) !void {
     const temps = @import("confined.zig").temps;
-    for (temps) |name| try env.put(name, try make(a, io, temp, "tmp"));
+    // Windows has two names for the one folder.
+    const own = try make(a, io, temp, "tmp");
+    for (temps) |name| try env.put(name, own);
     for (folders) |f| try env.put(f[0], try make(a, io, temp, f[1]));
     if (builtin.os.tag == .macos) try env.put(foundation, env.get("HOME").?);
 }
@@ -68,6 +70,24 @@ pub const Target = struct {
         t.parent.close(io);
     }
 };
+
+test "a test program has one empty folder for each purpose, whatever the variables are called" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var env: std.process.Environ.Map = .init(a);
+    try prepare(a, t.io, &env, root);
+    for (@import("confined.zig").temps) |name| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, "tmp" }), env.get(name).?);
+    for (folders) |f| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, f[1] }), env.get(f[0]).?);
+    var made: usize = 0;
+    var it = tmp.dir.iterate();
+    while (try it.next(t.io)) |_| made += 1;
+    try t.expectEqual(folders.len + 1, made);
+}
 
 test "the folder of a test's CARGO_TARGET_TMPDIR is emptied, and nothing that a link leads to" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

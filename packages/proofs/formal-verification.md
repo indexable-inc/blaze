@@ -14,9 +14,10 @@ recovery, which need more than first-order arithmetic.
 
 ## The optimizer's rewrites
 
-[`rules.zig`](/compiler/src/ir/opt/rules.zig) for words and [`vector_rules.zig`](/compiler/src/ir/opt/vector_rules.zig)
-for the lanes of vectors are the only places where a rewrite is written. Lean reads their lines and proves each one
-for all values at 8, 16, 32 and 64 bits. The compiler applies those of words at 64.
+[`words.rules`](/compiler/src/learned/words.rules) and, for the lanes of vectors,
+[`vectors.rules`](/compiler/src/learned/vectors.rules) are the only places where a rewrite is written. The compiler
+makes its matcher of their lines while it is compiled. Lean reads the same lines and proves each one for all values at
+8, 16, 32 and 64 bits. The compiler applies those of words at 64.
 
 ```sh
 (cd packages/proofs && lake build BlazeIr)
@@ -32,9 +33,9 @@ the same. `udiv`, `sdiv` and `urem` are partial (a zero divisor, and the least n
 in a field of half a word, or a shift of vectors by a number that is 0 or the width. All else is total, and there
 the refinement is equality.
 
-- **Proved**: every line under its guard, the guard as the compiler tests it. The operations whose operands the
+- **Proved**: every line under its condition, as the compiler tests it. The operations whose operands the
   matcher swaps are commutative, and those whose results count as 0 or 1 give nothing else. What `mask` in
-  `vector_rules.zig` takes for a mask is one. The wrong rules that the tests beside the tables plant are refuted.
+  `vector_rules.zig` takes for a mask is one. The lines that are marked `wrong` are refuted.
 - **Tested**: that [Meaning.lean](BlazeIr/Meaning.lean) means what `meaning.zig` and the two tables compute. Both run on
   some 8 million values: every pair of bytes for each operation, and chosen words at the other widths. The run also
   compares the rules as each side read them, and has to find every planted mistake.

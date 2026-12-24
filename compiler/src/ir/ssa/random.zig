@@ -3,7 +3,8 @@
 //! A program has branches in branches, loops that end, exits from the middle, checked accesses to an array of its
 //! caller and to one of its own, and calls. Its constants and conditions repeat, so that many branches are decided
 //! by earlier ones and many checks can be proved. State machines jump into and between the arms of their loop, and
-//! an address is read again after a write that may or may not reach it.
+//! an address is read again after a write that may or may not reach it. Every fourth program also asks whether a word is
+//! one of several constants. The others are what they were before that.
 //!
 //! Every function also gets a shared borrow of the first words of an object, and a pointer to what lies behind them.
 //! No function writes to the borrowed words, and each reads and writes behind them, also by way of the borrow. The
@@ -43,7 +44,7 @@ pub fn program(a: Allocator, seed: u64) !ssa.Module {
     for (0..functions) |id| {
         var b = try ssa.SsaBuilder.init(a, "random", &params, .u64);
         defer b.deinit();
-        var g: Generator = .{ .b = &b, .r = random.random(), .callees = @intCast(id) };
+        var g: Generator = .{ .b = &b, .r = random.random(), .callees = @intCast(id), .sets = seed % 4 == 3 };
         try g.function();
         var f = try b.finish();
         errdefer f.deinit(a);
@@ -231,6 +232,7 @@ const Generator = struct {
     borrowed: Id = undefined,
     behind: Id = undefined,
     alone: bool = false,
+    sets: bool,
     block: ssa.BlockId = 0,
     open: [5]Open = undefined,
     depth: u8 = 0,
@@ -360,6 +362,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
+        if (g.sets and g.below(8) == 0) return g.member();
         switch (g.below(52)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
@@ -742,6 +745,49 @@ const Generator = struct {
         g.enter(both);
         const got = try b.readVar(answer, g.block);
         if (g.below(3) != 0) try g.write(try b.select(.u64, try b.cmp(.cmp_eq, got, zero), try b.constU64(7), got));
+    }
+
+    /// Whether a word is one of several constants, each asked in a block of its own. What the last of these blocks made
+    /// is read where no member was found: in a block of its own, or in a phi right behind the question.
+    fn member(g: *Generator) !void {
+        const b = g.b;
+        const x = if (g.below(3) == 0) try g.read(g.operand()) else try b.bitAnd(try g.read(g.operand()), try b.constU64(15));
+        const base = ([_]u64{ 0, 0, 1, 1 << 31, 0 -% @as(u64, 30) })[g.below(5)];
+        const found = try b.createBlock();
+        const both = try b.createBlock();
+        const answer: u32 = @intCast(g.below(variables));
+        const count = 2 + g.below(4);
+        const direct = g.below(2) == 0;
+        var asked: Id = undefined;
+        var is: Id = undefined;
+        var says: Id = x;
+        for (0..count) |k| {
+            const last = k + 1 == count;
+            const next = if (last and direct) both else try b.createBlock();
+            // Zero comes first, so the blocks behind it know that the word is not zero.
+            const value = base +% if (k == 0) 0 else 1 + g.below(24);
+            asked = try b.constU64(value);
+            const not = g.below(4) == 0;
+            is = try b.cmp(if (not) .cmp_ne else .cmp_eq, x, asked);
+            if (last) try b.writeVar(answer, g.block, switch (g.below(4)) {
+                0 => asked,
+                1 => is,
+                2 => says,
+                else => try g.read(g.operand()),
+            });
+            if (not) try b.branch(is, next, found) else try b.branch(is, found, next);
+            if (next == both) break;
+            g.enter(next);
+            if (base == 0 and !last) says = try b.know(x, .{ .nonzero = true });
+        }
+        if (!direct) {
+            try b.writeVar(answer, g.block, try b.add(try b.mul(try g.read(g.operand()), asked), try b.add(is, says)));
+            try b.jump(both);
+        }
+        g.enter(found);
+        try b.writeVar(answer, g.block, try g.read(g.operand()));
+        try b.jump(both);
+        g.enter(both);
     }
 
     /// A loop around a chain of tests of one word. Arms know the next state, or not, and some jump right to it.

@@ -180,10 +180,7 @@ const Bodies = struct {
         h.final(&key);
         if (!asked) return .{ .place = .{ .name = name, .key = key } };
         const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/checked-bodies-1/{x:0>3}", .{ at.home, std.mem.readInt(u16, name[0..2], .little) % slots });
-        const bytes: []align(16) const u8 = Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(1 << 30), .@"16", null) catch |err| switch (err) {
-            error.FileNotFound => &.{},
-            else => return err,
-        };
+        const bytes: []align(16) const u8 = try publication.read(io, Io.Dir.cwd(), path, a, .@"16") orelse &.{};
         return .{ .path = path, .place = .{ .name = name, .key = key }, .past = .{ .key = key, .bytes = bytes } };
     }
 
