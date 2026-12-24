@@ -232,13 +232,13 @@ pub const rows = [_]Row{
     json("canada STRUCT", "struct", "canada.json", 60),
     json("canada STRUCT and back", "struct-rt", "canada.json", 40),
     json("citm_catalog DOM", "dom", "citm_catalog.json", 60),
-    json("citm_catalog DOM and back", "dom-rt", "citm_catalog.json", 40),
-    json("citm_catalog STRUCT", "struct", "citm_catalog.json", 60),
-    json("citm_catalog STRUCT and back", "struct-rt", "citm_catalog.json", 40),
-    json("twitter DOM", "dom", "twitter.json", 60),
-    json("twitter DOM and back", "dom-rt", "twitter.json", 40),
-    json("twitter STRUCT", "struct", "twitter.json", 60),
-    json("twitter STRUCT and back", "struct-rt", "twitter.json", 40),
+    json("citm_catalog DOM and back", "dom-rt", "citm_catalog.json", 80),
+    json("citm_catalog STRUCT", "struct", "citm_catalog.json", 180),
+    json("citm_catalog STRUCT and back", "struct-rt", "citm_catalog.json", 120),
+    json("twitter DOM", "dom", "twitter.json", 180),
+    json("twitter DOM and back", "dom-rt", "twitter.json", 160),
+    json("twitter STRUCT", "struct", "twitter.json", 240),
+    json("twitter STRUCT and back", "struct-rt", "twitter.json", 160),
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
     ++ missing("compress", &.{"brotli.decode.text"}, "we have no brotli package") //
