@@ -519,7 +519,10 @@ const Lower = struct {
     fn allocate(c: *Lower, comptime Arch: type) !void {
         const ra = @import("regalloc.zig").For(Arch);
         const allocation = try c.tmp.create(ra.Allocation);
-        allocation.* = try ra.allocate(c.tmp, c.f, if (c.strict) .sfi_x86_64_v1_strict else .native, &.{});
+        const kind: CodegenMode = if (c.strict) .sfi_x86_64_v1_strict else .native;
+        const split = try @import("splits.zig").For(ra).run(c.tmp, c.f, kind, &.{});
+        if (split.map.len != 0) try c.follow(split.plan.func, split.map);
+        allocation.* = try ra.settle(c.tmp, split.plan, kind);
         // Home space precedes outgoing stack arguments. A SysV call or a syscall may change
         // registers that a Win64 function keeps for its caller.
         var home: u32 = 0;
@@ -570,6 +573,25 @@ const Lower = struct {
         c.loc = allocation.locs;
         c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
         c.frame = @intCast(frame);
+    }
+    /// Goes on with `f`, where instruction `i` of the old function is `map[i]`.
+    fn follow(c: *Lower, f: *const ssa.Function, map: []const u32) !void {
+        if (c.register_save) |i| c.register_save = map[i];
+        c.f = f;
+        if (c.counts.len == 0) return;
+        const counts = try c.tmp.alloc(Scan, f.insts.len);
+        @memset(counts, .ordinary);
+        for (c.counts, map) |scan, to| {
+            counts[to] = scan;
+            // The copy that stands there reads the same word.
+            const src = f.insts.items(.lhs)[to];
+            switch (counts[to]) {
+                .count => |*x| x.src = src,
+                .swap => |*x| x.src = src,
+                .ordinary, .dead => {},
+            }
+        }
+        c.counts = counts;
     }
     fn saved(c: *const Lower, j: usize) i32 {
         return c.save_base + @as(i32, @intCast(j * 8));
@@ -655,8 +677,10 @@ const Lower = struct {
     }
 
     fn run(c: *Lower, trace: ?*@import("../ir/explain.zig").Trace) !void {
-        const machine: mir.MFunc = if (c.strict) .{} else try selectScalar(c.tmp, c.f);
+        const whole = c.f;
         try c.plan();
+        if (trace) |t| if (t.enabled and c.f != whole) try t.lower(c.f);
+        const machine: mir.MFunc = if (c.strict) .{} else try selectScalar(c.tmp, c.f);
         try BitCount.prune(c.tmp, c.f, c.counts, c.use_count);
         const b = c.b;
         const a = c.a;
@@ -724,6 +748,11 @@ const Lower = struct {
                     }
                     fused = try floats.compare(c, x);
                     if (fused != null) continue;
+                }
+                // From a slot into its register, and not by way of rax. A copy of 16 bits may have to cut.
+                if (x.op == .copy and x.ty != .u16) {
+                    if (c.loc[i].tag != .none) try c.emitMove(c.loc[i], c.loc[x.lhs]);
+                    continue;
                 }
                 const selected = if (c.strict) arithmetic(c.f, @intCast(i)) orelse mir.Inst{ .op = .expand } else machine.get(@intCast(i));
                 if (selected.op == .fp) {

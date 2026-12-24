@@ -14,7 +14,7 @@ pub fn lit(p: Pattern, v: u32, k: u64) bool {
 pub fn with(p: Pattern, v: u32, tag: ssa.Op, k: u64) ?u32 {
     if (p.ops[v] != tag) return null;
     if (p.lit(p.r[v], k)) return p.l[v];
-    if (tag != .lsr and tag != .sub and p.lit(p.l[v], k)) return p.r[v];
+    if (tag.isCommutative() and p.lit(p.l[v], k)) return p.r[v];
     return null;
 }
 pub fn narrow(p: Pattern, comptime Word: type, v: u32) ?u32 {

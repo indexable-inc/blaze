@@ -284,10 +284,11 @@ const Reach = struct {
         return if (r.constants.holds(s.rodata_offset)) |i| r.constants.there[i] else true;
     }
 
-    fn pointerStays(r: *const Reach, p: ssa.DataPointer) bool {
+    /// `old` is where the thread-locals lay when `p` was made.
+    fn pointerStays(r: *const Reach, old: ssa.Threads, p: ssa.DataPointer) bool {
         if (r.globals.holds(p.at)) |i| return r.globals.there[i];
-        if (!threaded(r.m.threads, p.at)) return true;
-        return r.threads[local(r.m.threads, p.at).?];
+        if (!threaded(old, p.at)) return true;
+        return r.threads[local(old, p.at).?];
     }
 
     /// The thread-local whose first bytes hold `at`.
@@ -306,7 +307,7 @@ const Reach = struct {
         for (m.vtable_entries.items) |s| if (r.slotStays(s)) slots.appendAssumeCapacity(s);
         m.vtable_entries = slots;
         var pointers: std.ArrayListUnmanaged(ssa.DataPointer) = try .initCapacity(a, m.data_pointers.items.len);
-        for (m.data_pointers.items) |p| if (r.pointerStays(p)) pointers.appendAssumeCapacity(p);
+        for (m.data_pointers.items) |p| if (r.pointerStays(m.threads, p)) pointers.appendAssumeCapacity(p);
         m.data_pointers = pointers;
     }
 
@@ -384,7 +385,7 @@ const Reach = struct {
         // Only the optimizer asks what is fixed, and it is done.
         m.fixed = .empty;
         m.data_pointers = .empty;
-        for (old.data_pointers.items) |p| if (r.pointerStays(p)) {
+        for (old.data_pointers.items) |p| if (r.pointerStays(old.threads, p)) {
             var to = p;
             to.at = if (threaded(old.threads, p.at)) at: {
                 const number = local(old.threads, p.at).?;
@@ -583,6 +584,27 @@ test "reach: a thread-local that only C names stays with its number and its firs
     try testing.expectEqual(1, m.data_pointers.items.len);
     try testing.expectEqual(2, m.data_pointers.items[0].target.function);
     try testing.expect(!m.functions.items[2].absent() and m.functions.items[3].absent());
+}
+
+test "reach: a thread-local keeps its addresses when the globals in front of it go" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u32{ 8, 64 }) |len| {
+        var m: Module = .{};
+        _ = try testPiece(a, &m, true, try a.dupe(u8, @as([64]u8, @splat(1))[0..len]), 8);
+        const zeros: [8]u8 = @splat(0);
+        try m.placeThreads(a, &.{ .{ .bytes = &zeros, .alignment = 8, .linked = true }, .{ .bytes = &zeros, .alignment = 8, .linked = true } });
+        for ([_]u32{ 1, 2 }, m.threads.offsets) |id, offset| try m.addDataPointer(a, .{ .at = m.threads.at + offset, .target = .{ .function = id } });
+        try testFunction(a, &m, 0, &.{.{ .thread = 0 }});
+        for (1..3) |i| try testFunction(a, &m, @intCast(i), &.{});
+        m.entries = &.{0};
+        try run(a, &m, .all);
+        try testing.expectEqual(1, m.threads.offsets.len);
+        try testing.expectEqual(1, m.data_pointers.items.len);
+        try testing.expectEqual(1, m.data_pointers.items[0].target.function);
+        try testing.expectEqual(m.threads.at, m.data_pointers.items[0].at);
+    }
 }
 
 test "reach: used data, C and named sections keep every place" {

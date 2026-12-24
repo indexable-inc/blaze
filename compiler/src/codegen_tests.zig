@@ -31,6 +31,7 @@ comptime {
     _ = @import("codegen/regalloc_check_test.zig");
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/rotations.zig");
+    _ = @import("codegen/splits.zig");
     _ = @import("codegen/tests/execution.zig");
     _ = @import("codegen/tests/fields.zig");
     _ = @import("codegen/tests/instructions.zig");

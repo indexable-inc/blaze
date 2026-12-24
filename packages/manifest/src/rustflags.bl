@@ -144,7 +144,7 @@ impl<'a> RustflagsConfig<'a> {
             if let Some(flags) = root.get("build").and_then(|build| build.get("rustflags")) {
                 let mut value = value_of(file, "build.rustflags", flags, alloc)?;
                 match &mut self.build {
-                    None => self.build = Some(LinearGuard::dismiss(value)),
+                    None => replace_linear(&mut self.build, Some(LinearGuard::dismiss(value))).drop_with(alloc),
                     Some(old) => merge_into(old, &mut value, "build.rustflags", alloc)?,
                 }
             }
