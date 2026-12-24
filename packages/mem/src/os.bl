@@ -265,12 +265,12 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
 
 /// A refused reservation, named: on Linux a writable one is charged to the commit limit at once
 /// when the system ignores `MAP_NORESERVE` (`vm.overcommit_memory = 2`), which a reservation of
-/// tens of GiB passes.
-// to remove: callers pass HostMemory (allocator move): this reads the overcommit mode here.
+/// tens of GiB passes. The error does not say the mode: to ask for memory opens no file, and
+/// only [`refused_reservation_in`] is told it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
 fn refused_reservation(bytes: usize, prot: Prot, code: SysCode) -> OsError {
-    refused_reservation_in(bytes, prot, code, overcommit_here())
+    refused_reservation_in(bytes, prot, code, crate::host::Overcommit::Unread)
 }
 
 /// As [`refused_reservation`], worded with the host's `overcommit` mode given (a
@@ -547,6 +547,7 @@ pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> OsResult<Reserv
 ///
 /// The range is inside one live reservation of [`reserve`]; changing its policy touches no data.
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it tells the kernel in which memory to make pages that have no file")]
 pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> OsResult<()> {
     /// The nodes a mask names: 1024.
     const MASK_WORDS: usize = 16;
@@ -727,6 +728,7 @@ pub(crate) fn reserved_pool_in(_pages: Option<u64>) -> OsResult<()> {
 /// The range is 2 MiB-aligned at both ends, inside one live reservation of [`reserve`], not
 /// committed, and reached by nothing until `publish` runs. The caller serializes commits.
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it makes the pages by mmap_anonymous and only moves them, so no file is behind them")]
 pub(crate) unsafe fn commit_reserved(
     ptr: NonNull<u8>,
     bytes: usize,
@@ -801,6 +803,7 @@ pub(crate) unsafe fn commit_reserved(
 ///
 /// The range is 2 MiB-aligned, committed, and inside one live reservation of [`reserve`].
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it tells the kernel to make one large page of pages that have no file")]
 pub(crate) unsafe fn collapse(ptr: NonNull<u8>, bytes: usize) {
     // SAFETY: the caller says the range is committed memory of ours; collapsing copies its
     // pages into one, keeping every byte, while other threads may read and write it.
