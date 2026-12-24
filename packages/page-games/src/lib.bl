@@ -145,13 +145,20 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
     let high = wide / ratio;
     // A different viewport can change the simulation, including where enemies spawn.
     if s.prepared > 0 && s.aspect != ratio { *s = Turn::default(); }
-    let remaining = if demo && !s.ready { warm - s.prepared } else { 1 };
+    // A gallery paint runs at 15 Hz. Integrate in short steps at display speed
+    // and only serialize the last frame. A longer absence pauses the preview.
+    let warming = demo && !s.ready;
+    let elapsed = (t-s.last).max(0.0);
+    let ticks = if demo && s.ready && s.over <= 1.4 && elapsed > 0.034 && elapsed <= 0.101 {
+        (elapsed*60.0+0.5) as usize
+    } else { 1 };
+    let remaining = if warming { warm - s.prepared } else { ticks };
     let steps = if painting { remaining } else { batch.min(remaining-1) };
     let restart = s.over > 0.8 && s.hit;
     let mut first = if s.prepared > 0 { s.over > 0.0 }
         else { !s.ready || (demo && s.over > 1.4) || restart };
     if restart { s.hit = false; s.up = false; s.held = false; s.keys = 0; s.moved = false; }
-    let dt = if first || !s.ready { 0.016 } else { (t - s.last).clamp(0.0, 0.034) };
+    let dt = if first || !s.ready { 0.016 } else { (elapsed/ticks as f64).min(0.034) };
     if painting {
         s.last = t;
         write!(sink, r#"<rect width="1000" height="1000" fill="{}"/><g font-family="'Blaze Mono',monospace" transform="translate(500 500) scale({:.4} {:.4})">"#, back(id), 1000.0/wide, 1000.0/high)?;
@@ -186,7 +193,7 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
             s.record = s.points > s.best;
             s.best = s.best.max(s.points);
         }
-        first = s.over > 0.0;
+        first = warming && s.over > 0.0;
     }
     if painting {
         s.prepared = 0;

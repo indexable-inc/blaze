@@ -1,46 +1,60 @@
 //! A hook constrains the distance and removes only outward velocity.
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+type Hook(x: f64, y: f64, jewels: u8, height: f64)
+
+impl Hook {
+    fn jewel(self, k: usize) -> (f64,f64) {
+        let offset = math::sin(k as f64/3.0*TAU*0.5)*1.2;
+        (self.x+2.5+k as f64*0.9, self.height+offset)
+    }
+}
+
 #[derive(Default)]
 type Rope(
     x: f64, y: f64, vx: f64, vy: f64, cam: f64, far: f64,
     hook: i32, rope: f64, wait: f64, got: u32, trail: [[(f64,f64); 17];2], length: usize,
-    eaten: [u8; 32], turn: usize, seed: u64,
+    hooks: [Hook;18], end: f64, next: usize, turn: usize, begun: bool, shake: f64,
 )
 
 impl Rope {
-    fn post(self, i: i32) -> (f64,f64) {
-        let salt = self.seed.wrapping_add(i as u64);
-        (i as f64*7.0+2.5+random(salt)*1.5, -3.2-random(salt^359)*3.2)
-    }
-
-    fn jewel(self, i: i32, k: usize) -> (f64,f64) {
-        let (x,_) = self.post(i);
-        let h = random((i as u64).wrapping_add(self.seed)^871)*5.0-1.0;
-        (x+2.5+k as f64*0.9,h+if k == 1 || k == 2 { 1.04 } else { 0.0 })
+    // A hook can have gems up to 5.2 units to its right. At minimum spacing
+    // 18 slots cover the whole retained interval, from cam-24 to cam+60.
+    fn more(mut self, mut s: Turn) {
+        while self.end < self.cam+60.0 {
+            self.end += 5.5+3.0*s.random();
+            let y = -6.4+3.2*s.random();
+            let jewels = s.random() < 0.7;
+            let height = if jewels { 5.0*s.random()-1.0 } else { 0.0 };
+            self.hooks[self.next%18] = Hook(x:self.end,y:y,jewels:if jewels { 15 } else { 0 },height:height);
+            self.next = (self.next+1)%18;
+        }
     }
 
     fn best(self) -> i32 {
         let mut chosen = -1;
         let mut cost = 60.0;
-        let start = (self.x/7.0) as i32;
-        for i in (start-2).max(0)..start+3 {
-            let (x,y) = self.post(i);
-            let dx = x-self.x;
+        for (i,h) in self.hooks.iter().enumerate() {
+            if h.x <= 0.0 || h.x <= self.cam-24.0 { continue; }
+            let dx = h.x-self.x;
             let value = (dx-4.0).abs() + if dx < -0.5 { 9.0 } else { 0.0 };
-            if norm(dx,y-self.y) < 13.0 && value < cost { chosen = i; cost = value; }
+            if norm(dx,h.y-self.y) <= 13.0 && value < cost { chosen = i as i32; cost = value; }
         }
         chosen
     }
 
     fn move_by(mut self, h: f64) {
         self.vy += 17.0*h;
+        if self.hook >= 0 {
+            self.rope = (self.rope-h*1.1).max(3.0);
+            if self.y > 4.0 { self.rope -= h*5.0; }
+        }
         self.x += self.vx*h;
         self.y += self.vy*h;
         if self.hook < 0 { return; }
-        self.rope = (self.rope-h*1.1).max(3.0);
-        if self.y > 4.0 { self.rope -= h*5.0; }
-        let (x,y) = self.post(self.hook);
+        let post = self.hooks[self.hook as usize%18];
+        let (x,y) = (post.x,post.y);
         let dx = self.x-x;
         let dy = self.y-y;
         let d = norm(dx,dy);
@@ -59,17 +73,23 @@ impl Rope {
 
     fn advance(mut self, mut s: Turn, f: Frame) {
         self.wait -= f.dt;
-        let mut held = s.down() || self.far < 1.0;
+        let mut held = s.down();
+        if !f.demo && self.far < 1.0 && !self.begun {
+            if s.hit { self.begun = true; }
+            held = true;
+        }
         if f.demo {
             held = if self.hook < 0 { self.vy > -0.5 || self.y > 2.0 } else {
-                let reach = self.x-self.post(self.hook).0;
+                let reach = self.x-self.hooks[self.hook as usize%18].x;
                 reach <= self.rope*0.8 && (self.vy >= -2.2 || reach <= self.rope*0.42)
             };
         }
         if held && self.hook < 0 && self.wait < 0.0 {
             self.hook = self.best();
-            let (x,y) = self.post(self.hook);
-            self.rope = norm(self.x-x,self.y-y);
+            if self.hook >= 0 {
+                let post = self.hooks[self.hook as usize%18];
+                self.rope = norm(self.x-post.x,self.y-post.y);
+            }
         }
         if !held && self.hook >= 0 {
             self.hook = -1;
@@ -82,63 +102,68 @@ impl Rope {
         self.trail[self.turn/17%2][self.turn%17] = (self.x,self.y);
         self.turn = (self.turn+1)%34;
         self.length = (self.length+1).min(34);
-        self.cam += (self.x + 5.0 + self.vx*0.1 - self.cam)*(1.0-math::exp(-f.dt*6.0));
-        let start = (self.x/7.0) as i32;
-        self.eaten[(start.max(0) as usize+16)%32] = 0;
-        for i in (start-2).max(0)..start+2 {
+        for h in &mut self.hooks {
             for k in 0..4 {
-                if random(self.seed.wrapping_add(i as u64)^137) >= 0.7 { continue; }
-                let (x,y) = self.jewel(i,k);
-                let mask = &mut self.eaten[i as usize % 32];
-                if *mask & (1<<k) == 0 && norm(self.x-x,self.y-y) < 1.1 {
-                    *mask |= 1<<k;
+                if h.jewels & (1<<k) == 0 { continue; }
+                let (x,y) = h.jewel(k);
+                if x <= self.cam-24.0 { h.jewels &= !(1<<k); }
+                else if norm(self.x-x,self.y-y) <= 1.1 {
+                    h.jewels &= !(1<<k);
                     self.got += 1;
                 }
             }
         }
+        self.cam += (self.x+5.0+self.vx*0.1-self.cam)*physics::response(6.0,f.dt);
+        self.more(mut s);
         self.far = self.far.max(self.x);
         s.points = self.far as u32 + self.got*5;
-        if self.y > 8.6 { s.over = 0.001; }
+        if self.y > 8.6 { s.over = 0.001; self.shake = 1.0; }
     }
 
     fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         if f.first {
             self = Self::default();
-            self.seed = s.seed;
+            self.end = -4.0;
+            self.more(mut s);
             self.hook = 1;
             self.vx = 9.0;
             self.vy = -3.0;
-            let (x,y) = self.post(self.hook);
-            self.rope = norm(x,y);
+            self.rope = norm(self.hooks[1].x,self.hooks[1].y);
         }
-        if s.over == 0.0 { self.advance(mut s,f); }
+        if s.over == 0.0 { self.advance(mut s,f); } else { self.shake *= 0.9; }
         if f.skip { return Ok(()); }
         let left = self.cam-f.w*0.5;
-        let shake = math::sin(s.over*90.0)*0.3*math::exp(-s.over*9.0);
+        let start = -f.w*0.5-2.0;
+        let shake = math::sin(s.over*90.0)*0.3*self.shake;
         write!(out,r#"<g transform="translate({shake:.2} 0)">"#)?;
         for (rate,color,base,size) in [(0.75,"#0c3f4d",3.2,9.0),(0.5,"#0a3440",5.2,6.0)] {
-            write!(out, r#"<path fill="{color}" d="M{:.2} {}"#,-f.w*0.5,f.h)?;
-            for n in 0..(f.w/0.8) as i32+2 {
-                let x = n as f64*0.8;
-                let q = (left+x-self.cam*rate)/size;
+            write!(out, r#"<path fill="{color}" d="M{:.2} {}"#,start,f.h)?;
+            let mut x = start;
+            while x < start+f.w+4.0 {
+                let q = (self.cam+x-self.cam*rate)/size;
                 let y = base+math::sin(q*2.1)*1.1+math::sin(q*5.3)*0.5;
-                write!(out,"L{:.2} {y:.2}",x-f.w*0.5)?;
+                write!(out,"L{x:.2} {y:.2}")?;
+                x += 0.8;
             }
-            write!(out,r#"V{}Z"/>"#, f.h)?;
+            write!(out,r#"L{:.2} {}Z"/>"#,start+f.w+5.0,f.h)?;
         }
-        write!(out,r#"<g transform="translate({:.2} 0)"><path fill="{INK}" d="M{left:.2} 8.5h{}v100h-{}Z"/><path fill="{ORANGE}" d=""#, -self.cam,f.w,f.w)?;
+        write!(out,r#"<g transform="translate({:.2} 0)"><path fill="{INK}" d="M{:.2} 8.5h{}v20h-{}Z"/><path fill="{ORANGE}" d=""#, -self.cam,self.cam-f.w,2.0*f.w,2.0*f.w)?;
         for i in (left as i32-1)..(left+f.w) as i32+2 { write!(out,"M{i} 8.6l.5-.7 .5 .7Z")?; }
         out.write_str(r#""/>"#)?;
         let chosen = if self.hook >= 0 { self.hook } else { self.best() };
-        for i in ((left/7.0) as i32-2).max(0)..((left+f.w)/7.0) as i32+1 {
-            let (x,y) = self.post(i);
-            write!(out,r##"<path stroke="#ffffff22" stroke-width=".08" d="M{x:.2} {y:.2}V-100"/>"##)?;
-            if i == chosen { dot(mut out,x,y,0.34,"white")?; } else { dot(mut out,x,y,0.24,SKY)?; }
+        for (i,h) in self.hooks.iter().enumerate() {
+            if h.x <= 0.0 || h.x <= self.cam-24.0 { continue; }
+            let (x,y) = (h.x,h.y);
+            write!(out,r##"<path stroke="#ffffff22" stroke-width=".08" d="M{x:.2} {y:.2}V{:.2}"/>"##,-f.h*0.5)?;
+            if i as i32 == chosen { dot(mut out,x,y,0.34,"white")?; } else { dot(mut out,x,y,0.24,SKY)?; }
+        }
+        for h in &self.hooks {
             for k in 0..4 {
-                if random(self.seed.wrapping_add(i as u64)^137) < 0.7 && self.eaten[i as usize%32] & (1<<k) == 0 {
-                    let (a,b) = self.jewel(i,k);
-                    write!(out,r#"<path fill="{PEACH}" d="M{a:.2} {:.2}l.28 .28-.28 .28-.28-.28Z"/>"#,b-0.28+math::sin(s.t*3.3+a)*0.12)?;
-                }
+                if h.jewels & (1<<k) == 0 { continue; }
+                let (x,y) = h.jewel(k);
+                if x <= self.cam-24.0 { continue; }
+                let bob = math::sin(s.t/0.3+x)*0.12;
+                write!(out,r#"<path fill="{PEACH}" d="M{x:.2} {:.2}l.283 .283-.283 .283-.283-.283Z"/>"#,y+bob-0.283)?;
             }
         }
         for k in 1..self.length {
@@ -149,11 +174,12 @@ impl Rope {
             write!(out,r#"<path d="M{x:.2} {y:.2}L{u:.2} {v:.2}" stroke="{ORANGE}" stroke-width="{fade:.2}" stroke-linecap="round" opacity="{fade:.2}"/>"#)?;
         }
         if self.hook >= 0 {
-            let (x,y) = self.post(self.hook);
+            let post = self.hooks[self.hook as usize%18];
+            let (x,y) = (post.x,post.y);
             write!(out,r#"<path stroke="white" stroke-width=".1" d="M{x:.2} {y:.2}L{:.2} {:.2}"/>"#,self.x,self.y)?;
         }
         let angle = math::atan2(self.vy,self.vx)*360.0/TAU;
         let stretch = (norm(self.vx,self.vy)*0.012).min(0.25);
-        write!(out,r#"<g transform="translate({:.2} {:.2}) rotate({angle:.1}) scale({:.2} {:.2})"><circle r=".56" fill="{ORANGE}"/><circle cx=".2" cy="-.16" r=".16" fill="white"/><circle cx=".2" cy=".16" r=".16" fill="white"/><circle cx=".25" cy="-.16" r=".08"/><circle cx=".25" cy=".16" r=".08"/></g></g></g>"#,self.x,self.y,1.0+stretch,1.0-stretch)
+        write!(out,r#"<g transform="translate({:.2} {:.2}) rotate({angle:.1}) scale({:.2} {:.2})"><circle r=".56" fill="{ORANGE}"/><circle cx=".2" cy="-.16" r=".16" fill="white"/><circle cx=".2" cy=".16" r=".16" fill="white"/><circle cx=".25" cy="-.16" r=".08" fill="{INK}"/><circle cx=".25" cy=".16" r=".08" fill="{INK}"/></g></g></g>"#,self.x,self.y,1.0+stretch,1.0-stretch)
     }
 }
