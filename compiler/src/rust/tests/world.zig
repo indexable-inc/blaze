@@ -1125,7 +1125,7 @@ const Live = struct {
 };
 
 const Project = struct {
-    const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, expansion, undo };
+    const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, expansion, undo, forbid };
     const Part = enum { generic, errors, record, unrelated, macros };
     flags: std.EnumSet(Change) = .{},
     parts: std.EnumSet(Part) = .full,
@@ -1141,6 +1141,7 @@ const Project = struct {
         leaf_text = try std.mem.concat(a, u8, &.{
             header,
             "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); }",
+            "#[allow(overflowing_literals)] fn small()->u8 { 256 }",
             if (f.contains(.move)) extra else "",
             if (f.contains(.comment)) "// changed\n" else "",
             if (p.parts.contains(.macros)) "#[rustc_builtin_macro] macro_rules! stringify {()=>{}} fn label()->&'static str { " else "",
@@ -1185,6 +1186,7 @@ const Project = struct {
             unit("entry", "entry.rs"),
         };
         units[0].features = if (f.contains(.feature)) &.{"wide"} else &.{};
+        units[0].package.overflowing = if (f.contains(.forbid)) .forbidden else .wrong;
         units[1].dependencies = &.{.{ .extern_name = "leaf", .unit = 0 }};
         units[2].dependencies = &.{.{ .extern_name = manifest.dependencies.items[0].name, .unit = 1 }};
         units[2].edition = .blaze;
@@ -1284,6 +1286,11 @@ test "rust.world cache reselects a default method when the override disappears" 
     var sim: Simulation = .{};
     const overriding: Project = .{ .parts = .initOne(.generic), .flags = .initOne(.implementation) };
     try std.testing.expectEqual(null, try sim.play(overriding, &.{ .implementation, .undo }, true));
+}
+
+test "rust.world the manifest forbids overflowing literals without an edit to the source" {
+    var sim: Simulation = .{};
+    try std.testing.expectEqual(null, try sim.play(.{ .parts = .{} }, &.{ .forbid, .undo }, false));
 }
 
 test "rust.world cache simulation" {

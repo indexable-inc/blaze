@@ -32,13 +32,19 @@ pub fn uncheckedLint(name: S, level: S) bool {
     return (std.mem.eql(u8, level, "deny") or std.mem.eql(u8, level, "forbid")) and !std.mem.eql(u8, name, overflowing_lint);
 }
 
-/// What is said of a number that its type cannot hold, before the attributes in the code: rustc's lint `overflowing_literals`.
+/// What is said of a number that its type cannot hold by Rust's lint `overflowing_literals`.
 pub const Overflowing = enum {
     wrong,
-    /// The manifest lets it wrap.
     allowed,
     /// Somebody else maintains the package, so no lint speaks of it, whatever its code says.
     capped,
+    forbidden,
+
+    /// The nearest level wins unless an enclosing scope forbids a change.
+    pub fn scoped(outer: ?Overflowing, inner: ?Overflowing) ?Overflowing {
+        if (outer == .forbidden or outer == .capped or inner == null) return outer;
+        return inner;
+    }
 };
 pub const Package = struct {
     /// Of a package that is not of git or a registry.
@@ -72,6 +78,10 @@ pub const Package = struct {
     wanted_test_writes: []const S = &.{},
     /// Only `test_writes.zig` writes them.
     test_writes: TestWrites = .{},
+
+    pub fn overflowLevel(p: *const Package) Overflowing {
+        return if (p.checksum != null) .capped else p.overflowing;
+    }
 };
 /// Absolute paths of the workspace, whose manifest is project.bl or a Cargo.toml, and of where a package's tests write in it beside their own folders.
 pub const TestWrites = struct { root: S = "", paths: []const S = &.{}, project: bool = false };

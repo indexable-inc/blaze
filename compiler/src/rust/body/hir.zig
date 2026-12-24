@@ -53,8 +53,8 @@ pub const Lit = union(enum) {
         suffix: ?ty.Prim,
         width: ?@FieldType(names.Res, "arbitrary_int") = null,
         negated: bool = false,
-        /// Whether it may wrap, by the attributes around it inside the body. See `overflowing.zig`.
-        wraps: ?bool = null,
+        /// The lint level set by the attributes around it inside the body.
+        wraps: ?@import("../package/model.zig").Overflowing = null,
     },
     /// Decimal text; parsed once the width is known.
     float: struct { text: ids.Symbol, suffix: ?ty.Prim },
