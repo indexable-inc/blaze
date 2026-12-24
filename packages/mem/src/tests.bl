@@ -68,6 +68,23 @@ fn the_page_size_is_no_io() {
     assert_eq!(rounded(1), crate::page_size());
 }
 
+/// A program that hands in a clock gets times, and it is the clock that was handed in.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn calls_are_timed_by_the_clock_that_is_handed_in() {
+    use crate::syscalls::{Kind, snapshot, time_with};
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn far() -> u64 {
+        NOW.fetch_add(1 << 40, Ordering::Relaxed)
+    }
+    let slowest = || some(snapshot().into_iter().find(|(kind, _)| *kind == Kind::Reserve)).1.max_ns;
+    assert_eq!(slowest(), 0);
+    assert!(time_with(far));
+    assert!(!time_with(far), "the first clock stays");
+    drop(ok(Region::reserve(64 << 20, Tag::Other)));
+    assert!(slowest() >= 1 << 40);
+}
+
 #[test]
 fn region_commits_on_growth_and_never_moves() {
     let region = ok(Region::reserve(64 << 20, Tag::Other));
