@@ -672,7 +672,6 @@ test "what counts as a boolean is 0 or 1 for every pair of bytes" {
 }
 
 test "a wrong right side or guard of a rewrite rule is refused" {
-    @setEvalBranchQuota(10_000);
     inline for (.{
         .{ "(mul x A)", "(shl x A-1)", .@"pow2(A)" },
         .{ "(udiv x A)", "(lsr x A)", .@"pow2(A)" },
