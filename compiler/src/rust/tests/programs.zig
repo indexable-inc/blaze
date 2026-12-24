@@ -339,13 +339,16 @@ test "rust.code a block for Linux names the file of a library that every system 
         .{ "#[link(cfg(all()), name=\"asound\",)]", "libasound.so.2!f", true },
         .{ "#[link(name=\"asound\", kind=\"static\", cfg(target_feature=\"crt-static\"))]", "f", true },
         .{ "#[link(name=\"z\", cfg(any()))] #[link(name=\"asound\", cfg(all()),)]", "libasound.so.2!f", true },
+        // As `dlib` has it, by which `wayland-sys` names its libraries.
+        .{ "macro_rules! block { ($n:expr, $k:expr) => { #[link(name=$n, kind=$k)] unsafe extern \"C\" { fn f() -> i32; } } } block!(\"asound\", \"dylib\");", "libasound.so.2!f", true },
     }) |case| for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .aapcs64 }) |target| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{ .target = target };
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
-        try compile.single(a, try std.mem.concat(a, u8, &.{ start, case[0], " unsafe extern \"C\" { fn f() -> i32; } #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { unsafe { f() } }" }), null, &out);
+        const block = if (case[0][0] == '#') " unsafe extern \"C\" { fn f() -> i32; }" else "";
+        try compile.single(a, try std.mem.concat(a, u8, &.{ start, case[0], block, " #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { unsafe { f() } }" }), null, &out);
         try t.expectEqual(1, out.module.extern_syms.items.len);
         try t.expectEqualStrings(case[1], out.module.extern_syms.items[0]);
         try t.expectEqual(case[2], try @import("../mono/linked.zig").unlinked(&out.module) == null);
