@@ -28,7 +28,7 @@ use core::{
 
 use crate::{
     blaze_int::Cast,
-    brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
+    brand::{Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard},
     error::{AllocFailure, fail_in},
     raw::{growth_capacity, is_zst},
     spec::CloneSlice,
@@ -937,8 +937,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
                 return Err(Refused { value, why });
             }
         }
-        // SAFETY: `self.raw.len < self.raw.cap` now holds.
-        unsafe { self.raw.push_unchecked(value) };
+        self.push_reserved(value);
         Ok(())
     }
 
@@ -951,12 +950,29 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
         alloc: &BrandedAlloc<'id, A>,
         #[blaze::consumes] value: T,
     ) {
-        if self.raw.len == self.raw.cap {
-            if let Err(failure) = self.try_grow_cold(alloc, 1, false) {
-                fail_in(failure, alloc.alloc());
-            }
-        }
-        // SAFETY: `self.raw.len < self.raw.cap` now holds.
+        self.reserve(alloc, 1);
+        self.push_reserved(value);
+    }
+
+    /// Append an owner of this brand. If growing the buffer unwinds, the
+    /// incoming owner ends with the same allocator as the vector.
+    #[track_caller]
+    pub fn push_nested<'a, A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &'a BrandedAlloc<'id, A>,
+        #[blaze::consumes] value: T,
+    ) where
+        T: DropWith<&'a BrandedAlloc<'id, A>>,
+    {
+        let value = LinearGuard::new(value, |v| v.drop_with(alloc));
+        self.reserve(alloc, 1);
+        self.push_reserved(LinearGuard::dismiss(value));
+    }
+
+    #[inline]
+    fn push_reserved(&mut self, #[blaze::consumes] value: T) {
+        assert!(self.raw.len < self.raw.cap);
+        // SAFETY: the next slot is within the allocated buffer.
         unsafe { self.raw.push_unchecked(value) };
     }
 
@@ -1019,12 +1035,15 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
                 f(elem, alloc);
             }
         });
-        while guard.0 > 0 {
-            guard.0 -= 1;
+        // Borrow the callback before taking a row. Nothing can unwind between
+        // taking the row out of the drain and handing it to the callback.
+        let (remaining, visit) = &mut *guard;
+        while *remaining > 0 {
+            *remaining -= 1;
             // SAFETY: decrementing the nonzero prefix length selects its last
             // initialized element and excludes it from the unwind drain.
-            let elem = unsafe { ptr.add(guard.0).read() };
-            (guard.1)(elem, alloc);
+            let elem = unsafe { ptr.add(*remaining).read() };
+            visit(elem, alloc);
         }
         DropGuard::dismiss(guard);
     }

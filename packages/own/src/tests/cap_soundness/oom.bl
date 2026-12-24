@@ -51,7 +51,7 @@ fn branded_vector_and_box_preserve_ownership_on_refusal() {
                     return Err(r.why);
                 }
             }
-            match cap::BrandedBox::try_new(cx, LinearGuard::dismiss(values)) {
+            match cap::BrandedBox::try_new_nested(cx, LinearGuard::dismiss(values)) {
                 Ok(b) => b.drop_with_alloc_inner(cx),
                 Err(r) => {
                     assert!(r.value.as_slice().iter().copied().eq(0..41));
