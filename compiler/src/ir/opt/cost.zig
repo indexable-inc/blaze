@@ -9,6 +9,9 @@ pub fn immediate(c: u64) bool {
     return c <= 0xffff;
 }
 
+/// How many blocks the search for the words of stack slots may visit, for each instruction and edge.
+pub const slot_words = 32;
+
 /// How many branches down a value may go in one run.
 pub const sink_steps = 8;
 
@@ -27,8 +30,10 @@ pub fn sinks(f: *const ssa.Function, x: ssa.Inst, condition: ssa.ValueId) bool {
     return held <= 1;
 }
 
-/// How much of a block is copied to save one branch, besides phis and constants.
+/// How much of a block is copied to save one branch, besides phis and constants. `threaded_insts` counts what is left to
+/// compute on the way that gets the copy, and `threaded_most` everything.
 pub const threaded_insts = 8;
+pub const threaded_most = 24;
 
 /// How many instructions the copies of one run may add: an eighth, and in a small function what one block needs.
 pub fn threadGrowth(insts: usize) usize {
@@ -44,3 +49,21 @@ pub const checked_loops = 16;
 /// How long a question at the top of a loop is when each turn ends with a copy of it, and how many loops a round takes.
 pub const rotated_insts = 8;
 pub const rotated_loops = 64;
+
+/// How long the turns of a loop are when they are written out, all together and with a call counted as several, and how
+/// many turns and blocks it may have.
+pub const short_loop_insts = 160;
+pub const short_loop_turns = 16;
+pub const short_loop_blocks = 12;
+pub const short_loop_call = 8;
+
+/// How much all loops of a function may grow in one run.
+pub fn shortLoopGrowth(insts: usize) usize {
+    return @max(512, insts / 2);
+}
+
+/// How many comparisons one byte may take: a value, a span, or a value that the program computes.
+pub const searched_tests = 3;
+
+/// Each search takes about 90 instructions.
+pub const searched_loops = 8;

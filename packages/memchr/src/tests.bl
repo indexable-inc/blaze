@@ -206,7 +206,24 @@ fn iterators(tape: &Tape) -> Result<(), Broke> {
     same("memchr_iter forward", memchr_iter(needle, &haystack).collect::<Vec<_>>(), want.clone())?;
     let mut backward: Vec<usize> = memchr_iter(needle, &haystack).rev().collect();
     backward.reverse();
-    same("memchr_iter backward", backward, want)?;
+    same("memchr_iter backward", backward, want.clone())?;
+    let mut both = memchr_iter(needle, &haystack);
+    let mut left = &want[..];
+    loop {
+        let (found, expected) = if tape.coin("front") {
+            let split = left.split_first();
+            left = split.map_or(left, |(_, rest)| rest);
+            (both.next(), split.map(|(&at, _)| at))
+        } else {
+            let split = left.split_last();
+            left = split.map_or(left, |(_, rest)| rest);
+            (both.next_back(), split.map(|(&at, _)| at))
+        };
+        same("memchr_iter from both ends", found, expected)?;
+        if expected.is_none() {
+            break;
+        }
+    }
     let bytes = tape.vec(0..=3, "needle", byte);
     same(
         &format!("find_iter {bytes:?} in {haystack:?}"),

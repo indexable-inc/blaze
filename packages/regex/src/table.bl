@@ -207,17 +207,21 @@ fn cut_range(cuts: &mut Vec<char>, first: char, last: char) -> Result<(), RegexE
     cut(cuts, u32::from(last).saturating_add(1))
 }
 
+/// Whether a scan of `text` is long enough for tables.
+#[inline]
+pub(super) fn pays(text: &str) -> bool {
+    text.len() >= SHORT
+}
+
 impl<A: Allocator> Nfa<A> {
-    /// Tables for a scan of `text` with at most `max_steps`, or `None` where threads are better.
+    /// Tables for a scan of `text` with at most `max_steps`, or `None` where the characters have too
+    /// many sorts.
     pub(super) fn tables_for<S: Allocator + Copy>(
         &self,
         text: &str,
         max_steps: usize,
         storage: S,
     ) -> Result<Option<Tables<S>>, RegexError> {
-        if text.len() < SHORT {
-            return Ok(None);
-        }
         let reads = text.len().saturating_mul(READS);
         self.tables_with(Room::USUAL, reads, text.len(), max_steps, storage)
     }

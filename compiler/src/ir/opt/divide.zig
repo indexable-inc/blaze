@@ -13,9 +13,10 @@ const full = std.math.maxInt(u64);
 pub fn rewrite(plan: *Plan, f: *const F, s: *const facts.Store, id: Id, last: bool) !bool {
     const x = f.insts.get(id);
     if (x.op == .select) return floored(plan, f, s, id, x);
-    if (x.op != .udiv or x.ty != .u64) return false;
+    if ((x.op != .udiv and x.op != .urem) or x.ty != .u64) return false;
     const by = s.of(x.rhs).single() orelse return false;
     if (by <= 1) return false;
+    if (x.op == .urem) return last and try remainder(plan, s, id, x.lhs, by);
     if (try cancelled(plan, f, s, id, x.lhs, by)) return true;
     return last and try multiplied(plan, s, id, x.lhs, by);
 }
@@ -48,6 +49,16 @@ fn multiplied(plan: *Plan, s: *const facts.Store, id: Id, x: Id, by: u64) !bool 
     };
     const product = try plan.immediate(.mul, from, magic.mul);
     _ = try plan.immediate(.lsr, product, magic.shift);
+    try plan.stage(id, .replace);
+    return true;
+}
+
+/// What the quotient leaves. It is the same quotient as that of a division beside it.
+fn remainder(plan: *Plan, s: *const facts.Store, id: Id, x: Id, by: u64) !bool {
+    const magic = Magic.of(s.of(x).umax, by) orelse return false;
+    const quotient = try plan.immediate(.lsr, try plan.immediate(.mul, x, magic.mul), magic.shift);
+    const product = try plan.immediate(.mul, quotient, by);
+    _ = try plan.emit(.{ .op = .sub, .ty = .u64, .lhs = x, .rhs = product });
     try plan.stage(id, .replace);
     return true;
 }
@@ -131,5 +142,27 @@ test "divide by a multiplication is exact for every dividend it is used for" {
             if (x < most) try std.testing.expectEqual(x / by + 1, ((x + 1) * m.mul) >> m.shift);
         }
         try std.testing.expectEqual(most / by, (most * m.mul) >> m.shift);
+    }
+}
+
+test "a quotient and the remainder beside it are one multiplication" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "digit", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.bitAnd(try b.param(0), try b.constU64(0xffff));
+    const ten = try b.constU64(10);
+    try b.ret(try b.add(try b.shl(try b.udiv(x, ten), try b.constU64(8)), try b.urem(x, ten)));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try t.expectEqual(null, std.mem.findScalar(ssa.Op, ops, .umulh));
+    try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .mul));
+    for ([_]u64{ 0, 9, 10, 99, 65535, 65536 + 57 }) |v| {
+        const word = v & 0xffff;
+        try t.expectEqual((word / 10 << 8) + word % 10, try ssa.testing.eval(&f, &.{v}));
     }
 }

@@ -313,32 +313,31 @@ fn escape(text: &str, out: &mut impl Put, quote: Quote) {
 }
 
 fn escape_content(text: &str, out: &mut impl Put, quote: Quote) {
-    for run in text.split_inclusive(|ch: char| {
-        ch <= '\u{1f}' || ch == '\\' || (ch == '"' && quote == Quote::Escaped)
-    }) {
-        let mut chars = run.chars();
-        let Some(ch) = chars.next_back() else { continue };
-        let b = u32::from(ch);
-        let short = match ch {
-            '"' if quote == Quote::Escaped => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            '\u{8}' => "\\b",
-            '\u{c}' => "\\f",
-            '\0'..='\u{1f}' => "",
-            _ => {
-                out.put_str(run);
-                continue;
-            }
-        };
-        out.put_str(chars.as_str());
-        if short.is_empty() {
-            out.str("\\u").hex_fixed(b, 4);
-        } else {
-            out.put_str(short);
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    loop {
+        let mut at = from;
+        while at < bytes.len() && !(bytes[at] < b' ' || bytes[at] == b'\\' || (bytes[at] == b'"' && quote == Quote::Escaped)) {
+            at += 1;
         }
+        // The bytes that stop the loop are ASCII, so both ends are between characters.
+        out.put_str(&text[from..at]);
+        if at == bytes.len() {
+            return;
+        }
+        match bytes[at] {
+            b'"' => out.put_str("\\\""),
+            b'\\' => out.put_str("\\\\"),
+            b'\n' => out.put_str("\\n"),
+            b'\r' => out.put_str("\\r"),
+            b'\t' => out.put_str("\\t"),
+            8 => out.put_str("\\b"),
+            12 => out.put_str("\\f"),
+            control => {
+                out.str("\\u").hex_fixed(u32::from(control), 4);
+            }
+        }
+        from = at + 1;
     }
 }
 
@@ -364,6 +363,22 @@ pub enum StreamWhat {
     Unfinished,
     NonFinite(f64),
 }
+
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let event = self.event;
+        match self.what {
+            StreamWhat::KeyHere => write!(f, "event {event} is a key where a value is wanted"),
+            StreamWhat::ValueWithoutKey => write!(f, "event {event} is a value where a map wants a key"),
+            StreamWhat::Unbalanced => write!(f, "event {event} ends what is not open"),
+            StreamWhat::AfterEnd => write!(f, "event {event} comes after the end of the value"),
+            StreamWhat::Unfinished => write!(f, "the value is not finished after {event} events"),
+            StreamWhat::NonFinite(x) => write!(f, "event {event} is {x}, which JSON cannot say"),
+        }
+    }
+}
+
+impl core::error::Error for StreamError {}
 
 /// Events to compact JSON text, in the caller's key order, checked to make one well-formed
 /// value. A [`Str`] read with escapes is copied as written (its escapes are valid JSON); a
@@ -567,6 +582,15 @@ impl<B: Allocator, S: Allocator> Sink for Writer<'_, B, S> {
             Some(false) | None => self.event(&Event::EndList),
         }
     }
+}
+
+/// What `value` says of itself as compact JSON, with nothing built in between. Keys come in the order it says them.
+pub fn told_in<T: blaze_data::Tell + ?Sized, A: Allocator + Clone>(value: &T, alloc: A) -> Result<String<A>, StreamError> {
+    let mut out = String::new_in(alloc.clone());
+    let mut writer = Writer::new_in(&mut out, alloc);
+    value.tell(&mut writer)?;
+    writer.finish()?;
+    Ok(out)
 }
 
 /// Text that goes into a JSON string.

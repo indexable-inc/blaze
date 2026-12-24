@@ -73,7 +73,10 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
     var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .trace = trace };
     try passes.straighten();
+    _ = try passes.short();
+    try passes.walks();
     try passes.narrow(6);
+    if (try passes.short()) try passes.narrow(5);
     if (try passes.select()) try passes.narrow(5);
     const loops = try passes.loops();
     const cheaper = to.last and try passes.divisions();
@@ -178,6 +181,34 @@ const Passes = struct {
         // Forwarded loads and pruned phis can make a second branch constant.
         // Remove its dead edge before computing natural loops.
         _ = try p.blocks();
+    }
+
+    /// Loops of a few turns, from the inside out.
+    fn short(p: *Passes) !bool {
+        if (!runs(.short_loops)) return false;
+        var any = false;
+        for (0..3) |_| {
+            p.begin();
+            const changed = try @import("short_loops.zig").run(p.allocator, p.func, p.scratch.allocator());
+            try p.done("short_loops", changed);
+            if (!changed) break;
+            any = true;
+            try p.scalar();
+            _ = try p.blocks();
+            if (p.hasSlots() and try p.slots()) {
+                try p.scalar();
+                _ = try p.blocks();
+            }
+        }
+        return any;
+    }
+
+    /// Before anything is asked of a loop.
+    fn walks(p: *Passes) !void {
+        p.begin();
+        const changed = runs(.pointer_walks) and try @import("pointer_walks.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("pointer_walks", changed);
+        if (changed) try p.scalar();
     }
 
     /// What holds at each place decides comparisons and branches, which makes more hold.
