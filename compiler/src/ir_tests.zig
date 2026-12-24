@@ -43,6 +43,7 @@ comptime {
     _ = @import("ir/opt/slot_words.zig");
     _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/sroa.zig");
+    _ = @import("ir/opt/temporary.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/flow.zig");

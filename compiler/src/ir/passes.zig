@@ -55,6 +55,8 @@ pub const Pass = enum {
     transfers,
     tail_cycles,
     gather,
+    /// Read through a short-lived, unmodified copy of local bytes.
+    temporary,
     /// A copy of a few bytes to where there is room for 32 writes all 32.
     short_copies,
     /// Takes out the branches that only say what the front end proved. Without it they stay as checks.

@@ -679,6 +679,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
             try local.resize(scratch, body.insts.len);
             last_scope +|= 1;
             const scope = Scope{ .id = last_scope, .last = &last_scope };
+            const first = plan.code.items.len;
             const value = if (eligible.get(target))
                 try stageLeaf(&plan, f, args, local.items, scope)
             else graph: {
@@ -687,6 +688,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                 splits += @intCast(body.blocks.items.len);
                 break :graph try stageGraph(&plan, &tables, &body, args, local.items, base, caller.insts.items(.ty)[i], graphs[target].pair_words, scope, pad);
             };
+            @import("cfg.zig").heapOrigin(module, f.system_heap, plan.code.items[first..]);
             try plan.replace(@intCast(i), value);
             if (pad) |p| {
                 const exception = local.items[body.blocks.items[body.blocks.items.len - 1].inst_start + 1];
@@ -928,6 +930,9 @@ fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, 
     // `dropPads` takes the pad from a callee that cannot unwind before this looks again.
     if (caller.unwinds(site) and leaves.get(target)) return .unwinds;
     const f = &funcs[target];
+    // Wait for the provider to expose its primitive before losing its contract.
+    if (f.system_heap != .unknown and std.mem.findScalar(ssa.Op, f.insts.items(.op), .extern_addr) == null and
+        std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) return .calls;
     if (!leaves.get(target)) {
         const graph = graphs[target];
         if (graph.refused) |why| return why;

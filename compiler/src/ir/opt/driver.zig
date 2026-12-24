@@ -118,8 +118,8 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
 }
 
 /// The last cleanup of a function that `rounds` left pending.
-pub fn finish(allocator: Allocator, func: *Function, scratch: *ssa.jobs.Scratch, trace: ?*Trace) !void {
-    _ = try pipeline.optimize(.release, allocator, func, scratch, &.{}, .{}, trace);
+pub fn finish(allocator: Allocator, module: *const Module, func: *Function, scratch: *ssa.jobs.Scratch, trace: ?*Trace) !void {
+    _ = try pipeline.optimize(.release, allocator, func, scratch, &.{}, .{ .module = module }, trace);
     scratch.reset();
 }
 

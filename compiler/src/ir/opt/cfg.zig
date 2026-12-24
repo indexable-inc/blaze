@@ -19,9 +19,21 @@ pub fn returns(symbol: []const u8) bool {
     return library.has(symbol);
 }
 
-const library = std.StaticStringMap(void).initComptime(.{
-    .{"memcpy"}, .{"memmove"}, .{"memset"},  .{"memcmp"},   .{"bcmp"},           .{"memchr"},        .{"memrchr"}, .{"strlen"},
-    .{"malloc"}, .{"calloc"},  .{"realloc"}, .{"reallocf"}, .{"posix_memalign"}, .{"aligned_alloc"}, .{"free"},
+/// Preserve the contract of the default allocator through its imported C primitive.
+/// A direct foreign call or a call in a custom allocator has no such permission.
+pub fn heapOrigin(m: *const ssa.Module, role: ssa.SystemHeap, body: []Inst) void {
+    if (role == .unknown) return;
+    for (body) |*x| {
+        if (x.op != .extern_addr or x.lhs >= m.extern_syms.items.len) continue;
+        if (library.get(m.extern_syms.items[x.lhs]) == role) x.rhs = @backingInt(role);
+    }
+}
+
+const library = std.StaticStringMap(ssa.SystemHeap).initComptime(.{
+    .{ "memcpy", .unknown },         .{ "memmove", .unknown },       .{ "memset", .unknown },  .{ "memcmp", .unknown },
+    .{ "bcmp", .unknown },           .{ "memchr", .unknown },        .{ "memrchr", .unknown }, .{ "strlen", .unknown },
+    .{ "malloc", .allocate },        .{ "calloc", .unknown },        .{ "realloc", .unknown }, .{ "reallocf", .unknown },
+    .{ "posix_memalign", .unknown }, .{ "aligned_alloc", .unknown }, .{ "free", .release },
 });
 
 /// No call has a landing pad any more: a panic ends the program and nothing is cleaned up on its way. The program then
