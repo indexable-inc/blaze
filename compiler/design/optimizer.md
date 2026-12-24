@@ -3,7 +3,7 @@
 How Blaze gets past LLVM and stays there. **LLVM guesses and forgets. We know and remember.**
 
 LLVM is given code without its reasons: which references are apart, what a call may do, how long a list is, where a panic ends. It works
-much of that back, for one file at a time, and throws the answer away. We own the language, the packages, the optimizer and the machine
+much of that back in each build and throws the answer away. We own the language, the packages, the optimizer and the machine
 code, so we need not lose any of it. That is the only lasting lead. A better peephole is not one.
 
 ## When it is true
@@ -18,11 +18,11 @@ All three, measured in turns on one machine, and shown again for every release:
 
 | | |
 |---|---|
-| One fact store, with a reason for each fact | done: `facts.zig`, `flow.zig` |
-| Control flow is data flow: `Option`, `match` and drop flags dissolve | done: `thread.zig`, `joins.zig` |
-| Scalar rules are data, each proved for all values | done: `rules.zig`, `vector_rules.zig`, proofs in `packages/proofs` |
-| The front end hands over a loop with its body in it | done: [loops](/compiler/design/loops.md) |
-| **One loop form** | **no.** Eight files each match loops of their own shape, about 7,000 lines, and none takes an ordinary loop |
+| One fact store, with a reason for each fact | there: `facts.zig`, `flow.zig` |
+| Scalar rules are data, each proved for all values | there: `rules.zig`, `vector_rules.zig`, proofs in `packages/proofs` |
+| Control flow is data flow: `Option`, `match` and drop flags dissolve | there: `thread.zig`, `joins.zig` |
+| The front end hands over a loop with its body in it | there for `yields`: [loops](/compiler/design/loops.md) |
+| **One loop form** | **no.** `autovec`, `periodic`, `reductions`, `scev`, `byte_search`, `checked`, `loop_egraph` and `fusion` each match loops of their own shape, more than 6,000 lines |
 | **One plan for registers, order and calls** | **no.** A value has one place for its whole life, instructions stay in the order they were written |
 | **What was learned is kept** | **no.** The search finds rules, people carry them over |
 
@@ -33,7 +33,7 @@ What a function goes through, in this order:
 | | How | Today |
 |---|---|---|
 | **Facts** | The front end writes on each value what its type proves: a range, a length, who else may reach it. A call says what it does to the world | there |
-| **One graph** | The pure part of a function is a graph in which equal ways to compute a value stand side by side. Rules only add to it. The cheapest way is taken out at the end, when the cost on the machine is known. Effects and branches stay a skeleton in order | the graph is there (`pass.zig`), but it takes the first winner and runs over the whole function up to eight times |
+| **One graph** | The pure part of a function is a graph in which equal ways to compute a value stand side by side. Rules only add to it. The cheapest way is taken out at the end, when the cost on the machine is known. Effects and branches stay a skeleton in order | the graph is there (`pass.zig`), but it takes the first winner and runs over a whole function up to eight times in a round |
 | **Work by change** | A list of what changed. Rules, facts, memory and branches look again only at what is on it, until it is empty or a budget is spent | no |
 | **Loops** | What a loop does is apart from how it runs. The first is read, the second is chosen, see 1 | no |
 | **Calls** | Callees first, all that do not depend on each other at once. Each leaves a summary: reads, writes, range of the result, registers. The caller needs only that. The digest of body and summaries is the key of the cache | in part |
@@ -43,13 +43,14 @@ What a function goes through, in this order:
 the rest for all values. The six programs and the held back half say what it saves in cycles. Then it is a few lines of text. All rules are
 compiled into one decision tree, so the time of a build follows the size of the program and not the number of rules.
 
-**How it stays right.** Rules are proved. Registers are checked after each allocation by code that shares nothing with it. A change of control
-flow or of a loop is one of a few transformations, each with one argument, run on random programs before and after. A choice, a cost or an
-order can make code slow and never wrong, so the search may play with all of them.
+**How it stays right.** A rule needs a proof before it gets in. After every allocation, `regalloc_check.zig` follows each value through the
+finished machine code. It runs in every build and shares nothing with the allocator. A change of control flow or of a loop is one of a few
+transformations, each with one argument, run on random programs before and after. A choice, a cost or an order can make code slow and never
+wrong, so the search may play with all of them.
 
 What others showed: Cranelift keeps equal values in such a graph and compiles its rules into a tree. Halide keeps what a loop computes apart
-from how it runs. Souper and Minotaur find rules by search and prove them. Each is one part. Together, and with the language and the packages
-in the same hands, nobody has them.
+from how it runs. Souper and Minotaur find rules by search and prove them. Each is one part. We know of no
+compiler that has all of them, together with the language and the packages.
 
 ## 1. One loop form
 
@@ -107,8 +108,14 @@ field, and a flag goes into spare bits. This comes after 1 and 2, since they say
 ## Rules
 
 - **No new recognizer.** A loop that is slow is a gap in the form or in the schedule. Each step deletes the files that it replaces.
-- What memory holds is asked at a place: `memory.at(place).read(object, offset, width)`. Nobody gets the state at the end of a block.
-- A fact keeps its reason. Only what is proved or assumed can be in the store.
+- What memory holds is asked at a place: `memory.at(place).read(object, offset, width)`. The answer is a value and the store that wrote it, or
+  nothing. Nobody gets the state at the end of a block. A store that cannot be followed makes its whole object unknown from there on, for
+  every pointer into it.
+- A fact keeps its reason: the definition, the edge or the facts it follows from. Only what is proved or assumed can be in the store, and
+  [seeing-code](/compiler/design/seeing-code.md) reads it from there.
+- Loops are scheduled once, after the last inlining. Earlier the result would land in a place where it is wrong.
+- A branch becomes a `select` only at the end and by cost, since a `select` hides what the branch proved.
+- A phase depends on the digest of its input and never on time.
 - Each rule is proved once for all values. Each pass is run before and after by the plain interpreter on random programs, with a planted
   wrong version that the test must catch.
 - Winning is decided on cycles, in turns with the other program.
