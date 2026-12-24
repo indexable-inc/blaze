@@ -217,6 +217,33 @@ test "MAP_JIT native scaled register and unaligned immediate addressing exchange
     }
 }
 
+test "MAP_JIT native a word far inside an object is read and written" {
+    const a = testing.allocator;
+    // The last one of four million words, which `vec.last()` reads. An instruction adds at most 24 bits.
+    const far = 32_000_000 - 8;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try fixture.builder("exchange", &.{ .ptr, .u64 });
+    defer b.deinit();
+    const old = try b.load64(try b.param(0), far);
+    try b.store64(try b.param(0), try b.param(1), far);
+    try b.store8(try b.param(0), try b.param(1), far - 1);
+    try b.ret(old);
+    const id = try mod.addFunction(a, try b.finish());
+    var compiled = try aarch64.compileModule(a, &mod, .native, .native());
+    defer compiled.deinit(a);
+    try @import("fixture.zig").requireArmJit();
+    var arena = try jit.JitArena.load(a, &compiled);
+    defer arena.deinit();
+    const words = try std.heap.page_allocator.alloc(u64, far / 8 + 1);
+    defer std.heap.page_allocator.free(words);
+    words[words.len - 2] = 0;
+    words[words.len - 1] = 7;
+    try testing.expectEqual(7, try arena.call2(id, @intFromPtr(words.ptr), 9));
+    try testing.expectEqual(9, words[words.len - 1]);
+    try testing.expectEqual(9 << 56, words[words.len - 2]);
+}
+
 test "MAP_JIT native a sum is the address of the one access that reads it, scaled when the scale is its width" {
     const a = testing.allocator;
     const enc = aarch64.enc;

@@ -94,7 +94,7 @@ pub const Machine = struct {
             .bit_xor => .vxor128,
             .add => try sized(size, if (float) .{ null, null, .vadd_f32x4, .vadd_f64x2 } else .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 }),
             .sub => try sized(size, if (float) .{ null, null, .vsub_f32x4, .vsub_f64x2 } else .{ .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2 }),
-            .mul => try sized(size, if (float) .{ null, null, .vmul_f32x4, .vmul_f64x2 } else .{ null, .vmul_u16x8, .vmul_u32x4, .vmul_u64x2 }),
+            .mul => try sized(size, if (float) .{ null, null, .vmul_f32x4, .vmul_f64x2 } else .{ .vmul_u8x16, .vmul_u16x8, .vmul_u32x4, .vmul_u64x2 }),
             .div => if (float) try sized(size, .{ null, null, .vdiv_f32x4, .vdiv_f64x2 }) else return error.NoVectorForm,
             .shl => if (m.shifts) try sized(size, .{ .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2 }) else return error.NoVectorForm,
             .shr => if (!m.shifts) return error.NoVectorForm else try sized(size, if (x.lane.kind == .signed) .{ .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 } else .{ .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2 }),

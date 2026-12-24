@@ -1,0 +1,91 @@
+use super::*;
+
+/// A source that gives a few bytes at a time.
+type Drops<'a>(rest: &'a [u8], size: usize)
+
+impl Read for Drops<'_> {
+    fn read(mut self, mut into: [u8]) -> io::Result<usize> {
+        let count = self.size.min(self.rest.len()).min(into.len());
+        into[..count].copy_from_slice(&self.rest[..count]);
+        self.rest = &self.rest[count..];
+        Ok(count)
+    }
+}
+
+fn read(text: &str, dialect: Dialect, size: usize) -> Result<Vec<Vec<String>>, Fault> {
+    let mut all = Vec::new();
+    let source = Drops { rest: text.as_bytes(), size };
+    let mut rows = Rows { pieces: pieces::Pieces::of_size(move source, size), dialect, fields: Vec::new(), read: 0 };
+    rows.each(|row: Row<'_>| {
+        all.push((0..row.len()).map(|at| String::from_utf8(row.get(at).unwrap().into_owned()).unwrap()).collect());
+        Ok::<bool, Fault>(true)
+    })?;
+    let source = Drops { rest: text.as_bytes(), size };
+    let mut rows = Rows { pieces: pieces::Pieces::of_size(move source, size), dialect, fields: Vec::new(), read: 0 };
+    assert_eq!(rows.count()?, all.len() as u64, "{text:?} by {size}");
+    Ok(all)
+}
+
+#[test]
+fn rows_are_the_same_in_pieces_of_any_size() {
+    let long = format!("{},\"{}\"\"\n\",z\n", "x".repeat(70), "y,".repeat(90));
+    let long_rows = [["x".repeat(70), format!("{}\"\n", "y,".repeat(90)), "z".to_owned()]];
+    let cases: [(&str, &[&[&str]]); 9] = [
+        ("", &[]),
+        ("a,b\n1,2", &[&["a", "b"], &["1", "2"]]),
+        ("a,b\r\n\r\n,\r\n", &[&["a", "b"], &[], &["", ""]]),
+        ("a\rb\r", &[&["a"], &["b"]]),
+        ("\"a,\"\"b\"\"\n\",\"\"\nx", &[&["a,\"b\"\n", ""], &["x"]]),
+        // Not what the format says, and taken as it is written.
+        ("a\"b,\"c\"d,e\n", &[&["a\"b", "\"c\"d", "e"]]),
+        ("\"\"\n\n", &[&[""], &[]]),
+        ("a,\n", &[&["a", ""]]),
+        ("a,", &[&["a", ""]]),
+    ];
+    for size in [1, 2, 3, 64, 100, 4096] {
+        for (text, rows) in cases {
+            assert_eq!(read(text, Dialect::CSV, size).unwrap(), *rows, "{text:?} by {size}");
+        }
+        assert_eq!(read(&long, Dialect::CSV, size).unwrap(), long_rows, "by {size}");
+        let many = "1,22,333\n".repeat(500);
+        assert_eq!(read(&many, Dialect::CSV, size).unwrap(), vec![["1", "22", "333"]; 500]);
+        assert!(matches!(read("a\n\"b\nc", Dialect::CSV, size), Err(Fault::Open { row: 2 })));
+    }
+}
+
+#[test]
+fn comments_are_skipped_where_a_row_could_start() {
+    let dialect = Dialect { comment: Some(b'#'), ..Dialect::CSV };
+    for size in [1, 5, 4096] {
+        assert_eq!(read("#x\r\na,#b\n#y\n#z\n\"\n#c\"\n#", dialect, size).unwrap(), [vec!["a", "#b"], vec!["\n#c"]]);
+    }
+}
+
+#[test]
+fn a_reader_can_stop_and_go_on() {
+    let mut rows = Rows::new(b"\xef\xbb\xbfa,b\n1,2\n3,4\n".as_slice(), Dialect::CSV);
+    rows.skip_mark().unwrap();
+    let mut first = Vec::new();
+    rows.each(|row: Row<'_>| {
+        first = row.get(0).unwrap().into_owned();
+        Ok::<bool, Fault>(false)
+    }).unwrap();
+    assert_eq!(first, b"a");
+    assert_eq!(rows.count().unwrap(), 2);
+}
+
+#[test]
+fn written_rows_read_the_same() {
+    let text = "a,\"b\"\n\"c,\",\"d\"\"\"\n\"\"\n\n";
+    let mut same = pieces::Gather::new(Vec::new());
+    let mut tabs = pieces::Gather::new(Vec::new());
+    Rows::new(text.as_bytes(), Dialect::CSV).each(|row: Row<'_>| {
+        row.put(mut same)?;
+        same.put(b"\n")?;
+        row.put_as(Dialect::TSV, mut tabs)?;
+        tabs.put(b"\n")?;
+        Ok::<bool, Fault>(true)
+    }).unwrap();
+    assert_eq!(same.finish().unwrap(), b"a,b\n\"c,\",\"d\"\"\"\n\"\"\n\n");
+    assert_eq!(tabs.finish().unwrap(), b"a\tb\nc,\t\"d\"\"\"\n\"\"\n\n");
+}

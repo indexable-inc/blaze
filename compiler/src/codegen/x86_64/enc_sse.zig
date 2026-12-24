@@ -280,7 +280,7 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
             return enc.addReg64(b, a, .rax, .r10);
         },
         .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
-        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmul_u32x4, .vmla_u32x4, .vmla_f64x2, .vpick128 => {
+        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmul_u32x4, .vmul_u8x16, .vmla_u32x4, .vmla_f64x2, .vpick128 => {
             try b.appendSlice(a, "\xf3\x0f\x6f\x00");
             try c.read(args[1], .rax);
             try b.appendSlice(a, "\xf3\x0f\x6f\x08");
@@ -306,6 +306,11 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                     "\x66\x0f\xf4\xd8" ++ // yhi*xlo
                     "\x66\x0f\xd4\xd3\x66\x0f\x73\xf2\x20" ++
                     "\x66\x0f\xf4\xc1\x66\x0f\xd4\xc2",
+                // Products of the even and of the odd bytes as words. Only the low half of each counts.
+                .vmul_u8x16 => "\x66\x0f\x6f\xd0\x66\x0f\xd5\xd1" ++ // xmm2 = x * y, right in the even bytes
+                    "\x66\x0f\x71\xd0\x08\x66\x0f\x71\xd1\x08\x66\x0f\xd5\xc1" ++ // the odd bytes, moved down
+                    "\x66\x0f\x71\xf0\x08" ++ // and back up
+                    "\x66\x0f\x71\xf2\x08\x66\x0f\x71\xd2\x08\x66\x0f\xeb\xc2",
                 // Compute odd lanes separately. Discard high products
                 // with PSHUFD, then interleave low dwords and add.
                 .vmul_u32x4 => product_u32x4,

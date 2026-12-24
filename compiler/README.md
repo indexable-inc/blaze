@@ -2,6 +2,7 @@
 
 This directory is the `blaze` compiler: Rust and Blaze source in, signed machine code out,
 with no LLVM, C toolchain or external linker. The packages that programs use are in `packages/`.
+How the optimizer gets past LLVM: [the optimizer](/compiler/design/optimizer.md).
 
 ## Build and test
 

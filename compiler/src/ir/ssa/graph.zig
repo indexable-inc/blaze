@@ -41,6 +41,10 @@ pub fn readVarRecursive(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocato
     return value;
 }
 
+fn holdsZero(ty: ssa.IrType) bool {
+    return !ty.isVector() and !ty.isPair();
+}
+
 fn phiNode(self: *const SsaBuilder, phi: ValueId) *PhiNode {
     return &self.phi_nodes.items[self.insts.items(.rhs)[phi]];
 }
@@ -236,8 +240,11 @@ pub fn linearize(self: *const SsaBuilder, lines: ?*SsaBuilder.Lines) !Function {
             .aux = @intCast(b_idx),
         });
 
+        // No way comes in, so this is a variable that is read before it has a value. A phi would keep every pass from
+        // the start of the function.
+        const unset = blk.preds.items.len == 0;
         for (blk.phis.items) |phi_id| {
-            if (old_ops[phi_id] != .phi) continue;
+            if (old_ops[phi_id] != .phi or unset and holdsZero(old_tys[phi_id])) continue;
             const node = phiNode(self, phi_id);
             const new_id: ValueId = @intCast(out.insts.len);
             incoming_count += node.inputs(self).len;
@@ -250,6 +257,11 @@ pub fn linearize(self: *const SsaBuilder, lines: ?*SsaBuilder.Lines) !Function {
                 .aux = @intCast(b_idx),
             });
         }
+        if (unset) for (blk.phis.items) |phi_id| {
+            if (old_ops[phi_id] != .phi or !holdsZero(old_tys[phi_id])) continue;
+            remap[phi_id] = @intCast(out.insts.len);
+            out.insts.appendAssumeCapacity(ssa.Inst.makeConst(old_tys[phi_id], 0));
+        };
 
         for (blk.body.items) |old_id| {
             const op = old_ops[old_id];
@@ -301,6 +313,7 @@ pub fn linearize(self: *const SsaBuilder, lines: ?*SsaBuilder.Lines) !Function {
             if (old_ops[old_phi_id] != .phi) continue;
             const node = phiNode(self, old_phi_id);
             const new_phi_id = remap[old_phi_id];
+            if (ops[new_phi_id] != .phi) continue;
             const start: u32 = @intCast(out.phi_incomings.items.len);
             for (node.inputs(self)) |inc| {
                 out.phi_incomings.appendAssumeCapacity(.{

@@ -345,8 +345,7 @@ fn rewrite(a: Allocator, l: *Loops) !void {
         }
     }.before);
     var plan: Plan = .{ .a = l.a, .base = f.insts.len };
-    var top = f.blocks.items[0].inst_start + 1;
-    while (f.insts.items(.op)[top] == .param) top += 1;
+    const top = f.top();
     var next: usize = 0;
     for (0..f.insts.len) |i| {
         const at: Id = @intCast(i);

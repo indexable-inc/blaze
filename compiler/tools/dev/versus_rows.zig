@@ -116,8 +116,8 @@ pub const rows = [_]Row{
     // Blood's own command line suites, with its files and its arguments (bench/README.md there, "Workloads").
     cli("cli-bgrep", "count lines", "grep", "bgrep", &.{ "-c", "ERROR", log }, &.{log}, 8),
     cli("cli-bgrep", "count in a tree", "grep", "bgrep", &.{ "-c", "--sort", "path", "NEEDLE_A", "tree" }, &.{"tree"}, 1),
-    with(cli("cli-bfd", "by extension", "find", "bfd", &.{ "-t", "f", "-e", "log", ".", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
-    with(cli("cli-bfd", "by name", "find", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
+    with(cli("cli-bfd", "by extension", "find-files", "bfd", &.{ "-t", "f", "-e", "log", ".", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
+    with(cli("cli-bfd", "by name", "find-files", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
     cli("cli-bjq", "one field", "jq", "bjq", &.{ "-r", ".level", "events.ndjson" }, &.{"events.ndjson"}, 4),
     cli("cli-bjq", "select and build", "jq", "bjq", &.{ "-c", "select(.status >= 400) | {id, level, ms}", "events.ndjson" }, &.{"events.ndjson"}, 4),
     cli("cli-bjq", "filter an array", "jq", "bjq", &.{ "-r", ".[] | select(.status >= 500) | .id", "array15m.json" }, &.{"array15m.json"}, 4),
@@ -144,9 +144,9 @@ pub const rows = [_]Row{
     cli("bhash", "BLAKE3", "checksum", "bhash", &.{ "--blake3", log }, &.{log}, 8),
     // Planned there: it has the program and no runner. The workloads are ours.
     cli("1brc", "ten million rows", "brc", "brc", &.{"measurements.txt"}, &.{"measurements.txt"}, 1),
-    cli("bcsv", "count", "csvkit", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 16),
-    cli("bcsv", "statistics", "csvkit", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
-    cli("bcsv", "filter", "csvkit", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
+    cli("bcsv", "count", "csv-rows", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 16),
+    with(cli("bcsv", "statistics", "csv-rows", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4), .{ .our_args = &.{ "stats", "bytes", "rows500k.csv" } }),
+    cli("bcsv", "filter", "csv-rows", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
     cli("btoml", "format", "tomlfmt", "btoml", &.{ "fmt", "toml" }, &.{"toml"}, 2),
     with(cli("bmd", "render Markdown", "markdown-html", "bmd", &.{ "--commonmark", "--unsafe-html", "manual.md" }, &.{"manual.md"}, 1), .{ .our_args = &.{"manual.md"} }),
     // Our packages against Blood's, by their public functions.

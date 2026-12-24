@@ -1007,7 +1007,7 @@ fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, 
     if (!f.ret_type.isPair()) return if (ty.isPair()) .signature else null;
     const args = caller.callArgsOf(site);
     if (ty != f.ret_type or args.len != @as(usize, f.param_count) + 1 or !caller.pairSlot(args[0], ty)) return .signature;
-    for (args[1..], 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return .signature;
+    for (args[1..], 0..) |arg, i| if (!caller.insts.items(.ty)[arg].sameRegister(f.param_types[i])) return .signature;
     return null;
 }
 
@@ -1284,10 +1284,23 @@ test "inliner inlines branching pair64 callee preserving aliasing and dissolves 
     try caller_b.ret(try caller_b.add(tag, val));
     const caller_id = try m.addFunction(a, try caller_b.finish());
 
-    try std.testing.expectEqual(@as(u32, 1), try inlineSmallFunctions(a, &m, 64));
+    // A question is a word too, and a `bool` is passed as one. A float in its place is not.
+    for ([_]bool{ true, false }) |question| {
+        var other_b = try ssa.SsaBuilder.init(a, "asks", &.{ .u64, .f64 }, .u64);
+        defer other_b.deinit();
+        other_b.switchToBlock(try other_b.createBlock());
+        const word = try other_b.param(0);
+        const place = try other_b.stackAlloc(16, 16);
+        const given = if (question) try other_b.cmp(.cmp_ne, word, try other_b.constU64(0)) else try other_b.param(1);
+        _ = try other_b.call(callee_id, .pair64, &.{ place, given });
+        try other_b.ret(try other_b.load64(place, 8));
+        _ = try m.addFunction(a, try other_b.finish());
+    }
+
+    try std.testing.expectEqual(@as(u32, 2), try inlineSmallFunctions(a, &m, 64));
     try ssa.validateModule(a, &m);
-    for (m.functions.items[caller_id].insts.items(.op)) |op| {
-        try std.testing.expect(op != .call);
+    for ([_]usize{ 0, 0, 1 }, m.functions.items[caller_id..]) |calls, *f| {
+        try std.testing.expectEqual(calls, std.mem.countScalar(ssa.Op, f.insts.items(.op), .call));
     }
 }
 
