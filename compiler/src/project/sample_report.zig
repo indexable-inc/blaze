@@ -55,6 +55,7 @@ fn accumulate(graph: S, base: u64, starts: []const u64, end: u64, counts: []u64)
         const rest = std.mem.trimStart(u8, line, " \t+!:|");
         const space = std.mem.findAny(u8, rest, " \t") orelse return error.InvalidFrame;
         const hits = try std.fmt.parseInt(u64, rest[0..space], 10);
+        // Only the last function at a shared offset owns instructions.
         const index = std.sort.upperBound(u64, starts, pc, compare) - 1;
         counts[index] = try std.math.add(u64, counts[index], hits);
         seen = seen or hits != 0;
@@ -75,9 +76,11 @@ pub fn convert(a: A, map: S, report: S) !S {
     const starts = try a.alloc(u64, n);
     for (starts, 0..) |*start, i| {
         start.* = try std.fmt.parseInt(u64, info.next() orelse return error.InvalidMap, 16);
-        if (start.* >= end or (i != 0 and start.* <= starts[i - 1])) return error.InvalidMap;
+        // The linker retains a slot for every function. Empty bodies share
+        // the next start, or the exclusive end when they come last.
+        if (start.* > end or (i != 0 and start.* < starts[i - 1])) return error.InvalidMap;
     }
-    if (info.next() != null) return error.InvalidMap;
+    if (starts[0] == end or info.next() != null) return error.InvalidMap;
 
     const images = std.mem.find(u8, report, "\nBinary Images:") orelse return error.MissingBinaryImages;
     const base = try imageBase(report[images..], uuid);
@@ -88,10 +91,17 @@ pub fn convert(a: A, map: S, report: S) !S {
 
     var out: std.Io.Writer.Allocating = .init(a);
     try out.writer.print("{s}\n", .{header});
-    for (counts) |count| {
+    for (counts, 0..) |count, i| {
         const row = rows.next() orelse return error.InvalidMap;
         if (!std.mem.startsWith(u8, row, "-\t")) return error.InvalidMap;
-        try out.writer.print("{d}{s}\n", .{ count, row[1..] });
+        // A body with no instructions cannot be sampled. Leave its count
+        // unknown so applying the profile does not mark it cold.
+        const limit = if (i + 1 < n) starts[i + 1] else end;
+        if (starts[i] == limit) {
+            try out.writer.print("{s}\n", .{row});
+        } else {
+            try out.writer.print("{d}{s}\n", .{ count, row[1..] });
+        }
         if (out.written().len > 64 << 20) return error.ProfileTooLarge;
     }
     return out.written();

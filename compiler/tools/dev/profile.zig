@@ -10,7 +10,8 @@ pub const usage =
     \\  Capture an already running sandboxed build with sample PID 10 -file REPORT.
     \\  dev profile MAP REPORT COUNTS
     \\  blaze build --opt speed --profile COUNTS
-    \\  Use new paths. Counts include callers and recursive frames. Zero means unseen in this run.
+    \\  Use new paths. Counts include callers and recursive frames.
+    \\  Zero means unseen in this run. A dash means the function emitted no instructions.
     \\
 ;
 
@@ -37,4 +38,26 @@ test "native samples count slid call graph frames once and reject stale reports"
     try t.expectError(error.ProfileImageMismatch, convert(a, map, "Call graph:\nBinary Images:\n"));
     try t.expectError(error.NoProgramSamples, convert(a, map, "Call graph:\n  1 other [0x1]" ++ images));
     try t.expectError(error.Overflow, convert(a, map, "Call graph:\n  18446744073709551615 f [0x104000]\n  1 f [0x104000]" ++ images));
+}
+
+test "native samples skip empty function ranges without losing their symbol rows" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "blaze-macho-v1 abababababababababababababababab 4030 ";
+    const rows = "\nblaze-samples-v1 arm 1\n-\ta\n-\tb\n-\tc\n-\td\n-\te\n-\tf\n";
+    const report =
+        \\Call graph:
+        \\  3 b [0x104000]
+        \\  2 b [0x10400c]
+        \\  4 d [0x104010]
+        \\  9 outside [0x104030]
+        \\Binary Images:
+        \\  0x100000 - 0x110000 +app (0) <ABABABAB-ABAB-ABAB-ABAB-ABABABABABAB> /app
+    ;
+    try t.expectEqualStrings("blaze-samples-v1 arm 1\n-\ta\n5\tb\n-\tc\n4\td\n0\te\n-\tf\n", try convert(a, prefix ++ "4000 4000 4010 4010 4020 4030" ++ rows, report));
+    try t.expectError(error.InvalidMap, convert(a, prefix ++ "4000 4010 4000 4010 4020 4030" ++ rows, report));
+    try t.expectError(error.InvalidMap, convert(a, prefix ++ "4000 4000 4010 4010 4020 4034" ++ rows, report));
+    try t.expectError(error.InvalidMap, convert(a, prefix ++ "4030 4030 4030 4030 4030 4030" ++ rows, report));
 }
