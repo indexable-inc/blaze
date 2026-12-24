@@ -26,6 +26,31 @@ All three, measured in turns on one machine, and shown again for every release:
 | **One plan for registers, order and calls** | **no.** A value has one place for its whole life, instructions stay in the order they were written |
 | **What was learned is kept** | **no.** The search finds rules, people carry them over |
 
+## How it is built
+
+What a function goes through, in this order:
+
+| | How | Today |
+|---|---|---|
+| **Facts** | The front end writes on each value what its type proves: a range, a length, who else may reach it. A call says what it does to the world | there |
+| **One graph** | The pure part of a function is a graph in which equal ways to compute a value stand side by side. Rules only add to it. The cheapest way is taken out at the end, when the cost on the machine is known. Effects and branches stay a skeleton in order | the graph is there (`pass.zig`), but it takes the first winner and runs over the whole function up to eight times |
+| **Work by change** | A list of what changed. Rules, facts, memory and branches look again only at what is on it, until it is empty or a budget is spent | no |
+| **Loops** | What a loop does is apart from how it runs. The first is read, the second is chosen, see 1 | no |
+| **Calls** | Callees first, all that do not depend on each other at once. Each leaves a summary: reads, writes, range of the result, registers. The caller needs only that. The digest of body and summaries is the key of the cache | in part |
+| **Machine code** | Every build: choose, order and place in one linear walk with a table of costs. For the few functions where the time goes: a search over night, whose choices are kept and looked up, see 3 | the walk without order |
+
+**How a rule gets in.** A search over short sequences and a model both propose. Random inputs refute the wrong ones in milliseconds. Lean proves
+the rest for all values. The six programs and the held back half say what it saves in cycles. Then it is a few lines of text. All rules are
+compiled into one decision tree, so the time of a build follows the size of the program and not the number of rules.
+
+**How it stays right.** Rules are proved. Registers are checked after each allocation by code that shares nothing with it. A change of control
+flow or of a loop is one of a few transformations, each with one argument, run on random programs before and after. A choice, a cost or an
+order can make code slow and never wrong, so the search may play with all of them.
+
+What others showed: Cranelift keeps equal values in such a graph and compiles its rules into a tree. Halide keeps what a loop computes apart
+from how it runs. Souper and Minotaur find rules by search and prove them. Each is one part. Together, and with the language and the packages
+in the same hands, nobody has them.
+
 ## 1. One loop form
 
 `Form.of(loop)` reads a loop and changes nothing. It is the only place that knows what a loop looks like.
