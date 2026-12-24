@@ -26,6 +26,11 @@ several rows use one program. Check `same_work` and `fault` before comparing the
 counters. A failed row records the reason and has no TSV. A missing program has no executable.
 Use the listings for instruction selection and the measured counters for work done at run time.
 
+Each run creates a private Blood workspace on the first build cache miss. Concurrent runs
+can use different workspace members and job sources. They share the pinned release and
+completed binaries. Run a failed suite again with a new artifacts directory and keep its
+results separate from the original table.
+
 The summary compares median retired instructions before rounding. It counts only measured workloads
 with equal answers and equivalent work. A tie on any of the four required metrics rules out a win.
 On Apple silicon the command exits 0 only when every selected workload wins in at least five runs.

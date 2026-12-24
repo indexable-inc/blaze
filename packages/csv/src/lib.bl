@@ -261,6 +261,12 @@ pub fn scan<'a>(
     let mut fields = 0usize;
     let bytes = text.as_bytes();
     let delim = opts.delimiter;
+    // One entry for every byte. A carriage return is data unless it is
+    // immediately before a newline, which we can check at the newline.
+    let mut marks = [false; 256];
+    marks[usize::from(delim)] = true;
+    marks[usize::from(b'\n')] = true;
+    marks[usize::from(b'"')] = true;
     let mut i = 0usize;
     let mut row_num = 1usize;
     let mut expected_cols: Option<usize> = None;
@@ -289,7 +295,7 @@ pub fn scan<'a>(
             let field = if bytes.get(i) == Some(&b'"') {
                 parse_quoted(text, bytes, &mut i, delim, row_num, col_num)?
             } else {
-                parse_unquoted(text, bytes, &mut i, delim, row_num, col_num)?
+                parse_unquoted(text, bytes, &mut i, &marks, row_num, col_num)?
             };
             visit(Event::Field(field))?;
             fields += 1;
@@ -339,20 +345,20 @@ fn parse_unquoted<'a>(
     text: &'a str,
     bytes: &[u8],
     i: &mut usize,
-    delim: u8,
+    marks: &[bool; 256],
     row: usize,
     col: usize,
 ) -> Result<Span<'a>, CsvError> {
     let start = *i;
     while let Some(&b) = bytes.get(*i) {
-        if b == delim || b == b'\n' {
+        if marks[usize::from(b)] {
+            if b == b'"' {
+                return Err(CsvError { row, col, offset: *i, why: CsvWhy::QuoteInUnquotedField });
+            }
+            if b == b'\n' && *i > start && bytes.get(*i - 1) == Some(&b'\r') {
+                *i -= 1;
+            }
             break;
-        }
-        if b == b'\r' && bytes.get(*i + 1) == Some(&b'\n') {
-            break;
-        }
-        if b == b'"' {
-            return Err(CsvError { row, col, offset: *i, why: CsvWhy::QuoteInUnquotedField });
         }
         *i += 1;
     }
@@ -372,33 +378,23 @@ fn parse_quoted<'a>(
     let content_start = *i;
     let mut has_escaped = false;
 
-    while let Some(&b) = bytes.get(*i) {
-        if b == b'"' {
-            if bytes.get(*i + 1) == Some(&b'"') {
+    while let Some(rest) = bytes.get(*i..) {
+        let Some(ahead) = rest.iter().position(|&b| b == b'"') else { break };
+        let content_end = *i + ahead;
+        *i = content_end + 1;
+        if let Some(&next) = bytes.get(*i) {
+            if next == b'"' {
                 has_escaped = true;
-                *i += 2;
+                *i += 1;
                 continue;
             }
-            let content_end = *i;
-            *i += 1; // skip closing '"'
-            if let Some(&next) = bytes.get(*i) {
-                let ok = next == delim
-                    || next == b'\n'
-                    || (next == b'\r' && bytes.get(*i + 1) == Some(&b'\n'));
-                if !ok {
-                    return Err(CsvError {
-                        row,
-                        col,
-                        offset: *i,
-                        why: CsvWhy::UnexpectedCharAfterQuote { byte: next },
-                    });
-                }
+            if next != delim && next != b'\n' && !(next == b'\r' && bytes.get(*i + 1) == Some(&b'\n')) {
+                return Err(CsvError { row, col, offset: *i, why: CsvWhy::UnexpectedCharAfterQuote { byte: next } });
             }
-            let raw = text.get(content_start..content_end).unwrap_or("");
-            let quoting = if has_escaped { Quoting::Escaped } else { Quoting::Quoted };
-            return Ok(Span { text: raw, quoting, row, col, end: *i });
         }
-        *i += 1;
+        let raw = text.get(content_start..content_end).unwrap_or("");
+        let quoting = if has_escaped { Quoting::Escaped } else { Quoting::Quoted };
+        return Ok(Span { text: raw, quoting, row, col, end: *i });
     }
     Err(CsvError { row, col, offset: open_pos, why: CsvWhy::UnclosedQuote })
 }
@@ -500,6 +496,31 @@ mod tests {
     use blaze_sim::{Broke, Config};
 
     use super::*;
+
+    #[test]
+    fn every_delimiter_preserves_quotes_and_carriage_returns() {
+        let h = heap();
+        for delimiter in 0..=127u8 {
+            if matches!(delimiter, b'"' | b'\r' | b'\n') { continue; }
+            let opts = Scan { delimiter, shape: RowShape::Ragged, limits: CsvLimits::USUAL };
+            let d = char::from(delimiter);
+            let text = format_in!(h.alloc(), "\"x\"\"y\"{d}α\rβ{d}\r\n{d}é\r");
+            let mut spans = [("", 0); 5];
+            let mut index = 0;
+            let counts = scan(text.as_str(), opts, |event| {
+                if let Event::Field(span) = event {
+                    spans[index] = (span.text, span.end);
+                    index += 1;
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(counts, Counts { rows: 2, fields: 5 });
+            assert_eq!(spans, [("x\"\"y", 6), ("α\rβ", 12), ("", 13), ("", 15), ("é\r", 19)]);
+            let bad = format_in!(h.alloc(), "α{d}β\"γ");
+            assert_eq!(scan(bad.as_str(), opts, |_| Ok(())).unwrap_err(),
+                CsvError { row: 1, col: 2, offset: 5, why: CsvWhy::QuoteInUnquotedField });
+        }
+    }
 
     #[test]
     fn scan_preserves_raw_quotes_and_uses_the_same_validation_as_parse() {

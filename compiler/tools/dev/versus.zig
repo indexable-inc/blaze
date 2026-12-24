@@ -168,6 +168,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         .built = .empty,
     };
     defer d.discard(bench.work);
+    defer if (bench.space) |dir| d.discard(dir);
     const compiler = try digest(d, &.{try d.read(bench.blaze)});
     if (asked.artifacts) |dir| {
         try std.Io.Dir.cwd().createDir(d.io, dir, .default_dir);
@@ -247,6 +248,7 @@ const Bench = struct {
     blood: S,
     home: S,
     work: S,
+    space: ?S = null,
     inputs: S = "",
     artifacts: ?S = null,
     /// By the text that `key` gives a program. Null: it did not build, and has said why.
@@ -256,11 +258,19 @@ const Bench = struct {
         const d = b.d;
         const maker = try d.path(&.{ b.work, "bench-inputs" });
         try d.run(.{ .argv = &.{ b.blaze, "build", try d.path(&.{ b.fixtures, "bench-inputs" }), "--opt", "speed", "-o", maker }, .log = try d.path(&.{ b.work, "inputs.log" }), .tail = 60 });
-        // Blood's packages, each app that a row names, and our drivers for the packages, in a workspace of their own.
-        const space = try d.makeDir(try d.path(&.{ b.home, "space-" ++ pin.version }));
+    }
+
+    // Concurrent runs may have different manifests. Share only finished
+    // executables. Build beside the cache so publication is a single rename.
+    fn workspace(b: *Bench) !S {
+        if (b.space) |dir| return dir;
+        const d = b.d;
+        const space = try d.path(&.{ b.home, std.fs.path.basename(b.work) });
+        try std.Io.Dir.cwd().createDir(d.io, space, .default_dir);
+        errdefer d.discard(space);
         for ([_]S{ "std", "pkg", "apps", "bench" }) |part| {
             const to = try d.path(&.{ space, part });
-            if (!try d.exists(to)) try d.run(.{ .argv = &.{ "/bin/cp", "-c", "-R", try d.path(&.{ b.blood, "src", part }), to } });
+            try d.run(.{ .argv = &.{ "/bin/cp", "-c", "-R", try d.path(&.{ b.blood, "src", part }), to } });
         }
         var members: S = "Workspace { members: [\"std\", \"pkg/**\", \"apps/*\", \"jobs/*\"";
         for (table.members) |member| {
@@ -268,6 +278,33 @@ const Bench = struct {
             members = try d.fmt("{s}, \"{s}\"", .{ members, member.dir });
         }
         try d.write(try d.path(&.{ space, "workspace.blood" }), try d.fmt("{s}] }}\n", .{members}));
+        b.space = space;
+        return space;
+    }
+
+    test "versus isolates mutable workspace members between runs" {
+        if (builtin.os.tag != .macos) return error.SkipZigTest;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var env: std.process.Environ.Map = .init(a);
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        var d: Dev = .{ .a = a, .io = io, .env = &env, .root = root, .compiler = "", .home = "" };
+        for ([_]S{ "std", "apps", "pkg", "bench" }) |part| _ = try d.makeDir(try d.path(&.{ root, "src", part }));
+        for (table.members) |member| _ = try d.makeDir(try d.path(&.{ root, "src", member.dir }));
+        var first: Bench = .{ .d = &d, .home = root, .work = "first", .blood = root, .blaze = "", .fixtures = "", .runs = 1, .built = .empty };
+        var second = first;
+        second.work = "second";
+        const dir = try first.workspace();
+        const manifest = try d.path(&.{ dir, "workspace.blood" });
+        try d.write(manifest, "other checkout");
+        const other = try second.workspace();
+        try std.testing.expectEqualStrings(dir, try first.workspace());
+        try std.testing.expectEqualStrings("other checkout", try d.read(manifest));
+        try std.testing.expect(!r.eql("other checkout", try d.read(try d.path(&.{ other, "workspace.blood" }))));
     }
 
     fn fetched(name: S) ?table.Fetched {
@@ -398,29 +435,32 @@ const Bench = struct {
                 try d.run(.{ .argv = try std.mem.concat(d.a, S, &.{ &.{ b.blaze, "build", dir, "--opt", "speed", "-o", exe }, target }), .log = log, .tail = 40 });
                 return exe;
             },
-            .blood_app => |entry| return b.buildBlood(entry, key, log),
+            .blood_app => |entry| return b.buildBlood(entry, key, log, null),
             .blood_job, .blood_wasm_job => |name| {
                 const from = try d.path(&.{ b.fixtures, try d.fmt("{s}-job", .{name}) });
-                const to = try d.makeDir(try d.path(&.{ b.home, "space-" ++ pin.version, "jobs", name }));
                 const source = try d.read(try d.path(&.{ from, "main.blood" }));
                 const manifest = try d.read(try d.path(&.{ from, "package.blood" }));
-                try d.write(try d.path(&.{ to, "main.blood" }), source);
-                try d.write(try d.path(&.{ to, "package.blood" }), manifest);
                 const hash = try digest(d, &.{ source, manifest });
                 const cache = if (which == .blood_wasm_job) try d.fmt("{s}-{s}", .{ hash[0..12], key }) else try d.fmt("{s}-{s}", .{ key, hash[0..12] });
-                return b.buildBlood(try d.fmt("{s}_job.main", .{name}), cache, log);
+                return b.buildBlood(try d.fmt("{s}_job.main", .{name}), cache, log, .{ .name = name, .source = source, .manifest = manifest });
             },
         }
     }
 
     /// The release and the source do not change, so a program that was built once stays.
-    fn buildBlood(b: *Bench, entry: S, key: S, log: S) !S {
+    fn buildBlood(b: *Bench, entry: S, key: S, log: S, job: ?struct { name: S, source: S, manifest: S }) !S {
         const d = b.d;
-        const space = try d.path(&.{ b.home, "space-" ++ pin.version });
-        const exe = try d.path(&.{ space, "out", key });
+        const cache = try d.path(&.{ b.home, "space-" ++ pin.version, "out" });
+        const exe = try d.path(&.{ cache, key });
         if (try d.exists(exe)) return exe;
-        _ = try d.makeDir(try d.path(&.{ space, "out" }));
-        const part = try d.fmt("{s}.part", .{exe});
+        const space = try b.workspace();
+        if (job) |driver| {
+            const to = try d.makeDir(try d.path(&.{ space, "jobs", driver.name }));
+            try d.write(try d.path(&.{ to, "main.blood" }), driver.source);
+            try d.write(try d.path(&.{ to, "package.blood" }), driver.manifest);
+        }
+        _ = try d.makeDir(cache);
+        const part = try d.path(&.{ space, try d.fmt("{s}.part", .{key}) });
         // Blood only supports ThinLTO on its Wasm target.
         const target: []const S = if (std.mem.endsWith(u8, exe, ".wasm")) &.{ "thin", "--cdylib", "--target", "wasm32-unknown-unknown" } else &.{"full"};
         const command = [_]S{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{space}), "-p", profile, try d.path(&.{ b.blood, "x", "blood" }), "--db", try d.path(&.{ space, "db" }), "build", entry, "--release", "--opt", "3", "--lto" };
