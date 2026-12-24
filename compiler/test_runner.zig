@@ -14,6 +14,17 @@ const testing = std.testing;
 
 pub const std_options: std.Options = .{ .logFn = log };
 
+/// The random program that a test is at, so that a crash names it.
+pub var program: std.atomic.Value(u64) = .init(no_program);
+pub const no_program = std.math.maxInt(u64);
+pub const panic = std.debug.FullPanic(struct {
+    fn panic(message: []const u8, address: ?usize) noreturn {
+        const at = program.load(.monotonic);
+        if (at != no_program) std.debug.print("random program {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ at, at });
+        std.debug.defaultPanic(message, address);
+    }
+}.panic);
+
 /// They measure or need special instructions. `zig build test-bench` names them, a gate leaves them out.
 const hardware = [_][]const u8{ "accel.", "codegen.sfi.", "codegen.neon_kernels." };
 
