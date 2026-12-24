@@ -93,11 +93,8 @@ pub fn comparisons(a: Allocator, m: *ssa.Module, changes: []bool) !void {
         }
     }
     if (sites.items.len == 0) return;
-    const first = sites.items[0];
-    const insts = m.functions.items[first.caller].insts;
-    const symbol = insts.items(.lhs)[insts.items(.aux)[first.call]];
     try m.functions.ensureUnusedCapacity(a, 1);
-    const helper = try m.addFunction(a, try compare(a, symbol, &signatures[chosen]));
+    const helper = try m.addFunction(a, try compare(a, &signatures[chosen]));
     std.debug.assert(helper < changes.len);
     changes[helper] = true;
     var cursor: usize = 0;
@@ -118,31 +115,78 @@ pub fn comparisons(a: Allocator, m: *ssa.Module, changes: []bool) !void {
 /// Eight pairs of vector loads per side amortize the horizontal sum and the back edge.
 const group = 256;
 
-fn compare(a: Allocator, sym: u32, params: []const ssa.IrType) !ssa.Function {
+fn compare(a: Allocator, params: []const ssa.IrType) !ssa.Function {
     var b = try ssa.SsaBuilder.init(a, "byte_difference", params, .u64);
     defer b.deinit();
     const start = try b.createBlock();
-    const head = try b.createBlock();
-    const body = try b.createBlock();
-    const different = try b.createBlock();
-    const tail = try b.createBlock();
     const small = try b.createBlock();
-    const equal = try b.createBlock();
+    const bulk = try b.createBlock();
+    const different = try b.createBlock();
     b.switchToBlock(start);
     const left = try b.param(0);
     const right = try b.param(1);
     const n = try b.param(2);
     const zero = try b.constU64(0);
-    const end = try b.bitAnd(n, try b.constU64(~@as(u64, group - 1)));
-    try b.declareVar(0, .u64);
-    try b.writeVar(0, start, zero);
-    try b.jump(head);
-    b.switchToBlock(head);
-    const offset = try b.readVar(0, head);
-    try b.branch(try b.cmp(.cmp_eq, offset, end), tail, body);
-    b.switchToBlock(body);
-    const x = try b.gep(left, offset, 1);
-    const y = try b.gep(right, offset, 1);
+    try b.branch(try b.cmp(.cmp_ult, n, try b.constU64(16)), small, bulk);
+    b.switchToBlock(bulk);
+    var first = zero;
+    for ([_]u64{ group, 16 }, 0..) |width, i| {
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        const end = try b.bitAnd(n, try b.constU64(~(width - 1)));
+        const v: ssa.VarId = @intCast(i);
+        try b.declareVar(v, .u64);
+        try b.writeVar(v, b.current_block, first);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const offset = try b.readVar(v, head);
+        try b.branch(try b.cmp(.cmp_eq, offset, end), done, body);
+        b.switchToBlock(body);
+        const bits = try differences(&b, try b.gep(left, offset, 1), try b.gep(right, offset, 1), width);
+        // Sixteen bytes summed into a halfword cannot wrap.
+        const sum = try b.v128(.vsum_u8x16, bits, ssa.NONE);
+        try b.writeVar(v, body, try b.add(offset, try b.constU64(width)));
+        try b.branch(try b.cmp(.cmp_eq, sum, zero), head, different);
+        b.switchToBlock(done);
+        first = end;
+    }
+    try b.jump(small);
+    b.switchToBlock(different);
+    try b.ret(try b.constU64(1));
+    b.switchToBlock(small);
+    const at = try b.bitAnd(n, try b.constU64(~@as(u64, 15)));
+    try short(&b, try b.gep(left, at, 1), try b.gep(right, at, 1), try b.bitAnd(n, try b.constU64(15)), zero);
+    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+    return b.finish();
+}
+
+/// When width <= n < 2 * width, the first and last words cover the range.
+/// They may overlap, but neither load leaves it and OR ignores repeated differences.
+fn short(b: *ssa.SsaBuilder, x: Id, y: Id, n: Id, zero: Id) !void {
+    const B = ssa.SsaBuilder;
+    inline for (.{ 8, 4, 2, 1 }, .{ B.load64, B.load32, B.load16, B.load8 }) |width, read| {
+        const yes = try b.createBlock();
+        const less = try b.createBlock();
+        const size = try b.constU64(width);
+        try b.branch(try b.cmp(.cmp_ult, n, size), less, yes);
+        b.switchToBlock(yes);
+        var bits = try b.bitXor(try read(b, x, 0), try read(b, y, 0));
+        if (width > 1) {
+            const last = try b.sub(n, size);
+            const left = try read(b, try b.gep(x, last, 1), 0);
+            const right = try read(b, try b.gep(y, last, 1), 0);
+            bits = try b.bitOr(bits, try b.bitXor(left, right));
+        }
+        try b.ret(try b.cmp(.cmp_ne, bits, zero));
+        b.switchToBlock(less);
+    }
+    try b.ret(zero);
+}
+
+fn differences(b: *ssa.SsaBuilder, x: Id, y: Id, width: u64) !Id {
+    if (width == 16) return b.v128(.vxor128, try b.load128(.u8x16, x, 0), try b.load128(.u8x16, y, 0));
+    std.debug.assert(width == group);
     var bits: Id = ssa.NONE;
     for (0..group / 32) |j| {
         const at: u32 = @intCast(32 * j);
@@ -156,20 +200,7 @@ fn compare(a: Allocator, sym: u32, params: []const ssa.IrType) !ssa.Function {
         const pair = try b.v128(.vor128, lo, hi);
         bits = if (bits == ssa.NONE) pair else try b.v128(.vor128, bits, pair);
     }
-    // Sixteen bytes summed into a halfword cannot wrap.
-    const sum = try b.v128(.vsum_u8x16, bits, ssa.NONE);
-    try b.writeVar(0, body, try b.add(offset, try b.constU64(group)));
-    try b.branch(try b.cmp(.cmp_eq, sum, zero), head, different);
-    b.switchToBlock(different);
-    try b.ret(try b.constU64(1));
-    b.switchToBlock(tail);
-    try b.branch(try b.cmp(.cmp_eq, n, end), equal, small);
-    b.switchToBlock(small);
-    try b.ret(try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.gep(left, end, 1), try b.gep(right, end, 1), try b.sub(n, end) }));
-    b.switchToBlock(equal);
-    try b.ret(zero);
-    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
-    return b.finish();
+    return bits;
 }
 
 const Part = struct { at: u32, load: ssa.Op, store: ssa.Op };
@@ -389,8 +420,10 @@ test "dynamic byte equality shares one vector loop without losing ordering" {
         try t.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), op) != null);
     }
     try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[3].insts.items(.op), .load128) != null);
+    try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[3].insts.items(.op), .call_indirect) == null);
     // Both objects end at n, at different alignments. An extra load would trap.
-    for ([_]u32{ 0, 1, group - 1, group, group + 1, group * 2 }) |n| {
+    for (0..2 * group + 1) |len| {
+        const n: u32 = @intCast(len);
         var run_bytes = ssa.Interp.init(a, &m, .{});
         var left = try run_bytes.allocate(n + 1, 16);
         var right = try run_bytes.allocate(n + 7, 16);
@@ -398,13 +431,9 @@ test "dynamic byte equality shares one vector loop without losing ordering" {
         right.off = 7;
         const args = [_]ssa.Interp.Value{ .{ .slot = left }, .{ .slot = right }, .{ .word = n } };
         for (0..n) |i| for (args[0..2]) |side| try run_bytes.store(side, @intCast(i), 1, .{ .word = i % 251 });
-        if (n % group != 0) {
-            // Only the native target can make the final library call.
-            try t.expectError(error.Unknown, run_bytes.call(0, &args));
-            try t.expectEqual(ssa.Op.call_indirect, run_bytes.stopped.?);
-        } else try t.expectEqual(1, try (try run_bytes.call(0, &args)).bits());
-        for ([_]u32{ 0, 15, 16, group - 1, group, 2 * group - 1 }) |at| {
-            if (at >= n - n % group) continue;
+        try t.expectEqual(1, try (try run_bytes.call(0, &args)).bits());
+        for ([_]u32{ 0, 15, 16, group - 1, group, n / 2, n -| 1 }) |at| {
+            if (at >= n) continue;
             try run_bytes.store(args[1], at, 1, .{ .word = 255 });
             try t.expectEqual(1, try (try run_bytes.call(1, &args)).bits());
             try run_bytes.store(args[1], at, 1, .{ .word = at % 251 });

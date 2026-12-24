@@ -175,6 +175,19 @@ pub struct CountedNewlines {
 mod scan;
 pub use scan::*;
 
+/// Starts whose two endpoint bytes both match.
+#[inline]
+pub(crate) fn pair_positions(a: &[u8; 64], first: u8, b: &[u8; 64], last: u8) -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    {
+        ByteChunk::pair_positions(a, first, b, last)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
+    {
+        positions(a, first) & positions(b, last)
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 pub mod neon;
 pub mod scalar_oracle;

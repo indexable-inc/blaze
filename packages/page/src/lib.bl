@@ -14,17 +14,37 @@ extern crate std;
 #[cfg(test)]
 mod next;
 
-#[test]
-fn the_default_promise_is_the_function_we_compile() {
-    let example = html().split_once(r#"id="promise""#).unwrap().1
+#[cfg(test)]
+fn example(section: &str) -> std::string::String {
+    let example = html().split_once(section).unwrap().1
         .split_once("<pre>").unwrap().1.split_once("</pre>").unwrap().0;
     let mut code = std::string::String::new();
     for part in example.split('<') {
         code.push_str(part.split_once('>').map_or(part, |(_, text)| text));
     }
-    assert_eq!(code.replace("&gt;", ">").trim(), include_str!("next.bl").trim());
+    code.replace("&gt;", ">")
+}
+
+#[test]
+fn the_default_promise_is_the_function_we_compile() {
+    assert_eq!(example(r#"id="promise""#).trim(), include_str!("next.bl").trim());
     assert_eq!(next::next(0), 1);
     assert_eq!(next::next(99), 100);
+}
+
+#[cfg(test)]
+mod commute;
+
+#[test]
+fn the_displayed_route_visits_the_stops_and_handles_disconnection() {
+    let source = include_str!("commute.bl");
+    let shown = example(r#"id="route""#);
+    assert!(shown.lines().eq(source.lines().skip(1).take(2).map(str::trim)), "{shown}");
+    let city = [[0, 3, 9], [0, 0, 2], [0, 0, 0]];
+    let mut stops = std::vec::Vec::new();
+    assert_eq!(commute::trip(city, 0, 2, mut |stop| stops.push(stop)), Some(5));
+    assert_eq!(stops, [0, 1, 2]);
+    assert_eq!(commute::trip(city, 2, 0, mut |_| panic!()), None);
 }
 
 #[test]

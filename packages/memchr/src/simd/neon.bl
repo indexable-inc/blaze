@@ -46,11 +46,15 @@ impl ByteChunk {
     /// Load the first full chunk, with no alignment requirement.
     #[inline]
     pub fn load_unaligned(bytes: &[u8]) -> Option<Self> {
-        let chunk = crate::simd::load_prefix::<16>(bytes)?;
+        Some(Self::load(crate::simd::load_prefix::<16>(bytes)?))
+    }
+
+    #[inline]
+    fn load(chunk: &[u8; 16]) -> Self {
         // SAFETY: The array contains 16 readable bytes and `vld1q_u8` accepts unaligned addresses;
         // NEON availability is guaranteed by this module's `cfg(target_feature = "neon")`.
         let lanes = unsafe { vld1q_u8(chunk.as_ptr()) };
-        Some(Self(lanes))
+        Self(lanes)
     }
 
     /// Compare lanes for equality, returning 0xff for a match and zero otherwise.
@@ -154,13 +158,28 @@ impl ByteChunk {
     /// The bytes of the block that match, bit `i` for `block[i]`. Four masks are added up at once.
     #[inline]
     pub fn positions(block: &[u8; 64], matches: impl Fn(Self) -> Self) -> u64 {
+        let (chunks, _) = block.as_chunks::<16>();
+        Self::pack(|i| matches(Self::load(&chunks[i])))
+    }
+
+    /// Intersect matching lanes before paying for a single horizontal sum.
+    #[inline]
+    pub(super) fn pair_positions(a: &[u8; 64], first: u8, b: &[u8; 64], last: u8) -> u64 {
+        let (left, right) = (Self::splat(first), Self::splat(last));
+        let (x, _) = a.as_chunks::<16>();
+        let (y, _) = b.as_chunks::<16>();
+        Self::pack(|i| Self::load(&x[i]).eq(left).and(Self::load(&y[i]).eq(right)))
+    }
+
+    /// Pack four chunks of a 64-byte block. The indices below are always in range.
+    #[inline]
+    fn pack(matches: impl Fn(usize) -> Self) -> u64 {
         const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let weighted = |at: usize| {
-            // SAFETY: `at` is at most 48, so 16 bytes of `block` are readable there, as those of
-            // `WEIGHTS` are, and `vld1q_u8` accepts unaligned addresses. NEON availability is
-            // guaranteed by this module's `cfg(target_feature = "neon")`.
+        let weighted = |i| {
+            let found = matches(i);
+            // SAFETY: WEIGHTS holds 16 bytes, vld1q_u8 accepts unaligned addresses,
+            // and this module requires NEON.
             unsafe {
-                let found = matches(Self(vld1q_u8(block.as_ptr().add(at))));
                 let signs = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(found.0)));
                 vandq_u8(signs, vld1q_u8(WEIGHTS.as_ptr()))
             }
@@ -168,8 +187,8 @@ impl ByteChunk {
         // SAFETY: NEON availability is guaranteed by this module's `cfg(target_feature = "neon")`.
         unsafe {
             neon_proven();
-            let low = vpaddq_u8(weighted(0), weighted(16));
-            let high = vpaddq_u8(weighted(32), weighted(48));
+            let low = vpaddq_u8(weighted(0), weighted(1));
+            let high = vpaddq_u8(weighted(2), weighted(3));
             let quads = vpaddq_u8(low, high);
             vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(quads, quads)))
         }

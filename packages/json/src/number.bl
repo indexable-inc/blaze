@@ -52,9 +52,13 @@ fn fraction(bytes: &[u8], mut at: usize, mut value: u64) -> (usize, u64) {
 }
 
 impl<'t> Number<'t> {
-    /// The number at `at`, of no more than `most` bytes.
+    /// Advance over one number of at most `most` bytes. A document keeps only the spelling,
+    /// so computing a significand and exponent can disappear without changing the grammar.
     #[inline]
-    pub(crate) fn read(text: &'t str, at: usize, most: usize) -> Result<Number<'t>, Error> {
+    pub(crate) fn read<N>(
+        text: &'t str, cursor: &mut usize, most: usize, keep: impl FnOnce(Number<'t>) -> N,
+    ) -> Result<N, Error> {
+        let at = *cursor;
         let bytes = text.as_bytes();
         let negative = bytes.get(at) == Some(&b'-');
         let start = at + usize::from(negative);
@@ -104,11 +108,8 @@ impl<'t> Number<'t> {
             return Err(Error { at, what: What::NumberTooLong { most } });
         }
         let written = text.get(at..end).ok_or(Error { at, what: What::Utf8 })?;
-        Ok(Number { at, written, negative, whole, digits: value, count, exp10 })
-    }
-
-    pub(crate) fn end(&self) -> usize {
-        self.at + self.written.len()
+        *cursor = end;
+        Ok(keep(Number { at, written, negative, whole, digits: value, count, exp10 }))
     }
 
     /// The size of a whole number, if it fits.
