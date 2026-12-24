@@ -449,3 +449,45 @@ test "a loop with two entries loses both while a block is copied whose value it 
         try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op)[info.inst_start..info.inst_end], .call));
     };
 }
+
+test "a store on the way to a decided branch goes with it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "write", &.{ .u64, .ptr }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const some = try b.createBlock();
+    const none = try b.createBlock();
+    const join = try b.createBlock();
+    const yes = try b.createBlock();
+    const no = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const place = try b.param(1);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(9)), some, none);
+    b.switchToBlock(some);
+    try b.writeVar(0, some, try b.constU64(1));
+    try b.writeVar(1, some, try b.call(0, .u64, &.{x}));
+    try b.jump(join);
+    b.switchToBlock(none);
+    try b.writeVar(0, none, try b.constU64(0));
+    try b.writeVar(1, none, try b.call(1, .u64, &.{x}));
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.store64(place, try b.readVar(1, join), 8);
+    try b.branch(try b.readVar(0, join), yes, no);
+    b.switchToBlock(yes);
+    try b.ret(try b.call(2, .u64, &.{}));
+    b.switchToBlock(no);
+    try b.ret(x);
+    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try @import("flow.zig").run(a, &f, a, false));
+    try ssa.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .branch));
+    try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .store64));
+}

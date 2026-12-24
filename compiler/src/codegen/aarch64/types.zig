@@ -142,7 +142,7 @@ pub const CompiledModule = struct {
     /// Sorted by slot. `image` counts bytes from the first instruction.
     data_pointers: []const common.DataPointer = &.{},
 
-    /// Patch sites for `.global_addr` and `.thread_addr` (4 reserved instruction words each).
+    /// Patch sites for `.global_addr` and `.thread_addr`, each of `GlobalPatch.words` reserved words.
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,
@@ -206,6 +206,8 @@ pub const Unwind = struct {
     landings: std.ArrayListUnmanaged(Landing) = .empty,
     /// None if the function makes no call.
     frame: ?tables.Frame = null,
+    /// How many of the function's last words are constants, not instructions. Only a new compilation says so.
+    literals: u32 = 0,
 };
 
 pub const FnAddrPatch = common.FnAddrPatch;

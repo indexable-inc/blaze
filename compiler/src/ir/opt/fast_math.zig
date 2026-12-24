@@ -326,21 +326,40 @@ fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
         if (!phi.ty.isInt() and !phi.ty.isFloat() and phi.ty != .ptr) return false;
         const args = f.phiArgsOf(id);
         const match = (args[0].block == p1 and args[1].block == p2) or (args[0].block == p2 and args[1].block == p1);
-        if (!match or answers(f, blk, id, args)) return false;
+        if (!match) return false;
+        for (0..2) |k| {
+            if (toldApart(f, args[k].value, args[1 - k].value) and !asked(f, join, id)) return false;
+        }
         count += 1;
         if (count > 8) return false;
     }
     return true;
 }
 
-/// Whether the caller gets the word or zero, and the arm says that the word is not zero. A choice between the two would
-/// forget it (`always`), and the caller, who asks for zero, would ask a second time (`told`).
-fn answers(f: *const ssa.Function, join: ssa.BlockInfo, phi: Id, args: []const ssa.PhiIncoming) bool {
-    const end = f.insts.get(join.inst_end - 1);
-    if (end.op != .ret or end.lhs != phi and end.rhs != phi) return false;
-    for ([_][2]Id{ .{ args[0].value, args[1].value }, .{ args[1].value, args[0].value } }) |pair| {
-        const claim = ssa.Known.decode(f.insts.get(pair[0])) orelse continue;
-        if (claim.nonzero and f.insts.items(.op)[pair[1]] == .const_u64 and f.constValueAt(pair[1]) == 0) return true;
+/// Whether the claim in the arm of `x` tells the two ways apart: it is not zero, and the other one is.
+fn toldApart(f: *const ssa.Function, x: Id, other: Id) bool {
+    const claim = ssa.Known.decode(f.insts.get(x)) orelse return false;
+    return claim.nonzero and f.insts.items(.op)[other] == .const_u64 and f.constValueAt(other) == 0;
+}
+
+/// Whether somebody asks if `id` is zero where `told` can answer. A choice forgets the claim. So an `Option<&T>` that a
+/// function only hands on stays two ways, and the test behind the call goes where each of them leads.
+fn asked(f: *const ssa.Function, join: u32, id: Id) bool {
+    var next: ?Part = .{ .block = join, .first = id + 1 };
+    for (0..told_blocks) |_| {
+        const part = next orelse return false;
+        for (part.first..f.blocks.items[part.block].inst_end) |i| {
+            const x = f.insts.get(i);
+            switch (x.op) {
+                .branch => if (x.lhs == id) return true,
+                .cmp_eq, .cmp_ne => {
+                    const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
+                    if (f.insts.items(.op)[zero] == .const_u64 and f.constValueAt(zero) == 0) return true;
+                },
+                else => {},
+            }
+        }
+        next = part.onward(f);
     }
     return false;
 }
@@ -354,10 +373,7 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
         const ti: usize = @intFromBool(args[0].block != true_pred);
         std.debug.assert(args[ti].block == true_pred and args[1 - ti].block == false_pred);
         for ([_]bool{ true, false }) |way| {
-            const some = args[if (way) ti else 1 - ti].value;
-            const none = args[if (way) 1 - ti else ti].value;
-            const claim = ssa.Known.decode(f.insts.get(some)) orelse continue;
-            if (claim.nonzero and f.insts.items(.op)[none] == .const_u64 and f.constValueAt(none) == 0) told(f, join, id, cond, way);
+            if (toldApart(f, args[if (way) ti else 1 - ti].value, args[if (way) 1 - ti else ti].value)) told(f, join, id, cond, way);
         }
         f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
     }
@@ -367,20 +383,30 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
 /// runs. So the tests in its block, and in those that only it goes on to, ask `cond` from now on:
 /// `if let Some(x) = slice.get(i)` is one comparison.
 fn told(f: *ssa.Function, join: u32, id: Id, cond: Id, some: bool) void {
-    var b = join;
-    var first = id + 1;
-    // As many as an inlined call or two leave behind.
-    for (0..8) |_| {
-        const blk = f.blocks.items[b];
-        asks(f, first, blk.inst_end, id, cond, some);
-        const end = f.insts.get(blk.inst_end - 1);
-        if (end.op != .jump or f.blocks.items[end.aux].preds_len != 1) return;
-        b = end.aux;
-        first = f.blocks.items[b].inst_start + 1;
+    var next: ?Part = .{ .block = join, .first = id + 1 };
+    for (0..told_blocks) |_| {
+        const part = next orelse return;
+        answer(f, part.first, f.blocks.items[part.block].inst_end, id, cond, some);
+        next = part.onward(f);
     }
 }
 
-fn asks(f: *ssa.Function, first: Id, last: Id, id: Id, cond: Id, some: bool) void {
+/// As many as an inlined call or two leave behind.
+const told_blocks = 8;
+
+const Part = struct {
+    block: u32,
+    first: Id,
+
+    /// The block that only this one goes on to.
+    fn onward(part: Part, f: *const ssa.Function) ?Part {
+        const end = f.terminator(part.block);
+        if (end.op != .jump or f.blocks.items[end.aux].preds_len != 1) return null;
+        return .{ .block = end.aux, .first = f.blocks.items[end.aux].inst_start + 1 };
+    }
+};
+
+fn answer(f: *ssa.Function, first: Id, last: Id, id: Id, cond: Id, some: bool) void {
     for (first..last) |i| {
         var x = f.insts.get(i);
         switch (x.op) {
@@ -551,5 +577,34 @@ test "a pointer that is not null behind its test may be null before it" {
             var i = ssa.Interp.init(a, &m, .{});
             try t.expectEqual(case[1], try (try i.run(&f, &.{.{ .word = case[0] }})).bits());
         }
+    }
+}
+
+test "an option of a reference that is only handed on stays two ways, and one that is asked is one value" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |answers| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "get", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const there = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const first = try b.param(0);
+        const zero = try b.constU64(0);
+        try b.declareVar(0, .u64);
+        try b.writeVar(0, entry, zero);
+        try b.branch(try b.cmp(.cmp_ult, try b.param(1), try b.param(2)), there, join);
+        b.switchToBlock(there);
+        try b.writeVar(0, there, try b.know(first, .{ .nonzero = true }));
+        try b.jump(join);
+        b.switchToBlock(join);
+        const option = try b.readVar(0, join);
+        try b.ret(if (asks) try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option) else option);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        try t.expectEqual(asks, try selectDiamonds(a, &f));
+        try ssa.validateFunc(a, &f, null);
     }
 }

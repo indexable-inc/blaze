@@ -21,6 +21,15 @@ pub const GlobalPatch = struct {
     offset: u32 = 0,
     rd: u5,
 
+    /// How many instructions of aarch64 the site is. An `adrp` and an `add` or a load give any other address.
+    pub fn words(p: GlobalPatch) u32 {
+        if (p.part != .site) return 1;
+        return switch (p.target) {
+            .global => 2,
+            .thread => 4,
+        };
+    }
+
     /// For an image that has no place for thread-locals.
     pub fn global(p: GlobalPatch) error{UnsupportedThreadLocal}!u32 {
         return switch (p.target) {
@@ -35,6 +44,11 @@ pub const ExternPatch = struct {
     part: Part = .site,
     sym_id: u32,
     rd: u5,
+
+    /// Like `GlobalPatch.words`.
+    pub fn words(p: ExternPatch) u32 {
+        return if (p.part == .site) 2 else 1;
+    }
 };
 
 pub const LocTag = enum(u8) {
