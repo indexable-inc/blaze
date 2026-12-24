@@ -77,11 +77,16 @@ const Shard = struct {
         return .{ .number = number, .count = count };
     }
 
+    // Replaying CI's TIME rows with salts 0 through 64 gave this one the
+    // smallest worst imbalance in worker time across Mac and Linux pairs.
+    // Keep it fixed across runners and independent of the random test seed.
+    const partition_salt: u64 = 48;
+
     // Each runner compiles for its own CPU. Declaration order can differ between builds.
     fn owns(shard: Shard, name: []const u8) bool {
         std.debug.assert(shard.number != 0);
         std.debug.assert(shard.number <= shard.count);
-        return std.hash.Wyhash.hash(0, name) % shard.count == shard.number - 1;
+        return std.hash.Wyhash.hash(partition_salt, name) % shard.count == shard.number - 1;
     }
 };
 
@@ -89,6 +94,8 @@ test "shards partition the selected names regardless of discovery order" {
     for ([_][]const u8{ "", "1", "0/2", "1/0", "3/2", "1/2/3", "1/-1" }) |bad|
         try testing.expectError(error.InvalidShard, Shard.parse(bad));
     const parts = [_]Shard{ try .parse("3/3"), try .parse("1/3"), try .parse("2/3") };
+    const first = try Shard.parse("1/2");
+    const second = try Shard.parse("2/2");
     var sizes: [parts.len]u32 = @splat(0);
     for (0..100) |i| {
         var buf: [32]u8 = undefined;
@@ -99,6 +106,7 @@ test "shards partition the selected names regardless of discovery order" {
             size.* += 1;
         };
         try testing.expectEqual(1, owners);
+        try testing.expect(first.owns(name) != second.owns(name));
         try testing.expect((try Shard.parse("1/1")).owns(name));
     }
     for (sizes) |size| try testing.expect(size > 0);
