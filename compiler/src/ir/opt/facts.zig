@@ -412,8 +412,10 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
     }
 }
 
-/// The truth value that a comparison of one with 0 or 1 asks for.
+/// The truth value behind a widened boolean or a comparison with 0 or 1.
 pub fn flag(s: *const Store, x: ssa.Inst) ?struct { id: Id, truth: bool } {
+    if (x.op == .reinterpret and x.ty.isInt() and s.f.insts.items(.ty)[x.lhs] == .i1)
+        return .{ .id = x.lhs, .truth = true };
     if (x.op != .cmp_eq and x.op != .cmp_ne) return null;
     for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
         const c = s.of(pair[1]).single() orelse continue;

@@ -3,6 +3,34 @@ const std = @import("std");
 const ssa = @import("../../ssa/mod.zig");
 const flow = @import("../flow.zig");
 
+test "flow branches on the comparison before widening its truth value" {
+    const a = std.testing.allocator;
+    for ([_]ssa.IrType{ .u32, .u64 }) |ty| {
+        var b = try ssa.SsaBuilder.init(a, "truth", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const cond = try b.cmp(.cmp_ult, x, y);
+        try b.branch(try b.reinterpret(cond, ty), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(x);
+        b.switchToBlock(no);
+        try b.ret(y);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const branch = f.terminator(entry);
+        try std.testing.expectEqual(ssa.Op.cmp_ult, f.insts.items(.op)[branch.lhs]);
+        try std.testing.expectEqual(yes, branch.rhs);
+        try std.testing.expectEqual(no, branch.aux);
+    }
+}
+
 test "flow rules out the gap between negative and positive residues of a difference" {
     const a = std.testing.allocator;
     for ([_]struct { u64, u64, u64, bool }{
