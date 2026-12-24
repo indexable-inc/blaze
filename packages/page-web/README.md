@@ -50,6 +50,10 @@ rectangles of `header, header h1, header .lead, header nav, main > section, foot
 Check moving content separately in both color schemes and with reduced motion.
 The prototype scripts are not needed at build time or in the browser.
 
+Check the install command at phone and tablet widths, including both sides
+of the layout breakpoint. The whole command should be visible with no
+horizontal scrolling. Wrapping is visual so Copy still receives a single line.
+
 Raise wind to 30 and switch the crew count to 40. Go aboard and check the helmsman's
 ranked jobs. Return with Escape, select another sailor, then tap the sea to return.
 A drag rotates the ship without selecting a sailor. Change a relation,
