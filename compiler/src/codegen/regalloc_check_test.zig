@@ -338,8 +338,8 @@ test "a vector register that the caller wants back and does not get is refused, 
         defer decode.witness = null;
         var out = try arm.compileModule(a, &m, .native, .native());
         defer out.deinit(a);
-        // v8 to v15: nothing else is saved here.
-        try testing.expectEqual(8, planter.tried.get(.unsaved_register));
+        // v8 to v15, and with a call the two registers of the frame record.
+        try testing.expectEqual(@as(u32, if (become) 10 else 8), planter.tried.get(.unsaved_register));
         try testing.expectEqual(0, planter.missed);
     }
 }

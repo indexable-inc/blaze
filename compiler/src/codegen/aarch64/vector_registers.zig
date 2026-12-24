@@ -85,7 +85,8 @@ pub fn taken(op: ssa.Op, aux: u32) u32 {
 test "an operation has its operands apart, and takes no more than it said before they had registers" {
     const t = std.testing;
     for (std.enums.values(ssa.VectorOp)) |op| {
-        const most = taken(.vector, op.encode()) | nobodys;
+        const aux = if (op.immediate()) (ssa.VectorOp.Turn{ .width = 16, .by = 3 }).encode(op) else op.encode();
+        const most = taken(.vector, aux) | nobodys;
         for ([_]u5{ 0, 16 }) |x| for ([_]u5{ 0, 17 }) |y| for ([_]u5{ 0, 18 }) |z| for ([_]u5{ 0, 16, 19 }) |to| {
             const count: usize = if (op == .cas128) 0 else if (op == .vcode3) 3 else if (op.binary() and op != .vstore128) 2 else 1;
             var in: [3]u5 = @splat(0);
