@@ -1,7 +1,7 @@
 //! Stream DEFLATE, gzip or zlib. Use miniz for independent whole-buffer comparisons.
 //!
 //! blaze's own DEFLATE (RFC 1951) with its zlib (RFC 1950) and gzip (RFC 1952) framings, in
-//! place of `flate2` and `miniz_oxide`: no dependency but blaze-own, `no_std`, no IO.
+//! place of `flate2` and `miniz_oxide`: no dependency but blaze-own and blaze-int, `no_std`, no IO.
 //!
 //! | type | what |
 //! |---|---|
@@ -32,11 +32,11 @@
 #![forbid(unsafe_code)]
 
 mod checksum;
-mod fast;
 pub mod simd;
 mod deflate;
 mod error;
 mod gzip;
+mod huffman;
 mod inflate;
 mod plant;
 mod tables;

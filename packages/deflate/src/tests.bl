@@ -552,7 +552,7 @@ fn output_past_the_most_is_refused() {
 }
 
 #[test]
-fn ratio_excludes_read_ahead_in_both_loops() {
+fn ratio_excludes_read_ahead() {
     // One fixed literal and seventeen matches of length 258 at distance 1.
     // The last match ends at bit 232, just before the end code.
     let mut fields = Vec::from_array_in([(3, 3), (0x89, 8)], heap());
@@ -1004,17 +1004,22 @@ fn encoder_refusals_are_terminal() {
 
 #[test]
 fn inflater_scratch_refusals_are_terminal() {
+    // One literal, fed so that the block goes on: the tables, then the window.
     for at in 0..2 {
         let fail = blaze_own::testing::FailAt::at(heap(), at);
         let mut decoder = crate::Inflate::new_in(LOOSE, &fail);
         let mut out = empty();
-        let error = decoder.feed(&[3, 0], &mut out).expect_err("scratch");
+        let error = decoder.feed(&[0x4b, 0x04], &mut out).expect_err("scratch");
         assert!(matches!(error.why, Why::Alloc(_)));
         assert_eq!(decoder.finish(), Err(error));
         assert_eq!(decoder.feed(&[], &mut out), Err(error));
-        assert!(out.is_empty());
         assert_eq!(fail.seen(), at + 1);
     }
+    // A stream in one feed asks for no window.
+    let fail = blaze_own::testing::FailAt::at(heap(), 1);
+    let mut decoder = crate::Inflate::new_in(LOOSE, &fail);
+    assert!(decoder.feed(&[0x4b, 0x04, 0], &mut empty()).expect("whole").done);
+    assert_eq!(fail.seen(), 1);
 }
 
 #[test]
@@ -1074,124 +1079,345 @@ fn deflate_is_deterministic_across_runs() {
     }
 }
 
-/// What one decoder made of a stream fed in pieces: each feed's answer, then the output.
-fn run_into<P: Planted<DeflatePlant>>(
-    mut i: PlantedInflateInto<P>,
-    stream: &[u8],
-    room: usize,
-    splits: &[usize],
-) -> (Buffer<Result<Fed, Error>>, Buffer<u8>) {
+/// What a decoder made of a stream: its answer, and the bytes it wrote.
+type Answer = (Result<(), Why>, Buffer<u8>);
+
+/// `stream` inflated into a slice of `room` bytes, fed in pieces.
+fn run_into(stream: &[u8], limits: Limits, room: usize, splits: &[usize], plant: impl Planted<DeflatePlant>) -> Answer {
+    let mut i = PlantedInflateInto::new_planted(limits, plant);
     let mut out = Vec::from_elem_in(0u8, room, heap());
-    let mut feeds = Vec::new_in(heap());
-    let mut at = 0usize;
+    let fed = feed_all(stream, splits, |piece| i.feed(piece, &mut out).map(|fed| (fed, i.is_done())));
+    let answer = fed.and_then(|()| i.finish()).map_err(|e| e.why);
+    out.truncate(usize::try_from(i.written()).expect("written into a slice"));
+    (answer, out)
+}
+
+/// `stream` inflated by [`PlantedInflate`], fed in pieces. The caller takes all output away after every feed, and
+/// leaves `before` bytes of its own in the vector.
+fn run_appended(stream: &[u8], limits: Limits, before: usize, splits: &[usize], plant: impl Planted<DeflatePlant>) -> Answer {
+    let mut i = PlantedInflate::new_planted(limits, heap(), plant);
+    let mut all = empty();
+    let fed = feed_all(stream, splits, |piece| {
+        let mut out = Vec::from_elem_in(0xaa, before, heap());
+        let fed = i.feed(piece, &mut out);
+        assert!(out.len() >= before && out[..before].iter().all(|&byte| byte == 0xaa), "the caller's bytes changed");
+        all.extend_from_slice(&out[before..]);
+        fed.map(|fed| (fed, i.is_done()))
+    });
+    (fed.and_then(|()| i.finish()).map_err(|e| e.why), all)
+}
+
+/// Feeds `stream` in pieces of the sizes `splits` gives (the rest in one) until it is done or refused.
+fn feed_all(
+    stream: &[u8],
+    splits: &[usize],
+    mut feed: impl FnMut(&[u8]) -> Result<(Fed, bool), Error>,
+) -> Result<(), Error> {
+    let (mut at, mut done) = (0usize, false);
     let mut sizes = splits.iter().copied().chain(core::iter::repeat(usize::MAX));
-    while at < stream.len() && !i.is_done() {
+    while at < stream.len() && !done {
         let end = at.saturating_add(sizes.next().unwrap_or(usize::MAX).max(1)).min(stream.len());
-        let fed = i.feed(&stream[at..end], &mut out);
-        feeds.push(fed);
-        match fed {
-            Ok(fed) => {
-                assert!(fed.consumed <= end - at);
-                assert_eq!(fed.done, i.is_done());
-                assert!(fed.done || fed.consumed == end - at, "a feed left input before the stream's end");
-                at += fed.consumed;
+        let (fed, is_done) = feed(&stream[at..end])?;
+        assert!(fed.consumed <= end - at);
+        assert_eq!(fed.done, is_done);
+        assert!(fed.done || fed.consumed == end - at, "a feed left input before the stream's end");
+        at += fed.consumed;
+        done = fed.done;
+    }
+    Ok(())
+}
+
+/// A canonical code: how many codes each length has, from 1 on, and the symbols in the order of their codes.
+struct Walk {
+    longest: usize,
+    counts: [usize; 15],
+    symbols: Buffer<usize>,
+}
+
+impl Walk {
+    fn new(lens: &[u8]) -> Walk {
+        let mut walk = Walk { longest: 0, counts: [0; 15], symbols: Vec::new_in(heap()) };
+        for (at, count) in walk.counts.iter_mut().enumerate() {
+            for (symbol, _) in lens.iter().enumerate().filter(|(_, len)| usize::from(**len) == at + 1) {
+                walk.symbols.push(symbol);
+                *count += 1;
+                walk.longest = at + 1;
             }
-            Err(_) => break,
+        }
+        walk
+    }
+}
+
+/// Inflate as RFC 1951 says it: one bit at a time, the codes walked by their counts, no table, no buffer and no
+/// pieces. It shares nothing with the shipped decoder but the RFC's constants.
+struct Reference<'a> {
+    input: &'a [u8],
+    /// Bits taken.
+    at: usize,
+    out: Buffer<u8>,
+    limits: Limits,
+    room: usize,
+}
+
+impl Reference<'_> {
+    fn run(input: &[u8], limits: Limits, room: usize) -> Answer {
+        let mut it = Reference { input, at: 0, out: empty(), limits, room };
+        loop {
+            match it.block() {
+                Ok(false) => {}
+                Ok(true) => return (Ok(()), it.out),
+                Err(why) => return (Err(why), it.out),
+            }
         }
     }
-    feeds.push(i.finish().map(|()| Fed { consumed: 0, done: true }));
-    out.truncate(usize::try_from(i.written()).expect("written into a slice"));
-    (feeds, out)
+
+    fn bits(&mut self, count: usize) -> Result<usize, Why> {
+        let mut value = 0;
+        for place in 0..count {
+            let byte = *self.input.get(self.at / 8).ok_or(Why::Truncated)?;
+            value |= usize::from(byte >> (self.at % 8) & 1) << place;
+            self.at += 1;
+        }
+        Ok(value)
+    }
+
+    /// The next symbol of a canonical code.
+    fn symbol(&mut self, walk: &Walk, tree: Tree) -> Result<usize, Why> {
+        let (mut code, mut first, mut before) = (0, 0, 0);
+        for &count in &walk.counts[..walk.longest] {
+            code |= self.bits(1)?;
+            if code < first + count {
+                return Ok(walk.symbols[before + code - first]);
+            }
+            before += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err(Why::BadCode(tree))
+    }
+
+    fn check(lens: &[u8], tree: Tree) -> Result<(), Why> {
+        // The code space in units of a 15-bit code.
+        let used: usize = lens.iter().filter(|&&len| len != 0).map(|&len| 1usize << (15 - len)).sum();
+        let mut codes = lens.iter().filter(|&&len| len != 0);
+        let exempt = match (codes.next(), codes.next()) {
+            (None, _) => tree == Tree::Distances,
+            (Some(1), None) => tree != Tree::Precode,
+            _ => false,
+        };
+        match used.cmp(&(1 << 15)) {
+            core::cmp::Ordering::Greater => Err(Why::Oversubscribed(tree)),
+            core::cmp::Ordering::Less if !exempt => Err(Why::Incomplete(tree)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a step may write `count` bytes.
+    fn allow(&self, count: usize) -> Result<(), Why> {
+        let output = crate::byte_count(self.out.len() + count);
+        let input = crate::byte_count(self.at.div_ceil(8));
+        if output > self.limits.most_out {
+            return Err(Why::OutputOver { most: self.limits.most_out });
+        }
+        if output > input * self.limits.most_ratio + RATIO_SLACK {
+            return Err(Why::RatioOver { input, output, most_ratio: self.limits.most_ratio });
+        }
+        if count > self.room - self.out.len() {
+            return Err(Why::OutputOver { most: crate::byte_count(self.room) });
+        }
+        Ok(())
+    }
+
+    /// One block. True if it was the last.
+    fn block(&mut self) -> Result<bool, Why> {
+        let last = self.bits(1)? == 1;
+        match self.bits(2)? {
+            0 => {
+                self.at = self.at.next_multiple_of(8);
+                let (len, nlen) = (self.bits(16)?, self.bits(16)?);
+                if len != nlen ^ 0xffff {
+                    let short = |value: usize| u16::try_from(value).expect("16 bits");
+                    return Err(Why::StoredLength { len: short(len), nlen: short(nlen) });
+                }
+                for _ in 0..len {
+                    // A full output is refused before its next byte is there.
+                    if self.out.len() == self.room {
+                        self.allow(1)?;
+                    }
+                    let byte = self.bits(8)?;
+                    self.allow(1)?;
+                    self.out.push(u8::try_from(byte).expect("8 bits"));
+                }
+            }
+            1 => self.codes(&crate::tables::FIXED_LIT_LENS, &crate::tables::FIXED_DIST_LENS)?,
+            2 => {
+                let (hlit, hdist, hclen) = (self.bits(5)? + 257, self.bits(5)? + 1, self.bits(4)? + 4);
+                if hlit > 286 {
+                    let short = |value: usize| u16::try_from(value).expect("few");
+                    return Err(Why::TooManyCodes { literals: short(hlit), distances: short(hdist) });
+                }
+                let mut precode = [0u8; 19];
+                for &symbol in &crate::tables::PRECODE_ORDER[..hclen] {
+                    precode[symbol] = u8::try_from(self.bits(3)?).expect("3 bits");
+                }
+                Self::check(&precode, Tree::Precode)?;
+                let precode = Walk::new(&precode);
+                let mut lens = [0u8; 286 + 32];
+                let mut have = 0;
+                while have < hlit + hdist {
+                    let symbol = self.symbol(&precode, Tree::Precode)?;
+                    let (value, count) = match symbol {
+                        0..16 => (u8::try_from(symbol).expect("a length"), 1),
+                        16 => {
+                            let count = 3 + self.bits(2)?;
+                            (*lens[..have].last().ok_or(Why::RepeatFirst)?, count)
+                        }
+                        17 => (0, 3 + self.bits(3)?),
+                        _ => (0, 11 + self.bits(7)?),
+                    };
+                    if have + count > hlit + hdist {
+                        return Err(Why::RepeatPastEnd);
+                    }
+                    lens[have..have + count].fill(value);
+                    have += count;
+                }
+                if lens[256] == 0 {
+                    return Err(Why::NoEndOfBlock);
+                }
+                let (literals, distances) = lens[..have].split_at(hlit);
+                Self::check(literals, Tree::Literals)?;
+                Self::check(distances, Tree::Distances)?;
+                self.codes(literals, distances)?;
+            }
+            _ => return Err(Why::BlockType),
+        }
+        Ok(last)
+    }
+
+    fn codes(&mut self, literals: &[u8], distances: &[u8]) -> Result<(), Why> {
+        use crate::tables::{DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA};
+        let reserved = |tree, symbol: usize| Why::BadSymbol { tree, symbol: u16::try_from(symbol).expect("few") };
+        let (literals, distances) = (Walk::new(literals), Walk::new(distances));
+        loop {
+            let symbol = self.symbol(&literals, Tree::Literals)?;
+            if let Ok(byte) = u8::try_from(symbol) {
+                self.allow(1)?;
+                self.out.push(byte);
+                continue;
+            }
+            if symbol == 256 {
+                return Ok(());
+            }
+            let base = *LEN_BASE.get(symbol - 257).ok_or(reserved(Tree::Literals, symbol))?;
+            let length = usize::from(base) + self.bits(usize::from(LEN_EXTRA[symbol - 257]))?;
+            let symbol = self.symbol(&distances, Tree::Distances)?;
+            let base = *DIST_BASE.get(symbol).ok_or(reserved(Tree::Distances, symbol))?;
+            let distance = usize::from(base) + self.bits(usize::from(DIST_EXTRA[symbol]))?;
+            if distance > self.out.len() {
+                let distance = u32::try_from(distance).expect("15 bits");
+                return Err(Why::TooFar { distance, have: crate::byte_count(self.out.len()) });
+            }
+            self.allow(length)?;
+            for _ in 0..length {
+                self.out.push(self.out[self.out.len() - distance]);
+            }
+        }
+    }
 }
 
-/// The fast loop's invariants against its twin.
+/// The inflater against the reference.
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum FastBroken {
-    /// The fast loop answered a feed otherwise than the careful decoder.
-    Answers { fast: Message, careful: Message },
-    /// The fast loop wrote other bytes.
-    Bytes { fast: usize, careful: usize },
+enum InflateBroken {
+    /// It answered otherwise.
+    Answers { ours: Message, reference: Message },
+    /// It wrote other bytes.
+    Bytes { ours: usize, reference: usize },
 }
 
-impl fmt::Display for FastBroken {
+impl fmt::Display for InflateBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FastBroken::Answers { fast, careful } => {
-                write!(f, "the fast loop answers {fast}, the careful decoder {careful}")
+            InflateBroken::Answers { ours, reference } => {
+                write!(f, "the inflater answers {ours}, the reference {reference}")
             }
-            FastBroken::Bytes { fast, careful } => {
-                write!(f, "the fast loop wrote other bytes ({fast} and {careful})")
+            InflateBroken::Bytes { ours, reference } => {
+                write!(f, "the inflater wrote other bytes ({ours} and {reference})")
             }
         }
     }
 }
 
-/// The bugs planted in the fast loop.
+/// The bugs planted in the decoding loop.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FastPlant {
-    /// The fast loop as it is.
+enum InflatePlant {
+    /// The loop as it is.
     None,
     /// Every match copied from one byte farther back: the answers agree, the bytes do not.
-    FastDistanceOffByOne,
+    MatchOffByOne,
 }
 
-impl Plants for FastPlant {}
+impl Plants for InflatePlant {}
 
-impl Plant<FastBroken> for FastPlant {
+impl Plant<InflateBroken> for InflatePlant {
     const NONE: Self = Self::None;
-    const ALL: &'static [Self] = &[Self::FastDistanceOffByOne];
+    const ALL: &'static [Self] = &[Self::MatchOffByOne];
 
     fn name(self) -> &'static str {
         match self {
             Self::None => "None",
-            Self::FastDistanceOffByOne => "FastDistanceOffByOne",
+            Self::MatchOffByOne => "MatchOffByOne",
         }
     }
 
-    fn breaks(self) -> Expect<FastBroken> {
+    fn breaks(self) -> Expect<InflateBroken> {
         match self {
             Self::None => Expect::new("no invariant", |_| false),
-            Self::FastDistanceOffByOne => Expect::new("FastBroken::Bytes { .. }", |broken| {
-                matches!(broken, FastBroken::Bytes { .. })
+            Self::MatchOffByOne => Expect::new("InflateBroken::Bytes { .. }", |broken| {
+                matches!(broken, InflateBroken::Bytes { .. })
             }),
         }
     }
 }
 
-impl FastPlant {
+impl InflatePlant {
     /// The codec's plant this control plants.
     fn planted(self) -> DeflatePlant {
         match self {
-            FastPlant::None => DeflatePlant::None,
-            FastPlant::FastDistanceOffByOne => DeflatePlant::FastDistanceOffByOne,
+            InflatePlant::None => DeflatePlant::None,
+            InflatePlant::MatchOffByOne => DeflatePlant::MatchOffByOne,
         }
     }
 }
 
-/// The fast loop's oracle: the careful decoder alone, fed the same, answers the same at every
-/// feed (equal errors at equal offsets) and writes the same bytes.
-fn fast_equals_careful(
+/// `ours` says what the reference says. Where a stored block meets a bound, the piece of it that does is not written.
+fn agree(ours: &Answer, reference: &Answer) -> Result<(), Broken<InflateBroken>> {
+    if ours.0 != reference.0 {
+        return Err(Broken::Oracle(InflateBroken::Answers {
+            ours: format(heap(), format_args!("{:?}", ours.0)),
+            reference: format(heap(), format_args!("{:?}", reference.0)),
+        }));
+    }
+    let bounded = matches!(ours.0, Err(Why::RatioOver { .. } | Why::OutputOver { .. }));
+    let short = reference.1.len() - ours.1.len().min(reference.1.len());
+    if !reference.1.starts_with(&ours.1) || (short != 0 && !bounded) {
+        return Err(Broken::Oracle(InflateBroken::Bytes { ours: ours.1.len(), reference: reference.1.len() }));
+    }
+    Ok(())
+}
+
+/// Both of the decoder's outputs against the reference.
+fn inflate_equals_reference(
     stream: &[u8],
     limits: Limits,
     room: usize,
     splits: &[usize],
     plant: impl Planted<DeflatePlant>,
-) -> Result<(), Broken<FastBroken>> {
-    let fast = run_into(PlantedInflateInto::new_planted(limits, plant), stream, room, splits);
-    let careful = run_into(crate::InflateInto::careful(limits), stream, room, splits);
-    if fast.0 != careful.0 {
-        return Err(Broken::Oracle(FastBroken::Answers {
-            fast: format(heap(), format_args!("{:?}", fast.0)),
-            careful: format(heap(), format_args!("{:?}", careful.0)),
-        }));
-    }
-    if fast.1 != careful.1 {
-        return Err(Broken::Oracle(FastBroken::Bytes { fast: fast.1.len(), careful: careful.1.len() }));
-    }
-    Ok(())
+) -> Result<(), Broken<InflateBroken>> {
+    agree(&run_into(stream, limits, room, splits, plant), &Reference::run(stream, limits, room))?;
+    agree(&run_appended(stream, limits, room % 7, splits, plant), &Reference::run(stream, limits, usize::MAX))
 }
 
-/// The streams the twin test reads: the crate's own source by every encoder at hand.
+/// The streams the reference test reads: the crate's own source by every encoder at hand.
 fn corpus() -> Buffer<Buffer<u8>> {
     let files: [&[u8]; 4] =
         [include_bytes!("inflate.bl"), include_bytes!("deflate.bl"), include_bytes!("tables.bl"), include_bytes!("tests.bl")];
@@ -1208,7 +1434,7 @@ fn corpus() -> Buffer<Buffer<u8>> {
 }
 
 #[test]
-fn the_fast_loop_equals_the_careful_decoder() {
+fn the_inflater_equals_the_reference() {
     let streams = corpus();
     check(Config::cases(300), |tape| {
         let mut stream = match tape.coin("corpus or shaped") {
@@ -1230,32 +1456,72 @@ fn the_fast_loop_equals_the_careful_decoder() {
             most_ratio: *tape.pick(&[1u64, 4, 64, MAX_RATIO], "ratio").expect("ratios"),
             most_header: 0,
         };
-        fast_equals_careful(&stream, limits, room, &splits(tape, "feed splits"), NoPlant)
+        inflate_equals_reference(&stream, limits, room, &splits(tape, "feed splits"), NoPlant)
     });
 }
 
-/// The fast loop's control: a periodic input at the fast level, all matches of short distance.
-fn fast_periodic(tape: &Tape, plant: impl Planted<DeflatePlant>) -> Result<(), Broken<FastBroken>> {
+/// The loop's control: a periodic input at the fast level, all matches of short distance.
+fn periodic(tape: &Tape, plant: impl Planted<DeflatePlant>) -> Result<(), Broken<InflateBroken>> {
     let period = tape.bytes(2..=15, "period");
     let len = tape.int_in(2_000usize..=20_000, "len");
     let data = Vec::from_iter_in(period.iter().copied().cycle().take(len), heap());
     let stream = compress(&data, Level::Fast, &[], NoPlant);
-    fast_equals_careful(&stream, LOOSE, data.len() + 300, &[], plant)
+    inflate_equals_reference(&stream, LOOSE, data.len() + 300, &[], plant)
 }
 
 #[test]
-fn every_fast_loop_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(64), |tape, plant: FastPlant| fast_periodic(tape, plant.planted()));
+fn every_inflate_plant_is_caught_by_its_invariant() {
+    controls(Config::cases(64), |tape, plant: InflatePlant| periodic(tape, plant.planted()));
+}
+
+/// The caller's vector has room for an expected ratio. Streams of every ratio meet its end, in and between the common steps.
+#[test]
+fn the_vector_grows_wherever_the_output_meets_its_end() {
+    for repeat in [1usize, 3, 7, 20, 60, 250, 900] {
+        let words = (0..120_000 / repeat.min(40)).map(|i| i.wrapping_mul(2_654_435_761) >> 21);
+        let mut data = empty();
+        for word in words {
+            for _ in 0..repeat {
+                data.extend_from_slice(&word.to_le_bytes()[..3]);
+            }
+        }
+        let stream = compress(&data, Level::Default, &[], NoPlant);
+        for splits in [&[][..], &[5000, 1, 7000][..]] {
+            let (answer, out) = run_appended(&stream, LOOSE, 3, splits, NoPlant);
+            assert_eq!(answer, Ok(()), "repeated {repeat} times");
+            assert!(out.as_slice() == data.as_slice(), "repeated {repeat} times: other bytes");
+        }
+    }
+}
+
+/// A caller that knows the size reserves it, and the output takes no more: neither with a bound nor with a long
+/// rest of other bytes behind the stream, as in a pack.
+#[test]
+fn what_the_caller_reserved_is_enough() {
+    for size in [0usize, 1, 31, 257, 1023, 1024, 5000, 100_000] {
+        let data = Vec::from_iter_in((0..size).map(|at| (at * at / 7).to_le_bytes()[0]), heap());
+        for level in [Level::Store, Level::Default] {
+            let mut stream = compress(&data, level, &[], NoPlant);
+            stream.resize(stream.len() + 300_000, 0x5a);
+            let mut out = Vec::try_with_capacity_in(size, heap()).expect("room");
+            crate::inflate_prefix(&stream, LOOSE, heap(), &mut out).expect("stream");
+            assert!(out.as_slice() == data.as_slice());
+            assert!(out.capacity() <= size.max(8), "{} for {size}", out.capacity());
+            let mut out = empty();
+            crate::inflate_prefix(&stream, LOOSE, heap(), &mut out).expect("stream");
+            assert!(out.capacity() <= (3 * size).max(1024), "{} for {size}", out.capacity());
+        }
+    }
 }
 
 #[test]
-fn the_fast_loop_equals_the_careful_decoder_at_every_truncation() {
+fn the_inflater_equals_the_reference_at_every_truncation() {
     let file = include_bytes!("tables.bl");
     let ours = compress(file, Level::Default, &[], NoPlant);
     let theirs = blaze_miniz::deflate::compress_to_vec(file, 9);
     for stream in [ours.as_slice(), theirs.as_slice()] {
         for keep in 0..=stream.len() {
-            if let Err(why) = fast_equals_careful(&stream[..keep], LOOSE, file.len() + 300, &[], NoPlant) {
+            if let Err(why) = inflate_equals_reference(&stream[..keep], LOOSE, file.len() + 300, &[], NoPlant) {
                 panic!("cut at {keep} of {}: {why}", stream.len());
             }
         }
@@ -1298,9 +1564,9 @@ fn short_repeats_cannot_cross_the_end_of_the_distance_table() {
 }
 
 #[test]
-fn reserved_fixed_literals_stop_both_decoders() {
+fn reserved_fixed_literals_stop_both_outputs() {
     for (symbol, bits) in [(286, 0x63), (287, 0xe3)] {
-        // Give the fast loop enough input and output for a full match.
+        // Enough input and output for a full match.
         let mut stream = pack_bits(&[(3, 3), (bits, 8)]);
         stream.resize(16, 0);
         let why = Why::BadSymbol { tree: Tree::Literals, symbol };
@@ -1399,7 +1665,7 @@ fn dynamic_distance_slots_and_missing_codes() {
 }
 
 #[test]
-fn fast_matches_leave_the_unwritten_suffix_untouched() {
+fn short_distances_write_no_byte_past_a_bound() {
     for dist_bits in [0, 16] {
         // Fixed literals 'a', 'b', length 258, distance 1 or 2, EOB.
         let mut stream = pack_bits(&[(3, 3), (0x89, 8), (0x49, 8), (0xa3, 8), (dist_bits, 5), (0, 7)]);
