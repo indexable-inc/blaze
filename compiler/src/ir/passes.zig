@@ -72,6 +72,8 @@ pub const Pass = enum {
     register_wishes,
     /// `vector_homes`: a choice by a mask as one instruction.
     picks,
+    /// `vector_homes`: a vector that lives across a call has a register where no call is.
+    vector_splits,
 };
 
 pub const Set = std.EnumSet(Pass);
