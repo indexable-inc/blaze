@@ -9,12 +9,14 @@ type Bytes = own::Vec<u8, Global>;
 type Codec {
     Zstd
     | Gzip
+    | Brotli
 }
 
 impl Codec {
     fn pack(self, plain: [u8]) -> Result<Bytes, Failure> {
         match self {
             Codec::Zstd => Ok(zstd::compress_in(plain, zstd::CompressOpts::DEFAULT, Global)?),
+            Codec::Brotli => Err("Brotli supports decoding only".into()),
             Codec::Gzip => {
                 let mut out = Bytes::new_in(Global);
                 deflate::gzip(plain, deflate::Level::Default, Global, mut out)?;
@@ -26,6 +28,7 @@ impl Codec {
     fn unpack(self, coded: [u8]) -> Result<Bytes, Failure> {
         match self {
             Codec::Zstd => Ok(zstd::decompress_in(coded, zstd::ZstdLimits::SHIPPED, Global)?),
+            Codec::Brotli => Ok(brotli::decompress_in(coded, 1 << 30, Global)?),
             Codec::Gzip => {
                 let mut out = Bytes::new_in(Global);
                 let limits = deflate::Limits { most_out: 1 << 30, most_ratio: deflate::MAX_RATIO, most_header: 1 << 16 };
@@ -48,7 +51,9 @@ fn main() -> Result<(), Failure> {
     let name = args.next().ok_or(usage)?;
     let turns: u64 = args.next().ok_or(usage)?.parse()?;
     let input = std::fs::read(args.next().ok_or(usage)?)?;
-    let codec = if name.starts_with("zstd") { Codec::Zstd } else { Codec::Gzip };
+    let codec = if name.starts_with("zstd") { Codec::Zstd }
+        else if name.starts_with("brotli") { Codec::Brotli }
+        else { Codec::Gzip };
     let encodes = name.ends_with("encode");
     let bytes = input.as_slice();
     let first = work(codec, encodes, bytes)?;
