@@ -1,0 +1,228 @@
+//! The lines of a file, worked on by many threads at once.
+//!
+//! [`for_pieces`] cuts the input into pieces of whole lines and gives each thread the next piece
+//! that no thread has taken. A thread keeps a value of its own over all its pieces, a table of
+//! counts for example, and the caller joins those values at the end:
+//!
+//! ```ignore
+//! let input = Input::open(path)?;
+//! let counts = for_pieces(&input, threads, || 0, |mut count, lines| {
+//!     count += lines.iter().filter(|&&byte| byte == b'\n').count();
+//!     Ok(())
+//! })?;
+//! ```
+//!
+//! Memory is one piece for each thread, whatever the size of the file. Only a line longer than a
+//! piece takes more, since no piece ends inside a line.
+
+use std::{
+    fmt,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    num::NonZeroUsize,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+#[cfg(test)]
+mod tests;
+
+/// Bytes of a piece: large enough that reading it costs little, small enough to stay in a cache.
+#[cfg(not(test))]
+const PIECE: usize = 1 << 19;
+/// The tests have small files.
+#[cfg(test)]
+const PIECE: usize = 1 << 13;
+/// What is read behind a piece at once, since its last line ends there.
+const BEHIND: usize = 1 << 10;
+
+/// Where the lines come from.
+pub type Input {
+    /// A file whose parts can be read in any order.
+    Parts(path: PathBuf, len: u64)
+    | /// A pipe or a terminal. The threads take turns to read it.
+      Stream(Mutex<Stream>)
+}
+
+/// What has been read of a stream and belongs to the next piece.
+pub type Stream(from: Box<dyn Read + Send>, rest: Vec<u8>, ended: bool)
+
+/// Why the lines were not all worked on.
+#[derive(Debug)]
+pub type Failed<E> {
+    /// The input could not be read.
+    Read(io::Error)
+    | /// The work on a piece failed.
+      Work(E)
+}
+
+impl<E: fmt::Display> fmt::Display for Failed<E> {
+    fn fmt(self, mut f: fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Failed::Read(error) => write!(f, "{error}"),
+            Failed::Work(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for Failed<E> {}
+
+impl Input {
+    /// The file at `path`. One without a length, as a named pipe, is a stream.
+    pub fn open(path: &Path) -> io::Result<Input> {
+        let file = File::open(path)?;
+        let about = file.metadata()?;
+        if about.is_file() {
+            return Ok(Input::Parts { path: path.to_path_buf(), len: about.len() });
+        }
+        if about.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::IsADirectory));
+        }
+        Ok(Input::stream(move file))
+    }
+
+    /// All that `from` gives until it ends.
+    pub fn stream(move from: impl Read + Send + 'static) -> Input {
+        Input::Stream(Mutex::new(Stream { from: Box::new(move from), rest: Vec::new(), ended: false }))
+    }
+}
+
+/// Runs `work` on every piece of `input` in `threads` threads, each with its own value of `make`.
+///
+/// A piece is one line or more, each with its `\n`, which only the last line of the input may
+/// lack. No piece is empty. The first failure ends the work on all threads and is the result.
+pub fn for_pieces<S: Send, E: Send>(
+    input: &Input,
+    threads: NonZeroUsize,
+    make: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &[u8]) -> Result<(), E> + Sync,
+) -> Result<Vec<S>, Failed<E>> {
+    let next = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let one = || {
+        let made = run(input, &next, &stop, &make, &work);
+        if made.is_err() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        made
+    };
+    std::thread::scope(|scope| {
+        let mut others = Vec::with_capacity(threads.get() - 1);
+        for _ in 1..threads.get() {
+            let started = std::thread::Builder::new().spawn_scoped(scope, &one);
+            // The threads that did start do all the work.
+            let Ok(other) = move started else { break };
+            others.push(move other);
+        }
+        let mut all = vec![one()];
+        for other in move others {
+            all.push(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(move panic)));
+        }
+        all
+    })
+    .into_iter()
+    .collect()
+}
+
+/// The pieces that one thread takes.
+fn run<S, E>(
+    input: &Input,
+    next: &AtomicU64,
+    stop: &AtomicBool,
+    make: &impl Fn() -> S,
+    work: &impl Fn(&mut S, &[u8]) -> Result<(), E>,
+) -> Result<S, Failed<E>> {
+    let mut state = make();
+    let mut buffer = Vec::new();
+    match input {
+        Input::Parts { path, len } => {
+            let mut file = File::open(&path).map_err(Failed::Read)?;
+            while !stop.load(Ordering::Relaxed) {
+                let from = next.fetch_add(1, Ordering::Relaxed) * PIECE as u64;
+                if from >= len {
+                    break;
+                }
+                let lines = part(mut file, from, mut buffer).map_err(Failed::Read)?;
+                if !lines.is_empty() {
+                    work(&mut state, &buffer[lines]).map_err(Failed::Work)?;
+                }
+            }
+        }
+        Input::Stream(stream) => {
+            while !stop.load(Ordering::Relaxed) {
+                let more = stream.lock().unwrap_or_else(PoisonError::into_inner).take(mut buffer).map_err(Failed::Read)?;
+                if !more {
+                    break;
+                }
+                work(&mut state, &buffer).map_err(Failed::Work)?;
+            }
+        }
+    }
+    Ok(state)
+}
+
+/// Reads the piece at `from` into `buffer` and says where in it the lines are that start in the piece.
+fn part(mut file: File, from: u64, mut buffer: Vec<u8>) -> io::Result<Range<usize>> {
+    // The byte before the piece says if a line starts with the piece.
+    let before = usize::from(from > 0);
+    file.seek(SeekFrom::Start(from - before as u64))?;
+    buffer.clear();
+    let last = before + PIECE - 1;
+    let mut ended = more(mut file, mut buffer, last + 1 + BEHIND)?;
+    let first = match before {
+        0 => 0,
+        _ => match line_end(buffer, 0) {
+            Some(end) if end <= last => end,
+            // No line starts here, or the file is shorter than it was.
+            Some(_) | None => return Ok(0..0),
+        },
+    };
+    let mut looked = last;
+    loop {
+        if let Some(end) = line_end(buffer, looked) {
+            return Ok(first..end);
+        }
+        if ended {
+            return Ok(first..buffer.len());
+        }
+        looked = buffer.len();
+        ended = more(mut file, mut buffer, looked)?;
+    }
+}
+
+/// The place after the first `\n` at `from` or later.
+fn line_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let at = blaze_memchr::memchr(b'\n', bytes.get(from..)?)?;
+    Some(from + at + 1)
+}
+
+/// Reads `count` bytes more, or until the end, and says if this was the end.
+fn more(mut file: impl Read, mut buffer: Vec<u8>, count: usize) -> io::Result<bool> {
+    let got = file.by_ref().take(count as u64).read_to_end(mut buffer)?;
+    Ok(got < count)
+}
+
+impl Stream {
+    /// The next lines into `buffer`, or `false` at the end.
+    fn take(mut self, mut buffer: Vec<u8>) -> io::Result<bool> {
+        buffer.clear();
+        buffer.append(mut self.rest);
+        let mut looked = 0;
+        while !self.ended {
+            self.ended = more(mut self.from, mut buffer, PIECE.max(buffer.len()))?;
+            if let Some(at) = blaze_memchr::memrchr(b'\n', &buffer[looked..]) {
+                if !self.ended {
+                    self.rest.extend_from_slice(&buffer[looked + at + 1..]);
+                    buffer.truncate(looked + at + 1);
+                }
+                break;
+            }
+            looked = buffer.len();
+        }
+        Ok(!buffer.is_empty())
+    }
+}

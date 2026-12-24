@@ -1,0 +1,76 @@
+//! The least number of lines to delete and insert, by the algorithm of Myers with every frontier kept.
+use crate::data::fold;
+
+pub fn diff(old: [u8], new: [u8]) -> u64 {
+    let (old, new) = (split(old), split(new));
+    let marks = Marks::find(&old, &new);
+    let count = |lines: &[&[u8]], marks: &[bool]| {
+        lines.iter().zip(marks).filter(|(_, mark)| **mark).fold((0, 0), |(n, bytes), (line, _)| (n + 1, bytes + line.len() as u64 + 1))
+    };
+    let (deletes, deleted) = count(&old, &marks.deleted);
+    let (inserts, inserted) = count(&new, &marks.inserted);
+    fold(fold(fold(inserts, deletes), inserted), deleted)
+}
+
+fn split(text: &[u8]) -> Vec<&[u8]> {
+    text.strip_suffix(b"\n").unwrap_or(text).split(|byte| *byte == b'\n').collect()
+}
+
+type Marks(
+    deleted: Vec<bool>,
+    inserted: Vec<bool>,
+)
+
+/// How far each diagonal got in `d` steps: `-(d + 1)` to `d + 1`.
+type Frontier(
+    middle: isize,
+    furthest: Vec<i32>,
+)
+
+impl Frontier {
+    fn at(self, diagonal: isize) -> isize { self.furthest[(self.middle + diagonal) as usize] as isize }
+    /// True if diagonal `k` is best reached by an insertion, from the diagonal above.
+    fn down(self, k: isize, d: isize) -> bool { k == -d || k != d && self.at(k - 1) < self.at(k + 1) }
+}
+
+impl Marks {
+    fn find(old: [&[u8]], new: [&[u8]]) -> Marks {
+        let (n, m) = (old.len() as isize, new.len() as isize);
+        let mut now = Frontier { middle: n + m + 1, furthest: vec![0; (2 * (n + m) + 3) as usize] };
+        let mut kept: Vec<Frontier> = Vec::new();
+        'search: for d in 0.. {
+            let from = (now.middle - d - 1) as usize;
+            kept.push(Frontier { middle: d + 1, furthest: now.furthest[from..from + 2 * d as usize + 3].to_vec() });
+            for k in (-d..=d).step_by(2) {
+                let mut x = if now.down(k, d) { now.at(k + 1) } else { now.at(k - 1) + 1 };
+                while x < n && x - k < m && old.get(x as usize) == new.get((x - k) as usize) {
+                    x += 1;
+                }
+                now.furthest[(now.middle + k) as usize] = x as i32;
+                if x >= n && x - k >= m {
+                    break 'search;
+                }
+            }
+        }
+        let mut marks = Marks { deleted: vec![false; old.len()], inserted: vec![false; new.len()] };
+        let (mut x, mut y) = (n, m);
+        for (d, frontier) in kept.iter().enumerate().rev() {
+            let k = x - y;
+            let before = if frontier.down(k, d as isize) { k + 1 } else { k - 1 };
+            let (to_x, to_y) = (frontier.at(before), frontier.at(before) - before);
+            let same = (x - to_x).min(y - to_y).max(0);
+            (x, y) = (x - same, y - same);
+            if d == 0 {
+                break;
+            }
+            if x == to_x {
+                y -= 1;
+                marks.inserted[y as usize] = true;
+            } else {
+                x -= 1;
+                marks.deleted[x as usize] = true;
+            }
+        }
+        marks
+    }
+}

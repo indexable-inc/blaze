@@ -1,0 +1,170 @@
+//! Vectors, strings and maps, each filled and read back.
+use crate::data::{SEED, absorb, fold, mix};
+use hash::{FixedState, Map, OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};
+
+type Shared = own::SharedAlloc<'static>;
+
+fn heap() -> Shared { own::Heap::process().shared() }
+
+#[derive(Clone, Copy)]
+type Node(a: u64, b: u64, c: u64, d: u64)
+
+/// The place of a node.
+#[derive(Clone, Copy)]
+type NodeId(u32)
+
+pub fn nodes(n: u64) -> u64 {
+    let mut nodes = Vec::with_capacity(n as usize);
+    let mut last = NodeId(0);
+    for i in 0..n {
+        last = NodeId(nodes.len() as u32);
+        nodes.push(Node { a: i, b: mix(i), c: i + 1, d: mix(i + 1) });
+    }
+    nodes.iter().fold(fold(u64::from(last.0), n), |sum, node| {
+        absorb(absorb(absorb(absorb(sum, node.a), node.b), node.c), node.d)
+    })
+}
+
+pub fn intern(keys: [String]) -> u64 {
+    let mut set = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc: heap(), capacity: Some(keys.len()) });
+    let mut sum = 0;
+    for key in keys {
+        sum += set.insert_full(key.clone()).0 as u64;
+    }
+    fold(sum, set.len() as u64)
+}
+
+pub fn squares(n: u64) -> Map<u64, u64, FixedState, Shared> {
+    let mut map = Map::new_in(heap());
+    map.extend((0..n).map(|i| (i, mix(i))));
+    map
+}
+
+pub fn look_up(map: Map<u64, u64, FixedState, Shared>, n: u64) -> u64 {
+    (0..n).fold(0, |sum: u64, i| sum.wrapping_add(map.get(&i).copied().unwrap_or(0)))
+}
+
+pub fn insert_texts(keys: [String]) -> u64 {
+    let mut map = OrderMap::new(OrderMapOpts { hasher: FixedState, alloc: heap(), capacity: Some(keys.len()) });
+    for (at, key) in keys.iter().enumerate() {
+        map.insert(key.clone(), at as u64);
+    }
+    let mut sum = fold(map.len() as u64, keys.first().map_or(0, |key| key.len() as u64));
+    for (key, value) in map.iter() {
+        sum = key.bytes().fold(sum, |sum, byte| fold(sum, u64::from(byte)));
+        sum = absorb(absorb(sum, key.len() as u64), *value);
+    }
+    for (at, key) in keys.iter().enumerate().step_by(8) {
+        sum = absorb(sum, map.get(key.as_str()).copied().unwrap_or(u64::MAX) ^ at as u64);
+    }
+    sum
+}
+
+pub fn push_text(n: u64) -> u64 {
+    let mut text = String::new();
+    let mut sum = 0;
+    for i in 0..n {
+        text.push_str("abcdefgh");
+        if text.len() == 4096 {
+            sum += text.as_bytes().get(i as usize & 4095).map_or(0, |byte| u64::from(*byte));
+            text.clear();
+        }
+    }
+    sum ^ text.len() as u64
+}
+
+pub fn count_words(n: u64) -> u64 {
+    let words: Vec<String> = (0..256).map(|i| format!("word{}", i + 100)).collect();
+    let mut counts: Map<String, u64, FixedState, Shared> = Map::new_in(heap());
+    for i in 0..n {
+        let word = words[(i * 7) as usize & 255].as_str();
+        *counts.get_or_insert_with(word, |word| (word.to_owned(), 0)) += 1;
+    }
+    counts.len() as u64 ^ counts.get("word103").copied().unwrap_or(0)
+}
+
+pub fn sort_texts(n: u64) -> u64 {
+    let base: Vec<String> = (0..256).map(|i| format!("key_{}", i * 2_654_435_761u64 % 1_000_003 + 1_000_000)).collect();
+    (0..n / 256).fold(0, |sum: u64, _| {
+        let mut texts = base.clone();
+        texts.sort();
+        let mut word = 0u64;
+        for (at, text) in texts.iter().enumerate() {
+            word = text.bytes().fold(word, |word, byte| word.wrapping_mul(31).wrapping_add(u64::from(byte)));
+            if texts.get(at + 1).is_some_and(|next| text > next) {
+                word = word.wrapping_add(at as u64 + 1);
+            }
+        }
+        sum.wrapping_add(word)
+    })
+}
+
+pub fn join(n: u64) -> u64 {
+    let parts: Vec<String> = (0..8).map(|i| format!("part{i}")).collect();
+    let separators: Vec<String> = (0..64).map(|k| format!(",{k}")).collect();
+    (0..n).fold(SEED, |sum, i| {
+        let joined = parts.join(separators[i as usize & 63].as_str());
+        joined.bytes().fold(fold(sum, joined.len() as u64 ^ i), |sum, byte| fold(sum, u64::from(byte)))
+    })
+}
+
+pub fn sort_numbers(n: u64) -> u64 {
+    (0..n / 4096).fold(0, |sum: u64, run| {
+        let mut numbers: Vec<u64> = (0..4096).map(|i| mix(run << 12 | i)).collect();
+        numbers.sort_unstable();
+        let mut word = 0u64;
+        for (at, number) in numbers.iter().enumerate() {
+            word = word.wrapping_mul(31).wrapping_add(*number);
+            if numbers.get(at + 1).is_some_and(|next| number > next) {
+                word = word.wrapping_add(at as u64 + 1);
+            }
+        }
+        sum.wrapping_add(word)
+    })
+}
+
+pub fn push_bytes(n: u64) -> u64 {
+    let mut bytes = Vec::new();
+    for i in 0..n {
+        bytes.push(i as u8);
+    }
+    bytes.len() as u64 ^ bytes.get(bytes.len() / 2).map_or(0, |byte| u64::from(*byte))
+}
+
+pub fn insert_numbers(n: u64) -> u64 {
+    (0..n / 4096).fold(0, |sum: u64, run| {
+        let mut map: Map<u64, u64, FixedState, Shared> = Map::new_in(heap());
+        for i in 0..4096 {
+            map.insert((i + run) * 2_654_435_761, i);
+        }
+        sum + map.len() as u64 + map.get(&((run + 5) * 2_654_435_761)).copied().unwrap_or(0)
+    })
+}
+
+pub fn write_by_index(n: u64) -> u64 {
+    let mut slots = vec![0; 4096];
+    for i in 0..n {
+        slots[(i * 7) as usize & 4095] = i;
+    }
+    slots[0] ^ slots[4095]
+}
+
+pub fn push_pop(n: u64) -> u64 {
+    let mut numbers = Vec::new();
+    for i in 0..n {
+        numbers.push(i);
+    }
+    let mut sum = 0;
+    while let Some(number) = numbers.pop() {
+        sum += number;
+    }
+    sum
+}
+
+pub fn push(n: u64) -> u64 {
+    let mut numbers = Vec::new();
+    for i in 0..n {
+        numbers.push(i);
+    }
+    numbers.len() as u64 ^ numbers.last().copied().unwrap_or(7)
+}

@@ -1,0 +1,42 @@
+/// One workload of Blood's suite compress: `NAME TURNS FILE`. The file is coded or decoded once and proved by going back,
+/// which is part of the run that only starts, then TURNS times more. Prints how long the plain bytes are and their CRC-32.
+/// The two libraries choose their own codes, so the coded length goes to the standard error.
+namespace compress_job;
+
+priv fn unpacked(name: str, coded: [u8]) -> Vec<u8> fails { std.compress.zstd.Error, std.compress.gzip.Error } {
+    if std.text.starts_with(name, "zstd") {
+        std.compress.zstd.decompress(coded, 1_073_741_824u64)?
+    } else {
+        std.compress.gzip.decompress(coded, 1_073_741_824u64)?
+    }
+}
+
+priv fn packed(name: str, plain: [u8]) -> Vec<u8> {
+    if std.text.starts_with(name, "zstd") { std.compress.zstd.compress(plain) } else { std.compress.gzip.compress(plain) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let name: str = std.sys.Env.arg(0u64) ?? ""
+            let turns: u64 = std.text.parse_u64(std.sys.Env.arg(1u64) ?? "") ?? 0
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(2u64) ?? "")?
+            let encodes: bool = std.text.ends_with(name, "encode")
+            let first: Vec<u8> = if encodes { packed(name, input.view_of()) } else { unpacked(name, input.view_of())? }
+            let total: u64 = first.len()
+            for _ in 0..turns {
+                let again: Vec<u8> = if encodes { packed(name, input.view_of()) } else { unpacked(name, input.view_of())? }
+                total += again.len()
+            }
+            if total != first.len() * (turns + 1) { return 2u8 }
+            let plain: Vec<u8> = if encodes { unpacked(name, first.view_of())? } else { first }
+            if encodes && !std.bytes.eq(plain.view_of(), input.view_of()) { return 3u8 }
+            let crc: u32 = std.hash.crc32(plain.view_of())
+            std.sys.Stdio.write_out("${plain.len()} $crc\n")?
+            if encodes { std.sys.Stdio.eprintln("coded ${total / (turns + 1)}") }
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

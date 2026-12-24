@@ -26,7 +26,7 @@ use crate::strings::CowStr;
 use crate::Event::*;
 use crate::{Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Tag, TagEnd};
 use crate::escape::{
-    escape_href, escape_html, escape_html_body_text, StrWrite,
+    escape_href, Quotes, StrWrite,
 };
 
 enum TableState {
@@ -35,6 +35,8 @@ enum TableState {
 }
 
 struct HtmlWriter<'a, I, W> {
+    quotes: Quotes,
+
     /// Iterator supplying events.
     iter: I,
 
@@ -58,8 +60,9 @@ where
     I: Iterator<Item = Event<'a>>,
     W: StrWrite,
 {
-    fn new(iter: I, writer: W) -> Self {
+    fn new(iter: I, writer: W, quotes: Quotes) -> Self {
         Self {
+            quotes,
             iter,
             writer,
             end_newline: true,
@@ -100,23 +103,23 @@ where
                 }
                 Text(text) => {
                     if !self.in_non_writing_block {
-                        escape_html_body_text(&mut self.writer, &text)?;
+                        self.quotes.text(&mut self.writer, &text)?;
                         self.end_newline = text.ends_with('\n');
                     }
                 }
                 Code(text) => {
                     self.write("<code>")?;
-                    escape_html_body_text(&mut self.writer, &text)?;
+                    self.quotes.text(&mut self.writer, &text)?;
                     self.write("</code>")?;
                 }
                 InlineMath(text) => {
                     self.write(r#"<span class="math math-inline">"#)?;
-                    escape_html(&mut self.writer, &text)?;
+                    self.quotes.attribute(&mut self.writer, &text)?;
                     self.write("</span>")?;
                 }
                 DisplayMath(text) => {
                     self.write(r#"<span class="math math-display">"#)?;
-                    escape_html(&mut self.writer, &text)?;
+                    self.quotes.attribute(&mut self.writer, &text)?;
                     self.write("</span>")?;
                 }
                 Html(html) | InlineHtml(html) => {
@@ -138,7 +141,7 @@ where
                 FootnoteReference(name) => {
                     let len = self.numbers.len() + 1;
                     self.write("<sup class=\"footnote-reference\"><a href=\"#")?;
-                    escape_html(&mut self.writer, &name)?;
+                    self.quotes.attribute(&mut self.writer, &name)?;
                     self.write("\">")?;
                     let number = *self.numbers.entry(name).or_insert(len);
                     write!(&mut self.writer, "{}", number)?;
@@ -180,25 +183,25 @@ where
                 write!(&mut self.writer, "{}", level)?;
                 if let Some(id) = id {
                     self.write(" id=\"")?;
-                    escape_html(&mut self.writer, &id)?;
+                    self.quotes.attribute(&mut self.writer, &id)?;
                     self.write("\"")?;
                 }
                 let mut classes = classes.iter();
                 if let Some(class) = classes.next() {
                     self.write(" class=\"")?;
-                    escape_html(&mut self.writer, class)?;
+                    self.quotes.attribute(&mut self.writer, class)?;
                     for class in classes {
                         self.write(" ")?;
-                        escape_html(&mut self.writer, class)?;
+                        self.quotes.attribute(&mut self.writer, class)?;
                     }
                     self.write("\"")?;
                 }
                 for (attr, value) in attrs {
                     self.write(" ")?;
-                    escape_html(&mut self.writer, &attr)?;
+                    self.quotes.attribute(&mut self.writer, &attr)?;
                     if let Some(val) = value {
                         self.write("=\"")?;
-                        escape_html(&mut self.writer, &val)?;
+                        self.quotes.attribute(&mut self.writer, &val)?;
                         self.write("\"")?;
                     } else {
                         self.write("=\"\"")?;
@@ -263,7 +266,7 @@ where
                             self.write("<pre><code>")
                         } else {
                             self.write("<pre><code class=\"language-")?;
-                            escape_html(&mut self.writer, lang)?;
+                            self.quotes.attribute(&mut self.writer, lang)?;
                             self.write("\">")
                         }
                     }
@@ -336,7 +339,7 @@ where
                 escape_href(&mut self.writer, &dest_url)?;
                 if !title.is_empty() {
                     self.write("\" title=\"")?;
-                    escape_html(&mut self.writer, &title)?;
+                    self.quotes.attribute(&mut self.writer, &title)?;
                 }
                 self.write("\">")
             }
@@ -350,7 +353,7 @@ where
                 escape_href(&mut self.writer, &dest_url)?;
                 if !title.is_empty() {
                     self.write("\" title=\"")?;
-                    escape_html(&mut self.writer, &title)?;
+                    self.quotes.attribute(&mut self.writer, &title)?;
                 }
                 self.write("\">")
             }
@@ -366,7 +369,7 @@ where
                 self.raw_text()?;
                 if !title.is_empty() {
                     self.write("\" title=\"")?;
-                    escape_html(&mut self.writer, &title)?;
+                    self.quotes.attribute(&mut self.writer, &title)?;
                 }
                 self.write("\" />")
             }
@@ -376,7 +379,7 @@ where
                 } else {
                     self.write("\n<div class=\"footnote-definition\" id=\"")?;
                 }
-                escape_html(&mut self.writer, &name)?;
+                self.quotes.attribute(&mut self.writer, &name)?;
                 self.write("\"><sup class=\"footnote-definition-label\">")?;
                 let len = self.numbers.len() + 1;
                 let number = *self.numbers.entry(name).or_insert(len);
@@ -491,17 +494,17 @@ where
                 InlineHtml(text) | Code(text) | Text(text) => {
                     // Don't use escape_html_body_text here.
                     // The output of this function is used in the `alt` attribute.
-                    escape_html(&mut self.writer, &text)?;
+                    self.quotes.attribute(&mut self.writer, &text)?;
                     self.end_newline = text.ends_with('\n');
                 }
                 InlineMath(text) => {
                     self.write("$")?;
-                    escape_html(&mut self.writer, &text)?;
+                    self.quotes.attribute(&mut self.writer, &text)?;
                     self.write("$")?;
                 }
                 DisplayMath(text) => {
                     self.write("$$")?;
-                    escape_html(&mut self.writer, &text)?;
+                    self.quotes.attribute(&mut self.writer, &text)?;
                     self.write("$$")?;
                 }
                 SoftBreak | HardBreak | Rule => {
@@ -551,5 +554,25 @@ pub fn push_html<'a, I>(s: &mut String, iter: I)
 where
     I: Iterator<Item = Event<'a>>,
 {
-    HtmlWriter::new(iter, s).run().unwrap()
+    HtmlWriter::new(iter, s, Quotes::Needed).run().unwrap()
+}
+
+/// [`push_html`] with the escapes of the CommonMark specification's own examples: `"` in the text is
+/// `&quot;`. A browser shows both the same.
+pub fn push_specified_html<'a, I>(s: &mut String, iter: I)
+where
+    I: Iterator<Item = Event<'a>>,
+{
+    HtmlWriter::new(iter, s, Quotes::AsSpecified).run().unwrap()
+}
+
+#[test]
+fn quotes_are_escaped_where_the_reader_asks() {
+    let text = "say \"it's\" [a](b \"c'd\")";
+    let mut needed = String::new();
+    push_html(&mut needed, crate::Parser::new(text));
+    assert_eq!(needed, "<p>say \"it's\" <a href=\"b\" title=\"c&#39;d\">a</a></p>\n");
+    let mut specified = String::new();
+    push_specified_html(&mut specified, crate::Parser::new(text));
+    assert_eq!(specified, "<p>say &quot;it's&quot; <a href=\"b\" title=\"c'd\">a</a></p>\n");
 }
