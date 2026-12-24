@@ -146,6 +146,8 @@ const Code = struct {
         _ = try module.addFunction(a, try f.clone(a));
         var image = try @import("../aarch64.zig").compileModule(a, &module, .native, .native());
         defer image.deinit(a);
+        // A short run must not pay for the vectors: neither for a frame nor for registers that a caller keeps.
+        try std.testing.expectEqual(0, image.fn_frame_sizes.items[0]);
         return .{ .memory = try jit.loadJitBytes(std.mem.sliceAsBytes(image.words.items)) };
     }
 

@@ -693,8 +693,9 @@ fn rewrite(a: A, f: *F, l: *const Loop, s: A) !void {
         const some = try plan.emit(.{ .op = .cmp_ult, .ty = .i1, .lhs = start, .rhs = n });
         turns = try plan.emit(.{ .op = .select, .ty = .u64, .lhs = some, .rhs = turns, .aux = try plan.emit(ssa.Inst.makeConst(.u64, 0)) });
     }
-    const few = try plan.emit(.{ .op = .cmp_ult, .ty = .i1, .lhs = turns, .rhs = try plan.emit(ssa.Inst.makeConst(.u64, cost.searched_first + narrow)) });
     const soon = try plan.immediate(.add, start, cost.searched_first);
+    // Next to what asks, so that both are one instruction.
+    const few = try plan.emit(.{ .op = .cmp_ult, .ty = .i1, .lhs = turns, .rhs = try plan.emit(ssa.Inst.makeConst(.u64, cost.searched_first + narrow)) });
     const at_first = try plan.emit(.{ .op = .select, .ty = f.insts.items(.ty)[n], .lhs = few, .rhs = n, .aux = soon });
     var before = f.blocks.items[l.entry].inst_end - 1;
     const enters = f.insts.get(before);
