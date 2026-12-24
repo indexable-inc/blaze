@@ -41,7 +41,7 @@ type Browser(
     voyage: page_ocean::Voyage, actors: [u8; 65536],
     frame: Frame, wind: u32, crew: u32, flash: f64, mask: u32,
     query: u32, mobile: page_relations::Mobile, width: f64, height: f64,
-    city: page_city::Scene,
+    city: page_city::Scene, town: page_city::Town,
     sheet: usize, pins: usize, breeze: f64, held: bool, x: f64, y: f64, seconds: f64,
     blades: u32, twist: u32, rotor: page_cad::Motion, diagrams: page_diagrams::State,
     lessons: page_lessons::Lessons, games: page_games::Arcade, play: page::play::Play, mixer: page_mixer::Mixer,
@@ -206,6 +206,16 @@ pub extern "C" fn block_stage(id: u32, aspect: f64, top: f64, height: f64, windo
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn city_search() -> u32 {
+    browser(|s| s.town.search(s.city) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn city_stage(t: f64, dark: u32, still: u32) -> usize {
+    browser(|s| s.town.stage(s.city,t,dark!=0,still!=0))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
     browser(|s| {
         let out = &mut s.frame;
@@ -221,6 +231,8 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
                     out.write_str("</template>")
                 })
             },
+            870..=880 => page_city::shader(mut *out,id),
+            881 => s.town.overlay(mut *out,s.city,t,w),
             4 => s.city.map(mut *out, t).and_then(|_| {
                 let count = s.city.trip();
                 out.write_str(r##"<template data-target="#route output">"##)?;
