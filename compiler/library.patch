@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..05a22cdf84ab6e1849b1649ad90c48ffa84e710d
+index 0000000000000000000000000000000000000000..4b7e1a9722af356453f057c828cd1b8aac2b4fb6
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+8ed065b012bb196f85b9006a95821cadf9fdf4475c904d7c40d6134b8032822c
++d9fecc91ede7a8a30b6daa2400269acb025f23c1dbfc05da02a86ca0b160090f
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..8b88406f106d45a2ab5d624075aa5608a3fea268
@@ -3342,6 +3342,26 @@ index 1c721f2925eb5e1d897ec8a55fb46f274664cbd1..5d508ccdbafc4621c58a9d2f02eea89e
 +        }
 +    }
 +}
+diff --git a/core/src/slice/memchr.rs b/core/src/slice/memchr.rs
+index fb99e86139d7ecd08e35cc4dc373e855b3622f2b..5176ac323fdb20dd46479c09521cfd2790b82a97 100644
+--- a/core/src/slice/memchr.rs
++++ b/core/src/slice/memchr.rs
+@@ -23,9 +23,12 @@ const fn contains_zero_byte(x: usize) -> bool {
+ #[inline]
+ #[must_use]
+ pub const fn memchr(x: u8, text: &[u8]) -> Option<usize> {
+-    // Fast path for small slices.
+-    let result =
+-        if text.len() < 2 * USIZE_BYTES { memchr_naive(x, text) } else { memchr_aligned(x, text) };
++    // Fast path for small slices. For arm64 the compiler makes the plain loop look at 16 bytes at a time.
++    let result = if text.len() < 2 * USIZE_BYTES || cfg!(target_arch = "aarch64") {
++        memchr_naive(x, text)
++    } else {
++        memchr_aligned(x, text)
++    };
+     if let Some(index) = result {
+         // SAFETY: Both implementations only return an index from within `text`.
+         unsafe { crate::hint::assert_unchecked(index < text.len()) };
 diff --git a/core/src/str/iter.rs b/core/src/str/iter.rs
 index 657d894d388788d20d25f25c017be1139566e89a..b97edaee5a04aa4a518ab8915ce3f45d1d1a8c73 100644
 --- a/core/src/str/iter.rs
