@@ -4,11 +4,18 @@ use super::*;
 #[derive(Clone, Copy, Default)]
 type Pose(x: f64, y: f64, angle: f64)
 
+#[derive(Default,Clone,Copy)]
+type Tread(car: Pose, density: f64)
+
+#[derive(Default,Clone,Copy)]
+type Smoke(x: f64, y: f64, life: f64, radius: f64)
+
 #[derive(Default)]
 type Track(
     road: [[Pose;16];14], car: Pose, vx: f64, vy: f64, spin: f64, near: usize,
     cam_x: f64, cam_y: f64, half: bool, elapsed: f64, best: f64, last: f64,
-    take: [[Pose;32];32], ghost: [[Pose;32];32], marks: [Pose;32], mark: usize,
+    take: [[Pose;32];32], ghost: [[Pose;32];32], marks: [[Tread;30];15], mark: usize,
+    smoke: [Smoke;32], plume: usize,
     trees: [[Pose;30];3],
 )
 
@@ -16,11 +23,18 @@ fn curve(a: f64,b: f64,c: f64,d: f64,t: f64) -> f64 {
     b+0.5*t*(c-a+t*(2.0*a-5.0*b+4.0*c-d+t*(3.0*b-a-3.0*c+d)))
 }
 
-fn body(out: &mut impl core::fmt::Write, p: Pose, ghost: bool) -> core::fmt::Result {
+fn body(out: &mut impl core::fmt::Write, p: Pose, ghost: bool, spin: f64) -> core::fmt::Result {
     let c = if ghost { "#ffffff44" } else { ORANGE };
-    write!(out,r#"<g transform="translate({:.3} {:.3}) rotate({:.2})"><rect x="-1.15" y="-.6" width="2.3" height="1.2" rx=".36" fill="{c}"/>"#,p.x,p.y,p.angle*360.0/TAU)?;
+    write!(out,r#"<g transform="translate({:.3} {:.3}) rotate({:.2})">"#,p.x,p.y,p.angle*360.0/TAU)?;
     if !ghost {
-        out.write_str(r##"<path stroke="#151515" stroke-width=".24" d="M-.94 -.58h.48m.84 0h.48M-.94 .58h.48m.84 0h.48"/><rect x="-.5" y="-.45" width=".95" height=".9" rx=".2" fill="#1c2a33"/><path stroke="white" stroke-width=".12" d="M1.06 -.48v.24m0 .48v.24"/>"##)?;
+        out.write_str(r##"<rect x="-1.1" y="-.42" width="2.3" height="1.2" rx=".3" fill="#00000030"/>"##)?;
+    }
+    write!(out,r#"<rect x="-1.15" y="-.6" width="2.3" height="1.2" rx=".36" fill="{c}"/>"#)?;
+    if !ghost {
+        for side in [-0.58,0.58] {
+            write!(out,r##"<path d="M-.94 {side}h.48" stroke="#151515" stroke-width=".24"/><path transform="translate(.62 {side}) rotate({:.1})" d="M-.24 0h.48" stroke="#151515" stroke-width=".24"/>"##,spin*72.0/TAU)?;
+        }
+        out.write_str(r##"<rect x="-.5" y="-.45" width=".95" height=".9" rx=".2" fill="#1c2a33"/><path stroke="white" stroke-width=".12" d="M1.06 -.48v.24m0 .48v.24"/>"##)?;
     }
     out.write_str("</g>")
 }
@@ -121,11 +135,21 @@ impl Track {
         self.car.x += self.vx*dt;
         self.car.y += self.vy*dt;
         if side.abs() > 3.2 && !grass {
-            self.marks[self.mark%32] = car;
+            self.marks[self.mark/30%15][self.mark%30] = Tread(car:self.car,density:(side.abs()/9.0).min(0.8)*0.6);
             self.mark += 1;
+            if s.random() < 0.5 {
+                self.smoke[self.plume%32] = Smoke(x:self.car.x-c,y:self.car.y-sn,life:1.0,radius:0.2+s.random()*0.3);
+                self.plume = (self.plume+1)%32;
+            }
+        }
+        for q in &mut self.smoke {
+            if q.life <= 0.0 { continue; }
+            q.life -= dt*1.6;
+            q.radius += dt*1.4;
         }
         self.cam_x += (self.car.x+self.vx*0.32-self.cam_x)*(1.0-math::exp(-dt*4.0));
         self.cam_y += (self.car.y+self.vy*0.32-self.cam_y)*(1.0-math::exp(-dt*4.0));
+        if f.skip { return Ok(()); }
         let id = if f.demo { "preview-road" } else { "road" };
         write!(out,r#"<g transform="translate({:.3} {:.3})"><defs><path id="{id}" d="M"#,-self.cam_x,-self.cam_y)?;
         for j in 0..224 {
@@ -136,12 +160,18 @@ impl Track {
         let start = self.at(0);
         let a = math::atan2(self.at(1).y-start.y,self.at(1).x-start.x);
         write!(out,r#"<g transform="translate({:.2} {:.2}) rotate({:.1})"><rect y="-3.4" width="1.6" height="6.8" fill="{INK}"/><path stroke="white" stroke-width=".8" stroke-dasharray=".85 .85" d="M1.2 -3.4v6.8M.4 -2.55v5.95"/></g>"#,start.x,start.y,a*360.0/TAU)?;
-        for j in 0..self.mark.min(32) {
-            let p = self.marks[j%32];
-            write!(out,r##"<path transform="translate({:.2} {:.2}) rotate({:.1})" stroke="#0006" stroke-width=".24" d="M-1 -.5h.44M-1 .5h.44"/>"##,p.x,p.y,p.angle*360.0/TAU)?;
+        for j in 0..self.mark.min(450) {
+            let mark = self.marks[j/30%15][j%30];
+            let p = mark.car;
+            if (p.x-self.cam_x).abs() > f.w*0.5+2.0 || (p.y-self.cam_y).abs() > f.h*0.5+2.0 { continue; }
+            write!(out,r##"<path transform="translate({:.2} {:.2}) rotate({:.1})" stroke="black" opacity="{:.2}" stroke-width=".24" d="M-1.02 -.5h.44M-1.02 .5h.44"/>"##,p.x,p.y,p.angle*360.0/TAU,mark.density)?;
         }
-        if self.elapsed < self.best && frame < 1024 { body(mut out,self.ghost[frame/32][frame%32],true)?; }
-        body(mut out,self.car,false)?;
+        if self.elapsed < self.best && frame < 1024 { body(mut out,self.ghost[frame/32][frame%32],true,0.0)?; }
+        body(mut out,self.car,false,self.spin)?;
+        for q in &self.smoke {
+            if q.life <= 0.0 { continue; }
+            write!(out,r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="white" opacity="{:.2}"/>"#,q.x,q.y,q.radius,q.life*0.35)?;
+        }
         for j in 0..90 {
             let p = self.trees[j/30][j%30];
             if (p.x-self.cam_x).abs() < f.w*0.5+2.0 && (p.y-self.cam_y).abs() < f.h*0.5+2.0 {
@@ -151,7 +181,7 @@ impl Track {
         }
         out.write_str("</g>")?;
         if self.last > 0.0 && self.elapsed < 2.4 {
-            write!(out,r#"<text font-size="1.6" y="-5.6" text-anchor="middle">{:.2} s</text>"#,self.last)?;
+            write!(out,r#"<text font-size="1.6" y="{:.2}" text-anchor="middle">{:.2} s</text>"#,-f.h*0.28,self.last)?;
         }
         Ok(())
     }
