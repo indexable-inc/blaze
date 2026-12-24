@@ -5,10 +5,12 @@
 //!     call CALLER CALLEE yes
 //!     call CALLER CALLEE no
 //!     asleep FUNCTION
+//!     rule (add (sub x y) y) => x
 //!
-//! Every choice leaves a valid program that does the same. Functions are numbers here: the names are the front end's.
+//! Every choice leaves a valid program that does the same, if its rules are right (`tried.zig`). Functions are numbers here: the names are the front end's.
 //! A build that keeps optimized code must not have choices, since they are in no key.
 const std = @import("std");
+const tried = @import("tried.zig");
 const A = std.mem.Allocator;
 
 pub const Limits = struct {
@@ -31,6 +33,7 @@ pub const most = 4096;
 pub var limits: Limits = .{};
 var calls: std.AutoHashMapUnmanaged([2]u32, bool) = .empty;
 var asleep: std.AutoHashMapUnmanaged(u32, void) = .empty;
+var arena: ?std.heap.ArenaAllocator = null;
 
 /// Null leaves it to the price.
 pub fn call(caller: usize, callee: usize) ?bool {
@@ -49,7 +52,7 @@ pub fn read(a: A, text: []const u8, bad: *[]const u8) !void {
     while (lines.next()) |line| {
         bad.* = line;
         var words = std.mem.tokenizeAny(u8, line[0 .. std.mem.findScalar(u8, line, '#') orelse line.len], " \t");
-        const kind = std.meta.stringToEnum(enum { limit, call, asleep }, words.next() orelse continue) orelse return error.NoChoice;
+        const kind = std.meta.stringToEnum(enum { limit, call, asleep, rule }, words.next() orelse continue) orelse return error.NoChoice;
         switch (kind) {
             .limit => {
                 const name = words.next() orelse return error.NoChoice;
@@ -65,6 +68,11 @@ pub fn read(a: A, text: []const u8, bad: *[]const u8) !void {
                 try calls.put(a, pair, answer == .yes);
             },
             .asleep => try asleep.put(a, try number(&words), {}),
+            .rule => {
+                if (arena == null) arena = .init(a);
+                try tried.rules.append(a, try tried.read(arena.?.allocator(), words.rest()));
+                continue;
+            },
         }
         if (words.next() != null) return error.NoChoice;
     }
@@ -78,6 +86,9 @@ pub fn forget(a: A) void {
     limits = .{};
     calls.clearAndFree(a);
     asleep.clearAndFree(a);
+    tried.rules.clearAndFree(a);
+    if (arena) |*x| x.deinit();
+    arena = null;
 }
 
 /// Why each call that is left is still a call, for whoever looks for a better choice. Only one thread decides.

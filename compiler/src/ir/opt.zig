@@ -15,6 +15,7 @@ pub const passes = @import("passes.zig");
 
 /// Limits and single decisions, for a search that tries others.
 pub const choices = @import("opt/choices.zig");
+pub const tried = @import("opt/tried.zig");
 
 // A module.
 const driver = @import("opt/driver.zig");
