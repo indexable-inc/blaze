@@ -228,7 +228,7 @@ pub const rows = [_]Row{
     turning("bvr", "vec_sort_str", 30),
     turning("bvr", "str_join", 4),
     turning("bvr", "vec_sort_u64", 80),
-    turning("bvr", "bytes_push", 30),
+    turning("bvr", "bytes_push", 60),
     turning("bvr", "map_insert_u64", 3),
     turning("bvr", "vec_index_write", 50),
     turning("bvr", "vec_push_pop", 30),
