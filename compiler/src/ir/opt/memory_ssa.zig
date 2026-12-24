@@ -154,68 +154,6 @@ pub const Access = struct {
     }
 };
 
-/// The slots and exclusive inputs whose address goes nowhere: only loads and stores of this function go there, by the
-/// value itself or by one that was made from it. Then no call reaches their bytes, and no address that has another origin
-/// is one of them: it was loaded, returned or lent by somebody who never had this one.
-pub const Hidden = struct {
-    bits: Bits,
-
-    pub fn of(a: Allocator, f: *const ssa.Function) !Hidden {
-        var h: Hidden = .{ .bits = try Bits.init(a, f.insts.len) };
-        const ops = f.insts.items(.op);
-        const auxs = f.insts.items(.aux);
-        var any = false;
-        // One input may have two instructions, and then neither is the only origin.
-        var inputs_seen: [ssa.MAX_PARAMS]Id = @splat(NONE);
-        for (ops, auxs, 0..) |op, aux, i| {
-            if (op == .param and aux < ssa.MAX_PARAMS) {
-                const old = inputs_seen[aux];
-                inputs_seen[aux] = @intCast(i);
-                if (old != NONE) {
-                    h.bits.clear(old);
-                    continue;
-                }
-                if (f.param_noalias_mask & (@as(u32, 1) << @intCast(aux)) == 0) continue;
-            } else if (op != .stack_alloc) continue;
-            h.bits.set(i);
-            any = true;
-        }
-        if (!any) return h;
-        for (0..f.insts.len) |i| {
-            var inputs = f.operands(i);
-            while (inputs.next()) |use| {
-                if (use.value >= f.insts.len) continue;
-                const from = Place.of(f, use.value, true).from;
-                if (!h.bits.get(from)) continue;
-                switch (ops[i]) {
-                    .load8, .load16, .load32, .load64, .load128 => continue,
-                    .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
-                    // What is made from an address and still has its origin is looked at where it is used.
-                    .copy, .reinterpret, .add, .gep => if (Place.of(f, @intCast(i), true).from == from) continue,
-                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
-                    else => {},
-                }
-                h.bits.clear(from);
-            }
-        }
-        return h;
-    }
-
-    pub fn deinit(h: *Hidden, a: Allocator) void {
-        h.bits.deinit(a);
-    }
-
-    pub fn has(h: *const Hidden, x: Access) bool {
-        return h.bits.get(x.origin.from);
-    }
-
-    /// Whether two accesses of one activation can meet. See `Access.overlaps`.
-    pub fn overlap(h: *const Hidden, f: *const ssa.Function, a: Access, b: Access) bool {
-        if (a.origin.from != b.origin.from and (h.has(a) or h.has(b))) return false;
-        return a.overlaps(b, f);
-    }
-};
-
 const Key = struct { block: Id, slot: Id, word: u32 };
 const Word = struct {
     exit: [8]Id = @splat(NONE),
@@ -381,12 +319,6 @@ pub fn sweep(f: *ssa.Function, tracked: Bits, live: ?Bits) bool {
 pub const LoopWrites = struct {
     defs: [8]Access = undefined,
     len: usize = 0,
-    /// A call may write wherever its callee can get to.
-    calls: bool = false,
-
-    pub fn none(writes: *const LoopWrites) bool {
-        return writes.len == 0 and !writes.calls;
-    }
 
     pub fn collect(f: *const ssa.Function, members: []const u32, callees: ssa.CalleeFacts) ?LoopWrites {
         var writes = LoopWrites{};
@@ -402,15 +334,10 @@ pub const LoopWrites = struct {
                 if (op == .call) {
                     const target = auxs[i];
                     if (target < callees.len and (callees[target].readonly or callees[target].noreturn_)) continue;
-                } else if (op == .call_indirect) {
-                    writes.calls = true;
-                    continue;
                 } else if (!op.isStore()) return null;
                 const store = f.insts.get(i);
-                const addr = if (op == .call) Access.ofCall(f, i, callees) orelse {
-                    writes.calls = true;
-                    continue;
-                } else Access.init(f, store.lhs, store.aux, op.accessWidth());
+                const addr = if (op == .call) Access.ofCall(f, i, callees) orelse return null else Access.init(f, store.lhs, store.aux, op.accessWidth());
+                if (addr.base == .unknown) return null;
                 for (writes.defs[0..writes.len]) |*old| {
                     if (old.covers(addr)) break;
                     if (addr.covers(old.*)) {
@@ -427,11 +354,11 @@ pub const LoopWrites = struct {
         return writes;
     }
 
-    pub fn unchanged(writes: *const LoopWrites, f: *const ssa.Function, hidden: *const Hidden, load: ssa.Inst) bool {
-        if (writes.none()) return true;
+    pub fn unchanged(writes: *const LoopWrites, f: *const ssa.Function, load: ssa.Inst) bool {
+        if (writes.len == 0) return true;
         const addr = Access.init(f, load.lhs, load.rhs, load.op.accessWidth());
-        if (writes.calls and !hidden.has(addr)) return false;
-        for (writes.defs[0..writes.len]) |def| if (hidden.overlap(f, def, addr)) return false;
+        if (addr.base == .unknown) return false;
+        for (writes.defs[0..writes.len]) |def| if (def.overlaps(addr, f)) return false;
         return true;
     }
 };

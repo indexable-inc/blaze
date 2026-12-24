@@ -53,8 +53,6 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
     var order = try Order.init(scratch, blocks, func.insts.len);
     const owner = order.owner;
 
-    // Moving a load leaves its address and all others as they are.
-    const hidden = try @import("memory_ssa.zig").Hidden.of(scratch, func);
     const ops = func.insts.items(.op);
     const aux = func.insts.items(.aux);
     // Outer loops first. Group every latch before testing memory effects.
@@ -93,7 +91,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
         // Movable instructions never write. The dense scan remains valid
         // after an enclosing loop has lifted some of the original loads.
         const writes = @import("memory_ssa.zig").LoopWrites.collect(func, members, callees);
-        const read_only = writes != null and writes.?.none();
+        const read_only = writes != null and writes.?.len == 0;
 
         // Dominators precede uses in RPO. Phis never move, so one sweep
         // computes the invariant fixed point even across block boundaries.
@@ -110,7 +108,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     .udiv, .sdiv, .urem => read_only and b == mandatory and invariantOperands(inst, owner, inside),
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         if (inside.get(owner[inst.lhs])) break :blk false;
-                        if (!frozen(func, inst) and (writes == null or !writes.?.unchanged(func, &hidden, inst))) break :blk false;
+                        if (!frozen(func, inst) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
                         if (b == mandatory) break :blk true;
                         // In-bounds loads from a function-local stack_alloc cannot trap on a zero-trip loop.
                         const ptr = inst.lhs;
