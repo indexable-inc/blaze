@@ -67,13 +67,16 @@ fn regs(comptime list: []const u6) u64 {
 
 const vectors_lost = @as(u64, 0xffff_ffff) << FP;
 const vectors_high = @as(u64, 0xffff_0000) << FP;
+/// The low halves of v8 to v15 are the caller's.
+const vectors_kept = @as(u64, 0xff00) << FP;
 const native = check.Abi{
     .args = &.{ 0, 1, 2, 3, 4, 5, 6, 7 },
     .sret = 8,
     .result = .{ 0, 1 },
     .link = 30,
     .volatiles = vectors_lost | 0x7ffff | regs(&.{30}),
-    .preserved = regs(&.{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 }),
+    .preserved = vectors_kept | regs(&.{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 }),
+    .halves = vectors_kept,
     .linker = regs(&.{ 16, 17, 30 }),
     .thread = vectors_high | regs(&.{ 16, 17, 30 }),
     .syscall_args = &.{ 0, 1, 2, 3, 4, 5 },
@@ -330,10 +333,11 @@ fn memory(w: u32) ?Step {
     const width = @as(u8, 1) << size;
     const rn = base(w >> 5);
     const wide = w & 0xFF800000 == 0xAD000000;
-    if (w & 0x7F800000 == 0x29000000 or wide) {
-        const each: u8 = if (wide) 16 else if (w >> 31 == 1) 8 else 4;
+    const halves = w & 0xFF800000 == 0x6D000000;
+    if (w & 0x7F800000 == 0x29000000 or wide or halves) {
+        const each: u8 = if (wide) 16 else if (halves or w >> 31 == 1) 8 else 4;
         var s = Step{ .kind = if (load) .load else .store, .base = rn, .disp = each * signed(7, w >> 15), .width = each };
-        const t = if (wide) [2]u8{ vec(w), vec(w >> 10) } else [2]u8{ gpr(w), gpr(w >> 10) };
+        const t = if (wide or halves) [2]u8{ vec(w), vec(w >> 10) } else [2]u8{ gpr(w), gpr(w >> 10) };
         if (load) {
             s.rd, s.rd2 = t;
         } else s.a, s.b = t;
@@ -358,6 +362,10 @@ fn memory(w: u32) ?Step {
     if (w & 0x3B000000 == 0x39000000) {
         const imm: i64 = w >> 10 & 0xfff;
         if (vector) {
+            if (size == 3 and opc < 2) {
+                if (load) return .{ .kind = .load, .rd = vec(w), .base = rn, .disp = imm * 8, .width = 8 };
+                return .{ .kind = .store, .a = vec(w), .base = rn, .disp = imm * 8, .width = 8 };
+            }
             if (size != 0 or opc < 2) return null;
             if (opc == 3) return .{ .kind = .load, .rd = vec(w), .base = rn, .disp = imm * 16, .width = 16 };
             return .{ .kind = .store, .a = vec(w), .base = rn, .disp = imm * 16, .width = 16 };
