@@ -178,6 +178,12 @@ pub fn of(target: S) []const Library {
     return if (std.mem.endsWith(u8, target, "-linux-gnu")) &linux else &.{};
 }
 
+/// Whether a program for `target`, a Rust target, runs on this machine, so that a library of this machine is one that
+/// it may link. The `.pc` files of an x86-64 machine say nothing of a program for aarch64.
+pub fn here(target: S) bool {
+    return builtin.os.tag == .linux and std.mem.eql(u8, target, @tagName(builtin.cpu.arch) ++ "-unknown-linux-gnu");
+}
+
 /// No row has `cflags`: a program that needs only the file needs no header.
 const linux = blk: {
     var rows: [system.table.len]Library = undefined;
@@ -364,5 +370,14 @@ test "rust.host pkg-config answers for Linux alone what every promised system ha
     }) |case| try std.testing.expectEqualDeep(case[1], try answer(a, have, case[0]));
     for ([_]S{ "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl" }) |target| {
         try std.testing.expectEqualDeep(Answer{ .missing = "alsa" }, try answer(a, of(target), &.{ "--libs", "alsa" }));
+    }
+}
+
+test "rust.host pkg-config asks this machine only for a program that runs on it" {
+    const t = std.testing;
+    try t.expectEqual(builtin.os.tag == .linux, here(@tagName(builtin.cpu.arch) ++ "-unknown-linux-gnu"));
+    const other = if (builtin.cpu.arch == .x86_64) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu";
+    for ([_]S{ other, "x86_64-unknown-linux-musl", "aarch64-apple-darwin", "x86_64-pc-windows-gnu", "wasm32-unknown-unknown" }) |target| {
+        try t.expect(!here(target));
     }
 }

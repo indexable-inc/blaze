@@ -32,6 +32,8 @@ pub const Tools = struct {
     digest: [32]u8,
     /// The system libraries that a script may link.
     libraries: []const libraries.Library = &.{},
+    /// Whether the script builds for this machine, which may then answer for a library that `libraries` lacks.
+    machine: bool = false,
 
     /// What a script can start.
     pub const names = native_tool.names ++ [_]S{ "rustc", "pkg-config" } ++ @import("../../base/names.zig").all;
@@ -288,7 +290,7 @@ pub const Broker = struct {
         var have: std.ArrayList(libraries.Library) = .empty;
         try have.appendSlice(a, b.o.tools.libraries);
         // What the tool set lacks, this machine may have: each name that the script asked for is in its record.
-        if (@import("builtin").os.tag == .linux) if (try libraries.answer(a, have.items, args) == .missing) {
+        if (b.o.tools.machine) if (try libraries.answer(a, have.items, args) == .missing) {
             for (try libraries.asks(a, args)) |want| {
                 const found = try libraries.machine(keep, b.io, &libraries.places, want);
                 const asked = libraries.asked(want, found);
