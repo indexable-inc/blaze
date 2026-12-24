@@ -22,14 +22,25 @@ mod tests;
 pub type Paths<A: Allocator>(nodes: Vec<Node<A>, A>, slots: usize)
 
 /// One place in the tree: the slot of the path that ends here, and the keys wanted below.
-type Node<A: Allocator>(slot: Option<usize>, edges: Vec<Edge<A>, A>)
+type Node<A: Allocator>(slot: Option<usize>, edges: Vec<Edge<A>, A>, lengths: u64)
 
 type Edge<A: Allocator>(key: String<A>, node: usize)
+
+impl<A: Allocator> Node<A> {
+    fn new_in(move alloc: A) -> Node<A> {
+        Node { slot: None, edges: Vec::new_in(move alloc), lengths: 0 }
+    }
+}
+
+/// One bit per key length modulo 64. A clear bit rules out a plain key without visiting the edges.
+fn length_bit(len: usize) -> u64 {
+    1 << (len % 64)
+}
 
 impl<A: Allocator + Clone> Paths<A> {
     pub fn new_in(move alloc: A) -> Paths<A> {
         let mut nodes = Vec::new_in(alloc.clone());
-        nodes.push(Node { slot: None, edges: Vec::new_in(move alloc) });
+        nodes.push(Node::new_in(move alloc));
         Paths { nodes, slots: 0 }
     }
 
@@ -44,10 +55,11 @@ impl<A: Allocator + Clone> Paths<A> {
                 Some(node) => node,
                 None => {
                     let node = self.nodes.len();
-                    self.nodes.push(Node { slot: None, edges: Vec::new_in(alloc.clone()) });
+                    self.nodes.push(Node::new_in(alloc.clone()));
                     let mut name = String::new_in(alloc.clone());
                     name.push_str(key);
                     self.nodes[at].edges.push(Edge { key: name, node });
+                    self.nodes[at].lengths |= length_bit(key.len());
                     node
                 }
             };
@@ -137,22 +149,25 @@ impl<'p, A: Allocator, S: Allocator> Picker<'p, A, S> {
         if keys == self.most_depth {
             return None;
         }
-        let mut rest = blanks(rest);
+        let edges = here.edges.as_slice();
+        let rest = blanks(rest);
         if let [b'}', after @ ..] = rest {
             return Some(&after);
         }
+        let mut inside = rest.strip_prefix(b"\"")?;
         loop {
-            let [b'"', inside @ ..] = rest else { return None };
             let key = string(text, inside)?;
             let name = inside.get(..inside.len() - key.after.len() - 1)?;
-            let edge = if key.plain {
-                here.edges.iter().find(|edge| edge.key.as_str().as_bytes() == name)
-            } else {
+            let edge = if !key.plain {
                 let name = str::from_utf8(name).ok()?;
-                here.edges.iter().find(|edge| spells(name, edge.key.as_str()))
+                edges.iter().find(|edge| spells(name, edge.key.as_str()))
+            } else if here.lengths & length_bit(name.len()) == 0 {
+                None
+            } else {
+                edges.iter().find(|edge| edge.key.as_str().as_bytes() == name)
             };
-            rest = value_after(key.after)?;
-            rest = match edge {
+            let rest = value_after(key.after)?;
+            let rest = match edge {
                 Some(edge) => {
                     let below = &self.paths.nodes[edge.node];
                     if !below.edges.is_empty() {
@@ -160,22 +175,22 @@ impl<'p, A: Allocator, S: Allocator> Picker<'p, A, S> {
                     }
                     self.wanted(text, rest, edge.node, keys + 1, mut slots)?
                 }
-                None => self.skip(text, rest)?,
+                None => match rest {
+                    [b'"', inside @ ..] => string(text, inside)?.after,
+                    [b'{' | b'[', ..] => self.nested(text, rest)?,
+                    _ => scalar(rest)?,
+                },
             };
-            rest = match blanks(rest) {
-                [b',', more @ ..] => blanks(more),
+            // A compact object goes straight to the inside of the next key.
+            if let Some(next) = rest.strip_prefix(b",\"") {
+                inside = next;
+                continue;
+            }
+            inside = match blanks(rest) {
+                [b',', more @ ..] => blanks(more).strip_prefix(b"\"")?,
                 [b'}', after @ ..] => return Some(after),
                 _ => return None,
             };
-        }
-    }
-
-    /// What follows the value at the start of `rest`.
-    fn skip<'t>(mut self, text: &str, rest: &'t [u8]) -> Option<&'t [u8]> {
-        match rest {
-            [b'"', inside @ ..] => string(text, inside).map(|string| string.after),
-            [b'{' | b'[', ..] => self.nested(text, rest),
-            _ => scalar(rest),
         }
     }
 
@@ -320,9 +335,11 @@ fn string<'t>(text: &str, rest: &'t [u8]) -> Option<Quoted<'t>> {
 /// character. A bit above the first one set may be wrong.
 fn specials(word: u64) -> u64 {
     const ONES: u64 = u64::MAX / 0xFF;
-    let zero_bytes = |word: u64| word.wrapping_sub(ONES) & !word;
-    let below_blank = word.wrapping_sub(ONES * 0x20) & !word;
-    (zero_bytes(word ^ ONES * 0x22) | zero_bytes(word ^ ONES * 0x5C) | below_blank) & ONES << 7
+    // Neither ASCII comparison changes the high bits. One mask rejects non-ASCII bytes for all three.
+    let quote = (word ^ ONES * 0x22).wrapping_sub(ONES);
+    let slash = (word ^ ONES * 0x5C).wrapping_sub(ONES);
+    let control = word.wrapping_sub(ONES * 0x20);
+    (quote | slash | control) & !word & (ONES << 7)
 }
 
 /// What follows the string at the start of `rest`, which has to be one.
@@ -333,6 +350,9 @@ fn key<'t>(text: &str, rest: &'t [u8]) -> Option<&'t [u8]> {
 
 /// The value of a key which ends right before `rest`.
 fn value_after(rest: &[u8]) -> Option<&[u8]> {
+    if let [b':', first, ..] = rest && first > b' ' {
+        return rest.get(1..);
+    }
     let [b':', after @ ..] = blanks(rest) else { return None };
     Some(blanks(after))
 }
@@ -342,9 +362,9 @@ fn scalar(rest: &[u8]) -> Option<&[u8]> {
     match rest {
         [b'-', number @ ..] => unsigned(number),
         [b'0'..=b'9', ..] => unsigned(rest),
-        [b't', b'r', b'u', b'e', after @ ..] => Some(&after),
-        [b'f', b'a', b'l', b's', b'e', after @ ..] => Some(&after),
-        [b'n', b'u', b'l', b'l', after @ ..] => Some(&after),
+        [b't', ..] => rest.strip_prefix(b"true"),
+        [b'f', ..] => rest.strip_prefix(b"false"),
+        [b'n', ..] => rest.strip_prefix(b"null"),
         _ => None,
     }
 }
@@ -368,6 +388,16 @@ fn unsigned(rest: &[u8]) -> Option<&[u8]> {
 fn digits(rest: &[u8]) -> Option<&[u8]> {
     let [b'0'..=b'9', rest @ ..] = rest else { return None };
     let mut rest = &rest;
+    while let Some((chunk, after)) = rest.split_first_chunk::<8>() {
+        let word = u64::from_le_bytes(*chunk);
+        // The first byte outside 0..9 sets its high bit before a carry can affect later bytes.
+        let bounds = word.wrapping_sub(0x3030_3030_3030_3030) | word.wrapping_add(0x4646_4646_4646_4646);
+        let stop = bounds & 0x8080_8080_8080_8080;
+        if stop != 0 {
+            return rest.get(stop.trailing_zeros() as usize / 8..);
+        }
+        rest = after;
+    }
     while let [b'0'..=b'9', after @ ..] = rest {
         rest = &after;
     }
