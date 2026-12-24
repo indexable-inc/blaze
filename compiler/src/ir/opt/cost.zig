@@ -50,6 +50,18 @@ pub const checked_loops = 16;
 pub const rotated_insts = 8;
 pub const rotated_loops = 64;
 
+/// How long the turns of a loop are when they are written out, all together and with a call counted as several, and how
+/// many turns and blocks it may have.
+pub const short_loop_insts = 160;
+pub const short_loop_turns = 16;
+pub const short_loop_blocks = 12;
+pub const short_loop_call = 8;
+
+/// How much all loops of a function may grow in one run.
+pub fn shortLoopGrowth(insts: usize) usize {
+    return @max(512, insts / 2);
+}
+
 /// How many comparisons one byte may take: a value, a span, or a value that the program computes.
 pub const searched_tests = 3;
 

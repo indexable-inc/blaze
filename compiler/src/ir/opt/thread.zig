@@ -149,8 +149,8 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *std.ArrayList(repair.Copy
         leave(f, over, way.from);
     }
     try f.blocks.append(a, .{ .inst_start = start, .inst_end = @intCast(f.insts.len), .preds_start = preds, .preds_len = @intCast(ways.len) });
-    if (to == NONE) try arrive(a, f, end.rhs, over, new, map, info);
-    try arrive(a, f, end.aux, over, new, map, info);
+    if (to == NONE) try arrive(a, f, end.rhs, over, new, map, info.inst_start);
+    try arrive(a, f, end.aux, over, new, map, info.inst_start);
 }
 
 fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
@@ -158,7 +158,7 @@ fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
     unreachable;
 }
 
-fn retarget(f: *F, from: Block, old: Block, new: Block) void {
+pub fn retarget(f: *F, from: Block, old: Block, new: Block) void {
     const id = f.blocks.items[from].inst_end - 1;
     var x = f.insts.get(id);
     if (x.op == .jump) {
@@ -189,8 +189,9 @@ fn leave(f: *F, b: Block, from: Block) void {
     }
 }
 
-/// `b` has an edge from `new`, on which its phis are what they are from `like`, whose copy `new` is.
-fn arrive(a: A, f: *F, b: Block, like: Block, new: Block, map: []const Id, old: ssa.BlockInfo) !void {
+/// `b` has an edge from `new`, on which its phis are what they are from `like`, whose copy `new` is. The copies of
+/// the values from `base` on are in `map`.
+pub fn arrive(a: A, f: *F, b: Block, like: Block, new: Block, map: []const Id, base: Id) !void {
     const info = f.blocks.items[b];
     const preds: u32 = @intCast(f.block_preds.items.len);
     try f.block_preds.ensureUnusedCapacity(a, info.preds_len + 1);
@@ -205,8 +206,8 @@ fn arrive(a: A, f: *F, b: Block, like: Block, new: Block, map: []const Id, old: 
         const at: u32 = @intCast(f.phi_incomings.items.len);
         try f.phi_incomings.ensureUnusedCapacity(a, x.rhs + 1);
         f.phi_incomings.appendSliceAssumeCapacity(f.phi_incomings.items[x.lhs..][0..x.rhs]);
-        const own = v > old.inst_start and v < old.inst_end;
-        f.phi_incomings.appendAssumeCapacity(.{ .block = new, .value = if (own) map[v - old.inst_start] else v });
+        const own = v >= base and v - base < map.len;
+        f.phi_incomings.appendAssumeCapacity(.{ .block = new, .value = if (own) map[v - base] else v });
         f.insts.items(.lhs)[phi] = at;
         f.insts.items(.rhs)[phi] = x.rhs + 1;
     }
