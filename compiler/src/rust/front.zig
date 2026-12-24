@@ -475,6 +475,7 @@ pub const Plan = struct {
             put.number(&h, u.package.limit.bits);
             // What a crate may name decides whether it has a fault.
             put.text(&h, u.package.workspace orelse "");
+            put.text(&h, u.package.rust_version orelse "");
             for ([_][]const Str{ u.features, u.cfgs }) |list| {
                 put.number(&h, list.len);
                 for (list) |s| put.text(&h, s);
@@ -713,6 +714,7 @@ pub const Plan = struct {
             .edition = u.edition,
             .limit = u.package.limit,
             .program = u.target.kind != .lib and u.target.kind != .proc_macro and !u.harness,
+            .rust_version = if (u.package.rust_version) |v| cfg.version(v) orelse return error.ManifestRustVersion else null,
             .cfg = try cfg.Set.fromFlags(a, u.cfgs, u.features),
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},

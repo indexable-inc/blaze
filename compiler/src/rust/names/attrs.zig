@@ -88,6 +88,8 @@ pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
 
 pub const Given = enum { duplicate, compare, marker, format, hash_fields };
 
+pub const Stability = union(enum) { inherited, stable: ?[3]u16, unstable: ids.Symbol };
+
 pub const Attrs = struct {
     given: ?Given = null,
     no_given: []const ids.Symbol = &.{},
@@ -117,7 +119,7 @@ pub const Attrs = struct {
     /// The crate's `#![feature(..)]`.
     features: std.ArrayList(ids.Symbol) = .empty,
     /// `#[stable]` ends what an unstable parent hands down.
-    stability: union(enum) { inherited, stable, unstable: ids.Symbol } = .inherited,
+    stability: Stability = .inherited,
     local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
     /// The function is a procedural macro.
@@ -577,7 +579,21 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         return;
     }
     if (word == known("stable")) {
-        out.stability = .stable;
+        out.stability = .{ .stable = null };
+        var i = start + 1;
+        while (i + 2 < end) : (i += 1) {
+            if (tags[i + 1] != .eq or !eq(v.word(i), "since")) continue;
+            const first = i + 2;
+            const last = if (tags[first] == .open_none) v.mate(first) else first;
+            const r = (cfg.Range{ .start = first, .end = last + 1 }).ungroup(v);
+            if (r.end != r.start + 1 or (tags[r.start] != .str_lit and tags[r.start] != .raw_str_lit)) break;
+            const value = lexer.unescapeStringLit(c.scratch.allocator(), v.word(r.start), @fromBackingInt(@backingInt(tags[r.start]))) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidLiteral => break,
+            };
+            out.stability = .{ .stable = cfg.stableSince(value) };
+            break;
+        }
         return;
     }
     if (word == known("unstable") or word == known("feature")) {

@@ -202,7 +202,17 @@ pub fn code(err: Error) @import("defs.zig").Code {
 }
 
 /// `1.90` or `1.90.1`. rustc takes any other text for a release still to come, with a warning.
-fn version(text: Str) ?[3]u16 {
+pub fn version(text: Str) ?[3]u16 {
+    return parseVersion(text, 2);
+}
+
+/// Staged library declarations also use the compiler release or just a major.
+pub fn stableSince(text: Str) ?[3]u16 {
+    if (eq(text, "CURRENT_RUSTC_VERSION")) return version(release).?;
+    return parseVersion(text, 1);
+}
+
+fn parseVersion(text: Str, minimum: usize) ?[3]u16 {
     var parts = std.mem.splitScalar(u8, text, '.');
     var out: [3]u16 = @splat(0);
     var i: usize = 0;
@@ -211,7 +221,7 @@ fn version(text: Str) ?[3]u16 {
         for (part) |ch| if (!std.ascii.isDigit(ch)) return null;
         out[i] = std.fmt.parseInt(u16, part, 10) catch return null;
     }
-    return if (i < 2) null else out;
+    return if (i < minimum) null else out;
 }
 
 const Cursor = struct {
@@ -410,6 +420,13 @@ pub fn appendActive(a: A, view: View, start: u32, end: u32, set: Set, out: *std.
     if (try batch.attr(start, end, 0)) return true;
     out.shrinkRetainingCapacity(mark);
     return false;
+}
+
+test "rust.names a library release can name the bundled version or just the major" {
+    try std.testing.expectEqual(version(release), stableSince("CURRENT_RUSTC_VERSION"));
+    try std.testing.expectEqual(version("1.0.0"), stableSince("1"));
+    try std.testing.expectEqual(null, version("CURRENT_RUSTC_VERSION"));
+    try std.testing.expectEqual(null, stableSince("1.80-nightly"));
 }
 
 test "rust.names cfg predicates and ordered conditional attributes" {

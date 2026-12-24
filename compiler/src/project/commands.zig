@@ -558,6 +558,7 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
     try w.print("not {s}: {s}: ", .{ what, dir });
     switch (err) {
         error.MissingLibrarySource => try w.print("the source of the standard library is not on this machine. It belongs in {s}\n", .{try session.pinned(a)}),
+        error.ManifestRustVersion => try w.writeAll("write rust-version as a Rust release such as \"1.82\" or \"1.82.1\"\n"),
         error.MissingScriptCompiler => try w.print("the build scripts of the standard library run first and get Zig {s} as their C compiler, which is not on this machine. It belongs in {s}\n", .{ builtin.zig_version_string, try @import("../rust/host/mod.zig").images.Parts.compiler(a, try userHome()) }),
         else => try w.print("{t}\n", .{err}),
     }
@@ -2449,6 +2450,76 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(verdicts.checkedKey(key)));
         try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null, null)).status());
+    }
+}
+
+test "rust.check rust-version changes library method availability even with a warm body cache" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data =
+        \\#![feature(staged_api)]
+        \\#[stable(feature="old", since="1")] pub struct Shelf;
+        \\#[stable(feature="new", since=r"1.81.1")] impl Shelf {
+        \\    pub fn recent(&self) -> bool { true }
+        \\    #[stable(feature="old", since="1.0")] pub fn early(&self) -> bool { false }
+        \\}
+        \\pub fn internal(s:&Shelf) -> bool { s.recent() }
+        \\#[macro_export] macro_rules! supplied { ($s:expr) => { $s.recent() } }
+        \\#[macro_export] macro_rules! passed { ($e:expr) => { $e } }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\use dep::Shelf;
+        \\pub fn caller(s:&Shelf) -> bool { dep::passed!(s.recent()) }
+        \\pub fn supplied(s:&Shelf) -> bool { dep::supplied!(s) }
+        \\pub fn early(s:&Shelf) -> bool { s.early() }
+        \\mod other { use dep::Shelf;
+        \\    trait Fallback { fn recent(&self) -> bool; }
+        \\    impl Fallback for Shelf { fn recent(&self) -> bool { false } }
+        \\    pub fn available(s:&Shelf) -> bool { s.recent() } }
+    });
+    const lease = try pool.acquirePool(t.io, 2);
+    defer lease.release();
+    const old = "rust-version.workspace=true\n[workspace.package]\nrust-version='1.81'";
+    const equal = "rust-version='1.81.1'";
+    // Manifest, whether the caller's success is cached, whether to expect a refusal.
+    for ([_]struct { S, bool, bool }{
+        .{ old, false, true },
+        .{ equal, false, false },
+        .{ equal, true, false },
+        .{ old, false, true },
+        .{ "", false, false },
+        .{ equal, true, false },
+    }) |case| {
+        errdefer std.debug.print("manifest {s}\n", .{case[0]});
+        const manifest = try std.fmt.allocPrint(a, "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n{s}\n[dependencies]\ndep={{path='dep'}}\n", .{case[0]});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = manifest });
+        var cache = try project.registry(a, t.io, null);
+        var p = try project.Package.open(a, null, &cache, null, .{ .dir = root, .backing = t.allocator, .goal = .targets, .pool = lease.pool });
+        defer p.release();
+        var db = try p.front.queries(@intCast(lease.pool.threadCount()));
+        const at: verdicts.At = .{ .home = root, .base = @splat(0) };
+        const team: Team = .{ .pool = lease.pool };
+        const stored = try verdicts.Verdicts.open(t.io, root);
+        defer stored.close();
+        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
+        try t.expectEqual(case[1], try stored.has(verdicts.checkedKey(keys[keys.len - 1])));
+        const result = try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null, null);
+        var out = Io.Writer.Allocating.init(a);
+        try report.diagnose(a, &out.writer, root, "app", result, null, &db);
+        errdefer std.debug.print("{s}", .{out.written()});
+        try t.expectEqual(@as(u8, @intFromBool(case[2])), result.status());
+        if (case[2]) {
+            try t.expectEqual(1, result.faults.len);
+            for ([_]S{ "recent", "1.81.1", "rust-version", "1.81.0" }) |word| try t.expect(std.mem.find(u8, out.written(), word) != null);
+        }
     }
 }
 

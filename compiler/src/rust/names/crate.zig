@@ -63,6 +63,8 @@ pub const Options = struct {
     /// The text of `file`, when nobody shall read it.
     source: ?Str = null,
     edition: ids.Edition,
+    /// The package's declared minimum Rust release. Does not change cfg(version).
+    rust_version: ?[3]u16 = null,
     limit: @import("../effect.zig").PackageLimit = .{},
     /// It is to run, so it needs a `main`.
     program: bool = false,
@@ -434,14 +436,19 @@ pub const Crate = struct {
     }
     /// The feature that the item is behind, enabled or not.
     pub fn unstable(c: *const Crate, item: Def) ?Symbol {
+        return switch (c.stability(item)) {
+            .unstable => |feature| feature,
+            else => null,
+        };
+    }
+    pub fn stability(c: *const Crate, item: Def) attrs_mod.Stability {
         const h = c.home(item);
         var d = item;
-        while (d != Def.none) : (d = h.column(d, .parent)) switch (h.metadata.items[d.index].stability) {
-            .inherited => {},
-            .stable => return null,
-            .unstable => |feature| return feature,
-        };
-        return null;
+        while (d != Def.none) : (d = h.column(d, .parent)) {
+            const declared = h.metadata.items[d.index].stability;
+            if (declared != .inherited) return declared;
+        }
+        return .inherited;
     }
     pub fn sources(c: *const Crate) []const defs.Source {
         return c.buffers.items;

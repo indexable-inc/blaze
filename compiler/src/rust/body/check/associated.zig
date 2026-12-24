@@ -269,6 +269,7 @@ fn boundTraits(c: anytype, env: T, base: T) ![]const Def {
 pub const Miss = struct {
     private: bool = false,
     gated: bool = false,
+    newer: ?@import("../../names/stability.zig").NewerMethod = null,
     /// Accept a gated item: a search that found nothing else runs again so.
     open: bool = false,
 
@@ -337,6 +338,12 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                     }
                 }
                 // Std may add a method that a crate's own trait already has.
+                if (comptime @hasDecl(@TypeOf(c.q.*), "newerMethod")) if (receiver != null) {
+                    if (try c.q.newerMethod(c.b.owner, item, c.b.expr_origins[@backingInt(at)].place)) |newer| {
+                        if (miss.newer == null) miss.newer = newer;
+                        continue;
+                    }
+                };
                 if (comptime @hasDecl(@TypeOf(c.q.*), "gated")) if (!miss.open and c.q.gated(c.b.owner, item)) {
                     miss.gated = true;
                     continue;
