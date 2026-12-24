@@ -419,7 +419,7 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
     <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> bank<span class="q">:</span> Bank
 <span class="q">{</span>
     bank<span class="q">.</span>give_back<span class="q">(</span>card<span class="q">,</span> total<span class="q">(</span>cart<span class="q">))</span><span class="q">?</span>
-<span class="q">}</span></span></pre></div><div id="answer" aria-live="polite" hidden=""><table><thead><tr><th>name</th><th>lines</th><th>functions</th><th>tests</th><th>unsafe</th></tr></thead><tbody><tr><td>vt</td><td>39 559</td><td>2 379</td><td>1 155</td><td>0</td></tr><tr><td>git</td><td>27 790</td><td>961</td><td>84</td><td>0</td></tr><tr><td>ecs</td><td>23 006</td><td>1 203</td><td>43</td><td>0</td></tr><tr><td>sh</td><td>22 463</td><td>623</td><td>64</td><td>0</td></tr><tr><td>cad</td><td>21 950</td><td>554</td><td>50</td><td>0</td></tr></tbody></table><p class="one"><i>r1  </i><button>Count rows in r1</button></p></div>
+<span class="q">}</span></span></pre></div><div id="answer" aria-live="polite" hidden=""></div>
 <div class="state"><p class="says yes" aria-live="polite">Main · 0 changes.</p><div class="acts"></div></div>
 <div class="tries"><i>Try</i><button data-control="105">code.item("total").rename("amount")</button><button data-control="106">code.item("tax").lift(19%, "rate")</button><button data-control="107">code.item("tax").remove()</button><button data-control="108">code.item("tax").inline()</button><button data-control="109">code.where(.using == "bank")</button><button data-control="110">packages.where(.tests &gt; 100 &amp;&amp; .lines &lt; 5k)</button></div>
 </section>
@@ -436,7 +436,7 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
 
 <section class="pair">
 <div id="promise"><h2>Find the counterexample</h2><p>The result must exceed the input. Change <code>+ 1</code> to <code>* 2</code>. Doubling works for every positive number here. What about zero?</p>
-<pre><span class="q">fn</span> next<span class="q">(</span>x<span class="q">:</span> 0..100<span class="q">)</span> <span class="q">-&gt;</span> u32
+<pre><span class="q">fn</span> next<span class="q">(</span>x<span class="q">:</span> 0..100<span class="q">)</span> <span class="q">-&gt;</span> usize
     <a class="m more" data-more="ensures" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/contracts.md">ensures</a> result <span class="q">&gt;</span> x
 <span class="q">{</span>
     x <b data-set="+ - * /" tabindex="0" role="button" aria-label="Change the arithmetic operator" data-control="117">+</b> <b data-of="promise.n" data-min="0" data-max="5" data-step="1" tabindex="0" role="slider" aria-label="n" aria-valuemin="0" aria-valuemax="5" aria-valuenow="1" data-control="118">1</b>
