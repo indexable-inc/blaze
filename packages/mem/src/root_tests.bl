@@ -270,7 +270,7 @@ fn a_full_reservation_is_a_typed_refusal_naming_it() {
         let full = some(full);
         assert_eq!((full.bound, full.wanted, full.who.parent), (1 << 20, 2 << 20, None));
         assert_eq!(full.who.name, Tag::Other.name());
-        assert!(full.who.at.file().ends_with("root_tests.rs"), "made here: {}", full.who.at);
+        assert!(full.who.at.file().ends_with("root_tests.bl"), "made here: {}", full.who.at);
     }
     let refusal = some(root.refused_why());
     let mut said = blaze_own::String::new_in(alloc);

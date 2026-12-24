@@ -76,7 +76,8 @@ impl OsStr {
     /// allocation. Not UTF-8 is a [`NotUtf8`] naming where, never a lossy copy.
     #[blaze::limit(panic, trusted = "core::str::from_utf8 returns Err on invalid UTF-8 and never panics")]
     #[blaze::limit(io)]
-    #[blaze::may(panic)]
+    #[blaze::may(panic, state)]
+    #[blaze::limit(state, trusted = "core::str::from_utf8 only reads the bytes it is given, some of them as words")]
     pub fn to_str(&self) -> Result<&str, NotUtf8> {
         str::from_utf8(&self.bytes).map_err(|error| NotUtf8 {
             valid_up_to: error.valid_up_to(),

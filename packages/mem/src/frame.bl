@@ -2999,7 +2999,7 @@ mod tests {
         assert!(text.contains("it is dropped: its seal is 0xdeadf4a3deadf4a3"), "{text}");
         assert!(text.contains("its owner, task 7,"), "{text}");
         assert!(text.contains("blaze-mem: task "), "{text}");
-        assert!(text.contains("Task 7 was opened at ") && text.contains("frame.rs:"), "{text}");
+        assert!(text.contains("Task 7 was opened at ") && text.contains("frame.bl:"), "{text}");
         assert!(text.contains("and ended by no task's end."), "{text}");
     }
 

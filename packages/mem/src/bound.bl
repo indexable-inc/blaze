@@ -270,7 +270,7 @@ mod tests {
         let full = some(Describe::refusal(&*arena));
         assert_eq!((full.who.name, full.bound, full.wanted), ("names arena", MIB, MIB + 1));
         assert_eq!(full.who.parent, Some(Parent { name: Tag::Nameres.name(), bound: 4 * MIB }));
-        assert!(full.who.at.file().ends_with("bound.rs"), "made here: {}", full.who.at);
+        assert!(full.who.at.file().ends_with("bound.bl"), "made here: {}", full.who.at);
         let words = std::format!("{full}");
         assert!(words.contains("a share of") && words.contains("the parent's budget for it ran out"), "{words}");
 
