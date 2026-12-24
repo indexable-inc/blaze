@@ -638,9 +638,15 @@ fn privacy(c: anytype, t: *const typed.Typed) !?Fault {
     const sealed = @import("../sealed.zig");
     const real = comptime @import("../written.zig").known(@TypeOf(q));
     var places: sealed.Places = .{};
+    var signatures = if (real) @import("../../items/leaks.zig").atUse(c.a, q, b.owner) else {};
+    defer if (real) signatures.deinit();
     if (real) if (try @import("../sealed_patterns.zig").check(c, t)) |fault| return fault;
     for (b.exprs, 0..) |n, i| {
         const r = t.resolution[i];
+        if (real and r == .item and (n == .path or n == .method)) {
+            if (try signatures.signature(r.item.def)) |hidden|
+                return .{ .origin = b.expr_origins[i], .code = .private_type, .name = q.name(hidden) };
+        }
         const def = switch (n) {
             .field => |x| blk: {
                 const base = ts.get(adjusted(t, x.value));
