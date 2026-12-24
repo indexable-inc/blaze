@@ -1,6 +1,7 @@
 //! A program as the front end hands it to the optimizer, in a file. `lab_main.zig` makes the executable from there, so a
 //! change of the optimizer or of code generation is tried on whole programs without the rest of the compiler.
 const std = @import("std");
+const builtin = @import("builtin");
 const ssa = @import("../ir/ssa/mod.zig");
 const executable = @import("executable.zig");
 const heap_image = @import("../store/heap_image.zig");
@@ -25,7 +26,8 @@ const shaped = @import("../fast/shape.zig").all(&.{Program});
 fn key() heap_image.Key {
     var out: heap_image.Key = undefined;
     var h = std.crypto.hash.Blake3.init(.{});
-    h.update(heap_image.layout_rules);
+    // Not the processor: a compiler for one saves what an optimizer for another reads. `shaped` has sizes and places.
+    h.update(&.{ @intFromEnum(builtin.cpu.arch.endian()), @intFromBool(std.debug.runtime_safety) });
     h.update(std.mem.asBytes(&shaped));
     h.final(&out);
     return out;
@@ -46,4 +48,26 @@ pub fn read(io: Io, a: std.mem.Allocator, path: S) !*Program {
     defer open.close(io);
     const file = try File.open(io, open, std.fs.path.basename(path), key(), a) orelse return error.FileNotFound;
     return file.root;
+}
+
+test "a saved program comes back with its columns, and only under its own shape" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var b = try ssa.SsaBuilder.init(a, "twice", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.add(try b.param(0), try b.param(0)));
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, try b.finish());
+    const path = try std.fs.path.join(a, &.{ home, "program" });
+    try write(t.io, a, path, &.{ .target = .aarch64_macos, .module = m, .entry = 0, .symbols = &.{"twice"}, .libraries = &.{}, .name = "p" });
+    const back = try read(t.io, a, path);
+    try t.expectEqualStrings("twice", back.symbols[0]);
+    try t.expectEqual(1, back.module.functions.items.len);
+    try t.expectEqualSlices(ssa.Op, m.functions.items[0].insts.items(.op), back.module.functions.items[0].insts.items(.op));
+    try t.expectError(error.FileNotFound, read(t.io, a, try std.fs.path.join(a, &.{ home, "none" })));
 }
