@@ -658,7 +658,7 @@ beat<span class="q">.</span>play<span class="q">(</span>speaker<span class="q">)
 </section>
 
 <section class="pack wide" id="route">
-<div class="stage"><svg viewBox="0 0 960 500" preserveAspectRatio="none" aria-label="City map showing the fastest route between two pins" data-surface="4" data-fps="0" class="drawing"></svg></div>
+<div class="stage"><canvas aria-hidden="true" style="position:absolute;inset:0;pointer-events:none"></canvas><svg viewBox="0 0 960 500" preserveAspectRatio="none" aria-label="City map showing the fastest route between two pins" data-surface="4" data-fps="0" class="drawing" style="position:relative"></svg></div>
 <div class="say"><h2><i>packages/</i>route</h2><p>Close a street on the way to work and watch the route change. Drag either pin to try a different commute. <output></output></p></div>
 <div class="code"><pre><span class="q">let</span> way <span class="q">=</span> <a class="p more" data-more="route" tabindex="0">route</a><span class="q">::</span>fastest<span class="q">(</span>city<span class="q">,</span> from<span class="q">:</span> home<span class="q">,</span> to<span class="q">:</span> work<span class="q">)</span>
 <span class="q">for</span> turn <span class="q">in</span> way<span class="q">.</span>turns<span class="q">()</span> <span class="q">{</span> say<span class="q">(</span>turn<span class="q">)</span> <span class="q">}</span></pre><button data-copy="pre">Copy</button><button data-do="route.again" style="margin-left: 1.8em;" data-control="8">Open every street</button></div>
@@ -685,7 +685,7 @@ beat<span class="q">.</span>play<span class="q">(</span>speaker<span class="q">)
 
 <section id="install">
 <h2>Install the alpha</h2>
-<div><pre>curl -fsSL https://blaze-releases.ix.dev/install.sh | sh</pre><button id="take" data-copy="pre">Copy</button><p>Run this command in a terminal on macOS or Linux.</p></div>
+<div><pre>curl -fsSL https://blaze-releases.ix.dev/install.sh | sh</pre><button id="take" data-copy="pre">Copy</button><p>Run <a href="https://github.com/indexable-inc/blaze/blob/main/packages/site-web/guides/install.md">this command</a> in a terminal on macOS or Linux.</p></div>
 </section>
 
 </main>

@@ -32,7 +32,7 @@ The last line removed by sed is the unit result printed by the REPL.
 - [page-hill](/packages/page-hill/README.md) owns particle buffers in a second
   module loaded when the hill enters view.
 - [shim.js](/packages/page-web/shim.js) forwards browser input and applies returned
-  markup and attribute changes. Its five WebGL adapters bind the browser's GPU
+  markup and attribute changes. Its WebGL adapters bind the browser's GPU
   APIs. Keep shader sources, geometry, search and application state in Blaze.
 - [page-diagrams](/packages/page-diagrams/src/scene.bl) supplies the four block
   illustrations. Compare the canvas pixels after settling, in light and dark
@@ -64,6 +64,11 @@ must leave the user on the page. Search for
 
 The mixer is a silent visual demo. The crew uses recorded poses with live
 wave, wind and camera updates. The hanging diagram models job assignments
-separately. The map and games use vector graphics.
+separately. The games use vector graphics.
+The city uses the [route](/packages/route/src/lib.bl) A* search and a
+[Blaze scene](/packages/page-city/src/town.bl) with WebGL 2 lighting. The
+browser measures the search separately from drawing. Drag both pins, toggle
+a street with Enter, and check that clearing closures restores the route.
+Without floating-point render targets, the same street graph renders as SVG.
 The examples include language designs. Check the features panel for tested
 syntax and the boundaries of each example.

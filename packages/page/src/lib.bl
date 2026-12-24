@@ -16,7 +16,8 @@ fn the_page_examples_fit_the_browser_and_use_the_listed_packages() {
     let mut out = std::string::String::new();
     page_directory::draw(&mut out, "").unwrap();
     assert!(out.len() <= FRAME_BYTES);
-    for name in ["cloth", "xpbd", "math", "cad-impeller", "route", "ocean", "own", "rng", "ecs"] {
+    for name in ["cloth", "xpbd", "math", "cad-impeller", "route", "ocean", "own", "rng",
+                 "ecs", "physics", "npc", "grain", "replay"] {
         out.clear();
         page_directory::draw(&mut out, name).unwrap();
         assert!(out.split("/packages/").any(|link| link.split('"').next() == Some(name)));
@@ -69,6 +70,7 @@ fn the_query_counts_every_entry_in_the_directory() {
 fn every_section_is_reachable_and_only_the_shim_runs() {
     let source = html();
     assert_eq!(source.matches("<script").count(), 1);
+    assert!(source.contains("packages/site-web/guides/install.md\""));
     assert!(source.contains(r#"<script type="module" src="shim.js"></script>"#));
     assert_eq!(source.matches("class=\"card\"").count(), 7);
     assert_eq!(source.matches("data-ask=\"").count(), 4);
