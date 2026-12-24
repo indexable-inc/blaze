@@ -64,7 +64,15 @@ void building(int face,vec2 uv){
   }
   b=1.;
   albedo=unpackRGB(wall.z);
-  if(face<4){
+  // 30 is a ring. 31 leaves the roof open for a separate finish.
+  float roof=cap.w-1024.;
+  if(roof==30.){
+    int i=face%4,j=(i+1)%4;
+    if(face>=4)uv=vec2(0.);
+    w=vec3(mix(mix(q[i],q[j],uv.x),mix(upper[i],upper[j],uv.x),uv.y),wall.y);
+    n=vec3(0.,0.,1.);k=unpackRGB(wall.w);m=vec2(above>.5?cap.z:0.,cap.x);
+    u=w.xy*100.;
+  }else if(face<4 && wall.x!=wall.y){
     int next=(face+1)%4;
     vec2 edge=q[next]-q[face];
     vec2 p=mix(q[face],q[next],uv.x),h=mix(upper[face],upper[next],uv.x);
@@ -72,11 +80,12 @@ void building(int face,vec2 uv){
     n=normalize(cross(vec3(edge,0.),vec3(upper[face]-q[face],wall.y-wall.x)));
     k=albedo;m=vec2(cap.z,cap.x);
     const float pitch[8]=float[](.01,.0104,.0108,.0142,.0086,.0092,.01,.0108);
-    u=vec2(uv.x*max(1.,round(length(edge)/pitch[min(7,int(cap.z))])),(cap.z==7.?w.z-wall.x:w.z)/.0118);
+    float level=cap.z==7.?w.z-wall.x:w.z+(roof==31.?wall.w:0.);
+    u=vec2(uv.x*max(1.,round(length(edge)/pitch[min(7,int(cap.z))])),level/.0118);
   }else{
-    if(face==5||cap.w==1055.)uv=vec2(0.);
+    if(face!=4||roof==31.)uv=vec2(0.);
     w=vec3(mix(mix(upper[0],upper[1],uv.x),mix(upper[3],upper[2],uv.x),uv.y),wall.y);
-    n=vec3(0.,0.,1.);k=unpackRGB(wall.w);m=vec2(above>.5?cap.z:cap.w-1024.,cap.x);
+    n=vec3(0.,0.,1.);k=unpackRGB(wall.w);m=vec2(above>.5?cap.z:roof,cap.x);
     u=w.xy*100.;
   }
   l=w.xy;

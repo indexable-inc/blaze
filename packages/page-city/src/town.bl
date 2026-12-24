@@ -327,6 +327,34 @@ fn settled_links_grow_the_path_and_a_detour_reuses_the_buildings() {
 }
 
 #[test]
+fn windows_keep_their_floor_when_the_facade_moves() {
+    let scene=Scene::new();
+    let mut town=empty();
+    assert_ne!(town.stage(&scene,0.0,false,false),0);
+    let wall=|model:&Town,object:usize| {
+        let base=(model.data[0]+model.data[1]) as usize;
+        let start=HEADER+(base+object)*STRIDE;
+        let end=|i:usize| *model.data.get(start+i).unwrap();
+        (end(8),end(11),end(15))
+    };
+    let mut checked=0;
+    for g in &town.model.groups[..town.model.houses] {
+        if g.target<=0.0 {continue;}
+        let (z,d,cap)=wall(&town,g.first);
+        assert_eq!((z,d),(0.0,0.0));
+        assert_eq!(cap,1024.0+houses::OPEN as f32);
+        checked+=1;
+    }
+    assert!(checked>0);
+    assert_ne!(town.stage(&scene,2.0,false,false),0);
+    for g in &town.model.groups[..town.model.houses] {
+        let (z,d,_)=wall(&town,g.first);
+        assert_eq!(d,g.target);
+        assert_eq!(z+d,0.0);
+    }
+}
+
+#[test]
 fn changing_aspect_rebuilds_the_road_graph_and_keeps_the_original_search_order() {
     let mut scene=Scene::new();
     let mut town=empty();

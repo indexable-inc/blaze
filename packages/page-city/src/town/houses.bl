@@ -13,6 +13,8 @@ const TAR:[Color;10]=[[0.115,0.112,0.108],[0.16,0.155,0.15],[0.2,0.19,0.175],[0.
 const LEAVES:[Color;7]=[[0.075,0.115,0.05],[0.095,0.135,0.058],[0.062,0.10,0.048],[0.115,0.135,0.06],
     [0.055,0.09,0.046],[0.085,0.110,0.046],[0.10,0.122,0.06]];
 const FLOOR:f64=0.0118;
+const LEDGE:u32=30;
+const OPEN:u32=31;
 
 fn choose<const N:usize>(mut seed:u32,colors:[Color;N])->Color {
     let i=(sample(mut seed)*N as f64) as usize;
@@ -64,12 +66,22 @@ impl Town {
         let taper=fraction(u)*4096+fraction(v);
         self.push([q[0].x as f32,q[0].y as f32,q[1].x as f32,q[1].y as f32],
             [q[2].x as f32,q[2].y as f32,q[3].x as f32,q[3].y as f32],
-            [lo as f32,hi as f32,packed(k),packed(cap)],
+            [lo as f32,hi as f32,packed(k),if roof==OPEN {0.0} else {packed(cap)}],
             [s as f32,taper as f32,kind as f32,1024.0+roof as f32])
     }
 
     fn detail(mut self,q:Quad,lo:f64,hi:f64,k:Color,s:f64)->core::fmt::Result {
         self.prism(q,lo,hi,0,k,s,0,k,0.0)
+    }
+
+    // A second cap at the same depth would bleed through the roof finish.
+    // Open walls use the vacant cap colour for the lowering distance.
+    fn walls(mut self,q:Quad,lo:f64,hi:f64,kind:u32,k:Color,s:f64)->core::fmt::Result {
+        self.prism(q,lo,hi,kind,k,s,OPEN,k,0.0)
+    }
+
+    fn ledge(mut self,q:Quad,z:f64,width:f64,kind:u32,k:Color,top:Color,s:f64)->core::fmt::Result {
+        self.prism(q,z,z,kind,k,s,LEDGE,top,width)
     }
 
     fn roof(mut self,q:Quad,z:f64,kind:u32,k:Color,s:f64,rich:bool,mut seed:u32)->core::fmt::Result {
@@ -79,11 +91,10 @@ impl Town {
         let green=sample(mut seed)<0.09 && w>0.03;
         let tar=if green {[0.085,0.105,0.062]} else {painted(mut seed,TAR,0.10)};
         // Rays that reach the roof from the street see the facade below it.
-        self.prism(rim,low-0.0001,low,kind,k,s,if green {12} else {6},tar,0.0)?;
-        for i in 0..4 {
-            let j=(i+1)%4;
-            self.detail([q[i],q[j],rim[j],rim[i]],low,z,k,s)?;
-        }
+        self.prism(rim,low,low,kind,k,s,if green {12} else {6},tar,0.0)?;
+        let top=k.map(|v|(v*0.92+0.02).min(0.6));
+        self.ledge(q,z,0.0016,kind,k,top,s)?;
+        self.walls([rim[3],rim[2],rim[1],rim[0]],low,z,0,scale(k,0.8),s)?;
         if w<0.016 {return Ok(());}
         if sample(mut seed)<0.8 {
             let (a,b)=(0.16+sample(mut seed)*0.12,0.16+sample(mut seed)*0.1);
@@ -135,12 +146,15 @@ impl Town {
             if r<0.48 {
                 let k=painted(mut seed,BRICK,0.10);
                 let cap=if sample(mut seed)<0.5 {k} else {tint(mut seed,[0.62,0.56,0.47],0.08)};
-                self.prism(q,0.0,z-0.001,1,k,s,6,k,0.0)?;
-                self.prism(shrink(q,-0.0012),z-0.0022,z-0.0004,0,cap,s,31,cap,0.0)?;
+                self.walls(q,0.0,z,1,k,s)?;
+                let e=shrink(q,-0.0012);
+                self.walls(e,z-0.0022,z-0.0004,0,cap,s)?;
+                self.ledge(e,z-0.0004,0.0012,0,cap,cap,s)?;
+                self.walls(q,z-0.0004,z+0.0022,0,k,s)?;
                 self.roof(q,z+0.0022,1,k,s,true,mut seed)?;
             } else if r<0.74 && w>0.022 {
                 let k=painted(mut seed,STONE,0.06);
-                self.prism(q,0.0,z,2,k,s,0,k,0.0)?;
+                self.walls(q,0.0,z,2,k,s)?;
                 self.detail(shrink(q,-0.001),z,z+0.0016,scale(k,1.08),s)?;
                 let slate=tint(mut seed,[0.215,0.235,0.265],0.07);
                 self.prism(q,z+0.0016,z+0.0135,7,slate,s,6,[0.30,0.32,0.345],0.0052)?;
@@ -152,7 +166,13 @@ impl Town {
                 }
             } else {
                 let (kind,k,h)=if r<0.88 {(2,painted(mut seed,STONE,0.07),0.002)} else {(3,painted(mut seed,GREY,0.07),0.0)};
-                self.prism(q,0.0,z+h-0.0033,kind,k,s,6,k,0.0)?;
+                self.walls(q,0.0,z,kind,k,s)?;
+                if kind==2 {
+                    let e=shrink(q,-0.0011);
+                    self.walls(e,z-0.0018,z,0,scale(k,1.07),s)?;
+                    self.ledge(e,z,0.0011,0,k,k,s)?;
+                    self.walls(q,z,z+h,0,k,s)?;
+                }
                 self.roof(q,z+h,kind,k,s,true,mut seed)?;
             }
             return Ok(());
@@ -162,17 +182,17 @@ impl Town {
         let tower=n>17;
         if r<if tower {0.54} else {0.20} {
             let k=painted(mut seed,GLASS,0.15);
-            self.prism(q,0.0,base-0.0033,4,k,s,6,k,0.0)?;
+            self.walls(q,0.0,base,4,k,s)?;
             self.roof(q,base,4,[0.42,0.42,0.41],s,false,mut seed)?;
             let cut=if tower && sample(mut seed)<0.6 {
                 (n as f64*(0.62+sample(mut seed)*0.2)+0.5) as i32 as f64*FLOOR
             } else {z};
-            self.prism(body,base-0.003,cut-0.0033,4,k,s,6,k,0.0)?;
+            self.walls(body,base-0.003,cut,4,k,s)?;
             let mut last=body;
             if cut<z {
                 self.roof(body,cut,4,[0.36,0.37,0.38],s,false,mut seed)?;
                 last=part(body,sample(mut seed)*0.1,sample(mut seed)*0.1,0.62+sample(mut seed)*0.3,0.7+sample(mut seed)*0.3);
-                self.prism(last,cut-0.003,z-0.0033,4,k,s,6,k,0.0)?;
+                self.walls(last,cut-0.003,z,4,k,s)?;
             }
             self.roof(last,z,4,[0.40,0.41,0.42],s,true,mut seed)?;
             let crown=shrink(last,w*0.16);
@@ -186,7 +206,8 @@ impl Town {
                 let last=i+1==steps;
                 let f=if last {left} else {((left as f64*if i==0 {0.34} else {0.42}+0.5) as i32).max(3)};
                 let hi=low+f as f64*FLOOR;
-                self.prism(p,(low-0.003).max(0.0),hi-0.0025,5,k,s,6,k,0.0)?;
+                self.walls(p,(low-0.003).max(0.0),hi,5,k,s)?;
+                self.walls(p,hi,hi+0.0008,0,scale(k,1.1),s)?;
                 self.roof(p,hi+0.0008,5,k,s,last,mut seed)?;
                 left-=f;low=hi;
                 if left<3 {break;}
@@ -202,9 +223,9 @@ impl Town {
             let k=if brick {painted(mut seed,BRICK,0.08)} else {painted(mut seed,GREY,0.08)};
             let kind=if brick {1} else {3};
             let stone=painted(mut seed,STONE,0.06);
-            self.prism(q,0.0,base-0.0033,2,stone,s,6,k,0.0)?;
+            self.walls(q,0.0,base,2,stone,s)?;
             self.roof(q,base,2,k,s,false,mut seed)?;
-            self.prism(body,base-0.003,z-0.0033,kind,k,s,6,k,0.0)?;
+            self.walls(body,base-0.003,z,kind,k,s)?;
             self.roof(body,z,kind,k,s,true,mut seed)?;
         }
         Ok(())
