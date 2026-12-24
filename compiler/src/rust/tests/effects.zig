@@ -20,6 +20,9 @@ test "rust.ext_effects instances and witnesses" {
         .{ "unsafe extern \"C\" { fn leaf()->i32 / {suspend}; } " ++ entry ++ "/ {} {unsafe(ffi) {leaf()}}", "Forbidden effect suspend in main -> leaf" },
         .{ "fn apply(f:fn()->i32)->i32 {f()} fn g()->i32 {3} #[blaze::nopanic] " ++ entry ++ "{ apply(g) }", null },
         .{ leaf ++ "fn apply(f:fn()->i32)->i32 {f()} #[blaze::nopanic] " ++ entry ++ "{ apply(bridge) }", "Forbidden effect panic in main -> bridge -> leaf" },
+        // What a constant of each instance decides: the library asserts so that a type has a size.
+        .{ leaf ++ "trait K{const N:i32;} impl K for i32{const N:i32=4;} fn d<T:K>()->i32 { if const { 0 < T::N } {3} else { bridge() } } #[blaze::nopanic] " ++ entry ++ "{ d::<i32>() }", null },
+        .{ leaf ++ "trait K{const N:i32;} impl K for i32{const N:i32=0;} fn d<T:K>()->i32 { if const { 0 < T::N } {3} else { bridge() } } #[blaze::nopanic] " ++ entry ++ "{ d::<i32>() }", "Forbidden effect panic in main -> d -> bridge -> leaf" },
     };
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
