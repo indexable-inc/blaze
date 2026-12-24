@@ -110,13 +110,13 @@ const Evaluated = struct {
     fn header(m: Evaluated, fact: Fact) !u64 {
         const info = (try m.frame.vtables.of(m.vtable orelse vtable: {
             const held = m.held orelse return error.InvalidVtable;
-            break :vtable try m.frame.mem.readPointer(try m.frame.mem.offset(held.address, 8), held.by(8));
+            break :vtable try m.frame.mem.readPointer(try m.frame.mem.offset(held.address, m.frame.mem.word), held.by(m.frame.mem.word));
         })).table.info;
         return if (fact == .size) info.size else info.alignment;
     }
     fn times(m: Evaluated, n: u64) !u64 {
         const held = m.held orelse return error.InvalidSlice;
-        return std.math.mul(u64, @intCast(try m.frame.mem.read(try m.frame.mem.offset(held.address, 8), 8, held.by(8))), n);
+        return std.math.mul(u64, @intCast(try m.frame.mem.read(try m.frame.mem.offset(held.address, m.frame.mem.word), m.frame.mem.word, held.by(m.frame.mem.word))), n);
     }
     fn add(_: Evaluated, x: u64, y: u64) !u64 {
         return std.math.add(u64, x, y);
@@ -151,7 +151,7 @@ pub fn evaluateTable(f: *eval.Frame, fact: Fact, dest: eval.Slot, args: []const 
     if (args.len != 1) return error.CallArity;
     const src = try f.pointerOperand(args[0]);
     if (src.t != try slices.vtableWord(f.ts)) return error.InvalidIntrinsic;
-    const vtable = try f.mem.readPointer(src.address, src.by(8));
+    const vtable = try f.mem.readPointer(src.address, src.by(f.mem.word));
     try f.consume(args[0], src);
     try f.write(dest, try (Evaluated{ .frame = f, .vtable = vtable }).header(fact));
 }

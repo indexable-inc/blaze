@@ -116,6 +116,8 @@ pub const Feature = enum {
     gen_keyword,
     /// `mut x: T`, `move x: T`, `f(mut x)`, `f(move x)`, `from`, `is`, `??`, `f"{x}"` and a struct's unwritten lifetime.
     modes,
+    /// `T ! E`, `fail e`, the clauses `never`, `may`, `requires` and `ensures`, and the type `Never`.
+    signature,
 };
 
 pub fn enabled(feature: Feature, ed: Edition) bool {
@@ -123,7 +125,7 @@ pub fn enabled(feature: Feature, ed: Edition) bool {
         .unions, .pattern_types, .arbitrary_ints, .using_params, .with_bindings, .records, .named_args, .views, .uniq, .const_predicates, .const_exprs, .sealed, .postfix_match, .effects, .reflection, .contracts, .linear => true,
         .macro_extensions, .implied_bounds, .anonymous_params, .early_drop, .method_shadowing, .checked_overflow, .const_closures => ed.isBlaze(),
         .gen_keyword => ed == .rust2024 or ed.isBlaze(),
-        .modes, .no_user_macros => ed == .blaze2027,
+        .modes, .no_user_macros, .signature => ed == .blaze2027,
     };
 }
 

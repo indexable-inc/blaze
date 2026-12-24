@@ -323,8 +323,8 @@ pub const Loaded = struct {
         const src = try frame.slotOperand(args[0]);
         const pointer = try abi.unwrapped(frame.ts, frame.table, src.t);
         if (try records.tail(frame.ts, frame.table, try places.pointee(frame.ts, pointer)) != m.interface) return error.InvalidVtableReceiver;
-        const ptr = try frame.mem.readPointer(src.address, src.by(8));
-        const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, 8), src.by(8));
+        const ptr = try frame.mem.readPointer(src.address, src.by(frame.mem.word));
+        const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, frame.mem.word), src.by(frame.mem.word));
         const found = try self.select(frame.ts, m, ptr, meta);
         try frame.consume(args[0], src);
         return found;

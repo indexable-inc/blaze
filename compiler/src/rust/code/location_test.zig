@@ -76,7 +76,7 @@ test "rust.code caller location follows direct calls, tracked callers and functi
         const ts: ty.Types = .{ .global = global };
         const record = try ts.make(.{ .adt = .{ .def = .fromRaw(90), .args = .no_args } });
         var records: calls.records_api.Table = .{};
-        const part = layout.primitive(.u64);
+        const part = layout.primitive(.u64, 8);
         try records.put(a, record, .{ .fields = &.{ word, word, word }, .info = try layout.held(a, try layout.record(a, &.{ part, part, part }, .{})), .c = false });
         const result = switch (shape) {
             .word => word,

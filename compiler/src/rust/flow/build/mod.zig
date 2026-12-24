@@ -4,6 +4,7 @@ const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const hir = @import("../../body/hir.zig");
 const numbers = @import("../../types/numbers.zig");
+const Clause = @import("../range/prove.zig").Clause;
 const typed = @import("../../body/typed.zig");
 const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
@@ -69,7 +70,8 @@ const Builder = struct {
     waiting: usize = 0,
     /// The last expression that was a scope of temporaries by itself. Its operands end in one order with them.
     root: ?E = null,
-    post: ?struct { target: g.Block, mark: usize } = null,
+    /// Where an exit goes while conditions on the result are open. An error goes `past` those that speak of the value.
+    post: ?struct { target: g.Block, past: ?g.Block = null, mark: usize } = null,
     in_condition: bool = false,
     /// The operation being made is `root`.
     rooted: bool = false,
@@ -805,15 +807,45 @@ const Builder = struct {
     /// Postconditions borrow the return slot after the body's temporaries
     /// have ended and before parameters are dropped. A closure has its own
     /// returns and never enters its parent's checks.
+    /// Keeps the value on entry until the conditions on the result have read it.
+    fn remember(s: *Builder, entry: hir.Body.Before) !void {
+        const o = s.h.expr_origins[@backingInt(entry.value)];
+        const l = try s.local(s.result(entry.value), false, .empty, o);
+        try s.map.put(s.a, entry.local, l);
+        try s.live(l, o);
+        const mark = s.active.items.len;
+        var kept = s.span(entry.clause);
+        kept.locals = @backingInt(l);
+        try s.into(entry.value, .of(l));
+        try s.end(mark, o);
+        kept.yes = s.current;
+        if (s.facts.clauses) |list| try s.finished(list, &kept);
+    }
+    fn span(s: *Builder, index: u32) Clause {
+        return .{ .index = index, .from = s.current, .blocks = .{ .start = @intCast(s.blocks.items.len) }, .statements = .{ .start = @intCast(s.statements.items.len) }, .locals = @intCast(s.locals.items.len) };
+    }
+    fn finished(s: *Builder, list: *std.ArrayList(Clause), at: *Clause) !void {
+        at.blocks.end = @intCast(s.blocks.items.len);
+        at.statements.end = @intCast(s.statements.items.len);
+        try list.append(s.a, at.*);
+    }
     fn condition(s: *Builder, clause: hir.Body.Contract, index: usize) anyerror!void {
         const mark = s.active.items.len;
-        var span: @import("../range/prove.zig").Clause = .{ .index = @intCast(index), .from = s.current, .blocks = .{ .start = @intCast(s.blocks.items.len) }, .statements = .{ .start = @intCast(s.statements.items.len) }, .locals = @intCast(s.locals.items.len) };
+        var made = s.span(@intCast(index));
         s.in_condition = true;
         defer s.in_condition = false;
         const i = @backingInt(clause.condition);
         const o = s.h.expr_origins[i];
         const e = if (clause.ensures) blk: {
             const closure = s.h.exprs[i].closure;
+            if (clause.success) {
+                const arm = s.h.list(s.h.exprs[@backingInt(closure.body)].match.arms)[0];
+                const name = s.h.list(s.h.pats[@backingInt(arm.pat)].tuple_struct.elems)[0];
+                try s.declare(name, o);
+                const value = try pattern.payload(s, o, .of(.ret), s.locals.items[@backingInt(g.Local.ret)].ty, arm.pat);
+                try s.assign(.of(s.map.get(s.h.pats[@backingInt(name)].bind.local).?), .{ .ref = .{ .place = value, .region = .erased, .kind = .shared } }, o);
+                break :blk arm.body;
+            }
             const p = closure.params[0].pat;
             if (s.simple(p)) {
                 try s.declare(p, o);
@@ -831,16 +863,14 @@ const Builder = struct {
         const ft = try s.ts.make(.{ .fn_def = .{ .def = panic, .args = .no_args } });
         const text = try s.ts.make(.{ .ref = .{ .ty = .prim(.str), .region = .re_erased, .mutability = .not } });
         const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        try s.operands.append(s.a, try s.literal(text, .{ .str = s.facts.contract_message }));
+        try s.operands.append(s.a, try s.literal(text, .{ .str = s.facts.contract_messages[index] }));
         const dest = try s.local(.never, true, .empty, o);
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = .of(dest), .target = null, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(yes);
         if (clause.ensures) if (s.facts.clauses) |list| {
-            span.yes = yes;
-            span.no = no;
-            span.blocks.end = @intCast(s.blocks.items.len);
-            span.statements.end = @intCast(s.statements.items.len);
-            try list.append(s.a, span);
+            made.yes = yes;
+            made.no = no;
+            try s.finished(list, &made);
         };
         try s.end(mark, o);
     }
@@ -1318,7 +1348,7 @@ const Builder = struct {
             .return_ => |v| {
                 if (s.in_condition) return error.GapTailCall;
                 try s.bodyResult(i, v, .of(.ret), o);
-                if (s.post) |post| try s.leave(post.mark, .{ .goto = post.target }, o) else try s.leave(0, .return_, o);
+                if (s.post) |post| try s.leave(post.mark, .{ .goto = if (s.h.succeeds(v)) post.target else post.past orelse post.target }, o) else try s.leave(0, .return_, o);
                 s.start(try s.block());
             },
             .closure => try closures.emit(s, i, t, d, o),
@@ -1485,12 +1515,14 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         if (i < capture.params.len) try s.ascribe(capture.params[i].pat, .of(own), from.origin);
     };
     if (env == null) for (h.contracts, 0..) |clause, index| {
-        if (!clause.native or facts.contracts.proved(index)) continue;
-        if (!clause.ensures) {
-            try s.condition(clause, index);
-        } else if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
+        if (clause.native and !clause.ensures and !facts.contracts.proved(index)) try s.condition(clause, index);
     };
     if (env == null) {
+        for (h.befores) |entry| if (!facts.contracts.proved(entry.clause)) try s.remember(entry);
+        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) {
+            if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
+            if (clause.success and s.post.?.past == null) s.post.?.past = try s.block();
+        };
         for (h.input_bounds) |bound| try s.measured(bound.pat, bound.limit, true);
         if (h.output_limit != .none and s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
     }
@@ -1501,8 +1533,13 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         try s.end(post.mark, o);
         s.finish(.{ .goto = post.target }, o);
         s.start(post.target);
+        if (post.past) |past| {
+            for (h.contracts, 0..) |clause, index| if (clause.success and !facts.contracts.proved(index)) try s.condition(clause, index);
+            s.finish(.{ .goto = past }, o);
+            s.start(past);
+        }
         if (h.output_limit.unwrap()) |limit| try s.measured(null, limit, false);
-        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause, index);
+        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !clause.success and !facts.contracts.proved(index)) try s.condition(clause, index);
     }
     try s.end(0, o);
     s.finish(.return_, o);

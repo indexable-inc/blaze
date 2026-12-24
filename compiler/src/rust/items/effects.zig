@@ -6,6 +6,7 @@ const Row = effect.Row;
 const Mark = effect.Mark;
 const data = @import("data.zig");
 const reads = @import("../types/reads.zig");
+const Place = @import("../names/defs.zig").Place;
 
 pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
     return (try read(q, d)).marks;
@@ -18,7 +19,24 @@ const Attributes = struct {
     checked: Row = 0,
     exceptions: Row = 0,
     limits: Row = 0,
-    origin: ?@import("../names/defs.zig").Place = null,
+    origin: ?Place = null,
+
+    /// What `#[blaze::limit(..)]` and `never`, or `#[blaze::may(..)]` and `may`, say.
+    fn add(a: *Attributes, m: enum { limit, may }, bits: Row, checked: bool, sought: Row, place: Place) void {
+        a.marks.insert(switch (m) {
+            .limit => .limit,
+            .may => .may,
+        });
+        if (m == .may) {
+            a.exceptions |= bits;
+            return;
+        }
+        a.denied |= bits;
+        a.limits |= bits;
+        if (!checked) return;
+        a.checked |= bits;
+        if (bits & sought != 0) a.origin = place;
+    }
 };
 
 pub fn footprint(q: anytype, d: Def) !?effect.Footprint {
@@ -49,6 +67,15 @@ fn parse(q: anytype, d: Def, sought: Row) !Attributes {
     var result: Attributes = .{};
     for (q.attrs(d)) |place| {
         const tree = &q.src(d, place).tree;
+        if (tree.tag(place.node) == .clause) {
+            const clause = tree.as(.clause, place.node);
+            const bits = effect.clause(q.db.symbols, q.src(d, place).tokens, clause.words) catch return error.GapEffectArguments;
+            result.add(switch (clause.kind) {
+                .never => .limit,
+                .may => .may,
+            }, bits, true, sought, place);
+            continue;
+        }
         if (tree.tag(place.node) != .attr) continue;
         const attr = tree.as(.attr, place.node);
         const segments = tree.list(tree.as(.path, attr.path).segments);
@@ -77,15 +104,8 @@ fn parse(q: anytype, d: Def, sought: Row) !Attributes {
                 }
                 if (m == .may) {
                     if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return error.GapEffectArguments;
-                    result.exceptions |= bits;
-                } else {
-                    result.denied |= bits;
-                    result.limits |= bits;
-                    if (list.trust == null) {
-                        result.checked |= bits;
-                        if (bits & sought != 0) result.origin = place;
-                    }
                 }
+                result.add(if (m == .may) .may else .limit, bits, list.trust == null, sought, place);
             },
             .nopanic, .pure, .noalloc, .nonblocking => try trustReason(q, words, i + 1, tags[1..]),
             .footprint => {

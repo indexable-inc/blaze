@@ -159,7 +159,7 @@ const Types = struct {
         if (self.table.contains(term)) return term;
         const infos = try self.a.alloc(layout.Layout, fields.len);
         for (fields, infos) |field, *info| {
-            const e = if (self.ts.tag(field) == .ptr) layout.known(.u64).extent() else try @import("../code/values.zig").layoutOf(self.ts, &self.table, field);
+            const e = if (self.ts.tag(field) == .ptr) layout.known(.u64, 8).extent() else try @import("../code/values.zig").layoutOf(self.ts, &self.table, field);
             info.* = .{ .size = e.size, .alignment = e.alignment, .class = e.class, .metadata = e.metadata };
         }
         try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, fields), .info = try layout.held(self.a, try layout.record(self.a, infos, .{ .c = true })), .c = true });
@@ -169,7 +169,7 @@ const Types = struct {
         if (kind == .Slice) return self.ts.make(.{ .ref = .{ .region = .re_erased, .ty = try self.ts.make(.{ .slice = .{ .elem = .prim(.u8) } }), .mutability = .not } });
         if (kind == .Twin) {
             const term = try self.ts.make(.{ .tuple = .{ .elems = try self.ts.list(&.{ .of(.ty, .prim(.u32)), .of(.ty, .prim(.u64)) }) } });
-            const infos = [_]layout.Layout{ layout.known(.u32).*, layout.known(.u64).* };
+            const infos = [_]layout.Layout{ layout.known(.u32, 8).*, layout.known(.u64, 8).* };
             if (!self.table.contains(term)) try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, &.{ .prim(.u32), .prim(.u64) }), .info = try layout.held(self.a, try layout.record(self.a, &infos, .{})), .c = false });
             return term;
         }

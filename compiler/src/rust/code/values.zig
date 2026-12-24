@@ -74,7 +74,7 @@ pub fn registerTuple(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool 
 }
 /// A pointer that takes 8 bytes has no metadata.
 pub fn registerField(ts: ty.Types, t: ty.Ty, size: u64) bool {
-    if (places.pointer(ts, t)) return size == 8;
+    if (places.pointer(ts, t)) return size == 8 or size == ts.word();
     return if (lower.Integer.of(ts, t)) |_| true else |_| false;
 }
 
@@ -112,7 +112,7 @@ fn composite(ts: ty.Types, t: ty.Ty) bool {
 
 pub fn load(c: *C, t: ty.Ty, base: V) !Value {
     if (!composite(c.ts, t)) {
-        if (slices.fat(c.ts, c.records, t) or lower.wide(c.ts, t)) return .{ .pair = .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) } };
+        if (slices.fat(c.ts, c.records, t) or lower.wide(c.ts, t)) return .{ .pair = try places.loadPair(c.b, base, 0, places.half(c, t)) };
         return .{ .word = try (try places.Home.init(c, t, base, 0)).load(c.b) };
     }
     if (c.ts.tag(t) == .tuple) {
@@ -151,7 +151,7 @@ fn wordFields(ts: ty.Types, rec: *const records.Record) bool {
     if (rec.overlay or rec.enumeration != null or rec.fields.len < 2 or rec.fields.len > 4) return false;
     if (rec.info.size != rec.fields.len * 4 or rec.info.offsets.len != rec.fields.len) return false;
     for (rec.fields, rec.info.offsets, 0..) |field, offset, i| {
-        if (offset != i * 4 or ts.tag(field) != .prim or layout.known(ts.get(field).prim).size != 4) return false;
+        if (offset != i * 4 or ts.tag(field) != .prim or layout.known(ts.get(field).prim, ts.word()).size != 4) return false;
     }
     return true;
 }
@@ -188,10 +188,7 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
         .pair => |p| {
             const rec = switch (tag) {
                 .adt, .closure, .coroutine, .coroutine_closure, .tuple => try records.lookup(c.records, t),
-                else => {
-                    try c.b.store64(base, p.lo, 0);
-                    return c.b.store64(base, p.hi, 8);
-                },
+                else => return places.storePair(c.b, base, 0, places.half(c, t), p),
             };
             if (rec.enumeration) |e| return enums.store(c, e, base, p);
             for ([_]V{ p.lo, p.hi }, 0..) |v, i| {
@@ -229,12 +226,12 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
 pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Extent {
     if (empty(t)) return .{};
     return switch (ts.get(ts.bare(t))) {
-        .prim => |p| layout.known(p).extent(),
+        .prim => |p| layout.known(p, ts.word()).extent(),
         .arbitrary_int => (try layout.widths.scalar(ts, t)).extent(),
         .fn_def => .{},
         .array => arrays.shape(ts, table, t),
         .adt, .closure, .coroutine, .coroutine_closure, .tuple => (try records.lookup(table, t)).info.extent(),
-        else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else blk: {
+        else => if (slices.fat(ts, table, t)) .{ .size = 2 * ts.word(), .alignment = ts.word() } else blk: {
             const n = try places.width(ts, t, table);
             break :blk .{ .size = n, .alignment = n };
         },

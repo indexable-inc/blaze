@@ -204,7 +204,7 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
         // Re-fetch extra after each insertion of generated nodes.
         const n = t.list(list)[i];
         const at: Place = .{ .buffer = place.buffer, .node = n };
-        if (t.tag(n) == .doc) {
+        if (t.tag(n) == .doc or t.tag(n) == .clause or t.tag(n) == .condition) {
             try places.append(temp, at);
             continue;
         }
@@ -296,6 +296,10 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
     var out: Attrs = .{};
     for (places, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
+        if (t.tag(at.node) != .attr) {
+            try promised(c, t, v, place, at);
+            continue;
+        }
         if (c.provided.count() != 0) {
             if (c.provided.get(at)) |given| {
                 if (given.derive_helpers) |names| for (names) |name| try helpers.put(temp, name, {});
@@ -317,6 +321,25 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
     if (blocked.items.len != 0) out.no_given = try c.a.dupe(ids.Symbol, blocked.items);
     out.places = try c.a.dupe(Place, places);
     return out;
+}
+
+/// A clause after the signature of the function at `place`.
+fn promised(c: *Crate, t: *const tree.Tree, v: tt.View, place: Place, at: Place) !void {
+    const f = t.as(.item_fn, place.node);
+    switch (t.get(at.node)) {
+        .clause => |x| _ = @import("../effect.zig").clause(c.symbols, v.tokens, x.words) catch |err| return c.fault(at, .syntax, switch (err) {
+            error.DuplicateEffect => "an effect may appear only once after `never` and after `may`",
+            error.UnknownEffect => "`never` and `may` name effects, such as `panic`, `alloc`, `block` and `io`",
+            error.GapEffectArguments => "a comma stands between two effects, as in `never panic, alloc`",
+        }),
+        .condition => |x| {
+            if (f.body == .none and t.tag(if (x.kind == .ensures) t.as(.expr_closure, x.value).body else x.value) == .expr_within)
+                return c.fault(at, .syntax, "a range in a signature needs a function body to check: a declaration takes the integer type");
+            if (f.body == .none) return c.fault(at, .syntax, "`requires` and `ensures` need a function body to check: a declaration cannot have them yet");
+            try c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = x.kind == .ensures, .native = true });
+        },
+        else => unreachable,
+    }
 }
 
 /// About how many attributes `synthetic` can add to this tree: a reservation, not a limit.

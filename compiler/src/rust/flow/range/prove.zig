@@ -63,7 +63,8 @@ pub const Clause = struct {
     index: u32,
     from: g.Block,
     yes: g.Block = .entry,
-    no: g.Block = .entry,
+    /// Where it fails. What `before(..)` runs on entry has a clause of its own that only has to be harmless.
+    no: ?g.Block = null,
     blocks: Span,
     statements: Span,
     /// Those before it. What it writes is its own.
@@ -74,13 +75,13 @@ pub const Clause = struct {
 
 const State = struct { cells: []Id, facts: terms.Facts };
 
-pub fn primRange(p: ty.Prim) ?struct { lo: i130, hi: i130 } {
+pub fn primRange(p: ty.Prim, word: u8) ?struct { lo: i130, hi: i130 } {
     return switch (p) {
         .bool => .{ .lo = 0, .hi = 1 },
         .char => .{ .lo = 0, .hi = 0x10ffff },
-        .u8, .u16, .u32, .u64, .u128, .usize => .{ .lo = 0, .hi = (@as(i130, 1) << @intCast(layout.primitive(p).size * 8)) - 1 },
+        .u8, .u16, .u32, .u64, .u128, .usize => .{ .lo = 0, .hi = (@as(i130, 1) << @intCast(layout.primitive(p, word).size * 8)) - 1 },
         .i8, .i16, .i32, .i64, .i128, .isize => blk: {
-            const top = @as(i130, 1) << @intCast(layout.primitive(p).size * 8 - 1);
+            const top = @as(i130, 1) << @intCast(layout.primitive(p, word).size * 8 - 1);
             break :blk .{ .lo = -top, .hi = top - 1 };
         },
         .str, .never, .f16, .f32, .f64, .f128 => null,
@@ -127,13 +128,13 @@ fn Walk(comptime Q: type) type {
         labels: []Step = &.{},
 
         fn typeRange(w: *W, t: T) struct { lo: i130, hi: i130 } {
-            if (w.ts.tag(t) == .prim) if (primRange(w.ts.get(t).prim)) |r| return .{ .lo = r.lo, .hi = r.hi };
+            if (w.ts.tag(t) == .prim) if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.hi };
             // Pointers, records and floats have identity, not order.
             return .{ .lo = std.math.minInt(i130), .hi = std.math.maxInt(i130) };
         }
 
         fn integer(w: *W, t: T) bool {
-            return w.ts.tag(t) == .prim and primRange(w.ts.get(t).prim) != null;
+            return w.ts.tag(t) == .prim and primRange(w.ts.get(t).prim, w.ts.word()) != null;
         }
 
         fn langIs(w: *W, d: ids.Def, item: anytype) bool {
@@ -479,9 +480,9 @@ fn Walk(comptime Q: type) type {
 
         fn signed(w: *W, t: T, bits: u128) i130 {
             const p = w.ts.get(t).prim;
-            const r = primRange(p).?;
+            const r = primRange(p, w.ts.word()).?;
             if (r.lo == 0) return @min(@as(i130, bits), r.hi);
-            const width: u8 = @intCast(layout.primitive(p).size * 8);
+            const width: u8 = @intCast(layout.primitive(p, w.ts.word()).size * 8);
             const low = @as(i130, bits) & ((@as(i130, 1) << width) - 1);
             return if (low > r.hi) low - (@as(i130, 1) << width) else low;
         }
@@ -575,7 +576,7 @@ fn Walk(comptime Q: type) type {
                 // Where no check stands before it, the machine takes the distance modulo the width.
                 w.t.ask();
                 const by = w.t.range(&w.now.facts, y, terms.Terms.deep);
-                if (by.lo < 0 or by.hi >= @as(N, layout.primitive(w.ts.get(t).prim).size) * 8) return null;
+                if (by.lo < 0 or by.hi >= @as(N, layout.primitive(w.ts.get(t).prim, w.ts.word()).size) * 8) return null;
             }
             const v = try w.arithmetic(op, x, y, t) orelse return null;
             const k = w.t.get(v);
@@ -663,7 +664,7 @@ fn Walk(comptime Q: type) type {
                             .a = @backingInt(l),
                             .b = @backingInt(r),
                             .lo = if (shifts) 0 else range.lo,
-                            .hi = if (shifts) layout.primitive(w.ts.get(t).prim).size * 8 - 1 else range.hi,
+                            .hi = if (shifts) layout.primitive(w.ts.get(t).prim, w.ts.word()).size * 8 - 1 else range.hi,
                         });
                         if (w.child(dest.id, .{ .parent = 0, .kind = .field, .index = 1 })) |n| try copies.append(w.a, .{ .to = n, .value = flag });
                     }
@@ -800,15 +801,15 @@ fn Walk(comptime Q: type) type {
             // No object is larger than `isize::MAX` bytes, and a reference leads to one. A raw pointer need not, and
             // any number of elements without a size fit.
             const least: N = if (w.deref(t)) |to| if (w.ts.tag(to.ty) == .slice) try w.leastSize(w.ts.get(to.ty).slice.elem, 4) else 0 else 0;
-            const hi = if (least == 0) primRange(.usize).?.hi else @divTrunc(primRange(.isize).?.hi, @as(i130, @intCast(least)));
+            const hi = if (least == 0) primRange(.usize, w.ts.word()).?.hi else @divTrunc(primRange(.isize, w.ts.word()).?.hi, @as(i130, @intCast(least)));
             return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = hi });
         }
 
         /// Bytes that each value of `t` takes at least. Zero where that needs its arguments or its layout.
         fn leastSize(w: *W, t: T, deep: u8) anyerror!N {
             switch (w.ts.get(t)) {
-                .prim => |x| return @intCast(layout.primitive(x).size),
-                .ref, .ptr, .fn_ptr => return 8,
+                .prim => |x| return @intCast(layout.primitive(x, w.ts.word()).size),
+                .ref, .ptr, .fn_ptr => return w.ts.word(),
                 .tuple => |x| {
                     if (deep == 0) return 0;
                     var sum: N = 0;
@@ -855,7 +856,7 @@ fn Walk(comptime Q: type) type {
                 const high: Id = @fromBackingInt(k.b);
                 w.t.ask();
                 if (w.t.gap(&w.now.facts, low, high, terms.Terms.deep) <= 0)
-                    return try w.t.op(.sub, high, low, 0, primRange(.usize).?.hi);
+                    return try w.t.op(.sub, high, low, 0, primRange(.usize, w.ts.word()).?.hi);
             }
             return null;
         }
@@ -1142,7 +1143,7 @@ fn Walk(comptime Q: type) type {
         /// Whether no way leads to the failure of a condition. One that could stop the program in another way, or
         /// that does more than read, is not proved: it would be missed.
         fn settles(w: *W, c: Clause) !bool {
-            if (w.entry[@backingInt(c.no)] != null) return false;
+            if (c.no) |no| if (w.entry[@backingInt(no)] != null) return false;
             for (w.b.statements[c.statements.start..c.statements.end]) |st| switch (st) {
                 .assign => |x| if (@backingInt(x.place.local) < c.locals or w.follows(x.place)) return false,
                 .storage_live, .storage_dead, .fake_read, .ascribe, .mention => {},

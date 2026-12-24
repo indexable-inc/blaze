@@ -187,7 +187,7 @@ pub const Int = struct {
                 .i8, .i16, .i32, .isize, .i64, .i128 => true,
                 .str, .never, .f16, .f32, .f64, .f128 => continue,
             };
-            out.set(p, .{ .bytes = @intCast(layout.primitive(p).size), .signed = signed });
+            out.set(p, .{ .bytes = @intCast(layout.primitive(p, 8).size), .signed = signed });
         }
         break :blk out;
     };
@@ -197,27 +197,27 @@ pub const Int = struct {
         break :blk out;
     };
     /// Every step of an evaluation asks this, so a primitive type is one load.
-    pub fn primitive(t: ty.Ty) ?Int {
-        return stored.get(ty.primOf(t) orelse return null);
+    pub fn primitive(ts: ty.Types, t: ty.Ty) ?Int {
+        return stored.get(ts.fixed(ty.primOf(t) orelse return null));
     }
 
-    pub fn integer(p: ty.Prim) ?Int {
-        return integers.get(p);
+    pub fn integer(ts: ty.Types, p: ty.Prim) ?Int {
+        return integers.get(ts.fixed(p));
     }
 
     pub fn of(ts: ty.Types, whole: ty.Ty) !Int {
-        if (ty.primOf(whole)) |p| return integers.get(p) orelse error.GapNonInteger;
+        if (ty.primOf(whole)) |p| return integer(ts, p) orelse error.GapNonInteger;
         const t = ts.bare(whole);
         if (ts.tag(t) == .arbitrary_int) {
             const v = ts.get(t).arbitrary_int.value;
             const size: u8 = @intCast((try layout.widths.scalar(ts, t)).size);
             return .{ .bytes = size, .signed = v.signed, .spare = size * 8 - v.bits };
         }
-        return integers.get(ty.primOf(t) orelse return error.GapNonInteger) orelse error.GapNonInteger;
+        return integer(ts, ty.primOf(t) orelse return error.GapNonInteger) orelse error.GapNonInteger;
     }
 
     pub fn storage(ts: ty.Types, t: ty.Ty) !Int {
-        return primitive(t) orelse of(ts, t);
+        return primitive(ts, t) orelse of(ts, t);
     }
 
     pub fn mask(self: Int) u128 {

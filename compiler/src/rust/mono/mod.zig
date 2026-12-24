@@ -709,7 +709,7 @@ pub const Queue = struct {
                     if ((try active.shape(payload.t)).size != 8) return error.GapTypeInfo;
                     try q.dispatch.vtable(q, t, target, p.depth);
                     const ptr = try active.vtables.metadata(active, t, target);
-                    try active.mem.writePointer(payload.address, payload.by(8), ptr);
+                    try active.mem.writePointer(payload.address, payload.by(active.mem.word), ptr);
                 },
             }
         }
@@ -967,7 +967,7 @@ pub const Queue = struct {
     /// The static is not the symbol but a word that holds its address, or zero where no library has it.
     fn weakStatic(self: *Queue, d: Def, owner: Def, depth: u32) !void {
         const shape = try self.layout.get(try self.represent(try self.q.typeOf(d), T.no_args));
-        if (shape.size != 8) return error.GapLinkage;
+        if (shape.size != self.ts.word()) return error.GapLinkage;
         const target = if (try self.dispatch.static(self, d)) |own| blk: {
             try self.bind(own, depth + 1);
             break :blk self.pool.statics.get(own) orelse return error.GapForeignStatic;
@@ -976,7 +976,7 @@ pub const Queue = struct {
             const name = try std.fmt.allocPrint(self.a, "{s}?", .{try adapters.importName(self, owner, d)});
             break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name), 0, 1);
         };
-        const value = try self.pool.holding(&@as([8]u8, @splat(0)), 8, &.{.{ .offset = 0, .target = target }});
+        const value = try self.pool.holding(@as([8]u8, @splat(0))[0..self.ts.word()], self.ts.word(), &.{.{ .offset = 0, .target = target }});
         return self.pool.static(d, value, .none);
     }
 
@@ -2435,6 +2435,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     const local = try a.create(tys.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.panics(), .root = root };
+    out.module.word = queue.ts.word();
     if (out.kept) |k| {
         q.reads = k.main;
         queue.solve_cache.sources = try .create(a, .wide);

@@ -319,6 +319,8 @@ pub const Global = struct {
     pub const Numbers = std.StaticBitSet(1 << @bitSizeOf(@FieldType(Def, "crate")));
 
     words: Shared,
+    /// Bytes of an address and of `usize` on the machine that the program is for.
+    word: u8,
     /// The lowest one first, `words` is the last. The rest is undefined.
     layers: [local_layer]*Shared,
     own: Layer,
@@ -327,6 +329,7 @@ pub const Global = struct {
 
     pub fn init(self: *Global, a: A) A.Error!void {
         try self.words.init(a);
+        self.word = 8;
         self.own = 0;
         self.layers[0] = &self.words;
         self.crates = @splat(0);
@@ -335,6 +338,7 @@ pub const Global = struct {
     /// For a program on the first `crates` crates, which are those of `base`. `base` outlives it.
     pub fn initAbove(self: *Global, a: A, base: *const Global, crates: usize) A.Error!void {
         try self.words.init(a);
+        self.word = base.word;
         self.crates = base.crates;
         self.own = above(base.own);
         @memset(self.crates[crates..], self.own);
@@ -406,6 +410,15 @@ pub const Types = struct {
 
     pub fn allocator(self: Types) A {
         return self.global.allocator();
+    }
+
+    pub inline fn word(self: Types) u8 {
+        return self.global.word;
+    }
+
+    /// The type of fixed width that has the values of `p` on this machine: `usize` and `isize` are a word.
+    pub inline fn fixed(self: Types, p: Prim) Prim {
+        return p.fixed(self.word());
     }
 
     /// What `keep` was given for the same walk. `op` is from 1 to 15.

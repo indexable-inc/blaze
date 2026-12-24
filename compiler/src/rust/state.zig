@@ -299,6 +299,7 @@ pub const Gap = error{
     GapPatternDeref,
     GapPatternExpansion,
     GapPatternExpression,
+    GapPatternLayout,
     GapPatternOwnership,
     GapPatternSearch,
     GapPinField,

@@ -54,7 +54,8 @@ pub const Facts = struct {
     contract_panic: ?ids.Def = null,
     /// Where each condition on the result is in the graph, for who asks.
     clauses: ?*std.ArrayList(@import("../range/prove.zig").Clause) = null,
-    contract_message: ids.Symbol = .empty,
+    /// What the program says when it stops, by condition.
+    contract_messages: []const ids.Symbol = &.{},
     cache: ?*types.solve.Cache = null,
     endings: IdMap(ty.Ty, Ending) = .empty,
     end_parts: @import("../../types/ending.zig").Parts = .{},
@@ -619,11 +620,16 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     if (comptime @TypeOf(q) == *@import("../../items/mod.zig").CrateDatabase.Worker) {
         if (h.hasContracts() and part != .clauses) facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
     }
-    for (h.contracts, 0..) |clause, index| if (clause.native and !facts.contracts.proved(index)) {
-        facts.contract_panic = q.lang(.panic);
-        facts.contract_message = try q.symbol(try std.fmt.allocPrint(a, "contract failed in {s}", .{q.text(q.name(h.owner))}));
-        break;
-    };
+    if (h.contracts.len != 0) {
+        const messages = try a.alloc(ids.Symbol, h.contracts.len);
+        for (h.contracts, messages, 0..) |clause, *message, index| {
+            message.* = .empty;
+            if (!clause.native or facts.contracts.proved(index)) continue;
+            facts.contract_panic = q.lang(.panic);
+            message.* = try q.symbol(try std.fmt.allocPrint(a, "contract failed in {s}: {s}", .{ q.text(q.name(h.owner)), q.text(clause.text) }));
+        }
+        facts.contract_messages = messages;
+    }
     if (q.db.indexed) if (q.lang(.end)) |tr| {
         // A Rust crate seeing only the blanket End for Drop keeps the
         // ordinary cached path. An End-only owner needs abandon at every exit.

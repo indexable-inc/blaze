@@ -71,7 +71,7 @@ pub const Choices = struct {
 pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*Choices) Error!h.Body {
     const row = names.row(owner);
     const place = row.place;
-    var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .scope = .{ .owner = owner } };
+    var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .root = owner, .scope = .{ .owner = owner } };
     b.choices = choices;
     b.function_name = row.name;
     const tr = b.tree();
@@ -115,6 +115,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
                 if (!b.simple(pat)) return error.PatternSyntax;
                 try bounds.append(a, .{ .pat = pat, .limit = try b.expr(limit) });
             }
+            b.success = tr.fails(x.ret) != null;
             if (tr.measure(x.ret)) |limit| output_limit = .of(try b.expr(limit));
             if (looks != null or x.flags.suspends()) deferred = try sugar.deferredParameters(&b, params, looks, x.flags.suspends());
             if (b.edition == .blaze2027) try b.lengths(nodes, params, &contracts, &deferred);
@@ -143,17 +144,46 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
                 law = origin;
                 continue;
             }
-            const condition = try b.expr(try b.expand(attr.node));
-            try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native });
+            const clause_node = b.tree().tag(attr.node) == .condition;
+            b.clause = @intCast(contracts.items.len);
+            // An argument that a macro made moves to its own source.
+            const text = try conditionText(&b, attr.node, clause.ensures);
+            const condition = try b.expr(if (clause_node) b.tree().as(.condition, attr.node).value else try b.expand(attr.node));
+            try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native, .success = clause_node and clause.ensures and b.success, .text = text });
         };
     }
+    b.scope.fails = b.success;
     const inner = try b.expr(body);
-    const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const whole = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const value = if (b.success) try sugar.succeed(&b, body, whole) else whole;
     if (law) |origin| try contracts.append(a, .{ .condition = value, .origin = origin, .ensures = true, .native = false, .law = true });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
     // Blocks and loops reserve their id before their children. Each operand has one parent.
     std.mem.sortUnstable(h.Pass, b.passes.items, {}, passBefore);
-    return .{ .input_bounds = bounds.items, .output_limit = output_limit, .contracts = contracts.items, .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+    return .{ .input_bounds = bounds.items, .output_limit = output_limit, .contracts = contracts.items, .befores = b.befores.items, .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+}
+
+fn spelled(a: A, v: anytype, start: u32, end: u32) Error![]const u8 {
+    return @import("../../names/builtin.zig").stringify(a, v, start, end) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.ExpressionSyntax;
+}
+
+/// `requires x > 0`, also of the attribute, and `x is 0..100` of the type of a parameter.
+fn conditionText(b: anytype, n: I, ensures: bool) Error!ids.Symbol {
+    const tr = b.tree();
+    const v = b.names.view(b.buffer);
+    if (tr.tag(n) == .condition) {
+        const x = tr.as(.condition, n);
+        const start = @backingInt(tr.token(n));
+        const words = try spelled(b.a, v, start, @backingInt(x.end));
+        const e = if (x.kind == .ensures) tr.as(.expr_closure, x.value).body else x.value;
+        if (tr.tag(e) != .expr_within) return b.symbols.intern(words);
+        const binding = tr.as(.expr_within, e).binding;
+        const name = if (binding == .none) "result" else v.word(@backingInt(tr.token(binding)));
+        return b.symbols.intern(try std.fmt.allocPrint(b.a, "{s} is {s}", .{ name, words }));
+    }
+    const args = tr.as(.attr, n).args;
+    const words = try spelled(b.a, v, @backingInt(args.start) + 1, @backingInt(args.end) - 1);
+    return b.symbols.intern(try std.fmt.allocPrint(b.a, "{s} {s}", .{ if (ensures) "ensures" else "requires", words }));
 }
 
 fn passBefore(_: void, x: h.Pass, y: h.Pass) bool {
@@ -168,7 +198,8 @@ pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
 }
 fn Builder(comptime Names: type) type {
     return struct {
-        const Scope = struct { owner: ids.Def, row: ?h.Local = null, target: ?E = null, residual: ?E = null, indexed: bool = false };
+        /// `fails`: the return type is written `T ! E`, so an exit gives `T`.
+        const Scope = struct { owner: ids.Def, row: ?h.Local = null, target: ?E = null, residual: ?E = null, indexed: bool = false, fails: bool = false };
         /// Values that calls take their `using` parameters from.
         const Given = struct { parent: ?*const Given, values: []const h.Local, depth: u32 };
         const B = @This();
@@ -177,6 +208,15 @@ fn Builder(comptime Names: type) type {
         symbols: *Symbols,
         scope: Scope,
         function_name: ids.Symbol = .empty,
+        /// The owner of the body, whatever closure `scope` is in.
+        root: ids.Def,
+        /// Whether the owner returns `T ! E`, where `ensures` speaks of `T`.
+        success: bool = false,
+        befores: List(h.Body.Before) = .empty,
+        /// What `result` is in the condition being lowered.
+        answer: ?h.Local = null,
+        /// The condition being lowered, by its index in the body.
+        clause: u32 = 0,
         trace_residual: ?ids.Def = null,
         buffer: ids.Buffer,
         depth: u16 = 0,
@@ -417,7 +457,7 @@ fn Builder(comptime Names: type) type {
                         }
                         break :blk .{ .ty = try b.tyNode(n) };
                     },
-                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
+                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_fails, .ty_maybe, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
                     else => return error.GenericArguments,
                 };
             }
@@ -671,7 +711,7 @@ fn Builder(comptime Names: type) type {
             return .{ .start = start, .len = len, .labels = try b.symbols.intern(labels.items) };
         }
 
-        fn endpoint(b: *B, i: I) Error!h.Opt(E) {
+        pub fn endpoint(b: *B, i: I) Error!h.Opt(E) {
             if (i == .none) return .none;
             return .of(switch (b.tree().get(i)) {
                 .pat_lit => |x| try b.expr(x.value),
@@ -1192,7 +1232,7 @@ fn Builder(comptime Names: type) type {
         pub fn expr(b: *B, i: I) Error!E {
             return b.expression(i, false);
         }
-        fn expression(b: *B, i: I, condition: bool) Error!E {
+        pub fn expression(b: *B, i: I, condition: bool) Error!E {
             if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
@@ -1255,6 +1295,7 @@ fn Builder(comptime Names: type) type {
                     if (tag == .expr_is and !condition) break :blk try sugar.isPattern(b, i, input.value, pattern, look);
                     break :blk .{ .let_ = .{ .pat = pattern, .value = input.value, .look = look } };
                 },
+                .expr_handle => |x| try sugar.handle(b, i, x),
                 .expr_match => |x| blk: {
                     const input = try b.operand(x.value, b.implicitMode(i));
                     const look = b.lookOf(input);
@@ -1280,7 +1321,10 @@ fn Builder(comptime Names: type) type {
                     b.exprs.items[@backingInt(id)] = .{ .loop = .{ .body = body, .source = if (tag == .expr_loop) .loop else .while_ } };
                     return id;
                 },
-                .expr_return => |x| .{ .return_ = try b.opt(x.value) },
+                .expr_return => |x| .{ .return_ = if (b.scope.fails) .of(try sugar.succeed(b, i, (try b.opt(x.value)).unwrap())) else try b.opt(x.value) },
+                .expr_fail => |x| try sugar.fail(b, i, x.value),
+                .expr_before => |x| try sugar.before(b, i, x.value),
+                .expr_within => |x| try sugar.within(b, i, x.binding, x.pat),
                 .expr_continue => |x| .{ .continue_ = try b.label(i, x.label) },
                 .expr_break => |x| .{ .break_ = .{ .label = try b.label(i, x.label), .value = try b.opt(x.value) } },
                 .expr_become => |x| .{ .become_ = try b.expr(x.value) },

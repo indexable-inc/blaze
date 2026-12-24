@@ -1,5 +1,7 @@
 # Error sets
 
+In `.bl` files a function says its set after `!`, as in `fn run() -> u8 ! Missing | FsError`: [the signature](/compiler/design/signature.md).
+
 ## Diagnostics
 
 For a failed conversion at `?`, report only the missing members. Treat a single
