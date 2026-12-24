@@ -23,6 +23,21 @@ fn frame() -> Frame {
     Frame { view: vec2(200.0, 100.0), scale: 2.0, ..Frame::default() }
 }
 
+#[gpu::helper]
+fn first_view(views: &[Vec2; 2]) -> Vec2 {
+    views[0]
+}
+
+#[test]
+fn shared_helper_inputs_keep_their_shader_types() {
+    use gpu::emit::IrTy;
+    let views = [frame().view, Vec2::default()];
+    assert_eq!(first_view(&views), views[0]);
+    assert_eq!(first_view::IR.params[0].ty, IrTy::Array(&IrTy::Vec2, 2));
+    assert_eq!(clip_pos::IR.params[1].ty, IrTy::Struct("Frame"));
+    assert_eq!(clip_pos(Vec2::default(), &frame()), vec4(-1.0, 1.0, 0.0, 1.0));
+}
+
 /// to_ndc maps the view's top-left corner to (-1, 1) and its bottom-right to (1, -1) (y down to y up).
 #[test]
 fn to_ndc_maps_the_view_corners() {

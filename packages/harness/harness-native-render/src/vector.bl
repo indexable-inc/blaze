@@ -231,7 +231,7 @@ impl Lexer<'_> {
             if !fraction.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 return Err(PathError { at: digits + 1, why: PathWhy::ExpectedNumber { expected: "a digit" } });
             }
-            let Some(value) = f64::core_parse(unsigned) else {
+            let Some(value) = unsigned.parse::<f64>().ok().filter(|x| x.is_finite()) else {
                 return Err(PathError { at: digits, why: PathWhy::ExpectedNumber { expected: f64::IN_RANGE } });
             };
             value
@@ -587,7 +587,8 @@ mod tests {
     fn svg_numbers_preserve_the_bad_token_location() -> Result<(), PathError> {
         let parsed = segments("M-.5 +1", alloc())?;
         assert_eq!(parsed.as_slice(), &[Seg::Move([-0.5, 1.0])]);
-        for d in ["M2 ?", "M2 1e999"] {
+        assert_eq!(segments("M+.5e2 -.25", alloc())?.as_slice(), &[Seg::Move([50.0, -0.25])]);
+        for d in ["M2 ?", "M2 1e999", "M2 .1e999"] {
             assert!(matches!(
                 segments(d, alloc()),
                 Err(PathError { at: 3, why: PathWhy::ExpectedNumber { expected } }) if !expected.is_empty()

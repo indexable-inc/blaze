@@ -419,14 +419,16 @@ fn helper(mut out: TokenStream, parsed: super::ParsedFn) -> IrResult<TokenStream
     let mut fn_name = SmallStr::<64>::new();
     fn_name.append(format_args!("{name_id}"))?;
 
-    // A scan for the last identifier silently turned array parameters into
-    // Void and references into by-value parameters. Lower the entire type.
+    // Shared inputs are read-only shader values, just as for entry points.
+    // Preserve the host borrow and lower the entire pointee, including arrays.
+    // Mutable references still require a write-back representation.
     let mut params_ts = TokenStream::new();
     let has_array = parsed.params.iter().flat_map(|p| p.ty.iter()).chain(parsed.ret_ty.iter())
         .any(|token| matches!(token, TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket));
     for param in parsed.params {
         let sp = param.ident.span();
-        let ty = lower_field_ir_ty(param.ty.into_iter().collect(), sp)?;
+        let input = super::strip_shared_ref(&param.ty).unwrap_or(&param.ty);
+        let ty = lower_field_ir_ty(input.iter().cloned().collect(), sp)?;
         p_path(&mut params_ts, &["gpu", "emit", "IrFnParam"], sp);
         let mut pbody = TokenStream::new();
         p_ident(&mut pbody, "name", sp);
