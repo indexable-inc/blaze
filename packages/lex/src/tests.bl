@@ -1,7 +1,7 @@
 //! The three paths against each other and against the references: `rustc_lexer::tokenize` for
 //! the lexer and the skipper (tokenize and count braces), `core::str::from_utf8` for UTF-8, and a
-//! byte predicate per class for the classifier. Over every `.rs` file of `library/` and
-//! `crates/`, a hand-written corpus of every string and comment form at every offset around the
+//! byte predicate per class for the classifier. Over every `.rs` and `.bl` file of
+//! `packages/`, a hand-written corpus of every string and comment form at every offset around the
 //! 16-, 32- and 64-byte boundaries, and random text and token soups from `blaze_sim`; with a
 //! planted-bug control per oracle that must catch the plant (rule 53).
 
@@ -247,17 +247,17 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
                 continue;
             }
             rust_files(&path, out)?;
-        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs" || ext == "bl") {
             out.push(path);
         }
     }
     Ok(())
 }
 
-/// Every `.rs` file under `crates/`, sorted, with its bytes.
+/// Every `.rs` file and `.bl` file under `packages/`, sorted, with its bytes.
 fn tree_sources() -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut paths = Vec::new();
-    rust_files(&root().join("crates"), &mut paths)?;
+    rust_files(&root().join("packages"), &mut paths)?;
     paths.sort();
     paths.into_iter().map(|path| {
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -340,7 +340,7 @@ fn body_fixtures_ignore_raw_names_declarations_and_quoted_braces() {
 #[test]
 fn every_file_of_the_trees_lexes_validates_and_skips_as_the_references_do() -> Result<(), String> {
     let files = tree_sources()?;
-    assert!(files.len() > 1000, "the trees under {} hold only {} .rs files", root().display(), files.len());
+    assert!(files.len() > 1000, "the trees under {} hold only {} source files", root().display(), files.len());
     let cpu = widest();
     over_files(&files, |path, bytes| {
         let what = format!("{}", path.display());
