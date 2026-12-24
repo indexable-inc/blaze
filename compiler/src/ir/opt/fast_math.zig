@@ -328,7 +328,7 @@ fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
         const match = (args[0].block == p1 and args[1].block == p2) or (args[0].block == p2 and args[1].block == p1);
         if (!match) return false;
         for (0..2) |k| {
-            if (toldApart(f, args[k].value, args[1 - k].value) and !asked(f, blk, id)) return false;
+            if (toldApart(f, args[k].value, args[1 - k].value) and !asked(f, join, id)) return false;
         }
         count += 1;
         if (count > 8) return false;
@@ -342,19 +342,24 @@ fn toldApart(f: *const ssa.Function, x: Id, other: Id) bool {
     return claim.nonzero and f.insts.items(.op)[other] == .const_u64 and f.constValueAt(other) == 0;
 }
 
-/// Whether the block of `id` asks if it is zero. A choice forgets the claim. So an `Option<&T>` that a function only
-/// hands on stays two ways, and the test behind the call goes where each of them leads.
-fn asked(f: *const ssa.Function, blk: ssa.BlockInfo, id: Id) bool {
-    for (id + 1..blk.inst_end) |i| {
-        const x = f.insts.get(i);
-        switch (x.op) {
-            .branch => if (x.lhs == id) return true,
-            .cmp_eq, .cmp_ne => {
-                const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
-                if (f.insts.items(.op)[zero] == .const_u64 and f.constValueAt(zero) == 0) return true;
-            },
-            else => {},
+/// Whether somebody asks if `id` is zero where `told` can answer. A choice forgets the claim. So an `Option<&T>` that a
+/// function only hands on stays two ways, and the test behind the call goes where each of them leads.
+fn asked(f: *const ssa.Function, join: u32, id: Id) bool {
+    var next: ?Part = .{ .block = join, .first = id + 1 };
+    for (0..told_blocks) |_| {
+        const part = next orelse return false;
+        for (part.first..f.blocks.items[part.block].inst_end) |i| {
+            const x = f.insts.get(i);
+            switch (x.op) {
+                .branch => if (x.lhs == id) return true,
+                .cmp_eq, .cmp_ne => {
+                    const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
+                    if (f.insts.items(.op)[zero] == .const_u64 and f.constValueAt(zero) == 0) return true;
+                },
+                else => {},
+            }
         }
+        next = part.onward(f);
     }
     return false;
 }
@@ -368,29 +373,54 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
         const ti: usize = @intFromBool(args[0].block != true_pred);
         std.debug.assert(args[ti].block == true_pred and args[1 - ti].block == false_pred);
         for ([_]bool{ true, false }) |way| {
-            if (toldApart(f, args[if (way) ti else 1 - ti].value, args[if (way) 1 - ti else ti].value)) told(f, blk, id, cond, way);
+            if (toldApart(f, args[if (way) ti else 1 - ti].value, args[if (way) 1 - ti else ti].value)) told(f, join, id, cond, way);
         }
         f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
     }
 }
 
-/// `id` is zero if and only if `cond` is not `way`, which the claim in the arm says and nobody knows once the arm always
-/// runs. So the tests in its block ask `cond` from now on: `if let Some(x) = slice.get(i)` is one comparison.
-fn told(f: *ssa.Function, blk: ssa.BlockInfo, id: Id, cond: Id, way: bool) void {
-    for (id + 1..blk.inst_end) |i| {
+/// `id` is zero if and only if `cond` is not `some`, which the claim in the arm says and nobody knows once the arm always
+/// runs. So the tests in its block, and in those that only it goes on to, ask `cond` from now on:
+/// `if let Some(x) = slice.get(i)` is one comparison.
+fn told(f: *ssa.Function, join: u32, id: Id, cond: Id, some: bool) void {
+    var next: ?Part = .{ .block = join, .first = id + 1 };
+    for (0..told_blocks) |_| {
+        const part = next orelse return;
+        answer(f, part.first, f.blocks.items[part.block].inst_end, id, cond, some);
+        next = part.onward(f);
+    }
+}
+
+/// As many as an inlined call or two leave behind.
+const told_blocks = 8;
+
+const Part = struct {
+    block: u32,
+    first: Id,
+
+    /// The block that only this one goes on to.
+    fn onward(part: Part, f: *const ssa.Function) ?Part {
+        const end = f.terminator(part.block);
+        if (end.op != .jump or f.blocks.items[end.aux].preds_len != 1) return null;
+        return .{ .block = end.aux, .first = f.blocks.items[end.aux].inst_start + 1 };
+    }
+};
+
+fn answer(f: *ssa.Function, first: Id, last: Id, id: Id, cond: Id, some: bool) void {
+    for (first..last) |i| {
         var x = f.insts.get(i);
         switch (x.op) {
             .cmp_eq, .cmp_ne => {
                 const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
                 if (f.insts.items(.op)[zero] != .const_u64 or f.constValueAt(zero) != 0) continue;
-                x.op = if ((x.op == .cmp_ne) == way) .cmp_ne else .cmp_eq;
+                x.op = if ((x.op == .cmp_ne) == some) .cmp_ne else .cmp_eq;
                 x.lhs = cond;
                 x.rhs = zero;
             },
             .branch => {
                 if (x.lhs != id) continue;
                 x.lhs = cond;
-                if (!way) std.mem.swap(u32, &x.rhs, &x.aux);
+                if (!some) std.mem.swap(u32, &x.rhs, &x.aux);
             },
             else => continue,
         }
@@ -552,7 +582,7 @@ test "a pointer that is not null behind its test may be null before it" {
 
 test "an option of a reference that is only handed on stays two ways, and one that is asked is one value" {
     const t = std.testing;
-    for ([_]bool{ false, true }) |asks| {
+    for ([_]bool{ false, true }) |answers| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();

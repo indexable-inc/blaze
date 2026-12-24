@@ -1169,7 +1169,11 @@ const One = struct {
                 const calls: Calls = .{ .one = o, .args = T.no_args };
                 if (!same or !try flow.shows(calls, from, to)) o.own.bits |= row.bit(.state);
             },
-            .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
+            .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .atomic => {
+                o.own.bits |= row.bit(.state);
+            },
+            // An append asks for no more than `.copy` does.
+            .transfer => |x| if (!x.room or o.e.question == .contract) {
                 o.own.bits |= row.bit(.state);
             },
             .valid => |need| switch (if (need == .inhabited) try o.inhabited(o.e.ts.items(args)[0].term(), 0) else .no) {

@@ -38,6 +38,7 @@ comptime {
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/sets.zig");
     _ = @import("ir/opt/settled.zig");
+    _ = @import("ir/opt/short_copies.zig");
     _ = @import("ir/opt/short_loops.zig");
     _ = @import("ir/opt/sink.zig");
     _ = @import("ir/opt/slot_words.zig");

@@ -672,6 +672,10 @@ pub fn compileFunction(
     const looped = if (loops.function) |*f| f else source;
     var homes = try @import("../vector_homes.zig").lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
+    if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.vector_splits)) if (try @import("../vector_homes.zig").split(scratch, scratch, h, callee_clobbers orelse &.{})) |parted| {
+        h.deinit(scratch);
+        h.* = parted;
+    };
     const original = if (homes) |*h| h else looped;
     // Scalar locations cannot preserve vector lanes across spills or calls.
     if (original.ret_type.isVector()) return error.UnsupportedOp;

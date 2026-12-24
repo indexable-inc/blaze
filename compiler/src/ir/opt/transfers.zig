@@ -22,7 +22,8 @@ fn transferAt(m: *const ssa.Module, f: *const ssa.Function, i: usize) ?Transfer 
     if (callee >= f.insts.len or f.insts.items(.op)[callee] != .extern_addr) return null;
     const kind = std.meta.stringToEnum(Kind, m.extern_syms.items[f.insts.items(.lhs)[callee]]) orelse return null;
     const args = f.callArgsOf(i);
-    if (args.len != 3) return null;
+    // `short_copies` says what the fourth is.
+    if (args.len != 3 and (args.len != 4 or kind != .memcpy)) return null;
     const n = f.insts.get(args[2]);
     if (n.op != .const_u64 or n.constVal() > @as(u64, if (kind == .memcmp) most_compared else most)) return null;
     const ty = f.insts.items(.ty)[i];

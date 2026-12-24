@@ -482,6 +482,12 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .veven_u8x16 => enc.neonBinary(0x4e001800, out_reg, n, m), // UZP1
         .veven_u16x8 => enc.neonBinary(0x4e401800, out_reg, n, m),
         .veven_u32x4 => enc.neonBinary(0x4e801800, out_reg, n, m),
+        .vodd_u8x16 => enc.neonBinary(0x4e005800, out_reg, n, m), // UZP2
+        .vodd_u16x8 => enc.neonBinary(0x4e405800, out_reg, n, m),
+        .vodd_u32x4 => enc.neonBinary(0x4e805800, out_reg, n, m),
+        .vpairs_u8x16 => enc.neonBinary(0x4e20bc00, out_reg, n, m), // ADDP
+        .vpairs_u16x8 => enc.neonBinary(0x4e60bc00, out_reg, n, m),
+        .vpairs_u32x4 => enc.neonBinary(0x4ea0bc00, out_reg, n, m),
         .vadd_u64x2 => enc.neonBinary(0x4ee08400, out_reg, n, m),
         .vadd_u32x4 => enc.neonBinary(0x4ea08400, out_reg, n, m),
         .vmla_u32x4 => enc.neonBinary(0x4ea09400, out_reg, n, m),
