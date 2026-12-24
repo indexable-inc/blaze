@@ -1,6 +1,10 @@
 //! The two sides of each punched label and the threads holding the mobile together.
 use super::Tag;
 
+// Canvas centers the em square. SVG's central baseline centers the full line
+// including leading. Use Blaze Mono's alphabetic baseline from the em midpoint.
+fn baseline(middle: f64, size: f64) -> f64 { middle + size * 0.241 }
+
 fn begin(out: &mut impl core::fmt::Write, font: f64) -> core::fmt::Result {
     out.write_str(r##"<defs>
 <filter id="tag-shadow" x="-50%" y="-100%" width="220%" height="360%">
@@ -14,7 +18,7 @@ fn begin(out: &mut impl core::fmt::Write, font: f64) -> core::fmt::Result {
 <stop offset=".85" stop-opacity="0"/><stop offset="1" stop-opacity=".13"/>
 </linearGradient>
 </defs>"##)?;
-    write!(out, r#"<g text-anchor="middle" dominant-baseline="central" font-family="Blaze Mono,monospace" font-size="{font:.2}">"#)
+    write!(out, r#"<g text-anchor="middle" font-family="Blaze Mono,monospace" font-size="{font:.2}">"#)
 }
 
 fn line(out: &mut impl core::fmt::Write, x: f64, y: f64, a: f64, b: f64, hot: bool, dim: bool) -> core::fmt::Result {
@@ -45,12 +49,12 @@ fn tag(out: &mut impl core::fmt::Write, place: Tag, name: &str, font: f64, kind:
     let ink = if hot { "#1a0d00" } else if kind == 0 { "#fff" } else if kind == 1 { "light-dark(#1b1b1a,#eee)" } else { "#1b1b1a" };
     let tilt = (-place.vx * 0.0012).clamp(-0.35, 0.35).to_degrees();
     let dimmed = if dim { ".38" } else { "1" };
-    write!(out, r#"<g transform="translate({:.1} {:.1}) rotate({tilt:.2})"><g opacity="{dimmed}">"#, place.x, place.y)?;
+    write!(out, r#"<g transform="translate({:.3} {:.3}) rotate({tilt:.2})"><g opacity="{dimmed}">"#, place.x, place.y)?;
     write!(out, r##"<rect x="{:.1}" width="{w:.1}" height="{h:.2}" rx="3" fill="{color}" filter="url(#tag-shadow)"/><rect x="{:.1}" width="{w:.1}" height="{h:.2}" rx="3" fill="url(#tag-gloss)"/>"##, -w * 0.5, -w * 0.5)?;
     if ring {
         write!(out, r##"</g><g><rect x="{:.1}" y="-3" width="{:.1}" height="{:.2}" rx="5" fill="none" stroke="#ff6a00" stroke-width="1.6"/>"##, -w * 0.5 - 3.0, w + 6.0, h + 6.0)?;
     }
-    write!(out, r##"<circle cy="{:.1}" r="1.7" fill="light-dark(#fff,#1a1a1a)"/><text y="{:.1}" fill="{ink}">{name}</text></g></g>"##, h * 0.17, h * 0.58)
+    write!(out, r##"<circle cy="{:.2}" r="1.7" fill="light-dark(#fff,#1a1a1a)"/><text y="{:.3}" fill="{ink}">{name}</text></g></g>"##, h * 0.17, baseline(h * 0.58, font))
 }
 
 fn outline(out: &mut impl core::fmt::Write, x: i32, y: i32, text: &str, hole: bool) -> core::fmt::Result {
