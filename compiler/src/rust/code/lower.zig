@@ -151,9 +151,14 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
     // The host has the addresses of a cell's locals.
     var lives = if (opts.slots.len == 0) try @import("lives.zig").of(a, ts, opts.records, body) else null;
     defer if (lives) |*l| l.deinit();
-    if (lives) |*l| c.handover = try @import("handover.zig").plan(a, l);
+    const runs = @import("../../ir/passes.zig").runs;
+    if (lives) |*l| if (runs(.handover)) {
+        c.handover = try @import("handover.zig").plan(a, l);
+    };
     defer c.handover.deinit(a);
-    c.sharing = if (lives) |*l| try @import("frame.zig").plan(a, ts, opts.records, l) else null;
+    if (lives) |*l| if (runs(.shared_places)) {
+        c.sharing = try @import("frame.zig").plan(a, ts, opts.records, l);
+    };
     defer if (c.sharing) |x| a.free(x);
     const entry = try calls.parameters(&c, &plan, opts);
     c.location = entry.location;

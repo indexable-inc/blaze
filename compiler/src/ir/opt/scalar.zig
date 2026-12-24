@@ -16,7 +16,7 @@ const GvnSlot = @import("gvn.zig").GvnSlot;
 pub const max_hoisted = 128;
 const rules = @import("rules.zig");
 const vector_rules = @import("vector_rules.zig");
-const passes = @import("passes.zig");
+const passes = @import("../passes.zig");
 const OptStats = @import("pipeline.zig").OptStats;
 
 /// A constant a debug build already has in this block.

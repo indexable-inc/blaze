@@ -401,7 +401,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         // Promote before classifying the remaining graphs, since a guard
         // changes both the block count and the caller instruction IDs.
         const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize) +
-            if (@import("passes.zig").runs(.transfers)) try @import("transfers.zig").run(allocator, module, i) else 0;
+            if (@import("../passes.zig").runs(.transfers)) try @import("transfers.zig").run(allocator, module, i) else 0;
         if (Trace.get(module, i)) |t| try t.record(f, "devirt");
         if (modified) |mask| {
             mask[i] = promoted != 0;

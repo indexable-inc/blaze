@@ -6,6 +6,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const Pass = enum {
+    // The front end, before there is a function: `rust/code/handover.zig` and `rust/code/frame.zig`.
+    /// A call makes its result in its destination and gives away the place of an argument. Without it both are copied.
+    handover,
+    /// Two locals in memory have one place.
+    shared_places,
     // One function.
     loop_kernels,
     vector_maps,
@@ -60,7 +65,7 @@ pub const Pass = enum {
 pub const Set = std.EnumSet(Pass);
 
 /// Set before the first function is optimized, and not changed while workers run. It is part of every key under which
-/// optimized code is kept.
+/// optimized code is kept, and of the one for instances.
 pub var left_out: Set = .empty;
 
 /// Null when a name is not one of a pass.

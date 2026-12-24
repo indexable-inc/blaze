@@ -85,6 +85,7 @@ const Conflicts = struct {
 
     fn collect(c: *Conflicts) !void {
         const b = c.l.b;
+        // All of them are there at the entry, before any node writes.
         for (0..b.args + 1) |i| for (0..i) |j| {
             const x = c.l.name(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
             c.add(x, c.l.name(@fromBackingInt(@as(u32, @intCast(j)))) orelse continue);

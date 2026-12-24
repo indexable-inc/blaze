@@ -93,27 +93,59 @@ test "rust.code locals share a place only while one of them matters" {
         .{ "fn pick(c:bool)->Flat{let x=flat(1); let y; if c {y=x} else {y=flat(5)} y} fn run(p:*mut i32){log(p,pick(true).1); log(p,pick(false).1);}", 15 },
         .{ "struct Two(Flat,Flat); fn run(p:*mut i32){let a=flat(1); let b=flat(2); let t=Two(b,a); log(p,t.0.1); log(p,t.1.1);}", 21 },
         .{ "fn run(p:*mut i32){let x=[1;20]; let mut y=x; y[0]=2; log(p,x[0]); log(p,y[0]); let z=y; y[0]=3; log(p,z[0]); log(p,y[0]);}", 1223 },
+        // Arguments and the result come with a place each, and an argument is there before the first statement.
+        .{ "fn over(a:Flat,mut b:Flat,p:*mut i32)->Flat{log(p,b.1); b=a; log(p,b.1); b} fn run(p:*mut i32){log(p,over(flat(1),flat(2),p).1);}", 211 },
         // The old value is needed on the way of a panic.
         .{ "fn next(p:*mut i32)->Big{let r=big(p,7); if r.2==7 {let c=r; raise()} r} fn run(p:*mut i32){let mut x=big(p,1); let y=x; x=next(p);}", 1000071 },
         .{ "fn both(a:Flat,b:Flat)->Flat{let mut a=a; let mut b=b; a.1=a.1+b.1; b.1=0; a} fn run(p:*mut i32){let a=flat(1); let b=flat(2); let c=both(a,b); let d=both(c,flat(4)); log(p,d.1);}", 7 },
     });
 }
 
-test "rust.code a constant argument is a copy, and passing on a large value takes no frame" {
+/// Runs a whole program on the processor. What its `main` returns is 0 if all is right.
+fn native(a: std.mem.Allocator, comptime source: []const u8, product: *@import("../mono/mod.zig").Product, optimized: bool) !void {
     const mono = @import("../mono/mod.zig");
-    const compile = @import("../compile.zig");
+    const prelude = comptime mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?];
+    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    try @import("../compile.zig").single(a, prelude ++ "#[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop {}}" ++ source, null, product);
+    if (optimized) _ = try @import("../../ir/opt.zig").optimizeModule(a, &product.module);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
+    defer code.deinit();
+    try t.expectEqual(0, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());
+}
+
+test "rust.code a table's method and the C convention leave the caller's value as it was" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    var product: mono.Product = .{};
-    errdefer std.debug.print("fault {?s}\n", .{product.fault});
-    const prelude = comptime mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?];
-    try compile.single(a, prelude ++
-        \\#[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop {}}
+    for ([_]bool{ false, true }) |optimized| {
+        var product: @import("../mono/mod.zig").Product = .{};
+        try native(arena.allocator(),
+            \\#[lang="drop"] trait Dispose{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T:PointeeSized>(_:&mut T){}
+            \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang="coerce_unsized"] trait CoerceUnsized<T>{}
+            \\impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'a T{}
+            \\trait Eats{fn all(&self,a:[i32;20],b:[i32;20])->i32;} struct Me(i32); struct Other(i32);
+            \\impl Eats for Me{fn all(&self,mut a:[i32;20],mut b:[i32;20])->i32{a[0]=a[0]+1; b[0]=b[0]+2; a[0]*10+b[0]+self.0}}
+            \\impl Eats for Other{fn all(&self,mut a:[i32;20],b:[i32;20])->i32{a[0]=0; b[0]}}
+            \\#[inline(never)] fn ask(d:&dyn Eats,x:[i32;20])->i32{let n=d.all(x,x); n*10+x[0]}
+            \\#[repr(C)] struct C([i64;9],i32); impl Duplicable for C{} #[inline(never)] extern "C" fn put(mut c:C)->i32{c.1=c.1+1; c.1}
+            \\#[inline(never)] extern "C" fn over(a:C,mut b:C)->i32{let n=b.1; b=a; n*10+b.1}
+            \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
+            \\    let x=[1;20]; if ask(&Me(0),x)!=231 {return 1;} if ask(&Other(0),x)!=11 {return 2;} if x[0]!=1 {return 3;}
+            \\    let c=C([0,1,2,3,4,5,6,7,8],1); if put(c)!=2 {return 4;} if put(c)!=2 {return 5;} if c.1!=1 {return 6;}
+            \\    if over(c,C([0,1,2,3,4,5,6,7,8],2))!=21 {return 7;} 0
+            \\}
+        , &product, optimized);
+    }
+}
+
+test "rust.code a constant argument is a copy, and passing on a large value takes no frame" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var product: @import("../mono/mod.zig").Product = .{};
+    try native(arena.allocator(),
         \\const C:[i32;20]=[3;20]; fn eat(mut a:[i32;20])->i32{let n=a[0]; a[0]=9; n}
         \\fn give(a:[u8;729000])->[u8;729000]{pass(a)} fn pass(a:[u8;729000])->[u8;729000]{a}
         \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{if eat(C)!=3 {return 1;} if eat(C)!=3 {return 2;} if eat([5;20])!=5 {return 3;} let x=give([7;729000]); if x[728999]!=7u8 {return 4;} 0}
-    , null, &product);
+    , &product, false);
     var large: usize = 0;
     for (product.module.functions.items) |*f| {
         var bytes: u64 = 0;
@@ -123,7 +155,4 @@ test "rust.code a constant argument is a copy, and passing on a large value take
         try t.expect(bytes < 3 * 729000);
     }
     try t.expectEqual(1, large);
-    var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
-    defer code.deinit();
-    try t.expectEqual(0, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());
 }

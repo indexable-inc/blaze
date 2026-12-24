@@ -20,7 +20,6 @@ comptime {
     _ = @import("ir/opt/loads.zig");
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
-    _ = @import("ir/opt/passes.zig");
     _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/pointer_walks.zig");
@@ -46,6 +45,7 @@ comptime {
     _ = @import("ir/opt/transfers.zig");
     _ = @import("ir/opt/vector_rules.zig");
     _ = @import("ir/opt/wanted.zig");
+    _ = @import("ir/passes.zig");
     _ = @import("ir/ssa/interp.zig");
     _ = @import("ir/ssa/jobs.zig");
     _ = @import("ir/ssa/order.zig");

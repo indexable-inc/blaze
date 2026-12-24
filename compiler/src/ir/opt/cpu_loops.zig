@@ -8,7 +8,7 @@ const autovec = @import("autovec.zig");
 const byte_search = @import("byte_search.zig");
 const rotate = @import("rotate.zig");
 const pipeline = @import("pipeline.zig");
-const runs = @import("passes.zig").runs;
+const runs = @import("../passes.zig").runs;
 
 pub const Lowered = struct {
     /// None if the function stays as it is.
