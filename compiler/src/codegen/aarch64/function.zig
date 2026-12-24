@@ -214,6 +214,12 @@ const Emitter = struct {
                     try e.code.append(e.allocator, if (sub) enc.subsReg(rd, a, b) else enc.addsReg(rd, a, b));
                 }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
+                if (inst.result != .zero) {
+                    const last = inst.result.id();
+                    const over = ssa.overflow.group(e.func, i, last).?;
+                    e.says(i, last, if (over) .vs else .vc);
+                    return .{ .done = last };
+                }
                 // A sum that wraps has a carry. A difference that wraps has none.
                 e.says(i, i + 1, if (sub) .cc else .cs);
                 return .{ .done = i + 1 };
