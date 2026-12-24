@@ -36,6 +36,7 @@ fn buildBlaze(b: *std.Build) void {
         .link_libc = true,
     });
     const exe = b.addExecutable(.{ .name = "blaze", .root_module = main });
+    claim(exe, 11);
     exe.stack_size = stack_bytes;
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
@@ -246,6 +247,7 @@ fn buildBlaze(b: *std.Build) void {
         // speaks a different protocol and replays the corpus in ordinary runs.
         if (correctness) {
             const swarm = b.addTest(.{ .name = "swarm", .root_module = tests, .filters = &.{"test.swarm "} });
+            claim(swarm, 5);
             swarm.stack_size = stack_bytes;
             const replay = b.addRunArtifact(swarm);
             quick.dependOn(&replay.step);
@@ -273,6 +275,7 @@ fn buildBlaze(b: *std.Build) void {
             .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
         });
         binary.stack_size = stack_bytes;
+        claim(binary, 15);
         // Compiled code calls routines that a test exports, and finds them with dlsym. ELF hides them from it otherwise.
         binary.rdynamic = true;
         const runner = b.addRunArtifact(binary);
@@ -310,6 +313,15 @@ fn liveHostTest(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Bu
         }
     }
     b.step("test-live-host", "Exercise REPL cells in a confined Blaze process").dependOn(&run.step);
+}
+
+/// Says that a step needs up to so many gigabytes, so that Zig starts it only beside steps that leave them. On Linux for arm64
+/// LLVM compiles the tests without optimization in 13 and `blaze` in 9, and a runner of CI has 16. Elsewhere Zig's own
+/// generator does it in 3, and no claim is made: a machine that has less than a step claims refuses the build.
+fn claim(step: *std.Build.Step.Compile, gigabytes: u64) void {
+    const target = step.root_module.resolved_target.?.result;
+    if (target.os.tag == .linux and target.cpu.arch == .aarch64 and (step.root_module.optimize orelse .debug) == .debug)
+        step.step.max_rss = gigabytes * 1000 * 1000 * 1000;
 }
 
 /// The maintainer's tools, in compiler/tools/bin of the checkout. `users` bring them along, so that a new checkout has them
