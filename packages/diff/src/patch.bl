@@ -140,7 +140,13 @@ pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
             (0, 0)
         };
 
-        let mut lines = Vec::new_in(alloc);
+        // A coalesced script names each input line at most once on either side.
+        // Reserve the actual lines, even when the requested context is unbounded.
+        let body = ops.get(first_change_op..=last_change_op).unwrap_or(&[]);
+        let count = body.iter().fold(lead_len + trail_len, |total, op| match *op {
+            Op::Equal { len, .. } | Op::Delete { len, .. } | Op::Insert { len, .. } => total + len,
+        });
+        let mut lines = Vec::try_with_capacity_in(count, alloc).map_err(DiffError::Alloc)?;
         let mut old_count = 0usize;
         let mut new_count = 0usize;
         let mut last_old_had_lf = true;
