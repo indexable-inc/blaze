@@ -132,13 +132,24 @@ fn test(mut compiler: Compiler, ast: Ast, at: At) -> Compiled<Option<Test>> {
     })
 }
 
-/// Compares a place with a value that is known. A number or a text is compared as it stands.
+/// Compare a plain string or short integer directly with a constant of its kind.
+/// A short integer becomes `Value::Num`. Only two `Value::Lit`s can need a spelling tie-breaker.
+fn picked_order(found: Option<(&str, bool)>, wanted: Value) -> Option<core::cmp::Ordering> {
+    if let Some(wanted) = wanted.as_str() {
+        return Some(inner(found)?.as_bytes().cmp(wanted.as_bytes()));
+    }
+    let number = wanted.number()?;
+    crate::value::short_integer(found?.0)?.partial_cmp(&number)
+}
+
+/// Compares a place with a value that is known.
 fn compared(move op: Op, move slot: usize, move wanted: Value) -> Test {
     Box::new(move |cx| {
-        if let (Some(wanted), Some(inner)) = (wanted.as_str(), inner(cx.run.record.text(slot)?)) {
-            return Ok(is_ordered(op, inner.as_bytes().cmp(wanted.as_bytes())));
-        }
-        Ok(is_ordered(op, crate::value::order(&cx.run.record.slot(slot)?, &wanted)))
+        let order = match picked_order(cx.run.record.text(slot)?, &wanted) {
+            Some(order) => order,
+            None => crate::value::order(&cx.run.record.slot(slot)?, &wanted),
+        };
+        Ok(is_ordered(op, order))
     })
 }
 
