@@ -301,7 +301,7 @@ const Rig = struct {
         try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
         // From an image of its own.
         try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/src/lib.rs", .data = "pub fn one()->i32 {1} pub fn two()->i32 {one()}" });
-        return .{ .root = try dir.realPathFileAlloc(t.io, ".", a), .pool = try WorkPool.initWithArena(t.allocator, t.io, jobs, 0), .lanes = jobs };
+        return .{ .root = try dir.realPathFileAlloc(t.io, ".", a), .pool = try WorkPool.init(t.allocator, t.io, jobs), .lanes = jobs };
     }
 
     /// `edited` is null for a check that did not use the image, and `bodies` is how many it asked for.

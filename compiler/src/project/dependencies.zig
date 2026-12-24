@@ -374,7 +374,7 @@ test "rust.mono an image of the dependencies answers as they do" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/inner-1.0.0/Cargo.toml", .data = "[package]\nname='inner'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/inner-1.0.0/src/lib.rs", .data = inner });
-    const pool = try WorkPool.initWithArena(t.allocator, t.io, 2, 0);
+    const pool = try WorkPool.init(t.allocator, t.io, 2);
     defer pool.deinit();
     for (steps, 0..) |step, n| {
         // A published package never changes, so another text is another version.
