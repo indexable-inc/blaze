@@ -10,7 +10,7 @@ use super::{
     Phase, Pipeline, QuerySpec, SceneBuilder, SnapshotCodec, SystemDesc, World,
 };
 
-enum TestErr {
+pub(super) enum TestErr {
     Ecs(EcsError),
     Query(EcsQueryError),
     Index(core::num::TryFromIntError),
