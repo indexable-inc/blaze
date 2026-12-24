@@ -10,7 +10,7 @@ mod streets;
 mod motion;
 pub use paint::shader;
 
-const HEADER: usize = 19;
+const HEADER: usize = 34;
 const STRIDE: usize = 16;
 const LIMIT: usize = 14336;
 // Two light samples per street cell cover the widest possible plate.
@@ -245,6 +245,25 @@ impl Town {
         self.data[6] = dirty as u32 as f32;
         self.data.as_ptr() as usize
     }
+
+    // Apply once after stage. The pavement uses two samples per CSS pixel
+    // when the GPU allows it. The road halo scales with the map, while
+    // the final bloom stays the same size on screen.
+    fn viewport(mut self, width:f64, height:f64, density:f64, texture_limit:f64) {
+        let d=density.min(2.0).min(1920.0/width.max(1.0));
+        let x=math::round(width*d).max(32.0);
+        let y=math::round(height*d).max(32.0);
+        let scale=(2.0/d).min(2.0).min(texture_limit/x.max(y));
+        let a=self.data[3] as f64;
+        let h=0.44444444;
+        self.data[9]/=x as f32;
+        self.data[10]/=y as f32;
+        self.data[19..HEADER].copy_from_slice(&[
+            x,y,math::round(x*scale),math::round(y*scale),
+            0.00125/a,0.00125/h,0.0042/a,0.0042/h,0.019/a,0.019/h,
+            1.6*d/x,1.6*d/y,0.9,7.0*d/x,7.0*d/y,
+        ].map(|v|v as f32));
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +273,20 @@ fn empty() -> Town {
         model: view::NEW, reduced: false, traffic: motion::NEW,
         search: Search { revision: 0, way: [0; N], len: 0, order: [0; 128], visited: 0, lit: [false; 128], reached:[false;N] },
     }
+}
+
+#[test]
+fn scene_blur_uses_world_units_and_the_glow_uses_css_pixels() {
+    let mut town=empty();
+    town.data[3]=0.5;
+    town.viewport(960.0,500.0,1.5,4096.0);
+    assert_eq!(&town.data[19..23],&[1440.0,750.0,1920.0,1000.0]);
+    assert_eq!(&town.data[23..29],&[0.0025,0.0028125,0.0084,0.00945,0.038,0.04275]);
+    assert_eq!(town.data[29],(1.6/960.0) as f32);
+    assert_eq!(town.data[33],(7.0/500.0) as f32);
+    town.viewport(2400.0,1200.0,3.0,2048.0);
+    assert_eq!(&town.data[19..23],&[1920.0,960.0,2048.0,1024.0]);
+    assert_eq!(town.data[29],(1.6/2400.0) as f32);
 }
 
 #[test]

@@ -198,6 +198,19 @@ pub extern "C" fn room(h: usize, dt: f64, aspect: f64) -> f64 {
     surface(h, |s| s.margin.update(mut s.sheet, dt.clamp(0.0, 0.034), aspect, app::scale()))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn coarse(window: f64, screen: f64) -> u32 {
+    display::layout::coarse(window, screen) as u32
+}
+
+/// Projection and shadow targets. Read the fifteen floats before drawing.
+#[unsafe(no_mangle)]
+pub extern "C" fn cloth_layout(h: usize, dt: f64, width: f64, height: f64, density: f64) -> usize {
+    if !(width > 0.0 && height > 0.0 && density > 0.0) { return 0; }
+    let extra = room(h, dt, width / height);
+    surface(h, |s| s.margin.layout(width, height, density, extra, app::scale()))
+}
+
 /// Refresh the sheet and pins. The shadow uses the same vertices as the sheet.
 #[unsafe(no_mangle)]
 pub extern "C" fn draw(h: usize) -> usize {

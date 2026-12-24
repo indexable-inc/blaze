@@ -6,8 +6,38 @@
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 mod browser;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, PartialEq)]
 type Wave(rate: f64, cosine: bool)
+
+#[derive(Clone, Copy, Default, PartialEq)]
+type Controls(a: Wave, b: Wave, cpu: bool)
+
+/// Choice zero is the first option in each control. The second wave
+/// starts with cosine, so its choices run in the opposite order.
+fn controls(a: f64, b: f64, first: u32, second: u32, device: u32) -> Controls {
+    Controls(
+        a: Wave(rate: a.clamp(1.0, 6.0), cosine: first == 1),
+        b: Wave(rate: b.clamp(1.0, 6.0), cosine: second == 0),
+        cpu: device == 1,
+    )
+}
+
+/// Limit the clock sent to the shader before rounding it to a float.
+fn clock(time: f64) -> f32 { (time % 97.0) as f32 }
+
+/// The equation shows the selected waves while the surface eases toward
+/// them. Only a changing CPU grain count needs a periodic announcement.
+#[derive(Default)]
+type Labels(selected: Controls, last: f64, equation: bool, status: bool)
+
+impl Labels {
+    fn update(mut self, next: Controls, time: f64) {
+        self.equation = next.a != self.selected.a || next.b != self.selected.b;
+        self.status = next != self.selected || next.cpu && time - self.last >= 0.5;
+        if self.status { self.last = time; }
+        self.selected = next;
+    }
+}
 
 impl Wave {
     // The chain rule. The signed factor and the function it multiplies are
@@ -81,4 +111,43 @@ fn unit_factors_disappear() {
     let mut out = std::string::String::new();
     equation(mut out, Wave(rate: 1.0, cosine: true), Wave(rate: 1.5, cosine: false)).unwrap();
     assert_eq!(out, "grad(hill) = (-sin(x) sin(1.5 y) + 0.4 x,\n              1.5 cos(x) cos(1.5 y) + 0.4 y)");
+}
+
+#[test]
+fn choices_select_waves_and_mode_by_index() {
+    for first in 0..2 {
+        for second in 0..2 {
+            for device in 0..2 {
+                let c = controls(3.0, 2.0, first, second, device);
+                assert_eq!(c.a.factor(), if first == 0 { 3.0 } else { -3.0 });
+                assert_eq!(c.b.factor(), if second == 0 { -2.0 } else { 2.0 });
+                assert_eq!(c.cpu, device == 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_shader_clock_wraps_and_controls_refresh_immediately() {
+    let mut labels = Labels::default();
+    let mut settings = controls(3.0, 2.0, 0, 0, 0);
+    labels.update(settings, 0.0);
+    assert!(labels.equation && labels.status);
+    labels.update(settings, 96.0);
+    assert!(!labels.equation && !labels.status);
+    settings.cpu = true;
+    labels.update(settings, 96.75);
+    assert!(labels.status);
+    assert_eq!(clock(97.0), 0.0);
+    labels.update(settings, 97.0);
+    assert!(!labels.equation && !labels.status);
+    assert_eq!(clock(97.25), 0.25);
+    labels.update(settings, 97.25);
+    assert!(!labels.equation && labels.status);
+    settings.a.rate = 2.5;
+    labels.update(settings, 97.26);
+    assert!(labels.equation && labels.status);
+    settings.cpu = false;
+    labels.update(settings, 97.27);
+    assert!(labels.status);
 }

@@ -59,18 +59,20 @@ async function start() {
   }
   const views = new Map();
   const refresh = () => { for (const v of views.values()) v.dirty = true; };
+  const encoder = new TextEncoder();
+  function input(query) {
+    w.search_byte(0, 256);
+    encoder.encode(query).forEach((byte,i) => w.search_byte(i,byte));
+  }
   function control(id, value, query) {
-    if (query !== undefined) {
-      w.search_byte(0, 256);
-      new TextEncoder().encode(query).forEach((byte,i) => w.search_byte(i,byte));
-    }
+    if (query !== undefined) input(query);
     return text(w.control(id,value,clock()));
   }
   function send(id, value = 0, query) {
     if (id) patch(control(id,value,query));
     refresh();
   }
-  // Blaze supplies the contents. The browser owns focus, hit testing and placement.
+  // Blaze positions a hint from the DOM bounds of its owner and the rendered card.
   const card = document.getElementById('card');
   let owner, dismiss, touch, pageX, pageY;
   function hideCard() {
@@ -79,12 +81,12 @@ async function start() {
     owner = null;
     card.hidden = true;
   }
-  const leaveCard = () => { clearTimeout(dismiss); dismiss = setTimeout(hideCard,140); };
+  const leaveCard = () => { clearTimeout(dismiss); dismiss = setTimeout(hideCard,+card.dataset.dismissMs); };
   function showCard(node,word) {
     clearTimeout(dismiss);
     if (owner === node) return;
     hideCard();
-    card.innerHTML = control(184,0,word);
+    card.innerHTML = control(card.dataset.hint,0,word);
     if (!card.firstChild) return;
     owner = node;
     pageX = scrollX;
@@ -92,9 +94,8 @@ async function start() {
     node.setAttribute('aria-describedby',card.id);
     card.hidden = false;
     const q = node.getBoundingClientRect(), c = card.getBoundingClientRect();
-    const top = q.top - c.height - 12;
-    card.style.left = Math.max(12,Math.min(innerWidth-c.width-12,q.left-18))+'px';
-    card.style.top = Math.max(8,Math.min(innerHeight-c.height-8,top>8?top:q.bottom+12))+'px';
+    card.style.left = w.hint_left(q.left,c.width,innerWidth)+'px';
+    card.style.top = w.hint_top(q.top,q.bottom,c.height,innerHeight)+'px';
   }
   for (const term of document.querySelectorAll('[data-more]')) {
     const node = term.closest('[data-part]') || term;
@@ -104,7 +105,7 @@ async function start() {
     node.addEventListener('focus',() => { if (!touch) show(); });
     node.addEventListener('blur',leaveCard);
     node.addEventListener('click',e => {
-      if (touch && owner !== node) { if (node.href) e.preventDefault(); show(); }
+      if (w.hint_on_click(+touch,+(owner === node))) { if (node.href) e.preventDefault(); show(); }
     });
   }
   for (const event of ['focusin','pointerenter']) card.addEventListener(event,() => clearTimeout(dismiss));
@@ -193,7 +194,7 @@ async function start() {
     const end = clock() + .005;
     while (pending.length && clock() < end && (!deadline || deadline.timeRemaining() > 2)) {
       const job = pending.shift(), [el,view] = job;
-      const small = Math.min(innerWidth, screen.width) < 700;
+      const small = w.coarse(innerWidth,screen.width);
       if (!w.prepare(view.id,el.clientWidth,el.clientHeight,+still.matches,+small)) pending.push(job);
       else view.dirty = true;
     }
@@ -210,8 +211,7 @@ async function start() {
   function adjust(node,start,dx,dy,key) {
     const {min,max,step,control,of} = node.dataset;
     const value = w.adjust(+min,+max,+step,+node.matches('.dial'),start,dx,dy,key);
-    const digits = (step.split('.')[1] || '').length;
-    const label = value.toFixed(digits);
+    const label = value.toFixed(w.digits(+step));
     node.setAttribute('aria-valuenow', label);
     if (of) node.textContent = label;
     send(control,value);
@@ -230,9 +230,9 @@ async function start() {
       if (node.hasPointerCapture(e.pointerId)) adjust(node,start,e.clientX-px,e.clientY-py,0);
     });
     node.addEventListener('lostpointercapture',() => node.classList.remove('on'));
-    if (node.matches('.dial')) node.addEventListener('dblclick',()=>adjust(node,0,0,0,3));
+    if (node.dataset.resetKey) node.addEventListener('dblclick',()=>adjust(node,0,0,0,+node.dataset.resetKey));
   });
-  document.querySelectorAll('#audio input[type=range]:not(.seek)').forEach(node => {
+  document.querySelectorAll('input[data-reset]').forEach(node => {
     const initial = node.defaultValue;
     node.addEventListener('dblclick',() => {
       node.value = initial;
@@ -255,12 +255,12 @@ async function start() {
         const drawing = dialog.querySelector('.drawing');
         drawing.getAnimations().forEach(a => a.cancel());
         drawing.animate([
-          {left:left+'px',top:top+'px',width:width+'px',height:height+'px',borderRadius:'14px'},
+          {left:left+'px',top:top+'px',width:width+'px',height:height+'px',borderRadius:dialog.dataset.radius},
           {left:'0',top:'0',width:'100%',height:'100%',borderRadius:'0'}
-        ], {duration:320,easing:'cubic-bezier(.25,.9,.3,1)',direction:card?'normal':'reverse'});
+        ], {duration:+dialog.dataset.zoomMs,easing:dialog.dataset.easing,direction:card?'normal':'reverse'});
       }
     }
-    send(card?.dataset.control ?? 408, +coarse.matches);
+    send(card?.dataset.control ?? dialog.dataset.close, +coarse.matches);
   }
   function leave() {
     if (history.state?.fromGallery) history.back();
@@ -270,20 +270,22 @@ async function start() {
     }
   }
   addEventListener('popstate',syncLocation);
-  addEventListener('blur',() => { if (!dialog.inert) send(409); });
+  addEventListener('blur',() => { if (!dialog.inert) send(dialog.dataset.blur); });
   syncLocation();
   document.addEventListener('click',async e => {
     const node = e.target.closest('[data-control],[data-set],[data-copy],.load,[data-id],[data-of]');
     if (!node || node.matches('input,form,[data-min]')) return;
     if (node.dataset.copy) {
       const pre = node.parentElement.querySelector(node.dataset.copy);
-      try { await navigator.clipboard.writeText(pre.innerText); node.textContent='Copied'; }
-      catch { node.textContent='Copy unavailable'; }
-      setTimeout(()=>node.textContent='Copy',1300);
+      const {copied,denied,feedbackMs} = document.body.dataset;
+      const label = node.dataset.label ??= node.textContent;
+      try { await navigator.clipboard.writeText(pre.innerText); node.textContent=copied; }
+      catch { node.textContent=denied; }
+      setTimeout(()=>node.textContent=label,+feedbackMs);
       return;
     }
     if (node.matches('.load')) return node.closest('.deck').querySelector('.pick').click();
-    if (node.matches('#ask [data-id]')) return send(131,+node.dataset.id);
+    if (node.dataset.id) return send(node.closest('[data-select]')?.dataset.select,+node.dataset.id);
     if (node.matches('#close')) return leave();
     if (node.matches('#cards a,#index button')) {
       if (e.metaKey || e.ctrlKey || e.shiftKey) return;
@@ -297,7 +299,8 @@ async function start() {
     let value = node.dataset.value ?? +(node.getAttribute('aria-pressed') === 'true');
     if (node.dataset.set) {
       const options = node.dataset.set.split(' ');
-      value = w.choice(options.indexOf(node.textContent),options.length);
+      value = w.choice(+(node.dataset.choice ?? 0),options.length);
+      node.dataset.choice = value;
       node.textContent = options[value];
     }
     send(node.dataset.control,value);
@@ -326,17 +329,17 @@ async function start() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'Escape') { if (event==='keydown' && !e.repeat) leave(); return; }
       if (event==='keydown' && node.tagName==='BUTTON') return;
-      const key = ['','ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' ','1','2','3','4','5','6'].indexOf(e.key);
-      const direction = 'adws'.indexOf(e.key.toLowerCase());
-      if (direction>=0) { e.preventDefault(); w.key(direction+1,+(event==='keydown')); }
+      input(e.key);
+      const key = w.button(1,0);
       if (key>0) { e.preventDefault(); w.key(key,+(event==='keydown')); }
       return;
     }
     if (event !== 'keydown' || !node.matches) return;
-    if (e.key === 'Escape') return send(22);
-    const arrows = {ArrowRight:1,ArrowUp:1,ArrowLeft:-1,ArrowDown:-1};
-    const key = arrows[e.key] ?? (node.matches('.dial') && {Home:-2,End:2,Enter:3}[e.key]);
-    if (node.matches(slider) && key) {
+    if (e.key === 'Escape') return send(document.body.dataset.escape);
+    if (node.matches(slider)) {
+      input(e.key);
+      const key = w.button(0,+node.matches('.dial'));
+      if (!key) return;
       e.preventDefault();
       adjust(node,+node.getAttribute('aria-valuenow'),0,0,key);
     } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {

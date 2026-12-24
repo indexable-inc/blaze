@@ -1,0 +1,57 @@
+//! Projection and shadow footprint of a pinned sheet. Run these tests on
+//! the host with `blaze test packages/page-wasm/src/display/layout.bl`.
+
+fn coarse(window:f64,screen:f64)->bool {
+    window.min(screen)<700.0
+}
+
+type Layout = [f32;15];
+
+// CSS dimensions are nonnegative. Round each dimension once, before
+// using it for a different target or for the projection.
+fn pixels(n:f64)->f64 { (n+0.5) as u32 as f64 }
+
+fn plan(width:f64,height:f64,density:f64,margin:f64,scale:f64)->Layout {
+    let m=pixels(margin*height);
+    let x=width+2.0*m;
+    let y=height+2.0*m;
+    let d=density.min(2.0).min(core::f64::math::sqrt(5500000.0/(x*y)));
+    let ratio=(1500.0/x.max(y)).min(1.0);
+    let a=pixels(x*ratio).max(2.0);
+    let b=pixels(y*ratio).max(2.0);
+    let u=(a as u32/2) as f64;
+    let v=(b as u32/2) as f64;
+    let k=height/592.0*(u/(x/2.0));
+    [
+        m,x,y,pixels(x*d),pixels(y*d),
+        a,b,u,v,
+        scale*height/x,scale*height/y,
+        0.55*k/u,0.55*k/v,2.0*k/u,2.0*k/v,
+    ].map(|n|n as f32)
+}
+
+#[test]
+fn idle_preparation_and_paint_choose_the_same_weave() {
+    assert!(coarse(699.0,1920.0));
+    assert!(coarse(1024.0,390.0));
+    assert!(!coarse(700.0,700.0));
+}
+
+#[test]
+fn shadow_offsets_use_the_rounded_half_resolution_target() {
+    let p=plan(805.0,592.0,2.0,0.16,0.9);
+    assert_eq!(&p[..9],&[95.0,995.0,782.0,1990.0,1564.0,995.0,782.0,497.0,391.0]);
+    let k=497.0/497.5;
+    assert_eq!(p[9],(0.9*592.0/995.0) as f32);
+    assert_eq!(p[10],(0.9*592.0/782.0) as f32);
+    assert_eq!(p[11],(0.55*k/497.0) as f32);
+    assert_eq!(p[14],(2.0*k/391.0) as f32);
+}
+
+#[test]
+fn a_wide_margin_limits_pixels_without_changing_css_size() {
+    let p=plan(3000.0,2000.0,3.0,0.66,0.9);
+    assert_eq!(&p[..3],&[1320.0,5640.0,4640.0]);
+    assert!((p[3]*p[4]-5500000.0).abs()<3000.0);
+    assert_eq!(&p[5..9],&[1500.0,1234.0,750.0,617.0]);
+}

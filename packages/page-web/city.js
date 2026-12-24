@@ -7,6 +7,7 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
   const gl = canvas.getContext('webgl2',{alpha:true,premultipliedAlpha:true});
   const vector=t=>patch(text(w.view(4,still.matches?-1:t,overlay.clientWidth,overlay.clientHeight)),overlay);
   if (!gl || !gl.getExtension('EXT_color_buffer_float')) return vector;
+  const textureLimit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
   const shaders = new Map();
   function shader(type,id) {
     if (shaders.has(id)) return shaders.get(id);
@@ -106,7 +107,7 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     return pair[1].colors[0];
   }
   let ground,way,halo,glare,wide,heights,lit,picture,glint,flare,film;
-  function allocate(width,height,dpr,mapWidth,mapHeight) {
+  function allocate(width,height,pavementWidth,pavementHeight,mapWidth,mapHeight) {
     for(const t of targets) {
       t.colors.forEach(c=>gl.deleteTexture(c));
       if(t.z) gl.deleteRenderbuffer(t.z);
@@ -115,9 +116,7 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     targets.length=0;
     canvas.width=width;canvas.height=height;
     const pair=d=>[target(width>>d,height>>d),target(width>>d,height>>d)];
-    // Keep the cached pavement texture at two samples per CSS pixel.
-    const scale=Math.min(2,2/dpr,gl.getParameter(gl.MAX_TEXTURE_SIZE)/Math.max(width,height));
-    ground=target(Math.round(width*scale),Math.round(height*scale),2,false,gl.RGBA8);
+    ground=target(pavementWidth,pavementHeight,2,false,gl.RGBA8);
     way=target(width,height,1,false,gl.RGBA8);
     heights=target(mapWidth,mapHeight,3,true,[gl.RGBA16F,gl.RGBA8,gl.RGBA8]);
     // A bilinear height sample turns a vertical wall into a ramp.
@@ -129,13 +128,13 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     film=target(width,height,1,false,gl.RGBA8);
     halo=pair(1);glare=pair(2);wide=pair(4);glint=pair(1);flare=pair(3);
   }
-  function scene(ptr,frame,dpr,width,height,resize,turn,jit) {
+  function scene(ptr,frame,resize,turn,jit) {
     const [roads,tracks,count,A]=frame;
-    const [offset,cols,rows,cell]=frame.subarray(12);
-    if(resize) allocate(width,height,dpr,frame[17],frame[18]);
+    const [offset,cols,rows,cell,leaves,mapW,mapH,width,height,pavW,pavH,
+      haloX,haloY,glareX,glareY,wideX,wideY,shineX,shineY,cut,fogX,fogY]=frame.subarray(12);
+    if(resize) allocate(width,height,pavW,pavH,mapW,mapH);
     gl.bindBuffer(gl.ARRAY_BUFFER,objects);
     if(!turn) gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(w.memory.buffer,ptr+frame.byteLength,(roads+tracks+count)*16),gl.DYNAMIC_DRAW);
-    const leaves=frame[16];
     const solids=()=>{
       draw(count-leaves,roads+tracks,true);
       draw(leaves,roads+tracks+count-leaves,true,60);
@@ -159,9 +158,9 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
       gl.enable(gl.BLEND);gl.blendEquation(gl.MAX);gl.blendFunc(gl.ONE,gl.ONE);
       route({A,lampT,pavement:0});draw(tracks,roads);
       gl.disable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);
-      const h=blur(way.colors[0],halo,.00125/A,.00125/.44444444);
-      const g=blur(h,glare,.0042/A,.0042/.44444444);
-      blur(g,wide,.019/A,.019/.44444444);
+      const h=blur(way.colors[0],halo,haloX,haloY);
+      const g=blur(h,glare,glareX,glareY);
+      blur(g,wide,wideX,wideY);
       bind(heights); high({A,skin,above:1,jit:[0,0]});solids();
     }
     const [tops,ups,sides]=heights.colors;
@@ -178,8 +177,8 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     gl.depthFunc(gl.LESS);
     gl.disable(gl.BLEND);
     const [col,more]=picture.colors;
-    const shine=blur(col,glint,1.6*dpr/width,1.6*dpr/height,.9);
-    const fog=blur(shine,flare,7*dpr/width,7*dpr/height);
+    const shine=blur(col,glint,shineX,shineY,cut);
+    const fog=blur(shine,flare,fogX,fogY);
     bind(film);over({A,col,more,wide:wide[1].colors[0],shine,flare:fog,night});full();
   }
   let ms=0,previous,night,pending;
@@ -205,17 +204,14 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
       gl.deleteSync(pending);
       pending=null;
     }
-    const ptr=w.city_stage(t,+dark.matches,+still.matches);
+    const ptr=w.city_stage(t,+dark.matches,+still.matches,overlay.clientWidth,overlay.clientHeight,devicePixelRatio||1,textureLimit);
     if(!ptr) throw Error('City mesh exceeds its frame buffer.');
-    const frame=new Float32Array(w.memory.buffer,ptr,19);
+    const frame=new Float32Array(w.memory.buffer,ptr,34);
     const [roads,tracks,count,A,darkness,active,changed,moving,sample,x,y,settling]=frame;
-    const dpr=Math.min(2,devicePixelRatio||1,1920/Math.max(1,overlay.clientWidth));
-    const width=Math.max(32,Math.round(overlay.clientWidth*dpr));
-    const height=Math.max(32,Math.round(overlay.clientHeight*dpr));
-    const resize=!ground||width!==canvas.width||height!==canvas.height;
+    const resize=!ground||frame[19]!==canvas.width||frame[20]!==canvas.height;
     if(resize||changed||settling||night!==darkness) {
       night=darkness;
-      scene(ptr,frame,dpr,width,height,resize,resize?0:sample,[x/width,y/height]);
+      scene(ptr,frame,resize,resize?0:sample,[x,y]);
     }
     bind(null);
     soft({a:film.colors[0],d:[0,0],cut:0});full();
