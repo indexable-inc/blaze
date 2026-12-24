@@ -6,7 +6,7 @@
 //! - `commutative OP` and `boolean OP`: what the matcher relies on.
 //! - `op WIDTH OP b r..`: `a OP b` for 256 values of a, `-` where the operation is not allowed. At 8 bits these are
 //!   all bytes. Wider they are `words WIDTH a..`, which stands before.
-//! - `rule WIDTH LINE`, then `x y z A B C no`, or `x y z A B C left right` where the guard holds.
+//! - `rule WIDTH LINE`, then `x y z A B C no`, or `x y z A B C left right` where the condition holds.
 //! - `vectors`: from here on the operations are those on vectors and the words are their lanes.
 const std = @import("std");
 const ssa = @import("src/ir/ssa/mod.zig");
@@ -24,7 +24,7 @@ const words = blk: {
 };
 
 const tries = 400;
-/// A rule that its guard admits less often than this is not compared well, so the choice of values below is wrong.
+/// A rule that its condition admits less often than this is not compared well, so the choice of values below is wrong.
 const admitted_min = 12;
 
 pub fn main(init: std.process.Init) !void {
@@ -135,7 +135,7 @@ fn compare(comptime T: type, comptime rule: anytype, random: std.Random, out: *s
             try out.print(" {x} {x}\n", .{ l[0], r[0] });
         } else try out.writeAll(" no\n");
     }
-    if (admitted < admitted_min) std.debug.panic("only {d} values pass the guard of {s}", .{ admitted, rule.text });
+    if (admitted < admitted_min) std.debug.panic("only {d} values meet the condition of {s}", .{ admitted, rule.text });
 }
 
 fn compareLanes(comptime T: type, comptime rule: anytype, random: std.Random, out: *std.Io.Writer) !void {
@@ -161,7 +161,7 @@ fn compareLanes(comptime T: type, comptime rule: anytype, random: std.Random, ou
             try out.writeByte('\n');
         } else try out.writeAll(" no\n");
     }
-    if (admitted < admitted_min) std.debug.panic("only {d} values pass the guard of {s}", .{ admitted, rule.text });
+    if (admitted < admitted_min) std.debug.panic("only {d} values meet the condition of {s}", .{ admitted, rule.text });
 }
 
 /// A count of a shift, a small number, a power of two or its neighbours, or any word.

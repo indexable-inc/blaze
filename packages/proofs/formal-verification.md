@@ -33,7 +33,7 @@ the same. `udiv`, `sdiv` and `urem` are partial (a zero divisor, and the least n
 in a field of half a word, or a shift of vectors by a number that is 0 or the width. All else is total, and there
 the refinement is equality.
 
-- **Proved**: every line under its guard, the guard as the compiler tests it. The operations whose operands the
+- **Proved**: every line under its condition, as the compiler tests it. The operations whose operands the
   matcher swaps are commutative, and those whose results count as 0 or 1 give nothing else. What `mask` in
   `vector_rules.zig` takes for a mask is one. The lines that are marked `wrong` are refuted.
 - **Tested**: that [Meaning.lean](BlazeIr/Meaning.lean) means what `meaning.zig` and the two tables compute. Both run on

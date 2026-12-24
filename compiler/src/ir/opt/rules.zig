@@ -14,8 +14,7 @@ const value = ssa.meaning.lanes;
 const file = @embedFile("../../learned/words.rules");
 pub const rules = made(rule_text.lines(file, .rule));
 
-pub const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"~A", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"B<<A", @"A*B+C", @"A+C" };
-pub const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"B<=A", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B", @"A<W,B<=ones>>A" };
+pub const Leaf = enum { x, y, z, f, A, B, C, ones, sign, smax, log2A };
 
 pub const Head = union(enum) {
     op: Op,
@@ -46,20 +45,21 @@ pub const Head = union(enum) {
 };
 const text = rule_text.Text(Leaf, Head);
 pub const Term = text.Term;
-const parse = text.parse;
+pub const parse = text.parse;
 pub const uses = text.uses;
-const Rule = struct { text: []const u8, lhs: Term, rhs: Term, when: Guard };
+const Rule = struct { text: []const u8, lhs: Term, rhs: Term, when: ?Term };
 
 fn made(comptime lines: []const rule_text.Line) [lines.len]Rule {
     @setEvalBranchQuota(200_000);
     var out: [lines.len]Rule = undefined;
     for (&out, lines) |*r, line| {
-        r.* = .{ .text = line.text, .lhs = parse(line.lhs), .rhs = parse(line.rhs), .when = @field(Guard, line.when) };
-        if (r.rhs != .node) continue;
+        r.* = .{ .text = line.text, .lhs = parse(line.lhs), .rhs = parse(line.rhs), .when = if (line.when) |when| parse(when) else null };
+        if (r.when) |when| if (!isConstant(when)) @compileError("a condition is about constants: " ++ line.text);
+        if (isConstant(r.rhs) or r.rhs != .node) continue;
         var inner = 0;
-        for (r.rhs.node.args) |arg| if (arg == .node) {
+        for (r.rhs.node.args) |arg| if (arg == .node and !isConstant(arg)) {
             const plain = for (arg.node.args) |leaf| {
-                if (leaf != .leaf) break false;
+                if (leaf != .leaf and !isConstant(leaf)) break false;
             } else arg.node.head == .op and arg.node.args.len == 2;
             if (!plain or r.rhs.node.head != .op) @compileError("the inner instruction reads two values that are there: " ++ line.rhs);
             inner += 1;
@@ -69,58 +69,60 @@ fn made(comptime lines: []const rule_text.Line) [lines.len]Rule {
     return out;
 }
 
-/// Constants of a match at word type T.
-pub fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
+/// The place of a value among the three, if the leaf is one.
+pub fn place(leaf: Leaf) ?usize {
     return switch (leaf) {
-        .@"0" => 0,
-        .@"1" => 1,
-        .ones => std.math.maxInt(T),
-        .sign => @as(T, 1) << @bitSizeOf(T) - 1,
-        .smax => (@as(T, 1) << @bitSizeOf(T) - 1) - 1,
-        .@"0xff", .@"0xffff", .@"0xffffffff" => @truncate(comptime std.fmt.parseInt(u64, @tagName(leaf), 0) catch unreachable),
-        .A => a,
-        .B => b,
-        .C => c,
-        .log2A => @ctz(a),
-        .@"A-1" => a -% 1,
-        .@"A+1" => a +% 1,
-        .@"A+B" => a +% b,
-        .@"A-B" => a -% b,
-        .@"~A" => ~a,
-        .@"A&B" => a & b,
-        .@"A|B" => a | b,
-        .@"ones>>A" => std.math.shr(T, std.math.maxInt(T), a),
-        .@"ones<<A" => std.math.shl(T, std.math.maxInt(T), a),
-        .@"B<<A" => std.math.shl(T, b, a),
-        .@"A*B+C" => a *% b +% c,
-        .@"A+C" => a +% c,
-        .x, .y, .z, .f => comptime unreachable,
+        .x, .f => 0,
+        .y => 1,
+        .z => 2,
+        else => null,
     };
 }
 
-pub fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
-    const w = @bitSizeOf(T);
-    return switch (when) {
-        .always => true,
-        .@"pow2(A)" => @popCount(a) == 1,
-        .@"A+1<W" => a < w - 1,
-        .@"A+B<W" => a < w and b < w and a + b < w,
-        .@"A,B<W<=A+B" => a < w and b < w and a + b >= w,
-        .@"A+B=W" => a < w and b < w and a + b == w,
-        .@"A=W-1" => a == w - 1,
-        .@"A<W" => a < w,
-        .@"A<=B<W" => a <= b and b < w,
-        .@"A<B" => a < b,
-        .@"A<=B" => a <= b,
-        .@"B<=A" => b <= a,
-        .@"A!=0" => a != 0,
-        .@"B<W,A>>B=ones>>B" => b < w and std.math.shr(T, ~a, b) == 0,
-        .@"B<W,A<<B=ones<<B" => b < w and std.math.shl(T, ~a, b) == 0,
-        .@"A<W,B<=ones>>A" => a < w and b <= std.math.shr(T, std.math.maxInt(T), a),
-        // B and C are half words, so this cannot wrap at twice the width.
-        .@"A*B+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) * b + c) >> w / 2 == 0,
-        .@"A+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) + c) >> w / 2 == 0,
+/// No value of the program is in it.
+pub fn isConstant(t: Term) bool {
+    return switch (t) {
+        .leaf => |leaf| place(leaf) == null,
+        .word, .width => true,
+        .node => |node| for (node.args) |arg| {
+            if (!isConstant(arg)) break false;
+        } else true,
     };
+}
+
+/// A constant of a match, on words of type T that count as `width` bits wide.
+pub fn constantAt(comptime T: type, comptime t: Term, width: T, a: T, b: T, c: T) T {
+    return switch (t) {
+        .word => |word| @truncate(word),
+        .width => width,
+        .leaf => |leaf| switch (leaf) {
+            .A => a,
+            .B => b,
+            .C => c,
+            .ones => std.math.maxInt(T),
+            .sign => @as(T, 1) << @bitSizeOf(T) - 1,
+            .smax => std.math.maxInt(T) >> 1,
+            .log2A => @ctz(a),
+            .x, .y, .z, .f => comptime unreachable,
+        },
+        .node => |node| blk: {
+            if (node.head != .op) @compileError("only an operation makes a constant of constants");
+            // A quotient by 0 would stop the compiler.
+            switch (node.head.op) {
+                .udiv, .sdiv, .urem => if (node.args[1] != .width) @compileError("a constant is divided by W alone"),
+                else => {},
+            }
+            break :blk value(T, 1, node.head.op, .{constantAt(T, node.args[0], width, a, b, c)}, .{constantAt(T, node.args[1], width, a, b, c)})[0];
+        },
+    };
+}
+
+fn constant(comptime T: type, comptime t: Term, a: T, b: T, c: T) T {
+    return constantAt(T, t, @bitSizeOf(T), a, b, c);
+}
+
+pub fn allowed(comptime T: type, comptime when: ?Term, a: T, b: T, c: T) bool {
+    return if (when) |term| constant(T, term, a, b, c) != 0 else true;
 }
 
 pub const Replacement = union(enum) {
@@ -240,7 +242,7 @@ const Match = struct {
             .A => &m.a,
             .B => &m.b,
             .C => &m.c,
-            .@"0", .@"1", .ones, .sign, .smax => return k.value == comptime constant(u64, leaf, 0, 0, 0),
+            .ones, .sign, .smax => return k.value == comptime constant(u64, .{ .leaf = leaf }, 0, 0, 0),
             else => comptime unreachable,
         };
         if (slot.* == null) slot.* = k;
@@ -249,6 +251,8 @@ const Match = struct {
 
     fn term(m: *Match, comptime t: Term, id: Id) bool {
         switch (t) {
+            .word => |number| return m.facts.is_const.get(id) and m.facts.values[id] == number,
+            .width => comptime unreachable,
             .leaf => |leaf| return switch (leaf) {
                 .x => bind(&m.x, id),
                 .y => bind(&m.y, id),
@@ -285,18 +289,25 @@ const Match = struct {
         return false;
     }
 
+    fn found(m: *const Match, comptime leaf: Leaf) Id {
+        return switch (place(leaf).?) {
+            0 => m.x,
+            1 => m.y,
+            else => m.z,
+        };
+    }
+
+    fn word(m: *const Match, comptime t: Term) u64 {
+        return constant(u64, t, known(m.a), known(m.b), known(m.c));
+    }
+
     fn known(k: ?Known) u64 {
         return if (k) |v| v.value else 0;
     }
 
-    fn result(m: *const Match, comptime leaf: Leaf, comptime arity: usize, args: [3]u32) Replacement.Plain {
-        switch (leaf) {
-            .x, .f => return .{ .value = m.x },
-            .y => return .{ .value = m.y },
-            .z => return .{ .value = m.z },
-            else => {},
-        }
-        const v = constant(u64, leaf, known(m.a), known(m.b), known(m.c));
+    fn result(m: *const Match, comptime t: Term, comptime arity: usize, args: [3]u32) Replacement.Plain {
+        if (comptime !isConstant(t)) return .{ .value = m.found(t.leaf) };
+        const v = m.word(t);
         for (args[0..arity]) |id| {
             if (m.facts.is_const.get(id) and m.facts.values[id] == v) return .{ .value = id };
         }
@@ -307,10 +318,8 @@ const Match = struct {
     }
 
     fn operand(m: *const Match, comptime t: Term, comptime arity: usize, args: [3]u32) Replacement.Operand {
-        return switch (t) {
-            .leaf => |leaf| .of(m.result(leaf, arity, args)),
-            .node => |node| .{ .inner = .{ .op = node.head.op, .l = m.result(node.args[0].leaf, arity, args), .r = m.result(node.args[1].leaf, arity, args) } },
-        };
+        if (comptime isConstant(t) or t == .leaf) return .of(m.result(t, arity, args));
+        return .{ .inner = .{ .op = t.node.head.op, .l = m.result(t.node.args[0], arity, args), .r = m.result(t.node.args[1], arity, args) } };
     }
 };
 
@@ -345,13 +354,10 @@ pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof
                 .b = if (m.b) |k| k.value else null,
                 .c = if (m.c) |k| k.value else null,
             };
+            if (comptime isConstant(rule.rhs)) return .{ .constant = m.word(rule.rhs) };
             switch (rule.rhs) {
-                .leaf => |leaf| return switch (leaf) {
-                    .x, .f => .{ .value = m.x },
-                    .y => .{ .value = m.y },
-                    .z => .{ .value = m.z },
-                    else => .{ .constant = constant(u64, leaf, Match.known(m.a), Match.known(m.b), Match.known(m.c)) },
-                },
+                .word, .width => comptime unreachable,
+                .leaf => |leaf| return .{ .value = m.found(leaf) },
                 .node => |to| return switch (to.head) {
                     .op => |op| .{ .op = .{
                         .op = op,
@@ -365,7 +371,7 @@ pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof
                     } },
                     .address => .{ .address = .{
                         .base = m.x,
-                        .disp = @intCast(constant(u64, to.args[1].leaf, Match.known(m.a), Match.known(m.b), Match.known(m.c))),
+                        .disp = @intCast(m.word(to.args[1])),
                     } },
                     else => comptime unreachable,
                 },
@@ -391,7 +397,7 @@ pub fn atMostOne(facts: *const Facts, id: Id) bool {
 
 /// The leaf stands only for a field of an instruction.
 pub fn isField(comptime t: Term, comptime leaf: Leaf) bool {
-    if (t == .leaf) return false;
+    if (t != .node) return false;
     for (t.node.args, 0..) |arg, i| {
         if (t.node.head.field() == i and uses(arg, leaf)) return true;
         if (isField(arg, leaf)) return true;
@@ -408,8 +414,9 @@ pub fn eval(comptime T: type, comptime t: Term, x: @Vector(256, T), y: @Vector(2
         .f => x & @as(V, @splat(1)),
         .y => y,
         .z => z,
-        else => @splat(constant(T, t.leaf, a, b, c)),
+        else => @splat(constant(T, t, a, b, c)),
     };
+    if (t != .node) return @splat(constant(T, t, a, b, c));
     var args: [3]V = undefined;
     inline for (t.node.args, 0..) |arg, i| args[i] = eval(T, arg, x, y, z, a, b, c);
     return switch (t.node.head) {
@@ -525,7 +532,7 @@ test "what counts as a boolean is 0 or 1 for every pair of bytes" {
     }
 }
 
-test "a wrong right side or guard of a rewrite rule is refused" {
+test "a wrong right side or condition of a rewrite rule is refused" {
     inline for (comptime made(rule_text.lines(file, .wrong))) |bad| {
         errdefer std.debug.print("accepted {s}\n", .{bad.text});
         try std.testing.expect(!holds(bad));

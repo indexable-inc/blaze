@@ -68,38 +68,6 @@ theorem umulh_one (x : BitVec w) (W : Word w) : ((x.setWidth (2 * w) * (1#w).set
 /-- One bit is set. -/
 def IsPow2 (a : BitVec w) : Prop := a ≠ 0#w ∧ a = BitVec.twoPow w a.ctz.toNat
 
-theorem no_bits : ∀ {w} (a : BitVec w), a.cpop.toNat = 0 → a.toNat = 0
-  | 0, a, _ => by simp [BitVec.eq_nil a]
-  | w + 1, a, h => by
-    rw [← BitVec.cons_msb_setWidth a, BitVec.toNat_cpop_cons] at h
-    have low := no_bits (a.setWidth w) (by omega)
-    rw [← BitVec.cons_msb_setWidth a, BitVec.toNat_cons', low]
-    cases m : a.msb <;> simp_all
-
-theorem one_bit : ∀ {w} (a : BitVec w), a.cpop.toNat = 1 → ∃ k, k < w ∧ a.toNat = 2 ^ k
-  | 0, a, h => by simp [BitVec.eq_nil a] at h
-  | w + 1, a, h => by
-    rw [← BitVec.cons_msb_setWidth a, BitVec.toNat_cpop_cons] at h
-    rw [← BitVec.cons_msb_setWidth a, BitVec.toNat_cons']
-    cases m : a.msb
-    · obtain ⟨k, lt, e⟩ := one_bit (a.setWidth w) (by simpa [m] using h)
-      exact ⟨k, by omega, by simp [e]⟩
-    · have low := no_bits (a.setWidth w) (by simpa [m] using h)
-      exact ⟨w, by omega, by simp [low, Nat.shiftLeft_eq]⟩
-
-theorem pow2_of_cpop {a : BitVec w} (h : a.cpop.toNat = 1) : IsPow2 a := by
-  obtain ⟨k, lt, e⟩ := one_bit a h
-  have a_eq : a = BitVec.twoPow w k := BitVec.eq_of_toNat_eq (by rw [e, BitVec.toNat_twoPow_of_lt lt])
-  have ne : a ≠ 0#w := by
-    intro z; have := Nat.two_pow_pos k; simp [z] at e; omega
-  have bit := BitVec.getLsbD_true_ctz_of_ne_zero ne
-  have : a.ctz.toNat = k := by
-    generalize a.ctz.toNat = c at bit
-    rw [a_eq, BitVec.getLsbD_twoPow] at bit
-    simp at bit
-    exact bit.2.symm
-  exact ⟨ne, by rw [this]; exact a_eq⟩
-
 theorem ctz_lt {a : BitVec w} (h : IsPow2 a) : a.ctz.toNat < w := by
   apply Decidable.byContradiction
   intro no
@@ -126,6 +94,31 @@ theorem mod_pow2 (x : BitVec w) {a : BitVec w} (h : IsPow2 a) : x % a = x &&& (a
     simp [Nat.mod_eq_of_lt (Nat.one_lt_two_pow (by omega : w ≠ 0))]
   apply BitVec.eq_of_toNat_eq
   rw [BitVec.toNat_umod, BitVec.toNat_and, BitVec.toNat_sub_of_le one, small, toNat_pow2 h, Nat.and_two_pow_sub_one_eq_mod]
+
+/-- How a condition says it. -/
+theorem pow2_said (a : BitVec w) : (¬ a = 0#w ∧ a &&& a - 1#w = 0#w) = IsPow2 a := by
+  have pos (h : ¬ a = 0#w) : a.toNat ≠ 0 := fun z => h (BitVec.eq_of_toNat_eq (by simp [z]))
+  apply propext
+  constructor
+  · intro ⟨ne, h⟩
+    have two : 1 < 2 ^ w := by have := a.isLt; have := pos ne; exact Nat.one_lt_two_pow (by rintro rfl; omega)
+    have less : (a - 1#w).toNat = a.toNat - 1 := by
+      rw [BitVec.toNat_sub_of_le (by simp [BitVec.le_def, Nat.mod_eq_of_lt two]; have := pos ne; omega)]
+      simp [Nat.mod_eq_of_lt two]
+    have h := congrArg BitVec.toNat h
+    rw [BitVec.toNat_and, less, BitVec.toNat_ofNat, Nat.zero_mod] at h
+    obtain ⟨k, e⟩ := (Nat.and_sub_one_eq_zero_iff_isPowerOfTwo (pos ne)).1 h
+    have lt : k < w := (Nat.pow_lt_pow_iff_right (by decide : 1 < 2)).1 (e ▸ a.isLt)
+    have a_eq : a = BitVec.twoPow w k := BitVec.eq_of_toNat_eq (by rw [e, BitVec.toNat_twoPow_of_lt lt])
+    have bit := BitVec.getLsbD_true_ctz_of_ne_zero ne
+    have : a.ctz.toNat = k := by
+      generalize a.ctz.toNat = c at bit
+      rw [a_eq, BitVec.getLsbD_twoPow] at bit
+      simp at bit
+      exact bit.2.symm
+    exact ⟨ne, by rw [this]; exact a_eq⟩
+  · intro h
+    exact ⟨h.1, by rw [← mod_pow2 a h]; exact BitVec.eq_of_toNat_eq (by simp)⟩
 
 /-! ### Signs -/
 
@@ -182,6 +175,7 @@ theorem one_ne (W : Word w) : 1#w ≠ 0#w := by
 
 theorem and_lt (x : BitVec w) {a b : BitVec w} (h : a.toNat < b.toNat) : x &&& a < b := by
   rw [BitVec.lt_def, BitVec.toNat_and]; exact Nat.lt_of_le_of_lt Nat.and_le_right h
+theorem and_lt_word (x : BitVec w) {a b : BitVec w} (h : a < b) : x &&& a < b := and_lt x h
 theorem and_le (x : BitVec w) {a b : BitVec w} (h : a.toNat ≤ b.toNat) : x &&& a ≤ b := by
   rw [BitVec.le_def, BitVec.toNat_and]; exact Nat.le_trans Nat.and_le_right h
 
@@ -509,64 +503,85 @@ theorem beyond {a b : BitVec w} (x : BitVec w) (h : b.toNat ≤ a.toNat) : (a - 
   have := this.to_iff
   omega
 
-/-! ### Guards -/
+/-! ### Conditions, on the numbers that the words stand for -/
 
-/-- The guards on the numbers that the words stand for. -/
-def Guard.says (e : Env w) : Guard → Prop
-  | .always => True
-  | .«pow2(A)» => IsPow2 e.A
-  | .«A+1<W» => e.A.toNat + 1 < w
-  | .«A+B<W» => e.A.toNat + e.B.toNat < w
-  | .«A,B<W<=A+B» => e.A.toNat < w ∧ e.B.toNat < w ∧ w ≤ e.A.toNat + e.B.toNat
-  | .«A+B=W» => e.A.toNat < w ∧ e.B.toNat < w ∧ e.A.toNat + e.B.toNat = w
-  | .«A=W-1» => e.A.toNat = w - 1
-  | .«A<W» => e.A.toNat < w
-  | .«A<=B<W» => e.A.toNat ≤ e.B.toNat ∧ e.B.toNat < w
-  | .«A<B» => e.A.toNat < e.B.toNat
-  | .«A<=B» => e.A.toNat ≤ e.B.toNat
-  | .«B<=A» => e.B.toNat ≤ e.A.toNat
-  | .«A!=0» => e.A ≠ 0#w
-  | .«A*B+C<2^(W/2)» => e.A.toNat * e.B.toNat + e.C.toNat < 2 ^ (w / 2)
-  | .«A+C<2^(W/2)» => e.A.toNat + e.C.toNat < 2 ^ (w / 2)
-  | .«A%W=0» => e.A.toNat % w = 0
-  | .«A%W!=0» => ¬ e.A.toNat % w = 0
-  | .«A&B=A» => e.A &&& e.B = e.A
-  | .«B<W,A>>B=ones>>B» => e.B.toNat < w ∧ (~~~e.A) >>> e.B.toNat = 0#w
-  | .«B<W,A<<B=ones<<B» => e.B.toNat < w ∧ (~~~e.A) <<< e.B.toNat = 0#w
-  | .«A<W,B<=ones>>A» => e.A.toNat < w ∧ e.B ≤ BitVec.allOnes w >>> e.A.toNat
-  | .nonzero t => (t.eval e).getD 0#w ≠ 0#w
+theorem toNat_width_sub_one (W : Word w) : (BitVec.ofNat w w - 1#w).toNat = w - 1 := by
+  have := W.least; have fits := @width_fits w
+  rw [BitVec.toNat_sub_of_le (by simp [BitVec.le_def, Nat.mod_eq_of_lt fits, Nat.mod_eq_of_lt (by omega : 1 < 2 ^ w)]; omega)]
+  simp [Nat.mod_eq_of_lt fits, Nat.mod_eq_of_lt (by omega : 1 < 2 ^ w)]
 
-theorem wide_fits {n : Nat} (h : n < 2 ^ (2 * w)) (z : BitVec.ofNat (2 * w) n >>> (w / 2) = 0#(2 * w)) :
-    n < 2 ^ (w / 2) := by
-  have z := congrArg BitVec.toNat z
-  simp [Nat.mod_eq_of_lt h, Nat.shiftRight_eq_div_pow] at z
-  exact z
+theorem next_said (W : Word w) (a : BitVec w) : (a < BitVec.ofNat w w - 1#w) = (a.toNat + 1 < w) := by
+  rw [BitVec.lt_def, toNat_width_sub_one W]; apply propext; omega
 
-/-- What the compiler tests says that about the numbers. -/
-theorem Guard.says_of_holds (W : Word w) {e : Env w} {g : Guard} (h : g.holds e) : g.says e := by
+theorem last_said (W : Word w) (a : BitVec w) : (a = BitVec.ofNat w w - 1#w) = (a.toNat = w - 1) := by
+  rw [← BitVec.toNat_inj, toNat_width_sub_one W]
+
+theorem sum_said (W : Word w) (a b : BitVec w) :
+    (a.toNat < w ∧ b < BitVec.ofNat w w - a) = (a.toNat + b.toNat < w) := by
+  have := W.least; have fits := @width_fits w
+  apply propext
+  constructor
+  · intro ⟨h, g⟩
+    rw [BitVec.lt_def, BitVec.toNat_sub_of_le (by simp [BitVec.le_def, Nat.mod_eq_of_lt fits]; omega)] at g
+    simp [Nat.mod_eq_of_lt fits] at g; omega
+  · intro h
+    refine ⟨by omega, ?_⟩
+    rw [BitVec.lt_def, BitVec.toNat_sub_of_le (by simp [BitVec.le_def, Nat.mod_eq_of_lt fits]; omega)]
+    simp [Nat.mod_eq_of_lt fits]; omega
+
+theorem sum_fits_word (W : Word w) {a b : BitVec w} (h : a.toNat < w ∧ b.toNat < w) : (a + b).toNat = a.toNat + b.toNat := by
+  obtain ⟨k, rfl⟩ : ∃ k, w = k + 4 := ⟨w - 4, by have := W.least; omega⟩
+  have := @width_fits k
+  rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by rw [Nat.pow_add]; omega)]
+
+theorem past_said (W : Word w) (a b : BitVec w) : ((a.toNat < w ∧ b.toNat < w) ∧ BitVec.ofNat w w ≤ a + b) =
+    (a.toNat < w ∧ b.toNat < w ∧ w ≤ a.toNat + b.toNat) := by
+  refine propext (Iff.trans (and_congr_right fun h => ?_) and_assoc)
+  rw [width_le, sum_fits_word W h]
+
+theorem whole_said (W : Word w) (a b : BitVec w) : ((a.toNat < w ∧ b.toNat < w) ∧ a + b = BitVec.ofNat w w) =
+    (a.toNat < w ∧ b.toNat < w ∧ a.toNat + b.toNat = w) := by
+  refine propext (Iff.trans (and_congr_right fun h => ?_) and_assoc)
+  rw [← BitVec.toNat_inj, sum_fits_word W h, BitVec.toNat_ofNat, Nat.mod_eq_of_lt width_fits]
+
+/-- The greatest number of half a word, less a number that fits there. -/
+theorem half_said (W : Word w) (a : BitVec w) {c : BitVec w} (h : c.toNat < 2 ^ (w / 2)) :
+    (a ≤ BitVec.allOnes w >>> ((BitVec.ofNat w w >>> ((1#w).toNat % w)).toNat % w) - c) = (a.toNat + c.toNat < 2 ^ (w / 2)) := by
   have least := W.least
-  have fits : 2 * w < 2 ^ w := by
-    obtain ⟨k, rfl⟩ : ∃ k, w = k + 4 := ⟨w - 4, by omega⟩
-    have := @width_fits k; rw [Nat.pow_add]; omega
-  have double : 2 ^ (2 * w) = 2 ^ w * 2 ^ w := by rw [← Nat.pow_add]; congr 1; omega
-  have a := e.A.isLt; have b := e.B.isLt; have c := e.C.isLt
-  cases g <;> simp only [Guard.holds, Guard.says, BitVec.lt_def, BitVec.le_def, BitVec.toNat_add] at h ⊢
-  case «pow2(A)» => exact pow2_of_cpop h
-  case «A+1<W» => omega
-  case «A+B<W» => rw [Nat.mod_eq_of_lt (by omega)] at h; exact h.2.2
-  case «A,B<W<=A+B» => rw [Nat.mod_eq_of_lt (by omega)] at h; exact h
-  case «A+B=W» => rw [Nat.mod_eq_of_lt (by omega)] at h; exact h
-  case «A*B+C<2^(W/2)» =>
-    refine wide_fits ?_ (by rw [← h]; congr 1; apply BitVec.eq_of_toNat_eq; simp [Nat.add_mod, Nat.mul_mod])
-    obtain ⟨m, hm⟩ : ∃ m, 2 ^ w = m + 1 := ⟨2 ^ w - 1, by omega⟩
-    have product := Nat.mul_le_mul (show e.A.toNat ≤ m by omega) (show e.B.toNat ≤ m by omega)
-    rw [double, hm, Nat.add_mul, Nat.mul_add]
-    omega
-  case «A+C<2^(W/2)» =>
-    refine wide_fits ?_ (by rw [← h]; congr 1; apply BitVec.eq_of_toNat_eq; simp [Nat.add_mod])
-    have : 2 ^ w * 2 ≤ 2 ^ w * 2 ^ w := Nat.mul_le_mul_left _ (by omega)
-    omega
-  all_goals exact h
+  have one : (1#w).toNat = 1 := by simp [Nat.mod_eq_of_lt (Nat.one_lt_two_pow (by omega : w ≠ 0))]
+  have half : (BitVec.ofNat w w >>> ((1#w).toNat % w)).toNat % w = w / 2 := by
+    rw [one, Nat.mod_eq_of_lt (by omega : 1 < w), BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, Nat.mod_eq_of_lt width_fits,
+      Nat.shiftRight_eq_div_pow, Nat.pow_one, Nat.mod_eq_of_lt (by omega)]
+  have even : w - w / 2 = w / 2 := by
+    obtain ⟨k, e⟩ := W.pow
+    cases k with
+    | zero => omega
+    | succ k => rw [Nat.pow_succ] at e; omega
+  have most : (BitVec.allOnes w >>> (w / 2)).toNat = 2 ^ (w / 2) - 1 := by rw [ones_bits, even]
+  rw [half, BitVec.le_def, BitVec.toNat_sub_of_le (by rw [BitVec.le_def, most]; omega), most]
+  apply propext; omega
+
+theorem product_said (n c m k : Nat) : (n < k ∧ n % k + c < m) = (n < k ∧ n + c < m) :=
+  propext (and_congr_right fun h => by rw [Nat.mod_eq_of_lt h])
+
+/-- A keeps all bits that a shift by n does not drop. -/
+theorem high_kept (a : BitVec w) (n : Nat) :
+    (n < w ∧ a >>> (n % w) = BitVec.allOnes w >>> (n % w)) = (n < w ∧ (~~~a) >>> n = 0#w) := by
+  apply propext
+  refine and_congr_right fun h => ?_
+  rw [Nat.mod_eq_of_lt h]
+  constructor <;> intro g <;> ext i hi <;> have g := congrArg (·.getLsbD i) g <;> simp at g ⊢ <;> grind
+
+theorem low_kept (a : BitVec w) (n : Nat) :
+    (n < w ∧ a <<< (n % w) = BitVec.allOnes w <<< (n % w)) = (n < w ∧ (~~~a) <<< n = 0#w) := by
+  apply propext
+  refine and_congr_right fun h => ?_
+  rw [Nat.mod_eq_of_lt h]
+  constructor <;> intro g <;> ext i hi <;> have g := congrArg (·.getLsbD i) g <;> simp at g ⊢ <;> grind
+
+theorem below_said (b : BitVec w) (n : Nat) :
+    (n < w ∧ b ≤ BitVec.allOnes w >>> (n % w)) = (n < w ∧ b ≤ BitVec.allOnes w >>> n) :=
+  propext (and_congr_right fun h => by rw [Nat.mod_eq_of_lt h])
 
 /-! ### The tactic -/
 
@@ -577,11 +592,12 @@ macro "rule" : tactic => `(tactic| (
   obtain ⟨x, y, z, A, B, C⟩ := e
   have least := W.least; have most := W.most; have fits := @width_fits w; have two : 1 < w := by omega
   have one := one_ne W; have ones := ones_ne W; have top := ones_msb W
-  have g := Guard.says_of_holds W g
-  simp only [Guard.says] at g
+  simp only [Rule.applies] at g
   try simp only [Term.eval, Leaf.eval, Op.eval, flag, shl_count, lsr_count, asr_count, bind, pure, Option.bind_some, Option.getD_some, ne_eq,
     flag_and, flag_holds W, Decidable.not_not] at g
-  -- The counts of the guard are below the width.
+  try simp only [lt_width] at g
+  try simp only [pow2_said, next_said W, last_said W, sum_said W, past_said W, whole_said W, high_kept, low_kept, below_said] at g
+  -- The counts of the condition are below the width.
   try have a_lt : A.toNat < w := by omega
   try have b_lt : B.toNat < w := by omega
   simp only [Term.eval, Leaf.eval, Op.eval, field, flag, lane, Turns, shl_count, lsr_count, asr_count, BitVec.shiftLeft_eq',
@@ -591,6 +607,9 @@ macro "rule" : tactic => `(tactic| (
   -- What the left side needs to have a value, such as a divisor that is not 0.
   try simp only [and_assoc, exists_and_left, exists_eq_left'] at h
   try obtain ⟨needs, h⟩ := h
+  -- A sum that has to fit in a field, once the left side has said that C does.
+  try simp only [umulh_eq_zero, half_said W _ needs] at g
+  try simp only [umulh_eq_zero, half_said W _ h.1, BitVec.toNat_mul, product_said] at g
   -- `f` is 0 or 1, and `m` is 0 or all ones.
   try rcases needs with rfl | rfl
   -- A question about both ends of a range.
@@ -601,7 +620,7 @@ macro "rule" : tactic => `(tactic| (
     div_zero, umulh_eq_zero, le_ones_div, ones_div_lt, lsr_lt, lsr_zero _ W, asr_lt,
     lsr_and_shl, asr_shl_and, shl_asr_shl, shl_asr, neg_one, zero_sub_one, and_and_not, lsr_keeps, shl_keeps, shl_clears,
     or_and_apart, xor_and_apart, and_or_whole,
-    self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_le, not_lt_and,
+    self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_lt_word, and_le, not_lt_and,
     low8_mask, low16_mask, low32_mask,
     half_fits, field_cut, BitVec.add_assoc, or_and_right, and_assoc]
   all_goals try grind))
