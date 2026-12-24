@@ -319,7 +319,10 @@ const Emitter = struct {
                 const known = if (e.flags) |s| s.value == c else false;
                 // With more readers than this one the comparison has to leave its flags.
                 const extrema = e.cpu.cssc and e.allocation.use_count[c] == 1;
-                const cond = try arithmetic.select(e.allocator, e.code, e.func, e.mode, extrema, locs, i, if (asked == .value and known) e.asksFlags() else asked, user != NONE and ops[user] == .store8 and rhss[user] == i);
+                const folded: ?u32 = if (e.mode != .native) null else for ([_]u32{ rhss[i], auxs[i] }) |v| {
+                    if (e.machine.get(v).op == .folded) break v;
+                } else null;
+                const cond = try arithmetic.select(e.allocator, e.code, e.func, e.mode, extrema, locs, i, if (asked == .value and known) e.asksFlags() else asked, folded, user != NONE and ops[user] == .store8 and rhss[user] == i);
                 if (cond) |s| e.says(i, c, s) else e.flags = null;
             },
             .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return e.emitMemory(i, blk_end),

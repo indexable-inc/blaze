@@ -299,6 +299,11 @@ pub inline fn csel(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
     return 0x9A80_0000 | (@as(u32, rm) << 16) | (@as(u32, @backingInt(cond)) << 12) | (@as(u32, rn) << 5) | rd;
 }
 
+/// `cond ? rn : rm + 1`.
+pub inline fn csinc(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
+    return csel(rd, rn, rm, cond) | 0x400;
+}
+
 /// `cond ? rn : ~rm`.
 pub inline fn csinv(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
     return csel(rd, rn, rm, cond) | 0x4000_0000;
@@ -704,6 +709,7 @@ test "aarch64 multiply and conditional negate instruction words" {
     try expectEqual(@as(u32, 0x9B43_7C41), smulhReg(1, 2, 3));
     try expectEqual(@as(u32, 0x9BC3_7C41), umulhReg(1, 2, 3));
     try expectEqual(@as(u32, 0xDA83_B441), csneg(1, 2, 3, .lt));
+    try expectEqual(@as(u32, 0x9A83_B441), csinc(1, 2, 3, .lt));
     try expectEqual(@as(u32, 0xDA9F_3041), csinv(1, 2, 31, .cc));
 }
 

@@ -287,3 +287,54 @@ test "shared comparisons: selects ask the carry of a sum and the borrow of a dif
         for (sides) |l| for (sides) |r| try same(&m, run, @intCast(k), .{ l[0], l[1], r[0], r[1] });
     }
 }
+
+test "shared comparisons: a select computes one of its values, whichever that is and wherever the condition comes from" {
+    const Form = enum { more, more_swapped, less_ones, negated, inverse, inverse_swapped, from_ones };
+    const From = enum { compared, joined, kept, value };
+    var m: ssa.Module = .{};
+    defer m.deinit(t.allocator);
+    for (compares) |op| for (std.enums.values(Form)) |form| for (std.enums.values(From)) |from| for ([_]bool{ false, true }) |first| {
+        var b = try start();
+        defer b.deinit();
+        const p = [4]u32{ try b.param(0), try b.param(1), try b.param(2), try b.param(3) };
+        const c = switch (from) {
+            .joined => try b.bitOr(try b.cmp(op, p[0], p[1]), try b.cmp(.cmp_ult, p[1], p[3])),
+            else => try b.cmp(op, p[0], p[1]),
+        };
+        // The truth value in a register: two others read it.
+        if (from == .value) try b.store64(try b.stackAlloc(8, 8), try b.reinterpret(c, .u64), 0);
+        const other = if (from == .kept) try b.select(.u64, c, p[1], p[3]) else p[3];
+        const ones = try b.constU64(max);
+        const x = switch (form) {
+            .more => try b.add(p[2], try b.constU64(1)),
+            .more_swapped => try b.add(try b.constU64(1), p[2]),
+            .less_ones => try b.sub(p[2], ones),
+            .negated => try b.sub(try b.constU64(0), p[2]),
+            .inverse => try b.bitXor(p[2], ones),
+            .inverse_swapped => try b.bitXor(ones, p[2]),
+            .from_ones => try b.sub(ones, p[2]),
+        };
+        // What it is made from is still needed behind it.
+        try b.ret(try b.bitXor(if (first) try b.select(.u64, c, x, other) else try b.select(.u64, c, other, x), try b.lsr(p[2], try b.constU64(1))));
+        try add(&m, &b);
+    };
+    var image = try aarch64.compileModule(t.allocator, &m, .native, .native());
+    defer image.deinit(t.allocator);
+    for (0..m.functions.items.len) |k| {
+        const from = image.fn_byte_offsets.items[k] / 4;
+        const to = if (k + 1 < m.functions.items.len) image.fn_byte_offsets.items[k + 1] / 4 else image.code_words;
+        var n: usize = 0;
+        for (image.words.items[from..to]) |w| {
+            // Any of the three, but no truth value, which reads the zero register twice.
+            n += @intFromBool(w & 0x3FE0_0800 == 0x1A80_0000 and w & 0x4000_0400 != 0 and w & 0x001F_03E0 != 0x001F_03E0);
+        }
+        try t.expectEqual(1, n);
+    }
+    if (!jit.arm_host) return error.SkipZigTest;
+    var arena = try jit.JitArena.load(t.allocator, &image);
+    defer arena.deinit();
+    for (0..m.functions.items.len) |k| {
+        const run = try arena.getFn(Fn, @intCast(k));
+        for (sides) |l| for ([_][2]u64{ .{ 5, 9 }, .{ max, 0 }, .{ top, max }, .{ 0, 7 } }) |r| try same(&m, run, @intCast(k), .{ l[0], l[1], r[0], r[1] });
+    }
+}
