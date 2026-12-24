@@ -31,6 +31,10 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
         self.print_run(run, crate::page::Text::Ascii);
     }
 
+    fn print_utf8(&mut self, bytes: &[u8]) -> usize {
+        self.append_text(bytes)
+    }
+
     fn print_chars(&mut self, run: &[char]) {
         self.print_decoded(run);
     }

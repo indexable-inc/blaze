@@ -374,6 +374,21 @@ impl<'a> Page<'a> {
     }
 }
 
+/// Both cells of a wide glyph share attributes, including protection and semantic content.
+fn write_glyph(cells: &mut [Cell], x: usize, like: Cell, cp: u32, wide: bool) {
+    let mut first = like;
+    first.set_codepoint(cp);
+    if wide {
+        let Some(second) = cells.get_mut(x.saturating_add(1)) else { return };
+        first.set_wide(Wide::Wide);
+        *second = like;
+        second.set_wide(Wide::SpacerTail);
+    }
+    if let Some(slot) = cells.get_mut(x) {
+        *slot = first;
+    }
+}
+
 /// Tells `gone` of the references that `cells` hold: a cell, and how many in a row hold the same. One that has an
 /// out-of-line entry is told alone.
 fn tell_held(cells: &[Cell], mut gone: impl FnMut(Cell, u32)) {
@@ -647,21 +662,39 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
                 }
             }
             Text::Glyph(cp, wide) => {
-                if let Some((first, rest)) = cells.split_first_mut() {
-                    *first = like;
-                    first.set_codepoint(cp);
-                    if wide && let Some(second) = rest.first_mut() {
-                        first.set_wide(Wide::Wide);
-                        *second = like;
-                        second.set_wide(Wide::SpacerTail);
-                    }
-                    if cp == 0x10EEEE { row.kitty_placeholder = true; }
-                }
+                write_glyph(cells, 0, like, cp, wide);
+                if cp == 0x10EEEE { row.kitty_placeholder = true; }
             }
         }
         row.used = row.used.max(columns(end));
         row.dirty = true;
         true
+    }
+
+    /// Append glyphs to the known blank suffix, stopping before a partial wide pair.
+    /// No existing cell or reference can be displaced past the row's high water mark.
+    pub(crate) fn append_plain(
+        &mut self, r: usize, x: usize, limit: usize, like: Cell,
+        mut next: impl FnMut(usize) -> Option<(u32, bool)>,
+    ) -> usize {
+        let (row, cells) = self.parts_mut(r);
+        if x < row.written(cells.len()) {
+            return 0;
+        }
+        let Some(slots) = cells.get_mut(x..limit) else { return 0 };
+        let mut n = 0;
+        while n < slots.len() {
+            let room = slots.len() - n;
+            let Some((cp, wide)) = next(room) else { break };
+            if wide && room < 2 { break; }
+            write_glyph(slots, n, like, cp, wide);
+            n += if wide { 2 } else { 1 };
+        }
+        if n != 0 {
+            row.used = columns(x + n);
+            row.dirty = true;
+        }
+        n
     }
 
     /// Copies `from` over the first cells of row `r`. The caller has seen to what those held.
