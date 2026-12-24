@@ -98,3 +98,42 @@ fn wrong_scripts() {
         assert!(Script::new(script, How { dialect: .Extended, .. }).is_err(), "{script}");
     }
 }
+
+/// A block edit must agree with ordinary execution even where the final
+/// line is empty after substitution or several matches share one line.
+#[test]
+fn block_edits_preserve_line_boundaries() {
+    let text = "aa\nx\nx\nabcaaa\n\nzaaa\nαα\na";
+    for script in [
+        "/a/p", "/a/!p", "/a/d", "/a/!d", "/a/P", "/a/D", "/a+/d", "/^$/p", "/$/d",
+        "s/a//g", "s/aa/z/g", "s/a/b/", "s/α/λλ/g", "s/a/\\n/g", "s/aa/aa/g",
+        "s/aa/&x/g", "s/x/y/gp", "s/a/x/2g", "s/a//g;p",
+    ] {
+        for quiet in [false, true] {
+            let expected = edited(&format!("s/$//;{script}"), text, "reference", &Options { quiet, now: true, .. });
+            let got = edited(script, text, "blocks", &Options { quiet, .. });
+            assert_eq!(got, expected, "{script}");
+        }
+    }
+}
+
+#[test]
+fn edited_files_keep_their_unterminated_lines() {
+    let first = file("unterminated", "a");
+    let second = file("binary", "");
+    std::fs::write(&second, b"\xffa\na").unwrap();
+    for (script, expected) in [
+        ("s/a//g", b"\n\xff\n".as_slice()),
+        ("s/a/\\n/g", b"\n\n\xff\n\n\n".as_slice()),
+        ("s/a/xyz/g", b"xyz\n\xffxyz\nxyz".as_slice()),
+    ] {
+        let script = Script::new(script, How { dialect: .Extended, .. }).unwrap();
+        let names = vec![first.to_str().unwrap().to_owned(), second.to_str().unwrap().to_owned()];
+        let all = Arc::new(Mutex::new(Vec::new()));
+        let done = run(&script, move names, &Options { .. }, Box::new(Shared { all: all.clone() })).unwrap();
+        assert!(done.faults.is_empty());
+        assert_eq!(all.lock().unwrap().as_slice(), expected);
+    }
+    std::fs::remove_file(&first).unwrap();
+    std::fs::remove_file(&second).unwrap();
+}

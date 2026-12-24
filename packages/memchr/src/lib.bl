@@ -120,7 +120,7 @@ fn find_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// How often a byte is met in text and code, roughly.
-fn commonness(byte: u8) -> u8 {
+const fn commonness(byte: u8) -> u8 {
     match byte {
         b' ' | b'e' | b't' => 6,
         b'a' | b'i' | b'n' | b'o' | b'r' | b's' | 0 => 5,
@@ -130,6 +130,18 @@ fn commonness(byte: u8) -> u8 {
         _ => 1,
     }
 }
+
+// Each search returns at its first match. Classify bytes once so repeated
+// searches can load the ranks of both ends in constant time.
+const RANK: [u8; 256] = {
+    let mut ranks = [0; 256];
+    let mut i = 0;
+    while i < ranks.len() {
+        ranks[i] = commonness(i as u8);
+        i += 1;
+    }
+    ranks
+};
 
 /// The [`commonness`] up to which most blocks of 64 bytes do not have a byte.
 const RARE: u8 = 2;
@@ -149,9 +161,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let second = needle.get(1);
     // Of a byte that is in few blocks it is worth asking for it alone. For others the answer cannot be foreseen,
     // and a wrong guess costs more than to look for both.
-    let swapped = commonness(last_byte) < commonness(first);
+    let swapped = RANK[last_byte as usize] < RANK[first as usize];
     let (ones, others, one, other) = if swapped { (lasts, firsts, last_byte, first) } else { (firsts, lasts, first, last_byte) };
-    let rare = commonness(one) <= RARE;
+    let rare = RANK[one as usize] <= RARE;
 
     // For a needle longer than a chunk the comparisons that fail are bounded, too.
     let mut most_failed = if needle.len() > simd::ByteChunk::WIDTH { simd::ByteChunk::WIDTH } else { usize::MAX };

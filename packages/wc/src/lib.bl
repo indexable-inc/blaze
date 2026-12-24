@@ -113,7 +113,7 @@ impl Counter {
         }
         if self.encoding == .Bytes {
             self.counts.chars += bytes.len() as u64;
-            self.words(bytes, |text| text.iter().position(|&b| b == 0xA0).map(|at| (at, 1)));
+            self.words(bytes, |_| None);
             self.columns(bytes.iter().map(|&b| b as char).filter(char::is_ascii));
         } else if memchr::simd::is_all_ascii(bytes) {
             self.counts.chars += bytes.len() as u64;
@@ -141,9 +141,12 @@ impl Counter {
             self.after_space = true;
             rest = &rest[at + len..];
         }
-        self.counts.words += memchr::simd::count_ascii_words(rest, self.after_space) as u64;
+        // In the byte locale a non-breaking space is one byte. In UTF-8 that
+        // byte can also continue ordinary letters, so only wide_space splits it.
+        let separator = if self.encoding == .Bytes { 0xA0 } else { b' ' };
+        self.counts.words += memchr::simd::count_byte_words(rest, self.after_space, separator) as u64;
         if let Some(last) = rest.last() {
-            self.after_space = matches!(last, b' ' | b'\t'..=b'\r');
+            self.after_space = *last == separator || matches!(last, b' ' | b'\t'..=b'\r');
         }
     }
 
