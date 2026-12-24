@@ -12,6 +12,7 @@ set -e -o pipefail
 (cd compiler && zig build)
 export PATH="$PWD/compiler/zig-out/bin:$PATH"
 blaze repl < packages/page-directory/index.repl | sed -n '/^packages\//p' | diff -u packages/page-directory/src/index.txt -
+blaze eval - < packages/page-directory/links.repl
 blaze eval - < packages/page-lessons/census.repl | sed -n 's/^row //p' | diff -u packages/page-lessons/src/snapshot.csv -
 out=packages/page-web/dist
 mkdir -p "$out"
