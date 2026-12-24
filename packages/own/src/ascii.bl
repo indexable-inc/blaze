@@ -2,8 +2,8 @@
 //! check of the bytes.
 //!
 //! The invariant: every byte of `bytes[..len]` is below 0x80. It holds whatever a writer is
-//! given: [`Ascii::byte`] refuses any other byte, [`Ascii::digits`] makes its bytes itself and
-//! [`Ascii::lanes`] clears bit 7 of each. ASCII is UTF-8, so a package that writes digits needs
+//! given: [`Ascii::byte`] refuses any other byte, [`Ascii::digits`] makes its bytes itself, and
+//! [`Ascii::lanes`] and [`Ascii::word`] clear bit 7 of each. ASCII is UTF-8, so a package that writes digits needs
 //! neither `unsafe` nor a second look at them.
 
 use core::simd::Simd;
@@ -77,13 +77,27 @@ impl<'b> Ascii<'b> {
         self.len = end;
     }
 
+    /// As [`Ascii::lanes`], for eight bytes made in one word.
+    ///
+    /// # Panics
+    ///
+    /// When fewer than eight bytes are free: a fault of the writer that sized the buffer.
+    #[inline]
+    pub fn word(&mut self, word: [u8; 8]) {
+        let ascii = (u64::from_le_bytes(word) & 0x7f7f_7f7f_7f7f_7f7f).to_le_bytes();
+        debug_assert!(ascii == word, "blaze_own::Ascii: {word:02x?} is not ASCII");
+        let end = self.len + 8;
+        self.bytes[self.len..end].copy_from_slice(&ascii);
+        self.len = end;
+    }
+
     /// The text, for as long as the buffer was lent.
     #[inline]
     #[must_use]
     pub fn finish(self) -> &'b str {
         let Ascii { bytes, len } = self;
         let text: &'b [u8] = &bytes[..len];
-        // SAFETY: `byte`, `digits` and `lanes` are the only writers of `bytes[..len]` and store only bytes
+        // SAFETY: `byte`, `digits`, `lanes` and `word` are the only writers of `bytes[..len]` and store only bytes
         // below 0x80 (the module's invariant). They have the buffer to themselves until now.
         unsafe { core::str::from_utf8_unchecked(text) }
     }
@@ -141,6 +155,14 @@ mod tests {
                 assert_eq!(text.finish().as_bytes(), [b'-', b'0', byte]);
             });
             assert_eq!(kept, byte < 0x80, "{byte:#04x}");
+            let mut buffer = [0xff; 9];
+            let kept = !panics(|| {
+                let mut text = Ascii::new(&mut buffer);
+                text.word([b'0', b'1', b'2', byte, b'4', b'5', b'6', b'7']);
+                assert_eq!(text.finish().as_bytes(), [b'0', b'1', b'2', byte, b'4', b'5', b'6', b'7']);
+            });
+            assert_eq!(kept, byte < 0x80, "{byte:#04x}");
+            assert_eq!(buffer[8], 0xff);
             // Without the check of a test build the lane would hold this.
             assert!((byte & 0x7f).is_ascii());
         }
@@ -151,6 +173,7 @@ mod tests {
         assert_eq!(Ascii::new(&mut []).finish(), "");
         assert!(panics(|| Ascii::new(&mut []).byte(b'a')));
         assert!(panics(|| Ascii::new(&mut [0; 3]).lanes(Simd::from_array(*b"abcd"))));
+        assert!(panics(|| Ascii::new(&mut [0; 7]).word(*b"01234567")));
         assert!(panics(|| Ascii::new(&mut [0; 3]).digits(7, 4)));
     }
 }

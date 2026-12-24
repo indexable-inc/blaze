@@ -72,8 +72,9 @@ The third needs no pass to know it. A pass that does not know the mark sees a ch
 the same goes away as the second of two equal checks. When inlining has ended, `cfg.trust` takes the branch out, so the
 statement costs nothing. A build that looks for undefined behavior tests it instead.
 
-Only what is proved goes this way. A condition that was tried on samples keeps its check, and so does `assert_unchecked`,
-which is a claim of its author.
+Only what is proved goes this way. A condition that was tried on samples keeps its check. `assert_unchecked` is a claim of
+its author: the optimizer learns nothing from it, so nothing tests it either, except in a build that looks for undefined
+behavior.
 
 The front end proves without a word from the author:
 

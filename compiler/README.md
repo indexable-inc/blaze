@@ -30,6 +30,11 @@ Tests must be independent. Bound loops by input size or charge fuel for each ste
 cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
 deadlock needs external cancellation. An interrupted run has no test verdict.
 
+### What a build checks
+
+`--opt speed` and `--opt size` keep the test that arithmetic fits, for that is what a program means. They leave out
+`debug_assert`. Without `--opt`, and in tests, both are there. `[profile.dev]` can only take checks away.
+
 ### Reuse samples across executables
 
 For a macOS speed build, generate a map with `blaze build --opt speed --profile-map MAP`.

@@ -601,23 +601,15 @@ impl DateTime {
     /// strictly. Every syntax error reports the exact byte offset in `input`.
     pub fn parse_rfc3339(input: &str) -> Result<Self, TimeError> {
         let bytes = input.as_bytes();
-        // A 0 past the end is taken by no field, and `refused` then says that the input ended.
-        let [y0, y1, y2, y3, dash, m0, m1, dash_too, d0, d1, sep, h0, h1, colon, n0, n1, colon_too, s0, s1] = padded::<19>(bytes);
-        let century = two_digits(bytes, 0, y0, y1)?;
-        let year = i32::from(century) * 100 + i32::from(two_digits(bytes, 2, y2, y3)?);
-        exactly(bytes, 4, b'-', dash)?;
-        let month = two_digits(bytes, 5, m0, m1)?;
-        exactly(bytes, 7, b'-', dash_too)?;
-        let day = two_digits(bytes, 8, d0, d1)?;
-        let date = Date::new(year, month, day)?;
+        let (date, sep, [hour, minute, second]) = match at_once(bytes) {
+            Some(([century, year, month, day], sep, clock)) => {
+                (Date::new(i32::from(century) * 100 + i32::from(year), month, day)?, sep, clock)
+            }
+            None => one_by_one(bytes)?,
+        };
         if !matches!(sep, b'T' | b't' | b' ') {
             return Err(refused(bytes, 10, TimeError::ExpectedSeparator { offset: 10, found: sep }));
         }
-        let hour = two_digits(bytes, 11, h0, h1)?;
-        exactly(bytes, 13, b':', colon)?;
-        let minute = two_digits(bytes, 14, n0, n1)?;
-        exactly(bytes, 16, b':', colon_too)?;
-        let second = two_digits(bytes, 17, s0, s1)?;
 
         let mut pos = 19usize;
         let mut nanosecond = 0u32;
@@ -690,6 +682,97 @@ impl fmt::Display for DateTime {
     }
 }
 
+/// Century, year, month and day of `yyyy-mm-dd`, the byte behind them, and hour, minute and second of `hh:mm:ss`. `None` if
+/// any other byte is not as written here or missing: [`one_by_one`] says which.
+#[inline]
+fn at_once(bytes: &[u8]) -> Option<([u8; 4], u8, [u8; 3])> {
+    let [y0, y1, y2, y3, a, m0, m1, b, d0, d1, sep, clock @ ..] = *bytes.first_chunk::<19>()?;
+    let [century, _, year, _, _, month, ..] = CALENDAR.read([y0, y1, y2, y3, a, m0, m1, b])?;
+    let [day, ..] = DAY.read([d0, d1, 0, 0, 0, 0, 0, 0])?;
+    let [hour, _, _, minute, _, _, second, _] = CLOCK.read(clock)?;
+    Some(([century, year, month, day], sep, [hour, minute, second]))
+}
+
+const CALENDAR: Form = Form::of(*b"0000-00-");
+const DAY: Form = Form::of(*b"00\0\0\0\0\0\0");
+const CLOCK: Form = Form::of(*b"00:00:00");
+
+/// Eight bytes of text in which each `00` stands for a number of two digits. All are read or written in one word.
+struct Form {
+    text: u64,
+    /// 1 in the lane of each `0`.
+    digits: u64,
+    /// 1 in the lane where each number begins, which is its place among the numbers.
+    numbers: u64,
+}
+
+impl Form {
+    const fn of(text: [u8; 8]) -> Form {
+        let mut form = Form { text: u64::from_le_bytes(text), digits: 0, numbers: 0 };
+        let (mut rest, mut lane, mut inside): (&[u8], u64, bool) = (&text, 1, false);
+        while let [byte, tail @ ..] = rest {
+            if *byte == b'0' {
+                form.digits |= lane;
+                if !inside {
+                    form.numbers |= lane;
+                }
+                inside = !inside;
+            }
+            lane = lane.wrapping_shl(8);
+            rest = tail;
+        }
+        form
+    }
+
+    /// Each number in its lane. The other lanes mean nothing. `None` if `text` has no digit for a `0`, or another byte
+    /// than the form where the form has no `0`.
+    #[inline]
+    const fn read(&self, text: [u8; 8]) -> Option<[u8; 8]> {
+        const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        // At most 9 for a digit, and 0 for what has to be the same.
+        let found = u64::from_le_bytes(text) ^ self.text;
+        // Bit 7 is set in the lanes that have more. No lane carries.
+        let more = (found & LOW).wrapping_add(LOW.wrapping_sub(self.digits.wrapping_mul(9)));
+        if (more | found) & !LOW != 0 {
+            return None;
+        }
+        Some(found.wrapping_mul(10).wrapping_add(found >> 8).to_le_bytes())
+    }
+
+    /// The text of `numbers`, each below 100 and in its lane, with 0 in the other lanes.
+    #[inline]
+    const fn write(&self, numbers: [u8; 8]) -> [u8; 8] {
+        let numbers = u64::from_le_bytes(numbers);
+        // 103 / 1024 is a tenth, near enough below 100. A product takes 14 bits, and numbers are two lanes apart.
+        let tens = (numbers.wrapping_mul(103) >> 10) & self.numbers.wrapping_mul(15);
+        let ones = numbers.wrapping_sub(tens.wrapping_mul(10));
+        self.text.wrapping_add(tens).wrapping_add(ones << 8).to_le_bytes()
+    }
+}
+
+/// For a time that is wrong somewhere: what [`at_once`] reads, up to the first byte that is not as it has to be.
+#[cold]
+fn one_by_one(bytes: &[u8]) -> Result<(Date, u8, [u8; 3]), TimeError> {
+    // A 0 past the end is taken by no field, and `refused` then says that the input ended.
+    let [y0, y1, y2, y3, dash, m0, m1, dash_too, d0, d1, sep, h0, h1, colon, n0, n1, colon_too, s0, s1] = padded::<19>(bytes);
+    let century = two_digits(bytes, 0, y0, y1)?;
+    let year = i32::from(century) * 100 + i32::from(two_digits(bytes, 2, y2, y3)?);
+    exactly(bytes, 4, b'-', dash)?;
+    let month = two_digits(bytes, 5, m0, m1)?;
+    exactly(bytes, 7, b'-', dash_too)?;
+    let day = two_digits(bytes, 8, d0, d1)?;
+    let date = Date::new(year, month, day)?;
+    if !matches!(sep, b'T' | b't' | b' ') {
+        return Err(refused(bytes, 10, TimeError::ExpectedSeparator { offset: 10, found: sep }));
+    }
+    let hour = two_digits(bytes, 11, h0, h1)?;
+    exactly(bytes, 13, b':', colon)?;
+    let minute = two_digits(bytes, 14, n0, n1)?;
+    exactly(bytes, 16, b':', colon_too)?;
+    let second = two_digits(bytes, 17, s0, s1)?;
+    Ok((date, sep, [hour, minute, second]))
+}
+
 /// The first `N` bytes, with 0 in place of those past the end.
 #[inline]
 fn padded<const N: usize>(bytes: &[u8]) -> [u8; N] {
@@ -746,22 +829,18 @@ impl Text<'_> {
         } else if year > 9_999 {
             self.0.byte(b'+');
         }
-        match u64::from(year) {
-            year @ ..=9_999 => self.0.digits(year, 4),
-            year => self.0.decimal(year),
+        // The last four digits of a longer year go with the month as those of any other.
+        if year > 9_999 {
+            self.0.decimal(u64::from(year / 10_000));
         }
-        self.0.byte(b'-');
-        self.0.digits(u64::from(date.month), 2);
-        self.0.byte(b'-');
+        let [century, ..] = (year % 10_000 / 100).to_le_bytes();
+        let [year, ..] = (year % 100).to_le_bytes();
+        self.0.word(CALENDAR.write([century, 0, year, 0, 0, date.month, 0, 0]));
         self.0.digits(u64::from(date.day), 2);
     }
 
     fn time(&mut self, time: &Time) {
-        self.0.digits(u64::from(time.hour), 2);
-        self.0.byte(b':');
-        self.0.digits(u64::from(time.minute), 2);
-        self.0.byte(b':');
-        self.0.digits(u64::from(time.second), 2);
+        self.0.word(CLOCK.write([time.hour, 0, 0, time.minute, 0, 0, time.second, 0]));
         if time.nanosecond != 0 {
             let (mut part, mut wide) = (time.nanosecond, 9);
             while part % 10 == 0 {
@@ -964,6 +1043,58 @@ mod tests {
                     assert_eq!(Date::from_unix_days(date.to_unix_days()), Some(date));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_form_reads_what_the_scalar_way_reads_and_writes_it_again() {
+        for form in [*b"0000-00-", *b"00:00:00", *b"00\0\0\0\0\0\0"] {
+            let word = Form::of(form);
+            for lane in 0..8 {
+                for byte in 0..=u8::MAX {
+                    let mut text = form.map(|b| if b == b'0' { b'7' } else { b });
+                    text[lane] = byte;
+                    let right = if form[lane] == b'0' { byte.is_ascii_digit() } else { byte == form[lane] };
+                    assert_eq!(word.read(text).is_some(), right, "{text:?}");
+                }
+            }
+            let starts: Vec<usize> = (0..8).filter(|&at| word.numbers.to_le_bytes()[at] == 1).collect();
+            for &at in &starts {
+                for number in 0..100u8 {
+                    let mut numbers = [0; 8];
+                    starts.iter().for_each(|&other| numbers[other] = 99 - number);
+                    numbers[at] = number;
+                    let text = word.write(numbers);
+                    assert_eq!([text[at], text[at + 1]], [b'0' + number / 10, b'0' + number % 10]);
+                    let read = word.read(text).unwrap();
+                    starts.iter().for_each(|&other| assert_eq!(read[other], numbers[other]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_time_with_one_byte_changed_names_that_byte() {
+        let good = b"2026-12-23T19:32:07Z";
+        for at in 0..19 {
+            for byte in 0..0x80u8 {
+                let mut text = *good;
+                text[at] = byte;
+                let Err(error) = DateTime::parse_rfc3339(core::str::from_utf8(&text).unwrap()) else { continue };
+                let offset = match error {
+                    TimeError::ExpectedDigit { offset }
+                    | TimeError::ExpectedByte { offset, .. }
+                    | TimeError::ExpectedSeparator { offset, .. } => offset,
+                    // Digits, and too large a number.
+                    _ if byte.is_ascii_digit() => at,
+                    other => panic!("{text:?}: {other:?}"),
+                };
+                assert_eq!(offset, at, "{text:?}");
+            }
+            assert_eq!(
+                DateTime::parse_rfc3339(core::str::from_utf8(&good[..at]).unwrap()),
+                Err(TimeError::UnexpectedEnd { offset: at })
+            );
         }
     }
 
