@@ -39,6 +39,9 @@ part runs it, even if discovery order changes. Omit `-Dshard` to run both parts 
 `test_runner.zig` reports results in declaration order across parallel workers (`BLAZE_TEST_JOBS`).
 Use `BLAZE_TEST_TIMES=1 zig build test` or `dev ci RUN '^TIME '` to see tests that took
 at least a second, including the time to start a worker. Timings never decide a verdict.
+GitHub Actions skips recording a stack trace for every allocation and free. The allocator
+still checks leaks, canaries and writes after free. To get the allocation history, rerun
+the failing test locally in debug mode with the same seed and edit fuel.
 Tests must be independent. Bound loops by input size or charge fuel for each step. Assert outcomes,
 cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
 deadlock needs external cancellation. An interrupted run has no test verdict.
@@ -267,9 +270,17 @@ compiler, footprints and executable bytes. Blaze still checks which tests must r
 Without a complete graph, `native hits` ending in `kept NAME` means Blaze lowered the
 program and matched the whole module, names, entry and executable before linking.
 
-For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
-the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,
-`RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Otherwise the rerun checks can skip.
+For compiler integration tests on macOS, use the same unpacked library as CI.
+Run this from `compiler` in the checkout under test. Without it a test can skip.
+
+```sh
+digest=$(sed -n 's/^pub const library_digest = "\([a-f0-9]*\)";/\1/p' src/store/pins.zig)
+export BLAZE_STD="$HOME/.blaze/library/$digest/library"
+unset RUST_BACKTRACE RUST_LIB_BACKTRACE RUST_TEST_THREADS
+test -f "$BLAZE_STD/core/src/lib.rs" &&
+  zig build test-suite -j2 -Dfilter='project.world a function'
+```
+
 ### Audit subscript checks
 
 Set `BLAZE_COUNT_BOUNDS=1` on a fresh check to count builtin subscripts entering flow and
