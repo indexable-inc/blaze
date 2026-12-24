@@ -103,12 +103,10 @@ fn feet(actor: &[u8], captain: bool) -> [f32; 3] {
     p
 }
 
-/// The helmsman's boots, halfway between the left and right heels.
-pub fn position(time: f32) -> [f32; 3] {
-    let i = pose(time);
-    let start = count(parts(i, 1)) * STRIDE;
-    feet(&clip(i)[start..], false)
-}
+/// The camera tracks the midpoint of the boots. Draw ranges use limb indices,
+/// so a hover highlights the same person even when tools come and go.
+#[derive(Clone, Copy)]
+type Station(at: [f32; 3], first: usize, end: usize)
 
 // Walkable deck nodes with the greatest clearance from the recorded crew.
 // Reserve the farthest node first and include it in the next clearance test.
@@ -141,6 +139,50 @@ fn watch(i: usize, sailors: u32) -> (usize, usize) {
 pub fn limbs(time: f32, sailors: u32) -> usize {
     let (original, reserve) = watch(pose(time), sailors);
     original + reserve * BODY
+}
+
+/// Index the same two groups as animate. When the watch expands, call the
+/// sleeping sailors up to the last free stations behind the new arrivals.
+fn station(time: f32, sailors: u32, index: usize) -> Option<Station> {
+    if index >= sailors.min(40) as usize { return None; }
+    let i = pose(time);
+    let extra = if index >= WATCH {
+        index-WATCH
+    } else {
+        let before = parts(i,index);
+        let size = *parts(i,index+1).last()? as usize;
+        if size != 0 {
+            let first = count(before);
+            let at = feet(&clip(i)[first*STRIDE..],index == 0);
+            return Some(Station { at, first, end: first+size });
+        }
+        (sailors as usize).saturating_sub(WATCH) + before.iter().filter(|x| **x == 0).count()
+    };
+    let (original,reserve) = watch(i,sailors);
+    if extra >= reserve { return None; }
+    let first = original+extra*BODY;
+    Some(Station { at: *DECK.get(extra)?, first, end: first+BODY })
+}
+
+#[test]
+fn stations_cover_each_drawn_limb_once() {
+    for time in [0.0,6.0,13.9,15.99] {
+        for n in 4..=40 {
+            let mut covered = [false;1024];
+            for i in 0..40 {
+                if let Some(member) = station(time,n,i) {
+                    assert!(i < n as usize);
+                    for marked in &mut covered[member.first..member.end] {
+                        assert!(!*marked);
+                        *marked = true;
+                    }
+                }
+            }
+            let end = limbs(time,n);
+            assert!(covered[..end].iter().all(|on| *on));
+            assert!(covered[end..].iter().all(|on| !*on));
+        }
+    }
 }
 
 // Apply the same rigid motion to both ends of each capsule. Its side vector

@@ -850,3 +850,43 @@ fn a_told_value_is_the_same_text_and_the_same_value() {
     let Ok(()) = EveryPiece.tell(&mut build);
     assert!(build.finish().is_some_and(|told| told == ok(read_in(text.as_bytes(), Limits::SHIPPED, heap()))));
 }
+
+#[test]
+fn a_document_keeps_json_numbers_as_written() {
+    let input = br#"{"a":[-0,1.2300,1e+400,18446744073709551616],"text":"1.0"}"#;
+    let doc = ok(crate::Document::read_in(input, Limits::SHIPPED, heap()));
+    assert_eq!(ok(doc.get("/a/2")), Some(crate::Node::Number("1e+400")));
+    assert_eq!(ok(doc.get("/text")), Some(crate::Node::Text("1.0")));
+    assert_eq!(ok(doc.to_string_in(WriteOptions::COMPACT, heap())).as_bytes(), input);
+    assert_eq!(refused(b"1e+400").what, What::FloatOutOfRange);
+    assert_eq!(refused(b"18446744073709551616").what, What::IntegerOutOfRange);
+}
+
+#[test]
+fn exact_numbers_keep_the_grammar_and_limits() {
+    let error = |text: &[u8], limits| err(crate::Document::read_in(text, limits, heap()).map(drop));
+    for bad in ["+1", "-", "00", "-01", "1.", "2e", "0E+", "2e-3x", "[1 2]", "[0,]", "NaN",
+        "{\"x\":1,\"x\":2}", r#"{"x":1,"\u0078":2}"#, r#"[1,"\ud800"]"#] {
+        assert_eq!(error(bad.as_bytes(), Limits::SHIPPED), refused(bad.as_bytes()), "{bad}");
+    }
+    let limits = Limits { most_number_len: 4, most_depth: 1, most_bytes: 16, ..Limits::SHIPPED };
+    ok(crate::Document::read_in(b"1E-9", limits, heap()));
+    assert_eq!(error(b"1E-09", limits).what, What::NumberTooLong { most: 4 });
+    assert_eq!(error(b"[[0]]", limits).what, What::TooDeep { most: 1 });
+    assert_eq!(error(b" 1234567890123456", limits).what, What::TooLarge { len: 17, most: 16 });
+    assert_eq!(error(&[0xff], limits).what, What::Utf8);
+}
+
+#[test]
+fn an_overwritten_subtree_does_not_move_number_spellings() {
+    let limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+    let doc = ok(crate::Document::read_in(br#"{"z":[1,2],"a":3,"\u007a":-0.00E-4}"#, limits, heap()));
+    assert_eq!(ok(doc.get("")), Some(crate::Node::Map(2)));
+    assert_eq!(ok(doc.get("/z")), Some(crate::Node::Number("-0.00E-4")));
+    assert_eq!(ok(doc.get("/a")), Some(crate::Node::Number("3")));
+    assert_eq!(ok(doc.get("/missing")), None);
+    assert!(doc.get("invalid").is_err());
+    assert_eq!(ok(doc.to_string_in(WriteOptions::COMPACT, heap())).as_str(), r#"{"a":3,"z":-0.00E-4}"#);
+    let preserve = WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
+    assert_eq!(ok(doc.to_string_in(preserve, heap())).as_str(), r#"{"z":-0.00E-4,"a":3}"#);
+}

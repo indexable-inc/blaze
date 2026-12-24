@@ -3,6 +3,8 @@
 //! - [`Reader`]: bytes to [`Event`]s, allocating only for nesting past 1024 levels. Strings
 //!   come back as [`Str`]s borrowed from the text, decoded only when asked.
 //! - [`read_in`]: bytes to a [`Value`](blaze_data::Value), over the reader.
+//! - [`Document::read_in`]: a tree with exact number spellings borrowed from the input.
+//!   Use it for decimal amounts, large identifiers and round trips through a proxy.
 //! - [`to_string`], [`to_string_in`], [`write_into`]: any [`Tell`](blaze_typed::Tell) type straight to
 //!   text through a [`Writer`], with nothing built in between. A `Value` is one too.
 //! - [`from_slice`]: bytes straight to a [`Take`](blaze_typed::Take) type, with nothing in between.
@@ -11,7 +13,7 @@
 //!
 //! Strict, as RFC 8259 is: no trailing commas, comments, single quotes, `NaN`, leading `+` or
 //! leading zeros; text must be UTF-8 (checked once, up front); a string's lone surrogate escape
-//! is refused. Duplicate keys are refused by default ([`Duplicates`]). An integer is read
+//! is refused. Duplicate keys are refused by default ([`Duplicates`]). By default an integer is read
 //! exactly into an `i64`/`u64` and one past both is refused, never rounded through a float; a
 //! number with a fraction or exponent is an `f64`, and one past its range is refused. Every
 //! bound on untrusted text is a parameter in [`Limits`], and passing one is a typed refusal.
@@ -35,6 +37,7 @@
 
 use core::fmt;
 
+mod document;
 mod number;
 mod place;
 mod plant;
@@ -51,6 +54,7 @@ mod tests;
 #[cfg(test)]
 mod written_tests;
 
+pub use document::{Document, Node};
 pub use plant::JsonPlant;
 pub use read::{Event, Item, Reader, Str, escape};
 pub use source::{Text, from_slice};

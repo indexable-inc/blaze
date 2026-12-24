@@ -86,18 +86,24 @@ fn identity(w: u32) bool {
     return (move(w) and rd(w) == rm(w)) or (w & 0xffbffc00 == 0x91000000 and rd(w) == rn(w));
 }
 // Bounded straight-line proof. Unknown words including pending calls
-// are barriers. Blaze returns one integer, with x18 reserved.
+// are barriers. A pair returns in x0 and x1, with x18 reserved.
 fn dead(words: []const u32, t: u5, fp: bool) bool {
     for (words[0..@min(words.len, 12)]) |w| {
-        if (w == enc.RET) return if (fp) t > 0 and t < 8 else t > 0 and t < 18;
+        if (w == enc.RET) return if (fp) t > 0 and t < 8 else t > 1 and t < 18;
         if (fp) {
             if (w & 0xfffffc00 == enc.fmovDToGpr(0, 0) and rn(w) != t) continue;
             return w & 0xfffffc00 == enc.fmovGprToD(0, 0) and rd(w) == t;
         }
+        if (w & 0xfffffc00 == enc.fmovGprToD(0, 0)) {
+            if (rn(w) == t) return false;
+            continue;
+        }
+        // Scalar FMUL, FDIV, FADD, FSUB and FSQRT have no integer operands.
+        if (w & 0xffe0cc00 == enc.fmulD(0, 0, 0) or w & 0xfffffc00 == enc.fsqrtD(0, 0)) continue;
         if (move(w)) {
             if (rm(w) == t) return false;
-        } else if (w & 0xff800000 == 0xd2800000 or w & 0xff800000 == 0x92800000) {
-            // MOVZ/MOVN have no inputs.
+        } else if (w & 0xff800000 == 0xd2800000 or w & 0xff800000 == 0x92800000 or w & 0xfffffc00 == enc.fmovDToGpr(0, 0)) {
+            // MOVZ, MOVN and a move from a double read no integer register.
         } else if (w & 0xff000000 == 0x8b000000 or w & 0xff000000 == 0xcb000000) {
             if (rn(w) == t or rm(w) == t) return false;
         } else if (w & 0xff800000 == 0x91000000 or w & 0xff800000 == 0xd1000000 or w & 0xffc00000 == 0xf9400000 or
@@ -108,6 +114,19 @@ fn dead(words: []const u32, t: u5, fp: bool) bool {
         if (rd(w) == t) return true;
     }
     return false;
+}
+/// LDR D and STR D move the same eight bytes as a transfer through X. A store
+/// must still use the original address, even if the temporary dies right after it.
+fn floatMemory(a: u32, b: u32, tail: []const u32) ?u32 {
+    const t = rd(a);
+    if (t == 31) return null;
+    if (a & 0xffc00000 == enc.ldr64Imm(0, 0, 0) and b == enc.fmovGprToD(rd(b), t)) {
+        if (dead(tail, t, false)) return enc.ldrD(rd(b), rn(a), @truncate(a >> 10));
+    }
+    if (a == enc.fmovDToGpr(t, rn(a)) and b & 0xffc0001f == enc.str64Imm(t, 0, 0) and rn(b) != t) {
+        if (dead(tail, t, false)) return enc.strD(rn(a), rn(b), @truncate(b >> 10));
+    }
+    return null;
 }
 fn arithmetic(a: u32, b: u32, tail: []const u32, last_use: bool, rounding: Rounding) ?u32 {
     const t = rd(a);
@@ -586,7 +605,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
                     }
                 }
             }
-            if (pair(a, b) orelse subCompare(a, b) orelse narrow32(a, b, w[2..], entries[i].last_use) orelse signedLoad(a, b, w[2..], entries[i].last_use)) |fused| {
+            if (pair(a, b) orelse subCompare(a, b) orelse floatMemory(a, b, w[2..]) orelse narrow32(a, b, w[2..], entries[i].last_use) orelse signedLoad(a, b, w[2..], entries[i].last_use)) |fused| {
                 map[i + 1] = out;
                 words[out] = fused;
                 out += 1;

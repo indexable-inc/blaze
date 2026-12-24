@@ -445,9 +445,22 @@ const Bench = struct {
                 try d.note("{s} at {d}: exit {d}, the rival {d}\n", .{ row.name, scale, codes[0], codes[1] });
                 return error.WrongExit;
             }
-            if (!try b.same(outputs, row.any_order)) {
+            if (!try b.same(outputs, if (row.any_order) .lines else .bytes)) {
                 try d.note("{s} at {d}: another output than the rival\n", .{ row.name, scale });
                 return error.WrongOutput;
+            }
+            if (row.check_args) |check| {
+                const list = try b.given(check, scale);
+                for (programs, outputs) |exe, file| {
+                    if ((try b.sample(exe, list, row.locale, dir, file)).code != 0) {
+                        try d.note("{s} at {d}: {s} could not emit its answer\n", .{ row.name, scale, exe });
+                        return error.WrongExit;
+                    }
+                }
+                if (!try b.same(outputs, .nonempty)) {
+                    try d.note("{s} at {d}: missing or different full output\n", .{ row.name, scale });
+                    return error.WrongOutput;
+                }
             }
         }
         var sides: [2]Side = undefined;
@@ -514,11 +527,14 @@ const Bench = struct {
         };
     }
 
-    fn same(b: *Bench, files: [2]S, any_order: bool) !bool {
+    const Output = enum { bytes, lines, nonempty };
+
+    fn same(b: *Bench, files: [2]S, mode: Output) !bool {
         const d = b.d;
         const texts = [2]S{ try d.read(files[0]), try d.read(files[1]) };
         defer for (texts) |text| d.a.free(text);
-        if (!any_order) return r.eql(texts[0], texts[1]);
+        if (mode == .nonempty and texts[0].len == 0) return false;
+        if (mode != .lines) return r.eql(texts[0], texts[1]);
         var sorted: [2][]S = undefined;
         for (texts, &sorted) |text, *list| {
             var all: std.ArrayList(S) = .empty;
@@ -642,6 +658,7 @@ fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result) !void {
         .ours = if (row.ours) |prog| try prog.key(d.a) else null,
         .theirs = if (row.rival) |prog| try prog.key(d.a) else null,
         .args = row.our_args orelse row.args,
+        .check_args = row.check_args,
         .rival_args = row.args,
         .inputs = row.inputs,
         .locale = row.locale,
