@@ -25,6 +25,8 @@ pub const Output = struct {
     receipt: ?S = null,
     key: Key = undefined,
     details: S = "",
+    /// The tests that are to run, or null for all of them.
+    select: ?@import("passed.zig").Filter = null,
 
     fn importsOf(a: A, m: *const ssa.Module) ![]const []u8 {
         var imports: std.ArrayList([]u8) = .empty;
@@ -51,6 +53,11 @@ pub const Output = struct {
         if (!try o.verify(a, io) or o.details.len == 0) return null;
         const saved = std.json.parseFromSliceLeaky(Details, a, o.details, .{}) catch |err| return if (err == error.OutOfMemory) err else null;
         if (builtin.os.tag == .macos and target == .aarch64_macos and try @import("archives.zig").absent(a, saved.imports, &.{}) != null) return null;
+        // A second question about the same program: now all of them are read, so that there is no third.
+        for (saved.tests) |t| if (t.unread and (o.select == null or o.select.?.takes(t.path))) {
+            o.select = null;
+            return null;
+        };
         return saved.tests;
     }
 
@@ -148,6 +155,18 @@ test "rust.mono native test image checks all data, names and published bytes" {
     out.goal = .speed;
     try t.expect(try out.earlier(a, t.io, home, target, @splat(3)) == null);
     out.goal = .build;
+    // What was not read for one selection is read for every other one, and then for all.
+    const part = [_]Test{ tests[0], .{ .path = "two", .key = @splat(0), .outside = "unread", .unread = true } };
+    try out.remember(a, t.io, home, target, @splat(3), &part, &m);
+    try out.write(a, t.io, &image, entry);
+    out.select = .{ .words = &.{"one"}, .exact = true };
+    try t.expectEqualDeep(@as([]const Test, &part), (try out.earlier(a, t.io, home, target, @splat(3))).?);
+    out.select = .{ .words = &.{"two"}, .exact = true };
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3)) == null);
+    try t.expect(out.select == null);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3)) == null);
+    try out.remember(a, t.io, home, target, @splat(3), &tests, &m);
+    try out.write(a, t.io, &image, entry);
     try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
     try out.write(a, t.io, &image, entry);
     try t.expect(!try out.holds(a, t.io, home, &m, &.{"renamed"}, target, entry));

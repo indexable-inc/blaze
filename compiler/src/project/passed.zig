@@ -33,6 +33,7 @@ const Record = struct {
         group: ?u32 = null,
         watchdog: bool = false,
         streams: bool = true,
+        unread: bool = false,
 
         fn stalled(t: *Row) void {
             t.fixed = false;
@@ -85,10 +86,17 @@ pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test, cases: ?[]c
     const old = try read(a, io, program);
     var stalled: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
     for (old.tests) |t| if (t.watchdog) try stalled.put(a, t.key, {});
+    var before: std.StringHashMapUnmanaged(Record.Row) = .empty;
+    for (old.tests) |t| if (t.watchdog) try before.put(a, t.path, t);
     const rows = try a.alloc(Record.Row, tests.len);
     if (cases) |all| if (all.len != tests.len) return error.MissingTestFootprint;
     for (rows, tests, 0..) |*to, t, i| {
-        to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group, .streams = t.streams };
+        to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group, .streams = t.streams, .unread = t.unread };
+        // The next one who reads it still has to know that it stalled.
+        if (t.unread) if (before.get(t.path)) |row| {
+            to.key = row.key;
+            to.watchdog = true;
+        };
         if (cases) |all| {
             if (!std.mem.eql(u8, all[i].path, t.path)) return error.MissingTestFootprint;
             to.ignored = all[i].ignored;
@@ -99,11 +107,11 @@ pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test, cases: ?[]c
 }
 
 /// The words after `--`, if a test does the same with them as without. Others may give two tests one thread or show what they print.
-const Filter = struct {
+pub const Filter = struct {
     words: []const S,
     exact: bool,
 
-    fn of(a: A, args: []const S) !?Filter {
+    pub fn of(a: A, args: []const S) !?Filter {
         var words: std.ArrayList(S) = .empty;
         var exact = false;
         for (args) |arg| {
@@ -112,7 +120,7 @@ const Filter = struct {
         return .{ .words = words.items, .exact = exact };
     }
     /// As `filter_tests` of the library's `test`.
-    fn takes(f: Filter, name: S) bool {
+    pub fn takes(f: Filter, name: S) bool {
         if (f.words.len == 0) return true;
         for (f.words) |w| if (if (f.exact) std.mem.eql(u8, w, name) else std.mem.find(u8, name, w) != null) return true;
         return false;
@@ -144,12 +152,12 @@ pub const Plan = struct {
     }
 };
 
-/// A cached harness needs its footprint even when every test runs.
-pub fn ready(a: A, io: Io, programs: []const S) !bool {
+/// A cached harness needs its footprint even when every test runs. `select`: the tests that are to run, or null for all.
+pub fn ready(a: A, io: Io, programs: []const S, select: ?Filter) !bool {
     for (programs) |program| {
         const r = try read(a, io, program);
         if (!std.meta.eql(r.program, try stamp(io, program))) return false;
-        for (r.tests) |t| if (t.ignored == null) return false;
+        for (r.tests) |t| if (t.ignored == null or t.unread and (select == null or select.?.takes(t.path))) return false;
     }
     return true;
 }

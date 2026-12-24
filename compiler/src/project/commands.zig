@@ -172,10 +172,12 @@ const Built = struct {
     alone: bool = false,
     programs: @import("settled.zig").Programs = .{},
     test_plan: ?session.Plan = null,
+    /// The programs are as they were, but tests are to run that nobody has read yet.
+    unread: bool = false,
 };
 
 /// What `load` does beside loading.
-const How = struct { script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null, profile: @FieldType(graph.Options, "profile") = .dev };
+const How = struct { select: ?passed.Filter = null, script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null, profile: @FieldType(graph.Options, "profile") = .dev };
 
 fn matchesTarget(bin: ?S, name: S) bool {
     return std.mem.eql(u8, bin orelse return true, name);
@@ -414,7 +416,10 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file, build_of);
         const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.reader(io), .{ .pool = workers })) {
             .yes => reuse: {
-                if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made)) break :reuse null;
+                if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made, how.select)) {
+                    how.from.built.unread = true;
+                    break :reuse null;
+                }
                 if (how.from == .built) {
                     how.from.built.dir = dir;
                     how.from.built.alone = file != null;
@@ -995,6 +1000,8 @@ pub const BuildOptions = struct {
     target: ?Target = null,
     /// The programs that run the package's tests, in place of its own.
     tests: bool = false,
+    /// Those of them that are to run, or null for all. The programs have all of them in any case.
+    select: ?passed.Filter = null,
     /// See `scripts.Command`.
     stored_macros: bool = false,
     /// Resolves with what was published by then, and fetches nothing.
@@ -1374,6 +1381,7 @@ fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requ
         with_rows.build = o;
         return @import("weak.zig").run(a, io, with_rows, lease.pool, w);
     }
+    o.select = try passed.Filter.of(a, args);
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
@@ -1699,7 +1707,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
     const from: From = if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until, .profile = if (o.goal == .build or o.tests) .dev else .optimized }) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .select = o.select, .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until, .profile = if (o.goal == .build or o.tests) .dev else .optimized }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules, .plan = built.test_plan };
         return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
     };
@@ -1772,7 +1780,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
             break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
         };
-        var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal };
+        var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal, .select = if (built.unread) null else o.select };
         var settings = optimization;
         const collect = (o.tests or o.sample_run) and target == .aarch64_macos and o.goal != .size and !l.alone and at < asked and o.output == null;
         if (collect) settings.map = &dest.sampler_map;
@@ -1954,6 +1962,14 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, false, .{ .goal = .build }, null, null);
 }
 
+/// By test of `root`, whether `select` takes it.
+fn taken(a: A, root: *const names.Crate, select: ?passed.Filter) !?[]const bool {
+    const filter = select orelse return null;
+    const out = try a.alloc(bool, root.cases.len);
+    for (out, root.cases) |*to, case| to.* = filter.takes(case.path);
+    return out;
+}
+
 fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, child: bool, optimization: Optimization, entry: ?Def, dest: ?*TestOutput) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
@@ -2015,7 +2031,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         return null;
     }
     const footprint = now();
-    const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
+    const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins, try taken(a, root, if (dest) |d| d.select else null));
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     const goal = optimization.goal;
@@ -3721,6 +3737,26 @@ test "rust.check tests run again according to trusted footprints in their own cr
     , &out.writer);
     try t.expectEqual(0, try runMade(a, t.io, hooks, .{ .quiet = true }, &.{}, &out.writer));
     try trial.runs(hooks, &.{"setter other"});
+    // What is to run is read, and the others say that nobody read them. A second question can read all of them.
+    try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data =
+        \\#[blaze::footprint(hooks, trusted = "may replace the panic handler")] fn install() { let _ = 1; }
+        \\#[test] fn setter() { install(); }
+        \\#[test] fn other() { install as fn(); }
+        \\#[test] fn third() {}
+    });
+    for ([_][]const S{ &.{"third"}, &.{ "--exact", "other" }, &.{} }, [_]?usize{ 2, null, 0 }) |words, unread| {
+        const select = try passed.Filter.of(a, words);
+        const some = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .select = select, .target = trial.host }, trial.lease.pool, &out.writer);
+        try t.expectEqual(0, some.status);
+        const p = (try passed.plan(a, t.io, some.programs[0], words, &try testEnvironment(a, t.io, some, try unitOf(a, some, some.programs[0], true)), false, some.dir, .build)).?;
+        var n: usize = 0;
+        for (p.record.tests) |x| n += @intFromBool(x.unread);
+        if (unread) |wanted| try t.expectEqual(wanted, n);
+        try t.expect(try passed.ready(a, t.io, some.programs, select));
+        try t.expectEqual(n == 0, try passed.ready(a, t.io, some.programs, null));
+        if (unread == 2) for (p.record.tests) |x| try t.expectEqual(std.mem.eql(u8, x.path, "third"), x.fixed and x.outside == null);
+        try t.expectEqual(0, try runMade(a, t.io, some, .{ .quiet = true }, words, &out.writer));
+    }
 }
 
 test "rust.check tests run again after a bare atomic spin loses the fixed world" {
