@@ -1,0 +1,3 @@
+fn hex(x: usize) -> u8 {
+    b"0123456789ABCDEF"[x & 15]
+}

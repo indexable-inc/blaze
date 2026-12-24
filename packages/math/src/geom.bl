@@ -3,7 +3,7 @@
 //! IEEE basic operations in the order written (no fused multiply-add, no reordering), so its
 //! bits are the same everywhere.
 
-use core::ops::{Add, Mul, Neg, Sub};
+use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use crate::Interval;
 
@@ -15,6 +15,9 @@ pub struct Vec2 {
 }
 
 impl Vec2 {
+    /// The origin.
+    pub const ZERO: Vec2 = Vec2::new(0.0, 0.0);
+
     /// `(x, y)`.
     pub const fn new(x: f64, y: f64) -> Vec2 {
         Vec2 { x, y }
@@ -51,6 +54,18 @@ impl Sub for Vec2 {
     type Output = Vec2;
     fn sub(self, o: Vec2) -> Vec2 {
         Vec2::new(self.x - o.x, self.y - o.y)
+    }
+}
+
+impl AddAssign for Vec2 {
+    fn add_assign(&mut self, o: Vec2) {
+        *self = *self + o;
+    }
+}
+
+impl SubAssign for Vec2 {
+    fn sub_assign(&mut self, o: Vec2) {
+        *self = *self - o;
     }
 }
 
@@ -182,6 +197,18 @@ impl Sub for Vec3 {
     type Output = Vec3;
     fn sub(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+}
+
+impl AddAssign for Vec3 {
+    fn add_assign(&mut self, o: Vec3) {
+        *self = *self + o;
+    }
+}
+
+impl SubAssign for Vec3 {
+    fn sub_assign(&mut self, o: Vec3) {
+        *self = *self - o;
     }
 }
 

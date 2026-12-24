@@ -1,0 +1,59 @@
+//! The package directory from project.packages() and the checked list of shared concepts.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;
+
+const INDEX: &str = include_str!("index.txt");
+const ROOT: &str = "https://github.com/indexable-inc/blaze/tree/main/";
+const LIST: &str = r#"<ul style="list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16em),1fr));gap:.65em 1em">"#;
+const SHOWN: usize = 12;
+
+fn matches(row: &str, query: &str) -> bool {
+    query.split_ascii_whitespace().all(|word|
+        row.as_bytes().windows(word.len()).any(|at| at.eq_ignore_ascii_case(word.as_bytes()))
+    )
+}
+
+fn subject(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
+    for ch in text.chars() {
+        match ch {
+            '<' => out.write_str("&lt;")?,
+            '>' => out.write_str("&gt;")?,
+            '&' => out.write_str("&amp;")?,
+            _ => out.write_char(ch)?,
+        }
+    }
+    Ok(())
+}
+
+/// All words must occur in the path or the package's subjects. No query text goes into HTML.
+fn draw(out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
+    let n = INDEX.lines().filter(|row| matches(row, query)).count();
+    if n == 0 { return out.write_str("<p>No matching packages. Try a shorter name or a different subject.</p>"); }
+    if n == 1 { out.write_str("<p>1 package</p>")?; } else { write!(out, "<p>{n} packages</p>")?; }
+    out.write_str(LIST)?;
+    for (i, row) in INDEX.lines().filter(|row| matches(row, query)).enumerate() {
+        if i == SHOWN {
+            write!(out, r#"</ul><details style="margin-top:1em"><summary style="cursor:pointer;color:var(--num)">Show {} more</summary>{LIST}"#, n - SHOWN)?;
+        }
+        let (path, about) = row.split_once('\t').unwrap_or((row, ""));
+        if !path.starts_with("packages/") || !path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'/')) {
+            return Err(core::fmt::Error);
+        }
+        let name = path.rsplit('/').next().ok_or(core::fmt::Error)?;
+        write!(out, r#"<li><a href="{ROOT}{path}">{name}</a>"#)?;
+        if !about.is_empty() && about != name {
+            out.write_str(r#"<small style="display:block;color:var(--soft)">"#)?;
+            subject(mut *out, about)?;
+            out.write_str("</small>")?;
+        }
+        out.write_str("</li>")?;
+    }
+    out.write_str("</ul>")?;
+    if n > SHOWN { out.write_str("</details>")?; }
+    Ok(())
+}

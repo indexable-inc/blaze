@@ -25,6 +25,7 @@ capability trace recording and replay	packages/replay_trace	blaze_replay_trace
 cbor	packages/cbor	blaze_cbor
 checked values and wire reads	packages/safety	blaze_safety
 cli parsing, man pages, and completions	packages/cli	blaze_cli
+cloth, folds, wind and tearing	packages/cloth	blaze_cloth::hang
 closure code as text	packages/rows	compiler/src/rust/mono/quote.zig
 code that is loaded and replaced	packages/live	blaze_live::Code
 codemod (syntax-aware rust rewrites)	packages/codemod	blaze_codemod
@@ -33,9 +34,11 @@ column buffers, dictionaries and random access encodings	packages/columns	blaze_
 compile-time reflection	packages/reflect	blaze_reflect
 cpu LIR optimization and verified rewrites	packages/lir	blaze_lir::simplify
 cpu instruction set capabilities	packages/cpu	blaze_cpu
+deep-water waves and wind	packages/ocean	blaze_ocean::Sea
 deflate, gzip, crc32, adler32	packages/deflate	blaze_deflate
 diff and patch	packages/diff	blaze_diff
 digests and checksums	packages/digest	blaze_digest
+entity component system and relations	packages/ecs	blaze_ecs::Id
 error context and reporting	packages/error	blaze_error
 fixture range markers	packages/fixture-range	blaze_fixture_range
 fnv-1a	packages/hash	blaze_hash::fnv
@@ -70,8 +73,10 @@ one-time passwords, base32 and pem	packages/otp	blaze_otp
 ownership and capability reachability	packages/reach	blaze_reach
 phf	packages/phf	blaze_phf::Phf
 png	packages/image	blaze_image
+points that keep their distances (XPBD)	packages/xpbd	blaze_xpbd
 pools and links	packages/pool	blaze_pool::Pool
 portable PGO profiles	packages/portable-pgo	blaze_portable_pgo
+radial compressor blades and splitters	packages/cad-impeller	blaze_cad_impeller::impeller
 radix sort	packages/radix	blaze_radix::Radix
 ragged rows (CSR)	packages/own	blaze_own::cap::Lists
 repeating earlier output (an LZ77 match)	packages/own	blaze_own::copy_back
@@ -80,6 +85,7 @@ secrets and constant-time equality	packages/secret	blaze_secret
 semver	packages/semver	blaze_semver::Version
 sha-1	packages/sha1	blaze_sha1
 sha-256	packages/sha256	blaze_sha256
+shortest path through a directed network	packages/route	blaze_route::fastest
 simd byte scanning	packages/memchr	blaze_memchr::simd
 snappy	packages/snappy	blaze_snappy
 snapshot assertions and text differences	packages/snapshot	blaze_snapshot

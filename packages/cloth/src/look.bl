@@ -1,0 +1,108 @@
+//! What the light needs to know, and what a hand can find.
+use super::*;
+
+/// How much larger a thing looks for each metre that it is nearer.
+const NEARER: f64 = 0.16;
+
+trait Seen {
+    /// Where one sees it on the wall.
+    fn seen(self) -> math::Vec2;
+}
+
+impl Seen for math::Vec3 {
+    fn seen(self) -> math::Vec2 { math::Vec2::new(self.x, self.y) * (1.0 / (1.0 - self.z * NEARER)) }
+}
+
+impl Sheet<'_> {
+    /// Which way each point looks, and how deep it lies between the points around it.
+    fn look(mut self) {
+        for facing in self.facing.iter_mut() { *facing = math::Vec3::ZERO; }
+        for [a, b, c] in self.corners.iter().copied() {
+            let area = (self.at[b] - self.at[a]).cross(self.at[c] - self.at[a]);
+            for i in [a, b, c] { self.facing[i] += area; }
+        }
+        for (facing, (depth, at)) in self.facing.iter_mut().zip(self.depth.iter_mut().zip(self.at.iter())) {
+            *facing = facing.normalized().unwrap_or(math::Vec3::ZERO);
+            *depth = at.z;
+        }
+        for _ in 0..7 {
+            self.sums.clear();
+            self.sums.resize(self.at.len(), (0.0, 0.0));
+            for t in self.threads.iter() {
+                for (i, other) in [(t.a, t.b), (t.b, t.a)] {
+                    self.sums[i].0 += self.depth[other];
+                    self.sums[i].1 += 1.0;
+                }
+            }
+            for (depth, (sum, count)) in self.depth.iter_mut().zip(self.sums.iter()) {
+                if *count > 0.0 { *depth = sum / count; }
+            }
+        }
+        for (depth, at) in self.depth.iter_mut().zip(self.at.iter()) { *depth -= at.z; }
+    }
+
+    /// The point that a hand at `place` would take.
+    fn find(self, place: math::Vec2) -> usize? {
+        let far = |at: &math::Vec3| (at.seen() - place).length() - at.z * 0.15;
+        let (i, far) = self.at.iter().map(far).enumerate().min_by(|x, y| x.1.total_cmp(&y.1))?;
+        if far < REACH { Some(i) } else { None }
+    }
+
+    fn pin_at(self, place: math::Vec2) -> usize? {
+        self.pins.iter().position(|pin| (math::Vec2::new(pin.at.x, pin.at.y) - place).length() < PIN)
+    }
+
+    /// Take what is at `place`: a pin, else the cloth. [`drag`](Sheet::drag_to) moves it and [`drop`](Sheet::let_go) lets go.
+    fn grab(mut self, place: math::Vec2) -> bool {
+        self.carried = self.pin_at(place);
+        if self.carried.is_some() { return true; }
+        let Some(taken) = self.find(place) else { return false; };
+        let at = self.at[taken];
+        self.hand = math::Vec2::new(at.x, at.y);
+        self.goal = place;
+        self.rush += 0.25;
+        self.grip.clear();
+        self.grip.push(Held(point: taken, by: 0, off: math::Vec3::ZERO));
+        for i in 0..self.at.len() {
+            let off = self.at[i] - at;
+            if i != taken && (self.flat[i] - self.flat[taken]).length() < 0.085 && off.length() < 0.12 {
+                self.grip.push(Held(point: i, by: 0, off: off * 0.8));
+            }
+        }
+        true
+    }
+
+    /// The hand is at `place` now. A pin goes no farther from another than the cloth between them, nor past `side`.
+    fn drag_to(mut self, place: math::Vec2, side: f64) {
+        self.goal = place;
+        let Some(carried) = self.carried else { return; };
+        let mut to = math::Vec2::new(place.x.clamp(-side, side), place.y.clamp(-0.6, 1.02));
+        let thread = self.pins[carried].thread;
+        for _ in 0..4 {
+            for (k, pin) in self.pins.iter().enumerate() {
+                if k == carried { continue; }
+                let from = math::Vec2::new(pin.at.x, pin.at.y);
+                let way = to - from;
+                let most = pin.thread.abs_diff(thread) as f64 * self.linen.gap() * 0.985;
+                if way.length() > most { to = from + way * (most / way.length()); }
+            }
+        }
+        self.pins[carried].at = math::Vec3::new(to.x, to.y, 0.07);
+    }
+
+    fn let_go(mut self) {
+        self.grip.clear();
+        self.carried = None;
+    }
+
+    /// A hand that passes at `place` by `way` without taking anything.
+    fn brush(mut self, place: math::Vec2, way: math::Vec2) {
+        let wake = way.length().min(0.06);
+        for i in 0..self.at.len() {
+            let far = (math::Vec2::new(self.at[i].x, self.at[i].y) - place).length();
+            if far < 0.24 && self.loose[i] > 0.0 {
+                self.was[i] -= math::Vec3::new(way.x, way.y, wake * 0.9) * ((1.0 - far / 0.24) * 0.035);
+            }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+use super::*;
+use math::Vec3;
+
+#[test]
+fn a_pair_goes_to_its_distance_and_what_is_held_stays() {
+    let (a, b) = keep(Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), (0.0, 1.0), 1.0, 1.0);
+    assert_eq!((a, b), (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)));
+    let (a, b) = keep(Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), (1.0, 1.0), 1.0, 0.5);
+    assert_eq!((a.x, b.x), (0.25, 1.75));
+    assert_eq!(apart(Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), (1.0, 1.0), 1.0), None);
+}
+
+#[test]
+fn the_grid_finds_what_asking_each_pair_finds() {
+    let heap = own::HeapArena::new();
+    let mut random = rng::SplitMix64::new(7);
+    let mut one = || (random.next_u64() >> 40) as f64 / 16_777_216.0 * 4.0 - 2.0;
+    let points = [(); 300].map(|_| Vec3::new(one(), one(), one()));
+    let mut grid = Grid::new(300, heap.alloc()).unwrap();
+    let mut found = std::vec::Vec::new();
+    for pair in grid.pairs(points, 0.5) { found.push((pair.0.min(pair.1), pair.0.max(pair.1))); }
+    found.sort();
+    let mut all = std::vec::Vec::new();
+    for i in 0..300 {
+        for j in i + 1..300 {
+            if (points[i] - points[j]).length() <= 0.5 { all.push((i, j)); }
+        }
+    }
+    assert!(all.len() > 100);
+    assert_eq!(found, all);
+}

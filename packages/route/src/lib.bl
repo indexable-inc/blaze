@@ -1,0 +1,79 @@
+//! The least costly path through a small directed network. Each positive entry
+//! gives the cost of going from its row to its column. Zero means no link.
+//! Removing a link, a one-way road and a fare all use the same table.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[derive(Debug)]
+type Way<const N: usize>(cost: u64, nodes: [usize; N], len: usize)
+
+impl<const N: usize> Way<N> {
+    /// From start to finish, including both. A trip to the start has one stop.
+    fn stops(self) -> &[usize] { &self.nodes[..self.len] }
+}
+
+/// Dijkstra in quadratic time, with space for N tentative costs and predecessors.
+/// Pick the lowest numbered stop on ties. None if either stop is outside the
+/// network or there is no path. Costs are summed without wrapping.
+fn fastest<const N: usize>(city: [[u32; N]; N], from: usize, to: usize) -> Way<N>? {
+    if from >= N || to >= N { return None; }
+    let mut cost = [u64::MAX; N];
+    let mut prev = [N; N];
+    let mut done = [false; N];
+    cost[from] = 0;
+    for _ in 0..N {
+        let mut best = u64::MAX;
+        let mut at = N;
+        for i in 0..N {
+            if !done[i] && cost[i] < best {
+                at = i;
+                best = cost[i];
+            }
+        }
+        if at == N { return None; }
+        if at == to {
+            let mut way = Way { cost: best, nodes: [0usize; N], len: 0 };
+            for i in 0..N {
+                way.nodes[i] = at;
+                if at == from {
+                    way.len = i + 1;
+                    way.nodes[..way.len].reverse();
+                    return Some(move way);
+                }
+                at = *prev.get(at)?;
+            }
+            return None;
+        }
+        done[at] = true;
+        for next in 0..N {
+            let link = city[at][next];
+            if link == 0 || done[next] { continue; }
+            let sum = best.saturating_add(u64::from(link));
+            if sum < cost[next] {
+                cost[next] = sum;
+                prev[next] = at;
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn a_shorter_way_can_use_more_stops() {
+    let city = [[0, 3, 9], [0, 0, 2], [0, 0, 0]];
+    let way = fastest(city, from: 0, to: 2).unwrap();
+    assert_eq!(way.cost, 5);
+    assert_eq!(way.stops(), &[0, 1, 2]);
+    assert!(fastest(city, 2, 0).is_none());
+    assert_eq!(fastest(city, 1, 1).unwrap().stops(), &[1]);
+    assert!(fastest(city, 0, 3).is_none());
+}
+
+#[test]
+fn equal_routes_and_large_costs() {
+    let max = u32::MAX;
+    let city = [[0, max, max, 0], [0, 0, 0, max], [0, 0, 0, max], [0; 4]];
+    let way = fastest(city, 0, 3).unwrap();
+    assert_eq!(way.cost, u64::from(max) * 2);
+    assert_eq!(way.stops(), &[0, 1, 3]);
+}

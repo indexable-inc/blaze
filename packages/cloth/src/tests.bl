@@ -1,0 +1,135 @@
+use super::*;
+use math::Vec2;
+
+/// A piece that came to rest without wind.
+fn hung<'a>(alloc: own::Alloc<'a>, pins: usize) -> Sheet<'a> {
+    let mut sheet = hang(COARSE, pins, alloc).unwrap();
+    for _ in 0..110 { sheet.step(14); }
+    sheet
+}
+
+/// The points that hang together with the pins.
+fn held(sheet: Sheet) -> usize {
+    let mut on = std::vec![false; sheet.at.len()];
+    for held in sheet.pinned.iter() { on[held.point] = true; }
+    loop {
+        let mut more = false;
+        for t in sheet.threads.iter() {
+            if on[t.a] != on[t.b] {
+                on[t.a] = true;
+                on[t.b] = true;
+                more = true;
+            }
+        }
+        if !more { break; }
+    }
+    on.iter().filter(|on| **on).count()
+}
+
+fn whole(sheet: Sheet) {
+    for at in sheet.at.iter() {
+        assert!(at.x.is_finite() && at.x.abs() < 6.0 && at.y >= FLOOR && at.y < 3.0 && at.z >= 0.02 && at.z <= 1.1, "{at:?}");
+    }
+}
+
+fn shake(mut sheet: Sheet) {
+    assert!(sheet.grab(Vec2::new(0.1, 0.0)));
+    for k in 0..90 {
+        sheet.drag_to(Vec2::new(0.1 + 0.4 * math::sin(k as f64 * 0.4), 0.1), 2.0);
+        sheet.step(12);
+    }
+    sheet.let_go();
+}
+
+#[test]
+fn it_comes_to_rest_and_is_silent_after_it_was_shaken() {
+    let heap = own::HeapArena::new();
+    let mut sheet = hung(heap.alloc(), 4);
+    shake(mut sheet);
+    assert!(sheet.rush > 0.1, "{}", sheet.rush);
+    for _ in 0..60 * 8 { sheet.step(12); }
+    let fastest = sheet.speed.iter().map(|v| v.length()).fold(0.0, f64::max);
+    assert!(sheet.rush < 0.004 && fastest < 0.1, "{} {fastest}", sheet.rush);
+    assert!(!sheet.torn);
+}
+
+#[test]
+fn the_strongest_wind_keeps_every_point_in_the_room() {
+    let heap = own::HeapArena::new();
+    let mut sheet = hung(heap.alloc(), 1);
+    sheet.wind = 10.0;
+    for _ in 0..60 * 10 {
+        sheet.step(12);
+        whole(sheet);
+    }
+    assert!(!sheet.torn);
+}
+
+#[test]
+fn a_cut_from_side_to_side_makes_two_pieces() {
+    let heap = own::HeapArena::new();
+    let mut sheet = hung(heap.alloc(), 4);
+    let (all, points) = (sheet.corners.len(), sheet.at.len());
+    assert_eq!(held(sheet), points);
+    sheet.cut(Vec2::new(-2.0, 0.05), Vec2::new(2.0, 0.05));
+    assert_eq!(sheet.corners.len(), all);
+    assert!(sheet.torn && sheet.at.len() > points);
+    let above = held(sheet);
+    assert!(above > points / 5 && above < points * 4 / 5, "{above} of {points}");
+    for _ in 0..180 { sheet.step(12); }
+    whole(sheet);
+    assert!(sheet.at.iter().filter(|at| at.y < -1.5).count() > points / 5);
+}
+
+#[test]
+fn a_hard_pull_tears_it_and_a_soft_one_does_not() {
+    let heap = own::HeapArena::new();
+    let mut sheet = hung(heap.alloc(), 4);
+    sheet.grab(Vec2::new(0.0, -0.2));
+    sheet.drag_to(Vec2::new(0.05, -0.25), 2.0);
+    for _ in 0..120 { sheet.step(12); }
+    assert!(!sheet.torn);
+    sheet.drag_to(Vec2::new(0.3, -2.4), 2.0);
+    for _ in 0..240 { sheet.step(12); }
+    assert!(sheet.torn, "stretched {}", sheet.stretch);
+    whole(sheet);
+    sheet.again(4);
+    assert!(!sheet.torn && sheet.at.len() == COARSE.wide * COARSE.tall);
+}
+
+#[test]
+fn more_pins_can_be_had_while_it_hangs() {
+    let heap = own::HeapArena::new();
+    let mut sheet = hung(heap.alloc(), 4);
+    for pins in 1..=8 {
+        sheet.pin(pins);
+        assert_eq!(sheet.pins.len(), pins);
+        for _ in 0..30 { sheet.step(12); }
+        whole(sheet);
+    }
+}
+
+#[test]
+fn the_same_hands_give_the_same_bits() {
+    let run = || {
+        let heap = own::HeapArena::new();
+        let mut sheet = hung(heap.alloc(), 3);
+        sheet.wind = 6.0;
+        shake(mut sheet);
+        sheet.cut(Vec2::new(-0.5, 0.2), Vec2::new(0.4, -0.3));
+        for _ in 0..60 { sheet.step(12); }
+        sheet.at.iter().flat_map(|p| [p.x, p.y, p.z].map(f64::to_bits)).collect::<std::vec::Vec<u64>>()
+    };
+    assert_eq!(run(), run());
+}
+
+/// 360 pictures. Tests have no clock, so take the time from outside: `time blaze test packages/cloth --opt speed -- --ignored`.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_a_picture_takes() {
+    let heap = own::HeapArena::new();
+    let mut sheet = hang(FINE, 4, heap.alloc()).unwrap();
+    sheet.wind = 3.0;
+    for _ in 0..60 { sheet.step(12); }
+    for _ in 0..300 { sheet.step(12); }
+}

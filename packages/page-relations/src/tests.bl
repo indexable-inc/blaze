@@ -1,0 +1,34 @@
+use super::*;
+
+#[test]
+fn all_queries_see_the_same_ship() {
+    for query in 0..4 {
+        let mut svg = std::string::String::new();
+        draw(&mut svg, 1.0, 24, query).unwrap();
+        assert_eq!(svg.matches("data-sailor=").count(), 24);
+    }
+}
+
+#[test]
+fn a_shared_tag_is_not_a_shared_job() {
+    let rows = [job(0), job(1), job(1), job(2), job(7), job(7)];
+    for (query, expected) in [(0, 4), (1, 3), (2, 2), (3, 2)] {
+        let found = rows.iter().filter(|task| selected(**task, &rows, query)).count();
+        assert_eq!(found, expected);
+        assert!(!example(query).is_empty() && !summary(query).is_empty());
+    }
+}
+
+#[test]
+fn count_and_highlights_agree_through_every_change_of_crew() {
+    for crew in 4..=40 {
+        for query in 0..4 {
+            let mut svg = std::string::String::new();
+            draw(&mut svg, 0.0, crew, query).unwrap();
+            let highlights = svg.matches("fill=\"#ff6a00\"").count();
+            assert!(svg.contains(&std::format!("{highlights} of {crew} sailors")));
+            assert!(highlights > 0 && highlights < crew as usize);
+            assert!(svg.len() < 48000);
+        }
+    }
+}
