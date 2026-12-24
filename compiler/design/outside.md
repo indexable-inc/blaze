@@ -63,11 +63,8 @@ that the loader looks for and the oldest version that is promised. Zig does the 
   the system gives silence to a program that records.
 - Linux: `/etc/alsa` and `/etc/asound.conf`, and in `/dev/snd` the control device and the playing devices of each card that is
   there at the start. The filter names each request: none that reads samples or changes a volume.
-- Not the socket of PulseAudio or PipeWire. It would undo the sandbox: a program may ask PulseAudio, and the part of PipeWire
-  that speaks its protocol, to load `module-ladspa-sink` with a library of the program's own, which then runs with all the
-  person's rights. On PipeWire's own socket a client has all rights too, unless the system was set up otherwise.
-  So a program plays only where no other holds the device. What would close this gap: Blaze asks PipeWire for a socket with
-  the access `restricted`, as `pw-container` does, and lets the program connect to that one alone.
+- Not the socket of PulseAudio or PipeWire: such a server does more for its clients than play. So a program plays only
+  where no other holds the device.
 - Windows: refused (`GapAudioGrant`), because nobody has tried what else a container would get.
 
 In the end `packages/audio` speaks to the kernel and to PipeWire itself, and needs no row.
