@@ -238,6 +238,8 @@ const Generator = struct {
     const counters = variables;
     const fuel: u32 = counters + @typeInfo(@FieldType(Generator, "open")).array.len;
     const state: u32 = fuel + 1;
+    /// Each counter again, for a loop that counts the same in two values.
+    const twins: u32 = state + 1;
     const compares = [_]Op{ .cmp_eq, .cmp_ne, .cmp_ult, .cmp_ule, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ult };
     const binaries = [_]Op{ .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .add, .sub, .add, .bit_and, .umulh, .udiv, .urem };
     const Operand = union(enum) { variable: u32, constant: u64 };
@@ -256,7 +258,7 @@ const Generator = struct {
     fn function(g: *Generator) !void {
         const b = g.b;
         g.enter(try b.createBlock());
-        for (0..state + 1) |v| try b.declareVar(@intCast(v), .u64);
+        for (0..twins + g.open.len) |v| try b.declareVar(@intCast(v), .u64);
         g.array = try b.param(0);
         b.insts.items(.rhs)[g.array] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8, .bytes = array_bytes });
         for (0..words) |k| try b.writeVar(@intCast(k), g.block, try b.param(@intCast(k + 1)));
@@ -264,7 +266,7 @@ const Generator = struct {
         b.insts.items(.rhs)[g.borrowed] = @bitCast(ssa.Borrow{ .input = 1 + words, .frozen = true, .alignment = 8, .bytes = borrowed_bytes });
         g.behind = try b.param(2 + words);
         g.alone = g.below(2) == 0;
-        for (words..state + 1) |v| try b.writeVar(@intCast(v), g.block, try b.constU64(v));
+        for (words..twins + g.open.len) |v| try b.writeVar(@intCast(v), g.block, try b.constU64(v));
         g.own = try b.stackAlloc(array_bytes, 8);
         g.far = if (g.below(3) == 0) g.own else g.array;
         for (0..array_bytes / 8) |k| try b.store64(g.own, try b.constU64(k * 11), @intCast(8 * k));
@@ -285,7 +287,7 @@ const Generator = struct {
         return switch (g.below(8)) {
             0, 1 => .{ .constant = constants[g.below(constants.len)] },
             // The counters are among them, so some loops have an index that is used.
-            2 => .{ .variable = @intCast(counters + g.below(g.open.len)) },
+            2 => .{ .variable = @intCast((if (g.below(2) == 0) counters else twins) + g.below(g.open.len)) },
             else => .{ .variable = @intCast(g.below(variables)) },
         };
     }
@@ -323,8 +325,38 @@ const Generator = struct {
         });
     }
 
+    /// Takes some of what is left, a few times, and asks each time whether there is enough. Else there is more, or an end.
+    fn filled(g: *Generator) !void {
+        const b = g.b;
+        const whole: u32 = @intCast(g.below(variables));
+        const stops = g.below(3) == 0;
+        var at = try g.read(g.operand());
+        if (g.below(4) != 0) at = try b.sub(try b.readVar(whole, g.block), try b.constU64(g.below(20)));
+        for (0..2 + g.below(3)) |_| {
+            const n = 1 + g.below(6);
+            const end = try b.readVar(whole, g.block);
+            const left = try b.sub(end, at);
+            const enough = try b.createBlock();
+            const short = try b.createBlock();
+            switch (g.below(3)) {
+                0 => try b.branch(try b.cmp(.cmp_ult, left, try b.constU64(n)), short, enough),
+                1 => try b.branch(try b.cmp(.cmp_ule, try b.constU64(n), left), enough, short),
+                else => try b.branch(try b.cmp(.cmp_ne, at, end), enough, short),
+            }
+            g.enter(short);
+            if (stops) try b.trap() else {
+                try b.writeVar(whole, short, try b.add(end, try b.constU64(8)));
+                try b.jump(enough);
+            }
+            g.enter(enough);
+            at = try b.add(at, try b.constU64(n));
+            if (g.below(2) == 0) try g.access(try b.bitAnd(at, try b.constU64(7)));
+        }
+        try g.write(at);
+    }
+
     fn statement(g: *Generator) !void {
-        switch (g.below(50)) {
+        switch (g.below(52)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -348,6 +380,7 @@ const Generator = struct {
             33 => if (g.loops == 0) try g.machine(),
             34, 35 => try g.guarded(),
             48, 49 => try g.saturated(),
+            50, 51 => try g.filled(),
             36, 37, 38 => try g.shared(),
             39 => try g.choice(),
             40, 41 => try g.bytewise(),
@@ -778,7 +811,8 @@ const Generator = struct {
         const counter: u32 = counters + g.depth;
         const step = 1 + g.below(2);
         const signed_ = g.below(4) == 0;
-        try b.writeVar(counter, g.block, try b.constU64(if (signed_) 0 -% g.below(6) else g.below(3)));
+        const first = try b.constU64(if (signed_) 0 -% g.below(6) else g.below(3));
+        for ([_]u32{ counters, twins }) |which| try b.writeVar(which + g.depth, g.block, first);
         const limit = if (g.below(2) == 0) try b.constU64(g.below(12)) else try b.bitAnd(try g.read(g.operand()), try b.constU64(7));
         try b.jump(header);
         g.enter(header);
@@ -792,8 +826,9 @@ const Generator = struct {
     fn close(g: *Generator) !void {
         const o = &g.open[g.depth - 1];
         if (o.kind == .loop) {
-            const next = try g.b.add(try g.b.readVar(o.counter, g.block), try g.b.constU64(o.step));
-            try g.b.writeVar(o.counter, g.block, next);
+            for ([_]u32{ o.counter, o.counter - counters + twins }) |v| {
+                try g.b.writeVar(v, g.block, try g.b.add(try g.b.readVar(v, g.block), try g.b.constU64(o.step)));
+            }
             g.loops -= 1;
         }
         try g.b.jump(if (o.kind == .loop) o.next else o.exit);

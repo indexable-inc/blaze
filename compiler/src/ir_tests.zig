@@ -23,8 +23,10 @@ comptime {
     _ = @import("ir/opt/lent.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loads.zig");
+    _ = @import("ir/opt/loop_fields.zig");
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
+    _ = @import("ir/opt/one_test.zig");
     _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/pointer_walks.zig");

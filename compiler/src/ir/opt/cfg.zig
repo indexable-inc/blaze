@@ -61,6 +61,53 @@ pub fn rebuildPreds(a: A, f: *Function) !void {
     }
 }
 
+pub const Edge = struct { from: ssa.BlockId, to: ssa.BlockId };
+
+/// Whether `split` can give the edge a block. A landing pad takes what the unwinder left in registers, so nothing goes
+/// before that.
+pub fn splits(f: *const Function, edge: Edge) bool {
+    const x = f.terminator(edge.from);
+    return switch (x.op) {
+        .jump => true,
+        .branch, .unwind => x.rhs != x.aux and (x.op == .branch or x.aux == edge.to),
+        else => false,
+    };
+}
+
+/// A block at the end of the function for what happens only on this edge.
+pub fn split(a: A, f: *Function, edge: Edge) !ssa.BlockId {
+    std.debug.assert(splits(f, edge));
+    const new: ssa.BlockId = @intCast(f.blocks.items.len);
+    const start: u32 = @intCast(f.insts.len);
+    try f.insts.append(a, .{ .op = .block, .ty = .void, .aux = new });
+    try f.insts.append(a, .{ .op = .jump, .ty = .void, .aux = edge.to });
+    const preds: u32 = @intCast(f.block_preds.items.len);
+    try f.block_preds.append(a, edge.from);
+    try f.blocks.append(a, .{ .inst_start = start, .inst_end = start + 2, .preds_start = preds, .preds_len = 1 });
+    var end = f.terminator(edge.from);
+    for (end.targets()) |target| if (target) |t| {
+        if (t.* == edge.to) t.* = new;
+    };
+    f.insts.set(f.blocks.items[edge.from].inst_end - 1, end);
+    renamePred(f, edge.to, edge.from, new);
+    return new;
+}
+
+/// The edge that came to `b` from `old` comes from `new`, with the same values.
+pub fn renamePred(f: *Function, b: ssa.BlockId, old: ssa.BlockId, new: ssa.BlockId) void {
+    const to = f.blocks.items[b];
+    for (f.block_preds.items[to.preds_start..][0..to.preds_len]) |*p| {
+        if (p.* == old) p.* = new;
+    }
+    var phi = to.inst_start + 1;
+    while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
+        const x = f.insts.get(phi);
+        for (f.phi_incomings.items[x.lhs..][0..x.rhs]) |*inc| {
+            if (inc.block == old) inc.block = new;
+        }
+    }
+}
+
 /// Takes out each branch that only says what the front end proved. Nothing else reads a proof after this.
 pub fn trust(a: A, f: *Function) !bool {
     var changed = false;
@@ -202,7 +249,7 @@ pub fn simplify(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
     defer move.copies.deinit(scratch);
     for (kept) |first| {
         const start: u32 = @intCast(out.insts.len);
-        out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .aux = ids[first] });
+        out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .lhs = f.insts.items(.lhs)[f.blocks.items[first].inst_start], .aux = ids[first] });
         values[f.blocks.items[first].inst_start] = start;
         var block = first;
         while (continuation(terms, entries, block)) |next| : (block = next) try move.body(scratch, block, false);

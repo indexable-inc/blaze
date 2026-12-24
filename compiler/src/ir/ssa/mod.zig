@@ -126,6 +126,9 @@ pub const Inst = struct {
         return .{ last, if (first == last) NONE else first };
     }
 
+    /// `lhs` of a `.block` that is seldom entered (`Function.isRare`).
+    pub const rarely: ValueId = NONE - 1;
+
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
         return .{
             .op = .const_u64,
@@ -542,8 +545,22 @@ pub const Function = struct {
         return self.insts.len == 0 and self.machine == null;
     }
 
+    /// Whether a pass knows that control seldom comes here. Only cost may depend on it: a pass that builds the block
+    /// again may forget it.
+    pub fn isRare(self: *const Function, blk: BlockId) bool {
+        return self.insts.items(.lhs)[self.blocks.items[blk].inst_start] == Inst.rarely;
+    }
+
     pub fn terminator(self: *const Function, blk: BlockId) Inst {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
+    }
+
+    /// The first instruction of a block that is no part of its entry: behind the phis and what a landing pad takes.
+    pub fn bodyOf(self: *const Function, blk: BlockId) ValueId {
+        const ops = self.insts.items(.op);
+        var at = self.blocks.items[blk].inst_start + 1;
+        while (ops[at] == .phi or ops[at] == .caught) at += 1;
+        return at;
     }
 
     /// Whether call `i` has a landing pad. The unwinder restores only callee-saved registers, so
@@ -554,6 +571,7 @@ pub const Function = struct {
     }
 
     pub fn isColdBlock(self: *const Function, blk_id: BlockId, callees: CalleeFacts) bool {
+        if (self.isRare(blk_id)) return true;
         const blk = self.blocks.items[blk_id];
         const ops = self.insts.items(.op);
         const auxs = self.insts.items(.aux);
