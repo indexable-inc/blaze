@@ -6,7 +6,7 @@ extern crate std;
 
 use self::std::string::String;
 
-
+use blaze_data::Int;
 use blaze_memchr::simd::{find_json_string_special, skip_json_whitespace};
 use blaze_typed::{Source, Take};
 
@@ -84,14 +84,21 @@ impl<'t> Text<'t> {
         Ok(())
     }
 
+    /// Convert inside the scan so the caller receives just the requested type.
     #[inline]
-    fn number(&mut self) -> Result<Number<'t>, Error> {
+    fn number<N>(&mut self, keep: impl FnOnce(Number<'t>) -> Result<N, What>) -> Result<N, Error> {
         self.last = self.at;
-        match self.peek() {
-            Some(b'-' | b'0'..=b'9') => {}
-            None | Some(_) => return Err(self.unexpected(Expected::Number)),
-        }
-        Number::read(self.text, &mut self.at, self.limits.most_number_len, core::convert::identity)
+        Number::read(self.text, &mut self.at, self.limits.most_number_len, keep)
+    }
+
+    #[inline]
+    fn integer<N>(&mut self, convert: impl FnOnce(Int) -> Option<N>) -> Result<N, Error> {
+        self.number(|n| {
+            if !n.whole {
+                return Err(What::Refused { wanted: "a whole number" });
+            }
+            n.int().and_then(convert).ok_or(What::IntegerOutOfRange)
+        })
     }
 
     /// The text up to the end of the string or its first escape. The bytes from `at` on are of the string.
@@ -186,6 +193,11 @@ impl<'t> Text<'t> {
     /// Goes over what is between a key and its value.
     #[inline]
     fn colon(&mut self) -> Result<(), Error> {
+        // A single space needs no whitespace scan. Leave every other spelling to it.
+        if let Some([b':', b' ', next, ..]) = self.text.as_bytes().get(self.at..) && *next > b' ' {
+            self.at += 2;
+            return Ok(());
+        }
         self.blanks();
         if self.peek() != Some(b':') {
             return Err(self.unexpected(Expected::Colon));
@@ -193,11 +205,6 @@ impl<'t> Text<'t> {
         self.at += 1;
         self.blanks();
         Ok(())
-    }
-
-    #[inline]
-    fn in_range<T>(&self, value: Option<T>, what: What) -> Result<T, Error> {
-        value.ok_or(Error { at: self.last, what })
     }
 }
 
@@ -226,32 +233,22 @@ impl Source for Text<'_> {
 
     #[inline]
     fn int(&mut self) -> Result<i64, Error> {
-        let number = self.number()?;
-        if !number.whole {
-            return Err(self.refused("a whole number"));
-        }
-        self.in_range(number.int().and_then(|n| n.as_i64()), What::IntegerOutOfRange)
+        self.integer(Int::as_i64)
     }
 
     #[inline]
     fn uint(&mut self) -> Result<u64, Error> {
-        let number = self.number()?;
-        if !number.whole {
-            return Err(self.refused("a whole number"));
-        }
-        self.in_range(number.magnitude().filter(|&n| !number.negative || n == 0), What::IntegerOutOfRange)
+        self.integer(Int::as_u64)
     }
 
     #[inline]
     fn float(&mut self) -> Result<f64, Error> {
-        let number = self.number()?;
-        self.in_range(number.float(), What::FloatOutOfRange)
+        self.number(|n| n.float().ok_or(What::FloatOutOfRange))
     }
 
     #[inline]
     fn float32(&mut self) -> Result<f32, Error> {
-        let number = self.number()?;
-        self.in_range(number.float(), What::FloatOutOfRange)
+        self.number(|n| n.float().ok_or(What::FloatOutOfRange))
     }
 
     #[inline]
@@ -299,7 +296,7 @@ impl Source for Text<'_> {
     #[inline]
     fn is_key(&mut self, name: &'static str) -> Result<bool, Error> {
         let Some([b'"', rest @ ..]) = self.text.as_bytes().get(self.at..) else { return Ok(false) };
-        if !rest.starts_with(name.as_bytes()) || rest.get(name.len()) != Some(&b'"') {
+        if rest.get(name.len()) != Some(&b'"') || !rest.starts_with(name.as_bytes()) {
             return Ok(false);
         }
         self.last = self.at;

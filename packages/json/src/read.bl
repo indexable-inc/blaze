@@ -160,9 +160,9 @@ pub struct Item<'t> {
 }
 
 /// The same events before choosing a machine type for a numeric token.
-pub(crate) enum Raw<'t, N> {
+pub(crate) enum Raw<'t> {
     Item(Item<'t>),
-    Number(N),
+    Number(&'t str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -270,8 +270,8 @@ impl<'t, S: Allocator> Reader<'t, S> {
         result
     }
 
-    pub(crate) fn advance<N>(&mut self, keep: impl FnOnce(Number<'t>) -> N) -> Result<Option<Raw<'t, N>>, Error> {
-        self.step(Raw::Item, |n| Ok(Raw::Number(keep(n))))
+    pub(crate) fn advance(&mut self) -> Result<Option<Raw<'t>>, Error> {
+        self.step(Raw::Item, |n| n.written().map(Raw::Number).ok_or(What::Utf8))
     }
 
     /// Return each number in the form the caller consumes. Reading events
@@ -279,7 +279,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
     fn step<T>(
         &mut self,
         take: impl FnOnce(Item<'t>) -> T,
-        keep: impl FnOnce(Number<'t>) -> Result<T, Error>,
+        keep: impl FnOnce(Number<'t>) -> Result<T, What>,
     ) -> Result<Option<T>, Error> {
         if !matches!(self.state, State::Failed(_)) {
             self.spaces();
@@ -340,7 +340,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Some(b'-' | b'0'..=b'9') => {
                 let token = Number::read(self.text, &mut self.at, self.most_number_len, keep)?;
                 self.state = State::AfterValue;
-                return token.map(Some);
+                return Ok(Some(token));
             }
             None | Some(_) => {
                 let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
@@ -416,9 +416,9 @@ impl<'t, S: Allocator> Reader<'t, S> {
 
 }
 
-fn numeric(number: Number<'_>) -> Result<Event<'_>, Error> {
+fn numeric(number: Number<'_>) -> Result<Event<'_>, What> {
     if number.whole {
-        return number.int().map(Event::Int).ok_or(Error { at: number.at, what: What::IntegerOutOfRange });
+        return number.int().map(Event::Int).ok_or(What::IntegerOutOfRange);
     }
-    number.float().map(Event::Float).ok_or(Error { at: number.at, what: What::FloatOutOfRange })
+    number.float().map(Event::Float).ok_or(What::FloatOutOfRange)
 }
