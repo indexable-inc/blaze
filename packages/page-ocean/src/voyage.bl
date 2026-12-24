@@ -14,6 +14,7 @@ impl Spring {
 
 #[derive(Default)]
 type Voyage(
+    deck: crate::deck::Deck,
     started: bool, last: f64, seconds: f64, pose: f64, wind: f64,
     lift: Spring, pitch: Spring, roll: Spring, heading: f64, rate: f64,
     east: f64, north: f64, speed: f64, sea: [f32; 11], sampled: bool,
@@ -102,9 +103,6 @@ impl Voyage {
         self.tilt += (scroll.clamp(-1.3,1.3)*0.75-self.tilt)*fade(12.0);
         self.board += ((if aboard { 1.0 } else { 0.0 })-self.board)*fade(2.8);
         if self.board < 0.0015 && !aboard { self.board = 0.0; }
-        let aim = page_ship::position(self.pose as f32);
-        let follow = if self.board < 0.1 { 1.0 } else { fade(3.2) };
-        for i in 0..3 { self.aim[i] += (aim[i] as f64 - self.aim[i])*follow; }
         let turn = ((steer-self.heading)*1.1).clamp(-0.55,0.55);
         self.rate += (turn-self.rate)*fade(2.2);
         self.heading = if snap { steer } else { self.heading+self.rate*dt };

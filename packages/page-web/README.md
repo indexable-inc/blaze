@@ -46,7 +46,9 @@ rectangles of `header, header h1, header .lead, header nav, main > section, foot
 Check moving content separately in both color schemes and with reduced motion.
 The prototype scripts are not needed at build time or in the browser.
 
-Raise wind to 30 and switch the crew count to 40. Go aboard, change a relation,
+Raise wind to 30 and switch the crew count to 40. Go aboard and check the helmsman's
+ranked jobs. Return with Escape, select another sailor, then tap the sea to return.
+A drag rotates the ship without selecting a sailor. Change a relation,
 submit a rename and inspect the draft. Toggle Photos, change gravity, switch the
 hill from GPU to CPU, tear and rehang the fabric, rotate the impeller, drag both
 map pins and close a street. Open each game and press Escape. Search for

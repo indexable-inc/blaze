@@ -17,7 +17,7 @@ fn ramp(lo: f64, hi: f64, x: f64) -> f64 {
 
 /// A negative clock requests the static render graph. Thereafter the browser
 /// reads the uniforms and returns completed height samples from the GPU.
-fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, _crew: u32, steer: f64,
+fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, crew: u32, steer: f64,
     flash: f64, w: f64, h: f64, display: u32, parallax: f64, mouse: f64, aboard: bool,
     mask: u32) -> core::fmt::Result {
     if t < 0.0 {
@@ -26,6 +26,15 @@ fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, win
     let wind = if mask & 1 == 0 { wind as f64 } else { 2.5 };
     let night = display & 1;
     let dt = ship.advance(t,wind,steer,mask,aboard,mouse,parallax,display & 2 != 0);
+    let pose = ship.pose;
+    ship.deck.check(crew,pose as f32);
+    if aboard {
+        let who = if ship.deck.selected == 0 { 1 } else { ship.deck.selected-1 };
+        if let Some(actor) = page_ship::station(pose as f32,crew,who) {
+            let follow = if ship.board < 0.1 || dt == 0.0 { 1.0 } else { 1.0-math::exp(-3.2*dt) };
+            for i in 0..3 { ship.aim[i] += (actor.at[i] as f64-ship.aim[i])*follow; }
+        }
+    }
     let wind = ship.wind;
     let gale = ramp(6.0,27.0,wind);
     let high = (0.0016 * sqrt(130000.0_f64/9.81) * wind * sqrt(1.0 + 1.6*ramp(12.0,30.0,wind))).max(0.4);
@@ -72,7 +81,13 @@ fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, win
     let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);
     let q = unit(f[1],-f[0],0.0);
     let up = cross(q,f);
-    let pose = ship.pose;
+    ship.deck.lens = crate::deck::Lens { eye, forward: f, right: q, up, body, lift, tall };
+    let mut hot = [0,0];
+    if !aboard && ship.deck.hover > 0 {
+        if let Some(p) = page_ship::station(pose as f32,crew,ship.deck.hover-1) {
+            hot = [p.first,p.end];
+        }
+    }
     let set = page_ship::sails(pose as f32,wind as f32);
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
     let strip = (2*grid[0]+4)*grid[1];
@@ -83,7 +98,8 @@ fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, win
     write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"#,body,hull,light,lift)?;
     write!(out, r#""close":{},"over":{},"lean":[{},{}],"night":{},"#,close,over,-3.0*pan,tilt-0.62,night)?;
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
-    write!(out, r#""gale":{},"blow":{},"bolt":[0,0.3,47,{}],"#,gale,gale,flash)?;
+    write!(out, r#""gale":{},"blow":{},"bolt":[{},0.3,47,{}],"#,gale,gale,ship.deck.bolt,flash)?;
+    write!(out, r#""highlight":{:?},"panel":{},"#,hot,ship.deck.pending(t) as u32)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
     ship.spray(mut out,gale)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.rate*4.0)
