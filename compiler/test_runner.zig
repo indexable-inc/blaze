@@ -77,10 +77,11 @@ const Shard = struct {
         return .{ .number = number, .count = count };
     }
 
-    // Replaying CI's TIME rows with salts 0 through 64 gave this one the
-    // smallest worst imbalance in worker time across Mac and Linux pairs.
+    // Of salts 0 through 64, this minimized the worst relative worker-time gap
+    // on six main runs. Replay on the next run (51682448639) improved all three
+    // Mac and Linux pairs. Only tests taking at least a second have TIME rows.
     // Keep it fixed across runners and independent of the random test seed.
-    const partition_salt: u64 = 48;
+    const partition_salt: u64 = 13;
 
     // Each runner compiles for its own CPU. Declaration order can differ between builds.
     fn owns(shard: Shard, name: []const u8) bool {
