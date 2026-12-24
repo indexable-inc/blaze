@@ -257,12 +257,60 @@ impl<T, A: Allocator> Vec<T, A> {
         T: Copy,
     {
         let at = self.len;
+        // Most copies are short, and what lies behind the length is nobody's: one block does for every length up to its
+        // own. Longer values would cost more than that saves, so this is for bytes.
+        if const { size_of::<T>() == 1 } && (1..=at).contains(&distance) && length <= distance {
+            let room = self.buf.capacity() - at;
+            // SAFETY: the source is `distance <= at` before the end, and there is room for the block behind the end.
+            if length <= 16 && room >= 16 {
+                unsafe { self.copy_block::<16>(distance) };
+                self.len = at + length;
+                return true;
+            }
+            // SAFETY: as above.
+            if length <= 32 && room >= 32 {
+                unsafe { self.copy_block::<32>(distance) };
+                self.len = at + length;
+                return true;
+            }
+        }
         // SAFETY: the slots are the buffer's, and `copy_back` writes only those from `at` on, with values from before.
         let slots = unsafe { slice::from_raw_parts_mut(self.buf.ptr().cast::<MaybeUninit<T>>(), self.buf.capacity()) };
         if !crate::copy_back(slots, at, distance, length) {
             return false;
         }
         self.len = at + length;
+        true
+    }
+
+    /// Copies the `N` slots that start `distance` before the end to the end. They are read before they are written, so the
+    /// two may overlap, and they may have no value yet.
+    ///
+    /// # Safety
+    ///
+    /// `distance <= len()`, and `capacity() - len() >= N`.
+    #[inline]
+    unsafe fn copy_block<const N: usize>(&mut self, distance: usize) {
+        let end = self.buf.ptr().wrapping_add(self.len).cast::<[MaybeUninit<T>; N]>();
+        // SAFETY: both blocks are in the buffer, as the caller says, and `MaybeUninit` needs no value there.
+        unsafe { end.write(end.cast::<T>().sub(distance).cast::<[MaybeUninit<T>; N]>().read()) };
+    }
+
+    /// Appends the first `length` of `values`. False, with the vector as it was, when there are not as many, or no room
+    /// for all of `values`: they are copied together, whatever `length` is.
+    #[inline]
+    pub fn extend_from_block<const N: usize>(&mut self, values: &[T; N], length: usize) -> bool
+    where
+        T: Copy,
+    {
+        let Some(room) = self.spare_capacity_mut().first_chunk_mut::<N>() else {
+            return false;
+        };
+        if length > N {
+            return false;
+        }
+        room.write_copy_of_slice(values);
+        self.len += length;
         true
     }
 }

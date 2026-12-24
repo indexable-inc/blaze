@@ -568,6 +568,10 @@ fn copy_back_repeats_like_a_byte_loop() {
                 let mut vec = Vec::with_capacity_in(at + length, &alloc);
                 vec.extend_from_slice(&model[..at]);
                 assert!(vec.extend_back(distance, length) && vec[..] == model[..at + length]);
+                // With room behind the copy more is written there, and none of it counts.
+                let mut vec = Vec::with_capacity_in(at + length + 40, &alloc);
+                vec.extend_from_slice(&model[..at]);
+                assert!(vec.extend_back(distance, length) && vec[..] == model[..at + length]);
             }
         }
     }
@@ -576,6 +580,16 @@ fn copy_back_repeats_like_a_byte_loop() {
         assert!(!crate::copy_back(&mut held, at, distance, length), "at {at}, distance {distance}, length {length}");
     }
     assert_eq!(held, [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_part_of_a_block_is_what_counts() {
+    let alloc = Counting::new();
+    let mut v = Vec::with_capacity_in(10, &alloc);
+    assert!(v.extend_from_block(b"abcd", 3) && v.extend_from_block(b"xy", 0));
+    assert!(!v.extend_from_block(b"abcd", 5) && !v.extend_from_block(b"12345678", 1));
+    assert!(v.extend_from_block(b"def", 3));
+    assert_eq!(&v[..], b"abcdef");
 }
 
 #[test]
