@@ -47,6 +47,7 @@ comptime {
     _ = @import("ir/opt/tests/searches.zig");
     _ = @import("ir/opt/thread.zig");
     _ = @import("ir/opt/transfers.zig");
+    _ = @import("ir/opt/twins.zig");
     _ = @import("ir/opt/vector_rules.zig");
     _ = @import("ir/opt/wanted.zig");
     _ = @import("ir/passes.zig");

@@ -76,6 +76,18 @@ test "walks that count keep what random programs do" {
     }.pass));
 }
 
+test "phis that are always equal are one and keep what random programs do" {
+    const Twins = struct {
+        var joined: usize = 0;
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            _ = try @import("../sroa.zig").runSroa(a, f);
+            if (try @import("../twins.zig").run(f, scratch)) joined += 1;
+        }
+    };
+    try check(std.testing.allocator, 400, each(Twins.pass));
+    try std.testing.expect(Twins.joined != 0);
+}
+
 test "a local that calls borrow keeps what random programs do" {
     const Lent = struct {
         var moved: usize = 0;

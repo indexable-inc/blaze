@@ -260,6 +260,43 @@ test "a tag that two arms make and a third block tests costs no branch" {
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi));
 }
 
+test "a known way back to the top of a loop skips the block between only when the loops are done" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |late| {
+        var b = try ssa.SsaBuilder.init(a, "again", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const known = try b.createBlock();
+        const asked = try b.createBlock();
+        const join = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.jump(head);
+        b.switchToBlock(head);
+        try b.branch(try b.cmp(.cmp_ult, try b.call(0, .u64, &.{x}), x), known, asked);
+        b.switchToBlock(known);
+        try b.writeVar(0, known, try b.constU64(1));
+        try b.jump(join);
+        b.switchToBlock(asked);
+        try b.writeVar(0, asked, try b.call(0, .u64, &.{x}));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.branch(try b.cmp(.cmp_ne, try b.readVar(0, join), try b.constU64(0)), head, exit);
+        b.switchToBlock(exit);
+        try b.ret(x);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expectEqual(late, try @import("flow.zig").run(a, &f, a, late));
+        try ssa.validateFunc(a, &f, null);
+        // From the entry, from `join`, and then from `known` as well.
+        try t.expectEqual(@as(usize, 2) + @intFromBool(late), f.predsOf(head).len);
+    }
+}
+
 test "a block that names a borrow is not copied" {
     const t = std.testing;
     const a = t.allocator;
