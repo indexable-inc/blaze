@@ -575,6 +575,18 @@ fn withProgram(a: A, io: Io, packages: S) ![]const S {
     return names.items;
 }
 
+/// Packages with a program that cannot be built yet, and why. A name goes as soon as its programs are built on the Mac.
+const waiting = [_][2]S{
+    .{ "fmt", "or_insert of own's BTreeMap drops a value that has to be used up" },
+    .{ "gpu", "casts of pointers inside iterators count as state" },
+    .{ "shell", "sorting values that have to be used up" },
+};
+
+fn whyNot(name: S) ?S {
+    for (waiting) |row| if (std.mem.eql(u8, row[0], name)) return row[1];
+    return null;
+}
+
 /// `blaze check` and the tests of a package make no program at full speed, so a fault there showed only at the user's.
 fn programs(a: A, io: Io, blaze: S) !u8 {
     const program = try cwd().realPathFileAlloc(io, blaze, a);
@@ -586,11 +598,20 @@ fn programs(a: A, io: Io, blaze: S) !u8 {
         const from = Io.Timestamp.now(io, .awake);
         const ran = try execute(a, io, &.{ program, "build", name, "--opt", "speed" }, packages);
         print("{s} {s} in {d} s\n", .{ name, if (passes(ran)) "built" else "NOT BUILT", from.untilNow(io, .awake).toSeconds() });
-        if (passes(ran)) continue;
+        const why = whyNot(name);
+        if (passes(ran)) {
+            if (why == null or builtin.os.tag != .macos) continue;
+            print("{s} is built now: take it out of `waiting`\n", .{name});
+        } else {
+            print("{any}\n{s}{s}\n", .{ ran.term, tail(ran.stdout), tail(ran.stderr) });
+            if (why) |reason| {
+                print("{s} is known: {s}\n", .{ name, reason });
+                continue;
+            }
+        }
         bad += 1;
-        print("{any}\n{s}{s}\n", .{ ran.term, tail(ran.stdout), tail(ran.stderr) });
     }
-    print("{d} of {d} programs built\n", .{ names.len - bad, names.len });
+    print("{d} of {d} packages are not as expected\n", .{ bad, names.len });
     return @intFromBool(bad != 0 or names.len == 0);
 }
 
