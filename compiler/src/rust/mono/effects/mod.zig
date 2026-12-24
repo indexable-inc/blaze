@@ -9,6 +9,7 @@ const graph = @import("graph.zig");
 const symbols = @import("symbols.zig");
 const items = @import("../../items/effects.zig");
 const Certain = @import("certain.zig").Certain;
+const choice = @import("chosen.zig");
 const Def = @import("../../ids.zig").Def;
 const Sink = struct {
     q: @FieldType(Certain, "q"),
@@ -31,10 +32,16 @@ const Sink = struct {
     records: *const code.records_api.Table,
     /// The functions behind the assertions of the body at hand.
     hooks: ?*const ends.Assertions = null,
+    /// What the body at hand passes to its calls, which begin at edge `first`, and what is taken as given to it.
+    first: usize = 0,
+    passes: std.ArrayList(choice.Pass) = .empty,
+    values: ?choice.Body = null,
+    chosen: choice.Chosen = .none,
+    asked: u8 = 0,
     fn of(queue: anytype) Sink {
         return .{ .q = queue.q, .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .wrappers = .{ queue.q.lang(.maybe_uninit), queue.q.lang(.manually_drop) }, .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
     }
-    fn body(self: *Sink, queue: anytype, i: usize) !void {
+    fn body(self: *Sink, queue: anytype, i: usize) !choice.Function {
         const work = queue.workOf(i);
         const job_key = queue.jobs.items[i].key;
         const f = self.types.get(job_key).fn_def;
@@ -45,7 +52,39 @@ const Sink = struct {
             }
         }
         self.hooks = work.assertions;
+        self.values = .{ .a = self.a, .ts = self.types, .body = work.body.? };
+        self.first = self.edges.items.len;
+        self.chosen = .none;
+        self.asked = 0;
+        self.passes = .empty;
+        const before = self.bits;
         try flow.scan(self.a, work.body.?, self);
+        const passes = self.passes.items;
+        if (self.asked == 0) return .{ .passes = passes };
+        // Once more for each value that a caller can choose.
+        const edges = self.edges;
+        const pure = self.pure;
+        const bits = self.bits;
+        const calls = edges.items[self.first..];
+        defer {
+            self.edges = edges;
+            self.pure = pure;
+            self.bits = bits;
+        }
+        self.first = 0;
+        var list: std.ArrayList(choice.Way) = .empty;
+        var ways = try self.values.?.ways(self.q, self.asked) orelse return .{ .passes = passes };
+        while (ways.next()) |chosen| {
+            self.chosen = chosen;
+            self.edges = .empty;
+            self.pure = .empty;
+            self.passes = .empty;
+            self.bits = before;
+            try flow.scan(self.a, work.body.?, self);
+            if (self.bits == bits and std.mem.eql(u32, self.edges.items, calls)) continue;
+            try list.append(self.a, .{ .chosen = chosen, .calls = self.edges.items, .passes = self.passes.items, .effects = self.bits });
+        }
+        return .{ .passes = passes, .ways = list.items };
     }
     fn certain(self: *const Sink, b: *const g.Body) Certain {
         return .{ .q = self.q, .ts = self.types, .body = b };
@@ -53,8 +92,8 @@ const Sink = struct {
     pub fn holds(self: *const Sink, b: *const g.Body, n: usize, x: @FieldType(g.Terminator, "assert")) !bool {
         return self.certain(b).holds(n, x);
     }
-    pub fn taken(self: *const Sink, b: *const g.Body, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
-        return self.certain(b).taken(n, x);
+    pub fn taken(self: *Sink, b: *const g.Body, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
+        return try self.certain(b).taken(n, x) orelse self.values.?.taken(self.q, n, x, self.chosen, &self.asked);
     }
     pub fn ts(self: *const Sink) @import("../../types/ty.zig").Types {
         return self.types;
@@ -172,6 +211,10 @@ const Sink = struct {
             else => {},
         };
     }
+    /// The vertex of what a record names.
+    fn vertex(self: *const Sink, p: anytype) u32 {
+        return if (p.foreign) self.jobs + p.number else p.number;
+    }
     fn requirePure(self: *Sink, key: @import("../../types/ty.zig").Ty) !void {
         const target = self.ids.get(key) orelse return error.GapPureFunctionInstance;
         try self.pure.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
@@ -179,7 +222,9 @@ const Sink = struct {
     pub fn invoke(self: *Sink, b: *const g.Body, invocation: anytype) !void {
         const op = invocation.callee;
         if (self.purePointer(try g.operandType(self.types, b.locals, b.projections, op))) return;
+        const n = self.edges.items.len;
         try self.call(if (self.named(b, op)) |key| .{ .constant = .{ .ty = key, .value = .zero_sized } } else op);
+        if (self.edges.items.len != n) try self.values.?.passes(self.q, invocation.args, @intCast(n - self.first), &self.passes);
     }
     /// The function behind a pointer that is a constant: `(const { pick::<T>() })(x)`, as `core` sorts. Null where the
     /// pointer may come from elsewhere.
@@ -291,12 +336,12 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
 }
 
 /// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
-pub fn own(queue: anytype, i: usize, pure_constants: []const @import("../../types/ty.zig").Ty) !struct { edges: []const u32, pure: []const u32, bits: row.Row } {
+pub fn own(queue: anytype, i: usize, pure_constants: []const @import("../../types/ty.zig").Ty) !struct { edges: []const u32, pure: []const u32, bits: row.Row, function: choice.Function } {
     var sink = Sink.of(queue);
     sink.hands = false;
-    try sink.body(queue, i);
+    const function = try sink.body(queue, i);
     for (pure_constants) |key| try sink.requirePure(key);
-    return .{ .edges = sink.edges.items, .pure = sink.pure.items, .bits = sink.bits };
+    return .{ .edges = sink.edges.items, .pure = sink.pure.items, .bits = sink.bits, .function = function };
 }
 
 fn symbolRow(known: @import("symbols.zig").Known) row.Row {
@@ -321,24 +366,51 @@ fn follows(queue: anytype, msg: *std.ArrayList(u8), name: []const u8) !void {
     if (name.len != 0 and name.ptr != step.ptr) try msg.print(queue.a, " -> {s}", .{name});
 }
 
+/// What a call chose, after the name of the function: `load(Release)`.
+fn values(queue: anytype, msg: *std.ArrayList(u8), pair: choice.Pair) !void {
+    const q = queue.q;
+    const ts = queue.ts;
+    const f = ts.get(queue.jobs.items[pair.f].key).fn_def;
+    const inputs = ts.items(ts.get((try q.signature(f.def)).sig).sig.tys);
+    var first = true;
+    for (pair.chosen.at, 0..) |value, i| if (value != choice.Chosen.open and i + 1 < inputs.len) {
+        const t = try @import("../../types/fold.zig").substErase(ts, inputs[i].term(), f.args);
+        const name = if (t == @import("../../types/ty.zig").Ty.bool) (if (value == 0) "false" else "true") else if (ts.tag(t) == .adt) name: {
+            const variants = (try q.adt(ts.get(t).adt.def)).variants;
+            break :name if (value < variants.len) q.text(q.name(variants[value].def)) else continue;
+        } else continue;
+        try msg.print(queue.a, "{s}{s}", .{ if (first) "(" else ", ", name });
+        first = false;
+    };
+    if (!first) try msg.append(queue.a, ')');
+}
+
 /// The calls of the program with one vertex more for each function whose source is trusted and which calls what its caller
 /// gave it. Trust is about the function's own code: that vertex has the calls of before, and the function has it and what
 /// was given. Null where there is none.
 const Split = struct { starts: []const usize, edges: []const u32, local: []row.Row, trusted: []row.Row, names: []const []const u8 };
-fn split(queue: anytype, defs: *Definitions, starts: []const usize, edges: []const u32, local: []row.Row, trusted: []row.Row, names: []const []const u8) !?Split {
+fn split(queue: anytype, defs: *Definitions, all_calls: choice.Graph) !?Split {
     const a = queue.scratch;
+    const starts = all_calls.starts;
+    const edges = all_calls.edges;
+    const local = all_calls.local;
+    const trusted = all_calls.trusted;
+    const names = all_calls.names;
     const jobs = queue.jobs.items;
     var given: std.array_hash_map.Auto(u32, []const u32) = .empty;
     var all: ?[]const row.Row = null;
-    for (jobs, trusted[0..jobs.len], 0..) |job, *mask, i| {
+    const pairs = trusted.len - all_calls.pairs.len;
+    for (trusted, 0..) |*mask, i| {
         if (mask.* == 0) continue;
-        const f = queue.ts.get(job.key).fn_def;
+        const job = if (i < pairs) i else all_calls.pairs[i - pairs].f;
+        if (job >= jobs.len) continue;
+        const f = queue.ts.get(jobs[job].key).fn_def;
         if (!try defs.open(f.def)) continue;
         // What a panic and an allocator do on their way counts for nobody.
         if ((try declaration(queue.q, f.def, false)).seeds != 0) continue;
         if (all == null) all = try graph.settle(row.Row, a, starts, edges, local, row.cycle);
         if (all.?[i] & mask.* == 0) continue;
-        const targets = (try defs.givenTo(@intCast(i))).vertices orelse {
+        const targets = (try defs.givenTo(@intCast(job))).vertices orelse {
             mask.* = 0;
             continue;
         };
@@ -441,6 +513,8 @@ pub fn check(queue: anytype) !void {
     const caps = if (queue.out.audit_caps) try a.alloc(u16, n) else null;
     const starts = try a.alloc(usize, n + 1);
     const names = try a.alloc([]const u8, n);
+    const functions = try a.alloc(choice.Function, jobs.len);
+    @memset(functions, .{});
     var sink = Sink.of(queue);
     var declarations: @import("../../map.zig").Map(Def, Declaration) = .empty;
     for (jobs, 0..) |job, i| {
@@ -476,17 +550,26 @@ pub fn check(queue: anytype) !void {
             try sink.edges.append(a, target);
         } else {
             if (queue.workOf(i).linked) |linked| {
+                const seeds = sink.bits;
                 sink.bits |= linked.code.?.effects;
                 for (linked.code.?.pure) |need| {
-                    const p = linked.numbers[need];
-                    try sink.pure.append(a, if (p.foreign) sink.jobs + p.number else p.number);
+                    try sink.pure.append(a, sink.vertex(linked.numbers[need]));
                 }
-                for (linked.code.?.calls) |need| {
-                    const p = linked.numbers[need];
-                    try sink.edges.append(a, if (p.foreign) sink.jobs + p.number else p.number);
-                }
+                for (linked.code.?.calls) |need| try sink.edges.append(a, sink.vertex(linked.numbers[need]));
+                const calls = sink.edges.items.len;
                 try sink.needs(linked);
-            } else try sink.body(queue, i);
+                // What it takes the address of counts whatever the call chose.
+                const ways = try a.dupe(choice.Way, linked.code.?.ways);
+                for (ways) |*way| {
+                    const edges = try a.alloc(u32, way.calls.len + sink.edges.items.len - calls);
+                    for (edges[0..way.calls.len], way.calls) |*to, need| to.* = sink.vertex(linked.numbers[need]);
+                    @memcpy(edges[way.calls.len..], sink.edges.items[calls..]);
+                    way.calls = edges;
+                    way.effects |= seeds;
+                    if (sink.bits == row.all and linked.code.?.effects != row.all) way.effects = row.all;
+                }
+                functions[i] = .{ .passes = linked.code.?.passes, .ways = ways };
+            } else functions[i] = try sink.body(queue, i);
         }
         local[i] = sink.bits;
         if (caps) |bits| {
@@ -516,9 +599,11 @@ pub fn check(queue: anytype) !void {
     @memset(pure, false);
     for (sink.pure.items) |target| pure[target] = true;
     if (queue.out.loads != null) try @import("../module.zig").closed(queue, starts, sink.edges.items, names);
-    var defs: Definitions = .init(queue, starts, sink.edges.items);
-    const calls: Split = try split(queue, &defs, starts, sink.edges.items, local, trusted, names) orelse
-        .{ .starts = starts, .edges = sink.edges.items, .local = local, .trusted = trusted, .names = names };
+    const plain: choice.Graph = .{ .starts = starts, .edges = sink.edges.items, .local = local, .trusted = trusted, .names = names };
+    const by_value = try choice.expand(a, plain, functions) orelse plain;
+    var defs: Definitions = .init(queue, starts, sink.edges.items, &by_value);
+    const calls: Split = try split(queue, &defs, by_value) orelse
+        .{ .starts = by_value.starts, .edges = by_value.edges, .local = by_value.local, .trusted = by_value.trusted, .names = by_value.names };
     const rows = try settle(queue, calls);
     queue.out.effects = rows[0..jobs.len];
     if (caps) |bits| {
@@ -552,7 +637,10 @@ pub fn check(queue: anytype) !void {
             for (way.defs[1..]) |x| try follows(queue, &msg, try label(queue, x));
             break :blk way.vertices;
         } else (try graph.witness(a, calls.starts, calls.edges, calls.local, rows, @intCast(i), row.bit(effect)))[1..];
-        for (path) |x| try follows(queue, &msg, calls.names[x]);
+        for (path) |x| {
+            try follows(queue, &msg, calls.names[x]);
+            if (x >= n and x - n < by_value.pairs.len) try values(queue, &msg, by_value.pairs[x - n]);
+        }
         if (!whole and !d.isMade()) try items.describeLimit(queue.q, d, row.bit(effect), &msg, queue.a);
         queue.out.fault = msg.items;
         return error.EffectViolation;

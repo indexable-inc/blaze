@@ -21,6 +21,8 @@ const settle = @import("graph.zig").settle;
 const row = @import("../../effect.zig");
 const symbols = @import("symbols.zig");
 const Certain = @import("certain.zig").Certain;
+const choice = @import("chosen.zig");
+const Choice = choice.Chosen;
 const hasBody = @import("../../names/bodies.zig").hasBody;
 const Database = @import("../../items/mod.zig").CrateDatabase;
 const Map = @import("../../map.zig").Map;
@@ -69,7 +71,7 @@ pub const Own = struct {
 /// Only `world` counts what a value of a type parameter does as unknown. The others leave it to the caller.
 const Question = enum { world, signature, contract };
 /// The functions that a program already has. `contract` follows only those whose types name a parameter.
-pub const Program = struct { context: *anyopaque, find: *const fn (*anyopaque, T) A.Error!?u32 };
+pub const Program = struct { context: *anyopaque, by_value: *const choice.Graph, find: *const fn (*anyopaque, T) A.Error!?u32 };
 
 /// What an earlier run said of a function, by a name that means the same in each run. `world/keep.zig` is one.
 pub const Memo = struct {
@@ -85,7 +87,8 @@ const Solver = types.solve.Solver(*Database.Worker);
 const Item = @FieldType(ty.Kind, "fn_def");
 
 /// A function with its arguments. `env` has what is known of the type parameters in them.
-const Key = struct { term: T, env: T };
+/// Only a contract asks what a call chose.
+const Key = struct { term: T, env: T, chosen: Choice = .none };
 
 pub const Signature = struct {
     bits: row.Row,
@@ -194,8 +197,11 @@ pub const Effects = struct {
 
     /// The number of a function that a body with the parameters of `env` calls.
     pub fn node(e: *Effects, term: T, env: T) !Node {
+        return e.nodeFor(term, env, .none);
+    }
+    fn nodeFor(e: *Effects, term: T, env: T, chosen: Choice) !Node {
         const t = try e.revealed(try types.fold.erase(e.ts, term));
-        const key: Key = .{ .term = t, .env = if (e.ts.flags(t).has_param) env else T.no_args };
+        const key: Key = .{ .term = t, .env = if (e.ts.flags(t).has_param) env else T.no_args, .chosen = if (e.numbers.count() < choice.pairs_max) chosen else .none };
         if (e.keep) |k| if (try k.name(k.context, .{ .term = key.term, .env = key.env })) |name| {
             const n = try e.known(name);
             e.keys.items[@backingInt(n)] = key;
@@ -434,7 +440,7 @@ pub const Effects = struct {
                     break :blk Key{ .term = x.term, .env = x.env };
                 };
                 if (e.q.reads) |r| r.open();
-                var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .own = &own };
+                var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .own = &own, .passed = key.chosen };
                 if (i == 0) one.filter = e.filter;
                 const failed = one.named(key.term);
                 const from: @import("../../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
@@ -460,7 +466,8 @@ pub const Effects = struct {
     fn placed(e: *Effects, i: usize) !?u32 {
         const p = e.program orelse return null;
         const key = e.keys.items[i].?;
-        return if (key.env == T.no_args) p.find(p.context, key.term) else null;
+        if (key.env != T.no_args) return null;
+        return p.by_value.find(try p.find(p.context, key.term) orelse return null, key.chosen);
     }
 
     /// Follows every function that has a number. By number.
@@ -487,6 +494,8 @@ const One = struct {
     solver: Solver,
     env: T,
     own: *Own,
+    /// What the call of it chose.
+    passed: Choice = .none,
     filter: ?flow.Filter = null,
 
     fn unknown(o: *One) void {
@@ -645,7 +654,10 @@ const One = struct {
     }
 
     fn edge(o: *One, def: Def, args: T) !void {
-        try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.e.ts.make(.{ .fn_def = .{ .def = def, .args = args } }), o.env)));
+        return o.forward(def, args, .none);
+    }
+    fn forward(o: *One, def: Def, args: T, choice_: Choice) !void {
+        try o.e.edges.append(o.e.a, @backingInt(try o.e.nodeFor(try o.e.ts.make(.{ .fn_def = .{ .def = def, .args = args } }), o.env, choice_)));
     }
 
     fn named(o: *One, t: T) anyerror!void {
@@ -729,7 +741,7 @@ const One = struct {
                     var several: std.ArrayList(types.solve.Instance) = .empty;
                     const by_trait = try o.solver.providers(f.def, f.args, &several) orelse return err;
                     const first = o.e.edges.items.len;
-                    for (several.items) |x| try o.edge(x.def, x.args);
+                    for (several.items) |x| try o.forward(x.def, x.args, o.passed);
                     try o.e.choices.append(o.e.a, .{ .first = first, .end = o.e.edges.items.len });
                     if (by_trait) break :given;
                     return;
@@ -747,7 +759,7 @@ const One = struct {
                     return o.language(parent, f);
                 };
                 o.own.target = from.def;
-                if (from.def != f.def) return o.edge(from.def, from.args);
+                if (from.def != f.def) return o.forward(from.def, from.args, o.passed);
             },
             else => {},
         }
@@ -842,15 +854,19 @@ const One = struct {
     const Calls = struct {
         one: *One,
         args: T,
+        values: ?*choice.Body = null,
 
         pub fn seed(c: Calls, effect: row.Effect) void {
             c.one.own.bits |= row.bit(effect);
         }
 
         pub fn call(c: Calls, op: g.Operand) !void {
+            return c.callWith(op, .none);
+        }
+        fn callWith(c: Calls, op: g.Operand, choice_: Choice) !void {
             const o = c.one;
             const callee = direct(o.e.ts, op) orelse return if (op == .constant and op.constant.value == .assembly) o.unknown() else o.pointed();
-            try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.instance(callee, c.args), o.env)));
+            try o.e.edges.append(o.e.a, @backingInt(try o.e.nodeFor(try o.instance(callee, c.args), o.env, choice_)));
         }
 
         /// Nobody can name what a pointer calls, but the type of a pure one says that it does nothing.
@@ -863,10 +879,16 @@ const One = struct {
                     try c.describeExit(body, invocation.args, t);
             }
             if (all_types.tag(t) == .fn_ptr and all_types.field(all_types.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
+            var choice_: Choice = .none;
+            if (c.one.e.question == .contract) {
+                var passes: std.ArrayList(choice.Pass) = .empty;
+                try c.values.?.passes(c.one.e.q, invocation.args, 0, &passes);
+                for (passes.items) |p| choice_.at[p.to] = c.one.passed.with(p).at[p.to];
+            }
             // The type alone says which function runs, so the value may come from anywhere.
             if (c.one.e.question != .world and all_types.tag(t) == .fn_def and !(op == .constant and op.constant.value == .assembly))
-                return c.call(.{ .constant = .{ .ty = t, .value = .zero_sized } });
-            try c.call(op);
+                return c.callWith(.{ .constant = .{ .ty = t, .value = .zero_sized } }, choice_);
+            try c.callWith(op, choice_);
         }
 
         /// Only drop elaboration writes these destinations. An explicit end
@@ -897,8 +919,10 @@ const One = struct {
         pub fn holds(_: Calls, _: *const g.Body, _: usize, _: @FieldType(g.Terminator, "assert")) !bool {
             return false;
         }
-        pub fn taken(_: Calls, _: *const g.Body, _: usize, _: @FieldType(g.Terminator, "switch_int")) !?g.Block {
-            return null;
+        pub fn taken(c: Calls, _: *const g.Body, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
+            if (c.one.e.question != .contract) return null;
+            var asked: u8 = 0;
+            return c.values.?.taken(c.one.e.q, n, x, c.one.passed, &asked);
         }
 
         pub fn ts(c: Calls) ty.Types {
@@ -975,7 +999,8 @@ const One = struct {
 
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
-        const calls: Calls = .{ .one = o, .args = args };
+        var values: choice.Body = .{ .a = o.a, .ts = o.e.ts, .body = body };
+        const calls: Calls = .{ .one = o, .args = args, .values = &values };
         if (o.e.question != .world) return flow.scanFiltered(o.a, body, calls, o.filter);
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };

@@ -22,6 +22,7 @@ const cache = @import("../items/mod.zig").cache;
 const DB = @import("../items/mod.zig").CrateDatabase;
 const Lock = @import("../../fast/sync.zig").Lock;
 const Budget = @import("../../fast/budget.zig").Budget;
+const choice = @import("effects/chosen.zig");
 const work = @import("../../fast/work_pool.zig");
 const Row = @import("../effect.zig").Row;
 const Reads = @import("../types/reads.zig").Reads;
@@ -122,6 +123,9 @@ pub const Code = struct {
     /// Needs that the body calls, and its own effects, for the program's effect check.
     calls: []const u32,
     pure: []const u32,
+    /// What those calls pass, and what the function does for some of the values that it can get.
+    passes: []const choice.Pass,
+    ways: []const choice.Way,
     effects: Row,
     /// The language makes the body, so no declaration limits its effects.
     made: bool,
@@ -810,7 +814,12 @@ const Writer = struct {
             } });
         }
         const own = try @import("effects/mod.zig").own(queue, id, w.pure_constants.items);
-        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = try w.targets(own.edges), .pure = try w.targets(own.pure), .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
+        const ways = try w.a.dupe(choice.Way, own.function.ways);
+        for (ways) |*way| {
+            way.calls = try w.targets(way.calls);
+            way.passes = try w.a.dupe(choice.Pass, way.passes);
+        }
+        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = try w.targets(own.edges), .pure = try w.targets(own.pure), .passes = try w.a.dupe(choice.Pass, own.function.passes), .ways = ways, .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
     }
 };
 

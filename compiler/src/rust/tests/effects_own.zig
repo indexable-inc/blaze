@@ -144,6 +144,48 @@ test "rust.ext_effects asking for a type with values can panic only where the ty
     });
 }
 
+test "rust.ext_effects a call that chooses by a constant comes only to what that leads to" {
+    const order =
+        \\enum Order{Get,Put,Both} impl Duplicable for Order {}
+        \\fn load(o:Order)->i32 { match o { Order::Get => 3, Order::Put => reads(), Order::Both => 4 } }
+        \\fn mid(n:i32,o:Order)->i32 { load(o) }
+        \\fn two(a:Order,b:Order)->i32 { match (a,b) { (Order::Put,_) => 3, (_,Order::Put) => reads(), _ => 4 } }
+        \\fn when(n:i32,b:bool)->i32 { if b { reads() } else { n } }
+        \\fn wide<T>(x:&T,o:Order)->i32 { load(o) }
+        \\trait Load { fn get(&self,o:Order)->i32; } impl<T> Load for Keep<T> { fn get(&self,o:Order)->i32 { load(o) } }
+        \\
+    ;
+    const f = "fn f(n:i32)->i32 / {} ";
+    const run = " " ++ entry ++ "{ f(1) }";
+    const open = "Forbidden effect io in f -> load -> reads -> read";
+    try all(&.{
+        .{ order ++ f ++ "{ load(Order::Get) }" ++ run, .{ .row = 0 } },
+        .{ order ++ f ++ "{ mid(n,Order::Both) }" ++ run, .{ .row = 0 } },
+        .{ order ++ f ++ "{ let o = Order::Get; mid(n,o) }" ++ run, .{ .row = 0 } },
+        .{ order ++ f ++ "{ two(Order::Put,Order::Put) }" ++ run, .{ .row = 0 } },
+        .{ order ++ f ++ "{ when(n,false) }" ++ run, .{ .row = 0 } },
+        .{ order ++ "fn f<T>(x:&T)->i32 / {} { wide(x,Order::Get) } " ++ entry ++ "{ f(&1) }", .{ .row = 0 } },
+        .{ order ++ "fn f<T>(x:&Keep<T>)->i32 / {} { x.get(Order::Get) } " ++ entry ++ "{ f(&Keep{f:1}) }", .{ .row = 0 } },
+        .{ order ++ f ++ "{ load(Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> load(Put) -> reads -> read" } },
+        .{ order ++ f ++ "{ mid(n,Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> mid(Put) -> load(Put) -> reads -> read" } },
+        .{ order ++ f ++ "{ two(Order::Get,Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> two(Get, Put) -> reads -> read" } },
+        .{ order ++ f ++ "{ when(n,true) }" ++ run, .{ .fault = "Forbidden effect io in f -> when(true) -> reads -> read" } },
+        .{ order ++ f ++ "{ load(Order::Get) ^ load(Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> load(Put) -> reads -> read" } },
+        .{ order ++ "fn f<T>(x:&T)->i32 / {} { wide(x,Order::Put) } " ++ entry ++ "{ f(&1) }", .{ .fault = "Forbidden effect io in f -> wide -> load(Put) -> reads -> read" } },
+        // Nobody knows the value, so it counts as each.
+        .{ order ++ "fn f(o:Order)->i32 / {} { load(o) } " ++ entry ++ "{ f(Order::Get) }", .{ .fault = open } },
+        .{ order ++ f ++ "{ let o = match n { 1 => Order::Get, _ => Order::Both }; load(o) }" ++ run, .{ .fault = open } },
+        .{ order ++ "static O:Order=Order::Get; " ++ f ++ "{ load(O) }" ++ run, .{ .fault = open } },
+        .{ order ++ f ++ "{ let mut o = Order::Get; if n == 1 { o = Order::Put; } load(o) }" ++ run, .{ .fault = open } },
+        .{ order ++ f ++ "{ two(match n { 1 => Order::Get, _ => Order::Put },Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> two(Put) -> reads -> read" } },
+        // The callee has another value by then, or something may have changed it.
+        .{ order ++ "fn late(mut o:Order)->i32 { o = Order::Put; match o { Order::Put => reads(), Order::Get => 3, Order::Both => 3 } } " ++ f ++ "{ late(Order::Get) }" ++ run, .{ .fault = "Forbidden effect io in f -> late -> reads -> read" } },
+        .{ order ++ "fn turn(o:&mut Order) { *o = Order::Put; } fn late(mut o:Order)->i32 { turn(&mut o); match o { Order::Put => reads(), Order::Get => 3, Order::Both => 3 } } " ++ f ++ "{ late(Order::Get) }" ++ run, .{ .fault = "Forbidden effect io in f -> late -> reads -> read" } },
+        // A function that calls itself with another value.
+        .{ order ++ "fn down(o:Order)->i32 { match o { Order::Get => down(Order::Both), Order::Both => down(Order::Put), Order::Put => reads() } } fn f(n:i32)->i32 / {diverge,unbounded} { down(Order::Get) }" ++ run, .{ .fault = "Forbidden effect io in f -> down(Get) -> down(Both) -> down(Put) -> reads -> read" } },
+    });
+}
+
 test "rust.ext_effects recursion through a callback belongs to the function that closes the circle" {
     try all(&.{
         .{ "fn down(n:i32)->i32 / {diverge,unbounded} { if n == 0 { 1 } else { call(|| down(n)) } } " ++ entry ++ "{ down(3) }", .{ .row = effect.cycle } },
