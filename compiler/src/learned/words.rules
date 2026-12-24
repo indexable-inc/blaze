@@ -105,6 +105,9 @@ rule (cmp_ult smax x) => (cmp_lt x 0)
 # Every set bit of x & A also occurs in A.
 rule (cmp_ult (bit_and x A) B) => 1 if (cmp_ult A B)
 rule (cmp_ule (bit_and x A) B) => 1 if (cmp_ule A B)
+# Below a power of two, every bit at and above it must be clear.
+rule (cmp_ult (bit_and x A) B) => (cmp_eq (bit_and x (bit_and A (sub 0 B))) 0) if (bit_and (cmp_ne B 0) (cmp_eq (bit_and B (sub B 1)) 0))
+rule (cmp_ule B (bit_and x A)) => (cmp_ne (bit_and x (bit_and A (sub 0 B))) 0) if (bit_and (cmp_ne B 0) (cmp_eq (bit_and B (sub B 1)) 0))
 rule (cmp_ult x 0) => 0
 rule (cmp_ule 0 x) => 1
 rule (cmp_ult 0 x) => (cmp_ne x 0)
