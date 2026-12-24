@@ -107,7 +107,7 @@ pub const Records = struct {
         if (std.mem.eql(u8, &question, &apple_sdk.question)) return apple_sdk.asked(try apple_sdk.installed(a, r.io)).answer;
         const name = std.fmt.bytesToHex(question, .lower);
         if (r.stored(a, &name)) |given| return given.digest() else |err| if (err != error.FileNotFound) return err;
-        const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".json" }), a, .limited(32 << 20));
+        const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".json" }), a, .unlimited);
         const q = std.json.parseFromSliceLeaky(Question, a, text, .{}) catch return error.CorruptProbeRecord;
         var now: Asked = undefined;
         _ = try r.answer(a, q, &now);
@@ -120,7 +120,7 @@ pub const Records = struct {
     }
 
     fn stored(r: Records, a: A, name: S) !Answer {
-        const text = try r.dir.readFileAlloc(r.io, try r.file(a, name), a, .limited(32 << 20));
+        const text = try r.dir.readFileAlloc(r.io, try r.file(a, name), a, .unlimited);
         return std.json.parseFromSliceLeaky(Answer, a, text, .{}) catch error.CorruptProbeRecord;
     }
 

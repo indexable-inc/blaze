@@ -64,7 +64,7 @@ fn stamp(io: Io, program: S) !Stamp {
 }
 /// A record that nobody can read is none.
 fn read(a: A, io: Io, program: S) !Record {
-    const text = Io.Dir.cwd().readFileAlloc(io, try path(a, program), a, .limited(256 << 20)) catch |err| return if (err == error.OutOfMemory) err else .{};
+    const text = try publication.read(io, Io.Dir.cwd(), try path(a, program), a, .@"1") orelse return .{};
     return std.json.parseFromSliceLeaky(Record, a, text, .{}) catch |err| if (err == error.OutOfMemory) err else .{};
 }
 fn write(a: A, io: Io, program: S, r: Record) !void {
