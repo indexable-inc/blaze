@@ -262,7 +262,7 @@ const FRAGMENTS: [&str; 47] = [
     "\x1b[1\"q", "\x1b[0\"q", "\x1b]8;id=a;http://a/\x07", "\x1b]8;;http://b/\x07", "\x1b]8;;\x07", "\x1b]133;A\x07", "\x1b]133;C\x07", "\x1b#8",
 ];
 
-/// A run of ASCII written at once leaves the state that its characters leave one by one.
+/// A run written at once leaves the state that its characters leave one by one.
 #[test]
 fn a_run_is_its_characters() {
     check(Config::cases(1000), |tape| {
@@ -274,11 +274,20 @@ fn a_run_is_its_characters() {
         let (mut whole, mut single) = (new()?, new()?);
         for op in 0..tape.int_in(0..=30usize, "ops") {
             let text: String = match tape.int_in(0..=7u8, "op") {
-                0..=2 => {
+                0..=1 => {
                     let run: StdVec<u8> = (0..tape.int_in(1..=30u8, "length")).map(|_| tape.int_in(0x20..=0x7Eu8, "char")).collect();
                     whole.feed(&run);
                     for &byte in &run {
                         crate::Sink::print(&mut single, char::from(byte));
+                    }
+                    String::new()
+                }
+                2 => {
+                    let choices = ['α', 'я', 'É', 'ы', 'A', ' ', '猫', '界', '🦊', '\u{301}', '\u{200D}', '\u{FE0F}', '\u{10EEEE}'];
+                    let run: String = (0..tape.int_in(1..=80u8, "length")).map(|_| *tape.pick(&choices, "char").unwrap()).collect();
+                    whole.feed(run.as_bytes());
+                    for c in run.chars() {
+                        crate::Sink::print(&mut single, c);
                     }
                     String::new()
                 }
@@ -304,22 +313,51 @@ fn a_run_is_its_characters() {
                 return Err(Broken::Harness(alloc::format!("after op {op}, a row is written past what it says")));
             }
             style_refs(&whole)?;
-            let (a, b) = (whole.screen(), single.screen());
-            assert_eq!(a.cursor, b.cursor, "after op {op}");
-            assert_eq!(a.pages.total(), b.pages.total());
-            assert_eq!(a.ext.live(), b.ext.live());
-            assert_eq!(a.links.live(), b.links.live());
-            for r in 0..a.pages.total() {
-                assert_eq!(a.pages.row(r), b.pages.row(r), "op {op}, row {r}");
-                for (&x, &y) in a.pages.cells(r).iter().zip(b.pages.cells(r)) {
-                    assert_eq!(x.bits(), y.bits(), "op {op}, row {r}");
-                    assert_eq!(a.cell_link(x), b.cell_link(y));
-                    assert_eq!(a.graphemes(x), b.graphemes(y));
-                }
-            }
+            same_printed(&whole, &single, op);
         }
         Ok::<(), Broken<VtBroken>>(())
     });
+}
+
+fn same_printed(whole: &Terminal<'_>, single: &Terminal<'_>, op: usize) {
+    assert_eq!(whole.at_rest(), single.at_rest(), "after op {op}");
+    assert_eq!(whole.previous_char(), single.previous_char(), "after op {op}");
+    assert_eq!(whole.stats(), single.stats(), "after op {op}");
+    let (a, b) = (whole.screen(), single.screen());
+    assert_eq!(a.cursor, b.cursor, "after op {op}");
+    assert_eq!(a.pages.total(), b.pages.total());
+    assert_eq!(a.ext.live(), b.ext.live());
+    assert_eq!(a.links.live(), b.links.live());
+    for r in 0..a.pages.total() {
+        assert_eq!(a.pages.row(r), b.pages.row(r), "op {op}, row {r}");
+        for (&x, &y) in a.pages.cells(r).iter().zip(b.pages.cells(r)) {
+            assert_eq!(x.bits(), y.bits(), "op {op}, row {r}");
+            assert_eq!(a.cell_link(x), b.cell_link(y));
+            assert_eq!(a.graphemes(x), b.graphemes(y));
+        }
+    }
+}
+
+#[test]
+fn mixed_rows_match_bytewise_feeds_at_every_split() {
+    let mut bytes = "\x1b[1;31mαБz猫🙂\rÉθЖ\x1b[3b\x1b[0m🦊\r\n".as_bytes().to_vec();
+    bytes.extend_from_slice(b"\xff\xe2\x82\x1b[44m\xc3\xa9\xc2\n\x1b[0m");
+    bytes.extend_from_slice("\x1b[?2027hηa\u{301}👩\u{200D}🚀\x1b[?2027l".as_bytes());
+    bytes.extend_from_slice("\x1b]8;;http://a/\x07ξΩz\x1b]8;;\x07\u{10EEEE}\x1b[6n".as_bytes());
+    bytes.extend_from_slice(b"\xf0\x90\x80");
+    let mut single = crate::test_support::term(7, 3);
+    for b in &bytes {
+        single.feed(core::slice::from_ref(b));
+    }
+    let replies = crate::test_support::replies(&mut single);
+    for at in 0..=bytes.len() {
+        let mut both = crate::test_support::term(7, 3);
+        both.feed(&bytes[..at]);
+        both.feed(&bytes[at..]);
+        same_printed(&both, &single, at);
+        style_refs(&both).unwrap();
+        assert_eq!(crate::test_support::replies(&mut both), replies);
+    }
 }
 
 blaze_sim::plants! {

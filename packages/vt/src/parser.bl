@@ -76,6 +76,12 @@ pub trait Sink {
             self.print(char::from(b));
         }
     }
+    /// Decoded ground text. A run may mix Unicode, printable ASCII and replacement characters.
+    fn print_chars(&mut self, run: &[char]) {
+        for &c in run {
+            self.print(c);
+        }
+    }
     /// A C0 control (0x00–0x0F in ground; any C0 a sequence state executes). C1 controls come
     /// as [`Sink::esc`] with the 7-bit final, as ghostty's `execute` maps them.
     fn execute(&mut self, c0: u8);
@@ -174,6 +180,7 @@ impl Parser {
     /// Feed bytes. Events go to `sink` in order; nothing is kept but the parser's own state.
     pub fn feed(&mut self, bytes: &[u8], sink: &mut impl Sink) {
         let mut rest = bytes;
+        let mut chars = ['\0'; 64];
         while let Some((&byte, tail)) = rest.split_first() {
             match self.state {
                 State::Ground => {
@@ -194,7 +201,8 @@ impl Parser {
                         }
                         self.ground_char(char::from(byte), sink);
                     } else {
-                        self.ground_byte(byte, sink);
+                        rest = self.ground_text(rest, &mut chars, sink);
+                        continue;
                     }
                 }
                 State::CsiEntry | State::CsiParam => {
@@ -243,21 +251,37 @@ impl Parser {
         }
     }
 
-    fn ground_byte(&mut self, b: u8, sink: &mut impl Sink) {
-        match self.utf8.next(b) {
-            Step::More => {}
-            Step::Char(c) => self.ground_char(c, sink),
-            Step::Invalid => sink.print(char::REPLACEMENT_CHARACTER),
-            Step::InvalidRetry => {
-                sink.print(char::REPLACEMENT_CHARACTER);
-                // The byte that broke the sequence starts afresh (UTF8Decoder.zig, `consumed`).
-                match self.utf8.next(b) {
-                    Step::More => {}
-                    Step::Char(c) => self.ground_char(c, sink),
-                    Step::Invalid | Step::InvalidRetry => sink.print(char::REPLACEMENT_CHARACTER),
-                }
+    /// Batch decoded characters without carrying any of them across feeds. An incomplete sequence
+    /// stays in the decoder. The byte that broke it starts afresh, even when that byte is ESC.
+    fn ground_text<'a>(&mut self, mut rest: &'a [u8], chars: &mut [char], sink: &mut impl Sink) -> &'a [u8] {
+        let mut decoder = self.utf8;
+        let mut n = 0;
+        while let Some((&b, tail)) = rest.split_first() {
+            let Some(slot) = chars.get_mut(n) else { break };
+            if b.is_ascii() && !(0x20..=0x7E).contains(&b) && !decoder.pending() {
+                break;
             }
+            *slot = match decoder.next(b) {
+                Step::More => {
+                    rest = tail;
+                    continue;
+                }
+                Step::Char(c) => c,
+                Step::Invalid => char::REPLACEMENT_CHARACTER,
+                Step::InvalidRetry => {
+                    *slot = char::REPLACEMENT_CHARACTER;
+                    n += 1;
+                    continue;
+                }
+            };
+            n += 1;
+            rest = tail;
         }
+        self.utf8 = decoder;
+        if n != 0 && let Some(run) = chars.get(..n) {
+            sink.print_chars(run);
+        }
+        rest
     }
 
     fn ground_char(&mut self, c: char, sink: &mut impl Sink) {
