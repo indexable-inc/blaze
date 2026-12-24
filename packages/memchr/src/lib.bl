@@ -282,6 +282,35 @@ impl DoubleEndedIterator for Memchr<'_> {
 
 impl core::iter::FusedIterator for Memchr<'_> {}
 
+/// The parts of `haystack` between the bytes that are `needle`: one more than there are such bytes,
+/// so `split(b'\n', text)` ends with an empty part where the text ends with a line feed.
+#[inline]
+pub fn split(needle: u8, haystack: &[u8]) -> Split<'_> {
+    Split { ends: memchr_iter(needle, haystack), rest: Some(0) }
+}
+
+/// The iterator of [`split`].
+#[derive(Clone, Debug)]
+pub struct Split<'h> {
+    ends: Memchr<'h>,
+    /// Where the next part begins, until the last one was given.
+    rest: Option<usize>,
+}
+
+impl<'h> Iterator for Split<'h> {
+    type Item = &'h [u8];
+
+    #[inline]
+    fn next(&mut self) -> Option<&'h [u8]> {
+        let from = self.rest?;
+        let end = self.ends.next();
+        self.rest = end.map(|end| end + 1);
+        self.ends.haystack.get(from..end.unwrap_or(self.ends.haystack.len()))
+    }
+}
+
+impl core::iter::FusedIterator for Split<'_> {}
+
 /// Byte strings in byte strings.
 pub mod memmem {
     use crate::find_bytes;

@@ -13,7 +13,7 @@ fn main() -> Result<(), Failure> {
     let text = std::fs::read(move name)?;
     let mut out = String::new();
     let lines = text.strip_suffix(b"\n").unwrap_or(&text);
-    for line in lines.split(|&byte| byte == b'\n') {
+    for line in memchr::split(b'\n', lines) {
         let rgba = color(line).ok_or("not a colour")?;
         out.push('#');
         out.push_str(hex::encode_array_str(&rgba, mut [0; 8]));

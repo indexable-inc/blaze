@@ -4,7 +4,7 @@ use alloc::{format, vec::Vec};
 
 use blaze_sim::{Broke, Config, Tape};
 
-use crate::{memchr, memchr_iter, memchr2, memchr3, memmem, memrchr, memrchr2, memrchr3, paths};
+use crate::{memchr, memchr_iter, memchr2, memchr3, memmem, memrchr, memrchr2, memrchr3, paths, split};
 
 /// The bytes the haystacks are made of: few, so hits are common; the ones the tree searches for.
 const ALPHABET: &[u8] = b"ab\n\r\"\\*/";
@@ -224,6 +224,8 @@ fn iterators(tape: &Tape) -> Result<(), Broke> {
             break;
         }
     }
+    let parts: Vec<&[u8]> = haystack.split(|&byte| byte == needle).collect();
+    same("split", split(needle, &haystack).collect::<Vec<_>>(), parts)?;
     let bytes = tape.vec(0..=3, "needle", byte);
     same(
         &format!("find_iter {bytes:?} in {haystack:?}"),
