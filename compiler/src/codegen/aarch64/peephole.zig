@@ -98,6 +98,12 @@ fn dead(words: []const u32, t: u5, fp: bool) bool {
             if (rn(w) == t) return false;
             continue;
         }
+        // A scaled LDR D or STR D reads only the address from the integer
+        // bank. Its data register never reads or overwrites the same-numbered X.
+        if (w & 0xff800000 == enc.strD(0, 0, 0)) {
+            if (rn(w) == t) return false;
+            continue;
+        }
         // Scalar FMUL, FDIV, FADD, FSUB and FSQRT have no integer operands.
         if (w & 0xffe0cc00 == enc.fmulD(0, 0, 0) or w & 0xfffffc00 == enc.fsqrtD(0, 0)) continue;
         if (move(w)) {

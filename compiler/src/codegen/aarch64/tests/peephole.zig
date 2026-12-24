@@ -619,7 +619,14 @@ test "peephole transfers double bits directly only when the integer temporary di
     const square = enc.fmulD(4, 3, 3);
     const overwrite = enc.ldr64Imm(9, 1, 2);
     try expectStream(&.{ load, into, square, overwrite, enc.RET }, &.{ after[0], square, overwrite, enc.RET });
+    for ([_]u32{ enc.ldrD(9, 31, 1), enc.strD(9, 31, 1) }) |memory| {
+        try expectStream(&.{ load, into, memory, overwrite, enc.RET }, &.{ after[0], memory, overwrite, enc.RET });
+        const live = [_]u32{ load, into, memory, enc.movReg(0, 9), enc.RET };
+        try expectStream(&live, &live);
+    }
     for ([_][]const u32{
+        &.{ load, into, enc.ldrD(4, 9, 0), overwrite, enc.RET },
+        &.{ load, into, enc.strD(4, 9, 0), overwrite, enc.RET },
         &.{ load, into, enc.movReg(0, 9), enc.RET },
         &.{ load, into, square, enc.fmovGprToD(5, 9), overwrite, enc.RET },
         &.{ enc.ldr64Imm(1, 0, 1), enc.fmovGprToD(3, 1), enc.RET },
