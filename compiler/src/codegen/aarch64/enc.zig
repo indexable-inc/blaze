@@ -444,6 +444,8 @@ pub const stp64 = Pair(0xA900_0000).encode;
 pub const ldp64 = Pair(0xA940_0000).encode;
 pub const stp32 = Pair(0x2900_0000).encode;
 pub const ldp32 = Pair(0x2940_0000).encode;
+pub const stpQ = Pair(0xAD00_0000).encode;
+pub const ldpQ = Pair(0xAD40_0000).encode;
 pub const stpPre = Pair(0xA980_0000).encode;
 pub const ldpPost = Pair(0xA8C0_0000).encode;
 

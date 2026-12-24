@@ -128,12 +128,13 @@ fn arithmetic(a: u32, b: u32, tail: []const u32, last_use: bool, rounding: Round
     }
     return null;
 }
-/// Of a word or a half word at a fixed distance from a register.
+/// Of a word, a half word or a whole vector at a fixed distance from a register.
 const Access = struct {
     load: bool,
     offset: i32,
     width: u8,
     fn decode(w: u32) ?Access {
+        if (w & 0xff800000 == 0x3d800000) return .{ .load = w & 0x400000 != 0, .offset = @intCast((w >> 10 & 4095) * 16), .width = 16 };
         const width: u8 = if (w >> 30 & 1 == 1) 8 else 4;
         const offset: i32 = if (w & 0xbf800000 == 0xb9000000)
             @intCast((w >> 10 & 4095) * width)
@@ -152,7 +153,7 @@ fn pair(a: u32, b: u32) ?u32 {
     const y = Access.decode(b) orelse return null;
     if (x.load != y.load or x.width != y.width) return null;
     // The first load must leave the address to the second one.
-    if (x.load and (rd(a) == rd(b) or (rn(a) != 31 and rd(a) == rn(a)))) return null;
+    if (x.load and (rd(a) == rd(b) or (x.width != 16 and rn(a) != 31 and rd(a) == rn(a)))) return null;
     const low, const high, const start = if (x.offset + x.width == y.offset)
         .{ rd(a), rd(b), x.offset }
     else if (y.offset + y.width == x.offset)
@@ -161,21 +162,39 @@ fn pair(a: u32, b: u32) ?u32 {
         return null;
     if (@mod(start, x.width) != 0) return null;
     const off = std.math.cast(i7, @divExact(start, x.width)) orelse return null;
-    if (x.width == 4) return if (x.load) enc.ldp32(low, high, rn(a), off) else enc.stp32(low, high, rn(a), off);
-    return if (x.load) enc.ldp64(low, high, rn(a), off) else enc.stp64(low, high, rn(a), off);
+    return switch (x.width) {
+        4 => if (x.load) enc.ldp32(low, high, rn(a), off) else enc.stp32(low, high, rn(a), off),
+        8 => if (x.load) enc.ldp64(low, high, rn(a), off) else enc.stp64(low, high, rn(a), off),
+        else => if (x.load) enc.ldpQ(low, high, rn(a), off) else enc.stpQ(low, high, rn(a), off),
+    };
 }
-/// What an instruction reads and writes of the integer registers, a bit for each. 31 stands for zero and for the stack
-/// pointer, and a field that is no register may be counted as one: too much is safe.
+/// What an instruction reads and writes, a bit for each integer register and above them one for each vector. 31 stands
+/// for zero and for the stack pointer, and a field that is no register may be counted as one: too much is safe.
 const Registers = struct {
-    reads: u32,
-    writes: u32,
-    /// For arithmetic on them. Null for everything else, also for the place of a word that is still to come.
+    reads: u64,
+    writes: u64,
+    fn integer(r: u5) u64 {
+        return @as(u64, 1) << r;
+    }
+    /// The one that an access moves.
+    fn moved(w: u32, x: Access) u64 {
+        return integer(rd(w)) << if (x.width == 16) 32 else 0;
+    }
+    /// For arithmetic. Null for everything else, also for the place of a word that is still to come.
     fn of(w: u32) ?Registers {
-        const d = @as(u32, 1) << rd(w);
-        const n = @as(u32, 1) << rn(w);
-        const m = @as(u32, 1) << rm(w);
+        const d = integer(rd(w));
+        const n = integer(rn(w));
+        const m = integer(rm(w));
+        if (w & 0x0e000000 == 0x0e000000) {
+            // A table of several vectors names the first one only, and a lane of another vector takes a bit of its name.
+            if (w & 0xbfe08c00 == 0x0e000000 and w & 0x6000 != 0 or w & 0x9f000400 == 0x0f000000) return null;
+            const third = if (w & 0x1f000000 == 0x1f000000 or w >> 24 == 0xce) integer(@truncate(w >> 10)) else 0;
+            // Some take a number from an integer register or leave one there.
+            const both = 1 << 32 | 1;
+            return .{ .reads = (n | m | third) * both, .writes = d * both };
+        }
         if (w & 0x0e000000 == 0x0a000000) {
-            const third = if (w & 0x1f000000 == 0x1b000000) @as(u32, 1) << @truncate(w >> 10) else 0;
+            const third = if (w & 0x1f000000 == 0x1b000000) integer(@truncate(w >> 10)) else 0;
             return .{ .reads = n | m | third, .writes = d };
         }
         return switch (w >> 23 & 63) {
@@ -193,7 +212,7 @@ const Registers = struct {
         const at = w & 0x3b000000 == 0x39000000 or w & 0x3b200c00 == 0x38000000;
         const opc = w >> 22 & 3;
         if (!at or opc != 1 and !(vector and opc == 3)) return null;
-        return .{ .reads = @as(u32, 1) << rn(w), .writes = if (vector) 0 else @as(u32, 1) << rd(w) };
+        return .{ .reads = integer(rn(w)), .writes = integer(rd(w)) << if (vector) 32 else 0 };
     }
 };
 /// How many words may stand between two accesses that become one. A turn of a hash is a product, a sum, a rotation, a
@@ -215,11 +234,11 @@ fn neighbour(w: []const u32, entries: anytype) ?usize {
             continue;
         }
         if (k == 1) return null;
-        const base = @as(u32, 1) << rn(a);
+        const base = Registers.integer(rn(a));
         const lost = if (x.load)
-            (between.writes & base) | ((between.reads | between.writes) & (@as(u32, 1) << rd(w[k])))
+            (between.writes & base) | ((between.reads | between.writes) & Registers.moved(w[k], x))
         else
-            between.writes & (base | (@as(u32, 1) << rd(a)));
+            between.writes & (base | Registers.moved(a, x));
         return if (lost == 0) k else null;
     }
     return null;
@@ -230,6 +249,7 @@ fn pairAcrossMove(a: u32, copy: u32, b: u32) ?u32 {
     const dst = rd(copy);
     if (dst >= 18 or dst == rn(b) or dst == rm(copy)) return null;
     const access = Access.decode(b) orelse return null;
+    if (access.width == 16) return null;
     if (access.load and (rd(b) == dst or rd(b) == rm(copy))) return null;
     const forwarded = if (rd(b) == dst) (b & ~@as(u32, 31)) | rm(copy) else b;
     return pair(a, forwarded);

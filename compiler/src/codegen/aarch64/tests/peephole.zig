@@ -57,6 +57,8 @@ const rewrites = [_]Rewrite{
     .{ .name = "ldp over loads and a sum", .old = &.{ enc.ldr64Imm(3, 2, 6), enc.ldr64Imm(4, 5, 1), enc.addReg(4, 4, 3), enc.ldrbImm(6, 2, 3), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 0x5a },
     .{ .name = "stp of three neighbours, upper first", .old = &.{ enc.str64Imm(0, 2, 2), enc.str64Imm(1, 2, 1), enc.str64Imm(3, 2, 0), enc.RET } },
     .{ .name = "stp next to a store that overlaps another", .old = &.{ enc.str64Imm(0, 2, 3), enc.str32Imm(1, 2, 7), enc.str64Imm(3, 2, 1), enc.str64Imm(4, 2, 0), enc.RET } },
+    .{ .name = "ldp of vectors over a sum of them", .old = &.{ enc.ldrQ(1, 2, 7), enc.orr16B(16, 16, 1), enc.ldrQ(0, 2, 8), enc.RET }, .live = returned | 0x1_0003 << 32 },
+    .{ .name = "stp of vectors, upper first", .old = &.{ enc.strQ(1, 2, 8), enc.strQ(0, 2, 7), enc.RET }, .live = returned },
     .{ .name = "stp over a product", .old = &.{ enc.str32Imm(0, 2, 6), enc.mulReg(1, 3, 4), enc.str32Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
     .{ .name = "forward", .old = &.{ enc.str64Imm(1, SP, 1), enc.ldr64Imm(0, SP, 1), enc.RET } },
     .{ .name = "cbz", .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 3), enc.movReg(0, 1), enc.RET, enc.movReg(0, 2), enc.RET } },
@@ -327,6 +329,8 @@ test "peephole brings neighbours in memory together over arithmetic that does no
     try expectStream(&.{ load, sum, enc.cmpImm(4, 0), enc.ldr64Imm(3, 2, 1), enc.RET }, &.{ enc.ldp64(1, 3, 2, 0), sum, enc.cmpImm(4, 0), enc.RET });
     // The stored value is made on the way.
     try expectStream(&.{ store, enc.mulReg(3, 4, 5), store + 0x400 + 2, enc.RET }, &.{ enc.mulReg(3, 4, 5), enc.stp32(1, 3, SP, 5), enc.RET });
+    // Vectors, one of them with the number of the address.
+    try expectStream(&.{ enc.ldrQ(2, 2, 1), enc.orr16B(16, 2, 17), enc.addReg(3, 5, 6), enc.ldrQ(3, 2, 0), enc.RET }, &.{ enc.ldpQ(3, 2, 2, 0), enc.orr16B(16, 2, 17), enc.addReg(3, 5, 6), enc.RET });
     // Three in a row are one pair and one more.
     try expectStream(&.{ store, sum, store + 0x400, sum, store + 0x800, enc.RET }, &.{ sum, enc.stp32(1, 1, SP, 5), sum, store + 0x800, enc.RET });
     for ([_][]const u32{
@@ -341,6 +345,11 @@ test "peephole brings neighbours in memory together over arithmetic that does no
         &.{ load, enc.ldr64Imm(2, 5, 0), enc.ldr64Imm(3, 2, 1), enc.RET },
         &.{ load, enc.ldar(.double, 4, 5), enc.ldr64Imm(3, 2, 1), enc.RET },
         &.{ load, enc.NOP, enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ enc.ldrQ(1, 2, 0), enc.orr16B(16, 3, 17), enc.ldrQ(3, 2, 1), enc.RET },
+        &.{ enc.ldrQ(1, 2, 0), enc.orr16B(3, 16, 17), enc.ldrQ(3, 2, 1), enc.RET },
+        &.{ enc.ldrQ(1, 2, 0), enc.fmaddD(16, 17, 18, 3), enc.ldrQ(3, 2, 1), enc.RET },
+        &.{ enc.ldrQ(1, 2, 0), enc.fmovDToGpr(2, 16), enc.ldrQ(3, 2, 1), enc.RET },
+        &.{ enc.strQ(1, 2, 0), enc.orr16B(1, 16, 17), enc.strQ(3, 2, 1), enc.RET },
         &.{ load, enc.ldr64Imm(4, 5, 0), enc.NOP, enc.ldr64Imm(3, 2, 1), enc.RET },
         &.{ load, sum, enc.ldr64Imm(3, 2, 2), enc.RET },
         &.{ enc.cbz(5, 2), load, sum, enc.ldr64Imm(3, 2, 1), enc.cbz(5, -2), enc.RET },

@@ -326,10 +326,11 @@ fn memory(w: u32) ?Step {
     const size: u2 = @intCast(w >> 30);
     const width = @as(u8, 1) << size;
     const rn = base(w >> 5);
-    if (w & 0x7F800000 == 0x29000000) {
-        const each: u8 = if (w >> 31 == 1) 8 else 4;
+    const wide = w & 0xFF800000 == 0xAD000000;
+    if (w & 0x7F800000 == 0x29000000 or wide) {
+        const each: u8 = if (wide) 16 else if (w >> 31 == 1) 8 else 4;
         var s = Step{ .kind = if (load) .load else .store, .base = rn, .disp = each * signed(7, w >> 15), .width = each };
-        const t = [2]u8{ gpr(w), gpr(w >> 10) };
+        const t = if (wide) [2]u8{ vec(w), vec(w >> 10) } else [2]u8{ gpr(w), gpr(w >> 10) };
         if (load) {
             s.rd, s.rd2 = t;
         } else s.a, s.b = t;
