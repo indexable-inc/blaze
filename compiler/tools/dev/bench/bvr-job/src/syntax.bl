@@ -1,0 +1,169 @@
+//! Expression trees of twenty kinds of nodes in one array, evaluated by recursion and then searched for constants.
+use crate::data::{Lcg, SEED, fold, mix};
+use std::hint::black_box;
+
+type Id = u32;
+
+#[derive(Clone, Copy)]
+type Node {
+    Int(i64)
+    | Bool(bool)
+    | Byte(u8)
+    | Var(u32)
+    | Neg(Id)
+    | Not(Id)
+    | BitNot(Id)
+    | Abs(Id)
+    | Add(Id, Id)
+    | Sub(Id, Id)
+    | Mul(Id, Id)
+    | Xor(Id, Id)
+    | And(Id, Id)
+    | Or(Id, Id)
+    | Shl(Id, u8)
+    | Shr(Id, u8)
+    | Equal(Id, Id)
+    | Less(Id, Id)
+    | If(condition: Id, then: Id, other: Id)
+    | Let(name: u32, value: Id, body: Id, mutable: bool)
+}
+
+pub type Forest(
+    nodes: Vec<Node>,
+    roots: Vec<Id>,
+)
+
+impl Forest {
+    pub fn grow(trees: usize, size: u64) -> Forest {
+        let mut nodes = Vec::with_capacity(trees * size as usize);
+        let mut rng = Lcg(0x1234_5678_9abc_def0);
+        let roots = (0..trees).map(|_| tree(mut nodes, mut rng, size)).collect();
+        Forest { nodes, roots }
+    }
+
+    pub fn fold(self, rounds: u64) -> u64 {
+        let first = black_box(1);
+        let mut sum = SEED;
+        for round in 0..rounds {
+            let names = mix(round + first);
+            for root in &self.roots {
+                sum = fold(sum, self.value(*root, names));
+            }
+        }
+        fold(sum, self.constants())
+    }
+
+    fn node(self, id: Id) -> Node { self.nodes[id as usize] }
+
+    fn value(self, id: Id, names: u64) -> u64 {
+        let of = |id| self.value(id, names);
+        match self.node(id) {
+            .Int(v) => v.cast_unsigned(),
+            .Bool(b) => u64::from(b),
+            .Byte(b) => u64::from(b),
+            .Var(name) => (names ^ u64::from(name).wrapping_mul(0x9e37_79b9_7f4a_7c15)) & 0xffff_ffff,
+            .Neg(a) => of(a).wrapping_neg(),
+            .Not(a) => u64::from(of(a) == 0),
+            .BitNot(a) => !of(a),
+            .Abs(a) => of(a).cast_signed().unsigned_abs(),
+            .Add(a, b) => of(a).wrapping_add(of(b)),
+            .Sub(a, b) => of(a).wrapping_sub(of(b)),
+            .Mul(a, b) => of(a).wrapping_mul(of(b) | 1),
+            .Xor(a, b) => of(a) ^ of(b),
+            .And(a, b) => of(a) & of(b),
+            .Or(a, b) => of(a) | of(b),
+            .Shl(a, by) => of(a) << (by & 31),
+            .Shr(a, by) => of(a) >> (by & 31),
+            .Equal(a, b) => u64::from(of(a) == of(b)),
+            .Less(a, b) => u64::from(of(a).cast_signed() < of(b).cast_signed()),
+            .If { condition, then, other } => of(if of(condition) & 1 != 0 { then } else { other }),
+            .Let { name, value, body, mutable } => {
+                let value = of(value).wrapping_add(u64::from(name)).wrapping_add(if mutable { 17 } else { 3 });
+                self.value(body, names ^ value)
+            },
+        }
+    }
+
+    /// What could be computed before the program runs.
+    fn constants(self) -> u64 {
+        let int = |id| if let .Int(v) = self.node(id) { Some(v) } else { None };
+        let both = |a, b| Some((int(a)?, int(b)?));
+        let bool = |id| if let .Bool(b) = self.node(id) { Some(b) } else { None };
+        self.nodes.iter().fold(0, |sum: u64, node| sum.wrapping_add(match *node {
+            .Add(a, b) => both(a, b).map_or(0, |(a, b)| (a + b).cast_unsigned() ^ 1),
+            .Sub(a, b) => both(a, b).map_or(0, |(a, b)| (a - b).cast_unsigned() ^ 2),
+            .Mul(a, b) => both(a, b).map_or(0, |(a, b)| (a * b).cast_unsigned() ^ 3),
+            .Neg(a) => int(a).map_or(0, |a| (-a).cast_unsigned() ^ 4),
+            .If { condition, then, other } => bool(condition).map_or(0, |b| if b { u64::from(then) + 5 } else { u64::from(other) + 6 }),
+            .Not(a) => bool(a).map_or(0, |b| if b { 7 } else { 8 }),
+            .Int(_) | .Bool(_) | .Byte(_) | .Var(_) | .BitNot(_) | .Abs(_) | .Xor(..) | .And(..) | .Or(..) | .Shl(..) | .Shr(..)
+            | .Equal(..) | .Less(..) | .Let { .. } => 0,
+        }))
+    }
+}
+
+/// Appends a tree of `size` nodes, children first, and gives its root.
+fn tree(mut nodes: Vec<Node>, mut rng: Lcg, size: u64) -> Id {
+    let r = rng.high();
+    let node = match size {
+        0 | 1 => match r & 3 {
+            0 => Node::Int(((r as i64 - (1 << 30)) & 65535) - 32768),
+            1 => Node::Bool(r >> 2 & 1 != 0),
+            2 => Node::Byte((r >> 3) as u8),
+            _ => Node::Var((r >> 4 & 63) as u32),
+        },
+        2 => one(r % 6, tree(mut nodes, mut rng, 1), (r >> 4 & 7) as u8),
+        3 => {
+            let (a, b) = (tree(mut nodes, mut rng, 1), tree(mut nodes, mut rng, 1));
+            two(r & 7, a, b)
+        },
+        _ => {
+            let rest = size - 1;
+            match r % 16 {
+                kind @ 0..6 => one(kind, tree(mut nodes, mut rng, rest), (r >> 5 & 7) as u8),
+                kind @ 6..14 => {
+                    let left = 1 + rng.high() % (rest - 1);
+                    let (a, b) = (tree(mut nodes, mut rng, left), tree(mut nodes, mut rng, rest - left));
+                    two(kind - 6, a, b)
+                },
+                kind => {
+                    let first = 1 + rng.high() % (rest - 2);
+                    let second = 1 + rng.high() % (rest - first - 1);
+                    let (a, b) = (tree(mut nodes, mut rng, first), tree(mut nodes, mut rng, second));
+                    let c = tree(mut nodes, mut rng, rest - first - second);
+                    if kind == 14 {
+                        Node::If { condition: a, then: b, other: c }
+                    } else {
+                        Node::Let { name: (r >> 6 & 63) as u32, value: a, body: b, mutable: r >> 12 & 1 != 0 }
+                    }
+                },
+            }
+        },
+    };
+    nodes.push(node);
+    nodes.len() as Id - 1
+}
+
+fn one(kind: u64, a: Id, by: u8) -> Node {
+    match kind {
+        0 => Node::Neg(a),
+        1 => Node::Not(a),
+        2 => Node::BitNot(a),
+        3 => Node::Abs(a),
+        4 => Node::Shl(a, by),
+        _ => Node::Shr(a, by),
+    }
+}
+
+fn two(kind: u64, a: Id, b: Id) -> Node {
+    match kind {
+        0 => Node::Add(a, b),
+        1 => Node::Sub(a, b),
+        2 => Node::Mul(a, b),
+        3 => Node::Xor(a, b),
+        4 => Node::And(a, b),
+        5 => Node::Or(a, b),
+        6 => Node::Equal(a, b),
+        _ => Node::Less(a, b),
+    }
+}

@@ -1,0 +1,43 @@
+//! The files of Blood's suite bench/compress, 1 MiB each. Its text is its own source, so ours is another one: a log with prose.
+const LEN: usize = 1 << 20;
+
+fn text() -> Vec<u8> {
+    let mut text = crate::corpus::text(5, LEN);
+    text.truncate(LEN);
+    text
+}
+
+/// The text as one gzip member at the default level.
+fn text_gz() -> Vec<u8> {
+    let heap = own::Heap::process().shared();
+    let mut out = own::Vec::new_in(heap);
+    match deflate::gzip(&text(), deflate::Level::Default, heap, mut out) {
+        Ok(()) => out.as_slice().to_vec(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Records with a counter, an identity and a word, like an index.
+fn binary() -> Vec<u8> {
+    let mut out = Vec::with_capacity(LEN + 32);
+    let mut x = 0x9e37_79b1_u64;
+    let mut counter = 0u64;
+    while out.len() < LEN {
+        let [a, b, c, ..] = counter.to_le_bytes();
+        let [d, e, f, ..] = (((x ^ counter) & 0x7fff_ffff) >> 3).to_le_bytes();
+        out.extend_from_slice(&[a, b, c, 0, d, e, f, 0xff, 0, 0, 0, 0]);
+        out.extend_from_slice(match counter % 3 { 0 => b"alpha", 1 => b"beta ", _ => b"gamma" });
+        x = (x * 1_103_515_245 + 12_345) & 0x7fff_ffff;
+        counter += 1;
+    }
+    out.truncate(LEN);
+    out
+}
+
+fn random() -> Vec<u8> {
+    let mut x = 0x2545_f491_u64;
+    (0..LEN).map(|_| {
+        x = (x * 1_103_515_245 + 12_345) & 0xffff_ffff;
+        (x >> 17) as u8
+    }).collect()
+}

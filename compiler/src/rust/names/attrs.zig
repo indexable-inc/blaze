@@ -221,7 +221,7 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                 const name = v.word(start);
                 ranges.clearRetainingCapacity();
                 var needs: cfg.Needs = .{};
-                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges, &needs) catch |err| {
+                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.unkeyed.cfg, &ranges, &needs) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => |e| try c.fault(at, cfg.code(e), if (e == error.EscapedCfgLiteralTooLong) @errorName(e) else name),
@@ -245,10 +245,35 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                     continue;
                 }
             }
+            if (word == known("link")) {
+                var needs: cfg.Needs = .{};
+                const holds = links(v, @backingInt(attr.args.start), @backingInt(attr.args.end), c.unkeyed.cfg, &needs) catch |err| {
+                    try c.fault(at, cfg.code(err), v.word(start));
+                    return null;
+                };
+                try c.gate(at, &needs);
+                if (!holds) continue;
+            }
         }
         try places.append(temp, at);
     }
     return places.items;
+}
+
+/// Whether the condition in a `#[link(..)]` holds, such as `cfg(not(target_feature = "crt-static"))` in std. Where it does
+/// not, the attribute says nothing.
+fn links(v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Needs) cfg.Error!bool {
+    if (end - start < 2 or v.tokens.tags[start] != .l_paren) return true;
+    var i = start + 1;
+    while (i + 1 < end) : (i += 1) {
+        const condition = v.tokens.tags[i + 1] == .l_paren and std.mem.eql(u8, v.word(i), "cfg");
+        if (condition and !try cfg.eval(v, i + 2, v.mate(i + 1), set, needs)) return false;
+        switch (v.tokens.tags[i + 1]) {
+            .l_paren, .l_bracket, .l_brace, .open_none => i = v.mate(i + 1),
+            else => {},
+        }
+    }
+    return true;
 }
 
 pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict: ?*builtin_attrs.Verdict, last: bool) !?Attrs {
@@ -478,7 +503,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     if (eq(name, "link") and shapes.hostLink(v, start, end)) {
         if (place.node == .none or c.ast(place.buffer).tag(place.node) != .item_foreign_mod)
             return c.fault(at, .invalid_attribute, "host symbols require an extern block");
-        for (c.options.cfg.values) |fact| {
+        for (c.unkeyed.cfg.values) |fact| {
             if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
         } else return c.fault(at, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
     } else if (shapes.check(v, name, start, end)) |code| return c.fault(at, code, name);
@@ -610,7 +635,7 @@ fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
     const tag = c.ast(p.buffer).tag(p.node);
     if (tag == .item_struct or tag == .item_enum or tag == .item_union)
         return c.builtins.attributes.unresolved.put(c.a, at, name);
-    if (c.options.expander != null and (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
+    if (c.unkeyed.expander != null and (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
         return proc.candidate(c, p, at, name);
     if (tag == .item_foreign_mod) {
         const entry = try c.builtins.attributes.foreign_attrs.getOrPut(c.a, p);
@@ -953,6 +978,8 @@ test "rust.names a procedural macro is imported by name, and a call waits for it
     for ([_]struct { Str, ?Str }{
         .{ "pub use m::{Show, build, wrap}; pub use m::*;", null },
         .{ "#[macro_use] extern crate m;", null },
+        .{ "mod f { pub fn wrap() {} } pub use f::wrap; pub use m::wrap;", null },
+        .{ "use m::derive_show;", "derive_show" },
         .{ "use m::Shown;", "Shown" },
         .{ "use m::Show; #[derive(Show)] struct A;", "Show" },
         .{ "m::build!();", "build: MissingMacroOutput" },

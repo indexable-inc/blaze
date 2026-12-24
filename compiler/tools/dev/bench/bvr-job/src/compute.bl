@@ -1,0 +1,176 @@
+//! Four classic loops over plain arrays.
+use crate::data::{Lcg, SEED, fold};
+
+pub fn heapsort(n: usize, seed: u64) -> u64 {
+    let mut rng = Lcg(seed);
+    let mut numbers: Vec<i64> = (0..n).map(|_| rng.next31() as i64 - (1 << 30)).collect();
+    for root in (0..n / 2).rev() {
+        sift_down(mut numbers, root);
+    }
+    for end in (1..n).rev() {
+        numbers.swap(0, end);
+        sift_down(mut numbers[..end], 0);
+    }
+    numbers.iter().zip(1u64..).fold(0, |sum: u64, (number, place)| sum.wrapping_add(number.cast_unsigned().wrapping_mul(place)))
+}
+
+fn sift_down(mut heap: [i64], from: usize) {
+    let mut root = from;
+    while let Some(&parent) = heap.get(root) {
+        let at = 2 * root + 1;
+        let Some(&left) = heap.get(at) else { return };
+        let (child, largest) = match heap.get(at + 1) {
+            Some(&right) if left < right => (at + 1, right),
+            Some(_) | None => (at, left),
+        };
+        if parent >= largest {
+            return;
+        }
+        heap.swap(root, child);
+        root = child;
+    }
+}
+
+#[derive(Clone, Copy)]
+type Body(at: [f64; 3], speed: [f64; 3], mass: f64)
+
+const SUN: f64 = 4.0 * std::f64::consts::PI * std::f64::consts::PI;
+const DAYS: f64 = 365.24;
+const STEP: f64 = 0.01;
+
+/// The sun, Jupiter, Saturn, Uranus and Neptune.
+fn planets() -> [Body; 5] {
+    let planet = |at, speed: [f64; 3], mass: f64| Body { at, speed: speed.map(|v| v * DAYS), mass: mass * SUN };
+    let mut bodies = [
+        Body { at: [0.0; 3], speed: [0.0; 3], mass: SUN },
+        planet([4.841431442464721, -1.1603200440274284, -0.10362204447112311], [0.001660076642744037, 0.007699011184197404, -6.90460016972063e-5], 0.0009547919384243266),
+        planet([8.34336671824458, 4.124798564124305, -0.4035234171143214], [-0.002767425107268624, 0.004998528012349172, 2.3041729757376393e-5], 0.0002858859806661308),
+        planet([12.894369562139131, -15.111151401698631, -0.22330757889265573], [0.002964601375647616, 0.0023784717395948095, -2.9658956854023756e-5], 4.366244043351563e-5),
+        planet([15.379697114850917, -25.919314609987964, 0.17925877295037118], [0.0026806777249038932, 0.001628241700382423, -9.515922545197159e-5], 5.1513890204661145e-5),
+    ];
+    for axis in 0..3 {
+        let mut push = 0.0;
+        for body in &bodies {
+            push += body.speed[axis] * body.mass;
+        }
+        bodies[0].speed[axis] = -push / SUN;
+    }
+    bodies
+}
+
+fn energy(bodies: [Body; 5]) -> f64 {
+    let mut sum = 0.0;
+    for (i, a) in bodies.iter().enumerate() {
+        let [x, y, z] = a.speed;
+        sum += 0.5 * a.mass * (x * x + y * y + z * z);
+        for b in &bodies[i + 1..] {
+            sum -= a.mass * b.mass / square(apart(a, b)).sqrt();
+        }
+    }
+    sum
+}
+
+fn apart(a: Body, b: Body) -> [f64; 3] { [a.at[0] - b.at[0], a.at[1] - b.at[1], a.at[2] - b.at[2]] }
+
+fn square([x, y, z]: [f64; 3]) -> f64 { x * x + y * y + z * z }
+
+fn advance(mut bodies: [Body; 5]) {
+    for i in 0..5 {
+        for j in i + 1..5 {
+            let d = apart(&bodies[i], &bodies[j]);
+            let square = square(d);
+            let pull = STEP / (square * square.sqrt());
+            let (a, b) = (bodies[i].mass, bodies[j].mass);
+            for axis in 0..3 {
+                bodies[i].speed[axis] -= d[axis] * b * pull;
+                bodies[j].speed[axis] += d[axis] * a * pull;
+            }
+        }
+    }
+    for body in &mut bodies {
+        for axis in 0..3 {
+            body.at[axis] += STEP * body.speed[axis];
+        }
+    }
+}
+
+pub fn nbody(steps: u64) -> u64 {
+    let mut bodies = planets();
+    let before = energy(&bodies);
+    for _ in 0..steps {
+        advance(mut bodies);
+    }
+    fold(before.to_bits(), energy(&bodies).to_bits())
+}
+
+#[derive(Clone, Copy)]
+type Particle(x: i64, y: i64, vx: i64, vy: i64)
+
+const WIDTH: i64 = 1 << 20;
+
+/// Off both walls of one axis.
+fn bounce(mut at: i64, mut speed: i64) {
+    if at < 0 {
+        at = -at;
+        speed = -speed;
+    }
+    if at >= WIDTH {
+        at = 2 * (WIDTH - 1) - at;
+        speed = -speed;
+    }
+}
+
+pub fn particles(n: usize, steps: u64, seed: u64) -> u64 {
+    let mut rng = Lcg(seed);
+    let mut below = |n: u64| (rng.next31() % n) as i64;
+    let mut all: Vec<Particle> = (0..n).map(|_| Particle {
+        x: below(1 << 20), y: below(1 << 20), vx: below(2001) - 1000, vy: below(2001) - 1000,
+    }).collect();
+    for _ in 0..steps {
+        for particle in &mut all {
+            let mut p = *particle;
+            p.vy += 1;
+            p.x += p.vx;
+            p.y += p.vy;
+            bounce(mut p.x, mut p.vx);
+            bounce(mut p.y, mut p.vy);
+            *particle = p;
+        }
+    }
+    all.iter().flat_map(|p| [p.x, p.y, p.vx, p.vy]).fold(0, |sum: u64, v| sum.wrapping_mul(1_000_003).wrapping_add(v.cast_unsigned()))
+}
+
+const SLOTS: usize = 1 << 20;
+
+/// A table of 2^20 places for keys that are not zero, searched one after the other.
+type Table(
+    keys: Vec<u64>,
+    values: Vec<u64>,
+)
+
+impl Table {
+    /// Where `key` is, or the free place where it belongs.
+    fn place(self, key: u64) -> usize {
+        let mut at = (key.wrapping_mul(11_400_714_819_323_198_485) >> 44) as usize % SLOTS;
+        while self.keys[at] != 0 && self.keys[at] != key {
+            at = (at + 1) % SLOTS;
+        }
+        at
+    }
+}
+
+pub fn hashmap(n: usize, seed: u64) -> u64 {
+    let mut rng = Lcg(seed);
+    let inputs: Vec<u64> = (0..n).map(|_| rng.next() | 1).collect();
+    let mut table = Table { keys: vec![0; SLOTS], values: vec![0; SLOTS] };
+    for (at, key) in inputs.iter().enumerate() {
+        let place = table.place(*key);
+        table.keys[place] = *key;
+        table.values[place] = at as u64;
+    }
+    (0..2 * n).fold(SEED, |sum, j| {
+        let key = inputs[j * 7 % n] ^ if j % 2 == 1 { 2 } else { 0 };
+        let place = table.place(key);
+        fold(sum, if table.keys[place] == 0 { 0 } else { table.values[place].wrapping_add(1) })
+    })
+}

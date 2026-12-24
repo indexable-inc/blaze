@@ -1,5 +1,5 @@
 //! What `dev versus` compares: one row for each workload, with the arguments that both programs get.
-//! Every suite of the rival is here. One without a program of ours says `missing` in the table until somebody writes it.
+//! Every workload of the rival is here. One without a program of ours says `missing` in the table until somebody writes it.
 const std = @import("std");
 const S = []const u8;
 
@@ -20,13 +20,36 @@ pub const Program = union(enum) {
     }
 };
 
+/// A directory of Blood's sources that is a package beside its libraries, apps and our jobs.
+pub const Member = struct {
+    dir: S,
+    /// Its package.blood, where Blood has none.
+    manifest: ?S = null,
+};
+
+pub const members = [_]Member{
+    .{ .dir = "bench/1brc" },
+    .{ .dir = "bench/jsonbench" },
+    .{ .dir = "bench/bvr", .manifest = "Package { name: \"bvr_rows\", src: \".\", deps: [Dep { name: \"tls\", caps: [.Fs] }], caps: [.Fs, .Env, .Stdio, .Process] }\n" },
+};
+
+/// An input that is somebody's file and not made by bench-inputs.
+pub const Fetched = struct { name: S, url: S, sha256: S };
+
+const json_benchmark = "https://raw.githubusercontent.com/serde-rs/json-benchmark/17b13dd2d7a5e5fdd5594e847077932f955b5e2b/data/";
+pub const fetched = [_]Fetched{
+    .{ .name = "canada.json", .url = json_benchmark ++ "canada.json", .sha256 = "f83b3b354030d5dd58740c68ac4fecef64cb730a0d12a90362a7f23077f50d78" },
+    .{ .name = "citm_catalog.json", .url = json_benchmark ++ "citm_catalog.json", .sha256 = "a73e7a883f6ea8de113dff59702975e60119b4b58d451d518a929f31c92e2059" },
+    .{ .name = "twitter.json", .url = json_benchmark ++ "twitter.json", .sha256 = "a08b769f32b95f426cbc3abafcec65c1a19d3eb544d4ddf320eae142c99efc5d" },
+};
+
 pub const Row = struct {
     suite: S,
     name: S,
     ours: ?Program = null,
     rival: ?Program = null,
     who: S = "Blood",
-    /// Relative to the directory of the inputs.
+    /// Relative to the directory of the inputs. `{scale}` stands for the scale of the run, 0 for the one that only starts, and `{scale+1}` for one more.
     args: []const S = &.{"input"},
     /// Ours, where the two programs spell an option differently.
     our_args: ?[]const S = null,
@@ -35,8 +58,12 @@ pub const Row = struct {
     /// Of the measured input. Large enough that both do twenty times the work of starting.
     scale: u64 = 1,
     exit: u8 = 0,
+    /// `LC_ALL` of both.
+    locale: S = "C",
     /// Lines of the output may come in any order, as they do from a walk by several threads.
     any_order: bool = false,
+    /// Whether both do the same. If not, the note says why, and the row is no win and no loss.
+    same_work: bool = true,
     note: S = "",
 };
 
@@ -61,8 +88,25 @@ fn substrate(comptime name: S, comptime job: S, comptime args: []const S, compti
     return .{ .suite = "substrate", .name = name, .ours = .{ .job = job }, .rival = .{ .blood_job = job }, .args = args, .inputs = &.{input}, .scale = scale };
 }
 
-fn missing(comptime suite: S, comptime name: S, comptime note: S) Row {
-    return .{ .suite = suite, .name = name, .note = note };
+/// A workload that Blood's suite makes the data for: `NAME TURNS`, and no turns is the start.
+fn turning(comptime of: S, comptime name: S, comptime turns: u64) Row {
+    return .{ .suite = of, .name = name, .ours = .{ .job = of }, .rival = .{ .blood_job = of }, .args = &.{ name, "{scale}" }, .scale = turns };
+}
+
+fn packing(comptime name: S, comptime job: S, comptime file: S, comptime turns: u64) Row {
+    return .{ .suite = "compress", .name = name, .ours = .{ .job = "compress" }, .rival = .{ .blood_job = "compress" }, .args = &.{ job, "{scale}", file }, .inputs = &.{file}, .scale = turns };
+}
+
+/// Its program answers "failed" to no turns at all, so one is the start.
+fn json(comptime name: S, comptime mode: S, comptime file: S, comptime turns: u64) Row {
+    return cli("jsonbench", name, "json-bench", "jsonbench", &.{ "loop", mode, file, "{scale+1}" }, &.{file}, turns);
+}
+
+/// One row for each workload that a suite of Blood's names, while we have no program for it.
+fn missing(comptime suite: S, comptime names: []const S, comptime note: S) [names.len]Row {
+    var all: [names.len]Row = undefined;
+    for (&all, names) |*row, name| row.* = .{ .suite = suite, .name = name, .note = note };
+    return all;
 }
 
 const log = "log50m.txt";
@@ -72,62 +116,49 @@ pub const rows = [_]Row{
     // Blood's own command line suites, with its files and its arguments (bench/README.md there, "Workloads").
     cli("cli-bgrep", "count lines", "grep", "bgrep", &.{ "-c", "ERROR", log }, &.{log}, 8),
     cli("cli-bgrep", "count in a tree", "grep", "bgrep", &.{ "-c", "--sort", "path", "NEEDLE_A", "tree" }, &.{"tree"}, 1),
-    with(cli("cli-bfd", "by extension", "find", "bfd", &.{ "-t", "f", "-e", "log", ".", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
-    with(cli("cli-bfd", "by name", "find", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
+    with(cli("cli-bfd", "by extension", "find-files", "bfd", &.{ "-t", "f", "-e", "log", ".", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
+    with(cli("cli-bfd", "by name", "find-files", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
     cli("cli-bjq", "one field", "jq", "bjq", &.{ "-r", ".level", "events.ndjson" }, &.{"events.ndjson"}, 4),
     cli("cli-bjq", "select and build", "jq", "bjq", &.{ "-c", "select(.status >= 400) | {id, level, ms}", "events.ndjson" }, &.{"events.ndjson"}, 4),
     cli("cli-bjq", "filter an array", "jq", "bjq", &.{ "-r", ".[] | select(.status >= 500) | .id", "array15m.json" }, &.{"array15m.json"}, 4),
     cli("cli-bawk", "sum a column", "awk", "bawk2", &.{ "-F", "\\t", "{s+=$3} END{printf \"%.0f\\n\", s}", "rows500k.tsv" }, &.{"rows500k.tsv"}, 8),
     cli("cli-bawk", "count rows", "awk", "bawk2", &.{ "-F,", "NR>1 && $5==500 {n++} END{print n}", "rows500k.csv" }, &.{"rows500k.csv"}, 8),
-    with(cli("cli-bdiff", "unified", "diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 16), .{ .exit = 1 }),
+    with(cli("cli-bdiff", "unified", "file-diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 16), .{ .exit = 1 }),
     cli("cli-bwc", "lines", "wc", "bwc", &.{ "-l", log }, &.{log}, 16),
-    cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16),
-    cli("cli-bwc", "words", "wc", "bwc", &.{ "-w", "rows500k.tsv" }, &.{"rows500k.tsv"}, 16),
+    // With one byte for each character, the size of the file is the answer.
+    with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16), .{ .locale = "en_US.UTF-8" }),
+    cli("cli-bwc", "words", "wc", "bwc", &.{ "-w", "rows500k.tsv" }, &.{"rows500k.tsv"}, 48),
     cli("bsed", "replace", "sed", "bsed", &.{ "s/ERROR/FATAL/g", log }, &.{log}, 8),
     cli("bsed", "delete", "sed", "bsed", &.{ "/DEBUG/d", log }, &.{log}, 8),
     cli("bsed", "print", "sed", "bsed", &.{ "-n", "/ERROR/p", log }, &.{log}, 8),
     cli("bsed", "several expressions", "sed", "bsed", &.{ "-E", "-e", "s/svc-([0-9]+)/S\\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log }, &.{log}, 4),
-    cli("bsort", "by bytes", "sort", "bsort", &.{ "--parallel=1", log }, &.{log}, 1),
-    cli("bsort", "by number", "sort", "bsort", &.{ "--parallel=1", "-n", nums }, &.{nums}, 8),
-    cli("bsort", "each once", "sort", "bsort", &.{ "--parallel=1", "-u", nums }, &.{nums}, 8),
-    cli("bsort", "reversed", "sort", "bsort", &.{ "--parallel=1", "-r", nums }, &.{nums}, 8),
-    cli("bdu", "bytes in all", "du", "bdu", &.{ "-j", "1", "-sb", "tree" }, &.{"tree"}, 1),
-    cli("bdu", "blocks in all", "du", "bdu", &.{ "-j", "1", "-sk", "tree" }, &.{"tree"}, 1),
-    with(cli("bdu", "each folder", "du", "bdu", &.{ "-j", "1", "-b", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
-    cli("bhash", "SHA-256", "hashsum", "bhash", &.{ "--sha256", log }, &.{log}, 4),
-    cli("bhash", "SHA-256 of seven files", "hashsum", "bhash", &.{ "--sha256", log, "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt" }, &.{ log, "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt" }, 2),
-    cli("bhash", "BLAKE3", "hashsum", "bhash", &.{ "--blake3", log }, &.{log}, 8),
+    cli("bsort", "by bytes", "sort-lines", "bsort", &.{ "--parallel=1", log }, &.{log}, 1),
+    cli("bsort", "by number", "sort-lines", "bsort", &.{ "--parallel=1", "-n", nums }, &.{nums}, 8),
+    cli("bsort", "each once", "sort-lines", "bsort", &.{ "--parallel=1", "-u", nums }, &.{nums}, 8),
+    cli("bsort", "reversed", "sort-lines", "bsort", &.{ "--parallel=1", "-r", nums }, &.{nums}, 8),
+    with(cli("bdu", "bytes in all", "disk-usage", "bdu", &.{ "-j", "1", "-sb", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-sb", "tree" } }),
+    with(cli("bdu", "blocks in all", "disk-usage", "bdu", &.{ "-j", "1", "-sk", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-sk", "tree" } }),
+    with(cli("bdu", "each folder", "disk-usage", "bdu", &.{ "-j", "1", "-b", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-b", "tree" }, .any_order = true }),
+    cli("bhash", "SHA-256", "checksum", "bhash", &.{ "--sha256", log }, &.{log}, 4),
+    cli("bhash", "SHA-256 of seven files", "checksum", "bhash", &.{ "--sha256", log, "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt" }, &.{ log, "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt" }, 2),
+    cli("bhash", "BLAKE3", "checksum", "bhash", &.{ "--blake3", log }, &.{log}, 8),
     // Planned there: it has the program and no runner. The workloads are ours.
     cli("1brc", "ten million rows", "brc", "brc", &.{"measurements.txt"}, &.{"measurements.txt"}, 1),
-    cli("bcsv", "count", "csvkit", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 16),
-    cli("bcsv", "statistics", "csvkit", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
-    cli("bcsv", "filter", "csvkit", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
+    cli("bcsv", "count", "csv-rows", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 16),
+    with(cli("bcsv", "statistics", "csv-rows", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4), .{ .our_args = &.{ "stats", "bytes", "rows500k.csv" } }),
+    cli("bcsv", "filter", "csv-rows", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
     cli("btoml", "format", "tomlfmt", "btoml", &.{ "fmt", "toml" }, &.{"toml"}, 2),
-    // Whole suites that measure a library from inside, or a system around the program.
-    missing("compress", "codecs", "Blood's driver times its own library in its process. Ours: packages zstd, deflate, lz4, snappy; brotli is missing"),
-    missing("ui", "headless frames", "nearest: packages/ui with graphics"),
-    missing("zoekt", "every byte range of a literal", "nearest: packages/ripgrep and automaton; the trigram index is missing"),
-    missing("jsonbench", "parse and write three files", "nearest: packages/json. The three files are not in either repository"),
-    missing("tasks", "waves of 4,096 buffers", "nearest: packages/parallel"),
-    missing("ingress", "one loop under overload", "nearest: packages/net, live and rate"),
-    missing("wasm", "six kernels in a browser engine", "Blaze has a wasm target; the driver is missing"),
-    missing("bvr", "small calls into the standard library", "Blood measures it only against itself"),
-    missing("bsqlite", "23 families of SQL", "nearest: packages/db and sql"),
-    missing("blood-sd", "find and replace", "nearest: packages/regex and the program sed"),
-    missing("bmd", "render Markdown", "nearest: packages/commonmark"),
-    missing("bfzf", "fuzzy filter", "no package ranks a fuzzy match"),
-    missing("terminal", "vtebench", "nearest: packages/vt, whose parser is measured below"),
-    missing("blood-test", "how soon a test runs", "measures the compiler: `blaze test` against `blood test`"),
+    with(cli("bmd", "render Markdown", "markdown-html", "bmd", &.{ "--commonmark", "--unsafe-html", "manual.md" }, &.{"manual.md"}, 1), .{ .our_args = &.{"manual.md"} }),
     // Our packages against Blood's, by their public functions.
     pair("ansi", 1),
-    pair("arrow", 2),
-    pair("cbor", 2),
+    pair("arrow", 3),
+    pair("cbor", 3),
     pair("color", 1),
     pair("git", 2),
-    pair("image", 2),
+    pair("image", 8),
     pair("lz4", 2),
     pair("ratelimit", 1),
-    pair("regex", 1),
+    pair("regex", 2),
     pair("snappy", 2),
     pair("time", 1),
     pair("toml", 2),
@@ -141,14 +172,97 @@ pub const rows = [_]Row{
     substrate("ordered map get", "ordered", &.{ "get", "ordered-get" }, "ordered-get", 1),
     substrate("ordered map remove", "ordered", &.{ "remove", "ordered-remove" }, "ordered-remove", 1),
     substrate("ordered map walk", "ordered", &.{ "walk", "ordered-walk" }, "ordered-walk", 1),
-    missing("packages", "binfmt", "nearest: packages/machine and link; no reader with a public function of the same job"),
-    missing("packages", "bitmap", "we have no compressed set of integers; own::BitCol is a plain column of bits"),
-    missing("packages", "math", "theirs is vectors, matrices and boxes of f32, ours functions of one number"),
-    missing("packages", "proto", "we have no protobuf package"),
-    missing("packages", "quic", "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only"),
-    missing("packages", "shader", "we have no parser of a shading language"),
-    missing("packages", "xz", "we have no xz package"),
-};
+    // Its suite of 41 loops, whose own checksums both sides print. The scale is how often one runs.
+    turning("bvr", "vec_sum_i64", 300),
+    turning("bvr", "bytes_eq", 600),
+    turning("bvr", "str_split_lines", 200),
+    turning("bvr", "u64_to_str", 5),
+    turning("bvr", "str_to_u64", 100),
+    turning("bvr", "hex_encode", 200),
+    turning("bvr", "hex_decode", 40),
+    turning("bvr", "json_parse", 40),
+    turning("bvr", "blake3_16mb", 40),
+    turning("bvr", "arena_alloc_20k", 200),
+    turning("bvr", "interner_100k", 100),
+    turning("bvr", "bitset_and", 6000),
+    turning("bvr", "map_u64_lookup", 150),
+    turning("bvr", "map_str_insert", 60),
+    turning("bvr", "diff_10k", 30),
+    turning("bvr", "str_push", 80),
+    turning("bvr", "map_count_words", 7),
+    turning("bvr", "vec_sort_str", 30),
+    turning("bvr", "str_join", 4),
+    turning("bvr", "vec_sort_u64", 80),
+    turning("bvr", "bytes_push", 30),
+    turning("bvr", "map_insert_u64", 3),
+    turning("bvr", "vec_index_write", 50),
+    turning("bvr", "vec_push_pop", 10),
+    turning("bvr", "vec_push", 20),
+    turning("bvr", "heapsort", 1),
+    turning("bvr", "nbody", 2),
+    turning("bvr", "particles", 1),
+    turning("bvr", "hashmap", 8),
+    turning("bvr", "ast_enum_fold", 30),
+    turning("bvr", "closure_hof_chain", 100),
+    turning("bvr", "fails_propagate", 20),
+    turning("bvr", "service_dispatch", 10),
+    turning("bvr", "alloc_churn_mixed", 3),
+    turning("bvr", "nested_map_vec_mut", 6),
+    turning("bvr", "bytes_find_any", 20),
+    turning("bvr", "utf8_validate_16mb", 80),
+    turning("bvr", "f64_parse_and_fmt", 20),
+    turning("bvr", "wire_varint_codec", 20),
+    with(turning("bvr", "zstd_decompress", 20), .{ .args = &.{ "zstd_decompress", "{scale}", "zstd-frame" }, .inputs = &.{"zstd-frame"} }),
+    turning("bvr", "sha256_16mb", 60),
+    // Coded once and decoded once is the start. The codes differ, so what counts is that the plain bytes come back.
+    packing("zstd.decode.bvr", "zstd-decode", "zstd-frame", 20),
+    packing("zstd.encode.bvr", "zstd-encode", "compress-source", 20),
+    packing("gzip.decode.text", "gzip-decode", "compress-text.gz", 100),
+    packing("gzip.encode.text", "gzip-encode", "compress-text", 30),
+    packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
+    packing("gzip.encode.random", "gzip-encode", "compress-random", 60),
+    // Reading one file into a value or into the types of that file, and there and back.
+    with(json("canada DOM", "dom", "canada.json", 60), .{ .same_work = false, .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
+    with(json("canada DOM and back", "dom-rt", "canada.json", 40), .{ .same_work = false, .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
+    json("canada STRUCT", "struct", "canada.json", 60),
+    json("canada STRUCT and back", "struct-rt", "canada.json", 40),
+    json("citm_catalog DOM", "dom", "citm_catalog.json", 60),
+    json("citm_catalog DOM and back", "dom-rt", "citm_catalog.json", 40),
+    json("citm_catalog STRUCT", "struct", "citm_catalog.json", 60),
+    json("citm_catalog STRUCT and back", "struct-rt", "citm_catalog.json", 40),
+    json("twitter DOM", "dom", "twitter.json", 60),
+    json("twitter DOM and back", "dom-rt", "twitter.json", 40),
+    json("twitter STRUCT", "struct", "twitter.json", 60),
+    json("twitter STRUCT and back", "struct-rt", "twitter.json", 40),
+}
+    // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
+    ++ missing("compress", &.{"brotli.decode.text"}, "we have no brotli package") //
+    ++ missing("ui", &.{ "short", "typical", "typical_memo", "long", "adversarial", "noop_warm_frame", "steady_hover" }, "nearest: packages/ui with graphics") //
+    ++ missing("zoekt", &.{ "scan", "index" }, "nearest: packages/ripgrep and automaton; the trigram index is missing") //
+    ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
+    ++ missing("ingress", &.{ "steady", "overload", "storm", "recovery" }, "nearest: packages/net, live and rate") //
+    ++ missing("wasm", &.{ "csv_parse", "csv_count", "regex_teddy", "json_ndjson", "blake3_4mb", "sha256_4mb" }, "Blaze has a wasm target; the driver is missing") //
+    ++ missing("bsqlite", &.{
+        "PK",         "PREPARE",   "COUNT",      "SUM",           "FILTERED_AGG",  "GROUP_BY",     "TOP_K",        "FULL_SORT", "IN_NOT_IN",             "JOIN",           "WINDOW",
+        "INDEXED_EQ", "RANGE_SUM", "RANGE_ROWS", "APPEND_INSERT", "RANDOM_INSERT", "PLAIN_UPDATE", "ARITH_UPDATE", "DELETE",    "WAL_AUTOCOMMIT_INSERT", "SPILLED_UPDATE", "CREATE_INDEX",
+        "VACUUM",
+    }, "nearest: packages/db and sql") //
+    ++ missing("blood-sd", &.{"find and replace"}, "nearest: packages/regex and the program sed") //
+    ++ missing("bfzf", &.{ "instclose", "cli_verdict", "test", "compiler blood !test" }, "no package ranks a fuzzy match") //
+    ++ missing("terminal", &.{"vtebench"}, "nearest: packages/vt, whose parser is measured as packages vt") //
+    ++ missing("blood-test", &.{ "cold", "warm", "after an edit" }, "measures the compiler: `blaze test` against `blood test`") //
+    // In its bench/ and not in its manifest.
+    ++ missing("everyday", &.{ "etl", "todobackend", "webhook-hub" }, "small services; no timings there, only tests") //
+    ++ missing("concurrency-arena", &.{ "normal", "http", "ws", "workflows" }, "nearest: packages/http, ws and tasks") //
+    ++ missing("scheduler-eval", &.{ "w1 compute scaling", "w2 fork and join", "w3 mixed blocking", "w4 channels", "w5 server shards", "w6 mutex storm", "w7 preemption", "w8 fork flood", "w9 dead connections", "w10 process limit", "w11 cancelled agents", "w12 caller runs", "w13 locked shards", "w14 wake-ups", "w15 join order", "w16 drain" }, "nearest: packages/parallel and tasks") //
+    // Packages of Blood's without a counterpart here.
+    ++ missing("packages", &.{"binfmt"}, "nearest: packages/machine and link; no reader with a public function of the same job") //
+    ++ missing("packages", &.{"bitmap"}, "we have no compressed set of integers; own::BitCol is a plain column of bits") //
+    ++ missing("packages", &.{"math"}, "theirs is vectors, matrices and boxes of f32, ours functions of one number") //
+    ++ missing("packages", &.{"proto"}, "we have no protobuf package") //
+    ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //
+    ++ missing("packages", &.{"shader"}, "we have no parser of a shading language") //
+    ++ missing("packages", &.{"xz"}, "we have no xz package");
 
 test "every suite of Blood's manifest has a row" {
     const manifest = [_]S{

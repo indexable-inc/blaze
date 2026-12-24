@@ -348,7 +348,8 @@ const Emitter = struct {
                 if (e.mode == .sc_sfi_guard4g) return error.UnsupportedOp;
                 const fence = ssa.Barrier.decode(e.func.insts.items(.aux)[i]) orelse return error.UnsupportedOp;
                 switch (fence.kind) {
-                    .compiler => {},
+                    // The peephole moves plain loads past each other, and stops at a word that is none.
+                    .compiler => try e.code.append(e.allocator, enc.NOP),
                     // All threads of one program are in the inner shareable domain.
                     .full => try e.code.append(e.allocator, (ssa.Barrier{ .kind = .dmb, .option = 11 }).aarch64().?),
                     .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence, .breakpoint => try e.code.append(e.allocator, fence.aarch64() orelse return error.UnsupportedOp),
@@ -618,7 +619,8 @@ const Emitter = struct {
 
         const old: []const u32 = if (check.on) try e.scratch.dupe(u32, e.code.items) else &.{};
         const old_landings: []const types.Landing = if (check.on) try e.scratch.dupe(types.Landing, e.landings.items) else &.{};
-        const cuts: []u32 = if (check.on) try e.scratch.alloc(u32, old.len) else &.{};
+        const placed = if (trace) |t| t.loops != null else false;
+        const cuts: []u32 = if (check.on or placed) try e.scratch.alloc(u32, e.code.items.len) else &.{};
         if (e.cold.len != 0) @import("branch.zig").hintCold(e.cold, e.code.items, e.branch_patches.items);
         const relocations: @import("peephole.zig").Patches = .{
             .last_use = e.last_use.items,
@@ -640,10 +642,27 @@ const Emitter = struct {
             .returned = check.returned(proved),
             .cuts = cuts,
         });
-        if (trace) |t| {
+        if (placed) try e.writeLoops(trace.?, block_word_off, cuts);
+        if (trace) |t| if (t.enabled) {
             try @import("../explain.zig").save(t, proved, check.Decoder{ .words = old }, old, cuts, patches);
             t.length = e.code.items.len;
+        };
+    }
+
+    fn writeLoops(e: *Emitter, t: *Trace, before: []const u32, cuts: []const u32) CodegenError!void {
+        const starts = try e.scratch.alloc(u32, before.len + 1);
+        starts[before.len] = @intCast(e.code.items.len);
+        var k = before.len;
+        while (k != 0) {
+            k -= 1;
+            // A word that the peephole took out or drew into another one has no place. The next one that is left has.
+            var at = before[k];
+            while (at < cuts.len and cuts[at] == std.math.maxInt(u32)) at += 1;
+            starts[k] = if (at < cuts.len) @min(cuts[at], starts[k + 1]) else starts[k + 1];
         }
+        var out: std.Io.Writer.Allocating = .init(t.arena.allocator());
+        @import("../../ir/opt.zig").writeLoops(&out.writer, e.scratch, e.func, t.loops.?.callees, starts) catch return error.OutOfMemory;
+        t.loops.?.text = out.written();
     }
 };
 
@@ -690,6 +709,7 @@ pub fn compileFunction(
     var lowered: ?Function = null;
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
+    if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
     var scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const whole = if (lowered) |*f| f else original;
@@ -702,7 +722,7 @@ pub fn compileFunction(
         for (scalars, split.map) |kind, to| moved[to] = kind;
         scalars = moved;
     }
-    if (trace) |t| if (func != source) try t.lower(func);
+    if (trace) |t| if (t.enabled and func != source) try t.lower(func);
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
     var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
     defer machine.deinit(scratch);

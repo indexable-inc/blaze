@@ -401,6 +401,7 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
             .cmp_ult, .cmp_ule => {
                 const strict = (x.op == .cmp_ult) == at.truth;
                 try s.less(if (at.truth) x.lhs else x.rhs, if (at.truth) x.rhs else x.lhs, strict, because);
+                for ([_]Id{ x.lhs, x.rhs }) |side| try s.moved(side, because);
             },
             .cmp_lt, .cmp_le => {
                 const gap = -@as(i128, @intFromBool((x.op == .cmp_lt) == at.truth));
@@ -481,7 +482,10 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
         if (!s.word(p[0])) continue;
         const v = s.f.insts.get(p[0]);
-        if ((v.op == .add or v.op == .gep) and !s.wide(v) and v.lhs == p[1]) try s.learn(v.rhs, .{ .umin = 1 }, because);
+        if (v.op != .add and v.op != .gep or s.wide(v)) continue;
+        if (v.lhs == p[1]) try s.learn(v.rhs, .{ .umin = 1 }, because);
+        // Either of two values may be the one that was added.
+        if (v.op == .add and v.rhs == p[1]) try s.learn(v.lhs, .{ .umin = 1 }, because);
     }
     // Different and in order is strictly in order.
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (s.bounded(p[0], p[1], 0)) try s.less(p[0], p[1], true, because);
@@ -495,6 +499,20 @@ fn barred(s: *const Store, x: Id, c: u64) bool {
     const id = s.plain(x);
     for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
     return false;
+}
+
+/// `v - 48 <= 9` says that `v` is from 48 to 57: the range of a word that is another one moved by a constant is that
+/// one's too, moved back, if it does not go around the end.
+fn moved(s: *Store, id: Id, because: Because) !void {
+    const x = s.f.insts.get(id);
+    if (x.op != .add and x.op != .sub or s.wide(x) or !s.word(x.lhs) or !s.word(x.rhs)) return;
+    const by = s.of(x.rhs).single() orelse return;
+    const r = s.of(id);
+    const back = if (x.op == .sub) by else 0 -% by;
+    if (r.umin +% back > r.umax +% back) return;
+    var there: Range = .{ .umin = r.umin +% back, .umax = r.umax +% back };
+    there.tighten();
+    try s.learn(x.lhs, there, because);
 }
 
 fn less(s: *Store, x: Id, y: Id, strict: bool, because: Because) !void {

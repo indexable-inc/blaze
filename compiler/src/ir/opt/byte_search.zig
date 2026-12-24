@@ -438,6 +438,11 @@ const Known = struct {
         }
     }
 
+    /// Whether `v` is the byte of the turn.
+    fn turn(k: *const Known, v: Id) bool {
+        return k.f.insts.items(.op)[v] == .load8 and k.l.holds(k.f, v);
+    }
+
     fn word(k: *const Known, words: *const [most_insts]u64, v: Id) u64 {
         return if (k.at(v)) |i| words[i] else k.f.constValueAt(v);
     }
@@ -463,9 +468,10 @@ const Known = struct {
                 if (k.f.insts.items(.op)[x.rhs] == .const_u64) {
                     return k.f.constValueAt(x.rhs) == 0 and k.stops(x.lhs, !same, depth - 1, out);
                 }
-                const left = k.f.insts.items(.op)[x.lhs] == .load8;
+                // The needle may be a byte from memory too, read before the loop.
+                const left = k.turn(x.lhs);
                 const needle = if (left) x.rhs else x.lhs;
-                if (!same or k.f.insts.items(.op)[if (left) x.lhs else x.rhs] != .load8 or k.l.holds(k.f, needle)) return false;
+                if (!same or !k.turn(if (left) x.lhs else x.rhs) or k.l.holds(k.f, needle)) return false;
                 if (out.len == out.needles.len or !k.f.insts.items(.ty)[needle].isIntOrPtr()) return false;
                 out.needles[out.len] = needle;
                 out.len += 1;

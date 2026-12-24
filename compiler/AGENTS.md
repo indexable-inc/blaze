@@ -1,6 +1,6 @@
 # Native compiler
 
-Build with `zig build` here (Zig 0.17.1) to get `zig-out/bin/blaze`. To find where to fix something, [look up the symptom](README.md#where-to-change-things). A test for an incremental bug includes the edit and checks what is rebuilt. Before submitting run `zig build quick`.
+Build with `zig build` here (Zig 0.17.1) to get `zig-out/bin/blaze`. To find where to fix something, [look up the symptom](README.md#where-to-change-things). A test for an incremental bug includes the edit and checks what is rebuilt. Before submitting run `zig build quick`. The `quick` job of a pull request warns if the last `ci` or `archive` run on main failed. Open that run: repair it, or see that somebody does, before you merge more.
 
 ## TigerStyle
 
@@ -39,7 +39,7 @@ Choose a [test by what could go wrong](testing.md).
 - For test reuse, see [passed.zig](src/project/passed.zig). For session reuse, compare edits with fresh runs using `BLAZE_JOBS=4 zig test tools/session.zig` after `zig build user`.
 - On Apple silicon, supply SDK headers as in [archive.yml](/.github/workflows/archive.yml). Run `zig libc > .zig-cache/libc.txt` once the cache directory exists, then `zig build user -j4 -Dtarget=aarch64-macos -Dversion=0.0.0 --libc "$PWD/.zig-cache/libc.txt"`.
 
-- After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`. For systems you cannot test, label the pull request `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`.
+- After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`. For systems you cannot test, label the pull request `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`. For some tests alone: `gh workflow run some-tests.yml --ref BRANCH -f filters='rust.host,a block for Linux' -f systems=linux`.
 - A shared job limit N needs `BLAZE_TEST_JOBS=N BLAZE_JOBS=N zig build test -jN`. The test runner, compiler and build each have their own pool.
 - On a Mac run one heavy process per worker. Heavy tools wait for mains power and 24 GB of free memory. In a pipe, read the final FAIL line and the exit code. Low disk: `dev trim DIR 60`.
 - Never work around a broken `~/.blaze/store` with a scratch HOME. Fix it.

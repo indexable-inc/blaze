@@ -2,7 +2,7 @@
 //!
 //! Compile-time reflection for functions, enums and structural values.
 //!
-//! [`fn_info`] exposes a reflected function's signature, purity and transitive code identity.
+//! [`fn_info`] has how a reflected function is declared, and [`code_digest`] what a function does, as one number.
 //!
 //! Under Blaze, `reflect_eq`, `reflect_hash` and `reflect_fmt` walk the fields of a
 //! `#[blaze::reflect]` struct in declaration order. Each operation requires only its own
@@ -35,7 +35,7 @@
 pub mod comptime;
 
 mod function;
-pub use function::{CodeDigest, FnInfo, FnParamInfo, ReflectFn, fn_info};
+pub use function::{CodeDigest, FnInfo, FnParamInfo, ReflectFn, code_digest, code_digest_of, fn_info};
 
 #[cfg(blaze)]
 mod extended;
@@ -218,32 +218,6 @@ pub const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
     }
 }
 
-/// Hashes a concrete function item or closure and its signature at compile time.
-/// Host builds lack compiler body facts and cannot supply this identity.
-pub const fn blaze_fn_code_hash<F>() -> [u8; 32] {
-    #[cfg(blaze)]
-    {
-        const { extended::blaze_fn_code_hash::<F>() }
-    }
-    #[cfg(not(blaze))]
-    {
-        panic!("blaze_fn_code_hash requires Blaze compiler body facts")
-    }
-}
-
-/// Compiler-backed intrinsic wrapper returning the deterministic 32-byte code identity of
-/// concrete function item or closure type `F` (refuses `fn` pointers at compile time).
-pub const fn blaze_code_id<F: ?Sized>() -> [u8; 32] {
-    #[cfg(blaze)]
-    {
-        extended::blaze_code_id::<F>()
-    }
-    #[cfg(not(blaze))]
-    {
-        [0u8; 32]
-    }
-}
-
 /// Single-home deterministic compile-time field & type reflection descriptors
 /// (`FieldDesc` / `FieldInfo`, `TypeReflect`, `TypeTag`, `ReflectType`).
 pub use blaze_data::reflect::{FieldDesc, FieldDesc as FieldInfo, ReflectType, TypeReflect, TypeTag};
@@ -302,13 +276,6 @@ pub const fn type_schema_hash<T: 'static>() -> [u8; 32] {
     blaze_type_schema_hash::<T>()
 }
 
-/// Hashes the transitive implementation, signature and capture types of `F`.
-/// Function pointers have no statically determined implementation. Captured values
-/// are runtime inputs and must be included separately in a memoization key.
-pub const fn fn_code_hash<F>() -> [u8; 32] {
-    blaze_fn_code_hash::<F>()
-}
-
 /// Returns the deterministic 128-bit structural schema fingerprint of persistable type `T`,
 /// derived from the low 16 bytes of [`type_schema_hash::<T>()`].
 ///
@@ -321,13 +288,6 @@ pub const fn type_schema_hash_u128<T: 'static>() -> u128 {
         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
         d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
     ])
-}
-
-/// Returns the deterministic 32-byte code identity of concrete function item or closure `F`.
-///
-/// Passing a `fn` pointer is refused at compile time.
-pub const fn code_id_of<F: Copy>(_: F) -> [u8; 32] {
-    blaze_code_id::<F>()
 }
 
 #[inline(always)]

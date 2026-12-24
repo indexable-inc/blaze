@@ -185,6 +185,8 @@ const Check = struct {
     landing: []u32,
     notes: [2][]const ?Note,
     terms: std.ArrayListUnmanaged(Term) = .empty,
+    /// The stores that come after a new one in the one order, the last first.
+    later: std.ArrayListUnmanaged(u32) = .empty,
     /// Open addressing over `terms`. Zero is empty: that id is the symbol of a register.
     slots: []u32 = &.{},
     path: *const Path = undefined,
@@ -232,6 +234,10 @@ const Check = struct {
         if (t.tag == .add and t.b == NONE) return c.plus(t.a, t.k +% k);
         return c.term(.{ .tag = .add, .a = x, .k = k });
     }
+    fn based(c: *const Check, x: u32) struct { base: u32, k: u64 } {
+        const t = c.terms.items[x];
+        return if (t.tag == .add and t.b == NONE) .{ .base = t.a, .k = t.k } else .{ .base = x, .k = 0 };
+    }
     fn sum(c: *Check, x: u32, y: u32) Error!u32 {
         if (c.valueOf(x)) |k| return c.plus(y, k);
         if (c.valueOf(y)) |k| return c.plus(x, k);
@@ -277,18 +283,31 @@ const Check = struct {
             return .{ .term = z.term, .is = z.is == is };
         }
         if (code >> 1 == 1) {
+            // A sum with nothing never carries, and to take a value from itself, or nothing from it, never borrows. The
+            // old words may compare such a sum with its one part, which is then the same value.
+            if (f.tag == .flags_add and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = !is };
+            if (f.tag == .flags_sub and (f.a == f.b or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = is };
             if (f.tag == .flags_add) {
                 const t = try c.term(.{ .tag = .carry_add, .a = f.a, .b = f.b });
                 return .{ .term = t, .is = is };
             }
             if (f.tag == .flags_sub) {
                 const lhs = c.terms.items[f.a];
+                // Both are one base and a constant, so the first is the second and what is between the constants. The
+                // second may have been a sum before, and then its base is no part of the question.
+                const x = c.based(f.a);
+                const y = c.based(f.b);
+                if (x.base == y.base) {
+                    const kc = try c.constant(x.k -% y.k);
+                    const t = try c.term(.{ .tag = .carry_add, .a = @min(f.b, kc), .b = @max(f.b, kc) });
+                    return .{ .term = t, .is = !is };
+                }
                 if (lhs.tag == .add) {
                     if (lhs.b != NONE and (lhs.a == f.b or lhs.b == f.b)) {
                         const t = try c.term(.{ .tag = .carry_add, .a = lhs.a, .b = lhs.b });
                         return .{ .term = t, .is = !is };
                     }
-                    if (lhs.b == NONE and (lhs.a == f.b or c.valueOf(f.b) == lhs.k)) {
+                    if (lhs.b == NONE and c.valueOf(f.b) == lhs.k) {
                         const kc = try c.constant(lhs.k);
                         const t = try c.term(.{ .tag = .carry_add, .a = @min(lhs.a, kc), .b = @max(lhs.a, kc) });
                         return .{ .term = t, .is = !is };
@@ -547,23 +566,65 @@ const Check = struct {
         if (x.kind == .store) {
             const v = [2]u32{ try c.get(s, x.a), try c.get(s, x.b) };
             s.memory = try c.store(s.memory, at, v[0], x.width);
-            if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, 8), v[1], 8);
+            if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, x.width), v[1], x.width);
             return;
         }
         const first = try c.load(s, at, x.width);
-        const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, 8), 8) else NONE;
+        const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, x.width), x.width) else NONE;
         set(s, x.rd, first);
         set(s, x.rd2, second);
     }
+    /// Whether a store touches none of the `width` bytes at `at`: the same base, at a distance that the check knows.
+    fn apart(c: *const Check, other: Term, at: u32, width: u8) bool {
+        const x = c.place(other.b);
+        const y = c.place(at);
+        return x.base == y.base and y.offset -% x.offset >= other.k and x.offset -% y.offset >= width;
+    }
+    /// An address as a base and a constant, in the form that `plus` makes.
+    fn place(c: *const Check, at: u32) struct { base: u32, offset: u64 } {
+        const t = c.terms.items[at];
+        if (t.tag == .constant) return .{ .base = NONE, .offset = t.k };
+        return if (t.tag == .add and t.b == NONE) .{ .base = t.a, .offset = t.k } else .{ .base = at, .offset = 0 };
+    }
+    /// Stores that are apart have one order, since the processor promises none for them: the first of all orders in which
+    /// they can be written, by address. So each new one goes before the first store with a higher address that it can
+    /// reach over stores that it is apart from.
     fn store(c: *Check, memory_in: u32, at: u32, v: u32, width: u8) Error!u32 {
-        return c.term(.{ .tag = .store, .a = memory_in, .b = at, .c = v, .k = width });
+        const offset: i64 = @bitCast(c.place(at).offset);
+        var before = memory_in;
+        var id = memory_in;
+        while (c.terms.items[id].tag == .store and c.apart(c.terms.items[id], at, width)) {
+            const t = c.terms.items[id];
+            id = t.a;
+            if (@as(i64, @bitCast(c.place(t.b).offset)) > offset) before = id;
+        }
+        c.later.clearRetainingCapacity();
+        id = memory_in;
+        while (id != before) : (id = c.terms.items[id].a) try c.later.append(c.a, id);
+        id = try c.term(.{ .tag = .store, .a = before, .b = at, .c = v, .k = width });
+        while (c.later.pop()) |after| {
+            var t = c.terms.items[after];
+            t.a = id;
+            id = try c.term(t);
+        }
+        return id;
     }
     fn load(c: *Check, s: *Side, at: u32, width: u8) Error!u32 {
-        const top = c.terms.items[s.memory];
+        // The store of this very word, over stores that are apart from it.
+        var top = c.terms.items[s.memory];
+        while (top.tag == .store and c.apart(top, at, width)) top = c.terms.items[top.a];
         if (top.tag == .store and top.b == at and top.k == 8 and width == 8) return top.c;
         const v = try c.term(.{ .tag = .load, .a = s.memory, .b = at, .k = width });
-        s.loads = try c.term(.{ .tag = .seen_load, .a = s.loads, .b = v });
+        s.loads = try c.seen(s.loads, s.memory, v);
         return v;
+    }
+    /// Loads with nothing written between them have one order here, whatever that in the code is: the processor does not
+    /// keep it either. What needs one is an acquire load, and `memory` counts that as a write.
+    fn seen(c: *Check, loads: u32, memory_in: u32, v: u32) Error!u32 {
+        const last = c.terms.items[loads];
+        if (last.tag == .seen_load and last.b > v and c.terms.items[last.b].a == memory_in)
+            return c.term(.{ .tag = .seen_load, .a = try c.seen(last.a, memory_in, v), .b = last.b });
+        return c.term(.{ .tag = .seen_load, .a = loads, .b = v });
     }
 
     /// The new words' calls take their facts from the old ones, in order.

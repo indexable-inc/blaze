@@ -639,17 +639,23 @@ pub fn For(comptime Isa: type) type {
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
                     for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                    if (!c.own_consts and c.own != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
+                    if (!c.own_consts and c.own != c.consts.items[cell.val] and c.farOffset() != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
                 },
                 .addr => blk: {
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                    return c.fail(.wrong_value, r, NONE, cell);
+                    break :blk c.addressOf(cell) orelse return c.fail(.wrong_value, r, NONE, cell);
                 },
                 .undef, .junk, .entry, .arg, .joined => return c.fail(.wrong_value, r, NONE, cell),
             };
             c.seen |= deps;
             return deps;
+        }
+
+        /// The offset of an access where no instruction has the bits for it, so it is in a register.
+        fn farOffset(c: *const Self) ?u64 {
+            const op = c.ops[c.first];
+            const offset = if (op.isLoad()) c.rhs[c.first] else if (op.isStore()) c.aux[c.first] else return null;
+            return if (offset >> 24 != 0) offset else null;
         }
 
         /// SSE2 widens with a zero vector and counts bits with broadcast masks.
@@ -1193,6 +1199,13 @@ pub fn For(comptime Isa: type) type {
             return v < blk.inst_start or v >= blk.inst_end or c.ops[v] == .param or c.ops[v] == .phi;
         }
 
+        /// The operand that is the address `cell`. A place in the frame that lives now has one owner.
+        fn addressOf(c: *const Self, cell: Cell) ?u28 {
+            return for (c.ids[0..c.n], 0..) |v, k| {
+                if (c.holds(cell, id(v)) == true) break @as(u28, 1) << @intCast(k);
+            } else null;
+        }
+
         /// Dependencies when any path may supply the value, null when unusable.
         fn known(c: *Self, cell: Cell) Error!?u28 {
             return switch (cell.tag) {
@@ -1201,10 +1214,8 @@ pub fn For(comptime Isa: type) type {
                 .mem => cell.deps,
                 .res => if (cell.val >> 4 < c.begin) null else FROM_CALL,
                 .constant => if (cell.val < c.const_begin) null else 0,
-                // The address of an operand is that operand, as in `read`.
-                .addr => for (c.ids[0..c.n], 0..) |v, k| {
-                    if (c.holds(cell, id(v)) == true) break @as(u28, 1) << @intCast(k);
-                } else 0,
+                // One that only this code uses, such as the base of a table, belongs to no operand.
+                .addr => c.addressOf(cell) orelse 0,
                 .in => blk: {
                     for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val and c.entered(v)) {
                         try c.need(c.block, cell.val, id(v));
@@ -1503,6 +1514,15 @@ pub fn For(comptime Isa: type) type {
             switch (op) {
                 .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
                 .thread_addr => {
+                    // What the call loses may be saved first.
+                    const list = c.in.patches.thread_addr;
+                    const k = c.used[std.meta.fieldIndex(Patches, "thread_addr").?];
+                    while (k < list.len and c.pos < @min(until, list[k].pos)) {
+                        const s = try c.next();
+                        if (s.kind != .store) return c.fail(.unsupported, NONE, NONE, .junk);
+                        try c.step(s);
+                        c.pos = s.next;
+                    }
                     c.clobber(c.in.abi.thread);
                     try c.patched("thread_addr", c.lhs[first]);
                 },

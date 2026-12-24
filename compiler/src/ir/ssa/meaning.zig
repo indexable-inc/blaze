@@ -143,6 +143,10 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
     const op = ssa.VectorOp.decode(aux) orelse return null;
     if (op.immediate()) {
         const by = ssa.VectorOp.turn(aux).?;
+        if (op == .vwindow) {
+            const both: [32]u8 = @bitCast([4]u64{ x[0], x[1], y[0], y[1] });
+            return @bitCast(both[by.by..][0..16].*);
+        }
         return switch (by.width) {
             inline 8, 16, 32, 64 => |w| turned(@Int(.unsigned, w), op, x, @intCast(by.by)),
             else => null,
@@ -186,7 +190,9 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vsub_u16x8 => wrapping(u16, .sub, x, y),
         .vsub_u32x4 => wrapping(u32, .sub, x, y),
         .vsub_u64x2 => wrapping(u64, .sub, x, y),
+        .vmul_u8x16 => wrapping(u8, .mul, x, y),
         .vmul_u16x8 => wrapping(u16, .mul, x, y),
+        .vmul_u32x4 => wrapping(u32, .mul, x, y),
         .vmul_u64x2 => wrapping(u64, .mul, x, y),
         .vqadd_u8x16 => @bitCast(split(u8, x) +| split(u8, y)),
         .vqadd_u16x8 => @bitCast(split(u16, x) +| split(u16, y)),

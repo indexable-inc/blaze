@@ -79,9 +79,11 @@ const Machine = struct {
                     .select => v[i] = if (l != 0) r else v[x.aux],
                     .stack_alloc => v[i] = @intFromPtr((try s.a.alignedAlloc(u8, .@"16", x.lhs)).ptr),
                     .load8 => v[i] = at8(u8, l, x.rhs).*,
+                    .load16 => v[i] = at8(u16, l, x.rhs).*,
                     .load32 => v[i] = at8(u32, l, x.rhs).*,
                     .load64 => v[i] = at8(u64, l, x.rhs).*,
                     .store8 => at8(u8, l, x.aux).* = @truncate(r),
+                    .store16 => at8(u16, l, x.aux).* = @truncate(r),
                     .store32 => at8(u32, l, x.aux).* = @truncate(r),
                     .store64 => at8(u64, l, x.aux).* = r,
                     .call, .call_indirect => {
@@ -126,7 +128,7 @@ const Machine = struct {
 /// Windows raises structured exceptions, so no landing pad is made there.
 pub const no_runtime = @import("builtin").os.tag == .windows;
 
-const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+pub const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
     \\#[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self;}
     \\#[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{raise()}
@@ -144,7 +146,7 @@ const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture
 
 const contextual = "#[blaze::drop_with] trait With<C>{#[blaze::consumes] fn end(self,c:C);} struct H(*mut i32); impl Dispose for H{fn drop(&mut self){log(self.0,5)}} #[blaze::linear] struct Buf(i32); impl With<&mut H> for Buf{fn end(self,h:&mut H){let Buf(n)=self; log(h.0,n)}} fn eat(_h:H){} fn step(p:*mut i32,i:i32){log(p,i); if i==2 {raise()}} ";
 
-const walks =
+pub const walks =
     \\enum Option<T>{#[lang="None"] None,#[lang="Some"] Some(T)}
     \\#[lang="iterator"] trait Iterator{type Item; #[lang="next"] fn next(&mut self)->Option<Self::Item>;}
     \\trait IntoIterator{type Item; type IntoIter:Iterator<Item=Self::Item>; #[lang="into_iter"] fn into_iter(self)->Self::IntoIter;}

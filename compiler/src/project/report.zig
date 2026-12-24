@@ -661,6 +661,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
         .flow => |code| return w.writeAll(switch (code) {
             .lifetime => if (f.through.len != 0) return w.print("the context cannot end `{s}` because the lifetimes do not match", .{f.through}) else "a reference may not live long enough here",
             .unproved_lifetime => if (f.through.len != 0) return w.print("cannot prove that the context may end `{s}` here: end it by name, or give it a type with fewer lifetimes", .{f.through}) else "cannot prove that this lives long enough: copy or own the value here, or name its lifetime in the signature",
+            .unproved_loan => "cannot prove that nothing borrows this any more: use the borrow for the last time before here, or own a copy of what it reads",
             .bound => "what this holds while it is suspended does not meet a bound",
             .mismatched => "the types differ in the lifetimes of a `for<..>` within them",
             .uninitialized => "this is used before it has a value on every path",
@@ -1151,6 +1152,7 @@ const examples = [_]Example{
     flow(.sizes_differ, "std::mem::transmute::<u8, u16>(0)"),
     flow(.unaligned, "Taking &s.x when x is a u32 in a #[repr(packed)] struct."),
     flow(.unproved_lifetime, "A borrow that goes through a type whose lifetimes the compiler does not see."),
+    flow(.unproved_loan, "A change to a value while a type whose lifetimes the compiler does not see may still borrow it."),
     flow(.endless, "async fn f() { f().await }"),
 };
 

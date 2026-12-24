@@ -380,6 +380,7 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
     var lowered: ?ssa.Function = null;
     if (!c.strict) {
         try @import("rotations.zig").lower(c.tmp, c.f, &lowered);
+        try @import("low_parts.zig").lower(c.tmp, c.f, &lowered);
         c.counts = try countBits(c.tmp, c.f, &lowered);
     }
     if (lowered) |*l| c.f = l;
@@ -669,7 +670,7 @@ const Lower = struct {
     fn run(c: *Lower, trace: ?*@import("../ir/explain.zig").Trace) !void {
         const whole = c.f;
         try c.plan();
-        if (trace) |t| if (c.f != whole) try t.lower(c.f);
+        if (trace) |t| if (t.enabled and c.f != whole) try t.lower(c.f);
         const machine: mir.MFunc = if (c.strict) .{} else try selectScalar(c.tmp, c.f);
         try BitCount.prune(c.tmp, c.f, c.counts, c.use_count);
         const b = c.b;
@@ -846,7 +847,7 @@ const Lower = struct {
                                 continue;
                             }
                             if (ssa.Neon.decode(x.aux)) |op| {
-                                try floats.vector(c, op, args);
+                                try floats.vector(c, op, x.aux, args);
                                 if (x.ty != .void) try c.emitMove(c.loc[i], register(.rax));
                                 continue;
                             }
@@ -926,7 +927,7 @@ test "x86 vector slots lower inline on both native ABIs" {
     const x = try b.vector(.viota64, n, ssa.NONE, try b.stackAlloc(16, 16));
     const y = try b.vector(.vload128, ptr, ssa.NONE, try b.stackAlloc(16, 16));
     const z = try b.vector(.vsplat64, n, ssa.NONE, try b.stackAlloc(16, 16));
-    for ([_]ssa.VectorOp{ .vmul_u64x2, .vadd_u64x2, .vadd_u32x4, .vmla_u32x4, .vadd_f64x2, .vmla_f64x2 }) |op| {
+    for ([_]ssa.VectorOp{ .vmul_u64x2, .vadd_u64x2, .vadd_u32x4, .vmul_u32x4, .vmla_u32x4, .vadd_f64x2, .vmla_f64x2 }) |op| {
         _ = try b.vector(op, x, y, z);
     }
     _ = try b.vector(.vstore128, z, ptr, ssa.NONE);
