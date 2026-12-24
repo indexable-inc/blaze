@@ -722,6 +722,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .linear_drop => "this value must be used up and is dropped instead. To give it up on purpose, write `unsafe(contract) { std::mem::abandon(value) }`",
             .linear_overwrite => "this value must be used up and is overwritten instead",
             .linear_lost => "this value must be used up and is lost on one path",
+            .linear_divided => "some fields were moved out of this value, so nothing can end the rest. Take it apart with a pattern that names every field, `field: _` for one that is not needed",
             .linear_suspend => "this value must be used up before the function suspends",
             .unhandled => "this result must be handled",
             .linear_context => {
