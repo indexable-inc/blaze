@@ -292,6 +292,7 @@ pub const Known = packed struct(u32) {
 
 /// What a copy says holds from where it stands: `if (p != 0) use(know(p))` says nothing of `p` before the test. A pass that
 /// moves one to where its branch is not yet taken must take that away first, and is left with the word.
+/// It speaks of every bit, so a pass that gives it another input needs the same word and not only the bits that are read.
 pub fn unsay(f: *Function, id: ValueId) void {
     if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
 }
