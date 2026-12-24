@@ -1,4 +1,4 @@
-//! A ship crossing a sampled sea. The browser supplies a clock and draws the returned SVG.
+//! Storm view, WebGL render graph and the SVG fallback for browsers without WebGL 2.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -126,4 +126,29 @@ fn sample() {
     draw(mut out, 9.0, 32, 40, -1.0, 1.0).unwrap();
     assert!(out.len() < 65536);
     assert_eq!(out.matches("href=\"#reef\"").count(), 6);
+}
+
+mod graph;
+mod storm;
+pub use storm::render;
+
+#[test]
+fn storm_camera() {
+    let mut out = std::string::String::new();
+    render(mut out, 0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    assert!(!out.contains("NaN"));
+}
+
+#[test]
+fn storm_modules_and_boarding() {
+    let mut out = std::string::String::new();
+    render(mut out, 2.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();
+    assert!(out.contains(r#""wind":2.5"#));
+    assert!(out.contains(r#""pose":0,"#));
+    assert!(out.contains(r#""close":1,"over":0"#));
+    assert!(!out.contains("NaN"));
+    out.clear();
+    render(mut out, -1.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();
+    assert_eq!(out.matches(r#"["draw","fft","#).count(),16);
+    assert_eq!(out.matches(r#"["draw","keep","#).count(),3);
 }
