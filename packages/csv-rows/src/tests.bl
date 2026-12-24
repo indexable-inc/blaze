@@ -68,6 +68,25 @@ fn plain_rows_need_no_field_array() {
 }
 
 #[test]
+fn count_takes_every_complete_plain_row_before_a_quote_or_carriage_return() {
+    for n in [0, 1, 31, 32, 63, 64, 65, 255, 256, 4097] {
+        for stop in ["", "\r\n", "'two\nlines'\n"] {
+            let text = format!("{}tail{stop}", "\n".repeat(n));
+            assert_eq!(simple(text.as_bytes(), b'\''), (n, n as u64));
+        }
+    }
+}
+
+#[test]
+fn a_newline_used_as_a_delimiter_separates_fields_when_counting_too() {
+    let dialect = Dialect { delimiter: b'\n', ..Dialect::CSV };
+    for size in [3, 64, 256] {
+        let text = "a\nb\n".repeat(40);
+        assert_eq!(read(&text, dialect, size).unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn plain_and_general_scans_agree_at_every_boundary() {
     for dialect in [Dialect::CSV, Dialect::TSV] {
         let mut text = String::new();
