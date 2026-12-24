@@ -226,8 +226,10 @@ fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t
         .coroutine_closure => call: {
             const b = try future.call(a, ts, h, c.record, c.ty, h.expr_origins[c.expr], &facts);
             if (try @import("check/access.zig").check(a, ts, &b)) |f| return .{ .fault = f };
-            // Its lifetimes are related at each call.
+            // Its lifetimes are related elsewhere: see `future.call`. What other closures of the body need must not make
+            // `needsCheck` ask for them here too.
             facts.part = .instance;
+            facts.needs = null;
             break :call b;
         },
         else => try future.body(a, ts, q, h, t, c.record, c.ty, output, c.value, c.binds, c.params, checks, &facts),

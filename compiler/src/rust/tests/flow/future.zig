@@ -407,6 +407,32 @@ test "rust.flow coroutine of an async closure borrows from it what the closure o
     });
 }
 
+test "rust.flow a closure inside an async closure borrows what has a lifetime" {
+    // What rustc 1.100 says of each, in edition 2024. 1: a lifetime is too short.
+    const rows = .{
+        .{ "fn f(b:H<'static>) {let _c=async move||{let _k=||{let _:&H<'static>=&b;};};}", 0 },
+        .{ "fn f<'a>(b:H<'a>) {let _c=async move||{let _k=||{let _:&H<'a>=&b;};};}", 0 },
+        .{ "fn f<'a>(b:H<'a>) {let _c=async move||{let _k=||{let _:&H<'static>=&b;};};}", 1 },
+        .{ "fn f<'a:'b,'b>(b:H<'a>,_:&'b i32) {let _c=async move||{let _k=||{let _:&H<'b>=&b;};};}", 0 },
+        .{ "fn f<'a,'b>(b:H<'a>,_:&'b i32) {let _c=async move||{let _k=||{let _:&H<'b>=&b;};};}", 1 },
+        .{ "fn f(b:H<'static>) {let _c=async move||{let _g=async {let _:&H<'static>=&b;};};}", 0 },
+        .{ "fn f<'a>(b:H<'a>) {let _c=async move||{let _g=async {let _:&H<'static>=&b;};};}", 1 },
+        .{ "fn f<'a>(b:H<'a>) {let _c=async move||{let _d=async move||{let _k=||{let _:&H<'a>=&b;};};};}", 0 },
+        .{ "fn f<'a>(b:H<'a>) {let _c=async move||{let _d=async move||{let _k=||{let _:&H<'static>=&b;};};};}", 1 },
+        .{ "fn f() {let _c=async|b:&'static i32|{let _k=||{let _:&&'static i32=&b;};};}", 0 },
+        .{ "fn f() {let _c=async|b:&i32|{let _k=||{let _:&&'static i32=&b;};};}", 1 },
+        .{ "fn f(b:H<'static>) {let _k=||{let _:&H<'static>=&b;}; let _c=async||{look(&b.1);};}", 0 },
+        // Called.
+        .{ "async fn f(b:H<'static>) {let c=async move||{let k=||{let _:&H<'static>=&b;}; k()}; c().await; c().await}", 0 },
+        .{ "async fn f<'a>(b:H<'a>) {let c=async move||{let k=||{let _:&H<'static>=&b;}; k()}; c().await}", 1 },
+        .{ "fn f<'a>(b:H<'a>)->impl Future<Output=()> {let c=async move||{let k=||{let _:&H<'a>=&b;}; k()}; gets(c)}", 0 },
+        .{ "fn f<'a>(b:H<'a>)->impl Future<Output=()> {let c=async move||{let k=||{let _:&H<'static>=&b;}; k()}; gets(c)}", 1 },
+    };
+    var cases: [rows.len]struct { []const u8, u16 } = undefined;
+    inline for (rows, &cases) |row, *case| case.* = .{ row[0] ++ " struct H<'a>(&'a i32,V);" ++ tasks ++ calls, row[1] };
+    try @import("../flow.zig").sources(false, cases);
+}
+
 test "rust.flow a coroutine that holds itself has no size" {
     const more =
         \\ struct Bx<T:?S>(*const T); impl<T:Future+?S> Future for Bx<T>{type Output=T::Output; fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<T::Output>{loop{}}}
