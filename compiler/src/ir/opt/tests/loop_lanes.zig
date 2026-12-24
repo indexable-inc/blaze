@@ -392,3 +392,59 @@ test "a wrong emitter of lanes is found out" {
         try std.testing.expectEqual(fault == .nothing, n.different == 0);
     }
 }
+
+test "lanes widen a stream and keep scalar order when the two widths overlap" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |down| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "widen", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        try b.declareVar(0, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const memory = try b.param(0);
+        const src = try b.gep(memory, try b.param(1), 1);
+        const dst = try b.gep(memory, try b.param(2), 1);
+        const n = try b.param(3);
+        const high = try b.param(4);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, if (down) n else zero);
+        try b.branch(try b.cmp(.cmp_eq, n, zero), done, head);
+        b.switchToBlock(head);
+        const at = try b.readVar(0, head);
+        const index = if (down) try b.sub(at, one) else at;
+        const byte = try b.load8(try b.gep(src, index, 1), 0);
+        try b.store64(try b.gep(dst, index, 8), try b.bitOr(byte, high), 0);
+        const next = if (down) index else try b.add(index, one);
+        try b.writeVar(0, head, next);
+        try b.branch(try b.cmp(.cmp_ne, next, if (down) zero else n), head, done);
+        try b.sealBlock(head);
+        try b.sealBlock(done);
+        b.switchToBlock(done);
+        try b.ret(n);
+        _ = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[0];
+        try std.testing.expect(try loop_lanes.run(a, f, a));
+        try ssa.validateModule(a, &m);
+        try std.testing.expect(std.mem.containsAtLeastScalar(Op, f.insts.items(.op), .store128, 8));
+        // Test both orders of the streams, touching endpoints and partial overlap.
+        for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 63 }) |len| {
+            const out = 192;
+            for ([_]usize{ 0, out - len, out - 1, out, out + 1, out + 8 * len - 1, out + 8 * len, 800 }) |in| {
+                const input: Input = .{ .p = in, .q = out, .n = len, .x = 0x2345_0000_0000_0000, .fill = 4 };
+                var want = input.memory();
+                for (0..len) |i| {
+                    const j = if (down) len - 1 - i else i;
+                    const word = input.x | want[in + j];
+                    std.mem.writeInt(u64, want[out + j * 8 ..][0..8], word, .little);
+                }
+                const got = (try outcome(a, &m, input)).?;
+                try std.testing.expectEqualSlices(u8, &want, &got.mem);
+            }
+        }
+    }
+}
