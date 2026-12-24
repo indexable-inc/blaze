@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..c9f9a93a4e9bcca83924f8bc6a18e522f5e9e963
+index 0000000000000000000000000000000000000000..4e03bb983c347c4ab0134a21d7d1149c52569a75
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+8d2d47e01a130f37e432524d93490d85a417e8c0fc07c3a1ba24576d39d6eef8
++004660e4386af0243340e8bece65e7ac44b1be727abfd3d2b25dcbc9c9bcf6f3
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -3515,7 +3515,7 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/core/src/str/validations.rs b/core/src/str/validations.rs
-index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..beb3c89b68096aad050e59e1d0a189658e32c93e 100644
+index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..6db99cda250ef5367500f4214847eeab1f659208 100644
 --- a/core/src/str/validations.rs
 +++ b/core/src/str/validations.rs
 @@ -119,28 +119,103 @@ const fn contains_nonascii(x: usize) -> bool {
@@ -3593,7 +3593,7 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..beb3c89b68096aad050e59e1d0a18965
 +        at += 64;
 +    }
 +    // The last character may go on behind the last block that was looked at.
-+    let tail = v[..at].iter().rev().take(3).take_while(|&&b| b as i8 < -64).count();
++    let tail = v[..at].iter().rev().take(3).take_while(|&&b| (b as i8) < -64).count();
 +    match v[..at - tail].last() {
 +        Some(&lead) if utf8_char_width(lead) > tail + 1 => at - tail - 1,
 +        _ => at,
