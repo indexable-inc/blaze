@@ -271,6 +271,21 @@ const Bench = struct {
         try d.write(try d.path(&.{ space, "workspace.blood" }), try d.fmt("{s}] }}\n", .{members}));
     }
 
+    fn fetched(name: S) ?table.Fetched {
+        for (table.fetched) |one| {
+            if (r.eql(one.name, name)) return one;
+        }
+        return null;
+    }
+
+    test "versus checks every pinned input before falling back to the generator" {
+        for (table.fetched) |one| {
+            const input_file = fetched(one.name) orelse return error.MissingFixture;
+            try std.testing.expectEqualStrings(one.sha256, input_file.sha256);
+        }
+        try std.testing.expectEqual(null, fetched("generated"));
+    }
+
     /// One directory for each scale, with the same names in it: both sides get the same arguments at every scale.
     fn input(b: *Bench, scale: u64, names: []const S) !S {
         const d = b.d;
@@ -278,10 +293,9 @@ const Bench = struct {
         for (names) |name| {
             const file = try d.path(&.{ dir, name });
             if (try d.exists(file)) continue;
-            for (table.fetched) |one| if (r.eql(one.name, name)) {
+            if (fetched(name)) |one| {
                 try d.run(.{ .argv = &.{ "curl", "-fsSL", "-o", file, one.url } });
                 try checksum(d, file, one.sha256);
-                break;
             } else try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
         }
         return dir;
