@@ -24,8 +24,8 @@ fn anyChanging(sink: anytype, b: *const g.Body, r: g.Range) error{OutOfMemory}!b
     return false;
 }
 
-/// Whether a cast of pointers hides nothing: it does not make a pointer that writes from one that only reads, and it
-/// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
+/// A cast of pointers must preserve read-only access. It may keep the same pointee,
+/// go between plain values or erase the pointee to compare addresses.
 /// A transparent or packed struct holding one field shows what that field does, even for an unaligned read.
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
 /// New bits for a value that holds no address lead nowhere: `AtomicBool::new` makes its cell from a `bool`.
@@ -42,6 +42,8 @@ pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) error{OutOfMemory}!bool {
     const b = unwrapped(sink, to.ty);
     if (element(ts, a) == element(ts, b)) return true;
     const reading = !from.writes and !to.writes;
+    // A *const () reads no bytes. Keep () out of plain so the reverse cast still requires state.
+    if (reading and to.ty == ty.Ty.unit and ts.tag(value) == .ptr and ts.tag(made) == .ptr) return true;
     return try plain(sink, a, reading) and try plain(sink, b, reading);
 }
 /// What a pointer shows. `NonNull<T>` has the bytes and the rights of `*mut T`; no other wrapper says what it holds.
