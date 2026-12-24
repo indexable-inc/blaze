@@ -449,6 +449,96 @@ test "lanes widen a stream and keep scalar order when the two widths overlap" {
     }
 }
 
+const Cursor = struct {
+    mask: u64 = 255,
+    step: u64 = 1,
+    second_bound: bool = false,
+    direct: bool = false,
+};
+
+fn byteCursor(a: A, c: Cursor) !ssa.Function {
+    var b = try ssa.SsaBuilder.init(a, "cursor", &.{ .ptr, .u64, .u64 }, .u64);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const next = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const base = try b.param(0);
+    const end = try b.param(2);
+    try b.writeVar(0, entry, try b.param(1));
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const cursor = try b.readVar(0, head);
+    const count = try b.readVar(1, head);
+    const at = try b.bitAnd(cursor, try b.constU64(c.mask));
+    if (c.direct) {
+        try b.branch(try b.cmp(.cmp_ne, at, end), body, done);
+    } else try b.branch(try b.cmp(.cmp_eq, end, at), done, body);
+    b.switchToBlock(body);
+    const byte = try b.load8(if (c.direct) at else try b.gep(base, at, 1), 0);
+    try b.branch(try b.cmp(.cmp_eq, byte, try b.constU64(42)), done, next);
+    b.switchToBlock(next);
+    try b.writeVar(0, next, try b.add(cursor, try b.constU64(c.step)));
+    try b.writeVar(1, next, try b.add(count, try b.constU64(3)));
+    if (c.second_bound) try b.branch(try b.cmp(.cmp_ult, count, try b.constU64(60)), head, done) else try b.jump(head);
+    b.switchToBlock(done);
+    try b.ret(try b.add(cursor, count));
+    return b.finish();
+}
+
+test "a masked byte cursor searches only up to its bound and advances both counters" {
+    const a = std.testing.allocator;
+    for ([_]u64{ 1, std.math.maxInt(u64) }) |step| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const before = try m.addFunction(a, try byteCursor(a, .{ .step = step }));
+        const after = try m.addFunction(a, try byteCursor(a, .{ .step = step }));
+        try std.testing.expect(try loop_lanes.run(a, &m.functions.items[after], a));
+        try ssa.validateModule(a, &m);
+        var run: ssa.Interp = .init(a, &m, .{});
+        run.place = 4032;
+        const memory = try run.allocate(256, 1);
+        for (0..256) |i| try run.store(.{ .slot = memory }, @intCast(i), 1, .{ .word = 0 });
+        // With 300 the bound is unreachable. Only the planted byte may stop the loop.
+        for ([_]u64{ 0, 15, 16, 63, 64, 65, 127, 254, 255, 300 }) |end| {
+            for ([_]u64{ 0, 1, 17, 63, 64, 255 }) |from| {
+                for ([_]u32{ 0, 16, 63, 64, 125, 255 }) |hit| {
+                    try run.store(.{ .slot = memory }, hit, 1, .{ .word = 42 });
+                    const args = [_]ssa.Interp.Value{ .{ .slot = memory }, .{ .word = 0x8000 + from }, .{ .word = end } };
+                    run.fuel = 100_000;
+                    const want = try run.call(before, &args);
+                    run.fuel = 100_000;
+                    try std.testing.expectEqual(want.word, (try run.call(after, &args)).word);
+                    try run.store(.{ .slot = memory }, hit, 1, .{ .word = 0 });
+                }
+            }
+        }
+    }
+}
+
+test "a masked byte cursor needs consecutive steps and a single counter bound" {
+    const a = std.testing.allocator;
+    for ([_]struct { Cursor, bool }{
+        .{ .{ .direct = true, .mask = std.math.maxInt(u32) }, true },
+        .{ .{ .mask = 0xef }, false },
+        .{ .{ .step = 2 }, false },
+        .{ .{ .second_bound = true }, false },
+    }) |case| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const id = try m.addFunction(a, try byteCursor(a, case[0]));
+        const f = &m.functions.items[id];
+        _ = try loop_lanes.run(a, f, a);
+        try ssa.validateModule(a, &m);
+        try std.testing.expectEqual(case[1], std.mem.findScalar(Op, f.insts.items(.op), .peek128) != null);
+    }
+}
+
 test "carry a scaled counter through a loop with wrapping stores" {
     try scatter(false, 0);
     try scatter(true, std.math.maxInt(u64) - 1);
