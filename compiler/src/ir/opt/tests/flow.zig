@@ -83,14 +83,6 @@ test "flow canonicalizes Range::next loop and proves bounded accumulator overflo
     const ops = f.insts.items(.op);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .select) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .trap) == null);
-    // Counted loop must now be recognized by SCEV (either stride 1 or unrolled by autovec)!
-    var found_loop = false;
-    for (1..f.blocks.items.len) |h| {
-        if (@import("../scev.zig").analyze(&f, @intCast(h))) |l| {
-            if (l.stride > 0 and l.trips(&f) != null) found_loop = true;
-        }
-    }
-    try t.expect(found_loop);
 }
 
 fn guard(m: *const ssa.Module, args: [5]u64) !u64 {

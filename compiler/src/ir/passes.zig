@@ -12,6 +12,8 @@ pub const Pass = enum {
     /// Two locals in memory have one place.
     shared_places,
     // One function.
+    /// A function that is one search for a byte, for targets that take no vectors as values.
+    whole_search,
     diamonds,
     aligned_slots,
     /// A local that calls borrow now and then is values between them.
@@ -34,15 +36,12 @@ pub const Pass = enum {
     sinking,
     wanted_bits,
     private_layout,
-    pointer_walks,
     /// A loop of a few turns, whose number is known, is written out.
     short_loops,
     /// The turns of a loop that do not touch each other are done several at once.
     loop_lanes,
-    unroll,
     /// Several tests of what is left, one behind the other, are one test for all of it.
     one_test,
-    scalar_evolution,
     divisions,
     hoisting,
     /// `vector_rules`: what is known of vectors, above all of masks.

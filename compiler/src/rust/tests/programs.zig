@@ -494,17 +494,12 @@ fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
     var maps: usize = 0;
     var checked: usize = 0;
     for (view.functions.items, product.module.functions.items) |*f, *original| {
-        if (!@import("../../ir/opt.zig").testing.autovec.mayMapElements(original)) continue;
+        if (std.mem.findScalar(ssa.Op, original.insts.items(.op), .phi) == null) continue;
         try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         // Both source loops have a panic edge. Only the slice length proves the index valid.
         try std.testing.expect(std.mem.findScalar(ssa.Op, original.insts.items(.op), .call) != null);
         if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) checked += 1;
-        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
-            if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) {
-                maps += 1;
-                break;
-            }
-        }
+        maps += @intFromBool(std.mem.findScalar(ssa.Op, f.insts.items(.op), .store128) != null);
     }
     try std.testing.expectEqual(1, maps);
     try std.testing.expectEqual(1, checked);

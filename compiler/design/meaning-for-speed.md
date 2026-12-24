@@ -32,13 +32,12 @@ Call proofs belong to a batch. The next batch infers them again from the new bod
 | sroa, mem2reg | promote direct inputs | — | — | — | — |
 | pass, scalar, gvn | — | — | share | require safe return | fold null and mask |
 | licm | hoist loads | hoist loads | hoist calls | require safe return | — |
-| autovec | prove independence | — | — | — | — |
-| fusion, reductions | copy inputs | copy inputs | — | — | copy inputs |
+| loop_form, loop_lanes | prove independence | — | — | — | — |
 | dce_layout | — | — | delete | require safe return | — |
 | specialize | drop on constant | drop on constant | rederive | rederive | drop on constant |
 | validate, poly_dedup, cache, pack | check or key | check or key | batch key | batch key | check or key |
 | cfg, dom, call_graph, devirt, profile, prune, remap, rewrite | — | — | — | — | — |
-| bit_count, const_fold, fast_math, loop_tree, rules, scev, store_forward, terminal_slot | — | — | — | — | — |
+| bit_count, const_fold, fast_math, loop_tree, rules, store_forward, terminal_slot | — | — | — | — | — |
 | Native emission | vector accesses | preheader load | one call | fewer calls | constant |
 
 The borrow checker excludes competing accesses during a mutable loan. Lowering certifies

@@ -4,7 +4,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ssa/mod.zig");
 const Function = ssa.Function;
-const autovec = @import("autovec.zig");
 const rotate = @import("rotate.zig");
 const sets = @import("sets.zig");
 const pipeline = @import("pipeline.zig");
@@ -37,19 +36,27 @@ fn vectorsOf(f: *const Function) usize {
 /// Vectors for the loops that map one array to another, for builds that skip the other passes. Columns may belong
 /// to someone else, and only a function that got a map is replaced.
 pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module, vectors: bool) !void {
+    if (!vectors) return;
     var arena = std.heap.ArenaAllocator.init(temp);
     defer arena.deinit();
     for (module.functions.items) |*f| {
-        const counted = f.blocks.items.len == 4 and f.phi_incomings.items.len == 2 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .store8) != null;
-        if (!counted and !autovec.mayMapElements(f)) continue;
+        if (!mayMap(f)) continue;
         defer _ = arena.reset(.retain_capacity);
         const scratch = arena.allocator();
         var candidate = try f.clone(scratch);
-        _ = try pipeline.optimizeFuncFor(scratch, &candidate, vectors);
-        // With the checks of the index gone, the optimizer has already made the map, and none is left to find.
-        const mapped = vectorsOf(&candidate) > vectorsOf(f);
-        if (!try autovec.elementMap(scratch, &candidate) and !mapped) continue;
+        _ = try pipeline.optimizeFuncFor(scratch, &candidate, true);
+        if (vectorsOf(&candidate) <= vectorsOf(f)) continue;
         _ = try pipeline.optimizeFuncDev(scratch, &candidate);
         f.* = try candidate.clone(a);
     }
+}
+
+/// A small function that writes in a loop, as these builds should not pay for more.
+fn mayMap(f: *const Function) bool {
+    const edges = f.phi_incomings.items.len;
+    if (f.blocks.items.len < 4 or edges < 2 or edges > 14 or f.insts.len > 24 * edges + 48) return false;
+    const ops = f.insts.items(.op);
+    if (std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null) return false;
+    for (ops) |op| if (op.isStore()) return true;
+    return false;
 }

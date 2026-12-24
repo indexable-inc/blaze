@@ -245,7 +245,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             },
             else => {},
         };
-        if (!changes[i] and @import("loop_lanes.zig").candidate(f)) {
+        if (opts.vectors and !changes[i] and @import("loop_lanes.zig").candidate(f)) {
             changes[i] = true;
             settled[i] = true;
             again = true;

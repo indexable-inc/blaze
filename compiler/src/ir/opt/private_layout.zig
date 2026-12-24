@@ -176,8 +176,11 @@ const Storage = struct {
         const preds = f.predsOf(header);
         if (preds.len != 2) return false;
         for (preds) |latch| {
-            const step = @import("scev.zig").recurrence(f, index, header, latch) orelse continue;
-            if (step.stride == 1) return true;
+            for (f.phiArgsOf(index)) |arg| {
+                if (arg.block != latch) continue;
+                const next = f.insts.get(arg.value);
+                if (next.op == .add and next.lhs == index and f.insts.items(.op)[next.rhs] == .const_u64 and f.constValueAt(next.rhs) == 1) return true;
+            }
         }
         return false;
     }

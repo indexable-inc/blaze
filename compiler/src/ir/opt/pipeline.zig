@@ -88,7 +88,6 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (!to.settled) {
         try passes.straighten();
         _ = try passes.short();
-        try passes.walks();
         try passes.narrow(6);
         if (try passes.short()) try passes.narrow(5);
         if (try passes.select()) try passes.narrow(5);
@@ -222,6 +221,9 @@ const Passes = struct {
 
     /// Values, blocks and stack slots for the first time.
     fn straighten(p: *Passes) !void {
+        p.begin();
+        const searched = !p.vectors and runs(.whole_search) and @import("whole_search.zig").run(p.func);
+        try p.done("whole_search", searched);
         if (p.func.insts.len > 32768) {
             p.stats.merge(try optimizePass(.dev, p.allocator, p.func, p.scratch.allocator(), p.callees, false, p.trace));
             p.scratch.reset();
@@ -268,14 +270,6 @@ const Passes = struct {
         try p.scalar();
         if (try p.blocks()) try p.scalar();
         return true;
-    }
-
-    /// Before anything is asked of a loop.
-    fn walks(p: *Passes) !void {
-        p.begin();
-        const changed = runs(.pointer_walks) and try @import("pointer_walks.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("pointer_walks", changed);
-        if (changed) try p.scalar();
     }
 
     /// What holds at each place decides comparisons and branches, which makes more hold.
@@ -332,19 +326,12 @@ const Passes = struct {
         p.begin();
         const laid = runs(.private_layout) and try @import("private_layout.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("private_layout", laid);
-        if (!last) return laid;
+        if (!last or !p.vectors) return laid;
         p.begin();
-        const wide = p.vectors and try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
+        const wide = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("loop_lanes", wide);
         if (wide) try p.scalar();
-        if (p.func.blocks.items.len < 4) return laid or wide;
-        p.begin();
-        const unrolled = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator());
-        try p.done("autovec", unrolled);
-        p.begin();
-        const evolved = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("scev", evolved);
-        return laid or wide or unrolled or evolved;
+        return laid or wide;
     }
 
     fn divisions(p: *Passes) !bool {

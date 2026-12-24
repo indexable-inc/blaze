@@ -62,9 +62,9 @@ use maps (store_value, k, write_tex_pair, sum_tex_pair_to_u32, pass1_scale,
 pass2_square_add, pass3_wave_bias, silicon_saxpy). Exclude synthetic compiler
 IR fixtures and rejected programs.
 
-[Native CPU](/compiler/src/ir/opt/autovec.zig) covers element maps, byte
-search (minimum matching index with a sentinel), integer sum/min/max and
-ordered recurrences. An arbitrary recurrence stays serial. The
+[Native CPU](/compiler/src/ir/opt/loop_lanes.zig) covers element maps and
+integer sums, and [searches](/compiler/src/ir/opt/loop_search.zig) for the
+first byte that ends a loop. An arbitrary recurrence stays serial. The
 [LIR vectorizer](/packages/lir/src/simplify/vectorize.bl) also describes
 bitwise folds, floating sums and dots, including ordered lane extraction.
 

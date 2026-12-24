@@ -148,6 +148,21 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
     return true;
 }
 
+/// Three turns with two arrays, which are one if they `meet`. `data` is what they hold before and after.
+fn run3(a: std.mem.Allocator, f: *const ssa.Function, meet: bool, data: *[64]u64) !u64 {
+    var module: ssa.Module = .{};
+    defer module.deinit(a);
+    _ = try module.addFunction(a, try f.clone(a));
+    var i = ssa.Interp.init(a, &module, .{});
+    const object = try i.allocate(@sizeOf(@TypeOf(data.*)), 8);
+    for (data, 0..) |word, k| try i.store(.{ .slot = object }, @intCast(8 * k), 8, .{ .word = word });
+    var other = object;
+    if (!meet) other.off += 64;
+    const got = try i.call(0, &.{ .{ .slot = object }, .{ .slot = other }, .{ .word = 3 } });
+    for (data, 0..) |*word, k| word.* = try (try i.load(.{ .slot = object }, @intCast(8 * k), 8)).bits();
+    return got.bits();
+}
+
 test "LICM keeps the entry memory version only across disjoint writes" {
     const a = std.testing.allocator;
     const Case = enum { exclusive_load, exclusive_store, independent_field, overlap, unknown, same_param, indirect, prior_store, fence, call, budget, frozen, short };
@@ -195,9 +210,8 @@ test "LICM keeps the entry memory version only across disjoint writes" {
         }
         const moves = case == .exclusive_load or case == .exclusive_store or case == .independent_field or case == .indirect or case == .frozen;
         var data: [64]u64 = @splat(9);
-        const execute = @import("autovec.zig").executeLoop;
         const compare = moves or case == .unknown;
-        const expected = if (compare) try execute(&f, 3, if (case == .unknown) 0 else 8, &data) else 0;
+        const expected = if (compare) try run3(a, &f, case == .unknown, &data) else 0;
         _ = try runLicm(a, &f);
         try ssa.validateFunc(a, &f, null);
         const target = f.blocks.items[if (moves) entry else header];
@@ -206,7 +220,7 @@ test "LICM keeps the entry memory version only across disjoint writes" {
         try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .add) != null);
         if (compare) {
             var actual: [64]u64 = @splat(9);
-            try std.testing.expectEqual(expected, try execute(&f, 3, if (case == .unknown) 0 else 8, &actual));
+            try std.testing.expectEqual(expected, try run3(a, &f, case == .unknown, &actual));
             try std.testing.expectEqualSlices(u64, &data, &actual);
         }
     }
