@@ -511,7 +511,7 @@ test "the ends of a loop are as far apart as the numbers in their sums, however 
         try b.ret(ssa.NONE);
         var f = try b.finish();
         defer f.deinit(a);
-        try t.expectEqual(!far, try run(a, &f, a));
+        try t.expectEqual(!far, try run(a, &f, null, a));
         try ssa.validateFunc(a, &f, null);
         _ = try @import("cfg.zig").simplify(a, &f, a, null);
         try t.expectEqual(@as(usize, if (far) 1 else 3), std.mem.countScalar(ssa.Op, f.insts.items(.op), .store8));

@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e03bb983c347c4ab0134a21d7d1149c52569a75
+index 0000000000000000000000000000000000000000..fb549653d5dc78b58256c95bbe9766ab18dda390
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+004660e4386af0243340e8bece65e7ac44b1be727abfd3d2b25dcbc9c9bcf6f3
++263332dc4835e4da8263ff467b746a784ce8266eafcca6b5581fe3a506cf1b4d
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -3515,10 +3515,10 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/core/src/str/validations.rs b/core/src/str/validations.rs
-index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..6db99cda250ef5367500f4214847eeab1f659208 100644
+index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..acb242c4ebbaff3ce85e4beb43026bfa29691542 100644
 --- a/core/src/str/validations.rs
 +++ b/core/src/str/validations.rs
-@@ -119,28 +119,103 @@ const fn contains_nonascii(x: usize) -> bool {
+@@ -119,28 +119,104 @@ const fn contains_nonascii(x: usize) -> bool {
      (x & NONASCII_MASK) != 0
  }
  
@@ -3595,7 +3595,8 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..6db99cda250ef5367500f4214847eeab
 +    // The last character may go on behind the last block that was looked at.
 +    let tail = v[..at].iter().rev().take(3).take_while(|&&b| (b as i8) < -64).count();
 +    match v[..at - tail].last() {
-+        Some(&lead) if utf8_char_width(lead) > tail + 1 => at - tail - 1,
++        // Its width is 0 if no character starts so, and what follows was not looked at.
++        Some(&lead) if lead >= 0xC0 && utf8_char_width(lead) != tail + 1 => at - tail - 1,
 +        _ => at,
 +    }
 +}
@@ -3635,7 +3636,7 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..6db99cda250ef5367500f4214847eeab
  
      while index < len {
          let old_offset = index;
-@@ -216,32 +291,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+@@ -216,32 +292,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
              }
              index += 1;
          } else {
