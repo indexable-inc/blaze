@@ -36,6 +36,7 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "generated.zig", "backend_tests" },
     .{ "host_tool_main.zig", "main" },
     .{ "ir_tests.zig", "ir" },
+    .{ "lab_main.zig", "main" },
     .{ "ladder_main.zig", "main" },
     .{ "live_host_test.zig", "main" },
     .{ "macro_host_main.zig", "main" },
