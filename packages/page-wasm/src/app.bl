@@ -299,7 +299,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
                     s.mobile.say(mut *out, s.crew, s.query)
                 })
             },
-            870..=880 | 882 => page_city::shader(mut *out,id),
+            870..=880 | 882..=883 => page_city::shader(mut *out,id),
             881 => s.town.overlay(mut *out,s.city,t,w),
             4 => s.city.map(mut *out, t).and_then(|_| {
                 let count = s.city.trip();
