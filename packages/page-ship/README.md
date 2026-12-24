@@ -19,17 +19,27 @@ paused, wind at 18 m/s, crew at 24 and physics enabled. Use the original
   Waiting on the GPU makes each height query refer to the same simulation
   step across captures. For every sample set `Crew.big` to 1.32 and run
   `Crew.step(dt, news(dt))` with zero step for the first sample.
-* Save lift, pitch, roll, ox, oy and speed for samples 0 through 2700
-  inclusive as `motion.bin`. Two seconds of overlap smooth the join.
+* Record lift, pitch, roll, ox, oy and speed at the first sample for `start`.
+  For `velocity`, subtract its first three values from the corresponding
+  values at the next sample, then multiply each difference by 30. The
+  ocean solver takes over from these initial conditions.
 * Save the first `Crew.many * Crew.LIMB` floats of `Crew.buf` every third
   sample from 0 through 477. Prefix the concatenated buffers with their
   160 byte offsets and one end offset as little-endian unsigned 32-bit
   integers relative to the start of the poses. Save this as `crew.bin`.
 * At each saved pose, record how much each call to `body(q, dt)` adds to
   `many`. Write one unsigned byte per sailor in crew order to `sailors.bin`,
-  using zero for sailors below deck. The crew control can then show fewer
-  than the original 24 sailors without cutting through a person.
+  using zero for sailors below deck.
+* To place extra hands, start with all recorded crew positions. Choose the
+  deck node in `Crew.nodes` farthest from its nearest occupied position.
+  Add it to the occupied set and repeat until 20 stations are reserved.
+  The extra hands use the gestures of five sailors whose positions and
+  limb counts stay fixed. Stagger their phases and turn them about the
+  vertical through the new station.
 
-Run `blaze test packages/page-ship` to check draw ranges, the crew loop,
-sail states and continuity of the ship's motion. The crew clip replays the
-default voyage. Changes to wind or crew assignments need a live simulation.
+Run `blaze test packages/page-ship` to check draw ranges, stations, sail
+states and the crew loop. At the original strength of 24, some sailors
+are below deck. Increasing the crew brings more of them on deck until
+all 40 are visible. Sail limits and area weights come from `Vessel.sails`.
+Wind changes the sail plan and the crew's balance. The sailor gestures
+repeat every 16 seconds and do not simulate job selection or pathfinding.

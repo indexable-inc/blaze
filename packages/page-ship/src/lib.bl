@@ -3,20 +3,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[test]
-fn draws_the_full_frigate() {
-    assert_eq!(SOLID, 99006);
-    assert_eq!(COUNT - SOLID, 1438);
-    assert_eq!(hull().len(), COUNT as usize * 14 * 4);
-    assert_eq!(capsule().len(), 540 * 4 * 4);
-    assert_eq!(crew(0.0).len(), 386 * 16 * 4);
-    assert_ne!(crew(0.0), crew(1.0));
-    assert_eq!(sets(0.0).iter().sum::<f32>(), 11.0);
-    let start = motion(0.0);
-    assert!((start[0] + 1.8194375).abs() < 0.0001);
-    assert!(motion(1.0)[3] < start[3]);
-}
-
 /// The first vertices form triangles. The remainder form pairs of rigging endpoints.
 pub const SOLID: u32 = 99006;
 pub const COUNT: u32 = 100444;
@@ -31,9 +17,50 @@ pub fn capsule() -> &'static [u8] {
     include_bytes!("capsule.bin")
 }
 
-/// At eighteen metres per second all eleven sails are set.
-pub fn sets(_time: f32) -> [f32; 12] {
-    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0]
+/// Settled after seventy physics steps in the original sea. The live solver
+/// continues from this lift, pitch, roll, x, y and forward speed.
+pub fn start() -> [f32; 6] {
+    [-1.8194375, 0.020409206, -0.1672986, -36.03223, -20.70695, 6.9931507]
+}
+
+/// Rates of the first three components over the next thirtieth of a second.
+pub fn velocity() -> [f32; 3] {
+    [0.98731756, -0.017067231, 0.02901256]
+}
+
+// Foremast and mainmast each carry four courses. The mizzen has no lower course.
+// Each pair gives the wind limit in m/s and relative area when set.
+const CANVAS: [(f32, u32); 11] = [
+    (26.0, 4), (99.0, 3), (23.0, 2), (20.0, 1),
+    (26.0, 4), (99.0, 3), (23.0, 2), (20.0, 1),
+    (29.0, 3), (22.0, 2), (19.0, 1),
+];
+
+/// The settled rig for this wind. The shader reserves a twelfth slot.
+pub fn sails(_time: f32, wind: f32) -> [f32; 12] {
+    let mut set = [0.0; 12];
+    for i in 0..11 {
+        if wind <= CANVAS[i].0 { set[i] = 1.0; }
+    }
+    set
+}
+
+pub fn area(wind: f32) -> f32 {
+    let mut carrying = 0;
+    let mut total = 0;
+    for (limit, weight) in CANVAS {
+        total += weight;
+        if wind <= limit { carrying += weight; }
+    }
+    carrying as f32 / total as f32
+}
+
+const POSES: usize = 160;
+const WATCH: usize = 24;
+const STRIDE: usize = 64;
+
+fn pose(time: f32) -> usize {
+    (time * 10.0) as usize % POSES
 }
 
 fn word(bytes: &[u8], index: usize) -> u32 {
@@ -41,77 +68,150 @@ fn word(bytes: &[u8], index: usize) -> u32 {
     u32::from_le_bytes(words[index % words.len()])
 }
 
-const POSES: usize = 160;
-
-fn pose(time: f32) -> usize {
-    (time * 10.0) as usize % POSES
-}
-
-/// Each sailor contributes a different number of limbs and props to the draw.
-/// Sailors below deck have no visible parts.
-pub fn limbs(time: f32, sailors: u32) -> usize {
-    const CREW: usize = 24;
-    let parts: &[u8; POSES * CREW] = include_bytes!("sailors.bin");
-    let start = pose(time) * CREW;
-    let end = start + (sailors as usize).min(CREW);
-    parts[start..end].iter().map(|n| *n as usize).sum()
-}
-
-/// The number of visible limbs changes when a sailor climbs below deck.
 /// The clip starts with 161 byte offsets relative to the first of 160 poses.
-pub fn crew(time: f32) -> &'static [u8] {
+fn clip(i: usize) -> &'static [u8] {
     const FIRST: usize = (POSES + 1) * 4;
-    let clip: &'static [u8] = include_bytes!("crew.bin");
+    let bytes: &'static [u8] = include_bytes!("crew.bin");
+    let start = FIRST + word(bytes, i) as usize;
+    let end = FIRST + word(bytes, i + 1) as usize;
+    &bytes[start..end]
+}
+
+pub fn crew(time: f32) -> &'static [u8] {
+    clip(pose(time))
+}
+
+fn parts(i: usize, n: usize) -> &'static [u8] {
+    let counts: &[u8; POSES * WATCH] = include_bytes!("sailors.bin");
+    let start = i * WATCH;
+    &counts[start..start + n.min(WATCH)]
+}
+
+fn count(sizes: &[u8]) -> usize {
+    sizes.iter().map(|n| *n as usize).sum()
+}
+
+// The captain's coat and belt add two capsules before the legs.
+fn feet(actor: &[u8], captain: bool) -> [f32; 3] {
+    let heel = if captain { 11 } else { 9 };
+    let mut p = [0.0; 3];
+    for j in 0..3 {
+        let a = f32::from_bits(word(actor, heel * 16 + j));
+        let b = f32::from_bits(word(actor, (heel + 6) * 16 + j));
+        p[j] = (a + b) * 0.5;
+    }
+    p
+}
+
+/// The helmsman's boots, halfway between the left and right heels.
+pub fn position(time: f32) -> [f32; 3] {
     let i = pose(time);
-    let start = FIRST + word(clip, i) as usize;
-    let end = FIRST + word(clip, i + 1) as usize;
-    &clip[start..end]
+    let start = count(parts(i, 1)) * STRIDE;
+    feet(&clip(i)[start..], false)
 }
 
-fn frame(i: usize) -> [f32; 6] {
-    let track: &'static [u8] = include_bytes!("motion.bin");
-    let mut out = [0.0; 6];
-    for k in 0..6 {
-        out[k] = f32::from_bits(word(track, i * 6 + k));
-    }
-    out
+// Walkable deck nodes with the greatest clearance from the recorded crew.
+// Reserve the farthest node first and include it in the next clearance test.
+const DECK: [[f32; 3]; 20] = [
+    [3.5, 3.5, 2.18], [-10.5, 2.8, 4.34], [0.7, 2.1, 2.18], [7.7, 1.4, 2.18],
+    [-13.3, 2.8, 4.48], [4.9, 1.4, 2.18], [-1.4, 3.5, 2.18], [9.1, 0.7, 3.73],
+    [-7.0, 3.5, 2.18], [2.8, 1.4, 2.18], [-15.4, 2.8, 4.58], [-9.1, 1.4, 4.27],
+    [-11.9, 1.4, 4.41], [-1.4, 0.0, 2.18], [3.5, -3.5, 2.18], [0.7, 0.0, 2.18],
+    [-17.5, -2.8, 4.69], [1.4, 3.5, 2.18], [-0.7, 1.4, 2.18], [1.4, -3.5, 2.18],
+];
+
+// These five sailors stand at fixed stations throughout the clip. Their limb
+// counts stay constant because none of their tasks involve picking up tools.
+const GESTURES: [(usize, [f32; 3]); 5] = [
+    (2, [-1.25, -1.242, 18.83]), (3, [9.45, 1.15, 16.59]),
+    (4, [-11.75, 0.92, 14.35]), (6, [-9.8, -1.2, 4.305]), (7, [9.45, -1.15, 16.59]),
+];
+const BODY: usize = 19;
+
+fn watch(i: usize, sailors: u32) -> (usize, usize) {
+    let n = sailors.min(40) as usize;
+    let original = parts(i, n);
+    let mut reserve = n.saturating_sub(WATCH);
+    // Call the off-duty sailors up in proportion to the reinforcements.
+    let below = original.iter().filter(|v| **v == 0).count();
+    reserve += below * reserve / (40 - WATCH);
+    (count(original), reserve)
 }
 
-const PERIOD: usize = 88 * 30;
-const FADE: usize = 2 * 30;
-
-fn mix(start: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
-    let mut a = start;
-    for k in 0..6 {
-        a[k] += (b[k] - a[k]) * t;
-    }
-    a
+pub fn limbs(time: f32, sailors: u32) -> usize {
+    let (original, reserve) = watch(pose(time), sailors);
+    original + reserve * BODY
 }
 
-fn sample(i: usize, fraction: f32, cycles: usize) -> [f32; 6] {
-    let mut pose = mix(frame(i), frame(i + 1), fraction);
-    if cycles > 0 {
-        let start = frame(0);
-        let end = frame(PERIOD);
-        for k in 3..5 {
-            pose[k] += (end[k] - start[k]) * cycles as f32;
+// Apply the same rigid motion to both ends of each capsule. Its side vector
+// follows the rotation alone. The radii, material and colour remain untouched.
+fn place(mut bytes: [u8], base: [f32; 3], at: [f32; 3], turn: f32, heel: f32) {
+    let c = math::cosf(turn);
+    let s = math::sinf(turn);
+    let cr = math::cosf(heel);
+    let sr = math::sinf(heel);
+    for limb in bytes.chunks_exact_mut(STRIDE) {
+        for offset in [0, 16, 32] {
+            let mut v = [0.0; 3];
+            for j in 0..3 {
+                v[j] = f32::from_bits(word(limb, offset / 4 + j));
+                if offset != 32 { v[j] -= base[j]; }
+            }
+            let y = s * v[0] + c * v[1];
+            let mut p = [c * v[0] - s * v[1], cr * y - sr * v[2], sr * y + cr * v[2]];
+            for j in 0..3 {
+                if offset != 32 { p[j] += at[j]; }
+                let k = offset + 4 * j;
+                limb[k..k + 4].copy_from_slice(&p[j].to_le_bytes());
+            }
         }
     }
-    pose
 }
 
-/// Lift, pitch, roll, displacement east and north, and speed after the initial swell.
-/// The final two seconds overlap the first two. Keep the distance already sailed.
-pub fn motion(time: f32) -> [f32; 6] {
-    let t = time.max(0.0) * 30.0;
-    let i = t as usize;
-    let fraction = t - i as f32;
-    let k = i % PERIOD;
-    let cycles = i / PERIOD;
-    let pose = sample(k, fraction, cycles);
-    if cycles == 0 || k >= FADE { return pose; }
-    let tail = sample(PERIOD + k, fraction, cycles - 1);
-    mix(tail, pose, (k as f32 + fraction) / FADE as f32)
+/// Prepare one instanced draw in the browser's reusable buffer. Sailors lean
+/// against the change in heel relative to the 18 m/s reference voyage.
+pub fn animate(time: f32, sailors: u32, wind: f32, mut out: [u8; 65536]) -> usize {
+    let i = pose(time);
+    let (original, reserve) = watch(i, sailors);
+    let mut cursor = original * STRIDE;
+    out[..cursor].copy_from_slice(&clip(i)[..cursor]);
+    let heel = 0.0062 * (wind.clamp(2.5, 32.0) * area(wind) - 18.0);
+    if heel != 0.0 {
+        let mut start = 0;
+        for &n in parts(i, sailors as usize) {
+            if n == 0 { continue; }
+            let end = start + n as usize * STRIDE;
+            let actor = &mut out[start..end];
+            let pivot = feet(actor, start == 0);
+            place(mut *actor, pivot, pivot, 0.0, heel);
+            start = end;
+        }
+    }
+    for (j, &at) in DECK[..reserve].iter().enumerate() {
+        let (actor, base) = GESTURES[j % GESTURES.len()];
+        let sample = (i + 17 * j) % POSES;
+        let start = count(parts(sample, actor)) * STRIDE;
+        let bytes = BODY * STRIDE;
+        out[cursor..cursor + bytes].copy_from_slice(&clip(sample)[start..start + bytes]);
+        place(mut out[cursor..cursor + bytes], base, at, j as f32 * 2.4, heel);
+        cursor += bytes;
+    }
+    cursor / STRIDE
+}
+
+
+#[test]
+fn draws_the_full_frigate() {
+    assert_eq!(SOLID, 99006);
+    assert_eq!(COUNT - SOLID, 1438);
+    assert_eq!(hull().len(), COUNT as usize * 14 * 4);
+    assert_eq!(capsule().len(), 540 * 4 * 4);
+    assert_eq!(crew(0.0).len(), 386 * 16 * 4);
+    assert_ne!(crew(0.0), crew(1.0));
+    assert_eq!(sails(0.0, 18.0).iter().sum::<f32>(), 11.0);
+    let start = start();
+    assert!((start[0] + 1.8194375).abs() < 0.0001);
+    assert!(velocity()[0] > 0.9);
 }
 
 #[test]
@@ -125,18 +225,6 @@ fn pose_offsets_land_on_whole_limbs() {
 }
 
 #[test]
-fn keeps_sailing_through_the_join() {
-    for t in [88.0, 90.0, 176.0, 178.0] {
-        let before = motion(t - 0.001);
-        let after = motion(t + 0.001);
-        for k in 0..6 {
-            assert!((after[k] - before[k]).abs() < 0.03);
-        }
-        assert!(after[3] < before[3]);
-    }
-}
-
-#[test]
 fn crew_control_draws_whole_people() {
     assert_eq!(limbs(0.0, 0), 0);
     assert_eq!(limbs(0.0, 1), 21);
@@ -146,6 +234,44 @@ fn crew_control_draws_whole_people() {
     for i in 0..160 {
         let t = i as f32 / 10.0;
         assert_eq!(limbs(t, 24) * 64, crew(t).len());
-        assert_eq!(limbs(t, 40), limbs(t, 24));
+        assert!(limbs(t, 40) > limbs(t, 24));
+    }
+}
+
+#[test]
+fn a_full_watch_and_a_squall() {
+    let mut out = [0; 65536];
+    let full = animate(0.0, 40, 18.0, mut out);
+    assert!(full > 740 && full < 800);
+    assert_eq!(limbs(0.0, 40), full);
+    assert_eq!(&out[..crew(0.0).len()], crew(0.0));
+    assert_eq!(area(18.0), 1.0);
+    assert_eq!(area(32.0), 6.0 / 26.0);
+    assert_eq!(sails(0.0, 20.0)[10], 0.0);
+    assert_eq!(sails(0.0, 20.0)[3], 1.0);
+    assert_eq!(animate(0.0, 40, 32.0, mut out), full);
+    assert_ne!(&out[..crew(0.0).len()], crew(0.0));
+}
+
+#[test]
+fn every_station_holds_one_complete_sailor() {
+    let mut out = [0; 65536];
+    for i in 0..POSES {
+        let t = i as f32 / 10.0;
+        let original = parts(i, WATCH);
+        let visible = original.iter().filter(|n| **n != 0).count();
+        for (actor, _) in GESTURES {
+            assert_eq!(count(parts(i, actor + 1)) - count(parts(i, actor)), BODY);
+        }
+        let length = animate(t, 40, 18.0, mut out);
+        assert_eq!(length, limbs(t, 40));
+        assert_eq!(length, count(original) + (40 - visible) * BODY);
+        let extra = &out[crew(t).len()..length * STRIDE];
+        for (actor, station) in extra.chunks_exact(BODY * STRIDE).zip(DECK) {
+            let p = feet(actor, false);
+            for j in 0..3 {
+                assert!((p[j] - station[j]).abs() < 0.4);
+            }
+        }
     }
 }
