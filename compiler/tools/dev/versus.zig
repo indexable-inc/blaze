@@ -188,11 +188,10 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         if (bench.artifacts) |dir| try saveResult(d, dir, ordinal, result);
     }
     std.mem.sort(Result, results.items, {}, Result.worse);
-    try print(d, results.items, asked.runs, compiler[0..12]);
+    const score = standings(results.items);
+    try print(d, results.items, score, asked.runs, compiler[0..12]);
     if (asked.tsv) |name| try d.write(name, try numbers(d, results.items));
-    if (asked.runs < enough_runs) return .fail;
-    for (results.items) |result| if (result.row.same_work and !result.wins()) return .fail;
-    return .ok;
+    return if (score.allWon(asked.runs)) .ok else .fail;
 }
 
 /// The directory with x/ and src/, whose compiler and commit are the pinned ones.
@@ -286,6 +285,31 @@ const Bench = struct {
         try std.testing.expectEqual(null, fetched("generated"));
     }
 
+    /// Blood's tui-stack cycles the paths of its git tree to 100,000 records. Its shallow
+    /// release checkout uses the release commit for the corpus (the older tree is absent).
+    fn cyclePaths(a: std.mem.Allocator, paths: S, count: u64) !S {
+        if (paths.len == 0) return error.EmptyTree;
+        var bytes: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, paths, '\n');
+        for (0..count) |_| {
+            const line = lines.next() orelse first: {
+                lines.reset();
+                break :first lines.next().?;
+            };
+            try bytes.appendSlice(a, line);
+            try bytes.append(a, '\n');
+        }
+        return bytes.toOwnedSlice(a);
+    }
+
+    test "versus path corpus wraps to the first path and ends on a complete line" {
+        const a = std.testing.allocator;
+        const data = try cyclePaths(a, "a\nb c", 3);
+        defer a.free(data);
+        try std.testing.expectEqualStrings("a\nb c\na\n", data);
+        try std.testing.expectEqualStrings("", try cyclePaths(a, "a", 0));
+    }
+
     /// One directory for each scale, with the same names in it: both sides get the same arguments at every scale.
     fn input(b: *Bench, scale: u64, names: []const S) !S {
         const d = b.d;
@@ -296,6 +320,12 @@ const Bench = struct {
             if (fetched(name)) |one| {
                 try d.run(.{ .argv = &.{ "curl", "-fsSL", "-o", file, one.url } });
                 try checksum(d, file, one.sha256);
+            } else if (r.eql(name, "paths100k.txt")) {
+                const paths = try d.text(.{ .argv = &.{ "git", "-C", try d.path(&.{ b.blood, "src" }), "ls-tree", "-r", "--name-only", pin.commit } });
+                const corpus = try cyclePaths(d.a, paths, 100_000);
+                const out = try std.Io.Dir.cwd().createFile(d.io, file, .{});
+                defer out.close(d.io);
+                for (0..scale) |_| try out.writeStreamingAll(d.io, corpus);
             } else try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
         }
         return dir;
@@ -575,25 +605,50 @@ fn hundredths(log: S) !u64 {
     return whole * 100 + part;
 }
 
-fn print(d: *Dev, results: []const Result, runs: usize, compiler: S) !void {
-    var won: usize = 0;
-    var fewer: usize = 0;
-    var measured: usize = 0;
-    var missing: usize = 0;
-    var other: usize = 0;
-    for (results) |result| {
-        won += @intFromBool(result.wins());
-        if (result.ratio(.cycles)) |cycles| fewer += @intFromBool(result.row.same_work and cycles < 1);
-        other += @intFromBool(!result.row.same_work);
-        measured += @intFromBool(result.outcome == .sides);
-        missing += @intFromBool(result.outcome == .fault and result.outcome.fault == .missing);
+const Standings = struct {
+    total: usize,
+    measured: usize = 0,
+    missing: usize = 0,
+    comparable: usize = 0,
+    fewer_instructions: usize = 0,
+    equal_instructions: usize = 0,
+    fewer_cycles: usize = 0,
+    won: usize = 0,
+
+    fn allWon(s: Standings, runs: usize) bool {
+        return runs >= enough_runs and s.total != 0 and s.won == s.total;
     }
-    try d.say("{d} of {d} workloads are measured with equal output, {d} have no program of ours yet, {d} failed.\n", .{ measured, results.len, missing, results.len - measured - missing });
-    if (other != 0) try d.say("In {d} both do not do the same work. They count for nobody.\n", .{other});
-    try d.say("Blaze needs fewer cycles in {d} of them. ", .{fewer});
+};
+
+fn standings(results: []const Result) Standings {
+    var s: Standings = .{ .total = results.len };
+    for (results) |result| {
+        if (result.outcome == .fault) {
+            s.missing += @intFromBool(result.outcome.fault == .missing);
+            continue;
+        }
+        s.measured += 1;
+        if (!result.row.same_work) continue;
+        s.comparable += 1;
+        const sides = result.outcome.sides;
+        const a = sides[0].once;
+        const b = sides[1].once;
+        s.fewer_instructions += @intFromBool(a.instructions < b.instructions);
+        s.equal_instructions += @intFromBool(a.instructions == b.instructions);
+        s.fewer_cycles += @intFromBool(a.cycles < b.cycles);
+        s.won += @intFromBool(result.wins());
+    }
+    return s;
+}
+
+fn print(d: *Dev, results: []const Result, s: Standings, runs: usize, compiler: S) !void {
+    try d.say("{d} of {d} workloads are measured with equal output, {d} have no program of ours yet, {d} failed.\n", .{ s.measured, s.total, s.missing, s.total - s.measured - s.missing });
+    if (s.measured != s.comparable) try d.say("{d} measured workloads do different work and are excluded.\n", .{s.measured - s.comparable});
+    try d.say("Across {d} comparable workloads Blaze uses fewer instructions in {d}, the same in {d} and more in {d}.\n", .{ s.comparable, s.fewer_instructions, s.equal_instructions, s.comparable - s.fewer_instructions - s.equal_instructions });
+    try d.say("Blaze needs fewer cycles in {d} of them. ", .{s.fewer_cycles});
     if (runs < enough_runs) {
         try d.say("Nothing counts as won: {d} is too few runs.\n", .{runs});
-    } else try d.say("It wins {d}, with less of cycles, instructions, memory and program size.\n", .{won});
+    } else try d.say("It wins {d}, with fewer cycles and instructions, lower peak memory and a smaller program.\n", .{s.won});
     try d.say("The median of {d} runs for each side, alternating. The compiler's SHA-256 starts with {s}. Ratios above 1 are losses.\n\n", .{ runs, compiler });
     try d.say("| suite | program | cycles, M: Blaze | rival | behind (cycles) | instructions | memory, MB | program, MB | start | wall | |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n", .{});
     for (results) |result| {
@@ -680,6 +735,30 @@ test "versus wins only with less of everything and never with a missing side" {
     try std.testing.expectEqual(.output, order[0].outcome.fault);
     try std.testing.expectEqual(1, order[1].ratio(.cycles).?);
     try std.testing.expectEqual(.missing, order[3].outcome.fault);
+}
+
+test "standings compare only the same work and require the whole selection to win" {
+    const row = table.rows[0];
+    const less: Result = .{ .row = row, .outcome = .{ .sides = .{ example(1, 99, 200), example(1, 100, 200) } } };
+    const more: Result = .{ .row = row, .outcome = .{ .sides = .{ less.outcome.sides[1], less.outcome.sides[0] } } };
+    var other = less;
+    other.row.same_work = false;
+    const tied: Result = .{ .row = row, .outcome = .{ .sides = @splat(less.outcome.sides[0]) } };
+    const absent: Result = .{ .row = row, .outcome = .{ .fault = .missing } };
+    const short: Result = .{ .row = row, .outcome = .{ .fault = .short } };
+    const score = standings(&.{ less, tied, more, other, absent, short });
+    try std.testing.expectEqual(4, score.measured);
+    try std.testing.expectEqual(1, score.missing);
+    try std.testing.expectEqual(3, score.comparable);
+    try std.testing.expectEqual(1, score.fewer_instructions);
+    try std.testing.expectEqual(1, score.equal_instructions);
+    try std.testing.expectEqual(1, score.fewer_cycles);
+    try std.testing.expectEqual(1, score.won);
+    try std.testing.expect(!score.allWon(enough_runs));
+    try std.testing.expect(!standings(&.{ less, other }).allWon(enough_runs));
+    try std.testing.expect(!standings(&.{}).allWon(enough_runs));
+    try std.testing.expect(!standings(&.{less}).allWon(enough_runs - 1));
+    try std.testing.expect(standings(&.{less}).allWon(enough_runs));
 }
 
 test "versus reads the counters and the time" {

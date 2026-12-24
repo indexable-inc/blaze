@@ -1,0 +1,285 @@
+//! Fuzzy search over UTF-8 lines.
+//!
+//! Split a query with [`tokens`], decode escaped spaces and parse each [`Term`] once.
+//! Reuse a [`Matcher`] across lines. [`rank`] sorts the hits without copying the input.
+//! Plain terms match a subsequence. Use `'literal` for a substring, `'word'` for a
+//! whole word, `^start` or `end$` to anchor it, and `!literal` to exclude a substring.
+//! Prefixing an exclusion with a quote, as in `!'abc`, excludes a subsequence.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests;
+
+/// Smart folds case unless a term contains an upper-case letter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub type Case {
+    Smart
+    | Sensitive
+    | Insensitive
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+type Kind {
+    Fuzzy
+    | Exact
+    | Word
+    | Prefix
+    | Suffix
+    | Whole
+}
+
+/// Split the query before decoding escaped spaces. Only a backslash followed by a
+/// literal space escapes a separator. Tabs and line breaks always start a new term.
+pub fn tokens(query: &str) -> impl Iterator<Item = &str> {
+    let mut query = query;
+    core::iter::from_fn(move || {
+        query = query.trim_ascii_start();
+        if query.is_empty() {
+            return None;
+        }
+        let mut slash = false;
+        let end = query.bytes().position(|byte| {
+            let split = byte.is_ascii_whitespace() && !(slash && byte == b' ');
+            slash = byte == b'\\';
+            split
+        }).unwrap_or(query.len());
+        let (word, rest) = query.split_at(end);
+        query = rest;
+        Some(word)
+    })
+}
+
+/// One condition in a query. A term borrows its text for the whole search.
+#[derive(Clone, Copy)]
+pub type Term<'a>(text: &'a str, kind: Kind, negative: bool, fold: bool)
+
+impl<'a> Term<'a> {
+    /// Parse one token after replacing each "\ " with a space. A lone marker contributes
+    /// no term. Exact mode interprets ordinary words as substrings instead of subsequences.
+    pub fn parse(token: &'a str, case: Case, exact: bool) -> Option<Term<'a>> {
+        let negative = token.starts_with('!');
+        let body = token.strip_prefix('!').unwrap_or(token);
+        let tail = body.len() > 1 && body.ends_with('$');
+        let body = if tail { &body[..body.len() - 1] } else { body };
+        let (kind, text) = if let Some(rest) = body.strip_prefix('\'') {
+            if rest.len() > 1 && rest.ends_with('\'') {
+                (Kind::Word, &rest[..rest.len() - 1])
+            } else {
+                (if negative || exact { Kind::Fuzzy } else { Kind::Exact }, rest)
+            }
+        } else if let Some(rest) = body.strip_prefix('^') {
+            (if tail { Kind::Whole } else { Kind::Prefix }, rest)
+        } else if tail {
+            (Kind::Suffix, body)
+        } else {
+            (if negative || exact { Kind::Exact } else { Kind::Fuzzy }, body)
+        };
+        if text.is_empty() {
+            return None;
+        }
+        let fold = match case {
+            .Smart => !text.chars().any(char::is_uppercase),
+            .Insensitive => true,
+            .Sensitive => false,
+        };
+        Some(Term { text, kind, negative, fold })
+    }
+
+    fn matches(self, a: char, b: char) -> bool {
+        if a.is_ascii() && b.is_ascii() {
+            return a == b || (self.fold && a.eq_ignore_ascii_case(&b));
+        }
+        a == b || (self.fold && folded(a) == folded(b))
+    }
+
+    // The first possible start. The rest of a line need not be decoded when
+    // searching for ASCII bytes in ASCII text.
+    fn start(self, line: &str) -> Option<usize> {
+        if self.text.is_ascii() && line.is_ascii() {
+            let mut rest = line.as_bytes();
+            let mut first = None;
+            for want in self.text.bytes() {
+                let other = if self.fold && want.is_ascii_alphabetic() { want ^ 32 } else { want };
+                let at = rest.iter().position(|&byte| byte == want || byte == other)?;
+                first.get_or_insert(line.len() - rest.len() + at);
+                rest = rest.get(at + 1..)?;
+            }
+            return first;
+        }
+        let mut forward = line.char_indices();
+        let mut first = None;
+        for want in self.text.chars() {
+            let (at, _) = forward.find(|&(_, ch)| self.matches(want, ch))?;
+            first.get_or_insert(at);
+        }
+        first
+    }
+
+    fn anchored(self, line: &str) -> Option<i64> {
+        if self.negative && self.kind == Kind::Exact && self.text.is_ascii() && line.is_ascii() {
+            let text = self.text.as_bytes();
+            let found = line.as_bytes().windows(text.len()).any(|part| part == text || (self.fold && part.eq_ignore_ascii_case(text)));
+            return found.then_some(0);
+        }
+        for (at, _) in line.char_indices() {
+            if at > 0 && matches!(self.kind, Kind::Prefix | Kind::Whole) {
+                break;
+            }
+            if self.kind == Kind::Word && line[..at].chars().next_back().is_some_and(char::is_alphanumeric) {
+                continue;
+            }
+            let mut hay = line[at..].chars();
+            let mut diff = 0;
+            let found = self.text.chars().all(|want| {
+                let Some(ch) = hay.next() else { return false };
+                diff += (ch != want) as i64;
+                self.matches(ch, want)
+            });
+            if !found || (matches!(self.kind, Kind::Whole | Kind::Suffix) && !hay.as_str().is_empty()) {
+                continue;
+            }
+            if self.kind == Kind::Word && hay.next().is_some_and(char::is_alphanumeric) {
+                continue;
+            }
+            return Some(32 + points(self.text.len()) + boundary(line, at) - diff);
+        }
+        None
+    }
+}
+
+// A simple fold matches one scalar to one scalar. Expansions do not match a sequence.
+// Upper then lower joins alternative lower-case forms such as final and medial sigma.
+fn folded(ch: char) -> char {
+    if ch.is_ascii() {
+        return ch.to_ascii_lowercase();
+    }
+    if ch == 'ı' {
+        return ch;
+    }
+    let mut upper = ch.to_uppercase();
+    let first = upper.next().unwrap_or(ch);
+    let base = if upper.next().is_none() { first } else { ch };
+    let mut lower = base.to_lowercase();
+    let result = lower.next().unwrap_or(ch);
+    if lower.next().is_none() { result } else { ch }
+}
+
+// A match earns 16 per query byte and 12 for every adjacent pair.
+fn points(width: usize) -> i64 {
+    28 * width as i64 - 12
+}
+
+fn boundary(line: &str, at: usize) -> i64 {
+    match line[..at].chars().next_back() {
+        None => 16,
+        Some('/' | '\\') => 10,
+        Some('_' | '-' | '.' | ':' | ' ' | '\t') => 8,
+        Some(prev) if prev.is_lowercase() && line[at..].chars().next().is_some_and(char::is_uppercase) => 9,
+        Some(_) => 0,
+    }
+}
+
+const WINDOW: usize = 4096;
+const IMPOSSIBLE: i64 = i64::MIN / 2;
+
+/// Reusable scoring scratch. No allocation or clearing per line.
+pub type Matcher(row: [i64; WINDOW])
+
+impl Matcher {
+    pub fn new() -> Matcher {
+        Matcher { row: [0; WINDOW] }
+    }
+
+    /// All conditions have to hold. An excluded term contributes no points.
+    /// Exact alignment covers up to 256 query scalars per term within a window
+    /// of 4096 scalars. Longer searches score two greedy alignments instead.
+    pub fn score(mut self, terms: &[Term<'_>], line: &str) -> Option<i64> {
+        let mut total = 0i64;
+        for term in terms {
+            let hit = if term.kind == Kind::Fuzzy { self.subsequence(term, line) } else { term.anchored(line) };
+            if term.negative {
+                if hit.is_some() {
+                    return None;
+                }
+            } else {
+                total = total.checked_add(hit?)?;
+            }
+        }
+        Some(total)
+    }
+
+    // Restrict the matrix to the first and last possible matches. For very long
+    // searches bound the work by scoring the earliest and latest feasible starts.
+    fn subsequence(mut self, term: &Term<'_>, line: &str) -> Option<i64> {
+        // No alignment can beat an exact prefix. Each gap costs at least three
+        // points and gives up twelve, more than any internal boundary bonus.
+        if line.starts_with(term.text) {
+            return Some(16 + points(term.text.len()));
+        }
+        let start = term.start(line)?;
+        if term.negative {
+            return Some(0);
+        }
+        let last = term.text.chars().next_back()?;
+        let (at, ch) = line.char_indices().rfind(|&(_, ch)| term.matches(last, ch))?;
+        let window = &line[start..at + ch.len_utf8()];
+        if window == term.text {
+            return Some(boundary(line, start) + points(window.len()));
+        }
+        if (window.len() > WINDOW && window.chars().count() > WINDOW)
+            || (term.text.len() > 256 && term.text.chars().count() > 256) {
+            let mut backward = line.char_indices().rev();
+            let mut latest = 0;
+            for want in term.text.chars().rev() {
+                latest = backward.find(|&(_, ch)| term.matches(want, ch))?.0;
+            }
+            return Some(greedy(term, line, start)?.max(greedy(term, line, latest)?));
+        }
+
+        // row[j] is the best score ending at scalar j. The previous cell gives
+        // adjacency. For a gap of g bytes the cost is g + 2, so keep the best
+        // earlier score plus its end offset to subtract the new offset just once.
+        let mut best = IMPOSSIBLE;
+        for (i, want) in term.text.chars().enumerate() {
+            let mut gap = IMPOSSIBLE;
+            let mut adjacent = IMPOSSIBLE;
+            best = IMPOSSIBLE;
+            for (cell, (at, ch)) in self.row.iter_mut().zip(window.char_indices()) {
+                let old = *cell;
+                let mut value = IMPOSSIBLE;
+                if term.matches(want, ch) {
+                    let bonus = boundary(line, start + at);
+                    let prefix = if i == 0 { bonus } else { (adjacent + 12).max(gap - at as i64 - 2 + bonus) };
+                    value = prefix + points(want.len_utf8()) - (ch != want) as i64;
+                    best = best.max(value);
+                }
+                *cell = value;
+                gap = gap.max(adjacent + at as i64);
+                adjacent = old;
+            }
+        }
+        Some(best)
+    }
+}
+
+fn greedy(term: &Term<'_>, line: &str, start: usize) -> Option<i64> {
+    let mut hay = line[start..].char_indices();
+    let mut end = 0;
+    let mut total = 0;
+    for want in term.text.chars() {
+        let (at, ch) = hay.find(|&(_, ch)| term.matches(want, ch))?;
+        total += points(want.len_utf8()) - (ch != want) as i64;
+        total += if at == 0 { boundary(line, start) } else if at == end { 12 } else { boundary(line, start + at) - (at - end) as i64 - 2 };
+        end = at + ch.len_utf8();
+    }
+    Some(total)
+}
+
+/// Higher scores first. Break ties by shorter byte length, then original order.
+#[derive(Clone, Copy, Debug)]
+pub type Hit<'a>(pub text: &'a str, pub index: usize, pub score: i64)
+
+pub fn rank(hits: &mut [Hit<'_>]) {
+    hits.sort_unstable_by_key(|h| (core::cmp::Reverse(h.score), h.text.len(), h.index));
+}
