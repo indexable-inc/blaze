@@ -45,6 +45,19 @@ test "rust.mono a failed associated constant names the dependency and cause" {
     try std.testing.expect(std.mem.endsWith(u8, reason, "while evaluating `SCHEMA`"));
 }
 
+test "rust.mono a constant can wait for 128 others, however many of them traits name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each list asks for the constant of the list it holds, by the trait's name.
+    const lists = "trait List { const LEN: usize; } struct End; struct Of<T>(T); impl List for End { const LEN: usize = 0; } impl<T: List> List for Of<T> { const LEN: usize = T::LEN + 1; }" ++
+        " type A<T> = Of<Of<Of<Of<T>>>>; type B<T> = A<A<A<A<T>>>>; type C<T> = B<B<B<B<T>>>>;";
+    try expectCodes(a, "", lists ++ " const N: [u8; 100] = [0; <B<B<B<B<B<B<A<End>>>>>>> as List>::LEN];", &.{});
+    const deep = try report(a, "", lists ++ " const N: usize = <C<C<End>> as List>::LEN;");
+    try std.testing.expectEqual(1, deep.faults.len);
+    try std.testing.expect(std.mem.startsWith(u8, deep.faults[0].reason, "ConstantDepth"));
+}
+
 test "rust.mono every constant and static has a value, used or not" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

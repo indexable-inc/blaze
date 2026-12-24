@@ -419,7 +419,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "forwarded", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -482,6 +482,8 @@ pub const Queue = struct {
     unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
+    /// How many of them wait only for the impl's constant that they stand for.
+    forwarded: u32 = 0,
     /// Of the question that `constant` answers now.
     bounds: ?T = null,
     /// The instances that constants call, and what the evaluator knows about them. The same few functions serve
@@ -831,7 +833,8 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
-        if (self.evaluating.count() >= 64) return error.ConstantDepth;
+        // A trait's constant and the impl's that it stands for are one level.
+        if (self.evaluating.count() - self.forwarded >= 128) return error.ConstantDepth;
         if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
         defer _ = self.evaluating.remove(key);
         const parent = self.q.parent(key.def);
@@ -850,13 +853,17 @@ pub const Queue = struct {
             };
             // The trait's own default stays under this key.
             if (item.def != key.def) {
-                try self.evaluate(item);
+                {
+                    self.forwarded += 1;
+                    defer self.forwarded -= 1;
+                    try self.evaluate(item);
+                }
                 const value = self.pool.items.get(item).?;
                 return self.pool.item(key, value.t, value.image);
             }
         }
         const generic = &(try self.graph(try .complete(self, key.def, key.args))).body;
-        const image = try self.run(generic, key.args, self.evaluating.count());
+        const image = try self.run(generic, key.args, self.evaluating.count() - self.forwarded);
         const t = try self.represent(generic.head.locals[0].ty, key.args);
         try self.pool.item(key, t, try self.valid(image, t, .constant));
     }
