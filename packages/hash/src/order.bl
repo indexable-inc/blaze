@@ -366,11 +366,10 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
 }
 
 impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
-    /// Where `key` is, and its hash: by the one seam every table hashes at ([`KeyHash`]), so a
-    /// `PlainKey` on `FixedState` is hashed by its bytes and a `DigestKey` on `DigestState` is
-    /// its word, as in [`HashMap`](crate::HashMap).
+    /// The index of `key` in insertion order. As in [`HashMap`](crate::HashMap),
+    /// [`KeyHash`] decides how to hash a borrowed key for this table.
     #[inline]
-    fn find<Q: Equivalent<K> + ?Sized>(&self, key: &Q) -> (u64, Option<usize>)
+    pub fn get_index_of<Q: Equivalent<K> + ?Sized>(&self, key: &Q) -> Option<usize>
     where
         S: KeyHash<Q>,
     {
@@ -380,7 +379,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         let slot = self.table.find(hash, |&at| {
             entries.get(u32_usize(at)).is_some_and(|entry| key.equivalent(&entry.key))
         });
-        (hash, slot.map(|slot| u32_usize(*self.table.get(slot))))
+        slot.map(|slot| u32_usize(*self.table.get(slot)))
     }
 
     /// `value` under `key`, at the end when the key is new; a key already held keeps its
@@ -408,20 +407,35 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         (at, &mut linked(self.entries.get_mut(at)).value)
     }
 
-    /// The hash of `key`, and its index or else the slot of the table that it takes, with room
-    /// for its entry: one probe, but for the growth of a full map.
+    /// The hash of `key`, and its index or else the slot it takes, with room for its entry.
     #[inline]
     fn place(&mut self, key: &K) -> (u64, Result<usize, At<SLOTS>>) {
-        if self.entries.len() == self.capacity() {
-            if let (hash, Some(at)) = self.find(key) {
-                return (hash, Ok(at));
+        let hash = self.hasher.hash_for::<K>(key);
+        if self.entries.len() < self.capacity() {
+            if let Some(at) = self.table.home_vacancy(hash) {
+                return (hash, Err(at));
             }
-            self.reserve(1);
         }
-        let OrderMap { entries, table, hasher } = self;
-        let hash = hasher.hash_for::<K>(key);
-        let placed = table.find_or_vacant(hash, |&at| entries.get(u32_usize(at)).is_some_and(|entry| *key == entry.key));
-        (hash, placed.map(|slot| u32_usize(*table.get(slot))))
+        (hash, self.probe(key, hash))
+    }
+
+    /// A tag match needs an equality check. A full group needs a longer search.
+    /// A full map can still replace a value without allocating.
+    #[inline(never)]
+    fn probe(&mut self, key: &K, hash: u64) -> Result<usize, At<SLOTS>> {
+        let entries = &self.entries;
+        let placed = self.table.find_or_room(hash, |&at| {
+            entries.get(u32_usize(at)).is_some_and(|entry| *key == entry.key)
+        });
+        match placed {
+            Ok(slot) => Ok(u32_usize(*self.table.get(slot))),
+            Err(Some(at)) if entries.len() < self.capacity() => Err(at),
+            Err(_) => {
+                // Growth changes the buckets but neither the hash nor the set of keys.
+                self.reserve(1);
+                Err(self.table.vacancy(hash))
+            }
+        }
     }
 
     /// A new entry at the end, named by the slot that [`Self::place`] found for it: its index.
@@ -440,7 +454,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        self.get_index(self.find(key).1?).map(|(_, value)| value)
+        self.get_index(self.get_index_of(key)?).map(|(_, value)| value)
     }
 
     #[inline]
@@ -448,7 +462,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        let at = self.find(key).1?;
+        let at = self.get_index_of(key)?;
         self.get_index_mut(at).map(|(_, value)| value)
     }
 
@@ -458,18 +472,9 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        let at = self.find(key).1?;
+        let at = self.get_index_of(key)?;
         let entry = self.entries.get(at)?;
         Some((at, &entry.key, &entry.value))
-    }
-
-    /// The index of `key` in insertion order.
-    #[inline]
-    pub fn get_index_of<Q: Equivalent<K> + ?Sized>(&self, key: &Q) -> Option<usize>
-    where
-        S: KeyHash<Q>,
-    {
-        self.find(key).1
     }
 
     #[inline]
@@ -477,7 +482,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        self.find(key).1.is_some()
+        self.get_index_of(key).is_some()
     }
 
     /// Removes `key` as [`OrderMap::swap_remove_index`] does: O(1), the last entry takes its
@@ -486,7 +491,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        let at = self.find(key).1?;
+        let at = self.get_index_of(key)?;
         self.swap_remove_index(at).map(|(_, value)| value)
     }
 
@@ -495,7 +500,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        let at = self.find(key).1?;
+        let at = self.get_index_of(key)?;
         self.shift_remove_index(at).map(|(_, value)| value)
     }
 

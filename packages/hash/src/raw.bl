@@ -451,9 +451,31 @@ impl<T, A: Allocator> RawTable<T, A> {
         if self.growth_left == 0 {
             self.reserve(1, hasher);
         }
-        debug_assert!(self.growth_left > 0);
-        let at = vacant(hash, self.groups, |group| self.word(group));
+        let at = self.vacancy(hash);
         self.insert_at(at, hash, value)
+    }
+
+    /// An empty slot in the home group ends the probe. If no tag matches
+    /// in that group, the key is absent without reading any stored keys.
+    #[inline]
+    pub(crate) fn home_vacancy(&self, hash: u64) -> Option<At<SLOTS>> {
+        if self.growth_left == 0 {
+            return None;
+        }
+        let group = home(hash, self.groups);
+        let ctrl = self.word(group);
+        if ctrl.matching(live_tag(hash)).any() {
+            return None;
+        }
+        let slot = ctrl.empty().first()?;
+        Some(At { group, slot, ctrl })
+    }
+
+    /// Where to insert a key already known to be absent, after making room.
+    #[inline]
+    pub(crate) fn vacancy(&self, hash: u64) -> At<SLOTS> {
+        debug_assert!(self.growth_left > 0);
+        vacant(hash, self.groups, |group| self.word(group))
     }
 
     /// The slot of the value that `eq` accepts for `asked`, with `asked` given back, or else of
@@ -517,8 +539,8 @@ impl<T, A: Allocator> RawTable<T, A> {
         self.find_or_vacant(hash, eq).map_err(Some)
     }
 
-    /// Puts `value` of `hash` in the empty slot `at`, which a [`RawTable::find_or_vacant`] of
-    /// `hash` returned with no change to the table since: its index.
+    /// Puts `value` of `hash` in the empty slot `at` returned by a probe of
+    /// `hash` with no change to the table since. Returns the slot's index.
     #[inline]
     pub(crate) fn insert_at(&mut self, at: At<SLOTS>, hash: u64, value: T) -> usize {
         // Publishing the cached word must preserve every other slot's current tag.
