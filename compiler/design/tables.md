@@ -95,16 +95,18 @@ be kept or collected.
 step place(local: Local, PartOf((above: Place)), mut place: Place) { place = above * local }
 ```
 
-### The schedule
+### The order
 
-A kind is a phase: `start`, `step`, `draw`, or one of a package. Inside a phase the signatures give the order:
+**The systems run one after another: in the order of the modules in `World(..)`, and of the text inside a module.** Nothing else decides what a
+world means, so a change to one signature never moves a system. Two run at once only where nobody can tell the difference, which their
+signatures show.
 
-1. Who changes a component runs before who only reads it.
-2. If that leaves two open, the order in `World(..)` decides, then the order in the text.
-3. `#[after(ocean::blow)]` where a program knows better. A circle, also one over many systems, is an error that shows it.
-
-Neighbours that do not clash run at once. `world.plan()` gives the order and the reason of each place as rows. `world.step()` is one turn,
-for a test.
+- `World(..)` takes a package or a part of one: `World(physics::move, game, physics::settle)` puts a game between two halves of another
+  package. So no system needs a word about its place. A part that is listed twice is an error.
+- Each kind has its own occasion and its own list: `start` once, `step` for each turn, `draw` for each picture, or one of a package.
+- `world.plan()` gives the order as rows, and what runs at once. Where a system reads what a later one writes, it says so:
+  `npc::row reads Velocity, which physics::move writes later: it sees the turn before`. It does not reorder.
+- `world.step()` is one turn, for a test.
 
 ## Relations
 
@@ -142,7 +144,7 @@ Both ends are kept in an index, so `Aboard(ship)` is as fast from the ship as fr
 | `With` | a scene, or one component. For relations `Likes(x) \| Loves(x)` |
 | `Singleton` | `using` |
 | `Sparse`, `DontFragment`, `CanToggle` | nothing to say, see [underneath](#underneath) |
-| `DependsOn` | the schedule |
+| `DependsOn` | the order in `World(..)` |
 
 What is left are conditions of a program: one ship at a berth, a captain from the crew. They are laws over an entity. `world.broken()` gives the
 entities for which one does not hold. It is asked after each step in a test, when a state is loaded, and where the program says so.
@@ -177,10 +179,12 @@ world.add(
 - In the place of an entity a text names a part, looked for from the inside out: `Friend("bo")`, `Friend("fury.bo")`. `add` finds the entity for each
   name and for `.Up`, and checks its type. In a scene, and only there, an `Entity` may be a name that is still to be found.
 - **`..base` stands last**, as in every [record](records.md#identity), and what is written wins: a component by its type, a part by its name.
+- **Beside `..base` a name means a part that the base has.** A new one is marked: `(new flag: Flag(), ..frigate())`. So `mast:` for `masts:`, and
+  `guns:` for `cannons:`, is an error that lists the parts and offers `new`. So is `new` for a part that is there.
 - `world.add` takes the same record for the world itself, so `Wind(18)` among its elements replaces the wind.
 - **A template is the difference of two scenes.** `world.change(ship, from: frigate(guns: 4), to: frigate(guns: 6))` writes what differs, adds
   what is new and takes out what is gone. All else stays, such as the place to which the ship has sailed. A part is known by its name, in a
-  list by its place. A system over `Changed` calls it, so the schedule says when.
+  list by its place. A system over `Changed` calls it, so its place in the order says when.
 
 | flecs script | here |
 |---|---|
@@ -212,7 +216,7 @@ The same two ships, in tokens as [counted elsewhere](syntax-without-habits.md#ho
 **The record is the one form.** It is shorter than the calls, it can be varied with `..`, its names give the slots and what `change` needs. It
 falls short of flecs script in three things: 25 tokens, loading a scene with loops while the
 program runs, and following by itself what it read. It falls short of the calls in one: a misspelled part is found by `add` and not by the checker,
-unless the scene is a constant. A new name can always be meant as a new part, so `..frigate()` with `mast:` for `masts:` adds one, as in flecs.
+unless the scene is a constant.
 
 Questions both ways, against the query language of flecs, which is text:
 
@@ -233,7 +237,6 @@ Questions both ways, against the query language of flecs, which is text:
 | a resource that nothing supplies | compiled, names the systems that use it |
 | `Aboard(bo)` where `bo` is a sailor | compiled: `Aboard` holds an `Entity<Ship>`. By name in a scene: in `add` |
 | the same component lent twice, one with `mut` | compiled |
-| a circle in the order | compiled |
 | a relation that leads back | `set` fails |
 | a question that no entity ever fits | `world.plan()` shows the count of answers |
 
@@ -346,21 +349,22 @@ So a user can write a table of another kind, or another format to save in, that 
 
 ## What it asks of the language
 
-The compiler learns no word of this page. Each point is a general form with other users, and has a recommendation. `Each` and `Table` need only the
+The compiler learns no word of this page. Each point is a general form with other users. All are decided. `Each` and `Table` need only the
 last one.
 
 1. **Patterns ask by type.** A trait `Has<T>` says that a value can be asked for its part `T`. Also for an error with its causes, a request with its
-   headers, a syntax node with its facts. With it `!P`, `R+(P)` and the same name twice. Yes.
+   headers, a syntax node with its facts. With it `!P`, `R+(P)` and the same name twice.
 2. **A library reads a pattern**, as it reads [the code of a closure](/compiler/src/rust/flow/quoted-code.md), so that `for P in world` and
-   `for P in ls("src")` choose a plan. A `for` over such a thing takes what fits. Over a list a pattern that can fail stays an error. Yes.
+   `for P in ls("src")` choose a plan. A `for` over such a thing takes what fits. Over a list a pattern that can fail stays an error.
 3. **A module is a value** whose types and functions can be listed and called, and **a function has a kind**: `test`, `step`, `draw`, `route`, declared by
-   a package. It replaces the runners of tests, entries and commands as well ([open there](without-macros.md)). Yes. Until then
+   a package. It replaces the runners of tests, entries and commands as well ([open there](without-macros.md)). Until then
    `#[step] fn haul(..)`.
-4. **`type Does(job: Entity): Many`** states a trait that needs nothing written. Also for `Copy`. Yes.
-5. **A record becomes a `Scene<Ship>`** where one is expected, through a trait of the library. Yes.
-6. **`Entity<(Ship, Hull)>` is accepted where `Entity<Ship>` is expected**: `spawn` knows all that it put in. Yes, by the rule for unions, read the other way.
+4. **`type Does(job: Entity): Many`** states a trait that needs nothing written. Also for `Copy`.
+5. **A record becomes a `Scene<Ship>`** where one is expected, through a trait of the library. `new` marks an element that the base lacks, in
+   any record: `(new z: 0, ..point)` is a wider one.
+6. **`Entity<(Ship, Hull)>` is accepted where `Entity<Ship>` is expected**: `spawn` knows all that it put in. It is the rule for unions, read the other way.
 7. **The fields of a mapped type as own fields**: `type Table<T, K>(..Each<T, Columns>, keys: K::Store)`. Without it two systems cannot borrow two
-   columns of one table. Yes.
+   columns of one table.
 
 ## What goes
 
