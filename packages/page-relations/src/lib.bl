@@ -147,13 +147,10 @@ impl Mobile {
         let Some(tag) = self.tags.get_mut(id) else { return; };
         let width = stage.font * (label.chars().count() as f64 * ADVANCE + 1.3);
         let dt = stage.dt;
+        let old = *tag;
         if self.held == id {
-            let a = self.px + self.dx;
-            let b = self.py + self.dy;
-            tag.vx = (a - tag.x) * 0.5 / dt.max(0.008);
-            tag.vy = (b - tag.y) * 0.5 / dt.max(0.008);
-            tag.x = a;
-            tag.y = b;
+            tag.x = self.px + self.dx;
+            tag.y = self.py + self.dy;
         } else if tag.width == 0.0 || dt == 0.0 {
             tag.x = x;
             tag.y = y;
@@ -167,10 +164,15 @@ impl Mobile {
         }
         tag.width = width;
         let edge = width * 0.5 + 9.0;
-        let a = tag.x.max(edge).min(stage.w - edge - 5.0);
-        let b = tag.y.max(9.0).min(stage.h - stage.font * 1.75 - 17.0);
+        let a = tag.x.min(stage.w - edge - 5.0).max(edge);
+        let b = tag.y.min(stage.h - stage.font * 1.75 - 17.0).max(9.0);
         if a != tag.x { tag.x = a; tag.vx *= -0.3; }
         if b != tag.y { tag.y = b; tag.vy *= -0.3; }
+        // Only motion inside the picture gives the tag momentum on release.
+        if self.held == id {
+            tag.vx = (tag.x - old.x) * 0.5 / dt.max(0.008);
+            tag.vy = (tag.y - old.y) * 0.5 / dt.max(0.008);
+        }
     }
 
     fn answer(self, out: &mut impl core::fmt::Write, size: u32, query: u32) -> core::fmt::Result {
@@ -257,36 +259,44 @@ impl Mobile {
         let down = font * 3.4;
         let step = (font * 2.4).min((tall - down - stagger - font * 3.0) / rows);
 
-        paper::begin(&mut *out, font)?;
         for (slot, tag) in self.tags[2..FIRST].iter_mut().enumerate() {
             if !crew.contains(&job(slot)) { tag.width = 0.0; }
         }
         for (k, &slot) in all.order[..columns].iter().enumerate() {
-            let task = job(slot);
-            let label = all.log.label(slot);
             let x = stage.w * ((k / tiers) as f64 + 0.5) / across as f64;
             let rise = (k % 2) as f64 * stagger;
             let y = top + (k % tiers) as f64 * tall + rise;
-            self.pull(stage, slot + 2, label, x + wind + (ship.x - home) * 0.55, y + (ship.y - 12.0) * 0.55, 60.0);
-            let tag = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
-            let hot = query > 0 && selected(task, crew, query);
-            let dim = query > 0 && !hot;
-            if slot != FREE { paper::thread(&mut *out, ship, tag, font, false, dim)?; }
-            let mut up = tag;
+            let (anchor, base) = if slot == FREE { (x, y) } else {
+                self.pull(stage, slot + 2, all.log.label(slot), x + wind + (ship.x - home) * 0.55, y + (ship.y - 12.0) * 0.55, 60.0);
+                let tag = self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
+                (tag.x, tag.y - rise + stagger)
+            };
             let mut row = 0.0;
             for (i, name) in NAMES.iter().take(all.n).enumerate() {
                 if all.slots.get(i) != Some(&slot) { continue; }
-                self.pull(stage, FIRST + i, *name, tag.x + wind * (0.6 + row * 0.5), tag.y - rise + stagger + down + row * step, 34.0);
-                let here = *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?;
-                if slot != FREE { paper::thread(&mut *out, up, here, font, hot, dim)?; }
+                self.pull(stage, FIRST + i, *name, anchor + wind * (0.6 + row * 0.5), base + down + row * step, 34.0);
                 row += 1.0;
-                up = here;
             }
         }
+        paper::begin(&mut *out, font)?;
         let near = self.tags.get(self.seen).copied().unwrap_or(ship);
         let a = if phone { near.x } else { near.x + near.width * 0.5 };
         let b = near.y + font * if phone { 1.75 } else { 0.875 };
         paper::line(&mut *out, a, b, px + pw * 0.5, py + 4.0, true, false)?;
+        let jobs = all.order[..columns].iter().copied().filter(|slot| *slot != FREE);
+        for slot in jobs.clone() {
+            let tag = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
+            paper::thread(&mut *out, ship, tag, font, false, query > 0 && !selected(job(slot), crew, query))?;
+        }
+        for slot in jobs.clone() {
+            let mut up = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
+            let hot = query > 0 && selected(job(slot), crew, query);
+            for (&task, &here) in all.slots[..all.n].iter().zip(&self.tags[FIRST..]) {
+                if task != slot { continue; }
+                paper::thread(&mut *out, up, here, font, hot, query > 0 && !hot)?;
+                up = here;
+            }
+        }
         paper::tag(&mut *out, ship, "ship", font, 0, false, false, self.seen == 1)?;
         for slot in 0..FREE {
             let tag = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
@@ -294,10 +304,13 @@ impl Mobile {
             let dim = query > 0 && !selected(job(slot), crew, query);
             paper::tag(&mut *out, tag, all.log.label(slot), font, 1, false, dim, false)?;
         }
-        for (i, (name, task)) in NAMES.iter().zip(crew).enumerate() {
-            let hot = query > 0 && selected(*task, crew, query);
+        // The held sailor passes in front of the other labels.
+        let held = self.held.checked_sub(FIRST).filter(|i| *i < all.n);
+        for i in (0..all.n).filter(|i| Some(*i) != held).chain(held) {
+            let name = *NAMES.get(i).ok_or(core::fmt::Error)?;
+            let hot = query > 0 && selected(*crew.get(i).ok_or(core::fmt::Error)?, crew, query);
             write!(out, r#"<g data-sailor="{i}"{}>"#, if hot { " data-match=\"1\"" } else { "" })?;
-            paper::tag(&mut *out, *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?, *name, font, 2, hot, query > 0 && !hot, self.seen == FIRST + i)?;
+            paper::tag(&mut *out, *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?, name, font, 2, hot, query > 0 && !hot, self.seen == FIRST + i)?;
             out.write_str("</g>")?;
         }
         out.write_str("</g>")?;
