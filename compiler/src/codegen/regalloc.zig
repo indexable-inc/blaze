@@ -165,6 +165,34 @@ pub fn For(comptime Config: type) type {
             spills_base: u32,
             frame_size: u32,
             lr_save_bytes: u32,
+
+            /// Closes the frame over the stack objects that `register` puts in a register, which nothing reads or
+            /// writes in memory. A function whose vectors all fit then needs no frame for them.
+            pub fn leaveOut(a: *@This(), func: *const Function, register: []const u5) CodegenError!void {
+                const ops = func.insts.items(.op);
+                var bytes: u32 = 0;
+                for (ops, a.locs, register, 0..) |op, *loc, r, i| if (op == .stack_alloc) {
+                    if (r != 0) {
+                        loc.* = .{};
+                        continue;
+                    }
+                    loc.* = try stackObject(&bytes, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]);
+                    loc.val += a.locals_base;
+                };
+                const spills = alignUp(a.locals_base + bytes, 8);
+                const less = a.spills_base - spills;
+                // Both ends of the spills are at 8 bytes, and the frame ends at 16.
+                var end = spills;
+                for (a.locs) |*loc| if (loc.tag == .spill) {
+                    loc.val -= less;
+                    end = @max(end, loc.val + 8);
+                };
+                a.spills_base = spills;
+                a.frame_size = alignUp(end, 16);
+                for (ops, func.insts.items(.aux), a.locs) |op, aux, *loc| {
+                    if (op == .argument_area and aux == @backingInt(ssa.Area.incoming)) loc.val = a.frame_size;
+                }
+            }
         };
         pub const Clobbers = struct {
             callee_clobbers: ?[]const u32 = null,
@@ -239,6 +267,7 @@ pub fn For(comptime Config: type) type {
 
         fn callMask(func: *const Function, pos: usize, argc: usize, callee_clobbers: ?[]const u32) u16 {
             if (func.insts.items(.op)[pos] == .thread_addr) return Config.THREAD_LOST orelse 0;
+            if (func.insts.items(.op)[pos] == .vector and Config.vectorKeepsWords(ssa.VectorOp.decode(func.insts.items(.aux)[pos]))) return 0;
             const masks = callee_clobbers orelse return 0xffff;
             const target = func.insts.items(.aux)[pos];
             // A mask says what survives a return, not what survives unwinding.
@@ -506,7 +535,12 @@ pub fn For(comptime Config: type) type {
             };
         }
 
-        fn coalesceSingleBlockBackedge(
+        /// The register of `phi` for the value `i` that a turn hands to it, although the interval of `phi` goes on: it
+        /// is read where the loop is left, and that code stands behind `i`.
+        ///
+        /// Two values of an SSA function are in each other's way only if one is alive where the other is made. So both
+        /// are asked, along the edges, and not by where the blocks stand.
+        fn coalesceBackedge(
             func: *const Function,
             locs: []const Loc,
             active_vreg: []const ValueId,
@@ -522,38 +556,70 @@ pub fn For(comptime Config: type) type {
             const r: u5 = @intCast(loc.val);
             if (active_vreg[r] != phi) return null;
             if (std.mem.findScalar(u5, eligible, r) == null and std.mem.findScalar(u5, callee_pool, r) == null) return null;
-            const header = func.insts.items(.aux)[phi];
-            // Find the single-block loop body B containing i that jumps directly back to header.
-            var body: u32 = NONE;
-            for (func.phiArgsOf(phi)) |inc| {
-                if (inc.value != i or inc.block == header) continue;
-                const blk = func.blocks.items[inc.block];
-                if (blk.inst_start <= i and i < blk.inst_end) {
-                    body = inc.block;
-                    break;
-                }
-            }
-            if (body == NONE) return null;
-            const preds = func.predsOf(body);
-            if (preds.len != 1 or preds[0] != header) return null;
-            const term = func.terminator(body);
-            if (term.op != .jump or term.aux != header) return null;
             if (instUsesValue(func, i, phi) and !canReuseDeadOperand(ops[i])) return null;
-            // Ensure phi is never read again in body after i, nor by any other header phi on body->header.
-            const b_end = func.blocks.items[body].inst_end;
-            var k: u32 = i + 1;
-            while (k < b_end) : (k += 1) {
-                if (instUsesValue(func, k, phi)) return null;
-            }
-            const hblk = func.blocks.items[header];
-            var q: u32 = hblk.inst_start + 1;
-            while (q < hblk.inst_end and ops[q] == .phi) : (q += 1) {
-                if (q == phi) continue;
-                for (func.phiArgsOf(q)) |inc| {
-                    if (inc.block == body and inc.value == phi) return null;
-                }
-            }
+            const header = func.insts.items(.aux)[phi];
+            const home = blockOf(func, i, phi) orelse return null;
+            if (aliveBehind(func, phi, home, i + 1, header)) return null;
+            var first = func.blocks.items[header].inst_start + 1;
+            while (ops[first] == .phi) first += 1;
+            if (aliveBehind(func, i, header, first, home)) return null;
             return r;
+        }
+
+        /// The block that makes `i`, most often the one that hands it to `phi`.
+        fn blockOf(func: *const Function, i: u32, phi: ValueId) ?u32 {
+            for (func.phiArgsOf(phi)) |inc| if (inc.value == i and holds(func.blocks.items[inc.block], i)) return inc.block;
+            for (func.blocks.items, 0..) |block, b| if (holds(block, i)) return @intCast(b);
+            return null;
+        }
+
+        fn holds(block: ssa.BlockInfo, i: u32) bool {
+            return block.inst_start <= i and i < block.inst_end;
+        }
+
+        /// Where control goes behind a block, null if this does not know.
+        fn targets(x: ssa.Inst) ?[2]u32 {
+            return switch (x.op) {
+                .jump => .{ x.aux, NONE },
+                .branch, .unwind => .{ x.rhs, x.aux },
+                .ret, .trap => .{ NONE, NONE },
+                else => null,
+            };
+        }
+
+        /// Whether something may read `v` after control was at instruction `at` of `from`. Block `makes` makes `v` anew,
+        /// so nobody reads the old one there. True also where that takes too long to say.
+        fn aliveBehind(func: *const Function, v: ValueId, from: u32, at: u32, makes: u32) bool {
+            const blocks = func.blocks.items;
+            var room: [24]u32 = undefined;
+            var count: usize = 0;
+            var next: usize = 0;
+            var block = from;
+            var start = at;
+            var left: u32 = 512;
+            while (true) {
+                const end = blocks[block].inst_end;
+                if (end - start > left) return true;
+                left -= end - start;
+                for (start..end) |k| {
+                    if (k == v) break;
+                    if (instUsesValue(func, @intCast(k), v)) return true;
+                } else for (targets(func.terminator(block)) orelse return true) |to| {
+                    if (to == NONE) continue;
+                    var k = blocks[to].inst_start + 1;
+                    while (func.insts.items(.op)[k] == .phi) : (k += 1) {
+                        for (func.phiArgsOf(k)) |inc| if (inc.block == block and inc.value == v) return true;
+                    }
+                    if (to == makes or std.mem.findScalar(u32, room[0..count], to) != null) continue;
+                    if (count == room.len) return true;
+                    room[count] = to;
+                    count += 1;
+                }
+                if (next == count) return false;
+                block = room[next];
+                start = blocks[block].inst_start;
+                next += 1;
+            }
         }
 
         pub fn referenceAllocate(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32) CodegenError!Allocation {
@@ -655,10 +721,13 @@ pub fn For(comptime Config: type) type {
                         if (hint.phi != NONE) {
                             const reuse_at: u32 = if (cur_start == i and iv_end[hint.phi] == i and canReuseDeadOperand(ops[i])) i + 1 else cur_start;
                             chosen = freePartner(locs[hint.phi], reuse_at, &reg_free_at, eligible, callee_pool);
-                            if (chosen == null and cur_start == i) {
-                                if (coalesceSingleBlockBackedge(func, locs, &active_vreg, eligible, callee_pool, i, hint.phi)) |r| {
+                            // One that a turn hands over by another way may be alive here.
+                            if (chosen == null and cur_start == i and locs[hint.phi].tag == .reg and pinned_coalesced >> @intCast(locs[hint.phi].val) & 1 == 0) {
+                                if (coalesceBackedge(func, locs, &active_vreg, eligible, callee_pool, i, hint.phi)) |r| {
                                     chosen = r;
                                     coalesced_backedge = true;
+                                    // What reads an operand late asks here whether its register still holds it.
+                                    iv_end[hint.phi] = i;
                                 }
                             }
                         }
