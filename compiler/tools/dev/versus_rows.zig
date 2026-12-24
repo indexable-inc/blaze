@@ -231,7 +231,7 @@ pub const rows = [_]Row{
     json("canada DOM and back", "dom-rt", "canada.json", 40),
     json("canada STRUCT", "struct", "canada.json", 60),
     json("canada STRUCT and back", "struct-rt", "canada.json", 40),
-    json("citm_catalog DOM", "dom", "citm_catalog.json", 60),
+    json("citm_catalog DOM", "dom", "citm_catalog.json", 100),
     json("citm_catalog DOM and back", "dom-rt", "citm_catalog.json", 80),
     json("citm_catalog STRUCT", "struct", "citm_catalog.json", 180),
     json("citm_catalog STRUCT and back", "struct-rt", "citm_catalog.json", 120),
