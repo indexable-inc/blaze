@@ -1,0 +1,286 @@
+//! Diffs of elements that can be hashed, such as lines.
+//!
+//! Equal elements get one number, so the search compares numbers. What the other side does not have at all is
+//! a change in every script. It is taken out before the search, which then sees only what can match: a file
+//! with many lines changed in place has nothing left to search.
+//!
+//! A range that is still hard is cut at the elements that both sides have once, in the longest order that
+//! both agree on. [`Algorithm::Patience`](crate::Algorithm::Patience) cuts there first.
+
+use core::alloc::Allocator;
+use core::hash::{BuildHasher, Hash};
+
+use blaze_hash::FixedState;
+use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, Vec, cap};
+
+use super::myers::{Anchors, Effort, Range, Steps, common_prefix_len, common_suffix_len, diff_myers, push_op, search};
+use super::{Algorithm, DiffError, Op};
+
+/// Up to so many elements of both sides together, numbers cost more than they save.
+const FEW: usize = 64;
+/// The least number of changes from each end that a range is searched for before it is cut.
+const LEAST_EFFORT: usize = 256;
+/// The number of an element that the old side does not have.
+const NONE: u32 = u32::MAX;
+
+/// Compute an edit script that transforms `old` into `new`.
+pub(crate) fn diff<T: Eq + Hash, A: Allocator + Copy>(
+    old: &[T],
+    new: &[T],
+    algorithm: Algorithm,
+    budget: usize,
+    alloc: A,
+) -> Result<Vec<Op, A>, DiffError> {
+    if algorithm == Algorithm::Myers && old.len().saturating_add(new.len()) <= FEW {
+        return diff_myers(old, new, budget, alloc);
+    }
+    let head = common_prefix_len(old, new);
+    let a = old.get(head..).unwrap_or(&[]);
+    let b = new.get(head..).unwrap_or(&[]);
+    let tail = common_suffix_len(a, b);
+    let a = a.get(..a.len() - tail).unwrap_or(&[]);
+    let b = b.get(..b.len() - tail).unwrap_or(&[]);
+
+    let mut script = Script { ops: Vec::new_in(alloc), old: 0, new: 0, run: 0 };
+    script.same(0, 0, head)?;
+    if !a.is_empty() && !b.is_empty() {
+        let numbers = Numbers::of(a, b, alloc)?;
+        let (left, right) = (numbers.old.ids.as_slice(), numbers.new.ids.as_slice());
+        let all = left.len().saturating_add(right.len());
+        let effort = Effort {
+            most: all.isqrt().max(LEAST_EFFORT),
+            anchors: match algorithm { Algorithm::Myers => Anchors::WhenHard, Algorithm::Patience => Anchors::First },
+        };
+        let whole = Range { old_start: 0, old_end: left.len(), new_start: 0, new_end: right.len() };
+        let mut once = Once::new(numbers.count, alloc)?;
+        search(
+            left, right, whole, effort, &mut Steps::of(budget), alloc,
+            |a, b, pairs| once.anchors(a, b, pairs),
+            |op| match op {
+                Op::Equal { old_start, new_start, len } => {
+                    let olds = numbers.old.at.as_slice().get(old_start..old_start + len).unwrap_or(&[]);
+                    let news = numbers.new.at.as_slice().get(new_start..new_start + len).unwrap_or(&[]);
+                    for (&x, &y) in olds.iter().zip(news) {
+                        script.same(head + x as usize, head + y as usize, 1)?;
+                    }
+                    Ok(())
+                },
+                // What lies between two elements that stay is changed, with what was taken out.
+                Op::Delete { .. } | Op::Insert { .. } => Ok(()),
+            },
+        )?;
+    }
+    script.same(old.len() - tail, new.len() - tail, tail)?;
+    script.finish()
+}
+
+/// The edits so far. The last run that stays is not among them yet, because it may grow.
+struct Script<A: Allocator> {
+    ops: Vec<Op, A>,
+    /// Up to where both sides are done, and how long the run is that ends there.
+    old: usize,
+    new: usize,
+    run: usize,
+}
+
+impl<A: Allocator> Script<A> {
+    /// These `len` elements stay, and what is before them and not done is changed.
+    fn same(&mut self, old: usize, new: usize, len: usize) -> Result<(), DiffError> {
+        if old != self.old || new != self.new {
+            self.end_run()?;
+            push_op(&mut self.ops, Op::Delete { old_start: self.old, len: old - self.old })?;
+            push_op(&mut self.ops, Op::Insert { new_start: self.new, len: new - self.new })?;
+        }
+        (self.old, self.new, self.run) = (old + len, new + len, self.run + len);
+        Ok(())
+    }
+
+    fn end_run(&mut self) -> Result<(), DiffError> {
+        let len = core::mem::take(&mut self.run);
+        push_op(&mut self.ops, Op::Equal { old_start: self.old - len, new_start: self.new - len, len })
+    }
+
+    fn finish(mut self) -> Result<Vec<Op, A>, DiffError> {
+        self.end_run()?;
+        Ok(self.ops)
+    }
+}
+
+/// The elements that the other side has too: their numbers, and where they are.
+struct Side<A: Allocator> {
+    ids: Vec<u32, A>,
+    at: Vec<u32, A>,
+}
+
+struct Numbers<A: Allocator> {
+    old: Side<A>,
+    new: Side<A>,
+    count: usize,
+}
+
+impl<A: Allocator + Copy> Numbers<A> {
+    fn of<T: Eq + Hash>(old: &[T], new: &[T], alloc: A) -> Result<Numbers<A>, DiffError> {
+        let too_many = |len: usize| DiffError::Alloc(AllocFailure::CapacityOverflow { what: "blaze_diff", len, additional: 0 });
+        if old.len().max(new.len()) >= NONE as usize {
+            return Err(too_many(old.len().max(new.len())));
+        }
+        let room = old.len().checked_mul(2).and_then(usize::checked_next_power_of_two).ok_or(too_many(old.len()))?;
+        let scratch = Erased::new(alloc);
+        let grant = scratch.handle();
+        // Each used slot has the upper half of the hash, then the number and one.
+        let mut slots = LinearGuard::new(
+            with alloc = grant { cap::Vec::try_from_elem(0u64, room) }.map_err(DiffError::Alloc)?,
+            move |v| v.drop_with(grant),
+        );
+        let mut firsts = room_for::<u32, A>(old.len(), alloc)?;
+        let mut old_ids = room_for::<u32, A>(old.len(), alloc)?;
+        for (at, item) in old.iter().enumerate() {
+            let next = firsts.len() as u32;
+            let id = match find(slots.as_slice(), item, old, firsts.as_slice()) {
+                (_, Some(id)) => id,
+                (slot, None) => {
+                    if let Some(free) = slots.get_mut(slot.at) {
+                        *free = slot.tag | u64::from(next + 1);
+                    }
+                    push(&mut firsts, at as u32)?;
+                    next
+                },
+            };
+            push(&mut old_ids, id)?;
+        }
+
+        let mut both = LinearGuard::new(
+            with alloc = grant { cap::Vec::try_from_elem(false, firsts.len()) }.map_err(DiffError::Alloc)?,
+            move |v| v.drop_with(grant),
+        );
+        let mut kept = Side { ids: room_for(new.len(), alloc)?, at: room_for(new.len(), alloc)? };
+        // Mostly the next element on one side is the next on the other, and then there is nothing to look up.
+        let mut next = 0;
+        for (at, item) in new.iter().enumerate() {
+            let id = if old.get(next) == Some(item) {
+                old_ids.as_slice().get(next).copied()
+            } else {
+                let id = find(slots.as_slice(), item, old, firsts.as_slice()).1;
+                if let Some(first) = id.and_then(|id| firsts.as_slice().get(id as usize)) {
+                    next = *first as usize;
+                }
+                id
+            };
+            next += 1;
+            if let Some(id) = id {
+                if let Some(seen) = both.get_mut(id as usize) {
+                    *seen = true;
+                }
+                push(&mut kept.ids, id)?;
+                push(&mut kept.at, at as u32)?;
+            }
+        }
+
+        let mut olds = Side { ids: room_for(old.len(), alloc)?, at: room_for(old.len(), alloc)? };
+        for (at, &id) in old_ids.as_slice().iter().enumerate() {
+            if both.get(id as usize) == Some(&true) {
+                push(&mut olds.ids, id)?;
+                push(&mut olds.at, at as u32)?;
+            }
+        }
+        Ok(Numbers { old: olds, new: kept, count: firsts.len() })
+    }
+}
+
+/// Where an element would be put, and what is kept of its hash.
+struct Slot {
+    at: usize,
+    tag: u64,
+}
+
+/// The number of `item`, and its slot. `firsts` says where in `old` the first element of a number is.
+fn find<T: Eq + Hash>(slots: &[u64], item: &T, old: &[T], firsts: &[u32]) -> (Slot, Option<u32>) {
+    let hash = FixedState.hash_one(item);
+    let (last, tag) = (slots.len() - 1, hash & !u64::from(NONE));
+    let mut at = hash as usize & last;
+    while let Some(&slot) = slots.get(at) && slot != 0 {
+        if slot & !u64::from(NONE) == tag {
+            let id = slot as u32 - 1;
+            if firsts.get(id as usize).and_then(|first| old.get(*first as usize)) == Some(item) {
+                return (Slot { at, tag }, Some(id));
+            }
+        }
+        at = (at + 1) & last;
+    }
+    (Slot { at, tag }, None)
+}
+
+/// For each number where it is in a slice, plus one. `NONE` if it is there more than once.
+struct Once<A: Allocator> {
+    old: Vec<u32, A>,
+    new: Vec<u32, A>,
+    alloc: A,
+}
+
+impl<A: Allocator + Copy> Once<A> {
+    fn new(count: usize, alloc: A) -> Result<Once<A>, DiffError> {
+        let mut once = Once { old: room_for(count, alloc)?, new: room_for(count, alloc)?, alloc };
+        for _ in 0..count {
+            push(&mut once.old, 0)?;
+            push(&mut once.new, 0)?;
+        }
+        Ok(once)
+    }
+
+    /// The numbers that are once in `a` and once in `b`, thinned to the longest run in the order of both.
+    fn anchors(&mut self, a: &[u32], b: &[u32], pairs: &mut Vec<(usize, usize), A>) -> Result<(), DiffError> {
+        for (places, side) in [(&mut self.old, a), (&mut self.new, b)] {
+            for (at, &id) in side.iter().enumerate() {
+                if let Some(place) = places.as_mut_slice().get_mut(id as usize) {
+                    *place = if *place == 0 { at as u32 + 1 } else { NONE };
+                }
+            }
+        }
+        let place = |places: &Vec<u32, A>, id: u32| places.as_slice().get(id as usize).copied().filter(|at| *at != 0 && *at != NONE);
+        let mut all = Vec::new_in(self.alloc);
+        for (x, &id) in a.iter().enumerate() {
+            if place(&self.old, id).is_some() && let Some(y) = place(&self.new, id) {
+                push(&mut all, (x, y as usize - 1))?;
+            }
+        }
+        for (places, side) in [(&mut self.old, a), (&mut self.new, b)] {
+            for &id in side {
+                if let Some(place) = places.as_mut_slice().get_mut(id as usize) {
+                    *place = 0;
+                }
+            }
+        }
+        longest_rising(all.as_slice(), pairs, self.alloc)
+    }
+}
+
+/// The longest part of `all`, which rises on the old side, that rises on the new side too.
+fn longest_rising<A: Allocator + Copy>(all: &[(usize, usize)], out: &mut Vec<(usize, usize), A>, alloc: A) -> Result<(), DiffError> {
+    const START: usize = usize::MAX;
+    // For each length the run that ends lowest, by its last pair. For each pair the one before it in its run.
+    let mut ends: Vec<usize, A> = Vec::new_in(alloc);
+    let mut before = room_for::<usize, A>(all.len(), alloc)?;
+    for (at, &(_, new)) in all.iter().enumerate() {
+        let length = ends.as_slice().partition_point(|end| all.get(*end).is_some_and(|pair| pair.1 < new));
+        push(&mut before, length.checked_sub(1).and_then(|last| ends.as_slice().get(last)).copied().unwrap_or(START))?;
+        match ends.as_mut_slice().get_mut(length) {
+            Some(end) => *end = at,
+            None => push(&mut ends, at)?,
+        }
+    }
+    let mut at = ends.as_slice().last().copied().unwrap_or(START);
+    while let Some(&pair) = all.get(at) {
+        push(out, pair)?;
+        at = before.as_slice().get(at).copied().unwrap_or(START);
+    }
+    out.as_mut_slice().reverse();
+    Ok(())
+}
+
+fn room_for<T, A: Allocator>(len: usize, alloc: A) -> Result<Vec<T, A>, DiffError> {
+    Vec::try_with_capacity_in(len, alloc).map_err(DiffError::Alloc)
+}
+
+fn push<T, A: Allocator>(to: &mut Vec<T, A>, item: T) -> Result<(), DiffError> {
+    to.try_push(item).map_err(|r| DiffError::Alloc(r.why))
+}
