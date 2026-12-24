@@ -104,18 +104,24 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     defer arena.deinit();
     const s = arena.allocator();
     // What the values are is asked last, as it costs the most.
-    const l = try Reader.look(s, f, &.{}) orelse return false;
-    const heads = try l.heads();
-    for (heads) |head| {
-        if (l.plain(head)) break;
-    } else return false;
-    const r = try l.know();
+    const r = try Reader.look(s, f, &.{}) orelse return false;
+    const heads = try r.heads();
+    var learned = false;
     var drafts: std.ArrayList(*Draft) = .empty;
-    var products: std.ArrayList(Product) = .empty;
+    var words: std.ArrayList(Word) = .empty;
     const Fields = @import("field_pairs.zig").Draft;
     var fields: std.ArrayList(Fields) = .empty;
     for (heads) |head| {
-        if (!r.plain(head)) continue;
+        if (!r.plain(head)) {
+            if (runs(.loop_lanes)) {
+                if (try Word.repeated(s, r, head)) |p| try words.append(s, p);
+            }
+            continue;
+        }
+        if (!learned) {
+            _ = try r.know();
+            learned = true;
+        }
         const form = try s.create(Form);
         form.* = try r.form(head);
         const d = draft(s, r, form) catch |err| switch (err) {
@@ -123,7 +129,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
                 if (runs(.loop_lanes)) {
                     if (try Fields.choose(s, f, form)) |pairs| {
                         try fields.append(s, pairs);
-                    } else if (Product.choose(f, form)) |p| try products.append(s, p);
+                    } else if (try Word.repeated(s, r, head) orelse Word.product(f, form)) |p| try words.append(s, p);
                 }
                 continue;
             },
@@ -134,28 +140,28 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     // Only now, as each draft was written about the function as it is.
     for (drafts.items) |d| try d.commit(a, f);
     if (drafts.items.len != 0) try @import("cfg.zig").rebuildPreds(a, f);
-    if (products.items.len != 0 or fields.items.len != 0) {
+    if (words.items.len != 0 or fields.items.len != 0) {
         var plan = Rewrite{ .a = s, .base = f.insts.len };
-        for (products.items) |p| try p.carry(a, f, &plan);
+        for (words.items) |p| try p.carry(a, f, &plan);
         for (fields.items) |p| try p.carry(a, f, &plan);
         _ = try plan.commit(a, f);
     }
-    return drafts.items.len != 0 or products.items.len != 0 or fields.items.len != 0;
+    return drafts.items.len != 0 or words.items.len != 0 or fields.items.len != 0;
 }
 
 const Rewrite = @import("rewrite.zig");
 
-/// A scalar loop can still avoid a multiplication. The form has proved that the word on turn k is
-/// first + k * step, modulo the word size. One more addition gives exactly the word on turn k + 1.
-const Product = struct {
+/// A scalar loop can carry one more word instead of recomputing it.
+const Word = struct {
     head: Block,
     entry: Block,
     latch: Block,
     value: Id,
     first: u64,
-    step: u64,
+    next: union(enum) { step: u64, computed: Id },
 
-    fn choose(f: *const F, form: *const Form) ?Product {
+    /// The form proved that the value on turn k is first + k * step, modulo the word size.
+    fn product(f: *const F, form: *const Form) ?Word {
         if (form.refused != null) return null;
         const head = form.head;
         const preds = f.predsOf(head);
@@ -173,12 +179,87 @@ const Product = struct {
             if (x.ty != .u64 or x.op != .sub or x.lhs <= info.inst_start or x.lhs >= v or f.insts.items(.op)[x.lhs] != .shl) continue;
             const sum = form.sums.get(v) orelse continue;
             if (sum.len != 0 or sum.turn.by != null or sum.turn.at == 0 or sum.turn.at > std.math.maxInt(u12)) continue;
-            return .{ .head = head, .entry = entry, .latch = latch, .value = v, .first = sum.at, .step = sum.turn.at };
+            return .{ .head = head, .entry = entry, .latch = latch, .value = v, .first = sum.at, .next = .{ .step = sum.turn.at } };
         }
         return null;
     }
 
-    fn carry(p: Product, a: A, f: *F, plan: *Rewrite) !void {
+    const Turn = struct {
+        initial: u64,
+        following: Id,
+        depth: u32 = 0,
+
+        fn get(f: *const F, known: std.AutoHashMapUnmanaged(Id, Turn), id: Id) ?Turn {
+            const x = f.insts.get(id);
+            if (x.op == .const_u64 and x.ty == .u64) return .{ .initial = x.constVal(), .following = id };
+            return known.get(id);
+        }
+    };
+
+    /// An expression of the values on the back edge equals the expression
+    /// of the header phis on the next turn. Both must run on every way back.
+    /// No memory read moves, even when another path makes a call.
+    fn repeated(s: A, reader: *const Reader, head: Block) !?Word {
+        const Key = struct { op: ssa.Op, l: Id, r: Id };
+        const f = reader.f;
+        const preds = f.predsOf(head);
+        if (preds.len != 2) return null;
+        const back = reader.tree.dominates(head, preds[0]);
+        if (back == reader.tree.dominates(head, preds[1])) return null;
+        const entry = preds[@intFromBool(back)];
+        const latch = preds[@intFromBool(!back)];
+        var codes: std.AutoHashMapUnmanaged(Key, Id) = .empty;
+        var known: std.AutoHashMapUnmanaged(Id, Turn) = .empty;
+        var i = f.blocks.items[head].inst_start + 1;
+        while (f.insts.items(.op)[i] == .phi) : (i += 1) {
+            const x = f.insts.get(i);
+            if (x.ty != .u64) continue;
+            const args = f.phiArgsOf(i);
+            const k = @intFromBool(args[0].block != entry);
+            const init = f.insts.get(args[k].value);
+            if (init.op != .const_u64) continue;
+            std.debug.assert(args[1 - k].block == latch);
+            try known.putNoClobber(s, i, .{ .initial = init.constVal(), .following = args[1 - k].value });
+        }
+        if (known.count() == 0) return null;
+        var best: ?Word = null;
+        // Pay for a carried word only for a chain of at least three operations.
+        var depth: u32 = 2;
+        var b = head;
+        while (b != NONE) : (b = if (b == head) reader.nodes[head].first else reader.nodes[b].next) {
+            if (b != head and reader.nodes[b].header) return null;
+            if (!reader.tree.dominates(b, latch)) continue;
+            const block = f.blocks.items[b];
+            const start = block.inst_start + 1;
+            i = start;
+            while (i < block.inst_end) : (i += 1) {
+                const x = f.insts.get(i);
+                if (x.ty != .u64) continue;
+                switch (x.op) {
+                    .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => try codes.put(s, .{ .op = x.op, .l = x.lhs, .r = x.rhs }, i),
+                    else => {},
+                }
+            }
+            i = start;
+            while (i < block.inst_end) : (i += 1) {
+                const x = f.insts.get(i);
+                if (x.ty != .u64 or x.op.operands() != .pair) continue;
+                const l = Turn.get(f, known, x.lhs) orelse continue;
+                const r = Turn.get(f, known, x.rhs) orelse continue;
+                const next = codes.get(.{ .op = x.op, .l = l.following, .r = r.following }) orelse continue;
+                if (next == i) continue;
+                const initial = ssa.meaning.binary(x.op, l.initial, r.initial).?;
+                const length = 1 + @max(l.depth, r.depth);
+                try known.putNoClobber(s, i, .{ .initial = initial, .following = next, .depth = length });
+                if (length <= depth) continue;
+                depth = length;
+                best = .{ .head = head, .entry = entry, .latch = latch, .value = i, .first = initial, .next = .{ .computed = next } };
+            }
+        }
+        return best;
+    }
+
+    fn carry(p: Word, a: A, f: *F, plan: *Rewrite) !void {
         const initial = try plan.emit(ssa.Inst.makeConst(.u64, p.first));
         try plan.stage(f.blocks.items[p.entry].inst_end - 1, .insert);
         const start: u32 = @intCast(f.phi_incomings.items.len);
@@ -186,9 +267,15 @@ const Product = struct {
         try plan.stage(f.blocks.items[p.head].inst_start + 1, .insert);
         try plan.replace(p.value, current);
         // Advance after this turn has used the word, so the next one can reuse its register.
-        const delta = try plan.emit(ssa.Inst.makeConst(.u64, p.step));
-        const next = try plan.emit(.{ .op = .add, .ty = .u64, .lhs = current, .rhs = delta });
-        try plan.stage(f.blocks.items[p.latch].inst_end - 1, .insert);
+        const next = switch (p.next) {
+            .computed => |id| id,
+            .step => |step| advance: {
+                const delta = try plan.emit(ssa.Inst.makeConst(.u64, step));
+                const next = try plan.emit(.{ .op = .add, .ty = .u64, .lhs = current, .rhs = delta });
+                try plan.stage(f.blocks.items[p.latch].inst_end - 1, .insert);
+                break :advance next;
+            },
+        };
         try f.phi_incomings.append(a, .{ .block = p.entry, .value = initial });
         try f.phi_incomings.append(a, .{ .block = p.latch, .value = next });
     }
