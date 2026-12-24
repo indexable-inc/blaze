@@ -361,12 +361,31 @@ test "random programs do in each turn what the form says" {
     }
 }
 
+// Each reader builds a private form. Share the program and its reference
+// outcomes, never the facts that plant deliberately spoils.
+const Witnesses = struct {
+    const lies = [_]Lie{ .step, .turns, .apart, .always, .part };
+
+    fn one(a: A, m: *ssa.Module, run: *const random.Run) !usize {
+        var compared: usize = 0;
+        inline for (lies) |lie| {
+            const T = follow(false, lie);
+            if (T.found == 0) compared = @max(compared, try T.one(a, m, run));
+        }
+        return compared;
+    }
+
+    fn complete() bool {
+        inline for (lies) |lie| if (follow(false, lie).found == 0) return false;
+        return true;
+    }
+};
+
 test "a form that is wrong by one is found out" {
-    const a = std.testing.allocator;
-    inline for (.{ Lie.step, Lie.turns, Lie.apart, Lie.always, Lie.part }) |lie| {
-        const T = follow(false, lie);
+    inline for (Witnesses.lies) |lie| follow(false, lie).found = 0;
+    try random.until(std.testing.allocator, 400, Witnesses.one, Witnesses.complete);
+    inline for (Witnesses.lies) |lie| {
         errdefer std.debug.print("{t} was not found\n", .{lie});
-        try random.each(a, 400, T.one);
-        try std.testing.expect(T.found != 0);
+        try std.testing.expect(follow(false, lie).found != 0);
     }
 }
