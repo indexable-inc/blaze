@@ -23,7 +23,12 @@ fn example(section: &str) -> std::string::String {
     for part in example.split('<') {
         code.push_str(part.split_once('>').map_or(part, |(_, text)| text));
     }
-    code.replace("&gt;", ">")
+    code.replace("&gt;", ">").replace("&amp;", "&")
+}
+
+#[test]
+fn the_masked_lookup_is_the_function_we_compile() {
+    assert_eq!(example(r#"id="proof""#).trim(), page_code::BOUNDS.trim());
 }
 
 #[test]

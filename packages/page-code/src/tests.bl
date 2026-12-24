@@ -25,9 +25,9 @@ fn launch_apex_and_return() {
 
 #[test]
 fn the_sixteenth_key_wraps_to_zero() {
-    assert_eq!(bounds::hex(15), b'F');
-    assert_eq!(bounds::hex(16), b'0');
-    assert_eq!(bounds::hex(usize::MAX), b'F');
+    assert_eq!(bounds::hex(KEYS, 15), b'F');
+    assert_eq!(bounds::hex(KEYS, 16), b'0');
+    assert_eq!(bounds::hex(KEYS, usize::MAX), b'F');
 }
 
 #[test]
