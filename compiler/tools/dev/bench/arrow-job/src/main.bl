@@ -4,20 +4,20 @@ type Failure = Box<dyn std::error::Error>;
 fn main() -> Result<(), Failure> {
     let name = std::env::args().nth(1).ok_or("usage: arrow FILE")?;
     let bytes = std::fs::read(move name)?;
-    let read = arrow_ipc::read_file(&bytes, own::Heap::process().shared())?;
+    let read = arrow_ipc::view_file(&bytes, own::Heap::process().shared())?;
     let mut out = String::new();
     for (at, batch) in read.batches.iter().enumerate() {
-        for (field, column) in batch.fields().iter().zip(batch.columns()) {
+        for (field, column) in read.fields.iter().zip(batch.iter()) {
             let sum: i64 = if let Some(values) = column.i64s() {
-                values.iter().flatten().sum()
+                values.flatten().sum()
             } else if let Some(values) = column.i32s() {
-                values.iter().flatten().map(i64::from).sum()
+                values.flatten().map(i64::from).sum()
             } else if let Some(values) = column.f64s() {
-                (values.iter().flatten().sum::<f64>() * 4.0) as i64
-            } else if let Some(values) = column.bools() {
-                values.iter().flatten().map(i64::from).sum()
-            } else if let Some(values) = column.strs() {
-                values.iter().flatten().map(|text| text.len() as i64).sum()
+                (values.flatten().sum::<f64>() * 4.0) as i64
+            } else if let Some(count) = column.count_true() {
+                i64::try_from(count)?
+            } else if let Some(values) = column.utf8_bytes() {
+                values.flatten().map(|text| text.len() as i64).sum()
             } else {
                 return Err(format!("no sum for {}", field.name()).into());
             };

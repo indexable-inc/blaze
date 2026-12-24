@@ -26,6 +26,9 @@
 //!
 //! Same batches in, same bytes out.
 //!
+//! [`view_file`] borrows flat columns directly from a file. The owned reader also handles
+//! lists and dictionaries and keeps values after the file bytes are gone.
+//!
 //! # What is read ([`StreamReader`], [`read_stream`], [`read_file`])
 //!
 //! What this crate writes, and other writers' streams and files of the types above plus those that
@@ -51,7 +54,7 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use read::{Message, Read, StreamReader, messages, read_file, read_stream};
+pub use read::{ColumnView, Message, Read, StreamReader, messages, read_file, read_stream, view_file};
 pub use write::{StreamWriter, file, stream};
 
 /// The end-of-stream marker: the continuation, then a metadata length of 0.
