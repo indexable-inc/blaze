@@ -331,6 +331,14 @@ fn a_pipe_takes_the_fcntl_operations() {
     assert_eq!(poll(&mut fds, Some(Timespec::ZERO)), Ok(0));
 }
 
+/// The compiler judges this one: zero pages come from no file, so to map them is no io. The
+/// flags may ask for shared pages; `mmap_anonymous` makes private ones.
+#[blaze::limit(io)]
+fn zero_pages(len: usize, flags: MapFlags) -> Result<core::ptr::NonNull<u8>, crate::Errno> {
+    // SAFETY: a new private anonymous mapping, not fixed.
+    unsafe { mmap_anonymous(None, len, Prot::READ.with(Prot::WRITE), flags) }
+}
+
 /// A page mapped, written, resident, protected and unmapped.
 #[test]
 fn a_mapping_maps_and_unmaps() {
@@ -340,8 +348,7 @@ fn a_mapping_maps_and_unmaps() {
         flags.private_anonymous(),
         MapFlags::PRIVATE.with(MapFlags::ANONYMOUS).with(MapFlags::NO_RESERVE),
     );
-    // SAFETY: a new private anonymous mapping, not fixed.
-    let at = ok(unsafe { mmap_anonymous(None, len, Prot::READ.with(Prot::WRITE), flags) });
+    let at = ok(zero_pages(len, flags));
     // SAFETY: the mapping is `len` bytes, writable.
     unsafe { at.as_ptr().write(7) };
     let mut held = [0u8; 64];

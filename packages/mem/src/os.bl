@@ -396,6 +396,7 @@ fn pool_here() -> Option<u64> {
 /// A fresh mapping over part of a range (a hugetlb range's `MAP_FIXED`) loses the advice, so
 /// each such mapping is advised again.
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it tells the kernel how to back pages that have no file")]
 fn advise_pages(ptr: NonNull<u8>, bytes: usize, huge: bool) {
     let advice = if huge { Advice::HugePage } else { Advice::NoHugePage };
     // SAFETY: both huge-page hints preserve all bytes and permissions, even
@@ -629,6 +630,7 @@ fn whole(bytes: usize) -> OsResult<core::alloc::Layout> {
 /// Committing a range that is already committed is allowed and leaves its contents alone
 /// (a populate never replaces a page that is there).
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it tells the kernel to make pages that have no file")]
 pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     if bytes < crate::HUGE_PAGE {
         return Ok(());
@@ -1089,6 +1091,7 @@ pub(crate) unsafe fn purge(_ptr: NonNull<u8>, _bytes: usize) -> bool {
 ///
 /// As for [`commit`]: the range is inside a live, committed reservation of ours.
 #[cfg(target_os = "macos")]
+#[blaze::limit(io, trusted = "it tells the kernel that pages that have no file are in use again")]
 pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     // SAFETY: the range is still mapped and writable. Do not authorize
     // access to previously discarded pages until Darwin accepts reuse.
@@ -1446,6 +1449,7 @@ pub(crate) fn system_release() -> &'static str {
 /// `res` is exactly what [`reserve`], [`reserve_sparse`] or [`reserve_on`] returned, and nothing
 /// uses the range again.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[blaze::limit(io, trusted = "every reservation is made by mmap_anonymous, so no file is behind its pages")]
 unsafe fn release(res: &Reservation) {
     struct Unmap<'a>(&'a Reservation);
     impl Drop for Unmap<'_> {

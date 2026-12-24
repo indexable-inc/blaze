@@ -68,6 +68,19 @@ fn the_page_size_is_no_io() {
     assert_eq!(rounded(1), crate::page_size());
 }
 
+/// As above: it may take memory from the kernel and give it back.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_region_is_no_io() {
+    #[blaze::limit(io)]
+    fn made() -> usize {
+        let region = ok(Region::reserve(64 << 20, Tag::Other));
+        ok(region.ensure(4 << 20));
+        region.committed()
+    }
+    assert!(made() >= 4 << 20);
+}
+
 /// A program that hands in a clock gets times, and it is the clock that was handed in.
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
