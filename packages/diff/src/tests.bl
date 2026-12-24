@@ -11,6 +11,8 @@ fn line_tokenizers_include_only_existing_lines() {
     let wide_text = format!("{wide_line}\n\n終");
     for text in ["", "\n", "\n\n", "a\n", "a\nb", "é\r\n終", &wide_text] {
         let expected = text.split_inclusive('\n').collect::<std::vec::Vec<_>>();
+        assert!(tokenize::Lines(text).eq(expected.iter().copied()));
+        assert!(tokenize::Lines(text).rev().eq(expected.iter().rev().copied()));
         let grant = heap().alloc();
         let lines = LinearGuard::new(
             with alloc = grant { tokenize::split_lines(text) }.expect("line slices"),
@@ -288,6 +290,67 @@ fn edits(a: &[u32], b: &[u32], algorithm: Algorithm) -> usize {
             Change::Delete(run) | Change::Insert(run) => run.len(),
         })
         .sum()
+}
+
+#[test]
+fn sparse_patches_store_only_visible_lines_and_decline_ambiguous_runs() {
+    let middle = "unchanged\n".repeat(8192);
+    let old = format!("left\n{middle}before");
+    let new = format!("right\n{middle}after");
+    let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
+    let patch = hunks(&old, &new, PatchOpts {
+        algorithm: Algorithm::Myers, context: 2, old_name: None, new_name: None,
+        budget: 0, alloc: &arena,
+    }).expect("two independent replacements");
+    assert_eq!(patch.len(), 2);
+    assert!(arena.used() < 8192, "less than one byte per unchanged line");
+
+    // A skipped line is also the first line of the unchanged run.
+    let old = format!("gone\n{middle}before");
+    let new = format!("unchanged\n{middle}after");
+    assert!(numbered::sparse_text(&old, &new, heap().alloc()).expect("storage").is_none());
+    check_patch_round_trip(&old, &new, 2, Algorithm::Myers, DiffPlant::None).expect("indexed path");
+}
+
+#[test]
+fn sparse_text_hunks_match_indexed_lines_at_every_boundary() {
+    let h = heap();
+    let alloc = h.alloc();
+    for end in ["", "\n", "終", "終\n"] {
+        let mut old = std::string::String::new();
+        let mut new = std::string::String::new();
+        for at in 0..100 {
+            let line = format!("line {at}: αβ\r\n");
+            if at == 31 { new.push_str("added\n"); }
+            if at == 56 { old.push_str("removed\n"); }
+            if at == 2 || at == 89 {
+                old.push_str(&format!("{at}: é\n"));
+                new.push_str(&format!("{at}: ê\n"));
+            } else {
+                old.push_str(&line);
+                new.push_str(&line);
+            }
+        }
+        old.push_str("left é");
+        new.push_str("right Ω");
+        old.push_str(end);
+        new.push_str(end);
+        let a = old.split_inclusive('\n').collect::<std::vec::Vec<_>>();
+        let b = new.split_inclusive('\n').collect::<std::vec::Vec<_>>();
+        let bytes = numbered::sparse_text(&old, &new, alloc).expect("storage").expect("sparse script");
+        for algorithm in [Algorithm::Myers, Algorithm::Patience] {
+            let script = ops(&a, &b, DiffOpts { algorithm, budget: 0, alloc }).expect("indexed script");
+            for context in [0, 1, 3, 12, 16, usize::MAX] {
+                let indexed = patch::build_hunks(&a, &b, script.as_slice(), context, alloc, DiffPlant::None).expect("indexed");
+                let sparse = patch::text_hunks(&old, &new, bytes.as_slice(), context, alloc, DiffPlant::None).expect("text");
+                let mut expected = std::string::String::new();
+                let mut actual = std::string::String::new();
+                patch::write_patch_hunks(None, None, indexed.as_slice(), &mut expected, DiffPlant::None).expect("indexed patch");
+                patch::write_patch_hunks(None, None, sparse.as_slice(), &mut actual, DiffPlant::None).expect("text patch");
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 }
 
 #[test]

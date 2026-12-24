@@ -42,7 +42,7 @@ pub(crate) fn diff<T: Eq + Hash, A: Allocator + Copy>(
     let a = a.get(..a.len() - tail).unwrap_or(&[]);
     let b = b.get(..b.len() - tail).unwrap_or(&[]);
 
-    if let Some(ops) = sparse(a, b, head, tail, alloc)? {
+    if let Some(ops) = sparse(a, b, head, tail, a.len(), b.len(), alloc)? {
         return Ok(ops);
     }
 
@@ -79,14 +79,89 @@ pub(crate) fn diff<T: Eq + Hash, A: Allocator + Copy>(
     script.finish()
 }
 
+/// The same sparse search can advance through elements or through whole lines
+/// of text. Its positions are in the underlying sequence's units.
+trait Sequence: Copy {
+    type Item: Copy + Eq + Hash;
+    fn length(self) -> usize;
+    fn range(self, start: usize, end: usize) -> Option<Self>;
+    fn pop(self) -> (Option<Self::Item>, Self);
+    fn last_item(self) -> Option<Self::Item>;
+    fn matched(self, other: Self) -> usize;
+}
+
+impl<'a, T: Eq + Hash> Sequence for &'a [T] {
+    type Item = &'a T;
+    fn length(self) -> usize { self.len() }
+    fn range(self, start: usize, end: usize) -> Option<Self> { self.get(start..end) }
+    fn pop(self) -> (Option<Self::Item>, Self) {
+        self.split_first().map_or((None, self), |(x, rest)| (Some(x), rest))
+    }
+    fn last_item(self) -> Option<Self::Item> { self.last() }
+    fn matched(self, other: Self) -> usize { common_prefix_len(self, other) }
+}
+
+impl<'a> Sequence for &'a str {
+    type Item = &'a str;
+    fn length(self) -> usize { self.len() }
+    fn range(self, start: usize, end: usize) -> Option<Self> { self.get(start..end) }
+    fn pop(self) -> (Option<Self::Item>, Self) {
+        let mut lines = super::tokenize::Lines(self);
+        (lines.next(), lines.0)
+    }
+    fn last_item(self) -> Option<Self::Item> { super::tokenize::Lines(self).next_back() }
+    fn matched(self, other: Self) -> usize {
+        // Most bytes lie inside unchanged runs. Ask where a block differs only
+        // after finding the first unequal one.
+        let (mut left, mut right) = (self.as_bytes(), other.as_bytes());
+        while let (Some((x, xs)), Some((y, ys))) = (left.split_at_checked(256), right.split_at_checked(256)) {
+            if x != y { break; }
+            (left, right) = (xs, ys);
+        }
+        let bytes = self.len() - left.len() + blaze_memchr::simd::common_prefix_len(left, right);
+        if bytes == self.len() && bytes == other.len() { return bytes; }
+        // A differing character may share leading bytes. Only through the last LF is a match.
+        let prefix = self.as_bytes().get(..bytes).unwrap_or(&[]);
+        blaze_memchr::memrchr(b'\n', prefix).map_or(0, |at| at + 1)
+    }
+}
+
+pub(crate) fn line_count(text: &str) -> usize {
+    blaze_memchr::simd::count_newlines(text.as_bytes()) + usize::from(!text.is_empty() && !text.ends_with('\n'))
+}
+
+/// Prove the same script as for line slices, without collecting a slice per line.
+/// The returned coordinates are byte offsets on line boundaries.
+pub(crate) fn sparse_text<A: Allocator + Copy>(
+    old: &str, new: &str, alloc: A,
+) -> Result<Option<Vec<Op, A>>, DiffError> {
+    if old.len().min(new.len()) <= FEW { return Ok(None); }
+    let head = old.matched(new);
+    let a = old.get(head..).unwrap_or("");
+    let b = new.get(head..).unwrap_or("");
+    let suffix = blaze_memchr::simd::common_suffix_len(a.as_bytes(), b.as_bytes());
+    let bytes = a.as_bytes().get(a.len() - suffix..).unwrap_or(&[]);
+    let boundary = |s: &str| s.len() == suffix || s.as_bytes().get(s.len() - suffix - 1) == Some(&b'\n');
+    let tail = if boundary(a) && boundary(b) {
+        suffix
+    } else {
+        blaze_memchr::memchr(b'\n', bytes).map_or(0, |at| suffix - at - 1)
+    };
+    let a = a.get(..a.len() - tail).unwrap_or("");
+    let b = b.get(..b.len() - tail).unwrap_or("");
+    let (left, right) = (line_count(a), line_count(b));
+    if left.saturating_add(right) <= FEW { return Ok(None); }
+    sparse(a, b, head, tail, left, right, alloc)
+}
+
 /// Try nearby changes before numbering the entire middle. Accept only a script proved
 /// to be the unique shortest one, even when unchanged elements repeat.
-fn sparse<T: Eq + Hash, A: Allocator + Copy>(
-    old: &[T], new: &[T], head: usize, tail: usize, alloc: A,
+fn sparse<S: Sequence, A: Allocator + Copy>(
+    old: S, new: S, head: usize, tail: usize, left_count: usize, right_count: usize, alloc: A,
 ) -> Result<Option<Vec<Op, A>>, DiffError> {
     // Bound the extra storage and work on a failed guess.
-    let limit = old.len().min(new.len()) / 8;
-    if limit == 0 || old.len().abs_diff(new.len()) > limit || old.len().max(new.len()) >= NONE as usize {
+    let limit = left_count.min(right_count) / 8;
+    if limit == 0 || left_count.abs_diff(right_count) > limit || left_count.max(right_count) >= NONE as usize {
         return Ok(None);
     }
     let mut skipped = blaze_hash::Set::try_new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None })
@@ -94,18 +169,16 @@ fn sparse<T: Eq + Hash, A: Allocator + Copy>(
     let mut script = Script { ops: Vec::new_in(alloc), old: 0, new: 0, run: 0 };
     script.same(0, 0, head)?;
     let (mut a, mut b) = (old, new);
-    while !a.is_empty() || !b.is_empty() {
+    while a.length() != 0 || b.length() != 0 {
         // The common prefix is gone. Try a single insertion or deletion, else a replacement.
-        let (gone, added) = if a.is_empty() || a.first() == b.get(1) {
-            (0, 1)
-        } else if b.is_empty() || b.first() == a.get(1) {
-            (1, 0)
-        } else {
-            (1, 1)
-        };
-        let Some((removed, left)) = a.split_at_checked(gone) else { return Ok(None) };
-        let Some((inserted, right)) = b.split_at_checked(added) else { return Ok(None) };
-        for item in removed.iter().chain(inserted) {
+        let (mut removed, mut left) = a.pop();
+        let (mut inserted, mut right) = b.pop();
+        if removed.is_none() || removed == right.pop().0 {
+            (removed, left) = (None, a);
+        } else if inserted.is_none() || inserted == left.pop().0 {
+            (inserted, right) = (None, b);
+        }
+        for item in removed.into_iter().chain(inserted) {
             if skipped.try_replace(item).map_err(|r| DiffError::Alloc(r.why))?.is_some() {
                 return Ok(None);
             }
@@ -113,14 +186,16 @@ fn sparse<T: Eq + Hash, A: Allocator + Copy>(
         if skipped.len() > limit {
             return Ok(None);
         }
-        let kept = common_prefix_len(left, right);
+        let kept = left.matched(right);
         if kept != 0 {
-            script.same(head + (old.len() - left.len()), head + (new.len() - right.len()), kept)?;
+            script.same(head + (old.length() - left.length()), head + (new.length() - right.length()), kept)?;
         }
-        a = left.get(kept..).unwrap_or(&[]);
-        b = right.get(kept..).unwrap_or(&[]);
+        let Some(rest) = left.range(kept, left.length()) else { return Ok(None) };
+        a = rest;
+        let Some(rest) = right.range(kept, right.length()) else { return Ok(None) };
+        b = rest;
     }
-    script.same(head + old.len(), head + new.len(), tail)?;
+    script.same(head + old.length(), head + new.length(), tail)?;
     let ops = script.finish()?;
     // No value is skipped on both sides, so we match the smaller of its two counts.
     // Every shortest script must do so too. A value never skipped must therefore match
@@ -129,13 +204,13 @@ fn sparse<T: Eq + Hash, A: Allocator + Copy>(
     for &op in ops.as_slice() {
         let Op::Equal { old_start, len, .. } = op else { continue };
         // The common prefix and suffix were fixed before we came here.
-        if old_start < head || old_start == head + old.len() {
+        if old_start < head || old_start == head + old.length() {
             continue;
         }
         let start = old_start - head;
-        let Some(run) = old.get(start..start + len) else { return Ok(None) };
-        if run.first().is_some_and(|item| skipped.contains(&item))
-            || run.last().is_some_and(|item| skipped.contains(&item))
+        let Some(run) = old.range(start, start + len) else { return Ok(None) };
+        if run.pop().0.is_some_and(|item| skipped.contains(&item))
+            || run.last_item().is_some_and(|item| skipped.contains(&item))
         {
             return Ok(None);
         }
