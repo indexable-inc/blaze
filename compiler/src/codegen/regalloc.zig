@@ -188,6 +188,10 @@ pub fn savedInputs(m: *const mir.MFunc, f: *const Function, counts: []const u32,
 /// floating register until its next use, a conflicting result or a barrier.
 fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, ops: []const ssa.Op, first: u32, end: u32) void {
     if (end - first < 2) return;
+    var used: u32 = 0;
+    for (a.locs[first..end]) |loc| {
+        if (loc.tag == .reg and loc.val >= fp_base) used |= @as(u32, 1) << @intCast(loc.val - fp_base);
+    }
     var free: u32 = 0;
     for (all_fp) |r| {
         if (availableFp(r, a.saved_vectors) and homes.free(r, 2 * first, 2 * end - 1))
