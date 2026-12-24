@@ -327,10 +327,36 @@ fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
         const args = f.phiArgsOf(id);
         const match = (args[0].block == p1 and args[1].block == p2) or (args[0].block == p2 and args[1].block == p1);
         if (!match) return false;
+        for (0..2) |k| {
+            if (toldApart(f, args[k].value, args[1 - k].value) and !asked(f, blk, id)) return false;
+        }
         count += 1;
         if (count > 8) return false;
     }
     return true;
+}
+
+/// Whether the claim in the arm of `x` tells the two ways apart: it is not zero, and the other one is.
+fn toldApart(f: *const ssa.Function, x: Id, other: Id) bool {
+    const claim = ssa.Known.decode(f.insts.get(x)) orelse return false;
+    return claim.nonzero and f.insts.items(.op)[other] == .const_u64 and f.constValueAt(other) == 0;
+}
+
+/// Whether the block of `id` asks if it is zero. A choice forgets the claim. So an `Option<&T>` that a function only
+/// hands on stays two ways, and the test behind the call goes where each of them leads.
+fn asked(f: *const ssa.Function, blk: ssa.BlockInfo, id: Id) bool {
+    for (id + 1..blk.inst_end) |i| {
+        const x = f.insts.get(i);
+        switch (x.op) {
+            .branch => if (x.lhs == id) return true,
+            .cmp_eq, .cmp_ne => {
+                const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
+                if (f.insts.items(.op)[zero] == .const_u64 and f.constValueAt(zero) == 0) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_pred: u32) void {
@@ -342,32 +368,29 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
         const ti: usize = @intFromBool(args[0].block != true_pred);
         std.debug.assert(args[ti].block == true_pred and args[1 - ti].block == false_pred);
         for ([_]bool{ true, false }) |way| {
-            const some = args[if (way) ti else 1 - ti].value;
-            const none = args[if (way) 1 - ti else ti].value;
-            const claim = ssa.Known.decode(f.insts.get(some)) orelse continue;
-            if (claim.nonzero and f.insts.items(.op)[none] == .const_u64 and f.constValueAt(none) == 0) told(f, blk, id, cond, way);
+            if (toldApart(f, args[if (way) ti else 1 - ti].value, args[if (way) 1 - ti else ti].value)) told(f, blk, id, cond, way);
         }
         f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
     }
 }
 
-/// `id` is zero if and only if `cond` is not `some`, which the claim in the arm says and nobody knows once the arm always
+/// `id` is zero if and only if `cond` is not `way`, which the claim in the arm says and nobody knows once the arm always
 /// runs. So the tests in its block ask `cond` from now on: `if let Some(x) = slice.get(i)` is one comparison.
-fn told(f: *ssa.Function, blk: ssa.BlockInfo, id: Id, cond: Id, some: bool) void {
+fn told(f: *ssa.Function, blk: ssa.BlockInfo, id: Id, cond: Id, way: bool) void {
     for (id + 1..blk.inst_end) |i| {
         var x = f.insts.get(i);
         switch (x.op) {
             .cmp_eq, .cmp_ne => {
                 const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
                 if (f.insts.items(.op)[zero] != .const_u64 or f.constValueAt(zero) != 0) continue;
-                x.op = if ((x.op == .cmp_ne) == some) .cmp_ne else .cmp_eq;
+                x.op = if ((x.op == .cmp_ne) == way) .cmp_ne else .cmp_eq;
                 x.lhs = cond;
                 x.rhs = zero;
             },
             .branch => {
                 if (x.lhs != id) continue;
                 x.lhs = cond;
-                if (!some) std.mem.swap(u32, &x.rhs, &x.aux);
+                if (!way) std.mem.swap(u32, &x.rhs, &x.aux);
             },
             else => continue,
         }
@@ -524,5 +547,34 @@ test "a pointer that is not null behind its test may be null before it" {
             var i = ssa.Interp.init(a, &m, .{});
             try t.expectEqual(case[1], try (try i.run(&f, &.{.{ .word = case[0] }})).bits());
         }
+    }
+}
+
+test "an option of a reference that is only handed on stays two ways, and one that is asked is one value" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |asks| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "get", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const there = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const first = try b.param(0);
+        const zero = try b.constU64(0);
+        try b.declareVar(0, .u64);
+        try b.writeVar(0, entry, zero);
+        try b.branch(try b.cmp(.cmp_ult, try b.param(1), try b.param(2)), there, join);
+        b.switchToBlock(there);
+        try b.writeVar(0, there, try b.know(first, .{ .nonzero = true }));
+        try b.jump(join);
+        b.switchToBlock(join);
+        const option = try b.readVar(0, join);
+        try b.ret(if (asks) try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option) else option);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        try t.expectEqual(asks, try selectDiamonds(a, &f));
+        try ssa.validateFunc(a, &f, null);
     }
 }

@@ -49,8 +49,17 @@ const Use = struct {
         return a.slot == b.slot and a.offset == b.offset and a.width == b.width;
     }
 };
-/// `writes`: the callee may write there.
-const Loan = struct { slot: Id, call: Id, writes: bool };
+/// `writes`: the callee may write there. `made`: the bytes in which it makes its result, so nobody reads what was there.
+const Loan = struct {
+    slot: Id,
+    call: Id,
+    writes: bool,
+    made: struct { first: u64 = 0, end: u64 = 0 } = .{},
+
+    fn empties(loan: Loan, field: Field) bool {
+        return loan.made.first <= field.offset and @as(u64, field.offset) + field.width <= loan.made.end;
+    }
+};
 /// A field that gets a slot of its own. `read` is one of its loads. `slot` is the local or the input that it is in.
 /// `read` is a load of the field, from wherever.
 const Field = struct { slot: Id, offset: u32, width: u8, read: ssa.Inst, own: Id = NONE };
@@ -104,7 +113,10 @@ const Lent = struct {
                     break :derived onward != null and onward.?.known and onward.?.from == place.from;
                 }) continue;
                 if (op == .call and l.borrows(at, k)) {
-                    try l.lend(.{ .slot = place.from, .call = at, .writes = !ssa.Attributes.takes(l.callees, .unwritten, f, at, k) });
+                    var loan: Loan = .{ .slot = place.from, .call = at, .writes = !ssa.Attributes.takes(l.callees, .unwritten, f, at, k) };
+                    // Where the call may unwind, the way out of it could still look at what was there.
+                    if (k == 0 and !f.unwinds(at)) loan.made = .{ .first = place.at, .end = place.at +| l.callees[f.insts.items(.aux)[at]].made };
+                    try l.lend(loan);
                     continue;
                 }
                 l.kept.set(place.from);
@@ -119,6 +131,7 @@ const Lent = struct {
             k -= 1;
             if (l.loans.items[k].slot != loan.slot) continue;
             l.loans.items[k].writes = l.loans.items[k].writes or loan.writes;
+            l.loans.items[k].made = .{};
             return;
         }
         try l.loans.append(l.a, loan);
@@ -277,7 +290,7 @@ fn copy(plan: *Plan, l: *const Lent, fields: []const Field, call: Id, way: enum 
         // What an input points to always has the fields.
         if (if (way == .out) l.outlives(loan.slot) else !loan.writes) continue;
         for (fields) |field| {
-            if (field.slot != loan.slot) continue;
+            if (field.slot != loan.slot or (way == .out and loan.empties(field))) continue;
             if (way == .out) try move(plan, field, field.own, 0, field.slot, field.offset) else try fetch(plan, field);
         }
     }
@@ -391,6 +404,56 @@ test "what only a rare call reads is stored where that is" {
             const ops = f.insts.items(.op)[block.inst_start..block.inst_end];
             for ([_]ssa.Op{ .store64, .store32, .store8 }) |op| try t.expectEqual(@intFromBool(k == grow), std.mem.countScalar(ssa.Op, ops, op));
         }
+    }
+}
+
+test "what a call makes its result in gets no store before it, what lies behind the result does" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = enum { made, behind, unwinds, twice };
+    for (std.enums.values(Case)) |case| {
+        // A loop looks at the slot in each turn, and a rare call makes its result there.
+        var b = try ssa.SsaBuilder.init(a, "parse", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const rare = try b.createBlock();
+        const back = if (case == .unwinds) try b.createBlock() else rare;
+        const pad = if (case == .unwinds) try b.createBlock() else undefined;
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const end = try b.param(0);
+        const at = try b.stackAlloc(16, 8);
+        try b.store64(at, try b.constU64(0), 8);
+        try b.jump(head);
+        b.switchToBlock(head);
+        try b.branch(try b.cmp(.cmp_ult, try b.load64(at, 8), end), body, exit);
+        b.switchToBlock(body);
+        const now = try b.load64(at, 8);
+        try b.store64(at, try b.add(now, try b.constU64(1)), 8);
+        try b.branch(try b.bitAnd(now, try b.constU64(255)), head, rare);
+        b.switchToBlock(rare);
+        _ = try b.call(0, .void, if (case == .twice) &.{ at, at } else &.{at});
+        if (case == .unwinds) {
+            try b.unwind(back, pad);
+            b.switchToBlock(pad);
+            _ = try b.caught(.cleanup);
+            try b.ret(try b.load64(at, 8));
+            b.switchToBlock(back);
+        }
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(at, 8));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        const facts = [_]ssa.Attributes{.{ .cold = true, .lent = 3, .made = if (case == .behind) 8 else 16 }};
+        try t.expect(try run(a, &f, &facts, a));
+        try ssa.validateFunc(a, &f, null);
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@intFromBool(case != .made), std.mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
     }
 }
 

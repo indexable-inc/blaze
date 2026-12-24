@@ -222,7 +222,8 @@ pub const Attributes = packed struct(u64) {
     /// With `writes_only_arg0`, all of it is in these bytes behind that pointer. An end of zero: not known where.
     written_first: u8 = 0,
     written_end: u8 = 0,
-    _: u7 = 0,
+    /// So many bytes behind the first argument are `Borrow.made`.
+    made: u7 = 0,
     /// Parameters of which no address is left when the function ends: it stores none, returns none, and gives none to a
     /// callee that might. The first is bit 0, and what has no bit is not among them.
     lent: u16 = 0,
@@ -283,7 +284,9 @@ pub const Borrow = packed struct(u32) {
     input: u5,
     exclusive: bool = false,
     frozen: bool = false,
-    alignment: u8 = 0,
+    alignment: u7 = 0,
+    /// The caller's place for the result: what is there when the function starts, nobody put there and nobody reads.
+    made: bool = false,
     bytes: u8 = 0,
     /// A slice: `bytes` is the size of one element, and the next input is how many there are.
     counted: bool = false,

@@ -63,7 +63,8 @@ fn use(tree: *const ssa.DomInfo, uses: []Block, id: Id, at: Block) void {
 /// Where the value of `id` is best made. Each step goes from a branch to a side that nothing else reaches, so it
 /// never goes into a loop.
 fn side(f: *const F, tree: *const ssa.DomInfo, uses: []const Block, b: Block, id: Id, x: ssa.Inst) Block {
-    if (!x.op.isPureValue() or x.op == .const_u64 or uses[id] == NONE or uses[id] == b) return b;
+    // A slot has its place in the frame wherever it is named, and nothing is in it yet.
+    if (!x.op.isPureValue() and x.op != .stack_alloc or x.op == .const_u64 or uses[id] == NONE or uses[id] == b) return b;
     if (x.ty != .u64 and x.ty != .i1 and x.ty != .ptr) return b;
     var at = b;
     for (0..cost.sink_steps) |_| {
@@ -72,7 +73,7 @@ fn side(f: *const F, tree: *const ssa.DomInfo, uses: []const Block, b: Block, id
         for (end.edges()) |to| {
             if (f.predsOf(to).len == 1 and tree.dominates(to, uses[id])) break;
         } else break;
-        if (at == b and !cost.sinks(f, x, end.lhs)) break;
+        if (at == b and x.op != .stack_alloc and !cost.sinks(f, x, end.lhs)) break;
         at = for (end.edges()) |to| {
             if (f.predsOf(to).len == 1 and tree.dominates(to, uses[id])) break to;
         } else unreachable;
@@ -132,4 +133,37 @@ test "a value that one side of a branch uses is made there, with what it is made
     const info = f.blocks.items[1];
     try t.expectEqualSlices(ssa.Op, &.{ .block, .add, .mul, .add, .ret }, f.insts.items(.op)[info.inst_start..info.inst_end]);
     try t.expect(!try run(a, &f, &tree, a));
+}
+
+test "the slot of a message is made where the message is" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "refuse", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const good = blk: {
+        b.switchToBlock(try b.createBlock());
+        const good = try b.createBlock();
+        const bad = try b.createBlock();
+        const x = try b.param(0);
+        const text = try b.stackAlloc(16, 8);
+        const both = try b.stackAlloc(8, 8);
+        try b.store64(both, x, 0);
+        try b.branch(try b.cmp(.cmp_ult, x, try b.param(1)), good, bad);
+        b.switchToBlock(bad);
+        try b.store64(text, x, 8);
+        _ = try b.call(0, .void, &.{text});
+        try b.ret(x);
+        break :blk .{ good, both };
+    };
+    b.switchToBlock(good[0]);
+    try b.ret(try b.load64(good[1], 0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    var tree = try ssa.computeDominators(a, &f);
+    defer tree.deinit(a);
+    try t.expect(try run(a, &f, &tree, a));
+    try ssa.validateFunc(a, &f, null);
+    // The one that the entry writes stays there.
+    for ([_]usize{ 1, 0, 1 }, f.blocks.items) |slots, info|
+        try t.expectEqual(slots, std.mem.countScalar(ssa.Op, f.insts.items(.op)[info.inst_start..info.inst_end], .stack_alloc));
 }
