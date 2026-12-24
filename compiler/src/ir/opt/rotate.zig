@@ -78,8 +78,9 @@ fn movable(f: *const F, top: Block) bool {
     const end = f.terminator(top);
     if (end.op != .branch or end.rhs == end.aux) return false;
     var body: usize = 0;
-    for (f.insts.items(.op)[info.inst_start + 1 .. info.inst_end - 1]) |op| {
-        if (op == .phi or op == .const_u64) continue;
+    for (info.inst_start + 1..info.inst_end - 1) |i| {
+        const op = f.insts.items(.op)[i];
+        if (ssa.repeats(f.insts.get(i))) continue;
         if (!op.isPureValue() and !op.isLoad()) return false;
         body += 1;
     }
