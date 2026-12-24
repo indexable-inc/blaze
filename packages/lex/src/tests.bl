@@ -3,7 +3,10 @@
 //! byte predicate per class for the classifier. Over every `.rs` and `.bl` file of
 //! `packages/`, a hand-written corpus of every string and comment form at every offset around the
 //! 16-, 32- and 64-byte boundaries, and random text and token soups from `blaze_sim`; with a
-//! planted-bug control per oracle that must catch the plant (rule 53).
+//! planted-bug control per oracle that must catch the plant (rule 53). `from_utf8` itself is judged in
+//! `unicode_table`.
+
+mod unicode_table;
 
 use std::borrow::ToOwned;
 use std::path::{Path, PathBuf};

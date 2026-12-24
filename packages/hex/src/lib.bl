@@ -37,7 +37,7 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::simd::Simd;
 
-use blaze_own::{String, Vec};
+use blaze_own::{Ascii, String, Vec};
 
 #[cfg(test)]
 mod tests;
@@ -199,30 +199,30 @@ fn digits(n: V16) -> V16 {
 
 /// Sixteen bytes as 32 lowercase digits, high nibble first.
 #[inline(always)]
-fn encode16(bytes: &[u8], out: &mut [u8]) {
-    // Only complete 16-byte chunks enter this path.
-    let v = V16::from_slice(bytes);
-    let high = digits(v >> V16::splat(4));
-    let low = digits(v & V16::splat(15));
-    let (first, second) = high.interleave(low);
-    for (place, digits) in out.chunks_exact_mut(16).zip([first, second]) {
-        place.copy_from_slice(digits.as_array());
-    }
+fn encode16(bytes: [u8; 16], out: &mut Ascii<'_>) {
+    let v = V16::from_array(bytes);
+    let (first, second) = digits(v >> V16::splat(4)).interleave(digits(v & V16::splat(15)));
+    out.lanes(first);
+    out.lanes(second);
 }
 
-/// Each byte gets exactly two slots. Only the lowercase path uses SIMD.
+/// `bytes` as two digits each, in the front of `out`, which must hold them.
+/// Only the lowercase path uses SIMD.
 #[inline]
-fn encode_exact(mut bytes: &[u8], mut out: &mut [u8], upper: bool) {
+fn encode_text<'o>(mut bytes: &[u8], out: &'o mut [u8], upper: bool) -> &'o str {
+    let mut out = Ascii::new(out);
     if !upper {
-        while let Some((block, rest)) = bytes.split_first_chunk::<16>() {
-            let Some((place, places)) = out.split_first_chunk_mut::<32>() else { return };
-            encode16(block, place);
-            (bytes, out) = (rest, places);
+        while let Some((&block, rest)) = bytes.split_first_chunk::<16>() {
+            encode16(block, &mut out);
+            bytes = rest;
         }
     }
-    for (&b, pair) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
-        *pair = if upper { byte_upper(b) } else { byte(b) };
+    for &b in bytes {
+        let [high, low] = if upper { byte_upper(b) } else { byte(b) };
+        out.byte(high);
+        out.byte(low);
     }
+    out.finish()
 }
 
 /// The scalar twin of the vector path, for the tests' oracle.
@@ -244,13 +244,6 @@ fn encode_with<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> Result<&'o s
     Ok(encode_text(bytes, place, upper))
 }
 
-/// As in `encode_exact`, the caller supplies exactly two slots per byte.
-fn encode_text<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> &'o str {
-    encode_exact(bytes, out, upper);
-    // Both encoders produce only ASCII digits and letters.
-    core::str::from_utf8(out).unwrap_or_default()
-}
-
 /// Writes `bytes` in lowercase hex to the start of `out`; the written text.
 pub fn encode_into<'o>(bytes: &[u8], out: &'o mut [u8]) -> Result<&'o str, OutputTooSmall> {
     encode_with(bytes, out, false)
@@ -268,7 +261,7 @@ pub fn encode_upper_into<'o>(bytes: &[u8], out: &'o mut [u8]) -> Result<&'o str,
 pub fn encode_array<const N: usize, const OUT: usize>(bytes: &[u8; N]) -> [u8; OUT] {
     const { assert!(OUT == 2 * N, "a hex array holds two digits a byte") };
     let mut out = [0u8; OUT];
-    encode_exact(bytes, &mut out, false);
+    encode_text(bytes, &mut out, false);
     out
 }
 

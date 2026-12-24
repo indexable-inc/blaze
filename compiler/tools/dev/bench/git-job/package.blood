@@ -1,0 +1,1 @@
+Package { name: "git_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "git", caps: [.Env, .Fs], allow_ffi: true }] }

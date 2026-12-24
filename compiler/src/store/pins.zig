@@ -19,11 +19,11 @@ pub const Input = struct {
 };
 
 /// The digest that library/DIGEST names.
-pub const library_digest = "e8a1fd514896d95b61f941e4a4c0592d0813590276ebb635287e0fa43265fc27";
+pub const library_digest = "5cf0f1a9e853cdd00fa7aceefb5262760c5641c93e7be8c55ba090a0d4cef25e";
 /// Made by `release library`, which refuses another checksum.
 pub const library: Input = .{
     .name = "library-" ++ library_digest[0..16],
-    .sha256 = "f419507566fa6ddc0b41500140c22a2c12d6c5a7381fac3df5b68562dd9813b1",
+    .sha256 = "744079d70ed05aec7a703c62885389f2f2978f1888150534ef74f1bff80b303d",
     .form = .gz,
     .says = "the source of the standard library",
     .read_only = true,

@@ -2290,24 +2290,9 @@ fn lz_rans4_decode(
                 return Err(WireCodecError::Malformed { what: "LZ77 match exceeds declared output length", at: 0 });
             }
             let dst = out.len();
-            let src = dst - offset;
             out.try_resize_zeroed(new_len)?;
-            let buf = &mut **out;
-            if offset >= match_len {
-                buf.copy_within(src..src + match_len, dst);
-            } else if offset == 1 {
-                let b = buf[src];
-                buf[dst..new_len].fill(b);
-            } else {
-                // Overlapping RLE/periodic match: seed the first `offset` bytes, then double
-                // via bulk `copy_within` in `O(log match_len)` copies instead of byte-by-byte.
-                buf.copy_within(src..src + offset, dst);
-                let mut copied = offset;
-                while copied < match_len {
-                    let step = copied.min(match_len - copied);
-                    buf.copy_within(dst..dst + step, dst + copied);
-                    copied += step;
-                }
+            if !blaze_own::copy_back(&mut **out, dst, offset, match_len) {
+                return Err(WireCodecError::Malformed { what: "LZ77 match offset out of window", at: usize_to_u64(off_pos) });
             }
         }
     }
