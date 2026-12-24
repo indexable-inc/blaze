@@ -13,6 +13,7 @@ pub const order = @import("order.zig");
 pub const jobs = @import("jobs.zig");
 pub const remap = @import("remap.zig");
 pub const meaning = @import("meaning.zig");
+pub const overflow = @import("overflow.zig");
 pub const frequency = @import("frequency.zig");
 pub const Interp = @import("interp.zig");
 
