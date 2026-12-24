@@ -416,7 +416,7 @@ const Check = struct {
             .cond => {
                 const when = if (x.flags_in) try c.condition(s.r[FLAGS], w & 15) else blk: {
                     var z = try c.isZero(try c.get(s, x.a), wide);
-                    z.is = w >> 24 & 1 == 0;
+                    z.is = z.is == (w >> 24 & 1 == 0);
                     break :blk z;
                 };
                 return .{ .branch = .{ .when = when, .target = try c.target(new, x) } };
@@ -464,6 +464,12 @@ const Check = struct {
             const k = @as(u64, w >> 10 & 0xfff) << @intCast((w >> 22 & 1) * 12);
             s.r[FLAGS] = try c.term(.{ .tag = .flags_sub, .a = l, .b = try c.constant(k) });
             return set(s, x.rd, try c.plus(l, 0 -% k));
+        }
+        // The carry as a number.
+        if (w & 0xFFFFFFE0 == 0x9A1F03E0) {
+            const when = try c.condition(s.r[FLAGS], 2);
+            const arms = [2]u32{ try c.constant(@intFromBool(when.is)), try c.constant(@intFromBool(!when.is)) };
+            return set(s, x.rd, try c.term(.{ .tag = .choose, .a = when.term, .b = arms[0], .c = arms[1] }));
         }
         // Logical immediates: AND and ANDS.
         if (w & 0x9F800000 == 0x92000000 and (w >> 29 & 3 == 0 or w >> 29 & 3 == 3)) {

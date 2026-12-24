@@ -148,9 +148,16 @@ pub const Access = struct {
     /// only, and nothing here says where it ends.
     pub fn frozen(self: Access, f: *const ssa.Function) bool {
         const from = self.origin.from;
+        if (self.literal(f)) return true;
         if (!self.origin.known or f.insts.items(.op)[from] != .param) return false;
         const proof = f.borrow(from) orelse return false;
         return proof.frozen and self.origin.at <= proof.whole() and self.width <= proof.whole() - self.origin.at;
+    }
+
+    /// Bytes of a constant of the program. They are always there, and no write may reach them.
+    pub fn literal(self: Access, f: *const ssa.Function) bool {
+        const x = f.insts.get(self.origin.from);
+        return x.op == .str_ptr and self.origin.known and self.origin.at <= x.rhs and self.width <= x.rhs - self.origin.at;
     }
 };
 

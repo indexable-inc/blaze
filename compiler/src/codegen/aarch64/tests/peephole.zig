@@ -193,6 +193,28 @@ test "peephole check sees a wrong last use and a relocation left behind" {
     }
 }
 
+test "a carry that only a branch reads is the condition of the branch" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |sum| for ([_]bool{ false, true }) |once| for ([_]bool{ false, true }) |nonzero| {
+        const skip = if (nonzero) enc.cbnz(9, 3) else enc.cbz(9, 3);
+        const old = [_]u32{ if (sum) enc.addsReg(1, 1, 2) else enc.addsImm(1, 1, 7, false), enc.adcReg(9, 31, 31), skip, enc.addImm(1, 1, 1, false), if (once) enc.NOP else enc.addReg(1, 1, 9), enc.movReg(0, 1), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{1}, .cuts = &cuts });
+        try std.testing.expectEqual(old.len - 1, n);
+        try std.testing.expectEqual(enc.bCond(if (nonzero) .cs else .cc, 3), words[1]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        // Another reader makes the claim about the last use false, and the check sees it.
+        if (!once) {
+            try std.testing.expect(try refused(in));
+            continue;
+        }
+        try proof.prove(a, in);
+        words[1] ^= 1;
+        try std.testing.expect(try refused(in));
+    };
+}
+
 test "peephole integer, shift and explicitly contracted FP words" {
     const cases = [_]struct { name: []const u8, first: u32, second: u32, fused: u32 }{
         .{ .name = "multiply add", .first = enc.mulReg(0, 1, 2), .second = enc.addReg(0, 3, 0), .fused = 0x9b02_0c20 },

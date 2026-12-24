@@ -100,6 +100,7 @@ pub fn native(queue: anytype, op: Op, key: T, caller: ?ids.Def) !?Native {
                 if (out.len != s.len) return error.InvalidVector;
                 if (out.len * out.width != out.size) return null;
                 if (out.width > s.width and op == .cast) return only(queue, .{ .size = out.size, .lane = out.width, .kind = .{ .widen = .{ .from = s.elem, .to = out.elem } } });
+                if (out.width < s.width and op == .cast) return only(queue, .{ .size = out.size, .lane = out.width, .kind = .{ .narrow = .{ .from = s.elem, .to = out.elem } } });
                 break :wider .{ .recipe = .{ .op = op, .from = s.elem, .to = out.elem } };
             },
         },

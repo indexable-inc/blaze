@@ -248,7 +248,10 @@ const Passes = struct {
         p.begin();
         const known = runs(.loads) and try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
         try p.done("loads", known);
-        return known;
+        p.begin();
+        const lanes = if (p.module) |m| runs(.first_lanes) and try @import("first_lane.zig").run(p.allocator, p.func, m, p.scratch.allocator()) else false;
+        try p.done("first_lane", lanes);
+        return known or lanes;
     }
 
     fn diamonds(p: *Passes) !bool {
