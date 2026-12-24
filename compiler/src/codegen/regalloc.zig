@@ -33,14 +33,14 @@ fn isFpProducer(m: *const mir.MFunc, f: *const Function, id: ValueId) bool {
 }
 
 /// Reserve v0/v1 for arithmetic scratch. `homes` says what the vectors of the function left.
-/// v16..v31 are only used when `allow_high` is true: no calls.
+/// All of the pool is caller-saved. A call ends the region, so even a
+/// function with calls can use the full pool between them.
 /// Walk backwards from each last use, committing a bank change only after
 /// every read has been seen in this region. Otherwise the GP or spill home
 /// remains valid. Calls and NEON/vector operations split regions.
-pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const Homes, allow_high: bool, first: u32, end: u32) void {
+pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const Homes, first: u32, end: u32) void {
     const Pending = struct { id: ValueId = NONE, reads: u32 = 0 };
     var active: [fp_pool.len]Pending = @splat(.{});
-    const pool_len: usize = if (allow_high) fp_pool.len else 6;
     const ops = f.insts.items(.op);
     const lhss = f.insts.items(.lhs);
     const rhss = f.insts.items(.rhs);
@@ -109,7 +109,7 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
             if (expected_ty) |ty| if (types[id] != ty) continue;
             if (multi_only and a.use_count[id] <= 1) continue;
             var free: ?*Pending = null;
-            for (active[0..pool_len], fp_pool[0..pool_len]) |*r, v| {
+            for (&active, fp_pool) |*r, v| {
                 if (r.id == id) {
                     r.reads += 1;
                     break;
@@ -120,7 +120,7 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
             }
         }
         // Retire after the reads so the destination is distinct from both sources.
-        for (active[0..pool_len], 0..) |*r, k| {
+        for (&active, 0..) |*r, k| {
             if (r.id != i) continue;
             if (r.reads == a.use_count[i]) a.locs[i] = .{ .tag = .reg, .val = fp_base + @as(u32, fp_pool[k]) };
             r.* = .{};
@@ -1024,16 +1024,16 @@ test "regalloc FP bank keeps simultaneous values distinct and leaves excess home
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]bool{ false, true }) |allow_high| {
-        const limit: usize = if (allow_high) fp_pool.len else 6;
-        const count = limit + 2;
+    for ([_]bool{ false, true }) |with_call| {
+        const count = fp_pool.len + 2;
         for ([_]ssa.IrType{ .f32, .f64 }) |ty| {
             var b = try ssa.SsaBuilder.init(a, "pressure", &.{ ty, ty }, ty);
             defer b.deinit();
             b.switchToBlock(try b.createBlock());
             const x = try b.param(0);
             const y = try b.param(1);
-            var products: [fp_pool.len + 2]ValueId = undefined;
+            if (with_call) _ = try b.call(0, .void, &.{});
+            var products: [count]ValueId = undefined;
             for (products[0..count]) |*p| p.* = try b.fmul(x, y);
             var last: ValueId = NONE;
             for (products[0..count]) |p| last = try b.fneg(p);
@@ -1045,7 +1045,8 @@ test "regalloc FP bank keeps simultaneous values distinct and leaves excess home
             const alloc = try arm.allocate(a, &f, .native, null);
             const before = try a.dupe(Loc, alloc.locs);
             const blk = f.blocks.items[0];
-            floatSlots(&m, &f, alloc, &.{}, allow_high, blk.inst_start + 1, blk.inst_end);
+            try t.expectEqual(with_call, alloc.has_calls);
+            @import("aarch64/selection.zig").block(&m, &f, alloc, &.{}, &.{}, blk.inst_start + 1, blk.inst_end);
             var seen: u32 = 0;
             for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
                 if (op != .fmul or loc.tag != .reg or loc.val < fp_base) {
@@ -1056,7 +1057,7 @@ test "regalloc FP bank keeps simultaneous values distinct and leaves excess home
                 try t.expect(seen & bit == 0);
                 seen |= bit;
             }
-            const expected_mask: u32 = if (allow_high) 0xffff_00fc else 0xfc;
+            const expected_mask: u32 = 0xffff_00fc;
             try t.expectEqual(expected_mask, seen);
         }
     }
@@ -1089,7 +1090,7 @@ test "regalloc FP bank requires every read before a call or other barrier" {
     const alloc = try arm.allocate(a, &f, .native, null);
     const before = try a.dupe(Loc, alloc.locs);
     const blk = f.blocks.items[0];
-    floatSlots(&m, &f, alloc, &.{}, false, blk.inst_start + 1, blk.inst_end);
+    floatSlots(&m, &f, alloc, &.{}, blk.inst_start + 1, blk.inst_end);
     for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
         if (op == .fadd or op == .fsub) {
             try t.expect(loc.tag == .reg and loc.val >= fp_base + 2 and loc.val <= fp_base + 7);
