@@ -148,10 +148,12 @@ What the main commands do (`blaze --help` lists all):
 - `blaze check [DIR | FILE.rs]` runs steps 1 to 6 on a package or workspace and its dependencies, or on
   one file that needs only the library. It exits 0 when everything was checked, 1 for program errors,
   and 2 when something could not be checked yet, naming each blocker and its place.
-  `blaze check --rust-version 1.81` checks standard library method calls written with a dot in
-  the selected packages or file against that release. Dependencies and `cfg(version)` still use
-  the bundled compiler. A manifest's `rust-version` describes a minimum toolchain, so ordinary
-  checks allow newer methods in code selected by the current compiler.
+  `blaze check --rust-version 1.81` checks standard library imports, type and value paths, dot
+  calls and associated functions and constants in expressions in the selected packages or file.
+  Named reexports use the release of the spelling you chose. Dependencies and `cfg(version)`
+  still use the bundled compiler. The check does not cover language syntax, macro invocations,
+  associated type projections or when a function became callable in a constant. A manifest's
+  `rust-version` describes a minimum toolchain and leaves this check off.
 - `blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]` checks the same way, then
   writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on
   Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When

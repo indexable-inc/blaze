@@ -692,13 +692,16 @@ pub const Crate = struct {
         };
     }
     pub fn candidate(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) ?defs.Res {
+        return c.candidateThrough(owner, name, ns, &.{});
+    }
+    fn candidateThrough(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace, route: []Def) ?defs.Res {
         const rows = c.home(owner).rows;
         const kinds = rows.items(.kind);
         const parents = rows.items(.parent);
         var d = owner;
         // A body can still name its generics. An item declared inside it cannot.
         while (kinds[d.index] == .module and rows.items(.name)[d.index] == .empty and d != c.table.root) {
-            if (c.table.blockBinding(d, ns, name)) return if (c.table.resolve(d, ns, &.{name}, .scope)) |r| r.res else null;
+            if (c.table.blockBinding(d, ns, name)) return if (c.table.resolveThrough(d, ns, &.{name}, .scope, route)) |r| r.res else null;
             d = parents[d.index];
         }
         while (kinds[d.index] != .module) : (d = parents[d.index]) {
@@ -708,7 +711,7 @@ pub const Crate = struct {
             if (name == @import("../symbols.zig").known("Self") and hasSelf(kinds[d.index]))
                 return if (ns == .values) .{ .self_constructor = d } else .{ .self_type = d };
         }
-        if (c.table.resolve(d, ns, &.{name}, .scope)) |r| return r.res;
+        if (c.table.resolveThrough(d, ns, &.{name}, .scope, route)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
             // The type of no value has a name where `!` separates a value from its errors.
@@ -894,12 +897,22 @@ pub const Crate = struct {
             try c.fault(p, .unresolved_path, c.text(seg[1]));
             return .{ .res = .err };
         }
+        var local: [16]Def = undefined;
+        const route: []Def = if (c.options.rust_version == null) &.{} else if (seg.len <= local.len) local[0..seg.len] else try c.work.alloc(Def, seg.len);
         if (!global and scope_id == c.scope(owner)) {
-            if (first orelse c.candidate(owner, seg[0], if (seg.len > 1) .types else ns)) |r| {
-                if (seg.len == 1 or r != .def or !c.table.isModule(r.def)) return .{ .res = r, .unresolved = @intCast(seg.len - 1) };
+            const head = route[0..@min(1, route.len)];
+            if (head.len != 0) head[0] = Def.none;
+            if (first orelse c.candidateThrough(owner, seg[0], if (seg.len > 1) .types else ns, head)) |r| {
+                if (seg.len == 1 or r != .def or !c.table.isModule(r.def)) {
+                    if (head.len != 0) try @import("stability.zig").checkPath(c, p, seg[0..1], head);
+                    return .{ .res = r, .unresolved = @intCast(seg.len - 1) };
+                }
             }
         }
-        if (c.table.resolve(scope_id, ns, seg, begin)) |r| return r;
+        if (c.table.resolveThrough(scope_id, ns, seg, begin, route)) |r| {
+            if (route.len != 0) try @import("stability.zig").checkPath(c, p, seg, route);
+            return r;
+        }
         const problem = c.table.problem(scope_id, ns, seg, begin);
         if (problem == null and !global and seg.len > 1 and ns != .macros) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
@@ -1154,7 +1167,11 @@ pub const Crate = struct {
     /// Ends the solving of imports, and notes on the place of each what it names.
     pub fn endImports(c: *Crate) !void {
         try c.table.finish();
-        for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
+        for (c.table.uses.items) |u| {
+            try c.record(u.use.place, c.table.imported(u.use.place).?);
+            if (u.resolved != null and u.use.route.len != 0)
+                try @import("stability.zig").checkPath(c, u.use.place, u.use.path, u.use.route);
+        }
         try c.issues.appendSlice(c.a, c.table.faults.items);
     }
 };

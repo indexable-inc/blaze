@@ -27,6 +27,9 @@ pub const Start = enum {
 };
 
 pub const Use = struct {
+    declaration: Def = .none,
+    /// The public name of each segment, only for --rust-version.
+    route: []Def = &.{},
     textual: ?Binding = null,
     scope: Def,
     path: []const Symbol,
@@ -75,6 +78,8 @@ pub const Binding = struct {
         return .{ .def = b.def };
     }
 
+    /// A named reexport can have a different release from the item it names.
+    via: Def = .none,
     primitive: ?Prim = null,
     def: Def,
     vis: Vis,
@@ -97,9 +102,10 @@ const Settled = struct {
 
     const Glob = struct { from: Def, to: Def, vis: Vis };
 
-    /// A `Binding` in half the room.
+    /// A compact `Binding` after solving.
     const Winner = extern struct {
         def: Def,
+        via: Def = .none,
         /// None for a public one.
         restricted: Def,
         /// One more than its number, or zero for none.
@@ -108,7 +114,7 @@ const Settled = struct {
 
         fn of(b: Binding) Winner {
             std.debug.assert(b.vis == .public or b.vis.restricted != Def.none);
-            return .{ .def = b.def, .restricted = if (b.vis == .public) .none else b.vis.restricted, .primitive = number(b.primitive), .problem = number(b.problem) };
+            return .{ .def = b.def, .via = b.via, .restricted = if (b.vis == .public) .none else b.vis.restricted, .primitive = number(b.primitive), .problem = number(b.problem) };
         }
         fn number(x: anytype) u16 {
             return if (x) |e| @intCast(@backingInt(e) + 1) else 0;
@@ -162,7 +168,7 @@ const Settled = struct {
             if (number == 0) return null;
             if (!Key.Context.eql(.{}, key, s.keys[number - 1])) continue;
             const w = s.winners[number - 1];
-            return .{ .def = w.def, .vis = if (w.restricted == Def.none) .public else .{ .restricted = w.restricted }, .primitive = if (w.primitive == 0) null else @fromBackingInt(w.primitive - 1), .problem = if (w.problem == 0) null else @fromBackingInt(@intCast(w.problem - 1)) };
+            return .{ .def = w.def, .via = w.via, .vis = if (w.restricted == Def.none) .public else .{ .restricted = w.restricted }, .primitive = if (w.primitive == 0) null else @fromBackingInt(w.primitive - 1), .problem = if (w.problem == 0) null else @fromBackingInt(@intCast(w.problem - 1)) };
         }
     }
 };
@@ -186,6 +192,7 @@ const Event = union(enum) { check: u32, change: Key };
 /// How a macro is called. A name that is one word skips the macros of the other sort.
 pub const Sort = enum { call, attribute, both };
 const Search = struct {
+    route: []Def = &.{},
     anchor: ?Def = null,
     scope: Def,
     path: []const Symbol,
@@ -560,6 +567,10 @@ pub const Table = struct {
 
     fn search(t: *const Table, q: Search) A.Error!Answer {
         if (q.path.len == 0) return .{};
+        if (q.route.len != 0) {
+            std.debug.assert(q.route.len >= q.path.len);
+            @memset(q.route, Def.none);
+        }
         var i: usize = 0;
         const first = q.path[0];
         var scope = q.scope;
@@ -631,6 +642,7 @@ pub const Table = struct {
             found = result orelse return .{};
             if (found.problem) |issue| return .{ .problem = issue };
             if (!t.canImport(found.def, found.vis, q.scope)) return .{ .problem = .private };
+            if (q.route.len != 0) q.route[i] = if (found.via == Def.none) found.def else found.via;
             scope = found.def;
             if (i + 1 < q.path.len and !t.isModule(scope)) return .{ .binding = found, .rest = @intCast(q.path.len - i - 1) };
         }
@@ -661,7 +673,10 @@ pub const Table = struct {
     }
 
     pub fn resolve(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, start: Start) ?defs.Partial {
-        const a = t.query(scope, ns, path, start);
+        return t.resolveThrough(scope, ns, path, start, &.{});
+    }
+    pub fn resolveThrough(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, start: Start, route: []Def) ?defs.Partial {
+        const a = t.search(.{ .scope = scope, .ns = ns, .path = path, .start = start, .route = route }) catch unreachable; // A lookup without subscriptions allocates nothing.
         return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
     }
 
@@ -717,7 +732,8 @@ pub const Table = struct {
         var exported = false;
         for (spaces) |ns| {
             if ((u.glob or self_leaf) and ns != .types) break;
-            const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = ns, .path = path, .start = u.start, .use = id });
+            const route: []Def = if (p.resolved == null) u.route else &.{};
+            const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = ns, .path = path, .start = u.start, .use = id, .route = route });
             if (a.problem) |issue| failure = issue;
             var imported_binding: ?Binding = null;
             if (a.binding) |b| {
@@ -729,7 +745,7 @@ pub const Table = struct {
                             p.resolved = b.def;
                             p.primitive = b.primitive;
                         }
-                        imported_binding = .{ .def = b.def, .primitive = b.primitive, .vis = u.vis };
+                        imported_binding = .{ .def = b.def, .primitive = b.primitive, .vis = u.vis, .via = u.declaration };
                         if (!t.wider(b.vis, u.vis)) {
                             imported_binding.?.vis = b.vis;
                             narrow = true;

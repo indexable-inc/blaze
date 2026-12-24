@@ -2549,6 +2549,63 @@ test "rust.check rust-version changes library method availability even with a wa
     }
 }
 
+test "rust.check rust-version follows the written library path and each public reexport" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data =
+        \\#![feature(staged_api)]
+        \\#[stable(feature="s", since="1.64")] pub struct Shelf;
+        \\#[stable(feature="s", since="1.0")] pub use Shelf as Early;
+        \\#[stable(feature="s", since="1.0")] pub fn old() -> bool { true }
+        \\#[stable(feature="s", since="1.64")] pub use old as later;
+        \\#[stable(feature="s", since="1.64")] pub fn recent() -> bool { true }
+        \\#[stable(feature="s", since="1.64")] pub mod newer {
+        \\    #[stable(feature="s", since="1.0")] pub fn old() -> bool { true }
+        \\}
+        \\impl Shelf {
+        \\    #[stable(feature="s", since="1.64")] pub fn make() -> bool { true }
+        \\    #[stable(feature="s", since="1.64")] pub const SIGN: bool = true;
+        \\}
+        \\#[macro_export] macro_rules! supplied { () => { $crate::recent() } }
+        \\#[macro_export] macro_rules! passed { ($e:expr) => { $e } }
+    });
+    for ([_]struct { S, ?S }{
+        .{ "use dep::Early as E; pub fn good(_: &E) -> bool { dep::supplied!() }", null },
+        .{ "pub fn bad(_: &dep::Shelf) {}", "Shelf" },
+        .{ "use dep::{recent as renamed}; pub fn f() -> bool { renamed() }", "recent" },
+        .{ "pub fn f() -> bool { dep::passed!(dep::recent()) }", "recent" },
+        .{ "pub fn f() -> bool { dep::later() }", "later" },
+        .{ "pub fn f() -> bool { dep::newer::old() }", "newer" },
+        .{ "pub fn f() -> bool { dep::Early::make() }", "make" },
+        .{ "pub fn f() -> bool { dep::Early::SIGN }", "SIGN" },
+        .{ "trait T { fn make() -> bool; } impl T for dep::Early { fn make() -> bool { false } } pub fn f() -> bool { dep::Early::make() }", null },
+        .{ "use dep::*; pub fn f() -> bool { later() }", "later" },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = case[0] });
+        for ([_]?u16{ null, 64, 60 }) |minor| {
+            var out = Io.Writer.Allocating.init(a);
+            errdefer std.debug.print("{s} {any}\n{s}", .{ case[0], minor, out.written() });
+            const command: Command = .{ .check = .{ .dir = root, .from = .fresh, .rust_version = if (minor) |n| .{ 1, n, 0 } else null } };
+            const result = try command.execute(t.io, &out.writer, .{ .a = a });
+            const wrong = case[1] != null and minor == 60;
+            try t.expectEqual(@as(u8, @intFromBool(wrong)), result.status);
+            if (wrong) {
+                try t.expectEqual(1, result.rows.items.items.len);
+                for ([_]S{ case[1].?, "1.64.0", "--rust-version 1.60.0" }) |word| try t.expect(std.mem.find(u8, out.written(), word) != null);
+            }
+        }
+    }
+}
+
 test "rust.check a single file is a program" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

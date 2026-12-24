@@ -695,12 +695,12 @@ pub fn Database(comptime Names: type) type {
                 q.readStability(from, item);
                 return q.db.crates.inReuseKey()[from.crate].gated(item);
             }
-            pub fn newerMethod(q: *Q, from: Def, item: Def, at: defs.Place) A.Error!?@import("../names/stability.zig").NewerMethod {
+            pub fn newerAssociated(q: *Q, from: Def, item: Def, at: defs.Place) A.Error!?@import("../names/stability.zig").Newer {
                 if (comptime !@hasField(Names, "options")) return null;
                 const user = q.db.crates.inReuseKey()[from.crate];
-                if (user.options.rust_version == null or from.crate == item.crate) return null;
+                if (user.options.rust_version == null or from.crate == item.crate or item.isMade()) return null;
                 q.readStability(from, item);
-                const newer = @import("../names/stability.zig").newerMethod(user, item, at) orelse return null;
+                const newer = @import("../names/stability.zig").associated(user, item, at) orelse return null;
                 return if (try q.enables(item, "staged_api")) newer else null;
             }
             fn readStability(q: *Q, from: Def, item: Def) void {

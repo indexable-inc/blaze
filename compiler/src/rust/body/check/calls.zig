@@ -1332,14 +1332,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
             }
         }
     }
-    if (comptime @hasDecl(@TypeOf(c.q.*), "newerMethod")) if (miss.newer) |newer| {
-        const since = newer.since;
-        const requested = newer.requested;
-        const message = try std.fmt.allocPrint(c.a, "method `{s}` requires Rust {d}.{d}.{d}. This check requested --rust-version {d}.{d}.{d}", .{
-            c.q.text(x.name), since[0], since[1], since[2], requested[0], requested[1], requested[2],
-        });
-        return c.add(.{ .origin = newer.origin, .code = .newer_method, .name = try c.q.symbol(message) });
-    };
+    if (comptime @hasDecl(@TypeOf(c.q.*), "newerAssociated")) if (miss.newer) |n| return assoc.newerItem(c, n, x.name);
     return c.fault(e, .no_method, initial, .err);
 }
 
