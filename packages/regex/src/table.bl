@@ -66,6 +66,8 @@ const MATCH: u32 = 1 << 31;
 const STOP: u32 = 1 << 30;
 /// Only the thread that begins at each position is left, and it waits for a known byte.
 const IDLE: u32 = 1 << 29;
+const FLAGS: u32 = MATCH | STOP | IDLE;
+/// Not made yet. It has every flag, so a scan stops at it.
 const UNMADE: u32 = u32::MAX;
 const NONE: u32 = u32::MAX;
 
@@ -111,21 +113,27 @@ fn holds(kind: AnchorKind, before: Edge, after: Edge) -> bool {
     }
 }
 
-/// The bytes that can begin a match, when they are few.
+/// One, two or three bytes. Where there are fewer, the last one is named again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Few(u8, u8, u8);
+
+/// How a match can begin, when that is with one of a few bytes.
 #[derive(Clone, Copy, Debug)]
-enum Beginnings {
-    One(u8),
-    Two(u8, u8),
-    Three(u8, u8, u8),
+struct Beginnings {
+    first: Few,
+    /// The bytes that can follow, when they are few as well and no match is shorter than two bytes.
+    second: Option<Few>,
 }
 
 impl Beginnings {
     fn next(self, bytes: &[u8], from: usize) -> Option<usize> {
         let rest = bytes.get(from..)?;
-        let ahead = match self {
-            Beginnings::One(a) => blaze_memchr::memchr(a, rest),
-            Beginnings::Two(a, b) => blaze_memchr::memchr2(a, b, rest),
-            Beginnings::Three(a, b, c) => blaze_memchr::memchr3(a, b, c, rest),
+        let Few(a, b, c) = self.first;
+        let ahead = match self.second {
+            Some(Few(d, e, f)) => blaze_memchr::mempair((a, b, c), (d, e, f), rest),
+            None if a == b => blaze_memchr::memchr(a, rest),
+            None if b == c => blaze_memchr::memchr2(a, b, rest),
+            None => blaze_memchr::memchr3(a, b, c, rest),
         };
         ahead.map(|ahead| from.saturating_add(ahead))
     }
@@ -348,15 +356,28 @@ impl<A: Allocator> Nfa<A> {
         }
     }
 
-    /// The bytes that begin a match: `None` when a match can be empty or when they are too many.
     fn find_beginnings(&self) -> Result<Option<Beginnings>, RegexError> using alloc: Alloc<'_> {
-        let mut stack = LinearGuard::new(Vec::<StateId>::new(), move |v| v.drop_with(alloc));
+        let mut threads = LinearGuard::new(Vec::<StateId>::new(), move |v| v.drop_with(alloc));
+        threads.try_push(self.start).map_err(|r| RegexError::alloc(r.why))?;
+        let Some(first) = self.next_bytes(&mut threads)? else { return Ok(None) };
+        let Few(a, b, c) = first;
+        // The byte after a longer character is not the first byte of the next one.
+        let ascii = a.is_ascii() && b.is_ascii() && c.is_ascii();
+        let second = if ascii { self.next_bytes(&mut threads)? } else { None };
+        Ok(Some(Beginnings { first, second }))
+    }
+
+    /// The first bytes of the characters that `threads` can take, which then stand behind them.
+    /// `None` when one of them can end a match here, or when the bytes are too many.
+    fn next_bytes(&self, threads: &mut Vec<StateId>) -> Result<Option<Few>, RegexError>
+    using alloc: Alloc<'_>
+    {
+        let mut behind = LinearGuard::new(Vec::<StateId>::new(), move |v| v.drop_with(alloc));
         let mut seen = LinearGuard::new(Vec::<bool>::new(), move |v| v.drop_with(alloc));
         seen.try_resize(self.state_count(), false).map_err(RegexError::alloc)?;
         let mut taken = [false; 256];
         let mut parts = 0usize;
-        stack.try_push(self.start).map_err(|r| RegexError::alloc(r.why))?;
-        while let Some(id) = stack.pop() {
+        while let Some(id) = threads.pop() {
             let Some(mark) = seen.get_mut(idx(id.0)) else { continue };
             if core::mem::replace(mark, true) {
                 continue;
@@ -364,15 +385,15 @@ impl<A: Allocator> Nfa<A> {
             let Some(inst) = self.state(id) else { continue };
             match inst {
                 Inst::Match => return Ok(None),
-                // An anchor that does not hold only takes beginnings away.
+                // An anchor that does not hold only takes bytes away.
                 Inst::Save { next, .. } | Inst::Anchor { next, .. } => {
-                    stack.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
+                    threads.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
                 }
                 Inst::Split { primary, secondary } => {
-                    stack.try_push(primary).map_err(|r| RegexError::alloc(r.why))?;
-                    stack.try_push(secondary).map_err(|r| RegexError::alloc(r.why))?;
+                    threads.try_push(primary).map_err(|r| RegexError::alloc(r.why))?;
+                    threads.try_push(secondary).map_err(|r| RegexError::alloc(r.why))?;
                 }
-                Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } => {
+                Inst::Char { next, .. } | Inst::AnyChar { next, .. } | Inst::Class { next, .. } => {
                     parts = parts.saturating_add(1);
                     if parts > MOST_BEGINNINGS {
                         return Ok(None);
@@ -380,9 +401,11 @@ impl<A: Allocator> Nfa<A> {
                     for (&face, taken) in self.sorts.faces.as_slice().iter().zip(taken.iter_mut()) {
                         *taken |= self.after(inst, face).is_some();
                     }
+                    behind.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
                 }
             }
         }
+        threads.try_extend_from_slice(behind.as_slice()).map_err(RegexError::alloc)?;
         let mut few = [0u8; 3];
         let mut count = 0usize;
         for byte in 0..=u8::MAX {
@@ -399,9 +422,9 @@ impl<A: Allocator> Nfa<A> {
         }
         let [a, b, c] = few;
         Ok(match count {
-            1 => Some(Beginnings::One(a)),
-            2 => Some(Beginnings::Two(a, b)),
-            3 => Some(Beginnings::Three(a, b, c)),
+            1 => Some(Few(a, a, a)),
+            2 => Some(Few(a, b, b)),
+            3 => Some(Few(a, b, c)),
             _ => None,
         })
     }
@@ -539,7 +562,7 @@ impl Table {
                 break;
             }
             let step = steps[place];
-            if step >= IDLE {
+            if step & FLAGS != 0 {
                 return Halt { at, row, step };
             }
             row = step;
@@ -559,7 +582,7 @@ impl Table {
                 break;
             }
             let step = steps[place];
-            if step >= IDLE {
+            if step & FLAGS != 0 {
                 return Halt { at, row, step };
             }
             row = step;

@@ -183,6 +183,13 @@ pub fn memchr3(a: u8, b: u8, c: u8, haystack: &[u8]) -> Option<usize> {
     simd::find_byte3(haystack, a, b, c)
 }
 
+/// The first byte of `haystack` that is one of `first` and has one of `second` after it. A set of
+/// fewer than three bytes names one of them again.
+#[inline]
+pub fn mempair(first: (u8, u8, u8), second: (u8, u8, u8), haystack: &[u8]) -> Option<usize> {
+    simd::find_pair(haystack, first, second)
+}
+
 /// The last `needle` in `haystack`.
 #[inline]
 pub fn memrchr(needle: u8, haystack: &[u8]) -> Option<usize> {

@@ -12,7 +12,7 @@ fn first_of(
     // A combined mask avoids four scalar mask transfers on a NEON miss.
     if matches!(ByteChunk::WIDTH, 16 | 32) {
         while let Some(block) = crate::simd::load_prefix::<64>(rest) {
-            if let Some(lane) = first_in_block(block, &vector) {
+            if let Some(lane) = first_in_block(|at| Some(vector(ByteChunk::load_unaligned(block.get(at..)?)?))) {
                 return Some(bytes.len() - rest.len() + lane);
             }
             rest = rest.split_at(block.len()).1;
@@ -28,16 +28,14 @@ fn first_of(
     rest.iter().position(|&byte| scalar(byte)).map(|lane| base + lane)
 }
 
+/// `matches` compares the chunk that begins at a place of the 64 bytes.
 #[inline]
-fn first_in_block(
-    block: &[u8; 64],
-    matches: impl Fn(ByteChunk) -> ByteChunk,
-) -> Option<usize> {
-    let a = matches(ByteChunk::load_unaligned(block)?);
-    let b = matches(ByteChunk::load_unaligned(block.get(ByteChunk::WIDTH..)?)?);
+fn first_in_block(matches: impl Fn(usize) -> Option<ByteChunk>) -> Option<usize> {
+    let a = matches(0)?;
+    let b = matches(ByteChunk::WIDTH)?;
     if ByteChunk::WIDTH == 16 {
-        let c = matches(ByteChunk::load_unaligned(block.get(32..)?)?);
-        let d = matches(ByteChunk::load_unaligned(block.get(48..)?)?);
+        let c = matches(32)?;
+        let d = matches(48)?;
         if a.or(b).or(c).or(d).to_mask().any() {
             return a
                 .to_mask()
@@ -53,6 +51,41 @@ fn first_in_block(
             .or_else(|| b.to_mask().first_set().map(|lane| lane + 32));
     }
     None
+}
+
+/// Finds the first byte of `first` that a byte of `second` follows. A set of fewer than three
+/// bytes names one of them again.
+#[inline]
+pub fn find_pair(bytes: &[u8], first: (u8, u8, u8), second: (u8, u8, u8)) -> Option<usize> {
+    let of = |(a, b, c)| (ByteChunk::splat(a), ByteChunk::splat(b), ByteChunk::splat(c));
+    let (one, two) = (of(first), of(second));
+    let any = |v: ByteChunk, (a, b, c)| v.eq(a).or(v.eq(b)).or(v.eq(c));
+    let pair = |at: &[u8], after: &[u8]| {
+        Some(any(ByteChunk::load_unaligned(at)?, one).and(any(ByteChunk::load_unaligned(after)?, two)))
+    };
+    let mut at = bytes;
+    let mut after = bytes.get(1..)?;
+    if matches!(ByteChunk::WIDTH, 16 | 32) {
+        while let (Some(block), Some(next)) =
+            (crate::simd::load_prefix::<64>(at), crate::simd::load_prefix::<64>(after))
+        {
+            if let Some(lane) = first_in_block(|from| pair(block.get(from..)?, next.get(from..)?)) {
+                return Some(bytes.len() - at.len() + lane);
+            }
+            at = at.split_at(block.len()).1;
+            after = after.split_at(next.len()).1;
+        }
+    }
+    while let Some(matches) = pair(at, after) {
+        if let Some(lane) = matches.to_mask().first_set() {
+            return Some(bytes.len() - at.len() + lane);
+        }
+        at = at.get(ByteChunk::WIDTH..)?;
+        after = after.get(ByteChunk::WIDTH..)?;
+    }
+    let has = |byte: u8, (a, b, c)| byte == a || byte == b || byte == c;
+    let lane = at.iter().zip(after).position(|(&x, &y)| has(x, first) && has(y, second))?;
+    Some(bytes.len() - at.len() + lane)
 }
 
 // Only one to three needles. Slice::contains would dispatch to another memchr.

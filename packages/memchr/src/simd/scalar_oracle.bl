@@ -37,6 +37,12 @@ pub fn find_byte4(bytes: &[u8], b0: u8, b1: u8, b2: u8, b3: u8) -> Option<usize>
     bytes.iter().position(|&byte| byte == b0 || byte == b1 || byte == b2 || byte == b3)
 }
 
+/// First byte of `first` that a byte of `second` follows.
+pub fn find_pair(bytes: &[u8], first: (u8, u8, u8), second: (u8, u8, u8)) -> Option<usize> {
+    let has = |byte: u8, (a, b, c)| byte == a || byte == b || byte == c;
+    (1..bytes.len()).map(|after| after - 1).find(|&at| has(bytes[at], first) && has(bytes[at + 1], second))
+}
+
 /// Last occurrence of the needle.
 pub fn rfind_byte(bytes: &[u8], b0: u8) -> Option<usize> {
     bytes.iter().rposition(|&byte| byte == b0)
