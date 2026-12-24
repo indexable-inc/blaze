@@ -10,6 +10,21 @@ use core::simd::Simd;
 
 use crate::blaze_int::Cast;
 
+/// The last eight decimal digits of `n`, with leading zeroes, by three multiplications.
+#[inline]
+#[must_use]
+pub const fn eight_digits(n: u32) -> [u8; 8] {
+    let [a, b, c, d] = (n / 10_000 % 10_000).to_le_bytes();
+    let [e, f, g, h] = (n % 10_000).to_le_bytes();
+    let fours = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    // Below 10,000 the first is a hundredth, and below 100 the second a tenth. No lane carries.
+    let hundreds = ((fours * 10_486) >> 20) & 0x0000_007f_0000_007f;
+    let pairs = hundreds | (fours - hundreds * 100) << 16;
+    let tens = ((pairs * 103) >> 10) & 0x000f_000f_000f_000f;
+    let digits = tens | (pairs - tens * 10) << 8;
+    (digits | 0x3030_3030_3030_3030).to_le_bytes()
+}
+
 /// ASCII from the start of a buffer.
 pub struct Ascii<'b> {
     bytes: &'b mut [u8],
@@ -91,6 +106,18 @@ impl<'b> Ascii<'b> {
         self.len = end;
     }
 
+    /// As [`Ascii::word`], without the `0`s that `word` ends in.
+    ///
+    /// # Panics
+    ///
+    /// As [`Ascii::word`]: eight bytes have to be free whatever stays.
+    #[inline]
+    pub fn word_until_zeroes(&mut self, word: [u8; 8]) {
+        self.word(word);
+        let [zeroes, ..] = ((u64::from_le_bytes(word) ^ 0x3030_3030_3030_3030).leading_zeros() / 8).to_le_bytes();
+        self.len -= usize::from(zeroes);
+    }
+
     /// The text, for as long as the buffer was lent.
     #[inline]
     #[must_use]
@@ -132,6 +159,24 @@ mod tests {
             text.decimal(n);
             text.digits(n, 3);
             assert_eq!(text.finish(), want.as_str());
+        }
+    }
+
+    /// Every pair of four digits is one of these, in either half.
+    #[test]
+    fn eight_digits_are_what_display_writes() {
+        for four in 0..10_000 {
+            for n in [four, four * 10_000 + 1_234, 98_760_000 + four, 4_200_000_000 + four] {
+                let mut want = crate::FixedString::<8>::new();
+                write!(want, "{:08}", n % 100_000_000).unwrap();
+                assert_eq!(&eight_digits(n), want.as_bytes());
+
+                let mut buffer = [0xff; 9];
+                let mut text = Ascii::new(&mut buffer);
+                text.byte(b'.');
+                text.word_until_zeroes(eight_digits(n));
+                assert_eq!(text.finish()[1..], *want.as_str().trim_end_matches('0'));
+            }
         }
     }
 

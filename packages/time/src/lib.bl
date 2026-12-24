@@ -12,7 +12,7 @@
 use core::fmt;
 use core::time::Duration;
 
-use blaze_own::Ascii;
+use blaze_own::{Ascii, eight_digits};
 
 pub mod req;
 
@@ -615,22 +615,19 @@ impl DateTime {
         let mut nanosecond = 0u32;
         if bytes.get(pos) == Some(&b'.') {
             pos += 1;
-            // What one more digit is worth. The ninth is worth 1.
-            let mut worth = NANOS_PER_SEC_U32;
-            while let Some(&b) = bytes.get(pos) {
-                let digit = b.wrapping_sub(b'0');
-                if digit > 9 {
-                    break;
+            let (first, digits) = eight_places(word_at(bytes, pos));
+            pos += digits;
+            nanosecond = first * 10;
+            match (digits, bytes.get(pos)) {
+                (0, _) => return Err(TimeError::ExpectedDigit { offset: pos }),
+                (8, Some(&last @ b'0'..=b'9')) => {
+                    nanosecond += u32::from(last - b'0');
+                    pos += 1;
+                    if bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                        return Err(TimeError::TooManyFractionalDigits { offset: pos });
+                    }
                 }
-                worth /= 10;
-                if worth == 0 {
-                    return Err(TimeError::TooManyFractionalDigits { offset: pos });
-                }
-                nanosecond += u32::from(digit) * worth;
-                pos += 1;
-            }
-            if worth == NANOS_PER_SEC_U32 {
-                return Err(TimeError::ExpectedDigit { offset: pos });
+                _ => {}
             }
         }
 
@@ -644,10 +641,16 @@ impl DateTime {
             }
             b'+' | b'-' => {
                 pos += 1;
-                let [h0, h1, colon, m0, m1] = padded::<5>(bytes.get(pos..).unwrap_or_default());
-                let off_h = two_digits(bytes, pos, h0, h1)?;
-                exactly(bytes, pos + 2, b':', colon)?;
-                let off_m = two_digits(bytes, pos + 3, m0, m1)?;
+                let text = word_at(bytes, pos);
+                let (off_h, off_m) = match OFFSET.read(text) {
+                    Some([hour, _, _, minute, ..]) => (hour, minute),
+                    None => {
+                        let [h0, h1, colon, m0, m1, ..] = text;
+                        let hour = two_digits(bytes, pos, h0, h1)?;
+                        exactly(bytes, pos + 2, b':', colon)?;
+                        (hour, two_digits(bytes, pos + 3, m0, m1)?)
+                    }
+                };
                 if off_h >= 24 {
                     return Err(TimeError::InvalidHour { hour: off_h });
                 }
@@ -696,6 +699,7 @@ fn at_once(bytes: &[u8]) -> Option<([u8; 4], u8, [u8; 3])> {
 const CALENDAR: Form = Form::of(*b"0000-00-");
 const DAY: Form = Form::of(*b"00\0\0\0\0\0\0");
 const CLOCK: Form = Form::of(*b"00:00:00");
+const OFFSET: Form = Form::of(*b"00:00\0\0\0");
 
 /// Eight bytes of text in which each `00` stands for a number of two digits. All are read or written in one word.
 struct Form {
@@ -750,6 +754,29 @@ impl Form {
     }
 }
 
+/// The digits that `text` begins with, as the first of eight decimal places, and how many they are.
+#[inline]
+fn eight_places(text: [u8; 8]) -> (u32, usize) {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = ONES << 7;
+    let found = u64::from_le_bytes(text) ^ (ONES * 0x30);
+    // Bit 7 is set in each lane that is no digit. No lane carries.
+    let other = ((found & !HIGH).wrapping_add(ONES * 0x76) | found) & HIGH;
+    // Eight when all are digits. What is behind the last goes, and zeroes stand there.
+    let digits = other.trailing_zeros() / 8;
+    let mut n = match digits {
+        0 => return (0, 0),
+        _ => (found << (64 - 8 * digits)) >> (64 - 8 * digits),
+    };
+    // Pairs of one digit, of two, of four.
+    n = (n.wrapping_mul(10).wrapping_add(n >> 8)) & 0x00ff_00ff_00ff_00ff;
+    n = (n.wrapping_mul(100).wrapping_add(n >> 16)) & 0x0000_ffff_0000_ffff;
+    n = n.wrapping_mul(10_000).wrapping_add(n >> 32);
+    let [a, b, c, d, ..] = n.to_le_bytes();
+    let [count, ..] = digits.to_le_bytes();
+    (u32::from_le_bytes([a, b, c, d]), usize::from(count))
+}
+
 /// For a time that is wrong somewhere: what [`at_once`] reads, up to the first byte that is not as it has to be.
 #[cold]
 fn one_by_one(bytes: &[u8]) -> Result<(Date, u8, [u8; 3]), TimeError> {
@@ -771,6 +798,18 @@ fn one_by_one(bytes: &[u8]) -> Result<(Date, u8, [u8; 3]), TimeError> {
     exactly(bytes, 16, b':', colon_too)?;
     let second = two_digits(bytes, 17, s0, s1)?;
     Ok((date, sep, [hour, minute, second]))
+}
+
+/// The eight bytes from `at` on, with 0 in place of those past the end.
+#[inline]
+fn word_at(bytes: &[u8], at: usize) -> [u8; 8] {
+    let rest = bytes.get(at..).unwrap_or_default();
+    match (rest.first_chunk(), bytes.last_chunk()) {
+        (Some(whole), _) => *whole,
+        // The last eight bytes hold them all, behind others.
+        (None, Some(last)) if !rest.is_empty() => (u64::from_le_bytes(*last) >> (8 * (8 - rest.len()))).to_le_bytes(),
+        _ => padded(rest),
+    }
 }
 
 /// The first `N` bytes, with 0 in place of those past the end.
@@ -842,13 +881,14 @@ impl Text<'_> {
     fn time(&mut self, time: &Time) {
         self.0.word(CLOCK.write([time.hour, 0, 0, time.minute, 0, 0, time.second, 0]));
         if time.nanosecond != 0 {
-            let (mut part, mut wide) = (time.nanosecond, 9);
-            while part % 10 == 0 {
-                part /= 10;
-                wide -= 1;
-            }
             self.0.byte(b'.');
-            self.0.digits(u64::from(part), wide);
+            let (places, ninth) = (eight_digits(time.nanosecond / 10), time.nanosecond % 10);
+            if ninth == 0 {
+                self.0.word_until_zeroes(places);
+            } else {
+                self.0.word(places);
+                self.0.digits(u64::from(ninth), 1);
+            }
         }
     }
 
@@ -1071,6 +1111,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_fraction_of_every_length_is_read_and_written_again() {
+        for digits in ["", "9", "10", "866", "0040", "99999", "994491", "1000000", "12345678", "123456789", "000000001", "0000000000"] {
+            for tail in ["Z", "+04:00", "-23:59", "x"] {
+                let text = std::format!("2026-12-23T19:32:07.{digits}{tail}");
+                let got = DateTime::parse_rfc3339(&text);
+                if digits.is_empty() {
+                    assert_eq!(got, Err(TimeError::ExpectedDigit { offset: 20 }));
+                } else if digits.len() > 9 {
+                    assert_eq!(got, Err(TimeError::TooManyFractionalDigits { offset: 29 }));
+                } else if tail == "x" {
+                    assert_eq!(got, Err(TimeError::ExpectedOffset { offset: 20 + digits.len() }));
+                } else {
+                    let time = got.unwrap();
+                    assert_eq!(std::format!("{:09}", time.time.nanosecond), std::format!("{digits:0<9}"));
+                    let short = digits.trim_end_matches('0');
+                    let dot = if short.is_empty() { "" } else { "." };
+                    assert_eq!(std::format!("{time}"), std::format!("2026-12-23T19:32:07{dot}{short}{tail}"));
+                }
+            }
+        }
+        assert_eq!(DateTime::parse_rfc3339("2026-12-23T19:32:07+04-00"), Err(TimeError::ExpectedByte { offset: 22, expected: b':', found: b'-' }));
+        assert_eq!(DateTime::parse_rfc3339("2026-12-23T19:32:07+04:0"), Err(TimeError::UnexpectedEnd { offset: 24 }));
+        assert_eq!(DateTime::parse_rfc3339("2026-12-23T19:32:07+04:00\0"), Err(TimeError::TrailingBytes { offset: 25 }));
     }
 
     #[test]
