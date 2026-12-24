@@ -6,6 +6,11 @@ Each call to `draw` advances one round and emits the inside of an SVG with
 `viewBox="0 0 1000 1000" preserveAspectRatio="none"`. Supply monotonic time in seconds
 and the actual width divided by height. Use the same aspect ratio for pointer input.
 The browser owns the controls. These games have no script, sound or network dependency.
+Before a tile comes into view, call `prepare(mut games, id, aspect)` during idle
+time until it returns true. Each call advances a bounded batch of 16 ms simulation
+steps without emitting SVG. Use the same aspect as `draw`. Changing it before
+first paint restarts preparation. The first draw completes any remaining steps
+and starts the clock, even if no idle time was available.
 
 | ID | Game | Controls |
 | --- | --- | --- |
@@ -20,11 +25,15 @@ The browser owns the controls. These games have no script, sound or network depe
 Call `pointer` with 0 for move, 1 for press and 2 for release. Coordinates are fractions of the viewport.
 Call `key` with codes 1–5 for left, right, up, down and Space or 6–11 for the six materials.
 Pass `true` to press and `false` to release. Call `reset` with the game ID to start over.
+Call `clear_input` on blur to release the controls. When `lost` is true, use `record`
+to distinguish a new high score from a tie. The `best` score survives a restart.
 Drift reports hundredths of a second, showing elapsed time until a lap is complete and then the best lap.
+`lap_complete` tells the score panel when to make this change.
 
 To inspect the same frame from every tile without opening a browser, run these commands from the repository root.
 
 ```sh
 blaze test packages/page-games
+blaze test packages/page-games --opt speed
 blaze eval - < packages/page-games/preview.repl | sed -n '/^<svg xmlns=/,/^<\/svg>$/p' > /tmp/blaze-games.svg
 ```

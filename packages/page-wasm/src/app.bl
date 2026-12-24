@@ -12,6 +12,14 @@ pub extern "C" fn scale() -> f64 { SCALE }
 pub extern "C" fn animated(view: u32, reduced: u32) -> u32 {
     (reduced == 0 || view == 8 || view == 47) as u32
 }
+
+/// Prepare part of a preview when the browser has time to spare.
+/// A first paint can finish the work at any point.
+#[unsafe(no_mangle)]
+pub extern "C" fn prepare(view: u32, w: f64, h: f64) -> u32 {
+    if !(40..47).contains(&view) || h <= 0.0 || w <= 0.0 { return 1; }
+    browser(|s| page_games::prepare(mut s.games, view - 40, w / h) as u32)
+}
 type Frame(len: usize, bytes: [u8; CAP])
 impl core::fmt::Write for Frame {
     fn write_str(mut self, s: &str) -> core::fmt::Result {
