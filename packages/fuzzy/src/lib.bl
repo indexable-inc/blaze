@@ -1,7 +1,7 @@
 //! Fuzzy search over UTF-8 lines.
 //!
 //! Split a query with [`tokens`], decode escaped spaces and parse each [`Term`] once.
-//! Reuse a [`Matcher`] across lines. [`rank`] sorts the hits without copying the input.
+//! [`Matcher::scan`] visits matching lines. [`rank`] sorts the hits without copying the input.
 //! Plain terms match a subsequence. Use `'literal` for a substring, `'word'` for a
 //! whole word, `^start` or `end$` to anchor it, and `!literal` to exclude a substring.
 //! Prefixing an exclusion with a quote, as in `!'abc`, excludes a subsequence.
@@ -10,6 +10,7 @@
 
 #[cfg(test)]
 mod tests;
+mod scan;
 
 /// Smart folds case unless a term contains an upper-case letter.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,17 +166,26 @@ fn folded(ch: char) -> char {
     if lower.next().is_none() { result } else { ch }
 }
 
-// A match earns 16 per query byte and 12 for every adjacent pair.
+const MATCH: i64 = 16;
+const ADJACENT: i64 = 12;
+const FIRST: i64 = 16;
+const PATH: i64 = 10;
+const OPEN_GAP: i64 = 3;
+
 fn points(width: usize) -> i64 {
-    28 * width as i64 - 12
+    (MATCH + ADJACENT) * width as i64 - ADJACENT
 }
 
 fn boundary(line: &str, at: usize) -> i64 {
-    match line[..at].chars().next_back() {
-        None => 16,
-        Some('/' | '\\') => 10,
+    bonus(line[..at].chars().next_back(), line[at..].chars().next())
+}
+
+fn bonus(previous: Option<char>, current: Option<char>) -> i64 {
+    match previous {
+        None => FIRST,
+        Some('/' | '\\') => PATH,
         Some('_' | '-' | '.' | ':' | ' ' | '\t') => 8,
-        Some(prev) if prev.is_lowercase() && line[at..].chars().next().is_some_and(char::is_uppercase) => 9,
+        Some(prev) if prev.is_lowercase() && current.is_some_and(char::is_uppercase) => 9,
         Some(_) => 0,
     }
 }
@@ -215,7 +225,7 @@ impl Matcher {
         // No alignment can beat an exact prefix. Each gap costs at least three
         // points and gives up twelve, more than any internal boundary bonus.
         if line.starts_with(term.text) {
-            return Some(16 + points(term.text.len()));
+            return Some(FIRST + points(term.text.len()));
         }
         let start = term.start(line)?;
         if term.negative {
@@ -250,7 +260,7 @@ impl Matcher {
                 let mut value = IMPOSSIBLE;
                 if term.matches(want, ch) {
                     let bonus = boundary(line, start + at);
-                    let prefix = if i == 0 { bonus } else { (adjacent + 12).max(gap - at as i64 - 2 + bonus) };
+                    let prefix = if i == 0 { bonus } else { (adjacent + ADJACENT).max(gap - at as i64 - (OPEN_GAP - 1) + bonus) };
                     value = prefix + points(want.len_utf8()) - (ch != want) as i64;
                     best = best.max(value);
                 }
@@ -270,7 +280,7 @@ fn greedy(term: &Term<'_>, line: &str, start: usize) -> Option<i64> {
     for want in term.text.chars() {
         let (at, ch) = hay.find(|&(_, ch)| term.matches(want, ch))?;
         total += points(want.len_utf8()) - (ch != want) as i64;
-        total += if at == 0 { boundary(line, start) } else if at == end { 12 } else { boundary(line, start + at) - (at - end) as i64 - 2 };
+        total += if at == 0 { boundary(line, start) } else if at == end { ADJACENT } else { boundary(line, start + at) - (at - end) as i64 - (OPEN_GAP - 1) };
         end = at + ch.len_utf8();
     }
     Some(total)

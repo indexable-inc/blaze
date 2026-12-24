@@ -88,3 +88,54 @@ fn a_long_window_considers_the_last_possible_start() {
     line[4099] = b'b';
     assert_eq!(score("ab", core::str::from_utf8(&line).unwrap()), Some(44));
 }
+
+fn check_scan<const N: usize>(tokens: [&str; N], text: &str, separator: char) {
+    let terms = tokens.map(|t| super::Term::parse(t, super::Case::Smart, false).unwrap());
+    let mut reference = super::Matcher::new();
+    let mut expected = text.split_terminator(separator).enumerate().filter_map(|(index, line)| {
+        Some((index, line, reference.score(&terms, line)?))
+    });
+    super::Matcher::new().scan(&terms, text, separator, |hit| {
+        assert_eq!(expected.next(), Some((hit.index, hit.text, hit.score)));
+    });
+    assert_eq!(expected.next(), None);
+}
+
+#[test]
+fn scanning_scores_each_record_as_if_on_its_own() {
+    let text = "\nA\nb\na_b\naaaabbbb\na_B\nabbab\na.b\nempty\nZZAB\nAaBb\nendaba\n0123456789\naab\naba\nA_b\n";
+    check_scan(["ab"], text, '\n');
+    check_scan(["aa"], text, '\n');
+    check_scan(["ab", "a", "!bb"], text, '\n');
+    check_scan(["!ab"], text, '\n');
+    check_scan(["!'ab", "a"], text, '\n');
+    check_scan(["aB"], text, '\n');
+}
+
+#[test]
+fn a_mixed_block_can_fold_across_utf8_widths() {
+    let text = "ſky\0SKY\0ſKy\0silly kitten yesterday\0abc\0σ\0sk\0\0s\0y\0ሴsky\0sk-y\0ſKY\0ß\0ſK";
+    check_scan(["sky"], text, '\0');
+    check_scan(["sk", "!y"], text, '\0');
+    check_scan(["ſ"], text, '\0');
+}
+
+#[test]
+fn records_at_every_offset_include_long_lines_and_a_final_fragment() {
+    let mut bytes = [b'a'; 512];
+    for n in 1..=80 {
+        bytes.fill(b'a');
+        for record in bytes.chunks_mut(n) {
+            if let Some((end, body)) = record.split_last_mut() {
+                *end = b'\n';
+                if let Some(ch) = body.last_mut() {
+                    *ch = b'b';
+                }
+            }
+        }
+        let text = core::str::from_utf8(&bytes[..511]).unwrap();
+        check_scan(["ab"], text, '\n');
+        check_scan(["ba"], text, '\n');
+        check_scan(["aa", "b", "!c"], text, '\n');
+    }
+}

@@ -59,11 +59,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> std::io::Result<u8
     let separator = if matches.flag("read0") { '\0' } else { '\n' };
     let mut matcher = fuzzy::Matcher::new();
     let mut hits = Vec::new();
-    for (index, text) in input.split_terminator(separator).enumerate() {
-        if let Some(score) = matcher.score(&terms, text) {
-            hits.push(fuzzy::Hit { text, index, score });
-        }
-    }
+    matcher.scan(&terms, &input, separator, |hit| hits.push(hit));
     if !matches.flag("no-sort") && !terms.is_empty() {
         fuzzy::rank(mut hits);
     }
@@ -71,9 +67,10 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> std::io::Result<u8
         hits.truncate(limit);
     }
     let last = if matches.flag("print0") { b'\0' } else { b'\n' };
+    let score = matches.flag("score");
     let mut out = pieces::Gather::new(std::io::stdout().lock());
     for hit in &hits {
-        if matches.flag("score") {
+        if score {
             out.put(format!("{}\t", hit.score).as_bytes())?;
         }
         out.put_ended(hit.text.as_bytes(), last)?;
