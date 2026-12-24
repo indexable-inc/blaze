@@ -10,6 +10,8 @@ fn sample(mut seed: u32) -> f64 {
 #[derive(Clone, Copy)]
 type Pos(x: f64, y: f64)
 
+fn slope(x: f64) -> f64 { (water(x+0.002)-water(x-0.002))/0.004 }
+
 fn water(x: f64) -> f64 {
     let u = -x*2.25;
     (-0.18+0.34*math::sin(u*1.05+0.4)+0.07*math::sin(u*3.1))/2.25
@@ -19,7 +21,7 @@ impl Pos {
     fn inside(self, a: f64) -> bool { self.x.abs() < a-0.055/2.25-0.012 && self.y > -0.93/2.25+0.012 && self.y < 0.8/2.25-0.012 }
     fn bank(self) -> bool { self.y > water(self.x) }
     fn wet(self, width: f64) -> bool {
-        let slope = (water(self.x+0.002)-water(self.x-0.002))/0.004;
+        let slope=slope(self.x);
         (self.y-water(self.x)).abs() < width*math::sqrt(1.0+slope*slope)
     }
     fn park(self, a: f64) -> bool {
@@ -53,12 +55,12 @@ const NONE: Street = Street { a: 0, b: 0, width: 0 };
 
 type Plan(
     a: f64, cols: usize, first: usize, seed: u32,
-    grid: [Corner; COLS*ROWS], points: [Point;CAP], degree: [u32;CAP],
+    grid: [Corner; COLS*ROWS], points: [Point;CAP], world:[Pos;CAP], degree: [u32;CAP],
     links: [Street;128], times: [u32;128], extra: usize,
 )
 
 fn plan(a: f64) -> Plan {
-    let mut base = Plan(a:a,cols:0,first:0,seed:5,grid:[BLANK; COLS*ROWS],points:[(0,0); CAP],
+    let mut base = Plan(a:a,cols:0,first:0,seed:5,grid:[BLANK; COLS*ROWS],points:[(0,0); CAP],world:[ZERO;CAP],
         degree:[0;CAP],links:[NONE;128],times:[0;128],extra:super::LAST+1);
     let ys = [-0.66,-0.51,-0.382,-0.217,-0.083,0.075,0.205,0.355,0.485];
     let mut xs = [0.0;COLS];
@@ -88,11 +90,11 @@ fn plan(a: f64) -> Plan {
     }
     for (j,&y) in ys.iter().enumerate() {
         for (i,&x) in xs[..base.cols].iter().enumerate() {
-            let p = Pos(x: x+0.016*math::sin(y*5.0+0.6)+0.010*math::sin(x*6.0),
-                y: y+0.020*math::sin(x*3.0-0.5)+0.009*math::cos(x*5.0-y*4.0));
+            let p = Pos(x: (x+0.016*math::sin(y*5.0+0.6)+0.010*math::sin(x*6.0)) as f32 as f64,
+                y: (y+0.020*math::sin(x*3.0-0.5)+0.009*math::cos(x*5.0-y*4.0)) as f32 as f64);
             if let Some(slot) = base.grid.get_mut(j*COLS+i) { slot.at = p; }
             if let Some(k) = base.node(i,j) {
-                if k < CAP { base.points[k]=p.ground(); }
+                if k < CAP && p.inside(a) { base.points[k]=p.ground();base.world[k]=p; }
             }
         }
     }
