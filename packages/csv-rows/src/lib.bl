@@ -74,9 +74,10 @@ type Quotes {
       Doubled
 }
 
-/// In a plain row that fits in one block, bit i marks a field ending at byte i.
+/// In a plain row that fits in one block, bit i marks a delimiter at byte i.
+/// The row already gives the final boundary.
 #[derive(Clone, Copy)]
-type Fields<'a> { Ends(u64) | Index(&'a [Field]) }
+type Fields<'a> { Separators(u64) | Index(&'a [Field]) }
 
 /// One row, for as long as the reader lends it.
 #[derive(Clone, Copy)]
@@ -86,7 +87,7 @@ impl<'a> Row<'a> {
     /// How many fields it has. An empty line has none.
     pub fn len(self) -> usize {
         match self.fields {
-            .Ends(ends) => ends.count_ones() as usize,
+            .Separators(bits) => bits.count_ones() as usize + usize::from(self.start != self.end),
             .Index(fields) => fields.len(),
         }
     }
@@ -99,9 +100,14 @@ impl<'a> Row<'a> {
     #[inline]
     pub fn get(self, at: usize) -> Option<Cow<'a, [u8]>> {
         match self.fields {
-            .Ends(ends) => {
-                let mut ends = ends;
-                if at >= ends.count_ones() as usize { return None; }
+            .Separators(bits) => {
+                let separators = bits.count_ones() as usize;
+                if at > separators || self.start == self.end { return None; }
+                if at == separators {
+                    let from = BLOCK - bits.leading_zeros() as usize;
+                    return self.piece.get(self.start + from..self.end).map(Cow::Borrowed);
+                }
+                let mut ends = bits;
                 let from = if at == 0 { 0 } else {
                     for _ in 1..at {
                         ends &= ends.wrapping_sub(1);
@@ -111,7 +117,7 @@ impl<'a> Row<'a> {
                     start
                 };
                 let to = ends.trailing_zeros() as usize;
-                Some(Cow::Borrowed(&self.piece[self.start + from..self.start + to]))
+                self.piece.get(self.start + from..self.start + to).map(Cow::Borrowed)
             },
             .Index(fields) => {
                 let field = *fields.get(at)?;
@@ -218,28 +224,33 @@ impl<R: Read> Rows<R> {
 
     /// Gives every row that is left to `f`, until it says false. The next call goes on behind that row.
     pub fn each<E: From<Fault>>(mut self, move mut f: impl FnMut(Row<'_>) -> Result<bool, E>) -> Result<(), E> {
+        let dialect = self.dialect;
         let mut ended = false;
         loop {
             let piece = self.pieces.held();
             let mut taken = 0;
             // A block can lend all its complete plain rows directly. Keep the
             // delimiter mask so a caller reading one column pays only for it.
-            if self.dialect.plain_rows() {
+            if dialect.plain_rows() {
                 while let Some(bytes) = piece[taken..].first_chunk::<BLOCK>() {
-                    if !plain(bytes, self.dialect.quote) { break; }
+                    if !plain(bytes, dialect.quote) { break; }
                     let mut lines = positions(bytes, b'\n');
                     if lines == 0 { break; }
-                    let separators = positions(bytes, self.dialect.delimiter);
+                    let separators = positions(bytes, dialect.delimiter);
                     let block = taken;
                     while lines != 0 {
                         let offset = lines.trailing_zeros() as usize;
-                        let last = lines & lines.wrapping_neg();
+                        // Subtracting one flips every bit through the first
+                        // newline. A newline cannot also be a separator here.
+                        let through = lines ^ (lines - 1);
                         lines &= lines - 1;
                         let end = block + offset;
-                        let ends = if end == taken { 0 } else { ((separators & (last - 1)) | last) >> (taken - block) };
-                        let row = Row { piece, fields: Fields::Ends(ends), dialect: self.dialect, start: taken, end };
+                        // Each start still in this loop lies in the block, so
+                        // the shift is exactly 0..63 even at the end of a word.
+                        let fields = (separators & through).wrapping_shr(taken.wrapping_sub(block) as u32);
+                        let row = Row { piece, fields: Fields::Separators(fields), dialect, start: taken, end };
                         self.read += 1;
-                        taken = end + 1;
+                        taken = end.wrapping_add(1);
                         if !f(move row)? {
                             self.pieces.take(taken);
                             return Ok(());
@@ -247,12 +258,12 @@ impl<R: Read> Rows<R> {
                     }
                 }
             }
-            let mut scan = Scan::new(piece, self.dialect, taken);
+            let mut scan = Scan::new(piece, dialect, taken);
             let mut open = false;
             loop {
                 match scan.row(mut self.fields, ended) {
                     .Row(end) => {
-                        let row = Row { piece, fields: Fields::Index(&self.fields), dialect: self.dialect, start: scan.start, end };
+                        let row = Row { piece, fields: Fields::Index(&self.fields), dialect, start: scan.start, end };
                         self.read += 1;
                         taken = scan.at;
                         if !f(move row)? {
