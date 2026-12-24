@@ -37,6 +37,14 @@ pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
 /// For measurements.
 pub const dropPads = @import("opt/cfg.zig").dropPads;
 
+/// Give the edge its own block when it can take ordinary instructions.
+pub fn splitEdge(a: std.mem.Allocator, f: *ssa.Function, from: ssa.BlockId, to: ssa.BlockId) !?ssa.BlockId {
+    const cfg = @import("opt/cfg.zig");
+    const edge = cfg.Edge{ .from = from, .to = to };
+    if (!cfg.splits(f, edge)) return null;
+    return try cfg.split(a, f, edge);
+}
+
 // For the code generators.
 const cpu_loops = @import("opt/cpu_loops.zig");
 pub const joined_branches = @import("opt/joined_branches.zig");

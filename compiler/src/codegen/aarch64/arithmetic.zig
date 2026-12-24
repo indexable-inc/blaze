@@ -612,7 +612,72 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
         kinds[i] = match.kind;
         lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = match.src });
     }
+    if (kinds.len != 0 and @import("../../ir/opt.zig").passes.runs(.sinking))
+        return delayUpdates(scratch, &lowered.*.?, kinds);
     return kinds;
+}
+
+/// A selected count can stop reading one step of a loop update. If the
+/// two operations now serve only the back edge, do them there. Keep IDs
+/// stable for the selection table by appending the new block.
+fn delayUpdates(a: Allocator, f: *Function, kinds: []emit.Scalar) ![]emit.Scalar {
+    const opt = @import("../../ir/opt.zig");
+    const blocks = f.blocks.items.len;
+    var live: ?[]u32 = null;
+    for (0..blocks) |i| {
+        const head: u32 = @intCast(i);
+        var phi = f.blocks.items[i].inst_start + 1;
+        while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
+            for (f.phiArgsOf(phi)) |arg| {
+                if (arg.block >= blocks or f.terminator(arg.block).op != .branch) continue;
+                const update = f.insts.get(arg.value);
+                if (!movableWord(update)) continue;
+                const other = if (update.lhs == phi) update.rhs else if (update.rhs == phi) update.lhs else continue;
+                const info = f.blocks.items[arg.block];
+                if (other <= info.inst_start or arg.value >= info.inst_end or other >= arg.value) continue;
+                const step = f.insts.get(other);
+                if (!movableWord(step)) continue;
+                if (step.lhs != phi or f.insts.items(.op)[step.rhs] != .const_u64) continue;
+                if (live == null) {
+                    const counts = try @import("../vector_homes.zig").useCounts(a, f);
+                    Pattern.markDead(f, kinds, counts);
+                    live = counts;
+                }
+                if (live.?[arg.value] != 1 or live.?[other] != 1) continue;
+                const b = try opt.splitEdge(a, f, arg.block, head) orelse continue;
+                const at = f.blocks.items[b].inst_start + 1;
+                const jump = f.insts.get(at);
+                var next = update;
+                if (next.lhs == other) next.lhs = at else next.rhs = at;
+                f.insts.set(at, step);
+                try f.insts.append(a, next);
+                try f.insts.append(a, jump);
+                f.blocks.items[b].inst_end += 2;
+                for (f.phi_incomings.items[f.insts.items(.lhs)[phi]..][0..f.insts.items(.rhs)[phi]]) |*inc| {
+                    if (inc.block == b) inc.value = at + 1;
+                }
+                kinds[arg.value] = .dead;
+                kinds[other] = .dead;
+            }
+        }
+    }
+    if (kinds.len == f.insts.len) return kinds;
+    // Erase the entire dead chain before allocating registers. A dead
+    // destination can otherwise block folding a shift across the gap.
+    for (kinds, 0..) |kind, id| {
+        if (kind == .dead) f.insts.set(id, .{ .op = .nop, .ty = .void });
+    }
+    const out = try a.alloc(emit.Scalar, f.insts.len);
+    @memcpy(out[0..kinds.len], kinds);
+    @memset(out[kinds.len..], .ordinary);
+    return out;
+}
+
+fn movableWord(x: ssa.Inst) bool {
+    return x.ty == .u64 and switch (x.op) {
+        .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .ror => true,
+        else => false,
+    };
 }
 
 fn extremum(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, locs: []const Loc, i: u32, cmp: u32) !bool {
