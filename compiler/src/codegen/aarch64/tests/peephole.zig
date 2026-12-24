@@ -77,17 +77,17 @@ const rewrites = [_]Rewrite{
     } },
     // Two uses of one literal, another, and two words, which stay.
     .{ .name = "literals", .live = returned | 7 << 9, .old = &.{
-        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2),      enc.movk(9, 0x2d30, 3), enc.cbz(0, 6), enc.movz(10, 1, 0),
-        enc.movk(10, 2, 2),     enc.movk(10, 3, 3),     enc.movz(11, 5, 0),          enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0),
-        enc.movk(0, 0x3a30, 1), enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3),      enc.RET,
+        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2), enc.movk(9, 0x2d30, 3), enc.cbz(0, 6),          enc.movz(10, 1, 0),
+        enc.movk(10, 2, 2),     enc.movk(10, 3, 3),     enc.movz(11, 5, 0),     enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0), enc.movk(0, 0x3a30, 1),
+        enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3), enc.RET,
     } },
     .{ .name = "entry into a constant", .live = returned | 1 << 9, .old = &.{
         enc.movz(9, 1, 0), enc.movk(9, 2, 1), enc.movk(9, 3, 2), enc.movk(9, 4, 3), enc.subsImm(0, 0, 1), enc.bCond(.ne, -2), enc.movReg(1, 1), enc.RET,
     } },
     // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
     .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
-        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0),   enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
-        enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9),    enc.RET,
+        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0), enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
+        enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2),       enc.addReg(0, 3, 9),    enc.RET,
     } },
 };
 

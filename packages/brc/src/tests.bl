@@ -1,0 +1,48 @@
+use super::*;
+
+fn stations(rows: &str) -> Result<String, BadRow> {
+    let mut all = Stations::new();
+    all.add_rows(rows.as_bytes())?;
+    let mut out = Vec::new();
+    all.write(mut out).unwrap();
+    Ok(String::from_utf8(move out).unwrap())
+}
+
+#[test]
+fn rows_are_put_together() {
+    for (rows, wanted) in [
+        ("", "{}"),
+        ("A;1.0", "{A=1.0/1.0/1.0}"),
+        ("B;-99.9\nA;99.9\nB;0.0\n", "{A=99.9/99.9/99.9, B=-99.9/-49.9/0.0}"),
+        // A half goes up, also below zero.
+        ("A;-0.0\nA;0.1\n", "{A=0.0/0.1/0.1}"),
+        ("A;0.0\nA;-0.1\n", "{A=-0.1/0.0/0.0}"),
+        ("A;-12.3\nA;-1.2\nA;01.2\n", "{A=-12.3/-4.1/1.2}"),
+        ("Las Palmas de Gran Canaria;1.0\nLas Palmas de G;2.0\nLas Palmas de Gr;3.0\n", "{Las Palmas de G=2.0/2.0/2.0, Las Palmas de Gr=3.0/3.0/3.0, Las Palmas de Gran Canaria=1.0/1.0/1.0}"),
+    ] {
+        assert_eq!(stations(rows).as_deref(), Ok(wanted), "{rows}");
+    }
+}
+
+#[test]
+fn a_bad_row_is_refused_wherever_it_is() {
+    let good = "Abidjan;12.3\nA;1.0\n".repeat(5);
+    for bad in ["x", "A;1", "A;100.0", "A;", "", ";1.0", "A;1.0\r", "A;-1.25", "A;1,5", "A;B;1.2", "A;--1.0", "A;1.:", "A;/.0", "A;+1.0", "A;1.0 "] {
+        for (before, after) in [("", good.as_str()), (&good, &good), (&good, "")] {
+            let rows = format!("{before}{bad}\n{after}");
+            assert_eq!(stations(&rows), Err(BadRow { text: bad.to_string() }), "{rows}");
+        }
+    }
+}
+
+#[test]
+fn every_number_is_read() {
+    for value in -999..=999i32 {
+        let sign = if value < 0 { "-" } else { "" };
+        let number = format!("{sign}{}.{}", value.abs() / 10, value.abs() % 10);
+        // With rows after it and as the last row.
+        for rows in [format!("Some town;{number}\n"), format!("Some town;{number}\n").repeat(9)] {
+            assert_eq!(stations(&rows), Ok(format!("{{Some town={number}/{number}/{number}}}")));
+        }
+    }
+}

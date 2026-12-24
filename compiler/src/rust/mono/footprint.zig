@@ -715,11 +715,10 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     const nodes = try work.alloc(?Node, total);
     @memset(nodes, null);
     var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes };
-    for (root.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) {
-        g.darwin = std.mem.eql(u8, v.value, "macos");
-        g.schedules = g.darwin or std.mem.eql(u8, v.value, "linux");
-        break;
-    };
+    if (root.options.os) |os| {
+        g.darwin = std.mem.eql(u8, os, "macos");
+        g.schedules = g.darwin or std.mem.eql(u8, os, "linux");
+    }
     var by: std.AutoHashMapUnmanaged(Def, u32) = .empty;
     for (root.tests) |d| try by.put(work, d, std.math.maxInt(u32));
     for (owners, 0..) |d, i| if (by.getPtr(d)) |to| {

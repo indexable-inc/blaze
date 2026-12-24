@@ -1,34 +1,49 @@
-use blaze_digest::Blake3;
-use blaze_int::Cast;
-
-/// Content identity of a function, its signature and its transitive pure callees.
-/// Under Blaze, wrap [`super::fn_code_hash`] with [`Self::from_bytes`]. Host builds
-/// must supply the digest explicitly. Include runtime captures in input equality and hashing.
+/// What a function does, as one number: it and all that it calls. Two functions with the same code have the same one.
+///
+/// A comment, the name of a local or a type, and the file it is in change nothing. A changed body, type, constant,
+/// table, destructor or impl that it reaches does. Each target gives the same number unless the source has other code
+/// or other constants there.
+///
+/// Not covered: what a panic prints, which allocator the program has, what the system does behind the functions that the
+/// standard library calls (their names count), and what a mutable static holds. The version of the compiler has no part:
+/// one that reads the same source as other code gives another digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CodeDigest([u8; 32]);
 
 impl CodeDigest {
-    pub const ZERO: Self = Self([0u8; 32]);
-
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
+    /// One that was written down before.
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
-
-    /// Hash a canonical encoding supplied by the caller. Include callee identities
-    /// in `body_bytes` when the function calls other pure functions.
-    pub fn derive_domain(domain: &[u8], body_bytes: &[u8]) -> Self {
-        let mut hasher = Blake3::new_derive_key("blaze_reflect::code_digest::v1");
-        for part in [domain, body_bytes] {
-            let len = Cast::<usize, u64>::widen(part.len());
-            hasher.update(&len.to_le_bytes()).update(part);
-        }
-        Self(hasher.finalize())
-    }
 }
+
+/// The digest of a function or closure. What a closure captured is an input and no part of it.
+///
+/// A call that can run code which nobody knows at compile time is refused with its place, for instance one through a
+/// function pointer that is an argument. The digest would leave something out.
+///
+/// ```
+/// use blaze_reflect::{CodeDigest, code_digest};
+/// fn double(n: u32) -> u32 { n.wrapping_mul(2) }
+/// const DOUBLE: CodeDigest = code_digest(double);
+/// assert_ne!(DOUBLE, code_digest(|n: u32| n));
+/// ```
+pub const fn code_digest<F: Copy>(_: F) -> CodeDigest {
+    code_digest_of::<F>()
+}
+
+/// [`code_digest`] for code that has only the type of the function.
+pub const fn code_digest_of<F>() -> CodeDigest {
+    // Not in a constant of its own: a function that asks for its own digest would need that constant to make it.
+    CodeDigest(blaze_code_digest::<F>())
+}
+
+#[rustc_intrinsic]
+const fn blaze_code_digest<F>() -> [u8; 32];
 
 /// One parameter in declaration order.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -37,18 +52,16 @@ pub struct FnParamInfo {
     pub ty_name: &'static str,
 }
 
-/// Static metadata for one concrete function.
+/// How one function is declared. What it does is its [`code_digest`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FnInfo {
     pub name: &'static str,
     pub params: &'static [FnParamInfo],
     pub return_ty: &'static str,
     pub is_pure: bool,
-    pub code_digest: CodeDigest,
 }
 
-/// A function descriptor. Manual implementations must keep purity and code
-/// identity in sync with the implementation they describe.
+/// A function descriptor. Who writes one by hand keeps it equal to the function.
 pub trait ReflectFn {
     const INFO: FnInfo;
 }
@@ -59,7 +72,7 @@ pub const fn fn_info<F: ReflectFn>() -> FnInfo {
 
 #[cfg(test)]
 mod tests {
-    use crate::{CodeDigest, FnInfo, FnParamInfo, ReflectFn, fn_info};
+    use crate::{CodeDigest, FnInfo, FnParamInfo, ReflectFn, code_digest, code_digest_of, fn_info};
 
     struct IsEven;
 
@@ -69,7 +82,6 @@ mod tests {
             params: &[FnParamInfo { name: "n", ty_name: "u32" }],
             return_ty: "bool",
             is_pure: true,
-            code_digest: CodeDigest::from_bytes([7; 32]),
         };
     }
 
@@ -81,16 +93,58 @@ mod tests {
         assert_eq!(INFO.params, &[FnParamInfo { name: "n", ty_name: "u32" }]);
         assert_eq!(INFO.return_ty, "bool");
         assert!(INFO.is_pure);
-        assert_eq!(INFO.code_digest.as_bytes(), &[7; 32]);
+    }
+
+    fn step(n: u32) -> u32 {
+        n.wrapping_mul(3)
+    }
+
+    fn twice(n: u32) -> u32 {
+        step(step(n))
+    }
+
+    mod again {
+        // The same as above.
+        fn stride(given: u32) -> u32 {
+            given.wrapping_mul(3)
+        }
+
+        pub fn twice(given: u32) -> u32 {
+            stride(stride(given))
+        }
+    }
+
+    mod changed {
+        fn step(n: u32) -> u32 {
+            n.wrapping_mul(5)
+        }
+
+        pub fn twice(n: u32) -> u32 {
+            step(step(n))
+        }
+    }
+
+    fn digest_by_type<F: Fn(u32) -> u32>(_: &F) -> CodeDigest {
+        code_digest_of::<F>()
     }
 
     #[test]
-    fn code_digest_frames_domain_and_body_separately() {
-        let digest = CodeDigest::derive_domain(b"ab", b"c");
-        assert_eq!(digest, CodeDigest::derive_domain(b"ab", b"c"));
-        assert_eq!(digest, CodeDigest::from_bytes(*digest.as_bytes()));
-        assert_ne!(digest, CodeDigest::derive_domain(b"ab", b"d"));
-        assert_ne!(digest, CodeDigest::derive_domain(b"xy", b"c"));
-        assert_ne!(digest, CodeDigest::derive_domain(b"a", b"bc"));
+    fn a_digest_follows_what_the_code_does() {
+        const TWICE: CodeDigest = code_digest(twice);
+        assert_eq!(TWICE, code_digest(again::twice));
+        assert_ne!(TWICE, code_digest(changed::twice));
+        assert_ne!(TWICE, code_digest(step));
+        assert_eq!(TWICE, digest_by_type(&twice));
+        assert_eq!(TWICE, CodeDigest::from_bytes(*TWICE.as_bytes()));
+    }
+
+    fn asks_for_itself(n: u32) -> bool {
+        n == 0 || code_digest(asks_for_itself) == CodeDigest::from_bytes([0; 32])
+    }
+
+    #[test]
+    fn code_can_ask_for_its_own_digest() {
+        assert!(asks_for_itself(0));
+        assert!(!asks_for_itself(1));
     }
 }

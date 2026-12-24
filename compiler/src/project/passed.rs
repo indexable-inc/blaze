@@ -66,7 +66,9 @@ const VAR: &str = "BLAZE_TEST_LOCAL";
 }
 #[test] fn t_env_view() {
     assert!(std::env::var_os(VAR).is_none());
-    assert!(std::env::vars_os().all(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_")));
+    // Or they name the folders that this test has for itself.
+    let own = std::env::temp_dir().parent().unwrap().to_owned();
+    assert!(std::env::vars_os().all(|(k, v)| k.as_encoded_bytes().starts_with(b"CARGO_") || std::path::Path::new(&v).starts_with(&own)));
 }
 use std::fs;
 use std::os::fd::{AsRawFd, OwnedFd};

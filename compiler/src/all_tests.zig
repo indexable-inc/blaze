@@ -145,6 +145,7 @@ comptime {
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
+    _ = @import("project/test_folders.zig");
     _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
     _ = @import("project/weak.zig");
@@ -279,6 +280,7 @@ comptime {
     _ = @import("rust/names/modules.zig");
     _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/replaced.zig");
+    _ = @import("rust/names/settings.zig");
     _ = @import("rust/names/shapes.zig");
     _ = @import("rust/names/text.zig");
     _ = @import("rust/names/transcribe.zig");
@@ -307,6 +309,7 @@ comptime {
     _ = @import("rust/package/references.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
+    _ = @import("rust/package/test_writes.zig");
     _ = @import("rust/package/toml.zig");
     _ = @import("rust/package/units.zig");
     _ = @import("rust/package/vendor.zig");
@@ -347,6 +350,7 @@ comptime {
     _ = @import("rust/tests/body/pattern.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
+    _ = @import("rust/tests/code_digest.zig");
     _ = @import("rust/tests/code_facts.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");

@@ -1,0 +1,70 @@
+//! One workload of Blood's suite compress: `NAME TURNS FILE`. The file is coded or decoded once and proved by going back,
+//! which is part of the run that only starts, then TURNS times more. Prints how long the plain bytes are and their CRC-32.
+//! The two libraries choose their own codes, so the coded length goes to the standard error.
+use std::alloc::Global;
+
+type Failure = Box<dyn std::error::Error>;
+type Bytes = own::Vec<u8, Global>;
+
+type Codec {
+    Zstd
+    | Gzip
+}
+
+impl Codec {
+    fn pack(self, plain: [u8]) -> Result<Bytes, Failure> {
+        match self {
+            Codec::Zstd => Ok(zstd::compress_in(plain, zstd::CompressOpts::DEFAULT, Global)?),
+            Codec::Gzip => {
+                let mut out = Bytes::new_in(Global);
+                deflate::gzip(plain, deflate::Level::Default, Global, mut out)?;
+                Ok(out)
+            }
+        }
+    }
+
+    fn unpack(self, coded: [u8]) -> Result<Bytes, Failure> {
+        match self {
+            Codec::Zstd => Ok(zstd::decompress_in(coded, zstd::ZstdLimits::SHIPPED, Global)?),
+            Codec::Gzip => {
+                let mut out = Bytes::new_in(Global);
+                let limits = deflate::Limits { most_out: 1 << 30, most_ratio: deflate::MAX_RATIO, most_header: 1 << 16 };
+                deflate::gunzip(coded, limits, Global, mut out)?;
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Not inlined, and given the bytes anew each time: every turn does the work.
+#[inline(never)]
+fn work(codec: Codec, encodes: bool, bytes: [u8]) -> Result<Bytes, Failure> {
+    if encodes { codec.pack(bytes) } else { codec.unpack(bytes) }
+}
+
+fn main() -> Result<(), Failure> {
+    let usage = "usage: compress NAME TURNS FILE";
+    let mut args = std::env::args().skip(1);
+    let name = args.next().ok_or(usage)?;
+    let turns: u64 = args.next().ok_or(usage)?.parse()?;
+    let input = std::fs::read(args.next().ok_or(usage)?)?;
+    let codec = if name.starts_with("zstd") { Codec::Zstd } else { Codec::Gzip };
+    let encodes = name.ends_with("encode");
+    let bytes = input.as_slice();
+    let first = work(codec, encodes, bytes)?;
+    for _ in 0..turns {
+        let bytes = std::hint::black_box(bytes);
+        if work(codec, encodes, bytes)?.len() != first.len() {
+            return Err("another length than before".into());
+        }
+    }
+    let plain = if encodes { codec.unpack(&first)? } else { first.clone() };
+    if encodes && plain.as_slice() != input.as_slice() {
+        return Err("other bytes after going there and back".into());
+    }
+    println!("{} {}", plain.len(), deflate::crc32(&plain));
+    if encodes {
+        eprintln!("coded {}", first.len());
+    }
+    Ok(())
+}

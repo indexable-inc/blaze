@@ -49,6 +49,7 @@ pub const Rule = union(enum) {
     reflection: machine_ops.Reflection,
     type_name,
     code_of: @import("quote.zig").Form,
+    code_digest,
     /// How a program and a module that it loads describe the type of its entry.
     module_type,
     code_run,
@@ -169,6 +170,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "blaze_code_of", Rule{ .code_of = .typed } },
     .{ "blaze_source_of", Rule{ .code_of = .source } },
     .{ "blaze_function_digest", Rule{ .code_of = .function_digest } },
+    .{ "blaze_code_digest", .code_digest },
     .{ "blaze_text_template", Rule{ .code_of = .template } },
     .{ "blaze_module_type", .module_type },
     .{ "blaze_code_run", .code_run },
@@ -378,10 +380,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_o
 fn available(queue: anytype, kind: atomic.Kind, key: T) !void {
     const callee = queue.ts.get(key).fn_def;
     if (kind == .fence or kind == .compiler_fence or kind == .compare_exchange or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
-    for (queue.q.db.crates.inReuseKey()[callee.def.crate].options.cfg.values) |v| {
-        if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) return;
-    }
-    return error.GapAtomicWidth;
+    if (!queue.q.db.crates.inReuseKey()[callee.def.crate].options.wide_atomics) return error.GapAtomicWidth;
 }
 
 /// The orders stand among the generic arguments as `AtomicOrdering` values: success, then failure.
@@ -542,7 +541,7 @@ pub const Rewrite = struct {
         const arity: usize = switch (rule) {
             .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .pointer_equal, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .reflection, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
-            .fact, .check, .valid, .type_id, .type_name, .code_of, .module_type => 0,
+            .fact, .check, .valid, .type_id, .type_name, .code_of, .code_digest, .module_type => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int, .int_to_int => 1,
             .code_run, .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way, .field_offset, .box_write, .mask => 2,
@@ -604,6 +603,13 @@ pub const Rewrite = struct {
             },
             .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },
             .code_of => |form| if (generics.len == 1 and generics[0].sort == .ty) .{ .use = try queue.string(try @import("quote.zig").of(queue, generics[0].term(), form), dest) } else return error.InvalidIntrinsic,
+            .code_digest => blk: {
+                if (generics.len != 1 or generics[0].sort != .ty or r.ts.tag(dest) != .array) return error.InvalidIntrinsic;
+                const digest = try @import("code_digest.zig").of(queue, generics[0].term());
+                const fields: g.Range = .{ .start = @intCast(r.operands.items.len), .len = digest.len };
+                for (digest) |byte| try r.operands.append(r.a, .{ .constant = .{ .ty = .prim(.u8), .value = .{ .term = try g.integerTerm(r.ts, .prim(.u8), byte) } } });
+                break :blk .{ .aggregate = .{ .kind = .{ .array = .prim(.u8) }, .fields = fields } };
+            },
             .module_type => if (generics.len == 1 and generics[0].sort == .ty) .{ .use = try queue.string(try @import("module.zig").describe(queue, generics[0].term(), "the entry"), dest) } else return error.InvalidIntrinsic,
             .code_run => return @import("splice.zig").run(queue, r.owner, block.origin, &block.terminator.call.callee.constant.ty, r.depth),
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },

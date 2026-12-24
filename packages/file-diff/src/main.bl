@@ -1,0 +1,218 @@
+//! The program `diff`.
+use diff::{Algorithm, DiffError, DiffOpts, HunkLine, Op, PatchOpts};
+use std::alloc::Global;
+use std::io::{Read, Result};
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "diff",
+    about: "Say how two files differ, line by line.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "normal", help: "the changes alone; this is the default", .. },
+        cli::FlagSpec { long: "patch", short: Some('u'), help: "a patch with 3 lines around each change", .. },
+        cli::FlagSpec { long: "patience", help: "line up the lines that both files have once, then the rest", .. },
+        cli::FlagSpec { long: "brief", short: Some('q'), help: "say only whether they differ", .. },
+        cli::FlagSpec { long: "report-identical-files", short: Some('s'), help: "say so when they are the same", .. },
+        cli::FlagSpec { long: "text", short: Some('a'), help: "take every file for text", hidden: true, .. },
+    ],
+    opts: &[
+        cli::OptSpec {
+            long: "unified", short: Some('U'), value_name: "N", default_missing_value: Some("3"),
+            help: "a patch with N lines around each change", ..
+        },
+        cli::OptSpec { long: "label", short: Some('L'), value_name: "NAME", multiple: true, help: "a name for the first file, then for the second", .. },
+    ],
+    positionals: &[
+        cli::PositionalSpec { name: "OLD", required: true, help: "a file; `-` is the standard input", .. },
+        cli::PositionalSpec { name: "NEW", required: true, help: "a file; `-` is the standard input", .. },
+    ],
+    after_help: "The status is 0 if they are the same, 1 if they differ and 2 if one cannot be read.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
+    let &[old_name, new_name, ..] = matches.positionals() else {
+        return Ok(tool.misused("two files are needed"));
+    };
+    let context = match matches.opt("unified").map(|n| n.parse::<usize>()) {
+        Some(Ok(n)) => Some(n),
+        Some(Err(_)) => return Ok(tool.misused("the number of lines around a change is no number")),
+        None => matches.flag("patch").then_some(3),
+    };
+    let labels = matches.opt_all("label", own::Alloc::global()).map(|labels| labels.to_vec()).unwrap_or_default();
+    if labels.len() > 2 {
+        return Ok(tool.misused("there are two files and more than two labels"));
+    }
+
+    let mut texts = Vec::new();
+    for name in [old_name, new_name] {
+        match read(name) {
+            Ok(text) => texts.push(move text),
+            Err(error) => {
+                tool.complain(&format!("{name}: {}", tool::why(&error)));
+                return Ok(2);
+            },
+        }
+    }
+    let [old, new] = texts.as_slice() else { return Ok(2) };
+    let mut labels = labels.iter().copied();
+    let (old_label, new_label) = (labels.next(), labels.next());
+    let (old_shown, new_shown) = (old_label.unwrap_or(old_name), new_label.unwrap_or(new_name));
+    let mut out = pieces::Gather::new(std::io::stdout().lock());
+    if old == new {
+        if matches.flag("report-identical-files") {
+            out.put(format!("Files {old_shown} and {new_shown} are identical\n").as_bytes())?;
+        }
+        out.finish()?;
+        return Ok(0);
+    }
+    if matches.flag("brief") {
+        out.put(format!("Files {old_shown} and {new_shown} differ\n").as_bytes())?;
+        out.finish()?;
+        return Ok(1);
+    }
+    let (Ok(old), Ok(new)) = (str::from_utf8(old), str::from_utf8(new)) else {
+        out.put(format!("Binary files {old_shown} and {new_shown} differ\n").as_bytes())?;
+        out.finish()?;
+        return Ok(1);
+    };
+    let algorithm = if matches.flag("patience") { Algorithm::Patience } else { Algorithm::Myers };
+    let done = match context {
+        Some(context) => {
+            let old_title = old_label.map_or_else(|| title(old_name), |label| label.to_owned());
+            let new_title = new_label.map_or_else(|| title(new_name), |label| label.to_owned());
+            let opts = PatchOpts { algorithm, context, old_name: None, new_name: None, budget: usize::MAX, alloc: Global };
+            match diff::hunks(old, new, opts) {
+                Ok(hunks) => {
+                    out.put(format!("--- {old_title}\n+++ {new_title}\n").as_bytes())?;
+                    for hunk in &hunks {
+                        patch(hunk, mut out)?;
+                    }
+                    None
+                },
+                Err(error) => Some(error),
+            }
+        },
+        None => changes(old, new, algorithm, mut out)?,
+    };
+    out.finish()?;
+    if let Some(error) = done {
+        tool.complain(&error.to_string());
+        return Ok(2);
+    }
+    Ok(1)
+}
+
+fn read(name: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    tool::open(Some(name))?.read_to_end(mut bytes)?;
+    Ok(bytes)
+}
+
+/// The name of a file and when it was written last, in UTC.
+fn title(name: &str) -> String {
+    let written = std::fs::metadata(name).and_then(|about| about.modified()).ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    let at = written.unwrap_or_default();
+    match i64::try_from(at.as_secs()).ok().and_then(|seconds| blaze_time::DateTime::from_unix_secs(seconds)) {
+        Some(moment) => {
+            let (date, time) = (moment.date, moment.time);
+            format!(
+                "{name}\t{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} +0000",
+                date.year(), date.month(), date.day(), time.hour(), time.minute(), time.second(), at.subsec_nanos(),
+            )
+        },
+        None => name.to_owned(),
+    }
+}
+
+const NO_NEWLINE: &str = "\\ No newline at end of file\n";
+
+fn patch<W: std::io::Write>(hunk: &diff::Hunk<'_, Global>, mut out: pieces::Gather<W>) -> Result<()> {
+    let side = |start: usize, count: usize| if count == 1 { start.to_string() } else { format!("{start},{count}") };
+    let (old, new) = (side(hunk.old_start, hunk.old_count), side(hunk.new_start, hunk.new_count));
+    out.put(format!("@@ -{old} +{new} @@\n").as_bytes())?;
+    let last_old = hunk.lines.iter().rposition(|line| !matches!(line, HunkLine::Insert(_)));
+    let last_new = hunk.lines.iter().rposition(|line| !matches!(line, HunkLine::Delete(_)));
+    for (at, line) in hunk.lines.iter().enumerate() {
+        let (mark, text) = match *line {
+            HunkLine::Context(text) => (b" ", text),
+            HunkLine::Delete(text) => (b"-", text),
+            HunkLine::Insert(text) => (b"+", text),
+        };
+        out.put(mark)?;
+        out.put(text.as_bytes())?;
+        out.put(b"\n")?;
+        if hunk.old_no_newline_at_eof && last_old == Some(at) || hunk.new_no_newline_at_eof && last_new == Some(at) {
+            out.put(NO_NEWLINE.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// The changes without what is around them. The error is that they were not found.
+fn changes<W: std::io::Write>(
+    old: &str, new: &str, algorithm: Algorithm, mut out: pieces::Gather<W>,
+) -> Result<Option<DiffError>> {
+    let old: Vec<&str> = old.split_inclusive('\n').collect();
+    let new: Vec<&str> = new.split_inclusive('\n').collect();
+    let ops = match diff::ops(&old, &new, DiffOpts { algorithm, budget: usize::MAX, alloc: Global }) {
+        Ok(ops) => ops,
+        Err(error) => return Ok(Some(error)),
+    };
+    // How much of both is before the change, and what one change removes and adds.
+    let (mut old_at, mut new_at) = (0, 0);
+    let mut ops = ops.iter().copied().peekable();
+    while let Some(op) = ops.next() {
+        let (mut gone, mut come) = (0, 0);
+        match op {
+            Op::Equal { len, .. } => {
+                old_at += len;
+                new_at += len;
+                continue;
+            },
+            Op::Delete { len, .. } => gone = len,
+            Op::Insert { len, .. } => come = len,
+        }
+        while let Some(next) = ops.next_if(|op| !matches!(op, Op::Equal { .. })) {
+            match next {
+                Op::Delete { len, .. } => gone += len,
+                Op::Insert { len, .. } | Op::Equal { len, .. } => come += len,
+            }
+        }
+        // A side without lines is named by the line before it.
+        let side = |at: usize, count: usize| match count {
+            0 => at.to_string(),
+            1 => (at + 1).to_string(),
+            count => format!("{},{}", at + 1, at + count),
+        };
+        let letter = match (gone, come) { (0, _) => 'a', (_, 0) => 'd', _ => 'c' };
+        out.put(format!("{}{letter}{}\n", side(old_at, gone), side(new_at, come)).as_bytes())?;
+        lines(b"< ", &old, old_at..old_at + gone, mut out)?;
+        if letter == 'c' {
+            out.put(b"---\n")?;
+        }
+        lines(b"> ", &new, new_at..new_at + come, mut out)?;
+        old_at += gone;
+        new_at += come;
+    }
+    Ok(None)
+}
+
+fn lines<W: std::io::Write>(mark: &[u8], all: &[&str], move which: std::ops::Range<usize>, mut out: pieces::Gather<W>) -> Result<()> {
+    for line in all.get(move which).unwrap_or_default() {
+        out.put(mark)?;
+        out.put(line.as_bytes())?;
+        if !line.ends_with('\n') {
+            out.put(b"\n")?;
+            out.put(NO_NEWLINE.as_bytes())?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,54 @@
+use super::*;
+
+fn short(text: &str) -> Short {
+    Short::new(text.as_bytes()).unwrap()
+}
+
+#[test]
+fn a_text_comes_back() {
+    for text in ["", "a", "a\0", "\0", "Abéché", "fifteen bytes !"] {
+        let key = short(text);
+        assert_eq!(&key.bytes()[..key.len()], text.as_bytes());
+        assert_eq!(key.is_empty(), text.is_empty());
+    }
+    assert_ne!(short("a"), short("a\0"));
+    assert_ne!(short(""), short("\0"));
+    assert_eq!(Short::new(b"sixteen bytes !!"), None);
+}
+
+#[test]
+fn a_text_ends_at_the_first_end() {
+    let base = *b"0123456789abcdef";
+    for at in 0..16 {
+        let mut ahead = base;
+        ahead[at] = b';';
+        // What follows the end does not matter, also not bytes that differ from it by one bit.
+        ahead[at + 1..].fill(b':');
+        assert_eq!(Short::until(&ahead, b';'), Short::new(&base[..at]), "{at}");
+        ahead[at + 1..].fill(b';');
+        assert_eq!(Short::until(&ahead, b';'), Short::new(&base[..at]), "{at}");
+    }
+    assert_eq!(Short::until(&base, b';'), None);
+    assert_eq!(Short::until(&[b';' | 0x80; 16], b';'), None);
+    assert_eq!(Short::until(&[b':'; 16], b';'), None);
+}
+
+#[test]
+fn a_map_counts_as_the_one_of_std() {
+    let mut ours = ShortMap::with_capacity(0);
+    let mut theirs = std::collections::HashMap::new();
+    let mut n = 1u32;
+    for _ in 0..20_000 {
+        n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let text = format!("{:x}", n >> 20);
+        *ours.get_or_insert_with(short(&text), || 0) += 1;
+        *theirs.entry(move text).or_insert(0i32) += 1;
+    }
+    assert_eq!(ours.len(), theirs.len());
+    assert_eq!(ours.iter().count(), theirs.len());
+    for (text, count) in &theirs {
+        assert_eq!(ours.get(short(text)), Some(count));
+        assert_eq!(ours.get_mut(short(text)), Some(&mut count.clone()));
+    }
+    assert_eq!(ours.get(short("no")), None);
+}

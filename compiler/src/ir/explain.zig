@@ -78,23 +78,24 @@ pub const Scalar = struct {
         try log.events.append(log.a, .{ .i = i, .from = from, .proof = proof, .alias = alias });
     }
 
-    pub fn finish(log: *Scalar, t: *Trace, f: *const F, hoisted: []const ssa.Inst, canonical: []const u32) !void {
+    /// `added` is what the pass put in, with ids after the last instruction.
+    pub fn finish(log: *Scalar, t: *Trace, f: *const F, added: anytype, canonical: []const u32) !void {
         const n = f.insts.len;
         const prev = t.states.items.len;
         try t.record(f, "scalar");
         if (prev == t.states.items.len) {
             for (canonical[0..n], 0..) |v, i| {
                 if (v != i) break;
-            } else if (hoisted.len == 0 and log.events.items.len == 0) return;
+            } else if (added.len == 0 and log.events.items.len == 0) return;
             try t.append(f, "scalar");
         }
         const s = &t.states.items[t.states.items.len - 1];
         log.canonical = try log.a.dupe(u32, canonical[0..n]);
         s.scalar = log.*;
         s.extra = n;
-        for (hoisted) |h| try s.f.insts.append(log.a, h);
+        for (added) |x| try s.f.insts.append(log.a, x.inst);
         for (log.events.items) |ev| try s.f.insts.append(log.a, ev.from);
-        t.next += @intCast(hoisted.len + log.events.items.len);
+        t.next += @intCast(added.len + log.events.items.len);
     }
 
     fn emit(log: Scalar, w: *W, x: Snapshot, y: Snapshot, first: *bool) !void {
