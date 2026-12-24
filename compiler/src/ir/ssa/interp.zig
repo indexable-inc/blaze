@@ -194,6 +194,8 @@ fn packet(aux: u32, l: Value, r: Value) Error!Value {
 
 /// The bytes that the program may not read are other ones each time.
 fn peek(m: *const Interp, ptr: Value, off: u32) Error!Value {
+    // Constants may be read, so there it is a load.
+    if (ptr == .rodata) return m.load(ptr, off, 16);
     if (ptr != .slot) return error.Unknown;
     const object = ptr.slot;
     const place = m.place orelse return error.Unknown;

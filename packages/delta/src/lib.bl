@@ -1,6 +1,7 @@
 //! Signed multisets. One apply is one logical instant.
 #![no_std]
-#![blaze::sans_io]
+#![blaze::limit(io)]
+#![deny(blaze::sans_io_core)]
 #![forbid(unsafe_code)]
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

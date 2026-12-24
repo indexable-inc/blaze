@@ -18,6 +18,8 @@
 #![forbid(unsafe_code)]
 #![warn(blaze::default_policy)]
 
+use core::simd::{Simd, ToBytes as _};
+
 pub use blaze_deflate::{Adler32, Crc32};
 pub use blaze_ed25519::sha512;
 pub use blaze_ids::b3::{Hasher as Blake3, OUT_LEN as BLAKE3_LEN, hash as blake3};
@@ -111,11 +113,13 @@ const XXH32_P3: u32 = 0xC2B2_AE3D;
 const XXH32_P4: u32 = 0x27D4_EB2F;
 const XXH32_P5: u32 = 0x1656_67B1;
 
+/// The four accumulators take one word each from every 16 bytes.
+type Xxh32Lanes = Simd<u32, 4>;
+
 #[inline]
-const fn xxh32_round(acc: u32, lane: u32) -> u32 {
-    acc.wrapping_add(lane.wrapping_mul(XXH32_P2))
-        .rotate_left(13)
-        .wrapping_mul(XXH32_P1)
+fn xxh32_round(acc: Xxh32Lanes, words: Xxh32Lanes) -> Xxh32Lanes {
+    let sum = acc + words * Xxh32Lanes::splat(XXH32_P2);
+    (sum << 13 | sum >> (32 - 13)) * Xxh32Lanes::splat(XXH32_P1)
 }
 
 /// Streaming 32-bit xxHash (`XXH32`, used by LZ4 Frame checksums).
@@ -123,10 +127,7 @@ const fn xxh32_round(acc: u32, lane: u32) -> u32 {
 pub struct Xxh32 {
     seed: u32,
     total_len: u64,
-    v1: u32,
-    v2: u32,
-    v3: u32,
-    v4: u32,
+    lanes: Xxh32Lanes,
     buf: [u8; 16],
     buf_len: usize,
 }
@@ -139,10 +140,12 @@ impl Xxh32 {
         Self {
             seed,
             total_len: 0,
-            v1: seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2),
-            v2: seed.wrapping_add(XXH32_P2),
-            v3: seed,
-            v4: seed.wrapping_sub(XXH32_P1),
+            lanes: Simd::from_array([
+                seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2),
+                seed.wrapping_add(XXH32_P2),
+                seed,
+                seed.wrapping_sub(XXH32_P1),
+            ]),
             buf: [0u8; 16],
             buf_len: 0,
         }
@@ -150,23 +153,22 @@ impl Xxh32 {
 
     #[inline(always)]
     fn consume_stripes<'a>(&mut self, mut bytes: &'a [u8]) -> &'a [u8] {
-        while let &[a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ref tail @ ..] = bytes {
-            self.v1 = xxh32_round(self.v1, u32::from_le_bytes([a, b, c, d]));
-            self.v2 = xxh32_round(self.v2, u32::from_le_bytes([e, f, g, h]));
-            self.v3 = xxh32_round(self.v3, u32::from_le_bytes([i, j, k, l]));
-            self.v4 = xxh32_round(self.v4, u32::from_le_bytes([m, n, o, p]));
+        let mut lanes = self.lanes;
+        while let Some((stripe, tail)) = bytes.split_first_chunk() {
+            lanes = xxh32_round(lanes, Simd::from_le_bytes(Simd::from_array(*stripe)));
             bytes = tail;
         }
+        self.lanes = lanes;
         bytes
     }
 
     #[inline]
     fn merge(&self) -> u32 {
-        self.v1
-            .rotate_left(1)
-            .wrapping_add(self.v2.rotate_left(7))
-            .wrapping_add(self.v3.rotate_left(12))
-            .wrapping_add(self.v4.rotate_left(18))
+        let [v1, v2, v3, v4] = self.lanes.to_array();
+        v1.rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18))
     }
 
     /// Feed `bytes` into the hasher.

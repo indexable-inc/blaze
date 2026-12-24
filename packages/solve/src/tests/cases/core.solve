@@ -46,6 +46,32 @@ trait Foo<X>
 env u32: Foo<u8>
 goal u32: Foo<?0> => yes ?0 = u8
 
+# ---- objects and impls that overlap (trait_goals.rs unsound_prefer_builtin_dyn_impl) ----
+
+case object_over_impl_without_assoc = trait_goals.rs unsound_prefer_builtin_dyn_impl
+# `dyn Foo: Foo` holds by the object and by the blanket impl. Without an associated type the
+# two cannot disagree about a type, so the object wins.
+trait Foo
+impl<T: ?Sized> Foo for T
+goal dyn Foo: Foo => yes
+goal u32: Foo => yes
+
+case object_over_impl_not_with_inference = trait_goals.rs unsound_prefer_builtin_dyn_impl
+# The object would choose ?0 = u8 where the impl allows every X: neither may guide inference.
+trait Foo<X>
+impl<X, T: ?Sized> Foo<X> for T
+goal dyn Foo<u8>: Foo<u8> => yes
+goal dyn Foo<u8>: Foo<u16> => yes
+goal dyn Foo<u8>: Foo<?0> => maybe
+
+case object_and_impl_with_assoc_ambiguous = trait_goals.rs merge_impl_candidates_or_bail_with_ambiguity
+# Stricter than the reference, which takes the object here too (rust-lang/rust#57893): the
+# object says Item = u8 and the impl says Item = u16, so both stay and the goal is ambiguous.
+trait Hold { type Item; }
+impl<T: ?Sized> Hold for T { type Item = u16; }
+goal dyn Hold<Item = u8>: Hold => maybe
+goal u32: Hold => yes
+
 # ---- higher-ranked bounds (binders over types: the solver's rules are the same as for regions) ----
 
 case hr_goal_blanket_impl = eval_ctxt/mod.rs enter_forall

@@ -66,3 +66,27 @@ test "rust.recursion a function has as many instances inside each other as rustc
         if (n == 20) try run("#![recursion_limit = \"20\"]", source) else try refused("#![recursion_limit = \"20\"]", source);
     };
 }
+
+test "rust.mono constants that each need the next go as deep as the list of types they are for" {
+    // An impl of each element asks for the constant of the rest, which its trait names first.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 40, 120 }) |n| {
+        var list: std.ArrayList(u8) = .empty;
+        for (0..n) |_| try list.appendSlice(a, "One<");
+        try list.appendSlice(a, "End");
+        for (0..n) |_| try list.append(a, '>');
+        const source = try std.fmt.allocPrint(a,
+            \\struct End; struct One<R>(R);
+            \\trait List {{ const LEN: i32; const SAME: bool; }}
+            \\impl List for End {{ const LEN: i32 = 0; const SAME: bool = true; }}
+            \\impl<R: List> List for One<R> {{ const LEN: i32 = R::LEN + 1; const SAME: bool = R::LEN >= 0 && R::SAME; }}
+            \\const N: i32 = <{s} as List>::LEN; const S: bool = <{s} as List>::SAME;
+            \\fn f() -> i32 {{ if S {{ N }} else {{ 0 }} }}
+        , .{ list.items, list.items });
+        try @import("programs.zig").expectSourceIn(.rust2024, source, @intCast(n));
+    }
+    // A chain without an end is refused before the stack ends.
+    try refused("", "struct One<R>(R); trait List { const LEN: i32; } impl<R> List for R { const LEN: i32 = <One<R> as List>::LEN; } fn f() -> i32 { <i32 as List>::LEN }");
+}

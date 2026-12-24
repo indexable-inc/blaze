@@ -563,6 +563,15 @@ pub const Function = struct {
         return at;
     }
 
+    /// Where a slot for the whole function goes: behind the parameters. A variable that is read before it has a value is
+    /// a constant in front of them.
+    pub fn top(self: *const Function) ValueId {
+        const ops = self.insts.items(.op);
+        var at = self.bodyOf(0);
+        while (ops[at] == .param or ops[at] == .const_u64) at += 1;
+        return at;
+    }
+
     /// Whether call `i` has a landing pad. The unwinder restores only callee-saved registers, so
     /// nothing else survives such a call, whatever its callee is known to preserve.
     pub fn unwinds(self: *const Function, i: usize) bool {

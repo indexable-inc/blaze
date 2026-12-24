@@ -17,6 +17,8 @@ const Case = enum {
     many,
     /// The byte is an argument, and may be more than a byte.
     needle,
+    /// The byte is read before the loop, and stands first in the comparison.
+    needle_read,
     /// Two pointers in place of an address and a counter, until they are the same.
     pointers,
     /// A second counter, and an address of its own.
@@ -30,12 +32,22 @@ const Case = enum {
             .high => byte >= 0x80,
             .many => std.mem.findScalar(u8, separators, byte) != null,
             .needle => byte == x,
+            .needle_read => byte == newline,
+        };
+    }
+
+    /// `x` where it says what to look for, or null where it says from where on.
+    fn sought(case: Case) ?u64 {
+        return switch (case) {
+            .needle => '\n',
+            .needle_read => @intFromPtr(&newline),
+            else => null,
         };
     }
 
     fn stop(case: Case, k: usize) u8 {
         return switch (case) {
-            .newline, .pointers, .counters, .needle => '\n',
+            .newline, .pointers, .counters, .needle, .needle_read => '\n',
             .either => "\n\""[k % 2],
             .json => "\x00\x1f\"\\\n"[k % 5],
             .high => ([_]u8{ 0x80, 0xff, 0x90 })[k % 3],
@@ -44,6 +56,7 @@ const Case = enum {
     }
 };
 
+const newline: u8 = '\n';
 const separators = "\x00\n\r\"(,:;[]{}\x7f\xff";
 
 const Refused = enum { write, call, ordered, counter, sum, wide, digits, other_byte, second_way_back };
@@ -64,7 +77,8 @@ fn program(a: std.mem.Allocator, case: Case, refused: ?Refused) !ssa.Function {
     const n = try b.param(2);
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
-    const from = if (case == .needle) zero else x;
+    const from = if (case.sought() != null) zero else x;
+    const sought = if (case == .needle_read) try b.load8(try b.reinterpret(x, .ptr), 0) else x;
     const end = try b.gep(p, n, 1);
     try b.writeVar(0, entry, if (case == .pointers) try b.gep(p, from, 1) else from);
     try b.writeVar(1, entry, if (case == .counters) try b.mul(from, try b.constU64(3)) else zero);
@@ -100,6 +114,7 @@ fn program(a: std.mem.Allocator, case: Case, refused: ?Refused) !ssa.Function {
             break :blk any;
         },
         .needle => try b.cmp(.cmp_eq, byte, x),
+        .needle_read => try b.cmp(.cmp_eq, sought, byte),
     };
     if (refused) |why| switch (why) {
         // A way out that the counter decides, or a sum, or another byte.
@@ -138,7 +153,7 @@ fn program(a: std.mem.Allocator, case: Case, refused: ?Refused) !ssa.Function {
 }
 
 fn expected(case: Case, bytes: []const u8, x: u64, n: usize) u64 {
-    var i: usize = if (case == .needle) 0 else x;
+    var i: usize = if (case.sought() != null) 0 else x;
     while (i < n) : (i += 1) if (case.stops(bytes[i], x)) return 2 * i + 1;
     return 2 * i;
 }
@@ -214,7 +229,7 @@ test "a search in vectors gives what the loop gives, for every length, place and
         // From the first byte of the page on, and up to its last.
         for ([_]bool{ false, true }) |up| for (0..201) |n| for (0..16) |shift| {
             const bytes = if (up) page[page.len - shift - n ..][0..n] else page[shift..][0..n];
-            const start: u64 = if (case == .needle) '\n' else (n + shift) % 3 * (n / 8);
+            const start: u64 = case.sought() orelse (n + shift) % 3 * (n / 8);
             for (0..n + 1) |at| {
                 // A second one behind the first, which must not be found in its place.
                 const second = at + 1 + at % 7;
@@ -247,7 +262,7 @@ test "a search whose bound lies behind the end of memory reads nothing that is n
         defer land.deinit();
         const page = land.page;
         @memset(page, 'a');
-        const x: u64 = if (case == .needle) '\n' else 0;
+        const x: u64 = case.sought() orelse 0;
         for (1..161) |back| for (0..back) |at| {
             const bytes = page[page.len - back ..];
             bytes[at] = case.stop(at);

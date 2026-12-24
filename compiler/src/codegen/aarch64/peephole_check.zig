@@ -232,6 +232,10 @@ const Check = struct {
         if (t.tag == .add and t.b == NONE) return c.plus(t.a, t.k +% k);
         return c.term(.{ .tag = .add, .a = x, .k = k });
     }
+    fn based(c: *const Check, x: u32) struct { base: u32, k: u64 } {
+        const t = c.terms.items[x];
+        return if (t.tag == .add and t.b == NONE) .{ .base = t.a, .k = t.k } else .{ .base = x, .k = 0 };
+    }
     fn sum(c: *Check, x: u32, y: u32) Error!u32 {
         if (c.valueOf(x)) |k| return c.plus(y, k);
         if (c.valueOf(y)) |k| return c.plus(x, k);
@@ -277,18 +281,31 @@ const Check = struct {
             return .{ .term = z.term, .is = z.is == is };
         }
         if (code >> 1 == 1) {
+            // A sum with nothing never carries, and to take a value from itself, or nothing from it, never borrows. The
+            // old words may compare such a sum with its one part, which is then the same value.
+            if (f.tag == .flags_add and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = !is };
+            if (f.tag == .flags_sub and (f.a == f.b or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = is };
             if (f.tag == .flags_add) {
                 const t = try c.term(.{ .tag = .carry_add, .a = f.a, .b = f.b });
                 return .{ .term = t, .is = is };
             }
             if (f.tag == .flags_sub) {
                 const lhs = c.terms.items[f.a];
+                // Both are one base and a constant, so the first is the second and what is between the constants. The
+                // second may have been a sum before, and then its base is no part of the question.
+                const x = c.based(f.a);
+                const y = c.based(f.b);
+                if (x.base == y.base) {
+                    const kc = try c.constant(x.k -% y.k);
+                    const t = try c.term(.{ .tag = .carry_add, .a = @min(f.b, kc), .b = @max(f.b, kc) });
+                    return .{ .term = t, .is = !is };
+                }
                 if (lhs.tag == .add) {
                     if (lhs.b != NONE and (lhs.a == f.b or lhs.b == f.b)) {
                         const t = try c.term(.{ .tag = .carry_add, .a = lhs.a, .b = lhs.b });
                         return .{ .term = t, .is = !is };
                     }
-                    if (lhs.b == NONE and (lhs.a == f.b or c.valueOf(f.b) == lhs.k)) {
+                    if (lhs.b == NONE and c.valueOf(f.b) == lhs.k) {
                         const kc = try c.constant(lhs.k);
                         const t = try c.term(.{ .tag = .carry_add, .a = @min(lhs.a, kc), .b = @max(lhs.a, kc) });
                         return .{ .term = t, .is = !is };

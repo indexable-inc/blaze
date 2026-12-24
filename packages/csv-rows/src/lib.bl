@@ -1,0 +1,436 @@
+//! The rows of a CSV or TSV stream, one after the other, as bytes.
+//!
+//! [`Rows::each`] lends each row where it lies in the buffer. Memory is one buffer, whatever the size of the
+//! stream; only a row longer than the buffer makes it grow. Fields need not be UTF-8 and rows need not all
+//! have the same number of fields. For a whole table that has to be right in every row see the package `csv`.
+//!
+//! A row ends at a newline, a carriage return or both together, outside of quotes. A field that starts with
+//! the quote goes on to the next quote that is not doubled. What does not keep to that is taken as it is
+//! written: a quote inside a field without quotes, and a field that goes on behind its closing quote.
+//!
+//! ```blaze
+//! let mut rows = csv_rows::Rows::new(file, csv_rows::Dialect::CSV);
+//! rows.each(|row| {
+//!     if let Some(name) = row.get(2) { names.push(name.into_owned()); }
+//!     Ok(true)
+//! })?;
+//! ```
+
+pub mod number;
+
+use memchr::simd::positions;
+use std::borrow::Cow;
+use std::io::{self, Read, Write};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Dialect(
+    pub delimiter: u8,
+    pub quote: u8,
+    /// A line that starts with this byte, where a row could start, is skipped.
+    pub comment: Option<u8>,
+)
+
+impl Dialect {
+    pub const CSV: Dialect = Dialect { delimiter: b',', quote: b'"', comment: None };
+    pub const TSV: Dialect = Dialect { delimiter: b'\t', quote: b'"', comment: None };
+
+    /// Writes one field, in quotes if a reader needs them.
+    pub fn put(self, field: &[u8], mut out: pieces::Gather<impl Write>) -> io::Result<()> {
+        let special = |&byte: &u8| byte == self.delimiter || byte == self.quote || byte == b'\n' || byte == b'\r';
+        if field.iter().any(special) { self.put_quoted(field, mut out) } else { out.put(field) }
+    }
+
+    fn put_quoted(self, field: &[u8], mut out: pieces::Gather<impl Write>) -> io::Result<()> {
+        let quote = [self.quote];
+        out.put(&quote)?;
+        let mut from = 0;
+        for at in memchr::memchr_iter(self.quote, field) {
+            out.put(&field[from..=at])?;
+            from = at;
+        }
+        out.put(&field[from..])?;
+        out.put(&quote)
+    }
+}
+
+/// Where a field is in the bytes of its piece, without the quotes around it.
+#[derive(Clone, Copy, Debug)]
+type Field(start: usize, end: usize, quotes: Quotes)
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type Quotes {
+    /// There are none around it.
+    Bare
+    | Around
+    | /// There are some around it, and doubled ones in it.
+      Doubled
+}
+
+/// One row, for as long as the reader lends it.
+#[derive(Clone, Copy)]
+pub type Row<'a>(piece: &'a [u8], fields: &'a [Field], dialect: Dialect, start: usize, end: usize)
+
+impl<'a> Row<'a> {
+    /// How many fields it has. An empty line has none.
+    pub fn len(self) -> usize {
+        self.fields.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// The text of a field. It is a copy only if there are doubled quotes in it.
+    #[inline]
+    pub fn get(self, at: usize) -> Option<Cow<'a, [u8]>> {
+        let field = *self.fields.get(at)?;
+        let text = &self.piece[field.start..field.end];
+        Some(if field.quotes == .Doubled { single(text, self.dialect.quote).into() } else { text.into() })
+    }
+
+    /// Writes the row in the dialect it was read in, without its end. Quotes are left only where they are needed.
+    pub fn put(self, mut out: pieces::Gather<impl Write>) -> io::Result<()> {
+        let written = &self.piece[self.start..self.end];
+        let bare = self.fields.iter().all(|field| field.quotes == .Bare);
+        if bare && self.len() != 1 && memchr::memchr(self.dialect.quote, written).is_none() {
+            return out.put(written);
+        }
+        self.put_as(self.dialect, mut out)
+    }
+
+    /// Writes the row in another dialect, without its end.
+    pub fn put_as(self, dialect: Dialect, mut out: pieces::Gather<impl Write>) -> io::Result<()> {
+        put_fields((0..self.len()).map(|at| self.get(at).unwrap_or_default()), dialect, mut out)
+    }
+}
+
+/// Writes fields as a row, without its end. A single empty field is written as two quotes: an empty line has no field.
+pub fn put_fields<'a>(
+    move fields: impl Iterator<Item = Cow<'a, [u8]>>,
+    dialect: Dialect,
+    mut out: pieces::Gather<impl Write>,
+) -> io::Result<()> {
+    let mut count = 0;
+    let mut last_is_empty = false;
+    for field in move fields {
+        if count > 0 {
+            out.put(&[dialect.delimiter])?;
+        }
+        if count == 0 && dialect.comment.is_some() && field.first().copied() == dialect.comment {
+            // A reader would skip the row.
+            dialect.put_quoted(&field, mut out)?;
+        } else {
+            dialect.put(&field, mut out)?;
+        }
+        last_is_empty = field.is_empty();
+        count += 1;
+    }
+    if count == 1 && last_is_empty { out.put(&[dialect.quote; 2]) } else { Ok(()) }
+}
+
+/// The text with each doubled quote written once.
+fn single(text: &[u8], quote: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = memchr::memchr(quote, rest) {
+        out.extend_from_slice(&rest[..=at]);
+        rest = rest.get(at + 2..).unwrap_or_default();
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// A stream, and how far it was read.
+pub type Rows<R>(pieces: pieces::Pieces<R>, dialect: Dialect, fields: Vec<Field>, read: u64)
+
+/// Why there are no more rows.
+#[derive(Debug)]
+pub type Fault {
+    Read(io::Error)
+    | /// The stream ends inside the quotes of this row. The first row is 1.
+      Open(row: u64)
+}
+
+impl From<io::Error> for Fault {
+    fn from(move error: io::Error) -> Fault {
+        Fault::Read(error)
+    }
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(self, mut f: std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            .Read(error) => write!(f, "{error}"),
+            .Open { row } => write!(f, "row {row} has a quote that is never closed"),
+        }
+    }
+}
+
+impl std::error::Error for Fault {}
+
+impl<R: Read> Rows<R> {
+    pub fn new(move source: R, dialect: Dialect) -> Rows<R> {
+        Rows { pieces: pieces::Pieces::new(move source), dialect, fields: Vec::new(), read: 0 }
+    }
+
+    /// Skips a UTF-8 byte order mark. Only sensible before the first row.
+    pub fn skip_mark(mut self) -> io::Result<()> {
+        while self.pieces.held().len() < 3 && self.pieces.more()? {}
+        if self.pieces.held().starts_with(b"\xef\xbb\xbf") {
+            self.pieces.take(3);
+        }
+        Ok(())
+    }
+
+    /// Gives every row that is left to `f`, until it says false. The next call goes on behind that row.
+    pub fn each<E: From<Fault>>(mut self, move mut f: impl FnMut(Row<'_>) -> Result<bool, E>) -> Result<(), E> {
+        let mut ended = false;
+        loop {
+            let piece = self.pieces.held();
+            let mut scan = Scan::new(piece, self.dialect);
+            let mut taken = 0;
+            let mut open = false;
+            loop {
+                match scan.row(mut self.fields, ended) {
+                    .Row(end) => {
+                        let row = Row { piece, fields: &self.fields, dialect: self.dialect, start: taken.max(scan.start), end };
+                        self.read += 1;
+                        taken = scan.at;
+                        if !f(move row)? {
+                            self.pieces.take(taken);
+                            return Ok(());
+                        }
+                    },
+                    .Unfinished => break,
+                    .Open => {
+                        open = true;
+                        break;
+                    },
+                }
+            }
+            // Comments behind the last row are done with too.
+            taken = taken.max(scan.start);
+            let left = piece.len() - taken;
+            self.pieces.take(taken);
+            if open {
+                return Err(Fault::Open { row: self.read + 1 }.into());
+            }
+            if ended {
+                return Ok(());
+            }
+            ended = !self.more(left).map_err(Fault::Read)?;
+        }
+    }
+
+    /// Counts the rows that are left. It is much faster than [`Rows::each`] where there are no quotes.
+    pub fn count(mut self) -> Result<u64, Fault> {
+        let before = self.read;
+        while self.dialect.comment.is_none() {
+            let piece = self.pieces.held();
+            let (taken, newlines) = simple(piece, self.dialect.quote);
+            let left = piece.len() - taken;
+            self.pieces.take(taken);
+            self.read += newlines;
+            // Something other than newlines ends rows here, or hides them: look at each byte.
+            if taken == 0 && left >= BLOCK {
+                break;
+            }
+            if !self.pieces.more()? {
+                break;
+            }
+        }
+        self.each(|_: Row<'_>| Ok::<bool, Fault>(true))?;
+        Ok(self.read - before)
+    }
+
+    /// Reads until twice as much is held as is `left` of the last piece: then a row of any length is looked at
+    /// only a few times. False at the end of the stream.
+    fn more(mut self, left: usize) -> io::Result<bool> {
+        loop {
+            if !self.pieces.more()? {
+                return Ok(false);
+            }
+            if self.pieces.held().len() >= left * 2 {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Bytes that are looked at together.
+const BLOCK: usize = 64;
+
+/// The whole blocks at the start of a piece that hold neither quote nor carriage return, up to their last
+/// newline: how many bytes, and how many newlines.
+fn simple(piece: &[u8], quote: u8) -> (usize, u64) {
+    let mut end = 0;
+    let mut newlines = 0;
+    for (at, block) in piece.as_chunks::<BLOCK>().0.iter().enumerate() {
+        if positions(block, quote) | positions(block, b'\r') != 0 {
+            break;
+        }
+        let found = positions(block, b'\n');
+        newlines += u64::from(found.count_ones());
+        if let Some(last) = found.checked_ilog2() {
+            end = at * BLOCK + last as usize + 1;
+        }
+    }
+    (end, newlines)
+}
+
+/// Finds rows in a piece.
+type Scan<'a>(
+    piece: &'a [u8],
+    dialect: Dialect,
+    /// Where the row starts that is looked for, behind any comments.
+    start: usize,
+    /// Behind the last row and its end.
+    at: usize,
+    /// The bytes in `block..block + 64` that end a field and were not passed yet, a bit for each.
+    ends: u64,
+    block: usize,
+)
+
+type Found {
+    /// The row ends here, before its newline.
+    Row(usize)
+    | /// The rest of the piece is less than a row.
+      Unfinished
+    | /// The stream ends in quotes.
+      Open
+}
+
+impl<'a> Scan<'a> {
+    fn new(piece: &'a [u8], dialect: Dialect) -> Scan<'a> {
+        let mut scan = Scan { piece, dialect, start: 0, at: 0, ends: 0, block: 0 };
+        scan.look(0);
+        scan
+    }
+
+    /// Finds what ends fields in the block at `block`.
+    #[inline]
+    fn look(mut self, block: usize) {
+        let find = |bytes: &[u8; BLOCK]| {
+            positions(bytes, self.dialect.delimiter) | positions(bytes, b'\n') | positions(bytes, b'\r')
+        };
+        let rest = self.piece.get(block..).unwrap_or_default();
+        self.ends = match rest.first_chunk::<BLOCK>() {
+            Some(bytes) => find(bytes),
+            None => {
+                let mut bytes = [0; BLOCK];
+                bytes[..rest.len()].copy_from_slice(rest);
+                find(&bytes) & ((1 << rest.len()) - 1)
+            },
+        };
+        self.block = block;
+    }
+
+    /// Where the field ends that goes on at `from`, or the length of the piece.
+    #[inline]
+    fn end(mut self, from: usize) -> usize {
+        if from >= self.block + BLOCK {
+            self.look(from - from % BLOCK);
+        }
+        // What is before `from` was in quotes.
+        self.ends &= u64::MAX << (from - self.block).min(63);
+        while self.ends == 0 {
+            if self.block + BLOCK >= self.piece.len() {
+                return self.piece.len();
+            }
+            self.look(self.block + BLOCK);
+        }
+        let at = self.block + self.ends.trailing_zeros() as usize;
+        self.ends &= self.ends - 1;
+        at
+    }
+
+    fn row(mut self, mut fields: Vec<Field>, ended: bool) -> Found {
+        let piece = self.piece;
+        let quote = self.dialect.quote;
+        self.start = self.at;
+        while let (Some(mark), Some(&byte)) = (self.dialect.comment, piece.get(self.start)) && byte == mark {
+            match memchr::memchr2(b'\n', b'\r', &piece[self.start..]) {
+                Some(length) => match self.behind(self.start + length, ended) {
+                    Some(next) => self.start = next,
+                    None => return .Unfinished,
+                },
+                None if ended => self.start = piece.len(),
+                None => return .Unfinished,
+            }
+        }
+        fields.clear();
+        let mut start = self.start;
+        if start >= piece.len() {
+            return .Unfinished;
+        }
+        loop {
+            let mut field = Field { start, end: start, quotes: .Bare };
+            let end = if piece.get(start) == Some(&quote) {
+                let Some((close, doubled)) = closing(piece, start + 1, quote) else {
+                    return if ended { .Open } else { .Unfinished };
+                };
+                let end = self.end(close + 1);
+                field = if end == close + 1 {
+                    Field { start: start + 1, end: close, quotes: if doubled { .Doubled } else { .Around } }
+                } else {
+                    Field { start, end, quotes: .Bare }
+                };
+                end
+            } else {
+                let end = self.end(start);
+                field.end = end;
+                end
+            };
+            match piece.get(end) {
+                Some(&byte) if byte == self.dialect.delimiter => {
+                    fields.push(field);
+                    start = end + 1;
+                },
+                None if !ended => return .Unfinished,
+                None => {
+                    fields.push(field);
+                    self.at = end;
+                    return .Row(end);
+                },
+                Some(_) => {
+                    if end > self.start {
+                        fields.push(field);
+                    }
+                    let Some(next) = self.behind(end, ended) else { return .Unfinished };
+                    self.at = next;
+                    return .Row(end);
+                },
+            }
+        }
+    }
+
+    /// Behind the end of a row at `at`, which may be two bytes. None if the second one was not read yet.
+    #[inline]
+    fn behind(self, at: usize, ended: bool) -> Option<usize> {
+        if self.piece.get(at) == Some(&b'\n') {
+            return Some(at + 1);
+        }
+        match self.piece.get(at + 1) {
+            Some(b'\n') => Some(at + 2),
+            Some(_) => Some(at + 1),
+            None => ended.then_some(at + 1),
+        }
+    }
+}
+
+/// The quote that closes what was opened before `from`, and whether there are doubled ones before it.
+fn closing(piece: &[u8], from: usize, quote: u8) -> Option<(usize, bool)> {
+    let mut at = from;
+    let mut doubled = false;
+    loop {
+        at += memchr::memchr(quote, piece.get(at..)?)?;
+        if piece.get(at + 1) != Some(&quote) {
+            return Some((at, doubled));
+        }
+        doubled = true;
+        at += 2;
+    }
+}

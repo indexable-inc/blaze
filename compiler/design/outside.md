@@ -135,4 +135,5 @@ so once in its manifest, not on each command line:
     test-writes = ["target/fixtures"]
 
 In `package.bl` it is `test_writes: ["target/fixtures"]`. The names are checked like those of `build-reads`, and what they
-name is there already. Such a test can change source and built programs there, so name the smallest folder.
+name is there already. None may be, hold or lie in what a later build goes by: a manifest, a build script, a package's
+source, or what a build made. Otherwise one run of the tests decides what the next build does.

@@ -126,7 +126,14 @@ const instances = [_]Case{
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
     .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
+    // What a trait names is known only in each instance. The function that ends it says nothing of a linear value.
+    .{ null, race ++ plain ++ "impl Branch for One { type Out = i32; fn poll(self)->i32 { 1 } }", "either(One, One)" },
+    .{ "linear_drop", race ++ plain ++ "impl Branch for One { type Out = Token; fn poll(self)->Token { open() } }", "either(One, One)" },
+    // Its author can take the debt over, and is trusted.
+    .{ null, race ++ "#[blaze::consumes] fn lose<#[blaze::linear] T>(value: T) { let _ = value; } impl Branch for One { type Out = Token; fn poll(self)->Token { open() } }", "either(One, One)" },
 };
+const race = "trait Branch { type Out; fn poll(self)->Self::Out; } struct One; fn either<A: Branch, B: Branch>(a: A, b: B)->i32 { lose(a.poll()); lose(b.poll()); 0 } ";
+const plain = "fn lose<T>(value: T) { let _ = value; } ";
 
 const calls =
     \\#[lang="tuple_trait"] trait Tuple {}
@@ -246,7 +253,13 @@ const teardowns = [_]Case{
     .{ "linear_drop", "#[blaze::linear] struct Mem(i32); impl With<&'static Heap> for Mem { fn end(self, _d: &'static Heap) { let Mem(_) = self; } } fn f(d: &Heap) { let _m = Mem(1); }", "0" },
     .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); let r = &h.0; r }", "0" },
     .{ null, "fn f(h: &Heap) -> &i32 { let _s = Slot(1); &h.0 }", "0" },
+    // A value that has moved holds no borrow at the end that it shares with another way out.
+    .{ null, view ++ "fn f(h: &Heap, b: bool) { let mut n = 1; let v = View(&n); if b { return; } see(v, h); n = 2; if b { return; } }", "0" },
+    .{ null, view ++ "fn f(h: &Heap, b: bool) { let mut n = 1; let mut v = View(&n); loop { see(v, h); n = 2; if b { return; } v = View(&n); } }", "0" },
+    .{ "borrowed_assign", view ++ "fn f(h: &Heap, b: bool) { let mut n = 1; let v = View(&n); if b { return; } n = 2; }", "0" },
+    .{ "borrowed_assign", view ++ "fn f(h: &Heap, b: bool) { let mut n = 1; let v = View(&n); if b { see(v, h); } n = 2; }", "0" },
 };
+const view = "#[blaze::linear] struct View<'a>(&'a i32); impl<'a> With<&Heap> for View<'a> { fn end(self, _h: &Heap) { let View(_) = self; } } fn see(v: View<'_>, h: &Heap) { v.end(h) } ";
 
 const grows = "fn push(b: &mut Buf) using h: &mut Heap { b.0 += 1; } fn tick() {} ";
 
@@ -349,6 +362,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
     try audit.expect(.{ .drop_with = 22 });
+    try audit.expect(.{ .drop_with = 23 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {

@@ -167,7 +167,12 @@ inline fn memory(comptime op: Op, comptime scaled: anytype, comptime unscaled: a
         return code.append(allocator, scaled(rt, base, @intCast(offset / width)));
     if (width != 1 and offset <= 255)
         return code.append(allocator, unscaled(rt, base, @intCast(offset)));
-    try emitAddImmLarge(allocator, code, SCR2, base, offset);
+    if (offset >> 24 == 0) try emitAddImmLarge(allocator, code, SCR2, base, offset) else {
+        // Far inside an object of the heap. No frame is so large, so from the stack pointer this leads outside.
+        if (base == SCR2 or base == SP) return error.FrameTooLarge;
+        try emitImm64(allocator, code, SCR2, offset, .native);
+        try code.append(allocator, enc.addReg(SCR2, base, SCR2));
+    }
     return code.append(allocator, scaled(rt, SCR2, 0));
 }
 
