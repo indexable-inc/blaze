@@ -35,6 +35,8 @@ pub const Row = struct {
     /// Of the measured input. Large enough that both do twenty times the work of starting.
     scale: u64 = 1,
     exit: u8 = 0,
+    /// `LC_ALL` of both.
+    locale: S = "C",
     /// Lines of the output may come in any order, as they do from a walk by several threads.
     any_order: bool = false,
     note: S = "",
@@ -81,8 +83,9 @@ pub const rows = [_]Row{
     cli("cli-bawk", "count rows", "awk", "bawk2", &.{ "-F,", "NR>1 && $5==500 {n++} END{print n}", "rows500k.csv" }, &.{"rows500k.csv"}, 8),
     with(cli("cli-bdiff", "unified", "diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 16), .{ .exit = 1 }),
     cli("cli-bwc", "lines", "wc", "bwc", &.{ "-l", log }, &.{log}, 16),
-    cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16),
-    cli("cli-bwc", "words", "wc", "bwc", &.{ "-w", "rows500k.tsv" }, &.{"rows500k.tsv"}, 16),
+    // With one byte for each character, the size of the file is the answer.
+    with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16), .{ .locale = "en_US.UTF-8" }),
+    cli("cli-bwc", "words", "wc", "bwc", &.{ "-w", "rows500k.tsv" }, &.{"rows500k.tsv"}, 48),
     cli("bsed", "replace", "sed", "bsed", &.{ "s/ERROR/FATAL/g", log }, &.{log}, 8),
     cli("bsed", "delete", "sed", "bsed", &.{ "/DEBUG/d", log }, &.{log}, 8),
     cli("bsed", "print", "sed", "bsed", &.{ "-n", "/ERROR/p", log }, &.{log}, 8),
@@ -120,14 +123,14 @@ pub const rows = [_]Row{
     missing("blood-test", "how soon a test runs", "measures the compiler: `blaze test` against `blood test`"),
     // Our packages against Blood's, by their public functions.
     pair("ansi", 1),
-    pair("arrow", 2),
-    pair("cbor", 2),
+    pair("arrow", 3),
+    pair("cbor", 3),
     pair("color", 1),
     pair("git", 2),
-    pair("image", 2),
+    pair("image", 8),
     pair("lz4", 2),
     pair("ratelimit", 1),
-    pair("regex", 1),
+    pair("regex", 2),
     pair("snappy", 2),
     pair("time", 1),
     pair("toml", 2),

@@ -8,9 +8,9 @@ const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev versus [SUITE...] [--blood DIR] [--blaze EXE] [--runs N] [--tsv FILE]
+    \\dev versus [SUITE[/ROW]...] [--blood DIR] [--blaze EXE] [--runs N] [--tsv FILE]
     \\  Builds Blaze's and each rival's program of every workload, requires the same output, measures both and
-    \\  prints one table, the worst loss first. Without SUITE all of them. Apple Silicon only.
+    \\  prints one table, the worst loss first. Without SUITE all of them; packages/cbor is one row. Apple Silicon only.
     \\  For a new compiler: dev versus --blaze EXE --runs 1 >TABLE
     \\  --blood DIR   holds x/ (the unpacked release) and src/ (the source at its tag). Default: ~/.blaze/versus/blood,
     \\                fetched once. Either way the checksums in versus.zig must match.
@@ -109,6 +109,13 @@ const Result = struct {
 
 const Options = struct { suites: []const S, blood: ?S = null, blaze: ?S = null, runs: usize = 5, tsv: ?S = null };
 
+/// `packages` is a whole suite, `packages/cbor` one row of it.
+fn named(arg: S, row: table.Row) bool {
+    if (!r.starts(arg, row.suite)) return false;
+    const rest = arg[row.suite.len..];
+    return rest.len == 0 or (rest[0] == '/' and r.eql(rest[1..], row.name));
+}
+
 fn options(d: *Dev, argv: []const S) !Options {
     var found: Options = .{ .suites = &.{} };
     var suites: std.ArrayList(S) = .empty;
@@ -117,9 +124,9 @@ fn options(d: *Dev, argv: []const S) !Options {
         const arg = argv[i];
         if (!r.starts(arg, "--")) {
             for (table.rows) |row| {
-                if (r.eql(row.suite, arg)) break;
+                if (named(arg, row)) break;
             } else {
-                try d.note("no suite is called {s}\n", .{arg});
+                try d.note("no suite and no row is called {s}\n", .{arg});
                 return error.Refused;
             }
             try suites.append(d.a, arg);
@@ -162,7 +169,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     var results: std.ArrayList(Result) = .empty;
     for (table.rows) |row| {
         for (asked.suites) |suite| {
-            if (r.eql(suite, row.suite)) break;
+            if (named(suite, row)) break;
         } else if (asked.suites.len != 0) continue;
         try d.note("{s} {s}\n", .{ row.suite, row.name });
         try results.append(d.a, try bench.compare(row));
@@ -356,10 +363,10 @@ const Bench = struct {
             var codes: [2]u8 = undefined;
             for (programs, args, &outputs, &codes, 0..) |exe, list, *output, *code, side| {
                 const file = try d.path(&.{ b.work, try d.fmt("out{d}", .{side}) });
-                code.* = (try b.sample(exe, list, dir, file)).code;
+                code.* = (try b.sample(exe, list, row.locale, dir, file)).code;
                 output.* = file;
             }
-            if (codes[0] != codes[1] or (scale == row.scale and codes[0] != row.exit)) {
+            if (codes[0] != codes[1] or (scale >= row.scale and codes[0] != row.exit)) {
                 try d.note("{s} at {d}: exit {d}, the rival {d}\n", .{ row.name, scale, codes[0], codes[1] });
                 return error.WrongExit;
             }
@@ -377,7 +384,7 @@ const Bench = struct {
             const dir = try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) });
             for (0..2) |slot| {
                 const side = slot ^ (round % 2);
-                samples[side][at][round] = try b.sample(programs[side], args[side], dir, "/dev/null");
+                samples[side][at][round] = try b.sample(programs[side], args[side], row.locale, dir, "/dev/null");
             }
         };
         for (&sides, samples, programs) |*side, of, exe| {
@@ -392,12 +399,12 @@ const Bench = struct {
     }
 
     /// The counters are read inside the sandbox, so its own start is not in them.
-    fn sample(b: *Bench, exe: S, args: []const S, dir: S, output: S) !Sample {
+    fn sample(b: *Bench, exe: S, args: []const S, locale: S, dir: S, output: S) !Sample {
         const d = b.d;
         const log = try d.path(&.{ b.work, "may", "time" });
         const may = try d.makeDir(try d.path(&.{ b.work, "may" }));
         const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{may}), "-p", profile, "/usr/bin/time", "-l", "-o", log, exe };
-        const step: r.Step = .{ .cwd = dir, .env = &.{ .{ "LC_ALL", "C" }, .{ "TMPDIR", may } }, .argv = try std.mem.concat(d.a, S, &.{ &head, args }), .log = output, .quiet = true };
+        const step: r.Step = .{ .cwd = dir, .env = &.{ .{ "LC_ALL", locale }, .{ "TMPDIR", may } }, .argv = try std.mem.concat(d.a, S, &.{ &head, args }), .log = output, .quiet = true };
         // 0 and 1 are answers of grep and diff, as they are of the others.
         const code = d.runFor(step, &.{ 0, 1 }) catch |err| {
             try d.note("{s} {s}: exit {d}: {s}\n", .{ exe, try std.mem.join(d.a, " ", args), d.code, if (r.eql(output, "/dev/null")) "" else r.tail(try d.read(output), 4) });

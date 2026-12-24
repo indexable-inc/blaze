@@ -10,7 +10,9 @@ pub fn main() -> u8 {
             let text: [u8] = input.view_of()
             let matcher: regex.Matcher = regex.Matcher.compile(PATTERN, regex.CompileOptions {})?
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
-            for one in regex.find_all_bytes(matcher, text) {
+            let spans: buf<regex.Span> = regex.find_all_bytes(matcher, text)
+            for at in 0u64..spans.len() {
+                let one: regex.Span = spans[at]
                 out.push_bytes(text[one.lo..one.hi])
                 out.push_byte('\n')
             }
