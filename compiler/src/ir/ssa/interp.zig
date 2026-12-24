@@ -189,11 +189,14 @@ fn peek(m: *const Interp, ptr: Value, off: u32) Error!Value {
     const object = ptr.slot;
     const place = m.place orelse return error.Unknown;
     const low = (place +% object.base +% object.off) % smallest_page;
-    if (object.off >= object.size or low + off + 16 > smallest_page) return error.FalseClaim;
+    // The offset may lie before the object, as far as the page goes.
+    const ahead = 0 -% object.off;
+    const shares = if (object.off < object.size) true else ahead <= smallest_page and object.size != 0 and low + ahead < smallest_page;
+    if (!shares or low + off + 16 > smallest_page) return error.FalseClaim;
     var bytes: [16]u8 = undefined;
     std.mem.writeInt(u128, &bytes, @as(u128, m.fuel + 1) *% 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835, .little);
     for (&bytes, 0..) |*byte, k| {
-        const at = object.off + off + k;
+        const at = object.off +% off +% k;
         if (at < object.size and m.written.isSet(@intCast(object.base + at))) byte.* = m.mem[@intCast(object.base + at)];
     }
     return .{ .packet = @bitCast(bytes) };

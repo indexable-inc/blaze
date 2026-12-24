@@ -237,7 +237,7 @@ test "searches for random sets keep what random programs do" {
 test "a search that asks nothing of the page, or looks at bytes that are not its own, is found out" {
     const a = std.testing.allocator;
     defer search.planted = .nothing;
-    for ([_]search.Plant{ .page, .before, .behind }) |plant| {
+    for ([_]search.Plant{ .page, .before, .behind, .page64, .before64, .behind64 }) |plant| {
         search.planted = plant;
         errdefer std.debug.print("planted {t}\n", .{plant});
         // One before the text is seen only if the text begins right behind the start of a page.
@@ -245,7 +245,7 @@ test "a search that asks nothing of the page, or looks at bytes that are not its
             _ = compare(a, seed, false) catch |err| break err;
         } else return error.NotFound;
         // A turn too many reads what nothing wrote.
-        const right = if (plant == .page) found == error.FalseClaim else found == error.Different or found == error.Unknown;
+        const right = if (plant == .page or plant == .page64) found == error.FalseClaim else found == error.Different or found == error.Unknown;
         if (!right) return found;
     }
 }
