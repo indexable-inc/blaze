@@ -146,6 +146,7 @@ const Printed = struct {
 const Told = struct {
     below: S,
     above: S = "",
+    first: Printed = .{},
     then: Printed,
     /// The bodies that are checked then.
     checked: S,
@@ -166,7 +167,7 @@ fn each(head: S, case: Told, tail: S) !void {
             return .{ .source = own, .below = dep, .env = printed.env, .cfg = .{ .flags = printed.flags } };
         }
     }.of;
-    const first = try Run.crates(a, given(&.{}, below, above), &.{}, .flow);
+    const first = try Run.crates(a, given(&case.first, below, above), &.{}, .flow);
     errdefer std.debug.print("{s}", .{first.report});
     try t.expectEqual(0, first.status);
     const before = try first.left(a, &.{});
@@ -177,7 +178,7 @@ fn each(head: S, case: Told, tail: S) !void {
     try t.expectEqual(case.right, fresh.status == 0);
     try t.expectEqualStrings(case.checked, again.bodies);
     // And back, for a build, which keeps more.
-    const back = try Run.crates(a, given(&.{}, below, above), try again.left(a, before), .graph);
+    const back = try Run.crates(a, given(&case.first, below, above), try again.left(a, before), .graph);
     try t.expectEqualStrings(first.report, back.report);
 }
 
@@ -204,6 +205,9 @@ test "rust.reuse what a build script prints costs the bodies that read it, and n
         .{ .below = "pub fn hash() -> &'static str { concat!(\"a\", env!(\"HASH\")) }", .then = .{ .env = Printed.hash("xyz") }, .checked = "hash" },
         .{ .below = "pub fn file() -> &'static str { include_str!(\"schema\") } pub fn uses() -> &'static str { file() }", .then = .{ .file = "other" }, .checked = "file" },
         .{ .below = "pub fn file() -> &'static str { concat!(\"a\", include_str!(\"schema\")) }", .then = .{ .file = "other" }, .checked = "file" },
+        // Code that a script wrote.
+        .{ .below = "include!(\"schema\"); pub fn uses() -> i32 { made() }", .above = "pub fn above() -> i32 { dep::other() }", .first = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> i32 { 2 }" }, .then = .{ .file = "pub fn made() -> i32 { 3 } pub fn other() -> i32 { 2 }" }, .checked = "made" },
+        .{ .below = "include!(\"schema\"); pub fn uses() -> i32 { made() }", .above = "pub fn above() -> i32 { dep::other() }", .first = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> i32 { 2 }" }, .then = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> u8 { 2 }" }, .checked = "other above", .right = false },
         // A length in the type of another function, which another crate calls. An equal one is the end of it.
         .{ .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }", .above = "pub fn above() -> [u8; 3] { dep::row() }", .then = .{ .env = Printed.hash("xyz") }, .checked = "N" },
         .{ .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }", .above = "pub fn above() -> [u8; 3] { dep::row() }", .then = .{ .env = Printed.hash("four") }, .checked = "N row above", .right = false },
