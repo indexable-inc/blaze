@@ -153,6 +153,7 @@ pub const rows = [_]Row{
     pair("ansi", 1),
     pair("arrow", 3),
     pair("cbor", 3),
+    pair("bitmap", 1),
     pair("color", 1),
     pair("git", 2),
     pair("image", 8),
@@ -257,7 +258,6 @@ pub const rows = [_]Row{
     ++ missing("scheduler-eval", &.{ "w1 compute scaling", "w2 fork and join", "w3 mixed blocking", "w4 channels", "w5 server shards", "w6 mutex storm", "w7 preemption", "w8 fork flood", "w9 dead connections", "w10 process limit", "w11 cancelled agents", "w12 caller runs", "w13 locked shards", "w14 wake-ups", "w15 join order", "w16 drain" }, "nearest: packages/parallel and tasks") //
     // Packages of Blood's without a counterpart here.
     ++ missing("packages", &.{"binfmt"}, "nearest: packages/machine and link; no reader with a public function of the same job") //
-    ++ missing("packages", &.{"bitmap"}, "we have no compressed set of integers; own::BitCol is a plain column of bits") //
     ++ missing("packages", &.{"math"}, "theirs is vectors, matrices and boxes of f32, ours functions of one number") //
     ++ missing("packages", &.{"proto"}, "we have no protobuf package") //
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //

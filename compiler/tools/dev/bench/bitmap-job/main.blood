@@ -1,0 +1,35 @@
+/// Two sets of numbers in the portable Roaring format, read and combined in four ways, each result written again
+/// in its smallest form.
+namespace bitmap_job;
+
+fn put(mut set: bitmap.Roaring, mut out: Vec<u8>) {
+    let _ = set.run_optimize()
+    set.encode_portable_into(mut out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let bytes: [u8] = input.view_of()
+            if bytes.len < 4u64 { return 1u8 }
+            let long: u64 = std.bytes.load_u32_le(bytes, 0u64).to_u64()
+            if long > bytes.len - 4u64 { return 1u8 }
+            let a: bitmap.Roaring = bitmap.Roaring.decode_portable(bytes[4u64..4u64 + long])?
+            let b: bitmap.Roaring = bitmap.Roaring.decode_portable(bytes[4u64 + long..bytes.len])?
+            let out: Vec<u8> = Vec.new<u8>()
+            let both: bitmap.Roaring = bitmap.Roaring.intersection(a, b)
+            put(mut both, mut out)
+            let either: bitmap.Roaring = bitmap.Roaring.union(a, b)
+            put(mut either, mut out)
+            let one: bitmap.Roaring = bitmap.Roaring.symmetric_difference(a, b)
+            put(mut one, mut out)
+            let left: bitmap.Roaring = bitmap.Roaring.difference(a, b)
+            put(mut left, mut out)
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

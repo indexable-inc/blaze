@@ -1,0 +1,48 @@
+//! Two sets in the portable Roaring format behind the length of the first. The blocks of 65,536 numbers are lists,
+//! bits and runs in equal parts, and each set has five of six blocks, so every form meets every other and none.
+fn make(scale: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(6);
+    let blocks = u16::try_from(scale * 1500).unwrap_or(u16::MAX);
+    let (first, second) = (set(blocks, &mut rng), set(blocks, &mut rng));
+    let mut out = u32::try_from(first.len()).unwrap_or(0).to_le_bytes().to_vec();
+    out.extend_from_slice(&first);
+    out.extend_from_slice(&second);
+    out
+}
+
+fn set(blocks: u16, rng: &mut rng::SplitMix64) -> Vec<u8> {
+    let mut set = roaring::Bitmap::new();
+    let mut lows = Vec::new();
+    for high in 0..blocks {
+        lows.clear();
+        match rng.below(18) {
+            0..5 => {
+                let step = 20 + rng.below(2000) as u32;
+                let mut low = rng.below(step as u64) as u32;
+                while low < 1 << 16 {
+                    lows.push(low);
+                    low += 1 + rng.below(2 * step as u64) as u32;
+                }
+            },
+            5..10 => {
+                let share = 10 + rng.below(80);
+                lows.extend((0..1 << 16).filter(|_| rng.below(100) < share));
+            },
+            10..15 => {
+                let step = 100 + rng.below(5000);
+                let mut low = rng.below(step) as u32;
+                while low < 1 << 16 {
+                    let end = low + 1 + rng.below(step) as u32;
+                    lows.extend(low..end.min(1 << 16));
+                    low = end + 1 + rng.below(step) as u32;
+                }
+            },
+            _ => {},
+        }
+        set.extend(lows.iter().map(|low| u32::from(high) << 16 | low));
+    }
+    set.shrink();
+    let mut out = Vec::new();
+    set.write(&mut out);
+    out
+}
