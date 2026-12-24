@@ -319,10 +319,16 @@ packages/page
 packages/page-cad
 packages/page-city
 packages/page-code
+packages/page-diagrams
 packages/page-directory
+packages/page-games
+packages/page-hill
+packages/page-lessons
+packages/page-mixer
 packages/page-ocean
 packages/page-play
 packages/page-relations
+packages/page-ship
 packages/page-wasm
 packages/parser
 packages/path

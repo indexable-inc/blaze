@@ -1,13 +1,15 @@
 const HTML: &str = r###"<!doctype html>
-<html lang="en">
-<head>
+<html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Blaze — A programming language for AI agents</title>
-<meta name="description" content="Blaze is a programming language for AI agents. Try the examples in your browser, from ocean waves to the shortest route across a city.">
+<meta name="description" content="Blaze is a programming language for AI agents. See how short programs, fast builds and hot reloading can cut the time it takes to try a change.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ff7a00'/%3E%3C/svg%3E">
-<style>@font-face{font-family:"Blaze Mono";src:url(blaze-mono.woff2);font-display:block}
+
+
+<style>
+@font-face{font-family:"Blaze Mono";src:url(blaze-mono.woff2);font-display:block}
 /* Light or dark, as the system is set. The colours are here, once. Orange is what can be changed. */
 :root{color-scheme:light dark;--page:light-dark(#fff,#181818);--ink:light-dark(#1a1a1a,#ececea);--soft:light-dark(#6f6f6c,#92928e);--line:light-dark(#d9d9d5,#3a3a38);--name:light-dark(#ff6a00,#ff7a14);--num:light-dark(#c24a00,#ff8c33);--sheet:light-dark(#fdfcf8,#262625);--col:min(100vw - 2*clamp(24px,4.1vw,120px),1280px)}
 *{box-sizing:border-box;margin:0}
@@ -31,155 +33,666 @@ main{--gap:clamp(100px,16vh,170px);display:grid;gap:var(--gap);grid-template-col
 p{text-wrap:pretty}h2{text-wrap:balance}p code{font:inherit;color:var(--num)}
 .hint,.guide{color:var(--soft)}.hint{margin-top:1em}.pack .guide{margin-bottom:1em;max-width:46ch}
 #ask>.hint{margin:2em 0 0;max-width:72ch}#ask>.hint+.views{margin-top:1em}
+.stage{position:relative;min-width:0}
+.stage :is(canvas, .drawing){display:block;width:100%;height:100%;touch-action:pan-y;-webkit-user-select:none;user-select:none;outline:0}
+.pack h2{font-size:clamp(22px,2.65vw,36px);line-height:1.2;margin-bottom:.5em}
+.pack p{max-width:38ch}
+.wide .stage{grid-column:1/3;height:clamp(300px,44vw,580px);margin-bottom:30px}
+pre{font:inherit;line-height:1.7;overflow-x:auto;padding-bottom:4px}
+.code{min-width:0}.code button{margin-top:.8em}
+pre b{color:var(--num);cursor:ew-resize;border-bottom:1px solid currentColor;touch-action:none;-webkit-user-select:none;user-select:none;padding:.2em .1em .05em}
+pre b:hover,pre b.on{background:color-mix(in srgb,var(--num) 16%,transparent)}
+#cloth .stage{z-index:2;touch-action:pan-y}#cloth :is(canvas, .drawing){position:absolute;max-width:none;pointer-events:none}
+.side{align-items:end}
+.side .stage{grid-row:1/3;height:clamp(380px,46vw,620px)}
+.side .say{align-self:end;padding-left:40px}.side .code{align-self:start;padding:26px 0 0 40px}.side{grid-template-rows:1fr 1fr}
+.turned{grid-template-columns:46fr 54fr}.turned .stage{grid-column:2;grid-row:1/3}.turned .say,.turned .code{grid-column:1;padding-left:0}
+.words{display:grid;grid-template-columns:54fr 46fr}.words h2,#packages h2,#made h2,#install h2{font-size:clamp(30px,4.2vw,58px);line-height:1.1;max-width:18ch;text-wrap:balance}.words p{align-self:center;max-width:46ch}
+#rest{display:grid;grid-template-columns:54fr 46fr;align-items:start}#rest h2{font-size:clamp(30px,4.4vw,60px);line-height:1.1}#rest p{max-width:46ch}#rest button{margin-top:.9em}#rest .all{grid-column:1/3}#rest .all[hidden]{display:none}#rest .all section{padding-top:clamp(70px,11vh,120px)}#rest h3{font-size:clamp(22px,2.65vw,36px);line-height:1.2;margin-bottom:.9em}#rest ul{list-style:none;padding:0}#rest li{display:grid;grid-template-columns:30fr 40fr 30fr;gap:0 3%;padding:.8em 0;border-top:1px solid var(--line)}#rest li pre{line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;padding:0}#rest .but{color:var(--soft)}#rest .but a{white-space:nowrap}
+main>*{min-width:0}
+/* Two copies of one text */
+#sync .stage{height:auto;display:grid;grid-template-columns:1fr 160px 1fr;align-items:center}
+.sheet{position:relative;height:300px;background:var(--sheet);border-radius:3px;box-shadow:0 1px 1px #0002,0 14px 30px -10px light-dark(#0003,#000a),0 3px 8px #0001;font-size:17px;line-height:1.65}
+.sheet>*{position:absolute;inset:0;padding:26px 28px;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;overflow:hidden}
+.sheet textarea{width:100%;height:100%;border:0;background:none;color:transparent;caret-color:var(--ink);resize:none;outline:0}
+.sheet:focus-within{box-shadow:0 0 0 2px var(--name),0 14px 30px -10px #0003}
+.sheet .s1{color:light-dark(#17586a,#62b6cb)}.sheet .s2{color:light-dark(#6b3a94,#c09aea)}.sheet u{text-decoration:none;border-left:2px solid currentColor;margin-right:-2px}
+.wire{text-align:center;text-decoration:none;font-size:14px}.wire svg{display:block;width:160px;height:120px;overflow:visible}
+.wire path{fill:none;stroke:light-dark(#2b2b2b,#55555a);stroke-width:7;stroke-linecap:round;filter:drop-shadow(2px 5px 3px #0004)}.wire g{fill:light-dark(#2b2b2b,#66666c);filter:drop-shadow(2px 5px 3px #0004)}.wire .pin{fill:light-dark(#b9a36a,#d8c48a)}
+#packages h2,#made h2{max-width:none}
+/* Code */
+.q{color:var(--soft)}.p{color:light-dark(#17687d,#6cc0d4)}
+.p.more:hover{color:light-dark(#17687d,#6cc0d4)}.m.more:hover{color:var(--ink)}.more:hover{text-decoration-style:solid}
+.more{text-decoration:underline dotted;text-decoration-thickness:1.5px;text-underline-offset:.32em;cursor:help}a.more[href]{cursor:pointer}.m{color:var(--ink)}
+#card{position:fixed;z-index:8;width:max-content;max-width:min(330px,calc(100vw - 24px));background:var(--sheet);border-radius:6px;padding:14px 18px 15px;box-shadow:0 0 0 1px light-dark(#0001,#fff1),0 2px 5px #0002,0 18px 36px -10px light-dark(#0004,#000c);font-size:14px;line-height:1.5}#card>*{display:block}#card[hidden]{display:none}#card>b{font-size:17px;margin-bottom:.2em}#card>b i{display:inline}#card>i{margin-top:.5em}#card>a{margin-top:.5em;width:max-content}
+/* The program that is rewritten */
+#change{position:relative}#change>div{position:relative}#change pre{font-size:clamp(14px,1.75vw,24px);min-height:8.6em;overflow:visible}#change p{color:var(--soft);margin:.6em 0 .8em}.fallen{position:absolute;font-size:clamp(14px,1.75vw,24px);line-height:1.7;pointer-events:none;white-space:pre}
+/* The language */
+#ocean .stage{height:clamp(360px,58vw,840px);margin:0 -7% 30px}#ocean .stage :is(canvas, .drawing){width:100%}.mind{min-height:9.5em;margin-top:1.3em}.mind p{max-width:46ch}.mind b{font-weight:400;color:light-dark(#17586a,#62b6cb)}.mind dl{display:grid;grid-template-columns:minmax(0,34ch) auto;justify-content:start;gap:.15em 1.5em;margin:.8em 0 0;color:var(--soft)}.mind dt:first-of-type,.mind dd:first-of-type{color:var(--ink)}.mind dd{margin:0}
+.low .stage{height:clamp(170px,20vw,270px)}
+.says{margin-top:1.1em;min-height:3em;max-width:46ch!important}.says.yes{color:light-dark(#17586a,#62b6cb)}.says.no{color:light-dark(#b3261e,#ff8a7a)}
+.pair{display:grid;grid-template-columns:54fr 46fr;align-items:start}.pair h2{font-size:clamp(22px,2.65vw,36px);line-height:1.2;margin-bottom:.5em}.pair>div{min-width:0;padding-right:40px}.pair p{max-width:38ch}.pair pre{margin-top:1.6em;min-height:10.2em}
+#signature pre{outline-offset:12px}#signature [data-who]{cursor:pointer;opacity:.5}#signature [data-who].on{opacity:1}#signature [data-who] i{color:inherit}#errors u{text-decoration:none;background:color-mix(in srgb,var(--num) 16%,transparent)}
+pre b[data-set]{cursor:pointer}
+[data-part]{cursor:pointer;position:relative}[data-part]::before{content:"";position:absolute;left:-1.35em;top:.42em;width:.62em;height:.62em;border-radius:2px;background:var(--num);box-shadow:inset 0 0 0 1.5px var(--num)}[data-part][aria-checked=false]{color:var(--soft)}[data-part][aria-checked=false] *{color:inherit}[data-part][aria-checked=false]::before{background:none}[data-part]:hover{background:light-dark(#0000000a,#ffffff12);box-shadow:0 0 0 .3em light-dark(#0000000a,#ffffff12)}#relations .stage{height:clamp(390px,34vw,470px);margin-bottom:26px}#relations :is(canvas, .drawing){width:100%;height:100%;touch-action:pan-y}#relations .shape{display:block;width:250px;height:92px;margin-top:1.1em;overflow:visible;font-size:14px}#relations .shape path{fill:none;stroke:light-dark(#77736a,#8f8d86);stroke-width:1.2}#relations .shape rect{fill:light-dark(#fbf9f3,#d9d4c7);filter:drop-shadow(3px 5px 5px #0004)}#relations .shape .hole rect{fill:none;stroke:var(--num);stroke-width:1.4;stroke-dasharray:4 3;filter:none}#relations .shape text{text-anchor:middle;dominant-baseline:central;fill:#1b1b1a}#relations .shape .hole text{fill:var(--num)}#relations .says{margin-top:.8em;min-height:3em;color:var(--soft)}
+#relations pre{padding:6px 14px;margin:-6px -14px}[data-ask]:focus-visible{outline-offset:1px}[data-ask]{cursor:pointer;display:inline-block;border-radius:3px;padding:0 .35em;margin-left:-.35em}[data-ask]:hover{background:light-dark(#0000000a,#ffffff12)}[data-ask][aria-checked=true]{background:light-dark(#ff6a0022,#ff6a0038)}
+#ocean pre{padding-left:1.35em}#ocean .code{margin-left:-1.35em}#ocean .code>:not(pre){margin-left:1.35em}
+#ocean .says{min-height:1.5em;margin-top:.8em;color:var(--soft)}
+s{text-decoration:none;cursor:pointer;color:var(--num);border-bottom:1px solid currentColor;padding:.2em 0 .05em}s:hover{background:color-mix(in srgb,var(--num) 16%,transparent)}s.gone{text-decoration:line-through;color:var(--soft);border-color:transparent}
+#proof .stage{height:clamp(110px,13vw,180px)}#ask .words h2,.pair h2{max-width:none}#speed .code button{margin-left:0!important}
+#grants .stage{margin-bottom:0}.tags{grid-column:1/3;display:grid;grid-template-columns:repeat(4,1fr);margin:6px 0 40px}.tags button{color:var(--ink);text-decoration:none;padding:6px 0}.tags button:hover{color:var(--name)}
+#grants ul{list-style:none;padding:0;margin-top:1.4em;max-width:38ch}#grants li{display:flex;justify-content:space-between;border-top:1px solid var(--line);padding:.35em 0}#grants li.cut{color:var(--soft)}
+#speed .lane{position:absolute;left:0;right:0;top:0;max-width:none;display:flex;justify-content:space-between;pointer-events:none}#speed .lane+.lane{top:49%}#speed .code p{margin-bottom:.8em}
+#ask h2{font-size:clamp(30px,4.2vw,58px);line-height:1.1}#ask form{display:flex;gap:.6em;margin-top:44px;font-size:clamp(16px,1.75vw,24px);border-bottom:1px solid var(--ink);padding-bottom:10px}#ask form:focus-within{border-color:var(--name)}#ask .field{position:relative;flex:1;min-width:0}#ask input,.behind{display:block;width:100%;font:inherit;line-height:1.5;letter-spacing:inherit;white-space:pre;padding:0;margin:0}#ask input{position:relative;color:transparent;caret-color:var(--name);background:none;border:0;outline:0;height:1.5em}#ask input::selection{background:color-mix(in srgb,var(--name) 28%,transparent);color:transparent}.behind{position:absolute;inset:0;overflow:hidden}
+#answer{min-height:19em;padding-top:14px}#answer table{width:100%;border-collapse:collapse}#answer th{font-weight:400;color:var(--soft)}#answer :is(th,td){text-align:right;padding:.32em 0;border-bottom:1px solid var(--line)}#answer :is(th,td):first-child{text-align:left}#answer .one{margin-top:1em;max-width:none}#answer .says{margin-top:.4em}
+.tries{display:flex;flex-wrap:wrap;gap:.5em 1.8em}.tries button{text-align:left}
+/* Keep a section introduction and its first example together. */
+.words.chapter,#turns{margin-bottom:calc(3.5rem - var(--gap))}
+.words.chapter h2{font-size:clamp(36px,5.1vw,68px);line-height:1.06;letter-spacing:-.025em;max-width:15ch}
+.words h2{padding-right:1ch}
+/* The program that is a database */
+#ask .views{display:flex;gap:1.8em;margin-top:44px}#ask .views button{color:var(--soft);text-decoration:none}#ask .views button[aria-pressed=true]{color:var(--ink);border-bottom:1px solid var(--ink)}#ask form{margin-top:18px}
+#ask .view{min-height:25em;padding-top:26px}#ask .view[hidden]{display:none}#ask .view pre{columns:2;column-gap:46px;white-space:pre-wrap;overflow:visible;line-height:1.55}.def{display:block;break-inside:avoid;padding-bottom:1.5em;transition:none}.dim{opacity:.25}
+#ask b.n{font-weight:400;color:var(--num);display:inline-block;cursor:text;outline-offset:3px;border-bottom:1px solid currentColor;line-height:1.25}#ask b.n[contenteditable]:not([contenteditable=false]){outline:1px solid var(--name);background:var(--page)}#ask u{text-decoration:none;background:color-mix(in srgb,light-dark(#17586a,#62b6cb) 20%,transparent)}#ask b.n.new{background:color-mix(in srgb,light-dark(#17586a,#62b6cb) 20%,transparent)}#ask u.lost{background:color-mix(in srgb,light-dark(#b3261e,#ff8a7a) 22%,transparent);text-decoration:line-through}
+#ask .view table{width:100%;border-collapse:collapse}#ask .view th{font-weight:400;color:var(--soft)}#ask .view :is(th,td){text-align:left;vertical-align:top;padding:.45em 1.2em .45em 0;border-bottom:1px solid var(--line)}
+.graph{position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:1fr;min-height:22em;font-size:clamp(13px,1.6vw,21px)}.graph>div{display:flex;flex-direction:column;justify-content:space-evenly;align-items:flex-start}.graph svg{position:absolute;inset:0;width:100%;height:100%;fill:none;stroke:var(--soft);stroke-width:1.2;pointer-events:none}.graph .new{stroke:light-dark(#17586a,#62b6cb);stroke-width:2}.graph>div>b{position:relative}
+#ask .state{display:grid;grid-template-columns:54fr 46fr;min-height:4.6em;align-items:start}#ask .state .says{margin-top:0;max-width:52ch!important}#ask .acts{display:flex;flex-wrap:wrap;gap:.4em 1.8em}.acts button:disabled{color:var(--soft);text-decoration:line-through;cursor:default}#ask .tries{margin-top:26px}
+/* Small things that the language does */
+#live svg,#replay svg{display:block;width:100%;max-width:470px;margin:1.6em 0 0;overflow:visible;touch-action:manipulation}#live svg{cursor:pointer}#live .shade{fill:light-dark(#000,#000)}#replay path{stroke:var(--line);stroke-width:1.5}#live pre,#replay pre{margin-top:1.2em}
+.cells{grid-row:1/3;display:grid;grid-template-columns:repeat(24,1fr);gap:3px;align-self:center;padding-right:12%}.cells i{aspect-ratio:1;background:light-dark(#e4e2dc,#343433);transition:background .25s}.cells i.hot{background:light-dark(#17586a,#62b6cb)}.cells i.dead{background:light-dark(#e9b5a8,#6b3a33)}#columns .code p{margin-top:.8em}#columns b,pre b[data-set]{cursor:pointer}#columns .code b{font-weight:400;color:var(--num);border-bottom:1px solid currentColor}.slope{color:var(--soft);margin-top:1em}#hill .stage{height:clamp(340px,50vw,680px)}#hill .says{margin-top:.8em}
+/* The shelf */
+#packages label{display:flex;margin-top:44px;font-size:clamp(20px,2.65vw,36px);border-bottom:1px solid var(--ink);padding-bottom:10px}
+#packages input{font:inherit;color:inherit;background:none;border:0;outline:0;flex:1;min-width:0;padding:0;appearance:none}#packages input::placeholder{color:var(--line)}#packages label:focus-within{border-color:var(--name)}
+#about{color:var(--soft);min-height:1.5em;margin:14px 0 40px}
+#shelf dl{display:grid;grid-template-columns:22% 1fr;padding:13px 0;border-top:1px solid var(--line)}#shelf dt{color:var(--soft)}#shelf dd{margin:0;display:flex;flex-wrap:wrap;gap:.25em 1.5em}
+#shelf a{text-decoration:none}#shelf a.hit{display:grid;grid-template-columns:22% 1fr;padding:11px 0;border-top:1px solid var(--line)}#shelf a.hit span{color:var(--soft)}
+#install{display:grid;grid-template-columns:54fr 46fr;align-items:end}#install p{color:var(--soft);margin-top:.8em}#install div{min-width:0}
+footer{padding:16vh 0 9vh;color:var(--soft);font-size:14px}footer p{max-width:62ch;margin-top:2em}
+/* Made with them */
+#made>p{margin:1em 0 44px}
+#cards{display:grid;grid-template-columns:repeat(12,1fr);gap:52px 32px}
+.card{display:flex;flex-direction:column;text-decoration:none;grid-column:span 7;outline:0;color:inherit!important}
+.card .stage{height:clamp(240px,27vw,420px);border-radius:14px;transition:transform .18s cubic-bezier(.2,.8,.3,1)}
+.card:nth-of-type(1){grid-column:span 5;grid-row:span 2}.card:nth-of-type(1) .stage{flex:1}.card:nth-of-type(4){grid-column:span 5}.card:nth-of-type(7){grid-column:span 5}
+#play :is(canvas, .drawing),.card :is(canvas, .drawing){position:absolute;inset:0;width:100%;height:100%;display:block;border-radius:14px;outline:0;touch-action:none;-webkit-user-select:none;user-select:none}.card :is(canvas, .drawing){touch-action:auto}
+.card:hover .stage,.card:focus-visible .stage{transform:translateY(-4px)}.card:focus-visible .stage{box-shadow:0 0 0 3px var(--page),0 0 0 5px var(--name)}
+.tell{display:grid;grid-template-columns:1fr auto;gap:0 1em;padding-top:14px}.tell b{font-size:20px}.tell i{font-size:14px;align-self:center}.tell span{grid-column:1/3;color:var(--soft);font-size:15px}.card:hover b{color:var(--name)}
+#play{position:fixed;inset:0;z-index:9;visibility:hidden}#play.on{visibility:visible}
+#play :is(canvas, .drawing){inset:auto;border-radius:0;transition:left .32s,top .32s,width .32s,height .32s,border-radius .32s;transition-timing-function:cubic-bezier(.25,.9,.3,1);cursor:default}
+#bar{position:absolute;left:0;right:0;top:0;background:var(--back);padding:calc(8px + env(safe-area-inset-top)) 22px 8px;display:flex;align-items:center;gap:20px;font-size:15px;color:#151515;opacity:0;transition:opacity .2s .18s;pointer-events:none}
+#play.night #bar,#play.night #word{color:#fff}#play.open #bar{opacity:1}#bar>*{pointer-events:auto}
+#bar button{color:inherit;padding:8px 0;opacity:.72;text-decoration:none}#bar button:hover,#bar button[aria-current]{opacity:1}#bar button[aria-current]{text-decoration:underline;text-decoration-color:currentColor}#bar button:focus-visible{outline-color:currentColor}
+#index{display:flex;gap:18px;flex:1}
+#score{position:absolute;left:0;right:0;top:calc(58px + env(safe-area-inset-top));text-align:center;font-size:clamp(28px,4.4vw,56px);line-height:1;pointer-events:none}#score span{display:inline-block;background:var(--back);padding:.12em .4em .16em;border-radius:.25em}#score span:empty{display:none}
+#word{position:absolute;inset:auto 0 15vh;text-align:center;color:#151515;font-size:clamp(16px,1.7vw,22px);line-height:1.5;opacity:0;transition:opacity .25s;pointer-events:none;padding:0 24px}#word.on{opacity:1}#word.on span{background:var(--back);padding:.5em .9em;border-radius:10px}
+#word.end{opacity:1;inset:0;display:grid;place-content:center;gap:.2em;transition:none}#word em{font-style:normal;font-size:clamp(64px,12vw,150px);line-height:1}
+#play.lost #score{visibility:hidden}#play.lost :is(canvas, .drawing){filter:brightness(.62) saturate(.8)}#play.lost #word{color:#fff}
+@media(max-width:760px){
+  header,.pack,.pack.turned,.words,#install{display:block}main{display:block}main>*{margin-bottom:96px}
+  .words.chapter,#turns{margin-bottom:2.6rem}.words.chapter h2{max-width:none;font-size:clamp(30px,8.5vw,42px)}.words h2{padding-right:0}.guide{margin-top:1em}
+  h1 svg{width:100%}h1 span{right:0}.lead{margin-bottom:1em}.words h2,#install h2{margin-bottom:.6em}
+  .wide .stage{height:88vw;margin-bottom:22px}.side .stage{height:104vw;margin-bottom:14px}
+  .side .say,.side .code{padding-left:0}.code,.side .code{padding-top:14px}pre{font-size:14px}
+  .code button,#install button{padding:8px 0}
+  #sync .stage{grid-template-columns:1fr}.sheet{height:210px;font-size:16px}.wire{margin:10px auto}.wire svg{height:70px}
+  #shelf dl,#shelf a.hit{display:block}#shelf dd{padding-top:4px}#shelf dd a{padding:4px 0}
+  #change pre,.fallen{font-size:13px}#change pre{white-space:pre-wrap;min-height:15em}
+  .low .stage{height:44vw}#ocean .stage{height:100vw}#relations .stage{height:206vw}#rest,#rest li{display:block}#rest .all li pre:empty{display:none}#rest li p,#rest li pre{margin-bottom:.25em}#rest>div:nth-child(2){margin-top:1.4em}#proof .stage{height:26vw}#grants .stage{height:34vw}.pair{display:block}.pair>div{padding:0}.pair>div+div{margin-top:110px}.pair pre{min-height:0}.tags{font-size:13px}#answer{font-size:13px}#ask .words{display:block}#ask .view pre{columns:1}#ask .state{display:block}#ask .acts{margin-top:1em}#ask .view{min-height:0;overflow-x:auto}#hill .stage{height:96vw}.cells{padding:0 0 26px}
+  #cards{display:grid;gap:40px;grid-template-columns:1fr}.card.card.card:nth-of-type(n){grid-column:auto;grid-row:auto}.card:nth-of-type(n) .stage{height:64vw;flex:none}.card:nth-of-type(1) .stage{height:104vw}
+  #index{display:none}#bar{justify-content:space-between}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}html{scroll-behavior:auto}}
 
-body{font-size:clamp(14px,1.27vw,17px)}
-h2{font-size:clamp(23px,2.45vw,34px);line-height:1.17;letter-spacing:-.04em;margin-bottom:.65em}
-nav a{text-decoration-color:var(--line)}
-section{scroll-margin-top:2em}
-section>svg,canvas{display:block;width:100%;height:auto;overflow:hidden;user-select:none}
-canvas,[data-view="5"]{touch-action:none}
-#ocean svg{cursor:crosshair;margin:0 0 2.5em}
-#ocean{margin-top:-1em}
-.split{display:grid;grid-template-columns:54fr 46fr;align-items:start;gap:1.5em}
-.split>div{min-width:0;padding-right:1.5em}
-.split p{max-width:44ch}
-pre{font:inherit;line-height:1.56;overflow:auto;max-width:100%;tab-size:2}
-output,em{color:var(--num);font-style:normal}
-fieldset{padding:0;border:none;display:flex;gap:.8em 1.5em;flex-wrap:wrap}
-fieldset label{cursor:pointer;color:var(--soft)}
-fieldset input{accent-color:var(--name)}
-fieldset label:has(:checked){color:var(--ink)}
-label{display:inline-flex;align-items:center;gap:.55em}
-input[type=range]{accent-color:var(--name);width:min(148px,36vw);cursor:pointer}
-.controls{display:flex;align-items:center;flex-wrap:wrap;gap:.9em 1.5em;margin-top:1.4em}
-.chapter{max-width:48em;margin-inline:auto}
-#cloth{align-items:center}
-#cloth canvas{cursor:grab;aspect-ratio:640/560}
-#cloth canvas:active{cursor:grabbing}
-#cloth pre,#language [data-view]{margin-top:2em}
-#relations svg,#route svg,#play svg{margin:2em 0}
-[data-street]:hover,[data-street]:focus-visible{stroke:#ff660040}
-[data-node]:hover,[data-node]:focus-visible{fill:#ff660044}
-#packages ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,19em),1fr));gap:.7em 1.6em;list-style:none;padding:1em 0}
-#packages li{border-top:1px solid var(--line);padding-top:.8em}
-#packages a{color:var(--num);overflow-wrap:anywhere}
-#packages input{color:var(--ink);background:var(--sheet);font:inherit;border:1px solid var(--line);border-radius:4px;padding:.5em .8em;width:min(100%,32em)}
-#packages h3{font-size:1.5em;margin:2em 0 .6em}
-#packages [data-view]{margin-top:1em}
-#cad svg{cursor:ew-resize;touch-action:pan-y}
-#cad{align-items:center}
-#cad pre{margin-top:1.5em}
-#install pre{white-space:pre-wrap;overflow-wrap:anywhere}
-footer{margin:6em 0 3em;border-top:1px solid var(--line);padding-top:2em;color:var(--soft)}
-#problem{background:var(--sheet);padding:1em}
-@media(max-width:760px){header,.split{display:block}h1{margin-bottom:2.2rem}h1 span{font-size:11px}header div,.split>div+div{margin-top:1.5em}.split>div{padding:0}header{padding-top:3rem}main{--gap:5em}#ocean svg{margin:0 -5vw 1.6em;width:100vw}nav{gap:.6em 1em}#cloth canvas{margin:0 auto;max-width:440px}}
-@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+/* Hardware skin for the two-channel mixer. The step grid sits below the
+   decks so that the mixer stays usable even on a narrow portrait display. */
+#audio .stage{height:auto;container-type:inline-size;margin:0 0 clamp(42px,5vw,72px)}
+#audio .says:empty{display:none}
+#audio .console{
+  --amber:#ff832e;--ice:#66deda;--case:#282a2c;
+  position:relative;max-width:1110px;margin:0 auto;padding:2.2% 3.3% 3.2%;
+  font:600 clamp(10px,1.05cqw,12px)/1.2 "Blaze Mono",monospace;
+  text-transform:uppercase;letter-spacing:.09em;color:#d4d5d6;color-scheme:dark;
+  border-radius:22px;border:2px solid #16171a;
+  background:repeating-linear-gradient(0deg,#fff1 0,transparent .35px,transparent 3px),linear-gradient(133deg,#35373a,#242629 48%,#2c2f31);
+  box-shadow:inset 0 2px 1px #ffffff40,inset 0 -2px 2px #0008,0 3px #151617,0 7px #101112,0 9px 4px #0005,0 18px 24px -8px #0005,0 42px 45px -32px #0004;
+  user-select:none;-webkit-user-select:none;
+}
+#audio .console::before,#audio .console::after{
+  content:"";position:absolute;top:14px;left:14px;width:9px;height:9px;border-radius:50%;
+  background:linear-gradient(45deg,#212225 42%,#050608 44% 57%,#3b3d41 59%);box-shadow:0 1px 1px #fff5,0 -1px 2px #000;
+}
+#audio .console::after{left:auto;right:14px;transform:rotate(90deg)}
+#audio .console button{display:flex;align-items:center;justify-content:center;text-decoration:none;font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit;touch-action:manipulation}
+#audio .console :focus-visible{outline:2px solid white;outline-offset:3px;z-index:3}
+#audio .rail,#audio .strip,#audio .deck-label{display:flex;align-items:center;gap:1em}
+#audio .rail{color:#b9bcbe;letter-spacing:.18em;margin-bottom:2%;line-height:1}
+#audio .rail strong{font:600 clamp(21px,2.7cqw,32px)/1 "Blaze Mono",monospace;letter-spacing:-.05em;text-transform:none;color:#fff}
+#audio .rail strong span{font-size:.49em;color:var(--amber);letter-spacing:.06em;vertical-align:middle}
+#audio .stripes{flex:1;height:7px;background:repeating-linear-gradient(-58deg,#aaa5 0 2px,transparent 2px 5px)}
+#audio .decks{display:grid;grid-template-columns:1fr 28% 1fr;align-items:start;gap:2.2%;padding:1.8% 0 2.5%;border-top:1px solid #111;box-shadow:inset 0 1px #fff1}
+#audio .deck{--lit:var(--amber);display:grid;grid-template-columns:62% 19% 12%;grid-template-rows:auto auto;gap:1.1em 3.5%;align-items:center}
+#audio .deck-B{--lit:var(--ice);grid-template-columns:12% 19% 62%}
+#audio .deck-label{grid-column:1/-1;gap:.7em;color:#e3e4e5;letter-spacing:.17em}
+#audio .deck-label span{padding:.3em .65em;border:1px solid var(--lit);color:var(--lit);border-radius:4px}
+#audio .deck,#audio .deck-label{min-width:0}
+#audio .title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:inherit}
+#audio .deck-B .record{grid-area:2/3}
+#audio .deck-B .eq{grid-area:2/2}
+#audio .deck-B .channel{grid-area:2/1}
+#audio .console .record{width:100%;aspect-ratio:1;position:relative;border-radius:50%;touch-action:none;
+  background:repeating-conic-gradient(#e0e0df 0deg 1.2deg,#222 1.2deg 3.6deg);
+  box-shadow:0 0 0 3px #111,0 5px 9px 3px #000b}
+#audio .record i{position:absolute;inset:3%;border-radius:50%;display:grid;place-items:center;
+  background:repeating-radial-gradient(circle,#fff1 0 .6px,#0002 .9px 1.8px),conic-gradient(#111215,#454649 12%,#141518 26%,#060708 47%,#424347 63%,#0d0f11 75%,#101113);
+  box-shadow:0 0 0 2px #141414,inset 0 0 0 3px #09090b}
+#audio .record i:before{content:"";position:absolute;top:3%;height:14%;width:1.6%;background:var(--lit)}
+#audio .record b{display:grid;place-items:center;position:relative;width:36%;aspect-ratio:1;border-radius:50%;background:var(--lit);color:#18191c;font:700 clamp(11px,1.5cqw,20px)/1 "Blaze Mono",monospace;padding-bottom:15%;box-shadow:inset 0 0 0 2px #0006,0 0 0 4px #0008}
+#audio .record b::after{content:"";width:12%;aspect-ratio:1;position:absolute;top:44%;border-radius:50%;background:#e9ebed;box-shadow:0 1px 2px #000,inset 0 -1px 1px #444}
+#audio .running .record{box-shadow:0 0 0 2px #141414,0 0 0 3px var(--lit),0 5px 9px 3px #000b}
+#audio .deck-actions,#audio .timeline,#audio .notice{grid-column:1/-1}
+#audio .deck-actions{display:flex;gap:.65em}
+#audio .deck-actions button,#audio .blend,#audio .eject{font-size:.95em;border-radius:4px;border:1px solid #101112;box-shadow:inset 0 1px #fff2,0 2px #111;background:linear-gradient(#424448,#282a2d);min-height:3em;flex:1}
+#audio .console .eject{margin-left:auto;flex:none;min-height:2em;width:2.6em}
+#audio .console .start{color:var(--lit);border-color:var(--lit)}
+#audio .console .running .start,#audio .deck-actions .loop[aria-pressed=true]{background:var(--lit);color:#18191c}
+#audio .timeline{padding:.5em 1em .9em;background:#0c1012;border-radius:5px;box-shadow:inset 0 2px 4px #000,0 1px #fff2;font-size:.94em;color:var(--lit)}
+#audio .clock,#audio .timeline label{display:flex;align-items:center;justify-content:space-between;gap:.7em}
+#audio .timeline label{margin-top:.6em;letter-spacing:0}
+#audio .console .timeline input{height:22px;background:linear-gradient(#495153,#495153) center/100% 3px no-repeat}
+#audio .console .timeline input::-webkit-slider-thumb{width:8px;height:19px;box-shadow:none;background:var(--lit);border-radius:2px}
+#audio .notice{color:#ffbc7a;letter-spacing:0}
+#audio .notice:empty,#audio .deck:not(.loaded) :is(.cue,.loop,.timeline,.eject){display:none}
+#audio .file-A .track:nth-child(n+2):nth-child(-n+5),#audio .file-B .track:nth-child(n+6),
+#audio .songs :is(.matrix,.strip,.minus,.plus,.readout){display:none}
+#audio .songs .display canvas{grid-area:1/1/2/3}
+#audio .songs .transport .run{height:2.2em}
+#audio .centre{min-width:0}
+#audio .dial{cursor:ns-resize;position:relative;touch-action:none;display:grid;justify-items:center;gap:.6em;color:#d6d7da;letter-spacing:.12em}
+#audio .rim{width:100%;aspect-ratio:1;border-radius:50%;position:relative;
+  background:conic-gradient(from 210deg,#ddd9 0 1deg,transparent 1deg 299deg,#ddd9 299deg 300deg,transparent 300deg),
+    repeating-conic-gradient(from 0deg,#eee9 0deg 1deg,transparent 1deg 10deg)}
+#audio .rim::before{content:"";position:absolute;inset:5%;border-radius:50%;
+  background:conic-gradient(from 210deg,#08090b 0 12deg,var(--lit) 12deg calc(150deg + var(--turn)),#08090b calc(150deg + var(--turn)) 1turn);
+  box-shadow:0 5px 8px #0009,inset 0 2px 3px #000a,0 1px #fff6}
+#audio .cap{position:absolute;inset:9%;border-radius:50%;transform:rotate(var(--turn));
+  background:radial-gradient(circle,#242629 0 57%,#090a0a 58% 60%,transparent 61%),repeating-conic-gradient(#151618 0deg 3deg,#36383a 4deg 6deg);
+  box-shadow:inset 0 0 0 2px #111,0 3px 4px #000b}
+#audio .cap::after{content:"";position:absolute;top:3%;left:48%;width:4%;height:28%;background:#f7f8ed;border-radius:2px;box-shadow:0 1px 3px #000}
+#audio .eq{display:grid;justify-items:center;gap:.8em;font-size:.87em}
+#audio .eq .dial{width:100%;gap:.36em;letter-spacing:.04em}
+#audio .eq .rim{width:70%;min-width:0}
+#audio .channel{height:94%;display:flex;align-items:center;flex-direction:column-reverse;gap:.7em;font-size:.88em}
+#audio .console input{cursor:pointer;appearance:none;margin:0;border:0;touch-action:none;background:linear-gradient(#08090a,#08090a) no-repeat center/100% 7px,repeating-linear-gradient(to right,#999 0 1px,transparent 1px 10%) center/98% 70% no-repeat;width:100%;height:30px;min-width:0}
+#audio .console .channel input{writing-mode:vertical-lr;direction:rtl;background:linear-gradient(#08090a,#08090a) no-repeat center/7px 100%,repeating-linear-gradient(to bottom,#aaa 0 1px,transparent 1px 10%) center/70% 98% no-repeat;height:0;flex:1;min-height:0;width:100%;cursor:ns-resize}
+#audio .console input::-webkit-slider-thumb{appearance:none;width:24px;height:35px;border-radius:4px;border:1px solid #080808;background:linear-gradient(90deg,#555,#151618 24% 43%,#f3f1e7 45% 55%,#151618 57% 78%,#393a3b);box-shadow:0 3px 5px #0009}
+#audio .console .channel input::-webkit-slider-thumb{height:24px;width:clamp(23px,3.4cqw,39px);background:linear-gradient(#555,#151618 24% 43%,#f3f1e7 45% 55%,#151618 57% 78%,#393a3b)}
+#audio .console input::-moz-range-thumb{background:#777;border:1px solid #000}
+#audio .centre{display:grid;gap:1.4em;align-content:center;padding:0 5%;border-inline:1px solid #ffffff1a}
+#audio .display{background:#0a1011;padding:.9em 1.1em;box-shadow:inset 0 3px 6px #000,0 1px 1px #fff4;border:2px solid #111;border-radius:7px;display:grid;grid-template-columns:auto 1fr;align-items:center;gap:1em 1.2em;font-weight:400;color:#ffba74}
+#audio .bpm{font-size:clamp(23px,3cqw,39px);line-height:1;letter-spacing:0;color:var(--amber);text-shadow:0 0 9px #ff7b003d}
+#audio .readout{white-space:nowrap;display:flex;align-items:baseline;gap:.45em;font-size:.85em}
+#audio .display .adjust{grid-area:1/1/2/3;display:flex;justify-content:space-between;align-items:center;letter-spacing:.03em;color:#ddd;white-space:nowrap}
+#audio .adjust strong{font-weight:400;color:var(--lit);font-size:1.2em}
+#audio .display:not(.editing) .adjust{display:none}
+#audio .display.editing :is(.readout,.scope){visibility:hidden}
+#audio .readout{grid-area:1/1}
+#audio .display canvas{grid-area:1/2}
+#audio .display canvas{width:100%;height:3.2em;min-width:0}
+#audio .meters{grid-column:1/-1;display:grid;gap:4px}
+#audio .meters div{height:5px;background:linear-gradient(to right,#69efb3 0 70%,#ffbf47 70% 90%,#fc6140 90%);mask:repeating-linear-gradient(90deg,#000 0 2.5%,transparent 2.5% 3.1%)}
+#audio .meters div::before{content:"";display:block;height:100%;background:linear-gradient(90deg,transparent var(--meter),#0c1315e8 var(--meter))}
+#audio .transport{display:flex;gap:.7em}
+#audio .transport button,#audio .strip button{background:linear-gradient(#414347,#2b2d31);border-radius:5px;border:1px solid #0b0b0b;box-shadow:inset 0 1px #fff3,0 2px #111,0 4px 5px #0006}
+#audio .transport button{width:22%;font-size:1.55em;height:2.2em}
+#audio .transport .run{flex:1;color:#151617;background:linear-gradient(#ffad59,#ff792a);font-weight:bold;box-shadow:0 2px #802e04,inset 0 1px 2px #fff9,0 2px 15px #fb742336}
+#audio .run span{font-size:.7em}
+#audio .run::before{content:"";margin-right:.55em;border-left:.6em solid currentColor;border-block:.38em solid transparent}
+#audio .playing .run::before{border:0;width:.6em;height:.6em;background:currentColor}
+#audio .transport button:disabled{opacity:.45}
+#audio .cross{display:flex;align-items:center;gap:1em}
+#audio .cross span:first-child{color:var(--amber)}#audio .cross span:last-child{color:var(--ice)}
+#audio .strip{border-top:1px solid #101112;box-shadow:inset 0 1px #fff1;padding-top:1.4em}
+#audio .strip>span{flex:1;letter-spacing:.16em}
+#audio .strip button{padding:.65em 1.05em;font-size:.93em}
+#audio .strip button[aria-pressed=true]{color:var(--amber);border-color:#fa792899}
+#audio .console button:active{transform:translateY(2px)}
+#audio .console button:hover{filter:brightness(1.23)}
+#audio .banks{display:none;gap:.6em}
+#audio .matrix{--gap:clamp(4px,.63cqw,8px);display:grid;gap:var(--gap);margin-top:.9em}
+#audio .track{--key:var(--amber);display:grid;grid-template-columns:8.5% repeat(16,minmax(0,1fr));gap:var(--gap);align-items:stretch}
+#audio .track:nth-child(n+6){--key:var(--ice)}
+#audio .track:nth-child(6){margin-top:var(--gap)}
+#audio .track>:is(:nth-child(6),:nth-child(10),:nth-child(14)){margin-left:calc(.65 * var(--gap))}
+#audio .ticks span{font-size:.88em;text-align:center;padding-block:.3em;color:#a6a8ad;letter-spacing:.04em}
+#audio .ticks span:nth-child(4n+2){color:#fff}
+#audio .ticks span:first-child{text-align:left}
+#audio .ticks span.now{background:#ff8731;color:#151515;border-radius:3px}
+#audio .track .mute{justify-content:flex-start;font-size:.95em;gap:.7em;letter-spacing:.03em}
+#audio .mute::before{content:"";background:var(--key);width:5px;height:5px;box-shadow:0 0 6px var(--key);border-radius:50%}
+#audio .off .mute{text-decoration:line-through;color:#b8b8b8}
+#audio .off .mute::before{background:#111;box-shadow:0 1px 1px #fff3}
+#audio .console .pad{touch-action:none}
+#audio .pad{height:clamp(25px,3.05cqw,36px);border:1px solid #0e0e0e;border-radius:5px;
+  background:linear-gradient(#505256,#414346);box-shadow:inset 0 2px 1px #ffffff30,inset 0 -2px #ffffff08,0 2px #131416,0 3px 3px #0006}
+#audio .pad[aria-pressed=true]{background:linear-gradient(155deg,color-mix(in srgb,var(--key),white 29%),var(--key) 70%);box-shadow:inset 0 2px 1px #ffffff75,0 2px #161616,0 0 10px color-mix(in srgb,var(--key),transparent 68%)}
+#audio .pad.now{background:#818488}
+#audio .pad[aria-pressed=true].now{background:#fff6d8;box-shadow:0 0 13px var(--key)}
+#audio .off .pad{opacity:.38}
+@container(max-width:840px){
+  #audio .console{padding:3.4%;border-radius:16px}
+  #audio .deck-label{letter-spacing:.09em}
+  #audio .deck{gap:.8em 3.5%}
+  #audio .centre{gap:1em}
+  #audio .display{gap:.7em;padding:.7em}
+  #audio .transport{gap:.4em}
+  #audio .channel{font-size:.8em}
+  #audio .strip{padding-top:1em}
+  #audio .track{grid-template-columns:10.5% repeat(16,minmax(0,1fr))}
+  #audio .eq{gap:.8em}
+  #audio .rail{margin:0 1em 2%}
+}
+@container(max-width:660px){
+  #audio .console::before,#audio .console::after{display:none}
+  #audio .console{padding:16px 13px 18px}
+  #audio .rail{margin:0 1em 12px;letter-spacing:.06em}
+  #audio .rail strong{font-size:19px}
+  #audio .decks{grid-template-columns:1fr 1fr;gap:14px 6%;padding:12px 0}
+  #audio .centre{grid-area:1/1/2/3;grid-template-columns:1.1fr 1fr;gap:.6em 1em;padding:0;border:0}
+  #audio .display{grid-row:1/3;height:100%}
+  #audio .display .adjust{flex-direction:column;gap:.3em}
+  #audio .cross{gap:.65em}
+  #audio .deck{gap:1em 4%;grid-template-columns:1fr 19%}
+  #audio .deck-B{grid-template-columns:19% 1fr}
+  #audio .deck-B .record{grid-area:2/2}
+  #audio .deck .eq{grid-area:3/1/4/3;grid-template-columns:repeat(3,1fr)}
+  #audio .deck .record{width:92%;justify-self:center}
+  #audio .deck-actions button{min-height:3.4em;letter-spacing:0;font-size:.88em}
+  #audio .timeline{padding:.3em .6em .6em}
+  #audio .timeline label{display:grid;grid-template-columns:1fr auto;gap:0}
+  #audio .timeline .speed{grid-area:2/1/3/3}
+  #audio .centre .display{grid-row:1/3}
+  #audio .centre .blend{grid-column:1/-1;min-height:2.8em}
+  #audio .deck-label{font-size:.95em;letter-spacing:.04em}
+  #audio .deck-actions{display:grid;grid-template-columns:repeat(2,1fr);gap:.55em}
+  #audio .eq .dial{width:100%;font-size:.9em;gap:.2em}
+  #audio .eq .rim{width:82%}
+  #audio .eq{gap:.55em}
+  #audio .channel{letter-spacing:0}
+  #audio .strip{gap:.5em;letter-spacing:0}
+  #audio .strip>span{font-size:.88em;letter-spacing:.06em}
+  #audio .strip button{padding:.85em .7em}
+  #audio .banks{display:flex}
+  #audio .track{grid-template-columns:17% repeat(8,minmax(0,1fr))}
+  #audio .track .mute{font-size:.87em;gap:.4em;letter-spacing:0}
+  #audio .track>:nth-child(10){margin-left:0}
+  #audio .console:not(.second) .track>:nth-child(n+10),#audio .second .track>:nth-child(n+2):nth-child(-n+9){display:none}
+  #audio .pad{height:clamp(25px,7.8cqw,34px)}
+  #audio .ticks span{font-size:.83em}
+  #audio .strip button[aria-pressed=true]{background:#211f1d}
+}
+@container(max-width:360px){
+  #audio .console{padding-inline:9px}
+  #audio .rail>span{font-size:.85em}
+  #audio .strip{gap:.6em}
+  #audio .strip button{padding:.8em .7em}
+  #audio .banks{margin-right:auto}
+  #audio .strip>span{display:none}
+  #audio .deck-label{font-size:.86em}
+  #audio .display{padding:.45em;gap:.4em}
+  #audio .readout{font-size:.8em}
+  #audio .bpm{font-size:20px}
+}
+
+#play .drawing{inset:0;width:100%;height:100%;touch-action:none}#problem{position:fixed;bottom:0;background:var(--page);z-index:20}#relations .drawing{overflow:visible}
 </style>
 </head>
 <body>
 <div id="page">
 <header>
 <h1 aria-label="Blaze, alpha"><svg viewBox="95 219 2023 593" aria-hidden="true" fill-rule="evenodd">
-<path d="M95 252H280C371 252 431 311 431 396C431 449 414 489 388 518C424 546 446 592 446 650C446 745 385 805 290 805H95ZM153 315V490H276C339 490 374 458 374 403C374 347 338 315 276 315ZM153 551V746H286C352 746 389 711 389 649C389 586 350 551 280 551Z"/>
-<path d="M542 220H694V664C694 720 722 748 778 748H848V806H775C690 806 640 755 640 665V278H542Z"/>
-<path d="M962 525C973 446 1031 401 1118 401C1213 401 1266 457 1266 556V806H1213V756C1180 792 1130 811 1074 811C990 811 940 766 940 691C940 621 986 582 1072 572L1150 562C1178 558 1198 556 1213 552C1212 491 1178 459 1118 459C1060 459 1026 485 1015 534ZM1213 614C1195 619 1172 622 1142 625L1082 632C1023 639 994 656 994 692C994 731 1023 753 1074 753C1154 753 1213 696 1213 614Z"/>
-<path d="M1386 405H1684V455L1448 750H1672V806H1369V759L1607 463H1386Z"/>
-<path d="M1833 631C1839 709 1880 753 1950 753C2004 753 2040 732 2059 691L2108 713C2079 777 2025 811 1950 811C1844 811 1779 732 1779 607C1779 481 1843 401 1948 401C2053 401 2116 479 2116 603V631ZM1834 573H2060C2052 499 2013 459 1948 459C1883 459 1842 500 1834 573Z"/>
+<path d="M95 252H280C371 252 431 311 431 396C431 449 414 489 388 518C424 546 446 592 446 650C446 745 385 805 290 805H95ZM153 315V490H276C339 490 374 458 374 403C374 347 338 315 276 315ZM153 551V746H286C352 746 389 711 389 649C389 586 350 551 280 551Z"></path>
+<path d="M542 220H694V664C694 720 722 748 778 748H848V806H775C690 806 640 755 640 665V278H542Z"></path>
+<path d="M962 525C973 446 1031 401 1118 401C1213 401 1266 457 1266 556V806H1213V756C1180 792 1130 811 1074 811C990 811 940 766 940 691C940 621 986 582 1072 572L1150 562C1178 558 1198 556 1213 552C1212 491 1178 459 1118 459C1060 459 1026 485 1015 534ZM1213 614C1195 619 1172 622 1142 625L1082 632C1023 639 994 656 994 692C994 731 1023 753 1074 753C1154 753 1213 696 1213 614Z"></path>
+<path d="M1386 405H1684V455L1448 750H1672V806H1369V759L1607 463H1386Z"></path>
+<path d="M1833 631C1839 709 1880 753 1950 753C2004 753 2040 732 2059 691L2108 713C2079 777 2025 811 1950 811C1844 811 1779 732 1779 607C1779 481 1843 401 1948 401C2053 401 2116 479 2116 603V631ZM1834 573H2060C2052 499 2013 459 1948 459C1883 459 1842 500 1834 573Z"></path>
 </svg><span><a href="#rest" aria-label="What works in the alpha">alpha</a></span></h1>
 <p class="lead">A programming language for AI agents.</p>
-<div><p>We’re building Blaze so agents can get a program right with fewer tokens and fewer trips through the compiler. Run the examples below in your browser.</p>
-<nav><a href="#install">Install</a><a href="#language">Language</a><a href="#packages">Packages</a><a href="https://github.com/indexable-inc/blaze">GitHub</a></nav></div>
+<div><p>We’re building Blaze so agents can get a program right as quickly as possible. That means fewer tokens to read and write, faster builds and hot reload.</p>
+<nav><a href="#install">Install</a><a href="#packages">Packages</a><a href="https://github.com/indexable-inc/blaze">GitHub</a></nav></div>
 </header>
 <main>
 
-<p id="problem" role="status" hidden></p>
-<section id="ocean">
-<svg viewBox="0 0 1200 600" data-view="1" data-fps="24" data-pointer aria-label="A frigate under sail in a storm"></svg>
-<div class="split"><div><h2>A storm in a few lines</h2>
-<p>A wave has a height at every point in time and space. The ship and the sailors ride the same waves. Change the wind, move across the sky to steer, or tap for lightning.</p></div>
-<div><pre>let sea = ocean::Sea(wind: 18.0);
-let height = sea.height(12.0, 3.0);</pre>
-<div class="controls"><label>Wind <input data-control="1" type="range" min="3" max="32" value="18"><output>18</output> m/s</label>
-<label>Crew <input data-control="2" type="range" min="4" max="40" value="24"><output>24</output></label>
-<button data-control="13">Lightning</button></div></div></div>
+<section class="pack wide" id="ocean">
+<div class="stage"><canvas aria-label="A frigate under sail in a storm" style="cursor: grab;" data-surface="1" data-fps="60"></canvas></div>
+<div class="say"><h2>A storm in a few lines</h2><p>Imagine asking an agent to put a ship to sea in a storm. It picks a frigate, gives it a crew of 24 and sets the wind speed. The ocean package handles the waves.</p><p class="hint">Drag to steer, tap a sailor to go aboard or tap the sky for lightning.</p></div>
+<div class="code"><p class="guide">Drag 18 to 30&nbsp;m/s and watch the crew take in sail. Try switching off a module.</p><pre><span class="q">let</span> <span class="q">mut</span> world <span class="q">=</span> World<span class="q">(</span>
+    <span data-part="ocean" tabindex="0" role="switch" aria-checked="true" data-control="18"><a class="p more" data-more="ocean">ocean</a><span class="q">,</span></span>
+    <span data-part="physics" tabindex="0" role="switch" aria-checked="true" data-control="19"><a class="p more" data-more="physics">physics</a><span class="q">,</span></span>
+    <span data-part="npc" tabindex="0" role="switch" aria-checked="true" data-control="20"><a class="p more" data-more="npc">npc</a><span class="q">,</span></span>
+<span class="q">)</span>
+world<span class="q">.</span>add<span class="q">(</span>
+    Wind<span class="q">(</span><b data-of="ocean.wind" data-min="3" data-max="32" data-step="1" tabindex="0" role="slider" aria-label="wind" aria-valuemin="3" aria-valuemax="32" aria-valuenow="18" data-control="1">18</b> m<span class="q">/</span>s<span class="q">),</span>
+    ship<span class="q">:</span> <span class="q">(</span>
+        crew<span class="q">:</span> <span class="q">[</span>Sailor<span class="q">();</span> <b data-of="ocean.crew" data-min="4" data-max="40" data-step="1" tabindex="0" role="slider" aria-label="crew" aria-valuemin="4" aria-valuemax="40" aria-valuenow="24" data-control="2">24</b><span class="q">],</span>
+        <span class="q">..</span><a class="p more" data-more="cad" href="https://github.com/indexable-inc/blaze/tree/main/packages/cad">cad</a><span class="q">::</span>frigate<span class="q">(),</span>
+    <span class="q">),</span>
+<span class="q">)</span>
+world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy="pre">Copy</button><button data-do="ocean.aboard" style="margin-left: 1.8em;" data-control="21">Go aboard</button><p class="says" aria-live="polite"></p><div class="mind"></div></div>
 </section>
 
-<section id="relations">
-<div class="split"><div><h2>Who’s working together?</h2><p>The crew size comes from the ship above. Each string connects a sailor to a job. Select a query to follow the matching strings.</p></div>
-<div><fieldset aria-label="Watch queries"><label><input type="radio" name="choice3" data-control="3" value="0" checked>On duty</label><label><input type="radio" name="choice3" data-control="3" value="1">Aloft</label><label><input type="radio" name="choice3" data-control="3" value="2">Shared jobs</label><label><input type="radio" name="choice3" data-control="3" value="3">Off watch</label></fieldset><div data-view="7" style="margin-top:1.2em" aria-live="polite"></div></div></div>
-<svg data-view="2" data-fps="12" viewBox="0 0 960 430" aria-label="A watch bill for the ship"></svg>
+<section class="pack wide" id="relations">
+<div class="stage"><svg preserveAspectRatio="none" aria-label="A hanging diagram connects the frigate to each job and each job to the sailors doing it" data-surface="2" data-fps="30" class="drawing"></svg></div>
+<div class="say"><h2>Who’s working together?</h2><p>Each thread links a sailor to a job. Blaze calls that link a relation. In a query, <code>?job</code> stands for any matching job. A name like <code>Risky</code> has to exist already.</p><p class="hint">Select the third query. Repeating <code>?job</code> finds sailors who share a task.</p><svg class="shape" viewBox="0 0 250 92" aria-hidden="true"><path d="M40 27Q40 48 40 66"></path><g class="hole"><rect x="13.2" y="1" width="53.6" height="26" rx="3"></rect><text x="40" y="15">?job</text></g><g><rect x="4.799999999999997" y="65" width="70.4" height="26" rx="3"></rect><text x="40" y="79">Sailor</text></g></svg><p class="says" aria-live="polite"></p></div>
+<div class="code"><pre><span class="q">type</span> Does<span class="q">(</span>job<span class="q">:</span> Entity<span class="q">)</span>
+
+<span data-ask="" role="radio" tabindex="0" aria-checked="true" data-control="3" data-value="0">world<span class="q">[</span>Sailor<span class="q">,</span> Does<span class="q">(</span>?job<span class="q">)]</span></span>
+<span data-ask="" role="radio" tabindex="0" aria-checked="false" data-control="3" data-value="1">world<span class="q">[</span>Sailor<span class="q">,</span> Does<span class="q">(</span>Risky<span class="q">)]</span></span>
+<span data-ask="" role="radio" tabindex="0" aria-checked="false" data-control="3" data-value="2">world<span class="q">[(</span>Sailor<span class="q">,</span> Does<span class="q">(</span>?job<span class="q">)),</span> <span class="q">(</span>Sailor<span class="q">,</span> Does<span class="q">(</span>?job<span class="q">))]</span></span>
+<span data-ask="" role="radio" tabindex="0" aria-checked="false" data-control="3" data-value="3">world<span class="q">[</span>Sailor<span class="q">,</span> <span class="q">!</span>Does<span class="q">(</span>Urgent<span class="q">)]</span></span>
+
+<span class="q">step</span> unfold<span class="q">(</span>Does<span class="q">(</span><span class="q">mut</span> ?sail<span class="q">:</span> Sail<span class="q">))</span> <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> dt<span class="q">:</span> Time <span class="q">{</span>
+    sail<span class="q">.</span>set <span class="q">+=</span> 0.05 <span class="q">*</span> dt
+<span class="q">}</span></pre><button data-copy="pre">Copy</button></div>
 </section>
-<section id="language">
-<div class="split"><div><h2>Read the code. Change its input.</h2><p>Each example shows the source of the function you’re running. Blaze compiled the same files to WebAssembly for this page.</p></div>
-<div><fieldset aria-label="Language examples"><label><input type="radio" name="choice4" data-control="4" value="0" checked>Errors</label><label><input type="radio" name="choice4" data-control="4" value="1">Promises</label><label><input type="radio" name="choice4" data-control="4" value="2">Replay</label><label><input type="radio" name="choice4" data-control="4" value="3">Bounds</label></fieldset>
-<div class="controls"><label>Input <input type="range" data-control="5" min="1" max="20" value="8"><output>8</output></label></div></div></div>
-<div data-view="3" data-fps="20"></div>
+
+<section id="ask">
+<div class="words"><h2>The code is a database</h2><p>Functions have relations too. A receipt, a payment and a refund all call <code>total</code>. An agent can rename it and update all three callers without spending tokens reading and rewriting each file.</p></div>
+<p class="hint">Press Enter in the query box to rename <code>total</code>. Check the draft in Calls.</p>
+<div class="views" role="group" aria-label="Project views"><button data-view="text" aria-pressed="true" data-control="101">Text</button><button data-view="table" aria-pressed="false" data-control="102">Table</button><button data-view="calls" aria-pressed="false" data-control="103">Calls</button><button data-view="changes" aria-pressed="false" data-control="104">Changes</button></div>
+<form data-control="111"><i>&gt;</i><span class="field"><span class="behind" aria-hidden="true">code<span class="q">.</span>item<span class="q">(</span>"total"<span class="q">).</span>rename<span class="q">(</span>"amount"<span class="q">)</span></span><input value="code.item(&quot;total&quot;).rename(&quot;amount&quot;)" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" aria-label="Query or edit the example project" style=""></span></form>
+<div class="view" data-mode="text"><pre><span class="def"><span class="q">fn</span> <b class="n" data-id="1" tabindex="0" role="button" title="Rename">price</b><span class="q">(</span>item<span class="q">:</span> Item<span class="q">)</span> <span class="q">-&gt;</span> Money <span class="q">{</span>
+    item<span class="q">.</span>cost <span class="q">*</span> item<span class="q">.</span>count
+<span class="q">}</span></span><span class="def"><span class="q">fn</span> <b class="n" data-id="2" tabindex="0" role="button" title="Rename">tax</b><span class="q">(</span>sum<span class="q">:</span> Money<span class="q">)</span> <span class="q">-&gt;</span> Money <span class="q">{</span>
+    sum <span class="q">*</span> 19<span class="q">%</span>
+<span class="q">}</span></span><span class="def"><span class="q">fn</span> <b class="n" data-id="3" tabindex="0" role="button" title="Rename">total</b><span class="q">(</span>cart<span class="q">:</span> Cart<span class="q">)</span> <span class="q">-&gt;</span> Money <span class="q">{</span>
+    <span class="q">let</span> goods <span class="q">=</span> cart<span class="q">.</span>items<span class="q">.</span>sum<span class="q">(</span>price<span class="q">(</span>_<span class="q">))</span>
+    goods <span class="q">+</span> tax<span class="q">(</span>goods<span class="q">)</span>
+<span class="q">}</span></span><span class="def"><span class="q">fn</span> <b class="n" data-id="4" tabindex="0" role="button" title="Rename">receipt</b><span class="q">(</span>cart<span class="q">:</span> Cart<span class="q">)</span> <span class="q">-&gt;</span> Text <span class="q">{</span>
+    "To pay: {total(cart)}"
+<span class="q">}</span></span><span class="def"><span class="q">fn</span> <b class="n" data-id="5" tabindex="0" role="button" title="Rename">pay</b><span class="q">(</span>cart<span class="q">:</span> Cart<span class="q">,</span> card<span class="q">:</span> Card<span class="q">)</span> <span class="q">!</span> Declined
+    <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> bank<span class="q">:</span> Bank
+<span class="q">{</span>
+    bank<span class="q">.</span>charge<span class="q">(</span>card<span class="q">,</span> total<span class="q">(</span>cart<span class="q">))</span><span class="q">?</span>
+<span class="q">}</span></span><span class="def"><span class="q">fn</span> <b class="n" data-id="6" tabindex="0" role="button" title="Rename">refund</b><span class="q">(</span>cart<span class="q">:</span> Cart<span class="q">,</span> card<span class="q">:</span> Card<span class="q">)</span> <span class="q">!</span> Declined
+    <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> bank<span class="q">:</span> Bank
+<span class="q">{</span>
+    bank<span class="q">.</span>give_back<span class="q">(</span>card<span class="q">,</span> total<span class="q">(</span>cart<span class="q">))</span><span class="q">?</span>
+<span class="q">}</span></span></pre></div><div id="answer" aria-live="polite" hidden=""><table><thead><tr><th>name</th><th>lines</th><th>functions</th><th>tests</th><th>unsafe</th></tr></thead><tbody><tr><td>vt</td><td>39 559</td><td>2 379</td><td>1 155</td><td>0</td></tr><tr><td>git</td><td>27 790</td><td>961</td><td>84</td><td>0</td></tr><tr><td>ecs</td><td>23 006</td><td>1 203</td><td>43</td><td>0</td></tr><tr><td>sh</td><td>22 463</td><td>623</td><td>64</td><td>0</td></tr><tr><td>cad</td><td>21 950</td><td>554</td><td>50</td><td>0</td></tr></tbody></table><p class="one"><i>r1  </i><button>Count rows in r1</button></p></div>
+<div class="state"><p class="says yes" aria-live="polite">Main · 0 changes.</p><div class="acts"></div></div>
+<div class="tries"><i>Try</i><button data-control="105">code.item("total").rename("amount")</button><button data-control="106">code.item("tax").lift(19%, "rate")</button><button data-control="107">code.item("tax").remove()</button><button data-control="108">code.item("tax").inline()</button><button data-control="109">code.where(.using == "bank")</button><button data-control="110">packages.where(.tests &gt; 100 &amp;&amp; .lines &lt; 5k)</button></div>
 </section>
-<section class="split" id="cloth">
-<canvas data-view="6" data-pointer data-fps="45" width="640" height="560" aria-label="A hanging sheet of linen"></canvas>
-<div><h2><i>packages/</i>cloth</h2><p>Drag a pin to move the linen. Pull a fold until a thread breaks. The solver holds the length of each thread in small steps and separates the layers when they touch.</p>
-<pre>let mut sheet = cloth::hang(
-    cloth::COARSE, 4, alloc
-)?;
-sheet.step(12);</pre>
-<div class="controls"><label>Pins <input type="range" min="1" max="8" value="4" data-control="12"><output>4</output></label>
-<label>Wind <input type="range" min="0" max="10" value="3" data-control="11"><output>3</output> m/s</label>
-<button data-control="10" data-source="12">Hang it again</button></div></div>
+
+<section id="turns"><div class="words"><h2>Upgrading a whole project</h2><p>What if a language update came with the edit to upgrade your code? Step through three versions of a route filter, starting with Rust.</p></div></section>
+
+<section id="change"><div><pre aria-live="polite"><span style="display: inline-block;"><span class="q">pub</span></span> <span style="display: inline-block;"><span class="q">struct</span></span> <span style="display: inline-block;">Route</span> <span style="display: inline-block;"><span class="q">{</span></span> <span style="display: inline-block;"><span class="q">pub</span></span> <span style="display: inline-block;">path</span><span style="display: inline-block;"><span class="q">:</span></span> <span style="display: inline-block;">String</span><span style="display: inline-block;"><span class="q">,</span></span> <span style="display: inline-block;"><span class="q">pub</span></span> <span style="display: inline-block;">time</span><span style="display: inline-block;"><span class="q">:</span></span> <span style="display: inline-block;">Duration</span> <span style="display: inline-block;"><span class="q">}</span></span>
+
+<span style="display: inline-block;"><span class="q">pub</span></span> <span style="display: inline-block;"><span class="q">fn</span></span> <span style="display: inline-block;">slow</span><span style="display: inline-block;"><span class="q">(</span></span><span style="display: inline-block;">routes</span><span style="display: inline-block;"><span class="q">:</span></span> <span style="display: inline-block;"><span class="q">&amp;</span></span><span style="display: inline-block;"><span class="q">[</span></span><span style="display: inline-block;">Route</span><span style="display: inline-block;"><span class="q">]</span></span><span style="display: inline-block;"><span class="q">,</span></span> <span style="display: inline-block;">over</span><span style="display: inline-block;"><span class="q">:</span></span> <span style="display: inline-block;">Duration</span><span style="display: inline-block;"><span class="q">)</span></span> <span style="display: inline-block;"><span class="q">-&gt;</span></span> <span style="display: inline-block;">Vec</span><span style="display: inline-block;"><span class="q">&lt;</span></span><span style="display: inline-block;"><span class="q">&amp;</span></span><span style="display: inline-block;">Route</span><span style="display: inline-block;"><span class="q">&gt;</span></span> <span style="display: inline-block;"><span class="q">{</span></span>
+    <span style="display: inline-block;">routes</span><span style="display: inline-block;"><span class="q">.</span></span><span style="display: inline-block;">iter</span><span style="display: inline-block;"><span class="q">(</span></span><span style="display: inline-block;"><span class="q">)</span></span><span style="display: inline-block;"><span class="q">.</span></span><span style="display: inline-block;">filter</span><span style="display: inline-block;"><span class="q">(</span></span><span style="display: inline-block;"><span class="q">|</span></span><span style="display: inline-block;">r</span><span style="display: inline-block;"><span class="q">|</span></span> <span style="display: inline-block;">r</span><span style="display: inline-block;"><span class="q">.</span></span><span style="display: inline-block;">time</span> <span style="display: inline-block;"><span class="q">&gt;</span></span> <span style="display: inline-block;">over</span><span style="display: inline-block;"><span class="q">)</span></span><span style="display: inline-block;"><span class="q">.</span></span><span style="display: inline-block;">collect</span><span style="display: inline-block;"><span class="q">(</span></span><span style="display: inline-block;"><span class="q">)</span></span>
+<span style="display: inline-block;"><span class="q">}</span></span></pre></div><p><output>Rust · 58 tokens.</output></p><button data-do="change.next" data-control="116">project.upgrade()</button></section>
+
+<section class="words chapter"><h2>Before the first test</h2><p>Every failed test costs another round of edits. Sometimes the compiler can show the agent exactly which input breaks a function before it runs a single test.</p></section>
+
+<section class="pair">
+<div id="promise"><h2>Find the counterexample</h2><p>The result must exceed the input. Change <code>+ 1</code> to <code>* 2</code>. Doubling works for every positive number here. What about zero?</p>
+<pre><span class="q">fn</span> next<span class="q">(</span>x<span class="q">:</span> 0..100<span class="q">)</span> <span class="q">-&gt;</span> u32
+    <a class="m more" data-more="ensures" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/contracts.md">ensures</a> result <span class="q">&gt;</span> x
+<span class="q">{</span>
+    x <b data-set="+ - * /" tabindex="0" role="button" aria-label="Change the arithmetic operator" data-control="117">+</b> <b data-of="promise.n" data-min="0" data-max="5" data-step="1" tabindex="0" role="slider" aria-label="n" aria-valuemin="0" aria-valuemax="5" aria-valuenow="1" data-control="118">1</b>
+<span class="q">}</span></pre><p class="says yes" aria-live="polite">For every allowed x, the result is larger than x.</p></div>
+<div id="finish"><h2>Follow both paths</h2><p>If the balance is too low, the transfer is cancelled. Cross out <code>return</code> and the code tries to commit a transfer it just cancelled.</p>
+<pre><span class="q">let</span> t <span class="q">=</span> transfer<span class="q">(</span>20<span class="q">)</span>
+<span class="q">if</span> <span class="q">!</span>enough <span class="q">{</span>
+    <s tabindex="0" role="button" aria-pressed="true" data-control="119">t.cancel()</s>
+    <s tabindex="0" role="button" aria-pressed="true" data-control="120">return</s>
+<span class="q">}</span>
+<s tabindex="0" role="button" aria-pressed="true" data-control="121">t.commit()</s></pre><p class="says yes" aria-live="polite">Every path finishes the transfer exactly once.</p></div>
 </section>
-<section id="cad" class="split">
-<svg data-view="8" data-pointer viewBox="0 0 640 480" aria-label="Compressor impeller with long and short blades"></svg>
-<div><h2><i>packages/</i>cad-impeller</h2>
-<p>Move across the wheel to turn it. Each long blade has a shorter one between it and its neighbour. Change the twist to see how the tip turns away from the root.</p>
-<pre>let rotor = cad_impeller::impeller(
-    blades: 7, twist: 58
-)?;
-let tip = rotor.blade(0, 1.0)?;</pre>
-<div class="controls">
-<label>Blades <input type="range" data-control="15" min="3" max="13" value="7"><output>7</output></label>
-<label>Twist <input type="range" data-control="16" min="0" max="90" value="58"><output>58</output>°</label>
-<label>Turn <input type="range" data-control="17" min="0" max="360" value="0"></label>
+
+<section class="pair">
+<div id="signature"><h2>Read the signature</h2><p>Can <code>archive</code> write to the log directory? Select a clause to see what an agent can learn without reading the function body.</p>
+<pre tabindex="0"><span><span class="q">fn</span> archive<span class="q">(</span>day<span class="q">:</span> Date<span class="q">)</span> <span class="q">-&gt;</span> Report</span> <span data-who="If there are no logs, archive returns NoLogs. The caller must handle it or pass it on." class="on" data-control="122" tabindex="0" role="button"><i><span class="q">!</span></i> NoLogs</span>
+    <span data-who="The caller supplies network access and a log directory. The function can read the logs but can’t write to them." data-control="123" tabindex="0" role="button"><a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> logs<span class="q">:</span> Dir<span class="q">&lt;</span>ReadOnly<span class="q">&gt;,</span> net<span class="q">:</span> Net</span>
+    <span data-who="Neither archive nor any function it calls may panic or block." data-control="124" tabindex="0" role="button"><a class="m more" data-more="never" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">never</a> panic<span class="q">,</span> block</span>
+    <span data-who="On success, the date on the report must match the date the caller requested." data-control="125" tabindex="0" role="button"><a class="m more" data-more="ensures" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/contracts.md">ensures</a> result<span class="q">.</span>day <span class="q">==</span> day</span></pre><p class="says yes" aria-live="polite">If there are no logs, archive returns NoLogs. The caller must handle it or pass it on.</p></div>
+<div id="errors"><h2>Pass an error to the caller</h2><p>If the file is missing, <code>settings</code> uses an empty string. Cross out the <code>else</code> clause and watch the signature change.</p>
+<pre><span class="q">fn</span> settings<span class="q">(</span>path<span class="q">:</span> Path<span class="q">)</span> <span class="q">-&gt;</span> Config <span class="q">!</span> <u></u>BadConfig
+    <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> fs<span class="q">:</span> Fs
+<span class="q">{</span>
+    <span class="q">let</span> text <span class="q">=</span> fs<span class="q">.</span>read<span class="q">(</span>path<span class="q">)</span><s tabindex="0" role="button" aria-pressed="true" data-control="126"> else { Missing =&gt; "" }</s><span class="q">?</span>
+    parse<span class="q">(</span>text<span class="q">)</span><span class="q">?</span>
+<span class="q">}</span></pre><p class="says yes" aria-live="polite">The caller only needs to handle BadConfig.</p></div>
+</section>
+
+<section class="pack wide low" id="grants">
+<div class="stage"><svg viewBox="0 0 1200 240" preserveAspectRatio="none" aria-label="Four permission switches for a simulated thumbnail generator" data-surface="30" data-fps="24" class="drawing"></svg></div>
+<div class="tags"><button aria-pressed="true" data-control="150">Photos</button><button aria-pressed="false" data-control="151">Home folder</button><button aria-pressed="false" data-control="152">Network</button><button aria-pressed="false" data-control="153">Microphone</button></div>
+<div class="say"><h2>What can a package access?</h2><p>A thumbnail generator needs to read photos. That’s the only permission its caller has granted here.</p><p class="hint">Try switching on the microphone and the network. Watch what changes in <code>using</code>.</p><ul><li class="">Read your photos<span>allowed</span></li><li class="cut">Read your home folder<span>blocked</span></li><li class="cut">Record audio<span>blocked</span></li><li class="cut">Send data online<span>blocked</span></li></ul></div>
+<div class="code"><pre><span class="q">fn</span> main<span class="q">()</span>
+    <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> photos<span class="q">:</span> Dir
+<span class="q">{</span>
+    <span class="p">thumbs</span><span class="q">::</span>make<span class="q">(</span>photos<span class="q">)</span>
+<span class="q">}</span></pre><button data-copy="pre">Copy</button><p class="says yes" aria-live="polite">The package can make thumbnails. All three extra requests are blocked.</p></div>
+</section>
+
+<section class="words chapter"><h2>The tenth bounce</h2><p>Some bugs only show up when the program runs. Suppose a ball falls through the floor on its tenth bounce. How soon can an agent try a fix?</p></section>
+
+<section class="pack wide low" id="speed">
+<div class="stage"><svg viewBox="0 0 1200 240" preserveAspectRatio="none" aria-label="Illustration of build time and run time" data-surface="31" data-fps="30" class="drawing"></svg><p class="lane">Incremental build<span></span></p><p class="lane">Full build<span></span></p></div>
+<div class="say"><h2>A faster rebuild</h2><p>After an edit, Blaze reuses work from the previous build. Even if the new build were instant, you’d still have to wait through nine good bounces.</p></div>
+<div class="code"><p><i>Each ball waits while the program builds and rolls while it runs. These times are illustrative.</i></p><button data-do="speed.again" data-control="154">Race again</button></div>
+</section>
+
+<section class="pair">
+<div id="live"><h2>Hot reload</h2><p>Tap the ball to launch it. Change gravity in midair and the next frame uses the new value. The ball keeps its position and velocity.</p>
+<svg viewBox="0 0 400 116" aria-label="A bouncing ball" data-surface="34" data-fps="60"><defs><radialGradient id="round" cx=".36" cy=".30" r=".75"><stop offset="0" stop-color="#ffb070"></stop><stop offset=".45" stop-color="#ff6a00"></stop><stop offset="1" stop-color="#a83a00"></stop></radialGradient></defs><ellipse class="shade" cx="49.6" cy="114" rx="16.2" ry="2.4" opacity="0.12"></ellipse><circle class="ball" r="11" fill="url(#round)" transform="translate(49.6 34.2)"></circle></svg>
+<pre><span class="q">fn</span> <span class="q">step</span><span class="q">(</span>ball<span class="q">:</span> Ball<span class="q">)</span> <span class="q">{</span>
+    <s tabindex="0" role="button" data-control="159">ball.speed.y -= <b data-of="live.g" data-min="0" data-max="20" data-step=".2" tabindex="0" role="slider" aria-label="g" aria-valuemin="0" aria-valuemax="20" aria-valuenow="9.8" data-control="157">9.8</b> m/s²</s>
+    <span class="q">if</span> ball<span class="q">.</span>at<span class="q">.</span>y <span class="q">&lt;</span> 0 m <span class="q">{</span>
+        <s tabindex="0" role="button" data-control="160">ball.speed.y *= -<b data-of="live.b" data-min=".5" data-max="1.1" data-step=".05" tabindex="0" role="slider" aria-label="b" aria-valuemin=".5" aria-valuemax="1.1" aria-valuenow="0.95" data-control="158">0.95</b></s>
+    <span class="q">}</span>
+<span class="q">}</span></pre><p class="says yes" aria-live="off">Running for 0 s · 0 edits</p></div>
+<div id="replay"><h2>Replay</h2><p>A recording lets you go straight to the bounce you care about. Drag the time back and forth to inspect the ball’s position just before and after impact.</p>
+<svg viewBox="0 0 400 116" aria-label="Recorded path of a bouncing ball" data-surface="35" data-fps="0"><path fill="none" d="M24.0 11.0L27.1 11.1L30.2 11.4L33.3 11.8L36.4 12.5L39.5 13.3L42.6 14.3L45.7 15.5L48.8 16.8L51.9 18.4L55.0 20.1L58.1 22.0L61.2 24.0L64.3 26.3L67.4 28.7L70.5 31.3L73.6 34.1L76.7 37.1L79.8 40.2L82.9 43.5L86.0 47.0L89.1 50.7L92.2 54.6L95.3 58.6L98.4 62.8L101.5 67.2L104.6 71.8L107.7 76.6L110.8 81.5L113.9 86.6L117.0 91.9L120.1 97.4L123.2 102.3L126.3 97.8L129.4 93.5L132.5 89.4L135.6 85.5L138.7 81.7L141.8 78.2L144.9 74.8L148.0 71.5L151.1 68.5L154.2 65.6L157.3 62.9L160.4 60.4L163.5 58.1L166.6 56.0L169.7 54.0L172.8 52.2L175.9 50.6L179.0 49.2L182.1 47.9L185.2 46.8L188.3 45.9L191.4 45.2L194.5 44.7L197.6 44.3L200.7 44.1L203.8 44.1L206.9 44.3L210.0 44.7L213.1 45.2L216.2 45.9L219.3 46.8L222.4 47.9L225.5 49.1L228.6 50.5L231.7 52.1L234.8 53.9L237.9 55.9L241.0 58.0L244.1 60.4L247.2 62.9L250.3 65.5L253.4 68.4L256.5 71.4L259.6 74.6L262.7 78.0L265.8 81.6L268.9 85.4L272.0 89.3L275.1 93.4L278.2 97.7L281.3 102.1L284.4 99.3L287.5 95.9L290.6 92.7L293.7 89.7L296.8 86.8L299.9 84.1L303.0 81.6L306.1 79.3L309.2 77.1L312.3 75.1L315.4 73.3L318.5 71.7L321.6 70.3L324.7 69.0L327.8 68.0L330.9 67.1L334.0 66.3L337.1 65.8L340.2 65.4L343.3 65.2L346.4 65.2L349.5 65.4L352.6 65.8L355.7 66.3L358.8 67.0L361.9 67.9L365.0 68.9L368.1 70.2L371.2 71.6L374.3 73.2L377.4 75.0L380.5 77.0L383.6 79.1L386.7 81.4L386.7 83.9L383.6 86.6L380.5 89.4L377.4 92.5L374.3 95.7L371.2 99.1L368.1 102.3L365.0 99.5L361.9 96.9L358.8 94.4L355.7 92.1L352.6 90.0L349.5 88.1L346.4 86.4L343.3 84.8L340.2 83.4L337.1 82.2L334.0 81.2L330.9 80.4L327.8 79.7L324.7 79.2L321.6 78.9L318.5 78.8L315.4 78.8L312.3 79.1L309.2 79.5L306.1 80.1L303.0 80.8L299.9 81.8L296.8 82.9L293.7 84.2L290.6 85.7L287.5 87.3L284.4 89.2L281.3 91.2L278.2 93.4L275.1 95.8L272.0 98.3L268.9 101.0L265.8 101.2L262.7 99.0L259.6 97.1L256.5 95.3L253.4 93.8L250.3 92.3L247.2 91.1L244.1 90.1L241.0 89.2L237.9 88.5L234.8 88.0L231.7 87.7L228.6 87.5L225.5 87.5L222.4 87.7L219.3 88.1L216.2 88.7L213.1 89.4L210.0 90.3L206.9 91.4L203.8 92.7L200.7 94.1L197.6 95.8L194.5 97.6L191.4 99.6L188.3 101.7L185.2 101.1L182.1 99.5L179.0 98.1L175.9 96.8L172.8 95.7L169.7 94.8L166.6 94.1L163.5 93.6L160.4 93.2L157.3 93.0L154.2 93.0L151.1 93.2L148.0 93.5L144.9 94.0L141.8 94.7L138.7 95.6L135.6 96.7L132.5 97.9L129.4 99.3L126.3 100.9L123.2 102.1L120.1 100.7L117.0 99.6L113.9 98.6L110.8 97.8L107.7 97.2L104.6 96.8L101.5 96.5L98.4 96.5L95.3 96.6L92.2 96.9L89.1 97.3L86.0 98.0L82.9 98.8L79.8 99.8L76.7 101.0L73.6 102.3L70.5 101.3L67.4 100.4L64.3 99.7L61.2 99.2L58.1 98.9L55.0 98.7L51.9 98.8L48.8 99.0L45.7 99.4L42.6 99.9L39.5 100.7L36.4 101.6L33.3 102.0L30.2 101.3L27.1 100.7L24.0 100.4L20.9 100.2L17.8 100.1L14.7 100.3L11.6 100.7L14.7 101.2L17.8 101.9L20.9 102.1L24.0 101.5L27.1 101.2L30.2 101.0L33.3 100.9L36.4 101.1L39.5 101.5L42.6 102.0L45.7 102.1L48.8 101.7L51.9 101.5L55.0 101.5L58.1 101.7L61.2 102.1L64.3 102.1L67.4 101.9L70.5 101.8L73.6 102.0L76.7 102.3L79.8 102.1L82.9 102.0L86.0 102.1L89.1 102.3L92.2 102.1L95.3 102.2L98.4 102.2L101.5 102.2L104.6 102.3L107.7 102.3L110.8 102.3L113.9 102.3L117.0 102.3L120.1 102.3L123.2 102.3L126.3 102.3L129.4 102.3L132.5 102.3L135.6 102.3L138.7 102.3L141.8 102.3L144.9 102.3L148.0 102.3L151.1 102.3L154.2 102.3L157.3 102.3L160.4 102.3L163.5 102.3L166.6 102.3L169.7 102.3L172.8 102.3L175.9 102.3L179.0 102.3L182.1 102.3L185.2 102.3L188.3 102.3L191.4 102.3L194.5 102.3L197.6 102.3L200.7 102.3L203.8 102.3L206.9 102.3L210.0 102.3L213.1 102.3L216.2 102.3L219.3 102.3L222.4 102.3L225.5 102.3L228.6 102.3L231.7 102.3L234.8 102.3L237.9 102.3L241.0 102.3L244.1 102.3L247.2 102.3L250.3 102.3L253.4 102.3L256.5 102.3L259.6 102.3L262.7 102.3"></path><circle class="ball" r="11" fill="url(#round)" transform="translate(355.70 92.13)"></circle></svg>
+<pre><span class="q">let</span> run <span class="q">=</span> trace<span class="q">(</span>"bug.run"<span class="q">)</span>
+run<span class="q">.</span>at<span class="q">(</span><b data-of="replay.t" data-min="0" data-max="8" data-step=".05" tabindex="0" role="slider" aria-label="t" aria-valuemin="0" aria-valuemax="8" aria-valuenow="3.2" data-control="161">3.20</b> s<span class="q">).</span>ball</pre><p class="says yes" aria-live="polite">Position at 3.20 s · (0.8893, 0.1624)</p></div>
+</section>
+
+<section class="words chapter"><h2>The code that ships</h2><p>The shortest safe program should compile to the fastest machine code. If you can beat it by hand, that’s a bug in Blaze.</p></section>
+
+<section class="pair">
+<div id="units"><h2>Check the units</h2><p>Multiply speed by time and the seconds cancel out. The compiler can check that the result is a length without adding work to the running program.</p>
+<pre><span class="q">let</span> speed <span class="q">=</span> <b data-of="units.v" data-min="1" data-max="40" data-step="1" tabindex="0" role="slider" aria-label="v" aria-valuemin="1" aria-valuemax="40" aria-valuenow="18" data-control="127">18</b> m<span class="q">/</span>s
+<span class="q">let</span> time <span class="q">=</span> <b data-of="units.t" data-min="1" data-max="60" data-step="1" tabindex="0" role="slider" aria-label="t" aria-valuemin="1" aria-valuemax="60" aria-valuenow="4" data-control="128">4</b> s
+<span class="q">let</span> far<span class="q">:</span> Length <span class="q">=</span> speed <b data-set="* / +" tabindex="0" role="button" aria-label="Change the arithmetic operator" data-control="129">*</b> time</pre><p class="says yes" aria-live="polite">72 m</p></div>
+<div id="early"><h2>Compute a constant</h2><p>Blaze can calculate the primes while it compiles the program. Only the resulting table goes into the binary.</p>
+<pre><span class="q">const</span> PRIMES <span class="q">=</span> primes<span class="q">(</span>below<span class="q">:</span> <b data-of="early.n" data-min="3" data-max="60" data-step="1" tabindex="0" role="slider" aria-label="n" aria-valuemin="3" aria-valuemax="60" aria-valuenow="30" data-control="130">30</b><span class="q">)</span></pre><p class="says yes" aria-live="polite">[2, 3, 5, 7, 11, 13, 17, 19, 23, 29]</p></div>
+</section>
+
+<section class="pack wide low" id="proof">
+<div class="stage"><svg viewBox="0 0 1200 160" preserveAspectRatio="none" aria-label="A ball lands on the key selected by the bitmask" data-surface="32" data-fps="24" class="drawing"></svg></div>
+<div class="say"><h2>Skip a bounds check</h2><p>There are 16 keys, numbered 0 to 15. The expression <code>x &amp; 15</code> keeps only the four lowest bits. The compiler can prove the ball will always land on a key.</p><p class="hint">Drag 15 up to 16 to break the proof.</p></div>
+<div class="code"><pre><span class="q">fn</span> hex<span class="q">(</span>digits<span class="q">:</span> <span class="q">[</span>u8<span class="q">;</span> 16<span class="q">],</span> x<span class="q">:</span> u64<span class="q">)</span> <span class="q">-&gt;</span> u8 <span class="q">{</span>
+    digits<span class="q">[</span>x <span class="q">&amp;</span> <b data-of="proof.mask" data-min="1" data-max="23" data-step="1" tabindex="0" role="slider" aria-label="mask" aria-valuemin="1" aria-valuemax="23" aria-valuenow="15" data-control="155">15</b><span class="q">]</span>
+<span class="q">}</span></pre><button data-copy="pre">Copy</button><p class="says" aria-live="polite"></p></div>
+</section>
+
+<section class="pack side" id="columns">
+<div class="stage"><svg viewBox="0 0 700 700" preserveAspectRatio="none" aria-label="The walking loop scans the crew’s positions and velocities in memory" data-surface="33" data-fps="24" class="drawing"></svg></div>
+<div class="say"><h2>Back on deck</h2><p>To move a sailor, the simulation needs a position and a velocity. With the names in a separate column, the loop never has to read them.</p><p class="hint">Switch between rows and columns to see how much data the same loop reads.</p></div>
+<div class="code"><pre><span class="q">type</span> Name<span class="q">(</span>Text<span class="q">)</span>
+<span class="q">type</span> At<span class="q">(</span>Vec2<span class="q">)</span>
+<span class="q">type</span> Pace<span class="q">(</span>Vec2<span class="q">)</span>
+
+<span class="q">step</span> walk<span class="q">(</span><span class="q">mut</span> at<span class="q">:</span> At<span class="q">,</span> pace<span class="q">:</span> Pace<span class="q">)</span> <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> dt<span class="q">:</span> Time <span class="q">{</span>
+    at <span class="q">+=</span> pace <span class="q">*</span> dt
+<span class="q">}</span></pre><button data-copy="pre">Copy</button><p>Store the crew in <b data-set="columns rows" tabindex="0" role="button" aria-label="Switch between rows and columns" data-control="156">columns</b>.</p><p class="says yes" aria-live="polite">32 bytes per sailor for position and velocity. The names stay in a separate column.</p></div>
+</section>
+
+<section class="pack wide" id="hill">
+<div class="stage"><canvas aria-label="Grains of sand flowing down a hill defined by the function below" data-surface="22" data-fps="60"></canvas></div>
+<div class="say"><h2>A hillside in parallel</h2><p>Each grain moves down the steepest slope beneath it. The demo derives that slope from the hill’s formula. Since the grains move independently, the GPU can update many at once.</p><p class="hint">Hold to pour sand. Drag beside the hill to rotate it, or switch to the CPU to compare.</p><p class="says yes" aria-live="polite">1 048 576 grains on the GPU.</p></div>
+<div class="code"><pre><span class="q">fn</span> hill<span class="q">(</span>x<span class="q">:</span> f32<span class="q">,</span> y<span class="q">:</span> f32<span class="q">)</span> <span class="q">-&gt;</span> f32 <span class="q">{</span>
+    <b data-set="sin cos" tabindex="0" role="button" aria-label="Switch between sine and cosine">sin</b><span class="q">(</span><b data-of="hill.a" data-min="1" data-max="6" data-step=".1" tabindex="0" role="slider" aria-label="a" aria-valuemin="1" aria-valuemax="6" aria-valuenow="3">3.0</b> <span class="q">*</span> x<span class="q">)</span> <span class="q">*</span> <b data-set="cos sin" tabindex="0" role="button" aria-label="Switch between sine and cosine">cos</b><span class="q">(</span><b data-of="hill.b" data-min="1" data-max="6" data-step=".1" tabindex="0" role="slider" aria-label="b" aria-valuemin="1" aria-valuemax="6" aria-valuenow="2">2.0</b> <span class="q">*</span> y<span class="q">)</span>
+        <span class="q">+</span> 0.2 <span class="q">*</span> <span class="q">(</span>x <span class="q">*</span> x <span class="q">+</span> y <span class="q">*</span> y<span class="q">)</span>
+<span class="q">}</span>
+<span class="q">let</span> down <span class="q">=</span> <span class="q">-</span>grad<span class="q">(</span>hill<span class="q">)</span>
+grains<span class="q">.</span>map<span class="q">(</span>p <span class="q">=&gt;</span> p <span class="q">+</span> down<span class="q">(</span>p<span class="q">)</span> <span class="q">*</span> dt<span class="q">).</span>on<span class="q">(</span><b data-set="gpu cpu" tabindex="0" role="button" aria-label="Switch between GPU and CPU">gpu</b><span class="q">)</span></pre><button data-copy="pre">Copy</button><pre class="slope" aria-live="polite">grad<span class="q">(</span>hill<span class="q">)</span> <span class="q">=</span> <span class="q">(</span>3 cos<span class="q">(</span>3 x<span class="q">)</span> cos<span class="q">(</span>2 y<span class="q">)</span> <span class="q">+</span> 0.4 x<span class="q">,</span>
+              <span class="q">-</span>2 sin<span class="q">(</span>3 x<span class="q">)</span> sin<span class="q">(</span>2 y<span class="q">)</span> <span class="q">+</span> 0.4 y<span class="q">)</span></pre></div>
+</section>
+
+<section class="words chapter"><h2>What belongs in a package?</h2><p>The same equations describe a sail billowing in a storm and a curtain moving in a breeze. Solve them once in a cloth package and the next agent only has to say where the pins go and how hard the wind blows.</p></section>
+
+<section class="pack side" id="cloth">
+<div class="stage"><canvas aria-label="Linen hanging from a row of pins" data-surface="6" data-fps="60"></canvas></div>
+<div class="say"><h2><i>packages/</i>cloth</h2><p>Drag a pin to change where the linen hangs. Pull the fabric hard enough and it tears.</p></div>
+<div class="code"><pre><span class="q">let</span> sheet <span class="q">=</span> <a class="p more" data-more="cloth" tabindex="0">cloth</a><span class="q">::</span>hang<span class="q">(</span>linen<span class="q">,</span> pins<span class="q">:</span> <b data-of="cloth.pins" data-min="1" data-max="8" data-step="1" tabindex="0" role="slider" aria-label="pins" aria-valuemin="1" aria-valuemax="8" aria-valuenow="4" data-control="12">4</b><span class="q">)</span>
+sheet<span class="q">.</span>wind<span class="q">(</span><b data-of="cloth.wind" data-min="0" data-max="10" data-step="1" tabindex="0" role="slider" aria-label="wind" aria-valuemin="0" aria-valuemax="10" aria-valuenow="3" data-control="11">3</b> m<span class="q">/</span>s<span class="q">)</span></pre><button data-copy="pre">Copy</button><button data-do="cloth.again" style="margin-left: 1.8em;" data-control="10">Hang it again</button></div>
+</section>
+
+<section class="pack side turned" id="cad">
+<div class="stage"><canvas aria-label="A machined impeller" style="cursor: grab;" data-surface="8" data-fps="60"></canvas></div>
+<div class="say"><h2><i>packages/</i>cad</h2><p>Set the number of blades and the twist of each one. Drag the impeller to spin it.</p></div>
+<div class="code"><pre><span class="q">let</span> part <span class="q">=</span> <a class="p more" data-more="cad" href="https://github.com/indexable-inc/blaze/tree/main/packages/cad">cad</a><span class="q">::</span>impeller<span class="q">(</span>
+    blades<span class="q">:</span> <b data-of="cad.blades" data-min="3" data-max="13" data-step="1" tabindex="0" role="slider" aria-label="blades" aria-valuemin="3" aria-valuemax="13" aria-valuenow="7" data-control="15">7</b><span class="q">,</span>
+    twist<span class="q">:</span> <b data-of="cad.twist" data-min="0" data-max="90" data-step="1" tabindex="0" role="slider" aria-label="twist" aria-valuemin="0" aria-valuemax="90" aria-valuenow="58" data-control="16">58</b><span class="q">°</span>
+<span class="q">)</span>
+part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span class="q">)</span></pre><button data-copy="pre">Copy</button></div>
+</section>
+
+<section class="pack wide" id="audio">
+<div class="stage" role="group" aria-label="Blaze DJ mixer and step sequencer" data-track-a="" data-track-b="" data-surface="399" data-fps="24">
+<div class="console">
+  <div class="rail"><strong>Blaze <span>MX-16</span></strong><div class="stripes"></div><span>Dual deck mixer</span></div>
+  <div class="decks">
+
+  <div class="deck deck-A" role="group" aria-label="Deck A">
+    <div class="deck-label"><span>A</span><b class="title">Drums</b>
+      <button class="eject" aria-label="Return deck A to Drums" title="Return to Drums" data-control="216">⏏</button>
+    </div>
+    <button class="record" aria-label="Play A" data-control="210"><i style="transform: rotate(0turn);"><b>A</b></i></button>
+    <div class="eq"><div class="dial" role="slider" tabindex="0" aria-label="Deck A Filter" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Open" title="Filter · Open · Double-click to centre" style="--turn: 0deg;" data-control="212" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>Filter</span></div><div class="dial" role="slider" tabindex="0" aria-label="Deck A High" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0.0 dB" title="High · 0.0 dB · Double-click to centre" style="--turn: 0deg;" data-control="213" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>High</span></div><div class="dial" role="slider" tabindex="0" aria-label="Deck A Low" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0.0 dB" title="Low · 0.0 dB · Double-click to centre" style="--turn: 0deg;" data-control="214" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>Low</span></div></div>
+    <label class="channel">Level<input type="range" value="85" aria-label="Deck A level" style="" data-control="211"></label>
+    <div class="deck-actions">
+      <button class="start" aria-pressed="false" data-control="210">Play A</button>
+      <button class="load" title="Use a local file name as the deck label">Label</button><input hidden="" class="pick" type="file" accept="audio/*" style="" data-control="215">
+      <button class="cue" title="Set a cue while paused. Return to it while playing." data-control="217">Set cue</button>
+      <button class="loop" aria-pressed="false" data-control="218">Loop</button>
+    </div>
+    <div class="timeline">
+      <input class="seek" type="range" min="0" max="0" step="0.01" value="0" aria-label="Deck A position" style="" data-control="236">
+      <div class="clock"><span>0:00</span><span>0:00</span></div>
+      <label>Speed<input class="speed" type="range" min="84" max="116" step="0.5" value="100" style="" data-control="219"><output>100%</output></label>
+    </div>
+    <div class="notice" role="status"></div>
+  </div>
+    <div class="centre">
+      <div class="display">
+        <div class="readout"><span class="bpm">128</span> BPM</div>
+        <svg class="scope" viewBox="0 0 400 84" aria-hidden="true" style="grid-area:1/2;width:100%;height:3.2em;min-width:0"></svg>
+        <div class="adjust" aria-hidden="true"><span></span><strong></strong></div>
+        <div class="meters" aria-hidden="true"><div style="--meter: 0%;"></div><div style="--meter: 0%;"></div></div>
+      </div>
+      <div class="transport">
+        <button class="run" type="button" aria-pressed="false" data-control="200"><span>Play</span></button>
+        <button type="button" class="minus" aria-label="Decrease tempo" data-control="201">−</button>
+        <button type="button" class="plus" aria-label="Increase tempo" data-control="202">+</button>
+      </div>
+      <label class="cross"><span>A</span><input type="range" aria-label="Crossfader" value="50" aria-valuetext="50% A, 50% B" style="" data-control="203"><span>B</span></label>
+      <button class="blend" data-control="204">Fade to B</button>
+    </div>
+
+  <div class="deck deck-B" role="group" aria-label="Deck B">
+    <div class="deck-label"><span>B</span><b class="title">Bass</b>
+      <button class="eject" aria-label="Return deck B to Bass" title="Return to Bass" data-control="226">⏏</button>
+    </div>
+    <button class="record" aria-label="Play B" data-control="220"><i style="transform: rotate(0turn);"><b>B</b></i></button>
+    <div class="eq"><div class="dial" role="slider" tabindex="0" aria-label="Deck B Filter" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Open" title="Filter · Open · Double-click to centre" style="--turn: 0deg;" data-control="222" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>Filter</span></div><div class="dial" role="slider" tabindex="0" aria-label="Deck B High" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0.0 dB" title="High · 0.0 dB · Double-click to centre" style="--turn: 0deg;" data-control="223" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>High</span></div><div class="dial" role="slider" tabindex="0" aria-label="Deck B Low" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0.0 dB" title="Low · 0.0 dB · Double-click to centre" style="--turn: 0deg;" data-control="224" data-min="-100" data-max="100" data-step="1"><div class="rim"><div class="cap"></div></div><span>Low</span></div></div>
+    <label class="channel">Level<input type="range" value="85" aria-label="Deck B level" style="" data-control="221"></label>
+    <div class="deck-actions">
+      <button class="start" aria-pressed="false" data-control="220">Play B</button>
+      <button class="load" title="Use a local file name as the deck label">Label</button><input hidden="" class="pick" type="file" accept="audio/*" style="" data-control="225">
+      <button class="cue" title="Set a cue while paused. Return to it while playing." data-control="227">Set cue</button>
+      <button class="loop" aria-pressed="false" data-control="228">Loop</button>
+    </div>
+    <div class="timeline">
+      <input class="seek" type="range" min="0" max="0" step="0.01" value="0" aria-label="Deck B position" style="" data-control="237">
+      <div class="clock"><span>0:00</span><span>0:00</span></div>
+      <label>Speed<input class="speed" type="range" min="84" max="116" step="0.5" value="100" style="" data-control="229"><output>100%</output></label>
+    </div>
+    <div class="notice" role="status"></div>
+  </div>
+  </div>
+  <div class="strip"><span>Sequencer</span>
+    <div class="banks"><button aria-pressed="true" data-control="208">1–8</button><button aria-pressed="false" data-control="209">9–16</button></div>
+    <button class="clear" data-control="206">Clear</button><button class="reset" data-control="207">Reset</button>
+  </div>
+  <div class="matrix">
+    <div class="track ticks" aria-hidden="true"><span>Mute</span><span>01</span><span>02</span><span>03</span><span>04</span><span>05</span><span>06</span><span>07</span><span>08</span><span>09</span><span>10</span><span>11</span><span>12</span><span>13</span><span>14</span><span>15</span><span>16</span></div>
+    <div class="track" role="group" aria-label="Kick">
+       <button class="mute" aria-label="Mute Kick" aria-pressed="false" data-control="230">Kick</button>
+       <button class="pad" aria-label="Kick step 1" aria-pressed="true" data-row="0" data-col="0" data-control="240" data-default="true"></button><button class="pad" aria-label="Kick step 2" aria-pressed="false" data-row="0" data-col="1" data-control="241" data-default="false"></button><button class="pad" aria-label="Kick step 3" aria-pressed="false" data-row="0" data-col="2" data-control="242" data-default="false"></button><button class="pad" aria-label="Kick step 4" aria-pressed="false" data-row="0" data-col="3" data-control="243" data-default="false"></button><button class="pad" aria-label="Kick step 5" aria-pressed="true" data-row="0" data-col="4" data-control="244" data-default="true"></button><button class="pad" aria-label="Kick step 6" aria-pressed="false" data-row="0" data-col="5" data-control="245" data-default="false"></button><button class="pad" aria-label="Kick step 7" aria-pressed="false" data-row="0" data-col="6" data-control="246" data-default="false"></button><button class="pad" aria-label="Kick step 8" aria-pressed="false" data-row="0" data-col="7" data-control="247" data-default="false"></button><button class="pad" aria-label="Kick step 9" aria-pressed="true" data-row="0" data-col="8" data-control="248" data-default="true"></button><button class="pad" aria-label="Kick step 10" aria-pressed="false" data-row="0" data-col="9" data-control="249" data-default="false"></button><button class="pad" aria-label="Kick step 11" aria-pressed="false" data-row="0" data-col="10" data-control="250" data-default="false"></button><button class="pad" aria-label="Kick step 12" aria-pressed="false" data-row="0" data-col="11" data-control="251" data-default="false"></button><button class="pad" aria-label="Kick step 13" aria-pressed="true" data-row="0" data-col="12" data-control="252" data-default="true"></button><button class="pad" aria-label="Kick step 14" aria-pressed="false" data-row="0" data-col="13" data-control="253" data-default="false"></button><button class="pad" aria-label="Kick step 15" aria-pressed="false" data-row="0" data-col="14" data-control="254" data-default="false"></button><button class="pad" aria-label="Kick step 16" aria-pressed="false" data-row="0" data-col="15" data-control="255" data-default="false"></button>
+    </div><div class="track" role="group" aria-label="Snare">
+       <button class="mute" aria-label="Mute Snare" aria-pressed="false" data-control="231">Snare</button>
+       <button class="pad" aria-label="Snare step 1" aria-pressed="false" data-row="1" data-col="0" data-control="256" data-default="false"></button><button class="pad" aria-label="Snare step 2" aria-pressed="false" data-row="1" data-col="1" data-control="257" data-default="false"></button><button class="pad" aria-label="Snare step 3" aria-pressed="false" data-row="1" data-col="2" data-control="258" data-default="false"></button><button class="pad" aria-label="Snare step 4" aria-pressed="false" data-row="1" data-col="3" data-control="259" data-default="false"></button><button class="pad" aria-label="Snare step 5" aria-pressed="true" data-row="1" data-col="4" data-control="260" data-default="true"></button><button class="pad" aria-label="Snare step 6" aria-pressed="false" data-row="1" data-col="5" data-control="261" data-default="false"></button><button class="pad" aria-label="Snare step 7" aria-pressed="false" data-row="1" data-col="6" data-control="262" data-default="false"></button><button class="pad" aria-label="Snare step 8" aria-pressed="false" data-row="1" data-col="7" data-control="263" data-default="false"></button><button class="pad" aria-label="Snare step 9" aria-pressed="false" data-row="1" data-col="8" data-control="264" data-default="false"></button><button class="pad" aria-label="Snare step 10" aria-pressed="false" data-row="1" data-col="9" data-control="265" data-default="false"></button><button class="pad" aria-label="Snare step 11" aria-pressed="false" data-row="1" data-col="10" data-control="266" data-default="false"></button><button class="pad" aria-label="Snare step 12" aria-pressed="false" data-row="1" data-col="11" data-control="267" data-default="false"></button><button class="pad" aria-label="Snare step 13" aria-pressed="true" data-row="1" data-col="12" data-control="268" data-default="true"></button><button class="pad" aria-label="Snare step 14" aria-pressed="false" data-row="1" data-col="13" data-control="269" data-default="false"></button><button class="pad" aria-label="Snare step 15" aria-pressed="false" data-row="1" data-col="14" data-control="270" data-default="false"></button><button class="pad" aria-label="Snare step 16" aria-pressed="false" data-row="1" data-col="15" data-control="271" data-default="false"></button>
+    </div><div class="track" role="group" aria-label="Hat">
+       <button class="mute" aria-label="Mute Hat" aria-pressed="false" data-control="232">Hat</button>
+       <button class="pad" aria-label="Hat step 1" aria-pressed="false" data-row="2" data-col="0" data-control="272" data-default="false"></button><button class="pad" aria-label="Hat step 2" aria-pressed="false" data-row="2" data-col="1" data-control="273" data-default="false"></button><button class="pad" aria-label="Hat step 3" aria-pressed="true" data-row="2" data-col="2" data-control="274" data-default="true"></button><button class="pad" aria-label="Hat step 4" aria-pressed="false" data-row="2" data-col="3" data-control="275" data-default="false"></button><button class="pad" aria-label="Hat step 5" aria-pressed="false" data-row="2" data-col="4" data-control="276" data-default="false"></button><button class="pad" aria-label="Hat step 6" aria-pressed="false" data-row="2" data-col="5" data-control="277" data-default="false"></button><button class="pad" aria-label="Hat step 7" aria-pressed="true" data-row="2" data-col="6" data-control="278" data-default="true"></button><button class="pad" aria-label="Hat step 8" aria-pressed="false" data-row="2" data-col="7" data-control="279" data-default="false"></button><button class="pad" aria-label="Hat step 9" aria-pressed="false" data-row="2" data-col="8" data-control="280" data-default="false"></button><button class="pad" aria-label="Hat step 10" aria-pressed="false" data-row="2" data-col="9" data-control="281" data-default="false"></button><button class="pad" aria-label="Hat step 11" aria-pressed="true" data-row="2" data-col="10" data-control="282" data-default="true"></button><button class="pad" aria-label="Hat step 12" aria-pressed="false" data-row="2" data-col="11" data-control="283" data-default="false"></button><button class="pad" aria-label="Hat step 13" aria-pressed="false" data-row="2" data-col="12" data-control="284" data-default="false"></button><button class="pad" aria-label="Hat step 14" aria-pressed="false" data-row="2" data-col="13" data-control="285" data-default="false"></button><button class="pad" aria-label="Hat step 15" aria-pressed="true" data-row="2" data-col="14" data-control="286" data-default="true"></button><button class="pad" aria-label="Hat step 16" aria-pressed="true" data-row="2" data-col="15" data-control="287" data-default="true"></button>
+    </div><div class="track" role="group" aria-label="Clap">
+       <button class="mute" aria-label="Mute Clap" aria-pressed="false" data-control="233">Clap</button>
+       <button class="pad" aria-label="Clap step 1" aria-pressed="false" data-row="3" data-col="0" data-control="288" data-default="false"></button><button class="pad" aria-label="Clap step 2" aria-pressed="false" data-row="3" data-col="1" data-control="289" data-default="false"></button><button class="pad" aria-label="Clap step 3" aria-pressed="false" data-row="3" data-col="2" data-control="290" data-default="false"></button><button class="pad" aria-label="Clap step 4" aria-pressed="false" data-row="3" data-col="3" data-control="291" data-default="false"></button><button class="pad" aria-label="Clap step 5" aria-pressed="false" data-row="3" data-col="4" data-control="292" data-default="false"></button><button class="pad" aria-label="Clap step 6" aria-pressed="false" data-row="3" data-col="5" data-control="293" data-default="false"></button><button class="pad" aria-label="Clap step 7" aria-pressed="false" data-row="3" data-col="6" data-control="294" data-default="false"></button><button class="pad" aria-label="Clap step 8" aria-pressed="false" data-row="3" data-col="7" data-control="295" data-default="false"></button><button class="pad" aria-label="Clap step 9" aria-pressed="false" data-row="3" data-col="8" data-control="296" data-default="false"></button><button class="pad" aria-label="Clap step 10" aria-pressed="false" data-row="3" data-col="9" data-control="297" data-default="false"></button><button class="pad" aria-label="Clap step 11" aria-pressed="false" data-row="3" data-col="10" data-control="298" data-default="false"></button><button class="pad" aria-label="Clap step 12" aria-pressed="false" data-row="3" data-col="11" data-control="299" data-default="false"></button><button class="pad" aria-label="Clap step 13" aria-pressed="false" data-row="3" data-col="12" data-control="300" data-default="false"></button><button class="pad" aria-label="Clap step 14" aria-pressed="false" data-row="3" data-col="13" data-control="301" data-default="false"></button><button class="pad" aria-label="Clap step 15" aria-pressed="false" data-row="3" data-col="14" data-control="302" data-default="false"></button><button class="pad" aria-label="Clap step 16" aria-pressed="false" data-row="3" data-col="15" data-control="303" data-default="false"></button>
+    </div><div class="track" role="group" aria-label="Bass 1">
+       <button class="mute" aria-label="Mute Bass 1" aria-pressed="false" data-control="234">Bass 1</button>
+       <button class="pad" aria-label="Bass 1 step 1" aria-pressed="true" data-row="4" data-col="0" data-control="304" data-default="true"></button><button class="pad" aria-label="Bass 1 step 2" aria-pressed="false" data-row="4" data-col="1" data-control="305" data-default="false"></button><button class="pad" aria-label="Bass 1 step 3" aria-pressed="false" data-row="4" data-col="2" data-control="306" data-default="false"></button><button class="pad" aria-label="Bass 1 step 4" aria-pressed="true" data-row="4" data-col="3" data-control="307" data-default="true"></button><button class="pad" aria-label="Bass 1 step 5" aria-pressed="false" data-row="4" data-col="4" data-control="308" data-default="false"></button><button class="pad" aria-label="Bass 1 step 6" aria-pressed="false" data-row="4" data-col="5" data-control="309" data-default="false"></button><button class="pad" aria-label="Bass 1 step 7" aria-pressed="false" data-row="4" data-col="6" data-control="310" data-default="false"></button><button class="pad" aria-label="Bass 1 step 8" aria-pressed="false" data-row="4" data-col="7" data-control="311" data-default="false"></button><button class="pad" aria-label="Bass 1 step 9" aria-pressed="true" data-row="4" data-col="8" data-control="312" data-default="true"></button><button class="pad" aria-label="Bass 1 step 10" aria-pressed="false" data-row="4" data-col="9" data-control="313" data-default="false"></button><button class="pad" aria-label="Bass 1 step 11" aria-pressed="false" data-row="4" data-col="10" data-control="314" data-default="false"></button><button class="pad" aria-label="Bass 1 step 12" aria-pressed="true" data-row="4" data-col="11" data-control="315" data-default="true"></button><button class="pad" aria-label="Bass 1 step 13" aria-pressed="false" data-row="4" data-col="12" data-control="316" data-default="false"></button><button class="pad" aria-label="Bass 1 step 14" aria-pressed="false" data-row="4" data-col="13" data-control="317" data-default="false"></button><button class="pad" aria-label="Bass 1 step 15" aria-pressed="false" data-row="4" data-col="14" data-control="318" data-default="false"></button><button class="pad" aria-label="Bass 1 step 16" aria-pressed="false" data-row="4" data-col="15" data-control="319" data-default="false"></button>
+    </div><div class="track" role="group" aria-label="Bass 2">
+       <button class="mute" aria-label="Mute Bass 2" aria-pressed="false" data-control="235">Bass 2</button>
+       <button class="pad" aria-label="Bass 2 step 1" aria-pressed="false" data-row="5" data-col="0" data-control="320" data-default="false"></button><button class="pad" aria-label="Bass 2 step 2" aria-pressed="false" data-row="5" data-col="1" data-control="321" data-default="false"></button><button class="pad" aria-label="Bass 2 step 3" aria-pressed="false" data-row="5" data-col="2" data-control="322" data-default="false"></button><button class="pad" aria-label="Bass 2 step 4" aria-pressed="false" data-row="5" data-col="3" data-control="323" data-default="false"></button><button class="pad" aria-label="Bass 2 step 5" aria-pressed="false" data-row="5" data-col="4" data-control="324" data-default="false"></button><button class="pad" aria-label="Bass 2 step 6" aria-pressed="false" data-row="5" data-col="5" data-control="325" data-default="false"></button><button class="pad" aria-label="Bass 2 step 7" aria-pressed="true" data-row="5" data-col="6" data-control="326" data-default="true"></button><button class="pad" aria-label="Bass 2 step 8" aria-pressed="false" data-row="5" data-col="7" data-control="327" data-default="false"></button><button class="pad" aria-label="Bass 2 step 9" aria-pressed="false" data-row="5" data-col="8" data-control="328" data-default="false"></button><button class="pad" aria-label="Bass 2 step 10" aria-pressed="false" data-row="5" data-col="9" data-control="329" data-default="false"></button><button class="pad" aria-label="Bass 2 step 11" aria-pressed="false" data-row="5" data-col="10" data-control="330" data-default="false"></button><button class="pad" aria-label="Bass 2 step 12" aria-pressed="false" data-row="5" data-col="11" data-control="331" data-default="false"></button><button class="pad" aria-label="Bass 2 step 13" aria-pressed="false" data-row="5" data-col="12" data-control="332" data-default="false"></button><button class="pad" aria-label="Bass 2 step 14" aria-pressed="false" data-row="5" data-col="13" data-control="333" data-default="false"></button><button class="pad" aria-label="Bass 2 step 15" aria-pressed="true" data-row="5" data-col="14" data-control="334" data-default="true"></button><button class="pad" aria-label="Bass 2 step 16" aria-pressed="false" data-row="5" data-col="15" data-control="335" data-default="false"></button>
+    </div>
+  </div>
 </div></div>
+<div class="say"><h2><i>packages/</i>audio</h2><p>Press Play to spin both decks in this silent preview. Move the crossfader and watch the meters change.</p><p class="hint">Tap a pad to change its light. Drag a dial to adjust it or double-click to centre it. Label a deck with a file name from your device. The file stays on your device.</p></div>
+<div class="code"><pre><span class="q">let</span> beat <span class="q">=</span> <a class="p more" data-more="audio" href="https://github.com/indexable-inc/blaze/tree/main/packages/audio">audio</a><span class="q">::</span>beat<span class="q">(</span>
+    keys<span class="q">,</span> tempo<span class="q">:</span> <b data-of="audio.tempo" data-silent="" data-min="60" data-max="200" data-step="1" tabindex="0" role="slider" aria-label="tempo" aria-valuemin="60" aria-valuemax="200" aria-valuenow="128" data-control="205">128</b> bpm
+<span class="q">)</span>
+beat<span class="q">.</span>play<span class="q">(</span>speaker<span class="q">)</span></pre><button data-copy="pre">Copy</button><p class="says" role="status"></p></div>
 </section>
-<section id="route">
-<div class="split"><div><h2><i>packages/</i>route</h2>
-<p>Close a street to reroute the trip. Select it again to reopen it. Select intersections to move the start and finish in turn.</p></div>
-<div><pre>let way = route::fastest(
-    city, from: home, to: work
-)?;</pre><div class="controls"><button data-control="6" value="25">Toggle the bridge</button><button data-control="8">Reset the map</button></div></div></div>
-<svg data-view="4" viewBox="0 0 960 500" aria-label="Route through the city"></svg>
+
+<section class="pack wide" id="route">
+<div class="stage"><svg viewBox="0 0 960 500" preserveAspectRatio="none" aria-label="City map showing the fastest route between two pins" data-surface="4" data-fps="0" class="drawing"></svg></div>
+<div class="say"><h2><i>packages/</i>route</h2><p>Close a street on the way to work and watch the route change. Drag either pin to try a different commute. <output></output></p></div>
+<div class="code"><pre><span class="q">let</span> way <span class="q">=</span> <a class="p more" data-more="route" tabindex="0">route</a><span class="q">::</span>fastest<span class="q">(</span>city<span class="q">,</span> from<span class="q">:</span> home<span class="q">,</span> to<span class="q">:</span> work<span class="q">)</span>
+<span class="q">for</span> turn <span class="q">in</span> way<span class="q">.</span>turns<span class="q">()</span> <span class="q">{</span> say<span class="q">(</span>turn<span class="q">)</span> <span class="q">}</span></pre><button data-copy="pre">Copy</button><button data-do="route.again" style="margin-left: 1.8em;" data-control="8">Open every street</button></div>
 </section>
-<section id="play">
-<div class="split"><div><h2>Night catch</h2><p>Steer the boat left and right. Catch five of the eight falling flares before they hit the water.</p></div>
-<div><p>Every round has a seed. Blaze uses it to decide where each flare will land.</p><div class="controls"><button data-control="9">Start a round</button><label>Steer <input aria-label="Boat position" type="range" min="0" max="100" data-control="14" value="50"></label></div></div></div>
-<svg data-view="5" data-pointer data-fps="30" viewBox="0 0 960 400" aria-label="Night catch, steer the rescue boat"></svg>
+
+<section id="made">
+<h2>Games</h2>
+<p>Open a game to play. The labels suggest packages you could use to build it in Blaze.</p>
+<div id="cards"><a class="card" href="#plop" data-control="400"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="40" data-fps="15" class="drawing"></svg></div><div class="tell"><b>Plop</b><i>physics, audio</i><span>Drop matching balls together to make a bigger one. Mind the rim.</span></div></a><a class="card" href="#swarm" data-control="401"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="41" data-fps="15" class="drawing"></svg></div><div class="tell"><b>Swarm</b><i>ecs, gpu, audio</i><span>Dodge the swarm and collect gems. Your gun fires on its own.</span></div></a><a class="card" href="#swing" data-control="402"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="42" data-fps="15" class="drawing"></svg></div><div class="tell"><b>Swing</b><i>physics, random</i><span>Catch the next hook before you fall.</span></div></a><a class="card" href="#overhang" data-control="403"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="43" data-fps="15" class="drawing"></svg></div><div class="tell"><b>Overhang</b><i>physics, audio</i><span>Stack the slabs. Each overhang breaks off, leaving a smaller target.</span></div></a><a class="card" href="#sand" data-control="404"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="44" data-fps="15" class="drawing"></svg></div><div class="tell"><b>Sandbox</b><i>grain, random</i><span>Build a dam, plant a seed or set the oil on fire.</span></div></a><a class="card" href="#drift" data-control="405"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="45" data-fps="15" class="drawing"></svg></div><div class="tell"><b>Drift</b><i>physics, replay</i><span>Finish a lap, then race your ghost.</span></div></a><a class="card" href="#long" data-control="406"><div class="stage"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="" data-surface="46" data-fps="15" class="drawing"></svg></div><div class="tell"><b>Long</b><i>ecs, net, gpu</i><span>Grow long enough to cut off another snake. Watch your head.</span></div></a></div>
 </section>
-<section id="rest" class="split">
-<h2>What works today?</h2><div><p>Blaze is in alpha. These examples run in your browser. The watch bill uses the ECS package’s pair matching. The shorter <code>world[…]</code> query syntax is still a design.</p>
-<p class="hint">In the <a href="#language">language examples</a>, <code>!</code> names an error the caller handles. A <code>never</code> clause rules out effects, and <code>ensures</code> states what the caller can rely on when the function returns.</p>
-<p class="hint"><a href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/signature.md">Function signatures</a> · <a href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">Effects</a> · <a href="https://github.com/indexable-inc/blaze/tree/main/packages/page-code/src">Example sources</a></p></div>
+
+<section id="rest">
+<h2>What works today?</h2>
+<div><p>This page runs Blaze in WebAssembly. The directory lists real Blaze packages. Check the tests and see which language features are still in design.</p><button aria-expanded="false" aria-controls="all" data-control="180">Show features and limits</button></div>
+<div class="all" id="all" hidden=""></div>
 </section>
+
 <section id="packages">
-<h2>Inside this page</h2>
-<ul>
-<li><em>ocean</em> samples wave height.</li>
-<li><em>ecs</em> matches sailors to jobs.</li>
-<li><em>cloth</em> weaves, pins and tears linen.</li>
-<li><em>cad-impeller</em> shapes the blades.</li>
-<li><em>xpbd</em> finds nearby folds.</li>
-<li><em>math</em> computes surface normals.</li>
-<li><em>route</em> finds a least-cost path.</li>
-<li><em>rng</em> places the flares.</li>
-<li><em>own</em> manages allocations.</li>
-</ul>
-<h3>Browse the packages</h3>
-<input type="search" maxlength="96" placeholder="Name or task, such as shortest path" autocomplete="off" aria-label="Find a package">
-<div data-view="9"></div>
+<h2>Browse the packages</h2>
+<label><i>packages/</i><input type="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="name or task" aria-label="Find a package" style="" data-control="181"></label>
+<p id="about" aria-live="polite">Hover over a name for a description. Select it to read the source.</p>
+<div id="shelf"></div>
 </section>
-<section class="split" id="install"><h2>Install the alpha</h2>
-<div><pre>curl -fsSL https://blaze-releases.ix.dev/install.sh | sh</pre><p class="hint">For macOS and Linux. <a href="https://github.com/indexable-inc/blaze#install">Installation guide</a></p></div></section>
+
+<section id="install">
+<h2>Install the alpha</h2>
+<div><pre>curl -fsSL https://blaze-releases.ix.dev/install.sh | sh</pre><button id="take" data-copy="pre">Copy</button><p>Run this command in a terminal on macOS or Linux.</p></div>
+</section>
+
 </main>
-<footer><nav><a href="https://github.com/indexable-inc/blaze">GitHub</a><a href="https://github.com/indexable-inc/blaze-mono">Set in Blaze Mono</a><a href="#page">Back to top</a></nav></footer>
+<footer><nav><a href="https://github.com/indexable-inc/blaze">GitHub</a><a href="https://github.com/indexable-inc/blaze-mono">Set in Blaze Mono</a><a href="https://www.ycombinator.com">Backed by Y Combinator</a></nav>
+<p>Blaze packages power the demos. The examples also preview scene queries, unit syntax, column storage, permission switches, project transactions and automatic upgrades.</p></footer>
 </div>
-<script type="module" src="shim.js"></script>
-</body>
-</html>"###;
+<div id="play" role="dialog" aria-modal="true" aria-label="Game" inert=""><svg class="drawing" data-surface="47" data-fps="60" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg><div id="score"><span></span></div><div id="word" aria-live="polite"></div><div id="bar"><div id="index"><button data-control="400">Plop</button><button data-control="401">Swarm</button><button data-control="402">Swing</button><button data-control="403">Overhang</button><button data-control="404">Sandbox</button><button data-control="405">Drift</button><button data-control="406">Long</button></div><button id="again" data-control="407">Start again</button><button id="close" data-control="408">Close</button></div></div><p hidden="" id="problem" role="alert"></p><script type="module" src="shim.js"></script>
+
+<div id="card" role="tooltip" hidden=""></div>
+
+</body></html>"###;
