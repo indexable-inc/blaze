@@ -20,6 +20,7 @@ blaze repl < "$directory/index.repl" | sed -n '/^packages\//p' > "$snapshot" &&
   blaze test "$directory"
 ```
 
+Then refresh the [example query counts](/packages/page-lessons/README.md).
 The browser reads the embedded snapshot. It needs no file access or network requests to search.
 Control 181 draws the shelf or results. Hovering or focusing a shelf link supplies
 its `data-about` text to control 183. Controls 180 and 182 expand and collapse

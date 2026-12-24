@@ -23,9 +23,22 @@ live field. The host supplies the surrounding controls and handles their keys.
 
 The example project has seven stable definition numbers and room for sixteen
 changes. No input runs as code. The promise messages use the original compiler
-witnesses. The package query uses the prototype's 23 December 2026 census,
-stored as CSV in name, lines, functions, tests and unsafe order. It accepts
+witnesses. The package query reads the [directory](/packages/page-directory/README.md)
+snapshot at build time. Each CSV row gives the path under packages, source
+lines, named functions, test attributes and unsafe tokens. The Blaze REPL
+counts .bl and .rs files under each member's src folder using rustc_lexer.
+Comments and literals do not count as code tokens. A member without these
+source files has zero counts. Test counts describe declarations, not results.
+The query accepts
 numeric comparisons joined with `&&` and `||`, plus `sort`, `take`, `count` and
 `sum` on numeric fields. It shows the first seven matches.
-Run `blaze test packages/page-lessons` to exercise the same state transitions
-and output as the page.
+After regenerating the directory, refresh the numbers from the same checkout.
+The page test checks every member path and the count returned by the example.
+
+```sh
+set -o pipefail
+counts=$(mktemp)
+blaze eval - < packages/page-lessons/census.repl | sed -n 's/^row //p' > "$counts" &&
+  test -s "$counts" && cp "$counts" packages/page-lessons/src/snapshot.csv &&
+  blaze test packages/page-lessons && blaze test packages/page
+```

@@ -39,8 +39,8 @@ The last line removed by sed is the unit result printed by the REPL.
   mode. Exercise the switches, restart the race, change the mask and switch
   between rows and columns. The browser binds the mesh and the shadow texture.
 - [page-directory](/packages/page-directory/README.md) indexes real packages.
-  Regenerate its index after adding packages. The editor demo has a separate
-  [snapshot](/packages/page-lessons/README.md) and a bounded set of queries.
+  Regenerate its index after adding packages. The editor demo uses that index
+  for its [source counts](/packages/page-lessons/README.md) and supports a bounded set of queries.
 
 ## Check a change
 
