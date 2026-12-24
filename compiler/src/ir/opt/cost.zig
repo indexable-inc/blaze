@@ -9,6 +9,9 @@ pub fn immediate(c: u64) bool {
     return c <= 0xffff;
 }
 
+/// How many blocks the search for the words of stack slots may visit, for each instruction and edge.
+pub const slot_words = 32;
+
 /// How many branches down a value may go in one run.
 pub const sink_steps = 8;
 
@@ -27,8 +30,10 @@ pub fn sinks(f: *const ssa.Function, x: ssa.Inst, condition: ssa.ValueId) bool {
     return held <= 1;
 }
 
-/// How much of a block is copied to save one branch, besides phis and constants.
+/// How much of a block is copied to save one branch, besides phis and constants. `threaded_insts` counts what is left to
+/// compute on the way that gets the copy, and `threaded_most` everything.
 pub const threaded_insts = 8;
+pub const threaded_most = 24;
 
 /// How many instructions the copies of one run may add: an eighth, and in a small function what one block needs.
 pub fn threadGrowth(insts: usize) usize {
