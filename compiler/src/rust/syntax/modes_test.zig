@@ -458,7 +458,11 @@ test "rust.syntax a function says what it yields" {
     for ([_]Edition{ .blaze, .blaze2027 }) |edition| {
         const plain = try f.read(edition, .file, "fn live(self_: &[i32]) yields &i32 where i32: Sized { yield &self_[0]; }", null);
         try expect(plain.item().flags.yields and plain.item().flags.is_gen and plain.item().ret != .none);
-        _ = try f.read(edition, .file, "trait T { fn all(&self) yields i32; } impl T for i32 { fn all(&self) yields i32 { yield *self; } }", null);
+        // A shared receiver is written `self` in Blaze 2027.
+        _ = try f.read(edition, .file, if (edition == .blaze2027)
+            "trait T { fn all(self) yields i32; } impl T for i32 { fn all(self) yields i32 { yield *self; } }"
+        else
+            "trait T { fn all(&self) yields i32; } impl T for i32 { fn all(&self) yields i32 { yield *self; } }", null);
         // It is a word only after the parameters of a function, so a program can go on using the name.
         const named = try f.read(edition, .file, "fn yields(yields: yields) -> yields { yields }", null);
         try expect(!named.item().flags.yields);
