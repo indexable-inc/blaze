@@ -115,6 +115,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
                 if (!b.simple(pat)) return error.PatternSyntax;
                 try bounds.append(a, .{ .pat = pat, .limit = try b.expr(limit) });
             }
+            b.success = tr.fails(x.ret) != null;
             if (tr.measure(x.ret)) |limit| output_limit = .of(try b.expr(limit));
             if (looks != null or x.flags.suspends()) deferred = try sugar.deferredParameters(&b, params, looks, x.flags.suspends());
             if (b.edition == .blaze2027) try b.lengths(nodes, params, &contracts, &deferred);
@@ -143,12 +144,15 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
                 law = origin;
                 continue;
             }
-            const condition = try b.expr(try b.expand(attr.node));
-            try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native });
+            const clause_node = b.tree().tag(attr.node) == .condition;
+            const condition = try b.expr(if (clause_node) b.tree().as(.condition, attr.node).value else try b.expand(attr.node));
+            try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native, .success = clause_node and clause.ensures and b.success });
         };
     }
+    b.scope.fails = b.success;
     const inner = try b.expr(body);
-    const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const whole = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const value = if (b.success) try sugar.succeed(&b, body, whole) else whole;
     if (law) |origin| try contracts.append(a, .{ .condition = value, .origin = origin, .ensures = true, .native = false, .law = true });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
     // Blocks and loops reserve their id before their children. Each operand has one parent.
@@ -168,7 +172,8 @@ pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
 }
 fn Builder(comptime Names: type) type {
     return struct {
-        const Scope = struct { owner: ids.Def, row: ?h.Local = null, target: ?E = null, residual: ?E = null, indexed: bool = false };
+        /// `fails`: the return type is written `T ! E`, so an exit gives `T`.
+        const Scope = struct { owner: ids.Def, row: ?h.Local = null, target: ?E = null, residual: ?E = null, indexed: bool = false, fails: bool = false };
         /// Values that calls take their `using` parameters from.
         const Given = struct { parent: ?*const Given, values: []const h.Local, depth: u32 };
         const B = @This();
@@ -177,6 +182,8 @@ fn Builder(comptime Names: type) type {
         symbols: *Symbols,
         scope: Scope,
         function_name: ids.Symbol = .empty,
+        /// Whether the owner returns `T ! E`, where `ensures` speaks of `T`.
+        success: bool = false,
         trace_residual: ?ids.Def = null,
         buffer: ids.Buffer,
         depth: u16 = 0,
@@ -409,7 +416,7 @@ fn Builder(comptime Names: type) type {
                         }
                         break :blk .{ .ty = try b.tyNode(n) };
                     },
-                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
+                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_fails, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
                     else => return error.GenericArguments,
                 };
             }
@@ -1250,7 +1257,8 @@ fn Builder(comptime Names: type) type {
                     b.exprs.items[@backingInt(id)] = .{ .loop = .{ .body = body, .source = if (tag == .expr_loop) .loop else .while_ } };
                     return id;
                 },
-                .expr_return => |x| .{ .return_ = try b.opt(x.value) },
+                .expr_return => |x| .{ .return_ = if (b.scope.fails) .of(try sugar.succeed(b, i, (try b.opt(x.value)).unwrap())) else try b.opt(x.value) },
+                .expr_fail => |x| try sugar.fail(b, i, x.value),
                 .expr_continue => |x| .{ .continue_ = try b.label(i, x.label) },
                 .expr_break => |x| .{ .break_ = .{ .label = try b.label(i, x.label), .value = try b.opt(x.value) } },
                 .expr_become => |x| .{ .become_ = try b.expr(x.value) },

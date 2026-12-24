@@ -304,6 +304,10 @@ pub const Walk = struct {
         if (w.c.builtins.attributes.contracts.count() != 0) for (w.c.attrs(w.owner)) |at| {
             const clause = w.c.builtins.attributes.contracts.get(at) orelse continue;
             if (clause.law) continue;
+            if (w.c.ast(at.buffer).tag(at.node) == .condition) {
+                try w.promise(at);
+                continue;
+            }
             const range = w.c.ast(at.buffer).as(.attr, at.node).args;
             const tokens = try @import("builtin/input.zig").slice(w.c.work, w.c.view(at.buffer), @backingInt(range.start) + 1, @backingInt(range.end) - 1);
             const view = try @import("tt.zig").index(w.c.work, w.c.symbols, tokens, at.buffer);
@@ -313,6 +317,18 @@ pub const Walk = struct {
             try w.visit(w.at.node);
         };
         try w.visit(f.body);
+    }
+    fn promise(w: *Walk, at: Place) !void {
+        std.debug.assert(at.buffer == w.at.buffer);
+        const x = w.ast().as(.condition, at.node);
+        if (x.kind == .ensures) if (w.lexical(w.answer(at.node))) |named| if (named.res == .local)
+            return w.c.fault(at, .syntax, "in `ensures`, `result` is what the function gives: give the parameter `result` another name");
+        try w.visit(x.value);
+    }
+    /// The name that the condition of an `ensures` has for what the function gives.
+    fn answer(w: *Walk, n: Index) Key {
+        const token = @backingInt(w.ast().token(n));
+        return .{ .name = known("result"), .context = w.c.view(w.at.buffer).tokens.context(token), .space = .local };
     }
     // Only a parameter can be a source, even in a declaration where names never enter the local scope.
     fn fromSource(w: *Walk, source: Index, params: tree.List) !void {
@@ -725,7 +741,7 @@ pub const Walk = struct {
         const depth = w.depth;
         defer w.depth = depth;
         const node = t.get(n);
-        if (w.code_barrier == w.barrier and (node == .expr_try or node == .expr_return or node == .expr_break or node == .expr_continue))
+        if (w.code_barrier == w.barrier and (node == .expr_try or node == .expr_return or node == .expr_fail or node == .expr_break or node == .expr_continue))
             return w.c.fault(w.at, .syntax, "move ?, return, break or continue before the call and pass the resulting value to the code parameter");
         const outer = w.enclosing;
         defer w.enclosing = outer;
@@ -957,6 +973,10 @@ pub const Walk = struct {
                 try w.constant(field.default, .record_default);
             },
             inline .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
+            .ty_fails => |p| {
+                try w.visit(p.ok);
+                try w.visit(p.err);
+            },
             inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
                 defer w.restore(checkpoint);
@@ -964,6 +984,7 @@ pub const Walk = struct {
                 defer w.barrier -= 1;
                 try w.binder(p.binder);
                 try w.patterns(p.params, tag == .expr_closure);
+                if (tag == .expr_closure and p.flags.result) try w.push(w.answer(n), .{ .local = .{ .buffer = w.at.buffer, .node = n } });
                 try w.visit(p.ret);
                 if (tag == .expr_closure) try w.visit(p.body) else try w.unnamed(p.params);
             },
@@ -1025,7 +1046,7 @@ pub const Walk = struct {
                 try w.statements(p.stmts);
             },
             .arg_const => |p| try w.constant(p.value, .argument),
-            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_mode, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_return, .expr_yeet, .expr_struct_field => |p| try w.visit(p.value),
+            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_mode, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_return, .expr_yeet, .expr_fail, .expr_struct_field => |p| try w.visit(p.value),
             inline .expr_paren, .expr_attrs => |p| try w.walk(p.value, in_condition),
             .expr_binary => try w.binary(n, in_condition),
             inline .expr_assign, .expr_assign_op => |p| {
@@ -1138,7 +1159,7 @@ pub const Walk = struct {
                 w.at = operand;
                 try w.visit(operand.node);
             },
-            .root, .attr, .doc, .visibility, .item_use, .item_mod, .item_extern_crate, .item_foreign_mod, .item_macro_rules, .item_macro, .item_reuse, .item_global_asm, .use_tree, .data_unit, .data_tuple, .data_record, .lazy_body => try w.c.fault(w.at, .gap, @tagName(node)),
+            .root, .attr, .doc, .clause, .condition, .visibility, .item_use, .item_mod, .item_extern_crate, .item_foreign_mod, .item_macro_rules, .item_macro, .item_reuse, .item_global_asm, .use_tree, .data_unit, .data_tuple, .data_record, .lazy_body => try w.c.fault(w.at, .gap, @tagName(node)),
         }
     }
 };

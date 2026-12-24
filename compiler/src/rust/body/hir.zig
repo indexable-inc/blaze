@@ -234,7 +234,9 @@ pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { pa
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
     pub const InputBound = struct { pat: Pat, limit: Expr };
-    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false };
+    /// `success`: an `ensures` that speaks of the value of a function that can fail. Its closure is a `match` whose
+    /// first arm has the condition.
+    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false, success: bool = false };
 
     owner: Def,
     exprs: []const Node,
@@ -349,3 +351,10 @@ pub const Body = struct {
     }
 };
 pub const Param = struct { pat: Pat, ty: Opt(TyNode) };
+
+/// Whether `callee` is the variant that lowering puts around an exit of a function that returns `T ! E`. Nothing that a
+/// program writes has a language item for its path.
+pub fn succeeds(exprs: []const Node, callee: Expr) bool {
+    const node = exprs[@backingInt(callee)];
+    return node == .path and node.path.base == .lang and node.path.base.lang == .Ok;
+}

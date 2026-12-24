@@ -3156,6 +3156,19 @@ test "rust.contracts search respects requirements and distinguishes a sample fro
     ));
 }
 
+test "rust.contracts a condition after the signature is searched as the attribute is" {
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "fn f(x: u32) -> u32 requires x > 41 ensures result < 42 { x }", "f(42)" },
+        .{ "fn f(x: u8) -> u8 ensures result < 9 { if x == 7 { return 9 } 1 }", "f(7)" },
+        // Of a function that can fail, a condition judges the value and not the error.
+        .{ "fn f(x: u8) -> u8 ! u8 ensures result != 7 { if x == 3 { fail 7 } if x > 200 { return 1 } x }", "f(7)" },
+        .{ "fn f(x: u8) -> u8 ! u8 ensures result != 3 { if x == 3 { fail 3 } x }", "" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = case[1] }, try std.mem.concat(std.heap.page_allocator, u8, &.{ case[0], " type Outcome<T, E> { #[lang=\"Ok\"] Good(T) | #[lang=\"Err\"] Bad(E) } #[lang=\"sized\"] trait Sized {}" })));
+    }
+}
+
 test "rust.contracts reflect the fields of a user record" {
     _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "same(Pair { left: true, right: false })" },
         \\#[blaze::ensures(|out| *out)]

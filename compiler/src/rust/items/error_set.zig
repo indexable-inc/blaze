@@ -1,4 +1,4 @@
-//! `Result<T, _>` as what a function returns: the body says the errors.
+//! `T ! _` or `Result<T, _>` as what a function returns: the body says the errors.
 //!
 //! `Worker.outline` is the signature with `!` in the place of the errors, so it needs no body, and `Worker.errorSet` is
 //! what `errors` in `body/stored.zig` finds in the body. The signature is the one filled with the other, as if the set had been
@@ -12,13 +12,14 @@ const query = @import("../types/query.zig");
 const Def = ids.Def;
 const Error = query.Error;
 
-/// The error argument of the return type, including a written set.
+/// The error argument of the return type, including a written set. `path` names the type, which `T ! E` does not.
 pub fn argument(q: anytype, d: Def) ?struct { path: tree.Index, arg: tree.Index } {
     const n = q.node(d);
     if (n != .item_fn) return null;
     const src = q.source(d);
     const tr = &src.tree;
     const f = n.item_fn;
+    if (tr.fails(f.ret)) |x| return .{ .path = .none, .arg = x.err };
     var ret = f.ret;
     while (ret != .none and tr.tag(ret) == .ty_paren) ret = tr.as(.ty_paren, ret).ty;
     if (ret == .none or tr.tag(ret) != .ty_path) return null;
@@ -43,8 +44,10 @@ pub fn hole(q: anytype, d: Def) Error!?tree.Index {
     if (tr.tag(arg) != .ty_infer) return null;
     const f = q.node(d).item_fn;
     if (!src.tokens.editionAt(@backingInt(tr.token(arg))).isBlaze()) return null;
-    const named = q.path(d, path) orelse return null;
-    if (named.unresolved != 0 or named.res != .def or named.res.def != result(q) orelse return null) return null;
+    if (path != .none) {
+        const named = q.path(d, path) orelse return null;
+        if (named.unresolved != 0 or named.res != .def or named.res.def != result(q) orelse return null) return null;
+    }
     const owner = q.parent(d);
     if (f.body == .none or owner != null and q.kind(owner.?) == .foreign_mod)
         return q.failAt(d, arg, "E0121 this function has no body here that says its errors: write them in place of `_`");

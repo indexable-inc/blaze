@@ -49,6 +49,26 @@ pub fn isPattern(b: anytype, i: I, value: E, pat: P, look: h.Look) Error!h.Node 
 pub fn question(b: anytype, i: I, value: I, other: I) Error!h.Node {
     return branch(b, i, try b.expr(value), other);
 }
+/// What an exit of a function that returns `T ! E` gives: the value `v`, or `()` where nothing is written.
+///
+/// It is the variant itself and not `Try::from_output`: the type is that enum by its definition, and a variant also works in a
+/// `const fn` and for a type parameter.
+pub fn succeed(b: anytype, i: I, v: ?E) Error!E {
+    return call(b, i, .Ok, v orelse try b.push(i, .{ .tuple = .{} }));
+}
+/// `fail e`. The set of the function takes the error as it takes that of `return Err(e)`.
+pub fn fail(b: anytype, i: I, value: I) Error!h.Node {
+    return .{ .return_ = .of(try call(b, i, .Err, try b.expr(value))) };
+}
+/// The condition of an `ensures` where the function returns `T ! E`: `match *out { Ok(result) => condition, _ => true }`.
+fn aboutValue(b: anytype, i: I, out: h.Local, result: h.Local, condition: I) Error!E {
+    const place = try b.push(i, .{ .unary = .{ .op = .deref, .value = try b.push(i, .{ .local = out }) } });
+    const name = try b.pushPat(i, .{ .bind = .{ .local = result, .mode = .{ .by_ref = true }, .sub = .none } });
+    const yes = try b.push(i, .{ .lit = .{ .bool = true } });
+    const arms = try twoArms(b, try variant(b, i, .Ok, name), try b.expr(condition), try b.pushPat(i, .wild), yes);
+    return b.push(i, .{ .match = .{ .value = place, .arms = arms, .source = .match } });
+}
+
 /// Try::from_output(value?). Even inside a try block the residual leaves the function.
 pub fn widenReturn(b: anytype, i: I, value: E) Error!E {
     const outer = b.scope.residual;
@@ -169,6 +189,7 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
         params[0] = .{ .pat = try b.pushPat(i, .{ .bind = .{ .local = row, .mode = .{}, .sub = .none } }), .ty = .none };
         return store(b, .{ .def = def, .params = params, .ret = .none, .body = try b.expr(x.body), .by_move = false, .kind = .closure });
     }
+    if (x.flags.result) return ensured(b, i, def, x.body);
     const nodes = try b.active(x.params);
     const params = try b.a.alloc(std.meta.Child(@FieldType(h.Closure, "params")), nodes.len);
     const pats = try b.a.alloc(P, nodes.len);
@@ -180,9 +201,23 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const deferred: h.Range(h.Stmt) = if (x.flags.is_async) try deferredParameters(b, pats, null, true) else .{};
     for (params, pats) |*out, pat| out.pat = pat;
     const ret = try b.optType(x.ret);
+    b.scope.fails = b.tree().fails(x.ret) != null;
     const inner = try b.expr(x.body);
-    const body = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const whole = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const body = if (b.scope.fails) try succeed(b, x.body, whole) else whole;
     return store(b, .{ .def = def, .moved = moved, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
+}
+/// The closure of `ensures e`: `|result| e`, where the name stands for the value that the reference leads to.
+fn ensured(b: anytype, i: I, def: ids.Def, condition: I) Error!h.Node {
+    const name = @import("../../symbols.zig").known("result");
+    const result = try b.addLocal(i, name, .param);
+    b.locals.items[@backingInt(result)].through = true;
+    try b.bindings.put(b.a, b.placeOf(i), result);
+    const out = if (b.success) try b.addLocal(i, .empty, .param) else result;
+    const params = try b.a.alloc(h.Param, 1);
+    params[0] = .{ .pat = try b.pushPat(i, .{ .bind = .{ .local = out, .mode = .{}, .sub = .none } }), .ty = .none };
+    const body = if (b.success) try aboutValue(b, i, out, result, condition) else try b.expr(condition);
+    return store(b, .{ .def = def, .params = params, .ret = .none, .body = body, .by_move = false, .kind = .closure });
 }
 pub fn store(b: anytype, data: h.Closure) Error!h.Node {
     if (b.closures.len == 0) b.closures = try b.a.alloc(h.Closure, 8);

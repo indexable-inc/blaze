@@ -61,6 +61,10 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
                 return p.add(at, .{ .expr_become = .{ .value = try expr.rhs(p, restricted, 0) } });
             }
             if (atWith(p)) return withExpr(p);
+            if (atFail(p)) {
+                _ = p.bump();
+                return p.add(at, .{ .expr_fail = .{ .value = try expr.rhs(p, restricted, 0) } });
+            }
             if (p.word("do") and p.wordAt(1, "yeet")) {
                 _ = p.bump();
                 _ = p.bump();
@@ -76,6 +80,17 @@ pub fn atWith(p: *P) bool {
     return p.tokens.extensions and p.word("with") and switch (p.peek(1)) {
         .kw_mut, .kw_crate, .kw_super, .kw_self, .kw_Self => true,
         else => |next| next != .kw_try and next != .kw_gen and @import("tokens.zig").isIdentLike(next),
+    };
+}
+
+/// `fail e`. `fail` stays a name wherever one can stand: before a call, a field, an operator or an end.
+pub fn atFail(p: *const P) bool {
+    if (!p.word("fail") or !@import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos))) return false;
+    return switch (p.peek(1)) {
+        .kw_Self, .kw_self, .kw_crate, .kw_super, .kw_match, .kw_if, .kw_unsafe => true,
+        // `fail .Missing` names a variant, and `fail.x` or a chain on the next line a field.
+        .dot => p.identAt(2) and p.tokens.blankAfter(p.pos),
+        else => |next| P.isLiteral(next) or (p.identAt(1) and !p.wordAt(1, "is")),
     };
 }
 

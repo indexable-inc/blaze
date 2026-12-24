@@ -542,7 +542,9 @@ pub const Render = struct {
                 try r.node(i);
             },
             .attr => try r.attr(n, false),
-            .doc => {},
+            .doc, .clause, .condition => {},
+            // It prints for rustc.
+            .ty_fails, .expr_fail => return error.UnprintableConstruct,
             .visibility => |x| switch (x.kind) {
                 .public => try r.w("pub"),
                 .crate => try r.w("pub(crate)"),

@@ -77,6 +77,8 @@ pub const Parser = struct {
     message: []const u8 = undefined,
     current: Tag = .eof,
     depth: u32 = 0,
+    /// Whether the next `|` may belong to what is around the type, as the closing bar of a closure's parameters does.
+    bar: bool = false,
     // null outside an argument, true once its own row has been read.
     row: ?bool = null,
 

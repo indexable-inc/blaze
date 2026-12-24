@@ -405,6 +405,7 @@ comptime {
     _ = @import("rust/tests/row.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/sealed.zig");
+    _ = @import("rust/tests/signature.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
     _ = @import("rust/tests/splice.zig");

@@ -165,7 +165,8 @@ fn bounds(a: A, scratch: A, ts: ty.Types, measure: ?Def, b: *const h.Body, t: *c
     var list: std.ArrayList(Bound) = .empty;
     var parts: std.ArrayList(h.Expr) = .empty;
     for (b.contracts, 0..) |c, i_clause| {
-        if (!c.native or !c.ensures or !answer.proved(i_clause)) continue;
+        // A caller has the value only on one side of a `match`, which these facts do not say yet.
+        if (!c.native or !c.ensures or c.success or !answer.proved(i_clause)) continue;
         const closure = b.exprs[@backingInt(c.condition)].closure;
         const pat = b.pats[@backingInt(closure.params[0].pat)];
         if (pat != .bind or pat.bind.sub != .none) continue;
@@ -218,6 +219,31 @@ fn returns(b: *const h.Body, t: *const Typed, e: h.Expr, result: h.Local) bool {
     if (node != .unary or node.unary.op != .deref or t.resolution[i] != .builtin) return false;
     const base = b.exprs[@backingInt(node.unary.value)];
     return base == .local and base.local == result;
+}
+
+/// What an `ensures` asks and the name that it has for the result.
+const Question = struct {
+    condition: h.Expr,
+    result: ?h.Local,
+
+    fn of(b: *const h.Body, clause: h.Body.Contract) ?Question {
+        const closure = b.exprs[@backingInt(clause.condition)].closure;
+        if (!clause.success) {
+            const pat = b.pats[@backingInt(closure.params[0].pat)];
+            if (pat != .bind and pat != .wild) return null;
+            return .{ .condition = closure.body, .result = if (pat == .bind) pat.bind.local else null };
+        }
+        const arm = b.list(b.exprs[@backingInt(closure.body)].match.arms)[0];
+        const inner = b.list(b.pats[@backingInt(arm.pat)].tuple_struct.elems)[0];
+        return .{ .condition = arm.body, .result = b.pats[@backingInt(inner)].bind.local };
+    }
+};
+
+/// The value inside the success that lowering puts around an exit of a function that returns `T ! E`.
+fn success(b: *const h.Body, e: h.Expr) ?h.Expr {
+    const node = b.exprs[@backingInt(e)];
+    if (node != .call or !h.succeeds(b.exprs, node.call.callee)) return null;
+    return b.list(node.call.args)[0];
 }
 
 const Domain = struct {
@@ -306,6 +332,8 @@ const Model = struct {
     edges: []u2 = &.{},
     novel: bool = false,
     calls: []const ?*const stored.Checked.Body = &.{},
+    /// Set by a `return`, whose evaluation ends that of everything around it with null.
+    left: ?h.Opt(h.Expr) = null,
 
     fn invoke(m: *Model, i: usize, depth: usize) ?Int {
         if (m.calls.len == 0) return null;
@@ -338,7 +366,7 @@ const Model = struct {
     fn known(m: *const Model, local: h.Local) ?Int {
         for (m.args) |*p| if (p.local == local and p.field == null) return p.value;
         for (m.bindings[0..m.bound]) |binding| if (binding.local == local) return binding.value;
-        return null;
+        return if (m.result == local) m.out else null;
     }
 
     fn edge(m: *Model, i: usize, taken: bool) void {
@@ -348,8 +376,35 @@ const Model = struct {
         m.edges[i] |= bit;
     }
 
+    /// Whether the code after `e`, whose value nothing uses, runs. False with `left` unset if that is not known.
+    fn passes(m: *Model, e: h.Expr, depth: usize) bool {
+        if (depth == 0 or m.fuel == 0) return false;
+        m.fuel -= 1;
+        const i = @backingInt(e);
+        switch (m.b.exprs[i]) {
+            .return_ => |x| m.left = x,
+            .tuple => |x| return x.len == 0,
+            .if_ => |x| {
+                const taken = (m.eval(x.cond, depth - 1) orelse return false) == 1;
+                m.edge(i, taken);
+                return m.passes(if (taken) x.then else x.else_.unwrap() orelse return true, depth - 1);
+            },
+            .block => |x| {
+                if (x.labelled) return false;
+                for (m.b.list(x.stmts)) |stmt| if (stmt != .expr or !m.passes(stmt.expr.value, depth - 1)) return false;
+                return m.passes(x.tail.unwrap() orelse return true, depth - 1);
+            },
+            else => {},
+        }
+        return false;
+    }
+
     fn eval(m: *Model, e: h.Expr, depth: usize) ?Int {
         const i = @backingInt(e);
+        if (m.t.expr_ty[i] == ty.Term.never) {
+            _ = m.passes(e, depth);
+            return null;
+        }
         return if (m.t.adjust_at[i] == m.t.adjust_at[i + 1]) m.value(e, depth) else null;
     }
 
@@ -383,6 +438,10 @@ const Model = struct {
                 const mark = m.bound;
                 defer m.bound = mark;
                 for (m.b.list(x.stmts)) |stmt| {
+                    if (stmt == .expr) {
+                        if (!m.passes(stmt.expr.value, depth - 1)) return null;
+                        continue;
+                    }
                     if (stmt != .let or stmt.let.else_ != .none or stmt.let.assigned or m.bound == m.bindings.len) return null;
                     const pat = m.b.pats[@backingInt(stmt.let.pat)];
                     if (pat != .bind or pat.bind.sub != .none) return null;
@@ -447,13 +506,19 @@ const Model = struct {
             m.edge(@backingInt(pre.condition), accepted);
             if (!accepted) return .excluded;
         }
-        m.out = m.eval(m.b.value, 64) orelse return .unknown;
+        m.left = null;
+        const shown = if (clause.success) success(m.b, m.b.value) orelse return .unknown else m.b.value;
+        m.out = m.eval(shown, 64) orelse blk: {
+            const exit = (m.left orelse return .unknown).unwrap() orelse return .unknown;
+            m.left = null;
+            // Every other exit of such a function is an error, of which the condition says nothing.
+            const given = if (clause.success) success(m.b, exit) orelse return .pass else exit;
+            break :blk m.eval(given, 64) orelse return .unknown;
+        };
         if (clause.law) return if (m.out == 1) .pass else .fail;
-        const closure = m.b.exprs[@backingInt(clause.condition)].closure;
-        const pat = m.b.pats[@backingInt(closure.params[0].pat)];
-        if (pat != .bind and pat != .wild) return .unknown;
-        if (pat == .bind) m.result = pat.bind.local;
-        return if ((m.eval(closure.body, 64) orelse return .unknown) == 0) .fail else .pass;
+        const question = Question.of(m.b, clause) orelse return .unknown;
+        m.result = question.result;
+        return if ((m.eval(question.condition, 64) orelse return .unknown) == 0) .fail else .pass;
     }
 
     fn shrink(m: *Model, clause: h.Body.Contract) void {
@@ -502,6 +567,7 @@ const Proof = struct {
         if (t.adjust_at[i] != t.adjust_at[i + 1] or t.resolution[i] == .item) return null;
         const s = &p.table;
         if (valueOf(b, t, e)) |l| {
+            if (p.binding == l) return p.output;
             for (p.m.args) |*arg| {
                 if (arg.local == l) return try s.make(.{ .kind = .free, .b = @backingInt(l), .lo = d.lo, .hi = d.hi });
             }
@@ -562,15 +628,15 @@ const Proof = struct {
             p.table.ask();
             if (!try p.table.assume(&p.facts, id, 1, true)) return false;
         }
-        p.output = try p.term(b.value, 64) orelse return false;
+        const given = if (clause.success) success(b, b.value) orelse return false else b.value;
+        p.output = try p.term(given, 64) orelse return false;
         if (clause.law) {
             p.table.ask();
             return p.table.decide(&p.facts, p.output.?) == true;
         }
-        const closure = b.exprs[@backingInt(clause.condition)].closure;
-        const pat = b.pats[@backingInt(closure.params[0].pat)];
-        if (pat == .bind) p.binding = pat.bind.local else if (pat != .wild) return false;
-        const id = try p.term(closure.body, 64) orelse return false;
+        const question = Question.of(b, clause) orelse return false;
+        p.binding = question.result;
+        const id = try p.term(question.condition, 64) orelse return false;
         p.table.ask();
         return p.table.decide(&p.facts, id) == true;
     }

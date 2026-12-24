@@ -9,6 +9,44 @@ const expr = @import("expr.zig");
 
 pub fn ty(p: *P) E!t.Index {
     const at = p.at();
+    const bar = p.bar;
+    defer p.bar = bar;
+    p.bar = false;
+    return failing(p, at, try set(p));
+}
+
+/// `T ! E` once `T` is read, which is none where nothing stands before the `!`. The errors reach as far as a set can:
+/// `T ! A | B` is `T ! (A | B)`.
+pub fn failing(p: *P, at: t.Token, ok: t.Index) E!t.Index {
+    if (p.tag() != .bang or !signature(p)) return ok;
+    _ = p.bump();
+    if (!opens(p, 0)) return p.fail("the type of the error follows `!`, as in `-> T ! Missing`");
+    const err = if (p.bar) try parse(p, true) else try set(p);
+    if (p.tag() == .bang) return p.fail("a type has one `!`: put the inner one in parentheses, as in `(T ! A) ! B`");
+    return p.add(at, .{ .ty_fails = .{ .ok = ok, .err = err } });
+}
+
+fn signature(p: *const P) bool {
+    return @import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos));
+}
+
+/// What follows `->`. `! E` would be the type `!` and a name after it.
+pub fn returned(p: *P) E!void {
+    if (p.tag() == .bang and signature(p) and opens(p, 1))
+        return p.fail("write `-> Never ! E` for a function that only gives an error, or leave the arrow out, as in `fn f() ! E`, for one that gives nothing");
+}
+
+/// Whether a type can start at the token, which starts no clause of a signature.
+fn opens(p: *const P, offset: u32) bool {
+    if (paths.clauseAt(p, offset) != null or p.wordAt(offset, "using")) return false;
+    return switch (p.peek(offset)) {
+        .l_paren, .l_bracket, .amp, .amp_amp, .star, .bang, .lt, .colon_colon, .kw_Self, .kw_self, .kw_crate, .kw_super, .kw_dyn, .kw_impl, .kw_fn => true,
+        else => p.identAt(offset),
+    };
+}
+
+fn set(p: *P) E!t.Index {
+    const at = p.at();
     const first = try parse(p, true);
     if (p.tag() != .pipe or !p.tokens.extensions) return first;
     const mark = p.mark();
@@ -19,7 +57,10 @@ pub fn ty(p: *P) E!t.Index {
 
 // The closing bar belongs to the closure. A union here needs parentheses.
 pub fn closureParam(p: *P) E!t.Index {
-    return parse(p, true);
+    const at = p.at();
+    p.bar = true;
+    defer p.bar = false;
+    return failing(p, at, try parse(p, true));
 }
 
 pub fn noPlus(p: *P) E!t.Index {
@@ -27,6 +68,9 @@ pub fn noPlus(p: *P) E!t.Index {
 }
 
 pub fn cast(p: *P) E!t.Index {
+    const bar = p.bar;
+    defer p.bar = bar;
+    p.bar = true;
     return noPlus(p);
 }
 
@@ -65,6 +109,7 @@ pub fn bindingType(p: *P) E!t.Index {
     if (p.tree.tag(end) != .expr_method or p.tree.as(.expr_method, end).args.len != 0 or
         p.tree.tag(p.tree.as(.expr_method, end).receiver) != .expr_path)
         return p.fail("write a measure with no arguments, as in 0..xs.len()");
+    if (p.tag() == .bang) return p.fail("a measured range cannot stand before `!` yet: write `usize ! E`");
     const pat = try p.add(at, .{ .pat_range = .{ .start = start, .end = end, .kind = .half_open } });
     return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = pat } });
 }
@@ -161,7 +206,9 @@ fn primary(p: *P, plus: bool) E!t.Index {
         else => {},
     }
     const path = try paths.path(p, .ty);
-    if (!has_binder and p.eat(.bang)) {
+    // Blaze 2027 has no macros of its own that give a type, and there `!` separates a value from its errors.
+    if (!has_binder and p.tag() == .bang and !signature(p)) {
+        _ = p.bump();
         const open = p.at();
         return p.add(at, .{ .ty_macro = .{ .path = path, .open = open, .args = try p.group() } });
     }
@@ -226,7 +273,10 @@ fn function(p: *P, at: t.Token, binder: t.List) E!t.Index {
     const abi: t.OptToken = if (flags.is_extern and (p.tag() == .str_lit or p.tag() == .raw_str_lit)) p.opt(p.bump()) else .none;
     _ = try p.expect(.kw_fn);
     const params = try parameters(p, &flags, .bare, abi);
-    const ret = if (p.eat(.arrow)) try noPlus(p) else t.Index.none;
+    const start = p.at();
+    const arrow = p.eat(.arrow);
+    if (arrow) try returned(p);
+    const ret = try failing(p, if (arrow) p.at() else start, if (arrow) try noPlus(p) else .none);
     return p.add(at, .{ .ty_fn = .{ .binder = binder, .flags = flags, .abi = abi, .params = params, .ret = ret } });
 }
 
@@ -281,7 +331,7 @@ pub fn usingParameters(p: *P, params: t.List) E!t.List {
         const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
         _ = try p.expect(.colon);
         try p.push(try p.add(at, .{ .param = .{ .attrs = .{}, .pat = pat, .ty = try ty(p) } }));
-        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or p.tag() == .kw_where or p.tag() == .slash) break;
+        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or p.tag() == .kw_where or p.tag() == .slash or paths.clauseAt(p, 0) != null) break;
     }
     return p.finish(mark);
 }

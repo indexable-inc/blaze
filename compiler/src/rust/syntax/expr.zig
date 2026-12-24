@@ -185,7 +185,7 @@ fn prefix(p: *P, r: bool) E!I {
         return p.add(at, .{ .expr_infer = .{} });
     }
     if (p.word("inline") and p.peek(1) == .kw_for) return control.loop(p);
-    if (p.word("yield") or p.word("become") or p.word("do") or control.atWith(p)) return control.atom(p, r);
+    if (p.word("yield") or p.word("become") or p.word("do") or control.atWith(p) or control.atFail(p)) return control.atom(p, r);
     if (p.word("builtin") and p.peek(1) == .pound) {
         _ = p.bump();
         _ = p.bump();
