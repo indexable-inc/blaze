@@ -23,12 +23,8 @@ fn earlier(nums: []const u32, a: u32, b: u32) bool {
     return nums[a] < nums[b];
 }
 
-// Freeze forbids writes to these bytes throughout the call, even through
-// raw aliases. An inlined borrow may end inside the loop.
-fn stableInput(f: *const ssa.Function, load: ssa.Inst) bool {
-    if (f.insts.items(.op)[load.lhs] != .param) return false;
-    const proof = f.borrow(load.lhs) orelse return false;
-    return proof.frozen and @as(u64, load.rhs) + load.op.accessWidth() <= proof.bytes;
+fn frozen(f: *const ssa.Function, load: ssa.Inst) bool {
+    return @import("memory_ssa.zig").Access.init(f, load.lhs, load.rhs, load.op.accessWidth()).frozen(f);
 }
 
 /// Scratch is reset by the caller between passes.
@@ -112,7 +108,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     .udiv, .sdiv, .urem => read_only and b == mandatory and invariantOperands(inst, owner, inside),
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         if (inside.get(owner[inst.lhs])) break :blk false;
-                        if (!stableInput(func, inst) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
+                        if (!frozen(func, inst) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
                         if (b == mandatory) break :blk true;
                         // In-bounds loads from a function-local stack_alloc cannot trap on a zero-trip loop.
                         const ptr = inst.lhs;
@@ -177,6 +173,7 @@ test "LICM keeps the entry memory version only across disjoint writes" {
         switch (case) {
             .independent_field => try b.store32(source, i, 8),
             .overlap => try b.store32(source, i, 7),
+            // The place is computed from `dest`, and `source` is exclusive, so it is not in what `source` points to.
             .indirect, .frozen, .short => try b.store64(try b.gep(dest, i, 8), i, 0),
             .fence => try b.atomicFence(),
             .call => _ = try b.call(0, .u64, &.{source}),
@@ -194,7 +191,7 @@ test "LICM keeps the entry memory version only across disjoint writes" {
             f.param_noalias_mask = 0;
             f.insts.items(.rhs)[1] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = if (case == .short) 7 else 8 });
         }
-        const moves = case == .exclusive_load or case == .exclusive_store or case == .independent_field or case == .frozen;
+        const moves = case == .exclusive_load or case == .exclusive_store or case == .independent_field or case == .indirect or case == .frozen;
         var data: [64]u64 = @splat(9);
         const execute = @import("autovec.zig").executeLoop;
         const compare = moves or case == .unknown;

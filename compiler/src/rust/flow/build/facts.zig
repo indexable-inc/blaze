@@ -48,7 +48,8 @@ pub const Part = enum {
 };
 pub const Facts = struct {
     pub const Linear = linear.Facts;
-    pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty };
+    pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty, context: ?ty.Ty };
+    contexts: Destructors = .empty,
     contracts: @import("../contracts.zig").Answer = .{},
     contract_panic: ?ids.Def = null,
     /// Where each condition on the result is in the graph, for who asks.
@@ -56,8 +57,9 @@ pub const Facts = struct {
     contract_message: ids.Symbol = .empty,
     cache: ?*types.solve.Cache = null,
     endings: IdMap(ty.Ty, Ending) = .empty,
+    end_parts: @import("../../types/ending.zig").Parts = .{},
     end_receiver: ids.Def = ids.Def.none,
-    blaze_end: bool = false,
+    end_mode: enum { ordinary, finish, abandon } = .ordinary,
     destructors: Destructors = .empty,
     /// Subset of .drop whose only observable work is freeing storage.
     frees_only: Destructors = .empty,
@@ -203,14 +205,7 @@ pub const Facts = struct {
         };
     }
 
-    /// The type of a field of a value with these arguments, as concrete as the bounds make it.
-    fn held(solver: anytype, field: ids.Def, args: anytype) !ty.Ty {
-        const ts = solver.ts;
-        const written = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), args));
-        if (!ts.flags(written).has_alias) return written;
-        var concrete = written;
-        return if ((try solver.normalize(&concrete)).status == .yes) types.fold.erase(ts, concrete) else written;
-    }
+    const held = @import("../../types/ending.zig").held;
     /// The types of the fields of a struct.
     fn fields(solver: anytype, v: ty.Ty, info: anytype) !ty.List {
         const list = info.variants[0].fields;
@@ -428,34 +423,63 @@ pub const Facts = struct {
     }
 
     // Keep edition-specific destruction out of the shared Drop cache.
-    fn endValue(f: *Facts, solver: anytype, v: ty.Ty) !bool {
+    fn endValue(f: *Facts, solver: anytype, v: ty.Ty, err: ty.Ty) !void {
         const q = solver.q;
         const ts = solver.ts;
-        var impls = q.implsOf(solver.table.home, q.lang(.end).?, .of(ts, v));
-        if (impls.next() == null) return false;
-        const err = try @import("../../types/ending.zig").lookup(solver, v) orelse return false;
         const finish = q.lang(.end_fn) orelse return error.MissingLangItem;
         const abandon = q.lang(.abandon) orelse return error.MissingLangItem;
         const args = try ts.list(&.{.of(.ty, v)});
         const sig = try types.fold.substErase(ts, (try q.signature(finish)).sig, args);
         const terms = ts.items(ts.field(sig, .sig, .tys));
-        if (terms.len != 2) return error.GapOperatorSignature;
-        var result = terms[1].term();
+        if (terms.len != 2 and terms.len != 3) return error.GapOperatorSignature;
+        var result = terms[terms.len - 1].term();
         if ((try solver.normalize(&result)).status != .yes) return error.GapOperatorSignature;
+        var context: ?ty.Ty = null;
+        if (terms.len == 3) {
+            var wanted = terms[1].term();
+            if ((try solver.normalize(&wanted)).status != .yes) return error.GapOperatorSignature;
+            const other = try types.fold.substErase(ts, (try q.signature(abandon)).sig, args);
+            const inputs = ts.items(ts.field(other, .sig, .tys));
+            if (inputs.len != 3 or inputs[2].term() != ty.Ty.unit) return error.GapOperatorSignature;
+            var release = inputs[1].term();
+            if ((try solver.normalize(&release)).status != .yes or release != wanted) return error.GapOperatorSignature;
+            context = wanted;
+            if (wanted != ty.Ty.unit) try f.contexts.put(solver.table.a, v, {});
+        }
         try f.endings.put(solver.table.a, v, .{
+            .context = context,
             .err = err,
             .finish = try ts.make(.{ .fn_def = .{ .def = finish, .args = args } }),
             .abandon = try ts.make(.{ .fn_def = .{ .def = abandon, .args = args } }),
             .result = result,
         });
         try f.destructors.put(solver.table.a, v, {});
-        return true;
     }
 
     pub fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
+        if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
+            if (f.end_mode != .ordinary and !f.missing_index) {
+                const row = try f.end_parts.get(solver, v, depth);
+                if (row.direct) {
+                    try f.endValue(solver, v, row.errors[0]);
+                    try f.behavior.put(solver.table.a, v, .drop);
+                    return .drop;
+                }
+                if (row.errors.len != 0 and ts.tag(v) == .adt) {
+                    const info = try solver.q.adt(ts.get(v).adt.def);
+                    for (info.variants) |variant_info| for (variant_info.fields) |field| {
+                        const ft = try held(solver, field, ts.get(v).adt.args);
+                        _ = try f.classify(solver, ft, depth + 1) orelse return null;
+                    };
+                    if (info.kind == .struct_) try f.drop_fields.put(solver.table.a, v, try fields(solver, v, info));
+                    try f.behavior.put(solver.table.a, v, .drop);
+                    return .drop;
+                }
+            }
+        }
         const mode: Behavior = switch (ts.get(v)) {
             .prim => |p| if (p == .str) blk: {
                 try f.unsized.put(solver.table.a, v, {});
@@ -539,9 +563,6 @@ pub const Facts = struct {
                     if (normalized != v) break :blk try f.within(solver, v, normalized, depth) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
-                if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
-                    if (f.blaze_end and try f.endValue(solver, v)) break :blk .drop;
-                }
                 if (solver.q.lang(.copy) == null or solver.q.lang(.drop) == null) return null;
                 if (flags.has_param or flags.has_alias) {
                     const mode = try f.abstract(solver, v) orelse return null;
@@ -603,8 +624,19 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         facts.contract_message = try q.symbol(try std.fmt.allocPrint(a, "contract failed in {s}", .{q.text(q.name(h.owner))}));
         break;
     };
-    if (h.edition == .blaze2027) if (q.lang(.end)) |tr| {
-        facts.blaze_end = true;
+    if (q.db.indexed) if (q.lang(.end)) |tr| {
+        // A Rust crate seeing only the blanket End for Drop keeps the
+        // ordinary cached path. An End-only owner needs abandon at every exit.
+        if (h.edition == .blaze2027) {
+            facts.end_mode = .finish;
+        } else {
+            var impls = q.implsOf(if (part == .whole) h.owner.owner() else null, tr, .any);
+            while (impls.next()) |d| {
+                if (ts.tag((try q.impl(d)).self) != .adt) continue;
+                facts.end_mode = .abandon;
+                break;
+            }
+        }
         if (q.parent(h.owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |implemented| if (implemented.def == tr) {
             facts.end_receiver = h.owner;
         };
@@ -648,7 +680,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     }
     // A returned carrier can come straight from another call. Its success
     // payload may have no expression of its own in this body.
-    if (facts.endings.count() != 0) {
+    if (facts.end_mode == .finish and facts.endings.count() != 0) {
         if (try @import("../try_exit.zig").collect(&solver, output)) |tr| {
             _ = try facts.classify(&solver, tr.success, 0);
         }
@@ -811,7 +843,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         else => {},
     }
     try @import("promote.zig").collect(&facts, &solver, h, t);
-    facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
+    facts.linear = try .collect(&solver, &facts, t.resolution, h.owner, output, t.local_ty);
     facts.settle();
     return facts;
 }

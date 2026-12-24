@@ -19,7 +19,7 @@
 //! names and meanings; its iteration order is the table's slot order, a function of the inserts,
 //! the removals and the hasher, the same on every run.
 
-use core::{alloc::Allocator, fmt, iter::FusedIterator, ops::Index};
+use core::{alloc::Allocator, fmt, iter::{FusedIterator, Walk}, ops::Index};
 
 use blaze_own::AllocFailure;
 
@@ -870,6 +870,47 @@ impl<K, V, A: Allocator> Iterator for Drain<'_, K, V, A> {
 
 impl<K, V, A: Allocator> ExactSizeIterator for Drain<'_, K, V, A> {}
 impl<K, V, A: Allocator> FusedIterator for Drain<'_, K, V, A> {}
+
+// A `for` over a borrow of the table goes through its slots a group at a time.
+impl<'a, K, V> Walk for Iter<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a V) {
+        for (key, value) in self.0 {
+            yield (key, value);
+        }
+    }
+}
+
+impl<'a, K, V> Walk for IterMut<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a mut V) {
+        for (key, value) in self.0 {
+            yield (&*key, value);
+        }
+    }
+}
+
+impl<'a, K, V> Walk for Keys<'a, K, V> {
+    gen fn run(self) -> &'a K {
+        for (key, _) in self.0 {
+            yield key;
+        }
+    }
+}
+
+impl<'a, K, V> Walk for Values<'a, K, V> {
+    gen fn run(self) -> &'a V {
+        for (_, value) in self.0 {
+            yield value;
+        }
+    }
+}
+
+impl<'a, K, V> Walk for ValuesMut<'a, K, V> {
+    gen fn run(self) -> &'a mut V {
+        for (_, value) in self.0 {
+            yield value;
+        }
+    }
+}
 
 impl<K, V> Clone for Iter<'_, K, V> {
     #[inline]

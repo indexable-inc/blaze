@@ -217,7 +217,7 @@ pub const Crate = struct {
                 if (x.flags.is_async) _ = try c.add(d, .closure, n, .empty);
             },
             .item_fn => |f| {
-                if (f.flags.is_async) _ = try c.add(d, .opaque_type, n, .empty);
+                if (f.flags.suspends()) _ = try c.add(d, .opaque_type, n, .empty);
             },
             .data_tuple, .data_unit => {
                 if (owner == .struct_ or owner == .variant) _ = try c.add(d, .constructor, n, c.column(d, .name));

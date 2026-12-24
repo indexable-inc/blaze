@@ -422,6 +422,8 @@ fn rotateWord(p: Pattern, i: u32) ?Unary {
 fn reverse(p: Pattern, i: u32) ?Unary {
     if (p.reverseBits(i, u64)) |src| return .{ .kind = .rbit, .src = src };
     if (p.reverseBits(i, u32)) |src| return .{ .kind = .rbit32, .src = src };
+    if (p.reverseBytes(i, u64)) |src| return .{ .kind = .rev, .src = src };
+    if (p.reverseBytes(i, u32)) |src| return .{ .kind = .rev32, .src = src };
     return null;
 }
 
@@ -455,7 +457,7 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
         if (op == .bit_and) if (p.narrow(u32, i)) |inner| {
-            if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .ror32)) {
+            if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .rev32 or kinds[inner] == .ror32)) {
                 if (!usedOutside(&lowered.*.?, inner, i)) {
                     const src = lowered.*.?.insts.items(.lhs)[inner];
                     lowered.*.?.insts.set(inner, f.insts.get(inner));
@@ -467,7 +469,12 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
             }
         };
         const match = switch (op) {
-            .bit_and => rotateWord(p, i) orelse (if (p.reverseBits(i, u32)) |src| Unary{ .kind = .rbit32, .src = src } else null),
+            .bit_and => rotateWord(p, i) orelse if (p.reverseBits(i, u32)) |src|
+                Unary{ .kind = .rbit32, .src = src }
+            else if (p.reverseBytes(i, u32)) |src|
+                Unary{ .kind = .rev32, .src = src }
+            else
+                null,
             .bit_or => reverse(p, i) orelse rotateWord(p, i),
             .lsr => count(p, i),
             .select => if (cssc) absolute(p, i) else null,

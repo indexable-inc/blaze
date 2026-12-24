@@ -9,6 +9,7 @@ const cfg = @import("cfg.zig");
 const pipeline = @import("pipeline.zig");
 const runs = @import("passes.zig").runs;
 const sroa = @import("sroa.zig");
+const Before = @import("honest.zig").Before;
 const inlineActive = @import("inliner.zig").inlineActive;
 const max_clones = @import("specialize.zig").max_clones;
 const choices = @import("choices.zig");
@@ -188,7 +189,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     if (runs(.tail_cycles)) try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
     try Trace.capture(module, "tail-cycle");
     if (runs(.dispatch)) for (module.functions.items, 0..) |*f, i| {
-        if (try cfg.distributeDispatch(allocator, f)) changes[i] = true;
+        const before: Before = .of(f);
+        const changed = try cfg.distributeDispatch(allocator, f);
+        try before.check(f, "dispatch", changed);
+        if (changed) changes[i] = true;
     };
     try Trace.capture(module, "dispatch");
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
@@ -199,11 +203,17 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         _ = pipeline.forget(f);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
-        if (runs(.proofs) and try cfg.trust(allocator, f)) {
+        const claimed: Before = .of(f);
+        const trusted = runs(.proofs) and try cfg.trust(allocator, f);
+        try claimed.check(f, "proofs", trusted);
+        if (trusted) {
             changes[i] = true;
             again = true;
         }
-        if (runs(.heap_layout) and try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
+        const on_heap: Before = .of(f);
+        const laid = runs(.heap_layout) and try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items);
+        try on_heap.check(f, "heap_layout", laid);
+        if (laid) changes[i] = true;
         for (f.insts.items(.op)) |op| switch (op) {
             .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
                 changes[i] = true;

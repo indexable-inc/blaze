@@ -109,7 +109,11 @@ fn rank(path: S) ?usize {
 fn stale(line: S) bool {
     const at = std.mem.indexOf(u8, line, " = ") orelse return false;
     const target = std.mem.trim(u8, line[0..at], " ");
-    return std.mem.indexOfScalar(u8, target, ' ') == null and std.mem.indexOf(u8, target, ".items[") != null and std.mem.indexOf(u8, line[at..], "try ") != null;
+    if (std.mem.indexOfScalar(u8, target, ' ') != null or std.mem.indexOf(u8, target, ".items[") == null) return false;
+    // A word of its own: `entry ` ends in the same letters.
+    var words = std.mem.tokenizeAny(u8, line[at..], " (){}[],.;=!");
+    while (words.next()) |word| if (std.mem.eql(u8, word, "try")) return true;
+    return false;
 }
 
 test stale {
@@ -117,6 +121,8 @@ test stale {
     try t.expect(stale("    u.exprs.items[id].value = try u.node(x);"));
     try t.expect(!stale("    const v = u.exprs.items[try u.at(x)];"));
     try t.expect(!stale("    u.exprs.items[id].value = made;"));
+    try t.expect(!stale("    b.blocks.items[i].terminator = .{ .goto = entry };"));
+    try t.expect(stale("    b.blocks.items[i].terminator = .{ .goto = (try b.add()) };"));
 }
 
 pub fn main(init: std.process.Init) !u8 {

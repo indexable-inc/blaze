@@ -40,7 +40,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
 /// in the graph, and none of them counts as proved before.
 pub fn clauses(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition) ![]const safe.Clause {
     if (t.faults.len != 0) return error.GapFaultedBody;
-    if (taskOf(h, t) != null or !safe.proves(q, h.owner, edition)) return &.{};
+    if (taskOf(h, t) != null or !safe.follows(q, h.owner)) return &.{};
     var cache: Cache = .{};
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
@@ -261,6 +261,9 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     const built = &apart;
     const teardown = @import("teardown.zig");
     var plan = try @import("linear.zig").plan(a, ts, built, proven);
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (try teardown.resolve(a, ts, q, &apart, &plan)) |f| return .{ .fault = f };
+    }
     if (try teardown.Ends.init(a, built)) |found| {
         var ends = found;
         _ = try @import("check/init.zig").examine(a, ts, built, plan, &ends);

@@ -94,6 +94,8 @@ pub const Terms = struct {
     index: IdMap(Key, Id) = .empty,
     /// Steps left for one question. Running out answers "unknown".
     fuel: u32 = 0,
+    /// Steps left for all questions together.
+    left: u64 = std.math.maxInt(u64),
 
     pub fn get(s: *const Terms, id: Id) Term {
         return s.rows.items[@backingInt(id)];
@@ -150,8 +152,9 @@ pub const Terms = struct {
     }
 
     fn step(s: *Terms) bool {
-        if (s.fuel == 0) return false;
+        if (s.fuel == 0 or s.left == 0) return false;
         s.fuel -= 1;
+        s.left -= 1;
         return true;
     }
 

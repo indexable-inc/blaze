@@ -13,6 +13,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
 | Test the optimizer alone, or it and the code generators | `zig build test-ir`, `zig build test-codegen` |
+| Reuse a linked `all_tests` binary | Pass `--filter=rust.ownership` to the binary. Repeat for the union of topics, or use `--one=<exact test title>` for a single case. |
 | Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
 | Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp`, or with `-Dblaze=PATH` to a built program |
@@ -68,6 +69,10 @@ The unchanged replay counts include refused answers. A mismatch prints the reduc
 Local runs start
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.
+Random programs test each pass of the optimizer: 400 of them, and those that once came out wrong. On main and with
+`ci:all` one Linux job runs 20,000, and on main `BLAZE_SEED` picks new ones for every run. A failure or a crash names the
+program: `BLAZE_RANDOM_PROGRAM=604 zig build test-ir -Dfilter="random programs do"` runs it alone and prints it before and
+after the pass. Put its number into `again` in `src/ir/ssa/random.zig` when it is repaired.
 Use `BLAZE_EDIT_FUEL=1000 zig build test -j3 -Dfilter='rust.mono native edits'` to compare
 linked bytes with fresh builds, run each result and check that omitting instructions from
 the key causes a mismatch.
