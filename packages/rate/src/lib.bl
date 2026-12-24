@@ -17,7 +17,7 @@
 #![warn(blaze::default_policy)]
 
 use core::fmt;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 use core::time::Duration;
 
 /// Nanoseconds in one second.
@@ -216,7 +216,7 @@ impl Gcra {
     #[inline]
     pub fn check(&mut self, now_ns: u64) -> Decision {
         let interval = u128::from(self.emission_interval_ns.get());
-        self.admit(u128::from(now_ns), interval, interval, self.unit_slack_ns)
+        self.admit(u128::from(now_ns), interval, self.unit_slack_ns)
     }
 
     /// Check and admit a request of `cost` units at `now_ns`.
@@ -234,7 +234,7 @@ impl Gcra {
         let window = self.unit_slack_ns + if plant_extra_burst { 2 * interval } else { interval };
         if cost == 0 {
             let rem_time = (now + window).saturating_sub(self.tat_ns.max(now));
-            let remaining_burst = saturating_u128_to_u32(rem_time / interval);
+            let remaining_burst = self.burst_in(rem_time);
             return Decision::Allowed { remaining_burst };
         }
 
@@ -242,10 +242,14 @@ impl Gcra {
         if increment > window {
             return Decision::Limited { retry_after_ns: u64::MAX };
         }
-        self.admit(now, interval, increment, window - increment)
+        self.admit(now, increment, window - increment)
     }
 
-    fn admit(&mut self, now: u128, interval: u128, increment: u128, slack: u128) -> Decision {
+    fn burst_in(&self, time: u128) -> u32 {
+        saturating_u128_to_u32(time / NonZeroU128::from(self.emission_interval_ns))
+    }
+
+    fn admit(&mut self, now: u128, increment: u128, slack: u128) -> Decision {
         // Subtract the cost from the window first. The excess over this deadline
         // is the exact wait, and neither rejection nor inspection advances tat_ns.
         let latest = now + slack;
@@ -254,12 +258,7 @@ impl Gcra {
         }
         let base = if self.tat_ns > now { self.tat_ns } else { now };
         self.tat_ns = base + increment;
-        let rem_time = latest - base;
-        let remaining_burst = if rem_time < interval {
-            0
-        } else {
-            saturating_u128_to_u32(rem_time / interval)
-        };
+        let remaining_burst = self.burst_in(latest - base);
         Decision::Allowed { remaining_burst }
     }
 }
@@ -704,6 +703,17 @@ mod tests {
         assert_eq!(g.check_n(400, 2), Decision::Limited { retry_after_ns: 100 });
         assert_eq!(g.check_n(499, 2), Decision::Limited { retry_after_ns: 1 });
         assert_eq!(g.check_n(500, 2), Decision::Allowed { remaining_burst: 0 });
+    }
+
+    #[test]
+    fn gcra_admission_and_inspection_agree_on_the_last_fraction_of_an_interval() {
+        let mut g = Gcra::new(GcraOpts { emission_interval_ns: u64::MAX, burst: 2 }).unwrap();
+        assert_eq!(g.check(0), Decision::Allowed { remaining_burst: 1 });
+        let short = u64::MAX - 1;
+        assert_eq!(g.check(short), Decision::Allowed { remaining_burst: 0 });
+        assert_eq!(g.check_n(short, 0), Decision::Allowed { remaining_burst: 0 });
+        assert_eq!(g.check_n(u64::MAX, 0), Decision::Allowed { remaining_burst: 1 });
+        assert_eq!(g.check(u64::MAX), Decision::Allowed { remaining_burst: 0 });
     }
 
     #[test]
