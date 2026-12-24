@@ -455,6 +455,57 @@ test "rust.code aarch64 independent integer and FP argument banks spill in sourc
         try std.testing.expectEqual(expected, run(7.25, 0, 3.5, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, y_val, i % 2));
     }
 }
+test "AArch64 defers a two-step update when its other reader became a bit count" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |shared| {
+        var b = try ssa.SsaBuilder.init(a, "first", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const y = try b.param(1);
+        const one = try b.constU64(1);
+        const mask = try b.constU64(std.math.maxInt(u64));
+        try b.writeVar(0, entry, n);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const x = try b.readVar(0, head);
+        const pred = try b.sub(x, one);
+        const bits = try portableCount(&b, try b.bitAnd(try b.bitXor(x, mask), pred));
+        try b.writeVar(0, head, try b.bitAnd(x, pred));
+        try b.branch(try b.cmp(.cmp_ult, bits, y), head, exit);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(if (shared) pred else bits);
+        var m: Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var lowered: ?ssa.Function = null;
+        const kinds = try @import("../arithmetic.zig").scalarize(arena.allocator(), &m.functions.items[0], &lowered, true);
+        const f = &lowered.?;
+        try ssa.validateFunc(a, f, null);
+        try std.testing.expectEqual(f.insts.len, kinds.len);
+        try std.testing.expectEqual(@as(usize, if (shared) 3 else 4), f.blocks.items.len);
+        if (!shared) {
+            const info = f.blocks.items[3];
+            try std.testing.expectEqualSlices(ssa.Op, &.{ .block, .sub, .bit_and, .jump }, f.insts.items(.op)[info.inst_start..info.inst_end]);
+        }
+        var image = try compileModule(a, &m, .native, .native());
+        defer image.deinit(a);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            for ([_]u64{ 0, 1, 16, 0x124, std.math.maxInt(u64) }) |input| {
+                const rest = input & ~@as(u64, 15);
+                const expected: u64 = if (shared) rest -% 1 else @ctz(rest);
+                try std.testing.expectEqual(expected, try jit.runJitRaw(image.words.items, input, 4, 0));
+            }
+        }
+    }
+}
+
 test "AArch64 leading zero count requires a complete smear and preserves shared users" {
     const a = std.testing.allocator;
     for ([_]u6{ 32, 31 }) |last| {
