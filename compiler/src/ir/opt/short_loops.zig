@@ -47,7 +47,15 @@ pub fn run(a: A, f: *F, module: ?*const ssa.Module, scratch: A) !bool {
     const tree = try ssa.computeDominators(s, f);
     var budget = cost.shortLoopGrowth(f.insts.len);
     var found: std.ArrayList(Loop) = .empty;
-    for (tree.rpo_order) |h| if (try match(s, f, module, &tree, h, &budget)) |loop| try found.append(s, loop);
+    // An outer turn can give a nested loop its own starting counter. Rehearse that loop
+    // on the next pass, after the copies have acquired those constants.
+    var claimed = try std.DynamicBitSetUnmanaged.initEmpty(s, f.blocks.items.len);
+    for (tree.rpo_order) |h| {
+        if (claimed.isSet(h)) continue;
+        const loop = try match(s, f, module, &tree, h, &budget) orelse continue;
+        for (loop.blocks) |b| claimed.set(b);
+        try found.append(s, loop);
+    }
     var copies: std.ArrayList(repair.Copy) = .empty;
     var scopes: u32 = 0;
     for (f.insts.items(.op), 0..) |op, i| {
@@ -83,11 +91,19 @@ fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo
     var blocks: std.ArrayList(Block) = .empty;
     try blocks.append(s, h);
     if (latch != h) try blocks.append(s, latch);
+    var nested = false;
     var next: usize = 1;
     while (next < blocks.items.len) : (next += 1) for (f.predsOf(blocks.items[next])) |b| {
         if (tree.rpo_num[b] == NONE or !tree.dominates(h, b)) return null;
         // An edge back to a block other than the header is a loop inside of this one.
-        if (tree.dominates(blocks.items[next], b)) return null;
+        if (tree.dominates(blocks.items[next], b)) {
+            // A final inner test can go round its one body or start the next outer turn.
+            // Keep both edges. A value carried by the inner loop is never a constant of this turn.
+            if (blocks.items[next] != latch or nested or b == latch or f.predsOf(latch).len != 2 or
+                f.terminator(latch).op != .branch or f.terminator(b).op != .jump or
+                f.predsOf(b).len != 1 or f.predsOf(b)[0] != latch) return null;
+            nested = true;
+        }
         if (std.mem.findScalar(Block, blocks.items, b) != null) continue;
         if (blocks.items.len == cost.short_loop_blocks) return null;
         try blocks.append(s, b);
@@ -119,9 +135,9 @@ fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo
             else => size.* += 1,
         };
     }
-    var left: usize = @min(budget.*, cost.short_loop_insts);
+    var left: usize = @min(budget.*, cost.short_local_insts);
     const before = left;
-    const turns = try rehearse(s, f, module, h, latch, blocks.items, sizes, &left) orelse return null;
+    const turns = try rehearse(s, f, module, h, latch, nested, blocks.items, sizes, &left) orelse return null;
     budget.* -= before - left;
     return .{ .header = h, .pre = pre, .latch = latch, .blocks = blocks.items, .turns = turns };
 }
@@ -164,7 +180,7 @@ const Known = struct {
 };
 
 /// Null when the turns together compute more than `left`, or nobody can tell when the last one is over.
-fn rehearse(s: A, f: *const F, module: ?*const ssa.Module, h: Block, latch: Block, blocks: []const Block, sizes: []const usize, left: *usize) !?[]const Turn {
+fn rehearse(s: A, f: *const F, module: ?*const ssa.Module, h: Block, latch: Block, nested: bool, blocks: []const Block, sizes: []const usize, left: *usize) !?[]const Turn {
     var known: std.AutoHashMapUnmanaged(Id, ?Known) = .empty;
     const head = f.blocks.items[h];
     var phis: std.ArrayList(struct { start: Id, again: Id, value: ?Known }) = .empty;
@@ -176,6 +192,8 @@ fn rehearse(s: A, f: *const F, module: ?*const ssa.Module, h: Block, latch: Bloc
     }
     if (phis.items.len == 0) return null;
     var turns: std.ArrayList(Turn) = .empty;
+    const before = left.*;
+    var direct = false;
     var ways: Ways = .{ .f = f, .blocks = blocks, .says = &.{}, .reached = try s.alloc(bool, blocks.len) };
     while (turns.items.len < cost.short_loop_turns) {
         for (phis.items, head.inst_start + 1..) |p, id| try known.put(s, @intCast(id), p.value);
@@ -196,10 +214,17 @@ fn rehearse(s: A, f: *const F, module: ?*const ssa.Module, h: Block, latch: Bloc
                 const id: Id = @intCast(i);
                 const op = f.insts.items(.op)[i];
                 if (op == .phi) {
-                    if (b != h) try known.put(s, id, ways.phi(&known, id));
+                    if (b != h) try known.put(s, id, if (nested and b == latch) null else ways.phi(&known, id));
                     continue;
                 }
                 const read = if (op.isLoad()) constantAt(f, module, &known, id) else null;
+                if (!direct and op.isStore()) {
+                    const ptr = f.insts.items(.lhs)[i];
+                    if (of(f, &known, ptr)) |place| {
+                        direct = place.from != NONE and place.also == NONE and f.insts.items(.op)[place.from] == .stack_alloc and
+                            @import("address.zig").of(f, ptr) != null;
+                    }
+                }
                 if (read) |word| try reads.append(s, .{ .id = id, .word = word });
                 try known.put(s, id, if (read) |word| .constant(word) else value(f, &known, id));
             }
@@ -208,6 +233,7 @@ fn rehearse(s: A, f: *const F, module: ?*const ssa.Module, h: Block, latch: Bloc
             const c = Known.word(of(f, &known, end.lhs)) orelse continue;
             said.* = c != 0;
         }
+        if (!direct and before - left.* > cost.short_loop_insts) return null;
         try turns.append(s, .{ .says = says, .reads = reads.items });
         if (!ways.open(latch, h)) return turns.items;
         // All of them step at once.
@@ -450,6 +476,97 @@ fn relocated(a: A, f: *F, i: usize, x: *ssa.Inst, map: []const Id, to: []const B
         else => 0,
     });
     try relocate(a, f, f, i, x, map, .{ .starts = to, .ends = to });
+}
+
+test "extra turns need an indexed local that becomes a known field" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |fixed| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "local", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const seed = try b.param(0);
+        const offset = try b.param(1);
+        const slot = try b.stackAlloc(128, 8);
+        const one = try b.constU64(1);
+        const limit = try b.constU64(8);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, limit), body, exit);
+        b.switchToBlock(body);
+        var sum = seed;
+        for (0..cost.short_loop_insts / 8) |_| sum = try b.add(sum, i);
+        const index = if (fixed) i else try b.add(i, offset);
+        try b.store64(try b.gep(slot, index, 8), sum, 0);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(slot, 56));
+        var f = try b.finish();
+        try t.expectEqual(fixed, try run(a, &f, null, a));
+        try ssa.validateFunc(a, &f, null);
+        const m: ssa.Module = .{};
+        var interp = ssa.Interp.init(a, &m, .{});
+        const result = try interp.run(&f, &.{ .{ .word = 2 }, .{ .word = 0 } });
+        try t.expectEqual(2 + 7 * (cost.short_loop_insts / 8), try result.bits());
+    }
+}
+
+test "the outer counter fixes the start of each inner loop" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "pairs", &.{.u64}, .u64);
+    const entry = try b.createBlock();
+    const outer = try b.createBlock();
+    const start = try b.createBlock();
+    const inner = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const one = try b.constU64(1);
+    const limit = try b.constU64(4);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.writeVar(2, entry, try b.param(0));
+    try b.jump(outer);
+    b.switchToBlock(outer);
+    const i = try b.readVar(0, outer);
+    try b.branch(try b.cmp(.cmp_ult, i, limit), start, exit);
+    b.switchToBlock(start);
+    const next = try b.add(i, one);
+    try b.writeVar(0, start, next);
+    try b.writeVar(1, start, next);
+    try b.jump(inner);
+    b.switchToBlock(inner);
+    const j = try b.readVar(1, inner);
+    try b.branch(try b.cmp(.cmp_ult, j, limit), body, outer);
+    b.switchToBlock(body);
+    try b.writeVar(2, body, try b.add(try b.readVar(2, body), try b.mul(j, next)));
+    try b.writeVar(1, body, try b.add(j, one));
+    try b.jump(inner);
+    b.switchToBlock(exit);
+    try b.ret(try b.readVar(2, exit));
+    var f = try b.finish();
+    const m: ssa.Module = .{};
+    var interp = ssa.Interp.init(a, &m, .{});
+    const args = [_]ssa.Interp.Value{.{ .word = 17 }};
+    const want = try (try interp.run(&f, &args)).bits();
+    try t.expectEqual(42, want);
+    try t.expect(try run(a, &f, &m, a));
+    try ssa.validateFunc(a, &f, null);
+    try t.expectEqual(want, try (try interp.run(&f, &args)).bits());
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
+    try t.expectEqual(want, try (try interp.run(&f, &args)).bits());
+    try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi));
 }
 
 test "digits that a loop writes from the last to the first need no loop" {
