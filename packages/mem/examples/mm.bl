@@ -74,6 +74,8 @@ fn rusage() -> Result<(f64, f64, i64), String> {
 }
 
 fn main() -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    syscalls::time_with(syscalls::monotonic_ns);
     let threads = std::thread::available_parallelism().map_err(|err| format!("parallelism: {err}"))?.get();
     // Bound both fetch_add counters before starting workers, even on hosts with over 256 CPUs.
     let total = threads.checked_mul(NODES_PER_THREAD).ok_or("node count overflow")?;

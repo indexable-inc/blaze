@@ -160,6 +160,8 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         var raw = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
         var called = false;
+        // An index is compared with the length, whatever becomes of the element.
+        var measured = false;
         // Before 2021 a closure captures each variable that it names, also where nothing reads it.
         if (!precise and use.nested == null) try places.record(c, id, out, .shared, x.by_move);
         if (use.nested) |inner| {
@@ -220,7 +222,14 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
                 precise = false;
                 called = true;
             };
-            if (op == .index) precise = false;
+            if (op == .index) {
+                precise = false;
+                measured = true;
+                called = called or switch (c.ts.tag(base)) {
+                    .array, .slice => false,
+                    else => true,
+                };
+            }
             if (precise and op == .field) {
                 if (c.ts.tag(base) == .adt) {
                     const adt = try c.q.adt(c.ts.field(base, .adt, .def));
@@ -268,6 +277,8 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             }
         }
         if (s.patterns.get(last)) |pats| {
+            // These read what they are on, also where `_` looks at nothing of the result.
+            if (called or measured) try places.record(c, id, out, .shared, x.by_move);
             if (!changes.borrows.contains(last)) {
                 if (pats.len == 0) try places.record(c, id, out, .shared, x.by_move);
                 for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);

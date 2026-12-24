@@ -531,7 +531,21 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, try c.demand(expected)),
-        .become_ => return if (c.inFunction()) error.TailCall else c.fault(e, .return_outside_function, .err, .err),
+        .become_ => |x| {
+            if (!c.inFunction()) return c.fault(e, .return_outside_function, .err, .err);
+            // A closure's frame is not its own to give away.
+            if (c.lambda.scope != null) return error.TailCall;
+            switch (c.b.exprs[@backingInt(x)]) {
+                .call, .method => {},
+                else => {
+                    _ = try c.expr(x, null);
+                    return c.fault(e, .tail_call_operand, .err, .err);
+                },
+            }
+            // The callee gives what the function gives. Code compares the two signatures, which must be the same.
+            _ = try c.expr(x, c.output);
+            return .never;
+        },
         .pin_mut => |child| {
             const d = c.q.lang(.pin) orelse return error.MissingPin;
             if ((try c.q.generics(d)).count() != 1) return error.PinParameters;

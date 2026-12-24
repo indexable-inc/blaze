@@ -10,7 +10,7 @@ on:
       - 'v[0-9]*.[0-9]*'
       - '!v0.20[0-9][0-9][0-9][0-9][0-9][0-9].*'
   pull_request:
-    paths: ['compiler/src/ir/opt/rules.zig', 'compiler/src/ir/opt/vector_rules.zig', 'compiler/src/ir/opt/rule_text.zig', 'compiler/src/ir/ssa/meaning.zig', 'compiler/src/ir/ssa/ops.zig', 'compiler/samples.zig', 'packages/proofs/BlazeIr/**', 'packages/proofs/lakefile.toml', 'packages/proofs/lean-toolchain', '.github/actions/lean/**', '.github/workflows/lean.yaml']
+    paths: ['compiler/src/learned/**', 'compiler/src/ir/opt/rules.zig', 'compiler/src/ir/opt/vector_rules.zig', 'compiler/src/ir/opt/rule_text.zig', 'compiler/src/ir/ssa/meaning.zig', 'compiler/src/ir/ssa/ops.zig', 'compiler/samples.zig', 'packages/proofs/BlazeIr/**', 'packages/proofs/lakefile.toml', 'packages/proofs/lean-toolchain', '.github/actions/lean/**', '.github/workflows/lean.yaml']
   workflow_dispatch:
 
 concurrency:

@@ -131,6 +131,17 @@ const acts = [_]Act{
             return if (modeOf(p.input) == 0o100644) 0 else refusal(1);
         }
     }.f },
+    // realpath asks this of every part of a path, and takes only INVAL to mean "no link" (std's canonicalize).
+    .{ .name = "ask whether a source and its directory are links, as realpath does", .want = .works, .do = struct {
+        fn f(p: *const Place) usize {
+            var target: [256]u8 = undefined;
+            for ([_]Z{ p.input, p.source }) |path| {
+                const got = linux.readlink(path, &target, target.len);
+                if (linux.errno(got) != .INVAL) return if (ok(got)) refusal(1) else got;
+            }
+            return 0;
+        }
+    }.f },
     .{ .name = "see the same directory above the source everywhere", .want = .works, .do = struct {
         fn f(p: *const Place) usize {
             return if (modeOf(p.above) == 0o40755) 0 else refusal(1);

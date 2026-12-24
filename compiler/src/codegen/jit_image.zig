@@ -332,10 +332,7 @@ pub const Store = struct {
     }
 
     fn load(self: Store, a: Allocator, path: []const u8, key: [32]u8) !?[]const u8 {
-        const raw = self.dir.readFileAlloc(self.io, path, a, .limited(512 << 20)) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
+        const raw = try @import("../store/publication.zig").read(self.io, self.dir, path, a, .@"1") orelse return null;
         return verify(raw, key) catch |err| switch (err) {
             error.KeyMismatch => return null,
             error.Corrupt => return error.Corrupt,

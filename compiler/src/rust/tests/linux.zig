@@ -89,3 +89,55 @@ test "a program for Linux loads ALSA of its machine and hears its errors" {
         try std.testing.expectEqual(@as(u8, if (described) 37 else 36), got.term.exited);
     }
 }
+
+test "a program for Linux has its own copy of what only the static part of the C library has" {
+    const mono = @import("../mono/mod.zig");
+    const elf64 = @import("../../codegen/elf64.zig");
+    const images = @import("../../codegen/tests/linux.zig");
+    const declared = mono.fixture[0..comptime std.mem.find(u8, mono.fixture, "fn leaf").?] ++
+        \\unsafe extern "C" {
+        \\    fn atexit(f: extern "C" fn()) -> i32;
+        \\    fn at_quick_exit(f: extern "C" fn()) -> i32;
+        \\    fn pthread_atfork(before: extern "C" fn(), parent: extern "C" fn(), child: extern "C" fn()) -> i32;
+        \\    fn quick_exit(code: i32) -> !;
+        \\    fn _exit(code: i32) -> !;
+        \\    fn fork() -> i32;
+        \\}
+        \\extern "C" fn bye() { unsafe { _exit(41) } }
+        \\extern "C" fn never() { unsafe { _exit(3) } }
+        \\
+    ;
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "atexit", "__cxa_atexit", "if atexit(bye) != 0 { return 1; } 2" },
+        .{ "at_quick_exit", "__cxa_at_quick_exit", "if at_quick_exit(bye) != 0 { return 1; } quick_exit(2)" },
+        .{ "pthread_atfork", "__register_atfork", "if pthread_atfork(bye, never, never) != 0 { return 1; } fork(); 2" },
+        // The address of one is the program's own too.
+        .{ "atexit", "__cxa_atexit", "let f: unsafe extern \"C\" fn(extern \"C\" fn()) -> i32 = atexit; if f(bye) != 0 { return 1; } 2" },
+    }) |case| for (std.enums.values(elf64.Machine)) |machine| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{ .target = switch (machine) {
+            .x86_64 => .sysv,
+            .aarch64 => .aapcs64,
+        } };
+        errdefer std.debug.print("{s} {t} {?s}\n", .{ case[0], machine, product.fault });
+        const source = try std.mem.concat(a, u8, &.{ declared, "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { unsafe { ", case[2], " } }" });
+        try @import("../compile.zig").single(a, source, null, &product);
+        const bytes = switch (machine) {
+            .x86_64 => try elf64.emitExecutable(a, .{ .x86_64 = &try @import("../../codegen/x86_64.zig").compileModule(a, &product.module, .native) }, product.entry),
+            .aarch64 => try elf64.emitExecutable(a, .{ .aarch64 = &try @import("../../codegen/aarch64.zig").compileModule(a, &product.module, .linux, .{}) }, product.entry),
+        };
+        try (try images.Reader.init(bytes)).check(machine);
+        try std.testing.expect(std.mem.find(u8, bytes, try std.mem.concat(a, u8, &.{ "\x00", case[0], "\x00" })) == null);
+        try std.testing.expect(std.mem.find(u8, bytes, try std.mem.concat(a, u8, &.{ "\x00", case[1], "\x00" })) != null);
+        if (images.here != machine) continue;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "program", .data = bytes, .flags = .{ .permissions = .executable_file } });
+        const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(std.testing.io, ".", a), "program" });
+        const got = try std.process.run(a, std.testing.io, .{ .argv = &.{path} });
+        errdefer std.debug.print("{any}: {s}\n", .{ got.term, got.stderr });
+        try std.testing.expectEqual(41, got.term.exited);
+    };
+}

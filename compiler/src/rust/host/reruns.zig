@@ -8,6 +8,7 @@ const cache = @import("cache.zig");
 const inputs = @import("script_inputs.zig");
 const Known = @import("known.zig").Known;
 const paths = @import("../paths.zig");
+const publication = @import("../../store/publication.zig");
 const Unit = @import("../package/units.zig").Unit;
 const Directive = @import("directives.zig").Directive;
 const Dir = std.Io.Dir;
@@ -40,10 +41,7 @@ pub const Reruns = struct {
 
     /// The digest that the package had when the script ran, if nothing changed that the script depends on.
     pub fn tree(r: *const Reruns, a: A, root: S, seed: Digest) !?Digest {
-        const text = r.dir.readFileAlloc(r.io, &std.fmt.bytesToHex(seed, .lower), a, .limited(16 << 20)) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
+        const text = try publication.read(r.io, r.dir, &std.fmt.bytesToHex(seed, .lower), a, .@"1") orelse return null;
         var lines = std.mem.splitScalar(u8, text, '\n');
         const was = try parse(lines.first());
         var observed: std.ArrayList(inputs.Observation) = .empty;

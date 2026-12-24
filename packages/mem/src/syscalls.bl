@@ -1,19 +1,19 @@
-//! Counts of the kernel's virtual-memory calls this process made through [`crate::os`], each
-//! with the time spent in it and its slowest call: what a profile or a bench quotes when it asks
-//! how often blaze maps, unmaps, protects or advises memory, and how long the kernel kept it
-//! there. On Linux every one of these but a populate and a purge takes the process's
+//! Counts of the kernel's virtual-memory calls this process made through [`crate::os`], and for a
+//! program that hands in a clock ([`time_with`]) the time spent in each and its slowest call: what
+//! a profile or a bench quotes when it asks how often blaze maps, unmaps, protects or advises
+//! memory, and how long the kernel kept it there. On Linux every one of these but a populate and a purge takes the process's
 //! `mmap_lock` for writing, so a slow one is a convoy: the faults of every other thread wait
 //! behind it (2026-11-05, a cold `blaze check` on 64 cores spent 99.7% of its CPU in the fault
 //! handler, each `madvise` and `mmap` taking 4 to 5 s).
 //!
-//! Relaxed atomics, a pair of clock reads per call: nothing next to a system call that changes
-//! the address space.
+//! Relaxed atomics, and with a clock a pair of its reads per call: nothing next to a system call
+//! that changes the address space. Whoever takes memory reads no clock by that, so a function that
+//! does no io may take some.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
-// The meter's clock around each call: blaze-sys's one path for both systems,
-// `posix::io::clock_gettime(ClockId::Monotonic)` (Linux: the raw system call, macOS:
-// libSystem's through the cold table). Unix only: only Unix's calls are timed ([`timed`]).
+// Only Unix's calls are timed ([`timed`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use blaze_sys::posix::io::{ClockId, clock_gettime};
 
@@ -108,13 +108,22 @@ pub struct Calls {
     pub max_ns: u64,
 }
 
+static CLOCK: OnceLock<fn() -> u64> = OnceLock::new();
+
+/// Times every later call with `clock`, which gives nanoseconds and never goes back, such as
+/// [`monotonic_ns`]. Until then, [`Calls::ns`] and [`Calls::max_ns`] stay 0. The first clock stays:
+/// false if there was one.
+pub fn time_with(clock: fn() -> u64) -> bool {
+    CLOCK.set(clock).is_ok()
+}
+
 /// The monotonic clock now, in nanoseconds. Cost: one `clock_gettime` (on Linux the system
 /// call, a few hundred nanoseconds: nothing next to the `mmap`/`madvise` it brackets). A clock
 /// that refuses (a seccomp filter) is a stop naming it, as `std::time::Instant::now`'s was:
 /// a meter that read 0 would report a wrong time and say nothing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline]
-fn monotonic_ns() -> u64 {
+pub fn monotonic_ns() -> u64 {
     match clock_gettime(ClockId::Monotonic) {
         Ok(now) => {
             // CLOCK_MONOTONIC returns nonnegative seconds and normalized nanoseconds.
@@ -126,17 +135,19 @@ fn monotonic_ns() -> u64 {
     }
 }
 
-/// Runs `call`, a system call of `kind`, counting it and its time.
+/// Runs `call`, a system call of `kind`, counting it, and its time if there is a clock.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline]
 pub(crate) fn timed<R>(kind: Kind, call: impl FnOnce() -> R) -> R {
-    let start = monotonic_ns();
+    let start = CLOCK.get().map(|clock| (clock, clock()));
     let got = call();
-    let ns = monotonic_ns().saturating_sub(start);
+    let ns = start.map_or(0, |(clock, start)| clock().saturating_sub(start));
     let counter = kind.counter();
     counter.calls.fetch_add(1, Ordering::Relaxed);
-    counter.ns.fetch_add(ns, Ordering::Relaxed);
-    counter.max_ns.fetch_max(ns, Ordering::Relaxed);
+    if ns != 0 {
+        counter.ns.fetch_add(ns, Ordering::Relaxed);
+        counter.max_ns.fetch_max(ns, Ordering::Relaxed);
+    }
     // The thread's meter (D169): the same call, by the meter's kind, on the thread that made it.
     let metered = kind.metered();
     blaze_meter::call(metered);

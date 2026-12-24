@@ -21,7 +21,12 @@ const S = []const u8;
 pub const Key = [16]u8;
 /// `outside`: why it has to run every time. Tests of one `group` share memory that one of them can write to, so each may
 /// depend on what the others did: all of them pass together, or nobody knows. The key has those of the others.
-pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, group: ?u32 = null, streams: bool = false };
+/// `unread`: it was not walked, because it was not to run. Nothing here says anything about it, and the others are
+/// described as they are in a run without it.
+pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, group: ?u32 = null, streams: bool = false, unread: bool = false };
+
+/// Why a test that the build did not ask about has to run.
+const not_read = "nobody has looked at what it uses";
 
 pub const Span = @import("../code/constants.zig").Span;
 
@@ -697,9 +702,11 @@ fn together(a: A, work: A, tests: []Test, groups: []u32, through: []const S) !vo
 }
 
 /// By test of `root`, which is built with a harness. `begins`: some code runs before `main`, and what it does is in no test. `spans` and `threads` are those of `Pool.spans`.
-pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owners: []const Def, spans: []const Span, threads: []const Span, begins: bool) ![]const Test {
+/// `runs`: by test, whether it is to run, or null for all. A walk costs what the test reaches, so the others go without.
+pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owners: []const Def, spans: []const Span, threads: []const Span, begins: bool, runs: ?[]const bool) ![]const Test {
     var timer = @import("../../accel/platform.zig").Timer.start();
     std.debug.assert(root.tests.len == root.cases.len);
+    if (runs) |r| std.debug.assert(r.len == root.tests.len);
     var arena = std.heap.ArenaAllocator.init(@import("../../fast/general.zig").general);
     defer arena.deinit();
     const work = arena.allocator();
@@ -767,6 +774,11 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     for (out, root.tests, root.cases, 1..) |*to, d, case, round| {
         const f = by.get(d).?;
         to.* = .{ .path = try a.dupe(u8, case.path), .key = @splat(0), .outside = null };
+        if (runs) |r| if (!r[round - 1]) {
+            to.outside = not_read;
+            to.unread = true;
+            continue;
+        };
         if (f == std.math.maxInt(u32)) {
             to.outside = "the compiler has no code of it";
             continue;

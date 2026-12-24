@@ -492,6 +492,8 @@ test "rust.code integers of odd widths in memory, enums, calls and intrinsics" {
         "let x=Maybe::Some(n::<i72>(-5)); if size_of::<Maybe<i72>>()==16&&(match x{Maybe::Some(v)=>w(v)== -5,Maybe::None=>false}) {37} else {0}",
         "let t=Two(n(-7),n(9)); let b=Big(1,n(-7)); let [_,k,_]=[n::<u24>(1),n(2),n(3)]; let s=swap(n(-1),n(-2)); if w(t.0)== -7&&w(t.1)==9&&w(b.1)== -7&&w(k)==2&&w(s.0)== -2&&w(s.1)== -1 {37} else {0}",
         "let [c]=[(n::<u72>(1),n::<u72>(2))]; let x=n::<i24>(-1); if x as u8==255&&w(x as u40)==0xffffffffff&&w(x as u72)==(1i128<<72)-1&&w(0x1ffffffu32 as i24)== -1&&w(c.1)==2 {37} else {0}",
+        "fn same(a:&u5,b:&u5)->bool{w(*a)==w(*b)} let x=n::<u5>(9); if same(&x,&n(9))&& !same(&x,&n(10)) {37} else {0}",
+        "fn least<'a>(a:&'a i72,b:&'a i72)->&'a i72{if w(*a)<w(*b) {a} else {b}} let mut x=n::<i72>(-9); let y=n(4); let p=&raw mut x; *p=n(-3); let q=&mut x; *q=wrapping_add(*q,n(-2)); if w(*least(&y,&x))== -5 {37} else {0}",
         "let big=1e9f64; let low= -1e30f64; let x=n::<i24>(-3); let y=n::<i72>(-3); if w(big as i24)==8388607&&w(low as i72)== -(1i128<<71)&&w(low as u72)==0&&x as f64== -3.0&&y as f32== -3.0 {37} else {0}",
     }) |case| {
         dispatch.expectProgram("#![blaze::arbitrary_ints] " ++ dispatch.items, try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {

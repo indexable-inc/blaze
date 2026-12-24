@@ -332,6 +332,14 @@ pub const Table = struct {
         return root;
     }
 
+    /// The item of the scope that already has the name, also when it is the same one: `extern crate std;` twice.
+    pub fn taken(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?Def {
+        if (name == t.underscore or name == .empty) return null;
+        if (t.settled != null and !t.modules.get(scope).?.late) return null;
+        const at = t.candidate(t.slots.get(.{ .scope = scope, .name = name, .ns = ns }) orelse return null, none) orelse return null;
+        return if (t.candidates.items[at].binding) |b| b.def else null;
+    }
+
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };

@@ -68,7 +68,7 @@ pub const Environment = struct {
             // A guard relies on this pointer. When only what is behind it was captured, the closure has
             // no way to change it, and its own reference stands for it.
             const from = &x.assign.value.ref.place;
-            from.* = try w.pointer(from.*);
+            from.* = try w.guarded(from.*);
             const t = try g.placeType(s.ts, s.locals.items, s.projections.items, from.*);
             const borrowed = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } });
             s.locals.items[@backingInt(x.assign.place.local)].ty = borrowed;
@@ -124,7 +124,19 @@ fn Rewrite(comptime S: type) type {
                 }) break false;
             } else true;
         }
-        /// The pointer that a length is read from or a guard relies on. When the closure captured what is
+        /// The pointer that a guard relies on. When the closure captured only something behind it, through however
+        /// many pointers, it has no way to change this one, and its own reference stands for it.
+        fn guarded(w: *@This(), p: g.Place) !g.Place {
+            return w.place(p) catch |err| {
+                const local = w.stands.get(p.local) orelse return err;
+                if (err == error.GapCapturePath) for (w.env.record.captures, 0..) |cap, i| {
+                    if (cap.local != local or cap.mode != .by_ref or cap.path.len <= p.path.len) continue;
+                    if (cap.path[p.path.len] == .deref and w.along(cap.path[0..p.path.len], p)) return w.env.slot(w.s, i);
+                };
+                return err;
+            };
+        }
+        /// The pointer that a length is read from. When the closure captured what is
         /// behind it by reference, that reference points at the same value, and the pointer is not there.
         fn pointer(w: *@This(), p: g.Place) !g.Place {
             return w.place(p) catch |err| {

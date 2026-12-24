@@ -14,6 +14,8 @@ const Wanted = struct {
     /// `any`: an archive, or else a library of the system.
     kind: enum { any, static, dylib, framework } = .any,
     whole: bool = false,
+    /// `+verbatim`: the name is that of the file, as `libonig.so.5`.
+    verbatim: bool = false,
 
     fn parse(text: S) ?Wanted {
         var w: Wanted = .{ .name = text };
@@ -26,6 +28,8 @@ const Wanted = struct {
                 var each = std.mem.splitScalar(u8, all, ',');
                 while (each.next()) |m| if (std.mem.eql(u8, m, "+whole-archive")) {
                     w.whole = true;
+                } else if (std.mem.eql(u8, m, "+verbatim")) {
+                    w.verbatim = true;
                 };
             }
         }
@@ -35,15 +39,48 @@ const Wanted = struct {
 };
 
 pub const Missing = struct { crate: S, library: S, static: bool };
-pub const Found = struct { archives: []const Archive, libraries: *std.StringArrayHashMapUnmanaged(void), crates: []const *const names.Crate };
+pub const Found = struct {
+    archives: []const Archive,
+    libraries: *std.StringArrayHashMapUnmanaged(void),
+    crates: []const *const names.Crate,
+    /// Of an ELF image: the shared libraries by the name that a script or `#[link]` gives, in the order found.
+    needed: *std.ArrayList(Needed),
+    /// Every `rustc-link-search` of the scripts, where `#[link]` names are looked for too.
+    dirs: []const S,
+};
+pub const Needed = @import("../codegen/common.zig").Needed;
 
 /// Those of `root` and of all that it depends on, each before what it depends on. `missing` is set where a script
 /// asks for a library that is not there.
 pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missing: *?Missing) !Found {
-    var walk: Walk = .{ .a = a, .io = io, .target = target, .libraries = try a.create(std.StringArrayHashMapUnmanaged(void)) };
+    var walk: Walk = .{ .a = a, .io = io, .target = target, .libraries = try a.create(std.StringArrayHashMapUnmanaged(void)), .needed = try a.create(std.ArrayList(Needed)) };
     walk.libraries.* = .empty;
+    walk.needed.* = .empty;
     try walk.visit(root, missing);
-    return .{ .archives = walk.found.items, .libraries = walk.libraries, .crates = walk.seen.keys() };
+    return .{ .archives = walk.found.items, .libraries = walk.libraries, .crates = walk.seen.keys(), .needed = walk.needed, .dirs = walk.dirs.items };
+}
+
+/// The first import whose library is found nowhere. Where the program is for this Linux, a bare `#[link]` name is looked
+/// for as a script's is, and joins `found.needed`.
+pub fn unresolved(a: A, io: Io, module: *const @import("../ir/ssa/mod.zig").Module, found: Found, target: links.Target) !?Import {
+    each: for (module.extern_syms.items, 0..) |symbol, i| {
+        const import = try Import.parse(symbol);
+        if (import.found()) continue;
+        // An archive gave it.
+        for (module.definitions.items) |d| if (d.sym == i) continue :each;
+        const name = import.library.?;
+        for (found.needed.items) |n| if (std.mem.eql(u8, n.name, name)) continue :each;
+        if (sonames.here(target)) if (try sonames.find(a, io, name, false, found.dirs)) |soname| {
+            try found.needed.append(a, .{ .name = name, .soname = soname });
+            continue;
+        };
+        return import;
+    }
+    return null;
+}
+const sonames = @import("sonames.zig");
+test {
+    _ = sonames;
 }
 
 fn archiveNames(a: A, target: links.Target, name: S) ![]const S {
@@ -62,9 +99,12 @@ const Walk = struct {
     found: std.ArrayList(Archive) = .empty,
     target: links.Target,
     libraries: *std.StringArrayHashMapUnmanaged(void),
+    needed: *std.ArrayList(Needed),
+    dirs: std.ArrayList(S) = .empty,
 
     fn visit(w: *Walk, c: *const names.Crate, missing: *?Missing) !void {
         if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
+        for (c.unkeyed.link_dirs) |dir| try w.dirs.append(w.a, place(dir) orelse continue);
         each: for (c.unkeyed.links) |text| {
             const wanted = Wanted.parse(text) orelse continue;
             const files = try archiveNames(w.a, w.target, wanted.name);
@@ -87,6 +127,11 @@ const Walk = struct {
                     try w.libraries.put(w.a, path, {});
                     continue;
                 }
+                // The loader of Linux opens a library by the name that its file gives itself.
+                if (sonames.here(w.target)) if (try sonames.find(w.a, w.io, wanted.name, wanted.verbatim, w.dirs.items)) |soname| {
+                    try w.needed.append(w.a, .{ .name = wanted.name, .soname = soname });
+                    continue;
+                };
             }
             if (missing.* == null) missing.* = .{ .crate = c.options.name, .library = wanted.name, .static = wanted.kind == .static };
         }
