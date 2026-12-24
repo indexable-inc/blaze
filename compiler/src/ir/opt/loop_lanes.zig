@@ -8,8 +8,8 @@
 //! Why the program does the same:
 //! - A turn goes on when every question that leaves the loop says so. A question about counters says it for so many
 //!   turns from the first, and `Draft.limit` computes a number that is never too large. A question about a sum that must
-//!   stay a word is asked of the sum before the group, see `small`: if that is far enough below the end, then no order
-//!   of adding what the turns bring can reach it, so none of them would have left. A panic comes from the old loop, in
+//!   stay in its bits is asked of the sum before the group, see `smallEnd`: if that is far enough below the end, then no
+//!   order of adding what the turns bring can reach it, so none of them would have left, see `Draft.sound`. A panic comes from the old loop, in
 //!   the turn that it belongs to, after everything that was written before.
 //! - So every turn of a group happens, and what it reads may be read. Nothing is read ahead.
 //! - A group reads all, then writes all, each write in the order of the turns. That is the same as turn by turn if no
@@ -20,6 +20,7 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const loop_form = @import("loop_form.zig");
 const cost = @import("cost.zig");
+const bit_count = @import("bit_count.zig");
 const Form = loop_form.Form;
 const Reader = loop_form.Reader;
 const Access = loop_form.Access;
@@ -33,11 +34,15 @@ const NONE = ssa.NONE;
 const runs = @import("../passes.zig").runs;
 const full = std.math.maxInt(u64);
 const sign = @as(u64, 1) << 63;
-/// Below it a sum and all that a group adds stay a word, with or without a sign.
-const small_end = @as(u64, 1) << 62;
+/// Below it a sum and all that a group adds stay in so many bits, with or without a sign.
+fn smallEnd(width: u32) u64 {
+    return @as(u64, 1) << @intCast(width - 2);
+}
+/// More sums of vectors than this at once do not make a loop faster.
+const most_at_once = 4;
 
 /// A fault for the tests to find.
-pub const Plant = enum { nothing, limit, apart, sum, small, width, order };
+pub const Plant = enum { nothing, limit, apart, sum, small, width, order, masked, vectors };
 pub var planted: Plant = .nothing;
 
 fn plant(comptime which: Plant) bool {
@@ -139,6 +144,10 @@ const Growth = struct {
     terms: []const loop_form.Part,
     /// No turn adds more.
     most: u128,
+    /// A question about the sum looks at so many of its lowest bits. Zero without a question.
+    asked: u32 = 0,
+    /// So many vectors of two words hold what the groups have added. Zero where each group adds to the sum itself.
+    vectors: u32 = 0,
 };
 
 /// The new blocks, before they are a part of the function. An id from `base` on is an instruction of the draft.
@@ -156,7 +165,7 @@ pub const Draft = struct {
     now: u32 = 0,
     phis: std.ArrayList(struct { id: Id, from: std.ArrayList(ssa.PhiIncoming) }) = .empty,
 
-    growths: []const Growth = &.{},
+    growths: []Growth = &.{},
     /// Of each phi of the head, what it is before the first turn, in the order of the block.
     starts: std.ArrayList(struct { phi: Id, value: Id }) = .empty,
     /// Its instructions are the same in each group. A loop of a few turns never gets there.
@@ -222,7 +231,7 @@ pub const Draft = struct {
         d.growths = growths.items;
         for (form.exits) |e| {
             if (e.asks.onlyCount()) continue;
-            if (e.asks.data or !e.asks.overflow or e.asks.carried or !d.sound(e)) return keep(.exit);
+            if (e.asks.data or !d.sound(e)) return keep(.exit);
         }
         // The narrowest thing that is read, written or added.
         var least: u32 = 64;
@@ -244,10 +253,17 @@ pub const Draft = struct {
         var wide: u32 = least;
         for (form.accesses) |*x| wide = @max(wide, 8 * @as(u32, x.width));
         for (d.growths) |g| for (g.terms) |t| {
-            wide = @max(wide, d.bits(t.value));
+            wide = @max(wide, if (d.ones(t.value)) |c| c.width else d.bits(t.value));
         };
         const parts: u32 = if (wide == least) 4 else if (wide == 2 * least) 2 else 1;
         d.most = d.lanes() * parts;
+        for (d.growths) |*g| {
+            const small = smallEnd(if (g.asked == 0) 64 else g.asked);
+            if (g.asked != 0 and g.most *| d.most >= small) return keep(.exit);
+            // A sum that nobody asks about is added up behind the groups.
+            if (g.asked != 0 or g.terms.len != 1 or d.ones(g.terms[0].value) != null or d.bits(g.terms[0].value) != 64) continue;
+            g.vectors = @min(most_at_once, d.most / 2);
+        }
     }
 
     /// The one block that goes back to the head.
@@ -285,46 +301,108 @@ pub const Draft = struct {
         return g;
     }
 
-    /// Whether the question says no as long as the sums before the turn are below `small_end` and grow as `most` says.
-    fn sound(d: *const Draft, e: loop_form.Exit) bool {
-        const f = d.f;
-        const x = f.insts.get(e.cond);
-        const of: Id, const truth: bool = if (d.r.store.overflow(x)) |t| .{ if (t.of.op == .add) t.of.result else return false, t.truth } else no: {
-            const all, const part, const truth = switch (x.op) {
-                .cmp_ult => .{ x.lhs, x.rhs, true },
-                .cmp_ule => .{ x.rhs, x.lhs, false },
-                else => return false,
-            };
-            const add = f.insts.get(all);
-            if (add.op != .add or add.lhs != part and add.rhs != part) return false;
-            break :no .{ all, truth };
+    /// Whether the answer is that the loop goes on, as long as each sum is below its `smallEnd` when a group begins and
+    /// grows as `most` says.
+    fn sound(d: *Draft, e: loop_form.Exit) bool {
+        const x = d.f.insts.get(e.cond);
+        if (d.r.store.overflow(x)) |t| {
+            if (t.of.op != .add or t.truth == e.stays) return false;
+            const left = d.exact(t.of.a, 4) orelse return false;
+            const right = d.exact(t.of.b, 4) orelse return false;
+            return d.largest(left).? + d.largest(right).? < sign;
+        }
+        if (!x.op.isCompare()) return false;
+        const l = d.exact(x.lhs, 4) orelse return false;
+        const r = d.exact(x.rhs, 4) orelse return false;
+        if ((x.op == .cmp_lt or x.op == .cmp_le) and @max(d.largest(l).?, d.largest(r).?) >= sign) return false;
+        // Both are what they say, so their difference tells which one is less.
+        const apart_ = l.plus(r, full) orelse return false;
+        var low: i256 = @as(i64, @bitCast(apart_.at));
+        var high = low;
+        for (apart_.list()) |p| {
+            const all = @as(i256, @as(i64, @bitCast(p.times))) * d.highest(p.value);
+            if (all < 0) low += all else high += all;
+        }
+        const truth = switch (x.op) {
+            .cmp_ult, .cmp_lt => if (high < 0) true else if (low >= 0) false else return false,
+            .cmp_ule, .cmp_le => if (high <= 0) true else if (low > 0) false else return false,
+            .cmp_eq => if (low > 0 or high < 0) false else return false,
+            .cmp_ne => if (low > 0 or high < 0) true else return false,
+            else => return false,
         };
-        if (truth == e.stays) return false;
-        const add = f.insts.get(of);
-        const left = d.far(add.lhs) orelse return false;
-        const right = d.far(add.rhs) orelse return false;
-        return left + right < sign;
+        return truth == e.stays;
     }
 
-    /// The largest number that a value can be in a group, where no sum reaches `small_end` before the group.
-    fn far(d: *const Draft, v: Id) ?u128 {
-        const s = d.form.sums.get(v) orelse Sum.of(v);
-        for (s.list()) |p| for (d.growths) |g| if (p.value == g.phi) {
-            // What a turn brings is a part of what it brings in all, and no part takes something away.
-            if (p.times != 1 or g.most *| d.most >= small_end) return null;
-            var all: u128 = s.at;
-            for (s.list()) |q| if (q.value != p.value) {
-                all +|= @as(u128, q.times) *| d.r.store.settled[q.value].umax;
+    /// The word as a sum of numbers that are not negative, and that no addition has made too large for it. A sum over the
+    /// turns stands for its lowest `asked` bits. Null where that is not known.
+    fn exact(d: *Draft, v: Id, left: u8) ?Sum {
+        const s = d.sumOf(v);
+        if (left == 0 or !s.turn.none()) return null;
+        const x = d.f.insts.get(v);
+        if (x.op == .bit_and and d.form.has(d.r.store.home[v]) and s.len == 1 and s.list()[0].value == v) masked: {
+            const mask = d.r.store.settled[x.rhs].single() orelse break :masked;
+            if (mask == 0 or mask & (mask +% 1) != 0) break :masked;
+            const inner = d.expanded(d.sumOf(x.lhs), @as(u32, 64) - @clz(mask), left) orelse break :masked;
+            // The mask takes nothing away but what stood above all along.
+            return if ((d.largest(inner) orelse return null) <= mask) inner else null;
+        }
+        const all = d.expanded(s, 64, left) orelse return null;
+        return if (d.largest(all) == null) null else all;
+    }
+
+    fn expanded(d: *Draft, s: Sum, width: u32, left: u8) ?Sum {
+        if (!s.turn.none()) return null;
+        var all: Sum = .constant(s.at);
+        next: for (s.list()) |p| {
+            for (d.growths) |*g| if (g.phi == p.value) {
+                // One question for all that ask.
+                if (g.asked != 0 and g.asked != width) return null;
+                g.asked = width;
+                all = all.plus(.of(p.value), p.times) orelse return null;
+                continue :next;
             };
-            if (!s.turn.none() or all > g.most) return null;
-            return small_end + g.most * d.most;
-        };
-        return if (v < d.r.store.settled.len) d.r.store.settled[v].umax else null;
+            const own = d.f.insts.items(.op)[p.value] == .bit_and and d.form.has(d.r.store.home[p.value]);
+            const part = if (own) d.exact(p.value, left - 1) orelse Sum.of(p.value) else Sum.of(p.value);
+            all = all.plus(part, p.times) orelse return null;
+        }
+        return all;
+    }
+
+    /// No turn of a group makes the value larger.
+    fn highest(d: *const Draft, v: Id) u128 {
+        for (d.growths) |g| if (g.phi == v) return smallEnd(if (g.asked == 0) 64 else g.asked) + (g.most *| d.widest());
+        return d.r.store.settled[v].umax;
+    }
+
+    /// The largest number that the sum can be. Null if no word may hold it.
+    fn largest(d: *const Draft, s: Sum) ?u128 {
+        var all: u128 = s.at;
+        for (s.list()) |p| all +|= @as(u128, p.times) *| d.highest(p.value);
+        return if (all <= full) all else null;
+    }
+
+    /// No group has more turns.
+    fn widest(d: *const Draft) u32 {
+        var least: u32 = 64;
+        for (d.form.accesses) |*x| least = @min(least, 8 * @as(u32, x.width));
+        return 4 * 128 / least;
     }
 
     fn checked(d: *const Draft) bool {
-        for (d.form.exits) |e| if (!e.asks.onlyCount()) return true;
+        for (d.growths) |g| if (g.asked != 0) return true;
         return false;
+    }
+
+    /// Counts the ones of a word in lanes of `width`, or those of its lower half.
+    const Ones = struct { word: Id, width: u32, half: bool };
+
+    fn ones(d: *const Draft, v: Id) ?Ones {
+        if (d.f.insts.items(.op)[v] != .lsr) return null;
+        const c = bit_count.init(d.f).count(v) orelse return null;
+        if (c.kind != .ones) return null;
+        // Above the bits that a word can have there is nothing to count.
+        const own = d.bits(c.src);
+        return .{ .word = c.src, .width = if (c.wide) own else @max(d.least, @min(own, 32)), .half = !c.wide and own == 64 };
     }
 
     // Writing
@@ -569,8 +647,24 @@ pub const Draft = struct {
     const State = struct {
         /// How many turns are done.
         turn: Id,
-        sums: []Id,
+        /// Of each growth the sum so far, or what its vectors hold.
+        sums: []const []const Id,
     };
+
+    fn sumType(g: Growth) ssa.IrType {
+        return if (g.vectors == 0) .u64 else .u64x2;
+    }
+
+    fn meeting(d: *Draft) Error!State {
+        const turn = try d.phi(.u64);
+        const sums = try d.a.alloc([]const Id, d.growths.len);
+        for (d.growths, sums) |g, *s| {
+            const all = try d.a.alloc(Id, @max(1, g.vectors));
+            for (all) |*v| v.* = try d.phi(sumType(g));
+            s.* = all;
+        }
+        return .{ .turn = turn, .sums = sums };
+    }
 
     fn groups(d: *Draft, turns: Id) Error!void {
         const two = d.most != d.lanes();
@@ -578,8 +672,13 @@ pub const Draft = struct {
         // From where the old loop goes on, each with what it goes on from.
         var ends: std.ArrayList(struct { from: Block, state: State }) = .empty;
         const enter = d.now;
-        var state: State = .{ .turn = try d.word(0), .sums = try d.a.alloc(Id, d.growths.len) };
-        for (d.growths, state.sums) |g, *s| s.* = d.start(g.phi);
+        const before = try d.a.alloc([]const Id, d.growths.len);
+        for (d.growths, before) |g, *s| {
+            const all = try d.a.alloc(Id, @max(1, g.vectors));
+            @memset(all, if (g.vectors == 0) d.start(g.phi) else try d.every(0, 64));
+            s.* = all;
+        }
+        var state: State = .{ .turn = try d.word(0), .sums = before };
         const large = if (two) try d.binary(.bit_and, turns, try d.word(~@as(u64, d.most - 1))) else NONE;
         const small = try d.binary(.bit_and, turns, try d.word(~@as(u64, d.lanes() - 1)));
         const some = try d.binary(.cmp_ne, if (two) large else small, state.turn);
@@ -600,16 +699,16 @@ pub const Draft = struct {
                 try d.branch(go, d.number(top), NONE);
             } else try d.branch(go, d.number(top), d.number(after));
             d.now = top;
-            const here: State = .{ .turn = try d.phi(.u64), .sums = try d.a.alloc(Id, d.growths.len) };
-            for (here.sums) |*s| s.* = try d.phi(.u64);
+            const here = try d.meeting();
             try d.joins(here, d.number(from), state);
             if (checks) {
                 try ends.append(d.a, .{ .from = d.number(top), .state = here });
                 var any: Id = NONE;
-                for (here.sums) |s| {
-                    const large_ = try d.binary(.cmp_ule, try d.word(if (plant(.small)) full else small_end), s);
+                for (d.growths, here.sums) |g, s| if (g.asked != 0) {
+                    const low = if (g.asked == 64 or plant(.masked)) s[0] else try d.binary(.bit_and, s[0], try d.word(@as(u64, full) >> @intCast(64 - g.asked)));
+                    const large_ = try d.binary(.cmp_ule, try d.word(if (plant(.small)) full else smallEnd(g.asked)), low);
                     any = if (any == NONE) large_ else try d.binary(.bit_or, any, large_);
-                }
+                };
                 try d.branch(any, NONE, d.number(work));
                 d.now = work;
             }
@@ -624,8 +723,7 @@ pub const Draft = struct {
             try d.branch(more, d.number(top), d.number(after));
             // Without a group of the larger kind nothing has happened yet.
             d.now = after;
-            const joined: State = .{ .turn = try d.phi(.u64), .sums = try d.a.alloc(Id, d.growths.len) };
-            for (joined.sums) |*s| s.* = try d.phi(.u64);
+            const joined = try d.meeting();
             try d.joins(joined, d.number(from), state);
             try d.joins(joined, d.number(work), next);
             state = joined;
@@ -638,13 +736,16 @@ pub const Draft = struct {
             if (i.x.aux == NONE) i.x.aux = d.number(back);
         };
         d.now = back;
-        const done: State = .{ .turn = try d.phi(.u64), .sums = try d.a.alloc(Id, d.growths.len) };
-        for (done.sums) |*s| s.* = try d.phi(.u64);
+        const done = try d.meeting();
         for (ends.items) |e| try d.joins(done, e.from, e.state);
         const values = try d.a.alloc(Id, d.starts.items.len);
         for (d.starts.items, values) |*s, *value| {
             value.* = for (d.growths, done.sums) |g, sum| {
-                if (g.phi == s.phi) break sum;
+                if (g.phi != s.phi) continue;
+                if (g.vectors == 0) break sum[0];
+                const added = try d.binary(.mul, try d.whole(sum, 64), try d.word(g.terms[0].times));
+                const fixed = try d.binary(.mul, done.turn, try d.sumAt(g.fixed));
+                break try d.binary(.add, s.value, try d.binary(.add, fixed, added));
             } else for (d.form.counters) |c| {
                 if (c.phi != s.phi) continue;
                 if (c.step.by != null) return keep(.counter);
@@ -693,7 +794,29 @@ pub const Draft = struct {
 
     fn joins(d: *Draft, to: State, from: Block, state: State) Error!void {
         try d.give(to.turn, from, state.turn);
-        for (to.sums, state.sums) |s, v| try d.give(s, from, v);
+        for (to.sums, state.sums) |s, all| for (s, all) |id, v| try d.give(id, from, v);
+    }
+
+    /// The sum of all lanes of all registers, each lane of so many bits. The registers must not hold more than a lane can
+    /// when they are added up.
+    fn whole(d: *Draft, regs: []const Id, width: u32) Error!Id {
+        var all_ = try d.a.dupe(Id, regs);
+        const op: V = switch (width) {
+            8 => .vadd_u8x16,
+            32 => .vadd_u32x4,
+            else => .vadd_u64x2,
+        };
+        while (all_.len > 1) {
+            const half = all_.len / 2;
+            for (0..half) |k| all_[k] = try d.v128(op, all_[2 * k], all_[2 * k + 1]);
+            if (all_.len % 2 == 1) all_[half] = all_[all_.len - 1];
+            all_ = all_[0 .. half + all_.len % 2];
+        }
+        return d.v128(switch (width) {
+            8 => .vsum_u8x16,
+            32 => .vsum_u32x4,
+            else => .vsum_u64x2,
+        }, all_[0], all_[0]);
     }
 
     /// `n` turns, from the one with the number `at.turn` on.
@@ -707,7 +830,7 @@ pub const Draft = struct {
             if (!d.word_(value) and !(d.f.insts.items(.ty)[value].byteWidth() == x.width)) return keep(.type);
             v.* = try g.low(value, 8 * @as(u32, x.width));
         };
-        const next = try d.a.alloc(Id, d.growths.len);
+        const next = try d.a.alloc([]const Id, d.growths.len);
         for (d.growths, at.sums, next) |grown, sum, *s| s.* = try g.add(grown, sum);
         for (form.accesses, values) |*x, regs| if (x.write) {
             const address = try g.address(x);
@@ -888,6 +1011,7 @@ const Group = struct {
         // Where fewer bits hold it, the rest is zero.
         const own = d.bits(v);
         if (own < width) return g.wider(try g.low(v, own), own, width);
+        if (d.ones(v)) |c| return if (c.width < width) g.wider(try g.counts(c), c.width, width) else g.narrower(try g.counts(c), c.width, width);
         switch (x.op) {
             .copy, .reinterpret => return g.low(x.lhs, width),
             .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => {
@@ -1098,31 +1222,71 @@ const Group = struct {
         return g.pairwise(lane(width, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vgt_i32x4 }), try g.pairwise(.vxor128, x, half), try g.pairwise(.vxor128, y, half));
     }
 
-    /// The sum behind the group.
-    fn add(g: *Group, grown: Growth, before: Id) Error!Id {
+    /// The sum behind the group, or its vectors.
+    fn add(g: *Group, grown: Growth, before: []const Id) Error![]const Id {
         const d = g.d;
+        if (grown.vectors != 0) {
+            const next = try d.a.dupe(Id, before);
+            for (try g.low(grown.terms[0].value, 64), 0..) |r, i| {
+                if (plant(.vectors) and i == 1) continue;
+                const into = &next[i % next.len];
+                into.* = try d.v128(.vadd_u64x2, into.*, r);
+            }
+            return next;
+        }
         const now = d.now;
         d.now = d.ready;
         const fixed = try d.binary(.mul, try d.sumAt(grown.fixed), try d.word(g.n));
         d.now = now;
-        var sum = try d.binary(.add, before, fixed);
+        var sum = try d.binary(.add, before[0], fixed);
         for (grown.terms, 0..) |t, k| {
             if (plant(.sum) and k == 0) continue;
-            const width = d.bits(t.value);
-            var regs = try g.low(t.value, width);
-            var all_: Id = NONE;
-            // Neighbours of two bytes make words of four, which the machine adds to one.
-            if (width == 16) regs = try g.wider(regs, 16, 32);
-            for (regs) |r| {
-                const part = try d.v128(switch (width) {
-                    8 => .vsum_u8x16,
-                    16, 32 => .vsum_u32x4,
-                    else => .vsum_u64x2,
-                }, r, r);
-                all_ = if (all_ == NONE) part else try d.binary(.add, all_, part);
-            }
-            sum = try d.binary(.add, sum, try d.binary(.mul, all_, try d.word(t.times)));
+            const part = if (d.ones(t.value)) |c|
+                try g.together(try g.bytes(c), 8, 8)
+            else
+                try g.together(try g.low(t.value, d.bits(t.value)), d.bits(t.value), d.r.store.settled[t.value].umax);
+            sum = try d.binary(.add, sum, try d.binary(.mul, part, try d.word(t.times)));
+        }
+        return d.a.dupe(Id, &.{sum});
+    }
+
+    /// The sum of all lanes, none of which is more than `most`.
+    fn together(g: *Group, regs: []const Id, width: u32, most: u64) Error!Id {
+        // Neighbours of two bytes make words of four, which the machine adds to one.
+        if (width == 16) return g.together(try g.wider(regs, 16, 32), 32, most);
+        // Two words make one, as all that is asked is right without what is above it.
+        const room = if (width == 64) regs.len else @min(regs.len, (@as(u64, full) >> @intCast(64 - width)) / @max(most, 1));
+        if (room >= regs.len) return g.d.whole(regs, width);
+        var sum: Id = NONE;
+        var i: usize = 0;
+        while (i < regs.len) : (i += @max(1, room)) {
+            const part = try g.d.whole(regs[i..@min(regs.len, i + @max(1, room))], width);
+            sum = if (sum == NONE) part else try g.d.binary(.add, sum, part);
         }
         return sum;
+    }
+
+    fn alone(g: *Group, op: V, x: []const Id) Error![]const Id {
+        const regs = try g.d.a.alloc(Id, x.len);
+        for (regs, x) |*r, p| r.* = try g.d.v128(op, p, p);
+        return regs;
+    }
+
+    /// In each byte how many of its bits are one.
+    fn bytes(g: *Group, c: Draft.Ones) Error![]const Id {
+        const all_ = try g.low(c.word, c.width);
+        const word = if (c.half and c.width == 64) try g.pairwise(.vand128, all_, try g.all(64, try g.d.every(0xffff_ffff, 64))) else all_;
+        return g.alone(.vcnt128, word);
+    }
+
+    /// In each lane how many bits of the word are one.
+    fn counts(g: *Group, c: Draft.Ones) Error![]const Id {
+        const d = g.d;
+        const width = c.width;
+        var regs = try g.bytes(c);
+        // The bytes of a lane add up in its lowest one, which has room for all.
+        var by: u32 = 8;
+        while (by < width) : (by *= 2) regs = try g.pairwise(.vadd_u8x16, regs, try g.shifted(.vshri, regs, width, by));
+        return g.pairwise(.vand128, regs, try g.all(width, try d.every(0x7f, width)));
     }
 };

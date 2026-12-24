@@ -475,7 +475,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         var before = try jit.JitArena.load(a, &baseline);
         defer before.deinit();
         f.insts.items(.op)[bound] = .cmp_ult;
-        _ = try opt.optimizeModule(a, &mod);
+        _ = try opt.optimizeModuleWithOptions(a, &mod, .{ .vectors = true });
         try ssa.validateModule(a, &mod);
         var optimized = try aarch64.compileModule(a, &mod, .native, .native());
         defer optimized.deinit(a);
