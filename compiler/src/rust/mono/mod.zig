@@ -51,6 +51,9 @@ const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 pub const Archive = @import("natives.zig").Archive;
+/// How many constants, or types with constants in them, may wait for each other: rustc has no limit of its own here.
+/// One takes the stack of eight steps of another stage at most.
+const constants_deep = @import("../nesting.zig").limit / 8;
 pub const unlinked = @import("linked.zig").unlinked;
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
@@ -276,7 +279,7 @@ const Constants = struct {
             const a = q.ts.get(t).alias;
             if (a.kind == .projection and @import("../types/query.zig").describes(q.q, a.def)) return t;
         }
-        if (self.depth >= 128) return error.ConstantDepth;
+        if (self.depth >= constants_deep) return error.ConstantDepth;
         self.depth += 1;
         defer self.depth -= 1;
         const value = try fold.mapChildren(q.ts, t, self);
@@ -830,7 +833,7 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
-        if (self.evaluating.count() >= 64) return error.ConstantDepth;
+        if (self.evaluating.count() >= constants_deep) return error.ConstantDepth;
         if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
         defer _ = self.evaluating.remove(key);
         const parent = self.q.parent(key.def);
@@ -926,7 +929,7 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
-        if (depth >= 128) return error.ConstantDepth;
+        if (depth >= constants_deep) return error.ConstantDepth;
         const source = self.q.fact(d, .shell);
         if (source.metadata.items[d.index].link_section) |s| {
             if (thread) return error.GapLinkSection;
