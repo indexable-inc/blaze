@@ -331,6 +331,8 @@ pub fn For(comptime Isa: type) type {
         last: u32 = 0,
         begin: u32 = 0,
         const_begin: u32 = 0,
+        /// Registers written since this operation began.
+        overwritten: u64 = 0,
         ids: [27]u32 = undefined,
         n: u5 = 0,
         /// Constants equal to an earlier operand, whose bit they share. Each has a home of its own.
@@ -494,6 +496,7 @@ pub fn For(comptime Isa: type) type {
             if (r >= FLAGS) return;
             c.s.regs[r] = cell;
             c.s.written |= @as(u64, 1) << @intCast(r);
+            c.overwritten |= @as(u64, 1) << @intCast(r);
         }
 
         // ---- values ----
@@ -577,6 +580,8 @@ pub fn For(comptime Isa: type) type {
         /// it is equal, and the value as a guess that the need has proved.
         fn settled(c: *Self, r: u8) Error!Cell {
             const cell = try c.raw(r);
+            // What this operation wrote there is not what came back before it.
+            if (r >= FLAGS or c.overwritten >> @intCast(r) & 1 != 0) return cell;
             switch (cell.tag) {
                 .in => if (cell.val == r) return cell,
                 .constant => if (cell.val >= c.const_begin) return cell,
@@ -1433,6 +1438,7 @@ pub fn For(comptime Isa: type) type {
             c.const_begin = @intCast(c.consts.items.len);
             c.n = 0;
             c.n_twins = 0;
+            c.overwritten = 0;
             c.const_leaves = 0;
             c.must = 0;
             c.seen = 0;
