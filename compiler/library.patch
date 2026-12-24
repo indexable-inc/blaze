@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..593ef99c3df9b686828e910f62abe3032c17e7de
+index 0000000000000000000000000000000000000000..e365e8266b4cf05bd49381453d3c6406167cb7ec
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+81609f5bd08902505aad9443a61d0229530ac4785b19327d4dbc1ddd6b49354a
++10dc3267027337c2b219b6969b05b640a7c5da832b60ddaf5b5f431be5d957dd
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -2777,7 +2777,7 @@ index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a6
 +    u120 u128 15; i120 i128 15;
 +}
 diff --git a/core/src/num/mod.rs b/core/src/num/mod.rs
-index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d2d6afddd0b80c199e6457a7e43299dcc9e11e17 100644
+index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4eb5139063 100644
 --- a/core/src/num/mod.rs
 +++ b/core/src/num/mod.rs
 @@ -57,6 +57,10 @@ mod wrapping;
@@ -2791,6 +2791,59 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d2d6afddd0b80c199e6457a7e43299dc
  #[unstable(feature = "f16b", issue = "160630")]
  pub use bfloat::f16b;
  #[unstable(feature = "complex_numbers", issue = "154023")]
+@@ -1604,6 +1608,21 @@ const fn from_ascii_bytes_radix_panic(radix: u32) -> ! {
+     )
+ }
+ 
++/// Four or eight little-endian ASCII digits, with the '0' bits toggled.
++/// Return each group of four as a number in its own 32-bit lane.
++#[inline(always)]
++const fn decimal_quads(digits: u64) -> Option<u64> {
++    // Each byte must have a zero high nibble both before and after adding
++    // six. Any byte that could carry into its neighbour is already invalid.
++    if (digits | digits.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0 != 0 {
++        return None;
++    }
++    // Adjacent digits a,b give 10*a + b in the high byte of each pair.
++    // Each pair fits in a byte and each group of four fits in a halfword.
++    let pairs = (digits.wrapping_mul((10 << 8) + 1) >> 8) & 0x00ff_00ff_00ff_00ff;
++    Some((pairs.wrapping_mul((100 << 16) + 1) >> 16) & 0x0000_ffff_0000_ffff)
++}
++
+ macro_rules! from_str_int_impl {
+     ($signedness:ident $($int_ty:ty)+) => {$(
+         #[stable(feature = "rust1", since = "1.0.0")]
+@@ -1823,7 +1842,29 @@ macro_rules! from_str_int_impl {
+                     };
+                 }
+ 
+-                if can_not_overflow::<$int_ty>(radix, is_signed_ty, digits) {
++                // With at most floor(log10(MAX)) decimal digits, no prefix
++                // can overflow. Keep longer inputs on the checked path so
++                // an overflow still wins over a later invalid digit.
++                let decimal_fits = !is_signed_ty && radix == 10
++                    && digits.len() <= const { <$int_ty>::MAX.ilog10() as usize };
++                if decimal_fits {
++                    while let Some((chunk, rest)) = digits.split_first_chunk::<8>() {
++                        let bytes = u64::from_le_bytes(*chunk) ^ 0x3030_3030_3030_3030;
++                        let quads = unwrap_or_PIE!(decimal_quads(bytes), InvalidDigit);
++                        let n = (quads as u32) * 10_000 + (quads >> 32) as u32;
++                        result = <$int_ty>::wrapping_mul(result, 100_000_000u32 as $int_ty)
++                            .wrapping_add(n as $int_ty);
++                        digits = rest;
++                    }
++                    if let Some((chunk, rest)) = digits.split_first_chunk::<4>() {
++                        let bytes = u32::from_le_bytes(*chunk) ^ 0x3030_3030;
++                        let n = unwrap_or_PIE!(decimal_quads(bytes as u64), InvalidDigit);
++                        result = <$int_ty>::wrapping_mul(result, 10_000u32 as $int_ty)
++                            .wrapping_add(n as $int_ty);
++                        digits = rest;
++                    }
++                }
++                if decimal_fits || can_not_overflow::<$int_ty>(radix, is_signed_ty, digits) {
+                     // If the len of the str is short compared to the range of the type
+                     // we are parsing into, then we can be certain that an overflow will not occur.
+                     // This bound is when `radix.pow(digits.len()) - 1 <= T::MAX` but the condition
 diff --git a/core/src/ops/mod.rs b/core/src/ops/mod.rs
 index 9b5915a901aaabc8874079e6f905e27f54ea9c53..ee9422b1e2082398dd5f6a8d2252182410f43a69 100644
 --- a/core/src/ops/mod.rs
@@ -3863,6 +3916,44 @@ index 052b16db52147aca532fd54389bcda8f182789b3..fe62aae6d5f912ccb5c3e96855a5c9f3
  #[test]
  fn test_format_int_limits() {
      assert_eq!(format!("{}", i8::MIN), "-128");
+diff --git a/coretests/tests/num/mod.rs b/coretests/tests/num/mod.rs
+index 46e5ee0213b04cae7052d39d583ac1bff0e5fcc9..fd3d471a6d618fbcb76e9d5f1c4cd291badbbbf2 100644
+--- a/coretests/tests/num/mod.rs
++++ b/coretests/tests/num/mod.rs
+@@ -126,6 +126,33 @@ fn from_ascii_bytes_radix_panic() {
+     let _parsed = u64::from_str_radix("12345ABCD", radix);
+ }
+ 
++#[test]
++fn unsigned_decimal_groups() {
++    use IntErrorKind::{Empty, InvalidDigit, PosOverflow};
++    test_parse::<u64>("", Err(Empty));
++    test_parse::<u64>("+", Err(InvalidDigit));
++    test_parse::<u64>("-00000000", Err(InvalidDigit));
++    test_parse::<u16>("+0001", Ok(1));
++    test_parse::<u32>("987654321", Ok(987654321));
++    test_parse::<u64>("+0123456789012345678", Ok(123456789012345678));
++    test_parse::<u64>("9999999999999999999", Ok(9999999999999999999));
++    test_parse::<u64>("18446744073709551615", Ok(u64::MAX));
++    test_parse::<u64>("18446744073709551616", Err(PosOverflow));
++    test_parse::<u64>("1844674407370955161x", Err(InvalidDigit));
++    test_parse::<u64>("18446744073709551616x", Err(PosOverflow));
++    test_parse::<u128>("12345678901234567890123456789012", Ok(12345678901234567890123456789012));
++
++    for len in 1..=19 {
++        for at in 0..len {
++            for bad in [b'/', b':', b'?', b'A', b' ', b'-', 0] {
++                let mut bytes = [b'9'; 19];
++                bytes[at] = bad;
++                test_parse::<u64>(core::str::from_utf8(&bytes[..len]).unwrap(), Err(InvalidDigit));
++            }
++        }
++    }
++}
++
+ #[test]
+ fn test_int_from_str_overflow() {
+     test_parse::<i8>("127", Ok(127));
 diff --git a/std/src/alloc.rs b/std/src/alloc.rs
 index 1878ea3e320441b1a8ae61010d57af616ad3ebb0..b02c7143271403ec7b2993a7927155058254711e 100644
 --- a/std/src/alloc.rs
