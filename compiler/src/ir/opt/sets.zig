@@ -80,8 +80,26 @@ pub fn candidate(f: *const F) bool {
 pub fn run(a: A, f: *F, scratch: A) !bool {
     var changed = false;
     for (0..f.blocks.items.len) |first| changed = try chain(a, f, @intCast(first), scratch) or changed;
-    if (changed) _ = try cfg.simplify(a, f, scratch, null);
-    return changed;
+    if (!changed) return false;
+    _ = try cfg.simplify(a, f, scratch, null);
+    try dropComparisons(f, scratch);
+    return true;
+}
+
+/// Nothing removes dead code after this, and the comparisons that a chain asked have no reader any more.
+fn dropComparisons(f: *F, scratch: A) !void {
+    const read = try scratch.alloc(bool, f.insts.len);
+    defer scratch.free(read);
+    @memset(read, false);
+    for (0..f.insts.len) |i| {
+        var inputs = f.operands(i);
+        while (inputs.next()) |input| if (input.value < read.len) {
+            read[input.value] = true;
+        };
+    }
+    for (f.insts.items(.op), read, 0..) |op, used, i| {
+        if (!used and (op == .cmp_eq or op == .cmp_ne)) f.insts.set(i, .{ .op = .nop, .ty = .void });
+    }
 }
 
 fn chain(a: A, f: *F, first: Block, scratch: A) !bool {
@@ -188,6 +206,7 @@ test "membership in a set of small constants is what the comparisons said, and a
         _ = try run(a, &f, a);
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(branches, std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+        if (branches == 2 and members.len > 2) for (f.insts.items(.op)) |op| try t.expect(op != .cmp_eq and op != .cmp_ne);
         const m: ssa.Module = .{};
         for (members) |near| for ([_]u64{ 0, 1, 2, 63, 64, 65, max }) |off| for ([_]u64{ near +% off, near -% off, off }) |value| {
             const want: u64 = if (std.mem.findScalar(u64, members, value) != null) 7 else 6;

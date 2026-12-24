@@ -473,7 +473,7 @@ pub fn isBool(facts: *const Facts, op: Op, b: Id, c: Id) bool {
     };
 }
 
-fn atMostOne(facts: *const Facts, id: Id) bool {
+pub fn atMostOne(facts: *const Facts, id: Id) bool {
     return facts.is_bool.get(id) or (facts.is_const.get(id) and facts.values[id] <= 1);
 }
 
