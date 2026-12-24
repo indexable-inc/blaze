@@ -8,6 +8,7 @@ pub fn Text(comptime Leaf: type, comptime Head: type) type {
 
         pub fn parse(comptime text: []const u8) Term {
             comptime {
+                @setEvalBranchQuota(10_000);
                 var at: usize = 0;
                 const term = parseAt(text, &at);
                 if (at != text.len) @compileError("trailing text: " ++ text);
