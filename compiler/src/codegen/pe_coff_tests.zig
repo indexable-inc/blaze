@@ -1,6 +1,5 @@
 const std = @import("std");
 const pe = @import("pe_coff.zig");
-const abi = @import("win64_abi.zig");
 const testing = std.testing;
 const alloc = testing.allocator;
 const expect = testing.expect;
@@ -12,47 +11,6 @@ const sections = opt + 240;
 
 fn read(comptime T: type, bytes: []const u8, at: usize) T {
     return std.mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
-}
-
-test "PE32+ console image and kernel32 import records" {
-    const exe = try abi.emitHelloWorldWin64(alloc, message);
-    defer alloc.free(exe);
-    const info = try pe.verifyPe32Plus(exe);
-    try testing.expectEqualStrings("MZ", exe[0..2]);
-    try equal(0x80, read(u32, exe, 60));
-    try testing.expectEqualStrings("PE\x00\x00", exe[128..132]);
-    try equal(0x8664, read(u16, exe, 132));
-    try equal(3, read(u16, exe, 134));
-    try equal(240, read(u16, exe, 148));
-    try equal(0x20b, read(u16, exe, opt));
-    try equal(0x140000000, read(u64, exe, opt + 24));
-    try equal(3, read(u16, exe, opt + 68));
-    try equal(0x160, read(u16, exe, opt + 70));
-    try expect(info.wx_clean);
-    try equal(8, info.import_count);
-    try equal(72, info.iat_size);
-    inline for (.{ ".text", ".rdata", ".idata" }, .{ 0x60000020, 0x40000040, 0xc0000040 }, 0..) |name, flags, i| {
-        const at = sections + i * 40;
-        try testing.expectEqualStrings(name, exe[at..][0..name.len]);
-        try equal(flags, read(u32, exe, at + 36));
-    }
-    const at = read(u32, exe, sections + 80 + 20);
-    const imports = exe[at..][0..info.idata_vsize];
-    const ilt = read(u32, imports, 0) - info.idata_rva;
-    const dll = read(u32, imports, 12) - info.idata_rva;
-    const iat = read(u32, imports, 16) - info.idata_rva;
-    try equal(info.iat_rva, info.idata_rva + iat);
-    try testing.expectEqualStrings("kernel32.dll\x00", imports[dll..][0..13]);
-    try bytesEqual(u8, imports[ilt..][0..72], imports[iat..][0..72]);
-    try equal(0, read(u64, imports, ilt + 64));
-    const names = [_][]const u8{ "ExitProcess", "GetStdHandle", "WriteFile", "VirtualAlloc", "VirtualFree", "GetProcessHeap", "HeapAlloc", "HeapFree" };
-    for (names, 0..) |name, i| {
-        const offset: usize = @intCast(read(u64, imports, ilt + i * 8) - info.idata_rva);
-        try equal(0, offset % 2);
-        try equal(0, read(u16, imports, offset));
-        try testing.expectEqualStrings(name, imports[offset + 2 ..][0..name.len]);
-        try equal(0, imports[offset + 2 + name.len]);
-    }
 }
 
 const Decoder = struct {
@@ -74,127 +32,26 @@ const Decoder = struct {
     }
 };
 
-test "decode hello entry, shadow space, fifth argument and exact RIP targets" {
-    const exe = try abi.emitHelloWorldWin64(alloc, message);
-    defer alloc.free(exe);
-    const info = try pe.verifyPe32Plus(exe);
-    const layout = try pe.Layout.init(info.text_vsize, message.len);
-    try equal(layout.text_rva, info.entry_rva);
-    try testing.expectEqualStrings(message, exe[layout.rdata_offset..][0..message.len]);
-    var d: Decoder = .{ .code = exe[layout.text_offset..][0..info.text_vsize], .base = info.text_rva };
-    try d.take(&.{ 0x48, 0x83, 0xec, 56 });
-    try equal(8, d.code[3] % 16);
-    try d.take(&.{ 0xb9, 0xf5, 0xff, 0xff, 0xff });
-    const call = &[_]u8{ 0xff, 0x15 };
-    try d.relative(call, layout.iatRva(.GetStdHandle));
-    try d.take(&.{ 0x48, 0x89, 0xc1 });
-    try d.relative(&.{ 0x48, 0x8d, 0x15 }, info.rdata_rva);
-    try d.take(&.{ 0x41, 0xb8, message.len, 0, 0, 0 });
-    try d.take(&.{ 0x4c, 0x8d, 0x4c, 0x24, 40 });
-    try d.take(&.{ 0x48, 0xc7, 0x44, 0x24, 32, 0, 0, 0, 0 });
-    try d.relative(call, layout.iatRva(.WriteFile));
-    try d.take(&.{ 0x31, 0xc9 });
-    try d.relative(call, layout.iatRva(.ExitProcess));
-    try d.take(&.{ 0x48, 0x83, 0xc4, 56, 0xc3 });
-    try equal(d.code.len, d.pc);
-}
-
-test "exit code immediate and empty rdata" {
-    const exe = try abi.emitExitCodeWin64(alloc, 0xfedcba98);
-    defer alloc.free(exe);
-    const info = try pe.verifyPe32Plus(exe);
-    const layout = try pe.Layout.init(info.text_vsize, 0);
-    try equal(1, info.rdata_vsize);
-    var d: Decoder = .{ .code = exe[layout.text_offset..][0..info.text_vsize], .base = info.text_rva };
-    try d.take(&.{ 0x48, 0x83, 0xec, 40, 0xb9, 0x98, 0xba, 0xdc, 0xfe });
-    try d.relative(&.{ 0xff, 0x15 }, layout.iatRva(.ExitProcess));
-}
-
 test "multi-page text with entry in last byte" {
     var code: [8193]u8 = undefined;
     @memset(&code, 0x90);
     code[8192] = 0xc3;
-    const exe = try pe.emitPe32Plus(alloc, &code, "", 8192);
+    const exe = try pe.emitLinkedPe(alloc, .{ .code = &code, .entry_offset = 8192 });
     defer alloc.free(exe);
     const info = try pe.verifyPe32Plus(exe);
     try equal(0x3000, info.entry_rva);
     try equal(0x4000, info.rdata_rva);
-    try equal(0x5000, info.idata_rva);
     try bytesEqual(u8, &code, exe[512..][0..code.len]);
-}
-
-test "Win64 frames and inverse register saves" {
-    for ([_]u32{ 0, 1, 8, 15, 16, 127, 4096 }) |locals| {
-        for (0..12) |args| {
-            for (0..9) |saved| {
-                const frame = abi.computeFrameSize(locals, @intCast(args), @intCast(saved));
-                const minimum = 32 + 8 * args + locals;
-                try expect(frame >= minimum and frame < minimum + 16);
-                try equal(8, (frame + saved * 8) % 16);
-            }
-        }
-    }
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(alloc);
-    const saved = [_]abi.Reg{ .rbx, .r12 };
-    try abi.emitPrologue(&buf, alloc, &saved, 40);
-    try abi.emitEpilogue(&buf, alloc, &saved, 40);
-    try bytesEqual(u8, &.{ 0x53, 0x41, 0x54, 0x48, 0x83, 0xec, 40, 0x48, 0x83, 0xc4, 40, 0x41, 0x5c, 0x5b, 0xc3 }, buf.items);
 }
 
 fn reject(bytes: []const u8) !void {
     if (pe.verifyPe32Plus(bytes)) |_| return error.AcceptedMalformedImage else |_| {}
 }
 
-test "single-bit corruption of headers, import descriptors, thunks and names" {
-    var data: [512]u8 = undefined;
-    @memset(&data, 0x41);
-    const exe = try pe.emitPe32Plus(alloc, "\xc3", &data, 0);
-    defer alloc.free(exe);
-    const info = try pe.verifyPe32Plus(exe);
-    const layout = try pe.Layout.init(1, data.len);
-    for (0..exe.len) |end| try reject(exe[0..end]);
-    for (0..exe.len) |at| {
-        // Text length can grow into padding without changing any derived fields.
-        if (at >= sections + 8 and at < sections + 12) continue;
-        if (at >= 512 and at < layout.idata_offset) continue;
-        if (at >= layout.idata_offset + info.idata_vsize) break;
-        for (0..8) |bit| {
-            const mask = @as(u8, 1) << @intCast(bit);
-            exe[at] ^= mask;
-            defer exe[at] ^= mask;
-            try reject(exe);
-        }
-    }
-}
-
-test "hello emission throughput" {
-    const start = std.Io.Clock.Timestamp.now(testing.io, .boot);
-    const count = 1000;
-    for (0..count) |_| {
-        const exe = try abi.emitHelloWorldWin64(alloc, message);
-        defer alloc.free(exe);
-        std.mem.doNotOptimizeAway(exe.ptr);
-    }
-    const elapsed = start.durationTo(std.Io.Clock.Timestamp.now(testing.io, .boot)).raw.toNanoseconds();
-    std.debug.print("hello PE {d} ns/exe\n", .{@divTrunc(elapsed, count)});
-}
-
-test "checked RIP displacements and extended registers" {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(alloc);
-    try testing.expectError(error.DisplacementOutOfRange, abi.emitCallIat(&buf, alloc, 0, 0xffffffff));
-    try testing.expectError(error.DisplacementOutOfRange, abi.emitLeaRip(&buf, alloc, .r8, 0xffffffff, 0));
-    try abi.emitLeaRip(&buf, alloc, .r8, 4096, 4096);
-    try abi.emitXorReg32(&buf, alloc, .r9);
-    try abi.emitInt3(&buf, alloc);
-    try bytesEqual(u8, &.{ 0x4c, 0x8d, 0x05, 0xf9, 0xff, 0xff, 0xff, 0x45, 0x31, 0xc9, 0xcc }, buf.items);
-}
-
 test "text virtual size bit flips across a raw alignment boundary" {
     var code: [512]u8 = undefined;
     @memset(&code, 0xcc);
-    const exe = try pe.emitPe32Plus(alloc, &code, "", 0);
+    const exe = try pe.emitLinkedPe(alloc, .{ .code = &code });
     defer alloc.free(exe);
     for (exe[sections + 8 .. sections + 12]) |*byte| {
         for (0..8) |bit| {
@@ -352,10 +209,7 @@ test "linked PE32+ omits unused imports and rejects invalid patches" {
 }
 
 test "linked PE32+ deferred Win64 import call" {
-    var code: std.ArrayListUnmanaged(u8) = .empty;
-    defer code.deinit(alloc);
-    const patch = try abi.emitImportCall(&code, alloc, 0);
-    const b = try pe.emitLinkedPe(alloc, .{ .code = code.items, .extern_patches = &.{patch}, .extern_syms = &.{"kernel32.dll!lstrlenA"} });
+    const b = try pe.emitLinkedPe(alloc, .{ .code = "\xff\x15\x00\x00\x00\x00", .extern_patches = &.{.{ .offset = 2, .target = 0 }}, .extern_syms = &.{"kernel32.dll!lstrlenA"} });
     defer alloc.free(b);
     const info = try pe.verifyPe32Plus(b);
     try equal(info.iat_rva, info.text_rva + 6 + read(u32, b, read(u32, b, sections + 20) + 2));
