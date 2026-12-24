@@ -1629,7 +1629,7 @@ test "inliner charges only the reachable arm of a known length check" {
     try ssa.validateModule(a, &m);
 }
 
-test "inliner resolves a known callback but keeps an unknown callback behind the wrapper" {
+test "a wrapper of a callback goes into its callers, and a known callback becomes a direct call" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1655,10 +1655,11 @@ test "inliner resolves a known callback but keeps an unknown callback behind the
     const why = why_inlined(.{ .caller = &m.functions.items[id], .site = site, .callee = &m.functions.items[apply], .uses = 2, .limit = 32, .available = 64, .program = 64, .room = 64, .raw = 4 });
     try std.testing.expectEqual(1, why.direct);
     try std.testing.expect(why.refused == null);
-    try std.testing.expectEqual(1, try inlineSmallFunctions(a, &m, 32));
+    try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 32));
     try std.testing.expectEqual(1, try @import("devirt.zig").promote(a, &m, id, false));
     const caller = &m.functions.items[id];
-    try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
+    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
+    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call_indirect));
     try ssa.validateModule(a, &m);
 }
 
