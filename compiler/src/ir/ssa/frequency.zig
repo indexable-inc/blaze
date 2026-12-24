@@ -5,7 +5,7 @@
 //! Only cost is decided from this, so a wrong guess is slow and never wrong.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("../ir/ssa/mod.zig");
+const ssa = @import("mod.zig");
 const Function = ssa.Function;
 const NONE = ssa.NONE;
 
@@ -17,8 +17,12 @@ const most: u64 = 1 << 26;
 /// Bit in a callee's mask of lost registers: a call of it is rare.
 pub const rare: u32 = 1 << 31;
 
-/// `masks` belongs to the callees, by number. One that is not there is not known to be rare.
-pub fn run(scratch: Allocator, f: *const Function, masks: []const u32) ![]u32 {
+pub fn marked(mask: u32) bool {
+    return mask & rare != 0;
+}
+
+/// `facts` belongs to the callees, by number. One that is not there is not known to be rare.
+pub fn run(scratch: Allocator, f: *const Function, comptime Fact: type, facts: []const Fact, comptime isRare: fn (Fact) bool) ![]u32 {
     const n = f.blocks.items.len;
     const often = try scratch.alloc(u32, n);
     @memset(often, 0);
@@ -36,7 +40,7 @@ pub fn run(scratch: Allocator, f: *const Function, masks: []const u32) ![]u32 {
         const b = order[k];
         const end = f.terminator(b);
         if (end.op == .unwind) kind[end.rhs] = .rare;
-        kind[b] = look(f, b, masks, kind, number);
+        kind[b] = look(f, b, Fact, facts, isRare, kind, number);
     }
     const into = try scratch.alloc(u64, n);
     @memset(into, 0);
@@ -63,14 +67,14 @@ pub fn run(scratch: Allocator, f: *const Function, masks: []const u32) ![]u32 {
 
 const Kind = enum { plain, calls, rare };
 
-fn look(f: *const Function, b: u32, masks: []const u32, kind: []const Kind, number: []const u32) Kind {
+fn look(f: *const Function, b: u32, comptime Fact: type, facts: []const Fact, comptime isRare: fn (Fact) bool, kind: []const Kind, number: []const u32) Kind {
     const block = f.blocks.items[b];
     const ops = f.insts.items(.op)[block.inst_start..block.inst_end];
     const aux = f.insts.items(.aux)[block.inst_start..block.inst_end];
     var calls = false;
     for (ops, aux) |op, target| switch (op) {
         .call => {
-            if (target < masks.len and masks[target] & rare != 0) return .rare;
+            if (target < facts.len and isRare(facts[target])) return .rare;
             calls = true;
         },
         .call_indirect => calls = true,
@@ -118,7 +122,7 @@ test "a loop counts its turns, and the side of a trap nothing" {
     b.switchToBlock(exit);
     try b.ret(x);
     const f = try b.finish();
-    const often = try run(a, &f, &.{});
+    const often = try run(a, &f, u32, &.{}, marked);
     try t.expectEqual(once, often[entry]);
     try t.expectEqual(once * turns, often[head]);
     try t.expectEqual(once * (turns - 1), often[body]);

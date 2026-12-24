@@ -11,6 +11,8 @@ pub const Pass = enum {
     vector_maps,
     diamonds,
     aligned_slots,
+    /// A local that calls borrow now and then is values between them.
+    lent,
     slots,
     halves,
     loads,

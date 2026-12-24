@@ -205,7 +205,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u32) {
+pub const Attributes = packed struct(u64) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -218,6 +218,14 @@ pub const Attributes = packed struct(u32) {
     written_first: u8 = 0,
     written_end: u8 = 0,
     _: u7 = 0,
+    /// Parameters of which no address is left when the function ends: it stores none, returns none, and gives none to a
+    /// callee that might. The first is bit 0.
+    lent: u32 = 0,
+
+    /// Whoever calls it expects not to.
+    pub fn rare(a: Attributes) bool {
+        return a.cold or a.noreturn_;
+    }
 
     pub const CallOrder = enum { barrier, repeat_only, free };
 

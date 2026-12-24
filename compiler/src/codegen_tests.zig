@@ -3,6 +3,7 @@ comptime {
     _ = @import("codegen/aarch64/asm.zig");
     _ = @import("codegen/aarch64/enc.zig");
     _ = @import("codegen/aarch64/module.zig");
+    _ = @import("codegen/aarch64/peephole_check.zig");
     _ = @import("codegen/aarch64/selection.zig");
     _ = @import("codegen/aarch64/tests.zig");
     _ = @import("codegen/aarch64/tests/allocation.zig");
@@ -14,7 +15,6 @@ comptime {
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/forward.zig");
-    _ = @import("codegen/frequency.zig");
     _ = @import("codegen/frozen.zig");
     _ = @import("codegen/glibc.zig");
     _ = @import("codegen/gpu/msl.zig");

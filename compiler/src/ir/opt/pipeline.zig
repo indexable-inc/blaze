@@ -144,9 +144,12 @@ const Passes = struct {
         defer p.scratch.reset();
         if (!runs(.slots)) return false;
         p.begin();
+        const lent = runs(.lent) and try @import("lent.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
+        try p.done("lent", lent);
+        p.begin();
         const changed = try sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
         try p.before.check(p.func, "sroa", changed);
-        return changed;
+        return changed or lent;
     }
 
     fn hasSlots(p: *const Passes) bool {

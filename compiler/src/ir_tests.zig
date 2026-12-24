@@ -44,6 +44,7 @@ comptime {
     _ = @import("ir/opt/transfers.zig");
     _ = @import("ir/opt/vector_rules.zig");
     _ = @import("ir/opt/wanted.zig");
+    _ = @import("ir/ssa/frequency.zig");
     _ = @import("ir/ssa/interp.zig");
     _ = @import("ir/ssa/jobs.zig");
     _ = @import("ir/ssa/order.zig");

@@ -15,6 +15,10 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     const Frame = struct { id: usize, next: usize = 0 };
     const stack = try a.alloc(Frame, funcs.len);
     defer a.free(stack);
+    var most: usize = 0;
+    for (funcs) |*f| most = @max(most, f.insts.len);
+    const from = try a.alloc(u32, most);
+    defer a.free(from);
     for (funcs, facts) |*f, *out| out.* = .{
         .cold = f.attrs.cold,
         .noreturn_ = f.attrs.noreturn_,
@@ -38,6 +42,7 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
                 break;
             } else {
                 facts[frame.id] = analyze(f, facts, facts[frame.id]);
+                facts[frame.id].lent = lent(f, facts, from[0..f.insts.len]);
                 depth -= 1;
             }
         }
@@ -207,6 +212,56 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
     }
     written.tell(&out);
     return out;
+}
+
+/// `Attributes.lent`. `from` says of each value from which parameters it may be an address.
+/// A comparison tells one bit of an address, and what is loaded is no address of the place itself unless somebody stored
+/// that, which counts. Everything else that is computed from an address may be one.
+fn lent(f: *const ssa.Function, facts: ssa.CalleeFacts, from: []u32) u32 {
+    if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return 0;
+    const ops = f.insts.items(.op);
+    @memset(from, 0);
+    var all: u32 = 0;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (ops, 0..) |op, i| {
+            const now: u32 = switch (op) {
+                .param => if (f.insts.items(.aux)[i] < 32) @as(u32, 1) << @intCast(f.insts.items(.aux)[i]) else 0,
+                .argument_area => return 0,
+                .phi, .copy, .reinterpret, .select, .gep, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .udiv, .sdiv, .urem => of: {
+                    var mask: u32 = 0;
+                    var inputs = f.operands(i);
+                    while (inputs.next()) |input| mask |= from[input.value];
+                    break :of mask;
+                },
+                else => 0,
+            };
+            changed = changed or now & ~from[i] != 0;
+            from[i] |= now;
+            if (op == .param) all |= now;
+        }
+    }
+    var kept: u32 = 0;
+    for (ops, 0..) |op, i| switch (op) {
+        .block, .param, .phi, .copy, .reinterpret, .select, .gep, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .udiv, .sdiv, .urem => {},
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .branch, .load8, .load16, .load32, .load64, .load128 => {},
+        .store8, .store16, .store32, .store64, .store128 => kept |= from[f.insts.items(.rhs)[i]],
+        else => {
+            const target = f.insts.items(.aux)[i];
+            const borrowed = if (op == .call and target < facts.len) facts[target].lent else 0;
+            const pair = op == .call and f.insts.items(.ty)[i].isPair();
+            var inputs = f.operands(i);
+            var k: usize = 0;
+            while (inputs.next()) |input| : (k += 1) {
+                // The first operand of a call with two results is where they go.
+                if (pair and k == 0) continue;
+                const parameter = k - @intFromBool(pair);
+                if (parameter >= 32 or borrowed >> @intCast(parameter) & 1 == 0) kept |= from[input.value];
+            }
+        },
+    };
+    return all & ~kept;
 }
 
 const Access = @import("memory_ssa.zig").Access;
@@ -394,4 +449,43 @@ test "a function tells which bytes behind its first argument it writes" {
         try t.expect(fact.writes_only_arg0);
         try t.expectEqual(range, [2]u8{ fact.written_first, fact.written_end });
     }
+}
+
+test "a function tells which addresses it does not keep" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    // Reads one, stores the other's address, returns the last; then gives all three to that function; then a loop.
+    for (0..3) |k| {
+        var b = try ssa.SsaBuilder.init(a, "keeps", &.{ .ptr, .ptr, .ptr }, .ptr);
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const p = [_]ssa.ValueId{ try b.param(0), try b.param(1), try b.param(2) };
+        switch (k) {
+            0 => {
+                try b.store64(p[0], try b.add(p[1], try b.load64(p[0], 8)), 0);
+                try b.ret(try b.gep(p[2], try b.load64(p[0], 0), 8));
+            },
+            1 => try b.ret(try b.call(0, .ptr, &.{ p[1], p[2], p[0] })),
+            else => {
+                const head = try b.createBlock();
+                const exit = try b.createBlock();
+                try b.writeVar(0, entry, p[0]);
+                try b.jump(head);
+                b.switchToBlock(head);
+                const at = try b.readVar(0, head);
+                try b.writeVar(0, head, try b.add(at, try b.load64(p[1], 0)));
+                try b.branch(try b.cmp(.cmp_ult, at, p[1]), head, exit);
+                try b.sealBlock(head);
+                b.switchToBlock(exit);
+                try b.sealBlock(exit);
+                try b.ret(try b.readVar(0, exit));
+            },
+        }
+        try m.functions.append(a, try b.finish());
+    }
+    for (try infer(a, &m), [_]u32{ 0b001, 0b010, 0b110 }) |fact, want| try t.expectEqual(want, fact.lent);
 }
