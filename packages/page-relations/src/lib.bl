@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod print;
+mod watch;
 mod paper;
 #[cfg(test)]
 extern crate std;
@@ -13,7 +14,11 @@ mod tests;
 const DOES: ecs::Entity = ecs::Entity::from_parts(1, 1);
 const ANY: ecs::Entity = ecs::Entity::from_parts(2, 1);
 const REST: ecs::Entity = ecs::Entity::from_parts(3, 1);
-const JOBS: [&str; 8] = ["steer", "fix ropes", "look out", "pump", "scrub", "turn sails", "eat", "rest"];
+// The advance of Blaze Mono, in em, shared by labels and the print.
+const ADVANCE: f64 = 0.532;
+const FREE: usize = watch::TASKS.len();
+const JOBS: [&str; FREE+1] = ["steer", "look out", "turn sails", "pump", "scrub", "fish", "rest",
+    "fix ropes", "talk", "eat", "sleep", "lead", "free"];
 const NAMES: [&str; 40] = [
     "Ida", "Tomas", "Wren", "Kofi", "Mira", "Sol", "Anouk", "Bram",
     "Yuki", "Oren", "Lena", "Dario", "Asa", "Nils", "Pia", "Juno",
@@ -23,17 +28,8 @@ const NAMES: [&str; 40] = [
 ];
 
 fn job(slot: usize) -> ecs::Id {
-    if slot == 7 { return ecs::Id::tag(REST); }
+    if slot == FREE { return ecs::Id::tag(REST); }
     ecs::Id::pair(DOES, ecs::Entity::from_parts(slot as u32 + 4, 1))
-}
-
-fn assignment(i: usize) -> usize {
-    match i {
-        0 => 0,
-        1 | 2 => 1,
-        3 => 7,
-        _ => 1 + (i - 3) % 7,
-    }
 }
 
 fn example(query: u32) -> &'static str {
@@ -41,7 +37,7 @@ fn example(query: u32) -> &'static str {
         0 => "task.matches_pattern(ecs::Id::pair(DOES, ANY), ANY)",
         1 => "task == rigging || task == lookout",
         2 => "crew.iter().filter(|o| o.as_pair().is_some())\n    .filter(|o| **o == task).nth(1).is_some()",
-        _ => "task == scrub || task == eat || task == ecs::Id::tag(REST)",
+        _ => "!urgent.contains(&task)",
     }
 }
 
@@ -56,37 +52,50 @@ fn summary(query: u32) -> &'static str {
 
 /// A tag is not a job, even when several people have the same tag.
 fn selected(task: ecs::Id, crew: [ecs::Id], query: u32) -> bool {
-    let rigging = job(1);
-    let lookout = job(2);
-    let scrub = job(4);
-    let eat = job(6);
+    let rigging = job(7);
+    let lookout = job(1);
+    let urgent = [job(0), lookout, job(2), job(3), rigging, job(11)];
     match query {
         0 => task.matches_pattern(ecs::Id::pair(DOES, ANY), ANY),
         1 => task == rigging || task == lookout,
         2 => crew.iter().filter(|o| o.as_pair().is_some())
             .filter(|o| **o == task).nth(1).is_some(),
-        _ => task == scrub || task == eat || task == ecs::Id::tag(REST),
+        _ => !urgent.contains(&task),
     }
 }
 
-type Roster(rows: [ecs::Id; 40], n: usize)
+type Roster(rows: [ecs::Id; 40], slots: [usize; 40], order: [usize; JOBS.len()], n: usize, columns: usize)
 
 fn roster(size: u32) -> Roster {
     let n = size.clamp(4, 40) as usize;
-    let mut rows = [ecs::Id::tag(REST); 40];
-    for (i, row) in rows.iter_mut().take(n).enumerate() { *row = job(assignment(i)); }
-    Roster { rows, n }
+    let mut slots = [FREE; 40];
+    watch::opening(mut slots[..n]);
+    let rows = slots.map(job);
+    let mut order = [FREE; JOBS.len()];
+    let mut columns = 0;
+    for slot in 0..JOBS.len() {
+        if !slots[..n].contains(&slot) { continue; }
+        // Scatter the jobs along the thread in the ship's original order.
+        // Each of the eleven sails has its own place after the lookout.
+        let index = if slot < 2 { slot } else { slot + 11 };
+        let at = if slot == FREE { columns } else { (columns * (index * 37 % 100) + 50) / 100 };
+        if at >= order.len() { break; }
+        order.copy_within(at..columns, at+1);
+        order[at] = slot;
+        columns += 1;
+    }
+    Roster { rows, slots, order, n, columns }
 }
 
 #[derive(Clone, Copy, Default)]
 type Tag(x: f64, y: f64, vx: f64, vy: f64, width: f64)
 
 /// Zero is no tag. One is the ship, then the jobs, then each sailor.
-const FIRST: usize = 10;
+const FIRST: usize = 2 + JOBS.len();
 type Mobile(
-    tags: [Tag; 50], held: usize, over: usize, seen: usize,
+    tags: [Tag; FIRST+40], held: usize, over: usize, seen: usize, pressed: usize,
     until: f64, turn: usize, last: f64, font: f64,
-    px: f64, py: f64, dx: f64, dy: f64,
+    pose: f32, px: f64, py: f64, dx: f64, dy: f64,
 )
 
 #[derive(Clone, Copy)]
@@ -94,8 +103,8 @@ type Stage(w: f64, h: f64, font: f64, dt: f64)
 
 impl Mobile {
     fn new() -> Mobile {
-        Mobile { tags: [Tag::default(); 50], held: 0, over: 0, seen: 0, until: 0.0, turn: 0,
-            last: 0.0, font: 0.0, px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 }
+        Mobile { tags: [Tag::default(); FIRST+40], held: 0, over: 0, seen: 0, pressed: 0, until: 0.0, turn: 0,
+            last: 0.0, font: 0.0, pose: 0.0, px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 }
     }
 
     fn pointer(mut self, kind: u32, x: f64, y: f64) {
@@ -112,6 +121,8 @@ impl Mobile {
             if tag.width > 0.0 && (tag.x - x).abs() < tag.width * 0.5 + 5.0 && y > tag.y - 5.0 && y < tag.y + self.font * 1.75 + 5.0 {
                 self.over = i;
                 if kind == 1 {
+                    // A tap can end and leave the element between paints.
+                    self.pressed = i;
                     self.held = i;
                     self.dx = tag.x - x;
                     self.dy = tag.y - y;
@@ -123,7 +134,7 @@ impl Mobile {
 
     fn pull(mut self, stage: Stage, id: usize, label: &str, x: f64, y: f64, spring: f64) {
         let Some(tag) = self.tags.get_mut(id) else { return; };
-        let width = stage.font * (label.chars().count() as f64 * 0.6 + 1.3);
+        let width = stage.font * (label.chars().count() as f64 * ADVANCE + 1.3);
         let dt = stage.dt;
         if self.held == id {
             let a = self.px + self.dx;
@@ -156,10 +167,12 @@ impl Mobile {
         let crew = &all.rows[..all.n];
         if self.over >= FIRST && self.over - FIRST < all.n {
             let i = self.over - FIRST;
-            if let (Some(name), Some(task)) = (NAMES.get(i), JOBS.get(assignment(i))) {
-                if assignment(i) == 7 { return write!(out, "{name}: Sailor(), Rest()"); }
-                return write!(out, "{name}: Sailor(), Does({task})");
-            }
+            let name = NAMES.get(i).ok_or(core::fmt::Error)?;
+            write!(out, "{name}: Sailor()")?;
+            let slot = *all.slots.get(i).ok_or(core::fmt::Error)?;
+            if slot != FREE { write!(out, ", Does({})", JOBS.get(slot).ok_or(core::fmt::Error)?)?; }
+            let at = page_ship::station(self.pose, size, i).map(|p| p.at).unwrap_or([-3.6, 0.0, 2.2]);
+            return write!(out, ", At({:.1} m, {:.1} m)", at[0], at[1]);
         }
         let count = crew.iter().filter(|task| selected(**task, crew, query)).count();
         let what = match query {
@@ -171,15 +184,23 @@ impl Mobile {
         write!(out, "{count} of {} sailors {what}.", all.n)
     }
 
-    fn follow(mut self, n: usize, t: f64) {
-        if self.over != 0 {
-            self.seen = if self.over >= FIRST { self.over } else {
-                (0..n).find(|i| assignment(*i) + 2 == self.over).map(|i| i + FIRST).unwrap_or(1)
-            };
+    /// One-based on the wire. Zero frames the entire ship.
+    fn subject(self) -> usize { self.seen.saturating_sub(FIRST-1) }
+
+    fn follow(mut self, all: Roster, t: f64) {
+        let crew = &all.slots[..all.n];
+        let first = |slot| crew.iter().position(|s| *s == slot).map(|i| i + FIRST).unwrap_or(1);
+        let selected = if self.over == 0 { self.pressed } else { self.over };
+        self.pressed = 0;
+        if selected != 0 && selected < FIRST + all.n {
+            self.seen = if selected == 1 || selected >= FIRST { selected } else { first(selected - 2) };
             self.until = t + 5.0;
-        } else if t >= self.until || self.seen == 0 || self.seen >= FIRST + n {
-            self.turn = if self.until == 0.0 { 1 } else { (self.turn + 1) % n };
-            self.seen = FIRST + self.turn;
+        } else if t >= self.until || self.seen == 0 || self.seen >= FIRST + all.n {
+            let jobs = all.order[..all.columns].iter().copied().filter(|s| *s != 10 && *s != FREE);
+            self.turn = if self.until == 0.0 {
+                jobs.clone().position(|s| s == 1 || s == 7).unwrap_or(0)
+            } else { (self.turn + 1) % jobs.clone().count().max(1) };
+            self.seen = jobs.clone().nth(self.turn).map(first).unwrap_or(1);
             self.until = t + 6.0;
         }
     }
@@ -196,7 +217,7 @@ impl Mobile {
         let ph = (pw - 18.0) * 0.75 + 22.0 + caption * 6.0;
         let px = if phone { (w - pw) * 0.5 - 6.0 } else { w - pw - 40.0 };
         let py = if phone { h - ph - 26.0 } else { 9.0 };
-        let columns = (0..JOBS.len()).filter(|slot| crew.contains(&job(*slot))).count();
+        let columns = all.columns;
         let deep = (0..JOBS.len()).map(|slot| crew.iter().filter(|id| **id == job(slot)).count()).max().unwrap_or(1);
         let tiers = if phone { 2 } else { 1 };
         let across = columns.div_ceil(tiers);
@@ -204,15 +225,15 @@ impl Mobile {
         let mh = if phone { h - ph - 44.0 } else { h };
         // Reserve room for the longest name and at least one tag height per sailor.
         let rows = (deep as f64 - 0.4).max(4.0);
-        let width_limit = mw / (across as f64 * if phone { 7.4 } else { 4.9 });
-        let height_limit = mh / (5.0 + tiers as f64 * (6.4 + rows * 2.0));
+        let width_limit = mw / (across as f64 * if phone { 6.5 } else { 4.7 });
+        let height_limit = mh / (5.0 + tiers as f64 * (6.4 + rows * 1.75) + if phone { 0.0 } else { 2.3 });
         let font = base.min(width_limit).min(height_limit).max(9.0);
         let stage = Stage(w: mw, h: mh, font: font, dt: (t - self.last).clamp(0.0, 0.034));
         self.font = font;
         self.last = t;
         for tag in self.tags.iter_mut().skip(FIRST + all.n) { tag.width = 0.0; }
         if self.over >= FIRST + all.n { self.over = 0; self.held = 0; }
-        self.follow(all.n, t);
+        self.follow(&all, t);
         let wind = math::sin(t * 0.8) * 3.0 + math::sin(t * 1.9) * 1.5;
         let home = stage.w * 0.5;
         self.pull(stage, 1, "ship", home, 12.0, 90.0);
@@ -224,14 +245,16 @@ impl Mobile {
         let step = (font * 2.4).min((tall - down - stagger - font * 3.0) / rows);
 
         paper::begin(&mut *out, font)?;
-        let mut k = 0usize;
-        for (slot, label) in JOBS.iter().enumerate() {
+        for (slot, tag) in self.tags[2..FIRST].iter_mut().enumerate() {
+            if !crew.contains(&job(slot)) { tag.width = 0.0; }
+        }
+        for (k, &slot) in all.order[..columns].iter().enumerate() {
             let task = job(slot);
-            if !crew.contains(&task) { self.tags.get_mut(slot + 2).ok_or(core::fmt::Error)?.width = 0.0; continue; }
+            let label = *JOBS.get(slot).ok_or(core::fmt::Error)?;
             let x = stage.w * ((k / tiers) as f64 + 0.5) / across as f64;
             let rise = (k % 2) as f64 * stagger;
             let y = top + (k % tiers) as f64 * tall + rise;
-            self.pull(stage, slot + 2, *label, x + wind + (ship.x - home) * 0.55, y + (ship.y - 12.0) * 0.55, 60.0);
+            self.pull(stage, slot + 2, label, x + wind + (ship.x - home) * 0.55, y + (ship.y - 12.0) * 0.55, 60.0);
             let tag = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
             let hot = query > 0 && selected(task, crew, query);
             let dim = query > 0 && !hot;
@@ -239,14 +262,13 @@ impl Mobile {
             let mut up = tag;
             let mut row = 0.0;
             for (i, name) in NAMES.iter().take(all.n).enumerate() {
-                if assignment(i) != slot { continue; }
+                if all.slots.get(i) != Some(&slot) { continue; }
                 self.pull(stage, FIRST + i, *name, tag.x + wind * (0.6 + row * 0.5), tag.y - rise + stagger + down + row * step, 34.0);
                 let here = *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?;
                 paper::thread(&mut *out, up, here, font, hot, dim)?;
                 row += 1.0;
                 up = here;
             }
-            k += 1;
         }
         let near = self.tags.get(self.seen).copied().unwrap_or(ship);
         let a = if phone { near.x } else { near.x + near.width * 0.5 };
@@ -259,14 +281,14 @@ impl Mobile {
             let dim = query > 0 && !selected(job(slot), crew, query);
             paper::tag(&mut *out, tag, *label, font, 1, false, dim, false)?;
         }
-        for (i, name) in NAMES.iter().take(all.n).enumerate() {
-            let hot = query > 0 && selected(job(assignment(i)), crew, query);
+        for (i, (name, task)) in NAMES.iter().zip(crew).enumerate() {
+            let hot = query > 0 && selected(*task, crew, query);
             write!(out, r#"<g data-sailor="{i}"{}>"#, if hot { " data-match=\"1\"" } else { "" })?;
             paper::tag(&mut *out, *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?, *name, font, 2, hot, query > 0 && !hot, self.seen == FIRST + i)?;
             out.write_str("</g>")?;
         }
         out.write_str("</g>")?;
-        print::show(&mut *out, px, py, pw, caption, self.seen, all.n, t)
+        print::show(&mut *out, px, py, pw, caption, self.seen, &all)
     }
 }
 

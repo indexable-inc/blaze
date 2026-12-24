@@ -63,8 +63,10 @@ must leave the user on the page. Search for
 `shortest path` and check the [route](/packages/route/src/lib.bl) link.
 
 The mixer is a silent visual demo. The crew uses recorded poses with live
-wave, wind and camera updates. The hanging diagram models job assignments
-separately. The games use vector graphics.
+wave, wind and camera updates. The hanging diagram shows the initial watch.
+It shares the ship's task selection and uses a second camera to follow the
+selected sailor. Switching the camera leaves the main view alone.
+The games use vector graphics.
 The city uses the [route](/packages/route/src/lib.bl) A* search and a
 [Blaze scene](/packages/page-city/src/town.bl) with WebGL 2 lighting. The
 browser measures the search separately from drawing. Drag both pins, toggle

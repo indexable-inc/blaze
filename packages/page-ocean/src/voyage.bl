@@ -9,6 +9,7 @@ type Voyage(
     lift: physics::Motion, pitch: physics::Motion, roll: physics::Motion, heading: f64, rate: f64,
     east: f64, north: f64, speed: f64, sea: [f32; 11], sampled: bool,
     pan: f64, tilt: f64, board: f64, aim: [f64; 3],
+    subject: usize, mark: [f64; 3], exposure: f64,
     spray: [[f32; 4]; 24], next: usize, last_impact: f64,
 )
 
