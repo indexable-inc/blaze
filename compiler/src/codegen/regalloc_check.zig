@@ -1640,18 +1640,12 @@ pub fn For(comptime Isa: type) type {
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
-            // What the machine left in the home that was named last.
-            var made: Slot = .{ .loc = NONE, .cell = .junk };
             while (i < c.last) : (i += 1) {
                 const op = c.ops[i];
                 if (!op.producesValue() or tys[i] == .void) continue;
                 const loc = c.home(i) orelse continue;
                 const cell = c.at(loc);
-                // Rows that became one instruction can share a home and ask for the same operands: a shift and the
-                // rotation that it is a part of. The place then holds the later one.
-                const own = try c.isResult(i, cell, loads);
-                if (own) made = .{ .loc = loc, .cell = cell };
-                if (own or (loc == made.loc and try c.isResult(i, made.cell, loads))) try c.put(loc, id(i)) else if (c.last == c.first + 1 and !(compared and op != .select)) return c.fail(.result_not_in_home, loc, i, cell);
+                if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1 and !(compared and op != .select)) return c.fail(.result_not_in_home, loc, i, cell);
                 if (op == .load64) loads += 1;
             }
             const plain = c.last != c.first + 1 or !c.ops[c.first].producesValue() or c.ops[c.first].operands() == .arguments or c.ops[c.first].isSideEffecting();
