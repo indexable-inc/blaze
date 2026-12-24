@@ -348,7 +348,7 @@ fn print_log(what: &str, a: H) -> Result<()> {
     for r in log.records.iter() {
         match &r.event {
             Ok(ev) => {
-                let line = blaze_json::to_string_of_in(ev, blaze_json::WriteOptions::COMPACT, a)
+                let line = blaze_json::to_string_in(ev, blaze_json::WriteOptions::COMPACT, a)
                     .map_err(|e| Error::msg(format!("{}: record {} cannot be written as JSON: {e}", path.display(), r.n)))?;
                 writeln!(out, "{line}")?;
             }

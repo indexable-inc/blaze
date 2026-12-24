@@ -15,12 +15,12 @@
 //! run's or an object's row (packages/harness/harness/src/runs.bl, object.rs and db.rs define those).
 //!
 //! Every type holds its text in the allocator `A` it was read into or built in; each implements
-//! [`blaze_data::ToValue`] (into any allocator) and [`blaze_data::FromValue`] (crate::wire has the shapes).
+//! [`blaze_data::Tell`] (into any allocator) and [`blaze_data::FromValue`] (crate::wire has the shapes).
 #![blaze::limit(io)]
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, Map, ShapeError, Sink, Tell, Value};
 use blaze_own::{BTreeMap, DefaultIn, String};
 use crate::OwnedVec;
 
@@ -332,9 +332,9 @@ impl<A: Allocator + Clone> Up<A> {
 
 // ---------------------------------------------------------------- writing
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Up<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Up<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         match self {
             Self::Hello { schema } => _ = o.tag("t", "hello").field("schema", schema),
             Self::Req(r) => {
@@ -348,9 +348,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Up<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Down<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Down<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         match self {
             Self::Hello { schema, pid } => _ = o.tag("t", "hello").field("schema", schema).field("pid", pid),
             Self::Reply(r) => {
@@ -370,7 +370,7 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Down<A> {
 
 impl<A: Allocator> Request<A> {
     /// Its tag and fields into `o`.
-    fn put<B: Allocator + Clone>(&self, o: &mut Out<B>) {
+    fn put<S: Sink>(&self, o: &mut Out<'_, S>) {
         match self {
             Self::List { all, chats } => _ = o.tag("op", "list").field("all", all).field("chats", chats),
             Self::Info => _ = o.tag("op", "info"),
@@ -433,23 +433,22 @@ impl<A: Allocator> Request<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Request<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Request<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         self.put(&mut o);
         o.done()
     }
 }
 
 impl<A: Allocator> RunReq<A> {
-    fn put<B: Allocator + Clone>(&self, o: &mut Out<B>) {
+    fn put<S: Sink>(&self, o: &mut Out<'_, S>) {
         match self {
             Self::Run { cmd, cwd, env, clear_env, session, parent, stdin, repl } => {
-                let env = text_map(env, o.alloc());
                 o.tag("op", "run")
                     .field("cmd", cmd)
                     .field("cwd", cwd)
-                    .value("env", env)
+                    .field("env", env)
                     .field("clear_env", clear_env)
                     .field("session", session)
                     .field("parent", parent)
@@ -478,27 +477,23 @@ impl<A: Allocator> RunReq<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for RunReq<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for RunReq<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         self.put(&mut o);
         o.done()
     }
 }
 
 impl<A: Allocator> Reply<A> {
-    fn put<B: Allocator + Clone>(&self, o: &mut Out<B>) {
+    fn put<S: Sink>(&self, o: &mut Out<'_, S>) {
         match self {
             Self::Ok => _ = o.tag("reply", "ok"),
             Self::Spawned { id } => _ = o.tag("reply", "spawned").field("id", id),
             Self::Sessions { sessions, models } => {
                 o.tag("reply", "sessions").field("sessions", sessions);
                 if !models.is_empty() {
-                    let mut m = Map::new_in(o.alloc());
-                    for (kind, list) in models.iter() {
-                        m.insert(wire::text(kind, o.alloc()), list.to_value(o.alloc()));
-                    }
-                    o.value("models", Value::Map(m));
+                    o.field("models", models);
                 }
             }
             Self::Daemon { pid, sock } => _ = o.tag("reply", "daemon").field("pid", pid).field("sock", sock),
@@ -519,25 +514,25 @@ impl<A: Allocator> Reply<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Reply<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Reply<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         self.put(&mut o);
         o.done()
     }
 }
 
-impl<B: Allocator + Clone> ToValue<B> for ContextSummary {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl Tell for ContextSummary {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("used", &self.used).field("window", &self.window).field("updated_ms", &self.updated_ms);
         o.done()
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for SessionInfo<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for SessionInfo<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("id", &self.id)
             .field("object", &self.object)
             .field("kind", &self.kind)
@@ -565,14 +560,6 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for SessionInfo<A> {
 }
 
 /// A map of text to text as a value.
-fn text_map<A: Allocator, B: Allocator + Clone>(m: &BTreeMap<String<A>, String<A>, A>, alloc: B) -> Value<B> {
-    let mut out = Map::new_in(alloc.clone());
-    for (k, v) in m.iter() {
-        out.insert(wire::text(k, alloc.clone()), Value::Text(wire::text(v, alloc.clone())));
-    }
-    Value::Map(out)
-}
-
 // ---------------------------------------------------------------- reading
 
 const UP: &[&str] = &["hello", "req", "resize", "detach"];
