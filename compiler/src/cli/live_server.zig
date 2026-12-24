@@ -201,6 +201,7 @@ fn receive(a: A, fd: c_int) !S {
 
 pub fn submit(a: A, io: Io, dir: Io.Dir, cell: engine.Cell) !engine.Result {
     if (!supported) return error.LiveUnavailable;
+    try @import("live_runtime.zig").needLibrary(io);
     const exe = try std.process.executablePathAlloc(io, a);
     const opts = cell.options;
     const grants: Grants = .{ .net = opts.net, .read = opts.read, .write = opts.write, .env = opts.env };
