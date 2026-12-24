@@ -45,6 +45,7 @@ const opcodes = @import("ops.zig");
 pub const IrType = opcodes.IrType;
 pub const Op = opcodes.Op;
 pub const Neon = opcodes.Neon;
+pub const Encoded = opcodes.Encoded;
 pub const VectorOp = opcodes.VectorOp;
 pub const SMULH = opcodes.SMULH;
 pub const Barrier = @import("barrier.zig").Barrier;
@@ -205,7 +206,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u32) {
+pub const Attributes = packed struct(u64) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -218,6 +219,32 @@ pub const Attributes = packed struct(u32) {
     written_first: u8 = 0,
     written_end: u8 = 0,
     _: u7 = 0,
+    /// Parameters of which no address is left when the function ends: it stores none, returns none, and gives none to a
+    /// callee that might. The first is bit 0, and what has no bit is not among them.
+    lent: u16 = 0,
+    /// Those of `lent` behind which the function writes nothing by way of the parameter.
+    unwritten: u16 = 0,
+
+    /// Whether argument `k` of call `i` goes to one of the parameters in a field.
+    pub fn takes(facts: []const Attributes, comptime field: enum { lent, unwritten }, f: *const Function, i: usize, k: usize) bool {
+        const x = f.insts.get(i);
+        std.debug.assert(x.op == .call);
+        // The first operand of a call with two results is where they go.
+        const pair = x.ty.isPair();
+        if (pair and k == 0) return field == .lent;
+        const parameter = k - @intFromBool(pair);
+        if (x.aux >= facts.len or parameter >= 16) return false;
+        const mask = switch (field) {
+            .lent => facts[x.aux].lent,
+            .unwritten => facts[x.aux].unwritten,
+        };
+        return mask >> @intCast(parameter) & 1 != 0;
+    }
+
+    /// Whoever calls it expects not to.
+    pub fn rare(a: Attributes) bool {
+        return a.cold or a.noreturn_;
+    }
 
     pub const CallOrder = enum { barrier, repeat_only, free };
 
@@ -324,6 +351,19 @@ pub const Machine = struct {
     vendor: bool = false,
     /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
     register_only: bool = false,
+    /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
+    one: ?One = null,
+
+    /// Operands from the memory of the first parameter, and the result to that of the second one.
+    pub const One = struct {
+        code: Encoded,
+        /// The operands are integers in general registers, not vectors.
+        words: bool,
+        in: [Encoded.most]Part,
+        count: u8,
+        out: Part,
+        pub const Part = struct { offset: u32, size: u8 };
+    };
 
     pub const Field = struct {
         at: u32,

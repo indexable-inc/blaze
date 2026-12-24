@@ -316,6 +316,14 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
                 return;
             }
         }
+        // The inverse of zero needs no register.
+        for ([_]Loc{ t, f }, [_]Loc{ f, t }, [_]Cond{ cond.invert(), cond }) |ones, other, cc| {
+            if (ones.tag != .remat or func.constValueAt(ones.val) != std.math.maxInt(u64)) continue;
+            const r = try emit.emitLoadFromLocZero(allocator, code, func, mode, other, SCR0);
+            try code.append(allocator, enc.csinv(rd, r, types.XZR, cc));
+            if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+            return;
+        }
         break :blk cond;
     } else null;
     // Reloads preserve NZCV but can use SCR2 for addresses, so load

@@ -181,6 +181,8 @@ pub fn Constraints(comptime Q: type) type {
         goals: IdMap(Goal, void) = .empty,
         /// What `demand` has proved. A call names its function twice: as an operand, and for its signature.
         demanded: IdMap(Demand, void) = .empty,
+        /// See `general`.
+        generals: IdMap(struct { trait: Def, args: T }, bool) = .empty,
         /// Null after one call that made nodes which stand for any lifetime. A goal without lifetimes of the body
         /// makes those once for all calls, so the next call says which are its own.
         records: IdMap(Callee, ?Record) = .empty,
@@ -874,13 +876,20 @@ pub fn Constraints(comptime Q: type) type {
         /// the two shapes have nothing in common.
         fn differ(s: *S, x: T, y: T) !void {
             var at: ?Node = null;
+            var hides_value = false;
             for ([_]T{ x, y }) |t| switch (s.ts.get(t)) {
                 .param => at = try s.subject(t),
                 .alias => |v| if (v.kind != .opaque_) {
                     at = try s.subject(t);
+                } else {
+                    hides_value = true;
                 },
                 else => {},
             };
+            // An instance has the value of an opaque type, and a signature still has the type. The function that
+            // made it proved that each lifetime in the value is one that the type captures, or the static one. Which
+            // one, nothing here says, so they are all one, and that one is no other lifetime of the body.
+            if (at == null and hides_value) at = try s.node();
             for ([_]T{ x, y }) |t| try s.tie(t, at orelse unknown);
         }
 
@@ -1242,6 +1251,34 @@ pub fn Constraints(comptime Q: type) type {
             return list;
         }
 
+        /// Whether impls prove this of an instance, whatever lifetimes are in its types. Then it needs no bound of the
+        /// owner. There `B: Alloc` and `V: Alloc` can be about one type with two lifetimes, and the bound that is taken
+        /// would make its lifetime that of the goal, which may be a local one.
+        /// A set of constraints of its own looks at it, with a node for each lifetime and without the bounds. If
+        /// nothing at all is asked of those nodes, nothing is asked of the lifetimes that the goal has.
+        fn general(s: *S, tr: Def, erased: T) !bool {
+            if (s.args == T.no_args) return false;
+            const slot = try s.generals.getOrPut(s.a, .{ .trait = tr, .args = erased });
+            if (slot.found_existing) return slot.value_ptr.*;
+            slot.value_ptr.* = false;
+            var apart: S = .{ .a = s.a, .ts = s.ts, .q = s.q, .cache = s.cache, .b = s.b, .args = .no_args, .paid = null, .thorough = s.thorough, .coroutine = null, .guarded = s.guarded, .needs = null, .table = s.table, .at = s.at };
+            defer s.table = apart.table;
+            slot.value_ptr.* = apart.unasked(tr, erased) catch |err| switch (err) {
+                error.OutOfMemory, error.Reported => return err,
+                else => false,
+            };
+            return slot.value_ptr.*;
+        }
+        fn unasked(s: *S, tr: Def, erased: T) !bool {
+            _ = try s.node();
+            _ = try s.universal();
+            const args = try s.land(erased, .fresh);
+            // Without an impl the proof is one of the language, and `trait` says of those only what they relate.
+            if (!(try s.q.trait(tr)).flags.auto and try s.picked(tr, args) == null) return false;
+            try s.trait(tr, args, 0);
+            return !s.vague and s.hard.items.len + s.returned.items.len + s.due.items.len + s.known.items.len + s.choices.items.len + s.hidden_types.count() == 0;
+        }
+
         const Chosen = struct { def: Def, args: T };
         /// The impl for a goal, with nodes for its parameters that satisfy its header.
         fn select(s: *S, tr: Def, args: T, depth: usize) anyerror!?Chosen {
@@ -1489,7 +1526,9 @@ pub fn Constraints(comptime Q: type) type {
             if (lang != null and lang.? == .sized) return s.sized(self, 0);
             if (outlives.indifferent(lang)) return;
             const erased = try s.erase(args);
-            switch (try s.find(s.env, .is_trait, tr, erased)) {
+            const written = try s.find(s.env, .is_trait, tr, erased);
+            if (written != .nothing and try s.general(tr, erased)) return s.vouched(tr, erased);
+            switch (written) {
                 .one => |p| {
                     try s.equate(s.ts.get(p).is_trait.args, args);
                     return s.vouched(tr, erased);
@@ -1663,17 +1702,17 @@ pub fn Constraints(comptime Q: type) type {
             const items = s.ts.items(args);
             const erased = try s.erase(args);
             const self = items[0].term();
+            const tr = s.q.parent(alias.def) orelse return error.MissingProjectionParent;
+            const header = try query.front(s.q, s.ts, tr, alias.args);
             for (0..2) |i| switch (try s.find(if (i == 0) s.env else if (hasOwn(s.ts.get(self))) try s.own(self) else &.{}, .is_projection, alias.def, erased)) {
                 .one => |p| {
                     const row = s.ts.get(p).is_projection;
                     try s.equate(row.args, args);
                     return row.term.term();
                 },
-                .several => |how| return s.joined(if (i == 0) s.env else try s.own(self), alias.def, args, erased, how),
+                .several => |how| if (i != 0 or !try s.general(tr, try s.erase(header))) return s.joined(if (i == 0) s.env else try s.own(self), alias.def, args, erased, how),
                 .nothing => {},
             };
-            const tr = s.q.parent(alias.def) orelse return error.MissingProjectionParent;
-            const header = try query.front(s.q, s.ts, tr, alias.args);
             const count = s.ts.items(header).len;
             if (s.q.langOf(tr)) |item| switch (item) {
                 .fn_once, .async_fn_once, .async_fn_mut => {
@@ -2638,6 +2677,8 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 inline .ptr, .pattern => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
+                // Whoever named the function around the closure, or the function itself, chose these for it.
+                inline .closure, .coroutine, .coroutine_closure, .fn_def => |v| try s.implied(v.args, depth),
                 .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
                     if (s.ts.tag(t) == .dynamic and !bound) for (try s.kept(t)) |r|
                         try s.known.append(s.a, .{ .at = s.at, .from = try s.free(s.ts.get(t).dynamic.region), .to = try s.free(r) });

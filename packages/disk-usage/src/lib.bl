@@ -1,0 +1,23 @@
+//! How much a tree of files takes: on disk, in bytes, or in entries, for each directory and in all.
+//!
+//! ```blaze
+//! let mut walk = disk_usage::Walk::new(disk_usage::Rules { .. });
+//! walk.tree(b"src", mut |found: disk_usage::Found<'_>| Ok(()))?;
+//! println!("{} bytes on disk", walk.total.amount);
+//! ```
+//!
+//! A tree may be of any depth, and paths longer than the system takes at once are no trouble: each directory is
+//! opened from the one above it.
+
+mod amount;
+mod folder;
+mod pattern;
+mod walk;
+
+#[cfg(test)]
+mod tests;
+
+pub use amount::{Unit, size};
+pub use folder::{Clock, Facts, Folder, Kind, Moment, ROOM, facts};
+pub use pattern::Pattern;
+pub use walk::{Follow, Found, Measure, Rules, Usage, Walk};

@@ -208,6 +208,25 @@ pub const Memory = struct {
         return .{ .id = p.id, .offset = @intCast(end), .shared = p.shared };
     }
 
+    /// Whether two addresses are the same in every program that could hold them, or null when only the program can say.
+    pub fn same(self: *const Memory, p: Pointer, q: Pointer) ?bool {
+        if (p.id == 0 and q.id == 0) return p.offset == q.offset;
+        if (p.id != 0 and q.id != 0) {
+            const x = self.allocations.items[p.id - 1];
+            // A function and a vtable have no bytes here, and a program may hold each twice, at any distance.
+            if (p.id == q.id) return if (x.size == 0) null else p.offset == q.offset;
+            const both: u64 = @min(x.alignment, self.allocations.items[q.id - 1].alignment);
+            return if (p.offset % both != q.offset % both) false else null;
+        }
+        // An address is `n` exactly when what lies `n` before it is null. No allocation has null in it or at its end.
+        const to = if (p.id != 0) p else q;
+        const at = to.offset -% (if (p.id != 0) q else p).offset;
+        const info = self.allocations.items[to.id - 1];
+        // Another image may leave out what it is asked for.
+        if (info.closed) |why| if (why == error.ForeignStaticInConstant) return null;
+        return if (at <= info.size or at % info.alignment != 0) false else null;
+    }
+
     fn access(self: *const Memory, p: Pointer, size: u64, alignment: u32, writing: bool) Error!usize {
         try checkAlignment(alignment);
         const info = try self.allocation(p);
@@ -491,6 +510,40 @@ test "rust.code memory failed reservations never publish an allocation" {
         try t.expectError(error.Uninitialized, mem.read(p, 8, 8));
         try mem.writePointer(p, 8, p);
         try t.expectEqual(p, try mem.readPointer(p, 8));
+    }
+}
+
+test "rust.code memory says whether two addresses are the same only where every program agrees" {
+    const t = std.testing;
+    var memory: Memory = .{};
+    defer memory.deinit(t.allocator);
+    const x = try memory.alloc(t.allocator, 8, 4);
+    const y = try memory.alloc(t.allocator, 8, 8);
+    const empty = try memory.alloc(t.allocator, 0, 1);
+    const foreign = try memory.closed(t.allocator, 8, 8, error.ForeignStaticInConstant);
+    const nil: Pointer = .{};
+    for ([_]struct { Pointer, Pointer, ?bool }{
+        .{ nil, nil, true },
+        .{ nil, .{ .offset = 8 }, false },
+        .{ x, nil, false },
+        .{ x.wrapping(8), nil, false },
+        .{ x.wrapping(9), nil, false },
+        .{ x.wrapping(12), nil, null },
+        .{ x.wrapping(-4), nil, null },
+        .{ x, .{ .offset = 1 }, false },
+        .{ x, .{ .offset = 64 }, null },
+        .{ empty, nil, false },
+        .{ foreign, nil, null },
+        .{ x, x, true },
+        .{ x, x.wrapping(4), false },
+        .{ empty, empty, null },
+        .{ empty, empty.wrapping(4), null },
+        .{ x, y, null },
+        .{ x.wrapping(1), y, false },
+        .{ x.wrapping(4), y, null },
+    }) |case| {
+        try t.expectEqual(case[2], memory.same(case[0], case[1]));
+        try t.expectEqual(case[2], memory.same(case[1], case[0]));
     }
 }
 

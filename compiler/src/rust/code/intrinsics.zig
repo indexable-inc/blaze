@@ -18,7 +18,7 @@ pub const transfer = @import("transfer.zig");
 const measure = @import("measure.zig");
 pub const heap = @import("heap.zig");
 pub const float_calls = @import("float_calls.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, pointer_equal, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
 pub const Reflection = enum { info, size, signed, vtable, variants, variant_name, fields, field_id, actual, field_name, offset, element, pointee, generics, function, diagnostic_name };
 pub const Binding = union(enum) { reflection: Reflection, simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind, heap: heap.Op, float: float_calls.Op };
 pub const Table = struct {
@@ -205,6 +205,11 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
                 break :blk if (signed) try b.asr(bytes, by) else try b.lsr(bytes, by);
             } else if (signed) try b.sdiv(bytes, try b.constU64(size)) else try b.udiv(bytes, try b.constU64(size)));
         },
+        .pointer_equal => {
+            if (args.len != 2) return error.CallArity;
+            try guaranteed(c.ts, c.records, dest.t, try c.operandType(args[0]), try c.operandType(args[1]));
+            try dest.put(c, try c.b.cmp(.cmp_eq, try c.operand(args[0]), try c.operand(args[1])));
+        },
         .raw_equal => {
             if (args.len != 2) return error.CallArity;
             const elem = try compared(c.ts, c.records, dest.t, args.len, try c.operandType(args[0]), try c.operandType(args[1]));
@@ -241,6 +246,11 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
 fn counted(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, result: Ty, x: Ty, y: Ty) !Ty {
     if (x != y or (result != Ty.prim(.isize) and result != Ty.prim(.usize))) return error.PointerTypeMismatch;
     return @import("arrays.zig").element(ts, records, x);
+}
+
+/// The answer about two addresses is a byte: they differ, they are the same, or only the program can say.
+fn guaranteed(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, result: Ty, x: Ty, y: Ty) !void {
+    if (x != y or result != Ty.prim(.u8) or @import("slices.zig").fat(ts, records, x)) return error.PointerTypeMismatch;
 }
 
 /// The type whose bytes two references compare.
@@ -298,6 +308,14 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
             const n = std.math.cast(i64, @divExact(bytes, size)) orelse return error.InvalidPointerDistance;
             try f.write(dest, @as(u64, @bitCast(n)));
+        },
+        .pointer_equal => {
+            if (args.len != 2) return error.CallArity;
+            const x = try f.pointerOperand(args[0]);
+            const y = try f.pointerOperand(args[1]);
+            try guaranteed(f.ts, f.table, dest.t, x.t, y.t);
+            const known = f.mem.same(try f.mem.readPointer(x.address, x.by(8)), try f.mem.readPointer(y.address, y.by(8)));
+            try f.write(dest, if (known) |same| @intFromBool(same) else 2);
         },
         .raw_equal => {
             if (args.len != 2) return error.CallArity;

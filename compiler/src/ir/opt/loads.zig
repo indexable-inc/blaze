@@ -31,7 +31,8 @@ const Memory = struct {
     before: []Version,
     out: []Version,
     owner: []Block,
-    /// Exclusive inputs whose address only loads and stores of this function use. No call can reach their bytes.
+    /// Exclusive inputs whose address nobody keeps: only loads and stores of this function use it, and calls that borrow
+    /// it. No other call can reach their bytes, and no access to an address that was not made from them.
     unshared: u32 = 0,
     /// The blocks that one search went through.
     seen: []u32,
@@ -103,11 +104,12 @@ const Memory = struct {
             };
             m.out[b] = version;
         }
-        m.unshared = unsharedInputs(f);
+        m.unshared = m.unsharedInputs();
         return m;
     }
 
-    fn unsharedInputs(f: *const F) u32 {
+    fn unsharedInputs(m: *const Memory) u32 {
+        const f = m.f;
         var exclusive = f.param_noalias_mask;
         if (exclusive == 0) return 0;
         for (0..f.insts.len) |i| {
@@ -123,6 +125,7 @@ const Memory = struct {
                     .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
                     .copy, .reinterpret, .add, .gep => if (Place.of(f, @intCast(i), true).from == Place.of(f, use.value, true).from) continue,
                     .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
+                    .call => if (m.borrows(i, use.value)) continue,
                     else => {},
                 }
                 exclusive &= ~(@as(u32, 1) << @intCast(from.aux));
@@ -131,29 +134,60 @@ const Memory = struct {
         return exclusive;
     }
 
+    /// Whether the callee of call `i` forgets the address `v` when it is done, wherever the call passes it.
+    fn borrows(m: *const Memory, i: usize, v: Id) bool {
+        for (m.f.callArgsOf(i), 0..) |arg, k| if (arg == v and !ssa.Attributes.takes(m.callees, .lent, m.f, i, k)) return false;
+        return true;
+    }
+
+    /// Whether the callee of call `i` may write by way of an address that was made from what `load` reads.
+    fn passes(m: *const Memory, i: Id, load: Access) bool {
+        for (m.f.callArgsOf(i), 0..) |arg, k| {
+            if (Place.of(m.f, arg, true).from == load.origin.from and !ssa.Attributes.takes(m.callees, .unwritten, m.f, i, k)) return true;
+        }
+        return false;
+    }
+
+    /// Whether the address is made from an input that nobody outside this function has while no call borrows it.
+    fn alone(m: *const Memory, access: Access) bool {
+        const from = m.f.insts.get(access.origin.from);
+        return from.op == .param and from.aux < ssa.MAX_PARAMS and m.unshared & (@as(u32, 1) << @intCast(from.aux)) != 0;
+    }
+
     /// Whether write `i` may change what `load` reads. Both belong to one activation, and the address of the load
     /// was not made again in between.
     fn touches(m: *const Memory, i: Id, load: Access) bool {
         const x = m.f.insts.get(i);
-        if (x.op.isStore() and x.op.accessWidth() != 0) return Access.init(m.f, x.lhs, x.aux, x.op.accessWidth()).overlaps(load, m.f);
+        if (x.op.isStore() and x.op.accessWidth() != 0) {
+            const store = Access.init(m.f, x.lhs, x.aux, x.op.accessWidth());
+            // Every address made from such an input leads back to it, so any other one is that of something else.
+            if (store.origin.from != load.origin.from and (m.alone(store) or m.alone(load))) return false;
+            return store.overlaps(load, m.f);
+        }
         if (x.op != .call and x.op != .call_indirect) return true;
-        const from = m.f.insts.get(load.origin.from);
-        if (from.op == .param and from.aux < ssa.MAX_PARAMS and m.unshared & (@as(u32, 1) << @intCast(from.aux)) != 0) return false;
+        if (m.alone(load) and (x.op != .call or !m.passes(i, load))) return false;
         const written = Access.ofCall(m.f, i, m.callees) orelse return true;
         return written.overlaps(load, m.f);
     }
 
     /// The last version before `start`, or itself, in which the bytes of `load` may be new.
-    fn last(m: *Memory, load: Access, start: Version) Version {
+    fn last(m: *Memory, marked: Access, start: Version) Version {
         if (!runs(.disjoint)) return start;
-        if (load.frozen(m.f)) return always;
+        if (marked.frozen(m.f)) return always;
+        var load = marked;
         var version = start;
         while (m.fuel != 0) {
             m.fuel -= 1;
             if (version < m.f.insts.len) {
                 if (m.touches(version, load)) return version;
                 version = m.before[version];
-            } else version = m.above(@intCast(version - m.f.insts.len), load) orelse return version;
+            } else version = m.above(@intCast(version - m.f.insts.len), load) orelse {
+                // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it promised.
+                const offset = std.math.cast(u32, load.origin.at) orelse return version;
+                if (!load.origin.known or load.origin.from == load.ptr) return version;
+                load = .init(m.f, load.origin.from, offset, load.width);
+                continue;
+            };
         }
         return version;
     }
@@ -479,7 +513,7 @@ test "what orders memory ends what is known of it, and is never reused itself" {
 
 test "a write elsewhere does not end what is known of a load, and one to the same bytes does" {
     const t = std.testing;
-    const Case = enum { field, overlap, unique, shared, promised, behind, slice, call_elsewhere, call_here, call_anywhere, apart, taken };
+    const Case = enum { field, overlap, unique, shared, promised, behind, slice, call_elsewhere, call_here, call_anywhere, apart, taken, found, found_taken, lent, lent_written, marked };
     for (std.enums.values(Case)) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -500,6 +534,7 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
         const field = try b.add(p, try b.constU64(8));
         const first = try b.load64(p, 8);
         if (case == .taken) _ = try b.call(1, .void, &.{ q, p });
+        if (case == .found_taken) try b.store64(q, p, 0);
         try b.writeVar(0, entry, try b.constU64(0));
         try b.jump(head);
         b.switchToBlock(head);
@@ -512,23 +547,36 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
             .unique, .shared, .promised, .behind, .slice => try b.store64(q, i, 8),
             .call_elsewhere, .call_here => _ = try b.call(0, .void, &.{ p, i }),
             .call_anywhere, .apart, .taken => _ = try b.call(1, .void, &.{ q, i }),
+            // An address that was in memory is that of something else, unless this one was put there.
+            .found, .found_taken, .marked => try b.store64(try b.load64(q, 0), i, 8),
+            .lent, .lent_written => _ = try b.call(if (case == .lent) 2 else 3, .void, &.{ i, p }),
         }
         try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
         try b.jump(head);
         b.switchToBlock(done);
-        try b.ret(try b.add(first, try b.load64(field, 0)));
+        // As an inlined callee has it, in the block of its body.
+        const again = if (case == .marked) try b.know(field, .{}) else field;
+        if (case == .marked) {
+            b.insts.items(.rhs)[again] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8, .bytes = 8 });
+            b.insts.items(.aux)[again] = 1;
+        }
+        try b.ret(try b.add(first, try b.load64(again, 0)));
         var f = try b.finish();
-        if (case == .unique or case == .apart or case == .taken) f.param_noalias_mask = 1;
+        switch (case) {
+            .unique, .apart, .taken, .found, .found_taken, .lent, .lent_written, .marked => f.param_noalias_mask = 1,
+            else => {},
+        }
         const at: u8 = if (case == .call_here) 12 else 16;
-        const callees = [_]ssa.Attributes{ .{ .writes_only_arg0 = true, .written_first = at, .written_end = at + 4 }, .{} };
+        const callees = [_]ssa.Attributes{ .{ .writes_only_arg0 = true, .written_first = at, .written_end = at + 4 }, .{}, .{ .lent = 2, .unwritten = 2 }, .{ .lent = 2 } };
         const kept = switch (case) {
-            .field, .unique, .promised, .call_elsewhere, .apart => true,
-            .overlap, .shared, .behind, .slice, .call_here, .call_anywhere, .taken => false,
+            .field, .unique, .promised, .call_elsewhere, .apart, .found, .lent, .marked => true,
+            .overlap, .shared, .behind, .slice, .call_here, .call_anywhere, .taken, .found_taken, .lent_written => false,
         };
         errdefer std.debug.print("{s}\n", .{@tagName(case)});
         try t.expectEqual(kept, try run(a, &f, &callees, null, a));
         try ssa.validateFunc(a, &f, null);
-        try t.expectEqual(@as(usize, if (kept) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        const pointers: usize = @intFromBool(case == .found or case == .found_taken or case == .marked);
+        try t.expectEqual(pointers + @as(usize, if (kept) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
 }
 

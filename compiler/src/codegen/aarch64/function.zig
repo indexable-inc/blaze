@@ -187,9 +187,15 @@ const Emitter = struct {
                 // that result itself). Commit it before reusing scratch.
                 // All spill and rematerialization sequences preserve NZCV.
                 const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
-                const b = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[rhss[i]], SCR1);
                 const lo = dstRegOr(dst, SCR0);
-                try e.code.append(e.allocator, if (sub) enc.subsReg(lo, a, b) else enc.addsReg(lo, a, b));
+                const b = locs[rhss[i]];
+                const small: ?u12 = if (b.tag == .remat) std.math.cast(u12, e.func.constValueAt(b.val)) else null;
+                if (small) |c| {
+                    try e.code.append(e.allocator, if (sub) enc.subsImm(lo, a, c) else enc.addsImm(lo, a, c, false));
+                } else {
+                    const from = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, b, SCR1);
+                    try e.code.append(e.allocator, if (sub) enc.subsReg(lo, a, from) else enc.addsReg(lo, a, from));
+                }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, lo);
 
                 // A final carry or high sum takes at most two more rows.
@@ -213,6 +219,9 @@ const Emitter = struct {
                     try e.code.append(e.allocator, enc.subReg(hi, XZR, SCR2));
                 } else {
                     try e.code.append(e.allocator, if (sub) enc.sbcReg(hi, rx, ry) else enc.adcReg(hi, rx, ry));
+                    // The check of a sum: nobody but the branch behind it asks for the carry.
+                    if (!sub and last == i + 1 and e.allocation.use_count[last] == 1 and last + 1 < blk_end and ops[last + 1] == .branch and lhss[last + 1] == last)
+                        try e.last_use.append(e.scratch, @intCast(e.code.items.len - 1));
                 }
                 if (locs[last].tag != .reg) try emitStoreToLoc(e.allocator, e.code, locs[last], hi);
                 return .{ .done = last };
@@ -262,6 +271,7 @@ const Emitter = struct {
             .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, e.allocation.frame_size, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
             .v128, .load128, .peek128, .store128 => return error.UnsupportedOp,
+            .encoded => try e.calls.encoded(i),
             .syscall => try e.calls.syscall(i, e.syscall_target),
             .memchr => try e.calls.memchr(i, e.page_safe),
             // The unwinder put it in x0, which nothing before this has written.

@@ -300,6 +300,8 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         .fn_ptr => try b.fnPtr(0),
         .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
         .vector => return null,
+        // On words, for one processor: CRC32CX. The test below has it, and the other processor refuses it.
+        .encoded => return null,
         .peek128 => blk: {
             const v = try b.load128(.u8x16, try in.p(0), 32);
             b.insts.items(.op)[v] = .peek128;
@@ -360,6 +362,19 @@ fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrTyp
         const out = if (lanes.immediate()) turned: {
             try b.turnedAt(lanes, try in.p(0), .{ .width = 32, .by = 5 }, to);
             break :turned to;
+        } else if (lanes.sources()) |n| coded: {
+            // CNT, UZP1, EOR3, AESE and SHA256H.
+            const word: u32 = switch (lanes) {
+                .vcode1 => 0x4e205800,
+                .vcode2 => 0x4e001800,
+                .vcode3 => 0xce000000,
+                .vonto1 => 0x4e284801,
+                .vonto2 => 0x5e004001,
+                else => unreachable,
+            };
+            const all = [3]u32{ try in.p(0), if (n > 1) try in.p(1) else ssa.NONE, if (n > 2) try in.p(0) else ssa.NONE };
+            try b.encodedAt(@bitCast(word), all[0..n], to);
+            break :coded to;
         } else try b.vector(lanes, try in.p(0), second, to);
         break :blk if (lanes.resultType() == .void) in.params[0] else out;
     } else try apply(&in, op) orelse return null;
@@ -374,7 +389,10 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 
 /// These have no x86-64 code to check.
 fn neonOnly(op: ssa.VectorOp) bool {
-    return op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null;
+    return switch (op) {
+        .veven_u8x16, .veven_u16x8, .veven_u32x4 => true,
+        else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null or op.sources() != null,
+    };
 }
 
 /// Both sides of every bound of an immediate field, and the shapes that have a shorter form.
@@ -432,6 +450,32 @@ const Sweep = struct {
     }
 };
 
+test "an instruction of the processor passes the allocation check on words" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // More values than there are registers, so some operands and results are in memory.
+    var m = ssa.Module{};
+    var b = try ssa.SsaBuilder.init(a, "sums", &.{ .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const crc: ssa.Encoded = @bitCast(@as(u32, 0x9ac05c00));
+    var all: [40]u32 = undefined;
+    all[0] = try b.param(0);
+    all[1] = try b.param(1);
+    for (2..all.len) |i| all[i] = try b.encoded(crc, .u32, &.{ all[i - 1], all[i / 2] });
+    var sum = all[0];
+    for (all[1..]) |v| sum = try b.sub(v, sum);
+    try b.ret(sum);
+    _ = try m.addFunction(a, try b.finish());
+    var planter = Planter(arm_decode){ .a = a };
+    arm_decode.witness = &planter.witness;
+    defer arm_decode.witness = null;
+    try compile(a, &m, 0);
+    try testing.expectEqual(0, planter.unread);
+    try testing.expectError(error.UnsupportedOp, compile(a, &m, 1));
+}
+
 test "every operation passes the allocation check with every kind of constant" {
     var s = Sweep{ .arena = .init(testing.allocator) };
     defer s.arena.deinit();
@@ -472,7 +516,14 @@ fn Planter(comptime D: type) type {
             half: bool = false,
             bases: ?[2]u8 = null,
             pub fn decode(self: @This(), pos: u32) ?Step {
-                var s = self.isa.decode(pos) orelse return null;
+                return self.changed(pos, self.isa.decode(pos) orelse return null);
+            }
+            pub fn given(self: @This(), pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
+                if (!@hasDecl(D.Decoder, "given")) return null;
+                return self.changed(pos, self.isa.given(pos, code, sources, words) orelse return null);
+            }
+            fn changed(self: @This(), pos: u32, step: Step) ?Step {
+                var s = step;
                 if (pos == self.at and self.hide) return null;
                 if (pos == self.at) if (self.half) {
                     s.disp ^= 8;

@@ -292,10 +292,11 @@ impl<A: Allocator> Vec<u8, A> {
             if self.buf.capacity() - self.len < WIDTH {
                 self.try_reserve(WIDTH)?;
             }
+            let block = Simd::from_array(*chunk);
             // SAFETY: there is room for `WIDTH` bytes past the length, in the vector's buffer, which `values` (a shared
             // borrow) is not. The length counts none of them yet.
-            unsafe { self.buf.ptr().add(self.len).cast::<[u8; WIDTH]>().write_unaligned(*chunk) };
-            let found = Simd::from_array(*chunk).simd_eq(Simd::splat(stop)).first_set();
+            unsafe { self.buf.ptr().add(self.len).cast::<[u8; WIDTH]>().write_unaligned(block.to_array()) };
+            let found = block.simd_eq(Simd::splat(stop)).first_set();
             self.len += found.unwrap_or(WIDTH);
             if let Some(lane) = found {
                 return Ok(values.len() - rest.len() + lane);

@@ -73,7 +73,7 @@ fn survive(func: *const Function, a: regalloc.Allocation, values: [2]u32, i: u32
             const gap = a.locs[g];
             if (gap.tag == loc.tag and gap.val == loc.val) return false;
             if (loc.tag == .reg) switch (ops[g]) {
-                .call, .call_indirect, .syscall, .memchr, .thread_addr, .vector, .v128, .caught, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => return false,
+                .call, .call_indirect, .syscall, .memchr, .thread_addr, .vector, .v128, .encoded, .caught, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => return false,
                 else => {},
             };
         }
@@ -150,13 +150,27 @@ fn chain(func: *const Function, use_count: []const u32, i: u32, end: u32) ?Chain
         // group. One low comparison and two per middle limb fit three.
         const limit = 3 * limb_rows;
         while (p - (carry + 1) < limit and end - p >= limb_rows and use_count[p - 1] == 1 and limb(func, use_count, p)) p += limb_rows;
-        return high(func, use_count, p - 1, end, false);
+        const carries = high(func, use_count, p - 1, end, false);
+        // Where nothing adds the carry it is a question, and a branch or a select asks the flags of the sum itself.
+        return if (carries.last == carry and asked(func, use_count, carry, end)) null else carries;
     }
     const flag_op: Op = if (sub) .subs_b else .adds_c;
     if (ops[carry] == flag_op and lhss[carry] == lhss[i] and rhss[carry] == rhss[i]) {
         return high(func, use_count, carry, end, sub);
     }
     return null;
+}
+
+/// Whether the comparison `i` has one user, and that takes it from the flags.
+fn asked(func: *const Function, use_count: []const u32, i: u32, end: u32) bool {
+    if (use_count[i] != 1) return false;
+    for (i + 1..end) |u| {
+        if (func.insts.items(.lhs)[u] == i) switch (func.insts.items(.op)[u]) {
+            .branch, .select => return true,
+            else => {},
+        };
+    }
+    return false;
 }
 
 fn high(func: *const Function, use_count: []const u32, carry: u32, end: u32, sub: bool) Chain {
@@ -291,6 +305,7 @@ fn vector(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, first: u32,
     if (slots.len != 0) {
         if (!op.scalarInput(0)) v.lhs = slots[args[0]];
         if (op.binary() and !op.scalarInput(1)) v.rhs = slots[args[1]];
+        if (op == .vcode3) v.third = slots[args[2]];
         if (op.vectorResult()) v.dst = slots[args[args.len - 1]];
     }
     if (!op.scalarInput(0)) {

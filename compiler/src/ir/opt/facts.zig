@@ -231,6 +231,14 @@ pub fn estimate(s: *const Store, id: Id, left: u8) Range {
     if (left == 0 or !s.word(id)) return now;
     const x = s.f.insts.get(id);
     if (x.op.isCompare()) return if (s.known(id)) |c| .exact(c) else now.meet(.upTo(1));
+    if (x.op == .lsr and s.known(x.rhs) == 56) if (bit_count.init(s.f).count(id)) |n| if (n.wide) {
+        // The steps in between are more than anyone wants to walk.
+        if (s.estimate(n.src, left - 1).single()) |c| return .exact(switch (n.kind) {
+            .ones => @popCount(c),
+            .leading => @clz(c),
+            .trailing => @ctz(c),
+        });
+    };
     if (x.op.operands() == .pair and x.op.isPureValue() and !s.wide(x))
         return now.meet(arithmetic(x.op, s.estimate(x.lhs, left - 1), s.estimate(x.rhs, left - 1)));
     if (x.op == .select) {
@@ -316,7 +324,7 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
         };
         if (n + 2 > list.len) continue;
         switch (x.op) {
-            .copy => {
+            .copy, .reinterpret => if (s.word(x.lhs)) {
                 list[n] = .{ .id = x.lhs, .truth = at.truth };
                 n += 1;
             },

@@ -130,6 +130,13 @@ pub const table = .{
     .{ "(cmp_lt x x)", "0" },
     .{ "(cmp_ult x x)", "0" },
 
+    // All or nothing of a value, as a sum or a difference that saturates is written.
+    .{ "(bit_or y (sub 0 f))", "(select f ones y)" },
+    .{ "(bit_or (sub 0 f) y)", "(select f ones y)" },
+    .{ "(bit_and y (sub 0 f))", "(select f y 0)" },
+    .{ "(bit_and (sub 0 f) y)", "(select f y 0)" },
+    .{ "(bit_and y (sub f 1))", "(select f 0 y)" },
+    .{ "(bit_and (sub f 1) y)", "(select f 0 y)" },
     .{ "(select 0 x y)", "y" },
     .{ "(select A x y)", "x", "A!=0" },
     .{ "(select x y y)", "y" },
@@ -249,7 +256,8 @@ pub fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
 pub const Replacement = union(enum) {
     value: Id,
     constant: u64,
-    op: struct { op: Op, l: Operand, r: Operand },
+    /// `third` is the last value of a select.
+    op: struct { op: Op, l: Operand, r: Operand, third: ?Operand = null },
     address: struct { base: Id, disp: u32 },
     /// An existing value, or a constant that the pass must materialise.
     pub const Operand = union(enum) { value: Id, constant: u64 };
@@ -428,6 +436,7 @@ pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof
                         .op = op,
                         .l = m.result(to.args[0].leaf, head.arity(), args),
                         .r = m.result(to.args[1].leaf, head.arity(), args),
+                        .third = if (op == .select) m.result(to.args[2].leaf, head.arity(), args) else null,
                     } },
                     .address => .{ .address = .{
                         .base = m.x,

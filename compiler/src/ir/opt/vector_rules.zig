@@ -382,6 +382,16 @@ fn first(f: *const Facts, head: Head, bits: u8, x: Id, y: union(enum) { id: Id, 
     return null;
 }
 
+/// The operands of `id = ~mask | other`, for a mask of bytes.
+pub fn outside(f: *const Facts, id: Id) ?struct { mask: Id, other: Id } {
+    if (operation(f, id) != .vor128) return null;
+    for ([2][2]Id{ .{ f.lhs[id], f.rhs[id] }, .{ f.rhs[id], f.lhs[id] } }) |pair| {
+        const m = inverted(f, pair[0]) orelse continue;
+        if (mask(f, m, reach) != 0) return .{ .mask = m, .other = pair[1] };
+    }
+    return null;
+}
+
 /// The number that all lanes have modulo their width.
 fn countOf(f: *const Facts, id: Id, bits: u8) ?u64 {
     const word = constant(f, id, reach) orelse return null;

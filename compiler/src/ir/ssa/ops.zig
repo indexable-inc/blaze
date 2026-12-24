@@ -158,6 +158,41 @@ pub const Neon = enum(u8) {
 /// Reserved for decoding signed high multiplies in older SSA records.
 pub const SMULH = 0x534d0000;
 
+/// One instruction of an ARM processor that works on registers alone: what `encoded` holds in `aux`. It is the word
+/// with zeros where the registers go, and those follow from the operands. The result is in bits 0 to 4. The operands
+/// are in bits 5 to 9, 16 to 20 and 10 to 14, in this order. Which operands there are is all that code around it may
+/// ask: the word says what it does, and only for the processor.
+pub const Encoded = packed struct(u32) {
+    /// The first operand is in the register of the result, and the others follow. In the word this bit is zero.
+    onto: bool,
+    rest: u31,
+
+    pub const most = 3;
+
+    /// The word with these registers. `sources`: without the operand that `onto` speaks of.
+    pub fn with(self: Encoded, to: u5, sources: []const u5) u32 {
+        const plain: Encoded = .{ .onto = false, .rest = self.rest };
+        var word = @as(u32, @bitCast(plain)) | to;
+        const places: [most]u5 = .{ 5, 16, 10 };
+        for (sources, places[0..sources.len]) |r, at| word |= @as(u32, r) << at;
+        return word;
+    }
+    /// Whether it leaves room for this many operands.
+    pub fn takes(self: Encoded, operands: usize) bool {
+        if (operands == 0 or operands > most) return false;
+        const sources: usize = operands - @intFromBool(self.onto);
+        return self.with(0, &.{}) & self.fields(sources) == 0;
+    }
+    fn fields(_: Encoded, sources: usize) u32 {
+        const none: Encoded = .{ .onto = false, .rest = 0 };
+        const all: [most]u5 = @splat(31);
+        return none.with(31, all[0..sources]);
+    }
+    pub fn encode(self: Encoded) u32 {
+        return @bitCast(self);
+    }
+};
+
 /// Internal operations share the existing variadic operand table. Keep
 /// source-level intrinsic overload resolution limited to the Neon subset.
 pub const VectorOp = enum(u8) {
@@ -257,12 +292,39 @@ pub const VectorOp = enum(u8) {
     vshr_i16x8,
     vshr_i32x4,
     vshr_i64x2,
+    /// The even lanes of the first input, then those of the second: the low half of every lane that is twice as wide.
+    /// Only ARM has these.
+    veven_u8x16,
+    veven_u16x8,
+    veven_u32x4,
     // All lanes by the same number, which the instruction holds: see `Turn`.
     vshli,
     vshri,
     vsari,
     /// To the left. What leaves a lane at the top comes in at the bottom.
     vroli,
+
+    // The instruction `Encoded` in a constant, which comes before the result, on one to three vectors.
+    // With `onto` the result is one more input.
+    vcode1,
+    vcode2,
+    vcode3,
+    vonto1,
+    vonto2,
+
+    /// For the instruction with this number of operands.
+    pub fn encoded(onto: bool, operands: usize) VectorOp {
+        return if (onto) ([_]VectorOp{ .vonto1, .vonto2 })[operands - 2] else ([_]VectorOp{ .vcode1, .vcode2, .vcode3 })[operands - 1];
+    }
+    /// The vectors that an instruction of the processor reads beside its result, null for every other operation.
+    pub fn sources(self: VectorOp) ?u8 {
+        return switch (self) {
+            .vcode1, .vonto1 => 1,
+            .vcode2, .vonto2 => 2,
+            .vcode3 => 3,
+            else => null,
+        };
+    }
 
     /// The number in an instruction that shifts by a constant: `w + n`, where `w` is the width of a lane in bits and
     /// `0 < n < w`. So one number says both.
@@ -303,6 +365,7 @@ pub const VectorOp = enum(u8) {
 
     /// Whether operand `i` is a general register. Every other operand is a vector.
     pub fn scalarInput(self: VectorOp, i: usize) bool {
+        if (self.sources()) |n| return i == n;
         return switch (self) {
             .splat, .vsplat64, .vsplat32, .viota64 => i == 0,
             .shrn => i == 1,
@@ -312,12 +375,12 @@ pub const VectorOp = enum(u8) {
     }
     /// The destination is an input too.
     pub fn updates(self: VectorOp) bool {
-        return self == .vmla_u32x4 or self == .vmla_f64x2 or self == .vpick128;
+        return self == .vmla_u32x4 or self == .vmla_f64x2 or self == .vpick128 or self == .vonto1 or self == .vonto2;
     }
     /// The instruction `v128` can hold it: the result depends on the operands alone.
     pub fn valued(self: VectorOp) bool {
         return switch (self) {
-            .load, .vload128, .vstore128, .cas128, .vmla_u32x4, .vmla_f64x2, .vpick128 => false,
+            .load, .vload128, .vstore128, .cas128, .vmla_u32x4, .vmla_f64x2, .vpick128, .vcode1, .vcode2, .vcode3, .vonto1, .vonto2 => false,
             else => true,
         };
     }
@@ -329,13 +392,13 @@ pub const VectorOp = enum(u8) {
     /// Register-only operations with two inputs and no destination read.
     pub fn packet(self: VectorOp) ?IrType {
         return switch (self) {
-            .vand128, .vor128, .vxor128, .vadd_u8x16, .vsub_u8x16, .veq_u8x16, .vgt_i8x16, .vqadd_u8x16, .vqadd_i8x16, .vqsub_u8x16, .vqsub_i8x16, .vlow_u8x16, .vhigh_u8x16, .vshl_u8x16, .vshr_u8x16, .vshr_i8x16 => .u8x16,
-            .vadd_u16x8, .vsub_u16x8, .vmul_u16x8, .veq_u16x8, .vgt_i16x8, .vqadd_u16x8, .vqadd_i16x8, .vqsub_u16x8, .vqsub_i16x8, .vlow_u16x8, .vhigh_u16x8, .vshl_u16x8, .vshr_u16x8, .vshr_i16x8 => .u16x8,
-            .vadd_u32x4, .vsub_u32x4, .veq_u32x4, .vgt_i32x4, .vlow_u32x4, .vhigh_u32x4, .vshl_u32x4, .vshr_u32x4, .vshr_i32x4 => .u32x4,
+            .vand128, .vor128, .vxor128, .vadd_u8x16, .vsub_u8x16, .veq_u8x16, .vgt_i8x16, .vqadd_u8x16, .vqadd_i8x16, .vqsub_u8x16, .vqsub_i8x16, .vlow_u8x16, .vhigh_u8x16, .vshl_u8x16, .vshr_u8x16, .vshr_i8x16, .veven_u8x16 => .u8x16,
+            .vadd_u16x8, .vsub_u16x8, .vmul_u16x8, .veq_u16x8, .vgt_i16x8, .vqadd_u16x8, .vqadd_i16x8, .vqsub_u16x8, .vqsub_i16x8, .vlow_u16x8, .vhigh_u16x8, .vshl_u16x8, .vshr_u16x8, .vshr_i16x8, .veven_u16x8 => .u16x8,
+            .vadd_u32x4, .vsub_u32x4, .veq_u32x4, .vgt_i32x4, .vlow_u32x4, .vhigh_u32x4, .vshl_u32x4, .vshr_u32x4, .vshr_i32x4, .veven_u32x4 => .u32x4,
             .vadd_u64x2, .vsub_u64x2, .vmul_u64x2, .vlow_u64x2, .vhigh_u64x2, .vshl_u64x2, .vshr_u64x2, .vshr_i64x2 => .u64x2,
             .vadd_f32x4, .vsub_f32x4, .vmul_f32x4, .vdiv_f32x4 => .f32x4,
             .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2 => .f64x2,
-            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1, .vwords, .vpick128, .vshli, .vshri, .vsari, .vroli, .cas128 => null,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1, .vwords, .vpick128, .vshli, .vshri, .vsari, .vroli, .cas128, .vcode1, .vcode2, .vcode3, .vonto1, .vonto2 => null,
         };
     }
     /// Both targets encode these as one instruction.
@@ -345,9 +408,11 @@ pub const VectorOp = enum(u8) {
     /// Exchanging the two inputs changes the result.
     pub fn ordered(self: VectorOp) bool {
         return switch (self) {
+            .vcode1, .vonto1 => false,
+            .vcode2, .vcode3, .vonto2 => true,
             .tbl, .vwords, .vpick128, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
             .vsub_f32x4, .vsub_f64x2, .vdiv_f32x4, .vdiv_f64x2, .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2, .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 => true,
-            .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 => true,
+            .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2, .veven_u8x16, .veven_u16x8, .veven_u32x4 => true,
             .vshli, .vshri, .vsari, .vroli => false,
             .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vor128, .vadd_u8x16, .vadd_u16x8, .vmul_u16x8, .veq_u8x16, .veq_u16x8, .veq_u32x4 => false,
@@ -367,25 +432,27 @@ pub const VectorOp = enum(u8) {
         return if (op.immediate() == (turn(aux) != null) and (op.immediate() or aux >> 8 & 0xff == 0)) op else null;
     }
     pub fn arity(self: VectorOp) u32 {
+        if (self.sources()) |n| return n + 2;
         return 1 + @as(u32, @intFromBool(self.binary() or self == .shrn)) + @as(u32, @intFromBool(self.vectorResult()));
     }
     pub fn resultType(self: VectorOp) IrType {
         return if (self.vectorResult() or self == .vstore128 or self == .cas128) .void else .u64;
     }
     pub fn binary(self: VectorOp) bool {
+        if (self.sources()) |n| return n > 1;
         if (self.lanewise() or self.shifts() != null) return true;
         return switch (self) {
             .vshli, .vshri, .vsari, .vroli => false,
-            .eq, .and_, .or_, .xor, .tbl, .pmax, .vwords, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vpick128, .cas128 => true,
+            .eq, .and_, .or_, .xor, .tbl, .pmax, .vwords, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vpick128, .veven_u8x16, .veven_u16x8, .veven_u32x4, .cas128 => true,
             .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             else => unreachable,
         };
     }
     pub fn vectorResult(self: VectorOp) bool {
-        if (self.lanewise() or self.shifts() != null or self.immediate()) return true;
+        if (self.lanewise() or self.shifts() != null or self.immediate() or self.sources() != null) return true;
         return switch (self) {
             .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vword0, .vword1, .cas128 => false,
-            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16, .vcnt128, .vwords, .vpick128 => true,
+            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16, .vcnt128, .vwords, .vpick128, .veven_u8x16, .veven_u16x8, .veven_u32x4 => true,
             else => unreachable,
         };
     }
@@ -520,6 +587,10 @@ pub const Op = enum(u8) {
     /// or of what may be read, so no pass takes it for a load. Only for plain memory that the loop reads anyway.
     /// Only `opt/byte_search.zig` makes these.
     peek128 = 91,
+    /// An instruction of the processor on its registers. `aux` is the `Encoded`. The operands and the result are all
+    /// vectors or all words. It depends on them alone, but a processor may lack it. So nothing may run it where the
+    /// program did not.
+    encoded = 92,
 
     pub const Landing = enum(u32) { cleanup, catch_all };
     pub const Terminator = enum { jump, branch, unwind, ret, trap };
@@ -569,6 +640,7 @@ pub const Op = enum(u8) {
             .param, .phi, .argument_area, .stack_alloc => .{ .operands = .none, .kind = .value },
             .load8, .load16, .load32, .load64, .load128, .peek128, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
             .memchr => .{ .operands = .triple, .kind = .value },
+            .encoded => .{ .operands = .arguments, .kind = .value },
             .nop => .{ .operands = .none, .kind = .dead },
         };
     }

@@ -20,7 +20,7 @@ pub fn returns(symbol: []const u8) bool {
 }
 
 const library = std.StaticStringMap(void).initComptime(.{
-    .{"memcpy"}, .{"memmove"}, .{"memset"},  .{"memcmp"},  .{"bcmp"},           .{"memchr"},        .{"memrchr"}, .{"strlen"},
+    .{"memcpy"}, .{"memmove"}, .{"memset"},  .{"memcmp"},   .{"bcmp"},           .{"memchr"},        .{"memrchr"}, .{"strlen"},
     .{"malloc"}, .{"calloc"},  .{"realloc"}, .{"reallocf"}, .{"posix_memalign"}, .{"aligned_alloc"}, .{"free"},
 });
 
@@ -278,13 +278,13 @@ const Move = struct {
         for (x.targets()) |target| if (target) |block| {
             block.* = m.ids[block.*];
         };
-        switch (x.op) {
-            .call, .call_indirect, .syscall, .vector => {
+        switch (x.op.operands()) {
+            .arguments, .indirect => {
                 const args = m.from.call_args.items[x.lhs..][0..x.rhs];
                 x.lhs = @intCast(m.to.call_args.items.len);
                 try m.to.call_args.appendSlice(m.a, args);
             },
-            else => {},
+            .none, .lhs, .pair, .triple => {},
         }
         m.append(i, x);
     }
@@ -377,6 +377,37 @@ test "a check stays beside a proof with an equal block, and still stops the prog
             try t.expectEqual(6, try result(a, &m, @intCast(id), .{ 3, 4, 9 }));
             try t.expectEqual(null, try result(a, &m, @intCast(id), .{ 5, 4, 9 }));
         }
+    }
+}
+
+test "every operation with a list of operands keeps it when its block joins another" {
+    const a = std.testing.allocator;
+    for (std.enums.values(ssa.Op)) |op| {
+        switch (op.operands()) {
+            .arguments, .indirect => {},
+            .none, .lhs, .pair, .triple => continue,
+        }
+        var f: Function = .{ .name = "joined" };
+        defer f.deinit(a);
+        const insts = [_]Inst{
+            .{ .op = .block, .ty = .void },
+            Inst.makeConst(.u64, 7),
+            .{ .op = .jump, .ty = .void, .aux = 1 },
+            .{ .op = .block, .ty = .void, .aux = 1 },
+            Inst.makeConst(.u64, 9),
+            .{ .op = op, .ty = .u64, .lhs = 1, .rhs = 2, .aux = 1 },
+            .{ .op = .ret, .ty = .void, .lhs = 5 },
+        };
+        for (insts) |x| try f.insts.append(a, x);
+        try f.blocks.appendSlice(a, &.{ .{ .inst_start = 0, .inst_end = 3 }, .{ .inst_start = 3, .inst_end = 7 } });
+        // The first belongs to nobody, so a list left where it was is seen.
+        try f.call_args.appendSlice(a, &.{ 4, 1, 4 });
+        try std.testing.expect(try simplify(a, &f, a, null));
+        try std.testing.expectEqual(1, f.blocks.items.len);
+        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), op).?;
+        const args = f.callArgsOf(at);
+        try std.testing.expectEqual(2, args.len);
+        for (args, [_]u64{ 7, 9 }) |v, want| try std.testing.expectEqual(want, f.constValueAt(v));
     }
 }
 

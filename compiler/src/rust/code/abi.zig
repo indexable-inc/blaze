@@ -149,7 +149,8 @@ pub const Options = struct {
     returns: []const Returns = &.{},
     /// Indexed by source argument, before splitting into ABI words.
     frozen_inputs: u32 = 0,
-    /// `&mut T` where T is `Unpin`: nobody else uses these bytes while the function runs.
+    /// `&mut T` where T is `Unpin`, or a struct that is nothing but one: nobody else uses these bytes while the function
+    /// runs.
     exclusive_inputs: u32 = 0,
     /// For a cell, the host slot of each graph local. Argument zero points to the table of addresses.
     slots: []const ?u32 = &.{},
@@ -172,6 +173,11 @@ pub const Options = struct {
     export_c: ?Target = null,
     /// The system's convention.
     target: ?Target = null,
+
+    /// Whether argument `i`, counted from 1, is in `exclusive_inputs`.
+    pub fn alone(o: *const Options, i: usize) bool {
+        return i <= ssa.MAX_PARAMS and o.exclusive_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
+    }
 
     /// What `sig` follows, null for Rust's own convention.
     pub fn follows(o: *const Options, abi: @import("../ids.zig").Symbol) !?Target {
