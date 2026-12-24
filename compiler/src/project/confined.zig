@@ -4,6 +4,7 @@
 //! confinement.
 //! On Windows it reaches no address of this machine, also with `net`.
 const std = @import("std");
+const Env = @import("../rust/package/model.zig").Env;
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const A = std.mem.Allocator;
@@ -57,6 +58,8 @@ pub const May = struct {
     told: ?S = null,
     /// What a test hears of a write that is refused.
     refusal: ?Refusal = null,
+    /// What the manifest of its package says about it, as Cargo gives it to each program that it starts.
+    variables: []const Env = &.{},
     /// What it prints goes nowhere.
     quiet: bool = false,
     deadline: ?*Deadline = null,
@@ -301,6 +304,7 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     // An isolated program has none unless it was given some.
     const variables = may.env orelse if (may.isolated) @as([]const S, &.{}) else null;
     try prepareEnvironment(&env, variables, temp);
+    for (may.variables) |v| try env.put(v.name, v.value);
     if (may.test_of != null) try @import("test_folders.zig").prepare(a, io, &env, temp);
     if (may.told) |f| try env.put(@import("passed.zig").variable, try cwd.realPathFileAlloc(io, f, a));
     var reads: std.ArrayList(S) = .empty;

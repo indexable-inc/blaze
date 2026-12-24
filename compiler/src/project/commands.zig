@@ -1134,6 +1134,8 @@ pub const RunOptions = struct {
     write: []const S = &.{},
     /// Variables of the environment, for a program that does not get all of them.
     env: []const S = &.{},
+    /// Of the package of the program.
+    variables: @FieldType(confined.May, "variables") = &.{},
 
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?RunOptions {
@@ -1286,6 +1288,10 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     try w.flush();
     var run_options = given;
     run_options.build.sample_run = o.sample_run;
+    // One that others wrote gets only what it was granted.
+    if (!others) if (try unitOf(a, made, made.programs[0], false)) |u| {
+        run_options.variables = u.package.env;
+    };
     if (try machine_files.refused(a, io, made.programs[0], w)) return 1;
     return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
 }
@@ -1311,6 +1317,7 @@ pub fn runFile(a: A, io: Io, given: RunOptions, package_dir: ?S, isolated: bool,
         // Never without a word, also for the own package: what it plays reaches everybody in the room.
         .audio = given.audio,
         .env = if (others) given.env else null,
+        .variables = given.variables,
     }, file, args);
     if (status == 0 and captured.len != 0) {
         const counts = importSamples(a, io, file, captured) catch return status;
@@ -1405,8 +1412,8 @@ pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, 
     var sampled: std.ArrayList(u8) = .empty;
     for (made.programs, 0..) |file, i| {
         if (asked.trial != null and status != 0) break;
-        var env = try confined.environment(a);
-        _ = try confined.programPaths(a, io, &env, made.started);
+        const unit = try unitOf(a, made, file, true);
+        const env = try testEnvironment(a, io, made, unit);
         const guard = try passed.lock(a, io, file);
         defer guard.close(io);
         if (inventory) |inv| try inv.verify(io, file, i);
@@ -1432,7 +1439,6 @@ pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, 
             const folder = try passed.room(a, io, file);
             defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
             try passed.tell(a, io, file, p, folder, &retries);
-            const unit = try testedUnit(a, made, file);
             // Compiled into the program, so it has one place, and `guard` keeps another run of it away.
             var target: ?test_folders.Target = null;
             defer if (target) |*t| t.close(io);
@@ -1445,7 +1451,7 @@ pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, 
                 } else |err| try w.print("CARGO_TARGET_TMPDIR of {s} is not made, because `target/blaze/tmp` in the package is reached through a link or cannot be written: {t}\n", .{ u.target.name, err });
             }
             const launch = now();
-            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .write = writes.items, .refusal = if (unit) |u| refusalOf(u) else null, .keep = if (unit) |u| u.edition == .blaze2027 else false, .test_of = made.started, .told = folder, .quiet = asked.quiet, .deadline = asked.trial, .input = if (asked.trial != null) "" else if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .write = writes.items, .refusal = if (unit) |u| refusalOf(u) else null, .keep = if (unit) |u| u.edition == .blaze2027 else false, .test_of = made.started, .told = folder, .variables = if (unit) |u| u.package.env else &.{}, .quiet = asked.quiet, .deadline = asked.trial, .input = if (asked.trial != null) "" else if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
             var captured: S = "";
             if (asked.trial == null and !made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
             if (inventory != null and asked.capture == null and !asked.quiet) may.output = Io.File.stderr();
@@ -1486,14 +1492,25 @@ pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, 
     return status;
 }
 
-/// The unit that a test program is of. Null for a file alone.
-fn testedUnit(a: A, made: Made, file: S) !?*const project.Unit {
+/// The unit that a program is of, or with `tests` a test program. Null for a file alone.
+fn unitOf(a: A, made: Made, file: S, tests: bool) !?*const project.Unit {
     const plan = made.plan orelse return null;
     if (made.alone) return null;
     const base = std.fs.path.basename(file);
     const name = std.mem.cutSuffix(u8, base, ".exe") orelse base;
-    for (plan.units) |*u| if (u.harness and std.mem.eql(u8, name, try testsOf(a, u.target))) return u;
+    for (plan.units) |*u| {
+        if (u.harness != tests or !tests and u.target.kind != .bin) continue;
+        if (std.mem.eql(u8, name, if (tests) try testsOf(a, u.target) else u.target.name)) return u;
+    }
     return null;
+}
+
+/// What a test program of `unit` is started with, which is part of why its tests may stay out.
+fn testEnvironment(a: A, io: Io, made: Made, unit: ?*const project.Unit) !std.process.Environ.Map {
+    var env = try confined.environment(a);
+    _ = try confined.programPaths(a, io, &env, made.started);
+    if (unit) |u| for (u.package.env) |v| try env.put(v.name, v.value);
+    return env;
 }
 
 fn refusalOf(u: *const project.Unit) confined.Refusal {
@@ -3188,8 +3205,7 @@ const Trial = struct {
         return made;
     }
     fn selection(t: *Trial, made: Made) !passed.Plan {
-        var env = try confined.environment(t.a);
-        _ = try confined.programPaths(t.a, std.testing.io, &env, made.started);
+        const env = try testEnvironment(t.a, std.testing.io, made, try unitOf(t.a, made, made.programs[0], true));
         return (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &env, false, made.dir, .build)) orelse error.SkipZigTest;
     }
     fn outcomes(t: *Trial, made: Made, prefix: S, count: usize) !S {
@@ -3215,7 +3231,7 @@ const Trial = struct {
         for (0..18) |i| {
             const folder = try passed.room(t.a, io, file);
             defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
-            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try confined.environment(t.a), true, made.dir, .build)).?;
+            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try testEnvironment(t.a, io, made, try unitOf(t.a, made, file, true)), true, made.dir, .build)).?;
             try passed.tell(t.a, io, file, p, folder, &.{});
             const args: []const S = switch (i) {
                 0 => &.{ "t_print_", "--test-threads=1" },
@@ -3352,7 +3368,7 @@ test "rust.check tests run again only when something they can reach changed, and
         const file = made.programs[0];
         try trial.tmp.dir.createDirPath(t.io, "told");
         try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "told/log", .data = "ok t_word\nfailed t_add\n" });
-        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &try confined.environment(a), true, made.dir, .build)).?;
+        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &try testEnvironment(a, t.io, made, try unitOf(a, made, file, true)), true, made.dir, .build)).?;
         try passed.learn(a, t.io, file, &again, try trial.tmp.dir.realPathFileAlloc(t.io, "told", a));
         // Even "ok" is incomplete without its record of inputs.
         try trial.runs(made, &.{ always, "t_add t_dyn t_word" });
@@ -3729,7 +3745,7 @@ test "rust.check tests run again after a bare atomic spin loses the fixed world"
         \\    std::thread::scope(|s| { s.spawn(meet); meet(); });
         \\}
     , &out.writer);
-    const env = try confined.environment(a);
+    const env = try testEnvironment(a, t.io, made, try unitOf(a, made, made.programs[0], true));
     for ([_]bool{ true, false }) |fixed| {
         const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false, made.dir, .build)) orelse return error.SkipZigTest;
         try t.expectEqual(fixed, p.record.tests[0].fixed);
@@ -3780,6 +3796,11 @@ test "rust.check a test program has empty folders of its own, and a refused writ
         \\#[test] fn folders_free() {
         \\    all();
         \\    assert!(Command::new(env!("CARGO_BIN_EXE_app")).status().unwrap().success());
+        \\}
+        \\#[test] fn folders_package() {
+        \\    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+        \\    assert_eq!((dir.as_str(), env::var("CARGO_PKG_VERSION").as_deref()), (env!("CARGO_MANIFEST_DIR"), Ok("1.0.0")));
+        \\    assert_eq!(fs::canonicalize(dir).unwrap(), env::current_dir().unwrap());
         \\}
         \\#[test] fn folders_target() { used(Path::new(env!("CARGO_TARGET_TMPDIR"))); }
         \\#[test] fn folders_declared() { fs::write("../shared/made/x", "x").unwrap(); fs::write("made", "x").unwrap(); }
