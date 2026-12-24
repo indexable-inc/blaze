@@ -477,6 +477,23 @@ impl<'o, O: Buffer, S: Allocator + Clone> Writer<'o, O, S> {
         self.word(number.text())
     }
 
+    pub(crate) fn plain_key(&mut self, key: crate::document::Plain<'_>) -> Result<(), StreamError> {
+        self.key_as(|out, _| out.put_str(key.text()))
+    }
+
+    pub(crate) fn plain_text(&mut self, text: crate::document::Plain<'_>) -> Result<(), StreamError> {
+        self.quoted(text.text())
+    }
+
+    fn quoted(&mut self, content: &str) -> Result<(), StreamError> {
+        self.before_value()?;
+        self.out.put_byte(b'"');
+        self.out.put_str(content);
+        self.out.put_byte(b'"');
+        self.after_value();
+        Ok(())
+    }
+
     #[inline]
     fn open(&mut self, map: bool) -> Result<(), StreamError> {
         self.before_value()?;
@@ -579,14 +596,7 @@ impl<'o, O: Buffer, S: Allocator + Clone> Writer<'o, O, S> {
             Event::Bool(b) => self.bool(b),
             Event::Int(n) => n.tell(self),
             Event::Float(x) => self.float(x),
-            Event::Text(text) if text.has_escapes() => {
-                self.before_value()?;
-                self.out.put_byte(b'"');
-                self.out.put_str(text.raw());
-                self.out.put_byte(b'"');
-                self.after_value();
-                Ok(())
-            }
+            Event::Text(text) if text.has_escapes() => self.quoted(text.raw()),
             Event::Text(text) => self.text(text.raw()),
             Event::StartList => self.open(false),
             Event::StartMap => self.open(true),
