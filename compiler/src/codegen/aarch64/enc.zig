@@ -759,6 +759,8 @@ pub fn eor16B(d: u5, n: u5, m: u5) u32 {
     return neonBinary(0x6E20_1C00, d, n, m);
 }
 
+pub const tbl_one: u32 = 0x4e00_0000;
+
 pub fn neonBinary(base: u32, d: u5, n: u5, m: u5) u32 {
     const Fields = packed struct(u32) { rd: u5, rn: u5, low: u6, rm: u5, high: u11 };
     var bits: Fields = @bitCast(base);

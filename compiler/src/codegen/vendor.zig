@@ -8,6 +8,16 @@ const asmr = @import("assembler.zig");
 const arm_asm = @import("aarch64/asm.zig");
 const Target = ssa.convention.Target;
 
+/// A two-register instruction whose meaning is already in the portable IR.
+/// Require the exact encoding, including operand widths and destination use.
+pub fn binaryVector(x: ssa.Machine.One) ?ssa.VectorOp {
+    if (x.words or x.count != 2) return null;
+    return switch (x.code.encode()) {
+        @import("aarch64/enc.zig").tbl_one => .tbl,
+        else => null,
+    };
+}
+
 /// What the call passes or returns. `size`: bytes of one element; `count`: how many a vector has.
 pub const Shape = union(enum) {
     vector: struct { size: u8, count: u8 },
@@ -181,6 +191,7 @@ test "codegen.vendor what is one instruction on registers, and what stays a call
         if (want) |x| {
             const word, const onto, const count = x;
             const got = found orelse return error.StaysACall;
+            try t.expectEqual(@as(?ssa.VectorOp, if (word == 0x4e000000) .tbl else null), binaryVector(got));
             try t.expectEqual(word, got.code.with(0, (&[_]u5{ 0, 0, 0 })[0 .. count - @intFromBool(onto)]));
             const parts: [3]?u32 = if (std.mem.eql(u8, name, "crypto.sha1c")) .{ null, 4, null } else if (std.mem.eql(u8, name, "crypto.sha1h")) .{ 4, null, null } else if (std.mem.eql(u8, name, "crc32cx")) .{ 4, 8, null } else if (std.mem.eql(u8, name, "crc32b")) .{ 4, 4, null } else @splat(null);
             for (parts[0..count], 0..) |part, j| try t.expectEqual(part, got.code.reads(j));

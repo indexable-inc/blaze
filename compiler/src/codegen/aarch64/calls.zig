@@ -598,7 +598,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .and_, .vand128 => enc.neonBinary(0x4e201c00, out_reg, n, m),
         .or_ => enc.orr16B(out_reg, n, m),
         .xor, .vxor128 => enc.eor16B(out_reg, n, m),
-        .tbl => enc.neonBinary(0x4e000000, out_reg, n, m),
+        .tbl => enc.neonBinary(enc.tbl_one, out_reg, n, m),
         .pmax => enc.neonBinary(0x6e20a400, out_reg, n, m),
         .rev16 => enc.neonBinary(0x4e201800, out_reg, n, 0),
         .max => enc.umaxv16B(0, n),

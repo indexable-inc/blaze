@@ -359,6 +359,30 @@ fn countOf(f: *const Facts, id: Id, bits: u8) ?u64 {
     return by;
 }
 
+/// Bits that may occur in any byte. A lookup returns a table byte or zero,
+/// and an interleave only rearranges bytes. Unknown inputs permit every bit.
+fn possibleBits(f: *const Facts, id: Id, depth: u8) u8 {
+    if (depth == 0) return 0xff;
+    const op = operation(f, id) orelse return 0xff;
+    const x = f.lhs[id];
+    const y = f.rhs[id];
+    const word = switch (op) {
+        .vsplat64 => if (f.is_const.get(x)) f.values[x] else return 0xff,
+        .vwords => if (f.is_const.get(x) and f.is_const.get(y)) f.values[x] | f.values[y] else return 0xff,
+        .tbl => return possibleBits(f, x, depth - 1),
+        .vlow_u8x16, .vhigh_u8x16, .vor128, .vxor128 => return possibleBits(f, x, depth - 1) | possibleBits(f, y, depth - 1),
+        .vand128 => return possibleBits(f, x, depth - 1) & possibleBits(f, y, depth - 1),
+        else => return 0xff,
+    };
+    return @reduce(.Or, @as(@Vector(8, u8), @bitCast(word)));
+}
+
+fn keepsBits(f: *const Facts, value: Id, filter: Id) bool {
+    const bits = constant(f, filter, reach) orelse return false;
+    const needed = possibleBits(f, value, 4);
+    return needed != 0xff and splat(u8, needed)[0] & ~bits == 0;
+}
+
 /// `y` is NONE, or the same as `x`, where the operation has one operand.
 pub fn rewrite(f: *const Facts, aux: u32, x: Id, y: Id) ?Found {
     const op = VectorOp.decode(aux) orelse return null;
@@ -385,7 +409,12 @@ pub fn rewrite(f: *const Facts, aux: u32, x: Id, y: Id) ?Found {
         else => return null,
     }
     const as = shape(aux).?;
-    return first(f, as.head, as.width, x, .{ .id = y });
+    if (first(f, as.head, as.width, x, .{ .id = y })) |found| return found;
+    if (op == .vand128) {
+        if (keepsBits(f, x, y)) return .{ .value = x };
+        if (keepsBits(f, y, x)) return .{ .value = y };
+    }
+    return null;
 }
 
 /// The even lanes of two vectors plus their odd lanes. The table cannot say it: its rules speak of one lane.
@@ -651,4 +680,28 @@ test "two shifts that go round are one rotation, whatever number the library wro
             try testing.expectEqual(ssa.meaning.packet(VectorOp.vor128.encode(), a, b).?, ssa.meaning.packet(got.aux, value, value).?);
         };
     }
+}
+
+test "vector masks keep every possible bit after a lookup and interleave" {
+    var s: Sheet = .{};
+    s.leaf();
+    s.word(0x0402_2122_2820_0220);
+    s.word(0x1000_0041_0101_0400);
+    s.push(.vwords, 1, 3);
+    s.push(.tbl, 5, 0);
+    s.push(.tbl, 2, 0);
+    s.word(0x7f7f_7f7f_7f7f_7f7f);
+    s.push(.vlow_u8x16, 6, 7);
+    s.push(.vhigh_u8x16, 7, 6);
+    s.push(.vlow_u8x16, 0, 7);
+    const op = VectorOp.vand128.encode();
+    for ([_]Id{ 6, 10, 11 }) |value| {
+        try testing.expectEqual(Found{ .value = value }, rewrite(&s.facts(), op, value, 9) orelse return error.MissedMask);
+        try testing.expectEqual(Found{ .value = value }, rewrite(&s.facts(), op, 9, value) orelse return error.MissedMask);
+    }
+    try testing.expect(rewrite(&s.facts(), op, 12, 9) == null);
+    // Even the last entry can be selected into any byte.
+    s.values[3] |= 1 << 63;
+    try testing.expect(rewrite(&s.facts(), op, 10, 9) == null);
+    try testing.expect(rewrite(&s.facts(), op, 9, 11) == null);
 }

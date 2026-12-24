@@ -380,8 +380,7 @@ fn operation(a: std.mem.Allocator, x: ssa.Machine.One) !ssa.Function {
         // An operand of less than a register is in its low end. The instruction does not look at the rest.
         v.* = if (part.size == 16) try b.load128(.u8x16, from, part.offset) else if (x.words) try home.load(&b) else try b.v128(.vsplat64, try home.load(&b), ssa.NONE);
     }
-    const word: ssa.IrType = if (x.out.size == 8) .u64 else .u32;
-    const v = try b.encoded(x.code, if (x.words) word else .u8x16, all[0..x.count]);
+    const v = try @import("vendor.zig").instruction(&b, x, all[0..x.count]);
     if (x.out.size == 16) try b.store128(to, v, x.out.offset) else {
         const home: Home = .{ .base = to, .offset = x.out.offset, .size = x.out.size };
         try home.store(&b, if (x.words) v else try b.v128(.vword0, v, ssa.NONE));
