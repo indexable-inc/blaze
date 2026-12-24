@@ -174,6 +174,73 @@ pub fn parse_in<'a, A: Allocator + Copy>(
     text: &'a str,
     opts: CsvOpts<A>,
 ) -> Result<Table<'a, A>, CsvError> {
+    let scan_opts = Scan { delimiter: opts.delimiter, shape: opts.shape, limits: opts.limits };
+    let mut fields = Vec::new_in(opts.alloc);
+    let mut row_ends = Vec::new_in(opts.alloc);
+    scan(text, scan_opts, |event| {
+        match event {
+            Event::Field(span) => {
+                let field = span.decode(opts.alloc)?;
+                fields.try_push(field).map_err(|r| CsvError {
+                    row: span.row, col: span.col, offset: span.end, why: CsvWhy::Alloc(r.why),
+                })?;
+            }
+            Event::Row { row, fields: col, end } => {
+                row_ends.try_push(fields.len()).map_err(|r| CsvError {
+                    row, col, offset: end, why: CsvWhy::Alloc(r.why),
+                })?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Table { fields, row_ends })
+}
+
+/// Options for visiting the input without storing a table.
+#[derive(Clone, Copy, Debug)]
+pub struct Scan {
+    pub delimiter: u8,
+    pub shape: RowShape,
+    pub limits: CsvLimits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quoting {
+    Plain,
+    Quoted,
+    Escaped,
+}
+
+/// A validated field. The text excludes outer quotes and preserves doubled quotes.
+#[derive(Clone, Copy, Debug)]
+pub struct Span<'a> {
+    pub text: &'a str,
+    pub quoting: Quoting,
+    pub row: usize,
+    pub col: usize,
+    /// Offset just past the entire field, including any closing quote.
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Event<'a> {
+    Field(Span<'a>),
+    Row { row: usize, fields: usize, end: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub rows: usize,
+    pub fields: usize,
+}
+
+/// Visit each field and then each row end. A failed scan may have delivered a valid prefix.
+/// A visitor that does nothing validates and counts without allocating.
+pub fn scan<'a>(
+    text: &'a str,
+    opts: Scan,
+    mut visit: impl FnMut(Event<'a>) -> Result<(), CsvError>,
+) -> Result<Counts, CsvError> {
     if matches!(opts.delimiter, b'"' | b'\r' | b'\n') || opts.delimiter >= 0x80 {
         return Err(CsvError {
             row: 1,
@@ -191,12 +258,7 @@ pub fn parse_in<'a, A: Allocator + Copy>(
         });
     }
 
-    let mut fields = Vec::new_in(opts.alloc);
-    let mut row_ends = Vec::new_in(opts.alloc);
-    if text.is_empty() {
-        return Ok(Table { fields, row_ends });
-    }
-
+    let mut fields = 0usize;
     let bytes = text.as_bytes();
     let delim = opts.delimiter;
     let mut i = 0usize;
@@ -212,11 +274,10 @@ pub fn parse_in<'a, A: Allocator + Copy>(
                 why: CsvWhy::TooManyRows { limit: opts.limits.most_rows },
             });
         }
-        let row_start_fields = fields.len();
         let mut col_num = 1usize;
 
         loop {
-            if fields.len() >= opts.limits.most_fields {
+            if fields >= opts.limits.most_fields {
                 return Err(CsvError {
                     row: row_num,
                     col: col_num,
@@ -226,16 +287,12 @@ pub fn parse_in<'a, A: Allocator + Copy>(
             }
 
             let field = if bytes.get(i) == Some(&b'"') {
-                parse_quoted(text, bytes, &mut i, delim, row_num, col_num, opts.alloc)?
+                parse_quoted(text, bytes, &mut i, delim, row_num, col_num)?
             } else {
                 parse_unquoted(text, bytes, &mut i, delim, row_num, col_num)?
             };
-            fields.try_push(field).map_err(|r| CsvError {
-                row: row_num,
-                col: col_num,
-                offset: i,
-                why: CsvWhy::Alloc(r.why),
-            })?;
+            visit(Event::Field(field))?;
+            fields += 1;
 
             match bytes.get(i) {
                 None => break,
@@ -256,7 +313,7 @@ pub fn parse_in<'a, A: Allocator + Copy>(
             }
         }
 
-        let actual_cols = fields.len().saturating_sub(row_start_fields);
+        let actual_cols = col_num;
         if opts.shape == RowShape::Rectangular {
             match expected_cols {
                 None => expected_cols = Some(actual_cols),
@@ -271,26 +328,21 @@ pub fn parse_in<'a, A: Allocator + Copy>(
                 Some(_) => {}
             }
         }
-        row_ends.try_push(fields.len()).map_err(|r| CsvError {
-            row: row_num,
-            col: col_num,
-            offset: i,
-            why: CsvWhy::Alloc(r.why),
-        })?;
+        visit(Event::Row { row: row_num, fields: actual_cols, end: i })?;
         row_num += 1;
     }
 
-    Ok(Table { fields, row_ends })
+    Ok(Counts { fields, rows: row_num - 1 })
 }
 
-fn parse_unquoted<'a, A: Allocator>(
+fn parse_unquoted<'a>(
     text: &'a str,
     bytes: &[u8],
     i: &mut usize,
     delim: u8,
     row: usize,
     col: usize,
-) -> Result<Field<'a, A>, CsvError> {
+) -> Result<Span<'a>, CsvError> {
     let start = *i;
     while let Some(&b) = bytes.get(*i) {
         if b == delim || b == b'\n' {
@@ -304,18 +356,17 @@ fn parse_unquoted<'a, A: Allocator>(
         }
         *i += 1;
     }
-    Ok(Field::Borrowed(text.get(start..*i).unwrap_or("")))
+    Ok(Span { text: text.get(start..*i).unwrap_or(""), quoting: Quoting::Plain, row, col, end: *i })
 }
 
-fn parse_quoted<'a, A: Allocator>(
+fn parse_quoted<'a>(
     text: &'a str,
     bytes: &[u8],
     i: &mut usize,
     delim: u8,
     row: usize,
     col: usize,
-    alloc: A,
-) -> Result<Field<'a, A>, CsvError> {
+) -> Result<Span<'a>, CsvError> {
     let open_pos = *i;
     *i += 1; // skip opening '"'
     let content_start = *i;
@@ -344,44 +395,52 @@ fn parse_quoted<'a, A: Allocator>(
                 }
             }
             let raw = text.get(content_start..content_end).unwrap_or("");
-            if !has_escaped {
-                return Ok(Field::Borrowed(raw));
-            }
-            let mut unescaped = String::try_with_capacity_in(raw.len(), alloc)
-                .map_err(|e| CsvError { row, col, offset: open_pos, why: CsvWhy::Alloc(e) })?;
-            let raw_bytes = raw.as_bytes();
-            let mut seg_start = 0usize;
-            let mut j = 0usize;
-            while let Some(&rb) = raw_bytes.get(j) {
-                if rb == b'"' && raw_bytes.get(j + 1) == Some(&b'"') {
-                    if let Some(seg) = raw.get(seg_start..=j) {
-                        unescaped.try_push_str(seg).map_err(|e| CsvError {
-                            row,
-                            col,
-                            offset: content_start + j,
-                            why: CsvWhy::Alloc(e),
-                        })?;
-                    }
-                    j += 2;
-                    seg_start = j;
-                    continue;
-                }
-                j += 1;
-            }
-            if let Some(tail) = raw.get(seg_start..) {
-                unescaped.try_push_str(tail).map_err(|e| CsvError {
-                    row,
-                    col,
-                    offset: content_end,
-                    why: CsvWhy::Alloc(e),
-                })?;
-            }
-            return Ok(Field::Owned(unescaped));
+            let quoting = if has_escaped { Quoting::Escaped } else { Quoting::Quoted };
+            return Ok(Span { text: raw, quoting, row, col, end: *i });
         }
         *i += 1;
     }
-
     Err(CsvError { row, col, offset: open_pos, why: CsvWhy::UnclosedQuote })
+}
+
+impl<'a> Span<'a> {
+    fn decode<A: Allocator>(self, alloc: A) -> Result<Field<'a, A>, CsvError> {
+        let Span { text: raw, quoting, row, col, end } = self;
+        if quoting != Quoting::Escaped { return Ok(Field::Borrowed(raw)); }
+        let content_end = end - 1;
+        let content_start = content_end - raw.len();
+        let open_pos = content_start - 1;
+        let mut unescaped = String::try_with_capacity_in(raw.len(), alloc)
+            .map_err(|e| CsvError { row, col, offset: open_pos, why: CsvWhy::Alloc(e) })?;
+        let raw_bytes = raw.as_bytes();
+        let mut seg_start = 0usize;
+        let mut j = 0usize;
+        while let Some(&rb) = raw_bytes.get(j) {
+            if rb == b'"' && raw_bytes.get(j + 1) == Some(&b'"') {
+                if let Some(seg) = raw.get(seg_start..=j) {
+                    unescaped.try_push_str(seg).map_err(|e| CsvError {
+                        row,
+                        col,
+                        offset: content_start + j,
+                        why: CsvWhy::Alloc(e),
+                    })?;
+                }
+                j += 2;
+                seg_start = j;
+                continue;
+            }
+            j += 1;
+        }
+        if let Some(tail) = raw.get(seg_start..) {
+            unescaped.try_push_str(tail).map_err(|e| CsvError {
+                row,
+                col,
+                offset: content_end,
+                why: CsvWhy::Alloc(e),
+            })?;
+        }
+        Ok(Field::Owned(unescaped))
+    }
 }
 
 /// Write a single CSV/TSV row into `out`, minimally quoting fields containing the delimiter,
@@ -441,6 +500,27 @@ mod tests {
     use blaze_sim::{Broke, Config};
 
     use super::*;
+
+    #[test]
+    fn scan_preserves_raw_quotes_and_uses_the_same_validation_as_parse() {
+        let mut spans = [("", Quoting::Plain); 3];
+        let mut count = 0;
+        let opts = Scan { delimiter: b',', shape: RowShape::Ragged, limits: CsvLimits::USUAL };
+        let stats = scan("x,\"y\",\"z\"\"!\"\r\n", opts, |event| {
+            if let Event::Field(span) = event {
+                spans[count] = (span.text, span.quoting);
+                count += 1;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!((stats.rows, stats.fields), (1, 3));
+        assert_eq!(spans, [("x", Quoting::Plain), ("y", Quoting::Quoted), ("z\"\"!", Quoting::Escaped)]);
+        for bad in ["bare\"quote", "\"unterminated", "\"after\"x"] {
+            let h = heap();
+            let table = parse_in(bad, CsvOpts { delimiter: b',', shape: opts.shape, limits: opts.limits, alloc: h.alloc() });
+            assert_eq!(scan(bad, opts, |_| Ok(())).unwrap_err(), table.unwrap_err());
+        }
+    }
 
     #[test]
     fn csv_and_tsv_basics_and_errors() {
