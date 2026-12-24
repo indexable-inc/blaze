@@ -194,7 +194,9 @@ pub extern "C" fn search_byte(index: usize, byte: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pointer(view: u32, event: u32, u: f64, v: f64, aspect: f64, t: f64, pin: u32, touch: u32, cancel: u32) {
+pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top: f64, width: f64, height: f64, t: f64, pin: u32, touch: u32, cancel: u32) {
+    if width <= 0.0 || height <= 0.0 { return; }
+    let (u, v, aspect) = ((x-left)/width, (y-top)/height, width/height);
     browser(|s| {
         if view == 1 {
             let kind = if cancel != 0 { 3 } else { event };

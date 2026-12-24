@@ -178,7 +178,7 @@ async function start() {
         const pin = e.target.closest('[data-pin]');
         if (kind === 1 && (pointer !== 'pins' || pin)) box.setPointerCapture(e.pointerId);
         const r = box.getBoundingClientRect();
-        w.pointer(id,kind,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height,r.width/r.height,clock(),
+        w.pointer(id,kind,e.clientX,e.clientY,r.left,r.top,r.width,r.height,clock(),
           pin ? +pin.dataset.pin+1 : 0,+(e.pointerType==='touch'),+(name==='pointercancel'));
         if (pointer !== 'pins' || box.hasPointerCapture(e.pointerId)) view.dirty = true;
       });
