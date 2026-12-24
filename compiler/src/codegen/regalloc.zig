@@ -994,6 +994,43 @@ test "regalloc copy transfers a dying source and retains ownership until last us
     try std.testing.expect(scan.locs[dest].val != scan.locs[dest + 1].val);
 }
 
+test "regalloc arm64 copies a spilled word only when the slots differ" {
+    const t = std.testing;
+    const arm = @import("aarch64.zig");
+    const was = withheld;
+    defer withheld = was;
+    withheld = std.math.maxInt(u32);
+    for ([_]ssa.IrType{ .u64, .f64, .f32 }) |ty| for ([_]bool{ true, false }) |still_live| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "copy", &.{ty}, ty);
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.know(x, .{});
+        if (still_live) try b.store64(try b.stackAlloc(8, 8), x, 0);
+        try b.ret(y);
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[0];
+        const copy = std.mem.findScalar(Op, f.insts.items(.op), .copy).?;
+        const alloc = try @import("aarch64/regalloc.zig").allocate(a, f, .native, &.{});
+        const src = alloc.locs[f.insts.items(.lhs)[copy]];
+        const dst = alloc.locs[copy];
+        try t.expect(src.tag == .spill and dst.tag == .spill);
+        try t.expectEqual(still_live, src.val != dst.val);
+        const image = try arm.compileModule(a, &m, .native, .native());
+        // The destination gets one store, either the incoming argument or its copy.
+        const code = @import("aarch64/regalloc_decode.zig").Decoder{ .words = image.words.items[0..image.code_words] };
+        var writes: u32 = 0;
+        for (0..code.words.len) |i| if (code.decode(@intCast(i))) |step| {
+            if (step.kind == .store and step.base == @import("regalloc_check.zig").SP and step.disp == dst.val) writes += 1;
+        };
+        errdefer std.debug.print("{s} still live {}\n", .{ @tagName(ty), still_live });
+        try t.expectEqual(1, writes);
+    };
+}
+
 test "regalloc leaves a value where the calling convention has it or wants it" {
     const arm = @import("aarch64/regalloc.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

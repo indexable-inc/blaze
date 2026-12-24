@@ -297,7 +297,10 @@ const Emitter = struct {
             .atomic_fence, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => try e.emitAtomic(i),
             .const_u64, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => try e.emitAddress(i),
             .copy => {
-                const src_r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
+                const src = locs[lhss[i]];
+                // A coalesced spill already holds the whole word, just as on a phi edge.
+                if (dst.tag == .spill and std.meta.eql(src, dst)) return i;
+                const src_r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, src, SCR0);
                 try emitStoreToLoc(e.allocator, e.code, dst, src_r);
             },
             .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => {
