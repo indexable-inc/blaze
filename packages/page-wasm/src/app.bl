@@ -260,8 +260,10 @@ pub extern "C" fn mesh(t: f64, still: u32, coarse: u32) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn block_stage(id: u32, aspect: f64, top: f64, height: f64, window: f64, dark: u32, still: u32, entered: u32) -> usize {
-    browser(|s| page_diagrams::stage(mut s.diagrams, id, aspect, top, height, window, dark != 0, still != 0, entered != 0))
+pub extern "C" fn block_stage(id: u32, width: u32, height: u32, density: f64,
+    top: f64, extent: f64, window: f64, dark: u32, still: u32, entered: u32) -> usize {
+    let canvas = page_cad::canvas(width, height, density);
+    browser(|s| page_diagrams::stage(mut s.diagrams, id, canvas, top, extent, window, dark != 0, still != 0, entered != 0))
 }
 
 #[unsafe(no_mangle)]
