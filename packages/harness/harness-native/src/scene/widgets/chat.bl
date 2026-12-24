@@ -562,13 +562,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(tone_ink_muted)
         .set(TextStyle { size: size_chrome, line: line_chrome, role: 0, bold: 0, ..TextStyle::default() });
 
-    let chat_working = w
+    let working_row = w
         .prefab("hn::ChatWorking")
         .is_a(w.lookup("ui::Row"))
         .set(Tooltip { text: ScriptString::from("Working  esc to stop") })
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::fixed(chat_working), h: Sizing::fixed(chat_working) });
-    chat_working
+    working_row
         .child("ring")
         .is_a(w.lookup("ui::Node"))
         .add(Overlay::id())
@@ -676,7 +676,7 @@ pub fn build(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
     w.prefab("hn::ChatAsideWorking")
-        .is_a(chat_working)
+        .is_a(working_row)
         .set(Tooltip { text: ScriptString::from("Asking aside  esc to close") });
 
     w.prefab("hn::ChatUserUnder")

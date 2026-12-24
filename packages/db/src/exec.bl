@@ -22,7 +22,6 @@ use blaze_sql::ast::{
 use blaze_sql::desc::{Description, Returns, Storage, ValueRef};
 use blaze_sql::funcs;
 use blaze_hash::HashMap;
-use blaze_safety::ScopeGuard;
 use blaze_hash::HashSet;
 use blaze_storage::BlockDriver;
 
@@ -1604,13 +1603,9 @@ fn build_groups<A: Allocator + Copy, B: Allocator>(
 
     // The map owns each distinct key. Retain the reusable probe on hits and
     // transfer it only after both allocations for a new group have succeeded.
-    let positions: HashMap<CapVec<Value<A>>, usize, A> = HashMap::new_in(provider);
-    let mut positions = ScopeGuard::new(positions, |map| {
-        for key in map.into_keys() {
-            key.drop_with(alloc);
-        }
-    });
-    let mut probe = CapVec::new();
+    // The keys carry the provider, so the map ends them by itself.
+    let mut positions: HashMap<blaze_own::Vec<Value<A>, A>, usize, A> = HashMap::new_in(provider);
+    let mut probe = blaze_own::Vec::new_in(provider);
     for (ri, row) in rows.iter().enumerate() {
         probe.clear();
         probe.try_reserve_exact(group_by.len())?;
@@ -1625,7 +1620,7 @@ fn build_groups<A: Allocator + Copy, B: Allocator>(
             positions.try_reserve(1)?;
             groups.try_reserve(1)?;
             groups.push(CapVec::new());
-            let key = replace_linear(&mut probe, CapVec::new());
+            let key = core::mem::replace(&mut probe, blaze_own::Vec::new_in(provider));
             if positions.insert(key, next).is_some() {
                 return Err(DbError::CorruptRecord { reason: "duplicate group key" });
             }

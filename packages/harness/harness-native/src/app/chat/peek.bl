@@ -137,22 +137,18 @@ impl Live {
 impl Drop for Peek {
     #[blaze::consumes]
     fn drop(&mut self) {
-        for (path, file) in core::mem::replace(&mut self.files, ABTreeMap::new_in(self.alloc)) {
-            path.drop_with(self.alloc);
-            file.drop_with(self.alloc);
-        }
+        let files = core::mem::replace(&mut self.files, ABTreeMap::new_in(self.alloc));
+        files.into_iter().for_each(|entry| entry.drop_with(self.alloc));
     }
 }
 
 impl Drop for Live {
     #[blaze::consumes]
     fn drop(&mut self) {
-        for (_, key) in core::mem::replace(&mut self.keys, ABTreeMap::new_in(self.alloc)) {
-            key.drop_with(self.alloc);
-        }
-        for (url, key) in core::mem::replace(&mut self.pages, ABTreeMap::new_in(self.alloc)) {
-            (url, key).drop_with(self.alloc);
-        }
+        let keys = core::mem::replace(&mut self.keys, ABTreeMap::new_in(self.alloc));
+        keys.into_iter().for_each(|(_, key)| key.drop_with(self.alloc));
+        let pages = core::mem::replace(&mut self.pages, ABTreeMap::new_in(self.alloc));
+        pages.into_iter().for_each(|entry| entry.drop_with(self.alloc));
     }
 }
 
@@ -215,9 +211,7 @@ fn vocab_path<'a>(group: &str, name: &str, alloc: Alloc<'a>) -> impl core::ops::
 /// The live entities under `ui.inline.live`, by their key, this pass.
 fn live_entities<'w>(root: EntityView<'w>, alloc: Alloc<'static>) -> impl core::ops::Deref<Target = ABTreeMap<'static, Said, EntityView<'w>>> {
     let mut have = LinearGuard::new(ABTreeMap::new_in(alloc), move |map: ABTreeMap<'static, Said, EntityView<'w>>| {
-        for (key, _) in map {
-            key.drop_with(alloc);
-        }
+        map.into_iter().for_each(|(key, _)| key.drop_with(alloc));
     });
     root.each_child(|c| {
         if let Some(l) = c.try_cloned::<&InlineLive>() {
