@@ -20,12 +20,12 @@ pub fn capsule() -> &'static [u8] {
 /// Settled after seventy physics steps in the original sea. The live solver
 /// continues from this lift, pitch, roll, x, y and forward speed.
 pub fn start() -> [f32; 6] {
-    [-1.8194375, 0.020409206, -0.1672986, -36.03223, -20.70695, 6.9931507]
+    [-1.9590594, -0.006382632, -0.16833916, -36.03223, -20.70695, 6.9931507]
 }
 
-/// Rates of the first three components over the next thirtieth of a second.
+/// Heave, pitch and roll rates at the same instant as the opening pose.
 pub fn velocity() -> [f32; 3] {
-    [0.98731756, -0.017067231, 0.02901256]
+    [0.5002704, -0.018607324, 0.039601933]
 }
 
 // Foremast and mainmast each carry four courses. The mizzen has no lower course.
@@ -252,8 +252,11 @@ fn draws_the_full_frigate() {
     assert_ne!(crew(0.0), crew(1.0));
     assert_eq!(sails(0.0, 18.0).iter().sum::<f32>(), 11.0);
     let start = start();
-    assert!((start[0] + 1.8194375).abs() < 0.0001);
-    assert!(velocity()[0] > 0.9);
+    // First frame of the live reference, after seventy steps at 18 m/s.
+    assert!((start[0] + 1.9590593).abs() < 0.0001);
+    assert!((start[1] + 0.00638263).abs() < 0.00001);
+    assert!((start[2] + 0.16833916).abs() < 0.00001);
+    assert!((velocity()[0] - 0.5002704).abs() < 0.0001);
 }
 
 #[test]
