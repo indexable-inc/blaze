@@ -9,8 +9,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, Decoded, Fields, FromValue, FromValueLossy, Map, Shape, ShapeError, ToValue, Value};
-use blaze_own::{Alloc, AllocFailure, BTreeMap, DefaultIn, DropWith, FixedString, LinearGuard, String, cap};
+use blaze_data::{Cursor, Decoded, Fields, FromValue, FromValueLossy, Shape, ShapeError, Sink, Tell, Value};
+use blaze_own::{Alloc, AllocFailure, BTreeMap, DefaultIn, DropWith, FixedString, LinearGuard, String, Vec, cap};
 use crate::OwnedVec;
 use blaze_text::{Writes, parse_all, text_in};
 
@@ -291,19 +291,6 @@ impl<A: Allocator + Copy> Progress<A> {
 
 // ---------------------------------------------------------------- the JSON shape
 
-/// `x` as the double whose shortest form is `x`'s own shortest form (`2.6f32` as `2.6`, not `2.5999999046325684`):
-/// the old JSON writer wrote an `f32` in its own shortest digits, and a JSON writer of doubles writes these the same.
-fn wide(x: f32) -> f64 {
-    let mut digits = FixedString::<32>::new();
-    digits.float_debug(x);
-    match parse_all::<f64>(digits.as_str()) {
-        Ok(w) => w,
-        // A caller can set the public gap directly. Preserve its value even if
-        // the decimal parser rejects it, leaving nonfinite values to the writer.
-        Err(_) => f64::from(x),
-    }
-}
-
 /// The `f32` a double read from JSON stands for, as the old reader read it (the text's digits parsed as an `f32`, not the double
 /// rounded twice); `None` past `f32`'s range.
 fn narrow(x: f64) -> Option<f32> {
@@ -320,20 +307,14 @@ fn record<T, A: Allocator + Clone>(
     c.fields_allowing_extra(read).map(|(value, _skipped_as_before)| value)
 }
 
-/// One field into a map being written.
-fn put<A: Allocator + Clone, T: ToValue<A> + ?Sized>(map: &mut Map<A>, key: &str, v: &T, alloc: A) {
-    let value = v.to_value(alloc.clone());
-    map.insert(String::from_str_in(key, alloc), value);
-}
-
-impl<B: Allocator + Clone> ToValue<B> for Memory {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut m = Map::new_in(alloc.clone());
-        m.insert(String::from_str_in("gap", alloc.clone()), Value::Float(wide(self.gap)));
-        put(&mut m, "due", &self.due, alloc.clone());
-        put(&mut m, "recalled", &self.recalled, alloc.clone());
-        put(&mut m, "missed", &self.missed, alloc);
-        Value::Map(m)
+impl Tell for Memory {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(4)?;
+        to.field("gap", &self.gap)?;
+        to.field("due", &self.due)?;
+        to.field("recalled", &self.recalled)?;
+        to.field("missed", &self.missed)?;
+        to.end()
     }
 }
 
@@ -352,12 +333,12 @@ impl<A: Allocator + Clone> FromValue<A> for Memory {
     }
 }
 
-impl<B: Allocator + Clone> ToValue<B> for Streak {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut m = Map::new_in(alloc.clone());
-        put(&mut m, "days", &self.days, alloc.clone());
-        put(&mut m, "last", &self.last, alloc);
-        Value::Map(m)
+impl Tell for Streak {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(2)?;
+        to.field("days", &self.days)?;
+        to.field("last", &self.last)?;
+        to.end()
     }
 }
 
@@ -398,36 +379,45 @@ impl<T: FromValue<A>, A: Allocator + Copy> FromValue<A> for Isolated<T, A> {
     }
 }
 
-/// `ok` and `unread` as one map in key order (the old derive wrote a `BTreeMap`'s keys sorted); an unread entry whose key
-/// `ok` has too is the older, and is left out.
-fn merged<T: ToValue<B>, A: Allocator, B: Allocator + Clone>(
-    ok: &BTreeMap<String<A>, T, A>,
-    unread: &[Unread<A>],
-    alloc: B,
-) -> Value<B> {
-    let mut sorted: BTreeMap<&str, Value<B>, B> = BTreeMap::new_in(alloc.clone());
-    for u in unread {
-        if !ok.contains_key(u.key.as_str()) {
-            sorted.insert(u.key.as_str(), u.raw.copy_in(alloc.clone()));
-        }
-    }
-    for (key, value) in ok.iter() {
-        sorted.insert(key.as_str(), value.to_value(alloc.clone()));
-    }
-    let mut m = Map::with_capacity_in(sorted.len().min(256), alloc.clone());
-    for (key, value) in sorted {
-        m.insert(String::from_str_in(key, alloc.clone()), value);
-    }
-    Value::Map(m)
+/// The entries that read and those that did not as one map in key order (the old derive wrote a `BTreeMap`'s keys
+/// sorted); an unread entry whose key was read too is the older, and is left out.
+struct Merged<'m, T, A: Allocator> {
+    read: &'m BTreeMap<String<A>, T, A>,
+    unread: &'m [Unread<A>],
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Progress<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut m = Map::new_in(alloc.clone());
-        m.insert(String::from_str_in("checks", alloc.clone()), merged(&self.checks, self.unread.checks.as_slice(), alloc.clone()));
-        m.insert(String::from_str_in("finished", alloc.clone()), merged(&self.finished, self.unread.finished.as_slice(), alloc.clone()));
-        put(&mut m, "streak", &self.streak, alloc);
-        Value::Map(m)
+impl<T: Tell, A: Allocator> Tell for Merged<'_, T, A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut unread = Vec::new_in(Alloc::global());
+        unread.extend(self.unread.iter().filter(|entry| !self.read.contains_key(entry.key.as_str())).enumerate());
+        unread.sort_unstable_by(|(i, a), (j, b)| a.key.as_str().cmp(b.key.as_str()).then(i.cmp(j)));
+        // Of one key the last entry counts.
+        let mut unread = unread
+            .chunk_by(|(_, a), (_, b)| a.key.as_str() == b.key.as_str())
+            .filter_map(|same| same.last())
+            .map(|(_, entry)| *entry)
+            .peekable();
+        to.start_map(self.read.len())?;
+        for (key, value) in self.read.iter() {
+            while let Some(entry) = unread.next_if(|entry| entry.key.as_str() < key.as_str()) {
+                to.field(entry.key.as_str(), &entry.raw)?;
+            }
+            to.field(key.as_str(), value)?;
+        }
+        for entry in unread {
+            to.field(entry.key.as_str(), &entry.raw)?;
+        }
+        to.end()
+    }
+}
+
+impl<A: Allocator> Tell for Progress<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(3)?;
+        to.field("checks", &Merged { read: &self.checks, unread: self.unread.checks.as_slice() })?;
+        to.field("finished", &Merged { read: &self.finished, unread: self.unread.finished.as_slice() })?;
+        to.field("streak", &self.streak)?;
+        to.end()
     }
 }
 
@@ -514,7 +504,7 @@ mod tests {
 
     fn write(p: &Progress<TestHeap>, style: Style) -> String<TestHeap> {
         let options = WriteOptions { style, keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
-        expect_ok(blaze_json::to_string_of_in(p, options, H))
+        expect_ok(blaze_json::to_string_in(p, options, H))
     }
 
     /// Progress as the old derive wrote it: maps by sorted key, every field, an `f32` in its own shortest digits.

@@ -102,7 +102,7 @@ test "rust.mono unsigned range next preserves exhausted state at integer limits"
         try b.store64(output, try b.load64(slot, 8), 0);
         try b.ret(try b.load64(slot, 0));
         const run_id = try module.addFunction(a, try b.finish());
-        var code = try @import("../code/native_test.zig").publish(a, &module);
+        var code = try @import("../../codegen/tests/calling.zig").publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (*[2]T, *u64) callconv(.c) u64, run_id);
         const max = std.math.maxInt(T);

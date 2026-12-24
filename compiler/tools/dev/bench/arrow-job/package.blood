@@ -1,0 +1,1 @@
+Package { name: "arrow_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "arrow" }] }

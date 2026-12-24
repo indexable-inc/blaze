@@ -48,7 +48,7 @@ pub fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u
     var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
     errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
     try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product, edition);
-    var code = try @import("../code/native_test.zig").publish(a, &product.module);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, 0);
     try std.testing.expectEqual(expected, run());
@@ -64,7 +64,7 @@ pub fn expectAcross(dep: []const u8, src: []const u8, editions: [2]@import("../i
     errdefer std.debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
     const macros = try compile.add(&s, dep, &product, editions[0], &.{});
     try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
-    var code = try @import("../code/native_test.zig").publish(a, &product.module);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
 }
@@ -91,6 +91,17 @@ test "rust.body statement macros that end in themselves are flat" {
 
 test "rust.names a captured path needs no `::` before its arguments, also after another macro handed it on" {
     try expectSource("struct V<T,U>{t:T,u:U} impl V<u8,u16>{fn new(n:i32)->i32{n}} macro_rules! comma{(,)=>{u16}} macro_rules! call{($p:path)=>{$p(37)}} macro_rules! hand{($($t:tt)*)=>{$($t)*(0)}} macro_rules! on{($p:path)=>{hand!($p)}} fn f()->i32{on!(V<u8,u16>::new); call!(V<u8,comma![,]>::new)}", 37);
+}
+
+test "rust.names an argument of a macro is read in the edition of the crate that wrote it" {
+    const dep = "#[macro_export] macro_rules! join { ($l:expr, $r:expr $(,)?) => { $l | $r } } #[macro_export] macro_rules! either { ($a:ty | $b:ty) => { 1 } }";
+    const caller = items ++ "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Rate(i32); fn paid(n: i32) -> i32 using rate: &Rate { n | rate.0 } #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { let four = Rate(4); ";
+    for ([_]@import("../ids.zig").Edition{ .rust2018, .rust2021, .rust2024, .blaze }) |writer| {
+        try expectAcross(dep, caller ++ "dep::join!(with rate = &four { paid(32) }, 1) }", .{ writer, .blaze }, 37);
+        try expectAcross(dep, caller ++ "dep::join!({ with rate = &four { paid(1) } }, with rate = &four { paid(32) }) }", .{ writer, .blaze }, 37);
+    }
+    // After a type the `|` belongs to the older macro.
+    try expectAcross(dep, caller ++ "four.0 | 32 | dep::either!(i32 | u32) }", .{ .rust2024, .blaze }, 37);
 }
 
 test "rust.code a place without a value stands for one of any type" {
@@ -221,6 +232,11 @@ test "rust.code aggregates of every layout" {
         "fn f()->i32{let x=30; let y=7; let i=0; let a=[&x,&y]; let r=&a; *a[i]+*r[1]}",
         "struct P{x:i32,y:u64,z:u8} impl Duplicable for P{} fn f()->i32{let n=2; let a=[P{x:9,y:2,z:3};4]; a[0].x+a[1].x+a[n].x+a[3].x+1}",
         "struct B{b:[u64;20],x:i32} impl Duplicable for B{} fn f()->i32{let n=2; let mut v=B{b:[3;20],x:9}; v.b[19]=1; let a=[v;4]; a[0].x+a[1].x+a[n].x+a[3].x+(a[3].b[19] as i32)}",
+        // A write to a constant changes a copy that nobody sees. Reading it needs no copy.
+        "const T:[i32;4]=[1,2,30,7]; fn f()->i32{let i=2; T[i]=5; T[i]+=1; T[i]+T[3]}",
+        "const T:[i32;4]=[1,2,30,7]; fn at(i:usize)->i32{let mut t=T; t[i]=5; let r=&mut T[i]; *r+=1; T[i]+t[i]+*r-T[i]} fn f()->i32{at(2)+at(0)-6}",
+        "struct C{t:[(u8,i32);3],n:i32} const K:C=C{t:[(1,2),(3,30),(5,6)],n:7}; fn at(i:usize)->i32{match K.t[i] {(3,x)=>x,(_,x)=>x-x}} fn f()->i32{let (a,_)=K.t[0]; at(1)+at(2)+K.n+(a as i32)-1}",
+        "fn at(i:usize)->i32{[4,30,7][i]} fn f()->i32{at(1)+at(2)}",
         "enum E{N,S(i32,u8)} fn f()->i32{let i=1; let a=[E::N,E::S(37,2)]; match &a[i] {E::S(x,_)=>*x,E::N=>0}}",
         "enum E{N,S(i32,u8)} impl Duplicable for E{} fn f()->i32{let i=1; let a=[E::N,E::S(37,2)]; match a[i] {E::S(x,_)=>x,E::N=>0}}",
         "struct P{x:i32,y:u64,z:u8} fn last(s:&[P])->i32{match s {[..,p]=>p.x,_=>0}} fn f()->i32{let a=[P{x:1,y:2,z:3},P{x:37,y:5,z:6}]; last(&a)}",
@@ -389,6 +405,57 @@ test "rust.code a library that a block names is loaded by its own path" {
     }
 }
 
+test "a loop over an iterator, a key function and wrappers of one block calls nothing" {
+    const program = items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="panic_bounds_check"] fn bounds(_:usize,_:usize)->!{loop{}}
+        \\#[lang="panic_const_add_overflow"] fn overflow()->!{loop{}}
+        \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized{}
+        \\#[lang="coerce_unsized"] trait CoerceUnsized<T>{}
+        \\impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'a T{}
+        \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
+        \\impl<T> [T] { #[inline] fn len(&self)->usize{ptr_metadata(self as *const [T])} }
+        \\trait Word:Sized { fn of(x:u128)->Self; fn above(&self,x:&Self)->bool; }
+        \\impl Word for u64 { #[inline(always)] fn of(x:u128)->u64{x as u64} fn above(&self,x:&u64)->bool{*self>*x} }
+        \\trait Key { fn image(&self)->u128; }
+        \\impl Key for u64 { #[inline(always)] fn image(&self)->u128{*self as u128} }
+        \\#[inline(always)] fn image<T:Key,W:Word>(k:&T)->W{W::of(k.image())}
+        \\fn keep<T:Key,W:Word>(k:&T,limit:&W)->bool{image::<T,W>(k).above(limit)}
+        \\enum Maybe<T>{None,Some(T)}
+        \\struct Steps<'a>{x:&'a [u64],i:usize}
+        \\impl<'a> Steps<'a>{ fn next(&mut self)->Maybe<&'a u64>{ if self.i<self.x.len() {let v=&self.x[self.i];self.i+=1;Maybe::Some(v)} else {Maybe::None} } }
+        \\fn step<'a,'b>(s:&'b mut Steps<'a>)->Maybe<&'a u64>{s.next()}
+        \\#[inline(never)] fn count_above(x:&[u64],limit:u64)->i32{
+        \\    let mut s=Steps{x:x,i:0}; let mut n=0i32;
+        \\    loop { match step(&mut s) { Maybe::Some(v)=>{ if keep(v,&limit) {n+=1;} else {return n;} } Maybe::None=>{return n;} } }
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{ let x=[9u64,8,7,6,5,4,3,2]; count_above(&x,4) }
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    try compile.single(a, program, null, &product);
+    const m = &product.module;
+    _ = try @import("../../ir/opt.zig").optimizeModule(a, m);
+    var found: usize = 0;
+    for (m.functions.items) |*f| {
+        if (f.attrs.inlining != .never) continue;
+        found += 1;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, target| {
+            if (op != .call or m.functions.items[target].attrs.noreturn_) continue;
+            std.debug.print("still calls {s}\n", .{m.functions.items[target].name});
+            return error.CallLeft;
+        }
+    }
+    try std.testing.expectEqual(1, found);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, m);
+    defer code.deinit();
+    try std.testing.expectEqual(5, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());
+}
+
 test "rust.mono byte and word maps vectorize slices and preserve independent prefix checks" {
     try checkedSliceMap("u8", "0x25");
     try checkedSliceMap("u32", "0xabcd0125");
@@ -427,8 +494,8 @@ fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
     var maps: usize = 0;
     var checked: usize = 0;
     for (view.functions.items, product.module.functions.items) |*f, *original| {
-        if (!@import("../../ir/opt/autovec.zig").mayMapElements(original)) continue;
-        try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
+        if (!@import("../../ir/opt.zig").testing.autovec.mayMapElements(original)) continue;
+        try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         // Both source loops have a panic edge. Only the slice length proves the index valid.
         try std.testing.expect(std.mem.findScalar(ssa.Op, original.insts.items(.op), .call) != null);
         if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) checked += 1;
@@ -473,18 +540,21 @@ test "rust.code a program links what it needs of an archive" {
     const source = start ++
         \\#[link(name="given", kind="static")] unsafe extern "C" { fn first(x: i32) -> i32; }
         \\#[unsafe(no_mangle)] pub extern "C" fn from_rust(x: i32) -> i32 { x + 6 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn nobody_calls(x: i32) -> i32 { x - 6 }
         \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
         \\    // -2350 each time, and then what each case adds.
         \\    let sum = unsafe { first(0) + first(1) + first(2) + first(3) + first(4) + first(5) };
         \\    if sum == 6 * -2350 + 21 + 119 + 2000 + 5 + 45 + 1 { 37 } else { 1 }
         \\}
     ;
-    for ([_]struct { []const mono.Archive, ?anyerror }{
-        .{ &.{given}, null },
+    // `entries` is what `blaze build` says: only the start. The archive alone names `from_rust`.
+    for ([_]struct { []const mono.Archive, ?anyerror, bool }{
+        .{ &.{given}, null, false },
+        .{ &.{given}, null, true },
         // All of it needs a function that nothing has. The system could have it, so only the loader can say so.
-        .{ &.{.{ .name = "given", .bytes = given.bytes, .whole = true }}, error.NotLoaded },
-        .{ &.{.{ .name = "given", .bytes = given.bytes[0 .. given.bytes.len - 900] }}, error.InvalidObject },
-        .{ &.{.{ .name = "given", .bytes = "nothing" }}, error.GapObjectFormat },
+        .{ &.{.{ .name = "given", .bytes = given.bytes, .whole = true }}, error.NotLoaded, false },
+        .{ &.{.{ .name = "given", .bytes = given.bytes[0 .. given.bytes.len - 900] }}, error.InvalidObject, false },
+        .{ &.{.{ .name = "given", .bytes = "nothing" }}, error.GapObjectFormat, false },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -496,13 +566,22 @@ test "rust.code a program links what it needs of an archive" {
             continue;
         };
         try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        const entries = [_]@TypeOf(out.entry){out.entry};
+        if (case[2]) out.module.entries = &entries;
         // The way that `blaze build` goes, since only a whole image has room for every kind of reference.
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         const file = try std.fs.path.join(a, &.{ home, "program" });
         var hits: usize = 0;
-        const image = try @import("../../codegen/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        const native = @import("../../codegen/native.zig");
+        const image = try native.compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        // `nobody_calls` is gone then, and only then is anything. Where it was says nothing: what comes after it can
+        // be of the archive, which starts at a round address.
+        const view = try native.optimized(a, t.allocator, &out.module, .speed);
+        var gone: usize = 0;
+        for (out.module.functions.items, view.functions.items[0..out.module.functions.items.len]) |*all, *left| gone += @intFromBool(left.absent() and !all.absent());
+        try t.expectEqual(case[2], gone != 0);
         try image.write(a, t.io, file, out.entry, "program");
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         const died = got.term == .signal;

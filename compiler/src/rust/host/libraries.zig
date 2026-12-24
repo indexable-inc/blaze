@@ -93,9 +93,32 @@ pub fn asked(name: S, found: Found) Asked {
     return .{ .question = question(name), .answer = found.digest };
 }
 
+/// Names of libraries must be file names. The script chooses the word, and so does a `Requires`.
+fn isFileName(name: S) bool {
+    return name.len != 0 and name.len < 250 and std.mem.findAny(u8, name, "/\x00") == null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+}
+
+/// The `-I` directories of `lib` that the C compiler may read after its answer: those of the system's packages, each
+/// by its own path. A variable that a `.pc` never sets is empty, and what is left of `-I${dir}/` is then the root.
+pub fn headers(a: A, io: Io, lib: Library) ![]const S {
+    var dirs: std.ArrayList(S) = .empty;
+    var flags = std.mem.tokenizeAny(u8, lib.cflags, " \t");
+    while (flags.next()) |flag| if (std.mem.startsWith(u8, flag, "-I")) {
+        const dir = flag[2..];
+        if (!std.mem.startsWith(u8, dir, "/usr/") and !std.mem.startsWith(u8, dir, "/opt/")) continue;
+        const real = Io.Dir.cwd().realPathFileAlloc(io, dir, a) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        // No path with a link, `..` or a slash at its end is its own, so this one lies strictly inside.
+        if (std.mem.eql(u8, dir, real)) try dirs.append(a, dir);
+    };
+    return dirs.items;
+}
+
 fn load(a: A, io: Io, dirs: []const S, name: S, h: *std.crypto.hash.Blake3, depth: u8) !?Library {
     if (depth > 16) return null;
-    const text = for (dirs) |dir| {
+    const text = for (if (isFileName(name)) dirs else &.{}) |dir| {
         const path = try std.fmt.allocPrint(a, "{s}/{s}.pc", .{ dir, name });
         break Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
@@ -355,6 +378,44 @@ test "rust.host pkg-config reads this machine's .pc files and records what they 
     const none = try machine(a, t.io, &.{dir}, "oniguruma");
     try t.expectEqual(null, none.library);
     try t.expect(!std.mem.eql(u8, &none.digest, &(try machine(a, t.io, &.{dir}, "icu-uc")).digest));
+}
+
+test "rust.host pkg-config takes only a file name for the name of a library, also from another library" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "places");
+    try tmp.dir.createDirPath(t.io, "out");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/x.pc", .data = "Version: 1\nCflags: -I/usr\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "places/x.pc", .data = "Version: 1\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "places/asks.pc", .data = "Version: 1\nRequires: ../out/x\n" });
+    const dirs = [_]S{try std.fs.path.join(a, &.{ root, "places" })};
+    try t.expect((try machine(a, t.io, &dirs, "x")).library != null);
+    const own = try std.fs.path.join(a, &.{ root, "out", "x" });
+    for ([_]S{ "../out/x", "./x", own, "", ".", "..", "x\x00", &@as([300]u8, @splat('x')), "asks" }) |name| {
+        try t.expectEqual(null, (try machine(a, t.io, &dirs, name)).library);
+    }
+}
+
+test "rust.host pkg-config lets the C compiler read only directories of the system's packages" {
+    const t = std.testing;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "open.pc", .data = "Version: 1\nCflags: -I${sysroot}/ -I/ -I/usr -I/usr/ -I/usr/../etc -I/opt -I/etc -I/home -I. -I -I/usr/lib/ -I/usr/lib/../lib -I/usr/none-of-it -I/usr/lib\n" });
+    const lib = (try machine(a, t.io, &.{root}, "open")).library.?;
+    try t.expectEqualDeep(&[_]S{"/usr/lib"}, try headers(a, t.io, lib));
+    const mine = try std.fmt.allocPrint(a, "-I{s}", .{root});
+    if (!std.mem.startsWith(u8, root, "/usr/") and !std.mem.startsWith(u8, root, "/opt/"))
+        try t.expectEqual(0, (try headers(a, t.io, .{ .name = "x", .version = "1", .cflags = mine })).len);
 }
 
 test "rust.host pkg-config answers for Linux alone what every promised system has" {

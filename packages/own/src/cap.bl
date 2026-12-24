@@ -51,7 +51,7 @@ use core::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    iter::FusedIterator,
+    iter::{FusedIterator, Walk},
     marker::PhantomData,
     mem::{self, DropGuard, ManuallyDrop, MaybeUninit, align_of, size_of},
     ops::{Bound, Deref, DerefMut, Index, IndexMut, RangeBounds},
@@ -1387,7 +1387,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     /// before the outer guard releases the now-empty buffer.
     #[blaze::consumes]
     pub fn drop_with_fn<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>, mut teardown: impl FnMut(T)) {
-        let mut guard = crate::LinearGuard::new(self, |v| v.free(alloc));
+        let mut guard = crate::LinearGuard::new(self, |v| v.free_empty(alloc));
         guard.clear_elements_with(alloc, |elem, _| teardown(elem));
     }
 
@@ -2920,6 +2920,17 @@ impl<'a, T> Iterator for DequeIter<'a, T> {
     }
 }
 
+impl<'a, T> Walk for DequeIter<'a, T> {
+    gen fn run(self) -> &'a T {
+        for value in self.front {
+            yield value;
+        }
+        for value in self.back {
+            yield value;
+        }
+    }
+}
+
 impl<'a, T> DoubleEndedIterator for DequeIter<'a, T> {
     #[inline]
     fn next_back(&mut self) -> Option<&'a T> {
@@ -2948,6 +2959,17 @@ impl<'a, T> Iterator for DequeIterMut<'a, T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let len = self.front.len() + self.back.len();
         (len, Some(len))
+    }
+}
+
+impl<'a, T> Walk for DequeIterMut<'a, T> {
+    gen fn run(self) -> &'a mut T {
+        for value in self.front {
+            yield value;
+        }
+        for value in self.back {
+            yield value;
+        }
     }
 }
 
@@ -4677,7 +4699,11 @@ impl<T, const K: usize> BucketWriter<T, K> {
         };
         let starts = core::iter::once(0).chain(ends.iter().copied());
         let prefixes = starts.zip(write_at.iter().copied());
-        let mut remaining = DropGuard::new(prefixes, |rest| rest.for_each(drop_bucket));
+        let mut remaining = DropGuard::new(prefixes, |rest| {
+            for prefix in rest {
+                drop_bucket(prefix);
+            }
+        });
         for prefix in &mut *remaining {
             drop_bucket(prefix);
         }
@@ -5857,24 +5883,13 @@ impl<'a> ByteCursor<'a> {
     /// capacity without allocating.
     #[inline]
     pub fn copy_match_within_cap(&mut self, offset: usize, match_len: usize) -> bool {
-        if offset == 0 || offset > self.vec.len() || match_len > self.spare() {
+        let at = self.vec.len();
+        // SAFETY: the slots are the buffer's, and `copy_back` writes only those from `at` on, with values from before.
+        let slots = unsafe { slice::from_raw_parts_mut(self.vec.as_mut_ptr().cast::<MaybeUninit<u8>>(), self.vec.capacity()) };
+        if !crate::copy_back(slots, at, offset, match_len) {
             return false;
         }
-        let mut remaining = match_len;
-        while remaining > 0 {
-            let cur_len = self.vec.len();
-            let src_start = cur_len - offset;
-            let step = remaining.min(offset);
-            let base = self.vec.as_mut_ptr();
-            // SAFETY: Each step reads only initialized bytes (step <= offset <=
-            // cur_len) and writes to disjoint spare slots (step <= remaining).
-            // Publish those bytes before using them as a source in the next step.
-            unsafe {
-                ptr::copy_nonoverlapping(base.add(src_start), base.add(cur_len), step);
-                self.vec.raw.len = cur_len + step;
-            }
-            remaining -= step;
-        }
+        self.vec.raw.len = at + match_len;
         true
     }
 }
@@ -5993,7 +6008,6 @@ pub(crate) mod tests {
         let mut inline = Inline::<1024>::new();
         {
             let erased = Erased::new(&inline);
-            let bump = erased.bump();
             let map = with alloc = erased.handle() {
                 let mut map = FlatMap::new();
                 assert_eq!(map.insert(3, 5), None);
@@ -6005,6 +6019,7 @@ pub(crate) mod tests {
                     Err(error) => panic!("{error}"),
                 }
             };
+            let bump = erased.bump();
             map.drop_with(bump);
             set.drop_with(bump);
         }
@@ -6130,13 +6145,13 @@ pub(crate) mod tests {
         let drops = core::cell::Cell::new(0);
         {
             let erased = Erased::new(&inline);
-            let bump = erased.bump();
             let (buckets, writer) = with alloc = erased.handle() {
                 let buckets = Buckets::<_, 2>::from_tagged_slice(&[(1, 42u64)]);
                 let mut writer = BucketWriter::begin(BucketCounts::from_array([1, 2]));
                 writer.push(1, CountDrop(&drops));
                 (buckets, writer)
             };
+            let bump = erased.bump();
             buckets.drop_with(bump);
             writer.drop_with(bump);
         }
@@ -6677,7 +6692,6 @@ pub(crate) mod tests {
         let mut inline = Inline::<1024>::new();
         {
             let erased = Erased::new(&inline);
-            let bump = erased.bump();
             let drops = core::cell::Cell::new(0);
             let (copy, dropping) = with alloc = erased.handle() {
                 let mut copy = Lists::new();
@@ -6686,6 +6700,7 @@ pub(crate) mod tests {
                 dropping.push_row([CountDrop(&drops), CountDrop(&drops)]);
                 (copy, dropping)
             };
+            let bump = erased.bump();
             copy.drop_with(bump);
             assert_eq!(drops.get(), 0);
             dropping.drop_with(bump);

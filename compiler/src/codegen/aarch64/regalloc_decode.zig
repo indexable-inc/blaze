@@ -26,6 +26,22 @@ pub const Decoder = struct {
         s.next = pos + 1;
         return s;
     }
+
+    /// The instruction `code` with any registers, or null where the word is another one.
+    pub fn given(self: Decoder, pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
+        if (pos >= self.words.len or sources == 0 or sources > ssa.Encoded.most) return null;
+        const w = self.words[pos];
+        const all = [ssa.Encoded.most]u5{ @truncate(w >> 5), @truncate(w >> 16), @truncate(w >> 10) };
+        if (code.with(@truncate(w), all[0..sources]) != w) return null;
+        const name = if (words) &gpr else &vec;
+        var s: Step = .{ .kind = .op, .next = pos + 1, .rd = name(w), .a = name(all[0]) };
+        if (sources > 1) {
+            s.b = name(all[1]);
+            s.order = .arith;
+        }
+        if (sources > 2) s.c = name(all[2]) else if (code.onto) s.c = s.rd;
+        return s;
+    }
 };
 
 pub const Emitted = struct {
@@ -72,8 +88,8 @@ pub fn verify(a: std.mem.Allocator, in: check.Input, words: []const u32) types.C
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const isa = Decoder{ .words = words };
-    if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
     try check.For(Decoder).prove(arena.allocator(), in, isa);
+    if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
 }
 
 /// What each call word reads and loses, from the signatures alone.
@@ -266,6 +282,8 @@ fn word(w: u32, pos: u32) ?Step {
     }
     // Minimum, maximum, and bit-field moves by an immediate.
     if (w & 0x1FC00000 == 0x11C00000 or w & 0x1F800000 == 0x13000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
+    // Two halves of one word are a rotation of it.
+    if (w & 0x1F800000 == 0x13800000 and gpr(n) == gpr(m)) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
     if (w & 0x1F800000 == 0x13800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith };
 
     if (w & 0x1F000000 == 0x0A000000) {
@@ -285,12 +303,13 @@ fn word(w: u32, pos: u32) ?Step {
         };
     }
     if (w & 0x1FE0FC00 == 0x1A000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 30 & 1 == 1) .arith else .none, .flags_in = true, .flags_out = w >> 29 & 1 == 1 };
-    // Conditional compare of two registers.
+    // Conditional compare of a register with five bits, then of two registers.
+    if (w & 0x7FE00C10 == 0x7A400800) return .{ .kind = .op, .a = gpr(n), .flags_in = true, .flags_out = true };
     if (w & 0x7FE00C10 == 0x7A400000) return .{ .kind = .op, .a = gpr(n), .b = gpr(m), .order = .compare, .flags_in = true, .flags_out = true };
     if (w & 0x3FE00800 == 0x1A800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
     if (w & 0x7FE00000 == 0x1AC00000) return switch (w >> 10 & 63) {
-        2, 3, 8, 9, 10 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith },
-        24...27 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m) },
+        2, 3, 8...11 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith },
+        16...27 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m) },
         else => null,
     };
     if (w & 0x7FFF0000 == 0x5AC00000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
@@ -308,9 +327,11 @@ fn memory(w: u32) ?Step {
     const size: u2 = @intCast(w >> 30);
     const width = @as(u8, 1) << size;
     const rn = base(w >> 5);
-    if (w & 0xFF800000 == 0xA9000000) {
-        var s = Step{ .kind = if (load) .load else .store, .base = rn, .disp = 8 * signed(7, w >> 15) };
-        const t = [2]u8{ gpr(w), gpr(w >> 10) };
+    const wide = w & 0xFF800000 == 0xAD000000;
+    if (w & 0x7F800000 == 0x29000000 or wide) {
+        const each: u8 = if (wide) 16 else if (w >> 31 == 1) 8 else 4;
+        var s = Step{ .kind = if (load) .load else .store, .base = rn, .disp = each * signed(7, w >> 15), .width = each };
+        const t = if (wide) [2]u8{ vec(w), vec(w >> 10) } else [2]u8{ gpr(w), gpr(w >> 10) };
         if (load) {
             s.rd, s.rd2 = t;
         } else s.a, s.b = t;
@@ -412,13 +433,21 @@ fn lanes(w: u32) ?Step {
     const accumulate = Step{ .kind = .op, .rd = d, .a = n, .b = m, .c = d };
     if (w & 0xBFE0FC00 == 0x0E000C00) return .{ .kind = .op, .rd = d, .a = gpr(w >> 5) };
     if (w & 0xBFE0FC00 == 0x0E003C00) return .{ .kind = .op, .rd = gpr(w), .a = n };
+    // INS Vd.D[1], Xn: the low word was there before, so the two inputs have an order.
+    if (w & 0xFFFFFC00 == 0x4E181C00) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith };
     if (w & 0xFFE0FC00 == 0x4E001C00) return .{ .kind = .op, .rd = d, .a = gpr(w >> 5), .c = d };
     if (w & 0xFFE08400 == 0x6E000400) return onto;
+    // EXT.
+    if (w & 0xBFE08400 == 0x2E000000) return joined;
     if (w & 0x9F200400 == 0x0E200400) return switch (w & 0xFFE0FC00) {
         0x4EA09400, 0x4E60CC00 => accumulate,
+        // BSL, BIT and BIF.
+        0x6E601C00, 0x6EA01C00, 0x6EE01C00 => .{ .kind = .op, .rd = d, .a = n, .b = m, .c = d, .order = .arith },
         else => switch (w >> 11 & 31) {
             // SUB and CMTST share an opcode, as FADD and FSUB, FDIV and FRECPS do.
-            0x05, 0x06, 0x07 => joined,
+            0x05, 0x06, 0x07, 0x08 => joined,
+            // ADDP.
+            0x17 => joined,
             0x10 => if (w >> 29 & 1 == 1) joined else two,
             0x1A => if (w >> 23 & 1 == 1) joined else two,
             0x1F => joined,
@@ -427,7 +456,16 @@ fn lanes(w: u32) ?Step {
     };
     if (w & 0xBFE0FC00 == 0x2EA08000) return accumulate;
     if (w & 0x9F3E0C00 == 0x0E200800 or w & 0x9F3E0C00 == 0x0E300800 or w & 0xDF3E0C00 == 0x5E300800) return one;
-    if (w & 0x9F800400 == 0x0F000400) return if (w >> 11 & 31 == 2) onto else one;
+    // MOVI has no register to read.
+    if (w & 0x9FF80C00 == 0x0F000400) return .{ .kind = .op, .rd = d };
+    // SRA, SRI and SLI keep some of what was there.
+    if (w & 0x9F800400 == 0x0F000400) return if (w >> 11 & 31 == 2 or w >> 29 & 1 == 1 and (w >> 11 & 31 == 8 or w >> 11 & 31 == 10)) onto else one;
     if (w & 0xBF208C00 == 0x0E000800 or w & 0xBFE0FC00 == 0x0E000000) return joined;
+    // EOR3, BCAX and SM3SS1 have four registers.
+    if (w & 0xFF808000 == 0xCE000000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = vec(w >> 10), .order = .arith };
+    // A scalar float instruction may write a general register, and so may one that copies a lane.
+    if (w & 0x5E000000 == 0x1E000000 or w & 0x9FE08400 == 0x0E000400) return null;
+    // Any other one reads at most what its three fields say. More than it reads is no fault here: `given` is exact.
+    if (w & 0x0E000000 == 0x0E000000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = d, .order = .arith };
     return null;
 }

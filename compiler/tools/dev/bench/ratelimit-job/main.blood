@@ -1,0 +1,34 @@
+/// An access log of `NANOSECONDS CLIENT` lines played through one limiter per client (5 requests a second, bursts of 10):
+/// `ok`, or the nanoseconds to wait, for each line.
+namespace ratelimit_job;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let text: str = std.sys.Fs.read_text(std.sys.Env.arg(0u64) ?? "")?
+            let bytes: [u8] = text
+            let fresh: ratelimit.Limiter = ratelimit.Limiter.new(ratelimit.Config.per_second(5u64, 10u64))
+            let limiters: Map<str, ratelimit.Limiter> = Map.new<str, ratelimit.Limiter>()
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let at: u64 = 0u64
+            while at < text.len() {
+                let start: u64 = at
+                let end: u64 = std.bytes.next_line(bytes, mut at)
+                let cut: u64 = start
+                let now: u64 = std.bytes.parse_u64(bytes, 10u8, mut cut)?
+                if cut >= end || bytes[cut] != ' ' { return 1u8 }
+                let slot: u64 = limiters.ensure_str(text[cut + 1u64..end], fresh.clone())
+                let all: [ratelimit.Limiter] = limiters.values_view_mut()
+                match all[slot].check(now) {
+                    .Allowed => { out.push_str("ok\n") },
+                    .Denied { retry_after_ns } => { out.push_u64(retry_after_ns); out.push_byte('\n') },
+                    .ExceedsBurst => { return 1u8 },
+                }
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

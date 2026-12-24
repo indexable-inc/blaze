@@ -1,0 +1,174 @@
+//! A copy whose length only the running program knows, to where 32 bytes have room, is two vectors: the bytes that it
+//! was asked for and zeros behind them. Most texts that a program puts together are short, and the call of the C
+//! library costs more than their bytes: it finds out how long they are, and its caller gives up what it has in
+//! registers.
+//!
+//! The front end says how much room there is, as a fourth argument of `memcpy` that the library does not look at
+//! (`rust/code/transfer.zig`). Only an append knows it, and what lies in the room behind the copied bytes has no value
+//! afterwards. The program checks each of the three things that this needs, and calls the library where one is missing:
+//! - There are at most 32 bytes. With none, the address of the source may be that of nothing, and the copy reads the
+//!   masks in its place. No branch asks for that: whether a text is empty is hard to guess.
+//! - There is room for 32.
+//! - The 32 bytes from the source on lie in the page of the first, so the hardware has them, see `peek128`.
+//! What lies behind the source is masked off before it goes anywhere. So the bytes that this writes are those of the
+//! source and zeros, whatever else is in memory, and no byte beside a text ends up in the copy of it.
+const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
+const inliner = @import("inliner.zig");
+const A = std.mem.Allocator;
+const F = ssa.Function;
+const Copies = @This();
+
+/// Where the masks are in the read-only data, once a function needs them.
+masks: ?u32 = null,
+
+/// The bytes that such a copy writes.
+const wide = 32;
+
+/// 32 bytes from `wide - n` on are n times 0xff and then zeros.
+const ones_and_zeros: [2 * wide]u8 = @as([wide]u8, @splat(0xff)) ++ @as([wide]u8, @splat(0));
+
+/// The room of a copy that has one.
+fn roomAt(m: *const ssa.Module, f: *const F, i: usize) ?ssa.ValueId {
+    if (f.insts.items(.op)[i] != .call_indirect or f.unwinds(i)) return null;
+    const callee = f.insts.items(.aux)[i];
+    if (callee >= f.insts.len or f.insts.items(.op)[callee] != .extern_addr) return null;
+    if (!std.mem.eql(u8, m.extern_syms.items[f.insts.items(.lhs)[callee]], "memcpy")) return null;
+    const args = f.callArgsOf(i);
+    return if (args.len == 4) args[3] else null;
+}
+
+/// Whether a copy in function `id` became vectors.
+pub fn run(c: *Copies, a: A, m: *ssa.Module, id: usize, scratch: A) !bool {
+    const f = &m.functions.items[id];
+    // The places of calls have 16 bits.
+    if (f.insts.len > std.math.maxInt(u16)) return false;
+    var sites: std.ArrayList(u16) = .empty;
+    for (0..f.insts.len) |i| {
+        const room = roomAt(m, f, i) orelse continue;
+        if (f.insts.items(.op)[room] == .const_u64 and f.constValueAt(room) < wide) continue;
+        try sites.append(scratch, @intCast(i));
+    }
+    if (sites.items.len == 0) return false;
+    const at = c.masks orelse try m.addAlignedRodata(a, &ones_and_zeros, 16);
+    c.masks = at;
+    try inliner.splice(a, scratch, f, try copy(scratch, m, at), sites.items);
+    return true;
+}
+
+fn copy(a: A, m: *ssa.Module, at: u32) !F {
+    var b = try ssa.SsaBuilder.init(a, "copy", &.{ .u64, .u64, .u64, .u64 }, .u64);
+    const start = try b.createBlock();
+    const few = try b.createBlock();
+    const fits = try b.createBlock();
+    const near = try b.createBlock();
+    const far = try b.createBlock();
+    const some = try b.createBlock();
+    const end = try b.createBlock();
+    b.switchToBlock(start);
+    const dest = try b.param(0);
+    const source = try b.param(1);
+    const n = try b.param(2);
+    const room = try b.param(3);
+    try b.branch(try b.cmp(.cmp_ule, n, try b.constU64(wide)), few, far);
+    b.switchToBlock(few);
+    // A second question of one branch has five bits for its number.
+    try b.branch(try b.cmp(.cmp_ult, try b.constU64(wide - 1), room), fits, far);
+    b.switchToBlock(fits);
+    const low = try b.bitAnd(source, try b.constU64(ssa.smallest_page - 1));
+    try b.branch(try b.cmp(.cmp_ule, low, try b.constU64(ssa.smallest_page - wide)), near, far);
+    b.switchToBlock(near);
+    const none = try b.constU64(0);
+    const mask = try b.add(try b.strPtr(at + wide, 0), try b.sub(none, n));
+    const from = try b.select(.u64, try b.cmp(.cmp_eq, n, none), mask, source);
+    var parts: [2]ssa.ValueId = undefined;
+    for (&parts, 0..) |*part, i| {
+        const offset: u32 = @intCast(16 * i);
+        part.* = try b.v128(.vand128, try b.peek128(from, offset), try b.load128(.u8x16, mask, offset));
+    }
+    for (parts, 0..) |part, i| try b.store128(dest, part, @intCast(16 * i));
+    try b.jump(end);
+    b.switchToBlock(far);
+    try b.branch(try b.cmp(.cmp_eq, n, try b.constU64(0)), end, some);
+    b.switchToBlock(some);
+    _ = try b.callIndirect(try b.externAddr(try m.internExternSym(a, "memcpy")), .u64, &.{ dest, source, n });
+    try b.jump(end);
+    b.switchToBlock(end);
+    try b.ret(dest);
+    return b.finish();
+}
+
+const t = std.testing;
+
+/// `fn(dest, source, n, room)`, or without what is given here.
+fn append(m: *ssa.Module, given: struct { n: ?u64 = null, room: ?u64 = null }) !ssa.FnId {
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "append", &.{ .ptr, .ptr, .u64, .u64 }, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const n = if (given.n) |x| try b.constU64(x) else try b.param(2);
+    const room = if (given.room) |x| try b.constU64(x) else try b.param(3);
+    _ = try b.callIndirect(try b.externAddr(try m.internExternSym(a, "memcpy")), .void, &.{ try b.param(0), try b.param(1), n, room });
+    try b.ret(ssa.NONE);
+    return m.addFunction(a, try b.finish());
+}
+
+test "a short copy to where there is room depends on nothing but its bytes, wherever they lie in a page" {
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = try append(&m, .{});
+    _ = try @import("../opt.zig").optimizeModule(a, &m);
+    try ssa.validateModule(a, &m);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for (0..33) |n| for (0..64) |place| {
+        var i = ssa.Interp.init(arena.allocator(), &m, .{});
+        i.place = 64 * place;
+        const dest = try i.allocate(40, 8);
+        const source = try i.allocate(@intCast(@max(1, n)), 1);
+        for (0..5) |w| try i.store(.{ .slot = dest }, @intCast(8 * w), 8, .{ .word = 0xcccc_cccc_cccc_cccc });
+        for (0..n) |k| try i.store(.{ .slot = source }, @intCast(k), 1, .{ .word = 0x80 + k });
+        const args = [_]ssa.Interp.Value{ .{ .slot = dest }, .{ .slot = source }, .{ .word = n }, .{ .word = 32 } };
+        const low = (64 * place + source.base) % ssa.smallest_page;
+        const near = low + wide <= ssa.smallest_page;
+        if (!near and n != 0) {
+            // The call of the library, which only a machine has.
+            try t.expectError(error.Unknown, i.call(id, &args));
+            continue;
+        }
+        _ = try i.call(id, &args);
+        for (0..40) |k| {
+            const byte: u64 = if (k < n) 0x80 + k else if (near and k < wide) 0 else 0xcc;
+            try t.expectEqual(byte, try (try i.load(.{ .slot = dest }, @intCast(k), 1)).bits());
+        }
+    };
+}
+
+test "a copy that has less room than it says is refused, and one that says so stays a call" {
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const any = try append(&m, .{});
+    const small = try append(&m, .{ .room = 31 });
+    const known = try append(&m, .{ .n = 5 });
+    _ = try @import("../opt.zig").optimizeModule(a, &m);
+    try ssa.validateModule(a, &m);
+    for ([_]struct { ssa.FnId, usize, bool }{ .{ any, 2, true }, .{ small, 0, true }, .{ known, 0, false } }) |want| {
+        const ops = m.functions.items[want[0]].insts.items(.op);
+        try t.expectEqual(want[1], std.mem.countScalar(ssa.Op, ops, .store128));
+        try t.expectEqual(want[1], std.mem.countScalar(ssa.Op, ops, .peek128));
+        try t.expectEqual(want[2], std.mem.findScalar(ssa.Op, ops, .call_indirect) != null);
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_]u32{ 8, 31, 32 }) |has| {
+        var i = ssa.Interp.init(arena.allocator(), &m, .{});
+        i.place = 0;
+        const dest = try i.allocate(has, 8);
+        const source = try i.allocate(8, 8);
+        try i.store(.{ .slot = source }, 0, 8, .{ .word = 7 });
+        const got = i.call(any, &.{ .{ .slot = dest }, .{ .slot = source }, .{ .word = 8 }, .{ .word = 32 } });
+        if (has < wide) try t.expect(std.meta.isError(got)) else _ = try got;
+    }
+}

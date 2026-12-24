@@ -1,7 +1,7 @@
 //! Rules that need only the source, so `zig build check` runs them. Usage: lists SRC [--write]
 //! Two lists that a merge makes stale:
-//! - `src/all_tests.zig` imports every file with a named test: Zig collects a file's tests only
-//!   once something analysed imports it.
+//! - `suites` import every file with a named test: Zig collects a file's tests only once something
+//!   analysed imports it. Each file is in the first suite that may hold it, and each suite takes in the one before.
 //! - `Gap` in `src/rust/state.zig` names every `Gap*` and `Unsupported*` error that `src/rust` raises.
 //! That `rust/mono/refusals.zig` says of each error of the evaluator whose fault it is.
 //! And where `extern` may stand:
@@ -20,7 +20,14 @@ const arm_stubs = std.StaticStringMap(void).initComptime(.{
 });
 
 /// `bench_tests.zig` owns these.
-const benches = [_][]const u8{ "accel/", "codegen/sfi/", "bench_tests.zig", "codegen/neon_kernels", "all_tests.zig" };
+const benches = [_][]const u8{ "accel/", "codegen/sfi/", "bench_tests.zig", "codegen/neon_kernels" };
+
+/// Smallest first. `layers.zig` keeps what a suite compiles out of the parts above it.
+const suites = [_]struct { file: []const u8, holds: []const u8 }{
+    .{ .file = "ir_tests.zig", .holds = "ir/" },
+    .{ .file = "codegen_tests.zig", .holds = "codegen/" },
+    .{ .file = "all_tests.zig", .holds = "" },
+};
 
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
@@ -30,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
     const write = args.len > 2 and std.mem.eql(u8, args[2], "--write");
     var dir = try std.Io.Dir.cwd().openDir(io, args[1], .{ .iterate = true });
     defer dir.close(io);
-    var tests: Names = .empty;
+    var tests: [suites.len]Names = @splat(.empty);
     var gaps: Names = .empty;
     var misplaced = false;
     const refusals = try dir.readFileAlloc(io, "rust/mono/refusals.zig", a, .unlimited);
@@ -49,14 +56,44 @@ pub fn main(init: std.process.Init) !void {
         const bench = for (benches) |prefix| {
             if (std.mem.startsWith(u8, path, prefix)) break true;
         } else false;
-        if (!bench and std.mem.find(u8, text, "\ntest \"") != null) try tests.put(a, try std.fmt.allocPrint(a, "    _ = @import(\"{s}\");\n", .{path}), {});
+        if (bench or !named(text)) continue;
+        const suite = for (suites, 0..) |suite, i| {
+            if (std.mem.startsWith(u8, path, suite.holds)) break i;
+        } else unreachable;
+        try tests[suite].put(a, try line(a, path), {});
     }
-    const stale = @intFromBool(try list(a, io, dir, write, "all_tests.zig", "comptime {\n", &tests)) + @as(u8, @intFromBool(try list(a, io, dir, write, "rust/state.zig", "Gap = error{\n", &gaps)));
-    if (stale != 0 and !write) {
+    var stale = false;
+    for (suites, &tests, 0..) |suite, *held, i| {
+        if (i > 0) try held.put(a, try line(a, suites[i - 1].file), {});
+        stale = try list(a, io, dir, write, suite.file, "comptime {\n", held) or stale;
+    }
+    stale = try list(a, io, dir, write, "rust/state.zig", "Gap = error{\n", &gaps) or stale;
+    if (stale and !write) {
         std.debug.print("lists: run `zig run lists.zig -- src --write` in compiler/\n", .{});
         std.process.exit(1);
     }
     if (misplaced) std.process.exit(1);
+}
+
+/// True when the file has a test with a name, which is a string or what it documents.
+fn named(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |row| {
+        if (std.mem.startsWith(u8, row, "test ") and !std.mem.startsWith(u8, row, "test {")) return true;
+    }
+    return false;
+}
+
+test named {
+    const t = std.testing;
+    try t.expect(named("test \"on the first line\" {}"));
+    try t.expect(named("const x = 1;\ntest x {}"));
+    try t.expect(!named("test {\n    _ = 1;\n}"));
+    try t.expect(!named("    test \"in a string or a body\""));
+}
+
+fn line(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "    _ = @import(\"{s}\");\n", .{path});
 }
 
 /// True when a command in the file starts with a name that is rustup's.
@@ -145,8 +182,8 @@ fn list(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, write: bool, path: []
         try dir.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(a, u8, &.{ text[0..from], lines, text[to..] }) });
         return true;
     }
-    for (want.keys()) |line| if (std.mem.find(u8, now, line) == null) std.debug.print("lists: src/{s} lacks {s}", .{ path, line[4..] });
+    for (want.keys()) |wanted| if (std.mem.find(u8, now, wanted) == null) std.debug.print("lists: src/{s} lacks {s}", .{ path, wanted[4..] });
     var it = std.mem.splitScalar(u8, now, '\n');
-    while (it.next()) |line| if (line.len > 4 and std.mem.find(u8, lines, line) == null) std.debug.print("lists: src/{s} has a stale {s}\n", .{ path, line[4..] });
+    while (it.next()) |held| if (held.len > 4 and std.mem.find(u8, lines, held) == null) std.debug.print("lists: src/{s} has a stale {s}\n", .{ path, held[4..] });
     return true;
 }

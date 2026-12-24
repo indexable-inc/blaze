@@ -1,9 +1,9 @@
-//! Pruned SSA promotion for disjoint, uniformly accessed fields.
+//! Pruned SSA promotion for disjoint fields that every access takes whole. The type of a field plays no
+//! part: a word, a float, a pointer and a vector of 16 bytes are one value each.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const l1 = @import("../../l1_frontier.zig");
-const dom = @import("dom.zig");
-const remap = @import("remap.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
+const remap = ssa.remap;
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
 
@@ -16,6 +16,11 @@ const Slot = struct {
     stores: bool = false,
 };
 const Access = struct { block: u32, next: u32 };
+
+/// Vectors of 16 bytes are one type here, and a comparison fills a word.
+fn kind(ty: ssa.IrType) ssa.IrType {
+    return if (ty.isVector()) .u8x16 else if (ty == .i1) .u64 else ty;
+}
 const State = struct {
     last: u32 = NONE,
     incoming: u32 = NONE,
@@ -27,7 +32,7 @@ const Header = struct { inst: ssa.Inst, next: u32 };
 const Escape = @import("terminal_slot.zig");
 const Write = struct { before: u32, addr: u32, value: u32, width: u8 };
 
-pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, scratch: Allocator) !bool {
+pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
     const n = func.insts.len;
     if (blocks.len < 2 or func.predsOf(0).len != 0) return false;
@@ -50,14 +55,17 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     var slots: std.array_hash_map.Auto(Field, Slot) = .empty;
     defer slots.deinit(scratch);
     var widths: u8 = 0;
+    // Aligned words tile the slot. Other fields are found by where they start.
+    var tiled = true;
     for (ops, 0..) |op, i| {
         const width = op.accessWidth();
-        if (width == 0 or op.isStore() or rhs[i] & (width - 1) != 0 or !tracked.get(lhs[i])) continue;
+        if (width == 0 or op.isStore() or !tracked.get(lhs[i])) continue;
         if (width < 8 and tys[i] != .u64) continue;
         widths |= width;
+        tiled = tiled and width <= 8 and rhs[i] & (width - 1) == 0;
         const entry = try slots.getOrPut(scratch, .{ .addr = lhs[i], .offset = rhs[i] });
-        if (!entry.found_existing) entry.value_ptr.* = .{ .ty = tys[i], .width = width };
-        if (entry.value_ptr.ty != tys[i] or entry.value_ptr.width != width) entry.value_ptr.valid = false;
+        if (!entry.found_existing) entry.value_ptr.* = .{ .ty = kind(tys[i]), .width = width };
+        if (entry.value_ptr.width != width) entry.value_ptr.valid = false;
     }
     if (slots.count() == 0) return false;
 
@@ -76,7 +84,13 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             const addr = lhs[i];
             if (!tracked.get(addr)) continue;
             const off = if (store) aux[i] else rhs[i];
-            if (store) {
+            if (store and !tiled) {
+                var pos: u64 = off -| 15;
+                while (pos < @min(@as(u64, off) + width, 1 << 32)) : (pos += 1) {
+                    const hit = slots.getPtr(.{ .addr = addr, .offset = @intCast(pos) }) orelse continue;
+                    if (pos + hit.width > off and (pos != off or hit.width != width)) hit.valid = false;
+                }
+            } else if (store) {
                 // Each read width tiles memory independently. Kill every tile
                 // touched by a non-exact write, including both sides of a split.
                 inline for (.{ 1, 2, 4, 8 }) |unit| {
@@ -92,9 +106,11 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             const slot = slots.getPtr(.{ .addr = addr, .offset = off }) orelse continue;
             if (!slot.valid or slot.width != width) continue;
             if (store) {
-                const ty = tys[rhs[i]];
-                if (!slot.stores and width == 4 and ty == .f32) slot.ty = .f32;
-                if (ty != slot.ty) slot.valid = false;
+                // The field has the type that its writes agree on. A read converts.
+                const ty = kind(tys[rhs[i]]);
+                if (!slot.stores) slot.ty = ty;
+                if (!slot.ty.sameRegister(ty) or (ty.isInt() and ty.byteWidth() != 8)) slot.valid = false;
+                if (slot.ty != ty) slot.ty = .u64;
                 slot.stores = true;
             }
             accesses[i] = .{ .block = @intCast(b), .next = slot.first };
@@ -106,7 +122,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
         if (slot.valid and slot.stores) break;
     } else return false;
 
-    var tree = try dom.computeDominators(scratch, func);
+    var tree = try ssa.computeDominators(scratch, func);
     defer tree.deinit(scratch);
     if (tree.rpo_order.len != blocks.len) return false;
     const state = try scratch.alloc(State, blocks.len);
@@ -124,6 +140,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     defer scratch.free(replacement);
     @memset(replacement, NONE);
     var masks: [3]u32 = @splat(NONE);
+    var nothing: Nothing = .{};
     var changed = false;
     // Bound total frontier visits on large functions with many fields.
     var fuel = 32 * (n + blocks.len + func.block_preds.items.len);
@@ -160,11 +177,20 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
                 count += 1;
             }
         }
-        // A live-in at the allocation itself proves a path without a store.
+        // A path from the allocation without a store reads nothing in particular, as the empty side of a
+        // sum type does, so it may as well read zero. What an argument points at is not ours to name.
+        const start = if (ops[addr] == .stack_alloc) owner(blocks, addr) else 0;
+        var empty: u32 = NONE;
         while (count != 0) {
             count -= 1;
             const block = queue[count];
-            if (block == 0 or (blocks[block].inst_start <= addr and addr < blocks[block].inst_end)) continue :candidates;
+            if (block == start) {
+                if (ops[addr] != .stack_alloc) continue :candidates;
+                empty = try nothing.value(slot.ty, scratch, &headers, heads, @intCast(n));
+                state[block].live = false;
+                continue;
+            }
+            if (block == 0) continue :candidates;
             for (func.predsOf(block)) |p| {
                 if (state[p].last != NONE or state[p].live) continue;
                 state[p].live = true;
@@ -182,7 +208,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             fuel -= cost;
             for (tree.rpo_order) |block| {
                 const s = &state[block];
-                s.incoming = if (s.phi != NONE) s.phi else if (block == 0) NONE else state[tree.idom[block]].outgoing;
+                s.incoming = if (s.phi != NONE) s.phi else if (block == start) empty else if (block == 0) NONE else state[tree.idom[block]].outgoing;
                 s.outgoing = if (s.last != NONE) s.last else s.incoming;
             }
             const before = added;
@@ -207,21 +233,21 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
         }
         for (tree.rpo_order) |block| {
             if (state[block].phi == NONE) continue;
-            const start = func.phi_incomings.items.len;
+            const inputs = func.phi_incomings.items.len;
             for (func.predsOf(block)) |p| {
                 try func.phi_incomings.append(allocator, .{ .block = p, .value = state[p].outgoing });
             }
             const idx = state[block].phi - n;
             if (idx >= headers.items.len) try headers.resize(scratch, idx + 1);
             headers.items[idx] = .{
-                .inst = .{ .op = .phi, .ty = slot.ty, .lhs = @intCast(start), .rhs = blocks[block].preds_len, .aux = block },
+                .inst = .{ .op = .phi, .ty = slot.ty, .lhs = @intCast(inputs), .rhs = blocks[block].preds_len, .aux = block },
                 .next = heads[block],
             };
             heads[block] = @intCast(idx);
         }
         // Keep original values on incoming edges. Truncate only at each
         // promoted read, sharing one mask per width from the entry block.
-        if (slot.width < 8 and slot.ty == .u64) {
+        if (slot.width < 8 and !slot.ty.isFloat()) {
             const mask = &masks[@ctz(slot.width)];
             if (mask.* == NONE) {
                 const bits = (@as(u64, 1) << @intCast(slot.width * 8)) - 1;
@@ -250,12 +276,65 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     return true;
 }
 
-fn storeOp(width: u8) ssa.Op {
+fn owner(blocks: []const ssa.BlockInfo, id: u32) u32 {
+    var low: usize = 0;
+    var high = blocks.len;
+    while (low + 1 < high) {
+        const middle = low + (high - low) / 2;
+        if (blocks[middle].inst_start <= id) low = middle else high = middle;
+    }
+    return @intCast(low);
+}
+
+/// Zero of each kind of register, made once at the top of the function.
+const Nothing = struct {
+    ids: [4]u32 = @splat(NONE),
+
+    fn value(x: *Nothing, ty: ssa.IrType, scratch: Allocator, headers: *std.ArrayListUnmanaged(Header), heads: []u32, n: u32) !u32 {
+        const at: usize = switch (ty) {
+            .f32 => 1,
+            .f64 => 2,
+            .u8x16 => 3,
+            else => 0,
+        };
+        if (x.ids[at] != NONE) return x.ids[at];
+        if (at == 0) return x.put(at, ssa.Inst.makeConst(.u64, 0), scratch, headers, heads, n);
+        const word: u32 = n + @as(u32, @intCast(headers.items.len)) + 1;
+        const made: ssa.Inst = if (at == 3)
+            .{ .op = .v128, .ty = ssa.VectorOp.vsplat64.valueType(), .lhs = word, .rhs = word, .aux = ssa.VectorOp.vsplat64.encode() }
+        else
+            .{ .op = .reinterpret, .ty = ty, .lhs = word };
+        const id = try x.put(at, made, scratch, headers, heads, n);
+        // It goes before its user, so it comes second.
+        _ = try x.put(0, ssa.Inst.makeConst(.u64, 0), scratch, headers, heads, n);
+        return id;
+    }
+
+    fn put(x: *Nothing, at: usize, inst: ssa.Inst, scratch: Allocator, headers: *std.ArrayListUnmanaged(Header), heads: []u32, n: u32) !u32 {
+        try headers.append(scratch, .{ .inst = inst, .next = heads[0] });
+        heads[0] = @intCast(headers.items.len - 1);
+        x.ids[at] = n + heads[0];
+        return x.ids[at];
+    }
+};
+
+pub fn loadOp(width: u8) ssa.Op {
+    return switch (width) {
+        1 => .load8,
+        2 => .load16,
+        4 => .load32,
+        8 => .load64,
+        else => unreachable,
+    };
+}
+
+pub fn storeOp(width: u8) ssa.Op {
     return switch (width) {
         1 => .store8,
         2 => .store16,
         4 => .store32,
         8 => .store64,
+        16 => .store128,
         else => unreachable,
     };
 }
@@ -277,7 +356,7 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
         }
         const width = func.insts.items(.op)[i].accessWidth();
         const from = if (value < n) tys[value] else headers[value - n].inst.ty;
-        const op: ssa.Op = if (width == 8) .copy else if (from == .f32) .reinterpret else .bit_and;
+        const op: ssa.Op = if (width == 16 or (width == 8 and from == tys[i])) .copy else if (width == 8 or from == .f32) .reinterpret else .bit_and;
         func.insts.set(i, .{ .op = op, .ty = tys[i], .lhs = value, .rhs = if (op == .bit_and) masks[@ctz(width)] else NONE });
     }
     if (extra == 0) return;
@@ -320,6 +399,14 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
     remap.values(func, map);
 }
 
+/// The pass without the ones that take what it leaves.
+pub fn alone(a: Allocator, f: *ssa.Function) !bool {
+    var tracked = try Bitset.init(a, f.insts.len);
+    defer tracked.deinit(a);
+    @import("store_forward.zig").EscapeScan.direct(f, tracked);
+    return run(a, f, tracked, a);
+}
+
 test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
     const t = std.testing;
     const a = t.allocator;
@@ -350,8 +437,8 @@ test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
         try b.ret(try b.add(try b.add(byte, half), word));
         var f = try b.finish();
         defer f.deinit(a);
-        try t.expect(try @import("sroa.zig").runSroa(a, &f));
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try t.expect(try alone(a, &f));
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try t.expectEqual(@as(usize, if (overlap) 1 else 3), std.mem.countScalar(ssa.Op, ops, .phi));
         const sum = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
@@ -398,7 +485,7 @@ test "mem2reg preserves f32 payload bits and rejects mixed store types" {
         var f = try b.finish();
         defer f.deinit(a);
         _ = try @import("sroa.zig").runSroa(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const read = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         try t.expectEqual(if (mixed) ssa.Op.load32 else ssa.Op.reinterpret, read.op);
         if (!mixed) {
@@ -454,11 +541,12 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
         }
         var f = try b.finish();
         defer f.deinit(a);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         _ = try @import("sroa.zig").runSroa(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
-        if (case != .publish and case != .direct and case != .cast) {
+        // What was never written may be anything, so `missing` starts from a zero.
+        if (case != .publish and case != .direct and case != .cast and case != .missing) {
             try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) != null);
             continue;
         }
@@ -478,7 +566,7 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
         try t.expect(std.mem.findScalar(ssa.Op, ops[0..at], .store64) == null);
         for (f.phiArgsOf(write.rhs)) |inc| {
             if (inc.block == entry) {
-                try t.expectEqual(7, f.constValueAt(inc.value));
+                try t.expectEqual(@as(u64, if (case == .missing) 0 else 7), f.constValueAt(inc.value));
             } else {
                 try t.expectEqual(body, inc.block);
                 try t.expectEqual(ssa.Op.add, ops[inc.value]);
@@ -525,9 +613,9 @@ test "mem2reg promotes multiple loop accumulators escaping before unwinding call
     try b.trap();
     var f = try b.finish();
     defer f.deinit(a);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try t.expect(try @import("sroa.zig").runSroa(a, &f));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
     try t.expectEqual(@as(usize, 2), std.mem.countScalar(ssa.Op, ops, .phi));

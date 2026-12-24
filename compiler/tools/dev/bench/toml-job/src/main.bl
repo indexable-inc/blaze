@@ -1,0 +1,17 @@
+//! A TOML file as compact JSON, keys in the order of the file.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: toml FILE")?;
+    let text = std::fs::read_to_string(move name)?;
+    let heap = own::Heap::process().shared();
+    let json = own::BrandedAlloc::scope(heap, |alloc| {
+        let doc = toml::Document::parse_in(&text, toml::Limits::SHIPPED, alloc)?;
+        let options = json::WriteOptions { keys: json::KeyOrder::Insertion, ..json::WriteOptions::COMPACT };
+        let json = json::to_string_in(&doc, options, heap)?;
+        doc.free(alloc);
+        Ok::<_, Failure>(json)
+    })?;
+    std::io::Write::write_all(mut std::io::stdout(), json.as_bytes())?;
+    Ok(())
+}

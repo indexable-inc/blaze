@@ -1,0 +1,5 @@
+//! One Zstandard frame of text with the checksum of its content, at the default level.
+fn make(scale: u64) -> Vec<u8> {
+    let text = crate::corpus::text(4, usize::try_from(scale).unwrap_or(0) * (48 << 20));
+    zstd::compress_in(&text, zstd::CompressOpts::DEFAULT, own::Heap::process().shared()).map_or(Vec::new(), |frame| frame.as_slice().to_vec())
+}

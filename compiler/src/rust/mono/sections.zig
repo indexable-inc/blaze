@@ -21,7 +21,7 @@ const Os = enum {
 
     /// The system that the crate's cfg names. A crate without one is a test's, and runs here.
     fn of(crate: anytype) error{GapLinkSection}!Os {
-        for (crate.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) return std.meta.stringToEnum(Os, v.value) orelse error.GapLinkSection;
+        if (crate.options.os) |os| return std.meta.stringToEnum(Os, os) orelse error.GapLinkSection;
         return switch (@import("builtin").os.tag) {
             .windows => .windows,
             .linux => .linux,
@@ -260,7 +260,11 @@ pub const Sections = struct {
                 try failed(queue, coverage, d, err);
                 continue;
             };
-            queue.placed(1) catch |err| try failed(queue, coverage, d, err);
+            queue.placed(1) catch |err| {
+                try failed(queue, coverage, d, err);
+                continue;
+            };
+            if (data.linkerKeeps(queue.q, d)) try queue.pool.keep(d);
         }
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
     }

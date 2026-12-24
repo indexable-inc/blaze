@@ -135,9 +135,15 @@ pub fn angles(p: *P) E!t.Index {
         try p.push(try argument(p));
         if (!p.eat(.comma)) break;
     }
+    var length: t.Index = .none;
+    if (p.mark() != mark and p.tag() == .semi and p.tokens.editionAt(p.pos) == .blaze2027) {
+        _ = p.bump();
+        if (!p.ident() or !gt(p.peek(1))) return p.fail("expected a length name after `;`");
+        length = try path(p, .simple);
+    }
     _ = try p.expect(.gt);
     if (p.mark() == mark) return .none;
-    return p.add(at, .{ .angle_args = .{ .args = try p.finish(mark) } });
+    return p.add(at, .{ .angle_args = .{ .args = try p.finish(mark), .length = length } });
 }
 
 fn argument(p: *P) E!t.Index {

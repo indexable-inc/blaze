@@ -51,3 +51,19 @@ test "rust.code become passes what the caller's locals hold before they are gone
         \\fn f() -> i32 { first(1, 2, 3, 4) as i32 }
     , 7);
 }
+
+test "rust.code become undoes a frame of several pages, a million times" {
+    // The two words lie far apart in 24 KiB, at places that the numbers choose, so the frame stays. Far fewer calls
+    // would overflow the stack if one frame were left.
+    const items = "#[lang = \"copy\"] trait Copy {} #[rustc_intrinsic] const unsafe fn offset<P, D>(p: P, by: D) -> P; union Room { none: (), words: [u64; 3072] }\n";
+    const room =
+        \\let mut r = Room { none: () }; let p = &raw mut r as *mut u64;
+        \\let next = unsafe { *offset(p, (n & 1023) as usize) = k; *offset(p, wrapping_add((k & 1023) as usize, 2048)) = n; wrapping_add(*offset(p, (n & 1023) as usize), 1) };
+        \\
+    ;
+    try run(items ++ "fn alone(n: u64, k: u64) -> u64 { if n == 0 { return k; }\n" ++ room ++ "become alone(wrapping_sub(n, 1), next) }\n" ++
+        "fn f() -> i32 { if alone(1_000_000, 0) == 1_000_000 { 7 } else { 0 } }", 7);
+    try run(items ++ "fn ping(n: u64, k: u64) -> u64 { if n == 0 { return k; }\n" ++ room ++ "become pong(wrapping_sub(n, 1), next) }\n" ++
+        "fn pong(n: u64, k: u64) -> u64 { if n == 0 { return wrapping_add(k, 5); }\n" ++ room ++ "become ping(wrapping_sub(n, 1), next) }\n" ++
+        "fn f() -> i32 { if ping(1_000_001, 0) == 1_000_006 { 7 } else { 0 } }", 7);
+}

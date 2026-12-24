@@ -11,6 +11,23 @@ const S = []const u8;
 const backing = std.heap.page_allocator;
 pub const supported = @import("../codegen/executable.zig").Target.host == .aarch64_macos;
 
+/// The first cell can be the first thing that a new installation runs. The process that the user started calls this and
+/// not a session's server, whose messages nobody sees.
+pub fn needLibrary(io: Io) !void {
+    if (@import("builtin").is_test) return;
+    var arena: std.heap.ArenaAllocator = .init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buffer: [256]u8 = undefined;
+    var err = Io.File.stderr().writerStreaming(io, &buffer);
+    const library = @import("../store/pins.zig").library;
+    @import("../project/inputs.zig").need(a, io, library, try @import("../rust/session.zig").pinned(a), &err.interface) catch |failure| {
+        try err.interface.print("A cell needs {s}. The next cell tries again.\n", .{library.says});
+        try err.interface.flush();
+        return failure;
+    };
+}
+
 pub const Runtime = struct {
     skip: u64 = 0,
     clock: @import("cell_events.zig").Clock = .{},
@@ -19,6 +36,7 @@ pub const Runtime = struct {
     requester: ?c_int = null,
 
     pub fn open(self: *Runtime, io: Io, options: commands.RunOptions) !?*Active {
+        if (self.active == null) try needLibrary(io);
         if (!supported or self.replay) return null;
         if (self.active == null) self.active = try Active.start(io, options);
         if (self.active) |active| active.compiler.ask.skip = self.skip;
@@ -76,6 +94,7 @@ pub const Active = struct {
             .read = read,
             .write = options.write,
             .net = options.net,
+            .audio = options.audio,
             .env = options.env,
         }, exe) catch |err| {
             if (err == error.ProtectedGrant or err == error.OutOfMemory) return err;

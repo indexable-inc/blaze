@@ -11,11 +11,11 @@ pub fn write(a: std.mem.Allocator, w: *Writer, module: *const ssa.Module, f: *co
     if (f.machine != null or f.convention != .system) return error.UnsupportedWasmFunction;
     const params = @as(u32, f.param_count) + @intFromBool(layout.stack());
     if (f.insts.len > std.math.maxInt(u32) - params) return error.WasmBodyTooLarge;
-    try @import("../ir/opt/validate.zig").validateFunc(a, f, module);
+    try ssa.validateFunc(a, f, module);
     if (f.insts.items(.op)[1] == .phi) return error.InvalidWasmBlock;
     const blocks = f.blocks.items;
     const loop = for (blocks, 0..) |_, i| {
-        for (@import("../ir/opt/cfg.zig").edges(f.terminator(@intCast(i)))) |dst| {
+        for (f.terminator(@intCast(i)).edges()) |dst| {
             if (dst <= i) break;
         } else continue;
         break true;
@@ -321,7 +321,7 @@ const Body = struct {
             .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try b.floating(x),
             .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try b.convert(x),
             .block, .jump, .branch, .ret, .trap, .unwind, .phi, .caught => return error.UnsupportedWasmControlFlow,
-            .param, .nop, .umulh, .smulh, .syscall, .vector, .v128, .memchr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedWasmOperation,
+            .param, .nop, .umulh, .smulh, .ror, .ror32, .syscall, .vector, .v128, .encoded, .load128, .store128, .peek128, .memchr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedWasmOperation,
         }
     }
 

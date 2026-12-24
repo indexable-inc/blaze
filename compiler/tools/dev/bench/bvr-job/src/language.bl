@@ -1,0 +1,146 @@
+//! What the language itself does: closures, errors, dispatch, memory that comes and goes, values changed in place.
+use crate::data::{SEED, fold, mix};
+use hash::{FixedState, Map};
+use std::hint::black_box;
+
+pub fn chain(words: [u64]) -> u64 {
+    let least = black_box(16384);
+    let factor = black_box(0x9e37_79b9_7f4a_7c15);
+    let salt = black_box(0xbf58_476d_1ce4_e5b9);
+    words.iter().filter(|x| **x & 0xffff >= least).map(|x| x.wrapping_mul(factor) ^ salt).fold(SEED, fold)
+}
+
+type EvalError {
+    Zero(at: u32)
+    | Overflow(code: u32)
+    | Range(value: u64)
+}
+
+/// Works before and after the call, so each step keeps its frame.
+fn step(depth: u32, x: u64, fails: bool, tag: u32) -> Result<u64, EvalError> {
+    if depth == 0 {
+        if !fails {
+            return Ok((x ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        }
+        return Err(match tag % 3 {
+            0 => EvalError::Zero { at: tag },
+            1 => EvalError::Overflow { code: tag + 1 },
+            _ => EvalError::Range { value: x },
+        });
+    }
+    let d = u64::from(depth);
+    let before = x.wrapping_add(d * 0x517c_c1b7) ^ (x >> 13);
+    let inner = step(depth - 1, before, fails, tag)?;
+    Ok((inner ^ before).wrapping_add(d * 0x100_0000_01b3))
+}
+
+/// One call in fifty fails.
+pub fn failures(n: u64, depth: u32) -> u64 {
+    let depth = black_box(depth);
+    (0..n).fold(SEED, |sum, i| {
+        let x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(17);
+        fold(sum, match step(depth, x, i % 50 == 0, i as u32) {
+            Ok(value) => value,
+            Err(EvalError::Zero { at }) => u64::from(at) ^ 0x1111,
+            Err(EvalError::Overflow { code }) => u64::from(code) ^ 0x2222,
+            Err(EvalError::Range { value }) => value ^ 0x3333,
+        })
+    })
+}
+
+trait Scorer {
+    fn score(self, sum: u64, x: u64) -> u64;
+}
+
+fn scramble(sum: u64, x: u64, factor: u64) -> u64 {
+    let t = (sum ^ x.wrapping_mul(factor)).wrapping_add(0x517c_c1b7_2722_0a95);
+    (t ^ (t >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+}
+
+type First()
+type Second()
+
+impl Scorer for First {
+    fn score(self, sum: u64, x: u64) -> u64 { scramble(sum, x, 0x9e37_79b9_7f4a_7c15) }
+}
+
+impl Scorer for Second {
+    fn score(self, sum: u64, x: u64) -> u64 { scramble(sum, x, 0xbf58_476d_1ce4_e5b9) ^ 0x1234_5678_9abc_def0 }
+}
+
+fn run(scorer: impl Scorer, n: u64, seed: u64) -> u64 {
+    (0..n).fold(seed, |sum, i| scorer.score(sum, i.wrapping_add(sum >> 33)))
+}
+
+/// Which one it is shows when the program runs.
+pub fn scores(n: u64) -> u64 {
+    if black_box(true) { run(First(), n, black_box(SEED)) } else { run(Second(), n, black_box(SEED)) }
+}
+
+/// What one place of the ring holds: four pieces of memory of several sizes.
+type Slot(
+    numbers: Vec<u64>,
+    label: String,
+    left: Vec<u64>,
+    right: Vec<u64>,
+)
+
+impl Slot {
+    fn make(step: u64) -> Slot {
+        let h = mix(step + 0x243f_6a88_85a3_08d3);
+        let len = match h & 3 {
+            0 | 1 => 4 + (h >> 2) % 29,
+            2 => 33 + (h >> 2) % 96,
+            _ => 129 + (h >> 2) % 128,
+        };
+        Slot {
+            numbers: (0..len).map(|k| h ^ k * 0x9e37_79b9).collect(),
+            label: (0..8 + (h >> 12) % 57).map(|j| char::from(b'a' + (h.wrapping_add(j) & 15) as u8)).collect(),
+            left: vec![h, h ^ step],
+            right: vec![h.wrapping_add(1), step],
+        }
+    }
+
+    fn digest(self) -> u64 {
+        let (n, label) = (self.numbers.len(), self.label.as_bytes());
+        let numbers = self.numbers[0] ^ self.numbers[n / 2] ^ self.numbers[n - 1] ^ n as u64;
+        let end = |byte: Option<&u8>| byte.map_or(0, |byte| u64::from(*byte));
+        let text = label.len() as u64 ^ end(label.first()) << 8 ^ end(label.last()) << 16;
+        let pairs = self.left[0] ^ self.left[1] ^ self.right[0] ^ self.right[1];
+        numbers.wrapping_add(text).wrapping_add(pairs)
+    }
+}
+
+pub fn churn(steps: u64) -> u64 {
+    let mut ring: Vec<Slot> = (0..256).map(Slot::make).collect();
+    let mut sum = SEED;
+    for i in 256..steps + 256 {
+        let slot = &mut ring[i as usize % 256];
+        sum = fold(sum, slot.digest());
+        *slot = Slot::make(i);
+    }
+    ring.iter().fold(sum, |sum, slot| fold(sum, slot.digest()))
+}
+
+/// Many numbers under few names, then each list sorted where it is.
+pub fn group(keys: [String], n: u64) -> u64 {
+    let mut lists: Map<String, Vec<u64>, FixedState, own::SharedAlloc<'static>> = Map::new_in(own::Heap::process().shared());
+    for i in 0..n {
+        let value = mix(i + 0x9e37_79b9);
+        let key = keys[(mix(i) % keys.len() as u64) as usize].as_str();
+        let list = lists.get_or_insert_with(key, |key| (key.to_owned(), Vec::new()));
+        list.push(value);
+        if i % 8 == 0 {
+            list[0] = list[0].wrapping_add(value);
+        }
+    }
+    let mut sum = SEED;
+    for (at, key) in keys.iter().enumerate() {
+        let Some(list) = lists.get_mut(key.as_str()) else { continue };
+        list.sort();
+        let total = list.iter().fold(0, |sum: u64, value| sum.wrapping_add(*value));
+        let (len, last) = (list.len(), list[list.len() - 1]);
+        sum = fold(sum, at as u64 ^ fold(fold(fold(len as u64, list[0]), list[len / 2]), last ^ total));
+    }
+    sum
+}

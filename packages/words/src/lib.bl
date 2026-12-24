@@ -1,0 +1,268 @@
+//! Find every occurrence of many words at once, for words known only at run time.
+//!
+//! An Aho-Corasick automaton as one table: a row for each prefix of a word, a column for each
+//! byte that some word has and one for all others. A byte of text costs one look at the table
+//! whatever the number of words.
+//!
+//! Memory is four bytes for each prefix and column: 500 words of 10 letters take about half a
+//! megabyte. For a set of a million long words that is too much, and [`WordSet::build`] refuses
+//! more than two gigabytes of entries.
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+use own::Alloc;
+
+/// Bytes that some word can have, and the column of those that none has.
+type Columns = [u8; 256];
+
+/// Set in an entry when the row it names ends a word.
+const FOUND: u32 = 1 << 31;
+/// No word, where a word's number is expected.
+const NONE: u32 = u32::MAX;
+
+/// Words to look for, ready to search with. Ends with the allocator it was built with.
+pub type WordSet(
+    /// Rows of `width` entries: where each column leads, then the first word that ends here.
+    /// Rows are named by the place of their first entry. The first row is the empty prefix.
+    rows: own::cap::Vec<u32>,
+    /// For each word, the next one that ends at the same place.
+    also: own::cap::Vec<u32>,
+    columns: Columns,
+    width: u32,
+)
+
+/// Why a set of words cannot be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type WordsError {
+    /// The word with this number is empty. It would be found everywhere.
+    Empty(usize) |
+    /// The table would need more than 2^31 entries.
+    TooLarge |
+    Alloc(own::AllocFailure)
+}
+
+/// A word at a place in a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Found(
+    /// Its number in the list the set was built from.
+    pub word: u32,
+    /// The place after its last byte.
+    pub end: usize,
+)
+
+impl WordSet {
+    /// Builds the table for `words`. A word may stand in the list twice, and is then found twice.
+    pub fn build<W: AsRef<[u8]>>(words: [W]) -> Result<WordSet, WordsError> using alloc: Alloc<'_> {
+        let (columns, letters) = columns_of(words);
+        // The column that no word has, the letters, and the first word of the row.
+        let width = letters + 2;
+        let mut set = WordSet { rows: own::cap::Vec::new(), also: own::cap::Vec::new(), columns, width };
+        let mut queue = own::cap::Vec::new();
+        set.fill(words, mut queue)?;
+        Ok(set)
+    }
+
+    fn fill<W: AsRef<[u8]>>(mut self, words: [W], mut queue: own::cap::Vec<(u32, u32)>) -> Result<(), WordsError>
+    using alloc: Alloc<'_>
+    {
+        self.add_row()?;
+        self.also.try_reserve(words.len()).map_err(WordsError::Alloc)?;
+        for (n, word) in words.iter().enumerate() {
+            self.add(n, word.as_ref())?;
+        }
+        self.join(mut queue)
+    }
+
+    fn add_row(mut self) -> Result<u32, WordsError> using alloc: Alloc<'_> {
+        let row = u32::try_from(self.rows.len()).map_err(|_| WordsError::TooLarge)?;
+        if row >= FOUND - self.width {
+            return Err(WordsError::TooLarge);
+        }
+        let width = int::idx(self.width);
+        self.rows.try_reserve(width).map_err(WordsError::Alloc)?;
+        self.rows.resize(self.rows.len() + width, 0);
+        self.set_first(row, NONE);
+        Ok(row)
+    }
+
+    /// Adds the rows of one word. An entry of 0 is one that leads nowhere yet.
+    fn add(mut self, n: usize, word: [u8]) -> Result<(), WordsError> using alloc: Alloc<'_> {
+        if word.is_empty() {
+            return Err(WordsError::Empty(n));
+        }
+        let number = u32::try_from(n).ok().filter(|&n| n != NONE).ok_or(WordsError::TooLarge)?;
+        let mut row = 0;
+        for &byte in word {
+            let entry = int::idx(row) + usize::from(self.columns[usize::from(byte)]);
+            row = self.rows[entry];
+            if row == 0 {
+                row = self.add_row()?;
+                self.rows[entry] = row;
+            }
+        }
+        self.also.push(NONE);
+        match self.first(row) {
+            NONE => self.set_first(row, number),
+            before => self.follow(before, number),
+        }
+        Ok(())
+    }
+
+    /// Fills the entries that lead nowhere: a prefix goes on as its longest proper end that is a
+    /// prefix too. That one is shorter, so its row is complete when rows are taken by length.
+    fn join(mut self, mut queue: own::cap::Vec<(u32, u32)>) -> Result<(), WordsError> using alloc: Alloc<'_> {
+        queue.try_reserve(self.rows.len() / int::idx(self.width)).map_err(WordsError::Alloc)?;
+        queue.push((0, 0));
+        let letters = int::idx(self.width) - 1;
+        let mut taken = 0;
+        while let Some(&(row, shorter)) = queue.get(taken) {
+            taken += 1;
+            for column in 0..letters {
+                let to = self.rows[int::idx(row) + column];
+                // The empty prefix has no shorter one.
+                let other = if row == 0 { 0 } else { self.rows[int::idx(shorter) + column] };
+                if to == 0 {
+                    self.rows[int::idx(row) + column] = other;
+                    continue;
+                }
+                let behind = other & !FOUND;
+                queue.push((to, behind));
+                let more = self.first(behind);
+                match self.first(to) {
+                    NONE => self.set_first(to, more),
+                    own => self.follow(own, more),
+                }
+                if self.first(to) != NONE {
+                    self.rows[int::idx(row) + column] = to | FOUND;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts `next` after the last word that ends where `word` does.
+    fn follow(mut self, word: u32, next: u32) {
+        let mut word = word;
+        while self.also[int::idx(word)] != NONE {
+            word = self.also[int::idx(word)];
+        }
+        self.also[int::idx(word)] = next;
+    }
+
+    fn first(self, row: u32) -> u32 {
+        self.rows[int::idx(row) + int::idx(self.width) - 1]
+    }
+
+    fn set_first(mut self, row: u32, word: u32) {
+        let entry = int::idx(row) + int::idx(self.width) - 1;
+        self.rows[entry] = word;
+    }
+
+    /// Calls `each` for every place where a word ends, also where words overlap. In the order of
+    /// the text. At one place the longer word comes first, and a word that is in the list twice
+    /// comes in the order of the list.
+    #[inline]
+    pub fn each(self, text: [u8], move each: impl FnMut(Found)) {
+        let mut each = each;
+        let rows = self.rows.as_slice();
+        let mut row = 0;
+        for (at, &byte) in text.iter().enumerate() {
+            let entry = int::idx(row) + usize::from(self.columns[usize::from(byte)]);
+            // Every entry names a row, so there is always one.
+            if entry >= rows.len() { return }
+            row = rows[entry];
+            if row & FOUND != 0 {
+                row &= !FOUND;
+                let mut word = self.first(row);
+                while word != NONE {
+                    each(Found { word, end: at + 1 });
+                    word = self.also[int::idx(word)];
+                }
+            }
+        }
+    }
+}
+
+/// Numbers the bytes that words have, from 1. All others share column 0.
+fn columns_of<W: AsRef<[u8]>>(words: [W]) -> (Columns, u32) {
+    let mut used = [false; 256];
+    for word in words {
+        for &byte in word.as_ref() {
+            used[usize::from(byte)] = true;
+        }
+    }
+    let mut columns = [0; 256];
+    let mut letters = 0_u32;
+    // With all 256 in use no byte is left over, and the first takes column 0.
+    let spare = u32::from(used.contains(&false));
+    for (column, _) in columns.iter_mut().zip(used).filter(|(_, used)| *used) {
+        let [low, ..] = (letters + spare).to_le_bytes();
+        *column = low;
+        letters += 1;
+    }
+    (columns, letters + spare - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every place, found by comparing each word at each place, in the order [`WordSet::each`] promises.
+    fn slow(words: &[&[u8]], text: [u8]) -> std::vec::Vec<Found> {
+        let mut found = std::vec::Vec::new();
+        for end in 1..=text.len() {
+            let mut here: std::vec::Vec<u32> = (0_u32..)
+                .zip(words)
+                .filter(|(_, word)| text[..end].ends_with(word))
+                .map(|(n, _)| n)
+                .collect();
+            here.sort_by_key(|&n| core::cmp::Reverse(words.get(int::idx(n)).map(|word| word.len())));
+            found.extend(here.into_iter().map(|word| Found { word, end }));
+        }
+        found
+    }
+
+    fn check(words: &[&[u8]], text: [u8]) -> usize {
+        with alloc = own::Heap::process().alloc() {
+            let set = WordSet::build(words).expect("the words fit");
+            let mut found = std::vec::Vec::new();
+            set.each(text, |f| found.push(f));
+            assert_eq!(found, slow(words, text), "{:?} in {:?}", &words, &text);
+            found.len()
+        }
+    }
+
+    #[test]
+    fn finds_what_comparing_everywhere_finds() {
+        assert_eq!(check(&[], b"abc"), 0);
+        assert_eq!(check(&[b"he", b"she", b"his", b"hers"], b"ushers"), 3);
+        assert_eq!(check(&[b"a", b"aa", b"aaa", b"aa"], b"aaaa"), 4 + 3 + 2 + 3);
+        assert_eq!(check(&[b"abcd", b"bc", b"c"], b"xabcabcd"), 5);
+        let every: std::vec::Vec<u8> = (0..=255).collect();
+        assert_eq!(check(&[&every, &[0], &[255, 0]], &every.repeat(2)), 2 + 2 + 1);
+    }
+
+    #[test]
+    fn every_set_of_short_words_over_two_letters() {
+        let words: std::vec::Vec<std::vec::Vec<u8>> = (1_u32..=3)
+            .flat_map(|len| (0..1_u32 << len).map(move |bits| (0..len).map(|i| if bits >> i & 1 == 0 { b'a' } else { b'b' }).collect()))
+            .collect();
+        for chosen in 0_u32..1 << words.len() {
+            let set: std::vec::Vec<&[u8]> =
+                words.iter().enumerate().filter(|(n, _)| chosen >> n & 1 != 0).map(|(_, w)| w.as_slice()).collect();
+            // Every run of four letters is in here, and one byte that no word has.
+            check(&set, b"aaaabaabbababbbbaaa.abba");
+        }
+    }
+
+    #[test]
+    fn an_empty_word_is_refused_by_number() {
+        with alloc = own::Heap::process().alloc() {
+            match WordSet::build(&["a", ""]) {
+                Ok(_set) => panic!("an empty word was taken"),
+                Err(why) => assert_eq!(why, WordsError::Empty(1)),
+            }
+        }
+    }
+}

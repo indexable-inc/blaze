@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn reopen_and_resume() {
-    let path = std::path::PathBuf::from(String::from("target/channel-") + &std::process::id().to_string());
+    let path = std::env::temp_dir().join("channel");
     std::fs::create_dir(&path).unwrap();
     let open = || Channel::<(String, bool)>::open(Disk::new(path.clone(), true), "builds").unwrap();
     let c = open();

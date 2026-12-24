@@ -1,0 +1,122 @@
+//! The lines of a list of checksums, as `sha256sum` and `b3sum` write and read them.
+//!
+//! A line is `HEX  NAME`, or `TAG (NAME) = HEX` with the name of the algorithm. A name with a backslash or an
+//! end of a line in it has these written as `\\`, `\n` and `\r`, and the line begins with a backslash.
+
+use crate::Sum;
+use std::borrow::Cow;
+
+/// How to write a line.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub type Style(
+    /// With the name of the algorithm.
+    pub tagged: bool,
+    /// With the `*` that says the file was read as bytes. A tagged line has no place for it.
+    pub binary: bool,
+    /// A zero byte ends the line, so the name needs no escapes.
+    pub zero: bool,
+)
+
+/// One whole line with its end.
+pub fn write(algorithm: Algorithm, sum: Sum, name: &str, style: Style) -> String {
+    let name = if style.zero { Cow::Borrowed(name) } else { escaped(name) };
+    // Only an escaped name is a new text.
+    let mark = if matches!(name, Cow::Owned(_)) { "\\" } else { "" };
+    let end = if style.zero { '\0' } else { '\n' };
+    if style.tagged {
+        return format!("{mark}{} ({name}) = {sum}{end}", algorithm.tag());
+    }
+    format!("{mark}{sum} {}{name}{end}", if style.binary { '*' } else { ' ' })
+}
+
+fn escaped(name: &str) -> Cow<'_, str> {
+    if !name.contains(['\\', '\n', '\r']) {
+        return name.into();
+    }
+    name.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r").into()
+}
+
+fn unescaped(name: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut rest = name.iter();
+    while let Some(&byte) = rest.next() {
+        out.push(match byte {
+            b'\\' => match rest.next()? {
+                b'\\' => b'\\',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                _ => return None,
+            },
+            0 => return None,
+            byte => byte,
+        });
+    }
+    Some(out)
+}
+
+/// What a line says: this file has this checksum.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub type Entry(pub algorithm: Algorithm, pub sum: Sum, pub name: Vec<u8>)
+
+/// Reads the lines of one list.
+///
+/// `HEX NAME`, with a single space, is an old form in which a second space belongs to the name. The first line
+/// of a list that is not tagged decides between the two forms, because one list holds only one of them.
+pub type Reader(
+    /// What a line without a tag was made with.
+    assumed: Algorithm,
+    single: Option<bool>,
+)
+
+impl Reader {
+    pub fn new(assumed: Algorithm) -> Reader {
+        Reader { assumed, single: None }
+    }
+
+    /// Reads a line without its end. None if it is no line of a list.
+    pub fn read(mut self, line: &[u8]) -> Option<Entry> {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let blanks = line.iter().take_while(|&&byte| blank(byte)).count();
+        let line = &line[blanks..];
+        let (escaped, line) = match line.strip_prefix(b"\\") {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        let (algorithm, digits, name) = match tagged(line) {
+            Some(parts) => parts,
+            None => self.plain(line)?,
+        };
+        let sum = Sum(hex::decode_array(digits).ok()?);
+        let name = if escaped { unescaped(name)? } else { name.to_vec() };
+        Some(Entry { algorithm, sum, name })
+    }
+
+    fn plain<'a>(mut self, line: &'a [u8]) -> Option<(Algorithm, &'a [u8], &'a [u8])> {
+        let (digits, rest) = line.split_at_checked(64)?;
+        let (&space, name) = rest.split_first()?;
+        if !blank(space) || !digits.iter().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+        let double = name.len() > 1 && matches!(name[0], b' ' | b'*');
+        if !double && self.single == Some(false) || name.is_empty() {
+            return None;
+        }
+        let single = *self.single.get_or_insert(!double);
+        Some((self.assumed, digits, if single { name } else { &name[1..] }))
+    }
+}
+
+fn blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
+/// The parts of `TAG (NAME) = HEX`. The last `)` ends the name.
+fn tagged(line: &[u8]) -> Option<(Algorithm, &[u8], &[u8])> {
+    Algorithm::ALL.into_iter().find_map(|algorithm| {
+        let rest = line.strip_prefix(algorithm.tag().as_bytes())?;
+        let rest = rest.strip_prefix(b" ").unwrap_or(rest).strip_prefix(b"(")?;
+        let end = memchr::memrchr(b')', rest)?;
+        let digits = rest[end + 1..].trim_ascii_start().strip_prefix(b"=")?.trim_ascii_start();
+        Some((algorithm, digits, &rest[..end]))
+    })
+}

@@ -78,23 +78,24 @@ pub const Scalar = struct {
         try log.events.append(log.a, .{ .i = i, .from = from, .proof = proof, .alias = alias });
     }
 
-    pub fn finish(log: *Scalar, t: *Trace, f: *const F, hoisted: []const ssa.Inst, canonical: []const u32) !void {
+    /// `added` is what the pass put in, with ids after the last instruction.
+    pub fn finish(log: *Scalar, t: *Trace, f: *const F, added: anytype, canonical: []const u32) !void {
         const n = f.insts.len;
         const prev = t.states.items.len;
         try t.record(f, "scalar");
         if (prev == t.states.items.len) {
             for (canonical[0..n], 0..) |v, i| {
                 if (v != i) break;
-            } else if (hoisted.len == 0 and log.events.items.len == 0) return;
+            } else if (added.len == 0 and log.events.items.len == 0) return;
             try t.append(f, "scalar");
         }
         const s = &t.states.items[t.states.items.len - 1];
         log.canonical = try log.a.dupe(u32, canonical[0..n]);
         s.scalar = log.*;
         s.extra = n;
-        for (hoisted) |h| try s.f.insts.append(log.a, h);
+        for (added) |x| try s.f.insts.append(log.a, x.inst);
         for (log.events.items) |ev| try s.f.insts.append(log.a, ev.from);
-        t.next += @intCast(hoisted.len + log.events.items.len);
+        t.next += @intCast(added.len + log.events.items.len);
     }
 
     fn emit(log: Scalar, w: *W, x: Snapshot, y: Snapshot, first: *bool) !void {
@@ -162,7 +163,7 @@ pub const Trace = struct {
     pub fn insert(t: *Trace, m: *const ssa.Module, callee: u32, site: usize, f: *const F, start: usize, end: usize, result: u32, linear: bool) !void {
         const a = t.arena.allocator();
         const orig = m.traces.?[callee].original;
-        try t.sites.append(a, .{ .stage = t.states.items.len, .callee = callee, .site = site, .body = try @import("verify_packet.zig").cloneFunction(a, f), .start = start, .end = end, .result = result, .known = linear and orig != null and identical(orig.?, f) });
+        try t.sites.append(a, .{ .stage = t.states.items.len, .callee = callee, .site = site, .body = try f.clone(a), .start = start, .end = end, .result = result, .known = linear and orig != null and identical(orig.?, f) });
     }
     pub fn mapped(t: *Trace, f: *const F, map: []const u32, blocks: []const u32, pass: S) !void {
         try t.append(f, pass);
@@ -176,17 +177,36 @@ pub const Trace = struct {
     next: Id = 0,
     original: ?*const F = null,
     sites: std.ArrayList(Site) = .empty,
+    /// The last word on each function that the inliner left a call to.
+    refused: std.array_hash_map.Auto(u32, Refused) = .empty,
+    /// What became of the calls to this function, if its source says `inline(always)` or `inline(never)`.
+    asked: struct { decisions: usize = 0, changed: usize = 0 } = .{},
     enabled: bool = true,
     length: usize = 0,
+    /// The code generator writes the loops of the function here, as text (`opt/loop_text.zig`).
+    loops: ?struct { callees: ssa.CalleeFacts = &.{}, text: S = "" } = null,
     machine: S = "",
     lowered: ?F = null,
 
+    const Refused = struct { why: S, cost: usize, limit: usize };
+
+    /// `why` lives as long as the program.
+    pub fn refuse(t: *Trace, callee: u32, why: S, cost: usize, limit: usize) !void {
+        try t.refused.put(t.arena.allocator(), callee, .{ .why = why, .cost = cost, .limit = limit });
+    }
+
     pub fn lower(t: *Trace, f: *const F) !void {
-        t.lowered = try @import("verify_packet.zig").cloneFunction(t.arena.allocator(), f);
+        t.lowered = try f.clone(t.arena.allocator());
     }
 
     pub fn get(m: *const ssa.Module, i: usize) ?*Trace {
         return at(m.traces, i);
+    }
+
+    /// For the code generator, which may be asked for the loops alone.
+    pub fn code(m: *const ssa.Module, i: usize) ?*Trace {
+        const t = &(m.traces orelse return null)[i];
+        return if (t.enabled or t.loops != null) t else null;
     }
 
     pub fn at(traces: ?[]Trace, i: usize) ?*Trace {
@@ -203,7 +223,7 @@ pub const Trace = struct {
     }
     fn append(t: *Trace, f: *const F, pass: S) !void {
         const a = t.arena.allocator();
-        try t.states.append(a, .{ .f = try @import("verify_packet.zig").cloneFunction(a, f), .base = t.next, .pass = pass });
+        try t.states.append(a, .{ .f = try f.clone(a), .base = t.next, .pass = pass });
         t.next += @intCast(f.insts.len);
     }
 
@@ -388,6 +408,13 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
     }
 }
 
+fn callsTo(f: *const F, callee: u32) bool {
+    for (f.insts.items(.op), f.insts.items(.aux)) |op, target| if (op == .call and target == callee) return true;
+    return false;
+}
+
+const Asked = struct { inlining: S, decisions: usize, changed: usize };
+
 const Calls = struct {
     seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
     a: A,
@@ -452,6 +479,15 @@ pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, g
             try w.writeAll(",\"body\":");
             try graph(w, .{ .f = site.body, .base = 0, .pass = "inline" });
             try w.writeByte('}');
+        }
+        try w.writeAll("],\"asked\":");
+        try json(w, if (f.attrs.inlining == .always or f.attrs.inlining == .never) @as(?Asked, .{ .inlining = @tagName(f.attrs.inlining), .decisions = t.asked.decisions, .changed = t.asked.changed }) else null);
+        try w.writeAll(",\"refused\":[");
+        first = true;
+        for (t.refused.keys(), t.refused.values()) |callee, no| {
+            if (!callsTo(&after.f, callee)) continue;
+            try comma(w, &first);
+            try json(w, .{ .callee = callee, .why = no.why, .cost = no.cost, .limit = no.limit });
         }
         try w.writeAll("],\"leaves\":[");
         first = true;

@@ -62,7 +62,7 @@ pub fn generics(q: anytype, d: Def) E!G {
     };
     const elided: u32 = if (q.kind(d) == .impl)
         try implRegions(q, d)
-    else if (fun and q.node(d).item_fn.flags.is_async)
+    else if (fun and q.node(d).item_fn.flags.suspends())
         try argumentRegions(q, d)
     else
         @intFromBool(lifetimes == 0 and fieldElision(q, d));
@@ -401,7 +401,7 @@ fn Uses(comptime Q: type) type {
             self.walk(f.generics, .predicate);
             for (try q.active(d, f.params)) |n| self.walk(n, .input);
             self.walk(f.ret, .output);
-            if (f.flags.is_async) self.everyOutput();
+            if (f.flags.suspends()) self.everyOutput();
         }
 
         /// The result captures each lifetime, so one that no input names is chosen by the caller.

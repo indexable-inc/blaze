@@ -123,15 +123,20 @@ pub const fn name_hash_finish(mut h: u64) -> u64 {
     h ^ (h >> 33)
 }
 
-/// The remaining zero to seven bytes, padded with high zeroes.
+/// The remaining zero to seven bytes, padded with high zeroes. From four on they are two loads, which may share bytes.
 #[inline(always)]
-const fn tail_word(mut rest: &[u8]) -> u64 {
-    let mut word = 0u64;
-    while let Some((&byte, prefix)) = rest.split_last() {
-        word = (word << 8) | u64::from_le_bytes([byte, 0, 0, 0, 0, 0, 0, 0]);
-        rest = prefix;
+const fn tail_word(rest: &[u8]) -> u64 {
+    match *rest {
+        [] => 0,
+        [a] => u64::from_le_bytes([a, 0, 0, 0, 0, 0, 0, 0]),
+        [a, b] => u64::from_le_bytes([a, b, 0, 0, 0, 0, 0, 0]),
+        [a, b, c] => u64::from_le_bytes([a, b, c, 0, 0, 0, 0, 0]),
+        [a, b, c, d, ref beyond @ ..] => {
+            let low = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
+            let [.., e, f, g, h] = *rest else { return low };
+            low | u64::from_le_bytes([e, f, g, h, 0, 0, 0, 0]) << (8 * (wide_word(beyond.len()) & 3))
+        }
     }
-    word
 }
 
 /// The hash a [`Phf`] made with [`Phf::new_by_name`] keys its names by,
@@ -507,6 +512,16 @@ macro_rules! phf_table {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tail_is_its_bytes_and_zeroes_above() {
+        let bytes = [0x81, 0x72, 0xf3, 0x04, 0x95, 0x26, 0xb7];
+        for len in 0..=bytes.len() {
+            let mut whole = [0; 8];
+            whole[..len].copy_from_slice(&bytes[..len]);
+            assert_eq!(super::tail_word(&bytes[..len]), u64::from_le_bytes(whole), "{len}");
+        }
+    }
+
     use core::mem::replace;
 
     use super::{

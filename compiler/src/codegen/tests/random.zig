@@ -1,0 +1,63 @@
+//! Random programs do as machine code what the interpreter says they do.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../../ir/ssa/mod.zig");
+const random = ssa.testing.random;
+const aarch64 = @import("../aarch64.zig");
+const jit = @import("../jit.zig");
+const regalloc = @import("../regalloc.zig");
+const fixture = @import("fixture.zig");
+
+/// Runs what `m` is compiled to on each input that ends with a result. A trap would end the test.
+fn compare(a: Allocator, m: *const ssa.Module, run: *const random.Run) !usize {
+    var code = try aarch64.compileModule(a, m, .native, .native());
+    defer code.deinit(a);
+    var compared: usize = 0;
+    for (run.input, run.outcome) |input, o| {
+        const want = o orelse continue;
+        // It counts: that the interpreter came to an end is what the generator is asked for.
+        compared += 1;
+        if (want.end != .returned) continue;
+        errdefer std.debug.print("with {any}, without registers {x}\n", .{ input, regalloc.withheld });
+        // Globals are new for each run.
+        var image = try jit.JitArena.load(a, &code);
+        defer image.deinit();
+        var array: [random.array_bytes]u8 align(16) = undefined;
+        var object: [random.array_bytes]u8 align(16) = undefined;
+        for (&array, 0..) |*byte, k| byte.* = @truncate(k *% 37 +% input[0]);
+        for (&object, 0..) |*byte, k| byte.* = @truncate(k *% 53 +% input[1]);
+        const entry = try image.getFn(*const fn (*anyopaque, u64, u64, u64, *anyopaque, *anyopaque) callconv(.c) u64, random.main);
+        try std.testing.expectEqual(want.end.returned, entry(&array, input[0], input[1], input[2], &object, &object[random.borrowed_bytes]));
+        try std.testing.expectEqualSlices(u8, &want.array, &array);
+        try std.testing.expectEqualSlices(u8, &want.object, &object);
+    }
+    return compared;
+}
+
+fn asWritten(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
+    var r = std.Random.DefaultPrng.init(run.seed *% 0x9e37_79b9_7f4a_7c15);
+    // From all registers to very few, and at times a callee that counts as rare, around whose calls values are saved.
+    regalloc.withheld = switch (run.seed % 4) {
+        0 => 0,
+        1 => @as(u32, @truncate(r.next())),
+        else => @as(u32, @truncate(r.next())) | @as(u32, @truncate(r.next())),
+    };
+    defer regalloc.withheld = 0;
+    for (m.functions.items) |*f| f.attrs.cold = r.random().boolean();
+    return compare(a, m, run);
+}
+
+test "machine code does what random programs do" {
+    try fixture.requireArmJit();
+    try random.each(std.testing.allocator, 400, asWritten);
+}
+
+test "machine code of an optimized module does what random programs do" {
+    try fixture.requireArmJit();
+    try random.each(std.testing.allocator, 400, struct {
+        fn one(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
+            _ = try @import("../../ir/opt.zig").optimizeModule(a, m);
+            return asWritten(a, m, run);
+        }
+    }.one);
+}

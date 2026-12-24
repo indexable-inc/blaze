@@ -143,9 +143,12 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             if (n == 0 or size == 0) return;
             if (v == .word and size <= 8 and !places.records_api.nominal(c.ts, arr.elem))
                 return transferBytes(c, base, @intCast(size), try b.constU64(n * size), .{ .fill = try @import("floats.zig").bits(b, v.word, .u64) }, .{});
-            // The first element, copied forward over the rest.
+            // The first element, copied forward over the rest. The range runs into itself, so what is loaded late must be
+            // what was stored early: this is no `transferBytes`.
             try values.store(c, arr.elem, base, 0, v);
-            if (n != 1) try transferBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true, .empty = true });
+            if (n * size <= short) {
+                for (1..n) |i| try moveBytes(c, try b.add(base, try b.constU64(i * size)), base, size);
+            } else try loopBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true });
         },
         .use => |op| {
             const src = switch (op) {
@@ -164,11 +167,13 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
 
 /// Copy a whole value. The source is the destination itself or disjoint from it.
 pub fn copyBytes(c: *C, dest: V, src: V, size: u64) !void {
+    // Two locals with one place: see `frame.zig`.
+    if (dest == src) return;
     const b = c.b;
     var at: u64 = 0;
     if (size > 128) {
         at = size & ~@as(u64, 7);
-        try transferBytes(c, dest, 8, try b.constU64(at), .{ .copy = src }, .{});
+        try transferBytes(c, dest, 8, try b.constU64(at), .{ .copy = src }, .{ .ascending = true });
     }
     while (at < size) {
         const unit: u8 = if (size - at >= 8) 8 else if (size - at >= 4) 4 else if (size - at >= 2) 2 else 1;
@@ -189,21 +194,79 @@ pub const Manner = struct {
     each: bool = false,
 };
 
-/// `unit` divides `bytes`.
+/// Up to here a length that is known makes no loop.
+const short = 128;
+pub fn isShort(b: *ssa.SsaBuilder, bytes: V) bool {
+    return if (known(b, bytes)) |size| size <= short else false;
+}
+
+/// `unit` divides `bytes`. The ranges are the same, apart, or overlap in the way that `how` says.
 pub fn transferBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
     const b = c.b;
-    const step = try b.constU64(unit);
-    const z = try b.constU64(0);
-    const head = try b.createBlock();
+    if (!how.each) if (known(b, bytes)) |size| if (size <= short) return switch (source) {
+        .copy => |from| moveBytes(c, dest, from, size),
+        // The builder writes a run of constant bytes in words.
+        .fill => |value| if (size / unit > 16 and !(unit == 1 and known(b, value) != null)) loopBytes(c, dest, unit, bytes, source, how) else {
+            var at: u32 = 0;
+            while (at < size) : (at += unit) try (places.Home{ .base = dest, .offset = at, .size = unit }).store(b, value);
+        },
+    };
+    return loopBytes(c, dest, unit, bytes, source, how);
+}
+
+fn known(b: *ssa.SsaBuilder, v: V) ?u64 {
+    const id = b.resolve(v);
+    return if (b.insts.items(.op)[id] == .const_u64) b.insts.get(id).constVal() else null;
+}
+
+/// At most `short` bytes, in the widest units, whichever way the ranges overlap: every load comes first.
+fn moveBytes(c: *C, dest: V, src: V, size: u64) !void {
+    var held: [short / 8 + 3]V = undefined;
+    for ([_]bool{ true, false }) |loads| {
+        var at: u32 = 0;
+        var n: usize = 0;
+        while (at < size) : (n += 1) {
+            const unit: u8 = @intCast(@min(8, std.math.floorPowerOfTwo(u64, size - at)));
+            if (loads) {
+                held[n] = try (places.Home{ .base = src, .offset = at, .size = unit }).load(c.b);
+            } else try (places.Home{ .base = dest, .offset = at, .size = unit }).store(c.b, held[n]);
+            at += unit;
+        }
+    }
+}
+
+fn loopBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
+    const b = c.b;
     const exit = try b.createBlock();
-    const reverse = if (!how.ascending and source == .copy) try b.cmp(.cmp_ult, source.copy, dest) else ssa.NONE;
+    if (how.empty) {
+        const some = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, bytes, try b.constU64(0)), exit, some);
+        b.switchToBlock(some);
+    }
+    if (!how.ascending and source == .copy) {
+        // Each way is a loop of its own, so neither asks in its turns which one it is.
+        const down = try b.createBlock();
+        const up = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ult, source.copy, dest), down, up);
+        b.switchToBlock(down);
+        try runBytes(c, dest, unit, bytes, source, how, true, exit);
+        b.switchToBlock(up);
+    }
+    try runBytes(c, dest, unit, bytes, source, how, false, exit);
+    b.switchToBlock(exit);
+}
+
+fn runBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner, down: bool, exit: ssa.BlockId) !void {
+    const b = c.b;
+    const step = try b.constU64(unit);
+    const head = try b.createBlock();
     const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
-    try b.writeVar(var_id, b.current_block, z);
-    if (how.empty) try b.branch(try b.cmp(.cmp_eq, bytes, z), exit, head) else try b.jump(head);
+    try b.writeVar(var_id, b.current_block, try b.constU64(0));
+    try b.jump(head);
     b.switchToBlock(head);
     const i = try b.readVar(var_id, head);
     const next = try b.add(i, step);
-    const offset = if (reverse == ssa.NONE) i else try b.select(.u64, reverse, try b.sub(bytes, next), i);
+    const offset = if (down) try b.sub(bytes, next) else i;
     const v = switch (source) {
         .fill => |value| value,
         .copy => |base| if (how.each) try b.atomicLoad(try values.unitType(unit), try b.add(base, offset)) else try (places.Home{ .base = try b.add(base, offset), .size = unit }).load(b),
@@ -212,7 +275,6 @@ pub fn transferBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Ma
     if (how.each) try b.atomicStore(try values.unitType(unit), to, v) else try (places.Home{ .base = to, .size = unit }).store(b, v);
     try b.writeVar(var_id, head, next);
     try b.branch(try b.cmp(.cmp_ult, next, bytes), head, exit);
-    b.switchToBlock(exit);
 }
 
 /// Whether `size` bytes at `x` and at `y` are the same.
@@ -286,6 +348,7 @@ test "rust.code array aggregate repeat indexed mutation and copy" {
 
 test "rust.code by-value array parameters and indirect returns share no writable storage" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -329,7 +392,7 @@ test "rust.code by-value array parameters and indirect returns share no writable
         var instances: lower.calls.Instances = .{};
         try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
         const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances }));
-        var code = try native.publish(a, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
         var bodies: lower.evaluator.Bodies = .{};
@@ -395,7 +458,10 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
     const dst = try c.operand(op.to);
     const n = try c.operand(op.count);
     if (size == 0) return;
-    try transferBytes(c, dst, unitOf(size), try b.mul(n, try b.constU64(size)), .{ .copy = src }, .{ .ascending = true, .empty = true });
+    const transfer = @import("transfer.zig");
+    const bytes = try b.mul(n, try b.constU64(size));
+    if (!isShort(b, bytes) and try transfer.called(c, .memcpy, dst, src, bytes)) return;
+    try transferBytes(c, dst, unitOf(size), bytes, .{ .copy = src }, .{ .ascending = true, .empty = true });
 }
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);

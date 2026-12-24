@@ -9,7 +9,7 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
-const digest = @import("../../ir/ssa/digest.zig");
+const digest = ssa.digest;
 const names = @import("../names/crate.zig");
 const show = @import("../types/show.zig");
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
@@ -425,6 +425,9 @@ const Graph = struct {
                 },
                 .vector,
                 .v128,
+                .encoded,
+                .load128,
+                .store128,
                 .const_u64,
                 .param,
                 .add,
@@ -439,6 +442,8 @@ const Graph = struct {
                 .shl,
                 .lsr,
                 .asr,
+                .ror,
+                .ror32,
                 .cmp_eq,
                 .cmp_ne,
                 .cmp_lt,
@@ -460,6 +465,7 @@ const Graph = struct {
                 .phi,
                 .ret,
                 .memchr,
+                .peek128,
                 .sfi_load8,
                 .sfi_store8,
                 .sfi_load64,
@@ -709,11 +715,10 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     const nodes = try work.alloc(?Node, total);
     @memset(nodes, null);
     var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes };
-    for (root.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) {
-        g.darwin = std.mem.eql(u8, v.value, "macos");
-        g.schedules = g.darwin or std.mem.eql(u8, v.value, "linux");
-        break;
-    };
+    if (root.options.os) |os| {
+        g.darwin = std.mem.eql(u8, os, "macos");
+        g.schedules = g.darwin or std.mem.eql(u8, os, "linux");
+    }
     var by: std.AutoHashMapUnmanaged(Def, u32) = .empty;
     for (root.tests) |d| try by.put(work, d, std.math.maxInt(u32));
     for (owners, 0..) |d, i| if (by.getPtr(d)) |to| {

@@ -20,6 +20,7 @@ pub trait Sink {
         self.float(value as f64)
     }
     fn text(mut self, value: &str) -> Result<(), Self::Error>;
+    fn bytes(mut self, value: &[u8]) -> Result<(), Self::Error>;
     /// The text that `value` shows, for a kind that the sink's format has no form for: a date.
     fn shown<T: Show + ?Sized>(mut self, value: &T) -> Result<(), Self::Error>;
     fn start_list(mut self, len: usize) -> Result<(), Self::Error>;
@@ -28,6 +29,26 @@ pub trait Sink {
     /// The key that `key` shows: a number.
     fn key_shown<T: Show + ?Sized>(mut self, key: &T) -> Result<(), Self::Error>;
     fn end(mut self) -> Result<(), Self::Error>;
+
+    /// Whether keys had better come sorted by their bytes. A value that has them so at no cost says
+    /// them so; every other value says its keys in its own order.
+    fn sorted(self) -> bool {
+        false
+    }
+
+    /// A key and its value.
+    fn field<T: Tell + ?Sized>(mut self, name: &str, value: &T) -> Result<(), Self::Error> where Self: Sized {
+        self.key(name)?;
+        value.tell(mut self)
+    }
+
+    /// A key and its value, or nothing if there is no value.
+    fn opt_field<T: Tell>(mut self, name: &str, value: &Option<T>) -> Result<(), Self::Error> where Self: Sized {
+        match value {
+            Some(value) => self.field(name, value),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A value that can say itself.
@@ -102,6 +123,12 @@ impl Tell for usize {
     }
 }
 
+impl Tell for isize {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.int(self as i64)
+    }
+}
+
 impl Tell for i8 {
     fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
         to.int(self as i64)
@@ -144,9 +171,37 @@ impl Tell for str {
     }
 }
 
+impl Tell for char {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.text(self.encode_utf8(mut [0; 4]))
+    }
+}
+
+/// Text, or the bytes of a path that is not UTF-8.
+impl Tell for std::path::Path {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        match self.to_str() {
+            Some(text) => to.text(text),
+            None => to.bytes(self.as_os_str().as_encoded_bytes()),
+        }
+    }
+}
+
+impl Tell for std::path::PathBuf {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        self.as_path().tell(mut to)
+    }
+}
+
 impl Tell for String {
     fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
         to.text(self)
+    }
+}
+
+impl<T: Tell + ?Sized> Tell for &T {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        (*self).tell(mut to)
     }
 }
 
@@ -172,6 +227,12 @@ impl<T: Tell> Tell for [T] {
             item.tell(mut to)?;
         }
         to.end()
+    }
+}
+
+impl<T: Tell, const N: usize> Tell for [T; N] {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        self.as_slice().tell(mut to)
     }
 }
 

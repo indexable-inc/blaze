@@ -3,7 +3,7 @@
 //! nobody takes a fault of ours for one of the program.
 const std = @import("std");
 
-/// The program is wrong, and rustc says so too.
+/// The program is wrong, and rustc says so too where it has what the program uses.
 pub const Program = error{
     AssertionFailed,
     AssumptionViolated,
@@ -41,6 +41,7 @@ pub const Program = error{
     UninhabitedValue,
     Uninitialized,
     UnknownAllocation,
+    UnknownCode,
     UnreachableExecuted,
     UnrelatedPointers,
     VariadicExhausted,
@@ -175,6 +176,7 @@ pub const Ours = error{
     MissingStackArguments,
     MissingTable,
     MissingVariadicFrame,
+    NoVectorForm,
     NonConcreteInstance,
     NotAllocationBase,
     NotCallable,
@@ -231,7 +233,8 @@ pub fn said(err: Program) Said {
         error.MutableStaticInConstant => "a read of memory that the program can change",
         error.NotAFunction => "a call of a pointer to no function",
         error.NotAVtable => "a trait object without a vtable",
-        // rustc has no code for this one.
+        // rustc has no code for these two.
+        error.UnknownCode => return .{ .code = "", .text = "a digest of code that is not all known" },
         error.NotMadeGlobal => return .{ .code = "", .text = "a constant keeps memory of `const_allocate` that was not made global" },
         error.NotOnTheHeap => "a pointer that is not the start of memory of `const_allocate`, or that memory is global already",
         error.OutOfBounds => "a pointer outside its memory",

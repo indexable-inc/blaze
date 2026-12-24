@@ -50,6 +50,25 @@ pub fn ask(q: *Worker, d: Def) query.Error!*const Answer {
     return @ptrCast(@alignCast(result.body));
 }
 
+/// What a proof says of the result of `d`, whose body is the one that runs. The answer rests on that body.
+pub fn promised(q: *Worker, d: Def) query.Error![]const Bound {
+    if (d.isMade()) return &.{};
+    switch (q.kind(d)) {
+        .fn_ => {},
+        // A method of a trait may be another one at the call.
+        .assoc_fn => if (q.kind(q.parent(d) orelse return &.{}) != .impl) return &.{},
+        else => return &.{},
+    }
+    const clauses = &q.db.crates.inReuseKey()[d.crate].builtins.attributes.contracts;
+    if (clauses.count() == 0) return &.{};
+    for (q.attrs(d)) |at| {
+        const clause = clauses.get(at) orelse continue;
+        if (clause.native and clause.ensures) break;
+    } else return &.{};
+    q.read(d, .body);
+    return (try ask(q, d)).bounds;
+}
+
 fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     const out = try q.a.create(Answer);
     out.* = .{};
@@ -646,7 +665,7 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, im
         };
         if (d == b.owner) continue;
         const n = q.node(d);
-        if (n != .item_fn or n.item_fn.body == .none or n.item_fn.flags.is_unsafe or n.item_fn.flags.is_async) continue;
+        if (n != .item_fn or n.item_fn.body == .none or n.item_fn.flags.is_unsafe or n.item_fn.flags.suspends()) continue;
         if (left == 0) break;
         left -= 1;
         const mark = q.mark();

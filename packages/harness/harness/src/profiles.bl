@@ -5,7 +5,7 @@ use crate::err::{Error, Result};
 use crate::json::{self, J};
 use crate::paths;
 use crate::proto::{self, H, Map, Value};
-use blaze_data::{ToValue, value};
+use blaze_data::value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -59,7 +59,7 @@ struct Note {
 impl Note {
     fn of(ctx: &Ctx) -> Result<Note> {
         let cwd = std::path::Path::new(ctx.cwd);
-        let skills = crate::skills::Skills::discover(cwd, ctx.a)?;
+        let skills = crate::skills::Skills::discover(cwd)?;
         let instructions = crate::instructions::Instructions::discover(cwd)?.note();
         let index = skills.index();
         let text = SYSTEM_NOTE_PARTS
@@ -312,7 +312,7 @@ fn codex_catalog(home: &std::path::Path, a: H) -> Result<Option<PathBuf>> {
     let Some(models) = doc.get_mut("models") else { return Ok(None) };
     let Value::List(entries) = models else { return Ok(None) };
     for m in entries.iter_mut().filter_map(Value::as_map_mut) {
-        m.insert(proto::text("tool_mode", a), "direct_model_only".to_value(a));
+        m.insert(proto::text("tool_mode", a), Value::from_in(&"direct_model_only", a));
         m.remove("multi_agent_version");
         m.insert(proto::text("apply_patch_tool_type", a), Value::Null);
         m.insert(proto::text("experimental_supported_tools", a), value!(in a; []));
@@ -460,7 +460,7 @@ fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("mcp-disabled.json");
     let mut have = match read_config(&path)? {
-        Some(raw) => blaze_json::from_slice_in::<Vec<String>, H>(raw.as_bytes(), json::LIMITS, a)
+        Some(raw) => blaze_json::from_slice::<Vec<String>>(raw.as_bytes())
             .map_err(|e| Error::msg(format!("read {}: {e}", path.display())))?,
         None => Vec::new(),
     };
@@ -469,7 +469,7 @@ fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H
             have.push(n);
         }
     }
-    std::fs::write(path, json::pretty(&have.to_value(a), a))?;
+    std::fs::write(path, json::pretty(&Value::from_in(&have, a), a))?;
     Ok(())
 }
 

@@ -1,11 +1,13 @@
 # Builds the archives of a release and tests what is in them. It publishes nothing: release.yaml does.
 # It takes a quarter of an hour, so it runs on main after the merge, one run at a time as in ci.yml.
+# If it fails there, the quick job of every pull request says so.
 name: archive
 
 on:
   push:
     branches: [main]
-    paths: ['compiler/tools/release/**', 'compiler/tools/mcp/**', 'compiler/src/main.zig', 'compiler/src/cli/**', 'compiler/src/store/pins.zig', 'compiler/src/project/**', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'packages/site-web/install.ps1', 'packages/site-web/guides/docker/**', '.github/actions/library/**', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
+    # Any file of the compiler can break an archive: derive macros on Linux once broke only here.
+    paths: ['compiler/**', 'packages/site-web/install.ps1', 'packages/site-web/guides/docker/**', '.github/actions/library/**', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
   workflow_call:
     inputs:
       version:
@@ -76,8 +78,12 @@ jobs:
           $sum = (Get-FileHash "$env:RUNNER_TEMP\out\$file").Hash.ToLowerInvariant()
           Set-Content "$www\v$env:VERSION\SHA256SUMS" "$('0' * 64)  $file"
           $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $www -PassThru -NoNewWindow
-          Start-Sleep 3
           $env:BLAZE_RELEASES = 'http://127.0.0.1:8765'
+          # A busy runner can take many seconds to start it.
+          for ($i = 0; ; $i++) {
+            try { Invoke-WebRequest -UseBasicParsing "$env:BLAZE_RELEASES/channels/stable" | Out-Null; break } catch { if ($i -ge 60) { throw } }
+            Start-Sleep 1
+          }
           $wrong = try { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression; 'installed' } catch { "$_" }
           if ($wrong -notmatch 'checksum' -or (Test-Path "$HOME\.blaze\bin\blaze.exe")) { throw "a wrong checksum: $wrong" }
           Set-Content "$www\v$env:VERSION\SHA256SUMS" "$sum  $file"

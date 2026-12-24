@@ -40,7 +40,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
 /// in the graph, and none of them counts as proved before.
 pub fn clauses(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition) ![]const safe.Clause {
     if (t.faults.len != 0) return error.GapFaultedBody;
-    if (taskOf(h, t) != null or !safe.proves(q, h.owner, edition)) return &.{};
+    if (taskOf(h, t) != null or !safe.follows(q, h.owner)) return &.{};
     var cache: Cache = .{};
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
@@ -62,7 +62,7 @@ pub fn observed(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false, observations);
     if (out == .fault) {
         var f = out.fault;
-        if (edition == .blaze2027 and part == .whole) try recordCopy(a, ts, q, cache, h.owner, &f);
+        if (edition == .blaze2027 and (part == .whole or part == .unrolled)) try recordCopy(a, ts, q, cache, h.owner, &f);
         return namedMove(ts, h, t, f);
     }
     if (part == .instance) return out;
@@ -261,6 +261,9 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     const built = &apart;
     const teardown = @import("teardown.zig");
     var plan = try @import("linear.zig").plan(a, ts, built, proven);
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (try teardown.resolve(a, ts, q, &apart, &plan)) |f| return .{ .fault = f };
+    }
     if (try teardown.Ends.init(a, built)) |found| {
         var ends = found;
         _ = try @import("check/init.zig").examine(a, ts, built, plan, &ends);
@@ -325,14 +328,20 @@ fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @i
         const cache = facts.cache orelse return error.MissingSolverCache;
         if (try @import("check/layouts.zig").check(a, ts, q, cache, b)) |f| return f;
         var proof = try prove(a, ts, q, cache, &calls, &facts);
-        if (!proof.held and proof.fault == null and q.kind(b.owner) == .anon_const) {
+        if (proof.refuted) |why| if (why == .unproved and q.kind(b.owner) == .anon_const) {
             b.eternal = true;
             calls.eternal = true;
             proof = try prove(a, ts, q, cache, &calls, &facts);
-        }
+        };
         if (proof.loans == .fault) return proof.loans.fault;
-        if (!proof.held) return proof.fault orelse error.GapRegionConstraint;
-        if (proof.loans == .gap) return proof.loans.gap;
+        if (proof.refuted) |why| switch (why) {
+            inline else => |f| return f,
+        };
+        switch (proof.loans) {
+            .unproved => |f| return f,
+            .gap => |err| return err,
+            .accepted, .fault => {},
+        }
     } else {
         // Fixtures without items.
         if (b.annotations.len != 0) return error.GapRegionSignature;
@@ -342,6 +351,7 @@ fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @i
 }
 test {
     _ = @import("unions.zig");
+    _ = @import("check/promises.zig");
     _ = @import("drops/coroutine.zig");
 }
 

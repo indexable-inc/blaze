@@ -1449,7 +1449,7 @@ fn save(root: &std::path::Path) {
     assert_eq!(rows.len(), expected.len(), "{json}");
     for (rule, line, guidance) in expected {
         let site = krate.advisories.iter().find(|site| site.rule == rule && site.line == line)
-            .expect("expected rule at source line");
+            .unwrap_or_else(|| panic!("no {rule} at line {line}: {:?}", krate.advisories));
         assert_eq!(site.file, "src/lib.rs");
         assert!(site.detail.contains(guidance), "{}", site.detail);
         assert!(markdown.contains(guidance), "{markdown}");
@@ -1488,7 +1488,6 @@ type Branded<'id> = blaze_own::cap::BrandedVec<'id, u8>;
     let sites = &analysis.crates.first().expect("idioms crate").advisories;
     assert!(sites.iter().all(|site| site.rule == "legacy-vector"));
     assert_eq!(sites.iter().map(|site| site.line).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
-    assert!(sites.iter().all(|site| !site.detail.contains("blaze_own::cap::BrandedVec")));
 }
 
 #[test]

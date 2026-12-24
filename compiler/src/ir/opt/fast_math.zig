@@ -181,7 +181,7 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
 }
 
 test "fast_math integer reductions hold for every 8-bit operand and constant" {
-    const value = @import("rules.zig").value;
+    const value = ssa.meaning.lanes;
     const V = @Vector(256, u8);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -220,7 +220,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expectEqual(1, try run(a, &f, arena.allocator()));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), op) == null);
     const magnitude = if (op == .sdiv and c >> 63 != 0) 0 -% c else c;
     if ((op == .sdiv or op == .udiv or op == .urem) and !std.math.isPowerOfTwo(magnitude)) {
@@ -228,7 +228,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     }
 
     // Execute the actual replacement graph, including remapped IDs.
-    const fold = @import("const_fold.zig").foldBinop;
+    const fold = ssa.meaning.binary;
     const values = try arena.allocator().alloc(u64, f.insts.len);
     for (inputs) |x| {
         for (0..f.insts.len) |i| {
@@ -287,24 +287,33 @@ test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs
     try std.testing.expectEqual(0, try run(a, &f, arena.allocator()));
 }
 
-fn isSafeToSpeculate(op: Op) bool {
-    return switch (op) {
-        .const_u64, .copy, .select, .nop, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .reinterpret, .fadd, .fsub, .fmul, .fneg, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .u64_to_f64, .i64_to_f64, .float_resize => true,
-        else => false,
+/// Nothing is computed there, or only what the choice computes on its way: `x + 1`, `0 - x` and `~x` (csinc, csneg, csinv).
+/// A way that computes more stays a way: both would be paid for, and what the branch says of its values, such as that a
+/// pointer is not null, would be lost to every later pass.
+fn idle(f: *const ssa.Function, blk: ssa.BlockInfo) bool {
+    const ops = f.insts.items(.op);
+    var free: u8 = 1;
+    for (blk.inst_start + 1..blk.inst_end - 1) |i| switch (ops[i]) {
+        .const_u64, .copy, .nop => {},
+        .add, .sub, .bit_xor => |op| {
+            const x = f.insts.get(i);
+            const at = if (op == .sub) x.lhs else x.rhs;
+            const word: u64 = switch (op) {
+                .add => 1,
+                .sub => 0,
+                else => std.math.maxInt(u64),
+            };
+            if (free == 0 or x.ty != .u64 or ops[at] != .const_u64 or f.insts.get(at).constVal() != word) return false;
+            free -= 1;
+        },
+        else => return false,
     };
+    return true;
 }
 
-fn armPureCount(f: *const ssa.Function, blk: ssa.BlockInfo, limit: usize) ?usize {
-    const ops = f.insts.items(.op);
-    var count: usize = 0;
-    for (blk.inst_start + 1..blk.inst_end - 1) |i| {
-        if (!isSafeToSpeculate(ops[i])) return null;
-        if (ops[i] != .const_u64 and ops[i] != .copy and ops[i] != .nop) {
-            count += 1;
-            if (count > limit) return null;
-        }
-    }
-    return count;
+/// The arm runs whichever way the branch goes from now on.
+fn always(f: *ssa.Function, arm: ssa.BlockInfo) void {
+    for (arm.inst_start + 1..arm.inst_end - 1) |i| ssa.unsay(f, @intCast(i));
 }
 
 fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
@@ -318,10 +327,41 @@ fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
         const args = f.phiArgsOf(id);
         const match = (args[0].block == p1 and args[1].block == p2) or (args[0].block == p2 and args[1].block == p1);
         if (!match) return false;
+        for (0..2) |k| {
+            if (toldApart(f, args[k].value, args[1 - k].value) and !asked(f, join, id)) return false;
+        }
         count += 1;
         if (count > 8) return false;
     }
     return true;
+}
+
+/// Whether the claim in the arm of `x` tells the two ways apart: it is not zero, and the other one is.
+fn toldApart(f: *const ssa.Function, x: Id, other: Id) bool {
+    const claim = ssa.Known.decode(f.insts.get(x)) orelse return false;
+    return claim.nonzero and f.insts.items(.op)[other] == .const_u64 and f.constValueAt(other) == 0;
+}
+
+/// Whether somebody asks if `id` is zero where `told` can answer. A choice forgets the claim. So an `Option<&T>` that a
+/// function only hands on stays two ways, and the test behind the call goes where each of them leads.
+fn asked(f: *const ssa.Function, join: u32, id: Id) bool {
+    var next: ?Part = .{ .block = join, .first = id + 1 };
+    for (0..told_blocks) |_| {
+        const part = next orelse return false;
+        for (part.first..f.blocks.items[part.block].inst_end) |i| {
+            const x = f.insts.get(i);
+            switch (x.op) {
+                .branch => if (x.lhs == id) return true,
+                .cmp_eq, .cmp_ne => {
+                    const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
+                    if (f.insts.items(.op)[zero] == .const_u64 and f.constValueAt(zero) == 0) return true;
+                },
+                else => {},
+            }
+        }
+        next = part.onward(f);
+    }
+    return false;
 }
 
 fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_pred: u32) void {
@@ -332,17 +372,68 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
         const args = f.phiArgsOf(id);
         const ti: usize = @intFromBool(args[0].block != true_pred);
         std.debug.assert(args[ti].block == true_pred and args[1 - ti].block == false_pred);
+        for ([_]bool{ true, false }) |way| {
+            if (toldApart(f, args[if (way) ti else 1 - ti].value, args[if (way) 1 - ti else ti].value)) told(f, join, id, cond, way);
+        }
         f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
     }
 }
 
-/// General pure-arm if-conversion: converts small branch diamonds (`bi -> L, R -> join`)
-/// and triangles (`bi -> arm -> join`, `bi -> join`) with non-trapping pure arithmetic arms
-/// into branchless straight-line `select` (`csel`) chains without renumbering SSA IDs.
+/// `id` is zero if and only if `cond` is not `some`, which the claim in the arm says and nobody knows once the arm always
+/// runs. So the tests in its block, and in those that only it goes on to, ask `cond` from now on:
+/// `if let Some(x) = slice.get(i)` is one comparison.
+fn told(f: *ssa.Function, join: u32, id: Id, cond: Id, some: bool) void {
+    var next: ?Part = .{ .block = join, .first = id + 1 };
+    for (0..told_blocks) |_| {
+        const part = next orelse return;
+        answer(f, part.first, f.blocks.items[part.block].inst_end, id, cond, some);
+        next = part.onward(f);
+    }
+}
+
+/// As many as an inlined call or two leave behind.
+const told_blocks = 8;
+
+const Part = struct {
+    block: u32,
+    first: Id,
+
+    /// The block that only this one goes on to.
+    fn onward(part: Part, f: *const ssa.Function) ?Part {
+        const end = f.terminator(part.block);
+        if (end.op != .jump or f.blocks.items[end.aux].preds_len != 1) return null;
+        return .{ .block = end.aux, .first = f.blocks.items[end.aux].inst_start + 1 };
+    }
+};
+
+fn answer(f: *ssa.Function, first: Id, last: Id, id: Id, cond: Id, some: bool) void {
+    for (first..last) |i| {
+        var x = f.insts.get(i);
+        switch (x.op) {
+            .cmp_eq, .cmp_ne => {
+                const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
+                if (f.insts.items(.op)[zero] != .const_u64 or f.constValueAt(zero) != 0) continue;
+                x.op = if ((x.op == .cmp_ne) == some) .cmp_ne else .cmp_eq;
+                x.lhs = cond;
+                x.rhs = zero;
+            },
+            .branch => {
+                if (x.lhs != id) continue;
+                x.lhs = cond;
+                if (!some) std.mem.swap(u32, &x.rhs, &x.aux);
+            },
+            else => continue,
+        }
+        f.insts.set(i, x);
+    }
+}
+
+/// Two ways that compute nothing and meet again (`bi -> L, R -> join`, or `bi -> arm -> join` and `bi -> join`) become
+/// choices between two values. No instruction gets another number.
 pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
     const blocks = f.blocks.items;
     if (blocks.len < 3) return false;
-    var touched = try @import("../../l1_frontier.zig").DenseBitset.init(a, blocks.len);
+    var touched = try @import("../../fast/bitset.zig").Bitset.init(a, blocks.len);
     defer touched.deinit(a);
     var changed = false;
     for (blocks, 0..) |block, bi_usize| {
@@ -364,10 +455,10 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
             if (lx.op == .jump and rx.op == .jump and lx.aux == rx.aux and lx.aux != 0) {
                 const join = lx.aux;
                 if (join != bi and join != left_id and join != right_id and !touched.get(join) and blocks[join].preds_len == 2) {
-                    const lc = armPureCount(f, left, 8);
-                    const rc = armPureCount(f, right, 8);
-                    if (lc != null and rc != null and lc.? + rc.? <= 12 and canConvertPhis(f, join, left_id, right_id)) {
+                    if (idle(f, left) and idle(f, right) and canConvertPhis(f, join, left_id, right_id)) {
                         rewriteJoinPhis(f, join, br.lhs, left_id, right_id);
+                        always(f, left);
+                        always(f, right);
                         f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = left_id });
                         f.insts.set(left.inst_end - 1, .{ .op = .jump, .ty = .void, .aux = right_id });
                         touched.set(bi);
@@ -391,11 +482,12 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
             const ax = f.insts.get(arm_blk.inst_end - 1);
             if (ax.op != .jump or ax.aux != tri.join) continue;
             if (blocks[tri.join].preds_len != 2) continue;
-            if (armPureCount(f, arm_blk, 8) == null) continue;
+            if (!idle(f, arm_blk)) continue;
             if (!canConvertPhis(f, tri.join, tri.arm, bi)) continue;
             const true_pred = if (tri.arm_true) tri.arm else bi;
             const false_pred = if (tri.arm_true) bi else tri.arm;
             rewriteJoinPhis(f, tri.join, br.lhs, true_pred, false_pred);
+            always(f, arm_blk);
             f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = tri.arm });
             touched.set(bi);
             touched.set(tri.arm);
@@ -436,9 +528,83 @@ test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select di
     defer f.deinit(a);
     try std.testing.expectEqual(@as(u32, 1), try run(a, &f, arena.allocator()));
     _ = try selectDiamonds(a, &f);
-    _ = try @import("cfg.zig").simplifyCfg(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    _ = try @import("cfg.zig").simplify(a, &f, a, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fdiv) == null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fmul) != null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .select) != null);
+}
+
+test "a pointer that is not null behind its test may be null before it" {
+    const t = std.testing;
+    // `match p.as_ref() { Some(v) => v, None => made }`, with the arms in both orders and with an arm on either side.
+    for (0..4) |form| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "guarded", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const some = try b.createBlock();
+        const none = try b.createBlock();
+        const join = try b.createBlock();
+        const swapped = form & 1 != 0;
+        const triangle = form & 2 != 0;
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const zero = try b.constU64(0);
+        try b.declareVar(0, .u64);
+        try b.writeVar(0, entry, zero);
+        const other = if (triangle) join else none;
+        const empty = try b.cmp(if (swapped) .cmp_ne else .cmp_eq, p, zero);
+        if (swapped) try b.branch(empty, some, other) else try b.branch(empty, other, some);
+        b.switchToBlock(some);
+        try b.writeVar(0, some, try b.know(p, .{ .nonzero = true }));
+        try b.jump(join);
+        b.switchToBlock(none);
+        if (triangle) try b.ret(zero) else {
+            try b.writeVar(0, none, zero);
+            try b.jump(join);
+        }
+        b.switchToBlock(join);
+        const option = try b.readVar(0, join);
+        try b.ret(try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option));
+        var f = try b.finish();
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const m: ssa.Module = .{};
+        for ([_][2]u64{ .{ 0, 7 }, .{ 5, 5 } }) |case| {
+            errdefer std.debug.print("form {d}, {d}\n", .{ form, case[0] });
+            var i = ssa.Interp.init(a, &m, .{});
+            try t.expectEqual(case[1], try (try i.run(&f, &.{.{ .word = case[0] }})).bits());
+        }
+    }
+}
+
+test "an option of a reference that is only handed on stays two ways, and one that is asked is one value" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |answers| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "get", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const there = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const first = try b.param(0);
+        const zero = try b.constU64(0);
+        try b.declareVar(0, .u64);
+        try b.writeVar(0, entry, zero);
+        try b.branch(try b.cmp(.cmp_ult, try b.param(1), try b.param(2)), there, join);
+        b.switchToBlock(there);
+        try b.writeVar(0, there, try b.know(first, .{ .nonzero = true }));
+        try b.jump(join);
+        b.switchToBlock(join);
+        const option = try b.readVar(0, join);
+        try b.ret(if (answers) try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option) else option);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        try t.expectEqual(answers, try selectDiamonds(a, &f));
+        try ssa.validateFunc(a, &f, null);
+    }
 }

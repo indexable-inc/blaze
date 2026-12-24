@@ -408,6 +408,12 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .fsqrt, .ty = try self.floatType(lhs), .lhs = self.resolve(lhs) });
     }
 
+    /// The same word, with what its type says of it.
+    pub fn know(self: *SsaBuilder, value: ValueId, known: ssa.Known) !ValueId {
+        const v = self.resolve(value);
+        return self.emitBody(.{ .op = .copy, .ty = self.insts.items(.ty)[v], .lhs = v, .rhs = @bitCast(known) });
+    }
+
     pub fn reinterpret(self: *SsaBuilder, value: ValueId, to: IrType) !ValueId {
         return self.emitBody(.{ .op = .reinterpret, .ty = to, .lhs = self.resolve(value) });
     }
@@ -709,24 +715,90 @@ pub const SsaBuilder = struct {
         });
     }
 
-    pub fn load128(self: *SsaBuilder, t: IrType, ptr: ValueId) !ValueId {
+    pub fn load128(self: *SsaBuilder, t: IrType, ptr: ValueId, offset: u32) !ValueId {
         if (!t.isVector() or t.byteWidth() != 16) return error.InvalidNeonOperands;
-        return self.emitCall(.vector, VectorOp.vload128.encode(), t, &.{ptr});
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .load128, .ty = t, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
-    pub fn binary128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
-        const t = op.packet() orelse return error.InvalidNeonOperands;
+    pub fn peek128(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .peek128, .ty = .u8x16, .lhs = self.resolve(ptr), .rhs = offset });
+    }
+
+    pub fn store128(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
+        self.flushPendingStores();
+        const v = self.resolve(val);
+        if (self.insts.items(.ty)[v].byteWidth() != 16 or !self.insts.items(.ty)[v].isVector()) return error.InvalidNeonOperands;
+        _ = try self.emitBody(.{ .op = .store128, .ty = .void, .lhs = self.resolve(ptr), .rhs = v, .aux = offset });
+    }
+
+    /// A vector operation on values. `rhs` is NONE where the operation has one operand.
+    pub fn v128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
+        if (!op.valued() or op.immediate() or (rhs != NONE) != (op.binary() or op == .shrn)) return error.InvalidNeonOperands;
         const a = self.resolve(lhs);
-        const b = self.resolve(rhs);
-        if (self.insts.items(.ty)[a] != t or self.insts.items(.ty)[b] != t) return error.InvalidNeonOperands;
-        return self.emitBody(.{ .op = .v128, .ty = t, .lhs = a, .rhs = b, .aux = op.encode() });
+        const b = if (rhs == NONE) a else self.resolve(rhs);
+        for ([2]ValueId{ a, b }, 0..) |v, i| {
+            const t = self.insts.items(.ty)[v];
+            const word = op.scalarInput(if (rhs == NONE) 0 else i);
+            if (word != t.isIntOrPtr() or (!word and (!t.isVector() or t.byteWidth() != 16))) return error.InvalidNeonOperands;
+        }
+        return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = b, .aux = op.encode() });
+    }
+
+    /// One instruction of the processor. `t`: the type of the result, a vector or a word as the operands are.
+    pub fn encoded(self: *SsaBuilder, x: ssa.Encoded, t: IrType, args: []const ValueId) !ValueId {
+        if (!x.takes(args.len) or (t.isVector() and t.byteWidth() != 16)) return error.InvalidNeonOperands;
+        for (args) |v| {
+            const of = self.insts.items(.ty)[self.resolve(v)];
+            if (if (t.isVector()) !of.isVector() or of.byteWidth() != 16 else !of.isInt()) return error.InvalidNeonOperands;
+        }
+        return self.emitCall(.encoded, x.encode(), t, args);
+    }
+
+    /// The same from the memory at each of `sources` to that at `dest`, which with `onto` is an operand too.
+    pub fn encodedAt(self: *SsaBuilder, x: ssa.Encoded, sources: []const ValueId, dest: ValueId) !void {
+        const count = sources.len + @intFromBool(x.onto);
+        if (sources.len == 0 or !x.takes(count)) return error.InvalidNeonOperands;
+        var all: [ssa.Encoded.most + 2]ValueId = undefined;
+        @memcpy(all[0..sources.len], sources);
+        all[sources.len..][0..2].* = .{ try self.constU64(x.encode()), dest };
+        _ = try self.emitCall(.vector, VectorOp.encoded(x.onto, count).encode(), .void, all[0 .. sources.len + 2]);
+    }
+
+    /// Every lane by the same constant.
+    pub fn turned(self: *SsaBuilder, op: VectorOp, x: ValueId, by: VectorOp.Turn) !ValueId {
+        const a = self.resolve(x);
+        const t = self.insts.items(.ty)[a];
+        if (!op.immediate() or op.binary() or !t.isVector() or t.byteWidth() != 16) return error.InvalidNeonOperands;
+        return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = a, .aux = by.encode(op) });
+    }
+
+    /// The same from the memory at `x` to that at `dest`.
+    pub fn turnedAt(self: *SsaBuilder, op: VectorOp, x: ValueId, by: VectorOp.Turn, dest: ValueId) !void {
+        if (!op.immediate() or op.binary()) return error.InvalidNeonOperands;
+        _ = try self.emitCall(.vector, by.encode(op), .void, &.{ x, dest });
+    }
+
+    /// The 16 bytes from byte `by` of x on, with y behind x.
+    pub fn window(self: *SsaBuilder, x: ValueId, y: ValueId, by: u4) !ValueId {
+        const sides = [2]ValueId{ self.resolve(x), self.resolve(y) };
+        for (sides) |v| if (!self.insts.items(.ty)[v].isVector() or self.insts.items(.ty)[v].byteWidth() != 16) return error.InvalidNeonOperands;
+        const at: VectorOp.Turn = .{ .width = 16, .by = by };
+        return self.emitBody(.{ .op = .v128, .ty = .u8x16, .lhs = sides[0], .rhs = sides[1], .aux = at.encode(.vwindow) });
+    }
+
+    /// The same from the memory at x and y to that at `dest`.
+    pub fn windowAt(self: *SsaBuilder, x: ValueId, y: ValueId, by: u4, dest: ValueId) !void {
+        const at: VectorOp.Turn = .{ .width = 16, .by = by };
+        _ = try self.emitCall(.vector, at.encode(.vwindow), .void, &.{ x, y, dest });
     }
 
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
         return self.vector(op.vectorOp(), a, b, dest);
     }
     pub fn vector(self: *SsaBuilder, op: VectorOp, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
-        if (a == NONE or (b != NONE) != (op.binary() or op == .shrn) or (dest != NONE) != op.vectorResult()) return error.InvalidNeonOperands;
+        if (a == NONE or op.immediate() or (b != NONE) != (op.binary() or op == .shrn) or (dest != NONE) != op.vectorResult()) return error.InvalidNeonOperands;
         var args = [3]ValueId{ a, b, dest };
         if (b == NONE) args[1] = dest;
         const count = op.arity();
@@ -816,6 +888,14 @@ pub const SsaBuilder = struct {
         std.debug.assert(!self.blocks.items[self.current_block].terminated);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{ .op = .trap, .ty = .void });
+    }
+
+    /// Ends a block that the front end proved is never entered.
+    pub fn never(self: *SsaBuilder) !void {
+        self.flushPendingStores();
+        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{ .op = .trap, .ty = .void, .aux = ssa.proved_away });
     }
 
     pub fn ret(self: *SsaBuilder, val: ?ValueId) !void {

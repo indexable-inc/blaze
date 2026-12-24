@@ -2,7 +2,9 @@ const State = @import("../state.zig").State;
 const Origin = @import("../body/hir.zig").Origin;
 const Symbol = @import("../ids.zig").Symbol;
 pub const Copy = struct { name: Symbol = .empty, origin: Origin, size: u64 };
+pub const Provider = struct { name: Symbol, origin: Origin };
 pub const Fault = struct {
+    providers: []const Provider = &.{},
     moved_name: Symbol = .empty,
     taken: ?Origin = null,
     taken_type: ?@import("../types/ty.zig").Ty = null,
@@ -16,6 +18,7 @@ pub const Fault = struct {
     binding: ?Origin = null,
     through: @import("../ids.zig").Symbol = .empty,
     look_param: bool = false,
+    lengths: ?struct { left: u32, right: u32 } = null,
     /// The arithmetic whose result may not fit, or never fits.
     operation: ?Operation = null,
 };
@@ -101,6 +104,8 @@ pub const Code = enum(u16) {
     readonly = 594,
     borrow_mut = 596,
     dangling = 597,
+    /// A coroutine that can be moved borrows from itself while it is suspended.
+    suspended_borrow = 626,
     temporary = 716,
     /// The destructor of what holds the place could still use it.
     destroyed = 713,
@@ -118,6 +123,11 @@ pub const Code = enum(u16) {
     index_may_be_outside = 60004,
     arithmetic_always_overflows = 60017,
     head_temporary = 60018,
+    /// No proof that a lifetime is long enough. The body may be right.
+    unproved_lifetime = 60022,
+    length_mismatch = 60023,
+    /// No proof that a loan has ended. The body may be right.
+    unproved_loan = 60024,
     // Obligations of the language's own marks. Not rustc codes.
     linear_drop = 9001,
     linear_overwrite = 9002,
@@ -128,9 +138,14 @@ pub const Code = enum(u16) {
     linear_context = 9006,
     code_once = 9007,
     code_effect = 9008,
+    wrong_provider = 9009,
+    provider_gone = 9010,
 
-    /// Flow reports what it does not support as an error, never as a fault.
-    pub fn state(_: Code) State {
-        return .wrong;
+    /// Flow reports what it does not support as an error, and as a fault only where it knows the place.
+    pub fn state(c: Code) State {
+        return switch (c) {
+            .unproved_lifetime, .unproved_loan => .gap,
+            else => .wrong,
+        };
     }
 };

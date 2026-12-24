@@ -36,6 +36,7 @@ Numbers, booleans, characters, unit, the never type, explicit references, raw po
 and function pointers pass directly. The compiler looks at the written type. A type
 alias or a struct still gets a shared borrow by default, even if it implements `Copy`.
 When a function takes ownership, a caller may omit `move` for a copy or a fresh value.
+A place has no value after its value moved away, so unsafe code that reads the place afterwards is wrong.
 
 ## Translating from Rust
 

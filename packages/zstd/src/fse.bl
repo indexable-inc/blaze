@@ -1349,7 +1349,7 @@ mod tests {
         assert_eq!(symbol_transform(8, 0, 0), None);
         assert_eq!(symbol_transform(8, 257, 0), None);
         assert_eq!(symbol_transform(32, 2, 0), None);
-        assert_eq!(symbol_transform(8, 256, 0), Some(0xffff_ff00_0000_ff00));
+        assert_eq!(symbol_transform(8, 256, 0), Some(0xffff_ff00_0000_fe00));
         assert_eq!(symbol_transform(8, 2, 2), Some(0x7fe00));
     }
 

@@ -1,0 +1,77 @@
+//! `bench-inputs NAME SCALE FILE`: the input of one workload of `dev versus`, the same bytes on every machine.
+//! Scale 0 is the least valid input, which shows what starting costs. Scale 1 is the measured one, 2 has twice its work.
+type Failure = Box<dyn std::error::Error>;
+
+mod ansi;
+mod arrow;
+mod bvr;
+mod cbor;
+mod color;
+mod compress;
+mod corpus;
+mod git;
+mod image;
+mod keys;
+mod lz4;
+mod markdown;
+mod ordered;
+mod ratelimit;
+mod regex;
+mod snappy;
+mod suites;
+mod time;
+mod toml;
+mod vt;
+mod words;
+mod zstd;
+
+fn main() -> Result<(), Failure> {
+    let mut args = std::env::args().skip(1);
+    let usage = "usage: bench-inputs NAME SCALE FILE";
+    let name = args.next().ok_or(usage)?;
+    let scale: u64 = args.next().ok_or(usage)?.parse()?;
+    let file = args.next().ok_or(usage)?;
+    if name == "tree" { return Ok(suites::tree(scale, &file)?); }
+    let bytes = match name.as_str() {
+        "log50m.txt" => suites::log(scale),
+        "events.ndjson" => suites::events(scale),
+        "array15m.json" => suites::array(scale),
+        "rows500k.tsv" => suites::table(scale, '\t'),
+        "rows500k.csv" => suites::table(scale, ','),
+        "old50k.txt" => suites::edited(scale, false),
+        "new50k.txt" => suites::edited(scale, true),
+        "nums500k.txt" => suites::numbers(scale),
+        "measurements.txt" => suites::measurements(scale),
+        "ansi" => ansi::make(scale),
+        "arrow" => arrow::make(scale),
+        "cbor" => cbor::make(scale),
+        "compress-binary" => compress::binary(),
+        "compress-random" => compress::random(),
+        "compress-text" => compress::text(),
+        "compress-text.gz" => compress::text_gz(),
+        "compress-source" => bvr::text(),
+        "color" => color::make(scale),
+        "git" => git::make(scale),
+        "image" => image::make(scale),
+        "keys" => keys::make(scale),
+        "lz4" => lz4::make(scale),
+        "manual.md" => markdown::make(scale),
+        "ordered-get" => ordered::get(scale),
+        "ordered-insert" => ordered::insert(scale),
+        "ordered-remove" => ordered::remove(scale),
+        "ordered-walk" => ordered::walk(scale),
+        "ratelimit" => ratelimit::make(scale),
+        "regex" => regex::make(scale),
+        "snappy" => snappy::make(scale),
+        "time" => time::make(scale),
+        "toml" => toml::make(scale),
+        "vt" => vt::make(scale),
+        "words-build" => words::build(scale),
+        "words-scan" => words::scan(scale),
+        "zstd" => zstd::make(scale),
+        "zstd-frame" => bvr::frame(),
+        _ => return Err(format!("no input is called {name}").into()),
+    };
+    std::fs::write(move file, move bytes)?;
+    Ok(())
+}

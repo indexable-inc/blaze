@@ -13,7 +13,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, Fields, FromValue, Map, Shape, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, Fields, FromValue, Map, Shape, ShapeError, Sink, Tell, Value};
 use blaze_own::{DefaultIn, String};
 use crate::OwnedVec;
 
@@ -60,34 +60,36 @@ pub fn texts<S: AsRef<str>, A: Allocator + Clone>(v: &[S], alloc: A) -> OwnedVec
     out
 }
 
-/// A map being written, one call per field.
-pub(crate) struct Out<A: Allocator + Clone> {
-    map: Map<A>,
-    alloc: A,
+/// A map being said, one call per field. The first error ends it and comes out of [`Out::done`].
+pub(crate) struct Out<'s, S: Sink> {
+    to: &'s mut S,
+    so_far: Result<(), S::Error>,
+    /// The tags said so far: a frame's and its message's.
+    tags: [Option<&'static str>; 2],
 }
 
-impl<A: Allocator + Clone> Out<A> {
-    pub(crate) fn new(alloc: A) -> Self {
-        Self { map: Map::new_in(alloc.clone()), alloc }
+impl<'s, S: Sink> Out<'s, S> {
+    pub(crate) fn new(to: &'s mut S) -> Self {
+        let so_far = to.start_map(0);
+        Self { to, so_far, tags: [None; 2] }
     }
 
-    pub(crate) fn alloc(&self) -> A {
-        self.alloc.clone()
-    }
-
-    pub(crate) fn tag(&mut self, key: &str, name: &str) -> &mut Self {
+    pub(crate) fn tag(&mut self, key: &'static str, name: &str) -> &mut Self {
+        let [_, before] = self.tags;
+        self.tags = [before, Some(key)];
         self.field(key, name)
     }
 
     /// `key: v`, always.
-    pub(crate) fn field<T: ToValue<A> + ?Sized>(&mut self, key: &str, v: &T) -> &mut Self {
-        let value = v.to_value(self.alloc.clone());
-        self.map.insert(text(key, self.alloc.clone()), value);
+    pub(crate) fn field<T: Tell + ?Sized>(&mut self, key: &str, v: &T) -> &mut Self {
+        if self.so_far.is_ok() {
+            self.so_far = self.to.field(key, v);
+        }
         self
     }
 
     /// `key: v` unless `v` is `None` (serde's `skip_serializing_if = "Option::is_none"`).
-    pub(crate) fn some<T: ToValue<A>>(&mut self, key: &str, v: &Option<T>) -> &mut Self {
+    pub(crate) fn some<T: Tell>(&mut self, key: &str, v: &Option<T>) -> &mut Self {
         if let Some(v) = v {
             self.field(key, v);
         }
@@ -103,7 +105,7 @@ impl<A: Allocator + Clone> Out<A> {
     }
 
     /// `key: v` unless `v` is an empty list (`skip_serializing_if = "Vec::is_empty"`).
-    pub(crate) fn list_unless_empty<T: ToValue<A>>(&mut self, key: &str, v: &[T]) -> &mut Self {
+    pub(crate) fn list_unless_empty<T: Tell>(&mut self, key: &str, v: &[T]) -> &mut Self {
         if !v.is_empty() {
             self.field(key, v);
         }
@@ -118,25 +120,20 @@ impl<A: Allocator + Clone> Out<A> {
         self
     }
 
-    /// `key: v`, `v` a value written already (a nested map, a list built by the caller).
-    pub(crate) fn value(&mut self, key: &str, v: Value<A>) -> &mut Self {
-        self.map.insert(text(key, self.alloc.clone()), v);
-        self
-    }
-
-    /// Every entry of `m` beside the fields (serde's `flatten` of an open record).
-    /// Never overwrite envelope tags or fields already written on this message.
+    /// Every entry of `m` beside the tags, the only fields that stand before an open record (serde's `flatten`). An
+    /// entry with the key of a tag is left out: it cannot say that the message is another one.
     pub(crate) fn entries<B: Allocator>(&mut self, m: &Map<B>) -> &mut Self {
         for (key, value) in m.iter() {
-            if !self.map.contains_key(key) {
-                self.map.insert(text(key, self.alloc.clone()), value.copy_in(self.alloc.clone()));
+            if !self.tags.contains(&Some(key)) {
+                self.field(key, value);
             }
         }
         self
     }
 
-    pub(crate) fn done(self) -> Value<A> {
-        Value::Map(self.map)
+    pub(crate) fn done(self) -> Result<(), S::Error> {
+        self.so_far?;
+        self.to.end()
     }
 }
 

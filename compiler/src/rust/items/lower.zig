@@ -89,10 +89,10 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
     return noted(q, d, c, t, false);
 }
 
-/// Whether `d` is an `async fn` with a body: see `Context.shown`.
+/// Whether `d` is an `async fn` or one that yields, with a body: see `Context.shown`.
 pub fn shows(q: anytype, d: Def) bool {
     const n = q.node(d);
-    return n == .item_fn and n.item_fn.flags.is_async and n.item_fn.body != .none;
+    return n == .item_fn and n.item_fn.flags.suspends() and n.item_fn.body != .none;
 }
 
 /// The lifetime that a path does not show: `R` for `R<'_>`.
@@ -247,7 +247,13 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_ref => |x| return reference(q, d, c, x.ty, x.lifetime, if (x.mutability == .mut) .mut else .not),
         .ty_ptr => |x| return q.types.make(.{ .ptr = .{ .ty = try lower(q, d, c, x.ty), .mutability = if (x.mutability == .mut) .mut else .not } }),
         .ty_slice => |x| return q.types.make(.{ .slice = .{ .elem = try lower(q, d, c, x.elem) } }),
-        .ty_array => |x| return q.types.make(.{ .array = .{ .elem = try lower(q, d, c, x.elem), .len = try constant(q, d, c, x.len, .usize) } }),
+        .ty_array => |x| {
+            const elem = try lower(q, d, c, x.elem);
+            if (tr.lengthPath(n)) |path| if (q.path(d, path)) |r| {
+                if (r.res == .local) return q.types.make(.{ .slice = .{ .elem = elem } });
+            };
+            return q.types.make(.{ .array = .{ .elem = elem, .len = try constant(q, d, c, x.len, .usize) } });
+        },
         .ty_union => |x| return @import("unions.zig").lower(q, d, c, x.elems),
         .ty_record => |x| {
             const fields = try q.a.alloc(Column, x.elems.len);

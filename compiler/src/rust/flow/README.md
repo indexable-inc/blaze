@@ -57,7 +57,8 @@ one that it is not promised to. The bounds that type checking owes
 not is `GapOutlives`.
 
 An edge marked `guess` is stricter than the language, so a failure through it
-is `GapRegionConstraint` and not an error. Lifetimes written inside a body,
+proves no error: it is `unproved_lifetime`, at the place that made the edge.
+Every proof that does not hold gives a place. Lifetimes written inside a body,
 other than on a plain reference binding, are `GapRegionAnnotation`. A hidden
 type that borrows is `GapOpaqueMemberConstraint`.
 
@@ -67,7 +68,7 @@ end: a local that will only be ended holds what its destructor can look at
 (`check/reach.zig`, which knows `#[may_dangle]`). Then a forward pass takes each
 loan from its borrow to the last holder, or to the write that replaces a
 reference on its path. A conflict that depends on a `guess` edge is
-`GapLoanGuess`; every other one is an error. A loan that is live across a
+`unproved_loan`, at the place of the conflict; every other one is an error. A loan that is live across a
 suspension is `GapSuspendedLoan`.
 
 The region pass checks reference returns and annotated bindings against

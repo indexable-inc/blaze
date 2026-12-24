@@ -40,7 +40,7 @@ pub const Shelf = struct {
         h.update(root.options.name);
         h.update(std.mem.asBytes(&@as(u32, @backingInt(root.options.id))));
         h.update(if (product.target) |t| @tagName(t) else "");
-        h.update(&.{ @backingInt(try root.options.cfg.panic()), @intFromBool(db.obligations) });
+        h.update(&.{ @backingInt(try root.options.panics()), @intFromBool(db.obligations) });
         var name: verdicts.Key = undefined;
         h.final(&name);
         h = .init(.{});
@@ -57,7 +57,7 @@ pub const Shelf = struct {
         };
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
         const kept = try Kept.open(a, backing, db, &s.past.?, key, bytes, team);
-        s.shared.join(kept, .{ .target = product.target, .panic = try root.options.cfg.panic(), .code = true, .obligations = db.obligations });
+        s.shared.join(kept, .{ .target = product.target, .panic = try root.options.panics(), .code = true, .obligations = db.obligations });
         return .{ .shelf = s, .path = path, .kept = kept };
     }
 

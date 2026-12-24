@@ -156,6 +156,20 @@ pub fn shrImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
 pub fn shrCl64(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, true, 0xd3, 5, dst);
 }
+pub fn rorImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
+    try shift(b, a, 1, dst, count);
+}
+pub fn rorCl64(b: Buf, a: Allocator, dst: Reg) !void {
+    try rr(b, a, true, 0xd3, 1, dst);
+}
+/// The high half of `dst` becomes zero.
+pub fn rorImm32(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
+    try rr(b, a, false, 0xc1, 1, dst);
+    try b.append(a, count % 32);
+}
+pub fn rorCl32(b: Buf, a: Allocator, dst: Reg) !void {
+    try rr(b, a, false, 0xd3, 1, dst);
+}
 pub fn sarImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
     try shift(b, a, 7, dst, count);
 }

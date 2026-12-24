@@ -203,7 +203,11 @@ pub const Registry = struct {
             const at = try module.addVtable(a, &header, callees[0..n]);
             if (first == null) first = at;
             if (at != first.? + (shape.before - back)) return error.InvalidVtable;
-            if (back == 0) break at;
+            if (back == 0) {
+                // An upcast goes from one of them to another.
+                try module.pieces.append(a, .{ .at = first.?, .len = @intCast(module.rodata.items.len - first.?), .alignment = 8, .global = false });
+                break at;
+            }
             back = nearer;
         };
         self.interfaces.putAssumeCapacity(interface, shape);
@@ -342,6 +346,7 @@ pub const Loaded = struct {
 
 test "rust.code virtual methods select signed relative entries and preserve receiver identity" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -412,7 +417,7 @@ test "rust.code virtual methods select signed relative entries and preserve rece
         for (methods, 0..) |m, i| {
             blocks[0].terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = m, .value = .zero_sized } }, .dest = .of(.ret), .args = .{ .len = 2 }, .target = @fromBackingInt(1), .unwind = .unreachable_ } };
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .vtables = &registry, .records = &known }));
-            var code = try native.publish(a, &module);
+            var code = try calling.publish(a, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
             for (0..2048) |_| {

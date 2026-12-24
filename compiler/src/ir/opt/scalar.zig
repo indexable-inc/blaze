@@ -1,7 +1,7 @@
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Op = ssa.Op;
 const IrType = ssa.IrType;
 const Inst = ssa.Inst;
@@ -10,13 +10,16 @@ const ValueId = ssa.ValueId;
 const NONE = ssa.NONE;
 const gvnLookup = @import("gvn.zig").gvnLookup;
 const gvnInsert = @import("gvn.zig").gvnInsert;
-const getSmallConst = @import("const_fold.zig").getSmallConst;
 const GvnKey = @import("gvn.zig").GvnKey;
 const GvnSlot = @import("gvn.zig").GvnSlot;
-const max_hoisted = @import("const_fold.zig").max_hoisted;
-const foldBinop = @import("const_fold.zig").foldBinop;
+/// Instructions that one pass can add. They get the ids after the last one of the function.
+pub const max_added = 128;
+/// A constant stands at the start of the function, any other instruction before the one it was made for.
+pub const Added = struct { inst: Inst, before: ValueId = NONE };
 const rules = @import("rules.zig");
-const OptStats = @import("driver.zig").OptStats;
+const vector_rules = @import("vector_rules.zig");
+const passes = @import("../passes.zig");
+const OptStats = @import("pipeline.zig").OptStats;
 
 /// A constant a debug build already has in this block.
 pub const DevConst = struct { val: u64 = 0, ty: IrType = .void, id: ValueId = NONE };
@@ -32,14 +35,16 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         log: if (tracing) *explain.Scalar else void,
         scratch: Allocator,
         canonical: []ValueId,
-        is_const: l1.DenseBitset,
+        is_const: Bitset,
         const_val: []u64,
-        hoisted: *std.ArrayListUnmanaged(Inst),
+        added: *std.ArrayListUnmanaged(Added),
+        /// How many read each value, counted when a rule asks for the first time.
+        uses: *[]u32,
         stats: *OptStats,
         gvn: if (release) struct {
             slots: []GvnSlot,
             undo: *std.ArrayListUnmanaged(u32),
-            is_bool: l1.DenseBitset,
+            is_bool: Bitset,
             small: *[64]ValueId,
         } else void,
 
@@ -50,7 +55,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             const mask = slots.len - 1;
             const existing = gvnLookup(slots, mask, key);
             if (existing != NONE) {
-                if (key.op == @backingInt(Op.call) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
+                if ((key.op == @backingInt(Op.call) or key.op == @backingInt(Op.encoded)) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
                 self.canonical[i] = existing;
                 self.stats.cse_hits += 1;
                 return false;
@@ -59,10 +64,25 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             return true;
         }
 
+        /// `intern` for an instruction with a list of arguments.
+        pub fn interned(self: *const Self, i: ValueId) !bool {
+            const x = self.func.insts.get(i);
+            // The hash only selects a candidate. Compare every argument in intern.
+            var hash: u32 = 0;
+            for (self.func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
+            return self.intern(i, .{ .op = @backingInt(x.op), .ty = @backingInt(x.ty), .lhs = hash, .rhs = x.rhs, .aux = x.aux });
+        }
+
         pub fn identity(a: Allocator, n: usize) ![]ValueId {
             const map = try a.alloc(ValueId, n);
             for (map, 0..) |*id, i| id.* = @intCast(i);
             return map;
+        }
+
+        /// Of the function, or added.
+        fn at(self: *const Self, id: ValueId) Inst {
+            const n = self.func.insts.len;
+            return if (id < n) self.func.insts.get(id) else self.added.items[id - n].inst;
         }
 
         fn alias(self: *const Self, i: ValueId, id: ValueId) void {
@@ -89,15 +109,35 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         pub fn copy(self: *const Self, i: ValueId) void {
-            if (ssa.Borrow.decode(self.func.insts.get(i)) != null) {
-                const source = &self.func.insts.items(.lhs)[i];
-                source.* = self.canonical[source.*];
-                return;
+            const insts = &self.func.insts;
+            const source = self.canonical[insts.items(.lhs)[i]];
+            const knows = ssa.Known.decode(insts.get(i)) != null;
+            if (insts.items(.rhs)[i] == NONE or knows and !release or self.localObject(source)) return self.alias(i, source);
+            // It says something of the value from here on.
+            insts.items(.lhs)[i] = source;
+        }
+
+        /// The word itself. Whoever goes to an address has no use for what a copy says of it.
+        fn plain(self: *const Self, id: ValueId) ValueId {
+            const insts = &self.func.insts;
+            var v = self.canonical[id];
+            while (v < insts.len and insts.items(.op)[v] == .copy and ssa.Known.decode(insts.get(v)) != null) v = self.canonical[insts.items(.lhs)[v]];
+            return v;
+        }
+
+        /// Passes that ask whether an object escapes must see each use of its address.
+        fn localObject(self: *const Self, id: ValueId) bool {
+            const insts = &self.func.insts;
+            var v = id;
+            for (0..4) |_| {
+                if (v >= insts.len or insts.items(.op)[v] != .gep and insts.items(.op)[v] != .reinterpret) break;
+                v = self.canonical[insts.items(.lhs)[v]];
             }
-            self.alias(i, self.canonical[self.func.insts.items(.lhs)[i]]);
+            return v < insts.len and insts.items(.op)[v] == .stack_alloc;
         }
 
         /// A phi is its only incoming value, if it has only one besides itself.
+        /// `f` and `phi(f, 0)` are the same question, so no second test makes a boolean of it.
         pub fn phi(self: *const Self, i: ValueId) void {
             const start = self.func.insts.items(.lhs)[i];
             const count = self.func.insts.items(.rhs)[i];
@@ -110,7 +150,12 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 if (inc.value == i or inc.value == same) continue;
                 if (same == NONE) same = inc.value else trivial = false;
             }
-            if (!trivial or same == NONE) return;
+            if (!trivial or same == NONE) {
+                if (!release) return;
+                const known = self.facts();
+                for (self.func.phi_incomings.items[start .. start + count]) |inc| if (inc.value != i and !rules.atMostOne(&known, inc.value)) return;
+                return self.gvn.is_bool.set(i);
+            }
             self.alias(i, same);
             self.stats.folded += 1;
         }
@@ -162,9 +207,9 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         /// Select and gep: three operands, of which gep's last is its scale.
-        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) !void {
+        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) std.mem.Allocator.Error!void {
             const insts = &self.func.insts;
-            var a = self.canonical[insts.items(.lhs)[i]];
+            var a = if (op == .gep) self.plain(insts.items(.lhs)[i]) else self.canonical[insts.items(.lhs)[i]];
             if (op == .gep) {
                 if (self.unwrapLocalBase(a)) |root| {
                     a = root;
@@ -178,20 +223,32 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             insts.items(.aux)[i] = c;
             const known = self.facts();
             var proof: explain.Rule = undefined;
-            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| {
+            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| replaced: {
                 switch (found) {
                     .value => |v| {
                         if (tracing) try self.log.rule(i, insts.get(i), proof, v);
-                        self.alias(i, v);
                         self.stats.folded += 1;
+                        return self.alias(i, v);
                     },
                     .constant => |v| {
                         try self.constant(i, ty, v);
                         if (tracing) try self.log.rule(i, insts.get(i), proof, i);
+                        return;
                     },
-                    else => unreachable,
+                    // One instruction takes the place of one, so an address stays as it is.
+                    .address => unreachable,
+                    .op => |to| {
+                        if (!try self.worth(to)) break :replaced;
+                        const l = try self.materialize(i, to.l) orelse break :replaced;
+                        const r = try self.materialize(i, to.r) orelse break :replaced;
+                        const third = if (to.third) |operand| try self.materialize(i, operand) orelse break :replaced else NONE;
+                        if (tracing) try self.log.rule(i, insts.get(i), proof, null);
+                        self.stats.folded += 1;
+                        const result: ssa.IrType = if (to.op.isCompare()) .i1 else ty;
+                        insts.set(i, .{ .op = to.op, .ty = result, .lhs = l, .rhs = r, .aux = third });
+                        return if (to.third == null) self.binary(i, to.op, result) else self.ternary(i, .select, result);
+                    },
                 }
-                return;
             }
             if (!release) return;
             if (op != .gep and rules.isBool(&known, op, b, c)) self.gvn.is_bool.set(i);
@@ -201,7 +258,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         /// Moves constant steps of the address into the access's displacement.
         pub fn address(self: *const Self, i: ValueId, disp: *u32) void {
             const base = &self.func.insts.items(.lhs)[i];
-            base.* = self.canonical[base.*];
+            base.* = self.plain(base.*);
             const known = self.facts();
             for (0..8) |_| {
                 // Inlined calls pass stack homes through word registers and scoped borrow copies.
@@ -214,20 +271,106 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     continue;
                 }
                 if (v < known.ops.len and known.ops[v] == .reinterpret and known.tys[v] == .u64 and known.lhs[v] < known.tys.len and known.tys[known.lhs[v]] == .ptr) {
-                    base.* = self.canonical[known.lhs[v]];
+                    base.* = self.plain(known.lhs[v]);
                     self.stats.folded += 1;
                     continue;
                 }
                 const found = rules.rewrite(&known, .address, .{ base.*, disp.*, NONE }) orelse return;
-                base.* = self.canonical[found.address.base];
+                base.* = self.plain(found.address.base);
                 disp.* = found.address.disp;
                 self.stats.folded += 1;
             }
         }
 
+        /// The words of a vector that was made of words, a vector of the two words of another, and `vector_rules`.
+        /// True when nothing is left of the instruction.
+        pub fn vector(self: *const Self, i: ValueId) !bool {
+            const insts = &self.func.insts;
+            const x = insts.get(i);
+            const op = ssa.VectorOp.decode(x.aux) orelse return false;
+            const known = self.facts();
+            if (if (passes.runs(.masks)) vector_rules.rewrite(&known, x.aux, x.lhs, x.rhs) else null) |found| switch (found) {
+                .value => |id| {
+                    self.alias(i, self.canonical[id]);
+                    self.stats.folded += 1;
+                    return true;
+                },
+                .word => |value| {
+                    try self.constant(i, x.ty, value);
+                    return true;
+                },
+                .turned => |turned| {
+                    // A vector has the type of its operation. Sixteen bytes are the same register under each.
+                    insts.items(.aux)[i] = turned.aux;
+                    insts.items(.ty)[i] = ssa.VectorOp.decode(turned.aux).?.valueType();
+                    insts.items(.lhs)[i] = self.canonical[turned.of];
+                    insts.items(.rhs)[i] = self.canonical[turned.of];
+                    self.stats.folded += 1;
+                    return false;
+                },
+                .joined => |joined| {
+                    insts.items(.aux)[i] = joined.op.encode();
+                    insts.items(.ty)[i] = joined.op.valueType();
+                    insts.items(.lhs)[i] = self.canonical[joined.x];
+                    insts.items(.rhs)[i] = self.canonical[joined.y];
+                    self.stats.folded += 1;
+                    return false;
+                },
+                .zeros, .ones => {
+                    const same = vector_rules.spelled(found);
+                    insts.items(.aux)[i] = same.encode();
+                    insts.items(.ty)[i] = same.valueType();
+                    insts.items(.rhs)[i] = x.lhs;
+                    self.stats.folded += 1;
+                    return false;
+                },
+            };
+            const from = self.at(x.lhs);
+            switch (op) {
+                .vword0, .vword1 => {
+                    if (from.op != .v128) return false;
+                    const word = switch (ssa.VectorOp.decode(from.aux) orelse return false) {
+                        .vwords => if (op == .vword0) from.lhs else from.rhs,
+                        .vsplat64 => from.lhs,
+                        else => return false,
+                    };
+                    if (self.at(word).ty != .u64) return false;
+                    self.alias(i, self.canonical[word]);
+                },
+                .vwords => {
+                    const other = self.at(x.rhs);
+                    if (from.op == .v128 and other.op == .v128 and from.lhs == other.lhs and
+                        from.aux == ssa.VectorOp.vword0.encode() and other.aux == ssa.VectorOp.vword1.encode())
+                    {
+                        self.alias(i, self.canonical[from.lhs]);
+                    } else {
+                        if (x.lhs == x.rhs) insts.items(.aux)[i] = ssa.VectorOp.vsplat64.encode();
+                        return false;
+                    }
+                },
+                else => return false,
+            }
+            self.stats.folded += 1;
+            return true;
+        }
+
         /// Load i of `width` bytes reads what a store of v of that width left.
         pub fn loaded(self: *const Self, i: ValueId, v: ValueId, width: u8, ty: IrType) !void {
             const insts = &self.func.insts;
+            if (width == 16) {
+                self.alias(i, v);
+                self.stats.folded += 1;
+                return;
+            }
+            const from = self.at(v).ty;
+            if (from != ty and (from.isFloat() or ty.isFloat())) {
+                // The same bits in the other file of registers. A mask is for words alone.
+                insts.items(.op)[i] = .reinterpret;
+                insts.items(.lhs)[i] = v;
+                insts.items(.rhs)[i] = NONE;
+                self.stats.folded += 1;
+                return self.unary(i, .reinterpret, ty);
+            }
             const known = self.facts();
             const found = switch (width) {
                 inline 1, 2, 4, 8 => |bytes| rules.rewrite(&known, comptime switch (bytes) {
@@ -250,14 +393,15 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 const mask = switch (to.r) {
                     .value => |id| self.const_val[id],
                     .constant => |c| c,
+                    .inner => unreachable,
                 };
-                const new = foldBinop(to.op, old, mask).?;
+                const new = ssa.meaning.binary(to.op, old, mask).?;
                 if (new != old) return self.constant(i, ty, new);
                 self.alias(i, v);
                 self.stats.folded += 1;
                 return;
             }
-            const mask = try self.materialize(to.r) orelse return;
+            const mask = try self.materialize(i, to.r) orelse return;
             insts.items(.op)[i] = to.op;
             insts.items(.lhs)[i] = v;
             insts.items(.rhs)[i] = mask;
@@ -310,59 +454,17 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             if (release) _ = try self.intern(i, .{ .op = @backingInt(inst.op), .ty = @backingInt(ty), .lhs = inst.lhs, .rhs = inst.rhs, .aux = NONE });
         }
 
-        /// A load's SSA id is its epoch. Never match two loads by address.
-        /// A dominating branch contributes only on a single-entry successor.
-        pub fn guarded(self: *const Self, i: ValueId, block: u32, parents: []const u32) !bool {
-            const root = @import("root");
-            if (@hasDecl(root, "keep_bounds") and root.keep_bounds) return false;
-            const f = self.func;
-            const cmp = f.insts.get(i);
-            const positive = cmp.op == .cmp_ult;
-            const x = self.canonical[if (positive) cmp.lhs else cmp.rhs];
-            const y = self.canonical[if (positive) cmp.rhs else cmp.lhs];
-            if (x >= f.insts.len or y >= f.insts.len or f.insts.items(.ty)[x] != .u64 or f.insts.items(.ty)[y] != .u64) return false;
-            const value = f.insts.get(x);
-            const modulo = value.op == .urem and value.rhs == y;
-            const Edge = struct { a: u32, b: u32, strict: bool };
-            var edges: [16]Edge = undefined;
-            var n: usize = 0;
-            var child = block;
-            for (0..8) |_| {
-                if (child == 0 or parents[child] == NONE) break;
-                const parent = parents[child];
-                defer child = parent;
-                const preds = f.predsOf(child);
-                if (preds.len != 1 or preds[0] != parent) continue;
-                const branch = f.terminator(parent);
-                if (branch.op != .branch or branch.rhs == branch.aux or branch.lhs >= f.insts.len) continue;
-                const yes = branch.rhs == child;
-                if (!yes and branch.aux != child) continue;
-                const guard = f.insts.get(branch.lhs);
-                if (guard.op == .cmp_eq or guard.op == .cmp_ne) {
-                    if ((guard.op == .cmp_eq) == yes) {
-                        edges[n] = .{ .a = guard.lhs, .b = guard.rhs, .strict = false };
-                        n += 1;
-                        edges[n] = .{ .a = guard.rhs, .b = guard.lhs, .strict = false };
-                        n += 1;
-                    } else if (modulo and guard.lhs == y and self.is_const.get(guard.rhs) and self.const_val[guard.rhs] == 0) {
-                        try self.constant(i, cmp.ty, @intFromBool(positive));
-                        return true;
-                    }
-                } else if (guard.op == .cmp_ult or guard.op == .cmp_ule) {
-                    edges[n] = .{ .a = if (yes) guard.lhs else guard.rhs, .b = if (yes) guard.rhs else guard.lhs, .strict = (guard.op == .cmp_ult) == yes };
-                    n += 1;
-                }
+        /// Whether `id` is the sum of the bytes of a word, which is how a count of its bits ends.
+        fn total(self: *const Self, id: ValueId) bool {
+            const insts = &self.func.insts;
+            if (id >= insts.len or insts.items(.op)[id] != .lsr) return false;
+            const by = self.canonical[insts.items(.rhs)[id]];
+            const sum = self.canonical[insts.items(.lhs)[id]];
+            if (!self.is_const.get(by) or self.const_val[by] != 56 or sum >= insts.len or insts.items(.op)[sum] != .mul) return false;
+            for ([_]ValueId{ self.canonical[insts.items(.lhs)[sum]], self.canonical[insts.items(.rhs)[sum]] }) |side| {
+                if (self.is_const.get(side) and self.const_val[side] == 0x0101_0101_0101_0101) return true;
             }
-            for (edges[0..n]) |first| {
-                if (first.a != x) continue;
-                if (first.b == y and first.strict) break;
-                for (edges[0..n]) |second| {
-                    if (second.a == first.b and second.b == y and (first.strict or second.strict)) break;
-                } else continue;
-                break;
-            } else return false;
-            try self.constant(i, cmp.ty, @intFromBool(positive));
-            return true;
+            return false;
         }
 
         pub fn binary(self: *const Self, i: ValueId, op: Op, ty: IrType) !void {
@@ -398,7 +500,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             if (ty == .f32 or ty == .u16 or (a < orig_n and (tys[a] == .f32 or tys[a] == .u16))) return;
 
             if (is_const.get(a) and is_const.get(b)) {
-                if (foldBinop(cur_op, const_val[a], const_val[b])) |folded| return self.constant(i, ty, folded);
+                if (ssa.meaning.binary(cur_op, const_val[a], const_val[b])) |folded| return self.constant(i, ty, folded);
             }
             if (!release) return;
 
@@ -432,7 +534,8 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 stats.folded += 1;
                 return;
             }
-            while (rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
+            // The target has one instruction for a count of bits, whose last step is a shift. It stays apart from the next one.
+            while (if (cur_op == .lsr and self.total(a)) null else rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
                 .value => |id| {
                     if (tracing) try self.log.rule(i, func.insts.get(i), proof, id);
                     canonical[i] = id;
@@ -444,13 +547,22 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     return self.constant(i, ty, v);
                 },
                 .op => |to| {
-                    const l = try self.materialize(to.l) orelse break;
-                    const r = try self.materialize(to.r) orelse break;
+                    if (!try self.worth(to)) break;
+                    const l = try self.materialize(i, to.l) orelse break;
+                    const r = try self.materialize(i, to.r) orelse break;
+                    if (to.third) |operand| {
+                        const third = try self.materialize(i, operand) orelse break;
+                        if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
+                        func.insts.set(i, .{ .op = .select, .ty = ty, .lhs = l, .rhs = r, .aux = third });
+                        stats.strength_reduced += 1;
+                        return self.ternary(i, .select, ty);
+                    }
                     if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
                     cur_op = to.op;
                     a = l;
                     b = r;
                     ops[i] = cur_op;
+                    if (cur_op.isCompare()) tys[i] = .i1;
                     lhss[i] = a;
                     rhss[i] = b;
                     stats.strength_reduced += 1;
@@ -459,28 +571,77 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             };
 
             if (rules.isBool(&known, cur_op, b, NONE)) self.gvn.is_bool.set(i);
-            _ = try self.intern(i, .{ .op = @backingInt(cur_op), .ty = @backingInt(ty), .lhs = a, .rhs = b, .aux = NONE });
+            _ = try self.intern(i, .{ .op = @backingInt(cur_op), .ty = @backingInt(tys[i]), .lhs = a, .rhs = b, .aux = NONE });
         }
 
-        /// Null when the pass has no room for another constant.
-        fn materialize(self: *const Self, operand: rules.Replacement.Operand) !?ValueId {
-            const v = switch (operand) {
-                .value => |id| return id,
-                .constant => |v| v,
-            };
-            const base = self.canonical.len - max_hoisted;
-            const hoisted = self.hoisted;
-            if (release and v < 64) {
-                const id = try getSmallConst(self.scratch, base, hoisted, self.gvn.small, self.is_const, self.const_val, @intCast(v));
-                return if (id == NONE) null else id;
+        /// Two instructions for one are worth it if one of those that the old one read goes with it.
+        fn worth(self: *const Self, to: @FieldType(rules.Replacement, "op")) !bool {
+            if (to.l != .inner and to.r != .inner and (to.third orelse to.l) != .inner) return true;
+            const f = self.func;
+            if (self.uses.len == 0) {
+                self.uses.* = try self.scratch.alloc(u32, f.insts.len);
+                @memset(self.uses.*, 0);
+                for (0..f.insts.len) |i| {
+                    var inputs = f.operands(i);
+                    while (inputs.next()) |input| if (input.value < f.insts.len) {
+                        self.uses.*[input.value] += 1;
+                    };
+                }
             }
-            // At most max_hoisted words, so this scan is of bounded cost.
-            if (std.mem.findScalar(u64, self.const_val[base..][0..hoisted.items.len], v)) |k| return @intCast(base + k);
-            if (hoisted.items.len >= max_hoisted) return null;
-            const id: ValueId = @intCast(base + hoisted.items.len);
-            try hoisted.append(self.scratch, Inst.makeConst(.u64, v));
+            for (to.freed) |id| if (id < f.insts.len and self.uses.*[id] <= 1) return true;
+            return false;
+        }
+
+        /// What instruction `i` can read. Null when the pass has no room for another one.
+        fn materialize(self: *const Self, i: ValueId, operand: rules.Replacement.Operand) Allocator.Error!?ValueId {
+            return switch (operand) {
+                .value => |id| id,
+                .constant => |v| self.shared(v),
+                .inner => |to| self.before(i, to),
+            };
+        }
+
+        fn room(self: *const Self) ?ValueId {
+            return if (self.added.items.len < max_added) @intCast(self.func.insts.len + self.added.items.len) else null;
+        }
+
+        fn shared(self: *const Self, v: u64) !?ValueId {
+            const small = release and v < 64;
+            if (small and self.gvn.small[@intCast(v)] != NONE) return self.gvn.small[@intCast(v)];
+            // At most max_added of them, so this scan is of bounded cost.
+            const base = self.func.insts.len;
+            for (self.added.items, base..) |x, id| if (x.before == NONE and self.const_val[id] == v) return @intCast(id);
+            const id = self.room() orelse return null;
+            try self.added.append(self.scratch, .{ .inst = Inst.makeConst(.u64, v) });
             self.is_const.set(id);
             self.const_val[id] = v;
+            if (small) self.gvn.small[@intCast(v)] = id;
+            return id;
+        }
+
+        /// The inner instruction of a rule: one of the same value that stands above `i`, or a new one before it.
+        fn before(self: *const Self, i: ValueId, to: rules.Replacement.Inner) !?ValueId {
+            var sides: [2]ValueId = undefined;
+            for (&sides, [_]rules.Replacement.Plain{ to.l, to.r }) |*id, side| {
+                id.* = try self.materialize(i, .of(side)) orelse return null;
+                // The rules are about words. A pointer or a float is not one.
+                if (!self.is_const.get(id.*) and self.at(id.*).ty != .u64) return null;
+            }
+            if (to.op.isCommutative() and (self.is_const.get(sides[0]) or !self.is_const.get(sides[1]) and sides[0] > sides[1])) std.mem.swap(ValueId, &sides[0], &sides[1]);
+            const x: Inst = .{ .op = to.op, .ty = if (to.op.isCompare()) .i1 else .u64, .lhs = sides[0], .rhs = sides[1] };
+            const key: GvnKey = .{ .op = @backingInt(x.op), .ty = @backingInt(x.ty), .lhs = x.lhs, .rhs = x.rhs, .aux = NONE };
+            if (release) {
+                const same = gvnLookup(self.gvn.slots, self.gvn.slots.len - 1, key);
+                if (same != NONE) return same;
+            }
+            // The table has twice the places that the function's own values need. It must not fill up.
+            if (release and self.added.items.len >= self.gvn.slots.len / 2) return null;
+            const id = self.room() orelse return null;
+            try self.added.append(self.scratch, .{ .inst = x, .before = i });
+            if (release) {
+                try gvnInsert(self.gvn.slots, self.gvn.slots.len - 1, self.gvn.undo, self.scratch, key, id);
+                if (x.op.isCompare()) self.gvn.is_bool.set(id);
+            }
             return id;
         }
 
@@ -512,32 +673,11 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     return;
                 }
             }
-            if (ty == .f32) return;
-            if (is_const.get(a)) {
-                const cv = const_val[a];
-                const folded: ?u64 = switch (op) {
-                    .fneg => @bitCast(-@as(f64, @bitCast(cv))),
-                    .fsqrt => blk: {
-                        const fv: f64 = @bitCast(cv);
-                        break :blk if (fv >= 0.0) @bitCast(@sqrt(fv)) else null;
-                    },
-                    .u64_to_f64 => @bitCast(@as(f64, @floatFromInt(cv))),
-                    .i64_to_f64 => @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(cv))))),
-                    .f64_to_u64 => blk: {
-                        const fv: f64 = @bitCast(cv);
-                        break :blk if (std.math.isFinite(fv) and fv >= 0.0 and fv < 18446744073709551616.0) @as(u64, @intFromFloat(fv)) else null;
-                    },
-                    .f64_to_i64 => blk: {
-                        const fv: f64 = @bitCast(cv);
-                        break :blk if (std.math.isFinite(fv) and fv >= -9223372036854775808.0 and fv < 9223372036854775808.0) @bitCast(@as(i64, @intFromFloat(fv))) else null;
-                    },
-                    else => null,
-                };
-                if (folded) |folded_val| {
-                    return self.constant(i, ty, folded_val);
-                }
+            if (op != .reinterpret and is_const.get(a)) {
+                const from = if (a < self.func.insts.len) self.func.insts.items(.ty)[a] else .u64;
+                if (ssa.meaning.unary(op, from, ty, const_val[a])) |v| return self.constant(i, ty, v);
             }
-            if (!release) return;
+            if (!release or ty == .f32) return;
             const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = a, .rhs = NONE, .aux = NONE };
 
             _ = try self.intern(i, key);
@@ -558,12 +698,60 @@ test "inliner recovers field addresses and exact float bits after word argument 
         try b.ret(try b.reinterpret(try b.bitAnd(word, try b.constU64(mask)), .f32));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("driver.zig").optimizeFunc(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const store = std.mem.findScalar(Op, f.insts.items(.op), .store32).?;
         try std.testing.expectEqual(Op.param, f.insts.get(f.insts.get(store).lhs).op);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(mask == 0xffffffff, result.op == .param);
+    }
+}
+
+test "a shift of lanes by a number, and one by the whole width, have the type of what they become" {
+    const a = std.testing.allocator;
+    const Shift = struct { op: ssa.VectorOp, by: u64, twice: bool };
+    for ([_]Shift{ .{ .op = .vshl_u32x4, .by = 5, .twice = false }, .{ .op = .vshr_u16x8, .by = 9, .twice = true }, .{ .op = .vshr_i64x2, .by = 40, .twice = true } }) |x| {
+        var b = try ssa.SsaBuilder.init(a, "shift", &.{ .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ty = x.op.valueType();
+        var v = try b.load128(ty, try b.param(0), 0);
+        const lane: u64 = switch (x.op.shifts().?) {
+            2 => 0x0001_0001_0001_0001,
+            4 => 0x0000_0001_0000_0001,
+            else => 1,
+        };
+        const by = try b.v128(.vsplat64, try b.constU64(lane * x.by), NONE);
+        for (0..if (x.twice) 2 else 1) |_| v = try b.v128(x.op, v, by);
+        try b.store128(try b.param(1), v, 0);
+        try b.ret(null);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| if (op == .v128) try std.testing.expect(ssa.VectorOp.decode(aux) != x.op);
+    }
+}
+
+test "a float that a store left is read as a word through its bits" {
+    const a = std.testing.allocator;
+    for ([_]IrType{ .f32, .f64 }) |ty| {
+        var b = try ssa.SsaBuilder.init(a, "word", &.{ty}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const at = try b.stackAlloc(8, 8);
+        const x = try b.param(0);
+        if (ty == .f32) try b.store32(at, x, 0) else try b.store64(at, x, 0);
+        const word = if (ty == .f32) try b.load32(at, 0) else try b.load64(at, 0);
+        try b.ret(try b.add(word, try b.constU64(1)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        for (ops) |op| try std.testing.expect(!op.isLoad());
+        const bits = f.insts.get(std.mem.findScalar(Op, ops, .reinterpret).?);
+        try std.testing.expectEqual(ty, f.insts.items(.ty)[bits.lhs]);
     }
 }
 
@@ -585,8 +773,8 @@ test "borrow copy over stack slot unwraps for memory access and promotes" {
     const xor_id = std.mem.findScalar(Op, f.insts.items(.op), .bit_xor).?;
     const word_id = f.insts.items(.lhs)[xor_id];
     f.insts.set(xor_id, .{ .op = .copy, .ty = .u64, .lhs = word_id, .rhs = @bitCast(ssa.Borrow{ .input = 0, .exclusive = true, .alignment = 8, .bytes = 8 }), .aux = 1 });
-    _ = try @import("driver.zig").optimizeFunc(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .stack_alloc) == null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .load64) == null);
 }
@@ -604,8 +792,8 @@ test "only a reference folds a null test and the low bits implied by alignment" 
         try b.ret(try b.select(.u64, zero, try b.constU64(1), low));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("driver.zig").optimizeFunc(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         try std.testing.expectEqual(known, result.op == .const_u64);
         if (known) try std.testing.expectEqual(0, result.constVal());
@@ -614,7 +802,7 @@ test "only a reference folds a null test and the low bits implied by alignment" 
 
 test "select of one and zero needs a proven boolean to reuse its condition" {
     const a = std.testing.allocator;
-    const driver = @import("driver.zig");
+    const pipeline = @import("pipeline.zig");
     for ([_]bool{ false, true }) |release| {
         for ([_]bool{ false, true }) |proven| {
             var b = try ssa.SsaBuilder.init(a, "tag", &.{.u64}, .u64);
@@ -625,8 +813,8 @@ test "select of one and zero needs a proven boolean to reuse its condition" {
             try b.ret(try b.select(.u64, flag, try b.constU64(1), try b.constU64(0)));
             var f = try b.finish();
             defer f.deinit(a);
-            _ = if (release) try driver.optimizeFunc(a, &f) else try driver.optimizeFuncDev(a, &f);
-            try @import("validate.zig").validateFunc(a, &f, null);
+            _ = if (release) try pipeline.optimizeFunc(a, &f) else try pipeline.optimizeFuncDev(a, &f);
+            try ssa.validateFunc(a, &f, null);
             const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
             try std.testing.expectEqual(if (release and proven) Op.cmp_ult else Op.select, result.op);
         }
@@ -650,8 +838,8 @@ test "unsigned bounds remove only redundant low masks" {
         try b.ret(try b.bitAnd(mixed, try b.constU64(case.mask)));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("driver.zig").optimizeFunc(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(if (case.redundant) Op.bit_xor else Op.bit_and, result.op);
     }
@@ -668,91 +856,60 @@ test "a remainder plus an offset fits only up to the last slot" {
         try b.ret(try b.cmp(.cmp_ult, slot, try b.constU64(len)));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("driver.zig").optimizeFunc(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(if (len == 11) Op.const_u64 else Op.cmp_ult, result.op);
         if (len == 11) try std.testing.expectEqual(@as(u64, 1), result.constVal());
     }
 }
 
-/// Execute the acyclic integer subset used by the generated guard programs.
-fn runGuards(f: *const Function, args: [5]u64) u64 {
-    var values: [64]u64 = undefined;
-    var lengths = [2]u64{ args[1], 0 };
-    std.debug.assert(f.insts.len <= values.len);
-    var block: u32 = 0;
-    for (0..f.blocks.items.len) |_| {
-        const info = f.blocks.items[block];
-        for (info.inst_start + 1..info.inst_end) |i| {
-            const x = f.insts.get(i);
-            if (x.op == .branch) {
-                block = if (values[x.lhs] != 0) x.rhs else x.aux;
-                break;
-            }
-            if (x.op == .ret) return values[x.lhs];
-            if (x.op == .store64) {
-                lengths[values[x.lhs]] = values[x.rhs];
-                continue;
-            }
-            if (x.op == .load64) {
-                values[i] = lengths[values[x.lhs]];
-                continue;
-            }
-            values[i] = if (x.op == .param) args[x.aux] else if (x.op == .const_u64) x.constVal() else foldBinop(x.op, values[x.lhs], values[x.rhs]).?;
-        }
+/// Whether `x` is from 48 to 57, with `more` of the two comparisons read by something else as well. `again` asks for the
+/// distance from 48 a second time, and keeps it in memory on the way if `kept`.
+fn digit(a: Allocator, more: u2, again: bool, kept: bool) !Function {
+    var b = try ssa.SsaBuilder.init(a, "digit", &.{ .u64, .ptr }, .u64);
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const low = try b.constU64(48);
+    const sides = [_]ValueId{ try b.cmp(.cmp_ule, low, x), try b.cmp(.cmp_ule, x, try b.constU64(57)) };
+    const inside = try b.reinterpret(try b.bitAnd(sides[0], sides[1]), .u64);
+    for (sides, 0..) |side, i| if (i < more) try b.store64(try b.param(1), try b.reinterpret(side, .u64), @intCast(8 * i));
+    if (!again) {
+        try b.ret(inside);
+        return b.finish();
     }
-    unreachable; // Every path in these graphs ends in a return.
+    var distance = try b.sub(x, low);
+    if (kept) {
+        const slot = try b.stackAlloc(8, 8);
+        try b.store64(slot, distance, 0);
+        distance = try b.load64(slot, 0);
+    }
+    const lanes = try b.v128(.vsplat64, distance, NONE);
+    try b.ret(try b.add(inside, try b.v128(.vword0, lanes, NONE)));
+    return b.finish();
 }
 
-test "random slot programs agree with the original checks across changing lengths" {
-    const a = std.testing.allocator;
-    var seed: u64 = 0xb17d_2027;
-    var folded: usize = 0;
-    for (0..64) |_| {
-        seed = seed *% 6364136223846793005 +% 1;
-        var b = try ssa.SsaBuilder.init(a, "guards", &.{ .u64, .u64, .u64, .ptr, .ptr }, .i1);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const change = try b.createBlock();
-        const read = try b.createBlock();
-        const miss = try b.createBlock();
-        const i = try b.param(0);
-        const place = try b.param(3);
-        const alias = try b.param(4);
-        const replace = seed & 16 != 0;
-        const old = if (replace) try b.load64(place, 0) else try b.param(1);
-        const new = try b.param(2);
-        const modulo = seed & 1 != 0;
-        const condition = if (modulo) try b.cmp(.cmp_ne, old, try b.constU64(0)) else try b.cmp(.cmp_ult, i, old);
-        try b.branch(condition, change, miss);
-        b.switchToBlock(change);
-        const grow = seed & 2 != 0;
-        const relation: Op = if (seed & 4 != 0) .cmp_eq else .cmp_ule;
-        try b.branch(try b.cmp(relation, if (grow) old else new, if (grow) new else old), read, miss);
-        b.switchToBlock(read);
-        if (replace) try b.store64(alias, new, 0);
-        const current = if (replace) try b.load64(place, 0) else if (seed & 8 != 0) new else old;
-        const slot = if (modulo) try b.urem(i, old) else i;
-        try b.ret(try b.cmp(.cmp_ult, slot, current));
-        b.switchToBlock(miss);
-        try b.ret(try b.constTyped(.i1, 0));
-        var f = try b.finish();
-        defer f.deinit(a);
-        const inputs = [_]u64{ 0, 1, 2, 3, seed, std.math.maxInt(u64) };
-        var cases: [432]struct { args: [5]u64, result: u64 } = undefined;
-        var n: usize = 0;
-        for (inputs) |x| for (inputs) |y| for (inputs) |z| for (0..2) |target| {
-            const args = [5]u64{ x, y, z, 0, target };
-            cases[n] = .{ .args = args, .result = runGuards(&f, args) };
-            n += 1;
-        };
-        var arena = std.heap.ArenaAllocator.init(a);
+test "an inner instruction of a rule is a value like any other" {
+    const t = std.testing;
+    for (0..3) |more| for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |way| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
-        const stats = try @import("pass.zig").optimizePass(.release, a, &f, arena.allocator(), &.{}, false, null);
-        folded += stats.folded;
-        try @import("validate.zig").validateFunc(a, &f, null);
-        for (cases) |case| try std.testing.expectEqual(case.result, runGuards(&f, case.args));
-    }
-    try std.testing.expect(folded != 0);
+        const a = arena.allocator();
+        var f = try digit(a, @intCast(more), way[0], way[1]);
+        _ = try @import("pass.zig").optimizePass(.release, a, &f, a, &.{}, false, null);
+        try ssa.validateFunc(a, &f, null);
+        var count: std.EnumArray(Op, u32) = .initFill(0);
+        for (f.insts.items(.op)) |op| count.getPtr(op).* += 1;
+        // Where both comparisons stay, the new form would be one instruction more.
+        const both = more == 2;
+        try t.expectEqual(@as(u32, @intFromBool(!both)) + @as(u32, @intCast(more)), count.get(.cmp_ule));
+        // The distance is computed once, whoever asked for it.
+        try t.expectEqual(@intFromBool(!both or way[0]), count.get(.sub));
+        const m: ssa.Module = .{};
+        if (more == 0) for ([_]u64{ 0, 47, 48, 57, 58, std.math.maxInt(u64) }) |x| {
+            var i = ssa.Interp.init(a, &m, .{});
+            const inside = @intFromBool(x >= 48 and x <= 57);
+            try t.expectEqual(if (way[0]) inside +% (x -% 48) else inside, try (try i.run(&f, &.{ .{ .word = x }, .unknown })).bits());
+        };
+    };
 }

@@ -1,7 +1,7 @@
 //! Byte-precise forwarding for disjoint memory on little-endian targets.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Bits = @import("../../fast/bitset.zig").Bitset;
 const Memory = @import("memory_ssa.zig");
 const Allocator = std.mem.Allocator;
 const Inst = ssa.Inst;
@@ -84,6 +84,8 @@ pub fn byteFacts(a: Allocator, f: *Function) !Bits {
 }
 
 const Plan = @import("rewrite.zig");
+const halves = @import("halves.zig");
+const runs = @import("../passes.zig").runs;
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
     return runTracked(a, f, scratch, null);
@@ -91,9 +93,23 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
 
 const Trace = @import("../explain.zig").Trace;
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
-    const forwarded = try forwardSlots(a, f, scratch, trace);
+    const settled = runs(.aligned_slots) and try @import("aligned_slots.zig").run(f, scratch);
+    var forwarded = try forwardSlots(a, f, scratch, trace) or settled;
+    if (runs(.slot_words) and try wordsOf(a, f, scratch)) {
+        // A word that was a load is a phi now, and what stood in the way of another slot is gone.
+        _ = try forwardSlots(a, f, scratch, null);
+        forwarded = true;
+    }
+    forwarded = runs(.halves) and try halves.join(a, f, scratch) or forwarded;
     if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;
+}
+
+fn wordsOf(a: Allocator, f: *Function, scratch: Allocator) !bool {
+    if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    var tracked = try directSlots(scratch, f);
+    defer tracked.deinit(scratch);
+    return @import("slot_words.zig").run(a, f, tracked, scratch);
 }
 
 /// Narrows loads from tracked local stack slots whose sole use is a low-bit mask
@@ -151,11 +167,17 @@ fn narrowMaskedLoads(f: *Function, tracked: Bits, scratch: Allocator) !bool {
     return changed;
 }
 
-fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
+pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
-    const narrowed = try narrowMaskedLoads(f, tracked, scratch);
+    const widened = runs(.halves) and try halves.widen(a, f, tracked, scratch);
+    if (widened) {
+        const fresh = try directSlots(scratch, f);
+        tracked.deinit(scratch);
+        tracked = fresh;
+    }
+    const narrowed = try narrowMaskedLoads(f, tracked, scratch) or widened;
     const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch) or narrowed;
     if (trace) |t| try t.record(f, "mem2reg");
     if (promoted) {
@@ -190,6 +212,7 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) 
             }
             const writers = memory.read(inst, block);
             if (!try forwardLoad(f, &plan, src, bytes, i, writers)) {
+                plan.giveUp();
                 memory.retain(writers);
                 continue;
             }
@@ -204,12 +227,54 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) 
     return true;
 }
 
-fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id, latest: [8]Id) !bool {
+/// The eight bytes at `offset`, as their writers left them, or null when they are not one word of a value.
+fn writtenWord(f: *const Function, plan: *Plan, offset: u32, latest: []const Id) !?Id {
+    const w = latest[0];
+    if (!std.mem.allEqual(Id, latest[0..8], w) or w == NONE) return null;
+    if (w == Memory.UNWRITTEN) return try plan.emit(Inst.makeConst(.u64, 0));
+    const store = f.insts.get(w);
+    switch (store.op) {
+        .store64 => return if (store.aux == offset and f.insts.items(.ty)[store.rhs] == .u64) store.rhs else null,
+        .store128 => {
+            if ((offset - store.aux) & 7 != 0) return null;
+            return try halves.unary(plan, if (offset == store.aux) .vword0 else .vword1, store.rhs);
+        },
+        else => return null,
+    }
+}
+
+fn forwardVector(f: *Function, plan: *Plan, i: Id, latest: [16]Id) !bool {
+    const inst = f.insts.get(i);
+    const w = latest[0];
+    if (w != NONE and w != Memory.UNWRITTEN and f.insts.items(.op)[w] == .store128 and
+        std.mem.allEqual(Id, &latest, w))
+    {
+        _ = try plan.emit(.{ .op = .copy, .ty = inst.ty, .lhs = f.insts.items(.rhs)[w] });
+        return true;
+    }
+    const low = try writtenWord(f, plan, inst.rhs, latest[0..8]) orelse return false;
+    const high = try writtenWord(f, plan, inst.rhs + 8, latest[8..16]) orelse return false;
+    _ = try halves.binary(plan, .vwords, low, high);
+    return true;
+}
+
+fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id, all: [16]Id) !bool {
+    if (f.insts.items(.op)[i] == .load128) return forwardVector(f, plan, i, all);
+    const latest: [8]Id = all[0..8].*;
     const ops = f.insts.items(.op);
     const inst = f.insts.get(i);
     const width = accessWidth(inst.op);
     const off = inst.rhs;
     if (inst.ty != .u64) return false;
+    const single = latest[0];
+    if (single != NONE and single != Memory.UNWRITTEN and ops[single] == .store128 and std.mem.allEqual(Id, latest[0..width], single)) {
+        const within = off - f.insts.items(.aux)[single];
+        if (within / 8 != (within + width - 1) / 8) return false;
+        const half = try halves.unary(plan, if (within < 8) .vword0 else .vword1, f.insts.items(.rhs)[single]);
+        const shifted = if (within & 7 == 0) half else try plan.immediate(.lsr, half, (within & 7) * 8);
+        if (width != 8) _ = try plan.immediate(.bit_and, shifted, (@as(u64, 1) << @intCast(8 * width)) - 1);
+        return true;
+    }
     var any_written = false;
     for (latest[0..width]) |writer| {
         if (writer == Memory.UNWRITTEN) continue;
@@ -389,24 +454,78 @@ fn tryPackByteEq64(f: *Function, src: []const ByteSource, vals: [8]Id, p: *Plan)
     return true;
 }
 
+/// One bit of a value. A bit of no value is zero.
+const Bit = struct {
+    of: Id,
+    at: u32,
+
+    const zero: Bit = .{ .of = NONE, .at = 0 };
+    /// How many `or` may be inside each other. Each asks about both of its sides.
+    const nested = 4;
+
+    /// A bit that is always the same as this one and comes from further back.
+    fn earlier(b: Bit, f: *Function, src: []const ByteSource, depth: u32) ?Bit {
+        const v = uncopy(f, b.of);
+        if (v != b.of) return .{ .of = v, .at = b.at };
+        if (src.len != 0 and src[v].word != NONE) return if (b.at < 8) .{ .of = src[v].word, .at = 8 * @as(u32, src[v].lane) + b.at } else zero;
+        const x = f.insts.get(v);
+        if (x.op == .const_u64) return if (x.constVal() >> @intCast(b.at) & 1 == 0) zero else null;
+        if (x.ty != .u64) return null;
+        switch (x.op) {
+            .lsr, .shl => {
+                const by = constant(f, x.rhs) orelse return null;
+                if (by > 63) return null;
+                const n: u32 = @intCast(by);
+                if (x.op == .lsr) return if (b.at + n < 64) .{ .of = x.lhs, .at = b.at + n } else zero;
+                return if (b.at >= n) .{ .of = x.lhs, .at = b.at - n } else zero;
+            },
+            .bit_and => for ([_]Id{ x.lhs, x.rhs }, [_]Id{ x.rhs, x.lhs }) |mask, other| {
+                const m = constant(f, mask) orelse continue;
+                return if (m >> @intCast(b.at) & 1 == 0) zero else .{ .of = other, .at = b.at };
+            },
+            .bit_or => for ([_]Id{ x.lhs, x.rhs }, [_]Id{ x.rhs, x.lhs }) |side, other| {
+                if (depth != 0 and (Bit{ .of = side, .at = b.at }).is(zero, f, src, depth - 1)) return .{ .of = other, .at = b.at };
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    fn is(b: Bit, source: Bit, f: *Function, src: []const ByteSource, depth: u32) bool {
+        var at = b;
+        while (true) {
+            if (at.of == source.of and at.at == source.at) return true;
+            if (at.of == NONE) return false;
+            at = at.earlier(f, src, depth) orelse return false;
+        }
+    }
+
+    fn constant(f: *Function, v: Id) ?u64 {
+        const x = f.insts.get(uncopy(f, v));
+        return if (x.op == .const_u64) x.constVal() else null;
+    }
+};
+
+/// Whether the byte `vals[k]` is bits 4 to 11 of halfword `k` of `word`.
+fn middles(f: *Function, src: []const ByteSource, vals: []const Id, word: Id) bool {
+    for (vals, 0..) |val, k| for (0..8) |i| {
+        const at: u32 = @intCast(i);
+        if (!(Bit{ .of = val, .at = at }).is(.{ .of = word, .at = @intCast(16 * k + 4 + i) }, f, src, Bit.nested)) return false;
+    };
+    return true;
+}
+
 fn tryPackShrn4(f: *Function, src: []const ByteSource, vals: [8]Id, p: *Plan) !bool {
-    var words: [2]Id = @splat(NONE);
-    for (vals, 0..) |val, k| {
-        // Without store8, bits 8..11 would spill into the next lane.
-        const inner = unmaskByte(f, val) orelse if (src.len != 0 or k == 7) uncopy(f, val) else return false;
-        const shift = f.insts.get(inner);
-        if (shift.op != .lsr or !isConst(f, shift.rhs, 4)) return false;
-        const pair = f.insts.get(uncopy(f, shift.lhs));
-        if (pair.op != .bit_or) return false;
-        const lane: u8 = @intCast(2 * (k % 4));
-        for ([_]Id{ pair.lhs, pair.rhs }, [_]Id{ pair.rhs, pair.lhs }) |low, high| {
-            const shl = f.insts.get(uncopy(f, high));
-            if (shl.op != .shl or !isConst(f, shl.rhs, 8)) continue;
-            const word = matchByteExtract(f, src, low, lane) orelse continue;
-            if ((matchByteExtract(f, src, shl.lhs, lane + 1) orelse continue) != word) continue;
-            if (k % 4 != 0 and words[k / 4] != word) continue;
-            words[k / 4] = word;
-            break;
+    // Without store8, higher bits would spill into the next lanes.
+    if (src.len == 0) for (vals, 0..) |val, k| for (8..@max(8, 64 - 8 * k)) |at| {
+        if (!(Bit{ .of = val, .at = @intCast(at) }).is(.zero, f, src, Bit.nested)) return false;
+    };
+    var words: [2]Id = undefined;
+    for (&words, [_][]const Id{ vals[0..4], vals[4..8] }) |*word, half| {
+        var b: Bit = .{ .of = half[0], .at = 0 };
+        word.* = while (b.earlier(f, src, Bit.nested)) |next| : (b = next) {
+            if (next.of == NONE) return false;
+            if (next.at == 4 and f.insts.items(.ty)[next.of] == .u64 and middles(f, src, half, next.of)) break next.of;
         } else return false;
     }
     // Compact bytes, then halfwords. The final shift discards the
@@ -414,8 +533,8 @@ fn tryPackShrn4(f: *Function, src: []const ByteSource, vals: [8]Id, p: *Plan) !b
     for (&words) |*word| {
         const bytes = try p.immediate(.bit_and, try p.immediate(.lsr, word.*, 4), 0x00ff_00ff_00ff_00ff);
         const pairs = try p.binary(.bit_or, bytes, try p.immediate(.lsr, bytes, 8));
-        const halves = try p.immediate(.bit_and, pairs, 0x0000_ffff_0000_ffff);
-        word.* = try p.binary(.bit_or, halves, try p.immediate(.lsr, halves, 16));
+        const quads = try p.immediate(.bit_and, pairs, 0x0000_ffff_0000_ffff);
+        word.* = try p.binary(.bit_or, quads, try p.immediate(.lsr, quads, 16));
     }
     const low = try p.immediate(.bit_and, words[0], 0xffff_ffff);
     _ = try p.binary(.bit_or, low, try p.immediate(.shl, words[1], 32));
@@ -549,8 +668,8 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     try b.ret(try b.add(low, try b.load64(slot, 8)));
     var f = try b.finish();
     defer f.deinit(a);
-    _ = try @import("driver.zig").optimizeFunc(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
@@ -568,7 +687,34 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     try b2.ret(try b2.load64(s2, 0));
     var f2 = try b2.finish();
     defer f2.deinit(a);
-    _ = try @import("driver.zig").optimizeFunc(a, &f2);
-    try @import("validate.zig").validateFunc(a, &f2, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f2);
+    try ssa.validateFunc(a, &f2, null);
     try t.expect(std.mem.findScalar(ssa.Op, f2.insts.items(.op), .load64) == null);
+}
+
+test "sroa gives up on a vector of which only half is known and leaves nothing behind" {
+    const t = std.testing;
+    const a = t.allocator;
+    // The byte's load is replaced before or after the attempt: what is left over has no place, or a wrong one.
+    for ([_]bool{ true, false }) |first| {
+        var b = try ssa.SsaBuilder.init(a, "half", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const p = try b.param(1);
+        const slot = try b.stackAlloc(16, 16);
+        try b.store8(slot, x, 8);
+        const before = if (first) try b.load8(slot, 8) else NONE;
+        try b.store128(p, try b.load128(.u8x16, slot, 0), 0);
+        try b.ret(if (first) before else try b.load8(slot, 8));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expect(try runSroa(a, &f));
+        try ssa.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .load8));
+        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load128));
+        // The low half was taken for zero, which nothing needs. The mask of the byte is another number.
+        for (f.insts.items(.op), 0..) |op, i| if (op == .const_u64) try t.expect(f.insts.get(i).constVal() != 0);
+    }
 }

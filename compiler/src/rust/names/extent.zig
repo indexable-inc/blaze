@@ -128,7 +128,7 @@ pub fn expressionText(a: A, t: *const tree.Tree, view: tt.View, body: tree.Index
     const extent = try part(a, t, view, body);
     const last = view.tokens.tags[extent.end - 1];
     const end = if (last == .comma or last == .semi) extent.end - 1 else extent.end;
-    return @import("../names/builtin.zig").stringify(a, view, extent.first, end);
+    return @import("builtin.zig").stringify(a, view, extent.first, end);
 }
 
 /// Past a token, or past all that its bracket opens. A closing one is left: what a macro gave can begin inside a group.

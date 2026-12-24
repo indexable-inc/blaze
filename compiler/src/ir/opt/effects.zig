@@ -2,6 +2,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Attrs = ssa.Attributes;
+const derived = @import("derived.zig");
 
 /// An explicit stack bounds depth even for long call chains. An edge to an
 /// unfinished ancestor sees no guarantees, so cycles cannot prove themselves.
@@ -15,10 +16,15 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     const Frame = struct { id: usize, next: usize = 0 };
     const stack = try a.alloc(Frame, funcs.len);
     defer a.free(stack);
+    var most: usize = 0;
+    for (funcs) |*f| most = @max(most, f.insts.len);
+    const from = try a.alloc(derived.Mask, most);
+    defer a.free(from);
     for (funcs, facts) |*f, *out| out.* = .{
         .cold = f.attrs.cold,
         .noreturn_ = f.attrs.noreturn_,
         .inlining = f.attrs.inlining,
+        .made = made(f),
     };
     for (funcs, 0..) |_, root| {
         if (seen[root]) continue;
@@ -38,6 +44,7 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
                 break;
             } else {
                 facts[frame.id] = analyze(f, facts, facts[frame.id]);
+                borrows(f, module, facts, from[0..f.insts.len], &facts[frame.id]);
                 depth -= 1;
             }
         }
@@ -45,34 +52,54 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     return facts;
 }
 
+fn made(f: *const ssa.Function) u7 {
+    if (f.param_count == 0 or f.convention != .system or f.ret_type.isPair()) return 0;
+    for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, index, i| {
+        if (op != .param or index != 0) continue;
+        const claim = f.borrow(@intCast(i)) orelse return 0;
+        return if (claim.made) @intCast(@min(claim.whole(), 127)) else 0;
+    }
+    return 0;
+}
+
 const PtrOrigin = enum { local, arg0, other };
 
-fn ptrOrigin(f: *const ssa.Function, start: Id) PtrOrigin {
-    const ops = f.insts.items(.op);
-    const lhss = f.insts.items(.lhs);
-    const rhss = f.insts.items(.rhs);
-    const auxs = f.insts.items(.aux);
-    var v = start;
-    var hops: u8 = 0;
-    while (hops < 8 and v < ops.len) : (hops += 1) {
-        switch (ops[v]) {
-            .stack_alloc => return .local,
-            .param => return if (auxs[v] == 0) .arg0 else .other,
-            .gep, .copy, .reinterpret => v = lhss[v],
-            .add => {
-                const l = lhss[v];
-                const r = rhss[v];
-                if (l < ops.len and ops[l] == .const_u64) {
-                    v = r;
-                } else if (r < ops.len and ops[r] == .const_u64) {
-                    v = l;
-                } else return .other;
-            },
-            else => return .other,
-        }
-    }
-    return .other;
+/// `at` is the distance behind the first argument, if it is known.
+const Origin = struct { of: PtrOrigin, at: ?u64 = null };
+
+fn ptrOrigin(f: *const ssa.Function, ptr: Id) Origin {
+    const memory = @import("memory_ssa.zig");
+    const place = memory.Place.of(f, ptr, true);
+    const x = f.insts.get(place.from);
+    if (x.op == .stack_alloc) return .{ .of = .local };
+    if (x.op != .param or x.aux != 0) return .{ .of = .other };
+    if (place.known) return .{ .of = .arg0, .at = place.at };
+    return .{ .of = if (memory.Access.isPointer(f, place.from)) .arg0 else .other };
 }
+
+/// The bytes behind the first argument that a function writes.
+const Written = struct {
+    first: u64 = std.math.maxInt(u64),
+    end: u64 = 0,
+    lost: bool = false,
+
+    fn add(w: *Written, at: ?u64, width: u64) void {
+        const first = at orelse return w.lose();
+        if (first > 255) return w.lose();
+        w.first = @min(w.first, first);
+        w.end = @max(w.end, first + width);
+    }
+
+    fn lose(w: *Written) void {
+        w.lost = true;
+    }
+
+    fn tell(w: Written, out: *Attrs) void {
+        if (!out.writes_only_arg0 or w.lost or w.end == 0 or w.end > 255) return;
+        out.written_first = @intCast(w.first);
+        out.written_end = @intCast(w.end);
+    }
+};
 
 fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs {
     if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return unknown;
@@ -83,6 +110,7 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
     out.writes_only_arg0 = true;
     out.nounwind = true;
     out.removable = !is_pair and !f.attrs.noreturn_;
+    var written: Written = .{};
     const ops = f.insts.items(.op);
     // Forward edges give a cheap termination proof. Even a side-effect-free
     // loop must run when its result is unused.
@@ -92,7 +120,7 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
         switch (ops[end].terminator() orelse return unknown) {
             .ret => {},
             .jump, .branch => {
-                for (@import("cfg.zig").edges(f.insts.get(end))) |target| {
+                for (f.insts.get(end).edges()) |target| {
                     if (target != ssa.NONE and (target <= index or target >= f.blocks.items.len)) out.removable = false;
                 }
             },
@@ -113,7 +141,7 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
             switch (op) {
                 .block, .branch, .jump, .ret, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep => {},
                 .str_ptr, .global_addr, .fn_ptr, .stack_alloc => {},
-                .v128, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => {},
+                .v128, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => {},
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {},
                 .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt => {},
                 .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .float_resize => {},
@@ -143,8 +171,14 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                             // Read-only callee preserves both readonly and writes_only_arg0.
                         } else if (callee.writes_only_arg0) {
                             const cargs = f.callArgsOf(idx);
-                            const orig: PtrOrigin = if (cargs.len >= 1) ptrOrigin(f, cargs[0]) else .other;
+                            const place: Origin = if (cargs.len >= 1) ptrOrigin(f, cargs[0]) else .{ .of = .other };
+                            const orig = place.of;
                             if (orig != .local) out.readonly = false;
+                            if (orig == .arg0) {
+                                // The first operand of a call with two results is the caller's slot, not an argument.
+                                const at = if (callee.written_end == 0 or f.insts.items(.ty)[idx].isPair()) null else place.at;
+                                written.add(if (at) |n| n +| callee.written_first else null, callee.written_end - callee.written_first);
+                            }
                             if (orig == .other or (is_pair and orig == .arg0)) out.writes_only_arg0 = false;
                         } else {
                             out.readonly = false;
@@ -152,16 +186,18 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                         }
                     }
                 },
-                .load8, .load16, .load32, .load64, .memchr => {
+                .load8, .load16, .load32, .load64, .load128, .peek128, .memchr => {
                     out.pure = false;
                     out.removable = false;
                 },
-                .store8, .store16, .store32, .store64 => {
+                .store8, .store16, .store32, .store64, .store128 => {
                     out.pure = false;
                     out.removable = false;
-                    switch (ptrOrigin(f, lhs)) {
+                    const place = ptrOrigin(f, lhs);
+                    switch (place.of) {
                         .local => {},
                         .arg0 => {
+                            written.add(if (place.at) |n| n +| target else null, op.accessWidth());
                             out.readonly = false;
                             if (is_pair) out.writes_only_arg0 = false;
                         },
@@ -179,6 +215,8 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                 },
                 // Division can trap even though it neither unwinds nor touches memory.
                 .udiv, .sdiv, .urem => out.removable = false,
+                // Removable would let a call of it run before the test that the processor has the instruction.
+                .encoded => out.removable = false,
                 .argument_area, .extern_addr, .thread_addr => return unknown,
                 .caught, .unwind, .call_indirect, .syscall, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return unknown,
                 .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => return unknown,
@@ -186,7 +224,23 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
             }
         }
     }
+    written.tell(&out);
     return out;
+}
+
+/// `Attributes.lent` and `Attributes.unwritten`.
+fn borrows(f: *const ssa.Function, module: *const ssa.Module, facts: ssa.CalleeFacts, from: []derived.Mask, out: *Attrs) void {
+    if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return;
+    // A parameter without an instruction is one that nobody reads, such as the `&self` of an allocator without fields.
+    const all: derived.Mask = (@as(derived.Mask, 1) << @min(f.param_count, 32)) - 1;
+    for (f.insts.items(.op), f.insts.items(.aux), from) |op, aux, *mask| {
+        if (op == .argument_area) return;
+        mask.* = if (op == .param and aux < 32) @as(derived.Mask, 1) << @intCast(aux) else 0;
+    }
+    derived.spread(f, module, from);
+    const fate = derived.fate(f, module, facts, from);
+    out.lent = @truncate(all & ~fate.kept);
+    out.unwritten = @truncate(all & ~fate.kept & ~fate.written);
 }
 
 const Access = @import("memory_ssa.zig").Access;
@@ -318,13 +372,13 @@ const Graph = struct {
     fn safe(f: *const ssa.Function, addr: Access) bool {
         if (addr.base == .slot) return true;
         const proof = f.borrow(addr.ptr) orelse return false;
-        return @as(u64, addr.offset) + addr.width <= proof.bytes;
+        return @as(u64, addr.offset) + addr.width <= proof.whole();
     }
 
     fn effect(g: Graph, i: Id, inst: ssa.Inst) ?@FieldType(Edge, "reason") {
         return switch (inst.op) {
             .block, .jump, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep, .v128 => null,
-            .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => null,
+            .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => null,
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => null,
             .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => null,
             .branch, .ret, .unwind, .trap => .control,
@@ -335,8 +389,8 @@ const Graph = struct {
                 break :blk if (Attrs.movable(g.facts, g.f, i)) null else .call;
             },
             .call_indirect => .call,
-            .udiv, .sdiv, .urem, .memchr, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
-            .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => .observable,
+            .udiv, .sdiv, .urem, .encoded, .memchr, .peek128, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
+            .load8, .load16, .load32, .load64, .load128, .store8, .store16, .store32, .store64, .store128 => .observable,
             .stack_alloc, .argument_area, .vector, .caught, .syscall => .observable,
             .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => .observable,
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .observable,
@@ -345,3 +399,83 @@ const Graph = struct {
         };
     }
 };
+
+test "a function tells which bytes behind its first argument it writes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    // Two fields, the same through a call for a part of a larger value, and a place that is not known.
+    for (0..3) |k| {
+        var b = try ssa.SsaBuilder.init(a, "writes", &.{ .ptr, .u64 }, .void);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const n = try b.param(1);
+        switch (k) {
+            0 => {
+                try b.store32(p, n, 8);
+                try b.store64(try b.add(p, try b.constU64(16)), n, 0);
+            },
+            1 => _ = try b.call(0, .void, &.{ try b.add(p, try b.constU64(32)), n }),
+            else => try b.store64(try b.gep(p, n, 8), n, 0),
+        }
+        try b.ret(null);
+        try m.functions.append(a, try b.finish());
+    }
+    const facts = try infer(a, &m);
+    for (facts, [_][2]u8{ .{ 8, 24 }, .{ 40, 56 }, .{ 0, 0 } }) |fact, range| {
+        try t.expect(fact.writes_only_arg0);
+        try t.expectEqual(range, [2]u8{ fact.written_first, fact.written_end });
+    }
+}
+
+test "a function tells which addresses it does not keep" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    // Reads one, stores the other's address, returns the last; then gives all three to that function; then a loop.
+    for (0..3) |k| {
+        var b = try ssa.SsaBuilder.init(a, "keeps", &.{ .ptr, .ptr, .ptr }, .ptr);
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const p = [_]ssa.ValueId{ try b.param(0), try b.param(1), try b.param(2) };
+        switch (k) {
+            0 => {
+                try b.store64(p[0], try b.add(p[1], try b.load64(p[0], 8)), 0);
+                try b.ret(try b.gep(p[2], try b.load64(p[0], 0), 8));
+            },
+            1 => try b.ret(try b.call(0, .ptr, &.{ p[1], p[2], p[0] })),
+            else => {
+                const head = try b.createBlock();
+                const exit = try b.createBlock();
+                try b.writeVar(0, entry, p[0]);
+                try b.jump(head);
+                b.switchToBlock(head);
+                const at = try b.readVar(0, head);
+                try b.writeVar(0, head, try b.add(at, try b.load64(p[1], 0)));
+                try b.branch(try b.cmp(.cmp_ult, at, p[1]), head, exit);
+                try b.sealBlock(head);
+                b.switchToBlock(exit);
+                try b.sealBlock(exit);
+                try b.ret(try b.readVar(0, exit));
+            },
+        }
+        try m.functions.append(a, try b.finish());
+    }
+    // One that does not look at what it gets.
+    var idle = try ssa.SsaBuilder.init(a, "idle", &.{ .ptr, .ptr, .ptr }, .ptr);
+    const only = try idle.createBlock();
+    idle.switchToBlock(only);
+    try idle.sealBlock(only);
+    try idle.ret(try idle.param(1));
+    try m.functions.append(a, try idle.finish());
+    // The third one loses its first parameter, which it returns, and only reads by way of the others.
+    for (try infer(a, &m), [_]u16{ 0b001, 0b010, 0b110, 0b101 }, [_]u16{ 0, 0, 0b110, 0b101 }) |fact, kept, read| {
+        try t.expectEqual(kept, fact.lent);
+        try t.expectEqual(read, fact.unwritten);
+    }
+}

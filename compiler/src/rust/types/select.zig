@@ -138,7 +138,7 @@ const Builder = struct {
         for ((try s.q.trait(tr.def)).items) |item| {
             if (s.q.kind(item) != .assoc_fn or try sizedOnly(s, item)) continue;
             const sig = try s.q.signature(item);
-            if (!sig.has_self or sig.is_async) return error.NonDispatchableMethod;
+            if (!sig.has_self or sig.suspends()) return error.NonDispatchableMethod;
             var args = tr.args;
             // A lifetime that a where clause names is a parameter, and one table serves every lifetime.
             for ((try s.q.generics(item)).own) |param| {

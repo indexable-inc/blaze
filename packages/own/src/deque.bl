@@ -9,7 +9,7 @@ use core::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    iter::FusedIterator,
+    iter::{FusedIterator, Walk},
     marker::PhantomData,
     mem::{DropGuard, size_of},
     ops::{Index, IndexMut},
@@ -756,7 +756,9 @@ impl<T: Hash, A: Allocator> Hash for VecDeque<T, A> {
     /// values hash equally.
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_usize(self.len);
-        self.iter().for_each(|value| value.hash(state));
+        for value in self {
+            value.hash(state);
+        }
     }
 }
 
@@ -807,6 +809,17 @@ impl<'a, T> Iterator for Iter<'a, T> {
     }
 }
 
+impl<'a, T> Walk for Iter<'a, T> {
+    gen fn run(self) -> &'a T {
+        for value in self.front {
+            yield value;
+        }
+        for value in self.back {
+            yield value;
+        }
+    }
+}
+
 impl<T> DoubleEndedIterator for Iter<'_, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.back.next_back().or_else(|| self.front.next_back())
@@ -838,6 +851,17 @@ impl<'a, T> Iterator for IterMut<'a, T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let left = self.front.len() + self.back.len();
         (left, Some(left))
+    }
+}
+
+impl<'a, T> Walk for IterMut<'a, T> {
+    gen fn run(self) -> &'a mut T {
+        for value in self.front {
+            yield value;
+        }
+        for value in self.back {
+            yield value;
+        }
     }
 }
 

@@ -133,10 +133,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             }
             return error.GapSliceCast;
         },
-        inline .ref, .raw_ref => |x| blk: {
+        inline .ref, .raw_ref => |x, tag| blk: {
             const s = try c.slot(x.place);
             if (s.t != pointee or s.derefs == 0) return error.GapSliceBorrow;
-            break :blk .{ .data = try s.address(c), .len = try s.length(c) };
+            break :blk .{ .data = try places.pointing(c, tag, try s.address(c)), .len = try s.length(c) };
         },
         .aggregate => |ag| blk: {
             if (ag.kind != .raw_ptr or ag.kind.raw_ptr.pointee != pointee or ag.fields.len != 2) return error.InvalidRawPointer;

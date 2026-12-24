@@ -1,0 +1,27 @@
+/// Documents of deterministic CBOR, each behind its length in four bytes: read into a value, every rule checked, and
+/// written again.
+namespace cbor_job;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let options: cbor.Options = cbor.Options.deterministic()
+            options.max_bytes = 1_073_741_824u64
+            options.max_items = 1_073_741_824u64
+            let bytes: [u8] = input.view_of()
+            let at: u64 = 0u64
+            while at + 4u64 <= bytes.len() {
+                let length: u64 = bytes[at].to_u64() | (bytes[at + 1u64].to_u64() << 8u64) | (bytes[at + 2u64].to_u64() << 16u64) | (bytes[at + 3u64].to_u64() << 24u64)
+                let start: u64 = at + 4u64
+                let value: cbor.Value = cbor.decode_with(bytes[start..start + length], options)?
+                let out: Vec<u8> = cbor.encode_deterministic(value)?
+                std.sys.Stdio.write_out(out.view_of())?
+                at = start + length
+            }
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

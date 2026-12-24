@@ -263,7 +263,7 @@ pub const Natives = struct {
                 .ignored, .descriptors => {},
                 .code, .constant => if (first == (s.kind == .code)) {
                     if (s.kind == .constant and holds(s)) {
-                        home.* = .{ .global = try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment)) };
+                        home.* = .{ .global = try piece(queue, try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment)), s.alignment) };
                         continue;
                     }
                     const at = std.mem.alignForward(usize, code.items.len, @max(4, s.alignment));
@@ -276,12 +276,12 @@ pub const Natives = struct {
                     var addresses: usize = 0;
                     for (s.relocations) |r| addresses += @intFromBool(r.kind == .pointer and r.at % 8 == 0);
                     if (s.size != addresses * 8 or s.relocations.len != addresses) return n.refuse(queue, error.InvalidObject, n.members.items[x.member].name, s.name);
-                    const at = try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment));
+                    const at = try piece(queue, try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment)), s.alignment);
                     home.* = .{ .global = at };
                     try queue.sections.natives.append(queue.a, .{ .at = at, .count = @intCast(addresses), .priority = s.priority, .stop = s.kind == .stop });
                 },
                 .data => if (first) {
-                    home.* = .{ .global = try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment)) };
+                    home.* = .{ .global = try piece(queue, try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment)), s.alignment) };
                 },
                 .zero => if (first) {
                     home.* = .{ .global = try n.zeros(queue, s.size, s.alignment) };
@@ -423,6 +423,13 @@ pub const Natives = struct {
         const at = try module.addGlobal(queue.a, &.{}, @max(8, alignment));
         if (size > ssa.NONE - at) return error.GlobalsTooLarge;
         try module.globals.appendNTimes(queue.a, 0, @intCast(size));
+        return piece(queue, at, alignment);
+    }
+
+    /// The last thing in the globals. Compiled C has every address in it as a number, so all of it stays.
+    fn piece(queue: anytype, at: u32, alignment: u32) !u32 {
+        const module = &queue.out.module;
+        try module.pieces.append(queue.a, .{ .at = at, .len = @intCast(module.globals.items.len - at), .alignment = @max(8, alignment), .global = true, .kept = true, .writable = true });
         return at;
     }
 

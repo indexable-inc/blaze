@@ -1,0 +1,42 @@
+//! Lists of records in deterministic CBOR, each behind its length in four bytes: every kind of value, keys in the
+//! order of their encodings.
+
+/// Of one document. Our reader permits 2^20 values in one, and a record has 15.
+const RECORDS: u64 = 10_000;
+
+fn make(scale: u64) -> Vec<u8> {
+    let heap = own::Heap::process().shared();
+    let mut rng = rng::SplitMix64::new(3);
+    let mut all = Vec::new();
+    for document in 0..scale * 2 {
+        let mut out = own::Vec::new_in(heap);
+        cbor::write::array(mut out, RECORDS);
+        for id in document * RECORDS..(document + 1) * RECORDS {
+            cbor::write::map(mut out, 8);
+            cbor::write::text(mut out, "id");
+            cbor::write::uint(mut out, id);
+            cbor::write::text(mut out, "ok");
+            cbor::write::boolean(mut out, rng.below(3) != 0);
+            cbor::write::text(mut out, "raw");
+            cbor::write::bytes(mut out, &rng.next_u64().to_le_bytes());
+            cbor::write::text(mut out, "name");
+            cbor::write::text(mut out, &format!("sensor {} São Paulo", rng.below(100_000)));
+            cbor::write::text(mut out, "note");
+            cbor::write::null(mut out);
+            cbor::write::text(mut out, "tags");
+            cbor::write::array(mut out, 4);
+            for tag in 0..4 { cbor::write::text(mut out, &format!("tag-{}", rng.below(10 * (tag + 1)))); }
+            cbor::write::text(mut out, "delta");
+            cbor::write::negative(mut out, rng.below(1 << 33));
+            cbor::write::text(mut out, "where");
+            cbor::write::map(mut out, 2);
+            cbor::write::text(mut out, "lat");
+            cbor::write::float(mut out, rng.below(180_000) as f64 / 1000.0 - 90.0);
+            cbor::write::text(mut out, "lon");
+            cbor::write::float(mut out, rng.below(1440) as f64 / 4.0 - 180.0);
+        }
+        all.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        all.extend_from_slice(&out);
+    }
+    all
+}

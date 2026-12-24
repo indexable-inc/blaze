@@ -199,3 +199,24 @@ fn hmac_rfc2202_vectors() {
         assert_eq!(blaze_hex::Hex(&mac.finish()).to_string(), want, "in parts");
     }
 }
+
+/// Every number of blocks up to 5, at each address of a block and with every length of a rest, from an odd state.
+#[test]
+fn the_instructions_give_what_the_portable_rounds_do() {
+    let mut byte = 0x9e37_79b9u32;
+    let input: Vec<u8> = core::iter::repeat_with(|| {
+        byte = byte.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+        byte.to_be_bytes()[0]
+    })
+    .take(6 * BLOCK_LEN)
+    .collect();
+    for at in 0..BLOCK_LEN {
+        for len in 0..=5 * BLOCK_LEN {
+            let mut fast = [0xffff_ffff, 0, 0x8000_0000, 1, 0x1234_5678];
+            let mut slow = fast;
+            compress(&mut fast, &input[at..at + len]);
+            portable(&mut slow, &input[at..at + len]);
+            assert_eq!(fast, slow, "{at} {len}");
+        }
+    }
+}

@@ -305,7 +305,7 @@ fn matchLoop(f: *const F) ?Kernel {
     for (blocks[0 .. pre + 1]) |block| {
         for (block.inst_start + 1..block.inst_end - 1) |id| {
             const x = f.insts.get(id);
-            if (x.op == .copy and x.lhs < id and ssa.Borrow.decode(x) != null) continue;
+            if (x.op == .copy and x.lhs < id and x.rhs != none) continue;
             if (x.op != .param and x.op != .const_u64 and x.op != .bit_and) return null;
         }
     }
@@ -477,7 +477,7 @@ const Packet = struct {
                 },
                 // Canonicalizing a scaled address can leave an unused shift.
                 // The backwards walk still rejects shifts reaching stored data.
-                .shl, .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {},
+                .shl, .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd, .reinterpret => {},
                 else => return null,
             }
         }
@@ -507,8 +507,16 @@ const Packet = struct {
             const x = f.insts.get(id);
             switch (x.op) {
                 .load64, .load32, .load16, .load8, .const_u64 => {},
+                .reinterpret => {
+                    // A scalar load carries its bits in a word. The packet
+                    // already has that layout when the float fills one lane.
+                    const from = f.insts.items(.ty)[x.lhs];
+                    const float = if (from == .u64) x.ty else if (x.ty == .u64) from else return null;
+                    if (!float.isFloat() or float.byteWidth() != p.size) return null;
+                    p.mark(x.lhs);
+                },
                 .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {
-                    if (x.op == .fadd and p.size != 8) return null;
+                    if (x.op == .fadd and x.ty.byteWidth() != p.size) return null;
                     if (x.op == .mul and p.size == 1) return null;
                     p.mark(x.lhs);
                     p.mark(x.rhs);
@@ -623,6 +631,10 @@ const Packet = struct {
                 .const_u64 => {},
                 else => {
                     if (p.live[offset] == none) continue;
+                    if (x.op == .reinterpret) {
+                        p.slots[offset] = p.slot(x.lhs).*;
+                        continue;
+                    }
                     const op: ssa.VectorOp = switch (x.op) {
                         .add => p.laneAdd(),
                         .sub => switch (p.size) {
@@ -639,7 +651,7 @@ const Packet = struct {
                             8 => .vmul_u64x2,
                             else => unreachable,
                         },
-                        .fadd => .vadd_f64x2,
+                        .fadd => if (p.size == 4) .vadd_f32x4 else .vadd_f64x2,
                         .bit_xor => .vxor128,
                         .bit_and => .vand128,
                         else => unreachable,
@@ -822,11 +834,11 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
     return b.finish();
 }
 
-// A checked map needs at least entry, header, check, failure, body and exit.
+// A map needs an entry, a header, a body and an exit. One that checks its index has a check and a failure as well.
 // Skip local arrays: Packet only handles addresses based on parameters.
 pub fn mayMapElements(f: *const F) bool {
     const edges = f.phi_incomings.items.len;
-    if (edges < 2 or edges % 2 != 0 or edges > 14 or f.blocks.items.len < 6) return false;
+    if (edges < 2 or edges % 2 != 0 or edges > 14 or f.blocks.items.len < 4) return false;
     // Charge for guards before fusion. matchLoop bounds the final packet.
     if (f.insts.len > @typeInfo(Values).array.len / 2 * @max(2, edges / 2)) return false;
     const ops = f.insts.items(.op);
@@ -946,7 +958,7 @@ fn innerMap(a: Allocator, f: *F, scratch: Allocator) !bool {
         break;
     } else return false;
 
-    var d = try @import("dom.zig").computeDominators(scratch, f);
+    var d = try ssa.computeDominators(scratch, f);
     defer d.deinit(scratch);
     const tree = try @import("loop_tree.zig").build(scratch, f, &d);
     defer scratch.free(tree);
@@ -976,11 +988,10 @@ fn innerMap(a: Allocator, f: *F, scratch: Allocator) !bool {
 // address and alias proof succeeds.
 pub fn elementMap(a: Allocator, f: *F) !bool {
     const cfg = @import("cfg.zig");
-    try cfg.joinAdjacent(a, f);
+    _ = try cfg.simplify(a, f, a, null);
     if (try scev.run(a, f, a)) {
-        _ = try @import("driver.zig").optimizeFuncDev(a, f);
-        _ = try cfg.simplifyCfg(a, f);
-        try cfg.joinAdjacent(a, f);
+        _ = try @import("pipeline.zig").optimizeFuncDev(a, f);
+        _ = try cfg.simplify(a, f, a, null);
     }
     _ = try @import("fusion.zig").run(a, f);
     const k = matchLoop(f) orelse return innerMap(a, f, a);
@@ -1142,7 +1153,7 @@ fn cloneBody(e: *loops.Emitter, k: EmbeddedUnroll, cur_iv: u32, cur_aux: u32, cu
     return updated;
 }
 fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnroll) Allocator.Error!void {
-    var out = try @import("../verify_packet.zig").cloneFunction(a, f);
+    var out = try f.clone(a);
     errdefer out.deinit(a);
     const setup: u32 = @intCast(out.blocks.items.len);
     const wide_head = setup + 1;
@@ -1275,7 +1286,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     try e.finishBlock(tail_done_start);
 
     loops.redirect(&out, .{ .pre = k.pre, .header = k.header, .body = k.body, .exit = k.exit, .acc = k.acc, .index = k.iv }, setup, tail_done, acc_t.id, iv_t.id);
-    const removed = try @import("cfg.zig").simplifyCfgWithScratch(a, &out, scratch);
+    const removed = try @import("cfg.zig").simplify(a, &out, scratch, null);
     std.debug.assert(removed);
     f.deinit(a);
     f.* = out;
@@ -1338,7 +1349,7 @@ pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer tmp.deinit(scratch);
-    var out = try @import("../verify_packet.zig").cloneFunction(a, &tmp);
+    var out = try tmp.clone(a);
     out.profile_count = f.profile_count;
     out.inheritInputs(f);
     f.deinit(a);
@@ -1515,9 +1526,9 @@ test "autovec random inlined maps agree with scalar memory and return values" {
         const wrapper = try m.addFunction(a, try c.finish());
         try std.testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 64));
         const vector = &m.functions.items[wrapper];
-        try @import("cfg.zig").joinAdjacent(a, vector);
+        _ = try @import("cfg.zig").simplify(a, vector, a, null);
         try std.testing.expect(try unroll(a, vector, a));
-        try @import("validate.zig").validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         try std.testing.expect(std.mem.findScalar(ssa.Op, vector.insts.items(.op), .vector) != null);
         for ([_]usize{ 0, 15, 16, 17, 33 }) |n| {
             var before: [64]u64 = @splat(seed);
@@ -1583,11 +1594,11 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
     scalar.insts.items(.lhs)[start + 1] = scalar.insts.items(.rhs)[start + 1];
     try std.testing.expect(!try unroll(a, &scalar, a));
     scalar.insts.set(start + 1, address);
-    var vector = try @import("../verify_packet.zig").cloneFunction(a, &scalar);
+    var vector = try scalar.clone(a);
     defer vector.deinit(a);
     try std.testing.expect(try unroll(a, &vector, a));
     for (start..end) |id| try std.testing.expectEqualDeep(scalar.insts.get(id), vector.insts.get(id));
-    try @import("validate.zig").validateFunc(a, &vector, null);
+    try ssa.validateFunc(a, &vector, null);
     var stores: usize = 0;
     for (vector.insts.items(.op), vector.insts.items(.aux)) |op, aux| {
         if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) stores += 1;
@@ -1722,17 +1733,17 @@ test "autovec 4-way unrolls embedded counted sum/product/xor/or/and/min loops in
 
         var scalar = try b.finish();
         defer scalar.deinit(a);
-        var unrolled = try @import("../verify_packet.zig").cloneFunction(a, &scalar);
+        var unrolled = try scalar.clone(a);
         defer unrolled.deinit(a);
 
         var module = ssa.Module{};
         defer module.deinit(a);
-        _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &unrolled));
-        _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &callee_fn));
-        try @import("validate.zig").validateFunc(a, &scalar, &module);
+        _ = try module.addFunction(a, try unrolled.clone(a));
+        _ = try module.addFunction(a, try callee_fn.clone(a));
+        try ssa.validateFunc(a, &scalar, &module);
 
         try std.testing.expect(try unroll(a, &unrolled, a));
-        try @import("validate.zig").validateFunc(a, &unrolled, &module);
+        try ssa.validateFunc(a, &unrolled, &module);
         // Must be idempotent on the unrolled wide + scalar tail loops.
         try std.testing.expect(!try unroll(a, &unrolled, a));
 
@@ -1836,10 +1847,10 @@ test "autovec defers embedded NEON reductions and unrolls multiple sequential em
 
         var scalar = try b.finish();
         defer scalar.deinit(a);
-        var unrolled = try @import("../verify_packet.zig").cloneFunction(a, &scalar);
+        var unrolled = try scalar.clone(a);
         defer unrolled.deinit(a);
         try std.testing.expect(try unroll(a, &unrolled, a));
-        try @import("validate.zig").validateFunc(a, &unrolled, null);
+        try ssa.validateFunc(a, &unrolled, null);
         try std.testing.expect(!try unroll(a, &unrolled, a));
         var wide_headers: usize = 0;
         for (unrolled.blocks.items) |blk| {
@@ -1855,4 +1866,44 @@ test "autovec defers embedded NEON reductions and unrolls multiple sequential em
             );
         }
     }
+}
+
+test "autovec adds two f32 views with a shared count" {
+    const a = std.testing.allocator;
+    var b = try Builder.init(a, "add", &.{ .ptr, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const dst = try b.param(0);
+    const src = try b.param(1);
+    const len = try b.param(2);
+    const one = try b.constU64(1);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
+    b.switchToBlock(body);
+    const out = try b.gep(dst, i, 4);
+    const x = try b.reinterpret(try b.load32(out, 0), .f32);
+    const y = try b.reinterpret(try b.load32(try b.gep(src, i, 4), 0), .f32);
+    try b.store32(out, try b.reinterpret(try b.fadd(x, y), .u64), 0);
+    try b.writeVar(0, body, try b.add(i, one));
+    try b.jump(head);
+    b.switchToBlock(exit);
+    try b.ret(i);
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[id];
+    f.param_noalias_mask = 1;
+    try std.testing.expect(try unroll(a, f, a));
+    try ssa.validateModule(a, &m);
+    for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+        if (op == .vector and ssa.VectorOp.decode(aux) == .vadd_f32x4) return;
+    }
+    return error.TestExpectedEqual;
 }

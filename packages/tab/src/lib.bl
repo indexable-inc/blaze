@@ -50,7 +50,7 @@
 //!    ([`Limits::MOST_DEPTH`] = 128), preventing stack overflow on adversarial input, with strict
 //!    UTF-8, duplicate-key/column refusal, row-arity refusal, trailing-token refusal, and typed
 //!    errors ([`ReadError`], [`WriteError`]) naming byte offset, `line:col`, and path.
-//! 5. **Typed [`FromValue`](blaze_data::FromValue) / [`ToValue`](blaze_data::ToValue) API**:
+//! 5. **Typed [`FromValue`](blaze_data::FromValue) / [`Tell`](blaze_data::Tell) API**:
 //!    [`read`], [`read_typed`], [`write`], [`write_pretty`], [`write_typed`], and
 //!    [`write_typed_pretty`], using [`Alloc`](blaze_own::Alloc) with zero third-party
 //!    dependencies (`#![no_std]`, `#![blaze::limit(io)]`).

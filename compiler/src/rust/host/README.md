@@ -181,8 +181,10 @@ grants fails every compile without a message.
 What has no row, Linux then asks of the machine: the driver reads the `.pc` files of pkg-config's default search path,
 never `PKG_CONFIG_PATH`. The script's `.asked` record holds the digest of each `.pc` that it asked for, also of one that
 was not there, so installing, removing or updating a library runs it again. After such an answer, the C compiler (not
-the script) may read the answer's `-I` directories and, after Zig's own headers, `/usr/include` (`-idirafter`, as with
-the Apple SDK). A program links what the script names by its `DT_SONAME` (`project/sonames.zig`). Without a row or a
+the script) may read the answer's `-I` directories below `/usr/` and `/opt/`, each by its own path, and, after Zig's own
+headers, `/usr/include` (`-idirafter`, as with the Apple SDK). Names of libraries must be file names, in the script's
+question and in a `Requires`. The record does not hold the headers: a header that changes while its `.pc` stays the same
+does not run the script again. A program links what the script names by its `DT_SONAME` (`project/sonames.zig`). Without a row or a
 `.pc`, there are no headers, so C that includes one fails with the header and its library by name.
 A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name; that
 refusal is not stored, because the library can be installed.

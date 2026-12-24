@@ -21,7 +21,7 @@
 //! members compare equal when they have as many words, which every caller keeps by sizing
 //! the sets of one domain alike.
 
-use core::{alloc::Allocator, fmt, hash, iter::FusedIterator, marker::PhantomData, ops::Range};
+use core::{alloc::Allocator, fmt, hash, iter::{FusedIterator, Walk}, marker::PhantomData, ops::Range};
 
 use blaze_int::Int;
 use blaze_swiss::sync::atomic::{AtomicU64, Ordering};
@@ -813,6 +813,34 @@ impl<I: BitIndex> Iterator for Ones<'_, I> {
             panic!("bit count overflow");
         };
         count
+    }
+}
+
+/// A word at a time.
+impl<I: BitIndex> Walk for Ones<'_, I> {
+    gen fn run(self) -> I {
+        for bit in set_bits(self.front) {
+            yield I::from_bit(self.front_at + bit);
+        }
+        let mut at = self.front_at;
+        for &word in self.middle {
+            at += 64;
+            for bit in set_bits(word) {
+                yield I::from_bit(at + bit);
+            }
+        }
+        for bit in set_bits(self.back) {
+            yield I::from_bit(self.back_at + bit);
+        }
+    }
+}
+
+/// The set bits of `word`, lowest first.
+gen fn set_bits(word: u64) -> usize {
+    let mut left = word;
+    while left != 0 {
+        yield left.trailing_zeros().widen_to::<usize>();
+        left &= left - 1;
     }
 }
 

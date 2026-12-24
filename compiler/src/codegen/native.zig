@@ -7,7 +7,7 @@ pub const TestFiles = @import("native_store.zig").TestFiles;
 const arm = @import("aarch64/module.zig");
 const executable = @import("executable.zig");
 const Image = executable.Image;
-const inlineSingle = @import("../ir/opt/inliner.zig").inlineSingle;
+const opt = @import("../ir/opt.zig");
 
 /// The ladder and single-module clients have one slot. A project names each
 /// output separately so that its test programs do not evict one another.
@@ -16,7 +16,7 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, in
 }
 
 const explain = @import("../ir/explain.zig");
-pub const extra_symbols = @import("../ir/opt/specialize.zig").max_clones;
+pub const extra_symbols = opt.max_clones;
 pub const Explanation = explain.Explanation;
 pub fn buildExplained(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, ex: ?*Explanation) !Image {
     if (ex == null) return build(a, io, home, target, input, hits, options);
@@ -35,6 +35,7 @@ pub fn measured(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, 
     if (home == null) return generate(a, target, input, options.goal, null, null);
     const dir = home.?;
     var session: Session = .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options };
+    defer session.deinit();
     return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits, .inventory = inventory }, null);
 }
 
@@ -55,11 +56,12 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
         out = .init(a);
         try @import("explain_module.zig").write(scratch, &out.writer, log, input, target);
         source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
+        // It shows every function that was asked for, also one that the program does without.
+        source.entries = null;
         for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
     }
-    defer if (source.traces) |ts| {
-        for (ts) |*t| t.arena.deinit();
-    };
+    // A caller that brings traces of its own reads them afterwards.
+    defer if (ex != null) for (source.traces.?) |*t| t.arena.deinit();
     try explain.Trace.capture(&source, "input");
     const session = if (cache) |c| c.session else null;
     var timer = @import("../accel/platform.zig").Timer.start();
@@ -93,27 +95,11 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     return image;
 }
 
-// Function columns are shared with the kept Rust product. Publish a private
-// copy only when the checked loop actually became a vector map.
+/// What every build does: marked leaves in place of their calls, and vectors. The input keeps its columns.
 pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
-    const view = try inlineSingle(a, input);
+    var view = try opt.inlineSingle(a, input);
     try explain.Trace.capture(&view, "inline");
-    const clone = @import("../ir/verify_packet.zig").cloneFunction;
-    const autovec = @import("../ir/opt/autovec.zig");
-    const opt = @import("../ir/opt/driver.zig");
-    var arena = std.heap.ArenaAllocator.init(temp);
-    defer arena.deinit();
-    for (view.functions.items) |*f| {
-        const counted = f.blocks.items.len == 4 and f.phi_incomings.items.len == 2 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .store8) != null;
-        if (!counted and !autovec.mayMapElements(f)) continue;
-        defer _ = arena.reset(.retain_capacity);
-        const scratch = arena.allocator();
-        var candidate = try clone(scratch, f);
-        if (!counted) _ = try opt.optimizeFunc(scratch, &candidate);
-        if (!try autovec.elementMap(scratch, &candidate)) continue;
-        _ = try opt.optimizeFuncDev(scratch, &candidate);
-        f.* = try clone(a, &candidate);
-    }
+    try opt.mapModule(a, temp, &view);
     try explain.Trace.capture(&view, "vector");
     return view;
 }
@@ -139,8 +125,9 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         .{ .hits = 0 },
         .{ .hits = 2, .first = false, .name = "other" },
         .{ .hits = 1, .value = 8 },
-        .{ .hits = 1, .cold = true },
-        .{ .hits = 1 },
+        // A caller keeps its values elsewhere around a call that is rare, so it is made again as well.
+        .{ .hits = 0, .cold = true },
+        .{ .hits = 0 },
         // Once the caller itself is a leaf, changing just its callee
         // must invalidate both entries.
         .{ .hint = true, .value = 9, .hits = 0 },
@@ -163,7 +150,7 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         if (case.first) _ = try m.addFunction(a, f);
         _ = try m.addFunction(a, try caller.finish());
         if (!case.first) _ = try m.addFunction(a, f);
-        const view = try inlineSingle(a, &m);
+        const view = try opt.inlineSingle(a, &m);
         const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
         var inv: Inventory = .{ .a = a };
@@ -288,21 +275,34 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
     }
 }
 
-const Session = @import("../ir/opt/cache.zig").Session;
+const Session = @import("optimized.zig").Session;
+/// `a` is an arena.
 fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*Session) !ssa.Module {
     var view = switch (goal) {
-        .build => return prepare(a, temp, input),
-        .speed => try prepare(a, temp, input),
+        .build, .speed => try prepare(a, temp, input),
         // Substituting tiny marked leaves often removes a whole call sequence.
-        .size => try inlineSingle(a, input),
+        .size => try opt.inlineSingle(a, input),
     };
-    try explain.Trace.capture(&view, "inline");
-    const driver = @import("../ir/opt/driver.zig");
-    if (goal == .speed) {
-        _ = try driver.optimizeModuleWithOptions(a, &view, .{ .cache = reuse, .borrowed = true });
-    } else {
-        _ = try driver.runBatch(.compact, a, &view, null, 0, null, if (reuse) |s| .{ .session = s, .index = 0 } else null, .{});
+    if (goal == .build) {
+        try opt.reach(a, &view, .all);
+        return view;
     }
+    try opt.reach(a, &view, .functions);
+    _ = try opt.settle(&view);
+    try explain.Trace.capture(&view, "inline");
+    const constants = view.rodata.items.len;
+    const kept = if (reuse) |s| s.kept() else null;
+    if (goal == .speed) {
+        _ = try opt.optimizeModuleWithOptions(a, &view, .{ .kept = kept, .borrowed = true });
+    } else {
+        try opt.compactModule(a, &view, kept);
+    }
+    // The tables that the optimizer made.
+    const tables = std.mem.alignForward(usize, constants, 8);
+    if (view.entries != null and view.rodata.items.len > tables)
+        try view.pieces.append(a, .{ .at = @intCast(tables), .len = @intCast(view.rodata.items.len - tables), .alignment = 8, .global = false });
+    try opt.reach(a, &view, .all);
+    try @import("forward.zig").run(a, &view);
     return view;
 }
 test "rust.mono optimization goals keep the stored program intact" {
@@ -325,7 +325,7 @@ test "rust.mono optimization goals keep the stored program intact" {
 
     for ([_]Goal{ .speed, .size, .build }) |goal| {
         const view = try optimized(a, t.allocator, &m, goal);
-        try @import("../ir/opt/validate.zig").validateModule(a, &view);
+        try ssa.validateModule(a, &view);
         const funcs = view.functions.items;
         const ret = funcs[1].terminator(0).lhs;
         if (goal == .speed) {
@@ -341,7 +341,7 @@ test "rust.mono optimization goals keep the stored program intact" {
 
     m.functions.items[0].attrs.inlining = .hint;
     const small = try optimized(a, t.allocator, &m, .size);
-    try @import("../ir/opt/validate.zig").validateModule(a, &small);
+    try ssa.validateModule(a, &small);
     const folded = small.functions.items[1];
     const result = folded.terminator(0).lhs;
     try t.expectEqual(ssa.Op.const_u64, folded.insts.items(.op)[result]);
@@ -360,7 +360,7 @@ test "rust.mono speed runs the module pipeline on ordinary native functions" {
     try b.ret(try b.udiv(try b.param(0), try b.constU64(7)));
     _ = try m.addFunction(a, try b.finish());
     const fast = try optimized(a, t.allocator, &m, .speed);
-    try @import("../ir/opt/validate.zig").validateModule(a, &fast);
+    try ssa.validateModule(a, &fast);
     const ops = fast.functions.items[0].insts.items(.op);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .udiv) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .umulh) != null);
@@ -395,7 +395,7 @@ test "rust.mono reuse optimized callers across private edits but track callee he
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const digest = @import("../ir/ssa/digest.zig");
+    const digest = ssa.digest;
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     for ([_]Goal{ .speed, .size }) |goal| {
         var session: Session = .{ .home = home, .io = t.io, .target = "aarch64_macos", .cpu = .{}, .options = .{ .name = "calls", .goal = goal } };
@@ -534,8 +534,8 @@ test "explain includes vector stack homes in the allocation input" {
     var b = try ssa.SsaBuilder.init(a, "vector", &.{.ptr}, .u64);
     b.switchToBlock(try b.createBlock());
     const ptr = try b.param(0);
-    const v = try b.load128(.u8x16, ptr);
-    _ = try b.vector(.vstore128, try b.binary128(.vxor128, v, v), ptr, ssa.NONE);
+    const v = try b.load128(.u8x16, ptr, 0);
+    try b.store128(ptr, try b.v128(.vxor128, v, v), 0);
     try b.ret(try b.load64(ptr, 0));
     _ = try m.addFunction(a, try b.finish());
     var hits: usize = 0;

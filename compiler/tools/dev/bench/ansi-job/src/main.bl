@@ -1,0 +1,11 @@
+//! A coloured log without its escape sequences.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: ansi FILE")?;
+    let bytes = std::fs::read(move name)?;
+    let mut out = own::Vec::new_in(own::Heap::process().shared());
+    terminal::ansi::strip_bytes_into(&bytes, &mut out)?;
+    std::io::Write::write_all(mut std::io::stdout(), &out)?;
+    Ok(())
+}

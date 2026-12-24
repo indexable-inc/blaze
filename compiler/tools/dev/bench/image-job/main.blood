@@ -1,0 +1,18 @@
+/// A PNG as its pixels, four bytes each.
+namespace image_job;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let caps: image.Caps = image.Caps.default()
+            caps.max_chunks = 1_000_000u64
+            caps.max_pixels = 268_435_456u64
+            let picture: image.Image = image.decode(input.view_of(), caps)?
+            std.sys.Stdio.write_out(picture.pixels.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

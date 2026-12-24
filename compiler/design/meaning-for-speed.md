@@ -58,6 +58,39 @@ without traps or memory effects. A remaining bounds `check` keeps its failure pa
 
 What stopped the optimizer is a row with a [fix](/compiler/design/fixes.md#speed-is-a-fix-too).
 
+### How a proof gets there
+
+Three carriers, and no fourth. None is a new field of a function, so inlining, cloning, hashing and the packs keep them.
+
+| What it says | Where it stands | Example |
+|---|---|---|
+| who else may use the memory behind a pointer | on the parameter, and on the copy that inlining leaves of it (`ssa.Borrow`) | `&mut T`, a frozen `&T` |
+| what one word can be | on a copy of the word (`ssa.Known`) | a reference is not null, the tag of an enum with three variants is below 3 |
+| how two words compare | a branch on the ordinary comparison, whose other side is a trap marked `ssa.proved_away` | the result of `#[blaze::ensures(\|out\| *out <= s.len())] fn run(s: &[u8]) -> usize` |
+
+The third needs no pass to know it. A pass that does not know the mark sees a check and is right. The later check that asks
+the same goes away as the second of two equal checks. When inlining has ended, `cfg.trust` takes the branch out, so the
+statement costs nothing. A build that looks for undefined behavior tests it instead.
+
+Only what is proved goes this way. A condition that was tried on samples keeps its check. `assert_unchecked` is a claim of
+its author: the optimizer learns nothing from it, so nothing tests it either, except in a build that looks for undefined
+behavior.
+
+The front end proves without a word from the author:
+
+- An index, a sum or a division after the test that makes it safe.
+- `s.len() * 2 + 1` for `s: &[u8]`: a reference leads to at most `isize::MAX` bytes. Not so for `&[()]` or `&[T]`.
+- `table[kind as usize]` for an enum whose variants count from zero and a table with one entry for each.
+
+A package in an older edition gets the first of these in an optimized build, and the conditions that it states. The proof
+refuses nothing there: a check that may fail stays. Where such an edition lets a sum wrap or takes a shift by its
+distance modulo the width, the proof says nothing of the result unless it fits.
+What it takes from the source, and why each holds without the newer rules, stands at `spares` in
+[the range proof](/compiler/src/rust/flow/range/mod.zig).
+
+A computation whose arguments are all constants belongs in `const { .. }`. It then runs while compiling, and no function
+around it can panic because of it.
+
 ## Where layout is visible
 
 The [layout query](/compiler/src/rust/layout/query.zig) still gives one canonical answer

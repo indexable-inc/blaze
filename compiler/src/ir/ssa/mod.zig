@@ -8,6 +8,32 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const convention = @import("convention.zig");
+pub const digest = @import("digest.zig");
+pub const order = @import("order.zig");
+pub const byte_map = @import("byte_map.zig");
+pub const jobs = @import("jobs.zig");
+pub const remap = @import("remap.zig");
+pub const meaning = @import("meaning.zig");
+pub const frequency = @import("frequency.zig");
+pub const Interp = @import("interp.zig");
+
+const dom = @import("dom.zig");
+pub const DomInfo = dom.DomInfo;
+pub const computeDominators = dom.computeDominators;
+pub const computeRpo = dom.computeRpo;
+pub const loopDepths = dom.loopDepths;
+
+const validate = @import("validate.zig");
+pub const ValidateError = validate.ValidateError;
+pub const validateFunc = validate.validateFunc;
+pub const validateFuncWithScratch = validate.validateFuncWithScratch;
+pub const validateModule = validate.validateModule;
+
+/// Random programs, for tests of what changes or runs them.
+pub const testing = if (@import("builtin").is_test) struct {
+    pub const random = @import("random.zig");
+} else struct {};
+
 pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;
 pub const BlockId = u32;
@@ -23,6 +49,7 @@ const opcodes = @import("ops.zig");
 pub const IrType = opcodes.IrType;
 pub const Op = opcodes.Op;
 pub const Neon = opcodes.Neon;
+pub const Encoded = opcodes.Encoded;
 pub const VectorOp = opcodes.VectorOp;
 pub const SMULH = opcodes.SMULH;
 pub const Barrier = @import("barrier.zig").Barrier;
@@ -34,6 +61,9 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `const_u64`: `lhs` = low 32 bits, `rhs` = high 32 bits (inline, zero pool indirection)
 /// - `param`: `aux` = parameter index (`0..MAX_PARAMS - 1`)
 /// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
+/// - `global_addr`: `lhs` = byte offset in the globals. Both name the object that holds that byte or starts there, never
+///   one that ends there: `gep` or `add` makes the end of an object from its start. A pass that finds an address and
+///   cannot tell which of the two it means leaves it as it is.
 /// - binary ops (`add`..`cmp_ule`): `lhs` = ValueId, `rhs` = ValueId
 /// - `select`: `lhs` = cond ValueId, `rhs` = true ValueId, `aux` = false ValueId
 /// - `argument_area`: lhs bytes at caller SP (after shadow), aux Area, rhs `convention.Choice` of an outgoing one.
@@ -89,6 +119,18 @@ pub const Inst = struct {
             .ret, .trap => .{ null, null },
         };
     }
+
+    /// The distinct blocks that a terminator can go to, the one to lay out next first.
+    pub fn edges(self: Inst) [2]BlockId {
+        var copy = self;
+        const other, const next = copy.targets();
+        const last = (next orelse return .{ NONE, NONE }).*;
+        const first = (other orelse return .{ last, NONE }).*;
+        return .{ last, if (first == last) NONE else first };
+    }
+
+    /// `lhs` of a `.block` that is seldom entered (`Function.isRare`).
+    pub const rarely: ValueId = NONE - 1;
 
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
         return .{
@@ -171,7 +213,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u16) {
+pub const Attributes = packed struct(u64) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -180,7 +222,37 @@ pub const Attributes = packed struct(u16) {
     nounwind: bool = false,
     removable: bool = false,
     writes_only_arg0: bool = false,
-    _: u7 = 0,
+    /// With `writes_only_arg0`, all of it is in these bytes behind that pointer. An end of zero: not known where.
+    written_first: u8 = 0,
+    written_end: u8 = 0,
+    /// So many bytes behind the first argument are `Borrow.made`.
+    made: u7 = 0,
+    /// Parameters of which no address is left when the function ends: it stores none, returns none, and gives none to a
+    /// callee that might. The first is bit 0, and what has no bit is not among them.
+    lent: u16 = 0,
+    /// Those of `lent` behind which the function writes nothing by way of the parameter.
+    unwritten: u16 = 0,
+
+    /// Whether argument `k` of call `i` goes to one of the parameters in a field.
+    pub fn takes(facts: []const Attributes, comptime field: enum { lent, unwritten }, f: *const Function, i: usize, k: usize) bool {
+        const x = f.insts.get(i);
+        std.debug.assert(x.op == .call);
+        // The first operand of a call with two results is where they go.
+        const pair = x.ty.isPair();
+        if (pair and k == 0) return field == .lent;
+        const parameter = k - @intFromBool(pair);
+        if (x.aux >= facts.len or parameter >= 16) return false;
+        const mask = switch (field) {
+            .lent => facts[x.aux].lent,
+            .unwritten => facts[x.aux].unwritten,
+        };
+        return mask >> @intCast(parameter) & 1 != 0;
+    }
+
+    /// Whoever calls it expects not to.
+    pub fn rare(a: Attributes) bool {
+        return a.cold or a.noreturn_;
+    }
 
     pub const CallOrder = enum { barrier, repeat_only, free };
 
@@ -202,6 +274,11 @@ pub const Attributes = packed struct(u16) {
 
 pub const MAX_PARAMS: usize = 32;
 
+/// In `aux` of a trap: the front end proved that control never gets here. The branch before it says what
+/// holds on its other side, for as long as passes look for checks to remove. Then `cfg.trust` drops the branch.
+/// A pass that does not know the mark sees a trap and is right too. Development code keeps the test.
+pub const proved_away: u32 = 1;
+
 /// A reference is non-null even when empty. Alignment zero means that
 /// only separation is known. Neither fact licenses a speculative load.
 /// The unused rhs of param and scoped copy travels with the definition
@@ -210,11 +287,21 @@ pub const Borrow = packed struct(u32) {
     input: u5,
     exclusive: bool = false,
     frozen: bool = false,
-    alignment: u8 = 0,
+    alignment: u7 = 0,
+    /// The caller's place for the result: what is there when the function starts, nobody put there and nobody reads.
+    made: bool = false,
     bytes: u8 = 0,
-    tag: u9 = marker,
+    /// A slice: `bytes` is the size of one element, and the next input is how many there are.
+    counted: bool = false,
+    tag: u8 = marker,
 
-    const marker = 0x10b;
+    /// Not the upper bits of the marker of `Known`.
+    const marker = 0x85;
+
+    /// So many bytes behind the pointer are there, whatever the length of a slice.
+    pub fn whole(b: Borrow) u64 {
+        return if (b.counted) 0 else b.bytes;
+    }
 
     pub fn decode(inst: Inst) ?Borrow {
         if (inst.op != .param and inst.op != .copy) return null;
@@ -222,6 +309,40 @@ pub const Borrow = packed struct(u32) {
         return if (proof.tag == marker) proof else null;
     }
 };
+
+/// The smallest page of any target. Memory is mapped by pages of at least this size, and a larger page consists of
+/// whole ones of this size, so what lies in one of these lies in one page everywhere.
+pub const smallest_page = 4096;
+
+/// What the front end knows of a word because of its type, in the rhs of a copy like a borrow.
+pub const Known = packed struct(u32) {
+    /// The word is less than this. Zero: no such bound.
+    below: u22 = 0,
+    nonzero: bool = false,
+    tag: u9 = marker,
+
+    const marker = 0x10c;
+
+    pub fn decode(inst: Inst) ?Known {
+        if (inst.op != .copy) return null;
+        const known: Known = @bitCast(inst.rhs);
+        return if (known.tag == marker) known else null;
+    }
+};
+
+/// What a copy says holds from where it stands: `if (p != 0) use(know(p))` says nothing of `p` before the test. A pass that
+/// moves one to where its branch is not yet taken must take that away first, and is left with the word.
+/// It speaks of every bit, so a pass that gives it another input needs the same word and not only the bits that are read.
+pub fn unsay(f: *Function, id: ValueId) void {
+    if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
+}
+
+/// Whether a copied block may hold a second one of `inst`, where control gets to one or the other. A copy that says what a
+/// word is holds there too, and is no instruction. One that names a borrow does not: two of one scope are apart in one
+/// activation, and the copy at the end of a loop belongs to the next, though it stands behind the stores of this one.
+pub fn repeats(inst: Inst) bool {
+    return inst.op == .phi or inst.op == .const_u64 or (inst.op == .copy and Borrow.decode(inst) == null);
+}
 
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
@@ -240,6 +361,19 @@ pub const Machine = struct {
     vendor: bool = false,
     /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
     register_only: bool = false,
+    /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
+    one: ?One = null,
+
+    /// Operands from the memory of the first parameter, and the result to that of the second one.
+    pub const One = struct {
+        code: Encoded,
+        /// The operands are integers in general registers, not vectors.
+        words: bool,
+        in: [Encoded.most]Part,
+        count: u8,
+        out: Part,
+        pub const Part = struct { offset: u32, size: u8 };
+    };
 
     pub const Field = struct {
         at: u32,
@@ -272,7 +406,7 @@ pub const Machine = struct {
         at: u32,
         kind: union(enum) {
             call: FnId,
-            /// The rest put an address into a register: on aarch64 `register`, in a site of four instructions.
+            /// The rest put an address into a register: on aarch64 `register`, in a site of two instructions.
             function: FnId,
             rodata: u32,
             global: u32,
@@ -390,12 +524,34 @@ pub const Function = struct {
         return out;
     }
 
+    /// `deinit` frees the copy's columns and side tables. The name stays the original's.
+    pub fn clone(self: *const Function, allocator: Allocator) Allocator.Error!Function {
+        var out = self.emptyBody();
+        errdefer out.deinit(allocator);
+        out.insts = try self.insts.clone(allocator);
+        inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
+            try @field(out, field).appendSlice(allocator, @field(self, field).items);
+        }
+        return out;
+    }
+
     pub fn deinit(self: *Function, allocator: Allocator) void {
         self.insts.deinit(allocator);
         self.blocks.deinit(allocator);
         self.block_preds.deinit(allocator);
         self.phi_incomings.deinit(allocator);
         self.call_args.deinit(allocator);
+    }
+
+    /// Nothing reaches it: it has a number and no code.
+    pub fn absent(self: *const Function) bool {
+        return self.insts.len == 0 and self.machine == null;
+    }
+
+    /// Whether a pass knows that control seldom comes here. Only cost may depend on it: a pass that builds the block
+    /// again may forget it.
+    pub fn isRare(self: *const Function, blk: BlockId) bool {
+        return self.insts.items(.lhs)[self.blocks.items[blk].inst_start] == Inst.rarely;
     }
 
     pub fn terminator(self: *const Function, blk: BlockId) Inst {
@@ -410,6 +566,23 @@ pub const Function = struct {
         return next.lhs == i or next.lhs == NONE and self.insts.items(.ty)[i] == .void;
     }
 
+    /// The first instruction of a block that is no part of its entry: behind the phis and what a landing pad takes.
+    pub fn bodyOf(self: *const Function, blk: BlockId) ValueId {
+        const ops = self.insts.items(.op);
+        var at = self.blocks.items[blk].inst_start + 1;
+        while (ops[at] == .phi or ops[at] == .caught) at += 1;
+        return at;
+    }
+
+    /// Where a slot for the whole function goes: behind the parameters. A variable that is read before it has a value is
+    /// a constant in front of them.
+    pub fn top(self: *const Function) ValueId {
+        const ops = self.insts.items(.op);
+        var at = self.bodyOf(0);
+        while (ops[at] == .param or ops[at] == .const_u64) at += 1;
+        return at;
+    }
+
     /// Whether call `i` has a landing pad. The unwinder restores only callee-saved registers, so
     /// nothing else survives such a call, whatever its callee is known to preserve.
     pub fn unwinds(self: *const Function, i: usize) bool {
@@ -418,6 +591,7 @@ pub const Function = struct {
     }
 
     pub fn isColdBlock(self: *const Function, blk_id: BlockId, callees: CalleeFacts) bool {
+        if (self.isRare(blk_id)) return true;
         const blk = self.blocks.items[blk_id];
         const ops = self.insts.items(.op);
         const auxs = self.insts.items(.aux);
@@ -532,7 +706,17 @@ pub const DataPointer = struct {
     },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
+    /// Where what the address belongs to starts. The address can also point behind its end, where the next object
+    /// starts. Without this it may mean either.
+    object: u32 = NONE,
+    /// How many bytes there are from the target on, or 0 if nobody said.
+    len: u32 = 0,
 };
+
+const Fixed = struct { at: u32, len: u32 };
+
+/// Bytes of the image that the program cannot change, but for the addresses at `pointers`, which count from `at`.
+pub const Constant = struct { bytes: []const u8 = "", pointers: []const DataPointer = &.{}, at: u32 = 0 };
 
 /// Where an import lies after all: this program defines it, in the code of a function or in the globals. Code and
 /// data name it as an import, and the code generator makes each such reference a direct one.
@@ -605,13 +789,18 @@ pub const ThreadImage = struct {
 pub const Threads = struct {
     /// Where in the block each one lies, by its number in `thread_addr`.
     offsets: []const u32 = &.{},
+    shapes: []const Shape = &.{},
     at: u32 = 0,
     size: u32 = 0,
     alignment: u32 = 8,
 
+    pub const Shape = struct { len: u32, alignment: u32 };
+
+    /// What an image needs, which is all but the shapes.
     pub fn dupe(t: Threads, a: Allocator) !Threads {
         var own = t;
         own.offsets = try a.dupe(u32, t.offsets);
+        own.shapes = &.{};
         return own;
     }
     /// How many bytes at `at`, the end of the globals, each block starts with. Checks what an image writer relies on.
@@ -642,11 +831,28 @@ pub const Module = struct {
     globals: std.ArrayListUnmanaged(u8) = .empty,
     globals_alignment: u32 = 1,
     data_pointers: std.ArrayListUnmanaged(DataPointer) = .empty,
+    fixed: std.ArrayListUnmanaged(Fixed) = .empty,
     sections: std.ArrayListUnmanaged(Section) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
     /// At most one for an import.
     definitions: std.ArrayListUnmanaged(Definition) = .empty,
+    /// What the outside calls. The optimizer drops what these do not reach. Null where someone asks for functions by
+    /// number later.
+    entries: ?[]const FnId = null,
+    /// What `rodata` and `globals` consist of, for `ir/opt/reach.zig`. Thread-locals are not here.
+    pieces: std.ArrayListUnmanaged(Piece) = .empty,
+
+    pub const Piece = struct {
+        at: u32,
+        len: u32,
+        alignment: u32,
+        global: bool,
+        /// It stays, although nothing may name it: `#[used]`.
+        kept: bool = false,
+        /// Some code may write to it.
+        writable: bool = false,
+    };
 
     pub fn deinit(self: *Module, allocator: Allocator) void {
         for (self.functions.items) |*f| {
@@ -656,7 +862,10 @@ pub const Module = struct {
         self.rodata.deinit(allocator);
         self.globals.deinit(allocator);
         allocator.free(self.threads.offsets);
+        allocator.free(self.threads.shapes);
+        self.pieces.deinit(allocator);
         self.data_pointers.deinit(allocator);
+        self.fixed.deinit(allocator);
         for (self.sections.items) |s| s.deinit(allocator);
         self.sections.deinit(allocator);
         self.vtable_entries.deinit(allocator);
@@ -727,7 +936,10 @@ pub const Module = struct {
         if (images.len == 0) return;
         const offsets = try allocator.alloc(u32, images.len);
         errdefer allocator.free(offsets);
-        var out: Threads = .{ .offsets = offsets };
+        const shapes = try allocator.alloc(Threads.Shape, images.len);
+        errdefer allocator.free(shapes);
+        for (images, shapes) |image, *to| to.* = .{ .len = std.math.cast(u32, image.bytes.len) orelse return error.GlobalsTooLarge, .alignment = image.alignment };
+        var out: Threads = .{ .offsets = offsets, .shapes = shapes };
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(allocator);
         var size: u64 = 0;
@@ -803,6 +1015,61 @@ pub const Module = struct {
         return offset;
     }
 
+    /// Nothing writes to these bytes of `globals` once the loader has filled in the addresses. The offsets go up.
+    pub fn fix(self: *Module, allocator: Allocator, offset: u32, len: u32) !void {
+        const list = self.fixed.items;
+        std.debug.assert(list.len == 0 or list[list.len - 1].at + list[list.len - 1].len <= offset);
+        std.debug.assert(@as(u64, offset) + len <= self.globals.items.len);
+        try self.fixed.append(allocator, .{ .at = offset, .len = len });
+    }
+
+    /// What the program finds at the address that `x` makes, as far as that is short and known before it runs.
+    pub fn constant(self: *const Module, x: Inst) Constant {
+        return switch (x.op) {
+            .str_ptr => .{ .bytes = self.readOnly(x.lhs, x.rhs) },
+            .global_addr => self.global(x.lhs),
+            else => .{},
+        };
+    }
+
+    const most_constant = 64;
+
+    /// Up to where the linker still fills in the entry of a vtable.
+    fn readOnly(self: *const Module, offset: u32, len: u32) []const u8 {
+        const all = self.rodata.items;
+        if (offset > all.len) return "";
+        const bytes = all[offset..][0..@min(len, most_constant, all.len - offset)];
+        const entries = self.vtable_entries.items;
+        const next = std.sort.partitionPoint(VtableEntry, entries, offset, struct {
+            fn before(at: u32, e: VtableEntry) bool {
+                return e.rodata_offset + 4 <= at;
+            }
+        }.before);
+        if (next == entries.len) return bytes;
+        return bytes[0..@min(bytes.len, entries[next].rodata_offset -| offset)];
+    }
+
+    fn global(self: *const Module, offset: u32) Constant {
+        const n = std.sort.partitionPoint(Fixed, self.fixed.items, offset, struct {
+            fn before(at: u32, p: Fixed) bool {
+                return p.at + p.len <= at;
+            }
+        }.before);
+        if (n == self.fixed.items.len) return .{};
+        const part = self.fixed.items[n];
+        if (part.at > offset) return .{};
+        const len = @min(part.at + part.len - offset, most_constant);
+        const list = self.data_pointers.items;
+        const before = struct {
+            fn before(at: u32, p: DataPointer) bool {
+                return p.at + 8 <= at;
+            }
+        }.before;
+        const first = std.sort.partitionPoint(DataPointer, list, offset, before);
+        const last = std.sort.partitionPoint(DataPointer, list, offset + len + 7, before);
+        return .{ .bytes = self.globals.items[offset..][0..len], .pointers = list[first..last], .at = offset };
+    }
+
     /// The bytes of `header`, then the entries. Returns where they start: on eight bytes with a header.
     pub fn addVtable(self: *Module, allocator: Allocator, header: []const u8, callees: []const FnId) !u32 {
         const alignment: u32 = if (header.len == 0) 4 else 8;
@@ -862,9 +1129,9 @@ pub fn DataSpan(comptime Label: type, comptime empty: Label) type {
             if (x.at != y.at) return x.at < y.at;
             // The one that says the most is the last, which `Graph.span` finds.
             if (x.len != y.len) return x.len < y.len;
-            return @backingInt(order(x.kind)) < @backingInt(order(y.kind));
+            return @backingInt(rank(x.kind)) < @backingInt(rank(y.kind));
         }
-        fn order(k: Kind) enum(u2) { location, data, thread, shared } {
+        fn rank(k: Kind) enum(u2) { location, data, thread, shared } {
             return switch (k) {
                 .location => .location,
                 .data => .data,

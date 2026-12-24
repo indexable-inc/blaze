@@ -23,7 +23,7 @@ const List = std.ArrayList;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 3;
+const version = 4;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.
@@ -316,15 +316,19 @@ pub const Reuse = struct {
         return .{ out[0].items, out[1].items, out[2].items };
     }
 
-    /// With what no question says that it reads.
+    /// With what no question says that it reads. A crate's settings are in it whole, and what only its expansion read is
+    /// not: that is in the definitions, which `facts.zig` compares.
     fn world(r: *const Reuse, key: Key) A.Error!Key {
         const db = r.db;
         var h = std.crypto.hash.Blake3.init(.{});
         h.update(&.{ version, @intFromBool(db.obligations) });
         h.update(&key);
         for (std.enums.values(@import("types/query.zig").LangItem)) |item| h.update(std.mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
+        h.update(std.mem.asBytes(&db.teardowns.items.len));
+        for (db.teardowns.items) |d| h.update(std.mem.asBytes(&@as(u128, r.facts.name(d))));
         for (db.crates.unkept[r.facts.crates..]) |c| {
-            h.update(&c.included);
+            c.options.hash(&h);
+            h.update(&.{@intFromBool(c.quotes)});
             // Knowing a dependency does not load its impls. A path can load it without changing any impl.
             h.update(std.mem.asBytes(&c.loaded.items.len));
             h.update(std.mem.sliceAsBytes(c.loaded.items));

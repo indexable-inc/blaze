@@ -1,0 +1,357 @@
+//! The passes over one function, in their order.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../ssa/mod.zig");
+const Function = ssa.Function;
+const Trace = @import("../explain.zig").Trace;
+const cfg = @import("cfg.zig");
+const licm = @import("licm.zig");
+const sroa = @import("sroa.zig");
+const optimizePass = @import("pass.zig").optimizePass;
+const runs = @import("../passes.zig").runs;
+const Before = @import("honest.zig").Before;
+const Bitset = @import("../../fast/bitset.zig").Bitset;
+
+pub const OptLevel = enum { dev, release };
+
+pub const OptStats = struct {
+    folded: u32 = 0,
+    cse_hits: u32 = 0,
+    strength_reduced: u32 = 0,
+    dce_removed: u32 = 0,
+    blocks_reordered: u32 = 0,
+
+    pub fn merge(total: *OptStats, s: OptStats) void {
+        inline for (comptime std.meta.fieldNames(OptStats)) |name| @field(total, name) += @field(s, name);
+    }
+};
+
+/// Without its module: nothing is known of what it calls.
+pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
+    return alone(.release, allocator, func);
+}
+
+/// One pass and no loops.
+pub fn optimizeFuncDev(allocator: Allocator, func: *Function) !OptStats {
+    return alone(.dev, allocator, func);
+}
+
+fn alone(comptime level: OptLevel, allocator: Allocator, func: *Function) !OptStats {
+    var scratch: ssa.jobs.Scratch = undefined;
+    scratch.init(allocator);
+    defer scratch.deinit();
+    return optimize(level, allocator, func, &scratch, &.{}, .{}, null);
+}
+
+/// Scalar code only, in the order it was written, for a target without the vectors and the layout of a CPU.
+pub fn optimizeScalar(allocator: Allocator, func: *Function, scratch: Allocator) !void {
+    _ = try optimizePass(.release, allocator, func, scratch, &.{}, false, null);
+    const simplified = try cfg.simplify(allocator, func, scratch, null);
+    const promoted = try sroa.runTracked(allocator, func, scratch, null);
+    if (simplified or promoted) _ = try optimizePass(.release, allocator, func, scratch, &.{}, false, null);
+}
+
+/// Makes `func` small. Its columns are borrowed, so only the copy that `output` gets takes their place.
+pub fn compact(output: Allocator, func: *Function, scratch: Allocator, trace: ?*Trace) !void {
+    var copy = try func.clone(scratch);
+    _ = try optimizePass(.release, scratch, &copy, scratch, &.{}, false, trace);
+    const changed = try cfg.simplify(scratch, &copy, scratch, trace);
+    if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, &.{}, false, trace);
+    func.* = try copy.clone(output);
+}
+
+pub const To = struct {
+    /// Put cold blocks last.
+    layout: bool = true,
+    /// Nothing looks at a division after this, so it may become what is cheaper.
+    last: bool = true,
+    /// Where the read-only data is that the function points at.
+    module: ?*const ssa.Module = null,
+};
+
+pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: *ssa.jobs.Scratch, callees: ssa.CalleeFacts, to: To, trace: ?*Trace) !OptStats {
+    if (level == .dev) return optimizePass(.dev, allocator, func, scratch.allocator(), callees, to.layout, trace);
+    if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
+    var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .trace = trace };
+    try passes.straighten();
+    _ = try passes.short();
+    try passes.walks();
+    try passes.narrow(6);
+    if (try passes.short()) try passes.narrow(5);
+    if (try passes.select()) try passes.narrow(5);
+    const loops = try passes.loops();
+    // Nothing makes more of these after this, and nobody has to look at the copies again.
+    if (to.last and try passes.once()) try passes.narrow(2);
+    const cheaper = to.last and try passes.divisions();
+    if (cheaper) {
+        // A way that got its own copy of a block may have read the same word before, and says more of what follows it.
+        try passes.scalar();
+        if (try passes.loads()) try passes.scalar();
+        _ = try passes.divisions();
+    }
+    passes.begin();
+    const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
+    try passes.done("licm", moved);
+    passes.begin();
+    const told = to.last and forget(func, .everything);
+    try passes.before.check(func, "forget", told);
+    if (moved or loops or cheaper or told) try passes.scalar();
+    // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
+    if (told) try passes.narrow(3);
+    return passes.stats;
+}
+
+/// A phi that gets another name of a constant gets the constant, which needs no register of its own on the way.
+pub fn unname(f: *Function, scratch: Allocator) !void {
+    const ops = f.insts.items(.op);
+    for (ops, 0..) |op, phi| if (op == .phi) {
+        for (f.phi_incomings.items[f.insts.items(.lhs)[phi]..][0..f.insts.items(.rhs)[phi]]) |*arg| {
+            var v = arg.value;
+            while (ops[v] == .copy) v = f.insts.items(.lhs)[v];
+            if (ops[v] == .const_u64) arg.value = v;
+        }
+    };
+    // Dead code went before this. A name that nobody reads would still be written to a register.
+    var read = try Bitset.init(scratch, f.insts.len);
+    defer read.deinit(scratch);
+    for (0..ops.len) |user| {
+        var inputs = f.operands(user);
+        while (inputs.next()) |input| if (input.value < ops.len) read.set(input.value);
+    }
+    for (ops, 0..) |op, i| if (op == .copy and !read.get(i)) f.insts.set(i, .{ .op = .nop, .ty = .void });
+}
+
+/// Nobody asks any more what the front end knew of a word, so the copies that say it have no readers. At the very end
+/// nobody asks either which accesses go through one borrow.
+pub fn forget(f: *Function, what: enum { words, everything }) bool {
+    const ops = f.insts.items(.op);
+    const values = f.insts.items(.lhs);
+    var any = false;
+    for (0..ops.len) |i| any = any or says(f.insts.get(i), what == .everything);
+    if (!any) return false;
+    for (0..ops.len) |user| {
+        var inputs = f.operands(user);
+        while (inputs.next()) |input| {
+            var v = input.value;
+            while (v < ops.len and says(f.insts.get(v), what == .everything)) v = values[v];
+            if (v != input.value) input.set(f, @intCast(user), v);
+        }
+    }
+    return true;
+}
+
+fn says(x: ssa.Inst, borrows: bool) bool {
+    return x.op == .copy and (ssa.Known.decode(x) != null or borrows and ssa.Borrow.decode(x) != null);
+}
+
+const Passes = struct {
+    allocator: Allocator,
+    func: *Function,
+    scratch: *ssa.jobs.Scratch,
+    callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
+    layout: bool,
+    trace: ?*Trace,
+    stats: OptStats = .{},
+    before: Before = undefined,
+
+    fn begin(p: *Passes) void {
+        p.before = .of(p.func);
+    }
+
+    /// `changed` is what the pass says of itself. The worker's memory is free again.
+    fn done(p: *Passes, name: []const u8, changed: bool) !void {
+        try p.before.check(p.func, name, changed);
+        if (p.trace) |t| try t.record(p.func, name);
+        p.scratch.reset();
+    }
+
+    fn scalar(p: *Passes) !void {
+        p.stats.merge(try optimizePass(.release, p.allocator, p.func, p.scratch.allocator(), p.callees, p.layout, p.trace));
+        p.scratch.reset();
+    }
+
+    fn blocks(p: *Passes) !bool {
+        defer p.scratch.reset();
+        p.begin();
+        const joined = runs(.joins) and try @import("joins.zig").run(p.allocator, p.func, p.scratch.allocator());
+        const changed = try cfg.simplify(p.allocator, p.func, p.scratch.allocator(), p.trace);
+        try p.before.check(p.func, "cfg", joined or changed);
+        return joined or changed;
+    }
+
+    fn slots(p: *Passes) !bool {
+        defer p.scratch.reset();
+        if (!runs(.slots)) return false;
+        p.begin();
+        const lent = runs(.lent) and try @import("lent.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
+        try p.done("lent", lent);
+        p.begin();
+        const kept = runs(.loop_fields) and try @import("loop_fields.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
+        try p.done("loop_fields", kept);
+        p.begin();
+        const changed = try sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
+        try p.done("sroa", changed);
+        // A slot of this round, or a body that was just inlined, may hold what a value of an earlier one does.
+        p.begin();
+        const joined = runs(.twins) and try @import("twins.zig").run(p.func, p.scratch.allocator());
+        try p.done("twins", joined);
+        return lent or kept or changed or joined;
+    }
+
+    fn hasSlots(p: *const Passes) bool {
+        return std.mem.findScalar(ssa.Op, p.func.insts.items(.op), .stack_alloc) != null;
+    }
+
+    /// Known kernels, then values, blocks and stack slots for the first time.
+    fn straighten(p: *Passes) !void {
+        p.begin();
+        const kernels = if (runs(.loop_kernels)) try @import("loop_egraph.zig").run(p.scratch.allocator(), p.func, p.callees) else 0;
+        try p.done("loop_egraph", kernels != 0);
+        p.stats.strength_reduced += kernels;
+        p.begin();
+        const mapped = runs(.vector_maps) and @import("autovec.zig").run(p.func);
+        try p.done("autovec", mapped);
+        if (p.func.insts.len > 32768) {
+            p.stats.merge(try optimizePass(.dev, p.allocator, p.func, p.scratch.allocator(), p.callees, false, p.trace));
+            p.scratch.reset();
+        }
+        try p.scalar();
+        _ = try p.diamonds();
+        const joined = try p.blocks();
+        // Seven shift/OR pairs plus a block and terminator need at least
+        // 16 ops. Smaller bodies can only benefit from stack forwarding.
+        const candidate = p.func.insts.len >= 16 or (p.func.param_noalias_mask != 0 and p.func.blocks.items.len > 1) or p.hasSlots();
+        const promoted = candidate and try p.slots();
+        if (!joined and !promoted) return;
+        try p.scalar();
+        // Forwarded loads and pruned phis can make a second branch constant.
+        // Remove its dead edge before computing natural loops.
+        _ = try p.blocks();
+    }
+
+    /// Loops of a few turns, from the inside out.
+    fn short(p: *Passes) !bool {
+        if (!runs(.short_loops)) return false;
+        var any = false;
+        for (0..3) |_| {
+            p.begin();
+            const changed = try @import("short_loops.zig").run(p.allocator, p.func, p.module, p.scratch.allocator());
+            try p.done("short_loops", changed);
+            if (!changed) break;
+            any = true;
+            try p.scalar();
+            _ = try p.blocks();
+            if (p.hasSlots() and try p.slots()) {
+                try p.scalar();
+                _ = try p.blocks();
+            }
+        }
+        return any;
+    }
+
+    fn once(p: *Passes) !bool {
+        p.begin();
+        const joined = runs(.one_test) and try @import("one_test.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
+        try p.done("one_test", joined);
+        if (!joined) return false;
+        try p.scalar();
+        if (try p.blocks()) try p.scalar();
+        return true;
+    }
+
+    /// Before anything is asked of a loop.
+    fn walks(p: *Passes) !void {
+        p.begin();
+        const changed = runs(.pointer_walks) and try @import("pointer_walks.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("pointer_walks", changed);
+        if (changed) try p.scalar();
+    }
+
+    /// What holds at each place decides comparisons and branches, which makes more hold.
+    fn narrow(p: *Passes, limit: usize) !void {
+        if (try p.loads()) try p.scalar();
+        if (!runs(.facts)) return;
+        var moved = false;
+        for (0..limit) |_| {
+            p.begin();
+            const changed = try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), false);
+            try p.done("flow", changed);
+            if (!changed) {
+                // Ways that no longer meet leave one load above the other, and then the same tests of both words.
+                if (!moved or !try p.loads()) return;
+                moved = false;
+                try p.scalar();
+                continue;
+            }
+            moved = true;
+            try p.scalar();
+            if (!try p.blocks()) continue;
+            if (p.hasSlots()) _ = try p.slots();
+            try p.scalar();
+            // A phi with one way in is a copy now, which would be a move of its own in front of the next phi.
+            if (try p.blocks()) try p.scalar();
+        }
+    }
+
+    fn loads(p: *Passes) !bool {
+        p.begin();
+        const known = runs(.loads) and try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
+        try p.done("loads", known);
+        p.begin();
+        const lanes = if (p.module) |m| runs(.first_lanes) and try @import("first_lane.zig").run(p.allocator, p.func, m, p.scratch.allocator()) else false;
+        try p.done("first_lane", lanes);
+        return known or lanes;
+    }
+
+    fn diamonds(p: *Passes) !bool {
+        p.begin();
+        const found = runs(.diamonds) and try @import("fast_math.zig").selectDiamonds(p.allocator, p.func);
+        try p.done("fast_math", found);
+        return found;
+    }
+
+    fn select(p: *Passes) !bool {
+        if (!try p.diamonds()) return false;
+        _ = try p.blocks();
+        try p.scalar();
+        return true;
+    }
+
+    fn loops(p: *Passes) !bool {
+        p.begin();
+        const laid = runs(.private_layout) and try @import("private_layout.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("private_layout", laid);
+        if (p.func.blocks.items.len < 4) return laid;
+        p.begin();
+        const repeated = runs(.periodic) and try @import("periodic.zig").runWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
+        try p.done("periodic", repeated);
+        if (repeated) {
+            try p.scalar();
+            _ = try p.select();
+        }
+        p.begin();
+        const unrolled = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator());
+        try p.done("autovec", unrolled);
+        p.begin();
+        const joined = runs(.joined_checks) and try @import("checked.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("checked", joined);
+        if (joined) try p.scalar();
+        p.begin();
+        const evolved = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("scev", evolved);
+        return laid or repeated or unrolled or joined or evolved;
+    }
+
+    fn divisions(p: *Passes) !bool {
+        if (!runs(.divisions)) return false;
+        p.begin();
+        const smaller = runs(.facts) and try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), true);
+        try p.done("flow", smaller);
+        p.begin();
+        const reduced = try @import("fast_math.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("fast_math", reduced != 0);
+        p.stats.strength_reduced += reduced;
+        return smaller or reduced != 0;
+    }
+};

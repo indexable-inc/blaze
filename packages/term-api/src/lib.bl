@@ -512,8 +512,8 @@ impl<'a> DropWith<Alloc<'a>> for ApiError {
 }
 
 /// Parse `"#rrggbb"` (alpha = `0xFF`) or `"#rrggbbaa"` into RGBA bytes.
-pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
-    let [b'#', r, rr, g, gg, b, bb, alpha @ ..] = s.as_bytes() else { return None };
+pub fn parse_hex_color(text: impl AsRef<[u8]>) -> Option<[u8; 4]> {
+    let [b'#', r, rr, g, gg, b, bb, alpha @ ..] = text.as_ref() else { return None };
     let (a, aa) = match alpha {
         [] => (b'f', b'f'),
         [hi, lo] => (*hi, *lo),

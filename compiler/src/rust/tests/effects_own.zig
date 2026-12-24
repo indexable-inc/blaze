@@ -42,7 +42,9 @@ fn expect(case: Case) !void {
         },
         .fault => |text| {
             try std.testing.expectError(error.EffectViolation, result);
-            try std.testing.expectEqualStrings(text, out.fault.?);
+            // The place of a limit is said behind it. It moves with the lines above.
+            const said = out.fault.?;
+            try std.testing.expectEqualStrings(text, said[0 .. std.mem.find(u8, said, " (limit at ") orelse said.len]);
         },
     }
 }
@@ -57,6 +59,20 @@ const io = effect.bit(.io);
 const alloc = effect.bit(.alloc);
 const block = effect.bit(.block);
 const given = effect.bit(.given);
+
+test "rust.ext_effects a C function without a row does what is known of its name" {
+    const c = "unsafe extern \"C\" { fn abort()->!; fn getpid()->i32; fn malloc(n:usize)->*mut u8; fn frobnicate()->i32; #[link_name=\"getpid\"] fn strlen()->i32; } ";
+    try all(&.{
+        .{ c ++ "#[blaze::limit(io, alloc, block)] " ++ entry ++ "{ unsafe(ffi) { abort() } }", .{ .row = effect.bit(.diverge) } },
+        .{ c ++ "#[blaze::limit(io)] " ++ entry ++ "{ unsafe(ffi) { malloc(1); } 0 }", .{ .row = alloc } },
+        .{ c ++ "#[blaze::limit(alloc)] " ++ entry ++ "{ unsafe(ffi) { malloc(1); } 0 }", .{ .fault = "Forbidden effect alloc in main -> malloc" } },
+        .{ c ++ "#[blaze::limit(io)] " ++ entry ++ "{ unsafe(ffi) { getpid() } }", .{ .fault = "Forbidden effect io in main -> getpid" } },
+        // The name that is linked counts, not the one in the source.
+        .{ c ++ "#[blaze::limit(io)] " ++ entry ++ "{ unsafe(ffi) { strlen() } }", .{ .fault = "Forbidden effect io in main -> strlen" } },
+        // Nobody knows this one, so it can do anything.
+        .{ c ++ "#[blaze::limit(io)] " ++ entry ++ "{ unsafe(ffi) { frobnicate() } }", .{ .fault = "Forbidden effect io in main -> frobnicate" } },
+    });
+}
 
 test "rust.ext_effects callbacks count for the caller that wrote them" {
     try all(&.{
@@ -91,6 +107,82 @@ test "rust.ext_effects a generic function is held to what its definition does by
         // Without a row the effects are inferred.
         .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "/ {panic} { f(||booms()) }", .{ .row = effect.bit(.panic) } },
         .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "/ {} { f(||booms()) }", .{ .fault = "Forbidden effect panic in main -> f -> <closure in main> -> booms -> boom" } },
+    });
+}
+
+test "rust.ext_effects a panic that constants rule out is none" {
+    // As `u64::from(u32)` does in a build with assertions.
+    const bounds = "const SMALL:u32=4294967295; const LARGE:u64=18446744073709551615; const LEAST:i8=-128; ";
+    const zero = "#[lang=\"panic_const_div_by_zero\"] fn zero()->! { loop {} } ";
+    try all(&.{
+        .{ bounds ++ "fn f()->i32 / {} { if !(SMALL as u128 <= LARGE as u128) { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
+        .{ bounds ++ "fn f()->i32 / {} { if LEAST as i128 > 0 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
+        .{ bounds ++ "fn f()->i32 / {} { if LARGE as u128 <= SMALL as u128 { 3 } else { booms() } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
+        // The cast loses bits, so the numbers before it say nothing.
+        .{ bounds ++ "fn f()->i32 / {} { if LARGE as u8 as u128 > SMALL as u128 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
+        // What is below zero is a target by its bits.
+        .{ bounds ++ "fn f()->i32 / {} { match LEAST { -128 => booms(), _ => 3 } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
+        // The last value before the look counts, and not the first.
+        .{ "fn f()->i32 / {} { let mut x=1u32; let p=&mut x; *p=9; if x > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
+        .{ "fn f(n:u32)->i32 / {} { if n > 3 { booms() } else { 3 } } " ++ entry ++ "{ f(2) }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
+        .{ zero ++ "fn f(n:u32)->u32 / {} { n / 8 } " ++ entry ++ "{ f(9) as i32 }", .{ .row = 0 } },
+        .{ zero ++ "fn f(n:u32,d:u32)->u32 { n / d } " ++ entry ++ "/ {} { f(9,3) as i32 }", .{ .fault = "Forbidden effect panic in main -> f" } },
+    });
+}
+
+test "rust.ext_effects asking for a type with values can panic only where the type may have none" {
+    const ask = "#[lang=\"panic\"] fn panic(s:&'static str)->! { loop {} } #[lang=\"panic_nounwind\"] fn nounwind(s:&'static str)->! { loop {} } #[rustc_intrinsic] const fn assert_inhabited<T>(); #[rustc_intrinsic] const fn assert_zero_valid<T>(); enum Void {} enum Maybe<T>{No(Void),Yes(T)} struct Two<T>(u8,T); ";
+    const panics = "Forbidden effect panic in f -> assert_inhabited";
+    try all(&.{
+        .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<T>(); 3 } " ++ entry ++ "/ {} { f::<u8>() }", .{ .row = 0 } },
+        .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<Maybe<Two<T>>>(); 3 } " ++ entry ++ "/ {} { f::<u8>() }", .{ .row = 0 } },
+        .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<Two<&'static Void>>(); 3 } " ++ entry ++ "/ {} { f::<u8>() }", .{ .row = 0 } },
+        .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<(T,Void)>(); 3 } " ++ entry ++ "{ f::<u8>() }", .{ .fault = panics } },
+        .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<Maybe<Two<Void>>>(); 3 } " ++ entry ++ "{ f::<u8>() }", .{ .fault = panics } },
+        // The caller that chose the type answers for it.
+        .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<T>(); 3 } " ++ entry ++ "/ {} { f::<Void>() }", .{ .fault = "Forbidden effect panic in main -> f -> nounwind" } },
+    });
+}
+
+test "rust.ext_effects a call that chooses by a constant comes only to what that leads to" {
+    const order =
+        \\enum Order{Get,Put,Both} impl Duplicable for Order {}
+        \\fn load(o:Order)->i32 { match o { Order::Get => 3, Order::Put => reads(), Order::Both => 4 } }
+        \\fn mid(n:i32,o:Order)->i32 { load(o) }
+        \\fn two(a:Order,b:Order)->i32 { match (a,b) { (Order::Put,_) => 3, (_,Order::Put) => reads(), _ => 4 } }
+        \\fn when(n:i32,b:bool)->i32 { if b { reads() } else { n } }
+        \\fn wide<T>(x:&T,o:Order)->i32 { load(o) }
+        \\trait Load { fn get(&self,o:Order)->i32; } impl<T> Load for Keep<T> { fn get(&self,o:Order)->i32 { load(o) } }
+        \\
+    ;
+    const f = "fn f(n:i32)->i32 / {} ";
+    const run = " " ++ entry ++ "{ f(1) }";
+    const open = "Forbidden effect io in f -> load -> reads -> read";
+    try all(&.{
+        .{ order ++ f ++ "{ load(Order::Get) }" ++ run, .{ .row = 0 } },
+        .{ order ++ f ++ "{ mid(n,Order::Both) }" ++ run, .{ .row = 0 } },
+        .{ order ++ f ++ "{ let o = Order::Get; mid(n,o) }" ++ run, .{ .row = 0 } },
+        .{ order ++ f ++ "{ two(Order::Put,Order::Put) }" ++ run, .{ .row = 0 } },
+        .{ order ++ f ++ "{ when(n,false) }" ++ run, .{ .row = 0 } },
+        .{ order ++ "fn f<T>(x:&T)->i32 / {} { wide(x,Order::Get) } " ++ entry ++ "{ f(&1) }", .{ .row = 0 } },
+        .{ order ++ "fn f<T>(x:&Keep<T>)->i32 / {} { x.get(Order::Get) } " ++ entry ++ "{ f(&Keep{f:1}) }", .{ .row = 0 } },
+        .{ order ++ f ++ "{ load(Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> load(Put) -> reads -> read" } },
+        .{ order ++ f ++ "{ mid(n,Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> mid(Put) -> load(Put) -> reads -> read" } },
+        .{ order ++ f ++ "{ two(Order::Get,Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> two(Get, Put) -> reads -> read" } },
+        .{ order ++ f ++ "{ when(n,true) }" ++ run, .{ .fault = "Forbidden effect io in f -> when(true) -> reads -> read" } },
+        .{ order ++ f ++ "{ load(Order::Get) ^ load(Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> load(Put) -> reads -> read" } },
+        .{ order ++ "fn f<T>(x:&T)->i32 / {} { wide(x,Order::Put) } " ++ entry ++ "{ f(&1) }", .{ .fault = "Forbidden effect io in f -> wide -> load(Put) -> reads -> read" } },
+        // Nobody knows the value, so it counts as each.
+        .{ order ++ "fn f(o:Order)->i32 / {} { load(o) } " ++ entry ++ "{ f(Order::Get) }", .{ .fault = open } },
+        .{ order ++ f ++ "{ let o = match n { 1 => Order::Get, _ => Order::Both }; load(o) }" ++ run, .{ .fault = open } },
+        .{ order ++ "static O:Order=Order::Get; " ++ f ++ "{ load(O) }" ++ run, .{ .fault = open } },
+        .{ order ++ f ++ "{ let mut o = Order::Get; if n == 1 { o = Order::Put; } load(o) }" ++ run, .{ .fault = open } },
+        .{ order ++ f ++ "{ two(match n { 1 => Order::Get, _ => Order::Put },Order::Put) }" ++ run, .{ .fault = "Forbidden effect io in f -> two(Put) -> reads -> read" } },
+        // The callee has another value by then, or something may have changed it.
+        .{ order ++ "fn late(mut o:Order)->i32 { o = Order::Put; match o { Order::Put => reads(), Order::Get => 3, Order::Both => 3 } } " ++ f ++ "{ late(Order::Get) }" ++ run, .{ .fault = "Forbidden effect io in f -> late -> reads -> read" } },
+        .{ order ++ "fn turn(o:&mut Order) { *o = Order::Put; } fn late(mut o:Order)->i32 { turn(&mut o); match o { Order::Put => reads(), Order::Get => 3, Order::Both => 3 } } " ++ f ++ "{ late(Order::Get) }" ++ run, .{ .fault = "Forbidden effect io in f -> late -> reads -> read" } },
+        // A function that calls itself with another value.
+        .{ order ++ "fn down(o:Order)->i32 { match o { Order::Get => down(Order::Both), Order::Both => down(Order::Put), Order::Put => reads() } } fn f(n:i32)->i32 / {diverge,unbounded} { down(Order::Get) }" ++ run, .{ .fault = "Forbidden effect io in f -> down(Get) -> down(Both) -> down(Put) -> reads -> read" } },
     });
 }
 
@@ -244,7 +336,7 @@ test "rust.ext_effects a call of what was handed in stays, and two of them are t
         errdefer std.debug.print("optimized {}: {s}\n", .{ optimized, out.fault orelse "" });
         try rust.compile.singleEdition(a, header ++ source, null, &out, .blaze);
         if (optimized) _ = try @import("../../ir/opt.zig").optimizeModule(a, &out.module);
-        var code = try @import("../code/native_test.zig").publish(a, &out.module);
+        var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
         defer code.deinit();
         try std.testing.expectEqual(37, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
     }
@@ -273,6 +365,28 @@ test "rust.ext_effects trust is about the function's own code, not about what it
         .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(f) } " ++ entry ++ "/ {panic} { f(||booms()) }", .{ .row = effect.bit(.panic) } },
         .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(||booms() ^ f()) } " ++ entry ++ "/ {} { f(||3) }", .{ .fault = "Forbidden effect panic in main -> f -> safe -> <closure in f> -> booms -> boom" } },
     });
+}
+
+// Trust answers a caller's row. The optimizer reads what the code of a function does and never the row.
+test "rust.ext_effects a trusted function is not folded, moved or dropped as a pure one is" {
+    const t = std.testing;
+    const calls = " #[inline(never)] fn say()->i32 { reads(); 3 } #[inline(never)] fn plain()->i32 { 3 } " ++ entry;
+    for ([_]struct { S, usize }{
+        .{ calls ++ "{ say(); say(); 3 }", 2 },
+        .{ "#[blaze::limit(io, state, panic, alloc, block, trusted = \"the process ends there\")]" ++ calls ++ "/ {diverge,unbounded} { say(); say(); 3 }", 2 },
+        .{ calls ++ "{ plain(); plain(); 3 }", 0 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.fault orelse "" });
+        try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, case[0] }), null, &out, .blaze);
+        const view = try @import("../../codegen/native.zig").optimized(a, t.allocator, &out.module, .speed);
+        var left: usize = 0;
+        for (view.functions.items[out.entry].insts.items(.op)) |op| left += @intFromBool(op == .call or op == .call_indirect);
+        try t.expectEqual(case[1], left);
+    }
 }
 
 test "rust.ext_effects shortest witness crosses from a generic definition into concrete callees" {

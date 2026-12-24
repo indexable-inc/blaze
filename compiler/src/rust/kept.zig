@@ -65,6 +65,8 @@ const Written = struct {
     data: []const record.Datum,
     calls: []const u32,
     pure: []const u32,
+    passes: @FieldType(record.Code, "passes"),
+    ways: @FieldType(record.Code, "ways"),
     effects: @FieldType(record.Code, "effects"),
     made: bool,
 };
@@ -141,8 +143,11 @@ pub const Kept = struct {
     };
 
     /// `a` can be used by many threads. `past` is what a check of the same database left, and `key` names all that
-    /// decides about an instance and is not in the program's own crates.
-    pub fn open(a: A, backing: A, db: *DB, past: ?*const reuse.Past, key: portable.Key, bytes: []align(16) const u8, team: Team) !*Kept {
+    /// decides about an instance and is not in the program's own crates, but for the passes that are left out.
+    pub fn open(a: A, backing: A, db: *DB, past: ?*const reuse.Past, given: portable.Key, bytes: []align(16) const u8, team: Team) !*Kept {
+        var key = given;
+        const left_out = std.mem.readInt(u64, key[0..8], .little) ^ @import("../ir/passes.zig").key();
+        std.mem.writeInt(u64, key[0..8], left_out, .little);
         const k = try a.create(Kept);
         k.main = fresh(a, db);
         // A check that found every verdict in its file asked nothing, not even for the index.
@@ -278,7 +283,7 @@ pub const Kept = struct {
         f.phi_incomings = .fromOwnedSlice(@constCast(b.phis));
         f.call_args = .fromOwnedSlice(@constCast(b.args));
         const out = try k.a.create(Record);
-        out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .summary = x.summary, .sites = x.sites, .data = x.data, .calls = x.calls, .pure = x.pure, .effects = x.effects, .made = x.made } } };
+        out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .summary = x.summary, .sites = x.sites, .data = x.data, .calls = x.calls, .pure = x.pure, .passes = x.passes, .ways = x.ways, .effects = x.effects, .made = x.made } } };
         return .{ .record = out, .from = .{ .held = i } };
     }
 
@@ -350,6 +355,8 @@ pub const Kept = struct {
             .data = code.data,
             .calls = code.calls,
             .pure = code.pure,
+            .passes = code.passes,
+            .ways = code.ways,
             .effects = code.effects,
             .made = code.made,
         };
@@ -373,7 +380,7 @@ pub const Kept = struct {
     // Facts deliberately ignore numbering and places. A linked program cannot:
     // new definitions may add roots and caller locations carry line and column.
     fn layoutKey(k: *const Kept, positions: bool) u128 {
-        const add = @import("../ir/ssa/digest.zig").add;
+        const add = ssa.digest.add;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
         add(&h, .{ f.names, positions });
@@ -414,7 +421,7 @@ pub const Kept = struct {
                     const fun = c.ast(p.buffer).as(.item_fn, p.node);
                     // A method can inherit constness from a const trait impl.
                     const method = row.kind == .assoc_fn and c.metadata.items[0].features.items.len != 0;
-                    if (!method and !fun.flags.is_const and !fun.flags.is_async and !fun.flags.is_gen and
+                    if (!method and !fun.flags.is_const and !fun.flags.suspends() and
                         !c.options.edition.isBlaze() and c.definesOpaque(p).len == 0 and
                         (fun.ret == .none or !c.ast(p.buffer).inferred(fun.ret))) continue;
                 }

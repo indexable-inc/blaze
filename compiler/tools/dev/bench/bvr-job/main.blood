@@ -1,0 +1,172 @@
+/// One workload of Blood's own suite bench/bvr: `NAME TURNS [FILE]` makes its data, runs it TURNS times and prints the sum
+/// of the checksums. The workloads and their data are the suite's functions, called and not copied.
+namespace bvr_job;
+
+fn times(turns: u64, row: || -> u64) -> u64 {
+    let sum: u64 = 0u64
+    for _turn: u64 in 0u64..turns { sum = sum.wrapping_add(row()) }
+    sum
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let name: str = std.sys.Env.arg(0u64) ?? ""
+            let turns: u64 = std.text.parse_u64(std.sys.Env.arg(1u64) ?? "")?
+            let sum: u64 = 0u64
+            if name == "vec_sum_i64" {
+                let words: std.Vec<u64> = bench.bvr.suite.gen_words(bench.bvr.suite.N_VEC);
+                let wv: [u64] = words.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_vec_sum(wv, bench.bvr.suite.N_VEC) })
+            } else if name == "bytes_eq" {
+                let eqa: std.bytes.Bytes = bench.bvr.suite.gen_bytes(bench.bvr.suite.N_EQ);
+                let eqb: std.bytes.Bytes = bench.bvr.suite.gen_bytes(bench.bvr.suite.N_EQ);
+                let va: [u8] = eqa.view_of();
+                let vb: [u8] = eqb.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_bytes_eq(va, vb) })
+            } else if name == "str_split_lines" {
+                let text_b: std.bytes.Bytes = bench.bvr.suite.gen_text(bench.bvr.suite.N_TEXT);
+                let text: [u8] = text_b.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_lines(text) })
+            } else if name == "u64_to_str" {
+                let words: std.Vec<u64> = bench.bvr.suite.gen_words(bench.bvr.suite.N_VEC);
+                let wv: [u64] = words.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_u64_to_str(wv) })
+            } else if name == "str_to_u64" {
+                let nums: std.Vec<str> = bench.bvr.suite.gen_decimals(bench.bvr.suite.N_NUM);
+                let nv: [str] = nums.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_str_to_u64(nv) })
+            } else if name == "hex_encode" {
+                let raw: std.bytes.Bytes = bench.bvr.suite.gen_bytes(bench.bvr.suite.N_HEX);
+                let rv: [u8] = raw.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_hex_encode(rv) })
+            } else if name == "hex_decode" {
+                let raw: std.bytes.Bytes = bench.bvr.suite.gen_bytes(bench.bvr.suite.N_HEX);
+                let hexs: str = provide { Arena } { std.enc.hex_str(raw.view_of()) };
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_hex_decode(hexs) })
+            } else if name == "json_parse" {
+                let doc_b: std.bytes.Bytes = bench.bvr.suite.gen_json(bench.bvr.suite.N_JSON);
+                let doc: [u8] = doc_b.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_json(doc) })
+            } else if name == "blake3_16mb" {
+                let hashed: std.bytes.Bytes = bench.bvr.suite.gen_bytes(bench.bvr.suite.N_HASH);
+                let hv: [u8] = hashed.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_blake3(hv) })
+            } else if name == "arena_alloc_20k" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_arena(bench.bvr.suite.N_ARENA) })
+            } else if name == "interner_100k" {
+                let keys: std.Vec<str> = bench.bvr.suite.gen_keys(bench.bvr.suite.N_INTERN);
+                let kv: [str] = keys.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_interner(kv) })
+            } else if name == "bitset_and" {
+                let nwords: u64 = (bench.bvr.suite.N_BITS + 63) / 64;
+                let ba: std.Vec<u64> = std.Vec.filled<u64>(nwords, 0);
+                let bb: std.Vec<u64> = std.Vec.filled<u64>(nwords, 0);
+                for i: u64 in 0..bench.bvr.suite.N_BITS {
+                    if bench.bvr.suite.mix(i) & 1 == 0 { ba[i / 64] = ba[i / 64] | (1u64 << (i % 64)) };
+                    if bench.bvr.suite.mix(i + 999) & 1 == 0 { bb[i / 64] = bb[i / 64] | (1u64 << (i % 64)) }
+                };
+                let bav: [u64] = ba.view_of();
+                let bbv: [u64] = bb.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_bitset_and(bav, bbv) })
+            } else if name == "map_u64_lookup" {
+                let m: std.Map<u64, u64> = std.Map.new<u64, u64>();
+                for i: u64 in 0..bench.bvr.suite.N_MAP { m.insert(i, bench.bvr.suite.mix(i)) };
+                for _turn: u64 in 0..turns { sum = sum.wrapping_add(bench.bvr.suite.row_map_u64(m, bench.bvr.suite.N_MAP)) }
+            } else if name == "map_str_insert" {
+                let skeys: std.Vec<str> = bench.bvr.suite.gen_keys(bench.bvr.suite.N_STR);
+                let skv: [str] = skeys.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_map_str(skv) })
+            } else if name == "diff_10k" {
+                let pair: bench.bvr.suite.Two = bench.bvr.suite.gen_diff(bench.bvr.suite.N_DIFF);
+                let dbefore: [u8] = pair.a.view_of();
+                let dafter: [u8] = pair.b.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_diff(dbefore, dafter) })
+            } else if name == "str_push" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_str_push(bench.bvr.suite.N_STD_STR_PUSH) })
+            } else if name == "map_count_words" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_map_count_words(bench.bvr.suite.N_STD_MAP_COUNT_WORDS) })
+            } else if name == "vec_sort_str" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_vec_sort_str(bench.bvr.suite.N_STD_VEC_SORT_STR) })
+            } else if name == "str_join" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_str_join(bench.bvr.suite.N_STD_STR_JOIN) })
+            } else if name == "vec_sort_u64" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_vec_sort_u64(bench.bvr.suite.N_STD_VEC_SORT_U64) })
+            } else if name == "bytes_push" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_bytes_push(bench.bvr.suite.N_STD_BYTES_PUSH) })
+            } else if name == "map_insert_u64" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_map_insert_u64(bench.bvr.suite.N_STD_MAP_INSERT_U64) })
+            } else if name == "vec_index_write" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_vec_index_write(bench.bvr.suite.N_STD_VEC_INDEX_WRITE) })
+            } else if name == "vec_push_pop" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_vec_push_pop(bench.bvr.suite.N_STD_VEC_PUSH_POP) })
+            } else if name == "vec_push" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_std_vec_push(bench.bvr.suite.N_STD_VEC_PUSH) })
+            } else if name == "heapsort" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_heapsort(bench.bvr.suite.N_HEAPSORT) })
+            } else if name == "nbody" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_nbody(bench.bvr.suite.N_NBODY) })
+            } else if name == "particles" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_particles(bench.bvr.suite.N_PARTICLES, bench.bvr.suite.STEPS_PARTICLES) })
+            } else if name == "hashmap" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_hashmap(bench.bvr.suite.N_HASHMAP) })
+            } else if name == "ast_enum_fold" {
+                let ast: bench.bvr.suite.AstForest = bench.bvr.suite.gen_ast_forest(bench.bvr.suite.N_AST_TREES, bench.bvr.suite.N_AST_TREE_SIZE);
+                let ast_nodes: [bench.bvr.suite.AstNode] = ast.nodes.view_of();
+                let ast_roots: [u32] = ast.roots.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_ast_enum_fold(ast_nodes, ast_roots, bench.bvr.suite.N_AST_ROUNDS) })
+            } else if name == "closure_hof_chain" {
+                let hof_xs: std.Vec<u64> = bench.bvr.suite.gen_hof_data(bench.bvr.suite.N_HOF);
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_closure_hof_chain(hof_xs) })
+            } else if name == "fails_propagate" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_fails_propagate(bench.bvr.suite.N_FAILS) })
+            } else if name == "service_dispatch" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_service_dispatch(bench.bvr.suite.N_SERVICE) })
+            } else if name == "alloc_churn_mixed" {
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_alloc_churn_mixed(bench.bvr.suite.N_CHURN) })
+            } else if name == "nested_map_vec_mut" {
+                let sym_keys: std.Vec<str> = bench.bvr.suite.gen_symbol_keys(bench.bvr.suite.N_NMAP_KEYS);
+                let sym_kv: [str] = sym_keys.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_nested_map_vec_mut(sym_kv, bench.bvr.suite.N_NMAP_OPS) })
+            } else if name == "bytes_find_any" {
+                let src_buf: std.bytes.Bytes = bench.bvr.suite.gen_blood_source(bench.bvr.suite.N_FIND_BUF);
+                let src_v: [u8] = src_buf.view_of();
+                let kw_needles: std.Vec<std.bytes.Bytes> = bench.bvr.suite.gen_keyword_needles();
+                let kw_nv: [std.bytes.Bytes] = kw_needles.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_bytes_find_any(src_v, kw_nv) })
+            } else if name == "utf8_validate_16mb" {
+                let utf8_buf: std.bytes.Bytes = bench.bvr.suite.gen_utf8_16mb(bench.bvr.suite.N_UTF8_BUF);
+                let utf8_v: [u8] = utf8_buf.view_of();
+                let utf8_bad: std.Vec<std.bytes.Bytes> = bench.bvr.suite.gen_utf8_bad_probes();
+                let utf8_bv: [std.bytes.Bytes] = utf8_bad.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_utf8_validate_16mb(utf8_v, utf8_bv) })
+            } else if name == "f64_parse_and_fmt" {
+                let f64_vals: std.Vec<f64> = bench.bvr.suite.gen_f64_values(bench.bvr.suite.N_F64);
+                let f64_vv: [f64] = f64_vals.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_f64_parse_and_fmt(f64_vv) })
+            } else if name == "wire_varint_codec" {
+                let wbatch: bench.bvr.suite.WireBatch = bench.bvr.suite.gen_wire_batch(bench.bvr.suite.N_WIRE);
+                let wrv: [bench.bvr.suite.WireRec] = wbatch.recs.view_of();
+                let wpv: [u8] = wbatch.payload.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_wire_varint_codec(wrv, wpv) })
+            } else if name == "zstd_decompress" {
+                let zcomp: std.Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(2u64) ?? "")?;
+                let zcv: [u8] = zcomp.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_zstd_decompress(zcv, bench.bvr.suite.N_ZSTD_RAW + 1024u64) })
+            } else if name == "sha256_16mb" {
+                let hashed: std.bytes.Bytes = bench.bvr.suite.gen_bytes(bench.bvr.suite.N_HASH);
+                let hv: [u8] = hashed.view_of();
+                sum = times(turns, || -> u64 { bench.bvr.suite.row_sha256_16mb(hv) })
+            } else {
+                return 2u8
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_u64(sum)
+            out.push_byte('\n')
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

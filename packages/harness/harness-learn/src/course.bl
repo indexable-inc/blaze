@@ -9,7 +9,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, Fields, FromValue, Map, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, Fields, FromValue, ShapeError, Sink, Tell};
 use blaze_json::{FromJsonError, Limits};
 use blaze_own::{AllocFailure, BTreeMap, CloneIn, String};
 use crate::OwnedVec;
@@ -403,9 +403,9 @@ impl<T: FromValue<A>, A: Allocator + Copy> FromValue<A> for OwnedVec<T, A> {
     }
 }
 
-impl<T: ToValue<B>, A: Allocator, B: Allocator + Clone> ToValue<B> for OwnedVec<T, A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        self.as_slice().to_value(alloc)
+impl<T: Tell, A: Allocator> Tell for OwnedVec<T, A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.as_slice().tell(to)
     }
 }
 
@@ -418,49 +418,42 @@ fn list_or_empty<T: FromValue<A>, A: Allocator + Copy>(
     Ok(f.take_opt(key)?.unwrap_or_else(|| OwnedVec::new_in(alloc)))
 }
 
-/// One field into a map being written.
-fn put<A: Allocator + Clone, T: ToValue<A> + ?Sized>(map: &mut Map<A>, key: &str, v: &T, alloc: A) {
-    let value = v.to_value(alloc.clone());
-    map.insert(String::from_str_in(key, alloc), value);
-}
-
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Step<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut m = Map::new_in(alloc.clone());
-        let a = alloc;
+impl<A: Allocator> Tell for Step<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
         match self {
             Step::Read { title, body, code } => {
-                put(&mut m, "kind", "read", a.clone());
-                put(&mut m, "title", title, a.clone());
-                put(&mut m, "body", body, a.clone());
-                put(&mut m, "code", code, a);
+                to.field("kind", "read")?;
+                to.field("title", title)?;
+                to.field("body", body)?;
+                to.field("code", code)?;
             }
             Step::Choice { id, prompt, code, options, answer, why } => {
-                put(&mut m, "kind", "choice", a.clone());
-                put(&mut m, "id", id, a.clone());
-                put(&mut m, "prompt", prompt, a.clone());
-                put(&mut m, "code", code, a.clone());
-                put(&mut m, "options", options, a.clone());
-                put(&mut m, "answer", answer, a.clone());
-                put(&mut m, "why", why, a);
+                to.field("kind", "choice")?;
+                to.field("id", id)?;
+                to.field("prompt", prompt)?;
+                to.field("code", code)?;
+                to.field("options", options)?;
+                to.field("answer", answer)?;
+                to.field("why", why)?;
             }
             Step::Fill { id, prompt, answer, accept, why } => {
-                put(&mut m, "kind", "fill", a.clone());
-                put(&mut m, "id", id, a.clone());
-                put(&mut m, "prompt", prompt, a.clone());
-                put(&mut m, "answer", answer, a.clone());
-                put(&mut m, "accept", accept, a.clone());
-                put(&mut m, "why", why, a);
+                to.field("kind", "fill")?;
+                to.field("id", id)?;
+                to.field("prompt", prompt)?;
+                to.field("answer", answer)?;
+                to.field("accept", accept)?;
+                to.field("why", why)?;
             }
             Step::Order { id, prompt, items, why } => {
-                put(&mut m, "kind", "order", a.clone());
-                put(&mut m, "id", id, a.clone());
-                put(&mut m, "prompt", prompt, a.clone());
-                put(&mut m, "items", items, a.clone());
-                put(&mut m, "why", why, a);
+                to.field("kind", "order")?;
+                to.field("id", id)?;
+                to.field("prompt", prompt)?;
+                to.field("items", items)?;
+                to.field("why", why)?;
             }
         }
-        Value::Map(m)
+        to.end()
     }
 }
 
@@ -497,14 +490,14 @@ impl<A: Allocator + Copy> FromValue<A> for Step<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Lesson<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut m = Map::new_in(alloc.clone());
-        put(&mut m, "id", &self.id, alloc.clone());
-        put(&mut m, "title", &self.title, alloc.clone());
-        put(&mut m, "about", &self.about, alloc.clone());
-        put(&mut m, "steps", &self.steps, alloc);
-        Value::Map(m)
+impl<A: Allocator> Tell for Lesson<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(4)?;
+        to.field("id", &self.id)?;
+        to.field("title", &self.title)?;
+        to.field("about", &self.about)?;
+        to.field("steps", &self.steps)?;
+        to.end()
     }
 }
 
@@ -522,14 +515,14 @@ impl<A: Allocator + Copy> FromValue<A> for Lesson<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Course<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut m = Map::new_in(alloc.clone());
-        put(&mut m, "id", &self.id, alloc.clone());
-        put(&mut m, "title", &self.title, alloc.clone());
-        put(&mut m, "goal", &self.goal, alloc.clone());
-        put(&mut m, "lessons", &self.lessons, alloc);
-        Value::Map(m)
+impl<A: Allocator> Tell for Course<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(4)?;
+        to.field("id", &self.id)?;
+        to.field("title", &self.title)?;
+        to.field("goal", &self.goal)?;
+        to.field("lessons", &self.lessons)?;
+        to.end()
     }
 }
 
@@ -578,9 +571,9 @@ mod tests {
     }
 
     /// `v` as JSON in the old derive's layout: keys in the order written, compact.
-    fn json<T: ToValue<TestHeap>>(v: &T) -> String<TestHeap> {
+    fn json<T: Tell>(v: &T) -> String<TestHeap> {
         let options = WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
-        expect_ok(blaze_json::to_string_of_in(v, options, H))
+        expect_ok(blaze_json::to_string_in(v, options, H))
     }
 
     #[test]

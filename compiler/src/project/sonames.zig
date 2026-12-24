@@ -66,11 +66,11 @@ fn soname(a: A, io: Io, f: Io.File) !?S {
     const offset = for (0..phnum) |k| {
         const p = 56 * k;
         const vaddr = int(u64, phdrs, p + 16);
-        if (int(u32, phdrs, p) == @backingInt(elf.PT.LOAD) and vaddr <= address and address < vaddr + int(u64, phdrs, p + 32))
-            break address - vaddr + int(u64, phdrs, p + 8);
+        if (int(u32, phdrs, p) == @backingInt(elf.PT.LOAD) and vaddr <= address and address - vaddr < int(u64, phdrs, p + 32))
+            break address - vaddr +| int(u64, phdrs, p + 8);
     } else return null;
     var text: [256]u8 = undefined;
-    const n = try f.readPositionalAll(io, &text, offset + (name orelse return null));
+    const n = try f.readPositionalAll(io, &text, offset +| (name orelse return null));
     const got = std.mem.sliceTo(text[0..n], 0);
     if (got.len == 0 or got.len == n or std.mem.findScalar(u8, got, '/') != null) return null;
     return try a.dupe(u8, got);

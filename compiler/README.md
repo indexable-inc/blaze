@@ -2,6 +2,7 @@
 
 This directory is the `blaze` compiler: Rust and Blaze source in, signed machine code out,
 with no LLVM, C toolchain or external linker. The packages that programs use are in `packages/`.
+How the optimizer gets past LLVM: [the optimizer](/compiler/design/optimizer.md).
 
 ## Build and test
 
@@ -12,6 +13,8 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Does it typecheck? | `zig build check` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
+| Test the optimizer alone, or it and the code generators | `zig build test-ir`, `zig build test-codegen` |
+| Reuse a linked `all_tests` binary | Pass `--filter=rust.ownership` to the binary. Repeat for the union of topics, or use `--one=<exact test title>` for a single case. |
 | Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
 | Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp`, or with `-Dblaze=PATH` to a built program |
@@ -27,6 +30,11 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 Tests must be independent. Bound loops by input size or charge fuel for each step. Assert outcomes,
 cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
 deadlock needs external cancellation. An interrupted run has no test verdict.
+
+### What a build checks
+
+`--opt speed` and `--opt size` keep the test that arithmetic fits, for that is what a program means. They leave out
+`debug_assert`. Without `--opt`, and in tests, both are there. `[profile.dev]` can only take checks away.
 
 ### Reuse samples across executables
 
@@ -67,13 +75,19 @@ The unchanged replay counts include refused answers. A mismatch prints the reduc
 Local runs start
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.
+Random programs test each pass of the optimizer: 400 of them, and those that once came out wrong. On main and with
+`ci:all` one Linux job runs 20,000, and on main `BLAZE_SEED` picks new ones for every run. A failure or a crash names the
+program: `BLAZE_RANDOM_PROGRAM=604 zig build test-ir -Dfilter="random programs do"` runs it alone and prints it before and
+after the pass. Put its number into `again` in `src/ir/ssa/random.zig` when it is repaired.
 Use `BLAZE_EDIT_FUEL=1000 zig build test -j3 -Dfilter='rust.mono native edits'` to compare
 linked bytes with fresh builds, run each result and check that omitting instructions from
 the key causes a mismatch.
 
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
-with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
-`src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
+with tests needs its line in a list: `zig run lists.zig -- src --write` puts it into `src/ir_tests.zig`,
+`src/codegen_tests.zig` or `src/all_tests.zig` by its folder, and `zig build structure` fails when it is in none.
+Each of the three imports the one before, so `zig build test` still runs every test. A file whose tests only measure goes
+into `src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
 
 ## One edit through changed output
 
@@ -133,7 +147,7 @@ What the main commands do (`blaze --help` lists all):
   network, and starts nothing else.
 - `blaze run github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]` asks GitHub which commit that is each
   time and fetches a commit once. Such a program only reads its package and the folder it is started in,
-  and has no network. `--grant net`, `--grant fs=ro:PATH`, `--grant fs=rw:PATH` and `--grant env=NAME` before `--` give more.
+  and has no network. `--grant net`, `--grant audio`, `--grant fs=ro:PATH`, `--grant fs=rw:PATH` and `--grant env=NAME` before `--` give more.
 - `blaze eval EXPR` (or `-` for stdin) prints a value. A cell can read the working directory; `--grant` gives it more.
   [`blaze repl`](/packages/site-web/guides/repl.md) evaluates one cell after another.
 - `blaze mono` runs every step on one file without std.
@@ -143,6 +157,11 @@ What the main commands do (`blaze --help` lists all):
 
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
+
+A test program gets an empty TMPDIR, HOME and XDG folder of each kind, and a test in a file of its own the folder of
+CARGO_TARGET_TMPDIR (`project/test_folders.zig`). They are gone when it has ended. A write elsewhere is refused, with the path,
+the test and the line for the manifest that would allow it: `test-writes` ([design](design/outside.md#what-a-test-may-write)).
+A write by C code, or by a program that the test starts, is refused with the system's error alone.
 
 A write grant is the right to change all that lies below its directory: what a file holds, its mode, owner, times and
 `user.*` attributes. The same rule holds for `blaze run`, `blaze test`, build scripts and macros. On Linux Landlock covers
@@ -156,7 +175,8 @@ executable still does not start: that is a separate right, which only the packag
 `blaze run`.
 
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.
-`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up.
+`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up. It also has the doors: other
+parts may import only `ir/ssa/mod.zig` from the SSA and only `ir/opt.zig` from the optimizer.
 
 ## Where to change things
 

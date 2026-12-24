@@ -11,6 +11,7 @@
 //! - Ordered removal and panic-safe teardown of nested capability vectors.
 
 use core::{
+    cell::Cell,
     mem::size_of,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
@@ -22,7 +23,7 @@ use std::{
 
 use blaze_sim::{Broke, Tape};
 
-use super::{cases, same};
+use super::{cases, panics_ending, same};
 use crate::{
     AllocFailure, Arena, BindCol, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased,
     Inline, LenMismatch, cap, soa,
@@ -403,13 +404,15 @@ fn cap_buckets_single_allocation_and_drop_safety() {
         let allocs_before = counting.allocations();
         let inline = Inline::<16384>::new();
         let erased = Erased::new(CountingBump::new(&inline));
-        let arena = Arena::of_frame(&erased);
-        let mut builder: BucketBuilder<'_, Item<'_>, 4> = BucketBuilder::new();
-        builder.push(&arena, 2, Item(&drops, 20));
-        builder.push(&arena, 0, Item(&drops, 10));
-        builder.push(&arena, 2, Item(&drops, 21));
-        builder.push(&arena, 3, Item(&drops, 30));
-        let built = builder.finish();
+        let built = {
+            let arena = Arena::of_frame(&erased);
+            let mut builder: BucketBuilder<'_, Item<'_>, 4> = BucketBuilder::new();
+            builder.push(&arena, 2, Item(&drops, 20));
+            builder.push(&arena, 0, Item(&drops, 10));
+            builder.push(&arena, 2, Item(&drops, 21));
+            builder.push(&arena, 3, Item(&drops, 30));
+            builder.finish()
+        };
         assert_eq!(
             counting.allocations() - allocs_before,
             1,
@@ -602,7 +605,7 @@ fn cap_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
 
     // Also verify `cap::SmallTagCol` across 1/2/4-bit widths with zero arena callbacks.
     in_counting_arena(|arena| {
-        let (mut t1, mut t2, mut t4) = with alloc = arena.alloc() {
+        let (mut t1, mut t2, mut t4) = with arena = arena.alloc() {
             (
                 cap::SmallTagCol::<1>::with_capacity(70),
                 cap::SmallTagCol::<2>::with_capacity(70),
@@ -656,18 +659,18 @@ fn cap_vec_remove_shift_and_unwind_teardown() {
         for name in ["one", "two", "three", "four"] {
             nested.push(cap::String::from_str(name));
         }
-        let mut seen = 0usize;
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let seen = Cell::new(0usize);
+        let panicked = panics_ending(nested, |nested| {
             nested.drop_with_fn(handle, |item| {
-                seen += 1;
+                seen.set(seen.get() + 1);
                 item.drop_with(handle);
-                if seen == 2 {
+                if seen.get() == 2 {
                     panic!("mid-teardown panic");
                 }
             });
-        }));
-        assert!(panicked.is_err());
-        assert_eq!(seen, 4, "unwind guard must tear down every remaining element");
+        });
+        assert!(panicked.is_ok());
+        assert_eq!(seen.get(), 4, "unwind guard must tear down every remaining element");
     }
     counting.assert_empty();
 }

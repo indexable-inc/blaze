@@ -34,6 +34,20 @@ fn word_decode_matches_scalar_at_every_byte_in_every_lane() {
 }
 
 #[test]
+fn word_encode_is_the_scalar_one_and_the_way_back_of_decode() {
+    for lane in 0..4 {
+        for byte in 0..=u8::MAX {
+            let mut bytes = [0x5e, 0xa0, 0x0f, 0xff];
+            bytes[lane] = byte;
+            let word = encode_word(bytes);
+            let [high, low] = [byte >> 4, byte & 15].map(|n| b"0123456789abcdef"[usize::from(n)]);
+            assert_eq!(word[2 * lane..2 * lane + 2], [high, low]);
+            assert_eq!(decode_word(word), Some(bytes));
+        }
+    }
+}
+
+#[test]
 fn rfc_4648_section_10_vectors() {
     let vectors: [(&str, &str); 7] = [
         ("", ""),
@@ -88,12 +102,16 @@ fn an_array_encodes_to_its_str_on_the_stack() {
 }
 
 #[test]
-fn malformed_input_allocates_nothing() {
+fn malformed_input_says_where_and_an_odd_length_allocates_nothing() {
     let alloc = blaze_own::testing::Counting::new(heap());
-    for text in [b"012345x7", b"0123456x"] {
-        assert!(decode_in(text, &alloc).is_err());
-    }
     assert_eq!(decode_in(b"001", &alloc).map(|_| ()), Err(DecodeError::OddLength { len: 3 }));
+    assert_eq!(alloc.allocations(), 0);
+    // On both sides of the blocks of 32 digits, and in what is left behind them.
+    for at in [0, 1, 31, 32, 63, 64, 69] {
+        let mut text = [b'7'; 70];
+        text[at] = b'x';
+        assert_eq!(decode_in(&text, &alloc).map(|_| ()), Err(DecodeError::NotADigit { at, byte: b'x' }));
+    }
     for byte in 0x80u8..=0xff {
         for (at, text) in [(0, [byte, b'0']), (1, [b'0', byte])] {
             let error = DecodeError::NotADigit { at, byte };
@@ -103,7 +121,6 @@ fn malformed_input_allocates_nothing() {
             assert_eq!(decode_lower_array::<1>(&text), Err(error));
         }
     }
-    assert_eq!(alloc.allocations(), 0);
 }
 
 #[test]

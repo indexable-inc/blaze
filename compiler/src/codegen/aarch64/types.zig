@@ -38,9 +38,20 @@ pub const CodegenError = error{
     TailCallLost,
     WrongAllocation,
     WrongPeephole,
+    InvalidRewrite,
     WorkerPoolUnavailable,
     InvalidFunctionReference,
     OutOfMemory,
+};
+
+/// Where a branch or a select finds what it asks.
+pub const Asked = union(enum) {
+    /// The truth value is in the place of its value.
+    value,
+    /// The comparison, or the tree of comparisons, is made here.
+    comparison: u32,
+    /// An earlier instruction left the flags.
+    flags: Cond,
 };
 
 // AArch64 condition codes
@@ -60,6 +71,32 @@ pub const Cond = enum(u4) {
 
     pub inline fn invert(self: Cond) Cond {
         return @fromBackingInt(@intCast(@backingInt(self) ^ 1));
+    }
+
+    /// The condition that says the same after the two sides of a comparison of integers have traded places.
+    pub fn swap(self: Cond) Cond {
+        return switch (self) {
+            .eq, .ne => self,
+            .cs => .ls,
+            .cc => .hi,
+            .hi => .cc,
+            .ls => .cs,
+            .ge => .le,
+            .lt => .gt,
+            .gt => .lt,
+            .le => .ge,
+            .mi, .pl => unreachable,
+        };
+    }
+
+    /// Flags under which it holds: N is 8, Z is 4, C is 2 and V is 1.
+    pub fn example(self: Cond) u4 {
+        return switch (self) {
+            .mi, .lt => 8,
+            .eq, .le => 4,
+            .cs, .hi => 2,
+            .ne, .cc, .pl, .ls, .ge, .gt => 0,
+        };
     }
 };
 
@@ -109,7 +146,7 @@ pub const CompiledModule = struct {
     /// Sorted by slot. `image` counts bytes from the first instruction.
     data_pointers: []const common.DataPointer = &.{},
 
-    /// Patch sites for `.global_addr` and `.thread_addr` (4 reserved instruction words each).
+    /// Patch sites for `.global_addr` and `.thread_addr`, each of `GlobalPatch.words` reserved words.
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,
@@ -173,6 +210,8 @@ pub const Unwind = struct {
     landings: std.ArrayListUnmanaged(Landing) = .empty,
     /// None if the function makes no call.
     frame: ?tables.Frame = null,
+    /// How many of the function's last words are constants, not instructions. Only a new compilation says so.
+    literals: u32 = 0,
 };
 
 pub const FnAddrPatch = common.FnAddrPatch;

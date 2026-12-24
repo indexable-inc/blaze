@@ -13,7 +13,7 @@ use astlog_core::{
     Analysis, Finding, NodeInfo, NodeRef, Relation, Severity, SourceFile, SuppressedFinding, Value,
     one_line,
 };
-use blaze_data::{ToValue, value};
+use blaze_data::value;
 use blaze_json::{BytesAs, KeyOrder, Style, WriteError, WriteOptions};
 use blaze_own::Alloc;
 use error_chain::args::{ArgError, Args};
@@ -23,19 +23,6 @@ const JSON: WriteOptions = WriteOptions { style: Style::Compact, keys: KeyOrder:
 
 /// A JSON value of the output, in the process heap's handle.
 type Json = blaze_data::Value<Alloc<'static>>;
-
-/// The path impl in blaze-data is Unix-only. Keep non-Unicode paths as bytes
-/// so the JSON writer reports the offending field on every platform.
-struct JsonPath<'a>(&'a Path);
-
-impl ToValue<Alloc<'static>> for JsonPath<'_> {
-    fn to_value(&self, alloc: Alloc<'static>) -> Json {
-        match self.0.to_str() {
-            Some(text) => text.to_value(alloc),
-            None => Json::Bytes(blaze_own::Vec::from_slice_in(self.0.as_os_str().as_encoded_bytes(), alloc)),
-        }
-    }
-}
 
 enum Command {
     /// Evaluate rules and print derived relations (pure inspection; `scan`
@@ -601,7 +588,7 @@ fn finding_json(finding: &Finding, alloc: Alloc<'static>) -> Json {
         "rule": finding.rule,
         "severity": finding.severity.as_str(),
         "message": finding.message,
-        "file": JsonPath(&finding.file),
+        "file": finding.file,
         "line": finding.line,
         "column": finding.column,
         "endLine": finding.end_line,
@@ -795,7 +782,7 @@ fn json_value(analysis: &Analysis, value: &Value, alloc: Alloc<'static>) -> Resu
             let (path, info, text) = node_parts(analysis, *node)?;
             let at = analysis.corpus.position(node.file, info.start);
             value!(in alloc; {
-                "path": JsonPath(path),
+                "path": path,
                 "kind": info.kind,
                 "start": info.start,
                 "end": info.end,

@@ -1,0 +1,55 @@
+/// Every column of every batch of an Arrow file: its rows, its nulls and a sum over its values.
+namespace arrow_job;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let bytes: [u8] = input.view_of()
+            let file: arrow.FileReader = arrow.FileReader.new(bytes)?
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            for at in 0u64..file.num_batches() {
+                let batch: arrow.BatchLayout = file.read_batch_layout(bytes, at)?
+                for column in 0u64..batch.num_columns() {
+                    let field: view arrow.Field = batch.schema().fields[column]
+                    let rows: u64 = batch.num_rows()
+                    let nulls: u64 = 0u64
+                    let sum: i64 = 0i64
+                    match field.data_type {
+                        .Int64 => {
+                            let values = batch.primitive_view(bytes, column)?
+                            nulls = values.null_count()
+                            sum = arrow.sum_i64_view(values)? ?? 0i64
+                        },
+                        .Int32 => {
+                            let values = batch.primitive_view(bytes, column)?
+                            nulls = values.null_count()
+                            sum = arrow.sum_i32_view(values)? ?? 0i64
+                        },
+                        .Float64 => {
+                            let values = batch.primitive_view(bytes, column)?
+                            nulls = values.null_count()
+                            sum = ((arrow.sum_f64_view(values)? ?? 0.0) * 4.0).to_i64()
+                        },
+                        .Boolean => {
+                            let values = batch.bool_view(bytes, column)?
+                            nulls = values.null_count()
+                            for row in 0u64..rows { if values.is_valid(row) && values.value(row) { sum += 1i64 } }
+                        },
+                        .Utf8 => {
+                            let values = batch.binary_view(bytes, column)?
+                            nulls = values.null_count()
+                            for row in 0u64..rows { if values.is_valid(row) { sum += values.bytes_at(row).len().to_i64() } }
+                        },
+                        _ => fail arrow.Error.UnsupportedType,
+                    }
+                    out.push_str("$at ${field.name} $rows $nulls $sum\n")
+                }
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

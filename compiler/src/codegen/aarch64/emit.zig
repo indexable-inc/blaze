@@ -167,7 +167,12 @@ inline fn memory(comptime op: Op, comptime scaled: anytype, comptime unscaled: a
         return code.append(allocator, scaled(rt, base, @intCast(offset / width)));
     if (width != 1 and offset <= 255)
         return code.append(allocator, unscaled(rt, base, @intCast(offset)));
-    try emitAddImmLarge(allocator, code, SCR2, base, offset);
+    if (offset >> 24 == 0) try emitAddImmLarge(allocator, code, SCR2, base, offset) else {
+        // Far inside an object of the heap. No frame is so large, so from the stack pointer this leads outside.
+        if (base == SCR2 or base == SP) return error.FrameTooLarge;
+        try emitImm64(allocator, code, SCR2, offset, .native);
+        try code.append(allocator, enc.addReg(SCR2, base, SCR2));
+    }
     return code.append(allocator, scaled(rt, SCR2, 0));
 }
 
@@ -300,11 +305,29 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page
     code.items[miss] = enc.b(@intCast(code.items.len - miss));
 }
 
-pub const Scalar = union(enum) { ordinary, dead, cnt, ctz, clz, cnt32, ctz32, clz32, rbit, rbit32, abs, ror32: u5 };
+pub const Scalar = union(enum) { ordinary, dead, cnt, ctz, clz, cnt32, ctz32, clz32, rbit, rbit32, rev, rev32, abs };
 
-pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, src: Loc, dst: Loc, kind: Scalar) !void {
+pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, src: Loc, dst: Loc, kind: Scalar, cssc: bool) !void {
     const rn = try emitLoadFromLoc(a, code, func, .native, src, SCR0);
     const rd = dstRegOr(dst, SCR0);
+    if (!cssc) switch (kind) {
+        // The zeros after the last one are those before the first one of the reversed word.
+        .ctz, .ctz32 => {
+            try code.appendSlice(a, if (kind == .ctz) &.{ enc.rbit(rd, rn), enc.clz(rd, rd) } else &.{ enc.rbitW(rd, rn), enc.clzW(rd, rd) });
+            return emitStoreToLoc(a, code, dst, rd);
+        },
+        // Only NEON counts ones here. No value lives in v0 between instructions.
+        .cnt, .cnt32 => {
+            try code.appendSlice(a, &.{
+                enc.precision(enc.fmovGprToD(0, rn), kind == .cnt32),
+                0x0e205800, // cnt v0.8b, v0.8b
+                0x0e31b800, // addv b0, v0.8b
+                enc.umovW_B0(rd, 0),
+            });
+            return emitStoreToLoc(a, code, dst, rd);
+        },
+        else => {},
+    };
     try code.append(a, switch (kind) {
         .cnt => enc.cnt(rd, rn),
         .ctz => enc.ctz(rd, rn),
@@ -314,8 +337,9 @@ pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const
         .clz32 => enc.clzW(rd, rn),
         .rbit => enc.rbit(rd, rn),
         .rbit32 => enc.rbitW(rd, rn),
+        .rev => enc.rev(rd, rn),
+        .rev32 => enc.revW(rd, rn),
         .abs => enc.abs(rd, rn),
-        .ror32 => |k| enc.rorW(rd, rn, k),
         .ordinary, .dead => unreachable,
     });
     try emitStoreToLoc(a, code, dst, rd);

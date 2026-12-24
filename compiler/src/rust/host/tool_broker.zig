@@ -303,12 +303,7 @@ pub const Broker = struct {
                 const lib = found.library orelse continue;
                 try have.append(a, lib);
                 b.headers = true;
-                var flags = std.mem.tokenizeAny(u8, lib.cflags, " \t");
-                // A grant is canonical and there.
-                while (flags.next()) |flag| if (std.mem.startsWith(u8, flag, "-I")) {
-                    const dir = flag[2..];
-                    if (std.mem.eql(u8, dir, Dir.cwd().realPathFileAlloc(b.io, dir, a) catch continue)) try b.includes.append(keep, dir);
-                };
+                try b.includes.appendSlice(keep, try libraries.headers(keep, b.io, lib));
             }
         };
         const text = switch (try libraries.answer(a, have.items, args)) {

@@ -46,7 +46,7 @@ pub const Entry = struct {
         const as = try abi.carrier(c.ts, c.records, result, e.c_abi);
         if (as != result) return e.pass(c, as, try values.load(c, as, c.homes.?[0].base));
         const spread = e.c_abi and try abi.spread(c.ts, c.records, result);
-        if (spread or e.c_abi and e.registers.len != 0 and try values.inMemory(c.ts, c.records, result)) {
+        if (spread or e.registers.len != 0 and try values.inMemory(c.ts, c.records, result)) {
             const size = (try values.layoutOf(c.ts, c.records, result)).size;
             const base = if (spread) try spill(c, result, try values.read(c, .{ .copy = .of(.ret) })) else c.homes.?[0].base;
             if (e.indirect) |ptr| {
@@ -189,47 +189,12 @@ fn hold(c: *Context, dest: places.Slot, as: ty.Ty, parts: [2]V, n: u2) !void {
     try values.store(c, as, try dest.address(c), 0, if (n == 2) .{ .pair = .{ .lo = parts[0], .hi = parts[1] } } else .{ .word = try floats.bits(c.b, parts[0], kind) });
 }
 
-fn readsResult(op: g.Operand) bool {
-    return switch (op) {
-        .copy, .move => |p| p.local == .ret,
-        .constant => false,
-    };
-}
-
-/// A Rust constructor can fill its caller's slot once all inputs are in
-/// registers. A memory field could still point into the output at that point.
-fn constructor(c: *Context) !bool {
-    const body = c.body;
-    if (body.blocks.len != 1 or body.blocks[0].terminator != .return_) return false;
-    const stmts = try lower.range(g.Statement, body.statements, body.blocks[0].statements);
-    var found = false;
-    for (stmts) |stmt| {
-        if (stmt == .storage_live or stmt == .storage_dead) continue;
-        if (found or stmt != .assign) return false;
-        const x = stmt.assign;
-        if (x.place.path.len != 0) return false;
-        if (x.place.local != .ret) {
-            if (x.value != .use or readsResult(x.value.use)) return false;
-            continue;
-        }
-        if (x.value != .aggregate) return false;
-        const ag = x.value.aggregate;
-        if (ag.kind != .adt and ag.kind != .tuple) return false;
-        const rec = try records_api.lookup(c.records, body.locals[0].ty);
-        if (rec.enumeration != null or rec.overlay) return false;
-        for (try lower.range(g.Operand, body.operands, ag.fields)) |op| {
-            if (readsResult(op) or try values.inMemory(c.ts, c.records, try c.operandType(op))) return false;
-        }
-        found = true;
-    }
-    return found;
-}
-
 fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
     const ref = c.ts.get(t).ref;
-    const elem = switch (c.ts.get(ref.ty)) {
+    const elem: ty.Ty = switch (c.ts.get(ref.ty)) {
         .array => |array| array.elem,
         .slice => |slice| slice.elem,
+        .prim => |p| if (p == .str) .prim(.u8) else ref.ty,
         else => ref.ty,
     };
     var proof = ssa.Borrow{ .input = input, .alignment = 1 };
@@ -239,8 +204,13 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
         if (record.refused != null) return proof;
         break :blk record.info;
     };
-    proof.alignment = @intCast(@min(info.alignment, 128));
+    proof.alignment = @intCast(@min(info.alignment, 64));
     proof.frozen = ref.mutability == .not and (frozen or c.ts.tag(elem) == .prim);
+    // Nothing says so of a length on the stack.
+    if (elem != ref.ty and c.ts.tag(ref.ty) != .array and info.size != 0 and info.size <= 255) {
+        proof.counted = true;
+        proof.bytes = @intCast(info.size);
+    }
     // A slice may be empty. Only a statically covered prefix is stable.
     if (elem == ref.ty and info.metadata == .none) proof.bytes = @intCast(@min(info.size, 255));
     if (c.ts.tag(ref.ty) == .array) {
@@ -250,8 +220,42 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
     return proof;
 }
 
+/// Rust validity requires a non-null, aligned data word. A raw pointer or slice length never receives this certificate.
+/// `t` is the reference that argument `i` is, or that is all of it.
+fn promise(c: *Context, v: V, t: ty.Ty, i: usize, input: u5, opts: Options) void {
+    const frozen = i <= ssa.MAX_PARAMS and opts.frozen_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
+    var proof = reference(c, t, input, frozen);
+    // The function carries this in its mask, which `Function.borrow` reads.
+    proof.exclusive = opts.alone(i);
+    c.b.insts.items(.rhs)[v] = @bitCast(proof);
+}
+
+/// The caller gives a new place for a result in memory, so it is made there, and an argument in memory comes in a place
+/// that is the callee's own from now on. See `handover.zig`. C promises neither.
+fn takePlaces(c: *Context, plan: *const Plan, args: []const V) !void {
+    const first: u32 = @intFromBool(plan.output.isPair());
+    if (plan.indirect) {
+        try places.given(c, 0, args[0]);
+        alone(c, args[0], first, try values.layoutOf(c.ts, c.records, c.body.locals[0].ty), true);
+    }
+    var index: u32 = @intFromBool(plan.hidden());
+    for (c.body.locals[1..][0..plan.fixed], 1..) |local, i| {
+        const as = try abi.carrier(c.ts, c.records, local.ty, false);
+        defer index += words(c.ts, as, false, c.records) catch unreachable;
+        if (as != local.ty or !try values.inMemory(c.ts, c.records, as)) continue;
+        const at = try wordAt(c.b, plan, args, index);
+        if (plan.offset(index) == null) alone(c, at, index - first, try values.layoutOf(c.ts, c.records, as), false);
+        try places.given(c, i, at);
+    }
+}
+
+/// Nobody but this function uses the bytes behind an input while it runs.
+fn alone(c: *Context, v: V, input: u32, info: @import("../layout/mod.zig").Extent, made: bool) void {
+    if (input >= ssa.MAX_PARAMS) return;
+    c.b.insts.items(.rhs)[v] = @bitCast(ssa.Borrow{ .input = @intCast(input), .exclusive = true, .made = made, .alignment = @intCast(@min(info.alignment, 64)), .bytes = @intCast(@min(info.size, 255)) });
+}
+
 pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
-    const direct = plan.indirect and plan.c == null and try constructor(c);
     var args: [limit]V = undefined;
     const first: u32 = @intFromBool(plan.output.isPair());
     if (first == 1) args[0] = try c.b.stackAlloc(plan.slot(), 16);
@@ -260,8 +264,8 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
         if (plan.hidden() or plan.count == 0 or plan.fixed == 0) return error.InvalidBody;
         try places.bindSlots(c, args[0], opts.slots);
     }
-    try places.reserve(c, c.b.allocator, opts.drops, direct);
-    if (direct) c.homes.?[0].base = args[0];
+    if (plan.c == null) try takePlaces(c, plan, &args);
+    try places.reserve(c, c.b.allocator, opts.drops);
     const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes(), plan.convention) else ssa.NONE;
     var cursor = if (plan.c) |p| p.start else null;
     var index: u32 = @intFromBool(plan.hidden());
@@ -279,9 +283,13 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
                     .stack => |s| try s.load(c.b, area),
                     .pointer => return error.InvalidCarrier,
                 };
-            } else for (parts[0..n]) |*part| {
-                part.* = try wordAt(c.b, plan, &args, index);
-                index += 1;
+            } else {
+                // A union or an enum around a reference comes as the same word and may hold none.
+                if (plan.offset(index) == null and opts.alone(i)) promise(c, args[index], as, i, @intCast(index - first), opts);
+                for (parts[0..n]) |*part| {
+                    part.* = try wordAt(c.b, plan, &args, index);
+                    index += 1;
+                }
             }
             try hold(c, dest, as, parts, n);
             continue;
@@ -293,18 +301,17 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
             continue;
         }
         const n = try words(c.ts, local.ty, false, c.records);
+        // See `takePlaces`.
+        if (try values.inMemory(c.ts, c.records, local.ty)) {
+            index += n;
+            continue;
+        }
         for (0..n) |j| {
             defer index += 1;
             var v = try wordAt(c.b, plan, &args, index);
-            if (j == 0 and plan.offset(index) == null and c.ts.tag(local.ty) == .ref) {
-                // Rust validity requires a non-null, aligned data word. A raw
-                // pointer or slice length never receives this certificate.
-                const frozen = i <= ssa.MAX_PARAMS and opts.frozen_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
-                c.b.insts.items(.rhs)[v] = @bitCast(reference(c, local.ty, @intCast(index - first), frozen));
-            }
-            if (try values.inMemory(c.ts, c.records, local.ty)) {
-                try values.put(c, dest, .{ .memory = v });
-                continue;
+            if (j == 0 and plan.offset(index) == null) {
+                const t = if (opts.alone(i)) try abi.unwrapped(c.ts, c.records, local.ty) else local.ty;
+                if (c.ts.tag(t) == .ref) promise(c, v, t, i, @intCast(index - first), opts);
             }
             if (!records_api.nominal(c.ts, local.ty) or n != 1) {
                 if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
@@ -487,11 +494,19 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     var out: Out = .{ .plan = &plan };
     if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes(), plan.convention);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
-    const landing = if (is_c and dest.t != ty.Ty.never and try abi.spread(c.ts, c.records, dest.t)) try values.reserve(c, try values.layoutOf(c.ts, c.records, dest.t)) else null;
-    if (plan.indirect) try out.push(b, try floats.bits(b, landing orelse try dest.address(c), plan.params[0]));
+    const spread = is_c and dest.t != ty.Ty.never and try abi.spread(c.ts, c.records, dest.t);
+    const landing = if (spread or plan.indirect and !c.makesInPlace()) try values.reserve(c, try values.layoutOf(c.ts, c.records, dest.t)) else null;
+    // Before the call, which can change what leads to the destination.
+    const in_words = !spread and plan.registers.len != 0 and try values.inMemory(c.ts, c.records, dest.t);
+    const place = if (in_words or plan.indirect and !spread) try dest.address(c) else ssa.NONE;
+    if (plan.indirect) try out.push(b, try floats.bits(b, landing orelse place, plan.params[0]));
     const pair_slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(plan.slot(), 16) else ssa.NONE;
     if (pair_slot != ssa.NONE) try out.push(b, try floats.bits(b, pair_slot, plan.params[0]));
     var cursor = if (plan.c) |p| p.start else null;
+    const bounds = for (opts.returns) |r| {
+        if (r.callee == t and method == null and !is_c) break r.bounds;
+    } else &.{};
+    var held: [8]values.Value = @splat(.none);
     for (operands, 0..) |op, i| {
         if (i == fixed) cursor.?.variadic();
         const whole = if (i < fixed) types[i].term() else try c.operandType(op);
@@ -500,7 +515,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.push(b, (try virtual.receiver(c, method.?, op)).lo);
         } else if (is_c) {
             try out.cArgument(c, &cursor.?, item, try carried(c, op, whole, item));
-        } else switch (try carried(c, op, whole, item)) {
+        } else switch (value: {
+            var value = try carried(c, op, whole, item);
+            if (value == .memory and !c.givesAway(call.args.start + i)) value = .{ .memory = try spill(c, item, value) };
+            if (i < held.len) held[i] = value;
+            break :value value;
+        }) {
             .none => {},
             .word => |v| try out.push(b, v),
             .memory => |v| try out.push(b, try floats.bits(b, v, .u64)),
@@ -519,11 +539,11 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (as != dest.t) {
         const parts: [2]V = if (pair_slot != ssa.NONE) .{ try b.load64(pair_slot, 0), try b.load64(pair_slot, 8) } else .{ v, ssa.NONE };
         try hold(c, dest, as, parts, plan.result);
-    } else if (landing != null or is_c and plan.registers.len != 0 and try values.inMemory(c.ts, c.records, dest.t)) {
+    } else if (landing != null or in_words) {
         const size = (try values.layoutOf(c.ts, c.records, dest.t)).size;
-        const base = landing orelse try dest.address(c);
+        const base = landing orelse place;
         for (0..plan.registers.len) |i| try aggregate.store(b, plan.registers, @intCast(i), size, base, if (pair_slot != ssa.NONE) try b.load64(pair_slot, @intCast(8 * i)) else v);
-        if (landing) |from| try values.put(c, dest, try values.load(c, dest.t, from));
+        if (landing) |from| if (place != ssa.NONE) try values.store(c, dest.t, place, 0, .{ .memory = from }) else try values.put(c, dest, try values.load(c, dest.t, from));
     } else if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });
@@ -534,6 +554,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64)) else v;
         try dest.put(c, bits);
+        if (target != null) for (bounds) |bound| try know(c, dest.t, bits, bound, types[0..fixed], &held);
     }
     if (target) |to| try b.jump(to) else try b.trap();
 }
@@ -597,6 +618,30 @@ pub fn tail(c: *Context, call: @FieldType(g.Terminator, "tail_call"), own: *cons
     }
     const v = try b.invoke(callee, theirs, out.args[0..plan.count]);
     try b.tailRet(if (theirs.result == .void) null else v);
+}
+
+/// Tells the optimizer one thing that the callee's body proves of its result.
+fn know(c: *Context, t: ty.Ty, result: V, bound: @import("../body/contracts.zig").Bound, types: []const ty.Arg, held: []const values.Value) !void {
+    const int = Integer.of(c.ts, t) catch return;
+    // Registers hold a signed number zero extended.
+    if (int.signed or int.bits > 64) return;
+    const b = c.b;
+    const other = if (bound.input) |i| other: {
+        if (i >= held.len or i >= types.len) return;
+        if (bound.length) break :other if (held[i] == .pair) held[i].pair.hi else return;
+        break :other if (types[i].term() == t and held[i] == .word) held[i].word else return;
+    } else try b.constU64(std.math.cast(u64, bound.number) orelse return);
+    const holds = switch (bound.op) {
+        .eq => try b.cmp(.cmp_eq, result, other),
+        .lt => try b.cmp(.cmp_ult, result, other),
+        .le => try b.cmp(.cmp_ule, result, other),
+        .gt => try b.cmp(.cmp_ult, other, result),
+        .ge => try b.cmp(.cmp_ule, other, result),
+        else => return,
+    };
+    const next = try b.createBlock();
+    try b.branch(holds, next, try c.never());
+    b.switchToBlock(next);
 }
 
 /// Whether a call passes the address of the value, not its bits.

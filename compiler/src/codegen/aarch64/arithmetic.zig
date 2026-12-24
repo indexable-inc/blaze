@@ -40,6 +40,8 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
             .lsr => if (shift == 0) enc.movReg(rd, ra) else enc.lsrImm(rd, ra, shift),
             .shl => if (shift == 0) enc.movReg(rd, ra) else enc.lslImm(rd, ra, shift),
             .asr => if (shift == 0) enc.movReg(rd, ra) else enc.asrImm(rd, ra, shift),
+            .ror => if (shift == 0) enc.movReg(rd, ra) else enc.extrReg(rd, ra, ra, shift),
+            .ror32 => enc.rorW(rd, ra, @truncate(imm)),
             .bit_or => if (mask) |m| enc.orrImm(rd, ra, m) else null,
             .bit_xor => if (imm == std.math.maxInt(u64)) enc.mvnReg(rd, ra) else if (mask) |m| enc.eorImm(rd, ra, m) else null,
             .bit_and => if (mask) |m| enc.andImm(rd, ra, m) else null,
@@ -93,6 +95,8 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
         .shl => try code.append(allocator, enc.lslvReg(rd, ra, rb)),
         .lsr => try code.append(allocator, enc.lsrvReg(rd, ra, rb)),
         .asr => try code.append(allocator, enc.asrvReg(rd, ra, rb)),
+        .ror => try code.append(allocator, enc.rorvReg(rd, ra, rb)),
+        .ror32 => try code.append(allocator, enc.rorvW(rd, ra, rb)),
         else => unreachable,
     }
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
@@ -107,36 +111,59 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
         else => false,
     };
-    if (floating and mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-    const cond: Cond = switch (op) {
-        .cmp_eq, .fcmp_eq => .eq,
-        .cmp_ne, .fcmp_ne => .ne,
+    if (!floating) return if (joined.isJoin(op)) joined.flags(allocator, code, func, locs, i, false, null) else integerFlags(allocator, code, func, mode, locs, i, false, null);
+    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
+    const single = func.insts.items(.ty)[lhss[i]] == .f32;
+    const left = try floatOperand(allocator, code, func, mode, locs[lhss[i]], single, SCR0, 0);
+    const right = try floatOperand(allocator, code, func, mode, locs[rhss[i]], single, SCR1, 1);
+    try code.append(allocator, enc.precision(enc.fcmpD(left, right), single));
+    return switch (op) {
+        .fcmp_eq => .eq,
+        .fcmp_ne => .ne,
+        .fcmp_lt => .mi,
+        .fcmp_le => .ls,
+        else => unreachable,
+    };
+}
+
+/// The largest constant in the field of a compare, and of a conditional compare.
+pub const compare_limit = 4095;
+pub const conditional_limit = 31;
+
+/// Compares the two sides of `i` and returns the condition under which it holds, or with `not` does not hold. With
+/// `held` it compares only where that holds, and the condition is false everywhere else.
+pub fn integerFlags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, not: bool, held: ?Cond) CodegenError!Cond {
+    const says: Cond = switch (func.insts.items(.op)[i]) {
+        .cmp_eq => .eq,
+        .cmp_ne => .ne,
         .cmp_lt => .lt,
         .cmp_le => .le,
         .cmp_ult => .cc,
-        .cmp_ule, .fcmp_le => .ls,
-        .fcmp_lt => .mi,
+        .cmp_ule => .ls,
         else => unreachable,
     };
-    const rhs = locs[rhss[i]];
-    if (floating) {
-        const single = func.insts.items(.ty)[lhss[i]] == .f32;
-        const left = try floatOperand(allocator, code, func, mode, locs[lhss[i]], single, SCR0, 0);
-        const right = try floatOperand(allocator, code, func, mode, rhs, single, SCR1, 1);
-        try code.append(allocator, enc.precision(enc.fcmpD(left, right), single));
-        return cond;
+    const limit: u64 = if (held == null) compare_limit else conditional_limit;
+    var cond = if (not) says.invert() else says;
+    var lhs = locs[func.insts.items(.lhs)[i]];
+    var rhs = locs[func.insts.items(.rhs)[i]];
+    if (lhs.tag == .remat and rhs.tag != .remat and func.constValueAt(lhs.val) <= limit) {
+        std.mem.swap(Loc, &lhs, &rhs);
+        cond = cond.swap();
     }
-    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
-    if (rhs.tag == .remat and func.constValueAt(rhs.val) <= 4095) {
-        try code.append(allocator, enc.cmpImm(ra, @intCast(func.constValueAt(rhs.val))));
+    // Neither loads nor constants change the flags.
+    const ra = try emitLoadFromLoc(allocator, code, func, mode, lhs, SCR0);
+    if (rhs.tag == .remat and func.constValueAt(rhs.val) <= limit) {
+        const k: u12 = @intCast(func.constValueAt(rhs.val));
+        try code.append(allocator, if (held) |c| enc.ccmpImm(ra, @intCast(k), c, cond.invert().example()) else enc.cmpImm(ra, k));
     } else {
         const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
-        try code.append(allocator, enc.cmpReg(ra, rb));
+        try code.append(allocator, if (held) |c| enc.ccmpReg(ra, rb, c, cond.invert().example()) else enc.cmpReg(ra, rb));
     }
     return cond;
 }
 
-pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!void {
+/// The truth value of `i` in its place. Natively the flags say it too, under the condition that comes back.
+pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!Cond {
     const dst = locs[i];
     const rd = dstRegOr(dst, SCR0);
     const cond = try flags(allocator, code, func, mode, locs, i);
@@ -149,9 +176,11 @@ pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
         try code.append(allocator, enc.cset(rd, cond));
     }
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+    return cond;
 }
 
 const mir = @import("../mfunc.zig");
+const joined = @import("joined.zig");
 
 pub fn floatHome(loc: Loc) ?u5 {
     const fp = @import("../regalloc_check.zig").FP;
@@ -282,7 +311,33 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     }
 }
 
-pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, cpu: types.CpuFeatures, locs: []const Loc, i: u32, fused: ?u32, byte_only: bool) CodegenError!void {
+/// What a conditional select can compute of its second register on the way.
+pub const Changed = struct {
+    of: u32,
+    how: enum { more, negated, inverse },
+
+    pub fn init(f: *const Function, v: u32) ?Changed {
+        const x = f.insts.get(v);
+        const l = constant(f, x.op, x.lhs);
+        const r = constant(f, x.op, x.rhs);
+        const ones = std.math.maxInt(u64);
+        return switch (x.op) {
+            .add => if (r == 1) .{ .of = x.lhs, .how = .more } else if (l == 1) .{ .of = x.rhs, .how = .more } else null,
+            .sub => if (l == 0) .{ .of = x.rhs, .how = .negated } else if (l == ones) .{ .of = x.rhs, .how = .inverse } else if (r == ones) .{ .of = x.lhs, .how = .more } else null,
+            .bit_xor => if (r == ones) .{ .of = x.lhs, .how = .inverse } else if (l == ones) .{ .of = x.rhs, .how = .inverse } else null,
+            else => null,
+        };
+    }
+
+    fn constant(f: *const Function, op: ssa.Op, v: u32) ?u64 {
+        if (op != .add and op != .sub and op != .bit_xor) return null;
+        return if (f.insts.items(.op)[v] == .const_u64) f.constValueAt(v) else null;
+    }
+};
+
+/// `folded`: the one of the two values that is computed here, by the select itself. `extrema`: the least and the greatest are one instruction. Returns the condition under which the flags say afterwards
+/// what this asked. Null: they do not.
+pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, extrema: bool, locs: []const Loc, i: u32, asked: types.Asked, folded: ?u32, byte_only: bool) CodegenError!?Cond {
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
@@ -290,10 +345,34 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     const rd = dstRegOr(dst, SCR0);
     const t = locs[rhss[i]];
     const f = locs[auxs[i]];
-    const fused_cond: ?Cond = if (fused) |cmp| blk: {
-        if (cpu.cssc and try extremum(allocator, code, func, locs, i, cmp)) return;
+    if (extrema and asked == .comparison and try extremum(allocator, code, func, locs, i, asked.comparison)) return null;
+    const held: ?Cond = switch (asked) {
+        .value => null,
+        .comparison => |cmp| try flags(allocator, code, func, mode, locs, cmp),
+        .flags => |cond| cond,
+    };
+    if (folded) |v| {
+        const x = Changed.init(func, v).?;
+        const first = rhss[i] == v;
+        const plain = try emit.emitLoadFromLocZero(allocator, code, func, mode, if (first) f else t, SCR0);
+        const changed = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[x.of], SCR1);
+        const cond = held orelse asks: {
+            const rc = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
+            try code.append(allocator, enc.cmpImm(rc, 0));
+            break :asks .ne;
+        };
+        // The register that changes is taken where the condition does not hold.
+        const cc = if (first) cond.invert() else cond;
+        try code.append(allocator, switch (x.how) {
+            .more => enc.csinc(rd, plain, changed, cc),
+            .negated => enc.csneg(rd, plain, changed, cc),
+            .inverse => enc.csinv(rd, plain, changed, cc),
+        });
+        if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+        return cond;
+    }
+    if (held) |cond| {
         std.debug.assert(mode == .native);
-        const cond = try flags(allocator, code, func, mode, locs, cmp);
         if (t.tag == .remat and f.tag == .remat) {
             const tv = func.constValueAt(t.val);
             const fv = func.constValueAt(f.val);
@@ -303,16 +382,23 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
                 const cc = if (tv == 0) cond.invert() else cond;
                 try code.append(allocator, if (mask) enc.csetm(rd, cc) else enc.cset(rd, cc));
                 if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
-                return;
+                return cond;
             }
         }
-        break :blk cond;
-    } else null;
+        // The inverse of zero needs no register.
+        for ([_]Loc{ t, f }, [_]Loc{ f, t }, [_]Cond{ cond.invert(), cond }) |ones, other, cc| {
+            if (ones.tag != .remat or func.constValueAt(ones.val) != std.math.maxInt(u64)) continue;
+            const r = try emit.emitLoadFromLocZero(allocator, code, func, mode, other, SCR0);
+            try code.append(allocator, enc.csinv(rd, r, types.XZR, cc));
+            if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+            return cond;
+        }
+    }
     // Reloads preserve NZCV but can use SCR2 for addresses, so load
     // the unfused condition into SCR2 only after both arms are ready.
     const rt = try emit.emitLoadFromLocZero(allocator, code, func, mode, t, SCR0);
     const rf = try emit.emitLoadFromLocZero(allocator, code, func, mode, f, SCR1);
-    if (fused_cond) |cond| {
+    if (held) |cond| {
         try code.append(allocator, enc.csel(rd, rt, rf, cond));
     } else {
         const rc = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
@@ -327,22 +413,23 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
         }
     }
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+    return held orelse if (mode == .native) .ne else null;
 }
 
 pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, inst: mir.Inst, i: u32) CodegenError!void {
     std.debug.assert(mode == .native);
     const k = inst.shift.amount;
-    const right = inst.shift.right;
+    const how = inst.shift.how;
     const rd = dstRegOr(locs[i], SCR0);
     const rm = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.rhs.id()], SCR0);
     const word = if (inst.op == .ubfx) enc.ubfx(rd, rm, .{ .first = k, .last = inst.field_end }) else alu: {
         const rn = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.lhs.id()], SCR1);
         break :alu switch (inst.op) {
-            .add => enc.addRegShift(rd, rn, rm, right, k),
-            .sub => enc.subRegShift(rd, rn, rm, right, k),
-            .and_ => enc.andRegShift(rd, rn, rm, right, k),
-            .orr => enc.orrRegShift(rd, rn, rm, right, k),
-            .eor => enc.eorRegShift(rd, rn, rm, right, k),
+            .add => enc.addRegShift(rd, rn, rm, how, k),
+            .sub => enc.subRegShift(rd, rn, rm, how, k),
+            .and_ => enc.andRegShift(rd, rn, rm, how, k),
+            .orr => enc.orrRegShift(rd, rn, rm, how, k),
+            .eor => enc.eorRegShift(rd, rn, rm, how, k),
             else => unreachable,
         };
     };
@@ -350,47 +437,15 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     if (locs[i].tag != .reg) try emitStoreToLoc(allocator, code, locs[i], rd);
 }
 
-const Pattern = @import("../../ir/opt/bit_count.zig");
+const Pattern = @import("../../ir/opt.zig").BitCount;
 
-// After the highest one is smeared through the word, the complement
-// has exactly the leading zeros set. Every stage must use its own input twice.
-fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
-    const ones = std.math.maxInt(Word);
-    var v = p.with(inverse, .bit_xor, ones) orelse return null;
-    var shift: u64 = @bitSizeOf(Word) / 2;
-    while (shift != 0) : (shift >>= 1) {
-        if (p.ops[v] != .bit_or) return null;
-        const a = p.l[v];
-        const b = p.r[v];
-        const x: u32, const base: u32 = if (p.with(b, .lsr, shift)) |s|
-            .{ a, s }
-        else if (p.with(a, .lsr, shift)) |s|
-            .{ b, s }
-        else
-            return null;
-        if (base != x) {
-            // `(base | c) >> shift == base >> shift` when `c >> shift == 0`.
-            if (p.ops[x] != .bit_or) return null;
-            const other = if (p.l[x] == base) p.r[x] else if (p.r[x] == base) p.l[x] else return null;
-            if (p.ops[other] != .const_u64 or (p.f.constValueAt(other) >> @intCast(shift)) != 0) return null;
-        }
-        v = x;
-    }
-    // Without the input mask, upper bits can enter the low word during smearing.
-    return if (Word == u32) p.with(v, .bit_and, ones) else v;
-}
-fn count(p: Pattern, i: u32, comptime Word: type) ?Unary {
-    const ones = std.math.maxInt(Word);
-    const x = p.source(i, Word) orelse return null;
-    if (leading(p, Word, x)) |source| return .{ .kind = if (Word == u32) .clz32 else .clz, .src = source };
-    if (p.ops[x] == .bit_and) {
-        for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
-            const v = p.with(inv, .bit_xor, ones) orelse continue;
-            const dec = p.narrow(Word, diff) orelse continue;
-            if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) return .{ .kind = if (Word == u32) .ctz32 else .ctz, .src = p.with(v, .bit_and, ones) orelse v };
-        }
-    }
-    return .{ .kind = if (Word == u32) .cnt32 else .cnt, .src = p.with(x, .bit_and, ones) orelse x };
+fn count(p: Pattern, i: u32) ?Unary {
+    const c = p.count(i) orelse return null;
+    return .{ .src = c.src, .kind = switch (c.kind) {
+        .ones => if (c.wide) .cnt else .cnt32,
+        .leading => if (c.wide) .clz else .clz32,
+        .trailing => if (c.wide) .ctz else .ctz32,
+    } };
 }
 fn absolute(p: Pattern, i: u32) ?Unary {
     const cmp = p.l[i];
@@ -403,57 +458,11 @@ fn absolute(p: Pattern, i: u32) ?Unary {
 
 const Unary = struct { kind: emit.Scalar, src: u32 };
 
-fn u32Bounded(p: Pattern, v: u32, depth: u8) bool {
-    if (p.narrow(u32, v) != null) return true;
-    if (depth == 0) return false;
-    return switch (p.ops[v]) {
-        .load8, .load16, .load32 => true,
-        .const_u64 => p.f.constValueAt(v) <= 0xffff_ffff,
-        .bit_and => (p.ops[p.r[v]] == .const_u64 and p.f.constValueAt(p.r[v]) <= 0xffff_ffff) or
-            (p.ops[p.l[v]] == .const_u64 and p.f.constValueAt(p.l[v]) <= 0xffff_ffff) or
-            u32Bounded(p, p.l[v], depth - 1) or u32Bounded(p, p.r[v], depth - 1),
-        .lsr => p.ops[p.r[v]] == .const_u64 and (p.f.constValueAt(p.r[v]) >= 32 or u32Bounded(p, p.l[v], depth - 1)),
-        .add => blk: {
-            // Common pattern: (word << 16) + word where word <= 65535 (e.g. crc = word * 65537).
-            const a = p.l[v];
-            const b = p.r[v];
-            const a_hi = p.ops[a] == .shl and p.ops[p.r[a]] == .const_u64 and p.f.constValueAt(p.r[a]) <= 16 and
-                p.ops[p.l[a]] == .bit_and and p.ops[p.r[p.l[a]]] == .const_u64 and p.f.constValueAt(p.r[p.l[a]]) <= 0xffff;
-            const b_hi = p.ops[b] == .shl and p.ops[p.r[b]] == .const_u64 and p.f.constValueAt(p.r[b]) <= 16 and
-                p.ops[p.l[b]] == .bit_and and p.ops[p.r[p.l[b]]] == .const_u64 and p.f.constValueAt(p.r[p.l[b]]) <= 0xffff;
-            const a_lo = p.ops[a] == .bit_and and p.ops[p.r[a]] == .const_u64 and p.f.constValueAt(p.r[a]) <= 0xffff;
-            const b_lo = p.ops[b] == .bit_and and p.ops[p.r[b]] == .const_u64 and p.f.constValueAt(p.r[b]) <= 0xffff;
-            break :blk (a_hi and b_lo) or (b_hi and a_lo);
-        },
-        else => false,
-    };
-}
-
-// A final low-word mask discards high bits of the left shift only.
-// The logical right shift must start from a zero-extended word.
-fn rotateWord(p: Pattern, i: u32) ?Unary {
-    const outer = p.narrow(u32, i);
-    const join = outer orelse i;
-    if (p.ops[join] != .bit_or) return null;
-    const reversed = p.ops[p.r[join]] == .lsr;
-    const right = if (reversed) p.r[join] else p.l[join];
-    if (p.ops[right] != .lsr or p.ops[p.r[right]] != .const_u64) return null;
-    const k = p.f.constValueAt(p.r[right]);
-    if (k == 0 or k >= 32) return null;
-    const left_arm = if (reversed) p.l[join] else p.r[join];
-    const left_masked = p.narrow(u32, left_arm);
-    if (outer == null and left_masked == null) return null;
-    const left = left_masked orelse left_arm;
-    if (p.ops[left] != .shl or !p.lit(p.r[left], 32 - k)) return null;
-    const word = p.l[right];
-    const src = p.narrow(u32, word) orelse if (u32Bounded(p, word, 2)) word else return null;
-    if (p.l[left] != word and p.l[left] != src) return null;
-    return .{ .kind = .{ .ror32 = @intCast(k) }, .src = src };
-}
-
 fn reverse(p: Pattern, i: u32) ?Unary {
     if (p.reverseBits(i, u64)) |src| return .{ .kind = .rbit, .src = src };
     if (p.reverseBits(i, u32)) |src| return .{ .kind = .rbit32, .src = src };
+    if (p.reverseBytes(i, u64)) |src| return .{ .kind = .rev, .src = src };
+    if (p.reverseBytes(i, u32)) |src| return .{ .kind = .rev32, .src = src };
     return null;
 }
 
@@ -487,7 +496,7 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
         if (op == .bit_and) if (p.narrow(u32, i)) |inner| {
-            if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .ror32)) {
+            if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .rev32)) {
                 if (!usedOutside(&lowered.*.?, inner, i)) {
                     const src = lowered.*.?.insts.items(.lhs)[inner];
                     lowered.*.?.insts.set(inner, f.insts.get(inner));
@@ -499,41 +508,26 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
             }
         };
         const match = switch (op) {
-            .bit_and => rotateWord(p, i) orelse (if (p.reverseBits(i, u32)) |src| Unary{ .kind = .rbit32, .src = src } else null),
-            .bit_or => reverse(p, i) orelse rotateWord(p, i),
-            .lsr => count(p, i, u64) orelse count(p, i, u32),
+            .bit_and => if (p.reverseBits(i, u32)) |src|
+                Unary{ .kind = .rbit32, .src = src }
+            else if (p.reverseBytes(i, u32)) |src|
+                Unary{ .kind = .rev32, .src = src }
+            else
+                null,
+            .bit_or => reverse(p, i),
+            .lsr => count(p, i),
             .select => if (cssc) absolute(p, i) else null,
             else => null,
         } orelse continue;
-        if (!cssc and match.kind != .clz and match.kind != .clz32 and match.kind != .ror32 and match.kind != .rbit and match.kind != .rbit32) continue;
         if (kinds.len == 0) {
             kinds = try scratch.alloc(emit.Scalar, f.insts.len);
             @memset(kinds, .ordinary);
-            if (lowered.* == null) lowered.* = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
+            if (lowered.* == null) lowered.* = try original.clone(scratch);
         }
         kinds[i] = match.kind;
         lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = match.src });
     }
     return kinds;
-}
-
-// Keep shared intermediates and leave last-use fusion proofs intact.
-pub fn prune(scratch: Allocator, f: *const Function, kinds: []emit.Scalar, uses: []const u32) !void {
-    if (kinds.len == 0) return;
-    const counts = try scratch.dupe(u32, uses);
-    var i = counts.len;
-    while (i > 0) {
-        i -= 1;
-        if (counts[i] != 0) continue;
-        switch (f.insts.items(.op)[i]) {
-            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .cmp_lt, .cmp_le => {
-                counts[f.insts.items(.lhs)[i]] -= 1;
-                counts[f.insts.items(.rhs)[i]] -= 1;
-                kinds[i] = .dead;
-            },
-            else => {},
-        }
-    }
 }
 
 fn extremum(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, locs: []const Loc, i: u32, cmp: u32) !bool {
