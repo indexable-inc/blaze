@@ -1,0 +1,6 @@
+type Full(extra: u32)
+
+fn seats(crew: u32) -> u32 ! Full {
+    if crew > 12 { fail Full(extra: crew - 12); }
+    12 - crew
+}

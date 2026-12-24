@@ -1,0 +1,158 @@
+//! A sheet of linen that hangs from pins. It can be pulled, cut and torn, the wind moves it, and it comes to rest.
+//!
+//! ```ignore
+//! let mut sheet = cloth::hang(linen, pins: 4)?;
+//! sheet.wind = 3.0;
+//! sheet.step(12);
+//! ```
+//!
+//! Threads hold their length in many small steps ([`xpbd`]), the sheet never passes through itself, and where a thread is
+//! pulled too far the weave opens along its threads. `y` goes up, the wall is `z = 0`, and the sheet may hang in front of it.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod look;
+mod step;
+mod tear;
+mod weave;
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;
+
+/// Seconds in one step.
+const STEP: f64 = 1.0 / 720.0;
+/// How wide a sheet is, and how high its pins are.
+const WIDTH: f64 = 1.81;
+const TOP: f64 = 0.80;
+/// What falls ends here.
+const FLOOR: f64 = -3.1;
+/// How far a hand and a pin reach.
+const REACH: f64 = 0.13;
+const PIN: f64 = 0.075;
+
+type List<'a, T> = own::Vec<T, own::Alloc<'a>>;
+
+/// How finely a piece is woven: the points along each side.
+#[derive(Clone, Copy, PartialEq, Debug)]
+type Linen(wide: usize, tall: usize)
+
+const FINE: Linen = Linen(wide: 54, tall: 48);
+/// For a small screen.
+const COARSE: Linen = Linen(wide: 44, tall: 39);
+
+impl Linen {
+    /// From one thread to the next.
+    fn gap(self) -> f64 { WIDTH / (self.wide - 1) as f64 }
+    fn long(self) -> f64 { self.gap() * (self.tall - 1) as f64 }
+}
+
+/// From point `a` to point `b`. It gives way by `stiff`, from 0 to 1. `tired` counts the pictures in which it was pulled too far.
+#[derive(Clone, Copy)]
+type Thread(a: usize, b: usize, long: f64, stiff: f64, tired: u32)
+
+/// Where the sheet hangs: the thread from the left that it holds, and its place.
+#[derive(Clone, Copy, Debug)]
+type Pin(thread: usize, at: math::Vec3)
+
+/// A point that a pin or a hand holds, and how far from it.
+#[derive(Clone, Copy)]
+type Held(point: usize, by: usize, off: math::Vec3)
+
+/// A pin that a point hangs from, and how much cloth lies between.
+#[derive(Clone, Copy)]
+type Tether(pin: usize, long: f64)
+
+type Sheet<'a>(
+    linen: Linen,
+    /// Metres in a second. 10 is a storm.
+    wind: f64,
+    /// Seconds since it was hung.
+    time: f64,
+    /// Points and where they were a step ago. A tear adds points.
+    at: List<'a, math::Vec3>,
+    was: List<'a, math::Vec3>,
+    /// What wind and weight add in each step of this picture.
+    push: List<'a, math::Vec3>,
+    /// Where they were a picture ago, and how fast they went since. The threads' own trembling is not in it.
+    old: List<'a, math::Vec3>,
+    speed: List<'a, math::Vec3>,
+    /// Which way each point looks, and how deep it lies in a fold.
+    facing: List<'a, math::Vec3>,
+    depth: List<'a, f64>,
+    /// Its place in the uncut piece, and which of its four hems it is on.
+    flat: List<'a, math::Vec2>,
+    rim: List<'a, u8>,
+    /// The point that it was before the first tear.
+    from: List<'a, usize>,
+    /// 0 is held fast.
+    loose: List<'a, f64>,
+    /// On the edge of a tear.
+    raw: List<'a, bool>,
+    corners: List<'a, [usize; 3]>,
+    threads: List<'a, Thread>,
+    /// From corner to corner over a thread. They keep the sheet from folding sharply.
+    folds: List<'a, Thread>,
+    tethers: List<'a, [Tether?; 2]>,
+    pins: List<'a, Pin>,
+    pinned: List<'a, Held>,
+    /// What the hand holds, where it is and where it wants to go. The first is the point that it took.
+    grip: List<'a, Held>,
+    hand: math::Vec2,
+    goal: math::Vec2,
+    /// The hand is farther than the uncut cloth reaches, so something has to give.
+    far: bool,
+    carried: usize?,
+    torn: bool,
+    /// The most that a thread is stretched now. 1 is not at all.
+    stretch: f64,
+    /// How loudly it moves and tears, from 0 to 1.
+    rush: f64,
+    rip: f64,
+    turn: bool,
+    grid: xpbd::Grid<'a>,
+    near: List<'a, (usize, usize)>,
+    around: tear::Around<'a>,
+    edges: List<'a, weave::Edge>,
+    sums: List<'a, (f64, f64)>,
+)
+
+/// A new piece on `pins` pins, from 1 to 8. All memory that it will ever need is taken here.
+fn hang<'a>(linen: Linen, pins: usize, alloc: own::Alloc<'a>) -> Sheet<'a> ! own::AllocFailure {
+    let most = linen.wide * linen.tall * 2;
+    let corners = (linen.wide - 1) * (linen.tall - 1) * 2;
+    let mut sheet = Sheet {
+        linen, wind: 0.0, time: 0.0,
+        at: own::Vec::try_with_capacity_in(most, alloc)?,
+        was: own::Vec::try_with_capacity_in(most, alloc)?,
+        push: own::Vec::try_with_capacity_in(most, alloc)?,
+        old: own::Vec::try_with_capacity_in(most, alloc)?,
+        speed: own::Vec::try_with_capacity_in(most, alloc)?,
+        facing: own::Vec::try_with_capacity_in(most, alloc)?,
+        depth: own::Vec::try_with_capacity_in(most, alloc)?,
+        flat: own::Vec::try_with_capacity_in(most, alloc)?,
+        rim: own::Vec::try_with_capacity_in(most, alloc)?,
+        from: own::Vec::try_with_capacity_in(most, alloc)?,
+        loose: own::Vec::try_with_capacity_in(most, alloc)?,
+        raw: own::Vec::try_with_capacity_in(most, alloc)?,
+        corners: own::Vec::try_with_capacity_in(corners, alloc)?,
+        threads: own::Vec::try_with_capacity_in(corners * 3, alloc)?,
+        folds: own::Vec::try_with_capacity_in(corners * 3, alloc)?,
+        tethers: own::Vec::try_with_capacity_in(most, alloc)?,
+        pins: own::Vec::try_with_capacity_in(8, alloc)?,
+        pinned: own::Vec::try_with_capacity_in(128, alloc)?,
+        grip: own::Vec::try_with_capacity_in(128, alloc)?,
+        hand: math::Vec2::ZERO, goal: math::Vec2::ZERO,
+        far: false, carried: None, torn: false, stretch: 1.0, rush: 0.0, rip: 0.0, turn: false,
+        grid: xpbd::Grid::new(most, alloc)?,
+        near: own::Vec::try_with_capacity_in(160_000, alloc)?,
+        around: tear::Around::new(most, corners * 3, alloc)?,
+        edges: own::Vec::try_with_capacity_in(corners * 3, alloc)?,
+        sums: own::Vec::try_with_capacity_in(most, alloc)?,
+    };
+    sheet.again(pins);
+    sheet
+}
+
+/// A number from 0 to 1 that belongs to a thread: no two are equally strong.
+fn dice(a: usize, b: usize) -> f64 { (rng::mix((a as u64) << 32 | b as u64) >> 11) as f64 / 9_007_199_254_740_992.0 }

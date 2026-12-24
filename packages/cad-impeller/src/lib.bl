@@ -1,0 +1,68 @@
+//! Radial compressor geometry in units of the wheel radius. The shaft is the Z axis.
+//! Each long blade has a shorter splitter halfway to its neighbour.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[derive(Clone, Copy, Debug)]
+type Impeller(blades: u32, twist: u32)
+
+/// Root and crown on the centre surface, and half the crown width along the tangent.
+#[derive(Clone, Copy, Debug)]
+type Section(root: math::Vec3, crown: math::Vec3, half: math::Vec3)
+
+/// Sweep from inlet to outlet, in degrees. Invalid counts or sweeps have no model.
+fn impeller(blades: u32, twist: u32) -> Impeller? {
+    if (3..=13).contains(&blades) && twist <= 90 {
+        Some(Impeller(blades: blades, twist: twist))
+    } else { None }
+}
+
+fn polar(radius: f64, angle: f64, height: f64) -> math::Vec3 {
+    math::Vec3::new(radius * math::cos(angle), radius * math::sin(angle), height)
+}
+
+impl Impeller {
+    /// Blade numbers alternate long and short, starting at zero. The fraction
+    /// runs along the blade from its inner edge (0) to its outer tip (1).
+    fn blade(self, index: u32, fraction: f64) -> Section? {
+        if !(0.0..=1.0).contains(&fraction) || index >= self.blades * 2 { return None; }
+        let start = if index % 2 == 0 { 0.18 } else { 0.52 };
+        let r = start + fraction * (0.985 - start);
+        let phase = core::f64::consts::PI * index as f64 / self.blades as f64;
+        let sweep = self.twist as f64 * core::f64::consts::PI / 180.0;
+        let angle = phase + sweep * (r - 0.18) / 0.805;
+        // The inlet leans against the sweep, flattening towards the discharge.
+        let lean = (1.0 - fraction) * (1.0 - fraction) * sweep * 0.20;
+        let z = 0.14 + 0.56 * (1.0 - r) * (1.0 - r);
+        let height = 0.10 + 0.25 * (1.0 - fraction);
+        let root = polar(r, angle, z);
+        let crown = polar(r, angle - lean, z + height);
+        let half = math::Vec3::new(-crown.y, crown.x, 0.0) * (0.013 / r);
+        Some(Section(root: root, crown: crown, half: half))
+    }
+}
+
+#[test]
+fn the_tip_has_the_requested_sweep() {
+    let rotor = impeller(blades: 7, twist: 90).unwrap();
+    let tip = rotor.blade(0, 1.0).unwrap();
+    assert!(tip.crown.x.abs() < 1e-12);
+    assert!((tip.crown.y - 0.985).abs() < 1e-12);
+    assert_eq!(tip.crown.z - tip.root.z, 0.1);
+    assert!((tip.half.length() - 0.013).abs() < 1e-12);
+    assert!(rotor.blade(14, 0.0).is_none());
+    assert!(rotor.blade(0, f64::NAN).is_none());
+    assert!(impeller(2, 90).is_none());
+    assert!(impeller(13, 91).is_none());
+}
+
+#[test]
+fn the_splitter_starts_further_out_and_ends_between_two_blades() {
+    let rotor = impeller(blades: 7, twist: 58).unwrap();
+    let splitter = rotor.blade(1, 0.0).unwrap();
+    assert!(splitter.root.length() > rotor.blade(0, 0.0).unwrap().root.length());
+    let tip = rotor.blade(1, 1.0).unwrap().root;
+    let left = rotor.blade(0, 1.0).unwrap().root;
+    let right = rotor.blade(2, 1.0).unwrap().root;
+    assert!(((left - tip).length() - (right - tip).length()).abs() < 1e-12);
+}

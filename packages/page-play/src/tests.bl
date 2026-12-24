@@ -1,0 +1,45 @@
+use super::*;
+
+#[test]
+fn catch_once_at_the_waterline_and_only_inside_the_boat() {
+    let at = landing(1, 0);
+    let before = score(0, 1, 0, 0.7, at);
+    assert_eq!(before, 0);
+    assert_eq!(score(before, 1, 0, 0.9, at + 61), 0);
+    let caught = score(before, 1, 0, 0.9, at + 59);
+    assert_eq!(caught, 1);
+    assert_eq!(score(caught, 1, 0, 0.95, at), 1);
+    assert_eq!(score(caught, 1, 8, 0.95, at), 1);
+}
+
+#[test]
+fn all_rounds_are_winnable_at_normalized_positions() {
+    for round in 0..64 {
+        let mut mask = 0;
+        for index in 0..8 {
+            let at = landing(round, index);
+            assert!((80..=880).contains(&at));
+            mask = score(mask, round, index, 0.9, at);
+        }
+        assert_eq!(mask, 255);
+    }
+}
+
+#[test]
+fn the_boat_can_win_or_lose_and_a_new_round_clears_the_score() {
+    let mut svg = std::string::String::new();
+    let round = 73;
+    for i in 0..8 {
+        svg.clear();
+        let x = landing(round, i) as f64 / 960.0;
+        draw(mut svg, (i as f64 + 0.91) * DROP, x, 0.5, round).unwrap();
+        assert!(svg.contains("+1"));
+    }
+    svg.clear();
+    draw(mut svg, 20.0, 0.5, 0.5, round).unwrap();
+    assert!(svg.contains("Signal received"));
+    svg.clear();
+    draw(mut svg, 20.0, 0.5, 0.5, round + 1).unwrap();
+    assert!(svg.contains("Signal lost"));
+    assert!(svg.contains("0 CAUGHT"));
+}

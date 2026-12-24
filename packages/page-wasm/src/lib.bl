@@ -1,0 +1,212 @@
+//! One page owns one WebAssembly instance and its sheet. Calls do not overlap.
+//! The host reads the output views between calls and never writes module memory.
+//! Discarding the instance releases the sheet and its fixed allocation together.
+#![no_std]
+#![blaze::trust(unsafe, reason = "Single-threaded WebAssembly instance storage and exports")]
+#![cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+
+mod display;
+
+#[panic_handler]
+fn stop(_: &core::panic::PanicInfo<'_>) -> ! {
+    core::arch::wasm32::unreachable()
+}
+
+type Sheet = cloth::Sheet<'static>;
+type Pool = own::Inline<8388608>;
+type Storage = own::Erased<&'static Pool>;
+type Surface(sheet: Sheet, picture: display::Picture)
+type Page(surface: Surface, store: Storage, pool: Pool)
+
+static LIVE: core::sync::atomic::AtomicPtr<Surface> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+const RELAXED: core::sync::atomic::Ordering = core::sync::atomic::Ordering::Relaxed;
+const PAGE_BYTES: usize = 65536;
+
+/// Reserve whole, zeroed pages. A failed allocation leaves the instance unusable and returns zero.
+#[unsafe(no_mangle)]
+pub extern "C" fn new_sheet(coarse: u32, n: usize) -> usize {
+    // Non-shared WebAssembly memory and no imports keep exports from overlapping.
+    if !LIVE.load(RELAXED).is_null() { return 0; }
+    let needed = core::mem::size_of::<Page>().div_ceil(PAGE_BYTES);
+    let pages = core::arch::wasm32::memory_grow::<0>(needed);
+    if pages == usize::MAX { return 0; }
+    let page = (pages * PAGE_BYTES) as *mut Page;
+    // SAFETY: the fresh region holds an aligned Page. Only take the addresses
+    // of fields until they are initialized. All-zero bytes are a valid empty
+    // Inline (a zero cursor and an array of MaybeUninit bytes).
+    let slot = unsafe(ptr) { &raw mut (*page).surface };
+    let store = unsafe(ptr) { &raw mut (*page).store };
+    let buffer = unsafe(ptr) { &raw const (*page).pool };
+    let pool = unsafe(ptr) { &*buffer };
+    unsafe(contract) { store.write(own::Erased::new(pool)); }
+    let alloc = unsafe(ptr) { (*store).handle() };
+    let linen = if coarse != 0 { cloth::COARSE } else { cloth::FINE };
+    let Ok(sheet) = cloth::hang(linen, n.clamp(1, 8), alloc) else { return 0; };
+    let Ok(picture) = display::reserve(sheet.corners.len(), alloc) else { return 0; };
+    // SAFETY: publish only after the sheet and frame storage have been initialized.
+    unsafe(contract) { slot.write(Surface { sheet, picture }); }
+    LIVE.store(slot, RELAXED);
+    slot as usize
+}
+
+fn access<R>(h: usize, move run: impl FnOnce(&mut Sheet) -> R) -> R {
+    surface(h, |s| run(&mut s.sheet))
+}
+
+fn surface<R>(h: usize, move run: impl FnOnce(&mut Surface) -> R) -> R {
+    let slot = LIVE.load(RELAXED);
+    if h == 0 || h != slot as usize { core::arch::wasm32::unreachable(); }
+    // SAFETY: the slot came from new_sheet. Its address is unavailable while
+    // borrowed and the borrow cannot escape through the result.
+    LIVE.store(core::ptr::null_mut(), RELAXED);
+    let result = run(unsafe(ptr) { &mut *slot });
+    LIVE.store(slot, RELAXED);
+    result
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn step(h: usize, steps: usize, wind: f64) {
+    access(h, |s| {
+        s.wind = wind.clamp(0.0, 10.0);
+        s.step(steps.min(32));
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn count(h: usize) -> usize { access(h, |s| s.at.len()) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn again(h: usize, n: usize) {
+    access(h, |s| {
+        s.again(n.clamp(1, 8));
+        s.rip = 0.0;
+        s.rush = 0.0;
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pin(h: usize, n: usize) { access(h, |s| s.pin(n.clamp(1, 8))); }
+
+/// A pin takes priority over what hangs beneath it. Zero means the hand missed.
+#[unsafe(no_mangle)]
+pub extern "C" fn hit(h: usize, x: f64, y: f64) -> u32 {
+    access(h, |s| {
+        let p = math::Vec2::new(x, y);
+        if s.pin_at(p).is_some() { 2 } else if s.find(p).is_some() { 1 } else { 0 }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn grab(h: usize, x: f64, y: f64) -> u32 {
+    access(h, |s| {
+        if !s.grab(math::Vec2::new(x, y)) { 0 } else if s.carried.is_some() { 2 } else { 1 }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn drag(h: usize, x: f64, y: f64, side: f64) {
+    access(h, |s| s.drag_to(math::Vec2::new(x, y), side.max(0.0)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn release(h: usize) { access(h, |s| s.let_go()); }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn brush(h: usize, x: f64, y: f64, dx: f64, dy: f64) {
+    access(h, |s| s.brush(math::Vec2::new(x, y), math::Vec2::new(dx, dy)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cut(h: usize, x: f64, y: f64, u: f64, v: f64) {
+    if x == u && y == v { return; }
+    access(h, |s| {
+        s.cut(math::Vec2::new(x, y), math::Vec2::new(u, v));
+        s.look();
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn look(h: usize) { access(h, |s| s.look()); }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pin_count(h: usize) -> usize { access(h, |s| s.pins.len()) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pin_x(h: usize, i: usize) -> f64 { access(h, |s| s.pins[i].at.x) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pin_y(h: usize, i: usize) -> f64 { access(h, |s| s.pins[i].at.y) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pin_z(h: usize, i: usize) -> f64 { access(h, |s| s.pins[i].at.z) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn torn(h: usize) -> u32 { access(h, |s| u32::from(s.torn)) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn stretch(h: usize) -> f64 { access(h, |s| s.stretch) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rush(h: usize) -> f64 { access(h, |s| s.rush) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rip(h: usize) -> f64 { access(h, |s| s.rip) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn take_rip(h: usize) -> f64 {
+    access(h, |s| {
+        let level = s.rip;
+        s.rip = 0.0;
+        level
+    })
+}
+
+// The host reads count points. Position and normal are triples of f64, flat
+// coordinates are pairs of f64 in metres, depth is f64 and raw is one byte.
+#[unsafe(no_mangle)]
+pub extern "C" fn positions(h: usize) -> usize { access(h, |s| s.at.as_ptr() as usize) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn normals(h: usize) -> usize { access(h, |s| s.facing.as_ptr() as usize) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn uv(h: usize) -> usize { access(h, |s| s.flat.as_ptr() as usize) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn depth(h: usize) -> usize { access(h, |s| s.depth.as_ptr() as usize) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn raw(h: usize) -> usize { access(h, |s| s.raw.as_ptr() as usize) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn triangle_count(h: usize) -> usize { access(h, |s| s.corners.len()) }
+
+/// Three 32-bit point numbers per triangle.
+#[unsafe(no_mangle)]
+pub extern "C" fn corners(h: usize) -> usize { access(h, |s| s.corners.as_ptr() as usize) }
+
+/// Refresh the shadow, sheet and pins. The result points to vertex_count vertices.
+#[unsafe(no_mangle)]
+pub extern "C" fn draw(h: usize) -> usize {
+    surface(h, |s| {
+        display::draw(s.sheet, mut s.picture);
+        s.picture.as_ptr() as usize
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vertex_count(h: usize) -> usize { surface(h, |s| s.picture.len()) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vertex_shader() -> usize { display::VERTEX.as_ptr() as usize }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vertex_length() -> usize { display::VERTEX.len() }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fragment_shader() -> usize { display::FRAGMENT.as_ptr() as usize }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fragment_length() -> usize { display::FRAGMENT.len() }
+
+mod app;
