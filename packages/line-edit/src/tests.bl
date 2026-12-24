@@ -122,6 +122,24 @@ fn block_edits_preserve_line_boundaries() {
 }
 
 #[test]
+fn literal_edits_agree_with_one_line_at_a_time() {
+    for text in [
+        b"".as_slice(), b"\n\n", b"ababa\nbaba\naba\nz", b"abxaaba\n\n\xffabaaba\naba",
+        "αβσαβ\nααβ\nαx\nαβ".as_bytes(),
+    ] {
+        for (script, quiet) in [
+            ("/aba/d", false), ("/aba/!d", false), ("/aba/p", true), ("/aba/!p", true),
+            ("s/aba/XYZ/g", false), ("s/aba/123456789/", false), ("s/aba//g", false),
+            ("/αβ/p", true), ("s/αβ/α/g", false),
+        ] {
+            let expected = edited_bytes(script, text, "literal-line", &Options { quiet, now: true, .. });
+            let got = edited_bytes(script, text, "literal-block", &Options { quiet, .. });
+            assert_eq!(got, expected, "{script} on {text:?}");
+        }
+    }
+}
+
+#[test]
 fn global_substitutions_agree_with_one_line_at_a_time() {
     for text in [
         b"".as_slice(), b"\n\n", b"aaba\naba\n\nb", b"ab\na\nb\n", b"zzz\nzza",

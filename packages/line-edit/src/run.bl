@@ -147,39 +147,67 @@ impl<'a> Batch<'a> {
 }
 
 impl Edit<'_> {
-    fn apply(self, needle: &[u8], block: &mut [u8], mut out: Out) -> io::Result<()> {
+    fn apply(self, needle: &[u8], block: &mut [u8], mut out: Out, mut spare: Vec<u8>) -> io::Result<()> {
         let mut at = 0;
         match self {
             Edit::Select(keep) => {
-                while let Some(offset) = memchr::memmem::find(&block[at..], needle) {
+                let mut copied = 0;
+                while let Some(offset) = find(&block[at..], needle) {
                     let start = line_start(block, at, at + offset);
                     let end = line_end(block, at + offset + needle.len());
-                    out.lines(if keep { &block[start..end] } else { &block[at..start] })?;
+                    let (from, to) = if keep { (start, end) } else { (at, start) };
+                    if from != copied { block.copy_within(from..to, copied); }
+                    copied += to - from;
                     at = end;
                 }
-                if !keep { out.lines(&block[at..])?; }
+                if !keep {
+                    if at != copied { block.copy_within(at.., copied); }
+                    copied += block.len() - at;
+                }
+                out.lines(&block[..copied])?;
+            },
+            // Keeping the width leaves all following offsets intact.
+            Edit::Replace { text, all } if text.len() == needle.len() => {
+                let open = !block.ends_with(b"\n");
+                while let Some(offset) = find(&block[at..], needle) {
+                    let start = at + offset;
+                    let end = start + needle.len();
+                    block[start..end].copy_from_slice(text);
+                    at = if all { end } else { line_end(block, end) };
+                }
+                out.piece(block, open)?;
             },
             Edit::Replace { text, all } => {
                 let mut copied = 0;
                 let open = !block.ends_with(b"\n");
+                spare.clear();
                 while let Some(offset) = memchr::memmem::find(&block[at..], needle) {
                     let start = at + offset;
                     let end = start + needle.len();
-                    // Keeping the width leaves all following offsets intact.
-                    if text.len() == needle.len() {
-                        block[start..end].copy_from_slice(text);
-                    } else {
-                        out.text(&block[copied..start])?;
-                        out.text(text)?;
-                        copied = end;
+                    spare.extend_from_slice(&block[copied..start]);
+                    spare.extend_from_slice(text);
+                    if spare.len() >= block.len() {
+                        out.text(spare)?;
+                        spare.clear();
                     }
+                    copied = end;
                     at = if all { end } else { line_end(block, end) };
                 }
+                if !spare.is_empty() { out.text(spare)?; }
                 out.piece(&block[copied..], open)?;
             },
         }
         Ok(())
     }
+}
+
+/// Look for just the leading byte when skipping lines. If it does not
+/// identify a match, let the substring search filter the remaining starts.
+fn find(block: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = memchr::memchr(*needle.first()?, block)?;
+    if block[first..].starts_with(needle) { return Some(first); }
+    let from = first + 1;
+    memchr::memmem::find(&block[from..], needle).map(|at| from + at)
 }
 
 fn line_end(block: &[u8], at: usize) -> usize {
@@ -328,7 +356,7 @@ impl<'a> Machine<'a> {
                 match &batch {
                     Batch::Literal { needle, edit } => {
                         let Block::Bytes(block) = &mut self.source.block else { break };
-                        edit.apply(needle, &mut *block, mut self.outs[0])?;
+                        edit.apply(needle, &mut *block, mut self.outs[0], mut self.spare)?;
                         self.at = block.len();
                     },
                     Batch::Global { which, how } => {
@@ -935,7 +963,11 @@ fn replace<'t>(parts: &[Part], group: impl Fn(usize) -> &'t [u8], mut out: Vec<u
             },
         };
         let from = out.len();
-        out.extend_from_slice(text);
+        match text {
+            [byte] => out.push(byte),
+            _ => out.extend_from_slice(text),
+        }
+        if matches!(all, Case::End) && matches!(first, Case::End) { continue; }
         let Some(new) = out.get_mut(from..) else { continue };
         match all {
             Case::Upper => new.make_ascii_uppercase(),
