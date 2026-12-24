@@ -13,7 +13,10 @@ const memory_bytes = 4096;
 const object_bytes = 1024;
 
 /// Unknown: the program does what this does not model, or ran out of fuel. Trap: the program stops there.
-pub const Error = error{ Unknown, Trap, OutOfMemory };
+/// FalseClaim: a copy says of its value what is not so, and `lie` says which. Whoever relied on it made wrong code.
+pub const Error = error{ Unknown, Trap, FalseClaim, OutOfMemory };
+/// `copy` of the function `in` says `known` of a value that is `word`.
+pub const Lie = struct { in: []const u8, copy: ssa.ValueId, of: ssa.ValueId, known: ssa.Known, word: u64 };
 
 /// A pointer keeps its object, so an access outside of it is found. The pointer itself may leave it and come back.
 pub const Value = union(enum) {
@@ -37,6 +40,7 @@ depth: u32,
 sp: u16 = 0,
 /// The operation that ended the run early.
 stopped: ?ssa.Op = null,
+lie: ?Lie = null,
 mem: [memory_bytes]u8 = @splat(0),
 /// The bytes of `Module.globals` from the first that a program may name. Unknown without them.
 globals: ?Value.Slot = null,
@@ -304,10 +308,13 @@ const Frame = struct {
             .const_u64 => return .{ .word = x.constVal() },
             .str_ptr => return .{ .rodata = x.lhs },
             .copy => {
-                // One that says what is not so was moved to where it does not hold.
+                // It was moved to where that does not hold, or got a value that it was not said of.
                 if (ssa.Known.decode(x)) |k| if (v[x.lhs] == .word) {
                     const w = v[x.lhs].word;
-                    if (k.nonzero and w == 0 or k.below != 0 and w >= k.below) return error.Unknown;
+                    if (k.nonzero and w == 0 or k.below != 0 and w >= k.below) {
+                        m.lie = .{ .in = c.f.name, .copy = i, .of = x.lhs, .known = k, .word = w };
+                        return error.FalseClaim;
+                    }
                 };
                 return v[x.lhs];
             },
@@ -342,3 +349,24 @@ const Frame = struct {
         return .unknown;
     }
 };
+
+test "a copy that says what is not so stops the run and is named" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const module: ssa.Module = .{};
+    for ([_]ssa.Known{ .{ .nonzero = true }, .{ .below = 8 } }, [_]u64{ 0, 8 }) |known, word| {
+        var b = try ssa.SsaBuilder.init(a, "claim", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.know(try b.param(0), known));
+        const f = try b.finish();
+        var good = init(a, &module, .{});
+        try t.expectEqual(3, try (try good.run(&f, &.{.{ .word = 3 }})).bits());
+        var m = init(a, &module, .{});
+        try t.expectError(error.FalseClaim, m.run(&f, &.{.{ .word = word }}));
+        try t.expectEqual(known, m.lie.?.known);
+        try t.expectEqual(word, m.lie.?.word);
+        try t.expectEqualStrings("claim", m.lie.?.in);
+    }
+}

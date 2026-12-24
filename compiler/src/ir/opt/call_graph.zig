@@ -62,7 +62,7 @@ pub const Graph = struct {
         return true;
     }
 };
-pub const growth_limit = 4096;
+const choices = @import("choices.zig");
 const State = enum { fresh, visiting, done };
 
 pub const Work = struct {
@@ -79,7 +79,7 @@ pub const Work = struct {
         @memset(active, true);
         const remaining = try a.alloc(u16, capacity);
         // Preserve the old aggregate import ceiling even if cleanup repeatedly shrinks a caller.
-        @memset(remaining, 3 * growth_limit);
+        @memset(remaining, 3 * choices.limits.caller);
         const targets = try a.alloc(std.ArrayList(u32), capacity);
         @memset(targets, .empty);
         return .{

@@ -317,6 +317,7 @@ pub const Gap = error{
     GapRangeIndex,
     GapRangeProofRounds,
     GapRangeProofSize,
+    GapRangeProofWork,
     GapRawPointerKind,
     GapReceiverAlias,
     GapReceiverDispatch,

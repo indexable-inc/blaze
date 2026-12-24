@@ -20,6 +20,7 @@ comptime {
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
     _ = @import("codegen/native.zig");
+    _ = @import("codegen/frozen.zig");
     _ = @import("codegen/pack.zig");
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("codegen/regalloc.zig");

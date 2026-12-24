@@ -71,6 +71,9 @@ fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
             result.measured = f.body != .none and (written.measure(f.ret) != null or for (active) |param| {
                 if (written.tag(param) == .param and written.measure(written.as(.param, param).ty) != null) break true;
             } else false);
+            result.named = f.body != .none and (written.resultLength(f.ret) != null or for (active) |param| {
+                if (written.tag(param) == .param and written.lengthPath(written.as(.param, param).ty) != null) break true;
+            } else false);
             return result;
         },
         .expr_closure => |f| {

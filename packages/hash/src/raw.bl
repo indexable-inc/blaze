@@ -824,7 +824,7 @@ impl Live {
     /// The live slots not yet walked of the `groups` control words at `ctrl`, as [`Live::next_in`]
     /// finds them one at a time. A slot may lose its value while the walk is at it.
     #[inline]
-    pub(crate) fn all(self, ctrl: NonNull<u64>, groups: usize) yields usize {
+    pub(crate) gen fn all(self, ctrl: NonNull<u64>, groups: usize) -> usize {
         let Live { mut group, mut slots, .. } = self;
         loop {
             for slot in slots {
@@ -898,7 +898,7 @@ impl<'a, T> Iterator for Iter<'a, T> {
 }
 
 impl<'a, T> Walk for Iter<'a, T> {
-    fn run(self) yields &'a T {
+    gen fn run(self) -> &'a T {
         for index in self.live.all(self.ctrl, self.groups) {
             // SAFETY: `index` is a live slot of the table borrowed for `'a`.
             yield unsafe { &*self.slots.as_ptr().add(index) };
@@ -949,7 +949,7 @@ impl<'a, T> Iterator for IterMut<'a, T> {
 }
 
 impl<'a, T> Walk for IterMut<'a, T> {
-    fn run(self) yields &'a mut T {
+    gen fn run(self) -> &'a mut T {
         for index in self.live.all(self.ctrl, self.groups) {
             // SAFETY: `index` is a live slot of the table borrowed mutably for `'a`, and each slot
             // is yielded once.

@@ -2426,7 +2426,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 
 /// A leaf at a time.
 impl<'a, K, V> Walk for Iter<'a, K, V> {
-    fn run(self) yields (&'a K, &'a V) {
+    gen fn run(self) -> (&'a K, &'a V) {
         let Some(mut span) = self.span else { return };
         let mut left = self.left;
         while left > 0 {
@@ -2484,7 +2484,7 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 
 /// A leaf at a time.
 impl<'a, K, V> Walk for IterMut<'a, K, V> {
-    fn run(self) yields (&'a K, &'a mut V) {
+    gen fn run(self) -> (&'a K, &'a mut V) {
         let Some(mut span) = self.span else { return };
         let mut left = self.left;
         while left > 0 {
@@ -2538,7 +2538,7 @@ impl<'a, K, V> Iterator for Keys<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for Keys<'a, K, V> {
-    fn run(self) yields &'a K {
+    gen fn run(self) -> &'a K {
         for (k, _) in self.inner {
             yield k;
         }
@@ -2573,7 +2573,7 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for Values<'a, K, V> {
-    fn run(self) yields &'a V {
+    gen fn run(self) -> &'a V {
         for (_, v) in self.inner {
             yield v;
         }
@@ -2602,7 +2602,7 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for ValuesMut<'a, K, V> {
-    fn run(self) yields &'a mut V {
+    gen fn run(self) -> &'a mut V {
         for (_, v) in self.inner {
             yield v;
         }
@@ -2642,7 +2642,7 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
 
 /// A leaf at a time.
 impl<'a, K, V> Walk for Range<'a, K, V> {
-    fn run(self) yields (&'a K, &'a V) {
+    gen fn run(self) -> (&'a K, &'a V) {
         let Some(mut span) = self.span else { return };
         loop {
             let Gap { leaf, idx } = span.front;
@@ -3097,7 +3097,7 @@ impl<T> Clone for SetRange<'_, T> {
     }
 }
 
-impl<'a, T: 'a> Iterator for SetRange<'a, T> {
+impl<'a, T> Iterator for SetRange<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<&'a T> {
@@ -3105,21 +3105,21 @@ impl<'a, T: 'a> Iterator for SetRange<'a, T> {
     }
 }
 
-impl<'a, T: 'a> Walk for SetRange<'a, T> {
-    fn run(self) yields &'a T {
+impl<'a, T> Walk for SetRange<'a, T> {
+    gen fn run(self) -> &'a T {
         for (k, ()) in self.inner {
             yield k;
         }
     }
 }
 
-impl<'a, T: 'a> DoubleEndedIterator for SetRange<'a, T> {
+impl<'a, T> DoubleEndedIterator for SetRange<'a, T> {
     fn next_back(&mut self) -> Option<&'a T> {
         self.inner.next_back().map(|(k, ())| k)
     }
 }
 
-impl<'a, T: 'a> FusedIterator for SetRange<'a, T> {}
+impl<'a, T> FusedIterator for SetRange<'a, T> {}
 
 /// A set's values in order, owned; from either end.
 pub struct SetIntoIter<T, A: Allocator> {

@@ -192,7 +192,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     lhss[i] = canonical[lhss[i]];
                     rhss[i] = canonical[rhss[i]];
                     if (try scalar.vector(i)) continue;
-                    if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
+                    // It can have the type of another operation now.
+                    if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(tys[i]), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
                 },
                 .copy => scalar.copy(i),
                 .phi => scalar.phi(i),

@@ -14,6 +14,18 @@ pub fn dropPad(f: *Function, call: usize) void {
     f.insts.items(.rhs)[call + 1] = NONE;
 }
 
+/// No call has a landing pad any more: a panic ends the program and nothing is cleaned up on its way. The program then
+/// does something else when it panics, so this only measures what landing pads cost.
+pub fn dropPads(a: A, m: *ssa.Module) !void {
+    for (m.functions.items) |*f| {
+        const ops = f.insts.items(.op);
+        if (std.mem.findScalar(ssa.Op, ops, .unwind) == null) continue;
+        for (0..ops.len) |i| if (f.unwinds(i)) dropPad(f, i);
+        try rebuildPreds(a, f);
+        _ = try simplify(a, f, a, null);
+    }
+}
+
 pub fn rebuildPreds(a: A, f: *Function) !void {
     const blocks = f.blocks.items;
     for (blocks) |*b| b.preds_len = 0;

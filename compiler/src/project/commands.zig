@@ -933,6 +933,7 @@ const Optimization = struct {
     inventory: ?*Inventory = null,
     goal: native.Goal,
     explanation: ?*native.Explanation = null,
+    freeze: ?S = null,
     counts: ?S = null,
     project_samples: bool = false,
     opportunistic: bool = false,
@@ -972,6 +973,8 @@ pub const BuildOptions = struct {
     script_inputs: ?*ScriptInputs = null,
     explain: ?S = null,
     explain_only: ?S = null,
+    /// Also writes what the optimizer gets, for `lab_main.zig`.
+    freeze: ?S = null,
     sample_run: bool = false,
     goal: native.Goal = .build,
     /// Passes of the optimizer that the build goes without.
@@ -1008,7 +1011,7 @@ pub const BuildOptions = struct {
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
-        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--without", @"--bin", @"--module", @"-o" };
+        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--freeze", @"--without", @"--bin", @"--module", @"-o" };
         while (words.next()) |arg| {
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
@@ -1036,6 +1039,7 @@ pub const BuildOptions = struct {
                     if (slot.* != null or word.len == 0 or word[0] == '-') return null;
                     slot.* = word;
                 },
+                .@"--freeze" => o.freeze = if (o.freeze == null) word else return null,
                 .@"--without" => {
                     if (o.without.count() != 0) return null;
                     o.without = passes.parse(word) orelse return null;
@@ -1047,6 +1051,7 @@ pub const BuildOptions = struct {
         }
         if (o.explain_only != null and o.explain == null) return null;
         if (o.explain != null and o.module != null) return null;
+        if (o.freeze != null and (o.goal != .speed or o.module != null)) return null;
         if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
     }
@@ -1605,7 +1610,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var map: ?ProfileMap = null;
     var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
     var explanation = native.Explanation{ .filter = o.explain_only orelse "" };
-    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else o.inventory, .goal = o.goal };
+    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .freeze = o.freeze, .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else o.inventory, .goal = o.goal };
     if (o.profile) |profile| {
         if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
         switch (profile) {
@@ -2001,6 +2006,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
         ex.spans = spans;
     }
+    if (optimization.freeze) |file| try @import("../codegen/frozen.zig").write(io, a, file, &.{ .target = target, .module = input, .entry = product.entry, .symbols = symbols, .libraries = linked.libraries.keys(), .name = if (dest) |d| d.file else root.options.name });
     var image = if (optimization.explanation) |ex|
         try native.buildExplained(a, io, null, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, ex)
     else

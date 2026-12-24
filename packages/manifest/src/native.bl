@@ -169,7 +169,7 @@ impl<'a> NativeInputs<'a> {
     }
 
     /// Each input `package`'s script is given, `on` saying which of its features are on.
-    pub fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) yields &'s NativeInput<'a>
+    pub gen fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> &'s NativeInput<'a>
     where
         'a: 's,
     {

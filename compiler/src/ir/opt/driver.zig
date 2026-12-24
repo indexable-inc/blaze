@@ -12,6 +12,7 @@ const sroa = @import("sroa.zig");
 const Before = @import("honest.zig").Before;
 const inlineActive = @import("inliner.zig").inlineActive;
 const max_clones = @import("specialize.zig").max_clones;
+const choices = @import("choices.zig");
 const OptStats = pipeline.OptStats;
 
 /// Whoever keeps optimized functions from one build to the next. What it gives for a function has to be what the
@@ -81,6 +82,7 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
         if (modified) |mask| if (!mask[i]) continue;
         // A constant or a call of nothing cannot get smaller.
         if (goal == .compact and f.insts.len < 5) continue;
+        if (choices.sleeps(i)) continue;
         order[n] = i;
         n += 1;
     }
@@ -174,7 +176,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             work = try Work.init(scratch, changes.len);
         }
         const before = funcs.len;
-        const inlined = if (runs(.inlining)) try inlineActive(allocator, module, 155, modified, round == 0, team, &work.?) else 0;
+        const inlined = if (runs(.inlining)) try inlineActive(allocator, module, choices.limits.leaf, modified, round == 0, team, &work.?) else 0;
         if (peval_hits != 0) {
             for (modified[0..peval_mod.len], peval_mod) |*m, p| m.* = m.* or p;
         }
