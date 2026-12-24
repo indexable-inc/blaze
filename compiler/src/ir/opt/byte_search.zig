@@ -632,6 +632,8 @@ fn rewrite(a: A, f: *F, l: *const Loop, s: A) !void {
     try e.branch(try e.pair(.cmp_eq, unread, end), e.block(.back), e.block(.page));
 
     try e.open(.page, &.{.tail});
+    // With the costs of today no search gets here with a border inside these bytes that the loop has not passed, so no
+    // test can see this question. It stays, so that no read depends on a cost.
     const splits = try e.pair(.cmp_ult, try e.word(smallest_page - narrow), try e.with(.bit_and, last16, smallest_page - 1));
     try e.branch(splits, e.block(.back), e.block(.last));
 
