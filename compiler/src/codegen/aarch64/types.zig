@@ -62,6 +62,8 @@ pub const Cond = enum(u4) {
     cc = 0x3, // unsigned <
     mi = 0x4,
     pl = 0x5,
+    vs = 0x6, // signed overflow
+    vc = 0x7,
     hi = 0x8, // unsigned >
     ls = 0x9, // unsigned <=
     ge = 0xA, // signed >=
@@ -85,7 +87,7 @@ pub const Cond = enum(u4) {
             .lt => .gt,
             .gt => .lt,
             .le => .ge,
-            .mi, .pl => unreachable,
+            .mi, .pl, .vs, .vc => unreachable,
         };
     }
 
@@ -95,7 +97,8 @@ pub const Cond = enum(u4) {
             .mi, .lt => 8,
             .eq, .le => 4,
             .cs, .hi => 2,
-            .ne, .cc, .pl, .ls, .ge, .gt => 0,
+            .vs => 1,
+            .ne, .cc, .pl, .vc, .ls, .ge, .gt => 0,
         };
     }
 };

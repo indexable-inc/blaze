@@ -465,6 +465,23 @@ fn change(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []
     }
 }
 
+/// The overflow flag answers the sign test of a sum or difference. Nothing else may read
+/// either XOR, the AND or the comparison, and the arithmetic stays where its operands live.
+fn signedCheck(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, i: u32, end: u32) bool {
+    if (end - i < 6) return false;
+    const cmp = i + 4;
+    const user = cmp + 1;
+    if (ssa.overflow.group(f, i, cmp) == null or !reads(f, scalars, user, cmp)) return false;
+    for (i + 1..user) |j| {
+        if (a.use_count[j] != 1 or whole(m, @intCast(j))) return false;
+        if (scalars.len != 0 and scalars[j] != .ordinary) return false;
+    }
+    const ops = f.insts.items(.op);
+    m.set(i, .{ .op = if (ops[i] == .sub) .subs_flags else .adds_flags, .result = reg(cmp) });
+    m.set(user, .{ .op = if (ops[user] == .branch) .flag_branch else .flag_select, .lhs = reg(cmp) });
+    return true;
+}
+
 /// Whether only selects and one branch of this block read `carry`, and all of them still find the flags of the sum before
 /// it. They ask these then.
 fn shareCarry(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, carry: u32, end: u32) bool {
@@ -701,6 +718,10 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
             continue;
         }
         if (schedule(m, f, a, i, end)) continue;
+        if ((ops[i] == .add or ops[i] == .sub) and signedCheck(m, f, a, scalars, i, end)) {
+            i += 4;
+            continue;
+        }
         if (chain(f, a.use_count, i, end)) |c| {
             // An earlier shift can already have been folded into a high input.
             // Its register is then unavailable to the ordinary carry emitter.

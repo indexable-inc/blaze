@@ -555,53 +555,21 @@ fn lower(s: *Store, x: Id, y: Id, gap: i128, because: Because) !void {
     try s.order(x, y, gap, true, because);
 }
 
-/// What the test for an overflow asks: whether `a op b` has no signed word.
-pub const Overflow = struct { op: Op, a: Id, b: Id, result: Id };
+const checks = ssa.overflow;
+pub const Overflow = checks.Overflow;
+const pairs = checks.pairs;
 
-/// Finds the test in what the front end writes for it: the sign of `(a ^ r) & (b ^ r)`, or two halves of a product that differ.
-pub fn overflow(s: *const Store, x: ssa.Inst) ?struct { of: Overflow, truth: bool } {
+pub fn overflow(s: *const Store, x: ssa.Inst) ?checks.Test {
     if (x.op == .cmp_eq or x.op == .cmp_ne) return .{ .of = s.product(x.lhs, x.rhs) orelse s.product(x.rhs, x.lhs) orelse return null, .truth = x.op == .cmp_ne };
-    const sign = @as(u64, 1) << 63;
-    // Each says that the sign of a word is set, or that it is not.
-    const word_, const truth = switch (x.op) {
-        .cmp_ule => if (s.of(x.lhs).single() == sign) .{ x.rhs, true } else return null,
-        .cmp_ult => if (s.of(x.rhs).single() == sign) .{ x.lhs, false } else return null,
-        .cmp_lt => if (s.of(x.rhs).single() == 0) .{ x.lhs, true } else return null,
-        .cmp_le => if (s.of(x.lhs).single() == 0) .{ x.rhs, false } else return null,
-        else => return null,
-    };
-    const both = s.made(word_, .bit_and) orelse return null;
-    const l = s.made(both.lhs, .bit_xor) orelse return null;
-    const r = s.made(both.rhs, .bit_xor) orelse return null;
-    for ([_][2]Id{ .{ l.lhs, l.rhs }, .{ l.rhs, l.lhs }, .{ r.lhs, r.rhs }, .{ r.rhs, r.lhs } }, 0..) |pair, k| {
-        const other = if (k < 2) r else l;
-        const a = pair[1];
-        if (s.made(pair[0], .add)) |sum| {
-            const b = if (sum.lhs == a) sum.rhs else if (sum.rhs == a) sum.lhs else continue;
-            if (pairs(other, pair[0], b)) return .{ .of = .{ .op = .add, .a = a, .b = b, .result = pair[0] }, .truth = truth };
-        } else if (s.made(pair[0], .sub)) |rest| {
-            if (rest.lhs == a and pairs(other, a, rest.rhs)) return .{ .of = .{ .op = .sub, .a = a, .b = rest.rhs, .result = pair[0] }, .truth = truth };
-        }
-    }
-    return null;
-}
-
-fn pairs(x: ssa.Inst, a: Id, b: Id) bool {
-    return x.lhs == a and x.rhs == b or x.lhs == b and x.rhs == a;
+    return checks.addSub(s.f, x, s.of(x.lhs).single(), s.of(x.rhs).single());
 }
 
 fn product(s: *const Store, high: Id, sign: Id) ?Overflow {
-    const h = s.made(high, .smulh) orelse return null;
-    const spread = s.made(sign, .asr) orelse return null;
+    const h = checks.made(s.f, high, .smulh) orelse return null;
+    const spread = checks.made(s.f, sign, .asr) orelse return null;
     if (s.of(spread.rhs).single() != 63) return null;
-    const low = s.made(spread.lhs, .mul) orelse return null;
+    const low = checks.made(s.f, spread.lhs, .mul) orelse return null;
     return if (pairs(low, h.lhs, h.rhs)) .{ .op = .mul, .a = h.lhs, .b = h.rhs, .result = spread.lhs } else null;
-}
-
-fn made(s: *const Store, id: Id, op: Op) ?ssa.Inst {
-    if (id >= s.f.insts.len or s.f.insts.items(.op)[id] != op) return null;
-    const x = s.f.insts.get(id);
-    return if (x.ty == .u64) x else null;
 }
 
 /// Whether `a op b` overflows, if it is the same whenever control is here.
