@@ -53,28 +53,6 @@ fn first_in_block(matches: impl Fn(usize) -> Option<ByteChunk>) -> Option<usize>
     None
 }
 
-/// How many whole blocks of 64 places have no place where `left` has `one` and `right` has `other`, times 64.
-/// It is faster if `one` is the byte that is less common.
-#[inline]
-pub fn skip_apart(left: &[u8], right: &[u8], one: u8, other: u8) -> usize {
-    let (one, other) = (ByteChunk::splat(one), ByteChunk::splat(other));
-    let mut a = left;
-    let mut b = right;
-    while let (Some(x), Some(y)) = (crate::simd::load_prefix::<64>(a), crate::simd::load_prefix::<64>(b)) {
-        let alone = |from: usize| Some(ByteChunk::load_unaligned(x.get(from..)?)?.eq(one));
-        let both = |from: usize| {
-            let x = ByteChunk::load_unaligned(x.get(from..)?)?;
-            Some(x.eq(one).and(ByteChunk::load_unaligned(y.get(from..)?)?.eq(other)))
-        };
-        if first_in_block(alone).is_some() && first_in_block(both).is_some() {
-            break;
-        }
-        a = a.split_at(x.len()).1;
-        b = b.split_at(y.len()).1;
-    }
-    left.len() - a.len()
-}
-
 /// Finds the first byte of `first` that a byte of `second` follows. A set of fewer than three
 /// bytes names one of them again.
 #[inline]
@@ -309,6 +287,17 @@ pub fn count_newlines_with_stats(bytes: &[u8]) -> crate::simd::CountedNewlines {
             tail_bytes: bytes.len() - in_vectors * ByteChunk::WIDTH,
         },
     }
+}
+
+/// Whether a byte is anywhere in 64 bytes. It costs less than [`positions`].
+#[inline]
+pub fn holds(block: &[u8; 64], needle: u8) -> bool {
+    let needle = ByteChunk::splat(needle);
+    let mut any = ByteChunk::splat(0);
+    for chunk in block.chunks_exact(ByteChunk::WIDTH).filter_map(ByteChunk::load_unaligned) {
+        any = any.or(chunk.eq(needle));
+    }
+    any.to_mask().any()
 }
 
 /// Where in 64 bytes a byte is: bit `i` for `block[i]`.
