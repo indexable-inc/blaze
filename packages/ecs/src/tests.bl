@@ -1863,7 +1863,7 @@ fn flecs_4_2_parent_component_storage_1000_nodes_zero_fragmentation() -> Result<
         let pos_cid = w.register_copy::<Pos>()?;
 
         // Pre-warm the single `[Pos, Parent, ParentDepth]` archetype on the first node so we can
-        // prove that nesting 999 more distinct parents creates ZERO additional archetype tables!
+        // prove that nesting the remaining nodes creates no additional archetype tables.
         let root = w.spawn()?;
         w.set_copy(root, Pos { x: 0, y: 0 })?;
 
@@ -1883,7 +1883,8 @@ fn flecs_4_2_parent_component_storage_1000_nodes_zero_fragmentation() -> Result<
             let e = w.spawn()?;
             let x = i32::try_from(i)?;
             w.set_copy(e, Pos { x, y: 0 })?;
-            let parent = nodes.as_slice()[i / 2];
+            // With the root at index zero, its two children are nodes 1 and 2.
+            let parent = nodes.as_slice()[(i - 1) / 2];
             w.set_parent(e, parent)?;
             nodes.try_push(e).map_err(|r| EcsError::Alloc(r.why))?;
         }
@@ -1901,7 +1902,7 @@ fn flecs_4_2_parent_component_storage_1000_nodes_zero_fragmentation() -> Result<
 
         // Verify exact ParentDepth and topological parent-before-child `query_parent_cascade`.
         let leaf = nodes.as_slice()[999];
-        assert!(w.parent_depth_of(leaf)? >= 8);
+        assert_eq!(w.parent_depth_of(leaf)?, 9);
         assert_eq!(w.parent_children_slice(root).len(), 2);
 
         // Cycle rejection on `set_parent`.
