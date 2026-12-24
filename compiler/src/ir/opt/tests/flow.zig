@@ -897,3 +897,30 @@ test "the distance from a word says between which ends the word is" {
         try t.expectEqual(@as(usize, if (c.decided) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
     };
 }
+
+test "a sum that is not one of its two values says that the other one is not zero" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Which of the two the sum is compared with, and which one is then compared with zero.
+    for (0..2) |compared| for (0..2) |asked| {
+        var b = try ssa.SsaBuilder.init(a, "other", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const differs = try b.createBlock();
+        const same = try b.createBlock();
+        const parts = [2]ssa.ValueId{ try b.param(0), try b.param(1) };
+        const sum = try b.add(parts[0], parts[1]);
+        try b.branch(try b.cmp(.cmp_ne, sum, parts[compared]), differs, same);
+        b.switchToBlock(differs);
+        try b.ret(try b.cmp(.cmp_ne, parts[asked], try b.constU64(0)));
+        b.switchToBlock(same);
+        try b.ret(try b.constU64(2));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        var compares: usize = 0;
+        for (f.insts.items(.op)) |op| compares += @intFromBool(op.isCompare());
+        try t.expectEqual(@as(usize, if (asked == compared) 2 else 1), compares);
+    };
+}

@@ -3,6 +3,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const inliner = @import("inliner.zig");
+const Address = @import("address.zig");
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 
@@ -31,7 +32,7 @@ const Domain = struct {
         switch (v.op) {
             .copy, .reinterpret => d.visit(f, v.lhs),
             .fn_ptr => d.found(v.aux),
-            .add => if (method(d.module, f, v)) |id_| d.found(id_) else {
+            .add => if (method(d.module, f, id)) |id_| d.found(id_) else {
                 d.exact = false;
             },
             .select => {
@@ -52,26 +53,19 @@ const Domain = struct {
 
 /// The function that an entry of a vtable leads to, if `sum` adds the distance that is stored there to where it is stored.
 /// So a call through `&dyn Trait` whose type is known after all is a call of one function.
-fn method(m: *const ssa.Module, f: *const ssa.Function, whole: ssa.Inst) ?u32 {
-    // The rules bring the number out of a sum of two others (`rules.zig`), so it can stand around the sum too.
-    var sum = whole;
-    var further: u64 = 0;
-    if (f.insts.items(.op)[whole.rhs] == .const_u64) {
-        sum = f.insts.get(whole.lhs);
-        if (sum.op != .add) return null;
-        further = f.constValueAt(whole.rhs);
-    }
-    for ([_][2]Id{ .{ sum.lhs, sum.rhs }, .{ sum.rhs, sum.lhs } }) |side| {
-        const signed = f.insts.get(side[1]);
+fn method(m: *const ssa.Module, f: *const ssa.Function, sum: Id) ?u32 {
+    const address = Address.of(f, sum) orelse return null;
+    if (address.scale != 1) return null;
+    for (address.parts, [_]Id{ address.parts[1], address.parts[0] }) |distance, table| {
+        const signed = f.insts.get(distance);
         if (signed.op != .asr or !by32(f, signed)) continue;
         const wide = f.insts.get(signed.lhs);
         if (wide.op != .shl or !by32(f, wide)) continue;
         const load = f.insts.get(wide.lhs);
         if (load.op != .load32) continue;
-        const from = constantPlace(f, load.lhs) orelse continue;
-        const at = from + load.rhs;
-        const base = constantPlace(f, side[0]) orelse continue;
-        if (base +% further != at) continue;
+        const at = (constantPlace(f, load.lhs) orelse continue) + load.rhs;
+        const start = f.insts.get(table);
+        if (start.op != .str_ptr or start.lhs +% address.at != at) continue;
         const entries = m.vtable_entries.items;
         const i = std.sort.partitionPoint(ssa.VtableEntry, entries, at, struct {
             fn before(place: u64, e: ssa.VtableEntry) bool {
@@ -89,22 +83,9 @@ fn by32(f: *const ssa.Function, shift: ssa.Inst) bool {
 
 /// How far into the constants of the module an address is.
 fn constantPlace(f: *const ssa.Function, address: Id) ?u64 {
-    var id = address;
-    var offset: u64 = 0;
-    for (0..16) |_| {
-        const x = f.insts.get(id);
-        switch (x.op) {
-            .copy, .reinterpret => id = x.lhs,
-            .add, .gep => {
-                if (f.insts.items(.op)[x.rhs] != .const_u64) return null;
-                offset +%= f.constValueAt(x.rhs) *% (if (x.op == .gep) x.aux else 1);
-                id = x.lhs;
-            },
-            .str_ptr => return if (offset <= x.rhs) x.lhs + offset else null,
-            else => return null,
-        }
-    }
-    return null;
+    const place = Address.known(f, address);
+    const x = f.insts.get(place.from);
+    return if (x.op == .str_ptr and place.at <= x.rhs) x.lhs + place.at else null;
 }
 
 pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {

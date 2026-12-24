@@ -11,6 +11,7 @@ const Plan = @import("rewrite.zig");
 const EscapeScan = @import("store_forward.zig").EscapeScan;
 const Access = @import("memory_ssa.zig").Access;
 const Place = @import("memory_ssa.zig").Place;
+const Address = @import("address.zig");
 const runs = @import("../passes.zig").runs;
 const A = std.mem.Allocator;
 const F = ssa.Function;
@@ -186,7 +187,7 @@ const Memory = struct {
                 // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it promised.
                 const offset = std.math.cast(u32, load.origin.at) orelse return version;
                 // The address of an element is what its parts are, and they may be older than their sum.
-                if (Sum.of(m.f, load.ptr)) |parts| {
+                if (Address.of(m.f, load.ptr)) |parts| {
                     const older = m.later(parts);
                     if (older == made) return version;
                     made = older;
@@ -246,7 +247,7 @@ const Memory = struct {
     }
 
     /// The block from which on both parts are what they are. Both are on every way to their sum.
-    fn later(m: *const Memory, sum: Sum) Block {
+    fn later(m: *const Memory, sum: Address) Block {
         const a = m.owner[sum.parts[0]];
         const b = m.owner[sum.parts[1]];
         return if (m.tree.dominates(a, b)) b else a;
@@ -268,48 +269,6 @@ const Memory = struct {
     }
 };
 
-/// An address at a distance that only the program knows: a value, `by` times another one, and `at`.
-const Sum = struct {
-    parts: [2]Id,
-    by: u32,
-    at: u64,
-
-    fn of(f: *const F, ptr: Id) ?Sum {
-        const base = bare(f, ptr);
-        const x = f.insts.get(base.from);
-        if (x.op != .add and x.op != .gep or !word(f, base.from)) return null;
-        const by: u32 = if (x.op == .add) 1 else x.aux;
-        const parts = [2]Place{ bare(f, x.lhs), bare(f, x.rhs) };
-        var sum: Sum = .{ .parts = .{ parts[0].from, parts[1].from }, .by = by, .at = base.at +% parts[0].at +% parts[1].at *% by };
-        if (by == 1 and sum.parts[1] < sum.parts[0]) std.mem.swap(Id, &sum.parts[0], &sum.parts[1]);
-        return sum;
-    }
-
-    /// The value that `id` names again or is at a known distance from.
-    fn bare(f: *const F, id: Id) Place {
-        var p: Place = .{ .from = id };
-        for (0..8) |_| {
-            const x = f.insts.get(p.from);
-            // Fewer bits than an address has wrap earlier.
-            const next = switch (x.op) {
-                .copy, .reinterpret => x.lhs,
-                .gep => if (f.insts.items(.op)[x.rhs] == .const_u64) x.lhs else break,
-                .add => if (f.insts.items(.op)[x.rhs] == .const_u64) x.lhs else if (f.insts.items(.op)[x.lhs] == .const_u64) x.rhs else break,
-                else => break,
-            };
-            if (!word(f, p.from) or !word(f, next)) break;
-            if (x.op == .add or x.op == .gep) p.at +%= f.insts.get(if (next == x.lhs) x.rhs else x.lhs).constVal() *% if (x.op == .gep) x.aux else 1;
-            p.from = next;
-        }
-        return p;
-    }
-
-    fn word(f: *const F, id: Id) bool {
-        const ty = f.insts.items(.ty)[id];
-        return ty == .u64 or ty == .ptr;
-    }
-};
-
 /// The address is the value it was made from and a distance, so two pointers to one place are the same.
 const Key = struct {
     op: ssa.Op,
@@ -322,8 +281,8 @@ const Key = struct {
     version: Version,
 
     fn of(f: *const F, op: ssa.Op, ty: ssa.IrType, access: Access, version: Version) Key {
-        if (Sum.of(f, access.ptr)) |sum|
-            return .{ .op = op, .ty = ty, .from = sum.parts[0], .at = sum.at +% access.offset, .other = sum.parts[1], .by = sum.by, .version = version };
+        if (Address.of(f, access.ptr)) |sum|
+            return .{ .op = op, .ty = ty, .from = sum.parts[0], .at = sum.at +% access.offset, .other = sum.parts[1], .by = sum.scale, .version = version };
         if (access.origin.known) return .{ .op = op, .ty = ty, .from = access.origin.from, .at = access.origin.at, .version = version };
         return .{ .op = op, .ty = ty, .from = access.ptr, .at = access.offset, .version = version };
     }
