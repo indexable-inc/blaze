@@ -161,8 +161,10 @@ test "a quotient and the remainder beside it are one multiplication" {
     const ops = f.insts.items(.op);
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, ops, .umulh));
     try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .mul));
+    const empty: ssa.Module = .{};
     for ([_]u64{ 0, 9, 10, 99, 65535, 65536 + 57 }) |v| {
+        var i = ssa.Interp.init(a, &empty, .{});
         const word = v & 0xffff;
-        try t.expectEqual((word / 10 << 8) + word % 10, try ssa.testing.eval(&f, &.{v}));
+        try t.expectEqual((word / 10 << 8) + word % 10, try (try i.run(&f, &.{.{ .word = v }})).bits());
     }
 }

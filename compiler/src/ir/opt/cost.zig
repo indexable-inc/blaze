@@ -62,8 +62,9 @@ pub fn shortLoopGrowth(insts: usize) usize {
     return @max(512, insts / 2);
 }
 
-/// How many comparisons one byte may take: a value, a span, or a value that the program computes.
-pub const searched_tests = 3;
+/// How many comparisons one byte may take: a value, a span, or a value that the program computes. A set of more spans is
+/// looked up in two tables, which take six operations whatever the set is.
+pub const searched_tests = 5;
 
 /// Each search takes about 90 instructions.
 pub const searched_loops = 8;

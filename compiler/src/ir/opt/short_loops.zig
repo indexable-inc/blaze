@@ -39,11 +39,15 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     var found: std.ArrayList(Loop) = .empty;
     for (tree.rpo_order) |h| if (try match(s, f, &tree, h, &budget)) |loop| try found.append(s, loop);
     var copies: std.ArrayList(repair.Copy) = .empty;
+    var scopes: u32 = 0;
+    for (f.insts.items(.op), 0..) |op, i| {
+        if (op == .copy and ssa.Borrow.decode(f.insts.get(i)) != null) scopes = @max(scopes, f.insts.items(.aux)[i]);
+    }
     var changed = false;
     for (found.items) |loop| {
         // The loop before it may end here, and then its copies do as well.
         if (f.predsOf(loop.header).len != 2) continue;
-        try write(a, f, s, loop, &copies);
+        try write(a, f, s, loop, &copies, &scopes);
         changed = true;
     }
     if (!changed) return false;
@@ -225,7 +229,7 @@ fn value(f: *const F, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id
     };
 }
 
-fn write(a: A, f: *F, s: A, loop: Loop, copies: *std.ArrayList(repair.Copy)) !void {
+fn write(a: A, f: *F, s: A, loop: Loop, copies: *std.ArrayList(repair.Copy), scopes: *u32) !void {
     const map = try s.alloc(Id, f.insts.len);
     for (map, 0..) |*id, i| id.* = @intCast(i);
     const to = try s.alloc(Block, f.blocks.items.len);
@@ -233,6 +237,8 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *std.ArrayList(repair.Copy)) !vo
     const first: Block = @intCast(f.blocks.items.len);
     var before = loop.pre;
     for (loop.turns, 0..) |says, turn| {
+        // Two borrows of one scope are apart, and those of two turns need not be. So each turn has scopes of its own.
+        const outer = scopes.*;
         for (to, 0..) |*b, i| b.* = @intCast(i);
         const base: Block = @intCast(f.blocks.items.len);
         for (loop.blocks, base..) |b, new| to[b] = @intCast(new);
@@ -265,7 +271,14 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *std.ArrayList(repair.Copy)) !vo
                     x.rhs = 1;
                     x.aux = new;
                     try f.phi_incomings.append(a, .{ .block = before, .value = starts[i - info.inst_start - 1] });
-                } else try relocated(a, f, i, &x, map, to);
+                } else {
+                    try relocated(a, f, i, &x, map, to);
+                    if (x.op == .copy and ssa.Borrow.decode(x) != null) {
+                        x.aux +|= outer;
+                        scopes.* = @max(scopes.*, x.aux);
+                        if (x.aux == NONE) x.rhs = NONE;
+                    }
+                }
                 std.debug.assert(map[i] == f.insts.len);
                 try f.insts.append(a, x);
                 if (x.op != .block) try copies.append(s, .{ .value = @intCast(i), .block = new, .copy = map[i] });
@@ -373,4 +386,45 @@ test "a loop whose length only the caller knows stays" {
     var f = try b.finish();
     defer f.deinit(a);
     try t.expect(!try run(a, &f, a));
+}
+
+test "the borrows of one turn say nothing of those of another" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "pairs", &.{.ptr}, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const words = try b.param(0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(body);
+    b.switchToBlock(body);
+    const i = try b.readVar(0, body);
+    const here = try b.gep(words, i, 8);
+    // Each word goes into the next one, so the target of a turn is the source of the turn after it.
+    const sides = [2]Id{ try b.know(here, .{ .nonzero = true }), try b.know(try b.gep(here, try b.constU64(1), 8), .{ .nonzero = true }) };
+    for (sides, 0..) |side, input| {
+        b.insts.items(.rhs)[side] = @bitCast(ssa.Borrow{ .input = @intCast(input), .exclusive = true });
+        b.insts.items(.aux)[side] = 1;
+    }
+    try b.store64(sides[1], try b.load64(sides[0], 0), 0);
+    const next = try b.add(i, try b.constU64(1));
+    try b.writeVar(0, body, next);
+    try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(3)), body, exit);
+    b.switchToBlock(exit);
+    try b.ret(null);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try run(a, &f, a));
+    try ssa.validateFunc(a, &f, null);
+    _ = try @import("cfg.zig").simplify(a, &f, a, null);
+    var named: std.ArrayList(Id) = .empty;
+    defer named.deinit(a);
+    for (0..f.insts.len) |k| if (f.insts.items(.op)[k] == .copy and f.borrow(@intCast(k)) != null) try named.append(a, @intCast(k));
+    try t.expectEqual(6, named.items.len);
+    for (named.items, 0..) |x, n| for (named.items[n + 1 ..], n + 1..) |y, m| {
+        try t.expectEqual(n / 2 == m / 2, f.separate(x, y));
+    };
 }
