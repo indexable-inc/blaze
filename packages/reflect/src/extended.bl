@@ -36,9 +36,6 @@ pub const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
     [0u8; 32]
 }
 
-#[rustc_intrinsic]
-pub(super) const fn blaze_code_digest<F>() -> [u8; 32];
-
 impl<E: Enum> EnumMeta for E {
     fn as_str(&self) -> &'static str {
         inline for arm in self { arm.name }

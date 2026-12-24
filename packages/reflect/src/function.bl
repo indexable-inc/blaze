@@ -39,15 +39,11 @@ pub const fn code_digest<F: Copy>(_: F) -> CodeDigest {
 /// [`code_digest`] for code that has only the type of the function.
 pub const fn code_digest_of<F>() -> CodeDigest {
     // Not in a constant of its own: a function that asks for its own digest would need that constant to make it.
-    #[cfg(blaze)]
-    {
-        CodeDigest(crate::extended::blaze_code_digest::<F>())
-    }
-    #[cfg(not(blaze))]
-    {
-        panic!("only Blaze knows the digest of code")
-    }
+    CodeDigest(blaze_code_digest::<F>())
 }
+
+#[rustc_intrinsic]
+const fn blaze_code_digest<F>() -> [u8; 32];
 
 /// One parameter in declaration order.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
