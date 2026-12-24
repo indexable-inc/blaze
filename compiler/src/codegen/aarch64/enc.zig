@@ -95,12 +95,6 @@ pub const smaxImm = MinMax(0).imm;
 pub const umaxImm = MinMax(1).imm;
 pub const sminImm = MinMax(2).imm;
 pub const uminImm = MinMax(3).imm;
-pub const smaxW = MinMax(0).regW;
-pub const umaxW = MinMax(1).regW;
-pub const sminW = MinMax(2).regW;
-pub const uminW = MinMax(3).regW;
-pub const smaxImmW = MinMax(0).immW;
-pub const umaxImmW = MinMax(1).immW;
 pub const sminImmW = MinMax(2).immW;
 pub const uminImmW = MinMax(3).immW;
 

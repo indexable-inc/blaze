@@ -214,11 +214,6 @@ const jit_threads = @import("jit_threads.zig");
 // Incremental and SFI drivers load the arena internally.
 pub threadlocal var current_module: ?*const ssa.Module = null;
 
-pub fn traceExit(code: u64) callconv(.c) noreturn {
-    if (code == 101) crash.printCurrentBacktrace("exit(101)");
-    std.process.exit(@truncate(code));
-}
-
 pub const JitArena = struct {
     symbols: crash.Table,
 
@@ -243,11 +238,6 @@ pub const JitArena = struct {
 
     pub fn loadNamed(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module) JitError!JitArena {
         return loadReserved(allocator, compiled, module, null, &.{});
-    }
-    /// Supply additional instruction-start relocations for external or writable data.
-    /// Local references in ordinary backend images are already linked.
-    pub fn loadX86(allocator: Allocator, compiled: *const X86Module, patches: []const X86.Patch) JitError!JitArena {
-        return loadReserved(allocator, compiled, current_module, null, patches);
     }
 
     // Split names as the PE linker does, so a run and a build bind the same export.

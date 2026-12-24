@@ -307,93 +307,19 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
 
     var total: u32 = 0;
 
-    // Classify eligible straight-line pure/leaf callees (`bb0 -> jump* -> ret`, no branches/loops/calls).
     var measured: usize = 0;
     const eligible = if (work) |w| w.leaves else try Bitset.init(scratch, n_fns);
     for (module.functions.items, 0..) |*f, fi| {
         if (specialize) measured += @intFromBool(f.profile_count != 0);
         if (work) |w| if (!w.active[fi]) continue;
         eligible.clear(fi);
-        if (f.attrs.inlining == .never) continue;
         const limit = switch (f.attrs.inlining) {
             .always => std.math.maxInt(usize),
             .hint => @max(choices.limits.graph, max_insts *| 2),
-            .auto, .never => @max(max_insts, choices.limits.graph),
+            .auto => @max(max_insts, choices.limits.graph),
+            .never => continue,
         };
-        var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= limit and f.insts.len >= 2;
-        if (f.ret_type.isPair()) {
-            if (ok and pairLeaf(f)) eligible.set(fi);
-            continue;
-        }
-        if (ok) {
-            const ops = f.insts.items(.op);
-            const lhs = f.insts.items(.lhs);
-            const aux = f.insts.items(.aux);
-            var visited: u64 = 0;
-            var cur: BlockId = 0;
-            var steps: usize = 0;
-            var reached_ret = false;
-            var stack = false;
-            while (steps < f.blocks.items.len) : (steps += 1) {
-                const bit: u64 = @as(u64, 1) << @intCast(cur);
-                if ((visited & bit) != 0) {
-                    ok = false;
-                    break;
-                }
-                visited |= bit;
-                const binfo = f.blocks.items[cur];
-                if (binfo.inst_end <= binfo.inst_start) {
-                    ok = false;
-                    break;
-                }
-                var ci = binfo.inst_start + 1;
-                while (ci + 1 < binfo.inst_end) : (ci += 1) {
-                    const op = ops[ci];
-                    if (op == .stack_alloc) {
-                        stack = true;
-                        if (f.insts.items(.aux)[ci] != ssa.NONE) ok = false;
-                    }
-                    if (op == .argument_area or op == .call or op == .call_indirect or op == .syscall or op == .vector or op == .encoded or op == .memchr or op == .peek128 or op == .phi or op == .jump or op == .branch or op == .ret) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (!ok) break;
-                const term_idx = binfo.inst_end - 1;
-                switch (ops[term_idx].terminator() orelse {
-                    ok = false;
-                    break;
-                }) {
-                    .jump => {
-                        const tgt = aux[term_idx];
-                        if (tgt >= f.blocks.items.len) {
-                            ok = false;
-                            break;
-                        }
-                        cur = tgt;
-                    },
-                    .ret => {
-                        var base = lhs[term_idx];
-                        while (base != NONE and (ops[base] == .gep or ops[base] == .copy)) {
-                            if (lhs[base] >= base) {
-                                ok = false;
-                                break;
-                            }
-                            base = lhs[base];
-                        }
-                        if (base != NONE and ops[base] == .stack_alloc) ok = false;
-                        reached_ret = true;
-                        break;
-                    },
-                    .branch, .unwind, .trap => {
-                        ok = false;
-                        break;
-                    },
-                }
-            }
-            if (!reached_ret or (stack and !localStack(f))) ok = false;
-        }
-        if (ok) eligible.set(fi);
+        if (straight(f, limit)) eligible.set(fi);
     }
 
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
@@ -1067,6 +993,34 @@ fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent
         _ = try cfg.simplify(a, f, scratch, trace);
     }
     return changed;
+}
+
+/// Whether `f` is one line of instructions without a call. They go where the call was, and no block of the caller is cut.
+fn straight(f: *ssa.Function, limit: usize) bool {
+    const blocks = f.blocks.items;
+    if (f.ret_type.isPair()) return pairLeaf(f);
+    if (blocks.len == 0 or blocks.len > 64 or f.insts.len < 2 or f.insts.len > limit) return false;
+    var slots = false;
+    var at: BlockId = 0;
+    // A line has no more blocks than the function. What goes on for longer is a loop.
+    for (blocks) |_| {
+        const block = blocks[at];
+        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1], block.inst_start + 1..) |op, i| switch (op) {
+            .argument_area, .call, .call_indirect, .syscall, .vector, .encoded, .memchr, .peek128, .phi => return false,
+            .stack_alloc => {
+                if (f.insts.items(.aux)[i] != NONE) return false;
+                slots = true;
+            },
+            else => {},
+        };
+        const end = f.insts.get(block.inst_end - 1);
+        switch (end.op) {
+            .jump => at = end.aux,
+            .ret => return !slots or (!returnsStackSlot(f) and localStack(f)),
+            else => return false,
+        }
+    }
+    return false;
 }
 
 fn localStack(f: *ssa.Function) bool {
