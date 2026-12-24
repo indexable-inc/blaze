@@ -34,7 +34,8 @@ pub const Certain = struct {
         return false;
     }
 
-    /// The block that every run goes to from `n`. Only the statements of `n` are asked.
+    /// The block that every run goes to from `n`. A constant may have been
+    /// assigned before the first of several blocks testing a match.
     pub fn taken(c: Certain, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
         if (x.names == .variants) return null;
         const value = try c.settled(n, c.statements(n).len, x.value, 0) orelse return null;
@@ -67,7 +68,7 @@ pub const Certain = struct {
             if (rows[i] != .assign or rows[i].assign.place.local != place.local) continue;
             if (rows[i].assign.place.path.len != 0) return null;
             break rows[i].assign.value;
-        } else return null;
+        } else c.onlyConstant(place.local) orelse return null;
         const value: Wide = switch (made) {
             .use => |y| try c.settled(n, i, y, depth + 1) orelse return null,
             .cast => |y| cast: {
@@ -133,6 +134,11 @@ pub const Certain = struct {
             i -= 1;
             if (rows[i] == .assign and rows[i].assign.place.local == local) return if (rows[i].assign.place.path.len == 0) rows[i].assign.value else null;
         }
+        return c.onlyConstant(local);
+    }
+
+    /// A caller also rules out writes through another name with `shared`.
+    fn onlyConstant(c: Certain, local: g.Local) ?g.Rvalue {
         if (@backingInt(local) != 0 and @backingInt(local) <= c.body.args) return null;
         var only: ?g.Rvalue = null;
         for (c.body.blocks) |*b| {
