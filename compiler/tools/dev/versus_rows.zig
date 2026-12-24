@@ -147,12 +147,13 @@ pub const rows = [_]Row{
     cli("bcsv", "count", "csv-rows", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 16),
     with(cli("bcsv", "statistics", "csv-rows", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4), .{ .our_args = &.{ "stats", "bytes", "rows500k.csv" } }),
     cli("bcsv", "filter", "csv-rows", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
-    cli("btoml", "format", "tomlfmt", "btoml", &.{ "fmt", "toml" }, &.{"toml"}, 2),
+    cli("btoml", "format", "toml-layout", "btoml", &.{ "fmt", "toml" }, &.{"toml"}, 2),
     with(cli("bmd", "render Markdown", "markdown-html", "bmd", &.{ "--commonmark", "--unsafe-html", "manual.md" }, &.{"manual.md"}, 1), .{ .our_args = &.{"manual.md"} }),
     // Our packages against Blood's, by their public functions.
     pair("ansi", 1),
     pair("arrow", 3),
     pair("cbor", 3),
+    pair("bitmap", 1),
     pair("color", 1),
     pair("git", 2),
     pair("image", 8),
@@ -257,7 +258,6 @@ pub const rows = [_]Row{
     ++ missing("scheduler-eval", &.{ "w1 compute scaling", "w2 fork and join", "w3 mixed blocking", "w4 channels", "w5 server shards", "w6 mutex storm", "w7 preemption", "w8 fork flood", "w9 dead connections", "w10 process limit", "w11 cancelled agents", "w12 caller runs", "w13 locked shards", "w14 wake-ups", "w15 join order", "w16 drain" }, "nearest: packages/parallel and tasks") //
     // Packages of Blood's without a counterpart here.
     ++ missing("packages", &.{"binfmt"}, "nearest: packages/machine and link; no reader with a public function of the same job") //
-    ++ missing("packages", &.{"bitmap"}, "we have no compressed set of integers; own::BitCol is a plain column of bits") //
     ++ missing("packages", &.{"math"}, "theirs is vectors, matrices and boxes of f32, ours functions of one number") //
     ++ missing("packages", &.{"proto"}, "we have no protobuf package") //
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //

@@ -120,6 +120,9 @@ jobs:
       - uses: ./.github/actions/library
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
+      # LLVM takes 13 GB there for the tests alone, and what does not fit stops the whole machine.
+      - run: sudo sh -c 'fallocate -l 16G /mnt/more && chmod 600 /mnt/more && mkswap /mnt/more && swapon /mnt/more' && free -g
+        if: matrix.system == 'linux-arm64'
       # Each Linux integration test builds std with two compiler threads on a four-core runner.
       - run: |
           if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi

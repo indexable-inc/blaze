@@ -273,6 +273,86 @@ fn budget_exceeded_is_typed_error() {
     assert_eq!(res, Err(DiffError::BudgetExceeded { steps: 50 }));
 }
 
+/// How many elements a script removes and adds. It fails if the script does not lead from `a` to `b`.
+fn edits(a: &[u32], b: &[u32], algorithm: Algorithm) -> usize {
+    let h = heap();
+    let opts = DiffOpts { algorithm, budget: DEFAULT_BUDGET, alloc: h.alloc() };
+    let changes = arrays(a, b, opts).expect("a script");
+    let (old, new) = reconstruct_slices(changes.as_slice(), h.alloc());
+    assert!(old.as_slice() == a && new.as_slice() == b, "the script leads elsewhere");
+    changes
+        .as_slice()
+        .iter()
+        .map(|change| match change {
+            Change::Equal(_) => 0,
+            Change::Delete(run) | Change::Insert(run) => run.len(),
+        })
+        .sum()
+}
+
+/// More elements than are compared directly, so that they get numbers.
+#[test]
+fn property_numbered_elements_match_dp_oracle() {
+    let h = heap();
+    blaze_sim::check(Config::cases(128), |tape| {
+        let kinds = u64::try_from(tape.int_in(2..=60, "kinds")).unwrap_or(2);
+        let mut a = OwnVec::new_in(h.alloc());
+        for _ in 0..tape.int_in(40..=120, "n") {
+            a.push(u32::try_from(tape.below(kinds, "a")).unwrap_or(0));
+        }
+        // The other side is made from this one, or is another draw.
+        let related = tape.coin("related");
+        let mut b = OwnVec::new_in(h.alloc());
+        for &item in a.as_slice() {
+            match if related { tape.below(8, "change") } else { 0 } {
+                0 => b.push(u32::try_from(tape.below(kinds + 5, "b")).unwrap_or(0)),
+                1 => {}
+                2 => {
+                    b.push(item);
+                    b.push(item);
+                }
+                _ => b.push(item),
+            }
+        }
+        let least = dp_edit_distance(a.as_slice(), b.as_slice(), h.alloc());
+        assert_eq!(edits(a.as_slice(), b.as_slice(), Algorithm::Myers), least);
+        assert!(edits(a.as_slice(), b.as_slice(), Algorithm::Patience) >= least);
+    });
+}
+
+/// Ranges that need more changes than are searched for, with elements to cut at and without any.
+#[test]
+fn hard_ranges_are_cut() {
+    let mut state = 1u32;
+    let mut draw = |kinds: u32| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state % kinds
+    };
+    let h = heap();
+    // Few kinds: nothing is there only once.
+    let (mut a, mut b) = (OwnVec::new_in(h.alloc()), OwnVec::new_in(h.alloc()));
+    for _ in 0..3000 {
+        a.push(draw(4));
+        b.push(draw(4));
+    }
+    let least = edit_distance(a.as_slice(), b.as_slice(), 100_000_000, h.alloc()).expect("distance");
+    assert!(least > 512, "{least} changes are not hard");
+    let found = edits(a.as_slice(), b.as_slice(), Algorithm::Myers);
+    assert!((least..=least + least / 4).contains(&found), "{found} changes, and {least} do");
+
+    // Each once, in blocks that changed places.
+    let (mut a, mut b) = (OwnVec::new_in(h.alloc()), OwnVec::new_in(h.alloc()));
+    for i in 0..4000u32 {
+        a.push(i);
+        b.push(i / 500 * 500 % 4000 + (i + 250) % 500);
+    }
+    // Of each block the longer half stays, or either if they are equal.
+    assert_eq!(edits(a.as_slice(), b.as_slice(), Algorithm::Myers), 4000);
+    assert_eq!(edits(a.as_slice(), b.as_slice(), Algorithm::Patience), 4000);
+}
+
 #[test]
 fn property_slices_match_dp_oracle() {
     let h = heap();
