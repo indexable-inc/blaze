@@ -12,6 +12,7 @@ const NONE = ssa.NONE;
 const DomInfo = ssa.DomInfo;
 const computeRpo = ssa.computeRpo;
 const OptStats = @import("pipeline.zig").OptStats;
+const Added = @import("scalar.zig").Added;
 
 const BlockOrder = struct {
     order: []BlockId = &.{},
@@ -279,7 +280,7 @@ pub fn compactAndDce(
     scratch: Allocator,
     func: *Function,
     local: Bitset,
-    hoisted_consts: []const Inst,
+    added: []const Added,
     canonical: []const ValueId,
     has_stack_alloc: bool,
     callees: ssa.CalleeFacts,
@@ -289,7 +290,7 @@ pub fn compactAndDce(
     trace: ?*Trace,
 ) !u32 {
     const orig_n = func.insts.len;
-    const total_n = orig_n + hoisted_consts.len;
+    const total_n = orig_n + added.len;
 
     const live = try Bitset.init(scratch, total_n);
 
@@ -343,11 +344,11 @@ pub fn compactAndDce(
             },
             .udiv, .urem, .sdiv => blk: {
                 const rhs = canonical[rhss[i]];
-                const divisor = if (rhs < orig_n) func.insts.get(rhs) else hoisted_consts[rhs - orig_n];
+                const divisor = if (rhs < orig_n) func.insts.get(rhs) else added[rhs - orig_n].inst;
                 if (divisor.op != .const_u64 or divisor.constVal() == 0) break :blk true;
                 if (op != .sdiv or divisor.constVal() != std.math.maxInt(u64)) break :blk false;
                 const lhs = canonical[lhss[i]];
-                const dividend = if (lhs < orig_n) func.insts.get(lhs) else hoisted_consts[lhs - orig_n];
+                const dividend = if (lhs < orig_n) func.insts.get(lhs) else added[lhs - orig_n].inst;
                 break :blk dividend.op != .const_u64 or dividend.constVal() == 1 << 63;
             },
             else => false,
@@ -360,7 +361,11 @@ pub fn compactAndDce(
     // Backward liveness flood in O(n).
     while (worklist.items.len > 0) {
         const id = worklist.pop().?;
-        if (id >= orig_n) continue; // Hoisted const has no operands.
+        if (id >= orig_n) {
+            const x = added[id - orig_n].inst;
+            if (x.op != .const_u64) for ([_]ValueId{ x.lhs, x.rhs }) |v| mark(live, &worklist, canonical, v);
+            continue;
+        }
         if (ops[id] == .load8 or ops[id] == .load16 or ops[id] == .load32 or ops[id] == .load64 or ops[id] == .load128) {
             const slot = lhss[id];
             if (has_stack_alloc and local.get(slot)) {
@@ -396,15 +401,22 @@ pub fn compactAndDce(
 
     const layout: BlockOrder = if (hot_cold_layout) try computeHotColdBlockOrder(scratch, func, callees, dom_opt, false) else .{};
     if (layout.order.len != 0) stats.blocks_reordered += 1;
-    return emitCompact(allocator, scratch, func, hoisted_consts, canonical, live, layout, trace);
+    return emitCompact(allocator, scratch, func, added, canonical, live, layout, trace);
 }
 
-fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoisted_consts: []const Inst, canonical: []const ValueId, live: Bitset, layout: BlockOrder, trace: ?*Trace) !u32 {
+/// Appends what a pass added, if anybody reads it.
+fn place(to: *std.MultiArrayList(Inst), remap: []ValueId, live: Bitset, x: Inst, id: usize) void {
+    if (!live.get(id)) return;
+    remap[id] = @intCast(to.len);
+    to.appendAssumeCapacity(x);
+}
+
+fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, added: []const Added, canonical: []const ValueId, live: Bitset, layout: BlockOrder, trace: ?*Trace) !u32 {
     const orig_n = func.insts.len;
     const total_n = canonical.len;
     const ops = func.insts.items(.op);
     const live_count = live.popCount();
-    const in_place = live_count == orig_n and hoisted_consts.len == 0 and layout.order.len == 0;
+    const in_place = live_count == orig_n and added.len == 0 and layout.order.len == 0;
     if (in_place) {
         for (canonical, 0..) |v, i| {
             if (v != i) break;
@@ -420,7 +432,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     var new_insts: std.MultiArrayList(Inst) = .{};
     // With monotone source blocks and no insertions the write cursor
     // never passes unread instructions, even when whole runs die.
-    const reuse = hoisted_consts.len == 0 and layout.order.len == 0 and ordered: {
+    const reuse = added.len == 0 and layout.order.len == 0 and ordered: {
         var end: usize = 0;
         for (func.blocks.items) |blk| {
             if (blk.inst_start < end) break :ordered false;
@@ -470,17 +482,18 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
 
             // In block 0, emit any live hoisted constants right after phis so they dominate all blocks.
             if (b_idx == 0) {
-                for (hoisted_consts, 0..) |h_inst, h_idx| {
-                    const old_h_id = orig_n + h_idx;
-                    if (!live.get(old_h_id)) continue;
-                    const new_id: ValueId = @intCast(new_insts.len);
-                    remap[old_h_id] = new_id;
-                    new_insts.appendAssumeCapacity(h_inst);
-                }
+                for (added, orig_n..) |x, id| if (x.before == NONE) place(&new_insts, remap, live, x.inst, id);
             }
+            // The walk went through the block in order, so what it added there stands in order.
+            var next: usize = for (added, 0..) |x, k| {
+                if (x.before != NONE and x.before >= old_start and x.before < old_end) break k;
+            } else added.len;
 
             // Emit remaining live body instructions.
             while (i < old_end) : (i += 1) {
+                while (next < added.len and (added[next].before == NONE or added[next].before == i)) : (next += 1) {
+                    if (added[next].before == i) place(&new_insts, remap, live, added[next].inst, orig_n + next);
+                }
                 if (!live.get(i)) continue;
                 const new_id: ValueId = @intCast(new_insts.len);
                 remap[i] = new_id;

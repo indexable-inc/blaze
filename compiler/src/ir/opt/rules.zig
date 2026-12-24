@@ -54,6 +54,9 @@ pub const table = .{
     .{ "(sub (add x A) B)", "(add x A-B)" },
     .{ "(add (sub x A) B)", "(sub x A-B)" },
     .{ "(add (sub A x) B)", "(sub A+B x)" },
+    // The number comes last: accesses at several distances from x + y then share that sum, and it goes into each of them.
+    .{ "(add y (add x A))", "(add (add x y) A)" },
+    .{ "(add (add x A) y)", "(add (add x y) A)" },
     // Ring cancellation for wrapping addition and subtraction.
     .{ "(add (sub x y) y)", "x" },
     .{ "(add y (sub x y))", "x" },
@@ -129,6 +132,9 @@ pub const table = .{
     .{ "(cmp_ne x x)", "0" },
     .{ "(cmp_lt x x)", "0" },
     .{ "(cmp_ult x x)", "0" },
+    // From B to A, both included. Below B the difference wraps to more than A-B.
+    .{ "(bit_and (cmp_ule B x) (cmp_ule x A))", "(cmp_ule (sub x B) A-B)", "B<=A" },
+    .{ "(bit_or (cmp_ult x B) (cmp_ult A x))", "(cmp_ult A-B (sub x B))", "B<=A" },
 
     // All or nothing of a value, as a sum or a difference that saturates is written.
     .{ "(bit_or y (sub 0 f))", "(select f ones y)" },
@@ -156,7 +162,7 @@ pub const table = .{
 };
 
 pub const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"~A", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"B<<A", @"A*B+C", @"A+C" };
-pub const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B" };
+pub const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"B<=A", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B" };
 
 pub const Head = union(enum) {
     op: Op,
@@ -196,7 +202,16 @@ pub const rules = blk: {
     var out: [table.len]Rule = undefined;
     for (&out, table) |*r, line| {
         r.* = .{ .text = line[0], .lhs = parse(line[0]), .rhs = parse(line[1]), .when = if (line.len == 3) @field(Guard, line[2]) else .always };
-        if (r.rhs == .node) for (r.rhs.node.args) |arg| if (arg != .leaf) @compileError("one instruction replaces one: " ++ line[1]);
+        if (r.rhs != .node) continue;
+        var inner = 0;
+        for (r.rhs.node.args) |arg| if (arg == .node) {
+            const plain = for (arg.node.args) |leaf| {
+                if (leaf != .leaf) break false;
+            } else arg.node.head == .op and arg.node.args.len == 2;
+            if (!plain or r.rhs.node.head != .op) @compileError("the inner instruction reads two values that are there: " ++ line[1]);
+            inner += 1;
+        };
+        if (inner > 1) @compileError("two instructions at most replace what is there: " ++ line[1]);
     }
     break :blk out;
 };
@@ -244,6 +259,7 @@ pub fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
         .@"A<=B<W" => a <= b and b < w,
         .@"A<B" => a < b,
         .@"A<=B" => a <= b,
+        .@"B<=A" => b <= a,
         .@"A!=0" => a != 0,
         .@"B<W,A>>B=ones>>B" => b < w and std.math.shr(T, ~a, b) == 0,
         .@"B<W,A<<B=ones<<B" => b < w and std.math.shl(T, ~a, b) == 0,
@@ -257,10 +273,32 @@ pub const Replacement = union(enum) {
     value: Id,
     constant: u64,
     /// `third` is the last value of a select.
-    op: struct { op: Op, l: Operand, r: Operand, third: ?Operand = null },
+    op: struct {
+        op: Op,
+        l: Operand,
+        r: Operand,
+        third: ?Operand = null,
+        /// The instructions among the operands of the old one, which it needs no more. An inner instruction is worth it
+        /// only if one of them goes.
+        freed: [2]Id = @splat(NONE),
+    },
     address: struct { base: Id, disp: u32 },
+
     /// An existing value, or a constant that the pass must materialise.
-    pub const Operand = union(enum) { value: Id, constant: u64 };
+    pub const Plain = union(enum) { value: Id, constant: u64 };
+    pub const Operand = union(enum) {
+        value: Id,
+        constant: u64,
+        /// One that the pass has to put before the instruction that reads it.
+        inner: Inner,
+
+        pub fn of(plain: Plain) Operand {
+            return switch (plain) {
+                inline else => |v, tag| @unionInit(Operand, @tagName(tag), v),
+            };
+        }
+    };
+    pub const Inner = struct { op: Op, l: Plain, r: Plain };
 };
 
 /// What the pass knows about the function it reads.
@@ -273,6 +311,28 @@ pub const Facts = struct {
     is_const: Bitset,
     is_bool: Bitset,
     values: []const u64,
+
+    /// For a function that no pass walks. Only constants are known.
+    pub fn of(a: std.mem.Allocator, f: *const ssa.Function) !Facts {
+        const n = f.insts.len;
+        var facts: Facts = .{
+            .ops = f.insts.items(.op),
+            .tys = f.insts.items(.ty),
+            .lhs = f.insts.items(.lhs),
+            .rhs = f.insts.items(.rhs),
+            .aux = f.insts.items(.aux),
+            .is_const = try Bitset.init(a, n),
+            .is_bool = .{ .words = &.{}, .bit_len = 0 },
+            .values = &.{},
+        };
+        const values = try a.alloc(u64, n);
+        for (facts.ops, values, 0..) |op, *v, i| if (op == .const_u64) {
+            facts.is_const.set(i);
+            v.* = f.constValueAt(@intCast(i));
+        };
+        facts.values = values;
+        return facts;
+    }
 
     /// Limit the walk on shared expressions. Saturation can lose precision
     /// but never wraps an upper bound into a smaller value.
@@ -375,7 +435,7 @@ const Match = struct {
         return if (k) |v| v.value else 0;
     }
 
-    fn result(m: *const Match, comptime leaf: Leaf, comptime arity: usize, args: [3]u32) Replacement.Operand {
+    fn result(m: *const Match, comptime leaf: Leaf, comptime arity: usize, args: [3]u32) Replacement.Plain {
         switch (leaf) {
             .x, .f => return .{ .value = m.x },
             .y => return .{ .value = m.y },
@@ -390,6 +450,13 @@ const Match = struct {
             if (old.id != NONE and old.value == v) return .{ .value = old.id };
         };
         return .{ .constant = v };
+    }
+
+    fn operand(m: *const Match, comptime t: Term, comptime arity: usize, args: [3]u32) Replacement.Operand {
+        return switch (t) {
+            .leaf => |leaf| .of(m.result(leaf, arity, args)),
+            .node => |node| .{ .inner = .{ .op = node.head.op, .l = m.result(node.args[0].leaf, arity, args), .r = m.result(node.args[1].leaf, arity, args) } },
+        };
     }
 };
 
@@ -434,9 +501,13 @@ pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof
                 .node => |to| return switch (to.head) {
                     .op => |op| .{ .op = .{
                         .op = op,
-                        .l = m.result(to.args[0].leaf, head.arity(), args),
-                        .r = m.result(to.args[1].leaf, head.arity(), args),
-                        .third = if (op == .select) m.result(to.args[2].leaf, head.arity(), args) else null,
+                        .l = m.operand(to.args[0], head.arity(), args),
+                        .r = m.operand(to.args[1], head.arity(), args),
+                        .third = if (op == .select) m.operand(to.args[2], head.arity(), args) else null,
+                        .freed = if (comptime head.arity() < 2) @splat(NONE) else .{
+                            if (comptime rule.lhs.node.args[0] == .node) args[0] else NONE,
+                            if (comptime rule.lhs.node.args[1] == .node) args[1] else NONE,
+                        },
                     } },
                     .address => .{ .address = .{
                         .base = m.x,
@@ -601,6 +672,7 @@ test "what counts as a boolean is 0 or 1 for every pair of bytes" {
 }
 
 test "a wrong right side or guard of a rewrite rule is refused" {
+    @setEvalBranchQuota(10_000);
     inline for (.{
         .{ "(mul x A)", "(shl x A-1)", .@"pow2(A)" },
         .{ "(udiv x A)", "(lsr x A)", .@"pow2(A)" },
@@ -622,6 +694,11 @@ test "a wrong right side or guard of a rewrite rule is refused" {
         .{ "(shl (bit_and (lsr x A) B) A)", "(bit_and x B)", .@"A<W" },
         .{ "(sub x (sub x y))", "x", .always },
         .{ "(low32 x)", "x", .always },
+        .{ "(add y (add x A))", "(add (sub x y) A)", .always },
+        .{ "(bit_and (cmp_ule B x) (cmp_ule x A))", "(cmp_ule (sub x B) A-B)", .always },
+        .{ "(bit_and (cmp_ule B x) (cmp_ule x A))", "(cmp_ult (sub x B) A-B)", .@"B<=A" },
+        .{ "(bit_or (cmp_ult x B) (cmp_ult A x))", "(cmp_ule A-B (sub x B))", .@"B<=A" },
+        .{ "(bit_and (cmp_ule B x) (cmp_ule x A))", "(cmp_ule (sub B x) A-B)", .@"B<=A" },
     }) |bad| {
         errdefer std.debug.print("accepted {s} -> {s}\n", .{ bad[0], bad[1] });
         try std.testing.expect(!holds(.{ .text = bad[0], .lhs = comptime parse(bad[0]), .rhs = comptime parse(bad[1]), .when = bad[2] }));
