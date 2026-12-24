@@ -158,7 +158,7 @@ fn a_returned_failure_ends_the_board_with_its_record() {
 /// every case counted.
 #[test]
 fn a_pass_ends_the_board_passed_and_another_check_runs_its_declared_cases() {
-    let given: [&[u64]; 2] = [&[3, 4], &[5]];
+    let given: [&[u64]; 2] = [&[3], &[5]];
     let spec = Spec {
         target_check: 1,
         given: &given,

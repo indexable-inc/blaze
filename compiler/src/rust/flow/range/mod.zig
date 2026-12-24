@@ -24,8 +24,7 @@ fn subscripts(b: *const g.Body) u64 {
     return count;
 }
 
-/// Whether the flow graph of `owner` is proved. Constants run at compile time,
-/// where a failed check is an error already.
+/// Whether the flow graph of `owner` is always proved.
 pub fn proves(q: anytype, owner: ids.Def, edition: ids.Edition) bool {
     return edition.isBlaze() and follows(q, owner);
 }
@@ -68,7 +67,13 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
     if (comptime !written.known(@TypeOf(q))) return .{ .body = b.* };
     const asked = observations != null and observations.?.clauses.len != 0;
     const strict = proves(q, owner, edition);
-    if (!strict and !asked and !spares(q, owner)) {
+    if (!strict and !asked and !follows(q, owner)) return .{ .body = b.* };
+    const contract = try effects.contract(q, owner, false);
+    const panics = (contract.allowed | contract.trusted) & row.bit(.panic) != 0;
+    // Older editions keep their meaning, but a promise not to panic needs the proof in each. What is not proved keeps
+    // its check there, and the effects refuse it.
+    const promised = !strict and !panics and follows(q, owner);
+    if (!strict and !asked and !promised and !spares(q, owner)) {
         if (@hasDecl(root, "countBounds") and root.count_bounds) {
             const n = subscripts(b);
             root.countBounds(n, n);
@@ -98,18 +103,17 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
             return written.blaze(s.q, s.owner, o);
         }
     };
-    const contract = try effects.contract(q, owner, false);
     const item = q.node(owner);
     const source = Source{
         .q = q,
         .owner = owner,
-        .items = strict,
-        // The rules of the blaze edition ask for an answer. In an older one it is a gain, and has to be cheap.
-        .work = if (strict or asked) std.math.maxInt(u64) else 20_000 + 64 * @as(u64, b.blocks.len + b.statements.len),
+        .items = strict or promised,
+        // The rules of the blaze edition ask for an answer. In an older one without a promise it is a gain, and has to be cheap.
+        .work = if (strict or asked or promised) std.math.maxInt(u64) else 20_000 + 64 * @as(u64, b.blocks.len + b.statements.len),
         .inferred = item == .item_fn and item.item_fn.effects.start == item.item_fn.effects.end,
     };
-    const result = range.prove(a, ts, q, b, source, (contract.allowed | contract.trusted) & row.bit(.panic) != 0, observations) catch |err|
-        return if (strict or asked or err == error.OutOfMemory) err else .{ .body = b.* };
+    const result = range.prove(a, ts, q, b, source, panics, observations) catch |err|
+        return if (strict or asked or promised or err == error.OutOfMemory) err else .{ .body = b.* };
     if (@hasDecl(root, "countBounds") and root.count_bounds and result == .body) root.countBounds(subscripts(b), subscripts(&result.body));
     return result;
 }

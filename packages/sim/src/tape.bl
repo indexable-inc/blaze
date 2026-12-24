@@ -13,7 +13,7 @@
 use core::alloc::Allocator;
 use core::ops::Range;
 use blaze_own::spin::{SpinMutex, SpinMutexOpts, Yield};
-use blaze_own::{Alloc, DropWith, cap::Vec as CapVec, replace_linear};
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_rng::SplitMix64;
 
 use crate::Root;
@@ -340,13 +340,12 @@ struct State {
 impl Drop for State {
     #[blaze::consumes]
     fn drop(&mut self) {
-        let alloc = crate::root_alloc();
-        replace_linear(&mut self.prefix, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.choices, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.spans, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.open, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.notes, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.reached, CapVec::new()).drop_with(alloc);
+        crate::release(&mut self.prefix);
+        crate::release(&mut self.choices);
+        crate::release(&mut self.spans);
+        crate::release(&mut self.open);
+        crate::release(&mut self.notes);
+        crate::release(&mut self.reached);
     }
 }
 
@@ -562,23 +561,23 @@ impl Tape {
         self.with(label, |state| body(&mut state.shaping))
     }
 
-    /// `draw` for src/shape.bl: one choice in `0..=most` (calm 0), `canonical` of a raw draw on
-    /// a seeded tail; recorded, bounded and replayed as every draw is.
+    /// `draw` for src/shape.bl: one choice in `0..=most` (calm 0), what `fresh` takes from the
+    /// generator of a seeded tail; recorded, bounded and replayed as every draw is.
     #[cfg(feature = "edge-first")]
     pub(crate) fn draw_shaped(
         &self,
         label: &'static str,
         most: u64,
-        canonical: impl FnOnce(u64) -> u64,
+        fresh: impl FnOnce(&mut SplitMix64) -> u64,
     ) -> u64 {
-        self.draw(label, most, canonical)
+        self.draw(label, most, fresh)
     }
 
     /// The one draw every method makes: one choice in `0..=most`. From the prefix, the next
-    /// value lowered to `most` (counted in `clamped`); past it, 0 on a calm tail, or `canonical`
-    /// of one raw `SplitMix64` draw on a seeded one. A recorded tape holds its bound first and
+    /// value lowered to `most` (counted in `clamped`); past it, 0 on a calm tail, or what `fresh`
+    /// takes from the generator of a seeded one. A recorded tape holds its bound first and
     /// records the choice. The overrun panics after the lock is let go.
-    fn draw(&self, label: &'static str, most: u64, canonical: impl FnOnce(u64) -> u64) -> u64 {
+    fn draw(&self, label: &'static str, most: u64, fresh: impl FnOnce(&mut SplitMix64) -> u64) -> u64 {
         let recording = self.recording;
         #[cfg(test)]
         let plant = self.plant;
@@ -627,10 +626,10 @@ impl Tape {
                         let value = match replayed {
                             // Already canonical; lowered to fit a draw that changed its bound.
                             Some(copied) => copied.min(most),
-                            None => canonical(rng.next_u64()),
+                            None => fresh(rng),
                         };
                         #[cfg(not(feature = "edge-first"))]
-                        let value = canonical(rng.next_u64());
+                        let value = fresh(rng);
                         value
                     }
                 },
@@ -689,12 +688,12 @@ impl Tape {
 
     /// One raw draw: `SplitMix64::next_u64`.
     pub fn next_u64(&self, label: &'static str) -> u64 {
-        self.draw(label, u64::MAX, |r| r)
+        self.draw(label, u64::MAX, SplitMix64::next_u64)
     }
 
     /// The high half of a draw: `SplitMix64::next_u32`.
     pub fn next_u32(&self, label: &'static str) -> u32 {
-        let high = self.draw(label, u64::from(u32::MAX), |r| r >> u32::BITS);
+        let high = self.draw(label, u64::from(u32::MAX), |rng| u64::from(rng.next_u32()));
         // The draw's bound is `u32::MAX`, so the upper four bytes are zero.
         let [a, b, c, d, ..] = high.to_le_bytes();
         u32::from_le_bytes([a, b, c, d])
@@ -702,7 +701,7 @@ impl Tape {
 
     /// Below `n`, 0 when `n` is 0 (which still draws, as `SplitMix64::below` does); calm is 0.
     pub fn below(&self, n: u64, label: &'static str) -> u64 {
-        self.draw(label, n.saturating_sub(1), |r| if n == 0 { 0 } else { r % n })
+        self.draw(label, n.saturating_sub(1), |rng| rng.below(n))
     }
 
     /// `below` for an index into something `len` long; calm is 0.
@@ -721,12 +720,12 @@ impl Tape {
             #[cfg(test)]
             {
                 if self.plant == Plant::OneInDrawsAtZero {
-                    self.draw(label, 1, |_| 0);
+                    self.draw(label, 1, |rng| rng.next_u64() & 1);
                 }
             }
             return false;
         }
-        self.draw(label, 1, |r| u64::from(r % n == 0)) != 0
+        self.draw(label, 1, |rng| u64::from(rng.one_in(n))) != 0
     }
 
     /// True with probability `p`: never at `p <= 0` and always at `p >= 1`, neither drawing;
@@ -737,18 +736,18 @@ impl Tape {
         } else if p >= 1.0 {
             true
         } else {
-            self.draw(label, 1, |r| u64::from(unit(r >> UNIT_SHIFT) < p)) != 0
+            self.draw(label, 1, |rng| u64::from(rng.chance(p))) != 0
         }
     }
 
     /// The low bit of a draw; calm is false.
     pub fn coin(&self, label: &'static str) -> bool {
-        self.draw(label, 1, |r| r & 1) != 0
+        self.draw(label, 1, |rng| u64::from(rng.coin())) != 0
     }
 
     /// Uniform in `[0, 1)`, from the high 53 bits of a draw; calm is 0.0.
     pub fn unit_f64(&self, label: &'static str) -> f64 {
-        unit(self.draw(label, (1 << UNIT_BITS) - 1, |r| r >> UNIT_SHIFT))
+        unit(self.draw(label, (1 << UNIT_BITS) - 1, |rng| rng.next_u64() >> UNIT_SHIFT))
     }
 
     /// One of `items`, `None` (and no draw) when it is empty; calm is the first.
@@ -764,7 +763,7 @@ impl Tape {
         const WORD: usize = size_of::<u64>();
         let mut chunks = out.chunks_exact_mut(WORD);
         for chunk in &mut chunks {
-            chunk.copy_from_slice(&self.draw(label, u64::MAX, |r| r).to_le_bytes());
+            chunk.copy_from_slice(&self.draw(label, u64::MAX, SplitMix64::next_u64).to_le_bytes());
         }
         let rest = chunks.into_remainder();
         if !rest.is_empty() {
@@ -775,7 +774,7 @@ impl Tape {
                 *byte = u8::MAX;
             }
             let mask = u64::from_le_bytes(ones);
-            let bytes = self.draw(label, mask, |r| r & mask).to_le_bytes();
+            let bytes = self.draw(label, mask, |rng| rng.next_u64() & mask).to_le_bytes();
             for (dst, src) in rest.iter_mut().zip(bytes) {
                 *dst = src;
             }
@@ -790,7 +789,7 @@ impl Tape {
             if self.plant == Plant::ShuffleFromFront {
                 for at in 1..items.len() {
                     let reach = u64_of(at);
-                    let moved = self.draw(label, reach, |r| reach - r % (reach + 1));
+                    let moved = self.draw(label, reach, |rng| reach - rng.below(reach + 1));
                     let moved = usize::try_from(moved).unwrap_or(at);
                     items.swap(at, at - moved);
                 }
@@ -799,7 +798,7 @@ impl Tape {
         }
         for at in (1..items.len()).rev() {
             let reach = u64_of(at);
-            let moved = self.draw(label, reach, |r| reach - r % (reach + 1));
+            let moved = self.draw(label, reach, |rng| reach - rng.below(reach + 1));
             let moved = usize::try_from(moved).unwrap_or(at);
             let other = at - moved;
             #[cfg(test)]
@@ -855,7 +854,7 @@ impl Tape {
     /// Whether a list goes on: calm is that it ends. Seeded, it ends once in `stop_one_in`
     /// (`stop_one_in` of 0 or 1 ends it always).
     pub fn more(&self, stop_one_in: u64, label: &'static str) -> bool {
-        self.draw(label, 1, |r| u64::from(stop_one_in > 1 && r % stop_one_in != 0)) != 0
+        self.draw(label, 1, |rng| u64::from(rng.next_u64() % stop_one_in.max(1) != 0)) != 0
     }
 
     /// A list of `sizes` elements, each `element`'s draws in a span, so deleting a span deletes

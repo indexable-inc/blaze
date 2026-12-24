@@ -328,13 +328,15 @@ fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @i
         const cache = facts.cache orelse return error.MissingSolverCache;
         if (try @import("check/layouts.zig").check(a, ts, q, cache, b)) |f| return f;
         var proof = try prove(a, ts, q, cache, &calls, &facts);
-        if (!proof.held and proof.fault == null and q.kind(b.owner) == .anon_const) {
+        if (proof.refuted) |why| if (why == .unproved and q.kind(b.owner) == .anon_const) {
             b.eternal = true;
             calls.eternal = true;
             proof = try prove(a, ts, q, cache, &calls, &facts);
-        }
+        };
         if (proof.loans == .fault) return proof.loans.fault;
-        if (!proof.held) return proof.fault orelse error.GapRegionConstraint;
+        if (proof.refuted) |why| switch (why) {
+            inline else => |f| return f,
+        };
         if (proof.loans == .gap) return proof.loans.gap;
     } else {
         // Fixtures without items.
@@ -345,6 +347,7 @@ fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @i
 }
 test {
     _ = @import("unions.zig");
+    _ = @import("check/promises.zig");
     _ = @import("drops/coroutine.zig");
 }
 

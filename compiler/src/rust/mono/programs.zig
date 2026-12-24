@@ -3,7 +3,7 @@
 pub const Program = struct { name: []const u8, body: []const u8 };
 
 /// What `all` uses beyond stable Rust.
-pub const features = "#![feature(specialization, c_variadic, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
+pub const features = "#![feature(specialization, c_variadic, const_raw_ptr_comparison, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "stringify", .body =
@@ -800,6 +800,23 @@ pub const all = [_]Program{
     \\const fn hash() -> u32 { let mut h = 7u32; mix!(h: u8, i8, u16, i16, u32, i32, u64, i64, usize, u128, i128); h }
     \\const EVALUATED: u32 = hash();
     \\fn run() -> i32 { let h = hash(); if h != EVALUATED { return 1; } ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32 }
+    },
+    .{ .name = "pointer_equal", .body =
+    \\#[repr(align(4))] struct Four([u8; 8]);
+    \\static HELD: Four = Four([1; 8]);
+    \\const fn seen(p: *const u8, q: *const u8) -> i32 { match p.guaranteed_eq(q) { Some(true) => 1, Some(false) => 0, None => 2 } }
+    \\const fn known() -> i32 {
+    \\    let (p, null) = (&raw const HELD as *const u8, core::ptr::null());
+    \\    let mut n = p.is_null() as i32 + null.is_null() as i32 * 10;
+    \\    n += seen(p, p) * 100 + seen(p, p.wrapping_add(1)) * 200 + seen(p.wrapping_add(8), null) * 400;
+    \\    n + seen(p.wrapping_add(12), null) * 1000 + seen(p, 3usize as *const u8) * 4000
+    \\}
+    \\const KNOWN: i32 = known();
+    \\fn run() -> i32 {
+    \\    let made = Box::new(5u8);
+    \\    // Each answer is known in the running program.
+    \\    (KNOWN - 2110) + (known() - 110) + made.as_ref().eq(&4) as i32 + seen(&*made, &*made) * 7
+    \\}
     },
     .{ .name = "raw_equal", .body =
     \\use core::intrinsics::raw_eq;

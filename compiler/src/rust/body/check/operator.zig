@@ -298,7 +298,11 @@ pub fn step(c: anytype, e: E, at: E, base: T, next: T, mut: ty.Mutability) !void
     const built_in = contents(c, base) != null;
     if (mut == .mut and !built_in) try mutable(c, e, base);
     try c.adjust(at, .{ .deref = if (built_in) null else mut }, next);
-    if (!built_in and base.isLocal()) if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, try c.ts.list(&.{.of(.ty, base)}));
+    if (built_in or !base.isLocal()) return;
+    const args = try c.ts.list(&.{.of(.ty, base)});
+    if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, args);
+    // What `deref` asked for was idle.
+    if (c.q.lang(.deref_target)) |target| try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } }) });
 }
 
 pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
@@ -341,7 +345,10 @@ pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
                     const now = try c.table.resolve(base);
                     if (now != base) return deref(c, s, at, now);
                     // `&SmallVec<?A>` is a `&[?X]`, and `?A` says what `?X` is once it has a type.
+                    const asked = c.pending.items.len;
                     to = try calls.deferProjections(c, at, to);
+                    // `step` asks for all of it if the step is taken. A method can be found before it.
+                    if (base.isLocal()) for (c.pending.items[asked..]) |*g| g.rest();
                 }
                 if (!try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
                 taken = true;
