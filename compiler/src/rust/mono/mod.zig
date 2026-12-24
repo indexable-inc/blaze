@@ -2095,7 +2095,7 @@ pub const Queue = struct {
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spend(self.a, d, prices[count]);
-                    try coverage.failed(self, d, err);
+                    try coverage.failedFor(self, self.jobs.items[i].key, err);
                     continue;
                 };
                 if (self.workOf(i).linked != null) {
@@ -2123,9 +2123,8 @@ pub const Queue = struct {
                 if (coverage.digests) |all| try all.code.append(all.a, self.workOf(idx).digest);
                 try coverage.spend(self.a, self.ts.get(job.key).fn_def.def, price);
                 if (self.workOf(idx).failure) |err| {
-                    const d = self.ts.get(self.jobs.items[self.howOf(job).bounds orelse idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(idx, arena.allocator()) else null;
-                    try coverage.failed(self, d, err);
+                    try coverage.failedFor(self, self.jobs.items[self.howOf(job).bounds orelse idx].key, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
         }
@@ -2277,8 +2276,8 @@ pub const Coverage = struct {
         }
     };
 
-    /// `why`: the fault of the item that is the cause.
-    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
+    /// `why`: the fault of the item that is the cause. `chosen`: the types of the instance, for messages.
+    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null, chosen: []const u8 = "" };
     const Fault = @import("../types/cache.zig").Fault;
     root: ids.Crate,
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
@@ -2321,6 +2320,18 @@ pub const Coverage = struct {
         const slot = try c.texts.getOrPut(a, s);
         if (!slot.found_existing) slot.value_ptr.* = s;
         return slot.value_ptr.*;
+    }
+
+    /// The same for the instance `key`, whose types it keeps: another instance of the function may compile.
+    fn failedFor(c: *Coverage, q: *Queue, key: T, err: anyerror) !void {
+        const f = q.ts.get(key).fn_def;
+        const n = c.failures.items.len;
+        try c.failed(q, f.def, err);
+        if (c.failures.items.len == n) return;
+        var names_: std.ArrayList(u8) = .empty;
+        for (q.ts.items(f.args)) |arg| if (arg.sort == .ty)
+            try names_.print(q.a, "{s}`{s}`", .{ if (names_.items.len == 0) "" else ", ", try @import("intrinsics.zig").typeName(q, arg.term()) });
+        c.failures.items[n].chosen = names_.items;
     }
 
     pub fn failed(c: *Coverage, q: *Queue, d: Def, err: anyerror) !void {

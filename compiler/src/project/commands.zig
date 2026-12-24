@@ -2039,14 +2039,15 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
-    const Cause = struct { reason: S, locations: std.AutoArrayHashMapUnmanaged(mono.Coverage.Location, void) = .empty, n: usize = 0 };
+    const Cause = struct { reason: S, locations: std.AutoArrayHashMapUnmanaged(mono.Coverage.Location, std.ArrayList(S)) = .empty, n: usize = 0 };
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
     for (coverage.failures.items) |f| {
         const reason = try coverage.text(a, f);
         const slot = try causes.getOrPut(a, reason);
         if (!slot.found_existing) slot.value_ptr.* = .{ .reason = reason };
         slot.value_ptr.n += 1;
-        try slot.value_ptr.locations.put(a, .{ .def = f.def, .site = f.flow_site }, {});
+        const chosen = try slot.value_ptr.locations.getOrPutValue(a, .{ .def = f.def, .site = f.flow_site }, .empty);
+        if (f.chosen.len != 0) try chosen.value_ptr.append(a, f.chosen);
     }
     std.mem.sortUnstable(Cause, causes.values(), {}, struct {
         fn before(_: void, x: Cause, y: Cause) bool {
@@ -2058,7 +2059,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
-        for (c.locations.keys()) |location| {
+        for (c.locations.keys(), c.locations.values()) |location, chosen| {
             const d = location.def;
             try w.writeAll("    ");
             if (d.isMade()) try w.writeAll("in a function that the compiler makes") else try path(w, &q, d);
@@ -2068,6 +2069,10 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
             }
             try w.writeByte('\n');
+            // The function may compile for other types. A few show what these have in common.
+            const most = 4;
+            for (chosen.items[0..@min(most, chosen.items.len)]) |names_| try w.print("        for {s}\n", .{names_});
+            if (chosen.items.len > most) try w.print("        and for {d} more\n", .{chosen.items.len - most});
         }
     }
 }
