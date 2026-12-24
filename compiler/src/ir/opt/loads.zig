@@ -11,6 +11,7 @@ const Plan = @import("rewrite.zig");
 const EscapeScan = @import("store_forward.zig").EscapeScan;
 const Access = @import("memory_ssa.zig").Access;
 const Place = @import("memory_ssa.zig").Place;
+const Hidden = @import("memory_ssa.zig").Hidden;
 const runs = @import("../passes.zig").runs;
 const A = std.mem.Allocator;
 const F = ssa.Function;
@@ -31,8 +32,7 @@ const Memory = struct {
     before: []Version,
     out: []Version,
     owner: []Block,
-    /// Exclusive inputs whose address only loads and stores of this function use. No call can reach their bytes.
-    unshared: u32 = 0,
+    hidden: Hidden,
     /// The blocks that one search went through.
     seen: []u32,
     epoch: u32 = 0,
@@ -51,6 +51,7 @@ const Memory = struct {
             .f = f,
             .callees = callees,
             .tree = tree,
+            .hidden = try .of(scratch, f),
             .own = try Bitset.init(scratch, f.insts.len),
             .in = try scratch.alloc(Version, blocks),
             .out = try scratch.alloc(Version, blocks),
@@ -103,42 +104,16 @@ const Memory = struct {
             };
             m.out[b] = version;
         }
-        m.unshared = unsharedInputs(f);
         return m;
-    }
-
-    fn unsharedInputs(f: *const F) u32 {
-        var exclusive = f.param_noalias_mask;
-        if (exclusive == 0) return 0;
-        for (0..f.insts.len) |i| {
-            const x = f.insts.get(i);
-            var inputs = f.operands(i);
-            while (inputs.next()) |use| {
-                if (use.value >= f.insts.len) continue;
-                const from = f.insts.get(Place.of(f, use.value, true).from);
-                if (from.op != .param or from.aux >= ssa.MAX_PARAMS) continue;
-                switch (x.op) {
-                    // The address of an access, and an address made from it, which has the same origin.
-                    .load8, .load16, .load32, .load64, .load128 => continue,
-                    .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
-                    .copy, .reinterpret, .add, .gep => if (Place.of(f, @intCast(i), true).from == Place.of(f, use.value, true).from) continue,
-                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
-                    else => {},
-                }
-                exclusive &= ~(@as(u32, 1) << @intCast(from.aux));
-            }
-        }
-        return exclusive;
     }
 
     /// Whether write `i` may change what `load` reads. Both belong to one activation, and the address of the load
     /// was not made again in between.
     fn touches(m: *const Memory, i: Id, load: Access) bool {
         const x = m.f.insts.get(i);
-        if (x.op.isStore() and x.op.accessWidth() != 0) return Access.init(m.f, x.lhs, x.aux, x.op.accessWidth()).overlaps(load, m.f);
+        if (x.op.isStore() and x.op.accessWidth() != 0) return m.hidden.overlap(m.f, Access.init(m.f, x.lhs, x.aux, x.op.accessWidth()), load);
         if (x.op != .call and x.op != .call_indirect) return true;
-        const from = m.f.insts.get(load.origin.from);
-        if (from.op == .param and from.aux < ssa.MAX_PARAMS and m.unshared & (@as(u32, 1) << @intCast(from.aux)) != 0) return false;
+        if (m.hidden.has(load)) return false;
         const written = Access.ofCall(m.f, i, m.callees) orelse return true;
         return written.overlaps(load, m.f);
     }
