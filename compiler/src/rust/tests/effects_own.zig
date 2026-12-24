@@ -311,6 +311,28 @@ test "rust.ext_effects trust is about the function's own code, not about what it
     });
 }
 
+// Trust answers a caller's row. The optimizer reads what the code of a function does and never the row.
+test "rust.ext_effects a trusted function is not folded, moved or dropped as a pure one is" {
+    const t = std.testing;
+    const calls = " #[inline(never)] fn say()->i32 { reads(); 3 } #[inline(never)] fn plain()->i32 { 3 } " ++ entry;
+    for ([_]struct { S, usize }{
+        .{ calls ++ "{ say(); say(); 3 }", 2 },
+        .{ "#[blaze::limit(io, state, panic, alloc, block, trusted = \"the process ends there\")]" ++ calls ++ "/ {diverge,unbounded} { say(); say(); 3 }", 2 },
+        .{ calls ++ "{ plain(); plain(); 3 }", 0 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.fault orelse "" });
+        try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, case[0] }), null, &out, .blaze);
+        const view = try @import("../../codegen/native.zig").optimized(a, t.allocator, &out.module, .speed);
+        var left: usize = 0;
+        for (view.functions.items[out.entry].insts.items(.op)) |op| left += @intFromBool(op == .call or op == .call_indirect);
+        try t.expectEqual(case[1], left);
+    }
+}
+
 test "rust.ext_effects shortest witness crosses from a generic definition into concrete callees" {
     try expect(.{
         "fn longer()->i32 { reads() } fn choose<T>(_:&T)->i32 / {} { longer() ^ reads() } " ++ entry ++ "/ {io} { choose(&3) }",
