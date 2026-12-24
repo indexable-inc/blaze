@@ -242,7 +242,6 @@ pub fn count_leading_byte(bytes: &[u8], needle: u8, limit: usize) -> usize {
 }
 
 /// How many positions hold a pair that matches: `before` and `bytes` are read side by side.
-/// Byte counters take at most 255 chunks each before they are added up, so no lane overflows.
 #[inline]
 fn count_pairs(
     before: &[u8],
@@ -250,30 +249,22 @@ fn count_pairs(
     vector: impl Fn(ByteChunk, ByteChunk) -> ByteChunk,
     scalar: impl Fn(u8, u8) -> bool,
 ) -> usize {
+    // A lane is a byte, so it counts 255 chunks and is added up.
+    const PIECE: usize = 255 * ByteChunk::WIDTH;
     let one = ByteChunk::splat(1);
-    let (mut a, mut b) = (before, bytes);
     let mut count = 0;
-    loop {
+    for (a, b) in before.chunks(PIECE).zip(bytes.chunks(PIECE)) {
         let mut lanes = ByteChunk::splat(0);
-        let mut full = false;
-        for _ in 0..255 {
-            let (Some(x), Some(y)) = (ByteChunk::load_unaligned(a), ByteChunk::load_unaligned(b))
-            else {
-                break;
-            };
-            let (Some(a_tail), Some(b_tail)) = (a.get(ByteChunk::WIDTH..), b.get(ByteChunk::WIDTH..))
-            else {
-                break;
-            };
-            lanes = lanes.wrapping_add(vector(x, y).and(one));
-            (a, b) = (a_tail, b_tail);
-            full = true;
+        for (x, y) in a.chunks_exact(ByteChunk::WIDTH).zip(b.chunks_exact(ByteChunk::WIDTH)) {
+            if let (Some(x), Some(y)) = (ByteChunk::load_unaligned(x), ByteChunk::load_unaligned(y)) {
+                lanes = lanes.wrapping_add(vector(x, y).and(one));
+            }
         }
-        count += lanes.sum_bytes();
-        if !full {
-            return count + a.iter().zip(b).filter(|&(&x, &y)| scalar(x, y)).count();
-        }
+        let whole = a.len().min(b.len()) / ByteChunk::WIDTH * ByteChunk::WIDTH;
+        let rest = a[whole..].iter().zip(&b[whole..]);
+        count += lanes.sum_bytes() + rest.filter(|&(&x, &y)| scalar(x, y)).count();
     }
+    count
 }
 
 /// Counts LF bytes and reports the number of full chunks and trailing bytes.

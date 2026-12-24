@@ -22,7 +22,7 @@
 //! digits together when the caller only needs success or failure, and [`encode_word`] writes them. [`is_encoding`] compares a text
 //! with the encoding of bytes without writing it.
 //!
-//! Sixteen bytes encode at a time by vector arithmetic. The tests compare
+//! Sixteen bytes encode at a time by looking their digits up in a vector. The tests compare
 //! each lane with the scalar encoder used for the tail.
 
 #![no_std]
@@ -205,13 +205,9 @@ pub const fn encoded_len(len: usize) -> Option<usize> {
 
 type V16 = Simd<u8, 16>;
 
-/// The input lanes are nibbles. Adding six crosses 16 exactly for a through f.
-/// The largest intermediate is 15 + 48 + 39 = 102.
+/// The input lanes are nibbles: each is the place of its digit.
 #[inline(always)]
-fn digits(n: V16) -> V16 {
-    let letter = (n + V16::splat(6)) >> V16::splat(4);
-    n + V16::splat(b'0') + letter * V16::splat(b'a' - b'0' - 10)
-}
+fn digits(n: V16) -> V16 { V16::from_array(*b"0123456789abcdef").swizzle_dyn(n) }
 
 /// Sixteen bytes as 32 lowercase digits, high nibble first.
 #[inline(always)]
