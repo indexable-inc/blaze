@@ -225,6 +225,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
             2 => {
                 s.width = w;
                 s.height = h;
+                s.mobile.pose = s.voyage.pose as f32;
                 s.mobile.draw(mut *out, t, s.crew, s.query, w, h).and_then(|_| {
                     out.write_str(r##"<template data-target="#relations .says">"##)?;
                     s.mobile.answer(mut *out, s.crew, s.query)?;
@@ -264,15 +265,16 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
 pub extern "C" fn length() -> usize { browser(|s| s.frame.len) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sea(t: f32, w: f32, h: f32, night: u32, parallax: f32, mouse: f32) -> usize {
+pub extern "C" fn sea(t: f32, w: f32, h: f32, night: u32, parallax: f32, mouse: f32, camera: u32) -> usize {
     browser(|s| {
         let out = &mut s.frame;
         out.len = 0;
         let flash = (1.0 - (t as f64 - s.flash) * 3.0).clamp(0.0, 1.0);
         let steer = s.voyage.deck.steer;
         let aboard = s.voyage.deck.selected != 0;
-        let result = page_ocean::render(mut *out, mut s.voyage, t as f64, s.wind, s.crew, steer, flash,
-            w as f64, h as f64, night, parallax as f64, mouse as f64, aboard, s.mask);
+        let print = if camera == 0 { None } else { Some(s.mobile.subject()) };
+        let result = page_ocean::frame(mut *out, mut s.voyage, t as f64, s.wind, s.crew, steer, flash,
+            w as f64, h as f64, night, parallax as f64, mouse as f64, aboard, s.mask, print);
         out.finish(result)
     })
 }
