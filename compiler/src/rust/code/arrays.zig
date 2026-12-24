@@ -146,7 +146,6 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             // The first element, copied forward over the rest. The range runs into itself, so what is loaded late must be
             // what was stored early: this is no `transferBytes`.
             try values.store(c, arr.elem, base, 0, v);
-            if (n == 1) return;
             if (n * size <= short) {
                 for (1..n) |i| try moveBytes(c, try b.add(base, try b.constU64(i * size)), base, size);
             } else try loopBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true });
@@ -189,8 +188,6 @@ pub const Source = union(enum) { fill: V, copy: V };
 pub const Manner = struct {
     /// Otherwise a copy picks the direction that overlapping ranges need.
     ascending: bool = false,
-    /// There may be no bytes at all.
-    empty: bool = false,
     /// No access is merged, dropped or moved over another.
     each: bool = false,
 };
@@ -238,8 +235,10 @@ fn moveBytes(c: *C, dest: V, src: V, size: u64) !void {
 
 fn loopBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
     const b = c.b;
+    if (known(b, bytes) == 0) return;
     const exit = try b.createBlock();
-    if (how.empty) {
+    // The loop makes a turn before it asks.
+    if (known(b, bytes) == null) {
         const some = try b.createBlock();
         try b.branch(try b.cmp(.cmp_eq, bytes, try b.constU64(0)), exit, some);
         b.switchToBlock(some);
@@ -465,7 +464,7 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
     const transfer = @import("transfer.zig");
     const bytes = try b.mul(n, try b.constU64(size));
     if (!isShort(b, bytes) and try transfer.called(c, .memcpy, dst, src, bytes)) return;
-    try transferBytes(c, dst, unitOf(size), bytes, .{ .copy = src }, .{ .ascending = true, .empty = true });
+    try transferBytes(c, dst, unitOf(size), bytes, .{ .copy = src }, .{ .ascending = true });
 }
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);

@@ -98,7 +98,7 @@ The build stops with "outlives a question: name it once in `keeps`". `.nothing` 
 
 ## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use plants!
 about: compiler/src/rust/names, compiler/src/rust/edition.zig, macros
-holds: compiler/src/rust/edition.zig has `.no_user_macros => ed == .blaze2027`
+holds: compiler/src/rust/edition.zig has `expectEqual(ed == .blaze2027, enabled(.no_user_macros, ed))`
 
 ## Values that must be finished work in the native compiler
 about: compiler, docs/plan/design/linear.md, drop, close, transaction

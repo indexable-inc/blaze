@@ -37,13 +37,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: library
-        with:
-          path: ~/.blaze/library
-          key: library-${{ runner.os }}-${{ hashFiles('compiler/src/store/pins.zig', 'compiler/library.patch') }}
       - uses: ./.github/actions/library
-        if: steps.library.outputs.cache-hit != 'true'
+        with:
+          cache: 'true'
       - run: zig build works 2>&1 | tee "$RUNNER_TEMP/works.txt"
       - if: always()
         env:

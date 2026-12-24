@@ -1,20 +1,40 @@
 name: library
 description: Put the source of the standard library where blaze looks for it, and name it in BLAZE_STD for the compiler's own tests. It is the one that blaze ships, Rust's with compiler/library.patch.
+inputs:
+  cache:
+    description: Reuse the pinned archive in tests. Release builds always make it from source.
+    default: 'false'
 runs:
   using: composite
   steps:
-    # A blaze that finds none there fetches it, which fails until a release has published it.
+    # Check the archive against the source pin before extracting it, including on a hit.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.cache == 'true'
+      id: archive
+      with:
+        path: ${{ runner.temp }}/blaze-library
+        key: library-tar-${{ runner.os }}-${{ hashFiles('compiler/src/store/pins.zig', 'compiler/library.patch') }}
+    - shell: bash
+      if: steps.archive.outputs.cache-hit != 'true'
+      working-directory: compiler
+      run: zig build release -- library library.patch "$RUNNER_TEMP/blaze-library"
     - shell: bash
       working-directory: compiler
       run: |
         set -euo pipefail
-        zig build release -- library library.patch "$RUNNER_TEMP/native"
-        into="$HOME/.blaze/library/$(sed -n 's/.*library_digest = "\(.*\)";/\1/p' src/store/pins.zig)"
-        mkdir -p "$into"
+        digest=$(sed -n 's/^pub const library_digest = "\([a-f0-9]*\)";/\1/p' src/store/pins.zig)
+        sha=$(sed -n '/^pub const library: Input = /,/^};/s/.*\.sha256 = "\([a-f0-9]*\)",/\1/p' src/store/pins.zig)
+        [[ ${#digest} == 64 && ${#sha} == 64 ]]
         # The tar of Git's bash takes C: for the name of a machine.
         temp=$RUNNER_TEMP
         if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$RUNNER_TEMP"); fi
-        tar -xzf "$temp"/native/library-*.tar.gz -C "$into"
+        file="$temp/blaze-library/library-${digest:0:16}-${sha:0:16}.tar.gz"
+        if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+        got=$($sum < "$file" | cut -d' ' -f1)
+        [[ $got == "$sha" ]] || { echo "::error::library SHA-256 is $got, expected $sha"; exit 1; }
+        into="$HOME/.blaze/library/$digest"
+        mkdir -p "$into"
+        tar -xzf "$file" -C "$into"
         std=$into/library
         if [ "$RUNNER_OS" = Windows ]; then std=$(cygpath -m "$std"); fi
         echo "BLAZE_STD=$std" >> "$GITHUB_ENV"

@@ -38,7 +38,6 @@ pub const Counted = struct {
     aux_iv: Id = none,
     aux_init: Id = none,
     aux_step: u64 = 0,
-    aux_next: Id = none,
     doms: *const ssa.DomInfo,
     defs: []const Id,
 
@@ -178,7 +177,6 @@ pub fn counted(f: *const ssa.Function, header: u32, d: *const ssa.DomInfo, def_b
         .aux_iv = aux_iv,
         .aux_init = aux_init,
         .aux_step = aux_step,
-        .aux_next = aux_next,
         .doms = d,
         .defs = def_block,
     };

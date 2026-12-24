@@ -1,6 +1,7 @@
 //! A pass that says it changed nothing must have left the function as it was. Its caller goes on with what it knew of
 //! the function before, and runs no later round, so a silent change makes wrong code or slow code and nothing fails.
-//! Debug builds and tests compare the function before and after each pass that says so.
+//! Debug builds and tests compare the function before and after each pass that says so. Tests also ask after each pass
+//! whether the function is one, so a pass that breaks it is named, and not whichever later one falls over it.
 const std = @import("std");
 const builtin = @import("builtin");
 const ssa = @import("../ssa/mod.zig");
@@ -16,7 +17,11 @@ pub const Before = struct {
         return .{ .digest = if (checks) digest(f) else {} };
     }
 
-    pub fn check(b: Before, f: *const F, pass: []const u8, changed: bool) error{SilentChange}!void {
+    pub fn check(b: Before, f: *const F, pass: []const u8, changed: bool) error{ SilentChange, BrokenFunction }!void {
+        if (builtin.is_test and changed) ssa.validateFunc(std.heap.smp_allocator, f, null) catch |err| {
+            std.debug.print("the pass {s} broke `{s}`: {t}\n", .{ pass, f.name, err });
+            return error.BrokenFunction;
+        };
         if (!checks or changed or b.digest == digest(f)) return;
         std.debug.print("the pass {s} changed `{s}` and says that it did not\n", .{ pass, f.name });
         return error.SilentChange;
@@ -68,7 +73,8 @@ test "a pass that hides a change is found, whether it is in an instruction, a ph
             1 => std.mem.swap(ssa.ValueId, &g.phi_incomings.items[0].value, &g.phi_incomings.items[1].value),
             else => g.blocks.items[exit].preds_len -= 1,
         }
-        try before.check(&g, "honest", true);
+        // An edge that is missing on one side makes it no function at all.
+        if (what == 2) try t.expectError(error.BrokenFunction, before.check(&g, "honest", true)) else try before.check(&g, "honest", true);
         try t.expect(before.digest != digest(&g));
     }
 }
