@@ -37,6 +37,11 @@ impl Dialect {
     pub const CSV: Dialect = Dialect { delimiter: b',', quote: b'"', comment: None };
     pub const TSV: Dialect = Dialect { delimiter: b'\t', quote: b'"', comment: None };
 
+    /// Without quotes or carriage returns, each newline ends one data row.
+    fn plain_rows(self) -> bool {
+        self.comment.is_none() && self.delimiter != b'\n'
+    }
+
     /// Writes one field, in quotes if a reader needs them.
     pub fn put(self, field: &[u8], mut out: pieces::Gather<impl Write>) -> io::Result<()> {
         let special = |&byte: &u8| byte == self.delimiter || byte == self.quote || byte == b'\n' || byte == b'\r';
@@ -219,7 +224,7 @@ impl<R: Read> Rows<R> {
             let mut taken = 0;
             // A block can lend all its complete plain rows directly. Keep the
             // delimiter mask so a caller reading one column pays only for it.
-            if self.dialect.comment.is_none() && self.dialect.delimiter != b'\n' {
+            if self.dialect.plain_rows() {
                 while let Some(bytes) = piece[taken..].first_chunk::<BLOCK>() {
                     if !plain(bytes, self.dialect.quote) { break; }
                     let mut lines = positions(bytes, b'\n');
@@ -279,7 +284,7 @@ impl<R: Read> Rows<R> {
     /// Counts the rows that are left. It is much faster than [`Rows::each`] where there are no quotes.
     pub fn count(mut self) -> Result<u64, Fault> {
         let before = self.read;
-        while self.dialect.comment.is_none() {
+        while self.dialect.plain_rows() {
             let piece = self.pieces.held();
             let (taken, newlines) = simple(piece, self.dialect.quote);
             let left = piece.len() - taken;
@@ -320,22 +325,13 @@ fn plain(bytes: &[u8; BLOCK], quote: u8) -> bool {
     !holds(bytes, quote) && !holds(bytes, b'\r')
 }
 
-/// The whole blocks at the start of a piece that hold neither quote nor carriage return, up to their last
-/// newline: how many bytes, and how many newlines.
+/// Bytes and rows through the last newline before a quote or carriage return.
+/// Only that last position matters. Count all earlier newlines in parallel.
 fn simple(piece: &[u8], quote: u8) -> (usize, u64) {
-    let mut end = 0;
-    let mut newlines = 0;
-    for (at, block) in piece.as_chunks::<BLOCK>().0.iter().enumerate() {
-        if !plain(block, quote) {
-            break;
-        }
-        let found = positions(block, b'\n');
-        newlines += u64::from(found.count_ones());
-        if let Some(last) = found.checked_ilog2() {
-            end = at * BLOCK + last as usize + 1;
-        }
-    }
-    (end, newlines)
+    let stop = memchr::memchr2(quote, b'\r', piece).unwrap_or(piece.len());
+    let plain = &piece[..stop];
+    let Some(last) = memchr::memrchr(b'\n', plain) else { return (0, 0) };
+    (last + 1, memchr::simd::count_newlines(plain) as u64)
 }
 
 /// Finds rows in a piece.
