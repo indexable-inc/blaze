@@ -3164,6 +3164,25 @@ test "rust.flow the value of an opaque type owes its bounds and has only lifetim
     });
 }
 
+test "rust.flow a bound repeated by a projected supertrait" {
+    const items =
+        \\trait View { type Read; type Item<'a>; }
+        \\trait End: View { fn end<'a>(v:Self::Item<'a>)->Self::Item<'a>; }
+        \\impl<T:'static> View for &T { type Read = Self; type Item<'a> = &'a T; }
+        \\impl<T:'static> End for &T { fn end<'a>(v:Self::Item<'a>)->Self::Item<'a>{v} }
+        \\impl<'a,T:'static> View for &'a mut T { type Read = &'a T; type Item<'b> = &'b mut T; }
+    ;
+    const both =
+        \\where for<'d> &'static mut u8:View<Read:End>, for<'d> &'static u32:View<Read:End> {
+        \\    (<<&'static mut u8 as View>::Read>::end(x), <<&'static u32 as View>::Read>::end(y))
+        \\}
+    ;
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u8,y:&'a u32)->(&'a u8,&'a u32) " ++ both ++ items, 0 },
+        .{ "fn f<'a>(x:&'a u8,y:&'a u32)->(&'a u8,&'static u32) " ++ both ++ items, 1 },
+    });
+}
+
 test "rust.flow an opaque type captures an elided lifetime wherever the result names it" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

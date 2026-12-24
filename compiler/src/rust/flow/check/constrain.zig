@@ -210,6 +210,9 @@ pub fn Constraints(comptime Q: type) type {
             return s.nodes;
         }
         fn term(s: *S, n: Node) !T {
+            // Keep 'static identical in a written bound and in the same
+            // bound implied by a supertrait after resolving a projection.
+            if (n == static) return .re_static;
             return s.ts.make(.{ .re_infer = .{ .id = n } });
         }
         fn fresh(s: *S) !T {
@@ -428,8 +431,7 @@ pub fn Constraints(comptime Q: type) type {
                 defer w.depth -= 1;
                 switch (s.ts.get(t)) {
                     .re_erased => return (try w.take()).term(),
-                    .re_static => return s.term(static),
-                    .re_infer, .re_bound => return t,
+                    .re_static, .re_infer, .re_bound => return t,
                     .re_param, .re_placeholder => return s.term(unknown),
                     else => {},
                 }
@@ -478,8 +480,7 @@ pub fn Constraints(comptime Q: type) type {
                         .every => s.term(try s.placeholder(.lifetime)),
                         .eternal => s.term(static),
                     },
-                    .re_static => return s.term(static),
-                    .re_infer, .re_bound => return t,
+                    .re_static, .re_infer, .re_bound => return t,
                     .re_param, .re_placeholder => return s.term(unknown),
                     else => {},
                 }
