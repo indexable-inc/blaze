@@ -1,7 +1,7 @@
 //! Vectors, strings and maps, each filled and read back.
 use crate::data::{SEED, absorb, fold, mix};
-use own::Text;
 use hash::{FixedState, Map, OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};
+use own::Text;
 
 type Shared = own::SharedAlloc<'static>;
 
@@ -76,10 +76,10 @@ pub fn push_text(n: u64) -> u64 {
 
 pub fn count_words(n: u64) -> u64 {
     let words: Vec<String> = (0..256).map(|i| format!("word{}", i + 100)).collect();
-    let mut counts: Map<String, u64, FixedState, Shared> = Map::new_in(heap());
+    let mut counts: Map<Text<Shared>, u64, FixedState, Shared> = Map::new_in(heap());
     for i in 0..n {
         let word = words[(i * 7) as usize & 255].as_str();
-        *counts.get_or_insert_with(word, |word| (word.to_owned(), 0)) += 1;
+        *counts.get_or_insert_with(word, |word| (Text::new_in(word, heap()), 0)) += 1;
     }
     counts.len() as u64 ^ counts.get("word103").copied().unwrap_or(0)
 }
