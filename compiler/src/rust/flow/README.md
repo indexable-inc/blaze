@@ -68,7 +68,7 @@ end: a local that will only be ended holds what its destructor can look at
 (`check/reach.zig`, which knows `#[may_dangle]`). Then a forward pass takes each
 loan from its borrow to the last holder, or to the write that replaces a
 reference on its path. A conflict that depends on a `guess` edge is
-`GapLoanGuess`; every other one is an error. A loan that is live across a
+`unproved_loan`, at the place of the conflict; every other one is an error. A loan that is live across a
 suspension is `GapSuspendedLoan`.
 
 The region pass checks reference returns and annotated bindings against

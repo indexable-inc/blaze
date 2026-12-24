@@ -228,7 +228,6 @@ pub const Gap = error{
     GapLiteral,
     GapLiteralEvaluator,
     GapLiteralPanicMessage,
-    GapLoanGuess,
     GapLocationAbi,
     GapLocationLayout,
     GapLocationShim,

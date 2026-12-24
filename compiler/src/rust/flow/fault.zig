@@ -126,6 +126,8 @@ pub const Code = enum(u16) {
     /// No proof that a lifetime is long enough. The body may be right.
     unproved_lifetime = 60022,
     length_mismatch = 60023,
+    /// No proof that a loan has ended. The body may be right.
+    unproved_loan = 60024,
     // Obligations of the language's own marks. Not rustc codes.
     linear_drop = 9001,
     linear_overwrite = 9002,
@@ -141,6 +143,9 @@ pub const Code = enum(u16) {
 
     /// Flow reports what it does not support as an error, and as a fault only where it knows the place.
     pub fn state(c: Code) State {
-        return if (c == .unproved_lifetime) .gap else .wrong;
+        return switch (c) {
+            .unproved_lifetime, .unproved_loan => .gap,
+            else => .wrong,
+        };
     }
 };
