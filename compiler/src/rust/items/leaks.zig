@@ -1,5 +1,6 @@
 //! An associated type can be seen by all who see its trait and the types that the impl is for, so its value and its
-//! clauses name nothing that is more private (E0446). In every other place that is a lint.
+//! clauses name nothing that is more private (E0446). A broader function declaration may be linted,
+//! but using its signature outside the visibility of a named type is an error.
 const std = @import("std");
 const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
@@ -8,6 +9,11 @@ const IdMap = @import("../map.zig").Map;
 const Visibility = @import("../names/defs.zig").Visibility;
 const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
+
+/// Share the visited terms for one body. A signature can appear at many call sites.
+pub fn atUse(scratch: std.mem.Allocator, q: anytype, from: Def) Walk(@TypeOf(q)) {
+    return .{ .q = q, .local = from, .scratch = scratch, .use_site = true, .least = .{ .restricted = from } };
+}
 
 pub fn check(q: anytype, d: Def) !void {
     var w: Walk(@TypeOf(q)) = .{ .q = q, .local = d, .scratch = q.types.allocator() };
@@ -57,6 +63,7 @@ fn Walk(comptime Q: type) type {
         q: Q,
         local: Def,
         scratch: std.mem.Allocator,
+        use_site: bool = false,
         /// What sees the associated type.
         least: Visibility = .public,
         /// Lowers `least` to what the walk finds, in place of comparing with it.
@@ -72,6 +79,17 @@ fn Walk(comptime Q: type) type {
             for (&w.seen) |*seen| seen.deinit(w.scratch);
         }
 
+        /// The function's name may be visible by re-export. Its input and output
+        /// types must themselves be accessible, even before the function is called.
+        pub fn signature(w: *W, d: Def) !?Def {
+            std.debug.assert(w.use_site);
+            switch (w.q.kind(d)) {
+                .fn_, .assoc_fn, .constructor => _ = try w.visit((try w.q.signature(d)).sig),
+                else => return null,
+            }
+            return w.leaked;
+        }
+
         fn wider(w: *W, a: Visibility, b: Visibility) !bool {
             return switch (a) {
                 .public => true,
@@ -83,7 +101,7 @@ fn Walk(comptime Q: type) type {
         }
 
         fn name(w: *W, d: Def) !void {
-            if (w.opaques or d.crate != w.local.crate) return;
+            if (w.opaques or (!w.use_site and d.crate != w.local.crate)) return;
             const vis = w.q.column(d, .vis);
             if (try w.wider(vis, w.least)) return;
             if (w.narrow) w.least = vis else w.leaked = d;
@@ -107,7 +125,10 @@ fn Walk(comptime Q: type) type {
                     },
                     // The types that an impl is for say nothing with the arguments of a projection.
                     .projection => if (w.narrow) return t else try w.name(w.q.parent(x.def) orelse return error.MissingProjectionParent),
-                    .inherent, .free => {},
+                    .free => if (w.use_site) {
+                        _ = try w.visit(try w.q.typeOf(x.def));
+                    },
+                    .inherent => {},
                 },
                 // Nobody sees the expression of a constant.
                 .ct_unevaluated => return t,
