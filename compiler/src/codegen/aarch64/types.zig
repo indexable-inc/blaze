@@ -60,6 +60,22 @@ pub const Cond = enum(u4) {
     pub inline fn invert(self: Cond) Cond {
         return @fromBackingInt(@intCast(@backingInt(self) ^ 1));
     }
+
+    /// The condition that says the same after the two sides of a comparison of integers have traded places.
+    pub fn swap(self: Cond) Cond {
+        return switch (self) {
+            .eq, .ne => self,
+            .cs => .ls,
+            .cc => .hi,
+            .hi => .cc,
+            .ls => .cs,
+            .ge => .le,
+            .lt => .gt,
+            .gt => .lt,
+            .le => .ge,
+            .mi, .pl => unreachable,
+        };
+    }
 };
 
 pub const FP: u5 = 29;

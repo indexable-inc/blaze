@@ -69,12 +69,13 @@ const table = .{
     .{ "(asr x (bit_and y A))", "(asr x y)", "A=W-1" },
     // Opposite rotations.
     .{ "(bit_or (shl (bit_or (shl x A) (lsr x B)) B) (lsr (bit_or (shl x A) (lsr x B)) A))", "x", "A+B=W" },
-    // Reassembling complementary shifted halves restores x.
-    .{ "(bit_or (lsr (shl x A) A) (shl (lsr x B) B))", "x", "A+B=W" },
-    .{ "(bit_or (shl (lsr x B) B) (lsr (shl x A) A))", "x", "A+B=W" },
-    // Shifting out low bits that were already zeroed by a narrower round-trip shift.
-    .{ "(lsr (shl (lsr x A) A) B)", "(lsr x B)", "A<=B<W" },
-    .{ "(shl (lsr (shl x A) A) A)", "(shl x A)", "A<W" },
+    // A shift there and back is a mask, and two masks of one value are one.
+    .{ "(lsr (shl x A) A)", "(bit_and x ones>>A)", "A<W" },
+    .{ "(shl (lsr x A) A)", "(bit_and x ones<<A)", "A<W" },
+    .{ "(bit_or (bit_and x A) (bit_and x B))", "(bit_and x A|B)" },
+    // A mask of bits that the shift drops anyway.
+    .{ "(lsr (bit_and x A) B)", "(lsr x B)", "B<W,A>>B=ones>>B" },
+    .{ "(shl (bit_and x A) B)", "(shl x B)", "B<W,A<<B=ones<<B" },
 
     // A test of the top bit is a signed comparison with zero.
     .{ "(cmp_ne (bit_and x sign) 0)", "(cmp_lt x 0)" },
@@ -134,8 +135,8 @@ const table = .{
     .{ "(low64 x)", "x" },
 };
 
-const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A*B+C", @"A+C" };
-const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)" };
+const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"A*B+C", @"A+C" };
+const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B" };
 
 pub const Head = union(enum) {
     op: Op,
@@ -226,6 +227,9 @@ fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
         .@"A+B" => a +% b,
         .@"A-B" => a -% b,
         .@"A&B" => a & b,
+        .@"A|B" => a | b,
+        .@"ones>>A" => std.math.shr(T, std.math.maxInt(T), a),
+        .@"ones<<A" => std.math.shl(T, std.math.maxInt(T), a),
         .@"A*B+C" => a * b + c,
         .@"A+C" => a + c,
         .x, .y, .z, .f => comptime unreachable,
@@ -247,6 +251,8 @@ fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
         .@"A<B" => a < b,
         .@"A<=B" => a <= b,
         .@"A!=0" => a != 0,
+        .@"B<W,A>>B=ones>>B" => b < w and std.math.shr(T, ~a, b) == 0,
+        .@"B<W,A<<B=ones<<B" => b < w and std.math.shl(T, ~a, b) == 0,
         // B and C are half words, so this cannot wrap at twice the width.
         .@"A*B+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) * b + c) >> w / 2 == 0,
         .@"A+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) + c) >> w / 2 == 0,
