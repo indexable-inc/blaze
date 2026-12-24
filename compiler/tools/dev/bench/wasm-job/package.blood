@@ -1,0 +1,8 @@
+Package {
+    name: "wasm_job"
+    src: "."
+    entry: "wasm_job.main"
+    deps: [Dep { name: "bench-wasm-blood" }]
+    caps: []
+    ffi: Ffi { symbols: ["b_bench_*"] }
+}

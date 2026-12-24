@@ -23,6 +23,7 @@ mod suites;
 mod time;
 mod toml;
 mod vt;
+mod wasm;
 mod words;
 mod zstd;
 
@@ -68,6 +69,9 @@ fn main() -> Result<(), Failure> {
         "time" => time::make(scale),
         "toml" => toml::make(scale),
         "vt" => vt::make(scale),
+        "csv_18k.csv" => wasm::csv(),
+        "regex_corpus.txt" => wasm::regex(),
+        "ndjson_64k.ndjson" => wasm::ndjson(),
         "words-build" => words::build(scale),
         "words-scan" => words::scan(scale),
         "zstd" => zstd::make(scale),
