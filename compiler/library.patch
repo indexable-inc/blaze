@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..d4a060fe4bdb0c745455c9fdeed1ad23eb03bf46
+index 0000000000000000000000000000000000000000..8c2329e73d8ac82ed82d0e77d9c2bf9fcdb9e173
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+12cd18632446671ce1ae5235df0f8862aae4fab86a045d86a983b7da7abc1fad
++40244cdb83bcdea296153b6c4760cb25eab074e5484de5422be80e0db4e3fcd9
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -810,34 +810,109 @@ index a9af7e00b1d5ff47c59220bab2039c573779c7a4..1cbc659b943bdfb5df22f550c3f75b09
      #[doc = include_str!("fmt_trait_method_doc.md")]
      ///
 diff --git a/core/src/fmt/num.rs b/core/src/fmt/num.rs
-index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..ff8aa8d52d57af32143cc06a79ad7282ba806379 100644
+index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..a6e91ecd2d89ba2abaffb17458bb13ceff0ac143 100644
 --- a/core/src/fmt/num.rs
 +++ b/core/src/fmt/num.rs
-@@ -208,12 +208,7 @@ macro_rules! impl_Display {
-                     let scale: Self = 1_00_00.try_into().expect("branch is not hit for types that cannot fit 1E4 (u8)");
-                     let quad = remain % scale;
-                     remain /= scale;
+@@ -181,75 +181,13 @@ macro_rules! impl_Display {
+                 issue = "none"
+             )]
+             pub unsafe fn _fmt<'a>(self, buf: &'a mut [MaybeUninit::<u8>]) -> &'a str {
+-                // SAFETY: `buf` will always be big enough to contain all digits.
+-                let offset = unsafe { self._fmt_inner(buf) };
++                let offset = self._fmt_inner(buf);
+                 // SAFETY: Starting from `offset`, all elements of the slice have been set.
+                 unsafe { slice_buffer_to_str(buf, offset) }
+             }
+ 
+-            unsafe fn _fmt_inner(self, buf: &mut [MaybeUninit::<u8>]) -> usize {
+-                // Count the number of bytes in buf that are not initialized.
+-                let mut offset = buf.len();
+-                // Consume the least-significant decimals from a working copy.
+-                let mut remain = self;
+-
+-                // Format per four digits from the lookup table.
+-                // Four digits need a 16-bit $Unsigned or wider.
+-                while size_of::<Self>() > 1 && remain > 999.try_into().expect("branch is not hit for types that cannot fit 999 (u8)") {
+-                    // SAFETY: All of the decimals fit in buf due to MAX_DEC_N
+-                    // and the while condition ensures at least 4 more decimals.
+-                    unsafe { core::hint::assert_unchecked(offset >= 4) }
+-                    // SAFETY: The offset counts down from its initial buf.len()
+-                    // without underflow due to the previous precondition.
+-                    unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
+-                    offset -= 4;
+-
+-                    // pull two pairs
+-                    let scale: Self = 1_00_00.try_into().expect("branch is not hit for types that cannot fit 1E4 (u8)");
+-                    let quad = remain % scale;
+-                    remain /= scale;
 -                    let pair1 = (quad / 100) as usize;
 -                    let pair2 = (quad % 100) as usize;
 -                    buf[offset + 0].write(DECIMAL_PAIRS[pair1 * 2 + 0]);
 -                    buf[offset + 1].write(DECIMAL_PAIRS[pair1 * 2 + 1]);
 -                    buf[offset + 2].write(DECIMAL_PAIRS[pair2 * 2 + 0]);
 -                    buf[offset + 3].write(DECIMAL_PAIRS[pair2 * 2 + 1]);
-+                    write_quad(buf, offset, quad as u64);
-                 }
- 
-                 // Format per two digits from the lookup table.
-@@ -228,8 +223,7 @@ macro_rules! impl_Display {
- 
-                     let pair = (remain % 100) as usize;
-                     remain /= 100;
+-                }
+-
+-                // Format per two digits from the lookup table.
+-                if remain > 9 {
+-                    // SAFETY: All of the decimals fit in buf due to MAX_DEC_N
+-                    // and the if condition ensures at least 2 more decimals.
+-                    unsafe { core::hint::assert_unchecked(offset >= 2) }
+-                    // SAFETY: The offset counts down from its initial buf.len()
+-                    // without underflow due to the previous precondition.
+-                    unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
+-                    offset -= 2;
+-
+-                    let pair = (remain % 100) as usize;
+-                    remain /= 100;
 -                    buf[offset + 0].write(DECIMAL_PAIRS[pair * 2 + 0]);
 -                    buf[offset + 1].write(DECIMAL_PAIRS[pair * 2 + 1]);
-+                    write_pair(buf, offset, pair);
-                 }
+-                }
+-
+-                // Format the last remaining digit, if any.
+-                if remain != 0 || self == 0 {
+-                    // SAFETY: All of the decimals fit in buf due to MAX_DEC_N
+-                    // and the if condition ensures (at least) 1 more decimals.
+-                    unsafe { core::hint::assert_unchecked(offset >= 1) }
+-                    // SAFETY: The offset counts down from its initial buf.len()
+-                    // without underflow due to the previous precondition.
+-                    unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
+-                    offset -= 1;
+-
+-                    // Either the compiler sees that remain < 10, or it prevents
+-                    // a boundary check up next.
+-                    let last = (remain & 15) as usize;
+-                    buf[offset].write(DECIMAL_PAIRS[last * 2 + 1]);
+-                    // not used: remain = 0;
+-                }
+-
+-                offset
++            fn _fmt_inner(self, buf: &mut [MaybeUninit<u8>]) -> usize {
++                write_digits(buf, self as u64)
+             }
+         }
  
-                 // Format the last remaining digit, if any.
-@@ -485,8 +479,7 @@ macro_rules! impl_Exp {
+@@ -281,8 +219,7 @@ macro_rules! impl_Display {
+                 let mut offset;
+ 
+                 #[cfg(not(feature = "optimize_for_size"))]
+-                // SAFETY: `buf` will always be big enough to contain all digits.
+-                unsafe {
++                {
+                     offset = self.unsigned_abs()._fmt_inner(&mut buf.buf);
+                 }
+                 #[cfg(feature = "optimize_for_size")]
+@@ -329,8 +266,7 @@ macro_rules! impl_Display {
+                 let offset;
+ 
+                 #[cfg(not(feature = "optimize_for_size"))]
+-                // SAFETY: `buf` will always be big enough to contain all digits.
+-                unsafe {
++                {
+                     offset = self._fmt_inner(&mut buf.buf);
+                 }
+                 #[cfg(feature = "optimize_for_size")]
+@@ -485,8 +421,7 @@ macro_rules! impl_Exp {
                      for i in fraction_range.clone().skip(1).rev().step_by(2) {
                          let pair = (remain % 100) as usize;
                          remain /= 100;
@@ -847,7 +922,7 @@ index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..ff8aa8d52d57af32143cc06a79ad7282
                      }
                      // An odd number of digits leave one digit remaining.
                      if coef_prec & 1 != 0 {
-@@ -517,8 +510,7 @@ macro_rules! impl_Exp {
+@@ -517,8 +452,7 @@ macro_rules! impl_Exp {
                          buf[coef_len + 2].write(b'0' + (exp % 10) as u8);
                      }
                      #[cfg(not(feature = "optimize_for_size"))] {
@@ -857,30 +932,143 @@ index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..ff8aa8d52d57af32143cc06a79ad7282
                      }
                      coef_len + 3
                  },
-@@ -706,11 +698,7 @@ impl u128 {
-             let quad = remain % 1_00_00;
-             remain /= 1_00_00;
+@@ -654,98 +588,22 @@ impl u128 {
+         issue = "none"
+     )]
+     pub unsafe fn _fmt<'a>(self, buf: &'a mut [MaybeUninit<u8>]) -> &'a str {
+-        // SAFETY: `buf` will always be big enough to contain all digits.
+-        let offset = unsafe { self._fmt_inner(buf) };
++        let offset = self._fmt_inner(buf);
+         // SAFETY: Starting from `offset`, all elements of the slice have been set.
+         unsafe { slice_buffer_to_str(buf, offset) }
+     }
  
+-    unsafe fn _fmt_inner(self, buf: &mut [MaybeUninit<u8>]) -> usize {
+-        // Optimize common-case zero, which would also need special treatment due to
+-        // its "leading" zero.
+-        if self == 0 {
+-            let offset = buf.len() - 1;
+-            buf[offset].write(b'0');
+-            return offset;
++    fn _fmt_inner(self, buf: &mut [MaybeUninit<u8>]) -> usize {
++        let mut offset = buf.len();
++        let mut remain = self;
++        while remain >= 10_000_000_000_000_000 {
++            let (quot, group) = div_rem_1e16(remain);
++            offset -= 16;
++            write_eight(buf, offset, group / 100_000_000);
++            write_eight(buf, offset + 8, group % 100_000_000);
++            remain = quot;
+         }
+-        // Take the 16 least-significant decimals.
+-        let (quot_1e16, mod_1e16) = div_rem_1e16(self);
+-        let (mut remain, mut offset) = if quot_1e16 == 0 {
+-            (mod_1e16, U128_MAX_DEC_N)
+-        } else {
+-            // Write digits at buf[23..39].
+-            //
+-            // SAFETY: `mod_1e16 < 1e16` (remainder), and `U128_MAX_DEC_N - 16 + 16 == buf.len()`.
+-            unsafe { enc_16lsd::<{ U128_MAX_DEC_N - 16 }>(buf, mod_1e16) };
+-
+-            // Take another 16 decimals.
+-            let (quot2, mod2) = div_rem_1e16(quot_1e16);
+-            if quot2 == 0 {
+-                (mod2, U128_MAX_DEC_N - 16)
+-            } else {
+-                // Write digits at buf[7..23].
+-                //
+-                // SAFETY: `mod2 < 1e16` (remainder), and `U128_MAX_DEC_N - 32 + 16 <= buf.len()`.
+-                unsafe { enc_16lsd::<{ U128_MAX_DEC_N - 32 }>(buf, mod2) };
+-
+-                // Quot2 has at most 7 decimals remaining after two 1e16 divisions.
+-                (quot2 as u64, U128_MAX_DEC_N - 32)
+-            }
+-        };
+-
+-        // Format per four digits from the lookup table.
+-        while remain > 999 {
+-            // SAFETY: All of the decimals fit in buf due to U128_MAX_DEC_N
+-            // and the while condition ensures at least 4 more decimals.
+-            unsafe { core::hint::assert_unchecked(offset >= 4) }
+-            // SAFETY: The offset counts down from its initial buf.len()
+-            // without underflow due to the previous precondition.
+-            unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
+-            offset -= 4;
+-
+-            let quad = remain % 1_00_00;
+-            remain /= 1_00_00;
+-
 -            // SAFETY: quad is a remainder modulo 10_000. The offset checks
 -            // above reserve exactly four bytes in buf.
 -            unsafe {
 -                write_quad(buf.get_unchecked_mut(offset..offset + 4), quad);
 -            }
-+            write_quad(buf, offset, quad);
-         }
- 
-         // Format per two digits from the lookup table.
-@@ -725,8 +713,7 @@ impl u128 {
- 
-             let pair = (remain % 100) as usize;
-             remain /= 100;
+-        }
+-
+-        // Format per two digits from the lookup table.
+-        if remain > 9 {
+-            // SAFETY: All of the decimals fit in buf due to U128_MAX_DEC_N
+-            // and the if condition ensures at least 2 more decimals.
+-            unsafe { core::hint::assert_unchecked(offset >= 2) }
+-            // SAFETY: The offset counts down from its initial buf.len()
+-            // without underflow due to the previous precondition.
+-            unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
+-            offset -= 2;
+-
+-            let pair = (remain % 100) as usize;
+-            remain /= 100;
 -            buf[offset + 0].write(DECIMAL_PAIRS[pair * 2 + 0]);
 -            buf[offset + 1].write(DECIMAL_PAIRS[pair * 2 + 1]);
-+            write_pair(buf, offset, pair);
-         }
+-        }
+-
+-        // Format the last remaining digit, if any.
+-        if remain != 0 {
+-            // SAFETY: All of the decimals fit in buf due to U128_MAX_DEC_N
+-            // and the if condition ensures (at least) 1 more decimals.
+-            unsafe { core::hint::assert_unchecked(offset >= 1) }
+-            // SAFETY: The offset counts down from its initial buf.len()
+-            // without underflow due to the previous precondition.
+-            unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
+-            offset -= 1;
+-
+-            // Either the compiler sees that remain < 10, or it prevents
+-            // a boundary check up next.
+-            let last = (remain & 15) as usize;
+-            buf[offset].write(DECIMAL_PAIRS[last * 2 + 1]);
+-            // not used: remain = 0;
+-        }
+-        offset
++        write_digits(&mut buf[..offset], remain as u64)
+     }
  
-         // Format the last remaining digit, if any.
-@@ -834,32 +821,17 @@ impl i128 {
+     /// Formats this integer as an unsigned decimal number, using the memory pointed to by
+@@ -810,94 +668,81 @@ impl i128 {
+     /// ```
+     #[stable(feature = "int_format_into", since = "1.98.0")]
+     pub fn format_into(self, buf: &mut NumBuffer<Self>) -> &str {
+-        let diff = buf.buf.len() - U128_MAX_DEC_N;
+-        // FIXME: Once const generics are better, use `NumberBufferTrait::BUF_SIZE` as generic const
+-        // for `fmt_u128_inner`.
+-        //
+-        // In the meantime, we have to use a slice starting at index 1 and add 1 to the returned
+-        // offset to ensure the number is correctly generated at the end of the buffer.
+-        let mut offset =
+-            // SAFETY: `buf` will always be big enough to contain all digits.
+-            unsafe { self.unsigned_abs()._fmt_inner(buf.buf.get_unchecked_mut(diff..)) };
+-        // We put back the offset at the right position.
+-        offset += diff;
+-        // Only difference between signed and unsigned are these 4 lines.
++        let mut offset = self.unsigned_abs()._fmt_inner(&mut buf.buf);
+         if self < 0 {
+             offset -= 1;
+-            // SAFETY: `buf` will always be big enough to contain all digits plus the minus sign.
+-            unsafe {
+-                buf.buf.get_unchecked_mut(offset).write(b'-');
+-            }
++            buf.buf[offset].write(b'-');
+         }
+         // SAFETY: Starting from `offset`, all elements of the slice have been set.
+         unsafe { slice_buffer_to_str(&buf.buf, offset) }
      }
  }
  
@@ -897,10 +1085,7 @@ index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..ff8aa8d52d57af32143cc06a79ad7282
 -        core::hint::assert_unchecked(quad < 10_000);
 -        core::hint::assert_unchecked(buf.len() == 4);
 -    }
-+fn write_pair(buf: &mut [MaybeUninit<u8>], offset: usize, pair: usize) {
-+    buf[offset..offset + 2].write_copy_of_slice(&DECIMAL_PAIRS[pair * 2..pair * 2 + 2]);
-+}
- 
+-
 -    let quad = quad as u32;
 -
 -    // Note: this is equivalent to `quad / 100`, but contains no division instructions.
@@ -914,18 +1099,64 @@ index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..ff8aa8d52d57af32143cc06a79ad7282
 -
 -    buf[0..2].write_copy_of_slice(&DECIMAL_PAIRS[high * 2..high * 2 + 2]);
 -    buf[2..4].write_copy_of_slice(&DECIMAL_PAIRS[low * 2..low * 2 + 2]);
-+/// Writes `quad` as exactly four digits (for example: `42` becomes `"0042"`).
-+#[inline(always)]
-+fn write_quad(buf: &mut [MaybeUninit<u8>], offset: usize, quad: u64) {
-+    write_pair(buf, offset, (quad / 100) as usize);
-+    write_pair(buf, offset + 2, (quad % 100) as usize);
++fn write_pair(buf: &mut [MaybeUninit<u8>], offset: usize, pair: usize) {
++    buf[offset..offset + 2].write_copy_of_slice(&DECIMAL_PAIRS[pair * 2..pair * 2 + 2]);
  }
  
- /// Encodes the 16 least-significant decimals of n into `buf[OFFSET .. OFFSET +
-@@ -884,20 +856,10 @@ unsafe fn enc_16lsd<const OFFSET: usize>(buf: &mut [MaybeUninit<u8>], n: u64) {
-         let quad = remain % 1_00_00;
-         remain /= 1_00_00;
+-/// Encodes the 16 least-significant decimals of n into `buf[OFFSET .. OFFSET +
+-/// 16 ]`.
+-///
+-/// # Safety
+-///
+-/// `n` must be below 1e16, and `buf` must be at least `OFFSET + 16` bytes long.
+-unsafe fn enc_16lsd<const OFFSET: usize>(buf: &mut [MaybeUninit<u8>], n: u64) {
+-    // SAFETY: Every caller passes a remainder produced by division by 10^16,
+-    // and every used `OFFSET` specialization reserves sixteen bytes in `buf`.
+-    unsafe {
+-        core::hint::assert_unchecked(n < 10_000_000_000_000_000);
+-        core::hint::assert_unchecked(OFFSET + 16 <= buf.len());
++/// Each triple has one spare leading byte, so an unaligned 32-bit copy
++/// writes three digits. The next more significant digit overwrites it.
++static DECIMAL_TRIPLES: [[u8; 4]; 1000] = {
++    let mut table = [[0; 4]; 1000];
++    let mut i = 0;
++    while i < table.len() {
++        let pair = (i % 100) * 2;
++        table[i] = [0, b'0' + (i / 100) as u8, DECIMAL_PAIRS[pair], DECIMAL_PAIRS[pair + 1]];
++        i += 1;
+     }
++    table
++};
  
+-    // Peel four digits at a time from right to left (12345678 -> 1234 | 5678).
+-    // Since 10_000 is constant, LLVM replaces each division with multiply or shift.
++#[inline(always)]
++fn write_three(buf: &mut [MaybeUninit<u8>], end: usize, n: u64) {
++    buf[end - 4..end].write_copy_of_slice(&DECIMAL_TRIPLES[n as usize]);
++}
++
++#[inline(always)]
++fn write_six(buf: &mut [MaybeUninit<u8>], end: usize, n: u64) {
++    // Right to left so the overlapping byte is always overwritten.
++    write_three(buf, end, n % 1000);
++    write_three(buf, end - 3, n / 1000);
++}
++
++#[inline(always)]
++fn write_eight(buf: &mut [MaybeUninit<u8>], offset: usize, n: u64) {
++    write_six(buf, offset + 8, n % 1_000_000);
++    write_pair(buf, offset, (n / 1_000_000) as usize);
++}
++
++#[inline(always)]
++fn write_digits(buf: &mut [MaybeUninit<u8>], n: u64) -> usize {
++    let mut offset = buf.len();
+     let mut remain = n;
+-
+-    for quad_index in (1..4).rev() {
+-        let quad = remain % 1_00_00;
+-        remain /= 1_00_00;
+-
 -        // SAFETY: `OFFSET + quad_index * 4` starts one of the four
 -        // non-overlapping four-byte regions proven in bounds above.
 -        unsafe {
@@ -934,14 +1165,34 @@ index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..ff8aa8d52d57af32143cc06a79ad7282
 -                quad,
 -            );
 -        }
-+        write_quad(buf, OFFSET + quad_index * 4, quad);
++    // Leave at least one more digit to write over the spare byte.
++    while remain >= 1_000_000 {
++        write_six(buf, offset, remain % 1_000_000);
++        remain /= 1_000_000;
++        offset -= 6;
      }
- 
+-
 -    // SAFETY: OFFSET starts the first four-byte region proven in bounds above.
 -    unsafe {
 -        write_quad(buf.get_unchecked_mut(OFFSET..OFFSET + 4), remain);
--    }
-+    write_quad(buf, OFFSET, remain);
++    if remain >= 1000 {
++        write_three(buf, offset, remain % 1000);
++        remain /= 1000;
++        offset -= 3;
+     }
++    if remain >= 100 {
++        offset -= 2;
++        write_pair(buf, offset, (remain % 100) as usize);
++        remain /= 100;
++    }
++    if remain >= 10 {
++        offset -= 2;
++        write_pair(buf, offset, remain as usize);
++    } else {
++        offset -= 1;
++        buf[offset].write(b'0' + remain as u8);
++    }
++    offset
  }
  
  /// Euclidean division plus remainder with constant 1E16 basically consumes 16
@@ -3940,13 +4191,42 @@ index 4f7357761744bc53e594b02e7a9a92a52da0ab72..bb375656673052adaf4d7b61b1f7a0cf
  fn test_format_f64() {
      assert_eq!("1", format!("{:.0}", 1.0f64));
 diff --git a/coretests/tests/fmt/num.rs b/coretests/tests/fmt/num.rs
-index 052b16db52147aca532fd54389bcda8f182789b3..fe62aae6d5f912ccb5c3e96855a5c9f3ac065bbc 100644
+index 052b16db52147aca532fd54389bcda8f182789b3..0e894dccc156bd952dae4a73030a7fc1bf5b8136 100644
 --- a/coretests/tests/fmt/num.rs
 +++ b/coretests/tests/fmt/num.rs
-@@ -196,6 +196,19 @@ fn test_format_int_misc() {
+@@ -196,6 +196,48 @@ fn test_format_int_misc() {
      assert_eq!(format!("{:E}", 10000000001u64), "1.0000000001E10");
  }
  
++#[test]
++fn test_format_decimal_groups() {
++    use core::fmt::NumBuffer;
++    let mut buf = NumBuffer::new();
++    for (value, digits) in [
++        (999u64, "999"),
++        (1_000, "1000"),
++        (999_999, "999999"),
++        (1_000_000, "1000000"),
++        (1_000_001, "1000001"),
++        (9_999_999, "9999999"),
++        (10_000_000, "10000000"),
++        (99_999_999, "99999999"),
++        (100_000_000, "100000000"),
++        (123_0000_0001_0001_0000, "1230000000100010000"),
++        (18_446_744_073_709_551_615, "18446744073709551615"),
++    ] {
++        assert_eq!(value.format_into(&mut buf), digits);
++        assert_eq!(value.to_string(), digits);
++    }
++    assert_eq!((-10_000_000i32).to_string(), "-10000000");
++    for group in 0..1000u64 {
++        let n = 1_000_000 + group * 1000 + (999 - group);
++        assert_eq!(n.format_into(&mut buf).parse::<u64>(), Ok(n));
++    }
++    assert_eq!((10u128.pow(32) + 1).to_string(), "100000000000000000000000000000001");
++    assert_eq!(i128::MIN.format_into(&mut NumBuffer::new()), "-170141183460469231731687303715884105728");
++}
++
 +#[test]
 +fn test_format_int_pairs() {
 +    // A leading digit moves every following pair to an odd byte offset.
