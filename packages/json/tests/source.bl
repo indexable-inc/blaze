@@ -54,6 +54,28 @@ fn numbers_are_those_of_the_other_reader() {
 }
 
 #[test]
+fn decimal_tokens_in_lists_round_directly_to_f32() {
+    // Place every token before another value so a word load can include the delimiter.
+    let check = |token: &str| {
+        let input = format!("[{token},12345678]");
+        let expected = token.parse::<f32>().ok().filter(|x| x.is_finite()).map(f32::to_bits);
+        let got = from::<(f32, i32)>(&input).ok().map(|(x, _)| x.to_bits());
+        assert_eq!(got, expected, "{token}");
+    };
+    for token in [
+        "1.000000059604644775", "1.000000059604644776", "-0.0000", "1e-45",
+        "7.006492321624085e-46", "7.006492321624086e-46", "3.4028235e38", "3.4028236e38",
+    ] {
+        check(token);
+    }
+    for exp in -23..=20 {
+        for value in ["0.1234567", "16777217", "-9007199254740993", "9999999999999999999"] {
+            check(&format!("{value}e{exp}"));
+        }
+    }
+}
+
+#[test]
 fn texts() {
     let long = "a".repeat(40);
     assert_eq!(from::<String>(&format!("\"{long}\"")), Ok(long));

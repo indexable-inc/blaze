@@ -27,6 +27,30 @@ fn digits(bytes: &[u8], mut at: usize, mut digits: u64) -> (usize, u64) {
     (at, digits)
 }
 
+/// Read long runs a word at a time, including the digits before a delimiter in the last word.
+#[inline]
+fn fraction(bytes: &[u8], mut at: usize, mut value: u64) -> (usize, u64) {
+    const ZERO: u64 = 0x3030_3030_3030_3030;
+    const POW10: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+    while let Some(chunk) = bytes.get(at..).and_then(|rest| rest.first_chunk::<8>()) {
+        if let Some(eight) = eight_digits(chunk) {
+            value = value.wrapping_mul(100_000_000).wrapping_add(eight);
+            at += 8;
+            continue;
+        }
+        let word = u64::from_le_bytes(*chunk);
+        // A carry or borrow into another byte is possible only after the first non-digit.
+        let bounds = word.wrapping_sub(ZERO) | word.wrapping_add(0x4646_4646_4646_4646);
+        let count = (bounds & 0x8080_8080_8080_8080).trailing_zeros() / 8;
+        let Ok(len @ 1..=7) = usize::try_from(count) else { break };
+        // Slide the prefix to the high bytes of the word, padding with leading zero digits.
+        let padded = ((word ^ ZERO) << ((8 - count) * 8)) ^ ZERO;
+        let Some(tail) = eight_digits(&padded.to_le_bytes()) else { break };
+        return (at + len, value.wrapping_mul(POW10[len]).wrapping_add(tail));
+    }
+    digits(bytes, at, value)
+}
+
 impl<'t> Number<'t> {
     /// The number at `at`, of no more than `most` bytes.
     #[inline]
@@ -52,13 +76,7 @@ impl<'t> Number<'t> {
         if bytes.get(end) == Some(&b'.') {
             whole = false;
             let point = end + 1;
-            end = point;
-            // Fractions are long.
-            while let Some(eight) = bytes.get(end..).and_then(|rest| rest.first_chunk()).and_then(eight_digits) {
-                value = value.wrapping_mul(100_000_000).wrapping_add(eight);
-                end += 8;
-            }
-            (end, value) = digits(bytes, end, value);
+            (end, value) = fraction(bytes, point, value);
             if end == point {
                 return Err(wanted(end));
             }
@@ -121,5 +139,24 @@ impl<'t> Number<'t> {
             }
         }
         parse_all(self.written).ok()
+    }
+}
+
+#[test]
+fn fraction_stops_at_the_first_other_byte_and_keeps_every_digit() {
+    // Exercise every position in a word, including addresses near the end of the input.
+    for len in 0..=24 {
+        let mut bytes = *b"27182818284590452353602874713526";
+        let mut value = 314u64;
+        for &byte in &bytes[..len] {
+            value = value.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'));
+        }
+        assert_eq!(fraction(&bytes[..len], 0, 314), (len, value));
+        for stop in 0..=u8::MAX {
+            if !stop.is_ascii_digit() {
+                bytes[len] = stop;
+                assert_eq!(fraction(&bytes, 0, 314), (len, value));
+            }
+        }
     }
 }
