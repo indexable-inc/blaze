@@ -1,0 +1,22 @@
+//! The first LC_UUID of each 96-byte thin Mach-O header and load-command region.
+//! Write the length (zero for absent) and the whole identifier, in input order.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let path = std::env::args().nth(1).ok_or("usage: binfmt FILE")?;
+    let input = std::fs::read(move path)?;
+    let (images, tail) = input.as_chunks::<96>();
+    if !tail.is_empty() { return Err("incomplete Mach-O record".into()); }
+    let mut out = Vec::with_capacity(images.len() * 17);
+    for image in images {
+        if let Some(id) = build_id::build_id_in(image) {
+            let bytes = id.as_bytes();
+            out.push(u8::try_from(bytes.len())?);
+            out.extend_from_slice(bytes);
+        } else {
+            out.push(0);
+        }
+    }
+    std::io::Write::write_all(mut std::io::stdout(), &out)?;
+    Ok(())
+}

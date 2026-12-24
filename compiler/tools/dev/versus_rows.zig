@@ -309,9 +309,9 @@ pub const rows = [_]Row{
     ++ missing("concurrency-arena", &.{ "normal", "http", "ws", "workflows" }, "nearest: packages/http, ws and tasks") //
     ++ missing("scheduler-eval", &.{ "w1 compute scaling", "w2 fork and join", "w3 mixed blocking", "w4 channels", "w5 server shards", "w6 mutex storm", "w7 preemption", "w8 fork flood", "w9 dead connections", "w10 process limit", "w11 cancelled agents", "w12 caller runs", "w13 locked shards", "w14 wake-ups", "w15 join order", "w16 drain" }, "nearest: packages/parallel and tasks") //
     // More public package APIs.
-    ++ missing("packages", &.{"binfmt"}, "nearest: packages/machine and link; no reader with a public function of the same job") //
-    // Both jobs consume the entire file of random words, including the two header words.
     ++ [_]Row{
+        with(pair("binfmt", 1), .{ .note = "Mach-O UUID extraction from thin 64-bit headers, including missing IDs" }),
+        // Both jobs consume the entire file of random words, including the two header words.
         wordFile("math", 18, "all Vec3 cross products, Blaze gpu and Blood math"),
         wordFile("proto", 32, "all unsigned varint lengths, Blaze leb128 and Blood proto"),
     } //
@@ -369,11 +369,12 @@ test "find and replace uses the real Blood filter and checks complete output" {
     try std.testing.expectEqual(2, count);
 }
 
-test "cross products and varint lengths compare the full word file in order" {
+test "Mach-O UUIDs, cross products and varint lengths compare a whole file in order" {
     var count: usize = 0;
     for (rows) |row| {
         if (!std.mem.eql(u8, row.suite, "packages")) continue;
-        if (!std.mem.eql(u8, row.name, "math") and !std.mem.eql(u8, row.name, "proto")) continue;
+        const binfmt = std.mem.eql(u8, row.name, "binfmt");
+        if (!binfmt and !std.mem.eql(u8, row.name, "math") and !std.mem.eql(u8, row.name, "proto")) continue;
         try std.testing.expect(row.ours != null and row.ours.? == .job);
         try std.testing.expect(row.rival != null and row.rival.? == .blood_job);
         try std.testing.expectEqualStrings(row.name, row.ours.?.job);
@@ -381,10 +382,11 @@ test "cross products and varint lengths compare the full word file in order" {
         try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
         try std.testing.expect(row.our_args == null and row.args.len == 1 and row.inputs.len == 1);
         try std.testing.expectEqualStrings(row.inputs[0], row.args[0]);
-        try std.testing.expectEqualStrings("ordered-insert", row.inputs[0]);
+        try std.testing.expectEqualStrings(if (binfmt) "binfmt" else "ordered-insert", row.inputs[0]);
+        if (binfmt) try std.testing.expect(std.mem.find(u8, row.note, "Mach-O UUID") != null);
         count += 1;
     }
-    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqual(3, count);
 }
 
 test "Wasm jobs use one pinned input for both modules at every scale" {
