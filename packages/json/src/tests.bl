@@ -874,6 +874,24 @@ fn a_document_keeps_json_numbers_as_written() {
 }
 
 #[test]
+fn document_and_numeric_reader_stop_at_the_same_fraction_delimiters() {
+    for len in 1..=24 {
+        let mut input = String::from_str_in("[-1.", heap());
+        input.extend(repeat_n('3', len));
+        let end = input.len();
+        input.push_str("e+1,24567890]");
+        let doc = ok(crate::Document::read_in(input.as_bytes(), Limits::SHIPPED, heap()));
+        assert_eq!(ok(doc.to_string_in(WriteOptions::COMPACT, heap())), input);
+        for suffix in ["x,24567890]", "e+,24567890]", ".,24567890]", "λ,24567890]"] {
+            let mut bad = String::from_str_in(&input[..end], heap());
+            bad.push_str(suffix);
+            let error = err(crate::Document::read_in(bad.as_bytes(), Limits::SHIPPED, heap()).map(drop));
+            assert_eq!(error, refused(bad.as_bytes()));
+        }
+    }
+}
+
+#[test]
 fn exact_numbers_keep_the_grammar_and_limits() {
     let error = |text: &[u8], limits| err(crate::Document::read_in(text, limits, heap()).map(drop));
     for bad in ["+1", "-", "00", "-01", "1.", "2e", "0E+", "2e-3x", "[1 2]", "[0,]", "NaN",

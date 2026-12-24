@@ -184,9 +184,9 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
         let unfinished = Error { at: bytes.len(), what: What::End { expected: Expected::Value } };
         let mut key = None;
         let mut replace = None;
-        while let Some(raw) = reader.advance()? {
+        while let Some(raw) = reader.advance(|n| Spelling(n.written))? {
             let kind = match raw {
-                Raw::Number(n) => Kind::Number(Spelling(n.written)),
+                Raw::Number(n) => Kind::Number(n),
                 Raw::Item(item) => match item.event {
                     Event::Null => Kind::Null,
                     Event::Bool(b) => Kind::Bool(b),
