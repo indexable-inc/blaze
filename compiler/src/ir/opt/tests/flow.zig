@@ -3,6 +3,38 @@ const std = @import("std");
 const ssa = @import("../../ssa/mod.zig");
 const flow = @import("../flow.zig");
 
+test "flow rules out the gap between negative and positive residues of a difference" {
+    const a = std.testing.allocator;
+    for ([_]struct { u64, u64, u64, bool }{
+        // Truncated to a byte, the interval from -127 to 127 misses only 128.
+        .{ 127, 255, 128, true },
+        .{ 127, 255, 129, false },
+        .{ 127, 255, 127, false },
+        .{ 255, 255, 128, false },
+        .{ 255, 65535, 32768, true },
+        // A single high bit can be set even in -1.
+        .{ 1, 8, 8, false },
+    }) |case| {
+        const limit, const mask, const target, const excluded = case;
+        var b = try ssa.SsaBuilder.init(a, "residue", &.{ .u64, .u64 }, .i1);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const max = try b.constU64(limit);
+        const distance = try b.sub(try b.bitAnd(x, max), try b.bitAnd(y, max));
+        const low = try b.bitAnd(distance, try b.constU64(mask));
+        try b.ret(try b.cmp(.cmp_eq, low, try b.constU64(target)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const value = f.terminator(0).lhs;
+        try std.testing.expectEqual(excluded, f.insts.items(.op)[value] == .const_u64);
+        if (excluded) try std.testing.expectEqual(0, f.constValueAt(value));
+    }
+}
+
 test "only a full word overflow comparison can use hardware flags" {
     const a = std.testing.allocator;
     for ([_]u6{ 7, 15, 31, 63 }) |bit| {

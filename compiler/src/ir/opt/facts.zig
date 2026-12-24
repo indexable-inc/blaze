@@ -498,6 +498,17 @@ fn barred(s: *const Store, x: Id, c: u64) bool {
     if (!s.word(x)) return false;
     const id = s.plain(x);
     for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
+    // A signed interval can straddle zero. From its start, the distance to the
+    // first value with low bits c is (c - start) modulo (mask + 1).
+    const bits = checks.made(s.f, id, .bit_and) orelse return false;
+    for ([_][2]Id{ .{ bits.lhs, bits.rhs }, .{ bits.rhs, bits.lhs } }) |pair| {
+        const mask = s.of(pair[1]).single() orelse continue;
+        if (mask & (mask +% 1) != 0) continue;
+        const range = s.of(pair[0]);
+        const start: u64 = @bitCast(range.smin);
+        const span = @as(u64, @bitCast(range.smax)) -% start;
+        if ((c -% start) & mask > span) return true;
+    }
     return false;
 }
 
