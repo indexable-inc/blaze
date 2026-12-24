@@ -421,7 +421,8 @@ impl<A: Allocator> Regex<A> {
         let mut ast = parse::parse_pattern_internal(pattern, limits, options, storage, plant)?;
         let erased = Erased::new(&storage);
         with alloc = erased.handle() {
-            let nfa = nfa::compile_ast(&mut ast, limits, storage, plant)?;
+            let mut nfa = nfa::compile_ast(&mut ast, limits, storage, plant)?;
+            nfa.longest = options.longest;
             Ok(Self {
                 nfa,
                 named_captures: cap::Vec::try_from_slice(ast.named_captures.as_slice())

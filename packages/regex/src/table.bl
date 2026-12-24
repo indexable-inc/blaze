@@ -70,6 +70,8 @@ const FLAGS: u32 = MATCH | STOP | IDLE;
 /// Not made yet. It has every flag, so a scan stops at it.
 const UNMADE: u32 = u32::MAX;
 const NONE: u32 = u32::MAX;
+/// Where the longest match counts, this stands in a list of threads before those that began later.
+const LATER: StateId = StateId(u32::MAX);
 
 /// What an anchor can see of the character on one side of a position.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -990,6 +992,13 @@ impl<S: Allocator + Copy> Tables<S> {
         let mut visited = 0usize;
         let mut begins = false;
         for &member in self.ends.members_of(known) {
+            if member == LATER {
+                if matched {
+                    break;
+                }
+                self.waiting.try_push(LATER).map_err(|r| RegexError::alloc(r.why))?;
+                continue;
+            }
             begins = member == nfa.start;
             self.stack.clear();
             self.stack.try_push(member).map_err(|r| RegexError::alloc(r.why))?;
@@ -1014,6 +1023,9 @@ impl<S: Allocator + Copy> Tables<S> {
                     }
                     Inst::Match => {
                         matched = true;
+                        if nfa.longest {
+                            continue;
+                        }
                         break;
                     }
                     Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } => {
@@ -1021,7 +1033,7 @@ impl<S: Allocator + Copy> Tables<S> {
                     }
                 }
             }
-            if matched {
+            if matched && !nfa.longest {
                 // Every thread after this one has less priority.
                 break;
             }
@@ -1033,6 +1045,10 @@ impl<S: Allocator + Copy> Tables<S> {
         self.made.clear();
         if let Some(ch) = ch {
             for &id in self.waiting.as_slice() {
+                if id == LATER {
+                    begin_later(&mut self.made)?;
+                    continue;
+                }
                 if let Some(next) = nfa.state(id).and_then(|inst| nfa.after(inst, ch)) {
                     if self.marks.first_time(next) {
                         self.made.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
@@ -1040,6 +1056,12 @@ impl<S: Allocator + Copy> Tables<S> {
                 }
             }
             // Until there is a match, a thread begins at each position, after all others.
+            if nfa.longest && begins && !matched {
+                begin_later(&mut self.made)?;
+            }
+            if self.made.last() == Some(&LATER) && !(begins && !matched) {
+                self.made.truncate(self.made.len().saturating_sub(1));
+            }
             if begins && !matched {
                 self.made.try_push(nfa.start).map_err(|r| RegexError::alloc(r.why))?;
             }
@@ -1099,6 +1121,14 @@ impl<S: Allocator + Copy> Tables<S> {
         let flags = if matched { MATCH } else { 0 };
         self.starts.note(row, sort, self.made.as_slice(), behind, flags).map(Some)
     }
+}
+
+/// The threads that are put behind these began later than those before.
+fn begin_later(made: &mut Vec<StateId>) -> Result<(), RegexError> using alloc: Alloc<'_> {
+    if made.last().is_some_and(|&last| last != LATER) {
+        made.try_push(LATER).map_err(|r| RegexError::alloc(r.why))?;
+    }
+    Ok(())
 }
 
 /// Where the forward scan ended.

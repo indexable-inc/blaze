@@ -21,16 +21,19 @@ pub struct ParseOptions {
     /// Nothing matches a newline: no class has one, `(?s)` changes nothing, and to name one is an error.
     /// So no match goes over the end of a line, whatever text of many lines is searched.
     pub one_line: bool,
+    /// Of the matches that begin first the longest counts, as in POSIX, and not the one that the pattern names
+    /// first: `a|ab` finds `ab`. The groups are those of the first way through the pattern that ends there.
+    pub longest: bool,
 }
 
 impl ParseOptions {
     /// Standard search regex defaults (`dot_all = false`, `case_insensitive = false`,
     /// `multi_line = false`).
-    pub const DEFAULT: Self = Self { dot_all: false, case_insensitive: false, multi_line: false, one_line: false };
+    pub const DEFAULT: Self = Self { dot_all: false, case_insensitive: false, multi_line: false, one_line: false, longest: false };
 
     /// Full-string pattern matching defaults (`dot_all = true` so `re".*"` covers all UTF-8
     /// strings including newlines).
-    pub const DOT_ALL: Self = Self { dot_all: true, case_insensitive: false, multi_line: false, one_line: false };
+    pub const DOT_ALL: Self = Self { dot_all: true, case_insensitive: false, multi_line: false, one_line: false, longest: false };
 }
 
 /// Active inline regex flags.
