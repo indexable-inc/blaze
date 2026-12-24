@@ -152,12 +152,11 @@ const Passes = struct {
         p.begin();
         const changed = try sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
         try p.done("sroa", changed);
-        if (!changed) return lent;
-        // A slot of this round may hold what a value of an earlier one does.
+        // A slot of this round, or a body that was just inlined, may hold what a value of an earlier one does.
         p.begin();
         const joined = runs(.twins) and try @import("twins.zig").run(p.func, p.scratch.allocator());
         try p.done("twins", joined);
-        return true;
+        return lent or changed or joined;
     }
 
     fn hasSlots(p: *const Passes) bool {
