@@ -133,6 +133,10 @@ const teardowns = [_]Case{
     .{ "linear_drop", "", "let _b = Buf(1); let mut h = Heap(0); 0" },
     .{ "linear_drop", "", "let h = Heap(0); let _b = Buf(1); 0" },
     .{ "linear_drop", "fn f(h: &Heap) { let _b = Buf(1); }", "0" },
+    // A panic alone loses it. Its caller ends it otherwise.
+    .{ null, "fn other() {} fn f() -> Buf { let b = Buf(1); other(); b }", "let mut h = Heap(0); let b = f(); free(b, &mut h); 0" },
+    .{ null, "fn other() -> i32 { 1 } struct Two { a: Buf, n: i32 } fn f() -> Two { Two { a: Buf(1), n: other() } }", "let mut h = Heap(0); let t = f(); free(t.a, &mut h); 0" },
+    .{ "linear_drop", "fn other() {} fn f() { let b = Buf(1); other(); }", "f(); 0" },
     // Two could, and none is preferred.
     .{ "linear_context", "", "let mut g = Heap(0); let mut h = Heap(0); let _b = Buf(1); 0" },
     .{ "linear_context", "fn f(g: &Heap, h: &Heap) { let _s = Slot(1); }", "0" },

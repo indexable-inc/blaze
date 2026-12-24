@@ -72,6 +72,9 @@ goes through the usual move and loan checks, including on unwind.
   its `using` parameter where the value was bound: the innermost `with` that
   has an eligible provider, then the `using` clause. A plain `let` never
   counts here. A value that came in as an argument is not of this kind.
+- With no eligible provider, a value that goes out of scope is refused. If only
+  a panic loses it, it leaks: `fn new() -> Self { Self { list: Vec::new(), n: count() } }`
+  has nothing that could end the list when `count` panics.
 - Two names do not prove two providers. `arena.alloc()` called twice gives
   two handles to one arena, and so does a copy or a shared borrow. Only two
   `&mut` borrows of different storage prove it, and only then is a program

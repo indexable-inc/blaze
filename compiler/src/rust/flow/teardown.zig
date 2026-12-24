@@ -503,6 +503,11 @@ const ProviderFlow = struct {
 
     fn choose(s: ProviderFlow, a: A, block: *g.BlockInfo, calls: []const g.EndCall) !void {
         const drop = &block.terminator.drop;
+        // No binding here could end it. Where it is lost by a panic alone, it leaks like any value that must be used up.
+        if (calls.len == 0 and block.cleanup) {
+            drop.with = null;
+            return;
+        }
         const maker = s.read(drop.place).maker;
         // One binding leaves nothing to choose. It is refused only if it is proved to be another provider.
         const other = calls.len == 1 and s.clash(maker, .{ .from = s.read(calls[0].context).identity, .count = 1, .alone = s.borrowsAlone(calls[0].ty) }) != null;
