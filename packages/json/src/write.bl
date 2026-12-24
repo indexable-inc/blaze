@@ -322,7 +322,7 @@ fn escape_content(text: &str, out: &mut impl Put, quote: Quote) {
     let mut from = 0;
     loop {
         let mut at = from;
-        while at < bytes.len() && !(bytes[at] < b' ' || bytes[at] == b'\\' || (bytes[at] == b'"' && quote == Quote::Escaped)) {
+        while at < bytes.len() && !(bytes[at] < b' ' || bytes[at] == b'\\' || bytes[at] == b'"') {
             at += 1;
         }
         // The bytes that stop the loop are ASCII, so both ends are between characters.
@@ -331,6 +331,7 @@ fn escape_content(text: &str, out: &mut impl Put, quote: Quote) {
             return;
         }
         match bytes[at] {
+            b'"' if quote == Quote::Bare => out.put_byte(b'"'),
             b'"' => out.put_str("\\\""),
             b'\\' => out.put_str("\\\\"),
             b'\n' => out.put_str("\\n"),
