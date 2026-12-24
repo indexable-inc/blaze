@@ -2262,6 +2262,21 @@ test "rust.flow a guard in a closure relies on a pointer that the closure did no
     });
 }
 
+test "rust.flow a closure captures what the call behind `*` or an index is on, also when `_` drops the result" {
+    const items = " #[lang=\"index\"] trait Ix{type Output; fn index(&self,i:usize)->&Self::Output;} struct P<T>(T); impl<T> Deref for P<T>{type Target=T; fn deref(&self)->&T{&self.0}} impl<T> Ix for P<T>{type Output=T; fn index(&self,i:usize)->&T{&self.0}} fn eat<T>(_:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(n:P<u32>) {let g=move ||{let _=*n;}; g()}" ++ items, 0 },
+        .{ "fn f(n:&P<(u32,u32)>) {let g=||{let _=n.0;}; g()}" ++ items, 0 },
+        .{ "fn f(n:P<u32>) {let g=||match *n {_=>{}}; g()}" ++ items, 0 },
+        .{ "fn f(n:P<u32>) {let g=||{let _=*n;}; eat(n); g()}" ++ items, 505 },
+        .{ "fn f(n:P<u32>) {let g=move ||{let _=*n;}; eat(n); g()}" ++ items, 382 },
+        .{ "fn f(n:&[i32]) {let g=||{let _=n[0];}; g()}" ++ items, 0 },
+        .{ "fn f(mut n:[i32;2]) {let g=||{let _=n[1];}; n[0]=1; g()}" ++ items, 506 },
+        // The language's own `*` reads nothing.
+        .{ "fn f(n:&u32) {let g=||{let _=*n;}; g()}" ++ items, 0 },
+    });
+}
+
 test "rust.flow a projection lasts as long as its arguments, whatever else was promised of it" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'f,F:T<'f>>(x:&'f F,d:R<'_,F::Id>) {d.r(x)} trait T<'a>{type Id;} struct R<'d,I>(&'d I); impl<'d,I> R<'d,I>{fn r<'f,G:T<'f,Id=I>>(&self,f:&'f G) where I:'f {}}", 0 },
