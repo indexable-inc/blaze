@@ -1,0 +1,199 @@
+//! The least, mean and greatest temperature of each weather station: the One Billion Row Challenge.
+//!
+//! A row is `NAME;NUMBER`, where the number is from -99.9 to 99.9 with one digit after the point.
+//! [`summarize`] reads any number of rows with any number of threads into a [`Stations`], which is
+//! written as `{Abha=-23.0/18.0/59.2, ...}` in the order of the names.
+
+use blaze_file_lines::{Failed, Input, for_pieces};
+use blaze_short_map::{Short, ShortMap};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{self, Write},
+    num::NonZeroUsize,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// More than the bytes of a row whose name is a [`Short`].
+const ROW: usize = 32;
+
+/// A number with one digit after the point, as the count of its tenths.
+type Tenths = i32;
+
+/// What is known of one station.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Summary(least: Tenths, most: Tenths, sum: i64, count: u64)
+
+impl Summary {
+    /// Of no number at all.
+    pub const NONE: Summary = Summary { least: Tenths::MAX, most: Tenths::MIN, sum: 0, count: 0 };
+
+    fn add(mut self, value: Tenths) {
+        self.least = self.least.min(value);
+        self.most = self.most.max(value);
+        self.sum += i64::from(value);
+        self.count += 1;
+    }
+
+    fn join(mut self, other: &Summary) {
+        self.least = self.least.min(other.least);
+        self.most = self.most.max(other.most);
+        self.sum += other.sum;
+        self.count += other.count;
+    }
+
+    /// The mean, and of two as near the greater, as the challenge asks for.
+    fn mean(self) -> Tenths {
+        let twice = 2 * i128::from(self.count);
+        ((2 * i128::from(self.sum) + i128::from(self.count)).div_euclid(twice.max(1))) as Tenths
+    }
+}
+
+/// `least/mean/most`.
+impl fmt::Display for Summary {
+    fn fmt(self, mut f: fmt::Formatter<'_>) -> fmt::Result {
+        for (value, end) in [(self.least, "/"), (self.mean(), "/"), (self.most, "")] {
+            let sign = if value < 0 { "-" } else { "" };
+            write!(f, "{sign}{}.{}{end}", value.unsigned_abs() / 10, value.unsigned_abs() % 10)?;
+        }
+        Ok(())
+    }
+}
+
+/// A row that is not `NAME;NUMBER`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub type BadRow(text: String)
+
+impl fmt::Display for BadRow {
+    fn fmt(self, mut f: fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "this row is not a name, `;` and a number from -99.9 to 99.9 with one digit after the point: {:?}", self.text)
+    }
+}
+
+impl std::error::Error for BadRow {}
+
+/// The stations by name. A name is any bytes but `;` and the end of a line.
+#[derive(Clone, Debug)]
+pub type Stations(short: ShortMap<Summary>, long: BTreeMap<Vec<u8>, Summary>)
+
+impl Stations {
+    /// The challenge allows 10,000 stations, and real files have some hundreds.
+    pub fn new() -> Stations {
+        Stations { short: ShortMap::with_capacity(1 << 10), long: BTreeMap::new() }
+    }
+
+    fn of(mut self, name: &[u8]) -> &mut Summary {
+        match Short::new(name) {
+            Some(name) => self.short.get_or_insert_with(name, || Summary::NONE),
+            None => {
+                if !self.long.contains_key(name) {
+                    self.long.insert(name.to_vec(), Summary::NONE);
+                }
+                self.long.get_mut(name).unwrap()
+            }
+        }
+    }
+
+    /// Adds all rows of `rows`, each with its `\n`, which the last may lack.
+    pub fn add_rows(mut self, rows: &[u8]) -> Result<(), BadRow> {
+        let mut rest = rows;
+        while !rest.is_empty() {
+            if let Some(ahead) = rest.first_chunk() && let Some(len) = self.add_known(ahead) {
+                rest = &rest[len..];
+                continue;
+            }
+            let end = blaze_memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            self.add_row(&rest[..end])?;
+            rest = rest.get(end + 1..).unwrap_or(&[]);
+        }
+        Ok(())
+    }
+
+    /// Adds the row that starts `ahead` and gives its length with the `\n`, if its name is short and was seen before.
+    ///
+    /// All but some of the rows of a file are such. The others are for [`add_row`](Stations::add_row), which also
+    /// says what is wrong with one: no name that was seen has a `\n` in it.
+    fn add_known(mut self, ahead: &[u8; ROW]) -> Option<usize> {
+        let name = Short::until(ahead.first_chunk().unwrap(), b';')?;
+        let number = name.len() + 1;
+        let (value, len) = tenths_line(u64::from_le_bytes(*ahead[number..].first_chunk().unwrap()))?;
+        self.short.get_mut(name)?.add(value);
+        Some(number + len)
+    }
+
+    fn add_row(mut self, row: &[u8]) -> Result<(), BadRow> {
+        let parts = blaze_memchr::memchr(b';', row).filter(|&at| at > 0).map(|at| (&row[..at], tenths(&row[at + 1..])));
+        let Some((name, Some(value))) = parts else {
+            return Err(BadRow { text: String::from_utf8_lossy(row).into_owned() });
+        };
+        self.of(name).add(value);
+        Ok(())
+    }
+
+    /// Adds all that `other` knows.
+    pub fn join(mut self, other: &Stations) {
+        for (name, summary) in other.short.iter() {
+            self.short.get_or_insert_with(name, || Summary::NONE).join(summary);
+        }
+        for (name, summary) in &other.long {
+            self.of(name).join(summary);
+        }
+    }
+
+    /// Writes `{NAME=least/mean/most, ...}` in the order of the bytes of the names.
+    pub fn write(self, mut out: impl Write) -> io::Result<()> {
+        let mut all: BTreeMap<Vec<u8>, Summary> = self.long.clone();
+        all.extend(self.short.iter().map(|(name, summary)| (name.bytes()[..name.len()].to_vec(), *summary)));
+        out.write_all(b"{")?;
+        for (n, (name, summary)) in all.iter().enumerate() {
+            out.write_all(if n == 0 { &b""[..] } else { b", " })?;
+            out.write_all(name)?;
+            write!(out, "={summary}")?;
+        }
+        out.write_all(b"}")
+    }
+}
+
+/// The value of `-?D?D.D`.
+fn tenths(text: &[u8]) -> Option<Tenths> {
+    let (sign, digits) = match text.strip_prefix(b"-") {
+        Some(digits) => (-1, digits),
+        None => (1, text),
+    };
+    let digit = |byte: u8| byte.is_ascii_digit().then(|| Tenths::from(byte - b'0'));
+    let (tens, ones, tenth) = match *digits {
+        [ones, b'.', tenth] => (0, digit(ones)?, digit(tenth)?),
+        [tens, ones, b'.', tenth] => (digit(tens)?, digit(ones)?, digit(tenth)?),
+        _ => return None,
+    };
+    Some(sign * (tens * 100 + ones * 10 + tenth))
+}
+
+/// The value of `-?D?D.D\n` in the low bytes of `text`, and its length with the `\n`.
+fn tenths_line(text: u64) -> Option<(Tenths, usize)> {
+    let below = text as u8 == b'-';
+    let text = if below { text >> 8 } else { text };
+    let short = (text >> 8) as u8 == b'.';
+    // Now always `DD.D\n`.
+    let text = if short { text << 8 | u64::from(b'0') } else { text };
+    let digits = text ^ u64::from_le_bytes(*b"00.0\n\0\0\0");
+    // A digit is at most 9, and the other two are as they should be.
+    if (digits + 0x76_00_76_76 | digits) & 0xff_80_ff_80_80 != 0 {
+        return None;
+    }
+    let digit = |at: u32| (digits >> at * 8) as Tenths & 0xf;
+    let value = digit(0) * 100 + digit(1) * 10 + digit(3);
+    Some((if below { -value } else { value }, 5 + usize::from(below) - usize::from(short)))
+}
+
+/// All rows of `input`, read by `threads` threads.
+pub fn summarize(input: &Input, threads: NonZeroUsize) -> Result<Stations, Failed<BadRow>> {
+    let parts = for_pieces(input, threads, Stations::new, |stations: &mut Stations, rows| stations.add_rows(rows))?;
+    let mut all = Stations::new();
+    for part in &parts {
+        all.join(part);
+    }
+    Ok(all)
+}
