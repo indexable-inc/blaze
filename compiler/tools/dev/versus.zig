@@ -176,8 +176,6 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         const run_info = .{ .blaze_sha256 = @as(S, &compiler), .blood = pin.version, .blood_sha256 = pin.compiler_sha256, .runs = bench.runs };
         try d.write(try d.path(&.{ dir, "run.json" }), try std.json.Stringify.valueAlloc(d.a, run_info, .{}));
     }
-    try bench.prepare();
-
     var results: std.ArrayList(Result) = .empty;
     for (table.rows, 1..) |row, ordinal| {
         for (asked.suites) |suite| {
@@ -249,15 +247,22 @@ const Bench = struct {
     home: S,
     work: S,
     space: ?S = null,
-    inputs: S = "",
+    generator: ?S = null,
     artifacts: ?S = null,
     /// By the text that `key` gives a program. Null: it did not build, and has said why.
     built: std.StringHashMapUnmanaged(?S),
 
-    fn prepare(b: *Bench) !void {
+    fn inputGenerator(b: *Bench) !S {
+        if (b.generator) |exe| return exe;
         const d = b.d;
         const maker = try d.path(&.{ b.work, "bench-inputs" });
-        try d.run(.{ .argv = &.{ b.blaze, "build", try d.path(&.{ b.fixtures, "bench-inputs" }), "--opt", "speed", "-o", maker }, .log = try d.path(&.{ b.work, "inputs.log" }), .tail = 60 });
+        d.run(.{
+            .argv = &.{ b.blaze, "build", try d.path(&.{ b.fixtures, "bench-inputs" }), "--opt", "speed", "-o", maker },
+            .log = try d.path(&.{ b.work, "inputs.log" }),
+            .tail = 60,
+        }) catch |err| return if (err == error.StepFailed) error.InputBuildFailed else err;
+        b.generator = maker;
+        return maker;
     }
 
     // Concurrent runs may have different manifests. Share only finished
@@ -305,6 +310,32 @@ const Bench = struct {
         try std.testing.expectEqualStrings(dir, try first.workspace());
         try std.testing.expectEqualStrings("other checkout", try d.read(manifest));
         try std.testing.expect(!r.eql("other checkout", try d.read(try d.path(&.{ other, "workspace.blood" }))));
+    }
+
+    test "versus builds the input generator once at the first missing generated file" {
+        if (builtin.os.tag != .macos) return error.SkipZigTest;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var env: std.process.Environ.Map = .init(a);
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        var d: Dev = .{ .a = a, .io = io, .env = &env, .root = root, .compiler = "", .home = "" };
+        // The compiler writes its arguments into the build log. The generator just exits.
+        var b: Bench = .{ .d = &d, .home = root, .work = root, .blood = "", .blaze = "/bin/echo", .fixtures = root, .runs = 1, .built = .empty };
+        try tmp.dir.symLink(io, "/usr/bin/true", "bench-inputs", .{});
+        const log = try d.path(&.{ root, "inputs.log" });
+        const dir = try b.input(0, &.{});
+        try d.write(try d.path(&.{ dir, "ready" }), "existing");
+        _ = try b.input(0, &.{"ready"});
+        try std.testing.expect(!try d.exists(log));
+        _ = try b.input(1, &.{"generated"});
+        try std.testing.expect(std.mem.startsWith(u8, try d.read(log), "build "));
+        try d.write(log, "first build");
+        _ = try b.input(2, &.{"generated"});
+        try std.testing.expectEqualStrings("first build", try d.read(log));
     }
 
     fn fetched(name: S) ?table.Fetched {
@@ -363,7 +394,7 @@ const Bench = struct {
                 const out = try std.Io.Dir.cwd().createFile(d.io, file, .{});
                 defer out.close(d.io);
                 for (0..scale) |_| try out.writeStreamingAll(d.io, corpus);
-            } else try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
+            } else try d.run(.{ .argv = &.{ try b.inputGenerator(), name, try d.fmt("{d}", .{scale}), file } });
             for (table.generated) |one| {
                 if (r.eql(name, one.name)) try checksum(d, file, one.sha256);
             }
@@ -380,6 +411,8 @@ const Bench = struct {
         const theirs = programs[1] orelse return .{ .row = row, .outcome = .{ .fault = if (row.rival == null) .missing else .build }, .note = row.note };
         const sides = b.measure(row, .{ ours, theirs }) catch |err| {
             const fault: Fault = switch (err) {
+                // A failed build of the shared generator stops the run with the compiler's exit code.
+                error.InputBuildFailed => return error.StepFailed,
                 error.StepFailed => .crash,
                 error.WrongOutput => .output,
                 error.WrongExit => .exit,
@@ -764,6 +797,10 @@ fn example(start: u64, once: u64, twice: u64) Side {
         }
     }.of;
     return .{ .numbers = .initFill(@floatFromInt(once)), .start = of(start), .once = of(once), .twice = of(twice) };
+}
+
+test {
+    _ = Bench;
 }
 
 test "versus refuses a run that measures the start of a program or a constant" {
