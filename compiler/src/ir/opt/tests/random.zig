@@ -126,15 +126,17 @@ test "questions asked together keep what random programs do" {
     const Pass = struct {
         var joined: usize = 0;
         fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
-            // As a target gets it, and with more of the second question allowed than a build allows.
+            // As they are written and as a target gets them, and with more of the second question than a build allows.
             const limits = &@import("../choices.zig").limits;
             const usual = limits.joined;
             defer limits.joined = usual;
             limits.joined = 8;
+            joined += @intFromBool(try @import("../joined_branches.zig").run(a, f, scratch));
             _ = try @import("../pipeline.zig").optimizeFunc(a, f);
             joined += @intFromBool(try @import("../joined_branches.zig").run(a, f, scratch));
         }
     };
-    try check(std.testing.allocator, 400, each(Pass.pass));
-    try std.testing.expect(Pass.joined > 5);
+    // Few of them ask two such questions.
+    try check(std.testing.allocator, 1000, each(Pass.pass));
+    try std.testing.expect(Pass.joined > 10);
 }

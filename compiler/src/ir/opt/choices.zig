@@ -27,8 +27,8 @@ pub const Limits = struct {
     /// is how many of the 95 that can be seen may do so. Of the others any number may: bytes from 128 on stop few runs.
     searched: u8 = 32,
     /// How much the second question of `a && b` may compute, besides its comparison, to be asked together with the first.
-    /// Asked together it computes this where the first answer was enough, and saves one branch elsewhere. Already 1 made
-    /// more instructions run in four of six whole programs, and 0 fewer in three.
+    /// Asked together it computes this also where the first answer was enough. Any more than 0 costs as much in some whole
+    /// programs as it saves in others.
     joined: u8 = 0,
 };
 /// The most that `Limits.graph` can be.
