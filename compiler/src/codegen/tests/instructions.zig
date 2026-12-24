@@ -217,6 +217,67 @@ test "MAP_JIT native scaled register and unaligned immediate addressing exchange
     }
 }
 
+test "MAP_JIT native a sum is the address of the one access that reads it, scaled when the scale is its width" {
+    const a = testing.allocator;
+    const enc = aarch64.enc;
+    const Case = struct { shift: u6, width: u8, folds: bool = true, offset: u32 = 0 };
+    for ([_]Case{
+        .{ .shift = 0, .width = 1 },
+        .{ .shift = 0, .width = 8 },
+        .{ .shift = 1, .width = 2 },
+        .{ .shift = 2, .width = 4 },
+        .{ .shift = 3, .width = 8 },
+        // No access has such a scale, and none has an offset besides.
+        .{ .shift = 2, .width = 8, .folds = false },
+        .{ .shift = 0, .width = 1, .folds = false, .offset = 1 },
+    }) |case| {
+        errdefer std.debug.print("{d} bytes by {d}\n", .{ case.width, case.shift });
+        var mod: Module = .{};
+        defer mod.deinit(a);
+        var b = try fixture.builder("exchange", &.{ .ptr, .u64 });
+        defer b.deinit();
+        const base = try b.param(0);
+        const index = try b.param(1);
+        const from = try b.add(base, if (case.shift == 0) index else try b.shl(index, try b.constU64(case.shift)));
+        const old = switch (case.width) {
+            1 => try b.load8(from, case.offset),
+            2 => try b.load16(from, case.offset),
+            4 => try b.load32(from, case.offset),
+            else => try b.load64(from, case.offset),
+        };
+        const next = try b.add(old, index);
+        const to = try b.add(base, if (case.shift == 0) index else try b.shl(index, try b.constU64(case.shift)));
+        switch (case.width) {
+            1 => try b.store8(to, next, case.offset),
+            2 => try b.store16(to, next, case.offset),
+            4 => try b.store32(to, next, case.offset),
+            else => try b.store64(to, next, case.offset),
+        }
+        try b.ret(old);
+        const id = try mod.addFunction(a, try b.finish());
+        var compiled = try aarch64.compileModule(a, &mod, .native, .native());
+        defer compiled.deinit(a);
+        var sums: usize = 0;
+        // Sums of two registers, one of them perhaps shifted. The one of the value stays.
+        for (compiled.words.items) |w| sums += @intFromBool(w & 0xff20_0000 == enc.addReg(0, 0, 0));
+        try testing.expectEqual(@as(usize, if (case.folds) 1 else 3), sums);
+        try @import("fixture.zig").requireArmJit();
+        var arena = try jit.JitArena.load(a, &compiled);
+        defer arena.deinit();
+        for (0..4) |k| {
+            var bytes: [48]u8 align(8) = undefined;
+            for (&bytes, 0..) |*v, j| v.* = @intCast(0xf0 - j);
+            var expected = bytes;
+            const place = expected[(k << case.shift) + case.offset ..][0..case.width];
+            const before = std.mem.readVarInt(u64, place, .little);
+            const after = std.mem.toBytes(before +% k);
+            @memcpy(place, after[0..case.width]);
+            try testing.expectEqual(before, try arena.call2(id, @intFromPtr(&bytes), k));
+            try testing.expectEqualSlices(u8, &expected, &bytes);
+        }
+    }
+}
+
 test "backend NEON byte intrinsics match scalar lanes, wrapping reductions and narrowing" {
     const a = testing.allocator;
     var mod: Module = .{};
