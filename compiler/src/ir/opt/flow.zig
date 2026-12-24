@@ -137,6 +137,33 @@ const Walk = struct {
         const s = &w.s;
         const start = f.terminator(from);
         if (start.op != .jump and (start.op != .branch or start.rhs == start.aux)) return;
+        const left = try w.through(from, to);
+        if (left > cost.threaded_insts) return;
+        const end_ = f.terminator(to);
+        const r = s.of(end_.lhs);
+        if (!r.has(0) or r.umax == 0) {
+            try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
+            return;
+        }
+        // The answer may be asked for one block later, with a check in between. This way gets a copy of the check, so
+        // that the block behind it has two ways in, each of which decides its branch.
+        for ([_]Block{ end_.rhs, end_.aux }) |next| {
+            if (next == from or f.predsOf(next).len != 1 or !thread.fits(f, s.tree, next)) continue;
+            const case = s.suppose();
+            defer s.forget(case);
+            try w.passed(to, next);
+            if (left + try w.through(to, next) > cost.threaded_insts) continue;
+            const answer = s.of(f.terminator(next).lhs);
+            if (answer.has(0) and answer.umax != 0) continue;
+            try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = ssa.NONE });
+            return;
+        }
+    }
+
+    /// Learns what the values of `to` are for whoever comes from `from`, and says how many are still to be computed.
+    fn through(w: *Walk, from: Block, to: Block) !usize {
+        const f = w.f;
+        const s = &w.s;
         const info = f.blocks.items[to];
         // What this way knows is no work in its copy: a match that packs the value again has the tag in every step.
         var left: usize = 0;
@@ -150,11 +177,7 @@ const Walk = struct {
             try s.learn(id, s.transfer(id), .operation);
             left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
         }
-        if (left > cost.threaded_insts) return;
-        const end_ = f.terminator(to);
-        const r = s.of(end_.lhs);
-        if (r.has(0) and r.umax != 0) return;
-        try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
+        return left;
     }
 
     fn operands(w: *Walk, id: Id) !void {

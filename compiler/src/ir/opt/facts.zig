@@ -556,8 +556,8 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
             if (x == y) return gap == 0;
             if (@as(i128, l.smax) - r.smin <= gap) return true;
             if (@as(i128, l.smin) - r.smax > gap) return false;
-            if (s.ordered(x, y, gap, true)) return true;
-            if (s.ordered(y, x, -1 - gap, true)) return false;
+            if (s.ordered(x, y, gap, true, null)) return true;
+            if (s.ordered(y, x, -1 - gap, true, null)) return false;
             // Below the sign bit both orders are the same.
             const top = @as(u64, 1) << 63;
             if (l.umax >= top or r.umax >= top) return null;
@@ -697,7 +697,7 @@ fn fits(s: *const Store, v: ssa.Inst, at: ?Block) bool {
         if (@as(u128, l.umax) + r.umax <= full) return true;
         return at == null and (@as(i128, s.most(v.lhs)) + r.umax <= full or @as(i128, s.most(v.rhs)) + l.umax <= full);
     }
-    return l.umin >= r.umax or at == null and v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false);
+    return l.umin >= r.umax or v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false, at);
 }
 
 /// The greatest that `id` can be here, also by what it is known to be below.
@@ -712,13 +712,13 @@ fn most(s: *const Store, id: Id) u64 {
     return @intCast(@max(all, 0));
 }
 
-/// Whether a branch said just this.
-fn ordered(s: *const Store, x: Id, y: Id, gap: i128, signed: bool) bool {
+/// Whether a branch said just this, on every way to the end of `at` or to where the pass stands.
+fn ordered(s: *const Store, x: Id, y: Id, gap: i128, signed: bool, at: ?Block) bool {
     var next = s.first[x];
     while (next != NONE) {
         const o = s.orders.items[next];
         next = o.next;
-        if (o.b == y and o.gap <= gap and o.signed == signed and s.holds(o, null)) return true;
+        if (o.b == y and o.gap <= gap and o.signed == signed and s.holds(o, at)) return true;
     }
     return false;
 }
@@ -771,7 +771,7 @@ pub fn transfer(s: *const Store, id: Id) Range {
         if (by == 24 and pattern.source(id, u32) != null) r.umax = @min(r.umax, 32);
     };
     if (x.op == .add and r.umin == 0 and (s.within(x.lhs, x.rhs, 1) or s.within(x.rhs, x.lhs, 1))) r.umin = 1;
-    if (x.op == .sub and s.ordered(x.rhs, x.lhs, 0, false)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
+    if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
     r.tighten();
     return r;
 }

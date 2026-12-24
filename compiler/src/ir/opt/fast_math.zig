@@ -326,11 +326,23 @@ fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
         if (!phi.ty.isInt() and !phi.ty.isFloat() and phi.ty != .ptr) return false;
         const args = f.phiArgsOf(id);
         const match = (args[0].block == p1 and args[1].block == p2) or (args[0].block == p2 and args[1].block == p1);
-        if (!match) return false;
+        if (!match or answers(f, blk, id, args)) return false;
         count += 1;
         if (count > 8) return false;
     }
     return true;
+}
+
+/// Whether the caller gets the word or zero, and the arm says that the word is not zero. A choice between the two would
+/// forget it (`always`), and the caller, who asks for zero, would ask a second time (`told`).
+fn answers(f: *const ssa.Function, join: ssa.BlockInfo, phi: Id, args: []const ssa.PhiIncoming) bool {
+    const end = f.insts.get(join.inst_end - 1);
+    if (end.op != .ret or end.lhs != phi and end.rhs != phi) return false;
+    for ([_][2]Id{ .{ args[0].value, args[1].value }, .{ args[1].value, args[0].value } }) |pair| {
+        const claim = ssa.Known.decode(f.insts.get(pair[0])) orelse continue;
+        if (claim.nonzero and f.insts.items(.op)[pair[1]] == .const_u64 and f.constValueAt(pair[1]) == 0) return true;
+    }
+    return false;
 }
 
 fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_pred: u32) void {
