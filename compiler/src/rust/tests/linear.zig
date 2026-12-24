@@ -170,6 +170,7 @@ const contexts =
 const pool = "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } ";
 const brands = "struct Dev<'a>(*mut &'a i32); #[blaze::linear] struct Mem<'a>(*mut &'a i32); ";
 const bounded = brands ++ "impl<'a: 'b, 'b> With<&Dev<'b>> for Mem<'a> { fn end(self, _d: &Dev<'b>) { let Mem(_) = self; } } ";
+const lent = "#[blaze::linear] struct Lent<'a>(&'a i32); impl<'a> With<&Heap> for Lent<'a> { fn end(self, _h: &Heap) { let Lent(_) = self; } } fn more(n: &mut i32) -> bool { *n += 1; *n > 9 } ";
 const teardowns = [_]Case{
     .{ null, "", "let mut h = Heap(0); let _b = Buf(1); 0" },
     .{ null, "fn f(h: &mut Heap) { let _b = Buf(1); }", "0" },
@@ -224,6 +225,11 @@ const teardowns = [_]Case{
     .{ "lifetime", brands ++ "impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a, 'b>(d: &Dev<'a>, value: Mem<'b>) {}", "0" },
     .{ null, bounded ++ "fn f<'a: 'b, 'b>(d: &Dev<'b>, value: Mem<'a>) {}", "0" },
     .{ "lifetime", bounded ++ "fn f<'a, 'b>(d: &Dev<'b>, value: Mem<'a>) {}", "0" },
+    // The end of the scope is one place for each way out. A value that moved before does not keep its loans until there.
+    .{ null, lent ++ "fn f(h: &Heap, c: bool) -> i32 { let mut n = 1; let l = Lent(&n); if c { return 1; } l.end(h); if more(&mut n) { return 2; } 0 }", "0" },
+    .{ null, lent ++ "fn f(h: &Heap, c: bool) -> i32 { let mut n = 1; let l = Lent(&n); if c { l.end(h); } else { l.end(h); } if more(&mut n) { return 2; } 0 }", "0" },
+    .{ "conflict", lent ++ "fn f(h: &Heap, c: bool) -> i32 { let mut n = 1; let l = Lent(&n); if c { l.end(h); } if more(&mut n) { return 2; } 0 }", "0" },
+    .{ "conflict", lent ++ "fn f(h: &Heap, c: bool) -> i32 { let mut n = 1; let mut l = Lent(&n); l.end(h); l = Lent(&n); if more(&mut n) { return 2; } 0 }", "0" },
     .{ "conflict", "#[blaze::linear] struct Loan<'a>(&'a i32); impl<'a> With<&mut Heap> for Loan<'a> { fn end(self, _h: &mut Heap) { let Loan(_) = self; } } fn f(h: &mut Heap) { let value = Loan(&h.0); }", "0" },
     .{ null, "trait Allocator {} #[blaze::linear] struct Block<A>(A); impl<A: Allocator + Duplicable> With<A> for Block<A> { fn end(self, _a: A) { let Block(_) = self; } } fn f<A: Allocator + Duplicable>(a: A, value: Block<A>) {}", "0" },
     .{ "lifetime", "#[blaze::linear] struct Block<A>(A); impl<A: Duplicable + 'static> With<A> for Block<A> { fn end(self, _a: A) { let Block(_) = self; } } fn f<A: Duplicable>(a: A, value: Block<A>) {}", "0" },
@@ -332,7 +338,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
-    try audit.expect(.{ .drop_with = 22 });
+    try audit.expect(.{ .drop_with = 23 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {

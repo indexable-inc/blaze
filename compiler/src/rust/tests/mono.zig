@@ -296,7 +296,7 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
             // A generic function says for which types.
             const generic = std.mem.eql(u8, root.text(root.column(f.def, .name)), "never");
             try t.expect(std.mem.endsWith(u8, f.reason, if (generic) "::V<(u16, bool)>" else "::V<u16>"));
-            try t.expectEqualStrings(if (generic) "`(u16, bool)`" else "", f.chosen);
+            try t.expectEqualStrings(if (generic) "`(u16, bool)`, asked for by q" else "", f.chosen);
         } else try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
     }
     try t.expectEqual(3, refused);

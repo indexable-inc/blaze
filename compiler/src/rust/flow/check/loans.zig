@@ -75,7 +75,7 @@ const Event = struct {
     replaced: bool = false,
     /// The borrow of a `unique` loan that a closure captures.
     capture: bool = false,
-    /// A drop of what the local itself owns.
+    /// The end of what the local itself owns: a drop, or the move into the call that `forLoans` puts in place of one.
     owned: bool = false,
     use_ends: bool = false,
     use_starts: bool = false,
@@ -87,7 +87,8 @@ const Event = struct {
     }
     fn uses(ev: Event) bool {
         return switch (ev.access) {
-            .read, .peek, .length, .move, .shared, .reserve, .exclusive, .use, .returned => true,
+            .read, .peek, .length, .shared, .reserve, .exclusive, .use, .returned => true,
+            .move => !ev.owned,
             .write, .live, .dead, .drop, .activate, .issue, .unwound, .suspended => false,
         };
     }
@@ -628,7 +629,14 @@ fn Analysis(comptime Q: type) type {
                     try s.unwind(v.unwind);
                 },
                 .call => |v| {
-                    try s.call(v.callee, s.b.operands[v.args.start..][0..v.args.len]);
+                    const args = s.b.operands[v.args.start..][0..v.args.len];
+                    const events = s.events.items.len;
+                    try s.call(v.callee, args);
+                    // The end of a scope reaches its call also where the value has moved, and there a flag skips it. So as
+                    // for a drop, the value holds its loans on the way there only while it can still be owed.
+                    if (@backingInt(v.dest.local) >= s.b.owing) for (s.events.items[events..]) |*ev| {
+                        if (ev.access == .move and ev.local == args[0].move.local) ev.owned = !s.derefs(ev.place);
+                    };
                     const panic = s.edges.items.len;
                     try s.unwind(v.unwind);
                     if (s.edges.items.len != panic and v.dest.path.len == 0) s.edges.items[panic].unwritten = v.dest.local;
@@ -1118,11 +1126,13 @@ fn Analysis(comptime Q: type) type {
 
         fn ends(s: *S) !void {
             if (s.loans.items.len == 0) return;
-            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
+            for (s.events.items) |ev| if (ev.owned) {
                 const entry = try s.ended.getOrPut(s.a, ev.local);
-                if (entry.found_existing) continue;
+                // A call that ends the value gets all of it.
+                if (entry.found_existing and ev.access == .drop) continue;
+                const t = s.c.locals[@backingInt(ev.local)];
                 var seen: std.ArrayList(T) = .empty;
-                try reach.local(&s.c, s.c.locals[@backingInt(ev.local)], &seen);
+                if (ev.access == .drop) try reach.local(&s.c, t, &seen) else try seen.append(s.a, t);
                 entry.value_ptr.* = seen.items;
             };
         }
@@ -1259,7 +1269,7 @@ fn Analysis(comptime Q: type) type {
                     }
                 }
                 if (d != none) {
-                    if (ev.access == .drop and ev.owned) {
+                    if (ev.owned) {
                         ev.drop_ends = !live.has(d);
                         live.put(d, true);
                     } else if (ev.kills()) {
