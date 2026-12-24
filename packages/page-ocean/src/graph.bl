@@ -3,6 +3,8 @@
 //! The deep-water spectrum, inverse transform and wake follow the original prototype in site-prototype.
 const GRAPH: &str = r###"{
 "sources":{
+  "drops":"uniform vec4 spray[24];\nuniform float speed;\nuniform vec2 view;\nout float opacity;\nfloat dice(float i){return fract(sin(i)*43758.5453);}\nvoid main(){\n  vec4 launch=spray[gl_VertexID/16];\n  int n=gl_VertexID%16;\n  float age=max(0.,time-46.3-launch.y);\n  float seed=launch.y*83.+float(n)*13.;\n  float life=.75+.25*dice(seed)-.62*age;\n  if(life<=0. || float(n)>=floor((launch.w-.8)*5.+.5)){\n    gl_Position=vec4(2,2,2,1);gl_PointSize=1.;opacity=0.;return;\n  }\n  vec2 along=vec2(cos(launch.x),sin(launch.x));\n  vec2 across=vec2(-along.y,along.x)*(n%2==0?1.:-1.);\n  vec2 p=17.5*along+2.*across+2.*(vec2(dice(seed+1.),dice(seed+2.))-.5);\n  vec2 velocity=4.5*across-(2.+.8*speed)*along+5.*(vec2(dice(seed+3.),dice(seed+4.))-.5);\n  float up=(3.5+launch.w*2.2)*(.4+.8*dice(seed+5.));\n  vec3 q=vec3(p+age*velocity,launch.z+age*(up-4.9*age))-eye;\n  float f=dot(q,F);\n  gl_Position=vec4(dot(q,Q)/(T*A),dot(q,U)/T,f*((FA+NE)/(FA-NE))-2.*FA*NE/(FA-NE),f);\n  gl_PointSize=(.35+.9*(1.-life))*view.y/(max(f,NE)*T);\n  opacity=life*.42;\n}",
+  "droplet":"in float opacity;out vec4 o;\nvoid main(){vec2 p=gl_PointCoord*2.-1.;float r=dot(p,p);o=vec4(vec3(.62,.66,.68),1.)*opacity*exp(-r*2.6)*step(r,1.);}",
   "probe":"uniform mat3 body;\nout vec4 heights;\nconst vec2 sites[11]=vec2[11](\n  vec2(15,0),vec2(9,0),vec2(-15,0),vec2(-9,0),\n  vec2(0,6),vec2(7,5),vec2(-7,5),vec2(0,-6),vec2(7,-5),vec2(-7,-5),\n  vec2(17,0));\nfloat height(int i) {\n  if(i>=11) return 0.;\n  vec2 axis=normalize(body[0].xy);\n  vec2 p=mat2(axis,vec2(-axis.y,axis.x))*sites[i],q=p;\n  vec3 lod=vec3(0,2,8);\n  // Invert the horizontal chop before reading the surface at a fixed point.\n  for(int j=0;j<4;j++) q=p-moved(q,lod).xy;\n  return moved(q,lod).z;\n}\nvoid main(){\n  int i=4*int(gl_FragCoord.x);\n  heights=vec4(height(i),height(i+1),height(i+2),height(i+3));\n}",
   "cam":"uniform vec3 eye,F,Q,U,S;uniform float A,T,flash,gale,time,wind;",
   "see":"const float NE=4.0,FA=3000.0;float far(float f){return .5*((FA+NE)/(FA-NE)-2.*FA*NE/((FA-NE)*f))+.5;}",
@@ -42,6 +44,7 @@ const GRAPH: &str = r###"{
   "gaussian":"out vec4 sample_;\nfloat randomAt(uint i) {\n    uint seed=20261223u+i*0x6D2B79F5u;\n    uint t=(seed^(seed>>15u))*(1u|seed);\n    t=(t+(t^(t>>7u))*(61u|t))^t;\n    return float(t^(t>>14u))/4294967296.;\n}\nvec2 gaussian(uint i) {\n    float r=sqrt(-2.*log(max(1.-randomAt(i),1e-9)));\n    float a=6.28318530718*randomAt(i+1u);\n    return r*vec2(cos(a),sin(a));\n}\nvoid main() {\n    uint i=4u*(uint(gl_FragCoord.y)*768u+uint(gl_FragCoord.x))+1u;\n    sample_=vec4(gaussian(i),gaussian(i+2u));\n}"
 },
 "programs":{
+  "spray":["cam see drops","droplet"],
   "probe":["full","read probe"],
   "gaussian":["full","gaussian"],
   "spectrum":["full","two spec"],
@@ -137,6 +140,11 @@ const GRAPH: &str = r###"{
   ["depth",true],
   ["draw","frontship",null,{"dark":"dark"},"lines"],
   ["draw","frontman",null,{"dark":"dark"},"instances"],
+  ["blend","ONE","ONE_MINUS_SRC_ALPHA"],
+  ["depthMask",false],
+  ["draw","spray",null,{},"points"],
+  ["depthMask",true],
+  ["blend"],
   ["swap","past","disp"],
   ["swap","trail","wake"]
 ]

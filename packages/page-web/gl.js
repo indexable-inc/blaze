@@ -183,6 +183,7 @@ export function ocean(canvas, wasm) {
       const [op,a,b,c={},kind,layer] = step;
       switch (op) {
         case 'draw': {
+          if (kind==='points' && !frame.points) break;
           bind(b,layer);
           const {p,bindings} = programs[a];
           gl.useProgram(p);
@@ -211,6 +212,7 @@ export function ocean(canvas, wasm) {
             gl.drawArrays(gl.TRIANGLES,0,solid);
             if (kind==='lines') gl.drawArrays(gl.LINES,solid,vertices-solid);
           } else if (kind==='grid') gl.drawArrays(gl.TRIANGLE_STRIP,0,frame.strip);
+          else if (kind==='points') gl.drawArrays(gl.POINTS,0,frame.points);
           else gl.drawArrays(gl.TRIANGLES,0,3);
           break;
         }
@@ -226,6 +228,7 @@ export function ocean(canvas, wasm) {
           else gl.disable(gl.POLYGON_OFFSET_FILL);
           break;
         case 'color': gl.colorMask(a,a,a,true); break;
+        case 'depthMask': gl.depthMask(a); break;
         case 'blend':
           if (!a) gl.disable(gl.BLEND);
           else {

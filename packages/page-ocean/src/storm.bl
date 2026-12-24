@@ -85,5 +85,6 @@ fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, win
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
     write!(out, r#""gale":{},"blow":{},"bolt":[0,0.3,47,{}],"#,gale,gale,flash)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
+    ship.spray(mut out,gale)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.rate*4.0)
 }
