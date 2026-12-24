@@ -23,3 +23,10 @@ render targets. With 18 m/s wind the frigate starts with all sails set. Set
 wave crests and spray when the bow plunges. Go aboard and check that the
 camera follows the helm. Disable physics and verify the deck levels out.
 With reduced motion the view changes immediately and the clock stays still.
+
+Hover over a sailor to highlight their entire body. Click the sailor to
+follow their station and read their three highest-ranked jobs. Click the
+open sea or press Escape to leave. Dragging steers without selecting a
+sailor. The button goes straight to Tomas at the wheel. Test the opening
+scores with reduced motion, which freezes the original order of preferences.
+On watch, wind, heading changes, hunger and fatigue can change the ranking.
