@@ -7,6 +7,7 @@ comptime {
     _ = @import("ir/opt/checked.zig");
     _ = @import("ir/opt/choices.zig");
     _ = @import("ir/opt/dce_layout.zig");
+    _ = @import("ir/opt/devirt.zig");
     _ = @import("ir/opt/divide.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/effects.zig");

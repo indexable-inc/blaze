@@ -84,8 +84,6 @@ pub const Pass = enum {
     picks,
     /// `vector_homes`: a vector that lives across a call has a register where no call is.
     vector_splits,
-    /// `codegen/regalloc.zig`: a web takes the register of those that save less.
-    evictions,
     /// `codegen/splits.zig`: a word that has no register for its whole life has one where it is read often.
     splits,
 };

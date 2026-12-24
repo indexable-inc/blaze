@@ -11,7 +11,8 @@
 //! What was made in a register is also stored on the ways out of it.
 //!
 //! The cut is made in the function, with copies and phis, before anything else looks at it. So both back ends and the
-//! check of the allocation know nothing of it. It is kept only if the whole function costs less.
+//! check of the allocation know nothing of it. `splits_check.zig` proves that the new function does the same. It is kept
+//! only if the whole function costs less.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
@@ -22,6 +23,10 @@ const alive_ = @import("alive.zig");
 const Span = alive_.Span;
 const webs_ = @import("webs.zig");
 const Given = webs_.Given;
+const splits_check = @import("splits_check.zig");
+
+/// For tests: a split stays though it costs more, so that random programs have many.
+pub threadlocal var always_in_test = false;
 
 /// Blocks times cuts of one function.
 const most_places = 1 << 22;
@@ -29,64 +34,40 @@ const most_limits = 12;
 /// Webs that give way for one.
 const most_victims = 8;
 
-pub const Parted = struct {
-    func: Function,
-    /// For `Plan.init`.
-    given: []const Given,
-    /// Where each instruction of the old function is.
-    map: []const Id,
-};
-
 pub fn For(comptime Ra: type) type {
     return struct {
-        const Plan = Ra.Plan;
+        pub const Plan = Ra.Plan;
 
-        /// The function in `a`, or null where nothing is won.
-        pub fn run(a: Allocator, scratch: Allocator, f: *const Function, mode: anytype, masks: ?[]const u32) !?Parted {
-            if (!@import("../ir/opt.zig").passes.runs(.splits)) return null;
+        pub const Result = struct {
+            /// `plan.func` is the function that it is for: the one that was given, or one in `a`.
+            plan: *const Plan,
+            /// Where each instruction of the old function is, empty if there is no new one.
+            map: []const Id = &.{},
+        };
+
+        /// `a` is an arena, and keeps all that is made here.
+        pub fn run(a: Allocator, f: *const Function, mode: anytype, masks: ?[]const u32) !Result {
+            const plan = try a.create(Plan);
+            plan.* = try Plan.init(a, f, mode, masks, &.{});
+            const whole: Result = .{ .plan = plan };
+            if (mode != .native or !@import("../ir/opt.zig").passes.runs(.splits)) return whole;
             // A parameter would be made again there.
-            if (f.blocks.items.len < 2 or f.predsOf(0).len != 0) return null;
-            var first = try Plan.init(scratch, f, mode, masks, &.{});
-            const least = first.cost();
-            var search = try Search.init(scratch, &first) orelse return null;
+            if (f.blocks.items.len < 2 or f.predsOf(0).len != 0) return whole;
+            const used = plan.placing.used;
+            defer plan.placing.used = used;
+            var search = try Search.init(a, plan) orelse return whole;
             for (search.waiting) |w| try search.fill(w);
-            if (steal) for (search.waiting) |w| try search.take(w);
-            if (search.cuts.items.len == 0) return null;
-            var edit: Edit = .{ .s = &search, .row = try scratch.alloc(u32, f.insts.len) };
-            var out = try edit.make(a);
-            errdefer out.func.deinit(a);
-            if (std.c.getenv("SPLITS") != null) ssa.validateFunc(scratch, &out.func, null) catch |err| {
-                std.debug.print("INVALID {t} insts {d}\n", .{ err, f.insts.len });
-                const g = &out.func;
-                const home = try scratch.alloc(u32, g.insts.len);
-                for (g.blocks.items, 0..) |bl, b| @memset(home[bl.inst_start..bl.inst_end], @intCast(b));
-                const dom = try ssa.computeDominators(scratch, g);
-                var left: u32 = 3;
-                for (0..g.insts.len) |i| {
-                    var uses = g.operands(i);
-                    while (uses.next()) |u| {
-                        const at = u.block orelse home[i];
-                        if (dom.rpo_num[at] == NONE or dom.rpo_num[home[u.value]] == NONE or dom.dominates(home[u.value], at) or left == 0) continue;
-                        left -= 1;
-                        const which = for (edit.fresh.items, 0..) |x, k| {
-                            if (edit.map[f.insts.len + k] == u.value) break x;
-                        } else null;
-                        std.debug.print("  b{d} %{d} {t} reads %{d} of b{d} at b{d}: {any}\n", .{ home[i], i, g.insts.items(.op)[i], u.value, home[u.value], at, which });
-                        if (which) |x| {
-                            const line = edit.names.items[edit.row[x.value] * f.blocks.items.len ..][0..f.blocks.items.len];
-                            for (line, 0..) |nm, b| if (nm != NONE) std.debug.print(" b{d}({d})={d}<{any}", .{ b, search.cuts.items[x.given.web - f.insts.len].side[b], nm, f.predsOf(@intCast(b)) });
-                            std.debug.print("\n home b{d} name %{d}\n", .{ first.alive.home[x.value], x.value });
-                        }
-                    }
-                }
-            };
-            const now = try Plan.init(scratch, &out.func, mode, masks, out.given);
-            if (std.c.getenv("SPLITS") != null) std.debug.print("SPLIT insts {d} cuts {d} cost {d} before {d} said {d}\n   {any}\n   {any}\n", .{ f.insts.len, search.cuts.items.len, now.cost(), least, search.said, first.parts(), now.parts() });
-            if (now.cost() < least) return out;
-            out.func.deinit(a);
-            return null;
+            for (search.waiting) |w| try search.take(w);
+            if (search.cuts.items.len == 0) return whole;
+            var edit: Edit = .{ .s = &search, .row = try a.alloc(u32, f.insts.len) };
+            const parted = try edit.make();
+            const now = try a.create(Plan);
+            now.* = try Plan.init(a, parted.func, mode, masks, parted.given);
+            plan.placing.used = used;
+            if (!(@import("builtin").is_test and always_in_test) and now.cost() >= plan.cost()) return whole;
+            try splits_check.prove(a, f, parted.func, parted.map);
+            return .{ .plan = now, .map = parted.map };
         }
-        const steal = true;
 
         /// Side 0 of a cut is memory, side `k` is the register `registers[k - 1]`.
         const Cut = struct {
@@ -132,7 +113,6 @@ pub fn For(comptime Ra: type) type {
             place: []u32,
             side: []u16,
             work: []u32,
-            said: i64 = 0,
 
             const Read = struct { block: u32, often: u32, next: u32 };
 
@@ -445,7 +425,6 @@ pub fn For(comptime Ra: type) type {
                     best = .{ .web = w, .side = try s.a.dupe(u16, s.side), .registers = registers };
                 }
                 const cut = best orelse return;
-                s.said += most;
                 try s.commit(cut);
             }
 
@@ -482,7 +461,6 @@ pub fn For(comptime Ra: type) type {
                     }
                 }
                 const x = best orelse return;
-                s.said += x.net;
                 const p = &s.plan.placing;
                 for (x.victims[0..x.count]) |v| {
                     const theirs = try s.lifeOf(v);
@@ -588,8 +566,6 @@ pub fn For(comptime Ra: type) type {
             names: std.ArrayList(Id) = .empty,
             fresh: std.ArrayList(Fresh) = .empty,
 
-            map: []const Id = &.{},
-
             const Fresh = struct { block: u32, value: Id, given: Given };
 
             fn sideOf(e: *const Edit, cut: u32, b: u32) u16 {
@@ -602,12 +578,12 @@ pub fn For(comptime Ra: type) type {
                 return .{ .web = web, .place = if (side == 0) Given.memory else e.s.cuts.items[cut].registers[side - 1] };
             }
 
-            fn make(e: *Edit, a: Allocator) !Parted {
+            fn make(e: *Edit) !Parted {
                 @memset(e.row, NONE);
                 for (e.s.cuts.items, 0..) |cut, k| for (e.s.webOf(cut.web)) |v| {
                     if (e.s.plan.alive.of(v).len != 0) try e.name(@intCast(k), v);
                 };
-                return e.build(a);
+                return e.build();
             }
 
             fn atEnd(e: *const Edit, v: Id, b: u32) Id {
@@ -659,20 +635,27 @@ pub fn For(comptime Ra: type) type {
                 }
             }
 
-            fn build(e: *Edit, a: Allocator) !Parted {
+            const Parted = struct {
+                func: *const Function,
+                /// For `Plan.init`.
+                given: []const Given,
+                map: []const Id,
+            };
+
+            fn build(e: *Edit) !Parted {
+                const a = e.s.a;
                 const f = e.s.f;
                 const n = f.insts.len;
-                const scratch = e.s.a;
-                var out = f.emptyBody();
-                errdefer out.deinit(a);
+                const out = try a.create(Function);
+                out.* = f.emptyBody();
                 try out.blocks.appendSlice(a, f.blocks.items);
                 try out.block_preds.appendSlice(a, f.block_preds.items);
                 try out.phi_incomings.appendSlice(a, f.phi_incomings.items);
                 try out.call_args.appendSlice(a, f.call_args.items);
                 try out.insts.ensureTotalCapacity(a, n + e.fresh.items.len);
-                const map = try scratch.alloc(Id, n + e.fresh.items.len);
-                const given = try scratch.alloc(Given, map.len);
-                const by_block = try scratch.alloc(u32, e.fresh.items.len);
+                const map = try a.alloc(Id, n + e.fresh.items.len);
+                const given = try a.alloc(Given, map.len);
+                const by_block = try a.alloc(u32, e.fresh.items.len);
                 for (by_block, 0..) |*x, i| x.* = @intCast(i);
                 std.mem.sort(u32, by_block, e.fresh.items, struct {
                     fn before(all: []const Fresh, x: u32, y: u32) bool {
@@ -694,18 +677,17 @@ pub fn For(comptime Ra: type) type {
                             const x = e.fresh.items[k];
                             map[n + k] = @intCast(out.insts.len);
                             given[out.insts.len] = x.given;
-                            out.insts.appendAssumeCapacity(try e.enters(a, &out, x, joins));
+                            out.insts.appendAssumeCapacity(try e.enters(out, x, joins));
                         };
                         map[i] = @intCast(out.insts.len);
                         given[out.insts.len] = e.givenTo(@intCast(i));
-                        out.insts.appendAssumeCapacity(try e.renamed(&out, @intCast(i), @intCast(b)));
+                        out.insts.appendAssumeCapacity(try e.renamed(out, @intCast(i), @intCast(b)));
                     }
                     to.inst_end = @intCast(out.insts.len);
                 }
                 std.debug.assert(next == by_block.len and out.insts.len == map.len);
-                e.map = map;
-                ssa.remap.values(&out, map);
-                return .{ .func = out, .given = given, .map = map };
+                ssa.remap.values(out, map);
+                return .{ .func = out, .given = given, .map = map[0..n] };
             }
 
             fn givenTo(e: *const Edit, v: Id) Given {
@@ -716,12 +698,12 @@ pub fn For(comptime Ra: type) type {
                 return .{ .web = web, .place = if (loc.tag == .reg) @intCast(loc.val) else Given.memory };
             }
 
-            fn enters(e: *const Edit, a: Allocator, out: *Function, x: Fresh, joins: bool) !ssa.Inst {
+            fn enters(e: *const Edit, out: *Function, x: Fresh, joins: bool) !ssa.Inst {
                 const ty = e.s.f.insts.items(.ty)[x.value];
                 const from = e.s.f.predsOf(x.block);
                 if (!joins) return .{ .op = .copy, .ty = ty, .lhs = e.atEnd(x.value, from[0]) };
                 const start: u32 = @intCast(out.phi_incomings.items.len);
-                for (from) |p| try out.phi_incomings.append(a, .{ .block = p, .value = e.atEnd(x.value, p) });
+                for (from) |p| try out.phi_incomings.append(e.s.a, .{ .block = p, .value = e.atEnd(x.value, p) });
                 return .{ .op = .phi, .ty = ty, .lhs = start, .rhs = @intCast(from.len), .aux = x.block };
             }
 
@@ -741,4 +723,147 @@ pub fn For(comptime Ra: type) type {
             }
         };
     };
+}
+
+const Sample = struct {
+    /// Two loops one after the other. `inner` is read in the first only, and lives across a rare call behind it.
+    /// `across` lives through the first loop without a read in it.
+    fn function(a: Allocator) !Function {
+        var b = try ssa.SsaBuilder.init(a, "lives", &.{ .ptr, .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const middle = try b.createBlock();
+        const slow = try b.createBlock();
+        const last = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const p = try b.param(0);
+        const inner = try b.param(1);
+        const across = try b.param(2);
+        const turns = try b.param(3);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        try b.writeVar(0, entry, turns);
+        try b.writeVar(1, entry, turns);
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const left = try b.sub(try b.readVar(0, loop), try b.load64(p, 8));
+        const sum = try b.add(try b.bitXor(try b.readVar(1, loop), inner), try b.load64(p, 16));
+        try b.store64(p, sum, 0);
+        try b.writeVar(0, loop, left);
+        try b.writeVar(1, loop, sum);
+        try b.branch(left, loop, middle);
+        try b.sealBlock(loop);
+        b.switchToBlock(middle);
+        try b.sealBlock(middle);
+        try b.branch(sum, last, slow);
+        b.switchToBlock(slow);
+        try b.sealBlock(slow);
+        const answer = try b.call(0, .u64, &.{sum});
+        try b.store64(p, answer, 24);
+        try b.jump(last);
+        b.switchToBlock(last);
+        const again = try b.sub(try b.readVar(0, last), try b.load64(p, 32));
+        try b.store64(p, try b.bitXor(again, across), 40);
+        try b.writeVar(0, last, again);
+        try b.branch(again, last, exit);
+        try b.sealBlock(last);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.add(inner, across));
+        return b.finish();
+    }
+
+    /// Leaves the allocator the registers of `pool` alone.
+    fn only(pool: []const u5) void {
+        const regalloc = @import("regalloc.zig");
+        regalloc.withheld = ~@as(u32, 0);
+        for (pool) |r| regalloc.withheld &= ~(@as(u32, 1) << r);
+    }
+};
+
+test "a value that waits through a loop gives its register to one that the loop reads" {
+    const t = std.testing;
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Sample.function(a);
+    defer @import("regalloc.zig").withheld = 0;
+    var split: usize = 0;
+    for (2..9) |n| {
+        Sample.only(([_]u5{ 9, 10, 11, 12, 13, 14, 15, 1 })[0..n]);
+        const whole = try Whole.init(a, &f, .native, null, &.{});
+        const x = try arm.Splits.run(a, &f, .native, null);
+        try t.expect(x.plan.cost() <= whole.cost());
+        if (x.map.len == 0) continue;
+        split += 1;
+        try t.expect(x.plan.cost() < whole.cost());
+        try t.expect(x.plan.func.insts.len > f.insts.len);
+        // What is new is in a register or takes a value out of one.
+        const ops = x.plan.func.insts.items(.op);
+        for (f.blocks.items, x.plan.func.blocks.items) |old, new| try t.expect(new.inst_end - new.inst_start >= old.inst_end - old.inst_start);
+        try t.expect(std.mem.findScalar(ssa.Op, ops, .copy) != null or std.mem.count(ssa.Op, ops, &.{.phi}) > std.mem.count(ssa.Op, f.insts.items(.op), &.{.phi}));
+    }
+    try t.expect(split != 0);
+}
+const Whole = @import("aarch64/regalloc.zig").Splits.Plan;
+
+test "the proof of a split finds each wrong name" {
+    const t = std.testing;
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Sample.function(a);
+    defer @import("regalloc.zig").withheld = 0;
+    var planted: usize = 0;
+    for (2..9) |n| {
+        Sample.only(([_]u5{ 9, 10, 11, 12, 13, 14, 15, 1 })[0..n]);
+        const x = try arm.Splits.run(a, &f, .native, null);
+        if (x.map.len == 0) continue;
+        const good = x.plan.func;
+        try splits_check.prove(a, &f, good, x.map);
+        // Each read of a word reads each other word in turn. Another name of the same value may be right, if it is made
+        // on every way before.
+        for (0..good.insts.len) |i| {
+            var uses = good.operands(i);
+            var k: usize = 0;
+            while (uses.next()) |use| : (k += 1) for (good.insts.items(.ty), 0..) |ty, v| {
+                if (v == use.value or ty != good.insts.items(.ty)[use.value]) continue;
+                if (originOf(good, x.map, @intCast(v)) == originOf(good, x.map, use.value)) continue;
+                var bad = try good.clone(a);
+                replace(&bad, i, k, @intCast(v));
+                try t.expectError(error.WrongAllocation, splits_check.prove(a, &f, &bad, x.map));
+                planted += 1;
+            };
+        }
+    }
+    try t.expect(planted > 100);
+}
+
+/// The old value behind a name, found by walking and not as the proof does it.
+fn originOf(f: *const Function, map: []const Id, v: Id) Id {
+    var x = v;
+    for (0..f.insts.len) |_| {
+        if (std.mem.findScalar(Id, map, x)) |old| return @intCast(old);
+        x = if (f.insts.items(.op)[x] == .copy) f.insts.items(.lhs)[x] else for (f.phiArgsOf(x)) |inc| {
+            if (inc.value != x) break inc.value;
+        } else unreachable;
+    }
+    unreachable;
+}
+
+/// Makes input `k` of instruction `i` read `v`.
+fn replace(f: *Function, i: usize, k: usize, v: Id) void {
+    var inst = f.insts.get(i);
+    var direct = inst.directOperands();
+    var at: usize = 0;
+    while (direct.next()) |use| : (at += 1) if (at == k) {
+        use.setDirect(&inst, v);
+        return f.insts.set(i, inst);
+    };
+    const start = inst.lhs + k - at;
+    if (inst.op == .phi) f.phi_incomings.items[start].value = v else f.call_args.items[start] = v;
 }

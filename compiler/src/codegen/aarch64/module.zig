@@ -140,7 +140,6 @@ const CompileBatch = struct {
         }
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
-        @import("../oracle.zig").id = @intCast(idx);
         result.* = .{};
         if (f.absent()) {
             result.frame = 0;
@@ -325,7 +324,6 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
             out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
             if (f.machine) |x| total = std.mem.alignForward(usize, total, @max(1, x.alignment / 4));
             out.fn_byte_offsets.appendAssumeCapacity(@intCast(total * 4));
-            if (std.c.getenv("BLOCKS") != null) std.debug.print("START {d} {d}\n", .{ out.fn_byte_offsets.items.len - 1, total });
             total += result.words.items.len;
             if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
         }

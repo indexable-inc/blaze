@@ -599,7 +599,6 @@ const Emitter = struct {
     fn finalize(e: *Emitter, block_word_off: []const u32, trace: ?*Trace) CodegenError!void {
         try frame.finish(e.allocator, e.code, e.mode, &e.allocation, e.div_trap_patches.items, e.fuel_trap_patches.items, e.branch_patches.items, block_word_off);
         types.Landing.place(e.landings.items, block_word_off);
-        if (std.c.getenv("BLOCKS") != null) return;
         const proved = if (check.on) try check.input(e.scratch, e.func, e.mode, &e.allocation, e.callee_clobbers, .{
             .code = e.code.items,
             .marks = e.marks.items,
@@ -692,27 +691,23 @@ pub fn compileFunction(
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
-    var given: []const @import("../webs.zig").Given = &.{};
     var scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
-    if (mode == .native) if (try regalloc.Splits.run(scratch, scratch, if (lowered) |*f| f else original, mode, callee_clobbers)) |parted| {
-        if (lowered) |*f| f.deinit(scratch);
-        lowered = parted.func;
-        given = parted.given;
-        if (scalars.len != 0) {
-            const moved = try scratch.alloc(emit.Scalar, parted.given.len);
-            @memset(moved, .ordinary);
-            for (scalars, parted.map[0..scalars.len]) |kind, to| moved[to] = kind;
-            scalars = moved;
-        }
-    };
-    const func = if (lowered) |*f| f else original;
-    if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;
+    const whole = if (lowered) |*f| f else original;
+    if (whole.insts.len == 0 or whole.blocks.items.len == 0) return 0;
+    const split = try regalloc.Splits.run(scratch, whole, mode, callee_clobbers);
+    const func = split.plan.func;
+    if (scalars.len != 0 and split.map.len != 0) {
+        const moved = try scratch.alloc(emit.Scalar, split.plan.func.insts.len);
+        @memset(moved, .ordinary);
+        for (scalars, split.map) |kind, to| moved[to] = kind;
+        scalars = moved;
+    }
     if (trace) |t| if (func != source) try t.lower(func);
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
     var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
     defer machine.deinit(scratch);
     if (mode == .native) selection.prepare(&machine, func);
-    var allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers, given);
+    var allocation = try regalloc.settle(scratch, split.plan, mode);
     try @import("../../ir/opt.zig").BitCount.prune(scratch, func, scalars, allocation.use_count);
     const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
     if (vectors.len != 0) try allocation.leaveOut(func, vectors);
@@ -748,17 +743,9 @@ pub fn compileFunction(
     };
     for (func.blocks.items, 0..) |blk, b_idx| {
         block_word_off[b_idx] = @intCast(code.items.len);
-        if (std.c.getenv("BLOCKS") != null) try code.append(allocator, 0xd503201f);
         try emitter.emitBlock(@intCast(b_idx), blk);
     }
     try emitter.finalize(block_word_off, trace);
-    if (std.c.getenv("BLOCKS") != null) {
-        var line: std.ArrayListUnmanaged(u8) = .empty;
-        try line.appendSlice(scratch, "BLOCKS ");
-        try line.appendSlice(scratch, try std.fmt.allocPrint(scratch, "f{d}", .{@import("../oracle.zig").id}));
-        for (block_word_off) |o| try line.appendSlice(scratch, try std.fmt.allocPrint(scratch, " {d}", .{o}));
-        std.debug.print("{s} {d}\n", .{ line.items, code.items.len });
-    }
     unwind.literals = emitter.literals;
     return allocation.frame_size;
 }
