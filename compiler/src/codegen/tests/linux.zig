@@ -13,7 +13,7 @@ const Probe = @import("thread_probe.zig");
 const Module = ssa.Module;
 const A = std.mem.Allocator;
 
-const here: ?elf64.Machine = if (builtin.os.tag != .linux) null else switch (builtin.cpu.arch) {
+pub const here: ?elf64.Machine = if (builtin.os.tag != .linux) null else switch (builtin.cpu.arch) {
     .x86_64 => .x86_64,
     .aarch64 => .aarch64,
     else => null,
@@ -26,11 +26,11 @@ fn link(a: A, machine: elf64.Machine, m: *const Module, main: ssa.FnId) ![]u8 {
     }
 }
 
-const Reader = struct {
+pub const Reader = struct {
     bytes: []const u8,
     header: elf.Header,
 
-    fn init(bytes: []const u8) !Reader {
+    pub fn init(bytes: []const u8) !Reader {
         var r = std.Io.Reader.fixed(bytes);
         return .{ .bytes = bytes, .header = try elf.Header.read(&r) };
     }
@@ -67,7 +67,7 @@ const Reader = struct {
     }
 
     /// What the kernel and the loader rely on, and tools that read sections.
-    fn check(r: Reader, machine: elf64.Machine) !void {
+    pub fn check(r: Reader, machine: elf64.Machine) !void {
         const page: u64 = switch (machine) {
             .x86_64 => 4096,
             .aarch64 => 65536,
@@ -393,4 +393,41 @@ test "Linux images name the libraries and symbols that the loader binds" {
             try testing.expectError(error.InvalidPatch, elf64.emitLinkedElf(a, machine, wrong));
         }
     }
+}
+
+test "Linux images name a library of the system only when they use it, and the version that they mean" {
+    const a = testing.allocator;
+    const code: [16]u8 = @splat(0);
+    const asked = [_][]const u8{ "libGL.so.1", "libX11.so.6", "libXi.so.6", "libasound.so.2" };
+    for (std.enums.values(elf64.Machine)) |machine| for ([_]struct { []const []const u8, []const []const u8, []const []const u8, []const ?[2][]const u8 }{
+        // `glob` is not of OpenGL.
+        .{ &.{"glob"}, &asked, &.{"libc.so.6"}, &.{.{ "libc.so.6", "GLIBC_2.27" }} },
+        .{ &.{ "snd_pcm_open", "snd_pcm_hw_params_set_rate_near", "XInternAtom", "sin" }, &asked, &.{ "libc.so.6", "libm.so.6", "libasound.so.2", "libX11.so.6" }, &.{ null, .{ "libasound.so.2", "ALSA_0.9.0rc4" }, null, null } },
+        .{ &.{"XIQueryVersion"}, &asked, &.{ "libc.so.6", "libXi.so.6" }, &.{null} },
+        // An import can say it, and then nobody has to ask.
+        .{ &.{ "libasound.so.2!snd_pcm_hw_params_get_rate", "libasound.so.2!snd_pcm_sw_params_get_avail_min" }, &.{}, &.{ "libc.so.6", "libasound.so.2" }, &.{ .{ "libasound.so.2", "ALSA_0.9.0rc4" }, .{ "libasound.so.2", "ALSA_0.9.0rc4" } } },
+        .{ &.{"snd_pcm_hw_params_get_rate"}, &.{}, &.{"libc.so.6"}, &.{null} },
+    }) |case| {
+        const bytes = try elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = case[0], .libraries = case[1] });
+        defer a.free(bytes);
+        const r = try Reader.init(bytes);
+        try r.check(machine);
+        const strings = (try r.section(".dynstr")).?.addr;
+        const dynamic = (try r.section(".dynamic")).?;
+        for (case[2], 0..) |name, i| {
+            try testing.expectEqual(elf.DT_NEEDED, try r.word(dynamic.addr + 16 * i));
+            try testing.expectEqualStrings(name, std.mem.sliceTo(try r.data(strings + try r.word(dynamic.addr + 16 * i + 8)), 0));
+        }
+        try testing.expect(elf.DT_NEEDED != try r.word(dynamic.addr + 16 * case[2].len));
+        for (case[3], 1..) |wanted, i| {
+            const version = wanted orelse {
+                if (try r.section(".gnu.version")) |of| try testing.expectEqual(1, std.mem.readInt(u16, (try r.data(of.addr + 2 * i))[0..2], .little));
+                continue;
+            };
+            const number = std.mem.readInt(u16, (try r.data((try r.section(".gnu.version")).?.addr + 2 * i))[0..2], .little);
+            const need = (try r.data((try r.section(".gnu.version_r")).?.addr + 32 * (number - 2)))[0..32];
+            try testing.expectEqual(number, std.mem.readInt(u16, need[22..24], .little));
+            for (version, [_]usize{ 4, 24 }) |text, at| try testing.expectEqualStrings(text, std.mem.sliceTo(try r.data(strings + std.mem.readInt(u32, need[at..][0..4], .little)), 0));
+        }
+    };
 }

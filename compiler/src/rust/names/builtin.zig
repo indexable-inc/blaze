@@ -5,6 +5,7 @@ const tt = @import("tt.zig");
 const ids = @import("../ids.zig");
 const cfg = @import("cfg.zig");
 const input = @import("builtin/input.zig");
+const reach = @import("../package/reach.zig");
 pub const State = input.State;
 pub const deferred = @import("builtin/derive.zig").deferred;
 pub const attributes = @import("builtin/derive.zig").attributes;
@@ -426,7 +427,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
                 if (c.options.without.len == 0) return err;
                 try c.fault(p, .missing_library, try std.mem.join(c.a, ", ", c.options.without));
             },
-            else => return err,
+            else => try c.fault(p, .refused_file, reach.why(err) orelse return err),
         }
         return error.BuiltinReported;
     };
