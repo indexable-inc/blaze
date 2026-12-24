@@ -126,7 +126,7 @@ const outside = .{ "adr", "adrp", "bl", "br", "retReg", "clrex", "stpPre", "ldpP
 fn armUse(comptime name: []const u8) Use {
     // A prefetch from a wrong address changes no result.
     if (named(name, .{"prfm"})) return "";
-    return if (named(name, .{ "ldp64", "ldp", "ldaxp" })) "wwr" else if (named(name, .{ "stp64", "stp" }))
+    return if (named(name, .{ "ldp64", "ldp32", "ldp", "ldaxp" })) "wwr" else if (named(name, .{ "stp64", "stp32", "stp" }))
         "rrr"
     else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrrr" else if (starts(name, .{ "st", "cmp", "ccmp", "cbz", "cbnz", "blr" }))
         "rrr"

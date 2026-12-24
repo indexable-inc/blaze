@@ -185,6 +185,8 @@ const Check = struct {
     landing: []u32,
     notes: [2][]const ?Note,
     terms: std.ArrayListUnmanaged(Term) = .empty,
+    /// The stores that come after a new one in the one order, the last first.
+    later: std.ArrayListUnmanaged(u32) = .empty,
     /// Open addressing over `terms`. Zero is empty: that id is the symbol of a register.
     slots: []u32 = &.{},
     path: *const Path = undefined,
@@ -552,19 +554,45 @@ const Check = struct {
         set(s, x.rd, first);
         set(s, x.rd2, second);
     }
-    /// Two stores to neighbours have one form, the lower one first: they do not overlap, and `stp` has no order.
+    /// Whether a store touches none of the `width` bytes at `at`: the same base, at a distance that the check knows.
+    fn apart(c: *const Check, other: Term, at: u32, width: u8) bool {
+        const x = c.place(other.b);
+        const y = c.place(at);
+        return x.base == y.base and y.offset -% x.offset >= other.k and x.offset -% y.offset >= width;
+    }
+    /// An address as a base and a constant, in the form that `plus` makes.
+    fn place(c: *const Check, at: u32) struct { base: u32, offset: u64 } {
+        const t = c.terms.items[at];
+        if (t.tag == .constant) return .{ .base = NONE, .offset = t.k };
+        return if (t.tag == .add and t.b == NONE) .{ .base = t.a, .offset = t.k } else .{ .base = at, .offset = 0 };
+    }
+    /// Stores that are apart have one order, since the processor promises none for them: the first of all orders in which
+    /// they can be written, by address. So each new one goes before the first store with a higher address that it can
+    /// reach over stores that it is apart from.
     fn store(c: *Check, memory_in: u32, at: u32, v: u32, width: u8) Error!u32 {
-        const top = c.terms.items[memory_in];
-        if (top.tag == .store and top.k == width and width <= 8 and top.b == try c.plus(at, width)) {
-            const low = try c.term(.{ .tag = .store, .a = top.a, .b = at, .c = v, .k = width });
-            return c.term(.{ .tag = .store, .a = low, .b = top.b, .c = top.c, .k = width });
+        const offset: i64 = @bitCast(c.place(at).offset);
+        var before = memory_in;
+        var id = memory_in;
+        while (c.terms.items[id].tag == .store and c.apart(c.terms.items[id], at, width)) {
+            const t = c.terms.items[id];
+            id = t.a;
+            if (@as(i64, @bitCast(c.place(t.b).offset)) > offset) before = id;
         }
-        return c.term(.{ .tag = .store, .a = memory_in, .b = at, .c = v, .k = width });
+        c.later.clearRetainingCapacity();
+        id = memory_in;
+        while (id != before) : (id = c.terms.items[id].a) try c.later.append(c.a, id);
+        id = try c.term(.{ .tag = .store, .a = before, .b = at, .c = v, .k = width });
+        while (c.later.pop()) |after| {
+            var t = c.terms.items[after];
+            t.a = id;
+            id = try c.term(t);
+        }
+        return id;
     }
     fn load(c: *Check, s: *Side, at: u32, width: u8) Error!u32 {
+        // The store of this very word, over stores that are apart from it.
         var top = c.terms.items[s.memory];
-        // The last store may stand below its upper neighbour.
-        if (top.tag == .store and top.k == 8 and top.b == try c.plus(at, 8)) top = c.terms.items[top.a];
+        while (top.tag == .store and c.apart(top, at, width)) top = c.terms.items[top.a];
         if (top.tag == .store and top.b == at and top.k == 8 and width == 8) return top.c;
         const v = try c.term(.{ .tag = .load, .a = s.memory, .b = at, .k = width });
         s.loads = try c.seen(s.loads, s.memory, v);
