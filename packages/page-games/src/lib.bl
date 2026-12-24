@@ -15,7 +15,7 @@ extern crate std;
 #[cfg(test)]
 mod tests;
 
-#[cfg_attr(test, derive(Default))]
+#[derive(Default)]
 type Arcade(
     games: [[Turn; 7]; 2],
     balls: [drop::Balls; 2],

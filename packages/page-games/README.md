@@ -1,0 +1,30 @@
+# Gallery games
+
+One `page_games::Arcade` keeps the seven previews separate from the seven playable rounds.
+Use `Arcade::default()` for a new gallery. Fresh zeroed WebAssembly storage is also valid.
+Each call to `draw` advances one round and emits the inside of an SVG with
+`viewBox="0 0 1000 1000" preserveAspectRatio="none"`. Supply monotonic time in seconds
+and the actual width divided by height. Use the same aspect ratio for pointer input.
+The browser owns the controls. These games have no script, sound or network dependency.
+
+| ID | Game | Controls |
+| --- | --- | --- |
+| 0 | Plop | Aim with the pointer and release to drop. Match two balls before the pile reaches the rim. |
+| 1 | Swarm | Steer with the pointer or direction keys. Dodge enemies and collect gems to upgrade the automatic gun. |
+| 2 | Swing | Hold to catch a hook, release to fly and hold again before reaching the spikes. |
+| 3 | Overhang | Tap or press Space when the moving slab lines up with the stack. |
+| 4 | Sandbox | Choose sand, water, seed, fire, stone or oil and drag to paint. Keys 1–6 also select a material. |
+| 5 | Drift | Steer with left and right or hold either side. Reverse with down. Beat the ghost after the first lap. |
+| 6 | Long | Point to turn. Hold to sprint at the cost of length. Eat dots and avoid other snakes and the edge. |
+
+Call `pointer` with 0 for move, 1 for press and 2 for release. Coordinates are fractions of the viewport.
+Call `key` with codes 1–5 for left, right, up, down and Space or 6–11 for the six materials.
+Pass `true` to press and `false` to release. Call `reset` with the game ID to start over.
+Drift reports hundredths of a second, showing elapsed time until a lap is complete and then the best lap.
+
+To inspect the same frame from every tile without opening a browser, run these commands from the repository root.
+
+```sh
+blaze test packages/page-games
+blaze eval - < packages/page-games/preview.repl | sed -n '/^<svg xmlns=/,/^<\/svg>$/p' > /tmp/blaze-games.svg
+```

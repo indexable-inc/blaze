@@ -11,7 +11,6 @@ type Box(
     spare: f64, brush: u8, taken: bool, drawing: bool, x: f64, y: f64,
 )
 
-#[cfg(test)]
 impl Default for Box {
     fn default() -> Self {
         Self { cell: [0; N], life: [0; N], done: [false; N], spare: 0.0,

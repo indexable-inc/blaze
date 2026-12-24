@@ -8,7 +8,6 @@ const COLORS: [&str; 9] = [BONE, PEACH, SKY, ORANGE, "#e0566f", PETROL, "white",
 type Ball(x: f64, y: f64, vx: f64, vy: f64, kind: usize, age: f64, tilt: f64)
 type Balls(all: [Ball; 92], len: usize, next: usize, after: usize, wait: f64, high: f64, at: f64, chain: u32)
 
-#[cfg(test)]
 impl Default for Balls {
     fn default() -> Self {
         Balls { all: [Ball::default(); 92], len: 0, next: 0, after: 0, wait: 0.0, high: 0.0, at: 0.0, chain: 0 }
