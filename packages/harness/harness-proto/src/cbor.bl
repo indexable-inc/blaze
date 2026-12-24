@@ -1,6 +1,6 @@
 //! Deterministic CBOR (RFC 8949 section 4.2.1, plus dCBOR's numeric reduction): the only encoding harness writes.
 //!
-//! [`encode`] writes a [`ToValue`] type's [`Value`] canonical:
+//! [`encode`] writes what a [`Tell`] type says canonical:
 //!
 //! - every map's entries sorted by the bytes of their encoded keys (for text keys: shorter first, then bytewise);
 //! - integers and lengths in their shortest form, definite lengths only (no indefinite arrays, maps or strings);
@@ -19,7 +19,7 @@
 use core::alloc::Allocator;
 
 use blaze_cbor::{Head, Limits, major, write};
-use blaze_data::{Cursor, FromValue, Int, Order, ShapeError, ToValue, Value, Visit, Walk};
+use blaze_data::{Cursor, FromValue, Int, Order, ShapeError, Tell, Value, Visit, Walk};
 use blaze_own::Int as _;
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
@@ -59,8 +59,8 @@ impl<A: Allocator> core::error::Error for Error<A> {}
 
 /// `v` as deterministic CBOR in `alloc` (its value and the walk's stack in `alloc` too, freed before it returns).
 #[must_use]
-pub fn encode<T: ToValue<A> + ?Sized, A: Allocator + Clone>(v: &T, alloc: A) -> Bytes<A> {
-    let value = v.to_value(alloc.clone());
+pub fn encode<T: Tell + ?Sized, A: Allocator + Clone>(v: &T, alloc: A) -> Bytes<A> {
+    let value = Value::from_in(v, alloc.clone());
     let mut out = Bytes::new_in(alloc.clone());
     write_value(&value, &mut out, alloc);
     out

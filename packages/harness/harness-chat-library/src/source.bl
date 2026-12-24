@@ -8,7 +8,7 @@
 //! text, so a name that is not UTF-8 is refused where it is met, naming it.
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, Map, ShapeError, Sink, Tell, Value};
 use blaze_own::{AllocFailure, Erased, String};
 use blaze_sys::Errno;
 use blaze_text::{Put, PutDisplay, Show, Writes};
@@ -97,22 +97,21 @@ impl<A: Allocator, B: Allocator> PartialEq<Session<B>> for Session<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Copy> ToValue<B> for Session<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut map = Map::with_capacity_in(10, alloc);
-        let mut entry = |key: &str, value: Value<B>| _ = map.insert(String::from_str_in(key, alloc), value);
-        entry("key", self.key.to_value(alloc));
-        entry("agent", self.agent.to_value(alloc));
-        entry("chat_id", self.chat_id.to_value(alloc));
-        entry("title", self.title.to_value(alloc));
-        entry("cwd", self.cwd.to_value(alloc));
-        entry("model", self.model.to_value(alloc));
-        entry("effort", self.effort.to_value(alloc));
-        entry("updated_ms", self.updated_ms.to_value(alloc));
-        entry("path", self.path.to_value(alloc));
+impl<A: Allocator> Tell for Session<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(10)?;
+        to.field("key", &self.key)?;
+        to.field("agent", &self.agent)?;
+        to.field("chat_id", &self.chat_id)?;
+        to.field("title", &self.title)?;
+        to.field("cwd", &self.cwd)?;
+        to.field("model", &self.model)?;
+        to.field("effort", &self.effort)?;
+        to.field("updated_ms", &self.updated_ms)?;
+        to.field("path", &self.path)?;
         // Always written, null for none: serde wrote an `Option` without `skip_serializing_if` so.
-        entry("harness_id", self.harness_id.to_value(alloc));
-        Value::Map(map)
+        to.field("harness_id", &self.harness_id)?;
+        to.end()
     }
 }
 

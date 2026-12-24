@@ -3,7 +3,6 @@
 //! This module contains types and functions to support formatting specific macros.
 
 use crate::iter::IterExt;
-use std::alloc::Global;
 use core::{fmt, str};
 
 /// Defines the name of a macro.
@@ -50,9 +49,9 @@ impl fmt::Display for MacroSelector {
     }
 }
 
-impl<'a> blaze_data::ToValue<blaze_own::Alloc<'a>> for MacroSelector {
-    fn to_value(&self, alloc: blaze_own::Alloc<'a>) -> blaze_data::Value<blaze_own::Alloc<'a>> {
-        super::config_type::toml_text(self.as_str(), alloc)
+impl blaze_data::Tell for MacroSelector {
+    fn tell<S: blaze_data::Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.text(self.as_str())
     }
 }
 
@@ -81,7 +80,7 @@ impl fmt::Display for MacroSelectors {
 /// of strings (the path in it named).
 #[derive(Debug)]
 pub enum MacroSelectorsError {
-    Json(blaze_json::FromJsonError<Global>),
+    Json(blaze_json::Error),
 }
 
 impl fmt::Display for MacroSelectorsError {
@@ -99,11 +98,7 @@ impl str::FromStr for MacroSelectors {
     type Err = MacroSelectorsError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // The crate's allocator is still the global one (config/mod.bl reads rustfmt.toml in
-        // it too); `FromStr` has no allocator to take.
-        let raw: Vec<String> =
-            blaze_json::from_slice_in(s.as_bytes(), blaze_json::Limits::SHIPPED, Global)
-                .map_err(MacroSelectorsError::Json)?;
+        let raw: Vec<String> = blaze_json::from_slice(s.as_bytes()).map_err(MacroSelectorsError::Json)?;
         Ok(Self(
             raw.iter()
                 .map(|raw| {

@@ -18,7 +18,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell, Value};
 use blaze_hash::Fnv1a64;
 use blaze_own::{DefaultIn, HostPath, String};
 use crate::OwnedVec;
@@ -253,9 +253,9 @@ impl PointerKind {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for PointerKind {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.name().to_value(alloc)
+impl Tell for PointerKind {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.name().tell(to)
     }
 }
 
@@ -304,9 +304,9 @@ impl KeyKind {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for KeyKind {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.name().to_value(alloc)
+impl Tell for KeyKind {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.name().tell(to)
     }
 }
 
@@ -425,9 +425,9 @@ pub enum AppDown<A: Allocator> {
 
 // ---------------------------------------------------------------- writing
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for ViewInfo<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for ViewInfo<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("view", &self.view)
             .field("target", &self.target)
             .field("url", &self.url)
@@ -443,9 +443,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for ViewInfo<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Extension<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Extension<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("id", &self.id)
             .field("name", &self.name)
             .field("version", &self.version)
@@ -457,9 +457,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Extension<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for KernelUp<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for KernelUp<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         match self {
             Self::Hello { schema } => _ = o.tag("t", "hello").field("schema", schema),
             Self::Open { req, url, owner, size, keep } => {
@@ -486,9 +486,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for KernelUp<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Place<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Place<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("id", &self.id)
             .field("name", &self.name)
             .field("latitude", &self.latitude)
@@ -501,9 +501,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Place<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for KernelDown<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for KernelDown<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         match self {
             Self::Hello { schema, pid } => _ = o.tag("t", "hello").field("schema", schema).field("pid", pid),
             Self::Opened { req, view } => _ = o.tag("t", "opened").field("req", req).field("view", view),
@@ -530,9 +530,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for KernelDown<A> {
     }
 }
 
-impl<B: Allocator + Clone> ToValue<B> for Pointer {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl Tell for Pointer {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("kind", &self.kind)
             .field("x", &self.x)
             .field("y", &self.y)
@@ -545,9 +545,9 @@ impl<B: Allocator + Clone> ToValue<B> for Pointer {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Key<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Key<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("kind", &self.kind)
             .field("code", &self.code)
             .field("chars", &self.chars)
@@ -557,9 +557,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Key<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Ime<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Ime<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         match self {
             Self::Set { text, sel, replace } => _ = o.tag("op", "set").field("text", text).field("sel", sel).some("replace", replace),
             Self::Commit { text, replace } => _ = o.tag("op", "commit").field("text", text).some("replace", replace),
@@ -570,9 +570,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Ime<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Nav<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Nav<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         match self {
             Self::Back => _ = o.tag("op", "back"),
             Self::Forward => _ = o.tag("op", "forward"),
@@ -584,9 +584,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Nav<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for AppUp<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for AppUp<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         match self {
             Self::Hello { schema } => _ = o.tag("t", "hello").field("schema", schema),
             Self::Watch { view, on } => _ = o.tag("t", "watch").field("view", view).field("on", on),
@@ -614,9 +614,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for AppUp<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for AppDown<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for AppDown<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         match self {
             Self::Hello { schema, pid } => _ = o.tag("t", "hello").field("schema", schema).field("pid", pid),
             Self::Views { views } => _ = o.tag("t", "views").field("views", views),

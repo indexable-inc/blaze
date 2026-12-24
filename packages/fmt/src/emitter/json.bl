@@ -1,8 +1,6 @@
 // Follows `src/tools/rustfmt/src/emitter/json.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use core::alloc::Allocator;
-
-use blaze_data::{Map, ToValue, Value};
+use blaze_data::{Sink, Tell};
 use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions};
 use blaze_own::Alloc;
 
@@ -59,36 +57,25 @@ struct MismatchedFile {
     mismatches: Vec<MismatchedBlock>,
 }
 
-/// `fields` as a map, in their order, in `alloc`.
-fn map_of<A: Allocator + Clone, const N: usize>(fields: [(&str, Value<A>); N], alloc: A) -> Value<A> {
-    let mut map = Map::with_capacity_in(N, alloc.clone());
-    for (key, value) in fields {
-        map.insert(blaze_own::String::from_str_in(key, alloc.clone()), value);
-    }
-    Value::Map(map)
-}
-
-impl<A: Allocator + Clone> ToValue<A> for MismatchedBlock {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        let a = || alloc.clone();
-        map_of(
-            [
-                ("original_begin_line", self.original.begin.to_value(a())),
-                ("original_end_line", self.original.end.to_value(a())),
-                ("expected_begin_line", self.expected.begin.to_value(a())),
-                ("expected_end_line", self.expected.end.to_value(a())),
-                ("original", self.original.text.to_value(a())),
-                ("expected", self.expected.text.to_value(a())),
-            ],
-            a(),
-        )
+impl Tell for MismatchedBlock {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(6)?;
+        to.field("original_begin_line", &self.original.begin)?;
+        to.field("original_end_line", &self.original.end)?;
+        to.field("expected_begin_line", &self.expected.begin)?;
+        to.field("expected_end_line", &self.expected.end)?;
+        to.field("original", &self.original.text)?;
+        to.field("expected", &self.expected.text)?;
+        to.end()
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for MismatchedFile {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        let a = || alloc.clone();
-        map_of([("name", self.name.to_value(a())), ("mismatches", self.mismatches.to_value(a()))], a())
+impl Tell for MismatchedFile {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(2)?;
+        to.field("name", &self.name)?;
+        to.field("mismatches", &self.mismatches)?;
+        to.end()
     }
 }
 
@@ -101,7 +88,7 @@ impl<'a> JsonEmitter<'a> {
     }
 
     pub(crate) fn emit_footer(&self, output: &mut impl Write) -> Result<(), io::Error> {
-        let text = blaze_json::to_string_of_in(&self.mismatched_files, JSON, self.alloc)
+        let text = blaze_json::to_string_in(&self.mismatched_files, JSON, self.alloc)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         output.write_all(text.as_str().as_bytes())?;
         writeln!(output)

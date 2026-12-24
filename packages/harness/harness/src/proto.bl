@@ -1,5 +1,5 @@
 //! harness's edge to harness-proto's and harness-chat's allocator-generic types (W1's contract: every text in an
-//! allocator `A`, the open records as blaze-data's `Map`/`Value`, `ToValue`/`FromValue` for the wire): the one
+//! allocator `A`, the open records as blaze-data's `Map`/`Value`, `Tell`/`FromValue` for the wire): the one
 //! allocator the daemon and the client hold those values in, the names every module uses for them, and the conversions
 //! at the edge with the modules still on std (`std::string::String`).
 //!
@@ -8,7 +8,7 @@
 //! on; nothing here names it.
 
 use crate::err::{Error, Result};
-use blaze_data::{FromValue, ToValue};
+use blaze_data::{FromValue, Tell};
 use blaze_own::SharedAlloc;
 pub use harness_proto::{cbor::encode, opt_text, text, texts};
 
@@ -56,8 +56,8 @@ pub fn decode<T: FromValue<H>>(bytes: &[u8], a: H) -> Result<T> {
 
 /// A value as compact JSON text: what an error that names a message shows (the protocol types have no `Debug`).
 #[must_use]
-pub fn describe<T: ToValue<H> + ?Sized>(v: &T, a: H) -> String {
-    match blaze_json::to_string_of_in(v, blaze_json::WriteOptions::COMPACT, a) {
+pub fn describe<T: Tell + ?Sized>(v: &T, a: H) -> String {
+    match blaze_json::to_string_in(v, blaze_json::WriteOptions::COMPACT, a) {
         Ok(s) => owned(&s),
         Err(e) => format!("(a message JSON cannot show: {e})"),
     }

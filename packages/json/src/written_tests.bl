@@ -1,0 +1,204 @@
+//! What the writer writes, against a writer that is as plain as can be: any tree and any value that says
+//! its keys in its own order, under every option, with the paths of the errors.
+
+#![expect(blaze::std_use, reason = "the plain writer and the values it is tried on")]
+
+extern crate std;
+
+use core::iter::repeat_n;
+
+use blaze_data::{Sink, Tell, Value};
+use blaze_own::{Alloc, String, Vec};
+use blaze_sim::{Config, Tape, check};
+
+use crate::tests::{TestString, V, draw_value, err, heap, ok};
+use crate::{BytesAs, KeyOrder, Style, Unwritable, WriteOptions, to_string_in};
+
+/// `value` as JSON written the plain way, or the path to what JSON cannot say.
+fn plainly(value: &V, options: WriteOptions, depth: usize, path: &str, out: &mut TestString) -> Result<(), (TestString, Unwritable)> {
+    let blanks = |out: &mut TestString, depth: usize| {
+        if let Style::Pretty { indent } = options.style {
+            out.push('\n');
+            out.extend(repeat_n(' ', depth * usize::from(indent)));
+        }
+    };
+    let quoted = |text: &str, out: &mut TestString| {
+        out.push('"');
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                '\0'..='\u{1f}' => blaze_own::format_into(out, core::format_args!("\\u{:04x}", u32::from(ch))),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+    };
+    let refused = |what| Err((String::from_str_in(path, heap()), what));
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => blaze_own::format_into(out, core::format_args!("{b}")),
+        Value::Int(n) => blaze_own::format_into(out, core::format_args!("{n}")),
+        Value::Float(x) if !x.is_finite() => return refused(Unwritable::NonFinite(*x)),
+        Value::Float(x) => blaze_own::format_into(out, core::format_args!("{x:?}")),
+        Value::Text(text) => quoted(text.as_str(), out),
+        Value::Bytes(bytes) => match options.bytes {
+            BytesAs::Refuse => return refused(Unwritable::Bytes),
+            BytesAs::Base64(engine) => {
+                let mut buf = [0; 64];
+                let len = ok(engine.encode_into(bytes.as_slice(), &mut buf));
+                quoted(ok(core::str::from_utf8(&buf[..len])), out);
+            }
+        },
+        Value::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                out.push_str(if i > 0 { "," } else { "" });
+                blanks(out, depth + 1);
+                plainly(item, options, depth + 1, &std::format!("{path}[{i}]"), out)?;
+            }
+            if !items.is_empty() {
+                blanks(out, depth);
+            }
+            out.push(']');
+        }
+        Value::Map(map) => {
+            out.push('{');
+            let mut entries: std::vec::Vec<(&str, &V)> = map.iter().collect();
+            if options.keys == KeyOrder::Sorted {
+                entries.sort_by_key(|(key, _)| *key);
+            }
+            for (i, (key, item)) in entries.iter().enumerate() {
+                out.push_str(if i > 0 { "," } else { "" });
+                blanks(out, depth + 1);
+                quoted(key, out);
+                out.push_str(if options.style == Style::Compact { ":" } else { ": " });
+                let dot = if path.is_empty() { "" } else { "." };
+                let bare = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                let path = if bare { std::format!("{path}{dot}{key}") } else { std::format!("{path}{dot}{key:?}") };
+                plainly(item, options, depth + 1, &path, out)?;
+            }
+            if !entries.is_empty() {
+                blanks(out, depth);
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// A value that says its keys in the order they are here, also one twice.
+enum Said {
+    One(V),
+    List(std::vec::Vec<Said>),
+    Map(std::vec::Vec<(std::string::String, Said)>),
+}
+
+impl Tell for Said {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        match self {
+            Said::One(value) => value.tell(to),
+            Said::List(items) => items.tell(to),
+            Said::Map(entries) => {
+                to.start_map(0)?;
+                for (key, value) in entries {
+                    to.field(key, value)?;
+                }
+                to.end()
+            }
+        }
+    }
+}
+
+fn draw_said(tape: &Tape, depth: u32) -> Said {
+    match tape.int_in(0u8..=if depth == 0 { 3 } else { 9 }, "said") {
+        0..=2 => Said::One(draw_value(tape, 0)),
+        3 => Said::One(match tape.int_in(0u8..=7, "odd") {
+            0 => V::Float(f64::NAN),
+            1 => V::Bytes(Vec::from_slice_in(b"some bytes", heap())),
+            _ => V::Null,
+        }),
+        4 | 5 => Said::List(tape.vec(0..=4, "items", |t| draw_said(t, depth - 1))),
+        _ => Said::Map(tape.vec(0..=6, "entries", |t| {
+            (t.text_from("ab\"\\\u{1}\n é\u{10ffff}[", 0..=2, "key").as_str().into(), draw_said(t, depth - 1))
+        })),
+    }
+}
+
+/// Every option, for a tree and for a value that says its keys as they come: the text and the error
+/// are those of the plain way.
+#[test]
+fn every_option_writes_what_the_plain_way_writes() {
+    check(Config::cases(3_000), |tape| {
+        let said = draw_said(tape, 4);
+        let tree = V::from_in(&said, heap());
+        let style = match tape.int_in(0u8..=3, "style") {
+            0 | 1 => Style::Compact,
+            2 => Style::Pretty { indent: 2 },
+            _ => Style::Pretty { indent: tape.int_in(0u8..=40, "indent") },
+        };
+        let bytes = if tape.coin("base64") { BytesAs::Base64(blaze_base64::STANDARD) } else { BytesAs::Refuse };
+        for keys in [KeyOrder::Sorted, KeyOrder::Insertion] {
+            let options = WriteOptions { style, keys, bytes };
+            let mut text = String::new_in(heap());
+            let plain = plainly(&tree, options, 0, "", &mut text).map(|()| text);
+            let written = |result: Result<TestString, crate::WriteError<Alloc<'static>>>| {
+                result.map_err(|error| (String::from_str_in(error.path(), heap()), error.what))
+            };
+            let same = |a: &Result<TestString, (TestString, Unwritable)>, b: &Result<TestString, (TestString, Unwritable)>| {
+                // NaN is not NaN.
+                std::format!("{a:?}") == std::format!("{b:?}")
+            };
+            let of_tree = written(to_string_in(&tree, options, heap()));
+            assert!(same(&of_tree, &plain), "{options:?}: {of_tree:?}, plainly {plain:?}");
+            // With the keys as they are said, a key said twice is written twice; and which of two
+            // errors comes first is up to the order in which they are said.
+            if keys == KeyOrder::Sorted && plain.is_ok() {
+                let of_said = written(to_string_in(&said, options, heap()));
+                match of_said {
+                    Ok(_) => assert!(same(&of_said, &plain), "{options:?}: said {of_said:?}, plainly {plain:?}"),
+                    // The tree has forgotten a value that JSON cannot say, whose key came again.
+                    Err(_) => assert!(to_string_in(&said, WriteOptions { keys: KeyOrder::Insertion, ..options }, heap()).is_err()),
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn an_error_in_a_said_value_has_its_path() {
+    let nan = || Said::One(V::Float(f64::NAN));
+    let one = || Said::One(V::Null);
+    let list = Said::List(std::vec![one(), Said::List(std::vec![one(), one()]), Said::Map(std::vec![("z".into(), one()), ("a b".into(), nan())])]);
+    let said = Said::Map(std::vec![("x".into(), one()), ("c".into(), Said::Map(std::vec![("d".into(), one())])), ("b".into(), list)]);
+    for options in [WriteOptions::COMPACT, WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::PRETTY }] {
+        assert_eq!(err(to_string_in(&said, options, heap())).path(), r#"b[2]."a b""#);
+    }
+}
+
+/// Says a key and no value.
+struct NoValue;
+
+impl Tell for NoValue {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(1)?;
+        to.key("a")?;
+        to.end()
+    }
+}
+
+#[test]
+fn pieces_that_make_no_value_are_an_error() {
+    let error = err(to_string_in(&NoValue, WriteOptions::COMPACT, heap()));
+    assert_eq!((error.path(), error.what), ("a", Unwritable::Unbalanced));
+}
+
+#[test]
+fn a_single_is_written_by_its_own_digits() {
+    assert_eq!(ok(to_string_in(&[0.1f32, 1.0, 16_777_216.0], WriteOptions::COMPACT, heap())).as_str(), "[0.1,1.0,16777216.0]");
+}

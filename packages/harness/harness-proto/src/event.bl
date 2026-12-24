@@ -5,7 +5,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, Map, ShapeError, Sink, Tell, Value};
 use blaze_own::{DefaultIn, String};
 use crate::OwnedVec;
 use blaze_text::{Writes, text_in};
@@ -40,9 +40,9 @@ impl Kind {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Kind {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.name().to_value(alloc)
+impl Tell for Kind {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.name().tell(to)
     }
 }
 
@@ -621,9 +621,9 @@ impl<A: Allocator> Body<A> {
 
 // ---------------------------------------------------------------- writing
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Event<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Event<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("ts", &self.ts);
         self.body.put(&mut o);
         o.done()
@@ -632,7 +632,7 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Event<A> {
 
 impl<A: Allocator> Body<A> {
     /// Its `ev` and fields into `o`.
-    fn put<B: Allocator + Clone>(&self, o: &mut Out<B>) {
+    fn put<S: Sink>(&self, o: &mut Out<'_, S>) {
         o.tag("ev", self.name());
         match self {
             Self::Session { agent, model, session_id, effort } => {
@@ -667,31 +667,31 @@ impl<A: Allocator> Body<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Body<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Body<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         self.put(&mut o);
         o.done()
     }
 }
 
 impl<A: Allocator> ContextUse<A> {
-    fn put<B: Allocator + Clone>(&self, o: &mut Out<B>) {
+    fn put<S: Sink>(&self, o: &mut Out<'_, S>) {
         o.field("used", &self.used).field("window", &self.window).some("last", &self.last).list_unless_empty("parts", self.parts.as_slice());
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for ContextUse<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for ContextUse<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         self.put(&mut o);
         o.done()
     }
 }
 
-impl<B: Allocator + Clone> ToValue<B> for ContextCall {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl Tell for ContextCall {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("input", &self.input)
             .field("cache_read", &self.cache_read)
             .field("cache_write", &self.cache_write)
@@ -701,9 +701,9 @@ impl<B: Allocator + Clone> ToValue<B> for ContextCall {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for ContextPart<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for ContextPart<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("id", &self.id)
             .field("name", &self.name)
             .field("tokens", &self.tokens)
@@ -713,9 +713,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for ContextPart<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for PlanWindow<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for PlanWindow<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("name", &self.name)
             .field("used", &self.used)
             .some("resets_at", &self.resets_at)
@@ -725,9 +725,9 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for PlanWindow<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for ModelChoice<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for ModelChoice<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("id", &self.id)
             .field("model", &self.model)
             .field("name", &self.name)
@@ -739,7 +739,7 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for ModelChoice<A> {
 }
 
 impl<A: Allocator> Detail<A> {
-    fn put<B: Allocator + Clone>(&self, o: &mut Out<B>) {
+    fn put<S: Sink>(&self, o: &mut Out<'_, S>) {
         o.field("block", &self.block)
             .field("cell", &self.cell)
             .field("status", &self.status)
@@ -753,17 +753,17 @@ impl<A: Allocator> Detail<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Detail<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Detail<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         self.put(&mut o);
         o.done()
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Effect<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for Effect<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.some("n", &self.n)
             .field("kind", &self.kind)
             .field("doing", &self.doing)

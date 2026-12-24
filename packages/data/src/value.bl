@@ -450,7 +450,7 @@ impl<A: Allocator + Clone> Clone for Value<A> {
 }
 
 impl<A: Allocator> Value<A> {
-    fn scratch(&self) -> Option<&A> {
+    pub(crate) fn scratch(&self) -> Option<&A> {
         match self {
             Value::List(list) => Some(list.allocator()),
             Value::Map(map) => Some(map.allocator()),
