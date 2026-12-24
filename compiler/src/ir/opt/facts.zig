@@ -116,7 +116,7 @@ pub const Answer = struct { truth: bool, because: Because };
 
 /// `a - b <= gap`, wherever `block` dominates. One that was only supposed for an edge has no block.
 /// Over the integers that the words are, or that they are with a sign.
-pub const Order = struct { a: Id, b: Id, gap: i128, signed: bool, block: ?Block, because: Because, next: u32 };
+pub const Order = struct { a: Id, b: Id, gap: i128, signed: bool, block: ?Block, because: Because, next: u32, back: u32 };
 
 pub const Store = @This();
 a: A,
@@ -131,6 +131,8 @@ why: []Because,
 orders: std.ArrayList(Order) = .empty,
 /// The newest order that starts at each value.
 first: []u32,
+/// The newest one that ends there.
+last: []u32,
 /// What each input of a phi is on its edge. `null` until the walk has left that predecessor.
 incoming: []?Range,
 /// The arms of a `select` when its condition is false and when it is true, as its definition found them.
@@ -151,15 +153,17 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const settled = try a.alloc(Range, n);
     const why = try a.alloc(Because, n);
     const first = try a.alloc(u32, n);
+    const last = try a.alloc(u32, n);
     const incoming = try a.alloc(?Range, f.phi_incomings.items.len);
     @memset(incoming, null);
     @memset(first, NONE);
+    @memset(last, NONE);
     @memset(why, .operation);
     for (ranges, settled, 0..) |*r, *s, i| {
         r.* = if (f.insts.items(.op)[i] == .const_u64) .exact(f.constValueAt(i)) else .top;
         s.* = r.*;
     }
-    return .{ .a = a, .f = f, .tree = tree, .home = home, .ranges = ranges, .settled = settled, .why = why, .first = first, .incoming = incoming };
+    return .{ .a = a, .f = f, .tree = tree, .home = home, .ranges = ranges, .settled = settled, .why = why, .first = first, .last = last, .incoming = incoming };
 }
 
 pub fn deinit(s: *Store) void {
@@ -171,6 +175,7 @@ pub fn deinit(s: *Store) void {
     s.a.free(s.settled);
     s.a.free(s.why);
     s.a.free(s.first);
+    s.a.free(s.last);
     s.a.free(s.incoming);
 }
 
@@ -203,6 +208,7 @@ pub fn forget(s: *Store, c: Case) void {
         const o = s.orders.pop().?;
         std.debug.assert(o.block == null);
         s.first[o.a] = o.next;
+        s.last[o.b] = o.back;
     }
     s.leave(c.mark);
 }
@@ -297,8 +303,9 @@ pub fn precede(s: *Store, x: Id, y: Id, gap: i128, because: Because) !void {
 fn order(s: *Store, x: Id, y: Id, gap: i128, signed: bool, because: Because) !void {
     if (x == y or !s.word(x) or !s.word(y)) return;
     const place = if (s.supposing) null else s.block;
-    try s.orders.append(s.a, .{ .a = x, .b = y, .gap = gap, .signed = signed, .block = place, .because = because, .next = s.first[x] });
+    try s.orders.append(s.a, .{ .a = x, .b = y, .gap = gap, .signed = signed, .block = place, .because = because, .next = s.first[x], .back = s.last[y] });
     s.first[x] = @intCast(s.orders.items.len - 1);
+    s.last[y] = s.first[x];
 }
 
 /// Control passes a branch on `id`, so this is what it was. Follows the
@@ -594,7 +601,7 @@ const Walk = struct {
         if (!s.word(x) or !s.word(y)) return false;
         const l = if (at == null) s.of(x) else s.settled[x];
         const r = if (at == null) s.of(y) else s.settled[y];
-        if (@as(i128, l.umax) - r.umin <= gap) return true;
+        if (@as(i128, l.umax) - r.umin <= gap or @as(i128, l.umax) - s.least(y, at) <= gap) return true;
         if (left == 0 or w.fuel == 0) return false;
         w.fuel -= 1;
         var next = s.first[x];
@@ -614,7 +621,17 @@ const Walk = struct {
         switch (v.op) {
             .copy => return w.show(v.lhs, y, gap, at, left),
             .add, .sub => {
-                const step = s.shift(v, at) orelse return v.op == .sub and s.fits(v, at) and w.show(v.lhs, y, gap, at, left - 1);
+                const step = s.shift(v, at) orelse {
+                    if (!s.fits(v, at)) return false;
+                    if (v.op == .sub) return w.show(v.lhs, y, gap, at, left - 1);
+                    // `a + (y - c)` is not above `y` where `a` is not above `c`: a place in what is left of a slice.
+                    for ([_][2]Id{ .{ v.lhs, v.rhs }, .{ v.rhs, v.lhs } }) |pair| {
+                        const part = s.f.insts.get(pair[1]);
+                        if (part.op != .sub or part.ty != .u64 or !s.fits(part, at)) continue;
+                        if (w.show(part.lhs, y, 0, at, left - 1) and w.show(pair[0], part.rhs, gap, at, left - 1)) return true;
+                    }
+                    return false;
+                };
                 return w.show(v.lhs, y, gap - step, at, left - 1);
             },
             .bit_and => return w.show(v.lhs, y, gap, at, left - 1) or w.show(v.rhs, y, gap, at, left - 1),
@@ -710,6 +727,18 @@ fn most(s: *const Store, id: Id, at: ?Block) u64 {
         if (!o.signed and s.holds(o, at)) all = @min(all, @as(i128, s.rangeAt(o.b, at).umax) + o.gap);
     }
     return @intCast(@max(all, 0));
+}
+
+/// The least that `id` can be there by what it is known to be above.
+fn least(s: *const Store, id: Id, at: ?Block) i128 {
+    var all: i128 = 0;
+    var next = if (id < s.last.len) s.last[id] else NONE;
+    while (next != NONE) {
+        const o = s.orders.items[next];
+        next = o.back;
+        if (!o.signed and s.holds(o, at)) all = @max(all, @as(i128, s.rangeAt(o.a, at).umin) - o.gap);
+    }
+    return all;
 }
 
 /// Whether a branch said just this, on every way to the end of `at` or to where the pass stands.
