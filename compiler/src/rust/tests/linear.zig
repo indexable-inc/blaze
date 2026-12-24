@@ -100,12 +100,52 @@ const instances = [_]Case{
     .{ null, "", "drop(1); 0" },
     // Only substitution reveals the exclusive borrow at the end of f.
     .{ "conflict", contexts ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { &h.0 }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
+    // Both bounds are about `Hd` here, with a lifetime each.
+    .{ null, contexts ++ alike ++ "fn f<B: Al, V: Al>(b: &B, v: &V) -> i32 { let e = Er::new(b); let h = e.lend(); let _t = Txt(1); may(); 1 }", "let x = 1; f(&Hd(&x), &Hd(&x))" },
+    .{ "conflict", contexts ++ alike ++ "fn f<'r, T, B: Al, V: Al>(h: &'r mut Heap, value: T, b: &B, v: &V) -> &'r i32 { let _e = Er::new(b); &h.0 }", "let x = 1; let mut h = Heap(0); *f(&mut h, Buf(1), &Hd(&x), &Hd(&x))" },
+    // What ends the value is a local `Hd`, and the bound of `B` is about one that the caller has.
+    .{ null, contexts ++ alike ++ "impl<'a> Long for Hd<'a> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
+    .{ "dangling", contexts ++ alike ++ "impl Long for Hd<'static> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
+    // The instance knows the value of `impl Walk`, and the signature of `walk` does not say which lifetimes are in it.
+    .{ null, contexts ++ walks ++ "fn keys<A>(t: &Table<A>, h: &mut Heap) -> i32 { let mut w = t.walk(); let mut e = Bag(0, w.step()); e.1 = w.step(); e.end(h); 1 }", "let mut h = Heap(0); keys(&Table(2, 3), &mut h)" },
+    // The loan behind that value is still there when the argument ends.
+    .{ null, contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, 1)" },
+    .{ "GapLoanGuess", contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
     .{ "linear_drop", "", "drop(open()); 0" },
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
     .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
 };
 
+const alike =
+    \\trait Al { fn give(&self) -> i32; }
+    \\struct Hd<'a>(&'a i32);
+    \\impl<'a> Al for Hd<'a> { fn give(&self) -> i32 { *self.0 } }
+    \\impl<'a, X: Al> Al for &'a X { fn give(&self) -> i32 { 1 } }
+    \\struct Lent<'a>(&'a i32);
+    \\struct Er<A>(A, i32);
+    \\impl<A: Al> Er<A> { fn new(a: A) -> Er<A> { Er(a, 1) } fn lend(&self) -> Lent<'_> { Lent(&self.1) } }
+    \\#[blaze::linear] struct Txt(i32);
+    \\impl<'a, 'b> With<&'a Lent<'b>> for Txt { fn end(self, _h: &'a Lent<'b>) { let Txt(_) = self; } }
+    \\fn may() {}
+    \\trait Long {}
+    \\struct Both<B>(B, i32);
+    \\#[blaze::linear] struct Slow(i32);
+    \\impl<'a, C: Long> With<&'a C> for Slow { fn end(self, _h: &'a C) { let Slow(_) = self; } }
+    \\
+;
+const ends = " fn f<T, B: Long>(b: Both<B>, value: T) -> i32 { let n = 1; let k = Hd(&n); let _v = value; 2 }";
+const walks =
+    \\trait Walk { type Item; fn step(&mut self) -> Self::Item; }
+    \\struct By<'a, A>(&'a A);
+    \\impl<'a, A> Walk for By<'a, A> { type Item = &'a A; fn step(&mut self) -> &'a A { self.0 } }
+    \\struct Table<A>(A, i32);
+    \\impl<A> Table<A> { fn walk(&self) -> impl Walk<Item = &A> + '_ { By(&self.0) } }
+    \\impl Heap { fn walk(&self) -> impl Walk<Item = &i32> + '_ { By(&self.0) } }
+    \\#[blaze::linear] struct Bag<T>(i32, T);
+    \\impl<T> With<&mut Heap> for Bag<T> { fn end(self, h: &mut Heap) { let Bag(n, _t) = self; h.0 = n; } }
+    \\
+;
 /// Teardown by the one binding in scope that provides the context.
 const contexts =
     \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx: C); }
@@ -286,6 +326,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
+    try audit.expect(.{ .drop_with = 5 });
 }
 
 test "rust.ext_effects drop_with transfers glue on return, residual and unwind" {
