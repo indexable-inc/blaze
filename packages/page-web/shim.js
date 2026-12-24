@@ -12,6 +12,7 @@ const still = matchMedia('(prefers-reduced-motion: reduce)');
 import {graphics} from './cloth.js';
 import {ocean} from './gl.js';
 import {cadGraphics} from './cad.js';
+import {blockGraphics} from './blocks.js';
 import {mountHill} from './hill.js';
 
 const pick = s => document.querySelector(s);
@@ -60,10 +61,11 @@ async function start() {
     for (const entry of entries) {
       const view = views.get(entry.target);
       view.visible = entry.isIntersecting;
+      view.entered = entry.isIntersecting;
       view.dirty = true;
     }
   });
-  const adapters = {1:ocean,6:graphics,8:cadGraphics};
+  const adapters = {1:ocean,6:graphics,8:cadGraphics,30:blockGraphics,31:blockGraphics,32:blockGraphics,33:blockGraphics};
   for (const el of document.querySelectorAll('[data-surface]')) {
     const id = +el.dataset.surface;
     let last;
@@ -73,7 +75,7 @@ async function start() {
     }};
     if (adapters[id]) view.paint = t => {
       view.paint = adapters[id](el,w,text,patch,() => { view.dirty = true; });
-      view.paint(t);
+      view.paint(t,view.entered);
     };
     if (id === 22) view.paint = () => {
       view.paint = () => {};
@@ -102,7 +104,7 @@ async function start() {
     for (const [el,v] of views) {
       if (!v.visible || (v.id === 47 && el.parentElement.inert)) continue;
       if (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id,+still.matches))) continue;
-      try { v.paint(ms/1000); }
+      try { v.paint(ms/1000,v.entered); v.entered = false; }
       catch (e) { report(e); v.visible = false; }
       v.last = ms;
       v.dirty = false;

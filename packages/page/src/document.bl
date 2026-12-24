@@ -465,7 +465,7 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
 </section>
 
 <section class="pack wide low" id="grants">
-<div class="stage"><svg viewBox="0 0 1200 240" preserveAspectRatio="none" aria-label="Four permission switches for a simulated thumbnail generator" data-surface="30" data-fps="24" class="drawing"></svg></div>
+<div class="stage"><canvas aria-label="Four permission switches for a simulated thumbnail generator" data-surface="30" data-fps="24" class="drawing"></canvas></div>
 <div class="tags"><button aria-pressed="true" data-control="150">Photos</button><button aria-pressed="false" data-control="151">Home folder</button><button aria-pressed="false" data-control="152">Network</button><button aria-pressed="false" data-control="153">Microphone</button></div>
 <div class="say"><h2>What can a package access?</h2><p>A thumbnail generator needs to read photos. That’s the only permission its caller has granted here.</p><p class="hint">Try switching on the microphone and the network. Watch what changes in <code>using</code>.</p><ul><li class="">Read your photos<span>allowed</span></li><li class="cut">Read your home folder<span>blocked</span></li><li class="cut">Record audio<span>blocked</span></li><li class="cut">Send data online<span>blocked</span></li></ul></div>
 <div class="code"><pre><span class="q">fn</span> main<span class="q">()</span>
@@ -478,7 +478,7 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
 <section class="words chapter"><h2>The tenth bounce</h2><p>Some bugs only show up when the program runs. Suppose a ball falls through the floor on its tenth bounce. How soon can an agent try a fix?</p></section>
 
 <section class="pack wide low" id="speed">
-<div class="stage"><svg viewBox="0 0 1200 240" preserveAspectRatio="none" aria-label="Illustration of build time and run time" data-surface="31" data-fps="30" class="drawing"></svg><p class="lane">Incremental build<span></span></p><p class="lane">Full build<span></span></p></div>
+<div class="stage"><canvas aria-label="Illustration of build time and run time" data-surface="31" data-fps="30" class="drawing"></canvas><p class="lane">Incremental build<span></span></p><p class="lane">Full build<span></span></p></div>
 <div class="say"><h2>A faster rebuild</h2><p>After an edit, Blaze reuses work from the previous build. Even if the new build were instant, you’d still have to wait through nine good bounces.</p></div>
 <div class="code"><p><i>Each ball waits while the program builds and rolls while it runs. These times are illustrative.</i></p><button data-do="speed.again" data-control="154">Race again</button></div>
 </section>
@@ -510,7 +510,7 @@ run<span class="q">.</span>at<span class="q">(</span><b data-of="replay.t" data-
 </section>
 
 <section class="pack wide low" id="proof">
-<div class="stage"><svg viewBox="0 0 1200 160" preserveAspectRatio="none" aria-label="A ball lands on the key selected by the bitmask" data-surface="32" data-fps="24" class="drawing"></svg></div>
+<div class="stage"><canvas aria-label="A ball lands on the key selected by the bitmask" data-surface="32" data-fps="24" class="drawing"></canvas></div>
 <div class="say"><h2>Skip a bounds check</h2><p>There are 16 keys, numbered 0 to 15. The expression <code>x &amp; 15</code> keeps only the four lowest bits. The compiler can prove the ball will always land on a key.</p><p class="hint">Drag 15 up to 16 to break the proof.</p></div>
 <div class="code"><pre><span class="q">fn</span> hex<span class="q">(</span>digits<span class="q">:</span> <span class="q">[</span>u8<span class="q">;</span> 16<span class="q">],</span> x<span class="q">:</span> u64<span class="q">)</span> <span class="q">-&gt;</span> u8 <span class="q">{</span>
     digits<span class="q">[</span>x <span class="q">&amp;</span> <b data-of="proof.mask" data-min="1" data-max="23" data-step="1" tabindex="0" role="slider" aria-label="mask" aria-valuemin="1" aria-valuemax="23" aria-valuenow="15" data-control="155">15</b><span class="q">]</span>
@@ -518,7 +518,7 @@ run<span class="q">.</span>at<span class="q">(</span><b data-of="replay.t" data-
 </section>
 
 <section class="pack side" id="columns">
-<div class="stage"><svg viewBox="0 0 700 700" preserveAspectRatio="none" aria-label="The walking loop scans the crew’s positions and velocities in memory" data-surface="33" data-fps="24" class="drawing"></svg></div>
+<div class="stage"><canvas aria-label="The walking loop scans the crew’s positions and velocities in memory" data-surface="33" data-fps="24" class="drawing"></canvas></div>
 <div class="say"><h2>Back on deck</h2><p>To move a sailor, the simulation needs a position and a velocity. With the names in a separate column, the loop never has to read them.</p><p class="hint">Switch between rows and columns to see how much data the same loop reads.</p></div>
 <div class="code"><pre><span class="q">type</span> Name<span class="q">(</span>Text<span class="q">)</span>
 <span class="q">type</span> At<span class="q">(</span>Vec2<span class="q">)</span>
