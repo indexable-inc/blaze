@@ -3,6 +3,9 @@
 
 use core::alloc::Allocator;
 
+mod view;
+pub use view::{ColumnView, view_file};
+
 use blaze_columns::{Batch, Column, Field, Name, Scalar, Texts, Type, Values};
 use blaze_hash::HashMap;
 use blaze_int::Int;
@@ -189,12 +192,16 @@ fn bit(bytes: &[u8], row: usize) -> bool {
     bytes[row >> 3] >> (row & 7) & 1 != 0
 }
 
-/// How many of the first `rows` bits are set. `bytes` has that many. Arrow bitmaps are least significant bit
-/// first, with padding after the last row.
-fn set_bits(bytes: &[u8], rows: usize) -> usize {
-    let (whole, rest) = bytes.split_at(rows >> 3);
-    let last = rest.first().map_or(0, |byte| byte & ((1 << (rows & 7)) - 1));
-    whole.iter().chain([&last]).map(|byte| byte.count_ones().widen_to::<usize>()).sum()
+/// Population of a checked Arrow bitmap, ignoring nulls and the padding after the last row.
+fn set_bits(bytes: &[u8], valid: Option<&[u8]>, rows: usize) -> usize {
+    let (words, _) = bytes[..rows / 8].as_chunks::<8>();
+    let count = match valid {
+        None => words.iter().map(|&word| u64::from_le_bytes(word).count_ones().widen_to::<usize>()).sum::<usize>(),
+        Some(mask) => words.iter().zip(mask.as_chunks::<8>().0).map(|(&word, &keep)| {
+            (u64::from_le_bytes(word) & u64::from_le_bytes(keep)).count_ones().widen_to::<usize>()
+        }).sum(),
+    };
+    count + (words.len() * 64..rows).filter(|&row| bit(bytes, row) && valid.is_none_or(|mask| bit(mask, row))).count()
 }
 
 #[test]
@@ -203,8 +210,17 @@ fn set_bits_counts_the_first_rows() {
         let data = [byte, !byte];
         for rows in 0..=16 {
             let expected = data.iter().flat_map(|&b| (0..8).map(move |shift| b >> shift & 1 == 1)).take(rows);
-            assert_eq!(set_bits(&data, rows), expected.filter(|bit| *bit).count());
+            assert_eq!(set_bits(&data, None, rows), expected.filter(|bit| *bit).count());
         }
+    }
+    // Vary the end on both sides of two word boundaries and keep padding nonzero.
+    let data = [0x91, 0xff, 3, 8, 9, 77, 11, 0x90, 0xff, 3, 0xf0, 1, 0x81, 2, 3, 0xff, 0x99];
+    let mask = [0xb5; 17];
+    for rows in 0..=136 {
+        let expected = (0..rows).filter(|&i| bit(&data, i)).count();
+        assert_eq!(set_bits(&data, None, rows), expected);
+        let kept = (0..rows).filter(|&i| bit(&data, i) && bit(&mask, i)).count();
+        assert_eq!(set_bits(&data, Some(&mask), rows), kept);
     }
 }
 
@@ -296,14 +312,14 @@ impl<'a> Parts<'a> {
         if nulls == 0 {
             let bytes = self.buffer(field)?;
             if !bytes.is_empty() {
-                if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) || set_bits(bytes, rows) != rows {
+                if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) || set_bits(bytes, None, rows) != rows {
                     return Err(IpcError::Corrupt { field: Some(field), what: "invalid bitmap for an all-valid field" });
                 }
             }
             return Ok(None);
         }
         let bits = self.bitmap(rows, field)?;
-        if rows - set_bits(bits, rows) != nulls {
+        if rows - set_bits(bits, None, rows) != nulls {
             return Err(IpcError::Corrupt { field: Some(field), what: "a null count inconsistent with validity bits" });
         }
         Ok(Some(bits))
@@ -327,32 +343,35 @@ impl<'a> Parts<'a> {
         Ok(values.as_chunks::<N>().0)
     }
 
-    /// All offsets, nonnegative and in order, with the starting byte of the first value.
-    fn raw_offsets(&mut self, count: usize, field: usize) -> Result<(&'a [[u8; 4]], usize), IpcError> {
+    /// The offsets buffer has one extra entry for the end of the final value.
+    fn raw_offsets(&mut self, count: usize, field: usize) -> Result<&'a [[u8; 4]], IpcError> {
         let corrupt = IpcError::Corrupt { field: Some(field), what: "offsets that are negative or go down" };
         let len = count.checked_add(1).ok_or(corrupt)?;
-        let offsets = self.fixed::<4>(len, field)?;
-        // From one that is not negative none goes down, so none is negative and none is under the first.
-        let first = i32::from_le_bytes(offsets[0]);
-        let mut last = first;
-        let mut rises = first >= 0;
-        for raw in offsets {
-            let offset = i32::from_le_bytes(*raw);
-            rises &= last <= offset;
-            last = offset;
+        self.fixed::<4>(len, field)
+    }
+
+    /// Check order while visiting the boundaries. An unsigned sequence that ends within
+    /// i32 cannot contain a negative signed offset unless it goes down somewhere.
+    fn check_offsets(offsets: &[[u8; 4]], field: usize, mut visit: impl FnMut(usize)) -> Result<(), IpcError> {
+        let corrupt = IpcError::Corrupt { field: Some(field), what: "offsets that are negative or go down" };
+        let mut last = 0;
+        for &raw in offsets {
+            let next = u32::from_le_bytes(raw);
+            if next < last { return Err(corrupt) }
+            visit(next.widen_to::<usize>());
+            last = next;
         }
-        if !rises {
-            return Err(corrupt);
-        }
-        Ok((offsets, extent(first, corrupt)?))
+        if last > i32::MAX as u32 { return Err(corrupt) }
+        Ok(())
     }
 
     /// `count + 1` offsets, rebased onto their first: the offsets and where they began.
     fn offsets<A: Allocator + Clone>(&mut self, count: usize, field: usize, alloc: &A) -> Result<(Vec<u32, A>, usize), IpcError> {
-        let (offsets, first) = self.raw_offsets(count, field)?;
+        let offsets = self.raw_offsets(count, field)?;
+        Self::check_offsets(offsets, field, |_| {})?;
         let base = u32::from_le_bytes(offsets[0]);
         let out = Vec::try_build_in(offsets.len(), |at| u32::from_le_bytes(offsets[at]) - base, alloc.clone())?;
-        Ok((out, first))
+        Ok((out, base.widen_to::<usize>()))
     }
 
     /// `count` texts: their offsets and data buffers.
@@ -748,12 +767,16 @@ pub fn read_stream<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<
 /// An Arrow IPC file: its footer's schema, then its dictionaries and record batches where the
 /// footer's blocks say.
 pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>, IpcError> {
-    file_with(bytes, alloc, record)
+    file_with(bytes, alloc, FileKind::Owned, record)
 }
+
+#[derive(Clone, Copy)]
+enum FileKind { Owned, Flat }
 
 fn file_with<'a, A: Allocator + Clone, B>(
     bytes: &'a [u8],
     alloc: A,
+    kind: FileKind,
     decode: impl Fn(&Schema<A>, Tab<'a>, &'a [u8], &A) -> Result<B, IpcError>,
 ) -> Result<Read<A, B>, IpcError> {
     if bytes.len() < 8 + 10 || !bytes.starts_with(&MAGIC) || !bytes.ends_with(&MAGIC) {
@@ -825,6 +848,17 @@ fn file_with<'a, A: Allocator + Clone, B>(
         }
         previous_end = end;
     }
+    // Reject an unsupported schema even in an empty file, before allocating any dictionary.
+    if let FileKind::Flat = kind {
+        for (at, leaf) in schema.layout.leaves.iter().enumerate() {
+            if leaf.list {
+                return Err(IpcError::Unsupported { field: Some(at), what: "a list in a flat view", code: 0 });
+            }
+            if let Phys::Dict { id, .. } = leaf.phys {
+                return Err(IpcError::Unsupported { field: Some(at), what: "a dictionary in a flat view", code: id });
+            }
+        }
+    }
     for &(offset, end, body_len, want) in blocks_in_order.iter() {
         let (message, next) = raw(bytes.get(..end).ok_or(bad)?, offset)?;
         let Raw::Message { tag, header: Some(header), body } = message else {
@@ -837,7 +871,10 @@ fn file_with<'a, A: Allocator + Clone, B>(
             return Err(IpcError::Corrupt { field: None, what: "a block of another message than its list's" });
         }
         if tag == header::DICTIONARY {
-            dictionary(&mut schema, header, body, &alloc)?;
+            match kind {
+                FileKind::Owned => dictionary(&mut schema, header, body, &alloc)?,
+                FileKind::Flat => return Err(IpcError::NoDictionary { id: header.i64(0, 0)? }),
+            }
         } else {
             batches.try_push(decode(&schema, header, body, &alloc)?).map_err(|r| r.why)?;
         }
