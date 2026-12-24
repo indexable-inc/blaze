@@ -25,6 +25,9 @@ fn wait() { wait_for_input() }
 fn double(x: u32) -> u32 { x.wrapping_mul(2) }
 ```
 
+In `.bl` files a function says it [after its types](/compiler/design/signature.md): `fn wait() may block` and
+`fn double(x: u32) -> u32 never panic`. A reason for trust still needs the attribute.
+
 `may` removes only inherited limits. A local promise and a written
 positive row still apply. Callers see the actual effects of an exception.
 A checked promise also takes precedence over a trusted one, such as

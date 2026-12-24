@@ -11,6 +11,15 @@ return. A return from a nested closure belongs to that closure.
 fn next(x: u32) -> u32 { x + 1 }
 ```
 
+In `.bl` files the same two conditions are [clauses of the signature](/compiler/design/signature.md#conditions), where `result` is the answer:
+
+```rust
+fn next(x: u32) -> u32
+    requires x < 100
+    ensures result > x
+{ x + 1 }
+```
+
 The result is evaluated once. A predicate such as
 `#[blaze::ensures(|out| out.is_sorted())]` can use ordinary methods.
 Use pure expressions. Checking purity transitively and snapshotting entry
