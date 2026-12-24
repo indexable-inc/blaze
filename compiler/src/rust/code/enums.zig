@@ -251,7 +251,16 @@ pub fn assign(c: *C, dest: places.Slot, e: *const Enum, r: g.Rvalue) !void {
 }
 const NicheTag = @FieldType(layout.Tag, "niche");
 
+/// The truth value of a single comparison is the discriminant in either variant order.
+fn binaryTag(n: NicheTag) bool {
+    return n.first == n.last and n.first + n.payload == 1;
+}
+
 fn wideNiche(b: *ssa.SsaBuilder, tag: wide.Pair, n: NicheTag) !wide.Pair {
+    if (binaryTag(n)) {
+        const index = try wide.compare(b, if (n.first == 1) .eq else .ne, tag, try wide.constant(b, n.value), false);
+        return .{ .lo = index, .hi = try b.constU64(0) };
+    }
     const delta = try wide.minus(b, tag, try wide.constant(b, n.value));
     const other = try wide.compare(b, .le, delta, try wide.constant(b, n.last - n.first), false);
     return .{ .lo = try b.select(.u64, other, try b.add(delta.lo, try b.constU64(n.first)), try b.constU64(n.payload)), .hi = try b.constU64(0) };
@@ -284,8 +293,7 @@ pub fn discriminant(c: *C, p: g.Place) !wide.Pair {
             return .{ .lo = lo, .hi = try b.asr(lo, try b.constU64(63)) };
         },
         .niche => |n| {
-            // One value of the niche stands for the only variant without a payload, so its test is the discriminant.
-            if (n.first == n.last and n.first + n.payload == 1) {
+            if (binaryTag(n)) {
                 const mask: u64 = @truncate(layout.mask(n.width));
                 const word = if (n.width == e.info.size or e.memory or s.projected()) raw else try b.bitAnd(raw, try b.constU64(mask));
                 const bits = try b.constU64(@as(u64, @truncate(n.value)) & mask);
@@ -410,6 +418,41 @@ test "rust.code implicit discriminants and niche variants round trip through pro
                 try std.testing.expectEqual(@as(u128, if (test_case == 1) x else index), expected);
                 try std.testing.expectEqual(expected, @as(u128, run(x)));
             }
+        }
+    }
+}
+
+test "rust.code a wide niche with two variants needs only equality" {
+    const calling = @import("../../codegen/tests/calling.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const boundary = @as(u128, 1) << 64;
+    for ([_]NicheTag{
+        .{ .width = 16, .offset = 0, .first = 0, .last = 0, .payload = 1, .value = 0 },
+        .{ .width = 16, .offset = 0, .first = 1, .last = 1, .payload = 0, .value = boundary + 7 },
+        .{ .width = 16, .offset = 0, .first = 1, .last = 2, .payload = 0, .value = boundary - 1 },
+    }) |n| {
+        var b = try ssa.SsaBuilder.init(a, "tag", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const result = try wideNiche(&b, .{ .lo = try b.param(0), .hi = try b.param(1) }, n);
+        try b.ret(result.lo);
+        const func = try b.finish();
+        var module: ssa.Module = .{};
+        const id = try module.addFunction(a, func);
+        var code = try calling.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
+        for ([_]u128{ n.value, n.value + 1, n.value -% 1, n.value ^ boundary, n.value ^ 1, 0 }) |x| {
+            const diff = x -% n.value;
+            const expected = if (diff <= n.last - n.first) n.first + diff else n.payload;
+            try std.testing.expectEqual(expected, @as(u128, run(@truncate(x), @truncate(x >> 64))));
+        }
+        if (n.first == n.last) {
+            const ops = func.insts.items(.op);
+            try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .select) == null);
+            try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .sub) == null);
         }
     }
 }
