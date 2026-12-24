@@ -101,10 +101,9 @@ pub fn read_in<A: Allocator + Copy>(bytes: &[u8], limits: Limits, alloc: A) -> R
             Event::StartMap { len } => build.start_map(len.min(MOST_RESERVED)),
             Event::Key(key) => {
                 let key = String::try_from_str_in(key, alloc).map_err(allocation)?;
-                if build.key(key).is_err() {
-                    let why = if build.alloc_failed() { why::ALLOCATION } else { why::KEY_TWICE };
-                    return Err(Error { at: item.at, why });
-                }
+                // Decoder accepts only strictly increasing canonical text keys. No earlier
+                // key can match, so the builder need not look it up again before insertion.
+                build.key_last_wins(key);
             }
             Event::EndList | Event::EndMap => build.end(),
         }
