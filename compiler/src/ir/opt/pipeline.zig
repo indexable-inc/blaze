@@ -344,6 +344,10 @@ const Passes = struct {
         const any = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("loop_lanes", any);
         if (!any) return;
+        // A pair made inside the loop can feed a scalar sum on the way out.
+        p.begin();
+        const joined = runs(.halves) and try @import("halves.zig").join(p.allocator, p.func, p.scratch.allocator());
+        try p.done("halves", joined);
         // The new blocks have their constants inside.
         p.begin();
         const moved = runs(.hoisting) and try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);

@@ -1,6 +1,41 @@
 //! The view and uniforms for the storm. Positions are metres, z points up.
 use math::{cos, sin, sqrt};
 
+/// CSS layout dimensions, transformed bounds and raw pointer in CSS pixels.
+/// Each lens uses its own rectangle even when it shares a ship and a clock.
+type Surface(
+    width: u32, height: u32, density: f64, limit: u32,
+    left: f64, top: f64, wide: f64, tall: f64, viewport: f64,
+    pointer: f64, dark: bool, still: bool,
+)
+
+impl Surface {
+    fn resolution(self) -> [u32; 2] {
+        let limit = self.limit.max(1) as f64 / self.width.max(self.height).max(1) as f64;
+        let scale = self.density.min(1.6).min(limit);
+        let pixels = |n: u32| math::round(n as f64 * scale).max(1.0) as u32;
+        [pixels(self.width), pixels(self.height)]
+    }
+
+    fn mouse(self) -> f64 {
+        if !self.pointer.is_finite() || !self.tall.is_finite() || self.tall <= 0.0 { return 0.0; }
+        (2.0 * (self.pointer - self.left) - self.wide) / self.tall
+    }
+
+    fn parallax(self) -> f64 {
+        if !self.viewport.is_finite() || self.viewport <= 0.0 { return 0.0; }
+        (2.0 * self.top + self.tall - self.viewport) / self.viewport
+    }
+
+    fn draw(self, out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, crew: u32,
+        steer: f64, flash: f64, aboard: bool, mask: u32, print: Option<usize>) -> core::fmt::Result {
+        let [w,h] = self.resolution();
+        let display = self.dark as u32 | (self.still as u32) << 1;
+        frame(mut *out, mut *ship, t, wind, crew, steer, flash, w as f64, h as f64, display,
+            self.parallax(), self.mouse(), aboard, mask, print)
+    }
+}
+
 fn unit(x: f64, y: f64, z: f64) -> [f64; 3] {
     let n = sqrt(x*x + y*y + z*z);
     [x/n, y/n, z/n]
@@ -132,6 +167,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let off = [x/397.0,y/397.0,x/61.0,y/61.0,x/9.7,y/9.7];
     write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#,eye,f,q,up,sun)?;
     write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
+    crate::graph::resized(mut *out, w as u32, h as u32)?;
     write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"#,body,hull,light,lift)?;
     write!(out, r#""close":{},"over":{},"lean":[{},{}],"night":{},"#,close,over,-3.0*pan,tilt-0.62,night)?;
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;

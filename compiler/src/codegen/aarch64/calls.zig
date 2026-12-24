@@ -594,6 +594,12 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             break :blk_mask null;
         },
         .vsum_u64x2 => 0x5ef1b800 | (@as(u32, n) << 5),
+        .vsum_f64x2 => sum_double: {
+            // FADDP Dd,Vn.2D. A floating consumer can read Dd directly.
+            const add = 0x7e70d800 | (@as(u32, n) << 5);
+            if (@import("arithmetic.zig").floatHome(dst)) |d| return self.code.append(self.allocator, add | d);
+            break :sum_double add;
+        },
         .eq => enc.cmeq16B(out_reg, n, m),
         .and_, .vand128 => enc.neonBinary(0x4e201c00, out_reg, n, m),
         .or_ => enc.orr16B(out_reg, n, m),
@@ -629,7 +635,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         try self.code.append(self.allocator, switch (neon) {
             .shrn => 0x4e083c00 | @as(u32, rd),
             .vsum_u8x16, .vmask_u8x16 => enc.umovHalf(rd),
-            .vsum_u32x4, .vsum_u64x2 => enc.fmovDToGpr(rd, 0),
+            .vsum_u32x4, .vsum_u64x2, .vsum_f64x2 => enc.fmovDToGpr(rd, 0),
             .sum, .vpopcnt128, .max, .min => enc.umovW_B0(rd, 0),
             else => unreachable, // Only scalar results reach the GPR bank.
         });

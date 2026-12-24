@@ -40,7 +40,8 @@ fn a_mask_can_reach_only_its_subsets() {
         let text = frame(mut state, 32, 0.0);
         assert_eq!(text.contains("out of bounds"), m >= 16);
         let count = state.scene.count;
-        let pieces = state.scene.data[8..8 + 12 * (count - 1)].as_chunks::<12>().0.iter();
+        let begin = scene::HEADER;
+        let pieces = state.scene.data[begin..begin + 12 * (count - 1)].as_chunks::<12>().0.iter();
         assert_eq!(pieces.filter(|p| p[8] < 0.5 || p[11] > 0.0).count(), 1usize << m.count_ones());
     }
 }
@@ -108,7 +109,8 @@ fn permission_hit_area_is_in_stage_units() {
 fn camera_and_mesh_fit_the_host() {
     let mut s = new();
     let mesh = frame(mut s, 856, 0.0);
-    let (vertices, indices) = mesh.strip_prefix("[[").unwrap().strip_suffix("]]").unwrap().split_once("],[").unwrap();
+    let (vertices, indices) = mesh.strip_prefix(r#"{"shadow":2048,"paper":3,"vertex":[3,3],"instance":[3,3,2,4],"vertices":["#)
+        .unwrap().strip_suffix("]}").unwrap().split_once(r#"],"indices":["#).unwrap();
     assert_eq!(vertices.split(',').count(), 6 * 12 * 12 * 6);
     assert_eq!(indices.split(',').count(), 6 * 11 * 11 * 6);
     assert!(indices.split(',').all(|i| i.parse::<usize>().unwrap() < 6 * 12 * 12));
@@ -116,7 +118,7 @@ fn camera_and_mesh_fit_the_host() {
         assert!(frame(mut s, id, 0.0).starts_with("#version 300 es"));
     }
     for (id, count) in [(30, 36), (31, 10), (32, 17), (33, 168)] {
-        stage(mut s, id, 3.0, 850.0, 100.0, 900.0, true, true, true);
+        stage(mut s, id, page_cad::canvas(300, 100, 3.0), 850.0, 100.0, 900.0, true, true, true);
         let captions = frame(mut s, id, 2.0);
         assert!(captions.starts_with("<template "));
         let scene = &s.scene;
@@ -124,6 +126,7 @@ fn camera_and_mesh_fit_the_host() {
         assert_eq!(scene.data[1], 2.7);
         assert_eq!(scene.data[5], 1.0);
         assert_eq!(scene.data[6], count as f32);
+        assert_eq!(&scene.data[8..10], &[600.0, 200.0]);
         assert_eq!(scene.count, count);
         assert!(scene.data.iter().all(|v| v.is_finite()));
     }
@@ -132,13 +135,14 @@ fn camera_and_mesh_fit_the_host() {
 #[test]
 fn race_waits_for_the_viewport_and_resets_after_leaving() {
     let mut s = new();
-    stage(mut s, 31, 3.0, 850.0, 100.0, 900.0, false, false, true);
+    let viewport = page_cad::canvas(300, 100, 1.0);
+    stage(mut s, 31, viewport, 850.0, 100.0, 900.0, false, false, true);
     frame(mut s, 31, 1.0);
     assert!(s.race < 0.0);
-    stage(mut s, 31, 3.0, 400.0, 100.0, 900.0, false, false, false);
+    stage(mut s, 31, viewport, 400.0, 100.0, 900.0, false, false, false);
     assert_eq!(frame(mut s, 31, 15.0).matches(">building<").count(), 2);
     assert!(frame(mut s, 31, 18.0).contains("2.0 s"));
-    stage(mut s, 31, 3.0, 400.0, 100.0, 900.0, false, false, true);
+    stage(mut s, 31, viewport, 400.0, 100.0, 900.0, false, false, true);
     assert_eq!(frame(mut s, 31, 20.0).matches(">building<").count(), 2);
 }
 
