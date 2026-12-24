@@ -164,6 +164,12 @@ pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tab
 }
 
 pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {
+    try undo(allocator, code, mode, allocation);
+    try code.append(allocator, enc.RET);
+}
+
+/// What a return takes back of the prologue, before its `ret` or the jump of a tail call.
+pub fn undo(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
@@ -183,9 +189,8 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
         if (frame_size > 0) {
             try emitAddSp(allocator, code, frame_size);
         }
-        try code.append(allocator, enc.RET);
     } else {
-        // Emit epilogue: restore callee-saved regs, restore FP/LR, deallocate frame, ret.
+        // Restore callee-saved regs, restore FP/LR, deallocate frame.
         if (split != 0) try emitAddSp(allocator, code, split);
         var rp_idx: usize = 0;
         while (rp_idx < saved_callee_len) : (rp_idx += 2) {
@@ -197,7 +202,6 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
         try savedVectors(allocator, code, allocation, outgoing_bytes, .load);
         if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
         if (frame_size != split) try emitAddSp(allocator, code, frame_size - split);
-        try code.append(allocator, enc.RET);
     }
 }
 

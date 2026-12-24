@@ -210,6 +210,12 @@ pub fn home(hash: u64, groups: usize) -> usize {
     hash.truncate_to::<usize>() & groups.saturating_sub(1)
 }
 
+/// The group a probe goes on to from `group`: the next one, and from the last the first.
+#[inline]
+fn following(group: usize, groups: usize) -> usize {
+    group.wrapping_add(1) & groups.saturating_sub(1)
+}
+
 /// Starts loading the cache line at `at` for a read soon, into the nearest cache: a hint that
 /// loads nothing the caller can see and faults on no address.
 #[inline(always)]
@@ -267,8 +273,9 @@ fn probe<const SLOTS: usize, T>(
     if groups == 0 {
         return Err(None);
     }
-    let mut group = home(hash, groups);
-    for _ in 0..groups {
+    let first = home(hash, groups);
+    let mut group = first;
+    loop {
         let word = ctrl(group);
         for slot in word.matching(tag) {
             if let Some(found) = hit(At { group, slot, ctrl: word }) {
@@ -278,9 +285,11 @@ fn probe<const SLOTS: usize, T>(
         if let Some(slot) = word.empty().first() {
             return Err(Some(At { group, slot, ctrl: word }));
         }
-        group = if group + 1 == groups { 0 } else { group + 1 };
+        group = following(group, groups);
+        if group == first {
+            return Err(None);
+        }
     }
-    Err(None)
 }
 
 /// The first empty slot from `hash`'s home group, where an insert of `hash` goes: the group a
@@ -291,15 +300,44 @@ pub fn vacant<const SLOTS: usize>(
     groups: usize,
     mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
 ) -> At<SLOTS> {
-    let mut group = home(hash, groups);
-    for _ in 0..groups {
+    let first = home(hash, groups);
+    let mut group = first;
+    while groups != 0 {
         let word = ctrl(group);
         if let Some(slot) = word.empty().first() {
             return At { group, slot, ctrl: word };
         }
-        group = if group + 1 == groups { 0 } else { group + 1 };
+        group = following(group, groups);
+        if group == first {
+            break;
+        }
     }
     panic!("SwissTable has no empty slot")
+}
+
+/// The slot that a new table's next value of `hash` takes, and its group's word with the slot
+/// tagged `tag`: what [`vacant`] and [`At::tagged`] give, in a table that no value was ever
+/// removed from. There a group fills from slot 0 up, so its first empty slot is the one past its
+/// highest tag, and the word has nothing to clear there.
+///
+/// `tag` is not [`EMPTY`], and some group has an empty slot: without one this does not end.
+#[inline]
+pub fn append<const SLOTS: usize>(
+    hash: u64,
+    tag: u8,
+    groups: usize,
+    mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
+) -> At<SLOTS> {
+    let mut group = home(hash, groups);
+    loop {
+        let word = ctrl(group);
+        // A tag has its top bit set, so the zeros above the highest one are whole slots.
+        let slot = ((64 - word.0.leading_zeros()) / 8).widen_to::<usize>();
+        if slot < SLOTS && slot < 8 {
+            return At { group, slot, ctrl: Ctrl(word.0 | u64::from(tag) << (slot * 8)) };
+        }
+        group = following(group, groups);
+    }
 }
 
 /// Slots in a group of an [`Index`]: a control word and six `u32`s, 32 bytes aligned to 32, so
@@ -995,6 +1033,9 @@ mod tests {
             let key = tape.next_u64("key") >> 60;
             let key_hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key << 57);
             let at = vacant::<SLOTS>(key_hash, groups, |g| Ctrl(words[g]));
+            // Nothing was removed, so `append` puts it into the same slot.
+            let appended = append::<SLOTS>(key_hash, tag(key_hash), groups, |g| Ctrl(words[g]));
+            assert_eq!(appended, At { ctrl: at.tagged(tag(key_hash)), ..at });
             words[at.group] = at.tagged(tag(key_hash)).0;
             keys[at.index()] = key;
         }

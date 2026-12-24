@@ -115,7 +115,8 @@ pub const Cache = struct {
         while (roots.next()) |root| {
             if (!ws.within(root.*, dir)) continue;
             if (c.git_sources.get(dir)) |p| return p;
-            const p = try ws.singleBelow(c.a, c.io, dir, root.*);
+            var p = try ws.singleBelow(c.a, c.io, dir, root.*);
+            p.overflowing = .capped;
             try no_script.check(c, p.dir, p.edition, p.targets);
             try c.git_sources.put(c.a, p.dir, p);
             return p;

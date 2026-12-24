@@ -183,6 +183,8 @@ pub const Fault = struct {
     text: []const u8,
     /// The name has several candidates: `text` is a sentence that lists them.
     choices: ?enum { type_name, value, prefix, macro } = null,
+    /// The item that had the name first, where this one has it again.
+    first: ?Def = null,
     /// The name itself when there are `choices`, for whoever looks for repairs.
     word: []const u8 = "",
 };

@@ -53,7 +53,6 @@ pub const Files = struct {
 };
 
 const Row = struct { bytes: S, base: bool };
-const limit = 64 << 20;
 
 // Slot names and test storage choose where bytes live. Only code and encoding inputs travel.
 fn namespace(options: Options, target: S, cpu: @import("../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
@@ -95,11 +94,7 @@ pub const Store = struct {
                 try s.read(try a.dupe(u8, files.contents.get(file) orelse continue), i == 0);
                 continue;
             };
-            const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(limit)) catch |err| switch (err) {
-                error.FileNotFound, error.StreamTooLong => continue,
-                else => return err,
-            };
-            try s.read(bytes, i == 0);
+            try s.read(try publication.read(io, Io.Dir.cwd(), file, a, .@"1") orelse continue, i == 0);
         }
         return s;
     }
@@ -163,7 +158,6 @@ pub const Store = struct {
                 misses += 1;
                 payload_bytes += w.bytes.items.len - pos - 4;
             }
-            if (w.bytes.items.len > limit - 32) return;
             std.mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(w.bytes.items.len - pos - 4), .little);
         }
         if (@import("../accel/platform.zig").timing()) {
@@ -180,17 +174,18 @@ pub const Store = struct {
 
 /// Borrowed messages. A transport authenticates each (domain, key, bytes)
 /// before delivery. Absence costs a retry or a local compile, never a
-/// negative cache entry. One batch is bounded by one pack.
+/// negative cache entry. A pack has any size, one batch at most `message`.
+const message = 64 << 20;
 pub const Request = struct { domain: Key, keys: []const Key };
 pub const Answer = struct { domain: Key, key: Key, bytes: S };
-pub const batch_max = limit / 36;
+pub const batch_max = message / 36;
 
 /// Read only from a validated pack in the requested namespace. The caller
 /// owns the answer slots and keeps the pack alive through transmission.
 pub fn answer(store: *const Store, request: Request, out: []Answer) []Answer {
     if (!std.mem.eql(u8, &store.domain, &request.domain)) return out[0..0];
     if (request.keys.len > batch_max) return out[0..0];
-    var left: usize = limit - @sizeOf(Key);
+    var left: usize = message - @sizeOf(Key);
     var count: usize = 0;
     for (request.keys) |key| {
         if (count == out.len) break;
@@ -206,7 +201,7 @@ pub fn answer(store: *const Store, request: Request, out: []Answer) []Answer {
 pub const Batch = struct {
     domain: Key,
     wanted: std.AutoArrayHashMapUnmanaged(Key, ?S) = .empty,
-    left: usize = limit - @sizeOf(Key),
+    left: usize = message - @sizeOf(Key),
 
     /// Add in function order. Equal bodies share both request and result.
     pub fn want(b: *Batch, a: A, key: Key) !void {
@@ -248,6 +243,31 @@ pub const Batch = struct {
         }
     }
 };
+
+test "native pack keeps the code of a program whatever its size" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "pack" });
+    const large = struct {
+        fn save(w: *squeeze.Writer, result: *const u8) A.Error!bool {
+            try w.bytes.appendNTimes(w.a, result.*, 33 << 20);
+            return true;
+        }
+    }.save;
+    const results = [_]u8{ 1, 2 };
+    for ([_]usize{ 0, results.len }) |hits| {
+        var keys: [results.len]?Key = @splat(null);
+        var s: Store = .{ .a = a, .io = t.io, .options = .{ .name = "large" }, .domain = @splat(8), .paths = .{ path, "" }, .keys = &keys };
+        if (try publication.read(t.io, Io.Dir.cwd(), path, a, .@"1")) |bytes| try s.read(bytes, true);
+        for (results, 0..) |x, i| if (s.lookup(i, @splat(x))) |r| try t.expectEqual(x, r.bytes[r.bytes.len - 1]);
+        try s.publish(&results, large);
+        try t.expectEqual(hits, s.hits);
+    }
+}
 
 test "native pack exchange loses repeats and reorders replies" {
     const t = std.testing;

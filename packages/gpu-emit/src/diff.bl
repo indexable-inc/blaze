@@ -1332,15 +1332,15 @@ pub fn differentiate_reverse(
 
     let verified = builder.graph.verify().map_err(map_graph_error)?;
     let simplifications = builder.simplification_count()?;
-    let builder = LinearGuard::dismiss(builder);
-    builder.aux_nodes.free();
+    let SymBuilder { graph, aux_inputs, aux_nodes, next_slot: _, simplifications: _ } = LinearGuard::dismiss(builder);
+    aux_nodes.free();
     Ok(ReverseDiffResult {
-        graph: builder.graph,
+        graph,
         verified,
         primal_output,
         cotangent_slot,
         input_grads: LinearGuard::dismiss(input_grads),
-        aux_inputs: builder.aux_inputs,
+        aux_inputs,
         simplifications,
     })
 }
@@ -1713,14 +1713,14 @@ pub fn differentiate_forward(
 
     let verified = builder.graph.verify().map_err(map_graph_error)?;
     let simplifications = builder.simplification_count()?;
-    let builder = LinearGuard::dismiss(builder);
-    builder.aux_nodes.free();
+    let SymBuilder { graph, aux_inputs, aux_nodes, next_slot: _, simplifications: _ } = LinearGuard::dismiss(builder);
+    aux_nodes.free();
     Ok(ForwardDiffResult {
-        graph: builder.graph,
+        graph,
         verified,
         tangent_inputs: LinearGuard::dismiss(tangent_inputs),
         outputs: LinearGuard::dismiss(outputs),
-        aux_inputs: builder.aux_inputs,
+        aux_inputs,
         simplifications,
     })
 }

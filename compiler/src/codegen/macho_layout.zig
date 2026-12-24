@@ -253,7 +253,6 @@ pub const Imports = struct {
 };
 
 pub const Signature = struct {
-    pub const minimum_header = CS_SUPERBLOB_HDR + CS_CODEDIR_HDR + 1;
     identifier: []const u8,
     offset: u32,
     size: u32,

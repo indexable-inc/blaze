@@ -369,9 +369,12 @@ pub fn describe(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn requiredAt(a: A, w: *Io.Writer, dir: S, f: check.Fault) !void {
-    const conflict = f.cause == .item;
-    const at = (if (conflict) f.related else f.implied_by) orelse return;
-    const label: S = if (conflict) "other impl" else "bound declared";
+    const at = (if (f.cause == .item or f.cause == .names) f.related else f.implied_by) orelse return;
+    const label: S = switch (f.cause) {
+        .item => "other impl",
+        .names => "first defined",
+        else => "bound declared",
+    };
     if (try at.crate.find(at.place, at.token)) |spot| {
         try w.print(" ({s} at {s}:{d})", .{ label, try paths.shown(a, dir, spot.file), spot.line() });
     } else {
@@ -630,6 +633,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
                 .yield_outside_walk => return w.writeAll("this needs a function that says what it yields: write `yields T` after its parameters, and keep the yield out of closures"),
                 .return_outside_function => return w.writeAll("this needs a function or a closure to leave, and a constant, a static, a length and a discriminant are neither"),
+                .tail_call_operand => return w.writeAll("`become` takes a call of a function or a method"),
                 .unordered_range => return w.writeAll("only numbers and characters have a range pattern"),
                 .moved_capture => return w.writeAll("this closure can be called more than once, so it cannot move out what it captured"),
                 .fixed_borrow => return w.writeAll("this cannot be borrowed as `&mut`: what it is reached through gives only shared access"),
@@ -718,6 +722,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .linear_drop => "this value must be used up and is dropped instead. To give it up on purpose, write `unsafe(contract) { std::mem::abandon(value) }`",
             .linear_overwrite => "this value must be used up and is overwritten instead",
             .linear_lost => "this value must be used up and is lost on one path",
+            .linear_divided => "some fields were moved out of this value, so nothing can end the rest. Take it apart with a pattern that names every field, `field: _` for one that is not needed",
             .linear_suspend => "this value must be used up before the function suspends",
             .unhandled => "this result must be handled",
             .linear_context => {
@@ -973,6 +978,97 @@ test "project one overlap names both impls across crates" {
     try t.expect(std.mem.find(u8, out.written(), row.message) != null);
 }
 
+test "project a wrong field of a literal is reported at the field" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, _: S) !S {
+            return error.FileNotFound;
+        }
+    };
+    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const app = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(0),
+        .name = "app",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .source =
+        \\#![feature(no_core, lang_items)]
+        \\#![no_core]
+        \\#[lang = "sized"] pub trait Sized {}
+        \\pub struct P { pub x: u32, pub y: u32 }
+        \\pub fn unknown() -> P {
+        \\    P {
+        \\        x: 1,
+        \\        z: 2,
+        \\        y: 3,
+        \\    }
+        \\}
+        \\pub fn twice(x: u32) -> P {
+        \\    P {
+        \\        x: 1,
+        \\        y:
+        \\            2,
+        \\        x,
+        \\    }
+        \\}
+        ,
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(2, rows.items.items.len);
+    for (rows.items.items, [_]usize{ 8, 17 }, [_]S{ "E0560", "E0062" }) |row, line, code| {
+        try t.expectEqualStrings(code, row.code);
+        try t.expectEqual(line, row.line);
+    }
+}
+
+test "project a second definition is reported at its own place, and names the first" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, path: S) !S {
+            if (!std.mem.endsWith(u8, path, "inner.rs")) return error.FileNotFound;
+            return "pub fn twice() {}\n\npub struct Other;\n\npub fn twice() {}\npub struct Other();\n";
+        }
+    };
+    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const app = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(0),
+        .name = "app",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .source = "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] pub trait Sized {}\nmod inner;\n",
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer std.debug.print("{s}", .{out.written()});
+    // `Other` is a type and a constructor both times: one line for each place.
+    try t.expectEqual(2, rows.items.items.len);
+    for (rows.items.items, [_]usize{ 5, 6 }, [_]S{ "inner.rs:1", "inner.rs:3" }) |row, line, first| {
+        try t.expectEqualStrings("E0428", row.code);
+        try t.expect(std.mem.endsWith(u8, row.file, "inner.rs"));
+        try t.expectEqual(line, row.line);
+        try t.expect(std.mem.find(u8, row.message, "first defined at") != null);
+        try t.expect(std.mem.find(u8, row.message, first) != null);
+    }
+}
+
 test "project rows share the report's deduplication and code selection" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1083,6 +1179,7 @@ const examples = [_]Example{
     typed(.missing_else, "let n: u8 = if ready { 1 };"),
     typed(.missing_return_value, "fn f() -> u8 { return; }"),
     typed(.return_outside_function, "const N: u8 = return 1;"),
+    typed(.tail_call_operand, "fn f() -> u8 { become 1 }"),
     typed(.yield_outside_walk, "fn f() { yield 1; }"),
     typed(.unordered_range, "match b { false..=true => 1 }"),
     typed(.object_return, "fn f() -> dyn std::fmt::Debug { 1 }"),

@@ -28,7 +28,7 @@ pub const NO: u8 = 255;
 
 pub const Order = enum { none, arith, compare, choose };
 pub const Step = struct {
-    kind: enum { nop, move, imm, insert, add, op, load, store, push, pop, mask, sp_set, sp_align, jump, cond, call, call_reg, ret, trap, syscall },
+    kind: enum { nop, move, imm, insert, add, op, load, store, push, pop, mask, sp_set, sp_align, jump, jump_reg, cond, call, call_reg, ret, trap, syscall },
     /// Successor position in code units (words or bytes).
     next: u32 = 0,
     rd: u8 = NO,
@@ -879,7 +879,7 @@ pub fn For(comptime Isa: type) type {
 
         fn step(c: *Self, s: Step) Error!void {
             switch (s.kind) {
-                .nop, .jump, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
+                .nop, .jump, .jump_reg, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
                 .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.settled(s.a) else try c.settled(s.a)),
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
@@ -1159,6 +1159,30 @@ pub fn For(comptime Isa: type) type {
             } else if (c.lhs[i] != NONE) {
                 try c.expect(if (ty.isFloat()) FP else c.in.abi.result[0], id(c.lhs[i]), .wrong_return);
             }
+            try c.restored();
+        }
+
+        /// `become`: the frame is undone, and a jump takes the place of the call. The callee returns to this
+        /// function's caller, so the arguments are where the call takes them, and the rest is as at a `ret`.
+        fn tail(c: *Self, s: Step) Error!void {
+            const i = c.first;
+            if (c.ops[c.last - 1] != .ret) return c.fail(.unsupported, NONE, NONE, .junk);
+            if (c.s.sp != c.in.entry_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
+            if ((s.kind == .jump) != (c.ops[i] == .call)) return c.fail(.unsupported, NONE, NONE, .junk);
+            if (s.kind == .jump) try c.patched("call", c.aux[i]) else try c.expect(s.a, id(c.aux[i]), .wrong_argument);
+            const tys = c.in.f.insts.items(.ty);
+            const abi = c.in.choice(c.in.f.callConvention(i));
+            var cursor = Cursor{ .abi = abi, .stack = abi.shadow };
+            for (c.in.f.physicalArgs(i)) |v| switch (cursor.next(if (c.in.sfi) .u64 else tys[v])) {
+                .reg => |r| if (tys[v] == .quad_lo and !c.in.sfi) return c.fail(.wrong_argument, r, v, c.s.regs[r]) else try c.expect(r, id(v), .wrong_argument),
+                .high => |r| return c.fail(.wrong_argument, r, v, c.s.regs[r]),
+                .stack => |o| return c.fail(.wrong_argument, o, v, .junk),
+            };
+            try c.restored();
+        }
+
+        /// Every register that the caller keeps holds again what it held at entry.
+        fn restored(c: *Self) Error!void {
             var m = c.in.abi.preserved;
             var late: u64 = 0;
             while (m != 0) : (m &= m - 1) {
@@ -1412,7 +1436,7 @@ pub fn For(comptime Isa: type) type {
                 const s = try c.next();
                 try c.step(s);
                 switch (s.kind) {
-                    .jump, .cond, .ret, .call, .call_reg, .syscall => return c.fail(.unsupported, NONE, NONE, .junk),
+                    .jump, .jump_reg, .cond, .ret, .call, .call_reg, .syscall => return c.fail(.unsupported, NONE, NONE, .junk),
                     else => {},
                 }
                 c.pos = s.next;
@@ -1556,9 +1580,15 @@ pub fn For(comptime Isa: type) type {
                     const args = [_]u32{ c.lhs[first], c.rhs[first], c.aux[first] };
                     for (regs, args, 0..) |r, v, k| if (k < 2 or op.operands() == .triple) try c.expect(r, id(v), .wrong_argument);
                 };
+                // A tail call's jump ends the function, as its `ret` would.
+                const tail_jump = (op == .call or op == .call_indirect) and c.in.f.tailCall(first);
                 switch (s.kind) {
-                    .jump, .cond => try c.branchTo(s, until),
-                    .call, .call_reg, .syscall => try c.call(s),
+                    .jump, .jump_reg => if (tail_jump) {
+                        try c.tail(s);
+                        c.s.live = false;
+                    } else if (s.kind == .jump) try c.branchTo(s, until) else return c.fail(.unsupported, NONE, NONE, .junk),
+                    .cond => try c.branchTo(s, until),
+                    .call, .call_reg, .syscall => if (tail_jump) return c.fail(.unsupported, NONE, NONE, .junk) else try c.call(s),
                     .ret => {
                         try c.ret();
                         c.s.live = false;

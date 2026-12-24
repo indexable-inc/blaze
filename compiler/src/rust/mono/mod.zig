@@ -41,6 +41,7 @@ const instancing = @import("instance.zig");
 const intrinsics = @import("intrinsics.zig");
 const assembly = @import("assembly.zig");
 const sections = @import("sections.zig");
+const nonshared = @import("nonshared.zig");
 const Sections = sections.Sections;
 const calls = code.calls;
 const unrolling = @import("expand.zig");
@@ -240,6 +241,7 @@ pub const Job = struct {
         external: ?u32 = null,
         external_signature: ?tys.FnShape = null,
         machine: ?*const ssa.Machine = null,
+        nonshared: ?*const nonshared.Entry = null,
         foreign: ?ssa.convention.Target = null,
 
         const source: Made = .{};
@@ -423,7 +425,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "nested", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -486,6 +488,9 @@ pub const Queue = struct {
     unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
+    /// How many constants and statics are being evaluated, each for the one before it. How many calls lead to the first
+    /// one says nothing about that.
+    nested: u32 = 0,
     /// Of the question that `constant` answers now.
     bounds: ?T = null,
     /// The instances that constants call, and what the evaluator knows about them. The same few functions serve
@@ -835,7 +840,8 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
-        if (self.evaluating.count() >= constants_deep) return error.ConstantDepth;
+        try self.enter();
+        defer self.nested -= 1;
         if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
         defer _ = self.evaluating.remove(key);
         const parent = self.q.parent(key.def);
@@ -887,6 +893,12 @@ pub const Queue = struct {
         try self.pool.item(key, try self.represent(inner.head.locals[0].ty, key.args), image);
     }
 
+    /// Each level takes room on the stack.
+    fn enter(self: *Queue) error{ConstantDepth}!void {
+        if (self.nested >= constants_deep) return error.ConstantDepth;
+        self.nested += 1;
+    }
+
     pub fn mute(self: *Queue) ?*record.Asks {
         const asks = self.asks;
         self.asks = null;
@@ -931,7 +943,8 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
-        if (depth >= constants_deep) return error.ConstantDepth;
+        try self.enter();
+        defer self.nested -= 1;
         const source = self.q.fact(d, .shell);
         if (source.metadata.items[d.index].link_section) |s| {
             if (thread) return error.GapLinkSection;
@@ -1077,8 +1090,19 @@ pub const Queue = struct {
     pub fn fnShape(self: *Queue, sig: T, args: T) anyerror!tys.FnShape {
         var s = self.ts.get(sig).sig;
         s.tys = try self.represent(s.tys, args);
-        if (s.abi == self.tupled) s.abi = .empty;
+        if (self.rusts(s.abi)) s.abi = .empty;
         return .of(self.ts, s);
+    }
+
+    /// Whether code passes arguments as Rust's own convention does. `rust-call` does, as its last parameter is one
+    /// tuple here. `rust-cold` and `rust-preserve-none` only ask LLVM to save fewer registers in the callee, or to
+    /// place it far away. Only Rust calls them, and only blaze writes both sides, so its own convention keeps every
+    /// promise that Rust makes of them. Their types stay apart until here.
+    fn rusts(self: *const Queue, abi: ids.Symbol) bool {
+        if (abi == .empty) return false;
+        if (abi == self.tupled) return true;
+        const name = self.q.text(abi);
+        return std.mem.eql(u8, name, "rust-cold") or std.mem.eql(u8, name, "rust-preserve-none");
     }
 
     fn form(self: *Queue, closed: T) anyerror!T {
@@ -1093,7 +1117,7 @@ pub const Queue = struct {
                     .sig => |sig| {
                         var s = sig;
                         s.tys = try w.visit(sig.tys);
-                        if (s.abi == w.queue.tupled) s.abi = .empty;
+                        if (w.queue.rusts(s.abi)) s.abi = .empty;
                         return w.queue.ts.make(.{ .sig = s });
                     },
                     .ref, .ptr, .slice, .array, .tuple, .list, .fn_ptr => fold.mapChildren(w.queue.ts, x, w),
@@ -1611,6 +1635,7 @@ pub const Queue = struct {
         const mine = self.workOf(i);
         if (mine.linked) |l| return record.link(a, l.code.?, l.sites);
         if (made.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
+        if (made.nonshared) |entry| return nonshared.lower(a, &self.out.module, entry);
         if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location());
         var opts = self.options(i);
         if (self.out.cell) |cell| if (mine.body) |body| {
@@ -1657,7 +1682,7 @@ pub const Queue = struct {
         try self.works.list.append(self.a, fresh);
         const job = self.jobs.items[i];
         const how = self.howOf(job);
-        if (how.external == null and how.machine == null and how.bounds == null and how.shim == null and how.forward == null) {
+        if (how.external == null and how.machine == null and how.nonshared == null and how.bounds == null and how.shim == null and how.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             const source = self.q.fact(f.def, .shell);
@@ -2200,6 +2225,9 @@ pub const Queue = struct {
         }
         try @import("effects/mod.zig").check(self);
         try @import("effects/callbacks.zig").check(self);
+        // What the imports do is known by their names, so nobody has to ask these.
+        try nonshared.define(self);
+        while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         timer.lap("mono effects");
         try self.pool.finish(&self.ids);
         if (self.out.kept) |k| {
@@ -2256,9 +2284,6 @@ pub const Queue = struct {
         if (self.out.order) |query| try query.ask(self);
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
-            const key = self.jobs.items[index].key;
-            if (self.dispatch.default_alloc == key) f.heap = .allocate;
-            if (self.dispatch.default_free == key) f.heap = .release;
             if (d.isMade()) continue;
             const data = @import("../items/data.zig");
             if (f.attrs.inlining == .auto) f.attrs.inlining = switch (data.inlining(self.q, d)) {

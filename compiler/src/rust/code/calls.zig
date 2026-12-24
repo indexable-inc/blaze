@@ -559,6 +559,67 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (target) |to| try b.jump(to) else try b.trap();
 }
 
+/// `become`: the call ends the function, and its caller gets what the callee gives. The two signatures are the same
+/// down to their registers, and nothing that the call takes lies in this frame, so the backend turns the call and
+/// the `ret` after it into a jump that reuses the frame.
+pub fn tail(c: *Context, call: @FieldType(g.Terminator, "tail_call"), own: *const Plan, opts: Options) !void {
+    const t = try c.operandType(call.callee);
+    const operands = try lower.range(g.Operand, c.body.operands, call.args);
+    if (opts.intrinsics) |table| if (table.native(t) != null) return error.GapTailCallIntrinsic;
+    if (try virtual.method(c.vtables, t) != null) return error.GapTailCallMethod;
+    var callee: ssa.Callee = undefined;
+    const sig = switch (c.ts.get(t)) {
+        .fn_def => blk: {
+            try checkItem(call.callee);
+            const instances = opts.instances orelse return error.GapInstance;
+            const instance = instances.get(t) orelse return error.GapInstance;
+            if (instance.location()) return error.GapTailCallLocation;
+            callee = try instance.callee(c.b);
+            break :blk instance.signature.get(c.ts);
+        },
+        .fn_ptr => blk: {
+            callee = .{ .indirect = try c.operand(call.callee) };
+            break :blk c.ts.get(try @import("../types/fold.zig").called(c.ts, t)).sig;
+        },
+        else => return error.GapCallee,
+    };
+    // Monomorphization left Rust's own convention empty, as it is for the function itself.
+    if (sig.abi != .empty or sig.flags.variadic) return error.GapTailCallAbi;
+    const types = c.ts.items(sig.tys);
+    if (types.len == 0) return error.InvalidSignature;
+    const fixed = types.len - 1;
+    const result = c.body.locals[0].ty;
+    if (fixed != c.body.args or fixed != operands.len or types[fixed].sort != .ty or types[fixed].term() != result) return error.GapTailCallSignature;
+    var plan = try Plan.init(c.ts, result, null, opts);
+    for (operands, types[0..fixed], c.body.locals[1..][0..fixed]) |op, want, have| {
+        if (want.sort != .ty or want.term() != have.ty) return error.GapTailCallSignature;
+        if (!try interchangeable(c.ts, want.term(), try c.operandType(op))) return error.CallArgumentType;
+        try plan.add(c.ts, want.term());
+    }
+    // A result in memory, an argument on the stack or a caller's location would lie in the frame that the jump frees.
+    if (plan.indirect or plan.indirect_pair or plan.output.isPair() or plan.bytes() != 0 or plan.count > limit or own.location) return error.GapTailCallFrame;
+    const mine = own.signature();
+    const theirs = plan.signature();
+    if (mine.result != theirs.result or mine.convention != theirs.convention or !std.mem.eql(ssa.IrType, mine.params, theirs.params)) return error.GapTailCallSignature;
+    const b = c.b;
+    var out: Out = .{ .plan = &plan };
+    for (operands, types[0..fixed]) |op, want| {
+        const whole = want.term();
+        switch (try carried(c, op, whole, try abi.carrier(c.ts, c.records, whole, false))) {
+            .none => {},
+            .word => |v| try out.push(b, v),
+            // Its copy lies in this frame.
+            .memory => return error.GapTailCallFrame,
+            .pair => |p| {
+                try out.push(b, p.lo);
+                try out.push(b, p.hi);
+            },
+        }
+    }
+    const v = try b.invoke(callee, theirs, out.args[0..plan.count]);
+    try b.tailRet(if (theirs.result == .void) null else v);
+}
+
 /// Tells the optimizer one thing that the callee's body proves of its result.
 fn know(c: *Context, t: ty.Ty, result: V, bound: @import("../body/contracts.zig").Bound, types: []const ty.Arg, held: []const values.Value) !void {
     const int = Integer.of(c.ts, t) catch return;

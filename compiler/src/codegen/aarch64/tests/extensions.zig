@@ -759,10 +759,10 @@ test "native RBIT lowers 64-bit and 32-bit reverse_bits swap networks and reject
     }
 }
 
-test "the bytes of a word in the other order are one REV, and with one pair left in place are not" {
+test "the bytes of a word in the other order are one REV, and with one pair left in place or one shift turned round are not" {
     const t = std.testing;
     const a = t.allocator;
-    inline for (.{ u64, u32 }) |Word| for ([_]bool{ false, true }) |masked| for ([_]bool{ false, true }) |broken| {
+    inline for (.{ u64, u32 }) |Word| for ([_]bool{ false, true }) |masked| for ([_]enum { whole, hole, sides }{ .whole, .hole, .sides }) |form| {
         // A mask of all ones is gone before code is made.
         if (Word == u64 and masked) continue;
         const ones: u64 = std.math.maxInt(Word);
@@ -775,10 +775,11 @@ test "the bytes of a word in the other order are one REV, and with one pair left
         const stages = [_]struct { by: u64, mask: u64 }{ .{ .by = 8, .mask = 0x00ff_00ff_00ff_00ff }, .{ .by = 16, .mask = 0x0000_ffff_0000_ffff }, .{ .by = 32, .mask = 0xffff_ffff } };
         for (stages[0..if (Word == u64) 3 else 2]) |stage| {
             // A mask with a hole keeps one byte out of the exchange.
-            const hole: u64 = if (broken and stage.by == 8) 0xff else 0;
+            const hole: u64 = if (form == .hole and stage.by == 8) 0xff else 0;
             const mask = try b.constU64(stage.mask & ones & ~hole);
             const by = try b.constU64(stage.by);
-            v = try b.bitOr(try b.bitAnd(try b.lsr(v, by), mask), try b.shl(try b.bitAnd(v, mask), by));
+            // A number that is moved by the word is no word that is moved by a number.
+            v = try b.bitOr(try b.bitAnd(try b.lsr(v, by), mask), if (form == .sides and stage.by == @bitSizeOf(Word) / 2) try b.shl(by, v) else try b.shl(try b.bitAnd(v, mask), by));
             if (masked) v = try b.bitAnd(v, try b.constU64(ones));
         }
         try b.ret(v);
@@ -789,10 +790,11 @@ test "the bytes of a word in the other order are one REV, and with one pair left
         const want = if (Word == u64) enc.rev(0, 0) else enc.revW(0, 0);
         var count: usize = 0;
         for (image.words.items[0..image.code_words]) |w| count += @intFromBool(w & 0xffff_fc00 == want);
-        try t.expectEqual(@as(usize, @intFromBool(!broken)), count);
-        if (!broken and builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+        try t.expectEqual(@as(usize, @intFromBool(form == .whole)), count);
+        if (form != .hole and builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
             for ([_]u64{ 0, 1, 0x8000_0000, 0x1234_5678_9abc_def0, std.math.maxInt(u64) }) |in| {
-                try t.expectEqual(@as(u64, @byteSwap(@as(Word, @truncate(in)))), try jit.runJitRaw(image.words.items, in, 0, 0));
+                const got = try jit.runJitRaw(image.words.items, in, 0, 0);
+                if (form == .whole) try t.expectEqual(@as(u64, @byteSwap(@as(Word, @truncate(in)))), got) else if (in == 0) try t.expectEqual(@bitSizeOf(Word) / 2, got);
             }
         }
     };

@@ -6,7 +6,7 @@
 //! - `commutative OP` and `boolean OP`: what the matcher relies on.
 //! - `op WIDTH OP b r..`: `a OP b` for 256 values of a, `-` where the operation is not allowed. At 8 bits these are
 //!   all bytes. Wider they are `words WIDTH a..`, which stands before.
-//! - `rule WIDTH LINE`, then `x y z A B C no`, or `x y z A B C left right` where the guard holds.
+//! - `rule WIDTH LINE`, then `x y z A B C no`, or `x y z A B C left right` where the condition holds.
 //! - `vectors`: from here on the operations are those on vectors and the words are their lanes.
 const std = @import("std");
 const ssa = @import("src/ir/ssa/mod.zig");
@@ -24,7 +24,7 @@ const words = blk: {
 };
 
 const tries = 400;
-/// A rule that its guard admits less often than this is not compared well, so the choice of values below is wrong.
+/// A rule that its condition admits less often than this is not compared well, so the choice of values below is wrong.
 const admitted_min = 12;
 
 pub fn main(init: std.process.Init) !void {
@@ -50,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var prng = std.Random.DefaultPrng.init(1);
     inline for (.{ u8, u32, u64 }) |T| {
-        inline for (rules.rules, rules.table) |rule, line| try compare(T, rule, line, prng.random(), out);
+        inline for (rules.rules) |rule| try compare(T, rule, prng.random(), out);
     }
     try out.writeAll("vectors\n");
     inline for (.{ u8, u16, u32, u64 }) |T| {
@@ -70,8 +70,8 @@ pub fn main(init: std.process.Init) !void {
         };
     }
     inline for (.{ u8, u16, u32, u64 }) |T| {
-        inline for (vectors.rules ++ vectors.inverted_forms, vectors.table ++ vectors.inverses) |rule, line| {
-            if (comptime spelled(rule.lhs, @bitSizeOf(T)) and spelled(rule.rhs, @bitSizeOf(T))) try compareLanes(T, rule, line, prng.random(), out);
+        inline for (vectors.rules ++ vectors.inverted_forms) |rule| {
+            if (comptime spelled(rule.lhs, @bitSizeOf(T)) and spelled(rule.rhs, @bitSizeOf(T))) try compareLanes(T, rule, prng.random(), out);
         }
     }
     try out.writeAll("end\n");
@@ -101,10 +101,10 @@ fn spelled(comptime t: anytype, comptime bits: u8) bool {
     return t.node.head == .not or exists(t.node.head, bits);
 }
 
-fn compare(comptime T: type, comptime rule: anytype, comptime line: anytype, random: std.Random, out: *std.Io.Writer) !void {
+fn compare(comptime T: type, comptime rule: anytype, random: std.Random, out: *std.Io.Writer) !void {
     const V = @Vector(256, T);
     const w = @bitSizeOf(T);
-    try title(w, line, out);
+    try out.print("rule {d} {s}\n", .{ w, rule.text });
     const all = rules.samples(T);
     var admitted: u32 = 0;
     for (0..tries) |_| {
@@ -135,12 +135,12 @@ fn compare(comptime T: type, comptime rule: anytype, comptime line: anytype, ran
             try out.print(" {x} {x}\n", .{ l[0], r[0] });
         } else try out.writeAll(" no\n");
     }
-    if (admitted < admitted_min) std.debug.panic("only {d} values pass the guard of {s}", .{ admitted, line[0] });
+    if (admitted < admitted_min) std.debug.panic("only {d} values meet the condition of {s}", .{ admitted, rule.text });
 }
 
-fn compareLanes(comptime T: type, comptime rule: anytype, comptime line: anytype, random: std.Random, out: *std.Io.Writer) !void {
+fn compareLanes(comptime T: type, comptime rule: anytype, random: std.Random, out: *std.Io.Writer) !void {
     const w = @bitSizeOf(T);
-    try title(w, line, out);
+    try out.print("rule {d} {s}\n", .{ w, rule.text });
     const all = rules.samples(T);
     var admitted: u32 = 0;
     for (0..tries) |_| {
@@ -161,13 +161,7 @@ fn compareLanes(comptime T: type, comptime rule: anytype, comptime line: anytype
             try out.writeByte('\n');
         } else try out.writeAll(" no\n");
     }
-    if (admitted < admitted_min) std.debug.panic("only {d} values pass the guard of {s}", .{ admitted, line[0] });
-}
-
-fn title(w: u8, comptime line: anytype, out: *std.Io.Writer) !void {
-    try out.print("rule {d} .{{ \"{s}\", \"{s}\"", .{ w, line[0], line[1] });
-    if (line.len == 3) try out.print(", \"{s}\"", .{line[2]});
-    try out.writeAll(" },\n");
+    if (admitted < admitted_min) std.debug.panic("only {d} values meet the condition of {s}", .{ admitted, rule.text });
 }
 
 /// A count of a shift, a small number, a power of two or its neighbours, or any word.

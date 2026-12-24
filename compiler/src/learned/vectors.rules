@@ -1,0 +1,68 @@
+# Every rewrite of vectors of 16 bytes, written as in `words.rules`. `ir/opt/vector_rules.zig` makes the matcher of it.
+#
+# `x y` any vector, `m` one whose lanes are known to be zero or all ones, `0 ones` such vectors. `A B` are known: in
+# `and` a vector whose halves are the same, else the number of bits of a shift. W is the width of a lane.
+# `shl shr sar` shift each lane by the lane of another vector, `shli shri sari roli` by a number in the instruction,
+# which is neither 0 nor W. `A%W`, `A+B` and `W-1` are such numbers. A condition reads as in `words.rules`. `(not x)` is what an `inverse` line has on its left. The operands of `and or xor eq` stand in either order.
+
+# A shift by lanes that all have one number modulo the width is a shift by that number, and two shifts the same
+# way are one. Of a number with a sign only copies of the sign are left in the end.
+rule (shl x A) => x if (cmp_eq (urem A W) 0)
+rule (shr x A) => x if (cmp_eq (urem A W) 0)
+rule (sar x A) => x if (cmp_eq (urem A W) 0)
+rule (shl x A) => (shli x A%W) if (cmp_ne (urem A W) 0)
+rule (shr x A) => (shri x A%W) if (cmp_ne (urem A W) 0)
+rule (sar x A) => (sari x A%W) if (cmp_ne (urem A W) 0)
+rule (shli (shli x A) B) => (shli x A+B) if (bit_and (cmp_ult A W) (cmp_ult B (sub W A)))
+rule (shri (shri x A) B) => (shri x A+B) if (bit_and (cmp_ult A W) (cmp_ult B (sub W A)))
+rule (sari (sari x A) B) => (sari x A+B) if (bit_and (cmp_ult A W) (cmp_ult B (sub W A)))
+rule (shli (shli x A) B) => 0 if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+rule (shri (shri x A) B) => 0 if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+rule (sari (sari x A) B) => (sari x W-1) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+# A library makes a mask of the signs before it reads one, and this was a mask already.
+rule (sari m A) => m
+
+rule (xor x 0) => x
+rule (xor (not x) ones) => x
+# What a choice between a value and itself leaves.
+rule (xor x (xor x y)) => y
+rule (xor x (not x)) => ones
+# No bit is in both shifts, so `or` and `xor` give the same.
+rule (xor (shli x A) (shri x B)) => (roli x A) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_eq (add A B) W))
+
+# The library takes the number of bits of a shift modulo the width.
+rule (and A B) => A if (cmp_eq (bit_and A B) A)
+rule (and x x) => x
+rule (and x ones) => x
+rule (and x 0) => 0
+rule (and x (not x)) => 0
+
+rule (or x x) => x
+rule (or x 0) => x
+rule (or x ones) => ones
+rule (or x (not x)) => ones
+rule (or (shli x A) (shri x B)) => (roli x A) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_eq (add A B) W))
+
+rule (eq m ones) => m
+# As a signed number all ones is -1, the only one of the two below zero.
+rule (gt 0 m) => m
+
+# What `(not x)` on the left of a rule matches.
+inverse (xor x ones) => (not x)
+inverse (eq m 0) => (not m)
+
+# Mistakes that the test and Lean must find.
+wrong (shl x A) => (shli x A%W)
+wrong (shr x A) => (sari x A%W) if (cmp_ne (urem A W) 0)
+wrong (shri (shri x A) B) => (shri x W-1) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+wrong (sari (sari x A) B) => 0 if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+wrong (xor (shli x A) (shri x B)) => (roli x B) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_eq (add A B) W))
+wrong (or (shli x A) (shri x B)) => (roli x A) if (bit_and (cmp_ult A W) (cmp_ult B (sub W A)))
+wrong (and A B) => B if (cmp_eq (bit_and A B) A)
+wrong (xor x (not x)) => 0
+wrong (eq x ones) => x
+wrong (gt 0 x) => x
+wrong (gt m 0) => m
+wrong (eq x 0) => (not x)
+wrong (sari x A) => x
+wrong (shri m A) => m

@@ -70,11 +70,11 @@ def Op.eval (op : Op) (a b : BitVec w) : Option (BitVec w) :=
 /-- What a rule calls a term of the left or the right side besides the names of its operations. -/
 inductive Leaf where
   | x | y | z | f | m | A | B | C
-  | zero | one | ones | sign | smax | low8 | low16 | low32
-  | log2A | «A-1» | «A+1» | «A+B» | «A-B» | «~A» | «A&B» | «A|B» | «ones>>A» | «ones<<A» | «B<<A» | «A*B+C» | «A+C»
-  | «A%W» | «W-1»
-  /-- W, and a number: only rules from a file of trials have them. -/
-  | width | number (n : Nat)
+  | ones | sign | smax | log2A | number (n : Nat)
+  /-- W, the bits of a word. -/
+  | width
+  /-- The number that an operation on vectors carries. -/
+  | «A%W» | «A+B» | «W-1»
   deriving Repr, DecidableEq
 
 /-- What stands for the letters of a rule. -/
@@ -92,31 +92,15 @@ def Leaf.eval (e : Env w) : Leaf → Option (BitVec w)
   | .A => some e.A
   | .B => some e.B
   | .C => some e.C
-  | .zero => some 0#w
-  | .one => some 1#w
   | .ones => some (BitVec.allOnes w)
   | .sign => some (BitVec.intMin w)
   | .smax => some (BitVec.intMax w)
-  | .low8 => some (BitVec.ofNat w 0xff)
-  | .low16 => some (BitVec.ofNat w 0xffff)
-  | .low32 => some (BitVec.ofNat w 0xffffffff)
   | .log2A => some e.A.ctz
-  | .«A-1» => some (e.A - 1#w)
-  | .«A+1» => some (e.A + 1#w)
-  | .«A+B» => some (e.A + e.B)
-  | .«A-B» => some (e.A - e.B)
-  | .«~A» => some (~~~e.A)
-  | .«A&B» => some (e.A &&& e.B)
-  | .«A|B» => some (e.A ||| e.B)
-  | .«ones>>A» => some (BitVec.allOnes w >>> e.A.toNat)
-  | .«ones<<A» => some (BitVec.allOnes w <<< e.A.toNat)
-  | .«B<<A» => some (e.B <<< e.A.toNat)
-  | .«A*B+C» => some (e.A * e.B + e.C)
-  | .«A+C» => some (e.A + e.C)
-  | .«A%W» => some (count e.A)
-  | .«W-1» => some (BitVec.ofNat w (w - 1))
-  | .width => some (BitVec.ofNat w w)
   | .number n => some (BitVec.ofNat w n)
+  | .width => some (BitVec.ofNat w w)
+  | .«A%W» => some (count e.A)
+  | .«A+B» => some (e.A + e.B)
+  | .«W-1» => some (BitVec.ofNat w (w - 1))
 
 inductive Term where
   | leaf (l : Leaf)
@@ -146,55 +130,24 @@ def Term.eval (e : Env w) : Term → Option (BitVec w)
   | .low n a => do some (((← a.eval e).setWidth n).setWidth w)
   | .not a => do some (~~~(← a.eval e))
 
-inductive Guard where
-  | always | «pow2(A)» | «A+1<W» | «A+B<W» | «A,B<W<=A+B» | «A+B=W» | «A=W-1» | «A<W» | «A<=B<W»
-  | «A<B» | «A<=B» | «B<=A» | «A!=0» | «A*B+C<2^(W/2)» | «A+C<2^(W/2)» | «A%W=0» | «A%W!=0» | «A&B=A»
-  | «B<W,A>>B=ones>>B» | «B<W,A<<B=ones<<B» | «A<W,B<=ones>>A»
-  /-- The term of constants is not 0: only rules from a file of trials have it. -/
-  | nonzero (t : Term)
-  deriving Repr, DecidableEq
-
-/-- The tests of `allowed` in `rules.zig` and `vector_rules.zig`, each as it stands there: on words, whose sum wraps, and at twice the
-width where the compiler computes at twice the width. -/
-def Guard.holds (e : Env w) (guard : Guard) : Prop :=
-  let (a, b, c) := (e.A, e.B, e.C)
-  let wide (x : BitVec w) : BitVec (2 * w) := x.setWidth (2 * w)
-  match guard with
-  | .always => True
-  | .«pow2(A)» => a.cpop.toNat = 1
-  | .«A+1<W» => a.toNat < w - 1
-  | .«A+B<W» => a.toNat < w ∧ b.toNat < w ∧ (a + b).toNat < w
-  | .«A,B<W<=A+B» => a.toNat < w ∧ b.toNat < w ∧ (a + b).toNat ≥ w
-  | .«A+B=W» => a.toNat < w ∧ b.toNat < w ∧ (a + b).toNat = w
-  | .«A=W-1» => a.toNat = w - 1
-  | .«A<W» => a.toNat < w
-  | .«A<=B<W» => a ≤ b ∧ b.toNat < w
-  | .«A<B» => a < b
-  | .«A<=B» => a ≤ b
-  | .«B<=A» => b ≤ a
-  | .«A!=0» => a ≠ 0#w
-  | .«A*B+C<2^(W/2)» => (wide a * wide b + wide c) >>> (w / 2) = 0#(2 * w)
-  | .«A+C<2^(W/2)» => (wide a + wide c) >>> (w / 2) = 0#(2 * w)
-  | .«A%W=0» => a.toNat % w = 0
-  | .«A%W!=0» => a.toNat % w ≠ 0
-  | .«A&B=A» => a &&& b = a
-  | .«B<W,A>>B=ones>>B» => b.toNat < w ∧ (~~~a) >>> b.toNat = 0#w
-  | .«B<W,A<<B=ones<<B» => b.toNat < w ∧ (~~~a) <<< b.toNat = 0#w
-  | .«A<W,B<=ones>>A» => a.toNat < w ∧ b ≤ BitVec.allOnes w >>> a.toNat
-  | .nonzero t => (t.eval e).getD 0#w ≠ 0#w
-
-instance (e : Env w) (g : Guard) : Decidable (g.holds e) := by
-  cases g <;> dsimp only [Guard.holds] <;> infer_instance
-
 structure Rule where
   (lhs rhs : Term)
-  guard : Guard
+  /-- A term of constants. -/
+  condition : Option Term
   deriving Repr, DecidableEq
+
+/-- The condition is not 0. One without a value does not hold. -/
+def Rule.applies (r : Rule) (e : Env w) : Prop :=
+  match r.condition with
+  | none => True
+  | some t => (t.eval e).getD 0#w ≠ 0#w
+
+instance (r : Rule) (e : Env w) : Decidable (r.applies e) := by unfold Rule.applies; split <;> infer_instance
 
 /-- The direction of a rewrite: whatever the left side allowed and gave, the right side allows and gives.
 Where the left side is `none` the program had no meaning, and the right side may be anything. Between total
 sides this is equality. -/
 def Rule.Holds (r : Rule) (w : Nat) : Prop :=
-  ∀ e : Env w, r.guard.holds e → ∀ v, r.lhs.eval e = some v → r.rhs.eval e = some v
+  ∀ e : Env w, r.applies e → ∀ v, r.lhs.eval e = some v → r.rhs.eval e = some v
 
 end BlazeIr
