@@ -22,7 +22,15 @@ const templates = document.createElement('template');
 function patch(source, surface) {
   if (!source) return;
   const offset = source.indexOf('<template ');
-  if (surface && offset !== 0) surface.innerHTML = offset < 0 ? source : source.slice(0,offset);
+  if (surface && offset !== 0) {
+    const active = document.activeElement;
+    const restore = surface.contains(active) && active.matches('[data-control][data-value]');
+    surface.innerHTML = offset < 0 ? source : source.slice(0,offset);
+    if (restore) {
+      const {control,value} = active.dataset;
+      surface.querySelector(`[data-control="${CSS.escape(control)}"][data-value="${CSS.escape(value)}"]`)?.focus({preventScroll:true});
+    }
+  }
   if (offset < 0) return;
   templates.innerHTML = source.slice(offset);
   for (const fragment of templates.content.children) {
@@ -242,7 +250,9 @@ async function start() {
       const step = +node.dataset.step * (['ArrowRight','ArrowUp'].includes(e.key)?1:-1);
       adjust(node,+node.getAttribute('aria-valuenow') + step);
     } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {
-      e.preventDefault(); node.click();
+      e.preventDefault();
+      if (node instanceof SVGElement) node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+      else node.click();
     }
   });
 }
