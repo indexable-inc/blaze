@@ -1,0 +1,180 @@
+//! Four text workloads using the same Wasm ABI as Blood's bench/wasm.
+//! The host transfers the input once, and each iteration consumes it anew.
+#![no_std]
+#![blaze::trust(unsafe, reason = "One non-shared WebAssembly input allocation owned by this instance")]
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+mod exports;
+
+#[cfg(test)]
+mod tests;
+
+const P: u64 = 0x100000001b3;
+const START: u64 = 0xcbf29ce484222325;
+const REJECTED: u64 = 0xdead_beef_dead_beef;
+
+fn mix(h: u64, n: u64) -> u64 { (h ^ n).wrapping_mul(P) }
+
+fn csv_scan(bytes: [u8], fields: bool) -> Option<u64> {
+    let text = core::str::from_utf8(bytes).ok()?;
+    let mut h = START;
+    let mut bad = 0;
+    let opts = csv::Scan { delimiter: b',', shape: csv::RowShape::Ragged, limits: csv::CsvLimits::SHIPPED };
+    let counts = csv::scan(text, opts, |event| {
+        if fields {
+            match event {
+                csv::Event::Field(span) => {
+                    let quoting = match span.quoting {
+                        csv::Quoting::Plain => 0,
+                        csv::Quoting::Quoted => 1,
+                        csv::Quoting::Escaped => 2,
+                    };
+                    h = mix(mix(h, span.text.len() as u64), quoting);
+                }
+                csv::Event::Row { fields, .. } => {
+                    h = mix(h, fields as u64);
+                    if fields != 5 { bad += 1; }
+                }
+            }
+        }
+        Ok(())
+    }).ok()?;
+    let (rows, cols) = (counts.rows as u64, counts.fields as u64);
+    Some(if fields { mix(mix(mix(h, rows), cols), bad) } else { mix(rows * 1_000_003 + cols, rows) })
+}
+
+fn csv_parse(bytes: [u8]) -> Option<u64> { csv_scan(bytes, true) }
+fn csv_count(bytes: [u8]) -> Option<u64> { csv_scan(bytes, false) }
+
+const NEEDLES: [&str; 16] = [
+    "GET /api/v1/users",
+    "POST /api/v1/orders",
+    "401 Unauthorized",
+    "500 Internal Server Error",
+    "timeout after",
+    "connection reset",
+    "cache miss",
+    "TLS handshake",
+    "rate limit",
+    "permission denied",
+    "not found",
+    "invalid token",
+    "cold start",
+    "queue depth",
+    "heap grow",
+    "checksum mismatch",
+];
+
+// WordSet emits occurrences by end. Hold each start until the longest
+// possible word starting there has ended, then skip overlapping starts.
+type Matches(
+    pending: [words::Found?; 32],
+    earliest: usize,
+    through: usize,
+    count: u64,
+    hash: u64,
+)
+
+impl Matches {
+    fn flush(mut self, until: usize) {
+        let stop = until.min(self.through);
+        while self.earliest < stop {
+            let pos = self.earliest;
+            let slot = pos % self.pending.len();
+            if let Some(m) = self.pending[slot].take() {
+                self.hash = mix(mix(mix(self.hash, pos as u64), (m.end - pos) as u64), m.word as u64);
+                self.count += 1;
+                while self.earliest < m.end {
+                    let at = self.earliest % self.pending.len();
+                    self.pending[at] = None;
+                    self.earliest += 1;
+                }
+            } else {
+                self.earliest += 1;
+            }
+        }
+        self.earliest = self.earliest.max(until);
+    }
+
+    fn push(mut self, found: words::Found) {
+        self.flush(found.end.saturating_sub(self.pending.len()));
+        let index = found.word as usize;
+        if index >= NEEDLES.len() { return; }
+        let start = found.end - NEEDLES[index].len();
+        if start < self.earliest { return; }
+        let at = start % self.pending.len();
+        self.pending[at] = Some(found);
+        self.through = self.through.max(start + 1);
+    }
+}
+
+fn regex_teddy(bytes: [u8]) -> Option<u64> {
+    let pool = own::Inline::<262144>::new();
+    let erased = own::Erased::new(&pool);
+    let mut matches = Matches { pending: [None; 32], earliest: 0, through: 0, count: 0, hash: START };
+    with alloc = erased.handle() {
+        let set = words::WordSet::build(&NEEDLES).ok()?;
+        set.each(bytes, |m| matches.push(m));
+    }
+    matches.flush(bytes.len());
+    Some(mix(mix(matches.hash, matches.count), bytes.len() as u64))
+}
+
+type Records(hash: u64, count: u64, ids: u64, latencies: u64, levels: u64)
+
+type Scratch = own::Inline<8192>;
+
+fn string<'a>(s: json::Str<'a>, pool: Scratch, move f: impl FnOnce(&str) -> u64) -> Option<u64> {
+    if let Some(plain) = s.as_plain() { return Some(f(plain)); }
+    let mut tmp = own::String::try_with_capacity_in(s.raw().len(), &pool).ok()?;
+    s.decode_into(&mut tmp);
+    Some(f(tmp.as_str()))
+}
+
+impl Records {
+    fn read(mut self, line: [u8], pool: Scratch) -> Option<()> {
+        let mut reader = json::Reader::new_in(line, json::Limits::SHIPPED, &pool).ok()?;
+        if !matches!((reader.next().ok()?)?.event, json::Event::StartMap) { return None; }
+        let (mut id, mut ts, mut level, mut msg, mut lat) = (None, None, None, None, None);
+        loop {
+            let item = (reader.next().ok()?)?;
+            if matches!(item.event, json::Event::EndMap) { break; }
+            let json::Event::Key(key) = item.event else { return None; };
+            let mut name = own::String::new_in(&pool);
+            let key = if let Some(plain) = key.as_plain() { plain } else {
+                name.try_reserve(key.raw().len()).ok()?;
+                key.decode_into(&mut name);
+                name.as_str()
+            };
+            match (key, (reader.next().ok()?)?.event) {
+                ("id", json::Event::Int(n)) if id.is_none() => id = Some(n.as_u64()?),
+                ("ts", json::Event::Int(n)) if ts.is_none() => ts = Some(n.as_u64()?),
+                ("lat", json::Event::Int(n)) if lat.is_none() => lat = Some(n.as_u64()?),
+                ("level", json::Event::Text(s)) if level.is_none() => level = Some(s),
+                ("msg", json::Event::Text(s)) if msg.is_none() => msg = Some(s),
+                _ => return None,
+            }
+        }
+        if reader.next().ok()?.is_some() { return None; }
+        let (id, ts, level, msg, lat) = (id?, ts?, level?, msg?, lat?);
+        self.levels += string(level, pool, |s| match s { "info" => 1, "warn" => 2, "error" => 3, "debug" => 4, _ => 5 })?;
+        let h = string(msg, pool, |s| s.bytes().fold(mix(self.hash, id), |h, b| mix(h, b as u64)))?;
+        self.hash = mix(h, mix(ts, lat));
+        self.count += 1;
+        self.ids = self.ids.wrapping_add(id);
+        self.latencies = self.latencies.wrapping_add(lat);
+        Some(())
+    }
+}
+
+fn json_ndjson(bytes: [u8]) -> Option<u64> {
+    let mut r = Records { hash: START, count: 0, ids: 0, latencies: 0, levels: 0 };
+    let mut pool = Scratch::new();
+    for line in bytes.split(|&ch| ch == b'\n') {
+        if !line.is_empty() {
+            pool.reset();
+            r.read(line, pool)?;
+        }
+    }
+    Some(mix(mix(mix(mix(r.hash, r.count), r.ids), r.latencies), r.levels))
+}
