@@ -36,6 +36,8 @@ const full = std.math.maxInt(u64);
 const sign = @as(u64, 1) << 63;
 /// Below it a sum and all that a group adds stay in so many bits, with or without a sign.
 fn smallEnd(width: u32) u64 {
+    // No group can keep two spare bits in a one-bit sum.
+    if (width < 2) return 0;
     return @as(u64, 1) << @intCast(width - 2);
 }
 /// More sums of vectors than this at once do not make a loop faster.
@@ -156,7 +158,22 @@ const Growth = struct {
     asked: u32 = 0,
     /// So many vectors of two words hold what the groups have added. Zero where each group adds to the sum itself.
     vectors: u32 = 0,
+
+    fn bound(g: Growth, turns: u32) u128 {
+        // Saturate both operations. A bound above a word makes largest decline the proof.
+        return smallEnd(if (g.asked == 0) 64 else g.asked) +| (g.most *| turns);
+    }
 };
+
+test "the upper bound for a lane sum stays conservative beyond a word" {
+    var g: Growth = .{ .phi = 0, .fixed = .constant(0), .terms = &.{}, .most = 3 };
+    try std.testing.expectEqual(@as(u128, smallEnd(64)) + 12, g.bound(4));
+    g.most = std.math.maxInt(u128) / 2;
+    try std.testing.expectEqual(std.math.maxInt(u128), g.bound(2));
+    try std.testing.expectEqual(std.math.maxInt(u128), g.bound(4));
+    g.asked = 1;
+    try std.testing.expectEqual(0, smallEnd(g.asked));
+}
 
 /// The new blocks, before they are a part of the function. An id from `base` on is an instruction of the draft.
 pub const Draft = struct {
@@ -378,7 +395,7 @@ pub const Draft = struct {
 
     /// No turn of a group makes the value larger.
     fn highest(d: *const Draft, v: Id) u128 {
-        for (d.growths) |g| if (g.phi == v) return smallEnd(if (g.asked == 0) 64 else g.asked) + (g.most *| d.widest());
+        for (d.growths) |g| if (g.phi == v) return g.bound(d.widest());
         return d.r.store.settled[v].umax;
     }
 
