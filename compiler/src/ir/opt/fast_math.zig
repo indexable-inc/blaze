@@ -601,10 +601,10 @@ test "an option of a reference that is only handed on stays two ways, and one th
         try b.jump(join);
         b.switchToBlock(join);
         const option = try b.readVar(0, join);
-        try b.ret(if (asks) try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option) else option);
+        try b.ret(if (answers) try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option) else option);
         for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
         var f = try b.finish();
-        try t.expectEqual(asks, try selectDiamonds(a, &f));
+        try t.expectEqual(answers, try selectDiamonds(a, &f));
         try ssa.validateFunc(a, &f, null);
     }
 }
