@@ -528,6 +528,11 @@ impl<'a, A: Allocator> Matches<'a, A> {
         Ok(out)
     }
 
+    /// The names and values of these options in the order of the command line, for ones that add to one thing.
+    pub fn each_of<'s>(&'s self, longs: &'s [&'s str]) -> impl Iterator<Item = (&'a str, &'a str)> + 's {
+        self.opts.as_slice().iter().copied().filter(move |(name, _)| longs.contains(name))
+    }
+
     /// Parse the last matched (or defaulted) value for option `long` using [`FromStr`].
     pub fn opt_parse<T: FromStr>(&self, long: &str) -> Result<Option<T>, CliError<'a>> {
         let Some((key, value)) = self.opt_with_key(long) else {

@@ -74,6 +74,8 @@ pub(crate) struct Nfa<A: Allocator> {
     /// The one [`Inst::Match`].
     pub(super) last: StateId,
     num_groups: usize,
+    /// See [`super::ParseOptions::longest`].
+    pub(super) longest: bool,
     /// What the tables of a long scan need to know of the characters.
     pub(super) sorts: Sorts,
 }
@@ -181,6 +183,14 @@ impl<A: Allocator> Nfa<A> {
                 let Some(inst) = self.state(state_id) else {
                     continue;
                 };
+                if self.longest && matched && slots_per_thread > 0 {
+                    // The threads are in the order in which they began, and only an earlier one, or one that
+                    // began with the match, can still win.
+                    let began = vm.curr.slots.get(thread_idx.saturating_mul(slots_per_thread)).copied().flatten();
+                    if began > vm.best_slots.first().copied().flatten() {
+                        break;
+                    }
+                }
                 match inst {
                     Inst::Match => {
                         matched = true;
@@ -194,7 +204,9 @@ impl<A: Allocator> Nfa<A> {
                             );
                         }
                         // All subsequent threads in `curr` have strictly lower priority.
-                        break;
+                        if !self.longest || slots_per_thread == 0 {
+                            break;
+                        }
                     }
                     Inst::Char { ch: expected, case_insensitive, next } => {
                         if next_char_info.is_some_and(|actual| {
@@ -748,6 +760,14 @@ impl<S: Allocator> PikeVmScratch<S> {
         Some(Match { start, end })
     }
 
+    /// The slots, emptied, for whoever finds the groups in another way.
+    pub(super) fn empty_slots(&mut self) -> &mut [Option<usize>] {
+        for slot in self.best_slots.as_mut_slice() {
+            *slot = None;
+        }
+        self.best_slots.as_mut_slice()
+    }
+
     #[inline]
     pub(crate) fn best_slots(&self) -> &[Option<usize>] {
         self.best_slots.as_slice()
@@ -1180,6 +1200,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
         start,
         last: match_state,
         num_groups: ast.num_groups,
+        longest: false,
         sorts: Sorts::NONE,
     };
     nfa.sort_characters(ast.nodes.as_slice())?;
@@ -1379,6 +1400,10 @@ fn anchor_matches(kind: AnchorKind, text: &str, pos: usize) -> bool {
             let next = bytes.get(pos).copied().is_some_and(is_word_byte);
             prev == next
         }
+        AnchorKind::WordStartHalf => {
+            !pos.checked_sub(1).and_then(|i| bytes.get(i)).copied().is_some_and(is_word_byte)
+        }
+        AnchorKind::WordEndHalf => !bytes.get(pos).copied().is_some_and(is_word_byte),
     }
 }
 

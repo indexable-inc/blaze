@@ -1,0 +1,87 @@
+//! Where lines go.
+
+use std::io::{self, Write};
+
+pub type Out(
+    to: Box<dyn Write>,
+    kept: Vec<u8>,
+    /// The last line had no newline. It gets one if anything follows.
+    open: bool = false,
+    /// The byte that ends a line.
+    end: u8,
+    /// Write each line at once.
+    pub now: bool = false,
+)
+
+/// Written at once.
+const FULL: usize = 128 << 10;
+
+impl Out {
+    pub fn new(move to: Box<dyn Write>, end: u8) -> Out {
+        Out { to: to, kept: Vec::new(), end, .. }
+    }
+
+    /// Whole lines, or the end of the input, whose last line may have no end.
+    pub fn lines(mut self, lines: &[u8]) -> io::Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.close();
+        self.bytes(lines)?;
+        self.open = lines.last() != Some(&self.end);
+        self.ready()
+    }
+
+    /// One line. `whole` says if it ends.
+    pub fn line(mut self, line: &[u8], whole: bool) -> io::Result<()> {
+        self.close();
+        self.bytes(line)?;
+        if whole {
+            self.kept.push(self.end);
+        }
+        self.open = !whole;
+        self.ready()
+    }
+
+    /// Text that is no line.
+    pub fn text(mut self, text: &[u8]) -> io::Result<()> {
+        self.close();
+        self.bytes(text)?;
+        self.ready()
+    }
+
+    fn close(mut self) {
+        if self.open {
+            self.open = false;
+            self.kept.push(self.end);
+        }
+    }
+
+    fn bytes(mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.kept.len() + bytes.len() > FULL {
+            self.write()?;
+            if bytes.len() > FULL / 2 {
+                return self.to.write_all(bytes);
+            }
+        }
+        self.kept.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn ready(mut self) -> io::Result<()> {
+        if self.now { self.flush() } else { Ok(()) }
+    }
+
+    fn write(mut self) -> io::Result<()> {
+        if !self.kept.is_empty() {
+            self.to.write_all(&self.kept)?;
+            self.kept.clear();
+        }
+        Ok(())
+    }
+
+    pub fn flush(mut self) -> io::Result<()> {
+        self.write()?;
+        self.to.flush()
+    }
+}
