@@ -1,0 +1,153 @@
+//! Each job has a station and room for a limited number of sailors. At the
+//! hatch, cost is the walk to that station. On watch the sailor gets a bonus
+//! for finishing the current task before changing jobs.
+#[derive(Clone,Copy)]
+type Job(call: &'static str, doing: &'static str, why: &'static str, station: [f64;3], places: u8)
+
+const fn job(call: &'static str, doing: &'static str, why: &'static str, station: [f64;3], places: u8) -> Job {
+    Job { call, doing, why, station, places }
+}
+
+const TASKS: [Job;12] = [
+    job("steer the ship","steers the ship","The ship needs a steady hand at the helm.",[-14.1,0.0,4.52],1),
+    job("keep a lookout","keeps a lookout","You can see farther from up here.",[-1.25,-1.242,18.83],1),
+    job("turn the sails","turns the sails","The ship is turning.",[-6.4,-1.75,2.18],10),
+    job("pump","pumps","Water is rising in the hull.",[-1.15,0.95,2.18],4),
+    job("scrub the deck","scrubs the deck","It’s calm enough to scrub the salt off.",[1.2,-2.2,2.18],7),
+    job("fish","fishes","There’s time to catch supper.",[-15.5,-3.05,4.59],4),
+    job("look at the sea","looks at the sea","Even sailors like the view.",[-10.0,-3.3824,4.315],6),
+    job("check the ropes high up","checks the ropes high up","A broken rope could cost the ship a mast.",[9.45,1.15,16.59],3),
+    job("talk","talks","",[-9.8,-1.2,4.305],6),
+    job("eat","eats","The kitchen is warm.",[13.6,1.0,3.95],4),
+    job("go below and sleep","sleeps below","It’s been a long watch.",[-3.6,1.35,2.18],5),
+    job("lead the ship","leads the ship","The crew is waiting for orders.",[-9.4,2.4,4.285],1),
+];
+
+#[derive(Clone,Copy,Default)]
+type Choice(task: usize, score: f64)
+
+fn insert(mut list: [Choice;3], item: Choice) {
+    let mut pending = item;
+    for slot in list.iter_mut() {
+        if pending.score > slot.score {
+            let old = *slot;
+            *slot = pending;
+            pending = old;
+        }
+    }
+}
+
+// Park–Miller sequence shared with the original crew's pose generation.
+fn next(mut seed: u64) -> f64 {
+    seed = seed*16807%2147483647;
+    seed as f64/2147483647.0
+}
+
+fn distance(a: [f64;3], b: [f64;3]) -> f64 {
+    let x = a[0]-b[0];
+    let y = a[1]-b[1];
+    let z = a[2]-b[2];
+    math::sqrt(x*x+y*y+z*z)
+}
+
+fn choices(who: usize, age: f64, gale: f64, turn: f64, at: [f64;3]) -> [Choice;3] {
+    let mut traits = 7;
+    let mut seed = 7;
+    // The clip starts after the forty outfits and seven scrubbing positions
+    // were drawn. The captain's uniform needs three fewer draws.
+    for _ in 0..(40*12-3+7*2) { next(mut seed); }
+    let mut used = [0_u8;12];
+    let hatch = [-3.5,1.4,2.18];
+    let mut best = [Choice::default();3];
+    for i in 0..=who {
+        for _ in 0..(if i == 0 { 5 } else { 8 }) { next(mut traits); }
+        let delay = next(mut traits)*1.2;
+        let tired = next(mut traits)*0.6;
+        let hungry = next(mut traits)*0.7;
+        next(mut traits);
+        best = [Choice::default();3];
+        let mut taste = [0.0;12];
+        let mut priority = [0.97,0.90,0.0,0.0,0.46*(1.0-0.606414*1.2),
+            0.40*(1.0-0.606414*1.4),0.33,0.44,0.35,hungry*0.72,tired*0.72,0.99];
+        for j in 0..12 {
+            let job = TASKS[j];
+            if (i == 0) != (j == 11) || priority[j] <= 0.0 { continue; }
+            taste[j] = next(mut seed)*0.10-0.05;
+            if used[j] >= job.places { continue; }
+            let score = priority[j]+taste[j]-(0.005*distance(hatch,job.station)).min(0.16);
+            insert(mut best, Choice { task: j, score: score.clamp(0.0,0.99) });
+        }
+        if best[0].score <= 0.0 { next(mut seed); continue; }
+        let current = best[0].task;
+        if current == 11 || current == 4 || current == 6 { next(mut seed); }
+        next(mut seed);
+        if let Some(filled) = used.get_mut(current) { *filled += 1; }
+        if i != who || age < delay { continue; }
+        priority[2] = (turn.abs()*6.0).min(1.0)*0.86;
+        let water = (0.1+age*(gale*gale*0.030-0.004)).clamp(0.0,1.0);
+        if water > 0.22 { priority[3] = 0.42+0.5*water; }
+        priority[4] = 0.46*(1.0-gale*1.2);
+        priority[5] = 0.40*(1.0-gale*1.4);
+        priority[9] = (hungry+age*0.006).min(1.0)*0.72;
+        priority[10] = (tired+age*0.005*(1.0+gale)).min(1.0)*0.72;
+        best = [Choice::default();3];
+        for j in 0..12 {
+            let job = TASKS[j];
+            if (i == 0) != (j == 11) || priority[j] <= 0.0 { continue; }
+            if current != j && used[j] >= job.places { continue; }
+            let bonus = if current == j { 0.10 } else { -(0.005*distance(at,job.station)).min(0.16) };
+            let score = (priority[j]+taste[j]+bonus).clamp(0.0,0.99);
+            insert(mut best,Choice { task: j, score });
+        }
+    }
+    best
+}
+
+impl crate::Voyage {
+    fn panel(mut self, out: &mut impl core::fmt::Write, t: f64) -> core::fmt::Result {
+        self.deck.dirty = false;
+        self.deck.next = t+0.4;
+        let cursor = if self.deck.hover > 0 { "pointer" } else { "grab" };
+        let button = if self.deck.selected > 0 { "View the whole ship" } else { "Go aboard" };
+        write!(out,r##"<template data-target="#ocean canvas" data-attr="style">cursor: {cursor}</template><template data-target="#ocean [data-do]">{button}</template><template data-target="#ocean .mind">"##)?;
+        if self.deck.selected > 0 {
+            let index = self.deck.selected-1;
+            let name = page_relations::NAMES.get(index).ok_or(core::fmt::Error)?;
+            let f = ((self.wind-6.0)/21.0).clamp(0.0,1.0);
+            let gale = f*f*(3.0-2.0*f);
+            let list = choices(index,self.pose,gale,self.rate,self.aim);
+            if list[0].score <= 0.0 {
+                return write!(out,"<p><b>{}</b> looks around. There’s no urgent work.</p></template>",name);
+            }
+            let current = list[0].task;
+            let task = TASKS.get(current).ok_or(core::fmt::Error)?;
+            write!(out,"<p><b>{}</b> {}. ",name,task.doing)?;
+            match current {
+                0 if self.rate.abs() > 0.06 => out.write_str("You’ve changed course.")?,
+                7 if gale <= 0.5 => out.write_str("The ropes are due for a check.")?,
+                8 => write!(out,"{} has a story.",page_relations::NAMES.get(index^1).ok_or(core::fmt::Error)?)?,
+                11 if gale <= 0.6 => out.write_str("The ship is in order.")?,
+                _ => out.write_str(task.why)?,
+            }
+            out.write_str("</p><dl>")?;
+            for choice in list {
+                if choice.score > 0.0 {
+                    let call = TASKS.get(choice.task).ok_or(core::fmt::Error)?.call;
+                    write!(out,"<dt>{}</dt><dd>{:.2}</dd>",call,choice.score)?;
+                }
+            }
+            out.write_str("</dl>")?;
+        }
+        out.write_str("</template>")
+    }
+}
+
+#[test]
+fn helmsman_considers_three_jobs() {
+    let mut ship = crate::Voyage::default();
+    ship.deck.choose(2);
+    let mut out = crate::std::string::String::new();
+    ship.panel(mut out,1.0).unwrap();
+    assert!(out.contains("<b>Tomas</b> steers the ship."));
+    assert!(out.contains("<dt>steer the ship</dt><dd>0.90</dd><dt>keep a lookout</dt><dd>0.79</dd><dt>check the ropes high up</dt><dd>0.35</dd>"));
+}

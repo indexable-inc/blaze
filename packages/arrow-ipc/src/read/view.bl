@@ -1,0 +1,182 @@
+//! Borrow the file's buffers, including the validity bitmap.
+use super::{Allocator, FileKind, IpcError, Int, Parts, Phys, Read, Schema, Tab, Vec, bit, file_with};
+
+/// Read a flat Arrow file without copying its column buffers. Only the schema, metadata and
+/// batch descriptors use the allocator. Each batch has one view per field in schema order.
+/// Use [`crate::read_file`] for lists, dictionaries or batches that must outlive the bytes.
+pub fn view_file<'a, A: Allocator + Clone>(bytes: &'a [u8], alloc: A) -> Result<Read<A, Vec<ColumnView<'a>, A>>, IpcError> {
+    file_with(bytes, alloc, FileKind::Flat, record)
+}
+
+/// One column of a record batch. A typed iterator is absent for another physical type and
+/// yields one item per row, with `None` for a null. The file need not be aligned in memory.
+#[derive(Clone, Copy)]
+pub struct ColumnView<'a> {
+    rows: usize,
+    nulls: usize,
+    valid: Option<&'a [u8]>,
+    phys: Phys,
+    data: &'a [u8],
+    offsets: &'a [[u8; 4]],
+}
+
+fn live(valid: Option<&[u8]>, row: usize) -> bool {
+    valid.is_none_or(|bits| bit(bits, row))
+}
+
+fn offset(raw: [u8; 4]) -> usize {
+    u32::from_le_bytes(raw).widen_to::<usize>()
+}
+
+impl<'a> ColumnView<'a> {
+    pub fn len(&self) -> usize {
+        self.rows
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
+    pub fn null_count(&self) -> usize {
+        self.nulls
+    }
+
+    fn numbers<const N: usize, T: 'a>(
+        &self, phys: Phys, decode: impl Fn([u8; N]) -> T + 'a,
+    ) -> Option<impl Iterator<Item = Option<T>> + 'a> {
+        if self.phys != phys {
+            return None;
+        }
+        let valid = self.valid;
+        Some(self.data.as_chunks::<N>().0.iter().enumerate().map(move |(row, &raw)| {
+            if live(valid, row) { Some(decode(raw)) } else { None }
+        }))
+    }
+
+    pub fn i8s(&self) -> Option<impl Iterator<Item = Option<i8>> + 'a> {
+        self.numbers(Phys::Int { bytes: 1, signed: true }, i8::from_le_bytes)
+    }
+
+    pub fn i16s(&self) -> Option<impl Iterator<Item = Option<i16>> + 'a> {
+        self.numbers(Phys::Int { bytes: 2, signed: true }, i16::from_le_bytes)
+    }
+
+    pub fn i32s(&self) -> Option<impl Iterator<Item = Option<i32>> + 'a> {
+        self.numbers(Phys::Int { bytes: 4, signed: true }, i32::from_le_bytes)
+    }
+
+    pub fn i64s(&self) -> Option<impl Iterator<Item = Option<i64>> + 'a> {
+        self.numbers(Phys::Int { bytes: 8, signed: true }, i64::from_le_bytes)
+    }
+
+    pub fn u8s(&self) -> Option<impl Iterator<Item = Option<u8>> + 'a> {
+        self.numbers(Phys::Int { bytes: 1, signed: false }, u8::from_le_bytes)
+    }
+
+    pub fn u16s(&self) -> Option<impl Iterator<Item = Option<u16>> + 'a> {
+        self.numbers(Phys::Int { bytes: 2, signed: false }, u16::from_le_bytes)
+    }
+
+    pub fn u32s(&self) -> Option<impl Iterator<Item = Option<u32>> + 'a> {
+        self.numbers(Phys::Int { bytes: 4, signed: false }, u32::from_le_bytes)
+    }
+
+    pub fn u64s(&self) -> Option<impl Iterator<Item = Option<u64>> + 'a> {
+        self.numbers(Phys::Int { bytes: 8, signed: false }, u64::from_le_bytes)
+    }
+
+    pub fn f32s(&self) -> Option<impl Iterator<Item = Option<f32>> + 'a> {
+        self.numbers(Phys::F32, f32::from_le_bytes)
+    }
+
+    pub fn f64s(&self) -> Option<impl Iterator<Item = Option<f64>> + 'a> {
+        self.numbers(Phys::F64, f64::from_le_bytes)
+    }
+
+    pub fn bools(&self) -> Option<impl Iterator<Item = Option<bool>> + 'a> {
+        if self.phys != Phys::Bool {
+            return None;
+        }
+        let (valid, bytes) = (self.valid, self.data);
+        Some((0..self.rows).map(move |row| if live(valid, row) { Some(bit(bytes, row)) } else { None }))
+    }
+
+    /// Count the true rows of a Boolean column directly in its two bitmaps.
+    pub fn count_true(&self) -> Option<usize> {
+        (self.phys == Phys::Bool).then(|| super::set_bits(self.data, self.valid, self.rows))
+    }
+
+    /// The encoded bytes of each UTF-8 value, checked when the column was read.
+    pub fn utf8_bytes(&self) -> Option<impl Iterator<Item = Option<&'a [u8]>> + 'a> {
+        if self.phys != Phys::Utf8 {
+            return None;
+        }
+        let (valid, data) = (self.valid, self.data);
+        Some(self.offsets.windows(2).enumerate().map(move |(row, pair)| {
+            if live(valid, row) { data.get(offset(pair[0])..offset(pair[1])) } else { None }
+        }))
+    }
+
+    pub fn strs(&self) -> Option<impl Iterator<Item = Option<&'a str>> + 'a> {
+        Some(self.utf8_bytes()?.map(|bytes| bytes.and_then(|it| core::str::from_utf8(it).ok())))
+    }
+}
+
+fn text<'a>(parts: &mut Parts<'a>, field: usize, valid: Option<&[u8]>) -> Result<(&'a [[u8; 4]], &'a [u8]), IpcError> {
+    let offsets = parts.raw_offsets(parts.rows, field)?;
+    let data = parts.buffer(field)?;
+    let first = offset(offsets[0]);
+    let last = offset(offsets[parts.rows]);
+    let past = IpcError::Corrupt { field: Some(field), what: "offsets past their text" };
+    let data = data.get(..last).ok_or(past)?;
+    let bytes = data.get(first..).ok_or(past)?;
+    // In valid UTF-8, precisely the continuation bytes cannot start a new string.
+    // The last offset may be followed by unrelated bytes outside the active range.
+    let mut split = false;
+    Parts::check_offsets(offsets, field, |at| {
+        split |= data.get(at).is_some_and(|byte| byte & 0xc0 == 0x80);
+    })?;
+    if !split && core::str::from_utf8(bytes).is_ok() {
+        return Ok((offsets, data));
+    }
+    // Arrow leaves bytes under nulls unspecified. Each live range must still be valid alone.
+    let invalid = IpcError::Corrupt { field: Some(field), what: "text that is not UTF-8" };
+    let Some(bits) = valid else { return Err(invalid) };
+    for (row, pair) in offsets.windows(2).enumerate() {
+        if bit(bits, row) {
+            let span = data.get(offset(pair[0])..offset(pair[1])).ok_or(invalid)?;
+            core::str::from_utf8(span).map_err(|_| invalid)?;
+        }
+    }
+    Ok((offsets, data))
+}
+
+fn record<'a, A: Allocator + Clone>(
+    schema: &Schema<A>, record: Tab<'a>, body: &'a [u8], alloc: &A,
+) -> Result<Vec<ColumnView<'a>, A>, IpcError> {
+    let mut parts = Parts::batch(record, body, schema.fields.is_empty())?;
+    let mut columns = Vec::try_with_capacity_in(schema.fields.len().min(256), alloc.clone())?;
+    for (at, (field, leaf)) in schema.fields.iter().zip(schema.layout.leaves.iter()).enumerate() {
+        let (rows, nulls) = parts.column_node(at)?;
+        let valid = parts.valid_bits(rows, nulls, at)?;
+        if !field.nullable && nulls != 0 {
+            return Err(IpcError::Corrupt { field: Some(at), what: "a null in a non-nullable column" });
+        }
+        let mut offsets: &[[u8; 4]] = &[];
+        let data = match leaf.phys {
+            Phys::Bool => parts.bitmap(rows, at)?,
+            Phys::Int { bytes, .. } => parts.fixed_bytes(rows, bytes, at)?,
+            Phys::F32 => parts.fixed_bytes(rows, 4, at)?,
+            Phys::F64 => parts.fixed_bytes(rows, 8, at)?,
+            Phys::Utf8 => {
+                let (raw, bytes) = text(&mut parts, at, valid)?;
+                offsets = raw;
+                bytes
+            }
+            Phys::Dict { .. } => return Err(IpcError::Unsupported { field: Some(at), what: "a dictionary in a flat view", code: 0 }),
+        };
+        columns.try_push(ColumnView { rows, nulls, valid, phys: leaf.phys, data, offsets }).map_err(|r| r.why)?;
+    }
+    parts.finish()?;
+    Ok(columns)
+}

@@ -15,6 +15,8 @@
 //! What a cell names out of line (style, graphemes, hyperlink) is the screen's
 //! ([`crate::screen`]); this module stores and moves cells and never interprets those ids.
 
+use core::ops::Range;
+
 use blaze_own::planted::Planted;
 use blaze_own::cap::{Vec, VecDeque};
 use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
@@ -64,6 +66,22 @@ pub enum SemanticContent {
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cell(u64);
 
+/// Text that fits in a single row with one set of attributes, after charset mapping.
+#[derive(Clone, Copy)]
+pub(crate) enum Text<'a> {
+    Ascii(&'a [u8]),
+    Glyph(u32, bool),
+}
+
+impl Text<'_> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Text::Ascii(bytes) => bytes.len(),
+            Text::Glyph(_, wide) => 1 + usize::from(wide),
+        }
+    }
+}
+
 const CP_BITS: u32 = 21;
 const STYLE_SHIFT: u32 = 21;
 const WIDE_SHIFT: u32 = 37;
@@ -84,6 +102,11 @@ const MAX_PAGES: usize = 1 << 18;
 
 fn page_count(rows: usize, page_rows: usize) -> usize {
     rows / page_rows + usize::from(rows % page_rows != 0)
+}
+
+/// Terminal widths fit in a u16. Wider standalone pages use MAX for an unknown end.
+fn columns(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
 }
 
 const fn style_bits(style: u16) -> u64 {
@@ -166,6 +189,11 @@ impl Cell {
     /// Whether the cell is in a hyperlink, named in its ext entry.
     pub const fn has_hyperlink(self) -> bool {
         self.0 & HYPERLINK_BIT != 0
+    }
+
+    /// The style and the out-of-line entry that the cell holds a reference on, as one number: 0 for neither.
+    const fn held(self) -> u64 {
+        self.0 & (0xFFFF << STYLE_SHIFT | (MAX_EXT as u64) << EXT_SHIFT)
     }
 
     pub fn set_hyperlink(&mut self, on: bool) {
@@ -255,6 +283,10 @@ pub enum RowPrompt {
 pub struct Row {
     /// The first of the row's cells in its page's cell buffer.
     cells: u32,
+    /// Except for MAX (unknown), every cell from this column on is [`Cell::BLANK`]. No text, background, wide half, link,
+    /// mark or style. Cells before it may be blank too. An erase that leaves a background raises it.
+    /// Only [`PageList`] writes it, together with the cells.
+    used: u16,
     /// The row soft-wraps into the next.
     pub wrap: bool,
     /// The row is the continuation of a soft wrap.
@@ -267,9 +299,14 @@ pub struct Row {
 }
 
 impl Row {
+    fn written(&self, cols: usize) -> usize {
+        if self.used == u16::MAX { cols } else { usize::from(self.used) }
+    }
+
     const fn at(cells: u32) -> Row {
         Row {
             cells,
+            used: 0,
             wrap: false,
             wrap_continuation: false,
             dirty: true,
@@ -280,7 +317,7 @@ impl Row {
 
     /// The row's flags reset (ghostty's `row.* = .{ .cells = cells }`), marked dirty.
     pub fn reset(&mut self) {
-        *self = Row::at(self.cells);
+        *self = Row { used: self.used, ..Row::at(self.cells) };
     }
 }
 
@@ -322,6 +359,21 @@ impl<'a> Page<'a> {
             }
         };
         Ok(page)
+    }
+}
+
+/// Tells `gone` of the references that `cells` hold: a cell, and how many in a row hold the same. One that has an
+/// out-of-line entry is told alone.
+fn tell_held(cells: &[Cell], mut gone: impl FnMut(Cell, u32)) {
+    let mut rest = cells;
+    while let Some((&first, _)) = rest.split_first() {
+        let held = first.held();
+        let alike = if first.ext() == 0 { rest.iter().take_while(|cell| cell.held() == held).count() } else { 1 };
+        if held != 0 {
+            // A whole page's cell count fits u32 (validate_size).
+            gone(first, u32::try_from(alike).unwrap_or(u32::MAX));
+        }
+        rest = rest.get(alike..).unwrap_or(&[]);
     }
 }
 
@@ -478,7 +530,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     }
 
     pub fn row_mut(&mut self, r: usize) -> &mut Row {
-        self.row_and_cells_mut(r).0
+        self.parts_mut(r).0
     }
 
     pub fn cells(&self, r: usize) -> &[Cell] {
@@ -496,8 +548,15 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         self.row_and_cells_mut(r).1
     }
 
-    /// The row's header and cells, both writable.
+    /// The caller may write anywhere, so the row no longer has a known blank tail.
     pub fn row_and_cells_mut(&mut self, r: usize) -> (&mut Row, &mut [Cell]) {
+        let (row, cells) = self.parts_mut(r);
+        row.used = columns(cells.len());
+        (row, cells)
+    }
+
+    /// Internal writers maintain the blank tail together with the cells.
+    fn parts_mut(&mut self, r: usize) -> (&mut Row, &mut [Cell]) {
         if r < self.total {
             let (p, i) = self.locate(r);
             if let Some(page) = self.pages.get_mut(p) {
@@ -518,9 +577,99 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     }
 
     pub fn set_cell(&mut self, r: usize, x: usize, c: Cell) {
-        if let Some(slot) = self.cells_mut(r).get_mut(x) {
+        let (row, cells) = self.parts_mut(r);
+        if let Some(slot) = cells.get_mut(x) {
             *slot = c;
+            if c != Cell::BLANK {
+                row.used = row.used.max(columns(x + 1));
+            }
         }
+    }
+
+    /// Sets the cells `range` of row `r` to `with`. `gone` is told of what they held references on: a cell, and how
+    /// many in a row held the same. One that has an out-of-line entry is always told alone.
+    pub(crate) fn fill(&mut self, r: usize, range: Range<usize>, with: Cell, gone: impl FnMut(Cell, u32)) {
+        let (row, cells) = self.parts_mut(r);
+        let used = row.written(cells.len());
+        let Some(cells) = cells.get_mut(..range.end.min(cells.len())) else { return };
+        let end = cells.len();
+        let written = cells.get_mut(range.start..used.min(end)).unwrap_or(&mut []);
+        tell_held(written, gone);
+        if with == Cell::BLANK {
+            written.fill(with);
+            if end >= used {
+                row.used = row.used.min(columns(range.start));
+            }
+        } else if let Some(cells) = cells.get_mut(range.start..) {
+            cells.fill(with);
+            row.used = row.used.max(columns(end));
+        }
+    }
+
+    /// Writes `text` into row `r` from column `x` with the attributes in `like` and marks the row dirty. `gone`
+    /// is told as by [`fill`](Self::fill). Nothing is done, and the answer is false, if the row ends before the text or
+    /// a part of a wide character is in the way.
+    pub(crate) fn write(&mut self, r: usize, x: usize, text: Text<'_>, like: Cell, gone: impl FnMut(Cell, u32)) -> bool {
+        let (row, cells) = self.parts_mut(r);
+        let used = row.written(cells.len());
+        let end = x.saturating_add(text.len());
+        let Some(cells) = cells.get_mut(x..end) else { return false };
+        let written = used.saturating_sub(x).min(cells.len());
+        let old = cells.get(..written).unwrap_or(&[]);
+        let any = Cell(old.iter().fold(0, |any, cell| any | cell.0));
+        if any.wide() != Wide::Narrow {
+            return false;
+        }
+        if any.held() != 0 {
+            tell_held(old, gone);
+        }
+        match text {
+            Text::Ascii(bytes) => {
+                for (slot, &byte) in cells.iter_mut().zip(bytes) {
+                    *slot = Cell(like.0 | u64::from(byte));
+                }
+            }
+            Text::Glyph(cp, wide) => {
+                if let Some((first, rest)) = cells.split_first_mut() {
+                    *first = like;
+                    first.set_codepoint(cp);
+                    if wide && let Some(second) = rest.first_mut() {
+                        first.set_wide(Wide::Wide);
+                        *second = like;
+                        second.set_wide(Wide::SpacerTail);
+                    }
+                    if cp == 0x10EEEE { row.kitty_placeholder = true; }
+                }
+            }
+        }
+        row.used = row.used.max(columns(end));
+        row.dirty = true;
+        true
+    }
+
+    /// Copies `from` over the first cells of row `r`. The caller has seen to what those held.
+    pub(crate) fn copy_cells(&mut self, r: usize, from: &[Cell]) {
+        let (row, cells) = self.parts_mut(r);
+        for (slot, &cell) in cells.iter_mut().zip(from) {
+            *slot = cell;
+        }
+        let written = from.iter().rposition(|&cell| cell != Cell::BLANK).map_or(0, |last| last + 1);
+        row.used = row.used.max(columns(written.min(cells.len())));
+    }
+
+    /// Row `r` as a new one: blank, with its flags reset. The caller has seen to what its cells held.
+    fn renew(&mut self, r: usize) {
+        self.fill(r, 0..self.cols, Cell::BLANK, |_, _| {});
+        self.row_mut(r).reset();
+    }
+
+    /// Whether every row's `used` tells the truth, also of rows past the end that wait to be used again.
+    #[cfg(test)]
+    pub fn used_is_true(&self) -> bool {
+        self.pages.iter().all(|page| page.rows.iter().all(|row| {
+            let at = row.cells as usize;
+            page.cells[at + row.written(self.cols)..at + self.cols].iter().all(|&cell| cell == Cell::BLANK)
+        }))
     }
 
     /// Marks every row dirty.
@@ -634,9 +783,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
         self.total += 1;
         let r = self.total - 1;
-        let (row, cells) = self.row_and_cells_mut(r);
-        row.reset();
-        cells.fill(Cell::BLANK);
+        self.renew(r);
         Ok(Grown { pruned })
     }
 
@@ -695,9 +842,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         self.start = 0;
         self.truncate_back(self.scrollback());
         for r in 0..self.rows {
-            let (row, cells) = self.row_and_cells_mut(r);
-            row.reset();
-            cells.fill(Cell::BLANK);
+            self.renew(r);
         }
         Ok(())
     }
@@ -741,9 +886,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
         self.total += 1;
         let r = self.total - 1;
-        let (row, cells) = self.row_and_cells_mut(r);
-        row.reset();
-        cells.fill(Cell::BLANK);
+        self.renew(r);
         Ok(())
     }
 

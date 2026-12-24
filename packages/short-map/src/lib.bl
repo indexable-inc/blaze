@@ -10,15 +10,25 @@
 //! if let Some(count) = counts.get_mut(key) { *count += 1 }
 //! ```
 
+use core::simd::{Simd, cmp::SimdPartialEq};
+
+/// Masks for the first zero to fifteen bytes of a little-endian word.
+const PREFIX: [u128; 16] = {
+    let mut masks = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        masks[i] = (1u128 << (8 * i)) - 1;
+        i += 1;
+    }
+    masks
+};
+
 /// A text of at most 15 bytes.
 ///
 /// The bytes stand in the low places in their order, and the length plus one in the highest, which
 /// is never 0. So `"a"` and `"a\0"` differ.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type Short(u128)
-
-const ONES: u128 = u128::from_le_bytes([1; 16]);
-const HIGH: u128 = u128::from_le_bytes([0x80; 16]);
 
 impl Short {
     /// The most bytes in one.
@@ -33,15 +43,9 @@ impl Short {
 
     /// The text before the first `end` in `ahead`. `None` if there is no `end`.
     pub fn until(ahead: &[u8; 16], end: u8) -> Option<Short> {
-        let word = u128::from_le_bytes(*ahead);
-        // The lowest marked byte is the first `end`: only bytes above one can be marked by mistake.
-        let other = word ^ ONES * u128::from(end);
-        let found = other.wrapping_sub(ONES) & !other & HIGH;
-        if found == 0 {
-            return None;
-        }
-        let len = found.trailing_zeros() / 8;
-        Some(Short::of(word & (1 << len * 8) - 1, len as usize))
+        let bytes = Simd::from_array(*ahead);
+        let len = bytes.simd_eq(Simd::splat(end)).first_set()?;
+        Some(Short::of(u128::from_le_bytes(*ahead) & PREFIX.get(len)?, len))
     }
 
     fn of(bytes: u128, len: usize) -> Short {
@@ -64,12 +68,10 @@ impl Short {
         bytes
     }
 
-    /// Where in a table of `1 << bits` places the search for it starts.
-    fn home(self, bits: u32) -> usize {
-        // Both halves of a product depend on all bits of one factor each.
+    /// Fold both halves of the product into the low bits used by the table.
+    fn hash(self) -> usize {
         let mixed = (self.0 as u64 ^ 0x9e37_79b9_7f4a_7c15) as u128 * ((self.0 >> 64) as u64 ^ 0xd1b5_4a32_d192_ed03) as u128;
-        let mixed = (mixed as u64 ^ (mixed >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (mixed >> (64 - bits)) as usize
+        (mixed ^ (mixed >> 64)) as usize
     }
 }
 
@@ -77,13 +79,13 @@ impl Short {
 ///
 /// The hash is fixed and public, so who chooses the keys can make lookups slow.
 #[derive(Clone, Debug)]
-pub type ShortMap<V>(places: Vec<Option<(Short, V)>>, bits: u32, used: usize)
+pub type ShortMap<V>(places: Vec<Option<(Short, V)>>, used: usize)
 
 impl<V> ShortMap<V> {
     /// An empty map with room for `count` keys.
     pub fn with_capacity(count: usize) -> ShortMap<V> {
-        let bits = (count.max(4) * 2).next_power_of_two().trailing_zeros();
-        ShortMap { places: (0..1usize << bits).map(|_| None).collect(), bits, used: 0 }
+        let slots = (count.max(4) * 2).next_power_of_two();
+        ShortMap { places: (0..slots).map(|_| None).collect(), used: 0 }
     }
 
     /// The number of keys.
@@ -98,7 +100,7 @@ impl<V> ShortMap<V> {
     /// The place of `key`, or the free one where it would go.
     fn find(self, key: Short) -> usize {
         let last = self.places.len() - 1;
-        let mut at = key.home(self.bits);
+        let mut at = key.hash() & last;
         while let Some((other, _)) = &self.places[at] {
             if *other == key {
                 break;

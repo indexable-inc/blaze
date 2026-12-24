@@ -1,0 +1,136 @@
+//! Picking uses the same perspective basis and body transform as the vertex shader.
+//! The selected crew number is one-based. Zero means the distant camera.
+#[derive(Default)]
+type Lens(eye: [f64;3], forward: [f64;3], right: [f64;3], up: [f64;3],
+    body: [f64;9], lift: f64, tall: f64)
+
+fn dot(a: [f64;3], b: [f64;3]) -> f64 {
+    a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+}
+
+impl Lens {
+    fn project(self, at: [f32;3]) -> Option<[f64;2]> {
+        let x = at[0] as f64;
+        let y = at[1] as f64;
+        let z = at[2] as f64+1.0;
+        let mut p = [0.0;3];
+        for j in 0..3 {
+            p[j] = x*self.body[j]+y*self.body[3+j]+z*self.body[6+j]-self.eye[j];
+        }
+        p[2] += self.lift;
+        let depth = dot(p,self.forward)*self.tall;
+        if depth <= 0.0 { return None; }
+        Some([dot(p,self.right)/depth,dot(p,self.up)/depth])
+    }
+}
+
+#[derive(Default)]
+type Deck(lens: Lens, selected: usize, hover: usize, down: bool, x: f64, y: f64,
+    travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64)
+
+impl Deck {
+    fn choose(mut self, sailor: usize) {
+        self.selected = sailor;
+        self.hover = 0;
+        self.dirty = true;
+    }
+
+    fn check(mut self, crew: u32, pose: f32) {
+        if self.selected > 0 && page_ship::station(pose,crew,self.selected-1).is_none() {
+            self.choose(0);
+        }
+        if self.hover > 0 && page_ship::station(pose,crew,self.hover-1).is_none() {
+            self.hover = 0;
+            self.dirty = true;
+        }
+    }
+
+    fn hit(self, x: f64, y: f64, radius: f64, t: f32, crew: u32) -> usize {
+        let mut nearest = 0;
+        let mut best = radius*radius;
+        for i in 0..crew.min(40) as usize {
+            let Some(actor) = page_ship::station(t,crew,i) else { continue; };
+            let Some(p) = self.lens.project(actor.at) else { continue; };
+            let d = (x-p[0])*(x-p[0])+(y-p[1])*(y-p[1]);
+            if d < best { nearest = i+1; best = d; }
+        }
+        nearest
+    }
+
+    /// Return true only for a lightning strike. A drag must never select or strike.
+    fn pointer(mut self, kind: u32, x: f64, y: f64, t: f32, crew: u32, touch: bool) -> bool {
+        let aboard = self.selected != 0;
+        if kind == 1 {
+            self.down = true;
+            self.travel = 0.0;
+            self.x = x;
+            self.y = y;
+        }
+        if kind == 3 { self.down = false; }
+        if self.down {
+            let dx = x-self.x;
+            self.travel += dx.abs()+(y-self.y).abs();
+            self.x = x;
+            self.y = y;
+            if self.travel > 0.03 { self.steer += dx*1.1; }
+            if kind == 2 {
+                self.down = false;
+                if self.travel > 0.03 { return false; }
+                let radius = if aboard { 0.20 } else if touch { 0.12 } else { 0.07 };
+                let hit = self.hit(x,y,radius,t,crew);
+                if hit > 0 && hit != self.selected {
+                    self.choose(hit);
+                } else if aboard {
+                    self.choose(0);
+                } else {
+                    self.bolt = x;
+                    return true;
+                }
+            }
+        }
+        let hover = if kind == 0 && !self.down && !touch {
+            self.hit(x,y,if aboard { 0.16 } else { 0.07 },t,crew)
+        } else { 0 };
+        if hover != self.hover { self.dirty = true; self.hover = hover; }
+        false
+    }
+
+    fn pending(self, t: f64) -> bool {
+        self.dirty || (self.selected != 0 && t >= self.next)
+    }
+}
+
+#[test]
+fn click_each_sailor_in_the_current_view() {
+    let mut ship = crate::Voyage::default();
+    let mut out = crate::std::string::String::new();
+    crate::render(mut out,mut ship,0.0,18,40,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    for index in 0..40 {
+        let station = page_ship::station(0.0,40,index).unwrap();
+        let point = ship.deck.lens.project(station.at).unwrap();
+        let x = point[0];
+        let y = point[1];
+        assert!(!ship.deck.pointer(0,x,y,0.0,40,false));
+        assert_eq!(ship.deck.hover,index+1);
+        assert!(!ship.deck.pointer(1,x,y,0.0,40,false));
+        assert!(!ship.deck.pointer(2,x,y,0.0,40,false));
+        assert_eq!(ship.deck.selected,index+1);
+        ship.deck.choose(0);
+    }
+}
+
+#[test]
+fn drag_never_triggers_a_strike() {
+    let mut deck = Deck::default();
+    deck.pointer(1,0.0,0.0,0.0,24,false);
+    deck.pointer(0,0.25,0.0,0.0,24,false);
+    assert!(!deck.pointer(2,0.26,0.0,0.0,24,false));
+    assert!(deck.steer>0.0);
+    deck.pointer(1,0.7,0.4,0.0,24,false);
+    assert!(deck.pointer(2,0.7,0.4,0.0,24,false));
+    assert_eq!(deck.bolt,0.7);
+    deck.choose(2);
+    deck.pointer(1,0.7,0.4,0.0,24,false);
+    assert!(!deck.pointer(2,0.7,0.4,0.0,24,false));
+    assert_eq!(deck.selected,0);
+}
