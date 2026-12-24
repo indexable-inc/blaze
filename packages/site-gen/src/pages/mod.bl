@@ -163,14 +163,7 @@ pub fn render_all<'a>(
         sm.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
         for page_ent in sw.all_pages() {
             if let Some(route) = sw.world.get::<PageRoute>(page_ent)? {
-                if route.url == "/404" {
-                    continue;
-                }
-                sm.push_str("<url><loc>");
-                write_xml_escaped(&mut sm, served.origin);
-                write_xml_escaped(&mut sm, served.base);
-                write_xml_escaped(&mut sm, route.url);
-                sm.push_str("</loc></url>\n");
+                append_sitemap_entry(&mut sm, served, route.url);
             }
         }
         sm.push_str("</urlset>\n");
@@ -191,6 +184,15 @@ pub fn render_all<'a>(
     push_text_file(&mut files, "build.json", build_json, true, alloc)?;
 
     Ok(LinearGuard::dismiss(files))
+}
+
+fn append_sitemap_entry(out: &mut RenderBuffer<'_>, served: Served, url: &str) {
+    if url == "/404" { return; }
+    out.push_str("<url><loc>");
+    write_xml_escaped(out, served.origin);
+    write_xml_escaped(out, served.base);
+    write_xml_escaped(out, url);
+    out.push_str("</loc></url>\n");
 }
 
 fn push_json_str<'a>(out: &mut RenderBuffer<'a>, s: &str) {
@@ -329,4 +331,59 @@ fn render_v02_html<'a>(served: Served, alloc: Alloc<'a>) -> Result<RenderBuffer<
         .raw("<section class=\"score\"><h1 class=\"title\">Blaze v0.2</h1><p class=\"hero-sub\">A faster compiler for Rust.</p></section>\n")
         .raw("</main>\n</body>\n</html>\n");
     Ok(d.finish()?)
+}
+
+/// Exercise the entry writers on registered guides without building the ECS world.
+#[test]
+fn search_and_sitemap_publish_the_same_guide_urls() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let served = Served { origin: "https://ix.dev", base: "/blaze" };
+    let mut search = RenderBuffer::new_in(8192, alloc);
+    let mut sitemap = RenderBuffer::new_in(2048, alloc);
+    let mut count = 0;
+    search.push('[');
+    for &(label, route, _, source) in site_web::GUIDES {
+        let (heading, body) = source.split_once('\n').unwrap();
+        let title = heading.strip_prefix("# ").unwrap();
+        let title = if title.contains('`') { label } else { title };
+        let mut cites = crate::html::Citations::new(crate::world::ALL_REFS, alloc);
+        let mut html = RenderBuffer::new_in(1024, alloc);
+        let intro = body.trim_start().split("\n\n").find(|p| !p.starts_with("```")).unwrap();
+        crate::html::render_inline(intro, served, &mut cites, &mut html).unwrap();
+        append_search_entries(&mut search, &mut count, served.base, route, title, html.as_str().unwrap(), alloc).unwrap();
+        append_sitemap_entry(&mut sitemap, served, route);
+    }
+    search.push(']');
+    let search = search.as_str().unwrap();
+    let sitemap = sitemap.as_str().unwrap();
+    assert_eq!(count, site_web::GUIDES.len());
+    for &(_, route, _, _) in site_web::GUIDES {
+        assert_eq!(search.split("\"u\":\"/blaze").skip(1)
+            .filter(|s| s.split_once('"').is_some_and(|(path, _)| path == route)).count(), 1,
+            "search entry for {route}");
+        assert_eq!(sitemap.split("<loc>https://ix.dev/blaze").skip(1)
+            .filter(|s| s.split_once("</loc>").is_some_and(|(path, _)| path == route)).count(), 1,
+            "sitemap entry for {route}");
+    }
+    assert!(search.contains("\"u\":\"/blaze/install\",\"t\":\"Installing blaze\""));
+    assert!(search.contains("\"u\":\"/blaze/benchmarks\",\"t\":\"Benchmarks from edit to output\""));
+    assert!(search.contains("downloaded script"));
+    assert!(search.contains("changing one function"));
+}
+
+#[test]
+fn the_usage_guide_links_to_install_and_benchmarks() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let served = Served { origin: "https://ix.dev", base: "/blaze" };
+    let mut cites = crate::html::Citations::new(crate::world::ALL_REFS, alloc);
+    for (route, link) in [("/usage", "install"), ("/usage", "benchmarks"), ("/install", "usage")] {
+        let source = site_web::GUIDES.iter().find(|g| g.1 == route).unwrap().3;
+        let mut out = RenderBuffer::new_in(2048, alloc);
+        for paragraph in source.split("\n\n").filter(|p| p.contains("](")) {
+            crate::html::render_inline(paragraph, served, &mut cites, &mut out).unwrap();
+        }
+        assert!(out.as_str().unwrap().split("href=\"").skip(1)
+            .any(|s| s.split_once('"').is_some_and(|(target, _)| target == link)),
+            "expected {route} to link to {link}");
+    }
 }

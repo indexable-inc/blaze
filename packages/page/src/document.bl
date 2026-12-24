@@ -106,7 +106,9 @@ s{text-decoration:none;cursor:pointer;color:var(--num);border-bottom:1px solid c
 #about{color:var(--soft);min-height:1.5em;margin:14px 0 40px}
 #shelf dl{display:grid;grid-template-columns:22% 1fr;padding:13px 0;border-top:1px solid var(--line)}#shelf dt{color:var(--soft)}#shelf dd{margin:0;display:flex;flex-wrap:wrap;gap:.25em 1.5em}
 #shelf a{text-decoration:none}#shelf a.hit{display:grid;grid-template-columns:22% 1fr;padding:11px 0;border-top:1px solid var(--line)}#shelf a.hit span{color:var(--soft)}
-#install{display:grid;grid-template-columns:54fr 46fr;align-items:end}#install p{color:var(--soft);margin-top:.8em}#install div{min-width:0}
+#install{display:grid;grid-template-columns:54fr 46fr;align-items:end}#install p{color:var(--soft);margin-top:.8em}#install div{min-width:0;container-type:inline-size}
+#install pre{white-space:pre-wrap;overflow-wrap:anywhere}
+@container (width < 56ch){#install pre{line-height:calc(.85em + .4rem);min-height:calc(1.7em + .8rem);padding-bottom:0}#install p{margin-top:4px}}
 footer{padding:16vh 0 9vh;color:var(--soft);font-size:14px}footer p{max-width:62ch;margin-top:2em}
 /* Made with them */
 #made>p{margin:1em 0 44px}
