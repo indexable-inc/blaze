@@ -228,7 +228,7 @@ const Work = struct {
 
     /// How many instructions for constants the second question needs no more, if a rule makes one of the two: a number
     /// that is too large for a comparison under a condition is none for a sum or a plain comparison. `turn`: the second
-    /// one is asked for its opposite. `from`: where its block starts. Null: they stay two.
+    /// one is asked for its opposite. `from`: where its block starts; only what stands in it was counted. Null: they stay two.
     fn saved(w: *Work, op: ssa.Op, l: Id, r: Id, turn: bool, from: Id) !?u32 {
         const f = w.f;
         if (l >= f.insts.len or r >= f.insts.len) return null;
@@ -242,7 +242,7 @@ const Work = struct {
         for ([_]rules.Replacement.Operand{ found.op.l, found.op.r }) |side| if (!short(known, side)) return null;
         var constants: u32 = 0;
         for ([_]Id{ known.lhs[r], known.rhs[r] }) |v| {
-            if (known.is_const.get(v) and known.values[v] > 31 and w.uses[v] == 1 and v > from) constants += 1;
+            if (known.is_const.get(v) and known.values[v] > 31 and w.uses[v] == 1 and v > from and v < r) constants += 1;
         }
         return constants;
     }
