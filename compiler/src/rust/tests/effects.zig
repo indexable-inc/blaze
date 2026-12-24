@@ -20,6 +20,9 @@ test "rust.ext_effects instances and witnesses" {
         .{ "unsafe extern \"C\" { fn leaf()->i32 / {suspend}; } " ++ entry ++ "/ {} {unsafe(ffi) {leaf()}}", "Forbidden effect suspend in main -> leaf" },
         .{ "fn apply(f:fn()->i32)->i32 {f()} fn g()->i32 {3} #[blaze::nopanic] " ++ entry ++ "{ apply(g) }", null },
         .{ leaf ++ "fn apply(f:fn()->i32)->i32 {f()} #[blaze::nopanic] " ++ entry ++ "{ apply(bridge) }", "Forbidden effect panic in main -> bridge -> leaf" },
+        // To meet an exception of another language ends the program, and says so on the way.
+        .{ leaf ++ "#[rustc_std_internal_symbol] fn __rust_foreign_exception()->i32 { bridge() } unsafe extern \"C\" { fn _Unwind_DeleteException(n:i32); } #[blaze::sans_io] " ++ entry ++ "{ unsafe(ffi) {_Unwind_DeleteException(1)}; __rust_foreign_exception() }", null },
+        .{ leaf ++ "#[rustc_std_internal_symbol] fn __rust_other()->i32 { bridge() } #[blaze::sans_io] " ++ entry ++ "{ __rust_other() }", "Forbidden effect io in main -> __rust_other -> bridge -> leaf" },
         // What a constant of each instance decides: the library asserts so that a type has a size.
         .{ leaf ++ "trait K{const N:i32;} impl K for i32{const N:i32=4;} fn d<T:K>()->i32 { if const { 0 < T::N } {3} else { bridge() } } #[blaze::nopanic] " ++ entry ++ "{ d::<i32>() }", null },
         .{ leaf ++ "trait K{const N:i32;} impl K for i32{const N:i32=0;} fn d<T:K>()->i32 { if const { 0 < T::N } {3} else { bridge() } } #[blaze::nopanic] " ++ entry ++ "{ d::<i32>() }", "Forbidden effect panic in main -> d -> bridge -> leaf" },

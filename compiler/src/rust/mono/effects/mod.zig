@@ -321,6 +321,9 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
     // To run out of memory ends the program, and the row said that it allocates.
     const allocates = allocator(q, d) or
         (has(q, d, .rustc_std_internal_symbol) and std.mem.eql(u8, q.text(q.name(d)), "__rust_alloc_error_handler"));
+    // Catching a panic can meet an exception that is not the library's. That ends the program.
+    const ends_program = has(q, d, .rustc_std_internal_symbol) and
+        (std.mem.eql(u8, q.text(q.name(d)), "__rust_foreign_exception") or std.mem.eql(u8, q.text(q.name(d)), "__rust_drop_panic"));
     if (panics) out.seeds |= row.bit(.panic);
     if (allocates) out.seeds |= row.bit(.alloc);
     // Without a row of its own, a function of the C library does what is known of its name, as `reach.zig` has it, and
@@ -329,9 +332,9 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
         if (@import("symbols.zig").of(try @import("../dispatch.zig").linkName(q, d))) |known| {
             out.allowed &= symbolRow(known) | out.seeds;
         };
-    // What a panic does on its way, such as printing under a lock, and how an allocator works are not the caller's
-    // business. `caps` sees both.
-    if (panics or allocates or has(q, d, .rustc_deallocator)) out.trusted |= ~out.seeds;
+    // What a program does on its way to its end, such as printing under a lock, and how an allocator works are not the
+    // caller's business. `caps` sees both.
+    if (panics or allocates or ends_program or has(q, d, .rustc_deallocator)) out.trusted |= ~out.seeds;
     return out;
 }
 
