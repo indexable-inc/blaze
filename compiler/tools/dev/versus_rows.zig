@@ -227,8 +227,8 @@ pub const rows = [_]Row{
     packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
     packing("gzip.encode.random", "gzip-encode", "compress-random", 60),
     // Reading one file into a value or into the types of that file, and there and back.
-    json("canada DOM", "dom", "canada.json", 60),
-    json("canada DOM and back", "dom-rt", "canada.json", 40),
+    json("canada DOM", "dom", "canada.json", 90),
+    json("canada DOM and back", "dom-rt", "canada.json", 80),
     json("canada STRUCT", "struct", "canada.json", 60),
     json("canada STRUCT and back", "struct-rt", "canada.json", 40),
     json("citm_catalog DOM", "dom", "citm_catalog.json", 100),
