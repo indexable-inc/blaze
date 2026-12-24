@@ -1,0 +1,684 @@
+//! What a script says.
+
+use posix_patterns::{Dialect, Pattern, With};
+use std::iter::Peekable;
+use std::str::Chars;
+
+pub type Script(
+    pub commands: Vec<Command>,
+    pub patterns: Vec<Known>,
+    /// What `w` and `W` write to, by number. The first is the standard output.
+    pub files: Vec<String>,
+    /// The script begins with `#n`.
+    pub silent: bool,
+    /// Some command asks for the number of a line.
+    pub numbers: bool,
+)
+
+/// A pattern for one text, and for a block of lines if it can only match within one.
+pub type Known(pub one: Pattern, pub lines: Option<Pattern>)
+
+pub type Command(
+    pub when: When,
+    /// Do it for all other lines.
+    pub others: bool,
+    pub what: What,
+)
+
+pub type When {
+    Always
+    | At(Place)
+    | Between(Place, Until)
+}
+
+pub type Place {
+    /// The line with this number.
+    Line(u64)
+    | /// Every so many lines from the first one on.
+      Step(first: u64, step: u64)
+    | Last
+    | Match(Which)
+    | /// Before the first line, for a range that may end in it.
+      Start
+}
+
+pub type Until {
+    Line(u64)
+    | /// So many lines more.
+      More(u64)
+    | /// Up to a line whose number divides by this.
+      Multiple(u64)
+    | Last
+    | Match(Which)
+}
+
+/// The number of a pattern, or none for the one that was used last.
+pub type Which = Option<usize>;
+
+pub type What {
+    /// The start of a block; if the line is not meant, the script goes on at this command.
+    Open(usize)
+    | Append(Vec<u8>)
+    | Insert(Vec<u8>)
+    | Change(Vec<u8>)
+    | Jump(usize)
+    | JumpIfDone(usize)
+    | JumpIfNot(usize)
+    | Delete
+    | DeleteFirst
+    | Print
+    | PrintFirst
+    | Next
+    | Join
+    | Keep
+    | KeepToo
+    | Take
+    | TakeToo
+    | Swap
+    | List(Option<usize>)
+    | Number
+    | Name
+    | Clear
+    | Quit(print: bool, status: u8)
+    | ReadFile(String)
+    | ReadLine(String)
+    | Write(usize)
+    | WriteFirst(usize)
+    | Substitute(Substitute)
+    | Translate(Translate)
+}
+
+pub type Substitute(
+    pub which: Which,
+    pub parts: Vec<Part>,
+    /// Some part is a group, or changes the case of what follows.
+    pub groups: bool,
+    /// The first match that is replaced, from 1.
+    pub first: usize,
+    /// All behind it are replaced too.
+    pub all: bool,
+    pub print: bool,
+    pub write: Option<usize>,
+)
+
+#[derive(PartialEq, Eq, Debug)]
+pub type Part {
+    Text(Vec<u8>)
+    | Group(usize)
+    | Case(Case)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Case { Upper | Lower | FirstUpper | FirstLower | End }
+
+pub type Translate {
+    Bytes(Box<[u8; 256]>)
+    | Chars(Vec<(char, char)>)
+}
+
+/// How a script is read.
+#[derive(Clone, Copy, Debug)]
+pub type How(
+    pub dialect: Dialect,
+    /// Without what GNU adds.
+    pub posix: bool = false,
+    /// A zero byte ends a line, so a line may have newlines.
+    pub zero: bool = false,
+)
+
+impl Script {
+    pub fn new(text: &str, how: How) -> Result<Script, String> {
+        let script = Script {
+            commands: Vec::new(),
+            patterns: Vec::new(),
+            files: vec!["/dev/stdout".to_owned()],
+            silent: text.starts_with("#n"),
+            numbers: false,
+        };
+        let mut reader = Reader { rest: text.chars().peekable(), how, script, open: Vec::new(), labels: Vec::new(), jumps: Vec::new() };
+        while reader.command()? {}
+        reader.finish()
+    }
+}
+
+type Reader<'a>(
+    rest: Peekable<Chars<'a>>,
+    how: How,
+    script: Script,
+    /// The blocks that have no end yet.
+    open: Vec<usize>,
+    labels: Vec<(String, usize)>,
+    /// Which commands go to which labels.
+    jumps: Vec<(usize, String)>,
+)
+
+impl Reader<'_> {
+    fn finish(move self) -> Result<Script, String> {
+        if !self.open.is_empty() {
+            return Err("a { has no }".to_owned());
+        }
+        let mut script = self.script;
+        let end = script.commands.len();
+        for (at, label) in &self.jumps {
+            let known = self.labels.iter().find(|(name, _)| name == label);
+            let to = match known {
+                Some((_, to)) => to,
+                None if label.is_empty() => end,
+                None => return Err(format!("there is no label '{label}'")),
+            };
+            if let Some(command) = script.commands.get_mut(*at) {
+                if let What::Jump(goal) | What::JumpIfDone(goal) | What::JumpIfNot(goal) = &mut command.what {
+                    *goal = to;
+                }
+            }
+        }
+        Ok(script)
+    }
+
+    /// Reads one command, or says that there is none.
+    fn command(mut self) -> Result<bool, String> {
+        while self.rest.next_if(|c| c.is_ascii_whitespace() || *c == ';').is_some() {}
+        if self.rest.peek().is_none() {
+            return Ok(false);
+        }
+        let when = self.when()?;
+        self.blanks();
+        let mut others = false;
+        while self.rest.next_if_eq(&'!').is_some() {
+            if others {
+                return Err("one ! is enough".to_owned());
+            }
+            others = true;
+            self.blanks();
+        }
+        let plain = matches!(when, When::Always) && !others;
+        let Some(name) = self.rest.next() else { return Err("an address has no command".to_owned()) };
+        let what = match name {
+            '#' if plain => {
+                while self.rest.next_if(|c| *c != '\n').is_some() {}
+                return Ok(true);
+            },
+            ':' if plain => {
+                self.blanks();
+                let label = self.word();
+                if label.is_empty() {
+                    return Err("a label has no name".to_owned());
+                }
+                self.labels.push((label, self.script.commands.len()));
+                return Ok(true);
+            },
+            '}' if plain => {
+                let Some(from) = self.open.pop() else { return Err("a } has no {".to_owned()) };
+                let end = self.script.commands.len();
+                if let Some(command) = self.script.commands.get_mut(from) {
+                    command.what = What::Open(end);
+                }
+                self.end()?;
+                return Ok(true);
+            },
+            '{' => {
+                self.open.push(self.script.commands.len());
+                self.script.commands.push(Command { when: when, others, what: What::Open(0) });
+                return Ok(true);
+            },
+            'a' => What::Append(self.text()?),
+            'i' => What::Insert(self.text()?),
+            'c' => What::Change(self.text()?),
+            'b' | 't' | 'T' => {
+                self.blanks();
+                let mut label = String::new();
+                while let Some(c) = self.rest.next_if(|c| !c.is_ascii_whitespace() && *c != ';' && *c != '}') {
+                    label.push(c);
+                }
+                self.jumps.push((self.script.commands.len(), label));
+                match name {
+                    'b' => What::Jump(0),
+                    't' => What::JumpIfDone(0),
+                    _ => What::JumpIfNot(0),
+                }
+            },
+            's' => What::Substitute(self.substitute()?),
+            'y' => What::Translate(self.translate()?),
+            'r' => What::ReadFile(self.file()?),
+            'R' => What::ReadLine(self.file()?),
+            'w' => What::Write(self.output()?),
+            'W' => What::WriteFirst(self.output()?),
+            'q' | 'Q' => {
+                self.blanks();
+                let status = self.number().unwrap_or(0);
+                What::Quit { print: name == 'q', status: u8::try_from(status & 0xFF).unwrap_or(0) }
+            },
+            'l' => {
+                self.blanks();
+                What::List(self.number().and_then(|wide| usize::try_from(wide).ok()))
+            },
+            '=' => {
+                self.script.numbers = true;
+                What::Number
+            },
+            'd' => What::Delete,
+            'D' => What::DeleteFirst,
+            'p' => What::Print,
+            'P' => What::PrintFirst,
+            'n' => What::Next,
+            'N' => What::Join,
+            'h' => What::Keep,
+            'H' => What::KeepToo,
+            'g' => What::Take,
+            'G' => What::TakeToo,
+            'x' => What::Swap,
+            'F' => What::Name,
+            'z' => What::Clear,
+            '#' | ':' | '}' => return Err(format!("{name} takes no address")),
+            _ => return Err(format!("there is no command '{name}'")),
+        };
+        if !matches!(name, 'a' | 'i' | 'c' | 'r' | 'R' | 'w' | 'W') {
+            self.end()?;
+        }
+        self.script.commands.push(Command { when: when, others, what: what });
+        Ok(true)
+    }
+
+    fn blanks(mut self) {
+        while self.rest.next_if(|c| c.is_ascii_whitespace() && *c != '\n').is_some() {}
+    }
+
+    /// What may stand behind a command.
+    fn end(mut self) -> Result<(), String> {
+        self.blanks();
+        match self.rest.peek() {
+            None | Some('}' | '#') => Ok(()),
+            Some(';' | '\n') => {
+                self.rest.next();
+                Ok(())
+            },
+            Some(c) => Err(format!("'{c}' stands behind a command")),
+        }
+    }
+
+    fn word(mut self) -> String {
+        let mut word = String::new();
+        while let Some(c) = self.rest.next_if(|c| !c.is_ascii_whitespace() && *c != ';') {
+            word.push(c);
+        }
+        word
+    }
+
+    fn number(mut self) -> Option<u64> {
+        let mut number = None::<u64>;
+        while let Some(digit) = self.rest.peek().and_then(|c| c.to_digit(10)) {
+            self.rest.next();
+            number = Some(number.unwrap_or(0).saturating_mul(10).saturating_add(u64::from(digit)));
+        }
+        number
+    }
+
+    fn when(mut self) -> Result<When, String> {
+        let Some(from) = self.place()? else { return Ok(When::Always) };
+        self.blanks();
+        if self.rest.next_if_eq(&',').is_none() {
+            return match from {
+                Place::Line(0) => Err("there is no line 0".to_owned()),
+                Place::Line(_) | Place::Step { .. } | Place::Last | Place::Match(_) | Place::Start => Ok(When::At(move from)),
+            };
+        }
+        self.blanks();
+        let until = match self.rest.peek() {
+            Some(sign @ ('+' | '~')) if !self.how.posix => {
+                let more = *sign == '+';
+                self.rest.next();
+                let Some(count) = self.number() else { return Err("an address needs a number".to_owned()) };
+                if more { Until::More(count) } else { Until::Multiple(count) }
+            },
+            Some(_) | None => match self.place()? {
+                Some(Place::Line(line)) => Until::Line(line),
+                Some(Place::Last) => Until::Last,
+                Some(Place::Match(which)) => Until::Match(which),
+                // The second address of a range is a line, so a step ends where it begins.
+                Some(Place::Step { first, .. }) => Until::Line(first),
+                Some(Place::Start) | None => return Err("a , has no second address".to_owned()),
+            },
+        };
+        let from = if !matches!(from, Place::Line(0)) {
+            from
+        } else if !self.how.posix && matches!(until, Until::Match(_)) {
+            Place::Start
+        } else {
+            return Err("there is no line 0".to_owned());
+        };
+        self.script.numbers = true;
+        Ok(When::Between(move from, move until))
+    }
+
+    fn place(mut self) -> Result<Option<Place>, String> {
+        let Some(&c) = self.rest.peek() else { return Ok(None) };
+        Ok(Some(match c {
+            '0'..='9' => {
+                self.script.numbers = true;
+                let first = self.number().unwrap_or(0);
+                self.blanks();
+                if self.how.posix || self.rest.next_if_eq(&'~').is_none() {
+                    return Ok(Some(Place::Line(first)));
+                }
+                self.blanks();
+                match self.number() {
+                    None | Some(0) => Place::Line(first),
+                    Some(step) => Place::Step { first, step },
+                }
+            },
+            '$' => {
+                self.rest.next();
+                Place::Last
+            },
+            '/' | '\\' => {
+                self.rest.next();
+                let end = if c == '/' { Some('/') } else { self.rest.next() };
+                let Some(end) = end.filter(|end| *end != '\n' && *end != '\\') else {
+                    return Err("a \\ needs what ends the pattern".to_owned());
+                };
+                let text = self.until(end, true)?.ok_or("an address pattern has no end")?;
+                let mut with = With::default();
+                while !self.how.posix && let Some(flag) = self.rest.next_if(|c| *c == 'I' || *c == 'M') {
+                    if flag == 'I' {
+                        with.fold = true;
+                    } else {
+                        with.many_lines = true;
+                    }
+                }
+                Place::Match(self.pattern(&text, with)?)
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    /// What stands before the next `end`, without the backslash before each `end` in it.
+    fn until(mut self, end: char, pattern: bool) -> Result<Option<String>, String> {
+        let mut out = String::new();
+        // In the brackets of a pattern `end` is a character as any other.
+        let mut set = None::<usize>;
+        while let Some(c) = self.rest.next() {
+            if let Some(from) = set {
+                if c == '\n' {
+                    return Ok(None);
+                }
+                out.push(c);
+                if c == '[' && let Some(&mark) = self.rest.peek() && matches!(mark, ':' | '.' | '=') {
+                    // A named set has its own end.
+                    let mut before = self.rest.next();
+                    out.extend(before);
+                    while let Some(c) = self.rest.next() {
+                        out.push(c);
+                        if c == ']' && before == Some(mark) {
+                            break;
+                        }
+                        before = Some(c);
+                    }
+                } else if c == ']' && !matches!(out.get(from..), Some("]" | "^]")) {
+                    set = None;
+                }
+                continue;
+            }
+            match c {
+                _ if c == end => return Ok(Some(out)),
+                '\n' if pattern => return Ok(None),
+                '[' if pattern => {
+                    out.push(c);
+                    set = Some(out.len());
+                },
+                '\\' => match self.rest.next() {
+                    None => return Ok(None),
+                    Some(next) if next == end => {
+                        // What ends the pattern stands for itself in it, even if it is special elsewhere.
+                        if pattern && special(end) {
+                            out.push('[');
+                            if end == '^' {
+                                out.insert(out.len() - 1, '\\');
+                                out.pop();
+                                out.push('^');
+                            } else {
+                                out.push(end);
+                                out.push(']');
+                            }
+                        } else {
+                            if !pattern && end == '&' {
+                                out.push('\\');
+                            }
+                            out.push(end);
+                        }
+                    },
+                    Some(next) => out.extend(['\\', next]),
+                },
+                _ => out.push(c),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The number of this pattern. An empty one is the one that was used last.
+    fn pattern(mut self, text: &str, with: With) -> Result<Which, String> {
+        if text.is_empty() {
+            return if with == With::default() { Ok(None) } else { Err("an empty pattern takes no flags".to_owned()) };
+        }
+        let one = Pattern::new(text, self.how.dialect, with)?;
+        let lines = if self.how.zero { None } else { Pattern::new(text, self.how.dialect, With { in_lines: true, ..with }).ok() };
+        self.script.patterns.push(Known { one: one, lines: lines });
+        Ok(Some(self.script.patterns.len() - 1))
+    }
+
+    /// The text of `a`, `i` and `c`, with a newline at its end.
+    fn text(mut self) -> Result<Vec<u8>, String> {
+        self.blanks();
+        let mut text = String::new();
+        if self.rest.next_if_eq(&'\\').is_some() {
+            // Behind a backslash that ends the line the text begins with the next one, and else right here.
+            let mut ahead = self.rest.clone();
+            while ahead.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+            if ahead.next_if_eq(&'\n').is_some() {
+                self.rest = ahead;
+            }
+            if self.rest.peek().is_none() {
+                return Err("a, i and c need a text".to_owned());
+            }
+        } else if self.rest.peek().is_none_or(|c| *c == '\n') {
+            return Err("a, i and c need a text".to_owned());
+        }
+        while let Some(c) = self.rest.next() {
+            match c {
+                '\n' => break,
+                '\\' => match self.rest.next() {
+                    Some(next) => match self.escaped(next) {
+                        Some(c) => text.push(c),
+                        None => text.push(next),
+                    },
+                    None => break,
+                },
+                _ => text.push(c),
+            }
+        }
+        text.push('\n');
+        Ok(text.into_bytes())
+    }
+
+    fn file(mut self) -> Result<String, String> {
+        self.blanks();
+        let mut name = String::new();
+        while let Some(c) = self.rest.next_if(|c| *c != '\n') {
+            name.push(c);
+        }
+        if name.is_empty() { Err("the name of a file is missing".to_owned()) } else { Ok(name) }
+    }
+
+    fn output(mut self) -> Result<usize, String> {
+        let name = self.file()?;
+        Ok(match self.script.files.iter().position(|known| *known == name) {
+            Some(at) => at,
+            None => {
+                self.script.files.push(move name);
+                self.script.files.len() - 1
+            },
+        })
+    }
+
+    /// The character that an escape names, outside of patterns.
+    fn escaped(mut self, name: char) -> Option<char> {
+        let (most, base) = match name {
+            'a' => return Some('\x07'),
+            'f' => return Some('\x0C'),
+            'n' => return Some('\n'),
+            'r' => return Some('\r'),
+            't' => return Some('\t'),
+            'v' => return Some('\x0B'),
+            'c' => {
+                let c = self.rest.next_if(char::is_ascii)?;
+                return u8::try_from(c).ok().map(|c| char::from(c.to_ascii_uppercase() ^ 0x40));
+            },
+            'x' => (2, 16),
+            'd' => (3, 10),
+            'o' => (3, 8),
+            _ => return None,
+        };
+        let mut value = None::<u32>;
+        for _ in 0..most {
+            let Some(digit) = self.rest.peek().and_then(|c| c.to_digit(base)) else { break };
+            self.rest.next();
+            value = Some(value.unwrap_or(0) * base + digit);
+        }
+        value.and_then(char::from_u32)
+    }
+
+    fn substitute(mut self) -> Result<Substitute, String> {
+        let missing = "s needs a pattern, a replacement and three marks";
+        let end = self.rest.next().filter(|c| *c != '\n' && *c != '\\').ok_or(missing)?;
+        let text = self.until(end, true)?.ok_or(missing)?;
+        let new = self.until(end, false)?.ok_or(missing)?;
+        let mut done = Substitute { which: None, parts: Vec::new(), groups: false, first: 1, all: false, print: false, write: None };
+        let mut with = With::default();
+        loop {
+            match self.rest.peek() {
+                Some('g') if !done.all => done.all = true,
+                Some('p') if !done.print => done.print = true,
+                Some('i' | 'I') => with.fold = true,
+                Some('m' | 'M') => with.many_lines = true,
+                Some('0'..='9') => {
+                    done.first = self.number().and_then(|first| usize::try_from(first).ok()).unwrap_or(usize::MAX);
+                    if done.first == 0 {
+                        return Err("there is no match 0".to_owned());
+                    }
+                    continue;
+                },
+                Some('w') => {
+                    self.rest.next();
+                    done.write = Some(self.output()?);
+                    break;
+                },
+                Some(_) | None => break,
+            }
+            self.rest.next();
+        }
+        done.which = self.pattern(&text, with)?;
+        self.replacement(&new, mut done)?;
+        let most = done.which.and_then(|which| self.script.patterns.get(which)).map_or(10, |known| known.one.groups());
+        for part in &done.parts {
+            if let Part::Group(group) = part && group > 0 {
+                done.groups = true;
+                if group >= most {
+                    return Err(format!("the pattern has no group {group}"));
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    fn replacement(self, new: &str, mut done: Substitute) -> Result<(), String> {
+        let script = Script { commands: Vec::new(), patterns: Vec::new(), files: Vec::new(), silent: false, numbers: false };
+        let mut inner = Reader { rest: new.chars().peekable(), how: self.how, script, open: Vec::new(), labels: Vec::new(), jumps: Vec::new() };
+        let mut text = String::new();
+        while let Some(c) = inner.rest.next() {
+            let part = match c {
+                '&' => Part::Group(0),
+                '\\' => {
+                    let next = inner.rest.next().ok_or("a replacement ends with a backslash")?;
+                    match next {
+                        '0'..='9' => Part::Group(usize::try_from(next.to_digit(10).unwrap_or(0)).unwrap_or(0)),
+                        'U' | 'L' | 'u' | 'l' | 'E' if !self.how.posix => Part::Case(match next {
+                            'U' => Case::Upper,
+                            'L' => Case::Lower,
+                            'u' => Case::FirstUpper,
+                            'l' => Case::FirstLower,
+                            _ => Case::End,
+                        }),
+                        _ => {
+                            let c = inner.escaped(next).unwrap_or(next);
+                            text.push(c);
+                            continue;
+                        },
+                    }
+                },
+                _ => {
+                    text.push(c);
+                    continue;
+                },
+            };
+            if !text.is_empty() {
+                done.parts.push(Part::Text(std::mem::take(mut text).into_bytes()));
+            }
+            done.parts.push(move part);
+        }
+        if !text.is_empty() {
+            done.parts.push(Part::Text(text.into_bytes()));
+        }
+        Ok(())
+    }
+
+    fn translate(mut self) -> Result<Translate, String> {
+        let missing = "y needs two lists of characters and three marks";
+        let end = self.rest.next().filter(|c| *c != '\n' && *c != '\\').ok_or(missing)?;
+        let from = self.until(end, false)?.ok_or(missing)?;
+        let to = self.until(end, false)?.ok_or(missing)?;
+        let from = listed(&from)?;
+        let to = listed(&to)?;
+        if from.len() != to.len() {
+            return Err("the two lists of y are not equally long".to_owned());
+        }
+        if from.iter().chain(&to).all(char::is_ascii) {
+            let mut table = Box::new([0; 256]);
+            for (byte, place) in (0..=u8::MAX).zip(table.iter_mut()) {
+                *place = byte;
+            }
+            for (from, to) in from.iter().zip(&to).rev() {
+                table[usize::from(u8::try_from(*from).unwrap_or(0))] = u8::try_from(*to).unwrap_or(0);
+            }
+            return Ok(Translate::Bytes(move table));
+        }
+        Ok(Translate::Chars(from.into_iter().zip(move to).collect()))
+    }
+}
+
+/// Whether `c` means more than itself in some pattern.
+fn special(c: char) -> bool {
+    matches!(c, '.' | '*' | '[' | ']' | '^' | '$' | '+' | '?' | '(' | ')' | '{' | '}' | '|')
+}
+
+/// The characters of one list of `y`.
+fn listed(text: &str) -> Result<Vec<char>, String> {
+    let mut all = Vec::new();
+    let mut rest = text.chars();
+    while let Some(c) = rest.next() {
+        all.push(if c != '\\' {
+            c
+        } else {
+            match rest.next() {
+                Some('\\') => '\\',
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some('r') => '\r',
+                Some('f') => '\x0C',
+                Some('v') => '\x0B',
+                Some('a') => '\x07',
+                Some(c) => return Err(format!("y does not know \\{c}")),
+                None => return Err("a list of y ends with a backslash".to_owned()),
+            }
+        });
+    }
+    Ok(all)
+}

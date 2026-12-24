@@ -105,6 +105,8 @@ pub type Levels(
     repository: bool,
     /// Whether there is a repository here or above.
     inside: bool,
+    /// A file that no rule of the caller names is left out.
+    only_named: bool,
 )
 
 const GIT: usize = 0;
@@ -118,7 +120,7 @@ impl Levels {
         let from = start.len() + usize::from(!start.ends_with('/'));
         let mut levels = Levels {
             above: None, from, before: String::new(), sets: [Set::default(), Set::default(), own],
-            repository: false, inside: rules.anywhere,
+            repository: false, inside: rules.anywhere, only_named: rules.only_named,
         };
         let Ok(place) = std::fs::canonicalize(start) else { return levels };
         if rules.ignored {
@@ -132,7 +134,7 @@ impl Levels {
             if repository || sets.iter().any(|set| !set.rules.is_empty()) {
                 let inside = levels.inside || repository;
                 levels = Levels {
-                    above: Some(Arc::new(move levels)), from, before: below + "/", sets, repository, inside,
+                    above: Some(Arc::new(move levels)), from, before: below + "/", sets, repository, inside, only_named: rules.only_named,
                 };
             }
         }
@@ -149,19 +151,23 @@ impl Levels {
             return above.clone();
         }
         let from = path.len() + usize::from(path.last() != Some(&b'/'));
-        Arc::new(Levels { above: Some(above.clone()), from, before: String::new(), sets, repository, inside: above.inside || repository })
+        Arc::new(Levels { above: Some(above.clone()), from, before: String::new(), sets, repository, inside: above.inside || repository, only_named: above.only_named })
     }
 
     /// Whether the rules leave out what is at `path`. Its name begins at `name`.
     pub fn verdict(self, path: &[u8], name: usize, folder: bool) -> Verdict {
-        if self.above.is_none() && self.sets[OWN].rules.is_empty() {
+        if self.above.is_none() && self.sets[OWN].rules.is_empty() && !self.only_named {
             return .In;
         }
         let text = String::from_utf8_lossy(path);
         let name = String::from_utf8_lossy(&path[name..]);
         let say = |kind: usize| self.kind(kind, &text, &name, folder);
         let git = || if self.inside { say(GIT) } else { None };
-        say(OWN).or_else(|| say(PLAIN)).or_else(git).unwrap_or(Verdict::In)
+        let own = say(OWN);
+        if own.is_none() && self.only_named && !folder {
+            return .Out;
+        }
+        own.or_else(|| say(PLAIN)).or_else(git).unwrap_or(Verdict::In)
     }
 
     /// What the files of one kind say, here and then above.

@@ -5,7 +5,7 @@ use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::nfa::PikeVmScratch;
 use super::table::Room;
-use super::{Match, Regex, RegexError, RegexErrorKind, RegexLimits, RegexPlant, Search, next_char_boundary};
+use super::{Match, ParseOptions, Regex, RegexError, RegexErrorKind, RegexLimits, RegexPlant, Search, next_char_boundary};
 
 #[cfg(test)]
 #[track_caller]
@@ -1112,4 +1112,159 @@ fn the_oracle_catches_tables_with_another_priority() {
     control(Config::cases(1000), RegexPlant::None, RegexPlant::InvertGreediness, "", |tape, plant| {
         tables_against_threads(tape, plant, h.alloc())
     });
+}
+
+type Span = Option<(usize, usize)>;
+
+fn span(found: Option<Match>) -> Span {
+    found.map(|found| (found.start, found.end))
+}
+
+/// The first three matches that a scanner finds.
+fn scanned(pattern: &str, options: ParseOptions, text: &str) -> [Span; 3] {
+    let a = heap().alloc();
+    let regex = must_ok(Regex::compile_with_options(pattern, RegexLimits::SHIPPED, options, a), pattern);
+    let mut scanner = must_ok(regex.scanner(false, a), "scanner");
+    let mut spans = [None; 3];
+    // The second time the tables are full already.
+    for _ in 0..2 {
+        scanner.begin(text);
+        let mut from = Some(0);
+        for place in &mut spans {
+            let found = from.and_then(|from| must_ok(scanner.find_from(text, from), "find_from"));
+            *place = span(found);
+            from = found.and_then(|m| if m.end > m.start { Some(m.end) } else { next_char_boundary(text, m.end) });
+        }
+    }
+    spans
+}
+
+#[test]
+fn one_line_leaves_out_the_newline() {
+    let options = ParseOptions { one_line: true, multi_line: true, ..ParseOptions::DEFAULT };
+    let cases: [(&str, &str, [Span; 3]); 7] = [
+        (r"[^a]+", "bc\nd", [Some((0, 2)), Some((3, 4)), None]),
+        (r"b\s+", "b \n b", [Some((0, 2)), None, None]),
+        (r"\W+", "a-\n-b", [Some((1, 2)), Some((3, 4)), None]),
+        (r"(?s).+", "ab\ncd", [Some((0, 2)), Some((3, 5)), None]),
+        (r"[\t-\r]+", "\t\n\r", [Some((0, 1)), Some((2, 3)), None]),
+        (r"^b$", "a\nb\nc", [Some((2, 3)), None, None]),
+        (r"[\v\f]", "\n\x0C", [Some((1, 2)), None, None]),
+    ];
+    for (pattern, text, expected) in cases {
+        assert_eq!(scanned(pattern, options, text), expected, "{pattern}");
+    }
+    for pattern in ["a\nb", r"a\nb", r"[\n]", r"\x0A"] {
+        let error = must_err(Regex::compile_with_options(pattern, RegexLimits::SHIPPED, options, heap().alloc()), pattern);
+        assert_eq!(error.kind, RegexErrorKind::NewlineInLine);
+    }
+}
+
+#[test]
+fn halves_of_a_word_boundary() {
+    let a = heap().alloc();
+    let pattern = r"\b{start-half}(?:fo|foo|-x)\b{end-half}";
+    let regex = must_ok(Regex::compile(pattern, RegexLimits::SHIPPED, a), pattern);
+    let cases = [("a foo b", Some((2, 5))), ("afoo", None), ("foob fo", Some((5, 7))), ("a -x", Some((2, 4))), ("a-x", None)];
+    for (text, expected) in cases {
+        // Once by the threads alone, and once by the tables.
+        assert_eq!(span(must_ok(regex.find(text, usize::MAX, a), text)), expected, "{text}");
+        assert_eq!(scanned(pattern, ParseOptions::DEFAULT, text)[0], expected, "{text}");
+    }
+}
+
+#[test]
+fn sets_of_posix() {
+    let cases = [
+        ("[[:alpha:]_]+", "12ab_c3", (2, 6)),
+        ("[[:^digit:]]+", "12ab", (2, 4)),
+        ("[^[:space:]x]+", " xab c", (2, 4)),
+        ("[[:punct:]]+", "a,.b", (1, 3)),
+        ("[[:nono]+", "a[:n", (1, 4)),
+        ("(?i)[[:upper:]]+", "1aB", (1, 3)),
+    ];
+    for (pattern, text, expected) in cases {
+        assert_eq!(scanned(pattern, ParseOptions::DEFAULT, text)[0], Some(expected), "{pattern}");
+    }
+}
+
+#[test]
+fn a_scanner_gives_groups() {
+    let a = heap().alloc();
+    let regex = must_ok(Regex::compile(r"(\w+)=(\d+)?", RegexLimits::SHIPPED, a), "compile");
+    let mut scanner = must_ok(regex.scanner(true, a), "scanner");
+    for (text, first, second) in [("a=1", (0, 1), Some((2, 3))), ("--bc=", (2, 4), None)] {
+        scanner.begin(text);
+        assert!(must_ok(scanner.find_from(text, 0), text).is_some());
+        assert_eq!([1, 2, 3].map(|group| span(scanner.group(group))), [Some(first), second, None]);
+    }
+}
+
+#[test]
+fn the_longest_match_wins_in_posix() {
+    let a = heap().alloc();
+    let options = ParseOptions { longest: true, ..ParseOptions::DEFAULT };
+    let patterns = [
+        "a|ab", "(a|ab)(c|bcd)?", "b|abab|a", "(a|b)*?", "(ab|a)(ba|b)*", "a*?b|b+", "abaa|b", "ba|(a|aab)+b?", "(a|bb|aba)*", "b(ab)*|abb",
+    ];
+    for pattern in patterns {
+        let regex = must_ok(Regex::compile_with_options(pattern, RegexLimits::SHIPPED, options, a), pattern);
+        let mut scanner = must_ok(regex.scanner(false, a), "scanner");
+        for length in 0..=7usize {
+            for number in 0..1u32 << length {
+                let mut bytes = [b'a'; 7];
+                for (at, byte) in bytes.iter_mut().enumerate() {
+                    *byte += u8::from(number >> at & 1 == 1);
+                }
+                let text = core::str::from_utf8(&bytes[..length]).unwrap();
+                let mut expected = None;
+                'found: for start in 0..=length {
+                    for end in (start..=length).rev() {
+                        if must_ok(regex.is_full_match(&text[start..end], usize::MAX, a), text) {
+                            expected = Some((start, end));
+                            break 'found;
+                        }
+                    }
+                }
+                assert_eq!(span(must_ok(regex.find(text, usize::MAX, a), text)), expected, "{pattern} in {text}, by threads");
+                scanner.begin(text);
+                assert_eq!(span(must_ok(scanner.find_from(text, 0), text)), expected, "{pattern} in {text}, by tables");
+            }
+        }
+    }
+}
+
+#[test]
+fn groups_are_the_same_by_one_thread_and_by_all() {
+    let a = heap().alloc();
+    let patterns = [
+        "(a)(b*)", "(a|b)(b)?a*", "((a)|b)+", "(a*)(b*)(a?)", "(?:(a)|(b))*", "(a*)*b", "^(a+)(b+)$", "(a*?)(b+)", "(\\ba+)|(b)", "(a|ab)(b?)",
+        "((ab)|(a))+(b*)", "()(a)()", "(a(b)?)+",
+    ];
+    for longest in [false, true] {
+        for pattern in patterns {
+            let options = ParseOptions { longest, ..ParseOptions::DEFAULT };
+            let regex = must_ok(Regex::compile_with_options(pattern, RegexLimits::SHIPPED, options, a), pattern);
+            let mut scanner = must_ok(regex.scanner(true, a), "scanner");
+            for length in 0..=6usize {
+                for number in 0..1u32 << length {
+                    let mut bytes = [b'a'; 6];
+                    for (at, byte) in bytes.iter_mut().enumerate() {
+                        *byte += u8::from(number >> at & 1 == 1);
+                    }
+                    let text = core::str::from_utf8(&bytes[..length]).unwrap();
+                    scanner.begin(text);
+                    let found = must_ok(scanner.find_from(text, 0), text);
+                    // This text is so short that the threads do it.
+                    let expected = must_ok(regex.captures(text, usize::MAX, a), text);
+                    assert_eq!(found.is_some(), expected.is_some(), "{pattern} in {text}");
+                    if let Some(expected) = expected {
+                        for group in 0..regex.capture_count() {
+                            assert_eq!(span(scanner.group(group)), span(expected.get(group)), "group {group} of {pattern} in {text}, longest: {longest}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
