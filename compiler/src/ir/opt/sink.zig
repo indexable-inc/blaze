@@ -115,10 +115,12 @@ test "a value that one side of a branch uses is made there, with what it is made
     b.switchToBlock(entry);
     const x = try b.param(0);
     const y = try b.param(1);
-    const c = try b.cmp(.cmp_ult, x, y);
-    const next = try b.add(x, c);
+    const less = try b.cmp(.cmp_ult, x, y);
+    const next = try b.add(x, less);
     const twice = try b.mul(next, next);
     const both = try b.add(x, try b.constU64(3));
+    // The branch asks by the name that says that the word is a bool.
+    const c = try b.know(less, .{ .below = 2 });
     try b.branch(c, yes, no);
     b.switchToBlock(yes);
     try b.ret(try b.add(twice, both));
