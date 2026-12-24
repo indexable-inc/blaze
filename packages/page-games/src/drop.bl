@@ -117,11 +117,6 @@ impl Balls {
             self.wait = 0.0;
             self.high = 0.0;
             self.at = 0.0;
-            if f.demo {
-                for (i, kind) in [4, 5, 3, 6, 2, 0, 1, 3, 2, 1, 0, 2].into_iter().enumerate() {
-                    self.add((i%3) as f64 * 3.2 - 3.2, 5.0 - (i/3) as f64 * 2.4, kind);
-                }
-            }
         }
         if s.over == 0.0 {
             self.wait -= f.dt;
@@ -142,6 +137,7 @@ impl Balls {
             self.high = if high { self.high + f.dt } else { 0.0 };
             if self.high > 1.6 || self.len > 90 { s.over = 0.001; }
         }
+        if f.skip { return Ok(()); }
         out.write_str(r##"<rect x="-5.28" y="-4.8" width="10.56" height="11.7" rx=".7" fill="#00000014"/><path d="M-5.1-4.8V6.1Q-5.1 6.7-4.5 6.7H4.5Q5.1 6.7 5.1 6.1V-4.8" fill="none" stroke="#151515" stroke-width=".16" stroke-linecap="round"/>"##)?;
         if self.high > 0.2 { out.write_str(r##"<path d="M-5-4.6H5" stroke="#151515" stroke-width=".06" stroke-dasharray=".3 .3"/>"##)?; }
         if s.over == 0.0 {
@@ -181,7 +177,7 @@ impl Pile {
             self.phase = -1.6;
             self.fall = 0.0;
             self.streak = 0;
-            s.points = if f.demo { 10 } else { 0 };
+            s.points = 0;
             self.camera = (s.points+1) as f64*0.5;
             for k in 0..=s.points {
                 self.blocks[k as usize%32] = Slab(x:0.0,z:0.0,w:4.0-k as f64*0.06,d:4.0-k as f64*0.06);
@@ -224,6 +220,7 @@ impl Pile {
                 self.phase = -1.6;
             }
         }
+        if f.skip { return Ok(()); }
         write!(out,r#"<g transform="translate(0 {:.3})">"#,self.camera+1.6)?;
         for level in n as i64-26..=n as i64 {
             let k = level.max(0) as usize;

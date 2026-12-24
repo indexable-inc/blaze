@@ -111,7 +111,7 @@ fn key(mut g: Arcade, id: u32, code: u32, down: bool) {
 }
 
 #[derive(Clone, Copy)]
-type Frame(dt: f64, first: bool, demo: bool, w: f64, h: f64, x: f64, y: f64)
+type Frame(dt: f64, first: bool, demo: bool, skip: bool, w: f64, h: f64, x: f64, y: f64)
 
 fn draw(mut g: Arcade, out: &mut impl core::fmt::Write, id: u32, t: f64, aspect: f64, demo: bool) -> core::fmt::Result {
     if id >= 7 || !aspect.is_finite() || !t.is_finite() { return Err(core::fmt::Error); }
@@ -121,44 +121,49 @@ fn draw(mut g: Arcade, out: &mut impl core::fmt::Write, id: u32, t: f64, aspect:
     let high = wide / ratio;
     let side = demo as usize;
     let s = &mut g.games[side][id as usize];
+    // Fast-forward each gallery tile once. No SVG is formatted during these steps.
+    let warm = [900,2100,300,560,800,700,900];
+    let steps = if demo && !s.ready { warm[id as usize] } else { 1 };
     let restart = s.over > 0.8 && s.hit;
-    let first = !s.ready || (demo && s.over > 1.4) || restart;
+    let mut first = !s.ready || (demo && s.over > 1.4) || restart;
     if restart { s.hit = false; s.up = false; s.held = false; s.keys = 0; s.moved = false; }
-    if first {
-        s.seed = s.seed.wrapping_add(317 + id as u64);
-        s.ready = true;
-        s.points = 0;
-        s.record = false;
-        s.over = 0.0;
-        s.t = 0.0;
-        s.last = t - 0.016;
-        if s.brush == 0 { s.brush = 1; }
-    }
-    let dt = (t - s.last).clamp(0.0, 0.034);
+    let dt = if first { 0.016 } else { (t - s.last).clamp(0.0, 0.034) };
     s.last = t;
-    s.t += dt;
-    let done = s.over > 0.0;
-    if done { s.over += dt; }
-    let f = Frame(dt: dt, first: first, demo: demo, w: wide, h: high, x: (s.u - 0.5)*wide, y: (s.v - 0.5)*high);
-    write!(out, r#"<rect width="1000" height="1000" fill="{}"/><g transform="translate(500 500) scale({:.4} {:.4})">"#, back(id), 1000.0/wide, 1000.0/high)?;
-    match id {
-        0 => g.balls[side].run(mut s, f, mut out)?,
-        1 => g.crowds[side].run(mut s, f, mut out)?,
-        2 => g.ropes[side].run(mut s, f, mut out)?,
-        3 => g.piles[side].run(mut s, f, mut out)?,
-        4 => g.boxes[side].run(mut s, f, mut out)?,
-        5 => g.tracks[side].run(mut s, f, mut out)?,
-        _ => g.snakes[side].run(mut s, f, mut out)?,
+    write!(out, r#"<rect width="1000" height="1000" fill="{}"/><g font-family="'Blaze Mono',monospace" transform="translate(500 500) scale({:.4} {:.4})">"#, back(id), 1000.0/wide, 1000.0/high)?;
+    for step in 0..steps {
+        if first {
+            s.seed = s.seed.wrapping_add(317 + id as u64);
+            s.ready = true;
+            s.points = 0;
+            s.record = false;
+            s.over = 0.0;
+            s.t = 0.0;
+            if s.brush == 0 { s.brush = 1; }
+        }
+        let done = s.over > 0.0;
+        if done { s.over += dt; }
+        s.t += dt;
+        let f = Frame(dt: dt, first: first, demo: demo, skip: step+1 < steps,
+            w: wide, h: high, x: (s.u - 0.5)*wide, y: (s.v - 0.5)*high);
+        match id {
+            0 => g.balls[side].run(mut s, f, mut out)?,
+            1 => g.crowds[side].run(mut s, f, mut out)?,
+            2 => g.ropes[side].run(mut s, f, mut out)?,
+            3 => g.piles[side].run(mut s, f, mut out)?,
+            4 => g.boxes[side].run(mut s, f, mut out)?,
+            5 => g.tracks[side].run(mut s, f, mut out)?,
+            _ => g.snakes[side].run(mut s, f, mut out)?,
+        }
+        s.up = false;
+        s.hit = false;
+        s.brush = 0;
+        if !demo && !done && s.over > 0.0 {
+            s.record = s.points > s.best;
+            s.best = s.best.max(s.points);
+        }
+        first = s.over > 0.0;
     }
-    s.up = false;
-    s.hit = false;
-    s.brush = 0;
-    out.write_str("</g>")?;
-    if !demo && !done && s.over > 0.0 {
-        s.record = s.points > s.best;
-        s.best = s.best.max(s.points);
-    }
-    Ok(())
+    out.write_str("</g>")
 }
 
 fn dot(out: &mut impl core::fmt::Write, x: f64, y: f64, r: f64, fill: &str) -> core::fmt::Result {

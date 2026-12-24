@@ -110,6 +110,7 @@ impl Rope {
             self.rope = norm(x,y);
         }
         if s.over == 0.0 { self.advance(mut s,f); }
+        if f.skip { return Ok(()); }
         let left = self.cam-f.w*0.5;
         for (rate,color,base,size) in [(0.75,"#0c3f4d",3.2,9.0),(0.5,"#0a3440",5.2,6.0)] {
             write!(out, r#"<path fill="{color}" d="M{:.2} {}"#,-f.w*0.5,f.h)?;

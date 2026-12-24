@@ -208,21 +208,9 @@ impl Crowd {
             self.hit = 1;
             self.rate = 0.34;
             self.pull = 3.0;
-            if f.demo {
-                // Start the preview in the middle of a wave without simulating thirty seconds.
-                s.t = 28.0;
-                for i in 0..26 {
-                    let a = s.random()*TAU;
-                    let d = 5.0+s.random()*11.0;
-                    let quick = i%5 == 0;
-                    self.foes[0][i] = Foe(x:d*math::cos(a), y:d*math::sin(a),
-                        r:if quick { 0.34 } else { 0.48 }, hp:1, speed:if quick { 5.2 } else { 3.3 }, flash:0.0);
-                    self.gems[0][i] = Gem(x:s.random()*22.0-11.0, y:s.random()*16.0-8.0, value:1);
-                }
-                self.gem = 26;
-            }
         }
         if s.over == 0.0 { self.update(mut s,f); }
+        if f.skip { return Ok(()); }
         let id = if f.demo { "preview-grid" } else { "grid" };
         write!(out,r##"<defs><pattern id="{id}" x="{:.2}" y="{:.2}" width="3" height="3" patternUnits="userSpaceOnUse"><path d="M1.32 1.5h.36M1.5 1.32v.36" stroke="#d9d3c6" stroke-width=".06"/></pattern></defs><rect x="-80" y="-90" width="160" height="180" fill="url(#{id})"/>"##,-self.x,-self.y)?;
         for i in 0..256 {

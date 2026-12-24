@@ -126,6 +126,7 @@ impl Track {
         }
         self.cam_x += (self.car.x+self.vx*0.32-self.cam_x)*(1.0-math::exp(-dt*4.0));
         self.cam_y += (self.car.y+self.vy*0.32-self.cam_y)*(1.0-math::exp(-dt*4.0));
+        if f.skip { return Ok(()); }
         let id = if f.demo { "preview-road" } else { "road" };
         write!(out,r#"<g transform="translate({:.3} {:.3})"><defs><path id="{id}" d="M"#,-self.cam_x,-self.cam_y)?;
         for j in 0..224 {

@@ -166,18 +166,6 @@ impl Pit {
                 let n = if i == 0 { 18 } else { 12+(s.random()*38.0) as usize };
                 self.hatch(mut s,i,n);
             }
-            if f.demo {
-                // Start near other snakes in the gallery.
-                for i in 0..4 {
-                    let w = &mut self.worms[i];
-                    for j in 0..w.count {
-                        let x = j as f64*0.48;
-                        let y = (i as f64-1.5)*5.0+math::sin(x*0.5);
-                        w.put(j,Point(x:if i%2 == 0 { 3.0-x } else { x-4.0 }, y:y, value:1.0));
-                    }
-                    w.angle = if i%2 == 0 { 0.0 } else { TAU*0.5 };
-                }
-            }
             self.cx = self.worms[0].at(0).x;
             self.cy = self.worms[0].at(0).y;
             self.zoom = 1.0;
@@ -191,6 +179,7 @@ impl Pit {
             self.zoom += (1.0/(1.0+me.len.min(300.0)*0.0022)-self.zoom)*f.dt;
             s.points = me.len as u32;
         }
+        if f.skip { return Ok(()); }
         let id = if f.demo { "preview-dots" } else { "dots" };
         write!(out,r##"<g transform="scale({:.3}) translate({:.2} {:.2})"><defs><pattern id="{id}" width="2" height="2" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#1d1d1f"/><rect width=".1" height=".1" fill="#2a2a2d"/></pattern></defs><circle r="46" fill="url(#{id})" stroke="{ORANGE}" stroke-width=".3"/>"##,self.zoom,-self.cx,-self.cy)?;
         for j in 0..240 {
