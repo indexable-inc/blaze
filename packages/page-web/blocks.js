@@ -5,9 +5,19 @@ const dark = matchMedia('(prefers-color-scheme: dark)');
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 
 export function blockGraphics(canvas,w,text,patch,refresh) {
-  const id = +canvas.dataset.surface;
   const gl = canvas.getContext('webgl2',{alpha:true,premultipliedAlpha:true,antialias:true,powerPreference:'high-performance'});
   if (!gl) throw Error('The block diagrams need WebGL 2.');
+  const bind = () => renderer(canvas,gl,w,text,patch);
+  let paint = bind();
+  canvas.addEventListener('webglcontextlost',event => { event.preventDefault(); paint = null; });
+  canvas.addEventListener('webglcontextrestored',() => { paint = bind(); refresh(); });
+  dark.addEventListener('change',refresh);
+  addEventListener('scroll',refresh,{passive:true});
+  return (t,entered) => paint?.(t,entered);
+}
+
+function renderer(canvas,gl,w,text,patch) {
+  const id = +canvas.dataset.surface;
   const source = i => text(w.view(i,0,0,0));
   function program(vertex,fragment) {
     const p = gl.createProgram();
@@ -67,8 +77,6 @@ export function blockGraphics(canvas,w,text,patch,refresh) {
   gl.drawBuffers([gl.NONE]);
   if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error('Could not allocate block shadows.');
   gl.enable(gl.CULL_FACE);
-  dark.addEventListener('change',refresh);
-  addEventListener('scroll',refresh,{passive:true});
   return (t,entered) => {
     const box = canvas.getBoundingClientRect();
     const ptr = w.block_stage(id,canvas.clientWidth,canvas.clientHeight,devicePixelRatio,

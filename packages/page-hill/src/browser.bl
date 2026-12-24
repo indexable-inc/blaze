@@ -81,8 +81,15 @@ pub extern "C" fn shader(id: u32) -> usize { shaders::part(id).as_ptr() as usize
 #[unsafe(no_mangle)]
 pub extern "C" fn bytes(id: u32) -> usize { shaders::part(id).len() }
 
+/// A new WebGL context needs fresh grain textures. The CPU buffer, controls
+/// and camera live in this instance and outlast the graphics resources.
 #[unsafe(no_mangle)]
-pub extern "C" fn width() -> usize { WIDTH }
+pub extern "C" fn begin_textures() -> usize {
+    hill(|s| {
+        s.gpu_ready = false;
+        WIDTH
+    })
+}
 
 // The projection at zero height determines where a finger lands.
 #[unsafe(no_mangle)]

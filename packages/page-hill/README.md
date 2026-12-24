@@ -29,6 +29,10 @@ count, texture rows and the GPU initialization flag. Read this geometry before
 sending timings to `budget`. A nonzero `simulate()` result points to the CPU
 grains to upload. Zero selects the WebGL update pass.
 
+Call `begin_textures()` once per new or restored WebGL context. It returns
+the square texture width and asks the first GPU step to seed the new textures.
+The camera, CPU grains and controls remain in the same WebAssembly instance.
+
 With reduced motion enabled the camera stays put until dragged. Hold the
 pointer over the slope to check that sand still pours, drag outside the
 surface to turn it and check that switching to CPU updates the grain count.

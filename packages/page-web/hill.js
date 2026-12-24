@@ -26,10 +26,25 @@ export async function mountHill(root, url) {
   }
 
   const gl = canvas.getContext('webgl2', {alpha: true, premultipliedAlpha: true, antialias: true, powerPreference: 'high-performance'});
-  if (!gl || !gl.getExtension('EXT_color_buffer_float')) {
+  function bind() {
+    if (gl && gl.getExtension('EXT_color_buffer_float')) return renderer(canvas, gl, w, text);
     label(says, 2);
-    return (dt, time) => { frame(dt, time); label(slope, 0); };
+    return null;
   }
+  let paint = bind();
+  canvas.addEventListener('webglcontextlost', event => { event.preventDefault(); paint = null; });
+  canvas.addEventListener('webglcontextrestored', () => { paint = bind(); });
+  if (paint) pointers(canvas, w);
+  return (dt, time) => {
+    const p = frame(dt, time);
+    label(slope, 0);
+    if (!paint) return;
+    label(says, 1);
+    paint(p);
+  };
+}
+
+function renderer(canvas, gl, w, text) {
   const part = i => text(w.shader(i), w.bytes(i)), common = part(0);
   function program(id) {
     const p = gl.createProgram();
@@ -52,7 +67,7 @@ export async function mountHill(root, url) {
     };
   }
   const advance = program(1), shadow = program(3), surface = program(5), sides = program(7), points = program(9);
-  const width = w.width();
+  const width = w.begin_textures();
   function target() {
     const texture = gl.createTexture(), buffer = gl.createFramebuffer();
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -65,29 +80,7 @@ export async function mountHill(root, url) {
     return {texture, buffer};
   }
   let current = target(), next = target();
-  function touch(event, e) {
-    const r = canvas.getBoundingClientRect();
-    return w.touch(event, e.clientX, e.clientY, r.left, r.top, r.width, r.height);
-  }
-  canvas.addEventListener('touchstart', e => {
-    if (e.touches.length === 1 && touch(0, e.touches[0])) e.preventDefault();
-  }, {passive: false});
-  canvas.addEventListener('pointerdown', e => {
-    if (!e.isPrimary || e.button) return;
-    canvas.setPointerCapture(e.pointerId);
-    touch(1, e);
-  });
-  canvas.addEventListener('pointermove', e => {
-    if (e.isPrimary) canvas.style.cursor = touch(2, e) ? 'crosshair' : 'grab';
-  });
-  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-    canvas.addEventListener(event, e => { if (e.isPrimary) touch(3, e); });
-  }
-
-  return (dt, time) => {
-    const p = frame(dt, time);
-    label(slope, 0);
-    label(says, 1);
+  return p => {
     const uniforms = new Float32Array(w.memory.buffer, p, 25);
     const [x,y,step,plane,top,walls,count,rows,initial] = uniforms.subarray(16);
     if (canvas.width !== x) canvas.width = x;
@@ -127,4 +120,25 @@ export async function mountHill(root, url) {
     gl.drawArrays(gl.POINTS, 0, count);
     gl.depthMask(true);
   };
+}
+
+function pointers(canvas, w) {
+  function touch(event, e) {
+    const r = canvas.getBoundingClientRect();
+    return w.touch(event, e.clientX, e.clientY, r.left, r.top, r.width, r.height);
+  }
+  canvas.addEventListener('touchstart', e => {
+    if (e.touches.length === 1 && touch(0, e.touches[0])) e.preventDefault();
+  }, {passive: false});
+  canvas.addEventListener('pointerdown', e => {
+    if (!e.isPrimary || e.button) return;
+    canvas.setPointerCapture(e.pointerId);
+    touch(1, e);
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (e.isPrimary) canvas.style.cursor = touch(2, e) ? 'crosshair' : 'grab';
+  });
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    canvas.addEventListener(event, e => { if (e.isPrimary) touch(3, e); });
+  }
 }
