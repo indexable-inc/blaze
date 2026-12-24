@@ -218,6 +218,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "unaligned_volatile_load", .unaligned_volatile_load },
     .{ "unaligned_volatile_store", .unaligned_volatile_store },
     .{ "copy", Rule{ .transfer = .{ .kind = .move, .source_first = true } } },
+    .{ "copy_into_room", Rule{ .transfer = .{ .kind = .copy, .source_first = true, .room = true } } },
     .{ "write_bytes", Rule{ .transfer = .{ .kind = .fill } } },
     .{ "volatile_set_memory", Rule{ .transfer = .{ .kind = .fill, .@"volatile" = true } } },
     .{ "volatile_copy_memory", Rule{ .transfer = .{ .kind = .move, .@"volatile" = true } } },

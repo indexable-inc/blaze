@@ -592,7 +592,7 @@ pub const Op = enum(u8) {
     /// that the program may not read, or that nothing wrote, has no value that anything may depend on, and it may
     /// differ each time: what makes this must mask such bytes before it looks. It tells nothing of what memory holds
     /// or of what may be read, so no pass takes it for a load. Only for plain memory that the loop reads anyway.
-    /// Only `opt/byte_search.zig` makes these.
+    /// Only `opt/byte_search.zig` and `opt/short_copies.zig` make these.
     peek128 = 91,
     /// An instruction of the processor on its registers. `aux` is the `Encoded`. The operands and the result are all
     /// vectors or all words. It depends on them alone, but a processor may lack it. So nothing may run it where the

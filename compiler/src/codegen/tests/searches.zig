@@ -175,7 +175,7 @@ const Code = struct {
 const runs_here = builtin.cpu.arch == .aarch64 and builtin.os.tag != .windows and @import("../executable_memory.zig").live;
 
 /// One page of memory between two that are not there.
-const Island = struct {
+pub const Island = struct {
     all: []align(std.heap.page_size_min) u8,
     page: []u8,
 

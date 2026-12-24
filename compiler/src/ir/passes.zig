@@ -59,6 +59,8 @@ pub const Pass = enum {
     local_slots,
     heap_layout,
     gather,
+    /// A copy of a few bytes to where there is room for 32 writes all 32.
+    short_copies,
     /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
     proofs,
     // A function that is about to be emitted.
