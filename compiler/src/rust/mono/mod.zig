@@ -40,6 +40,7 @@ const instancing = @import("instance.zig");
 const intrinsics = @import("intrinsics.zig");
 const assembly = @import("assembly.zig");
 const sections = @import("sections.zig");
+const nonshared = @import("nonshared.zig");
 const Sections = sections.Sections;
 const calls = code.calls;
 const unrolling = @import("expand.zig");
@@ -239,6 +240,7 @@ pub const Job = struct {
         external: ?u32 = null,
         external_signature: ?tys.FnShape = null,
         machine: ?*const ssa.Machine = null,
+        nonshared: ?*const nonshared.Entry = null,
         foreign: ?ssa.convention.Target = null,
 
         const source: Made = .{};
@@ -1621,6 +1623,7 @@ pub const Queue = struct {
         const mine = self.workOf(i);
         if (mine.linked) |l| return record.link(a, l.code.?, l.sites);
         if (made.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
+        if (made.nonshared) |entry| return nonshared.lower(a, &self.out.module, entry);
         if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location());
         var opts = self.options(i);
         if (self.out.cell) |cell| if (mine.body) |body| {
@@ -1667,7 +1670,7 @@ pub const Queue = struct {
         try self.works.list.append(self.a, fresh);
         const job = self.jobs.items[i];
         const how = self.howOf(job);
-        if (how.external == null and how.machine == null and how.bounds == null and how.shim == null and how.forward == null) {
+        if (how.external == null and how.machine == null and how.nonshared == null and how.bounds == null and how.shim == null and how.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             const source = self.q.fact(f.def, .shell);
@@ -2210,6 +2213,9 @@ pub const Queue = struct {
         }
         try @import("effects/mod.zig").check(self);
         try @import("effects/callbacks.zig").check(self);
+        // What the imports do is known by their names, so nobody has to ask these.
+        try nonshared.define(self);
+        while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         timer.lap("mono effects");
         try self.pool.finish(&self.ids);
         if (self.out.kept) |k| {
