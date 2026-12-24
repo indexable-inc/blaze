@@ -19,9 +19,8 @@ pub enum Single {
     /// The sixteen state words in sixteen general registers, each half-round's four G
     /// functions side by side on the core's integer units (`crate::compress`). The default.
     Scalar,
-    /// On AArch64 this requests the scalar kernel, as vector wrappers can remain calls.
-    /// Elsewhere, the state as four rows of four `u32` lanes (`core::simd::u32x4`): a round is the column
-    /// step on whole rows, the diagonal turned into columns by rotating rows 1 to 3 by one, two
+    /// On AArch64 this is the scalar form too. Elsewhere, the state as four rows of four
+    /// `u32` lanes (`core::simd::u32x4`): a round is the column step on whole rows, the diagonal turned into columns by rotating rows 1 to 3 by one, two
     /// and three lanes, the diagonal step, and the turn undone (`crate::rows`). What the
     /// official crate runs on SSE4.1 and AVX-512; on NEON it has no such form.
     Rows,
@@ -34,9 +33,9 @@ pub enum Single {
 pub enum Degree {
     /// One at a time, by [`Single`]: no lanes.
     One,
-    /// Two lanes, half an SSE register per word on x86-64.
+    /// Two lanes, half a NEON or SSE register per word.
     Two,
-    /// Four lanes, scalar on AArch64 or one SSE register per word.
+    /// Four lanes, one NEON or SSE register per word.
     Four,
     /// Eight lanes, one AVX2 register per word.
     Eight,
@@ -65,7 +64,7 @@ impl Degree {
 /// root of four chunks). Wider batches always run in lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pair {
-    /// Two independent lanes, scalar on AArch64. The default on x86-64
+    /// Two independent lanes. The default on x86-64
     /// ([`Isa::default_pair`]).
     Lanes,
     /// Two scalar compressions in general registers, step for step (`crate::pair`): eight
@@ -88,7 +87,7 @@ pub struct Isa {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum IsaKind {
-    /// The target's baseline, using scalar compression on AArch64 and SSE2 on x86-64.
+    /// The target's baseline: NEON on AArch64 and SSE2 on x86-64.
     Baseline,
     /// x86-64's AVX2: the lanes compiled inside `#[target_feature(enable = "avx2")]` functions.
     #[cfg(target_arch = "x86_64")]
@@ -156,7 +155,7 @@ impl Isa {
         match self.kind {
             IsaKind::Baseline => {
                 if cfg!(target_arch = "aarch64") {
-                    "scalar"
+                    "neon"
                 } else if cfg!(target_arch = "x86_64") {
                     "sse2"
                 } else {
@@ -170,8 +169,7 @@ impl Isa {
         }
     }
 
-    /// Batch four scalar lanes on AArch64. The vector paths use eight lanes on
-    /// AVX2 and SSE2 and sixteen on AVX-512F.
+    /// Four lanes on NEON, eight on AVX2 and SSE2 and sixteen on AVX-512F.
     pub const fn default_degree(self) -> Degree {
         match self.kind {
             IsaKind::Baseline => {

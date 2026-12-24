@@ -11,8 +11,8 @@
 //! never wait for each other and nothing is sorted or grouped by length first. An input longer
 //! than a chunk is hashed one shot where it comes (the hasher's tree path), unchanged here.
 //!
-//! [`crate::lanes::compress_each`] uses scalar compression on AArch64. On x86-64
-//! the engine selects AVX-512F, AVX2 or baseline SSE2.
+//! The lanes are vectors ([`crate::lanes::compress_each`]): NEON on AArch64, and on x86-64
+//! AVX-512F, AVX2 or baseline SSE2, as the engine selects.
 //!
 //! No allocation: a batch's scratch is fixed-size arrays on the stack; no recursion.
 
