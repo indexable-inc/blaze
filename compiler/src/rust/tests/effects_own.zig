@@ -42,7 +42,9 @@ fn expect(case: Case) !void {
         },
         .fault => |text| {
             try std.testing.expectError(error.EffectViolation, result);
-            try std.testing.expectEqualStrings(text, out.fault.?);
+            // The place of a limit is said behind it. It moves with the lines above.
+            const said = out.fault.?;
+            try std.testing.expectEqualStrings(text, said[0 .. std.mem.find(u8, said, " (limit at ") orelse said.len]);
         },
     }
 }
@@ -124,7 +126,7 @@ test "rust.ext_effects a panic that constants rule out is none" {
         .{ "fn f()->i32 / {} { let mut x=1u32; let p=&mut x; *p=9; if x > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
         .{ "fn f(n:u32)->i32 / {} { if n > 3 { booms() } else { 3 } } " ++ entry ++ "{ f(2) }", .{ .fault = "Forbidden effect panic in f -> booms -> boom" } },
         .{ zero ++ "fn f(n:u32)->u32 / {} { n / 8 } " ++ entry ++ "{ f(9) as i32 }", .{ .row = 0 } },
-        .{ zero ++ "fn f(n:u32,d:u32)->u32 / {} { n / d } " ++ entry ++ "{ f(9,3) as i32 }", .{ .fault = "Forbidden effect panic in f" } },
+        .{ zero ++ "fn f(n:u32,d:u32)->u32 { n / d } " ++ entry ++ "/ {} { f(9,3) as i32 }", .{ .fault = "Forbidden effect panic in main -> f" } },
     });
 }
 

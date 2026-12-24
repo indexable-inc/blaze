@@ -15,11 +15,12 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Test the optimizer alone, or it and the code generators | `zig build test-ir`, `zig build test-codegen` |
 | Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
-| Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp` |
+| Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp`, or with `-Dblaze=PATH` to a built program |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
 | Try it on a project | `zig build run -- check <dir>` |
 | Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
 | Score the front end over real crates | `zig build ladder -- <dir> --rung=<rung>` |
+| Time a [one-function edit](#one-edit-through-changed-output) | `BLAZE_JOBS=1 zig build ladder -- --edit-output BLAZE NEW_DIR` |
 | Files no program or suite imports | `dev reach` |
 | Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
@@ -77,6 +78,30 @@ with tests needs its line in a list: `zig run lists.zig -- src --write` puts it 
 Each of the three imports the one before, so `zig build test` still runs every test. A file whose tests only measure goes
 into `src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
 
+## One edit through changed output
+
+From `compiler/`, build a trusted compiler and run the fixed fixture in a new directory.
+
+```sh
+git rev-parse HEAD
+zig build user ladder-dev
+work=$(mktemp -d)
+BLAZE_JOBS=1 zig-out/bin/blaze-ladder-dev --edit-output "$PWD/zig-out/bin/blaze-user" "$work/project"
+```
+
+The [benchmark](src/ladder/commands.zig) writes a two-function Rust program that prints
+`answer()`. After checking the initial result of 1000, it runs 11 pairs. Each pair runs
+the same source, then changes only the number in `answer` and requires the next number
+on stdout. A failed process or stale output invalidates the run. No corpus code runs.
+
+Each sample includes starting `blaze run`, compilation or lookup, running the program
+and collecting output through process exit. Edit samples also include rewriting the
+file. The directory starts empty. The normal compiler store and OS file cache persist.
+The first invocation is reported separately. These are single-user wall times. They
+do not measure cache hit rates or predict savings across agents.
+
+[The benchmark guide](/packages/site-web/guides/benchmarks.md) has a dated measurement and the commands that repeat it.
+
 ## How source becomes a program
 
 `src/rust/` is the front end. [Its README](src/rust/README.md) has the rules and the stages.
@@ -127,7 +152,7 @@ A write grant is the right to change all that lies below its directory: what a f
 only the bytes and names, so Blaze itself makes the other changes (`rust/host/linux_answers.zig`): it opens the file,
 judges the path that the kernel gives for what it opened, and changes that file. A file elsewhere keeps its mode, whether the
 program names it by a path, a link or an open file. No program can give a file to another user, or make one setuid or
-setgid, with one exception on Linux: `openat2` can create a setuid file where the program may write. A script made
+setgid. On Linux `openat2` is therefore answered as by an old kernel: its mode lies where the filter cannot see it. A script made
 executable still does not start: that is a separate right, which only the package's own programs have, in tests.
 
 `ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as

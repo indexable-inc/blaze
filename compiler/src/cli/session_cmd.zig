@@ -32,8 +32,7 @@ pub fn run(a: A, io: Io, args: []const S) !u8 {
         .behaviors = flags.behaviors,
     } };
     defer server.pipe.deinit();
-    server.pipe.publish = Server.sendEvent;
-    server.pipe.context = &server;
+    server.pipe.publisher = .{ .context = &server, .send = Server.sendEvent };
     if (flags.session) |name| {
         if (name.len == 0 or name.len > 64) return error.InvalidSessionName;
         const root = try @import("../project/commands.zig").userHome();
@@ -96,7 +95,7 @@ const Server = struct {
     control: c_int = -1,
     failure: ?anyerror = null,
 
-    fn sendEvent(raw: *anyopaque, event: events.Event) !void {
+    fn sendEvent(raw: *anyopaque, _: *const @import("cell_events.zig").Batch, event: events.Event) !void {
         const s: *Server = @ptrCast(@alignCast(raw));
         try s.send(event);
     }

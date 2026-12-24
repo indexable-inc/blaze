@@ -85,6 +85,17 @@ test "rust.names a captured path needs no `::` before its arguments, also after 
     try expectSource("struct V<T,U>{t:T,u:U} impl V<u8,u16>{fn new(n:i32)->i32{n}} macro_rules! comma{(,)=>{u16}} macro_rules! call{($p:path)=>{$p(37)}} macro_rules! hand{($($t:tt)*)=>{$($t)*(0)}} macro_rules! on{($p:path)=>{hand!($p)}} fn f()->i32{on!(V<u8,u16>::new); call!(V<u8,comma![,]>::new)}", 37);
 }
 
+test "rust.names an argument of a macro is read in the edition of the crate that wrote it" {
+    const dep = "#[macro_export] macro_rules! join { ($l:expr, $r:expr $(,)?) => { $l | $r } } #[macro_export] macro_rules! either { ($a:ty | $b:ty) => { 1 } }";
+    const caller = items ++ "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Rate(i32); fn paid(n: i32) -> i32 using rate: &Rate { n | rate.0 } #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { let four = Rate(4); ";
+    for ([_]@import("../ids.zig").Edition{ .rust2018, .rust2021, .rust2024, .blaze }) |writer| {
+        try expectAcross(dep, caller ++ "dep::join!(with rate = &four { paid(32) }, 1) }", .{ writer, .blaze }, 37);
+        try expectAcross(dep, caller ++ "dep::join!({ with rate = &four { paid(1) } }, with rate = &four { paid(32) }) }", .{ writer, .blaze }, 37);
+    }
+    // After a type the `|` belongs to the older macro.
+    try expectAcross(dep, caller ++ "four.0 | 32 | dep::either!(i32 | u32) }", .{ .rust2024, .blaze }, 37);
+}
+
 test "rust.code a place without a value stands for one of any type" {
     try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum Way{Known(i32),Gone(!)} struct Big(i64,i64,i64); fn big(x:&!)->Big{*x} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>if big(x).1==0{*x}else{let y: ! = *x;y}}} fn f()->i32{open(&Way::Known(37))}", 37);
     // A variant without values has no tag when it comes before the ones that have, and code can still name it.

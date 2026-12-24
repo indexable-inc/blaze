@@ -151,7 +151,7 @@ fn new_arena_ptr() -> *mut ArenaState {
             // SAFETY: release_arena linked this permanent, initialized state
             // only after the former instance gave up all access. Unlink it
             // before returning ownership, preserving its reusable blocks.
-            unsafe {
+            unsafe(ptr) {
                 SPARES.store((*spare).next_spare, Ordering::Relaxed);
                 (*spare).next_spare = ptr::null_mut();
             }
@@ -172,7 +172,7 @@ fn new_arena_ptr() -> *mut ArenaState {
         // SAFETY: memory.grow reserved this fresh, nonzero, aligned range.
         // The entire state fits before first_free and is never handed out
         // as payload. Growth preserves all existing linear addresses.
-        unsafe {
+        unsafe(contract) {
             st_ptr.write(ArenaState {
                 free_lists: [ptr::null_mut(); NUM_CLASSES],
                 bump_ptr: first_free,
@@ -193,13 +193,13 @@ fn new_arena_ptr() -> *mut ArenaState {
 /// been retired. No copy of its WasmAlloc may subsequently be used.
 // SAFETY: returning the same state twice would form a cycle and let two
 // instances obtain the same blocks. Only the final owner may publish it.
-unsafe fn release_arena(arena: *mut ArenaState) {
+unsafe(ptr) fn release_arena(arena: *mut ArenaState) {
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         use core::sync::atomic::Ordering;
         // SAFETY: the caller gives up exclusive ownership of this initialized
         // state. No reentrant call can interleave the link and publication.
-        unsafe { (*arena).next_spare = SPARES.load(Ordering::Relaxed) };
+        unsafe(ptr) { (*arena).next_spare = SPARES.load(Ordering::Relaxed) };
         SPARES.store(arena, Ordering::Relaxed);
     }
     #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
@@ -244,19 +244,19 @@ unsafe impl Allocator for WasmAlloc {
         // SAFETY: only the current instance can reach this initialized state.
         // No other operation runs during this borrow. memory.grow is an
         // intrinsic and cannot call back into Rust or move linear addresses.
-        let st = unsafe { &mut *self.0 };
+        let st = unsafe(ptr) { &mut *self.0 };
         let head = st.free_lists.get_mut(class).ok_or(AllocError)?;
         let raw_block: *mut u8 = if !head.is_null() {
             let node = *head;
             // SAFETY: deallocate initialized this aligned node in a free
             // block of the same class, disjoint from st and all live payloads.
-            *head = unsafe { (*node).next };
+            *head = unsafe(ptr) { (*node).next };
             node.cast()
         } else {
             if st.bump_end.checked_sub(st.bump_ptr).ok_or(AllocError)? < bytes {
                 // The new range begins on a page boundary. Both the initial
                 // bump pointer and every block size are HEADER_BYTES aligned.
-                let pages = bytes / WASM_PAGE_BYTES + usize::from(bytes % WASM_PAGE_BYTES != 0);
+                let pages = bytes.div_ceil(WASM_PAGE_BYTES);
                 let (base, end) = grow_pages(pages.max(4), bytes).ok_or(AllocError)?;
                 st.bump_ptr = base;
                 st.bump_end = end;
@@ -274,10 +274,10 @@ unsafe impl Allocator for WasmAlloc {
         // for recovery of the disjoint header without widening that borrow.
         let base = raw_block.expose_provenance();
         let user = payload_address(base, bytes, align, size).ok_or(AllocError)?;
-        let header = raw_block.with_addr(user - HEADER_BYTES).cast::<BlockHeader>();
+        let header = raw_block.with_addr(user.checked_sub(HEADER_BYTES).ok_or(AllocError)?).cast::<BlockHeader>();
         // SAFETY: payload_address puts the complete aligned header inside
         // the exclusively owned block and strictly before the user bytes.
-        unsafe { header.write(BlockHeader { base: raw_block, owner: self.0, class, size }) };
+        unsafe(contract) { header.write(BlockHeader { base: raw_block, owner: self.0, class, size }) };
         let nn = NonNull::new(raw_block.with_addr(user)).ok_or(AllocError)?;
         Ok(NonNull::slice_from_raw_parts(nn, size))
     }
@@ -285,19 +285,20 @@ unsafe impl Allocator for WasmAlloc {
     // SAFETY: as required by Allocator, ptr must be a live grant from this
     // arena with a fitting layout. Returning exactly layout.size() makes
     // the fitting size unique. Header checks cannot establish liveness.
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    unsafe(contract) fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if layout.size() == 0 || self.0.is_null() {
             return;
         }
         let user = ptr.as_ptr().addr();
         let Some((class, bytes, align)) = block_layout(layout) else { return };
-        if user <= HEADER_BYTES || user % align != 0 {
+        let Some(header_addr) = user.checked_sub(HEADER_BYTES) else { return };
+        if header_addr == 0 || user.checked_rem(align) != Some(0) {
             return;
         }
-        let header: *mut BlockHeader = ptr::with_exposed_provenance_mut(user - HEADER_BYTES);
+        let header: *mut BlockHeader = ptr::with_exposed_provenance_mut(header_addr);
         // SAFETY: the live grant has an initialized, aligned header outside
         // its payload. allocate exposed the full block before returning it.
-        let info = unsafe { header.read() };
+        let info = unsafe(contract) { header.read() };
         if info.owner != self.0
             || info.class != class
             || info.size != layout.size()
@@ -307,13 +308,13 @@ unsafe impl Allocator for WasmAlloc {
         }
         // SAFETY: the same single-threaded, callback-free access as allocate.
         // The permanent state does not overlap any allocated block.
-        let st = unsafe { &mut *self.0 };
+        let st = unsafe(ptr) { &mut *self.0 };
         let Some(head) = st.free_lists.get_mut(class) else { return };
         let node = info.base.cast::<FreeNode>();
         // SAFETY: the caller relinquished the entire block. Invalidate its
         // owner before reusing the first word for the aligned free link.
         // The original base pointer retains provenance for that word.
-        unsafe {
+        unsafe(ptr | contract) {
             (*header).owner = ptr::null_mut();
             node.write(FreeNode { next: *head });
         }
@@ -344,7 +345,7 @@ impl Drop for HostBuffer {
         // SAFETY: this unique record owns one nonzero allocation from alloc.
         // Removal or teardown ends host access and no input slice can outlive
         // the borrow of the buffer list. The original pointer and layout match.
-        unsafe { self.alloc.deallocate(self.data, self.layout) };
+        unsafe(contract) { self.alloc.deallocate(self.data, self.layout) };
     }
 }
 
@@ -386,22 +387,22 @@ impl Handle {
 /// overlap that borrow. Only free may unlink and reclaim the selected node.
 // SAFETY: all links originate from live boxes published by site_wasm_new.
 // Look up opaque tokens without interpreting a host integer as a pointer.
-unsafe fn handle_from_u32<'a>(token: u32) -> Option<(&'a AtomicPtr<Handle>, &'a mut Handle)> {
+unsafe(contract) fn handle_from_u32<'a>(token: u32) -> Option<(&'a AtomicPtr<Handle>, &'a mut Handle)> {
     let align = core::mem::align_of::<Handle>();
     let Ok(addr) = usize::try_from(token) else { return None };
-    if token == 0 || addr % align != 0 {
+    if token == 0 || addr.checked_rem(align) != Some(0) {
         return None;
     }
     let mut link = &LIVE;
     loop {
         let raw = link.load(Ordering::Relaxed);
-        if raw.is_null() || raw.addr() % align != 0 {
+        if raw.is_null() || raw.addr().checked_rem(align) != Some(0) {
             return None;
         }
         // SAFETY: this nonnull link owns a distinct live Handle. Each step
         // follows a fresh node in an acyclic list, so earlier link borrows
         // are disjoint from this exclusive borrow. Free unlinks before drop.
-        let h = unsafe { &mut *raw };
+        let h = unsafe(ptr) { &mut *raw };
         if h.magic != HANDLE_MAGIC {
             return None;
         }
@@ -430,7 +431,7 @@ fn slice_from_host(inputs: &[HostBuffer], ptr_u32: u32, len_u32: u32) -> Option<
             // entire nonempty span. Its original pointer supplies provenance.
             // The list borrow prevents removal, the ABI excludes concurrent
             // host writes, and no client, handle or output shares this block.
-            return Some(unsafe { core::slice::from_raw_parts(base.add(addr - start), len) });
+            return Some(unsafe(contract) { core::slice::from_raw_parts(base.add(addr.checked_sub(start)?), len) });
         }
     }
     None
@@ -441,7 +442,7 @@ fn build_handle(wasm_alloc: WasmAlloc, token: u32) -> Option<OwnBox<Handle, Wasm
     // SAFETY: moving the box never moves its pointee. The private Handle
     // confines all copies of this extended borrow. Local error paths drop
     // consumers first, and dispose frees every consumer before the box.
-    let alloc: Alloc<'static> = unsafe { (*OwnBox::as_ptr(&erased)).handle() };
+    let alloc: Alloc<'static> = unsafe(ptr) { (*OwnBox::as_ptr(&erased)).handle() };
     let Ok(output) = OwnString::try_with_capacity_in(1024, alloc) else { return None };
     let Ok(client) = SiteClient::new(alloc) else { return None };
     let value = Handle {
@@ -477,7 +478,7 @@ pub extern "C" fn site_wasm_new() -> u32 {
     }
     let Some(boxed) = build_handle(WasmAlloc(arena), token) else {
         // SAFETY: no handle was published and all local owners have dropped.
-        unsafe { release_arena(arena) };
+        unsafe(ptr) { release_arena(arena) };
         return 0;
     };
     LAST_TOKEN.store(token, Ordering::Relaxed);
@@ -489,9 +490,9 @@ pub extern "C" fn site_wasm_new() -> u32 {
 /// Serialize module access and cease all use of the handle's buffers before free.
 // SAFETY: unique C export. Exclusive module access permits unlinking this node.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_free(handle: u32) {
+pub unsafe(contract) extern "C" fn site_wasm_free(handle: u32) {
     // SAFETY: caller excludes concurrent access and reentry during teardown.
-    let Some((link, h)) = (unsafe { handle_from_u32(handle) }) else { return };
+    let Some((link, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return };
     h.magic = 0;
     let alloc = h.wasm_alloc;
     let next = h.next.load(Ordering::Relaxed);
@@ -499,10 +500,10 @@ pub unsafe extern "C" fn site_wasm_free(handle: u32) {
     link.store(next, Ordering::Relaxed);
     // SAFETY: after unlinking, raw is the original pointer from the sole
     // owning box. Neither the list nor h is used to access this node again.
-    let boxed = unsafe { OwnBox::from_raw_in(raw, alloc) };
+    let boxed = unsafe(contract) { OwnBox::from_raw_in(raw, alloc) };
     OwnBox::into_inner(boxed).dispose();
     // SAFETY: all consumers, the erased allocator, and the handle are gone.
-    unsafe { release_arena(alloc.0) };
+    unsafe(ptr) { release_arena(alloc.0) };
 }
 
 /// Returns zero for an empty request or allocation failure.
@@ -512,9 +513,9 @@ pub unsafe extern "C" fn site_wasm_free(handle: u32) {
 /// until dealloc or free. Never write to the module's other memory.
 // SAFETY: unique C export. The returned offset names a dedicated input block.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_alloc(handle: u32, len: u32) -> u32 {
+pub unsafe(contract) extern "C" fn site_wasm_alloc(handle: u32, len: u32) -> u32 {
     // SAFETY: caller excludes concurrent access and reentry through publication.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return 0 };
+    let Some((_, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return 0 };
     if len == 0 {
         return 0;
     }
@@ -536,9 +537,9 @@ pub unsafe extern "C" fn site_wasm_alloc(handle: u32, len: u32) -> u32 {
 /// An address can be reissued after deallocation.
 // SAFETY: unique C export. Only an exact live allocation can be removed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_dealloc(handle: u32, ptr_u32: u32, len: u32) {
+pub unsafe(contract) extern "C" fn site_wasm_dealloc(handle: u32, ptr_u32: u32, len: u32) {
     // SAFETY: caller excludes concurrent access and all uses of this buffer.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return };
+    let Some((_, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return };
     let Ok(size) = usize::try_from(len) else { return };
     let Ok(addr) = usize::try_from(ptr_u32) else { return };
     if let Some(index) = h.inputs.as_slice().iter().position(|input| {
@@ -552,9 +553,9 @@ pub unsafe extern "C" fn site_wasm_dealloc(handle: u32, ptr_u32: u32, len: u32) 
 /// Serialize module access. Read output only between calls, within its reported length.
 // SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_out_ptr(handle: u32) -> u32 {
+pub unsafe(contract) extern "C" fn site_wasm_out_ptr(handle: u32) -> u32 {
     // SAFETY: the caller grants exclusive, non-reentrant access for this call.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return 0 };
+    let Some((_, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return 0 };
     u32::try_from(h.output.as_ptr().expose_provenance()).unwrap_or(0)
 }
 
@@ -562,9 +563,9 @@ pub unsafe extern "C" fn site_wasm_out_ptr(handle: u32) -> u32 {
 /// Serialize module access. Read output only between calls, within its reported length.
 // SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_out_len(handle: u32) -> u32 {
+pub unsafe(contract) extern "C" fn site_wasm_out_len(handle: u32) -> u32 {
     // SAFETY: the caller grants exclusive, non-reentrant access for this call.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return 0 };
+    let Some((_, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return 0 };
     u32::try_from(h.output.len()).unwrap_or(0)
 }
 
@@ -575,9 +576,9 @@ pub unsafe extern "C" fn site_wasm_out_len(handle: u32) -> u32 {
 /// only live input bytes from this handle. Output borrows must have ended.
 // SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_load_search(handle: u32, ptr_u32: u32, len: u32) -> i32 {
+pub unsafe(contract) extern "C" fn site_wasm_load_search(handle: u32, ptr_u32: u32, len: u32) -> i32 {
     // SAFETY: the caller grants exclusive, non-reentrant access for this call.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
+    let Some((_, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return -1 };
     let Some(bytes) = slice_from_host(h.inputs.as_slice(), ptr_u32, len) else { return -2 };
     let Ok(text) = core::str::from_utf8(bytes) else { return -3 };
     match h.client.load_search_json(text) {
@@ -592,9 +593,9 @@ pub unsafe extern "C" fn site_wasm_load_search(handle: u32, ptr_u32: u32, len: u
 /// only live input bytes from this handle. Output borrows must have ended.
 // SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_query_search(handle: u32, ptr_u32: u32, len: u32) -> i32 {
+pub unsafe(contract) extern "C" fn site_wasm_query_search(handle: u32, ptr_u32: u32, len: u32) -> i32 {
     // SAFETY: the caller grants exclusive, non-reentrant access for this call.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
+    let Some((_, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return -1 };
     let Some(bytes) = slice_from_host(h.inputs.as_slice(), ptr_u32, len) else { return -2 };
     let Ok(query) = core::str::from_utf8(bytes) else { return -3 };
     h.output.clear();
@@ -610,9 +611,9 @@ pub unsafe extern "C" fn site_wasm_query_search(handle: u32, ptr_u32: u32, len: 
 /// only live input bytes from this handle. Output borrows must have ended.
 // SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_dispatch(handle: u32, event_code: u32, ptr_u32: u32, len: u32) -> i32 {
+pub unsafe(contract) extern "C" fn site_wasm_dispatch(handle: u32, event_code: u32, ptr_u32: u32, len: u32) -> i32 {
     // SAFETY: the caller grants exclusive, non-reentrant access for this call.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
+    let Some((_, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return -1 };
     let Some(bytes) = slice_from_host(h.inputs.as_slice(), ptr_u32, len) else { return -2 };
     let Ok(arg) = core::str::from_utf8(bytes) else { return -3 };
     let Some(kind) = EventKind::from_code(event_code) else { return -4 };
@@ -627,9 +628,9 @@ pub unsafe extern "C" fn site_wasm_dispatch(handle: u32, event_code: u32, ptr_u3
 /// Serialize module access and end all output borrows before this call.
 // SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_tick(handle: u32, now_ms: u32) -> i32 {
+pub unsafe(contract) extern "C" fn site_wasm_tick(handle: u32, now_ms: u32) -> i32 {
     // SAFETY: the caller grants exclusive, non-reentrant access for this call.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
+    let Some((_, h)) = (unsafe(contract) { handle_from_u32(handle) }) else { return -1 };
     h.output.clear();
     match h.client.tick(now_ms, &mut h.output) {
         Ok(true) => 1,

@@ -6,17 +6,7 @@ use super::add_block;
 use crate::SiteGenError;
 use crate::schema::{Block, CodeLang, Description, Icon, InGroup, NavItem, PageRoute, Title};
 
-pub(super) const GUIDES: &[(&str, &str, &str, &str)] = &[
-    ("Install", "/install", "install.html", include_str!("../../../site-web/guides/install.md")),
-    ("Usage", "/usage", "usage.html", include_str!("../../../site-web/guides/usage.md")),
-    ("REPL", "/repl", "repl.html", include_str!("../../../site-web/guides/repl.md")),
-    ("Blazepkgs", "/blazepkgs", "blazepkgs.html", include_str!("../../../site-web/guides/blazepkgs.md")),
-    ("Ownership", "/ownership", "ownership.html", include_str!("../../../site-web/guides/ownership.md")),
-    ("Docker", "/docker", "docker.html", include_str!("../../../site-web/guides/docker.md")),
-    ("Disk space", "/gc", "gc.html", include_str!("../../../site-web/guides/gc.md")),
-    ("Toolchain", "/toolchain", "toolchain.html", include_str!("../../../site-web/guides/toolchain.md")),
-    ("Release", "/release", "release.html", include_str!("../../../site-web/guides/release.md")),
-];
+pub(super) use site_web::GUIDES;
 
 pub(super) fn populate<'a>(
     w: &mut World<'a>,
@@ -27,7 +17,7 @@ pub(super) fn populate<'a>(
 using alloc: Alloc<'a> {
     let mut pages = [prefab; GUIDES.len()];
 
-    for (i, (label, url, file, source)) in GUIDES.iter().copied().enumerate() {
+    for (i, (slot, &(label, url, file, source))) in pages.iter_mut().zip(GUIDES).enumerate() {
         let (heading, body) = source.split_once('\n').ok_or(SiteGenError::InvalidData { what: file })?;
         let title = heading.strip_prefix("# ").ok_or(SiteGenError::InvalidData { what: file })?;
         let text = if title.contains('`') { label } else { title };
@@ -57,7 +47,7 @@ using alloc: Alloc<'a> {
         };
         blocks(w, page, body, file)?;
 
-        pages[i] = page;
+        *slot = page;
     }
     Ok(pages)
 }
