@@ -344,7 +344,7 @@ const Graph = struct {
     fn effect(g: Graph, i: Id, inst: ssa.Inst) ?@FieldType(Edge, "reason") {
         return switch (inst.op) {
             .block, .jump, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep, .v128 => null,
-            .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => null,
+            .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => null,
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => null,
             .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => null,
             .branch, .ret, .unwind, .trap => .control,
