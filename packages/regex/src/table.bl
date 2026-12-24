@@ -1,0 +1,1062 @@
+//! A table automaton whose steps are made when a text first asks for them.
+//!
+//! The threads of [`Nfa::search_from`] are moved one by one over each character. Here a whole
+//! ordered list of threads is one row of a table, and a step is one load: the row, the sort of the
+//! character, the next row. A row is made with the rules of the threads, once, and then used for the
+//! rest of the scan. Characters that every part of the expression treats alike are one sort, so a
+//! row has a few columns and not one for each character.
+//!
+//! A scan goes forward for the end of the match and backward from there for its start. Where only
+//! one, two or three bytes can begin a match, it jumps to the next of them while no thread lives.
+//!
+//! # A position between two characters
+//!
+//! An anchor asks for the character before a position and for the one after it. A row therefore
+//! holds the threads as they arrive, before any anchor is passed, with the [`Edge`] they come from.
+//! The step then knows both sides. So a match that ends at a position is found by the step that
+//! leaves it, and the end of the text is a sort of its own.
+//!
+//! # Limits
+//!
+//! A table never holds more than its [`Room`]: a full table is emptied and filled again. The scan gives up, and the threads take over
+//! at the same place, when it has read [`READS`] times the text, when it has to make a step for one
+//! character in eight, or when it has used the caller's steps. So the time stays linear in the text.
+
+use core::alloc::Allocator;
+
+use blaze_int::{idx, len32};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
+
+use super::nfa::{Inst, Nfa, StateId, char_matches, is_word_byte, try_fill_vec};
+use super::parse::{AnchorKind, Node};
+use super::{Match, RegexError};
+
+/// The most sorts of characters of one expression. The end of the text and "not ASCII" follow them.
+const MOST_SORTS: usize = 254;
+/// The most work for the sorts: parts of the expression times ranges of characters.
+const MOST_SORTING: usize = 1 << 20;
+/// The most parts that may begin a match before the bytes that begin one are not looked for.
+const MOST_BEGINNINGS: usize = 64;
+
+/// How much a table holds before it is emptied. One row always has room.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Room {
+    pub(super) rows: usize,
+    pub(super) steps: usize,
+    pub(super) members: usize,
+}
+
+impl Room {
+    pub(super) const USUAL: Self = Self { rows: 4096, steps: 1 << 18, members: 1 << 18 };
+}
+
+const BUCKETS: usize = 512;
+/// How often a scan may read each byte: forward, backward, and beyond the matches that it finds.
+const READS: usize = 8;
+/// Steps that may be made for a text of any length.
+const FIRST_MAKES: usize = 8192;
+/// A shorter text is over before a table has paid for itself.
+const SHORT: usize = 128;
+
+// A step is the start of the next row, with these bits above it.
+/// The match ends at the position that this step leaves.
+const MATCH: u32 = 1 << 31;
+/// No thread is left.
+const STOP: u32 = 1 << 30;
+/// Only the thread that begins at each position is left, and it waits for a known byte.
+const IDLE: u32 = 1 << 29;
+const UNMADE: u32 = u32::MAX;
+const NONE: u32 = u32::MAX;
+
+/// What an anchor can see of the character on one side of a position.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Edge {
+    /// The text ends here.
+    Text,
+    Line,
+    Word,
+    Other,
+}
+
+impl Edge {
+    fn of(ch: Option<char>) -> Self {
+        match ch {
+            None => Edge::Text,
+            Some('\n') => Edge::Line,
+            Some(ch) => {
+                if u8::try_from(ch).is_ok_and(is_word_byte) { Edge::Word } else { Edge::Other }
+            }
+        }
+    }
+
+    fn number(self) -> usize {
+        match self {
+            Edge::Text => 0,
+            Edge::Line => 1,
+            Edge::Word => 2,
+            Edge::Other => 3,
+        }
+    }
+}
+
+fn holds(kind: AnchorKind, before: Edge, after: Edge) -> bool {
+    match kind {
+        AnchorKind::StartText => before == Edge::Text,
+        AnchorKind::EndText => after == Edge::Text,
+        AnchorKind::StartLine => before == Edge::Text || before == Edge::Line,
+        AnchorKind::EndLine => after == Edge::Text || after == Edge::Line,
+        AnchorKind::WordBoundary => (before == Edge::Word) != (after == Edge::Word),
+        AnchorKind::NonWordBoundary => (before == Edge::Word) == (after == Edge::Word),
+    }
+}
+
+/// The bytes that can begin a match, when they are few.
+#[derive(Clone, Copy, Debug)]
+enum Beginnings {
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+}
+
+impl Beginnings {
+    fn next(self, bytes: &[u8], from: usize) -> Option<usize> {
+        let rest = bytes.get(from..)?;
+        let ahead = match self {
+            Beginnings::One(a) => blaze_memchr::memchr(a, rest),
+            Beginnings::Two(a, b) => blaze_memchr::memchr2(a, b, rest),
+            Beginnings::Three(a, b, c) => blaze_memchr::memchr3(a, b, c, rest),
+        };
+        ahead.map(|ahead| from.saturating_add(ahead))
+    }
+}
+
+/// The sorts of characters that an expression tells apart, made with the expression.
+#[derive(Debug)]
+pub(super) struct Sorts {
+    /// The sort of each ASCII byte. Every other byte has the column that is never made.
+    of_byte: [u8; 256],
+    /// Above ASCII, the first character of each range and its sort.
+    wide: Vec<(char, u8)>,
+    /// One character of each sort. Empty when there are too many sorts for a table.
+    faces: Vec<char>,
+    beginnings: Option<Beginnings>,
+    anchored: bool,
+}
+
+impl Sorts {
+    pub(super) const NONE: Self = Self {
+        of_byte: [0; 256],
+        wide: Vec::new(),
+        faces: Vec::new(),
+        beginnings: None,
+        anchored: false,
+    };
+
+    pub(super) fn drop_in<S: Allocator>(&mut self, storage: &S) {
+        replace_linear(&mut self.wide, Vec::new()).drop_with_fn(storage, drop);
+        replace_linear(&mut self.faces, Vec::new()).drop_with_fn(storage, drop);
+    }
+
+    #[inline]
+    fn end(&self) -> usize {
+        self.faces.len()
+    }
+
+    /// Columns are a power of two, so the number of a row is a shift of its start.
+    fn column_bits(&self) -> u32 {
+        self.faces.len().saturating_add(2).next_power_of_two().trailing_zeros()
+    }
+
+    fn of(&self, ch: char) -> usize {
+        if let Ok(byte) = u8::try_from(ch) {
+            if byte.is_ascii() {
+                return usize::from(self.of_byte[usize::from(byte)]);
+            }
+        }
+        let after = self.wide.as_slice().partition_point(|&(first, _)| first <= ch);
+        after
+            .checked_sub(1)
+            .and_then(|at| self.wide.get(at))
+            .map_or(self.end(), |&(_, sort)| usize::from(sort))
+    }
+
+    fn edge(&self, ch: Option<char>) -> Edge {
+        if self.anchored { Edge::of(ch) } else { Edge::Other }
+    }
+}
+
+/// Adds the place where characters may begin to be treated differently.
+fn cut(cuts: &mut Vec<char>, at: u32) -> Result<(), RegexError> using alloc: Alloc<'_> {
+    // The surrogates are no characters: a range that ends before them goes on after them.
+    let at = if (0xD800..0xE000).contains(&at) { 0xE000 } else { at };
+    let Some(at) = char::from_u32(at) else { return Ok(()) };
+    cuts.try_push(at).map_err(|r| RegexError::alloc(r.why))
+}
+
+fn cut_range(cuts: &mut Vec<char>, first: char, last: char) -> Result<(), RegexError> using alloc: Alloc<'_> {
+    cut(cuts, u32::from(first))?;
+    cut(cuts, u32::from(last).saturating_add(1))
+}
+
+impl<A: Allocator> Nfa<A> {
+    /// Tables for a scan of `text` with at most `max_steps`, or `None` where threads are better.
+    pub(super) fn tables_for<S: Allocator + Copy>(
+        &self,
+        text: &str,
+        max_steps: usize,
+        storage: S,
+    ) -> Result<Option<Tables<S>>, RegexError> {
+        if text.len() < SHORT {
+            return Ok(None);
+        }
+        let reads = text.len().saturating_mul(READS);
+        self.tables_with(Room::USUAL, reads, text.len(), max_steps, storage)
+    }
+
+    /// [`Self::tables_for`] a text of `length` bytes, with a room and a number of reads of its own.
+    pub(super) fn tables_with<S: Allocator + Copy>(
+        &self,
+        room: Room,
+        reads: usize,
+        length: usize,
+        max_steps: usize,
+        storage: S,
+    ) -> Result<Option<Tables<S>>, RegexError> {
+        if self.sorts.faces.is_empty() {
+            return Ok(None);
+        }
+        let bits = self.sorts.column_bits();
+        let makes = (length / 8).saturating_add(FIRST_MAKES);
+        Tables::new(self.state_count(), bits, room, reads, makes, max_steps, storage).map(Some)
+    }
+
+    /// Finds the sorts of the characters. `nodes` has each part once, where the states repeat it.
+    pub(super) fn sort_characters(&mut self, nodes: &[Node]) -> Result<(), RegexError>
+    using alloc: Alloc<'_>
+    {
+        let mut cuts = LinearGuard::new(Vec::<char>::new(), move |v| v.drop_with(alloc));
+        let mut of_range = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+        cut_range(&mut cuts, '\0', '\x7f')?;
+        let mut anchored = false;
+        for &node in nodes {
+            match node {
+                Node::Literal { ch, case_insensitive } => {
+                    cut_range(&mut cuts, ch, ch)?;
+                    if case_insensitive {
+                        cut_range(&mut cuts, ch.to_ascii_lowercase(), ch.to_ascii_lowercase())?;
+                        cut_range(&mut cuts, ch.to_ascii_uppercase(), ch.to_ascii_uppercase())?;
+                    }
+                }
+                Node::AnyChar { dot_all } => {
+                    if !dot_all {
+                        cut_range(&mut cuts, '\n', '\n')?;
+                    }
+                }
+                Node::Class { range_start, range_len, .. } => {
+                    for range in self.class_ranges(range_start, range_len) {
+                        cut_range(&mut cuts, range.start, range.end)?;
+                    }
+                }
+                Node::Anchor(_) => anchored = true,
+                Node::Empty
+                | Node::Capture { .. }
+                | Node::Concat { .. }
+                | Node::Alt { .. }
+                | Node::Repeat { .. } => {}
+            }
+        }
+        if anchored {
+            for (first, last) in [('\n', '\n'), ('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')] {
+                cut_range(&mut cuts, first, last)?;
+            }
+        }
+        cuts.as_mut_slice().sort_unstable();
+        let mut kept = 0usize;
+        for at in 0..cuts.len() {
+            let Some(&this) = cuts.get(at) else { break };
+            if kept.checked_sub(1).and_then(|last| cuts.get(last)) != Some(&this) {
+                if let Some(place) = cuts.get_mut(kept) {
+                    *place = this;
+                }
+                kept = kept.saturating_add(1);
+            }
+        }
+        cuts.truncate(kept);
+        if cuts.len().saturating_mul(nodes.len()) > MOST_SORTING {
+            return Ok(());
+        }
+
+        // All ranges begin as one sort. Each part of the expression then splits the sorts that it
+        // takes only some of.
+        of_range.try_resize(cuts.len(), 0).map_err(RegexError::alloc)?;
+        let mut sorts = 1usize;
+        for &node in nodes {
+            if !split_sorts(&cuts, &mut of_range, &mut sorts, |ch| self.node_takes(node, ch)) {
+                return Ok(());
+            }
+        }
+        if anchored
+            && !(split_sorts(&cuts, &mut of_range, &mut sorts, |ch| ch == '\n')
+                && split_sorts(&cuts, &mut of_range, &mut sorts, |ch| {
+                    Edge::of(Some(ch)) == Edge::Word
+                }))
+        {
+            return Ok(());
+        }
+
+        // The column after the end of the text is never made, so the scan stops there and decodes.
+        let Ok(wide_column) = u8::try_from(sorts.saturating_add(1)) else { return Ok(()) };
+        self.sorts.of_byte = [wide_column; 256];
+        self.sorts.anchored = anchored;
+        self.sorts.faces.try_resize(sorts, '\0').map_err(RegexError::alloc)?;
+        for (at, (&first, &sort)) in cuts.as_slice().iter().zip(of_range.as_slice()).enumerate() {
+            if let Some(face) = self.sorts.faces.get_mut(usize::from(sort)) {
+                *face = first;
+            }
+            if first.is_ascii() {
+                let next = cuts.get(at.saturating_add(1)).map_or(128, |&next| u32::from(next));
+                for (byte, place) in (0u32..next.min(128)).zip(self.sorts.of_byte.iter_mut()) {
+                    if byte >= u32::from(first) {
+                        *place = sort;
+                    }
+                }
+            } else if self.sorts.wide.as_slice().last().is_none_or(|&(_, last)| last != sort) {
+                self.sorts.wide.try_push((first, sort)).map_err(|r| RegexError::alloc(r.why))?;
+            }
+        }
+        self.sorts.beginnings = self.find_beginnings()?;
+        Ok(())
+    }
+
+    /// Whether one part of the expression takes `ch`. A part that takes no character takes none.
+    fn node_takes(&self, node: Node, ch: char) -> bool {
+        match node {
+            Node::Literal { ch: own, case_insensitive } => {
+                char_matches(own, ch, case_insensitive)
+            }
+            Node::AnyChar { dot_all } => dot_all || ch != '\n',
+            Node::Class { range_start, range_len, negated } => {
+                self.class_matches(range_start, range_len, negated, ch)
+            }
+            Node::Empty
+            | Node::Anchor(_)
+            | Node::Capture { .. }
+            | Node::Concat { .. }
+            | Node::Alt { .. }
+            | Node::Repeat { .. } => false,
+        }
+    }
+
+    /// The bytes that begin a match: `None` when a match can be empty or when they are too many.
+    fn find_beginnings(&self) -> Result<Option<Beginnings>, RegexError> using alloc: Alloc<'_> {
+        let mut stack = LinearGuard::new(Vec::<StateId>::new(), move |v| v.drop_with(alloc));
+        let mut seen = LinearGuard::new(Vec::<bool>::new(), move |v| v.drop_with(alloc));
+        seen.try_resize(self.state_count(), false).map_err(RegexError::alloc)?;
+        let mut taken = [false; 256];
+        let mut parts = 0usize;
+        stack.try_push(self.start).map_err(|r| RegexError::alloc(r.why))?;
+        while let Some(id) = stack.pop() {
+            let Some(mark) = seen.get_mut(idx(id.0)) else { continue };
+            if core::mem::replace(mark, true) {
+                continue;
+            }
+            let Some(inst) = self.state(id) else { continue };
+            match inst {
+                Inst::Match => return Ok(None),
+                // An anchor that does not hold only takes beginnings away.
+                Inst::Save { next, .. } | Inst::Anchor { next, .. } => {
+                    stack.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
+                }
+                Inst::Split { primary, secondary } => {
+                    stack.try_push(primary).map_err(|r| RegexError::alloc(r.why))?;
+                    stack.try_push(secondary).map_err(|r| RegexError::alloc(r.why))?;
+                }
+                Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } => {
+                    parts = parts.saturating_add(1);
+                    if parts > MOST_BEGINNINGS {
+                        return Ok(None);
+                    }
+                    for (&face, taken) in self.sorts.faces.as_slice().iter().zip(taken.iter_mut()) {
+                        *taken |= self.after(inst, face).is_some();
+                    }
+                }
+            }
+        }
+        let mut few = [0u8; 3];
+        let mut count = 0usize;
+        for byte in 0..=u8::MAX {
+            let begins = if byte.is_ascii() {
+                taken[usize::from(self.sorts.of_byte[usize::from(byte)])]
+            } else {
+                self.wide_begins(byte, &taken)
+            };
+            if begins {
+                let Some(place) = few.get_mut(count) else { return Ok(None) };
+                *place = byte;
+                count = count.saturating_add(1);
+            }
+        }
+        let [a, b, c] = few;
+        Ok(match count {
+            1 => Some(Beginnings::One(a)),
+            2 => Some(Beginnings::Two(a, b)),
+            3 => Some(Beginnings::Three(a, b, c)),
+            _ => None,
+        })
+    }
+
+    /// Whether a character above ASCII whose first byte is `byte` can begin a match.
+    fn wide_begins(&self, byte: u8, taken: &[bool; 256]) -> bool {
+        let wide = self.sorts.wide.as_slice();
+        wide.iter().enumerate().any(|(at, &(first, sort))| {
+            let after = wide.get(at.saturating_add(1)).map_or(0x11_0000, |&(next, _)| u32::from(next));
+            let last = char::from_u32(after.saturating_sub(1)).unwrap_or('\u{D7FF}');
+            taken[usize::from(sort)] && first_byte(first) <= byte && byte <= first_byte(last)
+        })
+    }
+
+    /// Where the state goes on when it takes `ch`.
+    #[inline]
+    fn after(&self, inst: Inst, ch: char) -> Option<StateId> {
+        match inst {
+            Inst::Char { ch: own, case_insensitive, next } => {
+                char_matches(own, ch, case_insensitive).then_some(next)
+            }
+            Inst::AnyChar { dot_all, next } => (dot_all || ch != '\n').then_some(next),
+            Inst::Class { range_start, range_len, negated, next } => {
+                self.class_matches(range_start, range_len, negated, ch).then_some(next)
+            }
+            Inst::Match | Inst::Save { .. } | Inst::Anchor { .. } | Inst::Split { .. } => None,
+        }
+    }
+}
+
+fn first_byte(ch: char) -> u8 {
+    let mut room = [0u8; 4];
+    ch.encode_utf8(&mut room);
+    let [first, ..] = room;
+    first
+}
+
+/// Gives what `takes` takes of each sort a sort of its own, unless it takes all of it.
+/// False when there would be more than [`MOST_SORTS`].
+fn split_sorts(
+    cuts: &[char],
+    of_range: &mut [u8],
+    sorts: &mut usize,
+    takes: impl Fn(char) -> bool,
+) -> bool {
+    let mut left = [false; 256];
+    let mut apart = [None::<u8>; 256];
+    for (&first, &sort) in cuts.iter().zip(of_range.iter()) {
+        left[usize::from(sort)] |= !takes(first);
+    }
+    for (&first, sort) in cuts.iter().zip(of_range.iter_mut()) {
+        let old = usize::from(*sort);
+        if !left[old] || !takes(first) {
+            continue;
+        }
+        *sort = match apart[old] {
+            Some(new) => new,
+            None => {
+                let Ok(new) = u8::try_from(*sorts) else { return false };
+                *sorts = sorts.saturating_add(1);
+                if *sorts > MOST_SORTS {
+                    return false;
+                }
+                apart[old] = Some(new);
+                new
+            }
+        };
+    }
+    true
+}
+
+/// One list of threads, and where its steps are.
+#[derive(Clone, Copy)]
+struct Row {
+    members: u32,
+    count: u32,
+    hash: u32,
+    /// The next row in the same bucket.
+    below: u32,
+    /// The character that the scan has just left.
+    edge: Edge,
+}
+
+struct Table {
+    steps: Vec<u32>,
+    rows: Vec<Row>,
+    members: Vec<StateId>,
+    buckets: Vec<u32>,
+    /// The rows that a scan begins with, by their edge.
+    first: [u32; 4],
+    column_bits: u32,
+    room: Room,
+}
+
+/// Where a scan had to stop reading the table.
+struct Halt {
+    at: usize,
+    row: u32,
+}
+
+impl Table {
+    fn new(column_bits: u32, room: Room) -> Self {
+        Self {
+            steps: Vec::new(),
+            rows: Vec::new(),
+            members: Vec::new(),
+            buckets: Vec::new(),
+            first: [UNMADE; 4],
+            column_bits,
+            room,
+        }
+    }
+
+    fn drop_in<S: Allocator>(&mut self, storage: &S) {
+        replace_linear(&mut self.steps, Vec::new()).drop_with_fn(storage, drop);
+        replace_linear(&mut self.rows, Vec::new()).drop_with_fn(storage, drop);
+        replace_linear(&mut self.members, Vec::new()).drop_with_fn(storage, drop);
+        replace_linear(&mut self.buckets, Vec::new()).drop_with_fn(storage, drop);
+    }
+
+    #[inline]
+    fn step(&self, row: u32, sort: usize) -> u32 {
+        self.steps.as_slice().get(idx(row).saturating_add(sort)).copied().unwrap_or(UNMADE)
+    }
+
+    /// Follows the text while every step is made and only moves on.
+    fn forward(&self, of_byte: &[u8; 256], bytes: &[u8], from: usize, mut row: u32) -> Halt {
+        let steps = self.steps.as_slice();
+        let rest = bytes.get(from..).unwrap_or(&[]);
+        for (ahead, &byte) in rest.iter().enumerate() {
+            let column = usize::from(of_byte[usize::from(byte)]);
+            let step = steps.get(idx(row).wrapping_add(column)).copied().unwrap_or(UNMADE);
+            if step >= IDLE {
+                return Halt { at: from.saturating_add(ahead), row };
+            }
+            row = step;
+        }
+        Halt { at: bytes.len(), row }
+    }
+
+    /// [`Self::forward`] from the end of `bytes` to its start.
+    fn backward(&self, of_byte: &[u8; 256], bytes: &[u8], mut row: u32) -> Halt {
+        let steps = self.steps.as_slice();
+        for (at, &byte) in bytes.iter().enumerate().rev() {
+            let column = usize::from(of_byte[usize::from(byte)]);
+            let step = steps.get(idx(row).wrapping_add(column)).copied().unwrap_or(UNMADE);
+            if step >= IDLE {
+                return Halt { at: at.saturating_add(1), row };
+            }
+            row = step;
+        }
+        Halt { at: 0, row }
+    }
+
+    fn row(&self, start: u32) -> Option<Row> {
+        self.rows.as_slice().get(idx(start >> self.column_bits)).copied()
+    }
+
+    fn members_of(&self, row: Row) -> &[StateId] {
+        let from = idx(row.members);
+        self.members.as_slice().get(from..from.saturating_add(idx(row.count))).unwrap_or(&[])
+    }
+
+    fn empty(&mut self) {
+        self.steps.clear();
+        self.rows.clear();
+        self.members.clear();
+        for bucket in self.buckets.as_mut_slice() {
+            *bucket = NONE;
+        }
+        self.first = [UNMADE; 4];
+    }
+
+    /// The row of `members`, new or known, and whether the table was emptied to make room for it.
+    fn row_of(&mut self, members: &[StateId], edge: Edge) -> Result<(u32, bool), RegexError>
+    using alloc: Alloc<'_>
+    {
+        if self.buckets.is_empty() {
+            self.buckets.try_resize(BUCKETS, NONE).map_err(RegexError::alloc)?;
+        }
+        let mut hash = 0x811C_9DC5u32;
+        for member in members {
+            hash = (hash ^ member.0).wrapping_mul(0x0100_0193).rotate_left(7);
+        }
+        let bucket = idx(hash ^ (hash >> 16)) % BUCKETS;
+        let mut below = self.buckets.get(bucket).copied().unwrap_or(NONE);
+        while let Some(row) = self.rows.as_slice().get(idx(below)).copied() {
+            if row.hash == hash && row.edge == edge && self.members_of(row) == members {
+                return Ok((below << self.column_bits, false));
+            }
+            below = row.below;
+        }
+        let columns = 1usize << self.column_bits;
+        let full = !self.rows.is_empty()
+            && (self.rows.len() >= self.room.rows
+                || self.steps.len().saturating_add(columns) > self.room.steps
+                || self.members.len().saturating_add(members.len()) > self.room.members);
+        if full {
+            self.empty();
+        }
+        // All three are far below NONE: the room, or one list of at most MAX_STATES threads.
+        let number = len32(self.rows.len()).unwrap_or(NONE);
+        let row = Row {
+            members: len32(self.members.len()).unwrap_or(NONE),
+            count: len32(members.len()).unwrap_or(0),
+            hash,
+            below: self.buckets.get(bucket).copied().unwrap_or(NONE),
+            edge,
+        };
+        self.members.try_extend_from_slice(members).map_err(RegexError::alloc)?;
+        self.steps
+            .try_resize(self.steps.len().saturating_add(columns), UNMADE)
+            .map_err(RegexError::alloc)?;
+        self.rows.try_push(row).map_err(|r| RegexError::alloc(r.why))?;
+        if let Some(bucket) = self.buckets.get_mut(bucket) {
+            *bucket = number;
+        }
+        Ok((number << self.column_bits, full))
+    }
+
+    /// The row with the one thread `state`.
+    fn first_row(&mut self, state: StateId, edge: Edge) -> Result<u32, RegexError>
+    using alloc: Alloc<'_>
+    {
+        let known = self.first[edge.number()];
+        if known != UNMADE {
+            return Ok(known);
+        }
+        let (row, _) = self.row_of(&[state], edge)?;
+        self.first[edge.number()] = row;
+        Ok(row)
+    }
+
+    /// Notes the step from `row` to the list `members`, and returns it.
+    fn note(&mut self, row: u32, sort: usize, members: &[StateId], edge: Edge, flags: u32) -> Result<u32, RegexError>
+    using alloc: Alloc<'_>
+    {
+        let mut step = flags | STOP;
+        let mut emptied = false;
+        if !members.is_empty() {
+            let (next, full) = self.row_of(members, edge)?;
+            step = flags | next;
+            emptied = full;
+        }
+        if !emptied {
+            if let Some(place) = self.steps.get_mut(idx(row).saturating_add(sort)) {
+                *place = step;
+            }
+        }
+        Ok(step)
+    }
+}
+
+/// Which states were met, forgotten all at once.
+struct Marks {
+    at: Vec<u32>,
+    round: u32,
+}
+
+impl Marks {
+    fn forget(&mut self) {
+        if self.round == u32::MAX {
+            for mark in self.at.as_mut_slice() {
+                *mark = 0;
+            }
+            self.round = 0;
+        }
+        self.round = self.round.saturating_add(1);
+    }
+
+    #[inline]
+    fn first_time(&mut self, state: StateId) -> bool {
+        match self.at.get_mut(idx(state.0)) {
+            Some(mark) => core::mem::replace(mark, self.round) != self.round,
+            None => false,
+        }
+    }
+}
+
+/// For each state the states that lead to it.
+struct Sources {
+    from: Vec<u32>,
+    states: Vec<StateId>,
+}
+
+impl Sources {
+    fn of(&self, state: StateId) -> &[StateId] {
+        let at = idx(state.0);
+        let from = self.from.get(at).copied().map_or(0, idx);
+        let to = self.from.get(at.saturating_add(1)).copied().map_or(0, idx);
+        self.states.as_slice().get(from..to).unwrap_or(&[])
+    }
+
+    fn fill<A: Allocator>(&mut self, nfa: &Nfa<A>) -> Result<(), RegexError> using alloc: Alloc<'_> {
+        let states = nfa.states();
+        // Count into the place after next, add up, and let each entry move its place to the end.
+        self.from.try_resize(states.len().saturating_add(2), 0).map_err(RegexError::alloc)?;
+        for inst in states {
+            for next in inst.nexts().into_iter().flatten() {
+                if let Some(count) = self.from.get_mut(idx(next.0).saturating_add(2)) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        let mut sum = 0u32;
+        for count in self.from.as_mut_slice() {
+            sum = sum.saturating_add(*count);
+            *count = sum;
+        }
+        self.states.try_resize(idx(sum), StateId(0)).map_err(RegexError::alloc)?;
+        for (number, inst) in (0u32..).zip(states) {
+            for next in inst.nexts().into_iter().flatten() {
+                let Some(place) = self.from.get_mut(idx(next.0).saturating_add(1)) else { continue };
+                if let Some(state) = self.states.get_mut(idx(*place)) {
+                    *state = StateId(number);
+                }
+                *place = place.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a scan with the tables says.
+pub(super) enum Found {
+    Nothing,
+    Match(Match),
+    /// The tables cost too much here. The threads have to search from the same place.
+    GaveUp,
+}
+
+/// The tables of one scan.
+pub(super) struct Tables<S: Allocator> {
+    storage: S,
+    ends: Table,
+    starts: Table,
+    sources: Sources,
+    marks: Marks,
+    stack: Vec<StateId>,
+    /// The states of a list that wait for a character, or that lead to a match.
+    waiting: Vec<StateId>,
+    made: Vec<StateId>,
+    reads_left: usize,
+    makes_left: usize,
+    steps_left: usize,
+}
+
+impl<S: Allocator> Drop for Tables<S> {
+    #[blaze::consumes]
+    fn drop(&mut self) {
+        self.ends.drop_in(&self.storage);
+        self.starts.drop_in(&self.storage);
+        replace_linear(&mut self.sources.from, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.sources.states, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.marks.at, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.stack, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.waiting, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.made, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
+}
+
+impl<S: Allocator + Copy> Tables<S> {
+    fn new(
+        states: usize,
+        bits: u32,
+        room: Room,
+        reads_left: usize,
+        makes_left: usize,
+        steps_left: usize,
+        storage: S,
+    ) -> Result<Self, RegexError> {
+        let mut tables = Self {
+            storage,
+            ends: Table::new(bits, room),
+            starts: Table::new(bits, room),
+            sources: Sources { from: Vec::new(), states: Vec::new() },
+            marks: Marks { at: Vec::new(), round: 0 },
+            stack: Vec::new(),
+            waiting: Vec::new(),
+            made: Vec::new(),
+            reads_left,
+            makes_left,
+            steps_left,
+        };
+        try_fill_vec(&mut tables.marks.at, states, 0, storage)?;
+        Ok(tables)
+    }
+
+    /// The leftmost-first match at or after `from`. With `soon` its span is empty, at the first end.
+    pub(super) fn find<A: Allocator>(
+        &mut self,
+        nfa: &Nfa<A>,
+        text: &str,
+        from: usize,
+        soon: bool,
+    ) -> Result<Found, RegexError> {
+        let ahead = text.len().saturating_sub(from);
+        if ahead > self.reads_left || ahead > self.steps_left {
+            return Ok(Found::GaveUp);
+        }
+        let storage = self.storage;
+        let erased = Erased::new(&storage);
+        with alloc = erased.handle() {
+            let (floor, end) = match self.end_of(nfa, text, from, soon)? {
+                Reach::Nothing => return Ok(Found::Nothing),
+                Reach::GaveUp => return Ok(Found::GaveUp),
+                Reach::End { floor, end } => (floor, end),
+            };
+            if soon {
+                return Ok(Found::Match(Match { start: end, end }));
+            }
+            Ok(match self.start_of(nfa, text, floor, end)? {
+                Some(start) => Found::Match(Match { start, end }),
+                None => Found::GaveUp,
+            })
+        }
+    }
+
+    fn end_of<A: Allocator>(&mut self, nfa: &Nfa<A>, text: &str, from: usize, soon: bool) -> Result<Reach, RegexError>
+    using alloc: Alloc<'_>
+    {
+        let sorts = &nfa.sorts;
+        let bytes = text.as_bytes();
+        let mut at = from;
+        let mut floor = from;
+        let mut end = None;
+        let mut idle = sorts.beginnings.is_some();
+        let mut row = self.ends.first_row(nfa.start, sorts.edge(char_before(text, from)))?;
+        loop {
+            if let (true, Some(beginnings)) = (idle, sorts.beginnings) {
+                // An idle row has no match behind it, and no thread that began before this place.
+                let Some(next) = beginnings.next(bytes, at) else {
+                    at = bytes.len();
+                    break;
+                };
+                if next != at && sorts.anchored {
+                    row = self.ends.first_row(nfa.start, sorts.edge(char_before(text, next)))?;
+                }
+                at = next;
+                floor = next;
+            }
+            let halt = self.ends.forward(&sorts.of_byte, bytes, at, row);
+            at = halt.at;
+            row = halt.row;
+            let ch = char_after(text, at);
+            let sort = ch.map_or(sorts.end(), |ch| sorts.of(ch));
+            let mut step = self.ends.step(row, sort);
+            if step == UNMADE {
+                let Some(made) = self.make_end_step(nfa, row, sort, ch)? else {
+                    return Ok(Reach::GaveUp);
+                };
+                step = made;
+            }
+            if step & MATCH != 0 {
+                end = Some(at);
+                if soon {
+                    break;
+                }
+            }
+            if step & STOP != 0 {
+                break;
+            }
+            at = at.saturating_add(ch.map_or(0, char::len_utf8));
+            idle = step & IDLE != 0;
+            row = step & !(MATCH | IDLE);
+        }
+        self.read(at.saturating_sub(from));
+        Ok(end.map_or(Reach::Nothing, |end| Reach::End { floor, end }))
+    }
+
+    /// The least start of a match that ends at `end` and does not begin before `floor`.
+    fn start_of<A: Allocator>(&mut self, nfa: &Nfa<A>, text: &str, floor: usize, end: usize) -> Result<Option<usize>, RegexError>
+    using alloc: Alloc<'_>
+    {
+        if self.sources.from.is_empty() {
+            self.sources.fill(nfa)?;
+        }
+        let sorts = &nfa.sorts;
+        let bytes = text.as_bytes();
+        let mut at = end;
+        let mut start = None;
+        let mut row = self.starts.first_row(nfa.last, sorts.edge(char_after(text, end)))?;
+        loop {
+            let halt = self.starts.backward(&sorts.of_byte, bytes.get(floor..at).unwrap_or(&[]), row);
+            at = floor.saturating_add(halt.at);
+            row = halt.row;
+            let ch = char_before(text, at);
+            let sort = ch.map_or(sorts.end(), |ch| sorts.of(ch));
+            let mut step = self.starts.step(row, sort);
+            if step == UNMADE {
+                let Some(made) = self.make_start_step(nfa, row, sort, ch)? else {
+                    return Ok(None);
+                };
+                step = made;
+            }
+            if step & MATCH != 0 {
+                start = Some(at);
+            }
+            if step & STOP != 0 || at <= floor {
+                break;
+            }
+            at = at.saturating_sub(ch.map_or(0, char::len_utf8));
+            row = step & !MATCH;
+        }
+        self.read(end.saturating_sub(at));
+        Ok(start)
+    }
+
+    fn read(&mut self, bytes: usize) {
+        self.reads_left = self.reads_left.saturating_sub(bytes);
+        self.steps_left = self.steps_left.saturating_sub(bytes);
+    }
+
+    /// Pays for one step that visited `states`. False when there is nothing left to pay with.
+    fn pay(&mut self, states: usize) -> bool {
+        self.makes_left = self.makes_left.saturating_sub(1);
+        self.steps_left = self.steps_left.saturating_sub(states);
+        self.makes_left != 0 && self.steps_left != 0
+    }
+
+    /// Makes the step of the threads of `row` over `ch`, as [`Nfa::search_from`] moves them.
+    fn make_end_step<A: Allocator>(&mut self, nfa: &Nfa<A>, row: u32, sort: usize, ch: Option<char>) -> Result<Option<u32>, RegexError>
+    using alloc: Alloc<'_>
+    {
+        let Some(known) = self.ends.row(row) else { return Ok(None) };
+        let ahead = nfa.sorts.edge(ch);
+        self.marks.forget();
+        self.waiting.clear();
+        let mut matched = false;
+        let mut visited = 0usize;
+        let mut begins = false;
+        for &member in self.ends.members_of(known) {
+            begins = member == nfa.start;
+            self.stack.clear();
+            self.stack.try_push(member).map_err(|r| RegexError::alloc(r.why))?;
+            while let Some(id) = self.stack.pop() {
+                visited = visited.saturating_add(1);
+                if !self.marks.first_time(id) {
+                    continue;
+                }
+                let Some(inst) = nfa.state(id) else { continue };
+                match inst {
+                    Inst::Split { primary, secondary } => {
+                        self.stack.try_push(secondary).map_err(|r| RegexError::alloc(r.why))?;
+                        self.stack.try_push(primary).map_err(|r| RegexError::alloc(r.why))?;
+                    }
+                    Inst::Save { next, .. } => {
+                        self.stack.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
+                    }
+                    Inst::Anchor { kind, next } => {
+                        if holds(kind, known.edge, ahead) {
+                            self.stack.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
+                        }
+                    }
+                    Inst::Match => {
+                        matched = true;
+                        break;
+                    }
+                    Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } => {
+                        self.waiting.try_push(id).map_err(|r| RegexError::alloc(r.why))?;
+                    }
+                }
+            }
+            if matched {
+                // Every thread after this one has less priority.
+                break;
+            }
+        }
+        if !self.pay(visited) {
+            return Ok(None);
+        }
+        self.marks.forget();
+        self.made.clear();
+        if let Some(ch) = ch {
+            for &id in self.waiting.as_slice() {
+                if let Some(next) = nfa.state(id).and_then(|inst| nfa.after(inst, ch)) {
+                    if self.marks.first_time(next) {
+                        self.made.try_push(next).map_err(|r| RegexError::alloc(r.why))?;
+                    }
+                }
+            }
+            // Until there is a match, a thread begins at each position, after all others.
+            if begins && !matched {
+                self.made.try_push(nfa.start).map_err(|r| RegexError::alloc(r.why))?;
+            }
+        }
+        let idle = nfa.sorts.beginnings.is_some() && self.made.as_slice() == [nfa.start];
+        let flags = if matched { MATCH } else { 0 } | if idle { IDLE } else { 0 };
+        self.ends.note(row, sort, self.made.as_slice(), ahead, flags).map(Some)
+    }
+
+    /// Makes the step backward over `ch`: from the states that lead to the match after it to those
+    /// that lead there from before it.
+    fn make_start_step<A: Allocator>(&mut self, nfa: &Nfa<A>, row: u32, sort: usize, ch: Option<char>) -> Result<Option<u32>, RegexError>
+    using alloc: Alloc<'_>
+    {
+        let Some(known) = self.starts.row(row) else { return Ok(None) };
+        let behind = nfa.sorts.edge(ch);
+        self.marks.forget();
+        self.waiting.clear();
+        self.stack.clear();
+        self.stack.try_extend_from_slice(self.starts.members_of(known)).map_err(RegexError::alloc)?;
+        let mut matched = false;
+        let mut visited = 0usize;
+        while let Some(id) = self.stack.pop() {
+            visited = visited.saturating_add(1);
+            if !self.marks.first_time(id) {
+                continue;
+            }
+            matched |= id == nfa.start;
+            self.waiting.try_push(id).map_err(|r| RegexError::alloc(r.why))?;
+            for &source in self.sources.of(id) {
+                let Some(inst) = nfa.state(source) else { continue };
+                let passes = match inst {
+                    Inst::Split { .. } | Inst::Save { .. } => true,
+                    Inst::Anchor { kind, .. } => holds(kind, behind, known.edge),
+                    Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } | Inst::Match => false,
+                };
+                if passes {
+                    self.stack.try_push(source).map_err(|r| RegexError::alloc(r.why))?;
+                }
+            }
+        }
+        if !self.pay(visited) {
+            return Ok(None);
+        }
+        self.marks.forget();
+        self.made.clear();
+        if let Some(ch) = ch {
+            for &id in self.waiting.as_slice() {
+                for &source in self.sources.of(id) {
+                    let takes = nfa.state(source).is_some_and(|inst| nfa.after(inst, ch).is_some());
+                    if takes && self.marks.first_time(source) {
+                        self.made.try_push(source).map_err(|r| RegexError::alloc(r.why))?;
+                    }
+                }
+            }
+        }
+        let flags = if matched { MATCH } else { 0 };
+        self.starts.note(row, sort, self.made.as_slice(), behind, flags).map(Some)
+    }
+}
+
+/// Where the forward scan ended.
+enum Reach {
+    Nothing,
+    End { floor: usize, end: usize },
+    GaveUp,
+}
+
+#[inline]
+fn char_after(text: &str, at: usize) -> Option<char> {
+    text.get(at..)?.chars().next()
+}
+
+#[inline]
+fn char_before(text: &str, at: usize) -> Option<char> {
+    text.get(..at)?.chars().next_back()
+}
