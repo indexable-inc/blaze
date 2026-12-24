@@ -1,6 +1,6 @@
 # Native compiler
 
-Build with `zig build` here (Zig 0.17.1) to get `zig-out/bin/blaze`. To find where to fix something, [look up the symptom](README.md#where-to-change-things). A test for an incremental bug includes the edit and checks what is rebuilt. Before submitting run `zig build quick`.
+Build with `zig build` here (Zig 0.17.1) to get `zig-out/bin/blaze`. To find where to fix something, [look up the symptom](README.md#where-to-change-things). A test for an incremental bug includes the edit and checks what is rebuilt. Before submitting run `zig build quick`. The `quick` job of a pull request warns if the last `ci` or `archive` run on main failed. Open that run: repair it, or see that somebody does, before you merge more.
 
 ## TigerStyle
 
