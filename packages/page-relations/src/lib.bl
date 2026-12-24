@@ -175,6 +175,24 @@ impl Mobile {
         }
     }
 
+    /// The answer stays in sight on a phone after the drawing scrolls away.
+    fn ask(self, out: &mut impl core::fmt::Write, size: u32, query: u32) -> core::fmt::Result {
+        out.write_str(r##"<template data-target="#relations .shape">"##)?;
+        outline(mut *out, query)?;
+        out.write_str("</template>")?;
+        self.say(mut *out, size, query)?;
+        for i in 0..4 {
+            write!(out,r##"<template data-target="[data-ask][data-value='{i}']" data-attr="aria-checked">{}</template>"##, i == query)?;
+        }
+        Ok(())
+    }
+
+    fn say(self, out: &mut impl core::fmt::Write, size: u32, query: u32) -> core::fmt::Result {
+        out.write_str(r##"<template data-target="#relations .says">"##)?;
+        self.answer(mut *out, size, query)?;
+        out.write_str("</template>")
+    }
+
     fn answer(self, out: &mut impl core::fmt::Write, size: u32, query: u32) -> core::fmt::Result {
         let all = roster(size,self.log,self.order);
         let crew = &all.rows[..all.n];
