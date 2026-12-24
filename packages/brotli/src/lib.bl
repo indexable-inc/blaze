@@ -1,0 +1,242 @@
+//! Decode a single RFC 7932 Brotli stream with an explicit output limit.
+//! A stream must end on its last byte. Padding must be zero. The bit reader
+//! borrows the coded input, and back-references use the output as the window.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod tables;
+mod code;
+#[cfg(test)]
+mod tests;
+
+use tables::*;
+use code::{Bits, Code};
+use core::alloc::Allocator;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+type Error {
+    Truncated
+    | Invalid
+    | Trailing
+    | Limit
+    | Allocation
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Error::Truncated => "incomplete Brotli stream",
+            Error::Invalid => "invalid Brotli stream",
+            Error::Trailing => "bytes after the Brotli stream",
+            Error::Limit => "Brotli output exceeds its limit",
+            Error::Allocation => "cannot allocate Brotli decoder storage",
+        })
+    }
+}
+impl core::error::Error for Error {}
+
+/// A bound in bytes, including all meta-blocks. Zero allows only empty output.
+fn decompress_in<A: Allocator + Copy>(input: [u8], max_out: usize, alloc: A) -> Result<own::Vec<u8,A>, Error> {
+    let mut b = Bits::new(input)?;
+    let mut out = own::Vec::new_in(alloc);
+    let mut recent = [4usize, 11, 15, 16];
+    let window = (1usize << b.window()?) - 16;
+    loop {
+        let last = b.take(1)? != 0;
+        if last && b.take(1)? != 0 { break; }
+        let n = b.take(2)?;
+        if n == 3 {
+            if b.take(1)? != 0 { return Err(Error::Invalid); }
+            let bytes = b.take(2)?;
+            let skip = if bytes == 0 { 0 } else { b.length(bytes, 8, 1)? };
+            b.raw(skip)?;
+        } else {
+            let length = b.length(4 + n, 4, 4)?;
+            if length > max_out - out.len() { return Err(Error::Limit); }
+            if !last && b.take(1)? != 0 {
+                out.try_extend_from_slice(b.raw(length)?).map_err(|_| Error::Allocation)?;
+            } else {
+                let end = out.len() + length;
+                compressed(mut b, mut out, mut recent, window, end, alloc)?;
+            }
+        }
+        if last { break; }
+    }
+    b.finish()?;
+    Ok(out)
+}
+
+/// Literal, command and distance blocks switch independently.
+type Blocks(types: usize, current: usize, previous: usize, left: usize, rules: (Code, Code)?)
+
+impl Blocks {
+    fn start(mut b: Bits) -> Result<Self, Error> {
+        let types = b.count()?;
+        let mut s = Self { types, current: 0, previous: 1, left: usize::MAX, rules: None };
+        if types > 1 {
+            let kind = b.code(types + 2)?;
+            let count = b.code(26)?;
+            s.left = block_count(mut b, count)?;
+            s.rules = Some((kind, count));
+        }
+        Ok(s)
+    }
+
+    fn next(mut self, mut b: Bits) -> Result<usize, Error> {
+        if self.left == 0 {
+            let (kind, count) = self.rules.as_ref().ok_or(Error::Invalid)?;
+            let next = match kind.read(mut b)? {
+                0 => self.previous,
+                1 => (self.current + 1) % self.types,
+                v => v - 2,
+            };
+            self.previous = self.current;
+            self.current = next;
+            self.left = block_count(mut b, count)?;
+        }
+        self.left -= 1;
+        Ok(self.current)
+    }
+}
+
+fn block_count(mut b: Bits, code: Code) -> Result<usize, Error> {
+    let i = code.read(mut b)?;
+    if i >= BLOCK_OFF.len() { return Err(Error::Invalid); }
+    Ok(BLOCK_OFF[i] as usize + b.take(BLOCK_EXTRA[i] as usize)?)
+}
+
+fn context(mode: u8, bytes: [u8]) -> usize {
+    let one = bytes.last().copied().unwrap_or(0) as usize;
+    let two = if bytes.len() > 1 { bytes[bytes.len() - 2] as usize } else { 0 };
+    match mode {
+        0 => one & 63,
+        1 => one >> 2,
+        2 => (LUT0[one] | LUT1[two]) as usize,
+        _ => ((LUT2[one] << 3) | LUT2[two]) as usize,
+    }
+}
+
+fn distance(mut b: Bits, code: usize, recent: [usize; 4], direct: usize, postfix: usize) -> Result<usize, Error> {
+    if code < 4 { return Ok(recent[code]); }
+    if code < 16 {
+        let delta = SHORT_DELTA[(code - 4) % 6];
+        let result = recent[if code < 10 { 0 } else { 1 }] as isize + delta as isize;
+        if result < 1 { return Err(Error::Invalid); }
+        return Ok(result as usize);
+    }
+    if code < direct + 16 { return Ok(code - 15); }
+    let adj = code - direct - 16;
+    let high = adj >> postfix;
+    let low = adj & ((1 << postfix) - 1);
+    let width = 1 + (high >> 1);
+    let base = ((2 + (high & 1)) << width) - 4;
+    Ok(((base + b.take(width)?) << postfix) + low + direct + 1)
+}
+
+fn compressed<A: Allocator + Copy>(
+    mut b: Bits, mut out: own::Vec<u8,A>, mut recent: [usize; 4], window: usize, end: usize, alloc: A,
+) -> Result<(), Error> {
+    let mut lit = Blocks::start(mut b)?;
+    let mut cmd = Blocks::start(mut b)?;
+    let mut dist = Blocks::start(mut b)?;
+    let postfix = b.take(2)?;
+    let direct = b.take(4)? << postfix;
+    let mut modes = [0u8; 256];
+    for mode in modes.iter_mut().take(lit.types) { *mode = b.take(2)? as u8; }
+    let mut literals = [0u8; 64 * 256];
+    let mut distances = [0u8; 4 * 256];
+    let nlit = b.map(mut literals[..64 * lit.types])?;
+    let ndist = b.map(mut distances[..4 * dist.types])?;
+    // Each group has at most 256 trees irrespective of input or output length.
+    let mut trees = own::Vec::try_with_capacity_in(nlit + cmd.types + ndist, alloc).map_err(|_| Error::Allocation)?;
+    for _ in 0..nlit { trees.push(b.code(256)?); }
+    for _ in 0..cmd.types { trees.push(b.code(704)?); }
+    for _ in 0..ndist { trees.push(b.code(16 + direct + (48 << postfix))?); }
+    while out.len() < end {
+        let start = b.at;
+        let before = out.len();
+        let symbol = trees[nlit + cmd.next(mut b)?].read(mut b)?;
+        let group = symbol >> 6;
+        if group >= CMD_INSERT_BASE.len() { return Err(Error::Invalid); }
+        let ins = CMD_INSERT_BASE[group] as usize + ((symbol >> 3) & 7);
+        let cp = CMD_COPY_BASE[group] as usize + (symbol & 7);
+        if ins >= INSERT_OFF.len() || cp >= COPY_OFF.len() { return Err(Error::Invalid); }
+        let insert = INSERT_OFF[ins] as usize + b.take(INSERT_EXTRA[ins] as usize)?;
+        let copy = COPY_OFF[cp] as usize + b.take(COPY_EXTRA[cp] as usize)?;
+        if insert > end - out.len() { return Err(Error::Invalid); }
+        out.try_reserve(insert).map_err(|_| Error::Allocation)?;
+        for _ in 0..insert {
+            let kind = lit.next(mut b)?;
+            let index = if nlit == 1 { 0 } else {
+                let mode = *modes.get(kind).ok_or(Error::Invalid)?;
+                *literals.get(kind * 64 + context(mode, out.as_slice())).ok_or(Error::Invalid)? as usize
+            };
+            out.push(trees[index].read(mut b)? as u8);
+        }
+        if out.len() == end { break; }
+        let code = if symbol < 128 { 0 } else {
+            let kind = dist.next(mut b)?;
+            let index = *distances.get(kind * 4 + (copy - 2).min(3)).ok_or(Error::Invalid)? as usize;
+            trees[nlit + cmd.types + index].read(mut b)?
+        };
+        let back = distance(mut b, code, recent, direct, postfix)?;
+        let available = out.len().min(window);
+        if back > available {
+            dictionary(mut out, copy, back - available - 1, end)?;
+            // An omission can erase a whole word. A run of zero-bit codes
+            // producing nothing must not leave the decoder in a loop.
+            if b.at == start && out.len() == before { return Err(Error::Invalid); }
+        } else {
+            if copy > end - out.len() { return Err(Error::Invalid); }
+            if code != 0 {
+                recent.rotate_right(1);
+                recent[0] = back;
+            }
+            out.try_reserve(copy).map_err(|_| Error::Allocation)?;
+            if !out.extend_back(back, copy) { return Err(Error::Invalid); }
+        }
+    }
+    Ok(())
+}
+
+/// Transform a dictionary reference before checking its actual output size.
+/// The encoded length includes neither the added affixes nor the omissions.
+fn dictionary<A: Allocator>(mut out: own::Vec<u8,A>, size: usize, index: usize, end: usize) -> Result<(), Error> {
+    if size < 4 || size >= DICT_BITS.len() { return Err(Error::Invalid); }
+    let bits = DICT_BITS[size];
+    let start = DICT_OFF[size] as usize + size * (index & ((1 << bits) - 1));
+    let spec = TR_SPEC.get(index >> bits).ok_or(Error::Invalid)?;
+    let mut word = [0u8; 24];
+    word[..size].copy_from_slice(&DICT[start..start+size]);
+    let mut first = 0;
+    let mut last = size;
+    match spec.kind {
+        0 => {}
+        1 | 2 => {
+            let mut at = 0;
+            while at < size {
+                let c = word[at];
+                if c < 192 {
+                    word[at] = c.to_ascii_uppercase();
+                    at += 1;
+                } else if c < 224 {
+                    if at + 1 < size { word[at+1] ^= 32; }
+                    at += 2;
+                } else {
+                    if at + 2 < size { word[at+2] ^= 5; }
+                    at += 3;
+                }
+                if spec.kind == 1 { break; }
+            }
+        }
+        3..=11 => first = (spec.kind - 2).min(size),
+        n => last = size.saturating_sub(n - 11),
+    }
+    let n = spec.prefix_len + (last - first) + spec.suffix_len;
+    if n > end - out.len() { return Err(Error::Invalid); }
+    out.try_reserve(n).map_err(|_| Error::Allocation)?;
+    out.extend_from_slice(&TR_STR[spec.prefix..spec.prefix + spec.prefix_len]);
+    out.extend_from_slice(&word[first..last]);
+    out.extend_from_slice(&TR_STR[spec.suffix..spec.suffix + spec.suffix_len]);
+    Ok(())
+}

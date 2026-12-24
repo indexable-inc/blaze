@@ -88,7 +88,10 @@ pub fn sort_texts(n: u64) -> u64 {
     let base: Vec<String> = (0..256).map(|i| format!("key_{}", i * 2_654_435_761u64 % 1_000_003 + 1_000_000)).collect();
     (0..n / 256).fold(0, |sum: u64, _| {
         let mut texts = base.clone();
-        texts.sort();
+        if let Err(error) = sort::sort_text_in(own::Heap::process().alloc(), mut texts) {
+            eprintln!("Cannot allocate scratch for the text sort: {error}");
+            std::process::exit(1);
+        }
         let mut word = 0u64;
         for (at, text) in texts.iter().enumerate() {
             word = text.bytes().fold(word, |word, byte| word.wrapping_mul(31).wrapping_add(u64::from(byte)));
@@ -112,7 +115,10 @@ pub fn join(n: u64) -> u64 {
 pub fn sort_numbers(n: u64) -> u64 {
     (0..n / 4096).fold(0, |sum: u64, run| {
         let mut numbers: Vec<u64> = (0..4096).map(|i| mix(run << 12 | i)).collect();
-        numbers.sort_unstable();
+        if let Err(error) = sort::sort_in(own::Heap::process().alloc(), mut numbers) {
+            eprintln!("Cannot allocate scratch for the integer sort: {error}");
+            std::process::exit(1);
+        }
         let mut word = 0u64;
         for (at, number) in numbers.iter().enumerate() {
             word = word.wrapping_mul(31).wrapping_add(*number);
