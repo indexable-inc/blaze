@@ -1,6 +1,7 @@
 //! How often each block runs, guessed from the graph alone. A turn of a loop counts eight times what enters it. A side
 //! that ends the program, throws, or calls what is marked as rare gets next to nothing, and the other side everything.
-//! Otherwise the side that stays in the loop and the side without a call are the likelier ones.
+//! So does what a pass has marked as rare. Otherwise the side that stays in the loop and the side without a call are the
+//! likelier ones.
 //!
 //! Only cost is decided from this, so a wrong guess is slow and never wrong.
 const std = @import("std");
@@ -71,6 +72,7 @@ fn look(f: *const Function, b: u32, comptime Fact: type, facts: []const Fact, co
     const block = f.blocks.items[b];
     const ops = f.insts.items(.op)[block.inst_start..block.inst_end];
     const aux = f.insts.items(.aux)[block.inst_start..block.inst_end];
+    if (f.isRare(b)) return .rare;
     var calls = false;
     for (ops, aux) |op, target| switch (op) {
         .call => {

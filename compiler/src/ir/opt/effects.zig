@@ -2,6 +2,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Attrs = ssa.Attributes;
+const derived = @import("derived.zig");
 
 /// An explicit stack bounds depth even for long call chains. An edge to an
 /// unfinished ancestor sees no guarantees, so cycles cannot prove themselves.
@@ -17,12 +18,13 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     defer a.free(stack);
     var most: usize = 0;
     for (funcs) |*f| most = @max(most, f.insts.len);
-    const from = try a.alloc(u32, most);
+    const from = try a.alloc(derived.Mask, most);
     defer a.free(from);
     for (funcs, facts) |*f, *out| out.* = .{
         .cold = f.attrs.cold,
         .noreturn_ = f.attrs.noreturn_,
         .inlining = f.attrs.inlining,
+        .made = made(f),
     };
     for (funcs, 0..) |_, root| {
         if (seen[root]) continue;
@@ -42,12 +44,22 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
                 break;
             } else {
                 facts[frame.id] = analyze(f, facts, facts[frame.id]);
-                borrows(f, facts, from[0..f.insts.len], &facts[frame.id]);
+                borrows(f, module, facts, from[0..f.insts.len], &facts[frame.id]);
                 depth -= 1;
             }
         }
     }
     return facts;
+}
+
+fn made(f: *const ssa.Function) u7 {
+    if (f.param_count == 0 or f.convention != .system or f.ret_type.isPair()) return 0;
+    for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, index, i| {
+        if (op != .param or index != 0) continue;
+        const claim = f.borrow(@intCast(i)) orelse return 0;
+        return if (claim.made) @intCast(@min(claim.whole(), 127)) else 0;
+    }
+    return 0;
 }
 
 const PtrOrigin = enum { local, arg0, other };
@@ -216,54 +228,19 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
     return out;
 }
 
-/// `Attributes.lent` and `Attributes.unwritten`. `from` says of each value from which parameters it may be an address.
-/// A comparison tells one bit of an address, and what is loaded is no address of the place itself unless somebody stored
-/// that, which counts. Everything else that is computed from an address may be one.
-fn borrows(f: *const ssa.Function, facts: ssa.CalleeFacts, from: []u32, out: *Attrs) void {
+/// `Attributes.lent` and `Attributes.unwritten`.
+fn borrows(f: *const ssa.Function, module: *const ssa.Module, facts: ssa.CalleeFacts, from: []derived.Mask, out: *Attrs) void {
     if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return;
-    const ops = f.insts.items(.op);
-    @memset(from, 0);
-    var all: u32 = 0;
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (ops, 0..) |op, i| {
-            const now: u32 = switch (op) {
-                .param => if (f.insts.items(.aux)[i] < 32) @as(u32, 1) << @intCast(f.insts.items(.aux)[i]) else 0,
-                .argument_area => return,
-                .phi, .copy, .reinterpret, .select, .gep, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .udiv, .sdiv, .urem => of: {
-                    var mask: u32 = 0;
-                    var inputs = f.operands(i);
-                    while (inputs.next()) |input| mask |= from[input.value];
-                    break :of mask;
-                },
-                else => 0,
-            };
-            changed = changed or now & ~from[i] != 0;
-            from[i] |= now;
-            if (op == .param) all |= now;
-        }
+    // A parameter without an instruction is one that nobody reads, such as the `&self` of an allocator without fields.
+    const all: derived.Mask = (@as(derived.Mask, 1) << @min(f.param_count, 32)) - 1;
+    for (f.insts.items(.op), f.insts.items(.aux), from) |op, aux, *mask| {
+        if (op == .argument_area) return;
+        mask.* = if (op == .param and aux < 32) @as(derived.Mask, 1) << @intCast(aux) else 0;
     }
-    var kept: u32 = 0;
-    var written: u32 = 0;
-    for (ops, 0..) |op, i| switch (op) {
-        .block, .param, .phi, .copy, .reinterpret, .select, .gep, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .udiv, .sdiv, .urem => {},
-        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .branch, .load8, .load16, .load32, .load64, .load128 => {},
-        .store8, .store16, .store32, .store64, .store128 => {
-            kept |= from[f.insts.items(.rhs)[i]];
-            written |= from[f.insts.items(.lhs)[i]];
-        },
-        else => {
-            var inputs = f.operands(i);
-            var k: usize = 0;
-            while (inputs.next()) |input| : (k += 1) {
-                if (op != .call or !Attrs.takes(facts, .lent, f, i, k)) kept |= from[input.value];
-                if (op != .call or !Attrs.takes(facts, .unwritten, f, i, k)) written |= from[input.value];
-            }
-        },
-    };
-    out.lent = @truncate(all & ~kept);
-    out.unwritten = @truncate(all & ~kept & ~written);
+    derived.spread(f, module, from);
+    const fate = derived.fate(f, module, facts, from);
+    out.lent = @truncate(all & ~fate.kept);
+    out.unwritten = @truncate(all & ~fate.kept & ~fate.written);
 }
 
 const Access = @import("memory_ssa.zig").Access;
@@ -489,8 +466,15 @@ test "a function tells which addresses it does not keep" {
         }
         try m.functions.append(a, try b.finish());
     }
-    // The last one loses its first parameter, which it returns, and only reads by way of the others.
-    for (try infer(a, &m), [_]u16{ 0b001, 0b010, 0b110 }, [_]u16{ 0, 0, 0b110 }) |fact, kept, read| {
+    // One that does not look at what it gets.
+    var idle = try ssa.SsaBuilder.init(a, "idle", &.{ .ptr, .ptr, .ptr }, .ptr);
+    const only = try idle.createBlock();
+    idle.switchToBlock(only);
+    try idle.sealBlock(only);
+    try idle.ret(try idle.param(1));
+    try m.functions.append(a, try idle.finish());
+    // The third one loses its first parameter, which it returns, and only reads by way of the others.
+    for (try infer(a, &m), [_]u16{ 0b001, 0b010, 0b110, 0b101 }, [_]u16{ 0, 0, 0b110, 0b101 }) |fact, kept, read| {
         try t.expectEqual(kept, fact.lent);
         try t.expectEqual(read, fact.unwritten);
     }

@@ -236,6 +236,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 const proof = ssa.Borrow.decode(func.insts.get(i)) orelse return error.TypeMismatch;
                 if (proof.alignment != 0 and !std.math.isPowerOfTwo(proof.alignment)) return error.TypeMismatch;
                 if (proof.frozen and proof.exclusive) return error.TypeMismatch;
+                if (proof.made and (op != .param or !proof.exclusive)) return error.TypeMismatch;
                 if (op == .param and proof.input != auxs[i]) return error.InvalidParamIndex;
                 if (op == .copy and (auxs[i] == 0 or auxs[i] == NONE)) return error.TypeMismatch;
             }
@@ -396,6 +397,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     if (reachable) try checkQuads(tys, args);
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
+                        if (module_opt) |m| try checkRoom(m, func, callee, args);
                     } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
                         if (m.functions.items[callee].convention != .system) return error.InvalidCallTarget;
@@ -498,6 +500,54 @@ fn checkQuads(tys: []const IrType, args: []const ValueId) ValidateError!void {
         floats += @intFromBool(open or ty.isFloat());
     }
     if (open or (quads and floats > 8)) return error.TypeMismatch;
+}
+
+/// A copy can say how much room its destination has, which is no argument of the library's function: one more word, behind
+/// the length of `memcpy`. No other function of its kind has one.
+fn checkRoom(m: *const ssa.Module, f: *const Function, callee: ValueId, args: []const ValueId) !void {
+    if (args.len < 4 or callee >= f.insts.len or f.insts.items(.op)[callee] != .extern_addr) return;
+    const name = m.extern_syms.items[f.insts.items(.lhs)[callee]];
+    for ([_][]const u8{ "memcpy", "memmove", "memset", "memcmp" }, 0..) |known, k| {
+        if (!std.mem.eql(u8, name, known)) continue;
+        if (k != 0 or args.len != 4) return error.CallArgCountMismatch;
+        if (f.insts.items(.ty)[args[3]] != .u64) return error.TypeMismatch;
+    }
+}
+
+test "only a copy says how much room there is, once, as a word" {
+    const t = std.testing;
+    const Case = struct { name: []const u8, room: []const enum { word, pointer, half }, want: anyerror!void };
+    for ([_]Case{
+        .{ .name = "memcpy", .room = &.{}, .want = {} },
+        .{ .name = "memcpy", .room = &.{.word}, .want = {} },
+        .{ .name = "memcpy", .room = &.{.pointer}, .want = error.TypeMismatch },
+        .{ .name = "memcpy", .room = &.{.half}, .want = error.TypeMismatch },
+        .{ .name = "memcpy", .room = &.{ .word, .word }, .want = error.CallArgCountMismatch },
+        .{ .name = "memmove", .room = &.{.word}, .want = error.CallArgCountMismatch },
+        .{ .name = "memset", .room = &.{.word}, .want = error.CallArgCountMismatch },
+        .{ .name = "other", .room = &.{ .word, .word }, .want = {} },
+    }) |case| {
+        errdefer std.debug.print("{s} with {d} more\n", .{ case.name, case.room.len });
+        var m: ssa.Module = .{};
+        defer m.deinit(t.allocator);
+        var b = try ssa.SsaBuilder.init(t.allocator, "copy", &.{ .ptr, .ptr, .u64, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        var args: [5]ValueId = undefined;
+        for (args[0..3], 0..) |*arg, k| arg.* = try b.param(@intCast(k));
+        for (case.room, args[3..][0..case.room.len]) |what, *arg| arg.* = switch (what) {
+            .word => try b.param(3),
+            .pointer => args[1],
+            .half => try b.reinterpret(try b.param(3), .u32),
+        };
+        _ = try b.callIndirect(try b.externAddr(try m.internExternSym(t.allocator, case.name)), .void, args[0 .. 3 + case.room.len]);
+        try b.ret(null);
+        var f = try b.finish();
+        defer f.deinit(t.allocator);
+        if (case.want) |_| try validateFunc(t.allocator, &f, &m) else |want| try t.expectError(want, validateFunc(t.allocator, &f, &m));
+    }
 }
 
 test "call argument bounds precede quad type lookup" {

@@ -178,6 +178,8 @@ pub const Found = union(enum) {
     word: u64,
     /// Every lane of `of` by one number. `aux` is the operation with that number.
     turned: struct { of: Id, aux: u32 },
+    /// Another operation on two vectors.
+    joined: struct { op: VectorOp, x: Id, y: Id },
 };
 
 /// `x ^ x`, or `x == x`.
@@ -432,10 +434,20 @@ pub fn rewrite(f: *const Facts, aux: u32, x: Id, y: Id) ?Found {
             return .{ .word = (ssa.meaning.packet(aux, @splat(word), @splat(0)) orelse return null)[0] };
         } else return null,
         .vand128, .vor128, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4 => {},
+        .vadd_u8x16 => return pairs(f, x, y, .veven_u8x16, .vodd_u8x16, .vpairs_u8x16),
+        .vadd_u16x8 => return pairs(f, x, y, .veven_u16x8, .vodd_u16x8, .vpairs_u16x8),
+        .vadd_u32x4 => return pairs(f, x, y, .veven_u32x4, .vodd_u32x4, .vpairs_u32x4),
         else => return null,
     }
     const as = shape(aux).?;
     return first(f, as.head, as.width, x, .{ .id = y });
+}
+
+/// The even lanes of two vectors plus their odd lanes. The table cannot say it: its rules speak of one lane.
+fn pairs(f: *const Facts, a: Id, b: Id, even: VectorOp, odd: VectorOp, both: VectorOp) ?Found {
+    const x, const y = if (operation(f, a) == even) .{ a, b } else .{ b, a };
+    if (operation(f, x) != even or operation(f, y) != odd or f.lhs[x] != f.lhs[y] or f.rhs[x] != f.rhs[y]) return null;
+    return .{ .joined = .{ .op = both, .x = f.lhs[x], .y = f.rhs[x] } };
 }
 
 /// What a side of a rule gives for lanes of type T, or null where the numbers do not fit an instruction. In `A B` each
@@ -579,7 +591,7 @@ const Sheet = struct {
 test "a rewrite of vectors gives what the operation gives, and the question whether a mask is one is answered" {
     var prng = std.Random.DefaultPrng.init(39);
     const r = prng.random();
-    const ops = [_]VectorOp{ .vxor128, .vand128, .vor128, .veq_u8x16, .veq_u16x8, .veq_u32x4, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vadd_u8x16, .vqsub_u8x16, .vshl_u8x16, .vshl_u32x4, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i32x4 };
+    const ops = [_]VectorOp{ .vxor128, .vand128, .vor128, .veq_u8x16, .veq_u16x8, .veq_u32x4, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vadd_u8x16, .vqsub_u8x16, .vshl_u8x16, .vshl_u32x4, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i32x4, .vadd_u16x8, .vadd_u32x4 };
     const ends = [_]VectorOp{ .max, .min, .vmask_u8x16, .vword0, .vword1 };
     var seen = std.EnumArray(std.meta.Tag(Found), u32).initFill(0);
     for (0..40000) |_| {
@@ -620,6 +632,10 @@ test "a rewrite of vectors gives what the operation gives, and the question whet
                     .value => |id| values[id],
                     .zeros, .ones => ssa.meaning.packet(spelled(found).encode(), values[x], values[x]).?,
                     .word => |v| .{ v, 0 },
+                    .joined => |j| joined: {
+                        next = .{ j.op.encode(), j.x, j.y };
+                        break :joined ssa.meaning.packet(next[0], values[j.x], values[j.y]).?;
+                    },
                     .turned => |t| turned: {
                         next = .{ t.aux, t.of, t.of };
                         break :turned ssa.meaning.packet(t.aux, values[t.of], values[t.of]).?;
@@ -632,7 +648,23 @@ test "a rewrite of vectors gives what the operation gives, and the question whet
             s.encoded(next[0], next[1], next[2]);
         }
     }
-    for (seen.values) |count| try testing.expect(count > 100);
+    for (std.enums.values(std.meta.Tag(Found))) |tag| try testing.expect(tag == .joined or seen.get(tag) > 100);
+
+    // Even lanes and odd ones, in either order, of the same two vectors.
+    for ([_][3]VectorOp{ .{ .veven_u8x16, .vodd_u8x16, .vadd_u8x16 }, .{ .veven_u16x8, .vodd_u16x8, .vadd_u16x8 }, .{ .veven_u32x4, .vodd_u32x4, .vadd_u32x4 } }) |ops_| for (0..8) |way| {
+        var s: Sheet = .{};
+        s.leaf();
+        s.leaf();
+        s.push(ops_[0], 0, 1);
+        s.push(ops_[@intFromBool(way & 4 == 0)], @intFromBool(way & 2 != 0), 1);
+        const l: Id = if (way & 1 == 0) 2 else 3;
+        const found = rewrite(&s.facts(), ops_[2].encode(), l, 5 - l);
+        try testing.expectEqual(way < 2, found != null);
+        const j = (found orelse continue).joined;
+        const in = [2][2]u64{ .{ r.int(u64), r.int(u64) }, .{ r.int(u64), r.int(u64) } };
+        const parts = [2][2]u64{ ssa.meaning.packet(ops_[0].encode(), in[0], in[1]).?, ssa.meaning.packet(ops_[1].encode(), in[0], in[1]).? };
+        try testing.expectEqual(ssa.meaning.packet(ops_[2].encode(), parts[0], parts[1]).?, ssa.meaning.packet(j.op.encode(), in[j.x], in[j.y]).?);
+    };
 
     // `Mask` asks whether each lane is zero or all ones, for each of its widths, and `all` whether that holds.
     for ([_][2]VectorOp{ .{ .veq_u8x16, .vgt_i8x16 }, .{ .veq_u16x8, .vgt_i16x8 }, .{ .veq_u32x4, .vgt_i32x4 } }) |pair| {

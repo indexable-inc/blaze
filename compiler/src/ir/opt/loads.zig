@@ -175,17 +175,28 @@ const Memory = struct {
         if (!runs(.disjoint)) return start;
         if (marked.frozen(m.f)) return always;
         var load = marked;
+        var made = m.owner[load.ptr];
         var version = start;
         while (m.fuel != 0) {
             m.fuel -= 1;
             if (version < m.f.insts.len) {
                 if (m.touches(version, load)) return version;
                 version = m.before[version];
-            } else version = m.above(@intCast(version - m.f.insts.len), load) orelse {
+            } else version = m.above(@intCast(version - m.f.insts.len), load, made) orelse {
                 // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it promised.
                 const offset = std.math.cast(u32, load.origin.at) orelse return version;
+                // The address of an element is what its parts are, and they may be older than their sum.
+                if (Sum.of(m.f, load.ptr)) |parts| {
+                    const older = m.later(parts);
+                    if (older == made) return version;
+                    made = older;
+                    load.base = .unknown;
+                    load.root = load.origin.from;
+                    continue;
+                }
                 if (!load.origin.known or load.origin.from == load.ptr) return version;
                 load = .init(m.f, load.origin.from, offset, load.width);
+                made = m.owner[load.ptr];
                 continue;
             };
         }
@@ -194,9 +205,8 @@ const Memory = struct {
 
     /// The one version that all ways into block `b` bring for these bytes. A way back to `b` that does not write
     /// them brings nothing new.
-    fn above(m: *Memory, b: Block, load: Access) ?Version {
+    fn above(m: *Memory, b: Block, load: Access, made: Block) ?Version {
         // Behind the place where the address is made, the same name is an address of an earlier turn.
-        const made = m.owner[load.ptr];
         if (made == b or !m.tree.dominates(made, b)) return null;
         m.epoch += 1;
         m.seen[b] = m.epoch;
@@ -235,6 +245,13 @@ const Memory = struct {
         return if (one == NONE) null else one;
     }
 
+    /// The block from which on both parts are what they are. Both are on every way to their sum.
+    fn later(m: *const Memory, sum: Sum) Block {
+        const a = m.owner[sum.parts[0]];
+        const b = m.owner[sum.parts[1]];
+        return if (m.tree.dominates(a, b)) b else a;
+    }
+
     fn met(m: *const Memory, b: Block) Version {
         return @intCast(m.f.insts.len + b);
     }
@@ -251,15 +268,62 @@ const Memory = struct {
     }
 };
 
+/// An address at a distance that only the program knows: a value, `by` times another one, and `at`.
+const Sum = struct {
+    parts: [2]Id,
+    by: u32,
+    at: u64,
+
+    fn of(f: *const F, ptr: Id) ?Sum {
+        const base = bare(f, ptr);
+        const x = f.insts.get(base.from);
+        if (x.op != .add and x.op != .gep or !word(f, base.from)) return null;
+        const by: u32 = if (x.op == .add) 1 else x.aux;
+        const parts = [2]Place{ bare(f, x.lhs), bare(f, x.rhs) };
+        var sum: Sum = .{ .parts = .{ parts[0].from, parts[1].from }, .by = by, .at = base.at +% parts[0].at +% parts[1].at *% by };
+        if (by == 1 and sum.parts[1] < sum.parts[0]) std.mem.swap(Id, &sum.parts[0], &sum.parts[1]);
+        return sum;
+    }
+
+    /// The value that `id` names again or is at a known distance from.
+    fn bare(f: *const F, id: Id) Place {
+        var p: Place = .{ .from = id };
+        for (0..8) |_| {
+            const x = f.insts.get(p.from);
+            // Fewer bits than an address has wrap earlier.
+            const next = switch (x.op) {
+                .copy, .reinterpret => x.lhs,
+                .gep => if (f.insts.items(.op)[x.rhs] == .const_u64) x.lhs else break,
+                .add => if (f.insts.items(.op)[x.rhs] == .const_u64) x.lhs else if (f.insts.items(.op)[x.lhs] == .const_u64) x.rhs else break,
+                else => break,
+            };
+            if (!word(f, p.from) or !word(f, next)) break;
+            if (x.op == .add or x.op == .gep) p.at +%= f.insts.get(if (next == x.lhs) x.rhs else x.lhs).constVal() *% if (x.op == .gep) x.aux else 1;
+            p.from = next;
+        }
+        return p;
+    }
+
+    fn word(f: *const F, id: Id) bool {
+        const ty = f.insts.items(.ty)[id];
+        return ty == .u64 or ty == .ptr;
+    }
+};
+
 /// The address is the value it was made from and a distance, so two pointers to one place are the same.
 const Key = struct {
     op: ssa.Op,
     ty: ssa.IrType,
     from: Id,
     at: u64,
+    /// The other part of an address that is a sum, and how often it counts.
+    other: Id = NONE,
+    by: u32 = 0,
     version: Version,
 
-    fn of(op: ssa.Op, ty: ssa.IrType, access: Access, version: Version) Key {
+    fn of(f: *const F, op: ssa.Op, ty: ssa.IrType, access: Access, version: Version) Key {
+        if (Sum.of(f, access.ptr)) |sum|
+            return .{ .op = op, .ty = ty, .from = sum.parts[0], .at = sum.at +% access.offset, .other = sum.parts[1], .by = sum.by, .version = version };
         if (access.origin.known) return .{ .op = op, .ty = ty, .from = access.origin.from, .at = access.origin.at, .version = version };
         return .{ .op = op, .ty = ty, .from = access.ptr, .at = access.offset, .version = version };
     }
@@ -290,13 +354,13 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
                 if (x.op != .store64 and x.op != .store128) continue;
                 const ty = f.insts.items(.ty)[x.rhs];
                 const op: ssa.Op = if (x.op == .store128) .load128 else .load64;
-                if (x.op == .store128 or ty == .u64 or ty == .ptr) try held.put(a, .of(op, ty, .init(f, x.lhs, x.aux, op.accessWidth()), version), .{ .value = x.rhs, .block = b });
+                if (x.op == .store128 or ty == .u64 or ty == .ptr) try held.put(a, .of(f, op, ty, .init(f, x.lhs, x.aux, op.accessWidth()), version), .{ .value = x.rhs, .block = b });
                 continue;
             }
             if (!x.op.isLoad()) continue;
             if (x.lhs < f.insts.len and m.own.get(x.lhs)) continue;
             const access: Access = .init(f, x.lhs, x.rhs, x.op.accessWidth());
-            const slot = try held.getOrPut(a, .of(x.op, x.ty, access, m.last(access, version)));
+            const slot = try held.getOrPut(a, .of(f, x.op, x.ty, access, m.last(access, version)));
             // Blocks come in the order of the tree, so whoever does not dominate this one dominates none that follows.
             if (slot.found_existing and tree.dominates(slot.value_ptr.block, b)) {
                 f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = slot.value_ptr.value });
@@ -458,6 +522,58 @@ test "a load is reused under another name of its address, and not at another add
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(left, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
+}
+
+test "a load of an element is reused under another name of the slice or the index, and not at another index or after a write" {
+    const t = std.testing;
+    const Case = enum { same, swapped, scaled, moved, next, wider, stored };
+    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |turns| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "element", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const top = try b.createBlock();
+        const below = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        try b.writeVar(0, entry, try b.param(1));
+        try b.jump(top);
+        b.switchToBlock(top);
+        const i = try b.readVar(0, top);
+        const one = try b.constU64(1);
+        const first = try b.load64(try b.add(try b.know(p, .{ .nonzero = true }), i), 8);
+        // In a loop the index is another one each turn, and so is the word.
+        try b.writeVar(0, top, try b.add(i, one));
+        try b.branch(first, below, out);
+        b.switchToBlock(below);
+        const name = try b.know(p, .{ .nonzero = true });
+        const again = switch (case) {
+            .same => try b.load64(try b.know(try b.add(name, i), .{ .nonzero = true }), 8),
+            .swapped => try b.load64(try b.add(try b.add(i, one), name), 7),
+            .scaled => try b.load64(try b.reinterpret(try b.gep(try b.reinterpret(name, .ptr), i, 1), .u64), 8),
+            .moved => try b.load64(try b.add(try b.add(name, one), i), 7),
+            .next => try b.load64(try b.add(name, try b.add(i, one)), 8),
+            .wider => try b.load64(try b.gep(try b.reinterpret(name, .ptr), i, 8), 8),
+            .stored => word: {
+                try b.store64(try b.add(name, first), i, 0);
+                break :word try b.load64(try b.add(name, i), 8);
+            },
+        };
+        if (turns) try b.branch(again, top, out) else try b.jump(out);
+        b.switchToBlock(out);
+        try b.ret(first);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        const once = switch (case) {
+            .same, .swapped, .scaled, .moved => true,
+            .next, .wider, .stored => false,
+        };
+        try t.expectEqual(once, try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, if (once) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+    };
 }
 
 test "what a shared argument covers is the same after a write elsewhere" {

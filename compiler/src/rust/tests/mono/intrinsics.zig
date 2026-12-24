@@ -155,6 +155,35 @@ test "rust.code fills, overlapping copies and volatile accesses" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code a copy into room moves the values, and a constant refuses room that is not there" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn copy_into_room<T>(s:*const T,d:*mut T,n:usize,room:usize);
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = "const fn run(n:usize,room:usize)->i32{unsafe{let s=[7u16,8,9]; let mut d=[1u16;20]; copy_into_room(&raw const s[0],&raw mut d[2],n,room); (d[0]+d[1]+d[2]+d[3]) as i32}} ";
+    for ([_]struct { []const u8, ?i32 }{
+        .{ "2,18", 17 },   .{ "3,3", 17 },   .{ "2,2", 17 },                     .{ "3,18", 17 },
+        // One more than the array has, fewer than there are values, and more bytes than an address can say.
+        .{ "2,19", null }, .{ "3,2", null }, .{ "2,9223372036854775809", null },
+    }) |case| {
+        errdefer std.debug.print("copy {s}\n", .{case[0]});
+        const source = try std.mem.concat(a, u8, &.{ prelude, start, "const K:i32=run(", case[0], "); fn f()->i32{K}" });
+        if (case[1]) |want| {
+            try dispatch.expectSource(source, want);
+            // The same in the program.
+            try dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, start, "fn f()->i32{run(", case[0], ")}" }), want);
+        } else {
+            var product: @import("../../mono/mod.zig").Product = .{};
+            try std.testing.expectError(error.OutOfBounds, @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ dispatch.items, source, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" }), null, &product));
+        }
+    }
+}
+
 test "rust.code copies and fills of every short length, at every distance, touch their range alone" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

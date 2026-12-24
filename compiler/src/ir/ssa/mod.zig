@@ -9,12 +9,12 @@ const Allocator = std.mem.Allocator;
 
 pub const convention = @import("convention.zig");
 pub const digest = @import("digest.zig");
-pub const frequency = @import("frequency.zig");
 pub const order = @import("order.zig");
 pub const byte_map = @import("byte_map.zig");
 pub const jobs = @import("jobs.zig");
 pub const remap = @import("remap.zig");
 pub const meaning = @import("meaning.zig");
+pub const frequency = @import("frequency.zig");
 pub const Interp = @import("interp.zig");
 
 const dom = @import("dom.zig");
@@ -126,6 +126,9 @@ pub const Inst = struct {
         return .{ last, if (first == last) NONE else first };
     }
 
+    /// `lhs` of a `.block` that is seldom entered (`Function.isRare`).
+    pub const rarely: ValueId = NONE - 1;
+
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
         return .{
             .op = .const_u64,
@@ -219,7 +222,8 @@ pub const Attributes = packed struct(u64) {
     /// With `writes_only_arg0`, all of it is in these bytes behind that pointer. An end of zero: not known where.
     written_first: u8 = 0,
     written_end: u8 = 0,
-    _: u7 = 0,
+    /// So many bytes behind the first argument are `Borrow.made`.
+    made: u7 = 0,
     /// Parameters of which no address is left when the function ends: it stores none, returns none, and gives none to a
     /// callee that might. The first is bit 0, and what has no bit is not among them.
     lent: u16 = 0,
@@ -280,7 +284,9 @@ pub const Borrow = packed struct(u32) {
     input: u5,
     exclusive: bool = false,
     frozen: bool = false,
-    alignment: u8 = 0,
+    alignment: u7 = 0,
+    /// The caller's place for the result: what is there when the function starts, nobody put there and nobody reads.
+    made: bool = false,
     bytes: u8 = 0,
     /// A slice: `bytes` is the size of one element, and the next input is how many there are.
     counted: bool = false,
@@ -397,7 +403,7 @@ pub const Machine = struct {
         at: u32,
         kind: union(enum) {
             call: FnId,
-            /// The rest put an address into a register: on aarch64 `register`, in a site of four instructions.
+            /// The rest put an address into a register: on aarch64 `register`, in a site of two instructions.
             function: FnId,
             rodata: u32,
             global: u32,
@@ -539,8 +545,22 @@ pub const Function = struct {
         return self.insts.len == 0 and self.machine == null;
     }
 
+    /// Whether a pass knows that control seldom comes here. Only cost may depend on it: a pass that builds the block
+    /// again may forget it.
+    pub fn isRare(self: *const Function, blk: BlockId) bool {
+        return self.insts.items(.lhs)[self.blocks.items[blk].inst_start] == Inst.rarely;
+    }
+
     pub fn terminator(self: *const Function, blk: BlockId) Inst {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
+    }
+
+    /// The first instruction of a block that is no part of its entry: behind the phis and what a landing pad takes.
+    pub fn bodyOf(self: *const Function, blk: BlockId) ValueId {
+        const ops = self.insts.items(.op);
+        var at = self.blocks.items[blk].inst_start + 1;
+        while (ops[at] == .phi or ops[at] == .caught) at += 1;
+        return at;
     }
 
     /// Whether call `i` has a landing pad. The unwinder restores only callee-saved registers, so
@@ -551,6 +571,7 @@ pub const Function = struct {
     }
 
     pub fn isColdBlock(self: *const Function, blk_id: BlockId, callees: CalleeFacts) bool {
+        if (self.isRare(blk_id)) return true;
         const blk = self.blocks.items[blk_id];
         const ops = self.insts.items(.op);
         const auxs = self.insts.items(.aux);

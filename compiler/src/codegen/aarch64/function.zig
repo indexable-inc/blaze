@@ -93,6 +93,7 @@ const Emitter = struct {
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
     landings: *std.ArrayListUnmanaged(types.Landing),
+    literals: u32 = 0,
     last_use: std.ArrayListUnmanaged(u32) = .empty,
     branch_patches: std.ArrayListUnmanaged(BranchPatch) = .empty,
     div_trap_patches: std.ArrayListUnmanaged(u32) = .empty,
@@ -319,7 +320,10 @@ const Emitter = struct {
                 const known = if (e.flags) |s| s.value == c else false;
                 // With more readers than this one the comparison has to leave its flags.
                 const extrema = e.cpu.cssc and e.allocation.use_count[c] == 1;
-                const cond = try arithmetic.select(e.allocator, e.code, e.func, e.mode, extrema, locs, i, if (asked == .value and known) e.asksFlags() else asked, user != NONE and ops[user] == .store8 and rhss[user] == i);
+                const folded: ?u32 = if (e.mode != .native) null else for ([_]u32{ rhss[i], auxs[i] }) |v| {
+                    if (e.machine.get(v).op == .folded) break v;
+                } else null;
+                const cond = try arithmetic.select(e.allocator, e.code, e.func, e.mode, extrema, locs, i, if (asked == .value and known) e.asksFlags() else asked, folded, user != NONE and ops[user] == .store8 and rhss[user] == i);
                 if (cond) |s| e.says(i, c, s) else e.flags = null;
             },
             .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return e.emitMemory(i, blk_end),
@@ -399,7 +403,7 @@ const Emitter = struct {
                 if (e.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
                 const rd = dstRegOr(dst, SCR0);
                 const patch_idx: u32 = @intCast(e.code.items.len);
-                try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
+                try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP });
                 if (op == .extern_addr) {
                     try e.extern_patches.append(e.allocator, .{ .word_idx = patch_idx, .sym_id = lhs, .rd = rd });
                 } else {
@@ -625,6 +629,7 @@ const Emitter = struct {
             .externs = e.extern_patches.items,
             .landings = e.landings.items,
             .cuts = cuts,
+            .literals = &e.literals,
         };
         e.code.items.len = try @import("peephole.zig").optimize(e.scratch, e.code.items, .strict, relocations);
         const patches = if (check.on) try check.relocations(e.scratch, relocations) else {};
@@ -672,6 +677,10 @@ pub fn compileFunction(
     const looped = if (loops.function) |*f| f else source;
     var homes = try @import("../vector_homes.zig").lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
+    if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.vector_splits)) if (try @import("../vector_homes.zig").split(scratch, scratch, h, callee_clobbers orelse &.{})) |parted| {
+        h.deinit(scratch);
+        h.* = parted;
+    };
     const original = if (homes) |*h| h else looped;
     // Scalar locations cannot preserve vector lanes across spills or calls.
     if (original.ret_type.isVector()) return error.UnsupportedOp;
@@ -729,6 +738,7 @@ pub fn compileFunction(
         try emitter.emitBlock(@intCast(b_idx), blk);
     }
     try emitter.finalize(block_word_off, trace);
+    unwind.literals = emitter.literals;
     return allocation.frame_size;
 }
 

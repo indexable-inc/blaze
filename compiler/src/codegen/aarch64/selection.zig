@@ -126,6 +126,9 @@ fn wraps(f: *const Function, sum: u32) bool {
 // mutually exclusive. ADCS produces exactly s and out. Only s and
 // out may escape. No loads or stores move across the group.
 pub const limb_rows = 5;
+const middle_rows = 3 * limb_rows;
+/// A sum, its carry, the middle limbs, and the two rows of a high sum.
+const longest_chain = 2 + middle_rows + 2;
 fn limb(f: *const Function, uses: []const u32, p: u32) bool {
     const ops = f.insts.items(.op);
     const lhs = f.insts.items(.lhs);
@@ -150,8 +153,7 @@ fn chain(func: *const Function, use_count: []const u32, i: u32, end: u32) ?Chain
         var p = carry + 1;
         // The allocation checker records eight ordered operand pairs per
         // group. One low comparison and two per middle limb fit three.
-        const limit = 3 * limb_rows;
-        while (p - (carry + 1) < limit and end - p >= limb_rows and use_count[p - 1] == 1 and limb(func, use_count, p)) p += limb_rows;
+        while (p - (carry + 1) < middle_rows and end - p >= limb_rows and use_count[p - 1] == 1 and limb(func, use_count, p)) p += limb_rows;
         const carries = high(func, use_count, p - 1, end, false);
         // Where nothing adds the carry it is a question, and a branch or a select asks the flags of the sum itself.
         return if (carries.last == carry and asked(func, use_count, carry, end)) null else carries;
@@ -283,6 +285,9 @@ fn joinConditions(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, sca
     var nodes: [2 * joined.most - 1]u32 = undefined;
     nodes[0] = root;
     var n: usize = 1;
+    // Sums that made one of the comparisons as their carry.
+    var sums: [joined.most]u32 = undefined;
+    var carries: usize = 0;
     var k: usize = 0;
     while (k < n) : (k += 1) {
         const v = nodes[k];
@@ -291,16 +296,38 @@ fn joinConditions(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, sca
             if (n == nodes.len or x < first or x >= root or a.use_count[x] != 1) return false;
             if (scalars.len != 0 and scalars[x] != .ordinary) return false;
             if (!joined.isJoin(ops[x]) and !joined.isComparison(ops[x])) return false;
+            if (chainOf(m, first, x)) |sum| {
+                // What stands inside a longer chain is written there.
+                if (sum + 1 != x or m.get(sum).result != reg(x)) return false;
+                sums[carries] = sum;
+                carries += 1;
+            }
             nodes[n] = x;
             n += 1;
         }
     }
     if (!joined.possible(f, root)) return false;
-    if (share(m, f, a, scalars, nodes[0..n], end)) return true;
-    if (!lasts(m, f, a, nodes[0..n], root)) return false;
-    for (nodes[1..n]) |v| m.set(v, .{ .op = .folded });
-    m.set(root, .{ .op = .cmp_value });
+    if (!share(m, f, a, scalars, nodes[0..n], end)) {
+        if (!lasts(m, f, a, nodes[0..n], root)) return false;
+        for (nodes[1..n]) |v| m.set(v, .{ .op = .folded });
+        m.set(root, .{ .op = .cmp_value });
+    }
+    // The sequence compares for itself. A sum that still wrote its carry could write over what the sequence reads.
+    for (sums[0..carries]) |sum| m.set(sum, .{ .op = .expand });
     return true;
+}
+
+/// The sum or difference that computes row `x` along with itself.
+fn chainOf(m: *const mir.MFunc, first: u32, x: u32) ?u32 {
+    var i = x;
+    while (i > first and x - i < longest_chain) {
+        i -= 1;
+        switch (m.op(i)) {
+            .adds_adc, .subs_sbc => return if (m.get(i).result.id() >= x) i else null,
+            else => {},
+        }
+    }
+    return null;
 }
 
 /// How far a comparison looks for its readers, and how many it can have.
@@ -348,6 +375,32 @@ fn share(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []c
         .lhs = reg(root),
     });
     return true;
+}
+
+/// A value of one more than another, or its negative or its inverse, that only one select reads: the select computes it.
+fn change(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, first: u32, end: u32) void {
+    const x = f.insts.slice();
+    var v = first;
+    while (v < end) : (v += 1) {
+        const row = m.get(v);
+        switch (row.op) {
+            .extr, .adds_adc, .subs_sbc => {
+                v = row.result.id();
+                continue;
+            },
+            .expand => {},
+            .add, .sub, .eor => if (row.shift.amount != 0) continue,
+            else => continue,
+        }
+        if (a.use_count[v] != 1) continue;
+        const u = a.single_user[v];
+        if (u <= v or u >= end or x.items(.op)[u] != .select or x.items(.lhs)[u] == v) continue;
+        if (scalars.len != 0 and (scalars[v] != .ordinary or scalars[u] != .ordinary)) continue;
+        const other = if (x.items(.rhs)[u] == v) x.items(.aux)[u] else x.items(.rhs)[u];
+        if (m.op(other) == .folded) continue;
+        const of = (@import("arithmetic.zig").Changed.init(f, v) orelse continue).of;
+        if (survive(m, f, a, .{ of, of }, v, u, &.{})) m.set(v, .{ .op = .folded });
+    }
 }
 
 /// Whether only selects and one branch of this block read `carry`, and all of them still find the flags of the sum before
@@ -615,6 +668,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
         if (m.op(i) != .expand and (a.locs[lhs[i]].tag != .reg or a.locs[rhs[i]].tag != .reg))
             m.rows.items(.op)[i] = .expand;
     }
+    change(m, f, a, scalars, first, end);
     if (has_fp) {
         forward(m, a, scalars, first, end);
         @import("../regalloc.zig").floatSlots(m, f, a, vectors.len == 0 and !a.has_calls, first, end);

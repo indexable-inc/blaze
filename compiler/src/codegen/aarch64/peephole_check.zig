@@ -269,6 +269,9 @@ const Check = struct {
         if (f.tag == .flags_add or f.tag == .flags_sub) if (c.valueOf(f.a)) |x| if (c.valueOf(f.b)) |y| {
             return .{ .term = try c.constant(1), .is = holds(f.tag == .flags_sub, x, y, code >> 1) == is };
         };
+        // A word less itself is a difference of constants too, and nothing carries out of a sum with 0.
+        if (f.tag == .flags_sub and f.a == f.b) return .{ .term = try c.constant(1), .is = holds(true, 0, 0, code >> 1) == is };
+        if (f.tag == .flags_add and code >> 1 == 1 and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = !is };
         if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0))) {
             const z = try c.isZero(f.a, true);
             return .{ .term = z.term, .is = z.is == is };
@@ -344,6 +347,20 @@ const Check = struct {
         return (decode.Decoder{ .words = prog.words }).decode(pos) orelse c.fail(.undecodable);
     }
 
+    /// What the new word at `pos` loads from among the new words, which nobody writes and no patch changes.
+    fn literal(c: *Check, pos: u32) Error!?u64 {
+        const words = c.in.new.words;
+        if (pos >= words.len or words[pos] >> 24 != 0x58) return null;
+        c.fault.new = pos;
+        const w = words[pos];
+        const distance: i19 = @bitCast(@as(u19, @truncate(w >> 5)));
+        const at = @as(i64, pos) + distance;
+        if (w & 31 == 31 or at < 0 or at + 2 > words.len) return c.fail(.undecodable);
+        const k: usize = @intCast(at);
+        if (c.notes[1][k] != null or c.notes[1][k + 1] != null) return c.fail(.undecodable);
+        return @as(u64, words[k + 1]) << 32 | words[k];
+    }
+
     fn get(c: *Check, s: *const Side, r: u8) Error!u32 {
         return switch (r) {
             check.ZERO => c.constant(0),
@@ -368,6 +385,11 @@ const Check = struct {
 
     fn step(c: *Check, comptime new: bool, p: *Path, s: *Side, used: *u32) Error!Outcome {
         const pos = s.pos;
+        if (new) if (try c.literal(pos)) |v| {
+            set(s, @intCast(c.in.new.words[pos] & 31), try c.constant(v));
+            s.pos = pos + 1;
+            return .next;
+        };
         const x = try c.fetch(new, pos);
         const w = (if (new) c.in.new else c.in.old).words[pos];
         s.pos = pos + 1;
@@ -396,7 +418,10 @@ const Check = struct {
         switch (x.kind) {
             .nop => {},
             .imm => set(s, x.rd, try c.constant(x.imm)),
-            .insert => set(s, x.rd, try c.term(.{ .tag = .word, .a = try c.get(s, x.rd), .k = w })),
+            .insert => {
+                const from = try c.get(s, x.rd);
+                set(s, x.rd, if (c.valueOf(from)) |v| try c.constant(v & x.keep | x.imm) else try c.term(.{ .tag = .word, .a = from, .k = w }));
+            },
             .move => set(s, x.rd, if (x.a < check.FP and x.rd < check.FP or x.a == check.ZERO)
                 try c.get(s, x.a)
             else
@@ -782,11 +807,15 @@ fn gpr(n: u32) u8 {
 
 test "conditions after a sum and a difference are those of the numbers" {
     const t = std.testing;
+    const less_of = 7;
     const words = [_]u64{ 0, 1, 5, 13, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) };
     for (words) |x| for (words) |y| {
         const a: i64 = @bitCast(x);
         const b: i64 = @bitCast(y);
-        const less = [_]bool{ x == y, x >= y, x -% y >> 63 != 0, @subWithOverflow(a, b)[1] != 0, x > y, a >= b, a > b };
+        // What is said without the words of a word less itself, and of the carry of a sum with 0.
+        for (0..less_of) |pair| try t.expectEqual(Check.holds(true, 0, 0, @intCast(pair)), Check.holds(true, x, x, @intCast(pair)));
+        try t.expect(!Check.holds(false, x, 0, 1) and !Check.holds(false, 0, x, 1));
+        const less = [less_of]bool{ x == y, x >= y, x -% y >> 63 != 0, @subWithOverflow(a, b)[1] != 0, x > y, a >= b, a > b };
         for (less, 0..) |want, pair| try t.expectEqual(want, Check.holds(true, x, y, @intCast(pair)));
         try t.expectEqual(@addWithOverflow(x, y)[1] != 0, Check.holds(false, x, y, 1));
         try t.expectEqual(@addWithOverflow(a, b)[1] != 0, Check.holds(false, x, y, 3));
