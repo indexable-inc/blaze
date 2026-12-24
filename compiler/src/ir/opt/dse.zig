@@ -98,7 +98,7 @@ pub fn run(f: *Function, forwarding_local: Bits, facts: []const ssa.Attributes) 
                     if (w.addr.base == .slot and forwarding_local.get(w.addr.ptr))
                         window.discard(f, w.id);
                 },
-                .memchr, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem => window.len = 0,
+                .memchr, .peek128, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem => window.len = 0,
                 .call => if (!ssa.Attributes.movable(facts, f, i)) {
                     window.len = 0;
                 },

@@ -513,6 +513,13 @@ pub const Op = enum(u8) {
     ror = 89,
     /// Rotates the low half of `lhs` right by `rhs` modulo 32. The high half does not matter and is zero in the result.
     ror32 = 90,
+    /// The 16 bytes at `lhs + rhs`, which may reach out of what the program may read. The byte at `lhs` must be one that
+    /// it may read, and all 16 must lie in the smallest page that holds that byte, so the hardware has them too. A byte
+    /// that the program may not read, or that nothing wrote, has no value that anything may depend on, and it may
+    /// differ each time: what makes this must mask such bytes before it looks. It tells nothing of what memory holds
+    /// or of what may be read, so no pass takes it for a load. Only for plain memory that the loop reads anyway.
+    /// Only `opt/byte_search.zig` makes these.
+    peek128 = 91,
 
     pub const Landing = enum(u32) { cleanup, catch_all };
     pub const Terminator = enum { jump, branch, unwind, ret, trap };
@@ -560,7 +567,7 @@ pub const Op = enum(u8) {
             .gep, .v128 => .{ .operands = .pair, .kind = .pure },
             .select => .{ .operands = .triple, .kind = .pure },
             .param, .phi, .argument_area, .stack_alloc => .{ .operands = .none, .kind = .value },
-            .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
+            .load8, .load16, .load32, .load64, .load128, .peek128, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
             .memchr => .{ .operands = .triple, .kind = .value },
             .nop => .{ .operands = .none, .kind = .dead },
         };

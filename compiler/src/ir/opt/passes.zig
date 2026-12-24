@@ -15,6 +15,8 @@ pub const Pass = enum {
     lent,
     slots,
     halves,
+    /// A word of a slot that some take by parts is one value.
+    slot_words,
     loads,
     /// A load goes back past writes that cannot change its bytes.
     disjoint,
@@ -23,6 +25,7 @@ pub const Pass = enum {
     sinking,
     wanted_bits,
     private_layout,
+    pointer_walks,
     periodic,
     unroll,
     /// One branch asks about the checks of four turns.

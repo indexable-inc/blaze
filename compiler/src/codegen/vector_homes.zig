@@ -216,7 +216,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
             }
             if (x.ty.isVector()) {
                 const from = switch (x.op) {
-                    .load128 => try b.address(x.lhs, x.rhs),
+                    .load128, .peek128 => try b.address(x.lhs, x.rhs),
                     .copy => x.lhs,
                     else => return error.UnsupportedOp,
                 };

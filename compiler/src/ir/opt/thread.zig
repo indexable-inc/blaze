@@ -13,7 +13,8 @@ const NONE = ssa.NONE;
 /// Whoever comes from `from` through `over` always leaves to `to`. Without it, the copy asks where to go.
 pub const Way = struct { from: Block, over: Block, to: Block };
 
-/// Whether `over` may be copied for one way in. No loop gets a second entry, and nothing that writes is copied.
+/// Whether `over` may be copied for one way in. No loop gets a second entry, and nothing that writes is copied. Whoever
+/// knows the way asks as well what it leaves of the block (`cost.threaded_insts`).
 pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
     const info = f.blocks.items[over];
     const end = f.terminator(over);
@@ -26,7 +27,7 @@ pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
         if (!op.isPureValue() and !op.isLoad()) return false;
         body += 1;
     }
-    return body <= cost.threaded_insts;
+    return body <= cost.threaded_most;
 }
 
 fn header(f: *const F, tree: *const ssa.DomInfo, b: Block) bool {

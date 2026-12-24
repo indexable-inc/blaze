@@ -389,6 +389,14 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
     remap.values(func, map);
 }
 
+/// The pass without the ones that take what it leaves.
+pub fn alone(a: Allocator, f: *ssa.Function) !bool {
+    var tracked = try Bitset.init(a, f.insts.len);
+    defer tracked.deinit(a);
+    @import("store_forward.zig").EscapeScan.direct(f, tracked);
+    return run(a, f, tracked, a);
+}
+
 test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
     const t = std.testing;
     const a = t.allocator;
@@ -419,7 +427,7 @@ test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
         try b.ret(try b.add(try b.add(byte, half), word));
         var f = try b.finish();
         defer f.deinit(a);
-        try t.expect(try @import("sroa.zig").runSroa(a, &f));
+        try t.expect(try alone(a, &f));
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try t.expectEqual(@as(usize, if (overlap) 1 else 3), std.mem.countScalar(ssa.Op, ops, .phi));

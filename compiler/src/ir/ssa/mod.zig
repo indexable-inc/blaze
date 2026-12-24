@@ -281,6 +281,10 @@ pub const Borrow = packed struct(u32) {
     }
 };
 
+/// The smallest page of any target. Memory is mapped by pages of at least this size, and a larger page consists of
+/// whole ones of this size, so what lies in one of these lies in one page everywhere.
+pub const smallest_page = 4096;
+
 /// What the front end knows of a word because of its type, in the rhs of a copy like a borrow.
 pub const Known = packed struct(u32) {
     /// The word is less than this. Zero: no such bound.

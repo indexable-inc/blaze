@@ -23,6 +23,7 @@ comptime {
     _ = @import("ir/opt/passes.zig");
     _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/peval.zig");
+    _ = @import("ir/opt/pointer_walks.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/reach.zig");
     _ = @import("ir/opt/reductions.zig");
@@ -33,6 +34,7 @@ comptime {
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/settled.zig");
     _ = @import("ir/opt/sink.zig");
+    _ = @import("ir/opt/slot_words.zig");
     _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/sroa.zig");
     _ = @import("ir/opt/tests.zig");
@@ -40,6 +42,7 @@ comptime {
     _ = @import("ir/opt/tests/flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
     _ = @import("ir/opt/tests/random.zig");
+    _ = @import("ir/opt/tests/searches.zig");
     _ = @import("ir/opt/thread.zig");
     _ = @import("ir/opt/transfers.zig");
     _ = @import("ir/opt/vector_rules.zig");

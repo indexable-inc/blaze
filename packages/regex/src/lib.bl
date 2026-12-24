@@ -472,7 +472,7 @@ impl<A: Allocator> Regex<A> {
         scratch: S,
     ) -> Result<bool, RegexError> {
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), 0, scratch)?;
-        let mut tables = self.nfa.tables_for(text, max_steps, scratch)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, scratch)? } else { None };
         Search::new(&self.nfa, &mut vm, tables.as_mut(), 0, max_steps).next(text, 0)
     }
 
@@ -497,7 +497,7 @@ impl<A: Allocator> Regex<A> {
         scratch: S,
     ) -> Result<Option<Match>, RegexError> {
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), 2, scratch)?;
-        let mut tables = self.nfa.tables_for(text, max_steps, scratch)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, scratch)? } else { None };
         let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), 2, max_steps);
         Ok(if search.next(text, 0)? { search.vm.match_zero() } else { None })
     }
@@ -519,7 +519,7 @@ impl<A: Allocator> Regex<A> {
     ) -> Result<cap::Vec<Match>, RegexError> using alloc: Alloc<'_> {
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
-        let mut tables = self.nfa.tables_for(text, max_steps, alloc)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
         let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), 2, max_steps);
         let mut out = LinearGuard::new(cap::Vec::<Match>::new(), move |v| v.drop_with(alloc));
         let mut search_pos = 0usize;
@@ -564,7 +564,7 @@ impl<A: Allocator> Regex<A> {
     ) -> Result<Option<Captures<S>>, RegexError> {
         let slots = self.nfa.num_slots();
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), slots, alloc)?;
-        let mut tables = self.nfa.tables_for(text, max_steps, alloc)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
         let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), slots, max_steps);
         if !search.next(text, start)? {
             return Ok(None);
@@ -603,7 +603,7 @@ impl<A: Allocator> Regex<A> {
         let slots = if uses_captures { self.nfa.num_slots() } else { 2 };
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), slots, alloc)?;
-        let mut tables = self.nfa.tables_for(text, max_steps, alloc)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
         let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), slots, max_steps);
         let mut out = LinearGuard::new(
             cap::String::try_with_capacity(text.len().min(INITIAL_ITEMS)).map_err(RegexError::alloc)?,
@@ -657,7 +657,7 @@ impl<A: Allocator> Regex<A> {
     ) -> Result<cap::Vec<&'t str>, RegexError> using alloc: Alloc<'_> {
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
-        let mut tables = self.nfa.tables_for(text, max_steps, alloc)?;
+        let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
         let mut search = Search::new(&self.nfa, &mut vm, tables.as_mut(), 2, max_steps);
         let mut out = LinearGuard::new(cap::Vec::<&'t str>::new(), move |v| v.drop_with(alloc));
         let mut search_pos = 0usize;
