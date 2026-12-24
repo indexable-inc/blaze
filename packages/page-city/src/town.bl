@@ -1,12 +1,18 @@
 //! Instanced geometry and search animation for the WebGL view. The drawing
 //! and accessible SVG consume the same lots, street IDs and junctions.
-use super::{N, LAST, Closures, Scene, Point, PLAN, street, clearance, visible, river, parcels};
+use super::{Closures, Scene};
+use super::district::{CAP as N, Pos, sample, slope, water};
 mod paint;
+mod lots;
+mod houses;
+mod view;
+mod streets;
+mod motion;
 pub use paint::shader;
 
-const HEADER: usize = 8;
+const HEADER: usize = 12;
 const STRIDE: usize = 16;
-const LIMIT: usize = 6400;
+const LIMIT: usize = 14336;
 const PX: f64 = 562.5;
 type Color = [f32; 3];
 type Search(
@@ -20,18 +26,18 @@ impl Search {
         self.len = 0;
         self.visited = 0;
         self.order.fill(N);
-        let Some(&(u,v)) = PLAN.get(scene.to as usize) else { return; };
+        let Some(&(u,v)) = scene.plan.points.get(scene.to as usize) else { return; };
         let mut bounds = [0u32; N];
         for i in 0..N {
-            let (x,y) = PLAN[i];
+            let (x,y) = scene.plan.points[i];
             // Every road has speed at most 1.8. Half the straight-line
             // distance is a consistent lower bound in travel-time units.
             bounds[i] = (500.0*math::sqrt(((x-u)*(x-u)+(y-v)*(y-v)) as f64)) as u32;
         }
         let city = scene.network();
         let path = route::astar(city, scene.from as usize, scene.to as usize, bounds, mut |a,b| {
-            for id in 1..=LAST {
-                let Some(s) = street(id) else { continue; };
+            for id in 1..128 {
+                let s=scene.plan.links[id]; if s.width==0 { continue; }
                 if (s.a,s.b) == (a,b) || (s.a,s.b) == (b,a) {
                     self.order[id] = self.visited;
                     self.visited += 1;
@@ -43,15 +49,15 @@ impl Search {
             self.len = path.stops().len();
             self.way[..self.len].copy_from_slice(path.stops());
         }
-        self.lit = visible(scene.closed,&self.way[..self.len]);
+        self.lit = scene.plan.visible(scene.closed,&self.way[..self.len]);
     }
 }
 
-/// Browser storage starts at zero. Each instance holds a centre and
-/// orientation, three dimensions and a material, and two RGB finishes.
+/// Zero-initialized storage. The header describes the ordered instances
+/// for streets, route strips, static geometry and moving objects.
 type Town(
-    data: [f32; HEADER + STRIDE * LIMIT], used: usize, search: Search,
-    built: u32, started: f64, until: f64, reduced: bool, drop: f64,
+    data: [f32; HEADER + STRIDE * LIMIT], used: usize, search: Search, traffic: motion::Traffic,
+    built: u32, started: f64, until: f64, reduced: bool, model: view::Model,
 )
 
 impl Town {
@@ -65,9 +71,7 @@ impl Town {
     fn overlay(self, out: &mut impl core::fmt::Write, scene: Scene, t: f64, ms: f64) -> core::fmt::Result {
         let stops = &self.search.way[..self.search.len];
         out.write_str(include_str!("moving.svg"))?;
-        let city = scene.network();
-        super::traffic(mut out, city, self.search.lit, stops, t, true)?;
-        super::controls(mut out,scene.closed,scene.from,scene.to,scene.held,scene.tip,true)?;
+        super::controls(mut out,scene,true)?;
         out.write_str(r##"<template data-target="#route output">"##)?;
         if stops.is_empty() {
             out.write_str("No route connects the pins. Reopen a street or move a pin.")?;
@@ -97,210 +101,90 @@ impl Town {
         roof: Color, material: u32, seed: i32) -> core::fmt::Result {
         let x = ((p[0]-480.0)/PX) as f32;
         let y = ((250.0-p[1])/PX) as f32;
-        let z = ((p[2]+dimensions[2]*0.5-self.drop)/PX) as f32;
+        let z = ((p[2]+dimensions[2]*0.5)/PX) as f32;
         self.push([x,y,z,-turn as f32],
             [(dimensions[0]/PX) as f32,(dimensions[1]/PX) as f32,(dimensions[2]/PX) as f32,kind as f32],
             [color[0],color[1],color[2],(seed%997) as f32/997.0],
             [roof[0],roof[1],roof[2],material as f32])
     }
 
-    fn tree(mut self, x: i32, y: i32, seed: i32) -> core::fmt::Result {
-        let scale = 3.2+(seed%29) as f64*0.092;
-        for i in 0..5 {
-            let angle = (seed%13) as f64 + i as f64*1.5708;
-            let radius = if i == 4 { 0.0 } else { scale*0.56 };
-            let z = if i == 4 { scale } else { scale*0.37 };
-            let d = scale*(1.05+((seed+i*3)%7) as f64*0.07);
-            let tint = (seed%17) as f32*0.002;
-            let k = [0.055+tint,0.085+tint,0.036];
-            self.solid([x as f64+math::cos(angle)*radius,y as f64+math::sin(angle)*radius,z],
-                [d,d,d],angle,8,k,k,8,seed+i)?;
-        }
-        Ok(())
-    }
-
-    fn block(mut self, p: Point, w: i32, d: i32, turn: i32, seed: i32, scene: Scene, age: f64) -> core::fmt::Result {
-        let (x,y) = p;
-        if w == 0 { return self.tree(x,y,seed); }
-        let delta = (x-511)*(x-511)+2*(y-166)*(y-166);
-        let density = math::exp(-(delta as f64)/8400.0);
-        let floors = if delta < 410 { 38 } else { 2+seed%3+(3.0*math::sqrt(density)+density*density*(5+seed%22) as f64) as i32 };
-        let full = (6.6375*floors as f64).min(((y-d/2-7) as f64*2.0).max(4.0));
-        let gap = clearance(x,y-d/2,w/2,self.search.lit);
-        let old = clearance(x,y-d/2,w/2,scene.before);
-        let k = if gap < old { 11.0 } else { 8.5 };
-        let progress = (1.0+k*age)*math::exp(-k*age);
-        let wall = |pixels: i32| (pixels as f64*2812.5/(1460-y+pixels) as f64).min(full);
-        self.drop = full-wall(gap)-(wall(old)-wall(gap))*progress;
-        let turn = turn as f64*0.01745329252;
-        let (x,y) = (x as f64,y as f64);
-        let (mut w,mut d) = (w as f64,d as f64);
-        let kind = if floors >= 9 { 3+seed%3 } else { 1+seed%3 };
-        let color = match kind {
-            1 => [0.31,0.19,0.15], 2 | 5 => [0.46,0.41,0.34], 4 => [0.085,0.13,0.155],
-            _ => [0.34,0.335,0.325],
-        };
-        let roof = match seed%5 {
-            0 => [0.115,0.112,0.108], 1 => [0.16,0.155,0.15], 2 => [0.2,0.19,0.175],
-            3 => [0.25,0.225,0.19], _ => [0.22,0.175,0.15],
-        };
-        let tiers = if floors > 17 { 4 } else if floors >= 9 { 2 } else { 1 };
-        for i in 0..tiers {
-            let z = full*i as f64/tiers as f64;
-            self.solid([x,y,z],[w,d,full/tiers as f64],turn,kind as u32,color,roof,6,seed)?;
-            if i+1 < tiers { w *= 0.87; d *= 0.87; }
-        }
-        for side in [-1.0,1.0] {
-            let (c,s) = (math::cos(turn)*side,math::sin(turn)*side);
-            self.solid([x+(w-0.8)*c*0.5,y+(w-0.8)*s*0.5,full],[0.8,d,1.2],turn,0,color,color,0,seed)?;
-            self.solid([x-(d-0.8)*s*0.5,y+(d-0.8)*c*0.5,full],[w,0.8,1.2],turn,0,color,color,0,seed)?;
-        }
-        let metal = [0.42,0.41,0.39];
-        if floors > 15 {
-            self.solid([x,y,full],[w*0.65,d*0.65,5.6],turn,14,metal,roof,6,seed)?;
-            if floors > 32 {
-                self.solid([x,y,full+5.6],[0.9,0.9,22.0],turn,0,metal,metal,0,seed)?;
-            }
-        } else {
-            for i in 0..seed%4 {
-                let x = x+w*(i as f64-1.0)*0.24;
-                let y = y+d*((seed+i*2)%7-3) as f64*0.09;
-                self.solid([x,y,full],[3.3,3.1,2.1],turn,14,metal,metal,14,seed)?;
-            }
-            if seed%8 == 0 {
-                self.solid([x+w*0.2,y,full],[4.8,4.8,7.1],turn,11,[0.30,0.185,0.11],roof,6,seed)?;
-            }
-        }
-        self.drop = 0.0;
-        Ok(())
-    }
-
     // The ground and the path both use oriented strips in the world plane.
-    fn strip(mut self, p: Point, q: Point, f: f64, width: f64, paint: [f32;4]) -> core::fmt::Result {
-        let (x,y) = ((p.0-480) as f64/PX,(250-p.1) as f64/PX);
-        let (dx,dy) = ((q.0-p.0) as f64*f/PX,(p.1-q.1) as f64*f/PX);
+    fn strip(mut self, p: Pos, q: Pos, f: f64, width: f64, paint: [f32;4]) -> core::fmt::Result {
+        let (x,y) = (p.x,p.y);
+        let (dx,dy) = ((q.x-p.x)*f,(q.y-p.y)*f);
         let h = math::sqrt(dx*dx+dy*dy)*0.5;
         self.push([(x+dx*0.5) as f32,(y+dy*0.5) as f32,h as f32,math::atan2(dy,dx) as f32],
             [width as f32,0.0,0.0,0.0],paint,[0.0;4])
     }
 
-    fn streets(mut self) -> core::fmt::Result {
-        for id in 1..=LAST {
-            let Some(s) = street(id) else { continue; };
-            if s.a >= N || s.b >= N { continue; }
-            self.strip(PLAN[s.a],PLAN[s.b],1.0,s.width as f64/(2.0*PX),[0.0;4])?;
-        }
-        for i in 40..50 {
-            if !(41..=44).contains(&i) { self.strip(PLAN[i],PLAN[i+10],1.0,0.0115,[0.0;4])?; }
-            if i < 49 && !(41..=43).contains(&i) { self.strip(PLAN[i+10],PLAN[i+11],1.0,0.0115,[0.0;4])?; }
-        }
-        self.strip(PLAN[46],PLAN[57],1.0,0.0245,[0.0;4])?;
-        for i in [0,10,20,40,50] {
-            if i < PLAN.len() { self.strip(PLAN[i],(12,PLAN[i].1),1.0,0.0115,[0.0;4])?; }
-        }
-        for i in [9,29,39,49,59] {
-            if i < PLAN.len() { self.strip(PLAN[i],(948,PLAN[i].1),1.0,0.0115,[0.0;4])?; }
-        }
-        Ok(())
+    fn streets(mut self,scene: Scene,mut garden:streets::Garden) -> core::fmt::Result {
+        scene.plan.blocks(mut |[a,b,c,d],green| {
+            if !green {sample(mut garden.seed);return Ok(());}
+            lots::park(mut garden,[a.at,b.at,c.at,d.at],scene.plan.a)?;
+            self.push([a.at.x as f32,a.at.y as f32,b.at.x as f32,b.at.y as f32],
+                [d.at.x as f32,d.at.y as f32,c.at.x as f32,c.at.y as f32],[0.0,0.0,0.0,-1.0],[0.0;4])
+        })?;
+        garden.street_side(mut self,scene.plan)
     }
 
     fn tracks(mut self, scene: Scene, age: f64) -> core::fmt::Result {
-        for id in 1..=LAST {
-            let Some(s) = street(id) else { continue; };
+        for id in 1..128 {
+            let s=scene.plan.links[id]; if s.width==0 { continue; }
             if s.a >= N || s.b >= N { continue; }
-            let p = PLAN[s.a];
-            let q = PLAN[s.b];
+            let p = scene.plan.world[s.a];
+            let q = scene.plan.world[s.b];
             if scene.closed[id] {
-                self.strip(super::mix(p,q,1,10),super::mix(q,p,1,10),1.0,s.width as f64*0.37/PX,[0.0,0.0,1.0,0.0])?;
+                self.strip(p.mix(q,0.1),q.mix(p,0.1),1.0,s.width as f64*0.37/PX,[0.0,0.0,1.0,0.0])?;
             } else if !self.search.lit[id] && self.search.order[id] < N && (self.search.order[id] as f64) < age*110.0 {
                 self.strip(p,q,1.0,0.0011,[0.0,1.0,0.0,0.0])?;
             }
         }
-        let mut budget = (age-self.search.visited as f64*0.35/110.0).max(0.0)*2.3*PX;
+        let mut budget = (age-self.search.visited as f64*0.35/110.0).max(0.0)*2.3;
         for i in 1..N {
             if budget <= 0.0 || i >= self.search.len { break; }
-            let p = *PLAN.get(self.search.way[i-1]).ok_or(core::fmt::Error)?;
-            let q = *PLAN.get(self.search.way[i]).ok_or(core::fmt::Error)?;
-            let (x,y) = ((p.0-q.0) as f64,(p.1-q.1) as f64);
-            let length = math::sqrt(x*x+y*y);
+            let p = *scene.plan.world.get(self.search.way[i-1]).ok_or(core::fmt::Error)?;
+            let q = *scene.plan.world.get(self.search.way[i]).ok_or(core::fmt::Error)?;
+            let length = p.distance(q);
             self.strip(p,q,(budget/length).min(1.0),0.0074,[1.0,0.0,0.0,0.0])?;
             budget -= length;
         }
         Ok(())
     }
 
-    fn build(mut self, scene: Scene, age: f64) -> core::fmt::Result {
+    fn construct(mut self, scene: Scene) -> core::fmt::Result {
         self.used = 0;
-        self.drop = 0.0;
-        self.streets()?;
-        let roads = self.used;
-        self.tracks(scene,age)?;
-        let tracks = self.used-roads;
+        self.model.count=0;
+        self.model.houses=0;
+        let mut garden=streets::Garden::new(scene.plan);
+        self.streets(scene,mut garden)?;
+        let roads=self.data[0] as usize;
         let board = [0.42,0.42,0.42];
-        self.solid([480.0,266.25,-9.0],[932.5,432.5,9.0],0.0,15,board,board,10,0)?;
+        self.solid([480.0,266.25,-9.0],[scene.plan.a*2.0*PX-27.5,432.5,9.0],0.0,15,board,board,10,0)?;
         // Two small boats sit on opposite sides of the channel. Their
         // bearings follow the tangent of the river at each bow.
-        for (x,sign) in [(244,1),(772,-1)] {
-            let direction = math::atan2((river(x+8)-river(x-8)) as f64,16.0);
-            let y = river(x)-sign*7;
-            let angle = if sign > 0 { direction } else { direction+core::f64::consts::PI };
-            let k = [0.46,0.46,0.45];
-            self.solid([x as f64,y as f64,0.0],[16.5,6.1,2.25],angle,0,k,k,0,x)?;
-            self.solid([(x-2*sign) as f64,y as f64,2.25],[9.5,4.3,1.96],angle,2,k,k,2,x)?;
-            self.solid([(x+8*sign) as f64,y as f64,0.0],[4.2,4.2,2.15],angle+0.7854,0,k,k,0,x)?;
+        let broad=scene.plan.a>0.7;
+        for (x,sign) in [(if broad {-0.42} else {-0.22},1.0),(0.52,-1.0)] {
+            if !broad && sign<0.0 {continue;}
+            let m=slope(x);
+            let y=water(x)+0.012*sign;
+            let (c,s)=(sign/math::sqrt(1.0+m*m),sign*m/math::sqrt(1.0+m*m));
+            let at=|u:f64,v:f64|Pos(x:x+c*u-s*v,y:y+s*u+c*v);
+            let hull=[at(-0.017,-0.0055),at(0.009,-0.0055),at(0.009,0.0055),at(-0.017,0.0055)];
+            let bow=[at(0.009,-0.0055),at(0.019,-0.0001),at(0.019,0.0001),at(0.009,0.0055)];
+            for part in [hull,bow] {self.detail(part,0.0,0.004,[0.46,0.46,0.45],0.30)?;}
+            self.object(at(-0.0045,0.0),0.004,[0.017,0.0076,0.0035],math::atan2(s,c),2,[0.50,0.50,0.49],0.40)?;
         }
-        parcels(mut |p,w,d,a,s| self.block(p,w,d,a,s,scene,age))?;
-        for side in [-1,1] {
-            for i in 0..126 {
-                let x = 20+i*7;
-                if (x-232i32).abs() < 19 || (x-638i32).abs() < 19 { continue; }
-                let y = river(x)+side*(39+i*17%11);
-                if (x*82+y*100-64800i32).abs() < 2900 { continue; }
-                self.tree(x,y,i*17)?;
-            }
-        }
-        for i in 0..110 {
-            let x = 445+(79*i%169);
-            let y = 392+(i*i*7+32*i)%59;
-            if (x-525)*(x-525)+4*(y-413)*(y-413)>2450 { self.tree(x,y,i*13)?; }
-        }
-        // Lights, parked cars and trees at the outer edge of each street.
-        for id in 1..=LAST {
-            let Some(s) = street(id) else { continue; };
-            if s.a >= N || s.b >= N { continue; }
-            let a = PLAN[s.a];
-            let b = PLAN[s.b];
-            let turn = math::atan2((b.1-a.1) as f64,(b.0-a.0) as f64);
-            let (c,v) = (math::cos(turn),math::sin(turn));
-            let width = s.width as f64 * 0.5;
-            for i in 0..6 {
-                let (x,y) = super::mix(a,b,2+i,9);
-                let sign = if i%2 == 0 { 1.0 } else { -1.0 };
-                let side = (width+1.8)*sign;
-                let (u,w) = (x as f64-side*v,y as f64+side*c);
-                let seed = id as i32*71+i*47;
-                if i == 1 || i == 4 {
-                    let k = [0.12,0.12,0.12];
-                    self.solid([u,w,0.0],[0.32,0.32,6.3],turn,0,k,k,0,seed)?;
-                    self.solid([u,w,6.3],[0.74,0.74,0.6],turn,9,[1.0,0.95,0.86],k,9,seed)?;
-                } else if (river(x)-y).abs()>45 {
-                    if seed%5 == 0 { self.tree(u as i32,w as i32,seed)?; }
-                    if seed%3 == 1 && !scene.closed[id] {
-                        let paint = if seed%7 == 1 { [0.27,0.045,0.035] } else { [0.29,0.30,0.31] };
-                        let shift = sign*(width-1.6);
-                        self.solid([x as f64-v*shift,y as f64+c*shift,0.1],[4.9,2.3,1.6],turn,13,paint,paint,13,seed)?;
-                    }
-                }
-            }
-        }
-        self.data[0] = roads as f32;
-        self.data[1] = tracks as f32;
-        self.data[2] = (self.used-roads-tracks) as f32;
-        self.data[3] = 480.0/PX as f32;
+        lots::build(mut self,mut garden,scene)?;
+        self.model.a=scene.plan.a;
+        self.model.bridges=garden.spans;
+        self.data[1] = 0.0;
+        self.data[2] = (self.used-roads) as f32;
+        self.data[3] = scene.plan.a as f32;
         Ok(())
     }
 
-    // Return the same frame while idle; only changed geometry is uploaded.
+    // Keep the geometry fixed as the light and reflections converge. Traffic
+    // continues to use the cached background after the last sample.
     fn stage(mut self, scene: Scene, t: f64, dark: bool, still: bool) -> usize {
         self.search(scene);
         let changed = self.built != scene.revision;
@@ -310,9 +194,18 @@ impl Town {
         }
         let age = if still { 10.0 } else { (t-self.started).max(0.0) };
         let dirty = changed || self.reduced != still || self.data[5] != 0.0;
-        if dirty && self.build(scene,age).is_err() { return 0; }
+        if dirty && self.update(scene,age).is_err() { return 0; }
+        let fixed=self.used;
+        if self.moving(scene,t,still).is_err() { return 0; }
+        self.data[7]=(self.used-fixed) as f32;
+        self.used=fixed;
         self.reduced = still;
         self.built = scene.revision;
+        let sample=if dirty {0.0} else {self.data[8]+1.0};
+        self.data[8]=sample.min(9.0);
+        self.data[9]=((sample*0.754877666)%1.0-0.5)*2.1;
+        self.data[10]=((sample*0.569840291)%1.0-0.5)*2.1;
+        self.data[11]=(sample<=8.0) as u32 as f32;
         self.data[4] = dark as u32 as f32;
         self.data[5] = (!still && t < self.until) as u32 as f32;
         self.data[6] = dirty as u32 as f32;
@@ -320,14 +213,19 @@ impl Town {
     }
 }
 
-#[test]
-fn settled_links_grow_the_path_and_closed_links_rebuild_the_mesh() {
-    let mut scene = Scene::new();
-    let mut town = Town {
+#[cfg(test)]
+fn empty() -> Town {
+    Town {
         data: [0.0; HEADER + STRIDE*LIMIT], used: 0, built: 0, started: 0.0, until: 0.0,
-        drop: 0.0, reduced: false,
+        model: view::NEW, reduced: false, traffic: motion::NEW,
         search: Search { revision: 0, way: [0; N], len: 0, order: [0; 128], visited: 0, lit: [false; 128] },
-    };
+    }
+}
+
+#[test]
+fn settled_links_grow_the_path_and_a_detour_reuses_the_buildings() {
+    let mut scene=Scene::new();
+    let mut town=empty();
     assert!(town.search(&scene));
     assert!(!town.search(&scene));
     assert_eq!(&town.search.way[..town.search.len], &[10,11,12,13,24,35,46,47,48]);
@@ -340,6 +238,14 @@ fn settled_links_grow_the_path_and_closed_links_rebuild_the_mesh() {
     assert!(town.data.iter().all(|v| v.is_finite()));
     assert_ne!(town.stage(&scene,3.0,false,false),0);
     assert_eq!(town.data[6],0.0);
+    let footprint=|model:&Town| {
+        let base=(model.data[0]+model.data[1]) as usize;
+        let mut corners=[0.0;8];
+        let start=HEADER+(base+model.model.groups[0].first)*STRIDE;
+        corners.copy_from_slice(&model.data[start..start+8]);
+        corners
+    };
+    let original=footprint(&town);
     scene.control(6,88,4.0);
     assert_ne!(town.stage(&scene,4.0,true,true),0);
     assert!(!town.search.way[..town.search.len].windows(2).any(|e| e == [24,35]));
@@ -354,4 +260,81 @@ fn settled_links_grow_the_path_and_closed_links_rebuild_the_mesh() {
     assert_ne!(town.stage(&scene,6.0,true,true),0);
     assert_eq!(town.search.len,0);
     assert_eq!(town.data[1],67.0);
+    assert_eq!(footprint(&town),original);
+    assert!(town.model.groups[..town.model.count].iter().any(|g|g.current>0.0));
+    scene.control(8,0,7.0);
+    assert_ne!(town.stage(&scene,7.0,false,false),0);
+    assert_eq!(town.data[1],0.0);
+    assert_eq!(footprint(&town),original);
+    assert_ne!(town.stage(&scene,9.0,false,false),0);
+    assert_eq!(footprint(&town),original);
+    assert!(town.model.groups[..town.model.count].iter().all(|g|g.current==g.target));
+}
+
+#[test]
+fn changing_aspect_rebuilds_the_road_graph_and_keeps_the_original_search_order() {
+    let mut scene=Scene::new();
+    let mut town=empty();
+    // Captured from the source scene, including decorations on off-screen
+    // approaches that participate in subdivision and consume random samples.
+    for (aspect,expected,houses,trees,spans) in [(342.0/343.0,10,93,526,5),(1058.0/507.0,20,249,1170,8)] {
+        scene.resize(aspect);
+        assert_ne!(town.stage(&scene,7.0,true,true),0);
+        assert_eq!(town.search.visited,expected);
+        assert_eq!(town.model.houses,houses);
+        assert_eq!(town.model.count,houses+trees);
+        assert_eq!(town.model.bridges,spans);
+        assert!(town.search.len>1);
+        scene.resize(aspect);
+        assert!(!town.search(&scene));
+    }
+}
+
+#[test]
+fn every_supported_layout_fits_and_traffic_moves_without_rebuilding_the_city() {
+    let mut scene=Scene::new();
+    let mut town=empty();
+    for n in 0..33 {
+        let a=0.36+n as f64*0.02;
+        scene.resize(a*2.25);
+        assert_ne!(town.stage(&scene,0.0,false,false),0);
+        assert!(town.search.len>=2,"no initial route at {}",a);
+        assert_ne!(town.stage(&scene,2.0,false,false),0);
+        assert!(town.data[7]>=4.0);
+        let car=town.traffic.cars[0];
+        for t in 1..=10 {
+            assert_ne!(town.stage(&scene,2.0+t as f64*0.03,false,false),0);
+            assert_eq!(town.data[6],0.0);
+        }
+        assert_eq!(town.data[11],0.0);
+        assert_ne!(town.traffic.cars[0].distance,car.distance);
+        assert!(town.data.iter().all(|v| v.is_finite()));
+        assert_ne!(town.stage(&scene,3.0,false,true),0);
+        let parked=town.traffic.cars[0].distance;
+        assert_ne!(town.stage(&scene,4.0,false,true),0);
+        assert_eq!(town.traffic.cars[0].distance,parked);
+    }
+}
+
+#[test]
+fn a_phone_grab_lifts_the_head_until_release_and_uses_the_drawn_intersection() {
+    let mut scene=Scene::new();
+    scene.resize(342.0/343.0);
+    let mut town=empty();
+    assert_ne!(town.stage(&scene,0.0,false,true),0);
+    let start=scene.from;
+    let goal=scene.to;
+    scene.pointer(1,239.0,357.0,1,1.0);
+    scene.pointer(0,670.0,183.0,0,1.1);
+    assert_ne!(scene.from,start);
+    assert_eq!(scene.to,goal);
+    assert_ne!(town.stage(&scene,1.1,false,true),0);
+    assert_eq!(town.traffic.pins[0][2],15.0);
+    scene.pointer(2,670.0,183.0,0,1.2);
+    assert_ne!(town.stage(&scene,1.2,false,true),0);
+    let &(x,y)=scene.plan.points.get(scene.from as usize).unwrap();
+    assert_eq!(town.traffic.pins[0],[x as f64,y as f64,0.0]);
+    scene.resize(0.0);
+    assert_eq!(scene.from,10);
+    assert_eq!(scene.to,48);
 }

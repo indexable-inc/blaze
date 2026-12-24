@@ -181,7 +181,7 @@ fn r_scaled(index: usize, wait: f64) -> f64 { R[index%9]*(1.0-wait*2.0).clamp(0.
 #[derive(Clone,Copy,Default)]
 type Slab(x: f64, z: f64, w: f64, d: f64)
 #[derive(Clone, Copy, Default)]
-type Fall(block: Slab, height: f64, speed: f64, layer: u32)
+type Fall(block: Slab, height: physics::Motion, layer: u32)
 
 #[derive(Default)]
 type Pile(
@@ -216,7 +216,7 @@ impl Pile {
     }
 
     fn release(mut self, b: Slab, layer: u32) {
-        self.falls[self.count%8] = Fall(block:b, layer:layer, height:layer as f64*0.5, speed:0.0);
+        self.falls[self.count%8] = Fall(block:b, layer:layer, height:physics::Motion(x:layer as f64*0.5, v:0.0));
         self.count = (self.count+1)%8;
     }
 
@@ -235,12 +235,11 @@ impl Pile {
         self.glow *= ease;
         for fall in &mut self.falls {
             if fall.layer == 0 { continue; }
-            fall.speed += 22.0*f.dt;
-            fall.height -= fall.speed*f.dt;
-            if fall.height < self.camera-16.0 { fall.layer = 0; }
+            fall.height.accelerate(-22.0, f.dt);
+            if fall.height.x <= self.camera-16.0 { fall.layer = 0; }
         }
         let before = math::sin(self.phase)*5.4;
-        self.phase += f.dt*(3.6+(n as f64*0.06).min(4.0))/3.2;
+        if s.over == 0.0 { self.phase += f.dt*(3.6+(n as f64*0.06).min(4.0))/3.2; }
         let mut off = math::sin(self.phase)*5.4;
         let dropping = if f.demo { self.phase > -1.0 && (before-self.target).signum() != (off-self.target).signum() } else { s.hit };
         if f.demo && dropping { off = self.target + if n > 34 { 9.0 } else { 0.0 }; }
@@ -275,17 +274,27 @@ impl Pile {
         for behind in [true,false] {
             for fall in &self.falls {
                 if fall.layer == 0 || (fall.block.x < -1.0 || fall.block.z < -1.0) != behind { continue; }
-                slab(mut out,fall.block,fall.height,fall.layer,0.0)?;
+                slab(mut out,fall.block,fall.height.x,fall.layer,0.0)?;
             }
             if behind {
-                for level in s.points as i64-26..=s.points as i64 {
-                    let k = level.max(0) as usize;
-                    let glow = if level == s.points as i64 { self.glow } else { 0.0 };
-                    slab(mut out,self.blocks[k%32],level as f64*0.5,k as u32,glow)?;
+                for level in -26..0 {
+                    let h = level as f64*0.5;
+                    if h > self.camera-14.0 { slab(mut out,self.blocks[0],h,0,0.0)?; }
+                }
+                for level in s.points.saturating_sub(31)..=s.points {
+                    let h = level as f64*0.5;
+                    if h <= self.camera-13.0 { continue; }
+                    let glow = if level == s.points { self.glow } else { 0.0 };
+                    slab(mut out,self.blocks[level as usize%32],h,level,glow)?;
                 }
             }
         }
-        if s.over == 0.0 && !dropping { slab(mut out,moving,y,n,0.0)?; }
+        if s.over == 0.0 {
+            // On a successful drop the next slab starts directly above the
+            // clipped top. Its sideways motion begins on the following tick.
+            if dropping { slab(mut out,b,y+0.5,n+1,0.0)?; }
+            else { slab(mut out,moving,y,n,0.0)?; }
+        }
         out.write_str("</g>")
     }
 }

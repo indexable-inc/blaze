@@ -16,7 +16,7 @@
 //!   CSI with one is dropped.
 //! - SOS and PM are reported as APC, as ghostty does.
 
-use crate::utf8::{Decoder, Step};
+use crate::utf8::Decoder;
 
 /// Parameters a CSI or DCS may carry; one more drops the sequence (Parser.zig:203).
 pub const MAX_PARAMS: usize = 24;
@@ -256,24 +256,16 @@ impl Parser {
     fn ground_text<'a>(&mut self, mut rest: &'a [u8], chars: &mut [char], sink: &mut impl Sink) -> &'a [u8] {
         let mut decoder = self.utf8;
         let mut n = 0;
-        while let Some((&b, tail)) = rest.split_first() {
+        while let Some(&b) = rest.first() {
             let Some(slot) = chars.get_mut(n) else { break };
             if b.is_ascii() && !(0x20..=0x7E).contains(&b) && !decoder.pending() {
                 break;
             }
-            *slot = match decoder.next(b) {
-                Step::More => {
-                    rest = tail;
-                    continue;
-                }
-                Step::Char(c) => c,
-                Step::Invalid => char::REPLACEMENT_CHARACTER,
-                Step::InvalidRetry => {
-                    *slot = char::REPLACEMENT_CHARACTER;
-                    n += 1;
-                    continue;
-                }
+            let Some((c, tail)) = decoder.next(rest) else {
+                rest = &[];
+                break;
             };
+            *slot = c;
             n += 1;
             rest = tail;
         }

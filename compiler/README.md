@@ -28,8 +28,9 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 
 CI runs `quick-native`, `quick-cross` and `quick-tools` in parallel. Together they form
 `zig build quick`. The cross checks also exercise the package and scorer target tables.
-For a full run, `zig build test` combines `test-suite` (the correctness tests) and
-`test-tools` (the generated corpus, MCP and maintainer tools). CI builds them on separate
+For a full run, `zig build test` combines `test-suite` (the correctness tests including
+the generated corpus) and `test-tools` (MCP and maintainer tools). Only `quick-native`
+needs a separate corpus replay. CI builds the suite and tools on separate
 runners so the CLI and the test binary can compile at the same time on arm64 Linux.
 On Linux and macOS, CI runs `zig build test-suite -Dshard=1/2` and `-Dshard=2/2`
 in parallel. Each runner builds for its own CPU. The full test name determines which
