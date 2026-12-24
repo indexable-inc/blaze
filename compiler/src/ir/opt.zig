@@ -43,6 +43,7 @@ pub const lowerLoops = cpu_loops.lower;
 pub const LoweredLoops = cpu_loops.Lowered;
 pub const mapModule = cpu_loops.mapModule;
 pub const BitCount = @import("opt/bit_count.zig");
+pub const Rewrite = @import("opt/rewrite.zig");
 /// Which bits of a word anything reads.
 pub const wanted = @import("opt/wanted.zig");
 
