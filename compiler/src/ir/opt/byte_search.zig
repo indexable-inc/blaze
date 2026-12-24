@@ -562,7 +562,25 @@ const Emit = struct {
     }
 
     pub fn binary(e: *Emit, op: ssa.Op, x: Id, y: Id) !Id {
-        return e.put(.{ .op = op, .ty = if (op.isCompare()) .i1 else .u64, .lhs = x, .rhs = y });
+        return e.short(.{ .op = op, .ty = if (op.isCompare()) .i1 else .u64, .lhs = x, .rhs = y });
+    }
+
+    /// `x`, or what it is if one side of it is 0: many loops start there, and nothing cleans up after this pass.
+    fn short(e: *Emit, x: ssa.Inst) !Id {
+        const tys = e.f.insts.items(.ty);
+        switch (x.op) {
+            .add, .sub, .gep => {
+                if (e.zero(x.rhs) and tys[x.lhs] == x.ty) return x.lhs;
+                if (x.op == .add and e.zero(x.lhs) and tys[x.rhs] == x.ty) return x.rhs;
+            },
+            else => {},
+        }
+        return e.put(x);
+    }
+
+    fn zero(e: *const Emit, x: Id) bool {
+        const v = e.f.insts.get(x);
+        return v.op == .const_u64 and v.constVal() == 0;
     }
 
     pub fn immediate(e: *Emit, op: ssa.Op, x: Id, c: u64) !Id {
@@ -654,7 +672,7 @@ const Emit = struct {
                 continue;
             };
             const far = if (by == 1) passed else try e.immediate(.mul, passed, by);
-            try grow(e.a, e.f, x, e.block(from), try e.put(.{ .op = .add, .ty = e.f.insts.items(.ty)[x], .lhs = v, .rhs = far }));
+            try grow(e.a, e.f, x, e.block(from), try e.short(.{ .op = .add, .ty = e.f.insts.items(.ty)[x], .lhs = v, .rhs = far }));
         }
         try e.jump(l.header);
     }
@@ -667,7 +685,7 @@ const Emit = struct {
         // `slope` went the same way, so it ends.
         x.lhs = try e.ahead(l, x.lhs, phis, now);
         if (x.op == .add or x.op == .sub or x.op == .gep) x.rhs = try e.ahead(l, x.rhs, phis, now);
-        return e.put(x);
+        return e.short(x);
     }
 };
 
