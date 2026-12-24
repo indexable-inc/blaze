@@ -4,6 +4,7 @@
 //!     rule (add (sub x y) y) => x
 //!     rule (mul x A) => (shl x log2A) if pow2(A)
 //!     rule (lsr (shl (lsr x A) A) B) => (lsr x (add A 3)) if (cmp_eq B (add A 3))
+//!     rule (add (shl x A) (shl y A)) => (shl (add x y) A)
 //!
 //! Beyond the names of the table, a constant can be a number, `W` for the bits of a word, or a term of constants. As a
 //! condition such a term must not be 0.
@@ -46,13 +47,21 @@ pub fn read(a: A, line: []const u8) error{ NoChoice, OutOfMemory }!Rule {
     if (rule.lhs != .node or !matches(rule.lhs, true)) return error.NoChoice;
     var bound: std.EnumSet(Leaf) = .empty;
     leaves(rule.lhs, &bound);
-    // One instruction replaces one, and it reads what the left side has found.
+    // One or two instructions replace one, and they read what the left side has found.
     if (!isConstant(rule.rhs) and rule.rhs == .node) switch (rule.rhs.node.head) {
         .op => |op| if (op == .gep) return error.NoChoice,
         .address => if (rule.lhs.node.head != .address or rule.rhs.node.args[0] != .leaf or rule.rhs.node.args[0].leaf != .x) return error.NoChoice,
         else => return error.NoChoice,
     };
-    for (operandsOf(&rule.rhs)) |arg| if (!(isConstant(arg) or arg == .leaf) or !known(arg, bound)) return error.NoChoice;
+    var inner: usize = 0;
+    for (operandsOf(&rule.rhs)) |arg| {
+        if (!known(arg, bound)) return error.NoChoice;
+        if (isConstant(arg) or arg == .leaf) continue;
+        if (rule.rhs.node.head != .op or arg.node.head != .op or arg.node.args.len != 2) return error.NoChoice;
+        for (arg.node.args) |plain| if (!isConstant(plain) and plain != .leaf) return error.NoChoice;
+        inner += 1;
+    }
+    if (inner > 1) return error.NoChoice;
     switch (rule.when) {
         .named => |named| for ([_]Leaf{ .A, .B, .C }) |leaf| {
             if (named != .always and std.mem.findScalar(u8, @tagName(named), @tagName(leaf)[0]) != null and !bound.contains(leaf)) return error.NoChoice;
@@ -257,6 +266,11 @@ const Match = struct {
     }
 
     fn operand(m: *const Match, t: Term) ?Replacement.Operand {
+        if (isConstant(t) or t == .leaf) return .of(m.plain(t) orelse return null);
+        return .{ .inner = .{ .op = t.node.head.op, .l = m.plain(t.node.args[0]) orelse return null, .r = m.plain(t.node.args[1]) orelse return null } };
+    }
+
+    fn plain(m: *const Match, t: Term) ?Replacement.Plain {
         if (t == .leaf) if (value(t.leaf)) |at| return .{ .value = m.v[at] };
         const result = m.word(t) orelse return null;
         for (m.k) |k| if (k) |old| if (old.id != NONE and old.value == result) return .{ .value = old.id };
@@ -290,6 +304,7 @@ pub fn rewrite(facts: *const Facts, head: Head, args: [3]u32) ?Replacement {
                 .l = m.operand(to.args[0]) orelse continue,
                 .r = m.operand(to.args[1]) orelse continue,
                 .third = if (op == .select) m.operand(to.args[2]) orelse continue else null,
+                .freed = .{ if (rule.lhs.node.args[0] == .node) args[0] else NONE, if (rule.lhs.node.args.len > 1 and rule.lhs.node.args[1] == .node) args[1] else NONE },
             } },
             .address => .{ .address = .{ .base = m.v[0], .disp = std.math.cast(u32, m.word(to.args[1]) orelse continue) orelse continue } },
             else => unreachable,
@@ -437,6 +452,8 @@ test "a rule from a file is read, matched and doubted like one of the table" {
         "(lsr (shl x A) A) => (bit_and x (lsr ones (add A 1))) if (cmp_ult A W)",
         "(cmp_ult (bit_and x 15) 15) => 1",
         "(add x 7) => (bit_or x 7) if (cmp_eq W 64)",
+        "(add (shl x A) (lsr y A)) => (shl (add x y) A)",
+        "(bit_and (cmp_ult B x) (cmp_ule x A)) => (cmp_ule (sub x B) A-B) if B<=A",
     }) |line| {
         errdefer std.debug.print("{s}\n", .{line});
         try t.expect(wrong(try read(a, line), 20_000) != null);
@@ -446,11 +463,13 @@ test "a rule from a file is read, matched and doubted like one of the table" {
         "(add (bit_and x 0xf0) 7) => (bit_or (bit_and x 0xf0) 7)",
         "(cmp_ult (bit_and x 15) 16) => 1",
         "(shl (shl x A) B) => (shl x (add A B)) if (bit_and (cmp_ult A W) (cmp_ult B (sub W A)))",
-    }, [_]bool{ true, false, true, true }) |line, reads| {
+        "(add (shl x A) (shl y A)) => (shl (add x y) A)",
+        "(select (cmp_eq x 0) y (add y 1)) => (add y (cmp_ne x 0))",
+    }) |line| {
         errdefer std.debug.print("{s}\n", .{line});
-        if (reads) try t.expect(wrong(try read(a, line), 20_000) == null) else try t.expectError(error.NoChoice, read(a, line));
+        try t.expect(wrong(try read(a, line), 20_000) == null);
     }
-    for ([_][]const u8{ "", "x => x", "(add x W) => x", "(add x A) => x if x", "(add x A) => (add x B)", "(add x A) => (add x (add A B))", "(add x y)", "(add x) => x", "(add x y) => z", "(add x y) => A", "(add x y) => (add x (add x y))", "(add x y) => x if pow2(A)", "(call x y) => x", "(add x y) => x if maybe", "(op x y) => x", "(add x y)) => x", "(gep x y z) => x", "(add (low8 x) y) => x", "(add x A+B) => x", "(add x y) => (gep x y 1)" }) |line| {
+    for ([_][]const u8{ "", "x => x", "(add x W) => x", "(add x A) => x if x", "(add x A) => (add x B)", "(add x A) => (add x (add A B))", "(add x y)", "(add x) => x", "(add x y) => z", "(add x y) => A", "(add x y) => (add x (add x (add x y)))", "(add x y) => (add (sub x 1) (sub y 1))", "(add x y) => (add x (select x y 1))", "(add x y) => (add x (gep x y 1))", "(add x y) => x if pow2(A)", "(call x y) => x", "(add x y) => x if maybe", "(op x y) => x", "(add x y)) => x", "(gep x y z) => x", "(add (low8 x) y) => x", "(add x A+B) => x", "(add x y) => (gep x y 1)" }) |line| {
         errdefer std.debug.print("{s}\n", .{line});
         try t.expectError(error.NoChoice, read(a, line));
     }
@@ -473,6 +492,27 @@ test "a function is rewritten by a rule from a file" {
         _ = try @import("pipeline.zig").optimizeFunc(t.allocator, &f);
         try t.expectEqual(with, std.mem.findScalar(Op, f.insts.items(.op), .sub) != null);
     }
+}
+
+test "a rule from a file puts one instruction before another" {
+    const t = std.testing;
+    const choices = @import("choices.zig");
+    defer choices.forget(t.allocator);
+    var bad: []const u8 = "";
+    try choices.read(t.allocator, "rule (add (shl x A) (shl y A)) => (shl (add x y) A)\n", &bad);
+    var b = try ssa.SsaBuilder.init(t.allocator, "f", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const three = try b.constU64(3);
+    const x, const y = .{ try b.shl(try b.param(0), three), try b.shl(try b.param(1), three) };
+    try b.ret(try b.add(x, y));
+    var f = try b.finish();
+    defer f.deinit(t.allocator);
+    _ = try @import("pipeline.zig").optimizeFunc(t.allocator, &f);
+    try ssa.validateFunc(t.allocator, &f, null);
+    var count: std.EnumArray(Op, u32) = .initFill(0);
+    for (f.insts.items(.op)) |op| count.getPtr(op).* += 1;
+    try t.expectEqual([2]u32{ 1, 1 }, .{ count.get(.shl), count.get(.add) });
 }
 
 test "a rule from a file makes a select of a word and of another select" {

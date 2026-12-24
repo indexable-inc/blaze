@@ -127,9 +127,11 @@ fn double(end: ssa.Inst) bool {
     return end.op == .branch and end.rhs == end.aux;
 }
 
-/// `from + by`, or the constant `by`.
+/// `from + also + by`, `from + by`, or the constant `by`. Two sums are the same in whichever order they were made.
 const Known = struct {
     from: Id,
+    /// The larger number of two.
+    also: Id = NONE,
     by: u64,
 
     fn constant(c: u64) Known {
@@ -137,7 +139,18 @@ const Known = struct {
     }
 
     fn plus(x: Known, by: u64) Known {
-        return .{ .from = x.from, .by = x.by +% by };
+        return .{ .from = x.from, .also = x.also, .by = x.by +% by };
+    }
+
+    fn sum(x: Known, y: Known) ?Known {
+        if (y.from == NONE) return x.plus(y.by);
+        if (x.from == NONE) return y.plus(x.by);
+        if (x.also != NONE or y.also != NONE) return null;
+        return .{ .from = @min(x.from, y.from), .also = @max(x.from, y.from), .by = x.by +% y.by };
+    }
+
+    fn near(x: Known, y: Known) bool {
+        return x.from == y.from and x.also == y.also;
     }
 
     fn word(x: ?Known) ?u64 {
@@ -155,7 +168,7 @@ fn rehearse(s: A, f: *const F, module: ?*const ssa.Module, h: Block, latch: Bloc
     while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
         const args = f.phiArgsOf(phi);
         const again = @intFromBool(args[1].block == latch);
-        try phis.append(s, .{ .start = args[1 - again].value, .again = args[again].value, .value = outside(f, args[1 - again].value, 16) });
+        try phis.append(s, .{ .start = args[1 - again].value, .again = args[again].value, .value = outside(f, args[1 - again].value) });
     }
     if (phis.items.len == 0) return null;
     var turns: std.ArrayList(Turn) = .empty;
@@ -225,7 +238,7 @@ const Ways = struct {
         for (w.f.phiArgsOf(id)) |arg| {
             if (!w.open(arg.block, w.f.insts.items(.aux)[id])) continue;
             const one = of(w.f, known, arg.value) orelse return null;
-            if (all) |x| if (x.from != one.from or x.by != one.by) return null;
+            if (all) |x| if (!x.near(one) or x.by != one.by) return null;
             all = one;
         }
         return all;
@@ -239,7 +252,7 @@ fn constantAt(f: *const F, module: ?*const ssa.Module, known: *const std.AutoHas
     const width = x.op.accessWidth();
     if (width == 0 or width > 8 or !x.ty.isInt()) return null;
     const at = of(f, known, x.lhs) orelse return null;
-    if (at.from == NONE) return null;
+    if (at.from == NONE or at.also != NONE) return null;
     var place = f.insts.get(at.from);
     const offset = at.by +% x.rhs;
     if (place.op == .str_ptr) {
@@ -259,31 +272,44 @@ fn constantAt(f: *const F, module: ?*const ssa.Module, known: *const std.AutoHas
 
 /// What an operand in the loop is in this turn.
 fn of(f: *const F, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id) ?Known {
-    return if (known.get(id)) |k| k else outside(f, id, 16);
+    return if (known.get(id)) |k| k else outside(f, id);
 }
 
-fn outside(f: *const F, id: Id, depth: u32) ?Known {
-    const x = f.insts.get(id);
-    const own: Known = .{ .from = id, .by = 0 };
-    if (x.op == .const_u64) return .constant(x.constVal());
-    if (depth == 0) return own;
-    switch (x.op) {
-        .copy => return outside(f, x.lhs, depth - 1),
-        .reinterpret => return if (address(f, x)) outside(f, x.lhs, depth - 1) else own,
-        .add, .sub => {
-            const c = f.insts.get(x.rhs);
-            if (c.op != .const_u64) return own;
-            const from = outside(f, x.lhs, depth - 1) orelse return own;
-            return from.plus(if (x.op == .add) c.constVal() else -%c.constVal());
-        },
-        .gep => {
-            const c = f.insts.get(x.rhs);
-            if (c.op != .const_u64) return own;
-            const from = outside(f, x.lhs, depth - 1) orelse return own;
-            return from.plus(c.constVal() *% x.aux);
-        },
-        else => return own,
+/// A sum of two values gives those two, a number added to either or to both counted apart. The two themselves are not
+/// taken apart further, so the same sum gives the same pair wherever it is asked for.
+fn outside(f: *const F, id: Id) Known {
+    const all = peeled(f, id);
+    if (all.from == NONE) return all;
+    const x = f.insts.get(all.from);
+    if (x.op != .add) return all;
+    return (peeled(f, x.lhs).sum(peeled(f, x.rhs)) orelse return all).plus(all.by);
+}
+
+/// Without the numbers that are added to it.
+fn peeled(f: *const F, id: Id) Known {
+    var k: Known = .{ .from = id, .by = 0 };
+    // Chains of these are folded, so few are left in one.
+    for (0..16) |_| {
+        const x = f.insts.get(k.from);
+        switch (x.op) {
+            .const_u64 => return .constant(x.constVal() +% k.by),
+            .copy => k.from = x.lhs,
+            .reinterpret => if (address(f, x)) {
+                k.from = x.lhs;
+            } else return k,
+            .add, .sub, .gep => {
+                const c = f.insts.get(x.rhs);
+                if (c.op != .const_u64) return k;
+                k = .{ .from = x.lhs, .by = k.by +% switch (x.op) {
+                    .add => c.constVal(),
+                    .sub => -%c.constVal(),
+                    else => c.constVal() *% x.aux,
+                } };
+            },
+            else => return k,
+        }
     }
+    return k;
 }
 
 /// A pointer read as a word, or the other way round.
@@ -311,10 +337,10 @@ fn value(f: *const F, known: *const std.AutoHashMapUnmanaged(Id, ?Known), id: Id
         return .constant(ssa.meaning.typed(x.op, f.insts.items(.ty)[x.lhs], l.by, r.by) orelse return null);
     }
     return switch (x.op) {
-        .add => if (r.from == NONE) l.plus(r.by) else if (l.from == NONE) r.plus(l.by) else null,
-        .sub => if (r.from == NONE) l.plus(-%r.by) else if (l.from == r.from) .constant(l.by -% r.by) else null,
-        .cmp_eq => if (l.from == r.from) .constant(@intFromBool(l.by == r.by)) else null,
-        .cmp_ne => if (l.from == r.from) .constant(@intFromBool(l.by != r.by)) else null,
+        .add => l.sum(r),
+        .sub => if (r.from == NONE) l.plus(-%r.by) else if (l.near(r)) .constant(l.by -% r.by) else null,
+        .cmp_eq => if (l.near(r)) .constant(@intFromBool(l.by == r.by)) else null,
+        .cmp_ne => if (l.near(r)) .constant(@intFromBool(l.by != r.by)) else null,
         else => null,
     };
 }
@@ -458,6 +484,38 @@ test "digits that a loop writes from the last to the first need no loop" {
     try t.expectEqual(1, f.blocks.items.len);
     try t.expectEqual(3, std.mem.countScalar(ssa.Op, ops, .store8));
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, ops, .phi));
+}
+
+test "the ends of a loop are as far apart as the numbers in their sums, however those are written" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |far| {
+        var b = try ssa.SsaBuilder.init(a, "sums", &.{ .u64, .u64, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x, const y = .{ try b.param(0), try b.param(1) };
+        // y + (x + 8), and (x + y) + 11 or another sum.
+        try b.writeVar(0, entry, try b.add(y, try b.add(x, try b.constU64(8))));
+        const end = try b.add(try b.add(x, if (far) try b.param(2) else y), try b.constU64(11));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const place = try b.readVar(0, header);
+        try b.store8(try b.reinterpret(place, .ptr), x, 0);
+        const next = try b.add(place, try b.constU64(1));
+        try b.writeVar(0, header, next);
+        try b.branch(try b.cmp(.cmp_eq, next, end), exit, header);
+        b.switchToBlock(exit);
+        try b.ret(ssa.NONE);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expectEqual(!far, try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        _ = try @import("cfg.zig").simplify(a, &f, a, null);
+        try t.expectEqual(@as(usize, if (far) 1 else 3), std.mem.countScalar(ssa.Op, f.insts.items(.op), .store8));
+    }
 }
 
 test "a loop whose length only the caller knows stays" {
