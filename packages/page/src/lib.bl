@@ -16,7 +16,8 @@ fn the_page_examples_fit_the_browser_and_use_the_listed_packages() {
     page_directory::draw(&mut out, "").unwrap();
     assert!(out.len() <= FRAME_BYTES);
     for name in ["cloth", "xpbd", "math", "cad-impeller", "route", "ocean", "own", "rng", "ecs"] {
-        out.clear(); page_directory::draw(&mut out, name).unwrap();
+        out.clear();
+        page_directory::draw(&mut out, name).unwrap();
         assert!(out.split("/packages/").any(|link| link.split('"').next() == Some(name)));
     }
     out.clear();
@@ -26,17 +27,24 @@ fn the_page_examples_fit_the_browser_and_use_the_listed_packages() {
     page_relations::draw(&mut out, 0.0, 40, 0).unwrap();
     assert!(out.len() <= FRAME_BYTES && out.matches("data-sailor=").count() == 40);
     out.clear();
-    page_cad::draw(&mut out, 13, 90, 2.0).unwrap();
-    assert!(out.len() <= FRAME_BYTES && out.contains("<path"));
+    let mut rotor = page_cad::Motion::default();
+    rotor.frame(&mut out, 13, 90, 2.0, false).unwrap();
+    assert!(out.len() <= FRAME_BYTES && out.starts_with('['));
     out.clear();
-    page_city::draw(&mut out, 0.0, 32, 7, 25).unwrap();
+    let mut closed = [false; 128];
+    closed[88] = true;
+    page_city::map(&mut out, 0.0, 10, 48, &closed).unwrap();
     assert!(out.len() <= FRAME_BYTES && out.contains("aria-pressed=\"true\""));
     out.clear();
-    page_code::draw(&mut out, 0.0, 1, 13).unwrap();
-    assert!(out.len() <= FRAME_BYTES && out.contains("never panic, alloc"));
-    out.clear();
-    page_play::draw(&mut out, 0.0, 0.5, 0.5, 0).unwrap();
-    assert!(out.len() <= FRAME_BYTES && out.contains("0 CAUGHT"));
+    let mut lessons = page_lessons::Lessons::default();
+    lessons.ask(&mut out, r#"code.item("total").rename("amount")"#).unwrap();
+    assert!(out.len() <= FRAME_BYTES && out.contains("amount"));
+    let mut games = page_games::Arcade::default();
+    for id in 0..7 {
+        out.clear();
+        page_games::draw(mut games, &mut out, id, 0.0, 1.0, true).unwrap();
+        assert!(out.len() <= FRAME_BYTES && out.contains("<rect"));
+    }
 }
 
 #[test]
@@ -44,12 +52,16 @@ fn every_section_is_reachable_and_only_the_shim_runs() {
     let source = html();
     assert_eq!(source.matches("<script").count(), 1);
     assert!(source.contains(r#"<script type="module" src="shim.js"></script>"#));
-    for id in ["ocean", "relations", "ask","turns","change","promise","finish","signature","errors","grants","speed","live","replay","units","early","proof","columns","hill","made","rest","audio", "cloth", "cad", "route", "play", "packages", "install"] {
+    assert_eq!(source.matches("class=\"card\"").count(), 7);
+    assert_eq!(source.matches("data-ask=\"").count(), 4);
+    assert!(source.contains("data-of=\"ocean.wind\""));
+    for id in ["ocean", "relations", "ask", "turns", "change", "promise", "finish", "signature",
+               "errors", "grants", "speed", "live", "replay", "units", "early", "proof", "columns",
+               "hill", "cloth", "cad", "audio", "route", "made", "rest", "play", "packages", "install"] {
         assert!(source.split("id=\"").any(|part| part.split('"').next() == Some(id)));
     }
     for link in source.split("href=\"#").skip(1) {
         let name = link.split('"').next();
-        if link.split('"').nth(1) == Some(" data-control=") { continue; }
         assert!(source.split("id=\"").any(|part| part.split('"').next() == name));
     }
 }
