@@ -26,7 +26,10 @@ several rows use one program. Check `same_work` and `fault` before comparing the
 counters. A failed row records the reason and has no TSV. A missing program has no executable.
 Use the listings for instruction selection and the measured counters for work done at run time.
 
-Apple silicon only. The exit code is 0 when every workload was measured and won, so it is 1 today.
+The summary compares median retired instructions before rounding. It counts only measured workloads
+with equal answers and equivalent work. A tie on any of the four required metrics rules out a win.
+On Apple silicon the command exits 0 only when every selected workload wins in at least five runs.
+Missing programs, different work and failed measurements keep the exit code at 1.
 
 ## What is compared
 
