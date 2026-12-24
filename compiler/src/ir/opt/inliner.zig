@@ -312,7 +312,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
             .hint => @max(choices.limits.graph, max_insts *| 2),
             .auto, .never => @max(max_insts, choices.limits.graph),
         };
-        var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= choices.limits.blocks and f.insts.len <= limit and f.insts.len >= 2;
+        var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= limit and f.insts.len >= 2;
         if (f.ret_type.isPair()) {
             if (ok and pairLeaf(f)) eligible.set(fi);
             continue;
@@ -321,13 +321,13 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
             const ops = f.insts.items(.op);
             const lhs = f.insts.items(.lhs);
             const aux = f.insts.items(.aux);
-            var visited: Blocks = 0;
+            var visited: u64 = 0;
             var cur: BlockId = 0;
             var steps: usize = 0;
             var reached_ret = false;
             var stack = false;
             while (steps < f.blocks.items.len) : (steps += 1) {
-                const bit: Blocks = @as(Blocks, 1) << @intCast(cur);
+                const bit: u64 = @as(u64, 1) << @intCast(cur);
                 if ((visited & bit) != 0) {
                     ok = false;
                     break;
@@ -846,23 +846,20 @@ pub const Decision = struct {
     callee_samples: u64,
 };
 
-/// A set of blocks of one body.
-const Blocks = @Int(.unsigned, choices.most_blocks);
-
 /// Price reachable operations after substitution. A lowered slice length is
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > choices.limits.graph or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > choices.limits.blocks) return;
+    if (f.insts.len > choices.limits.graph or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
     const args = c.caller.callArgsOf(c.site);
     var known: [choices.most]?u64 = undefined;
     @memset(known[0..f.insts.len], null);
-    var pending: Blocks = 1;
-    var seen: Blocks = 0;
+    var pending: u64 = 1;
+    var seen: u64 = 0;
     d.cost = 0;
     while (pending != 0) {
         const index = @ctz(pending);
-        seen |= @as(Blocks, 1) << @intCast(index);
+        seen |= @as(u64, 1) << @intCast(index);
         pending &= pending - 1;
         const block = f.blocks.items[index];
         for (block.inst_start + 1..block.inst_end) |i| {
@@ -890,16 +887,16 @@ fn estimate(c: Call, d: *Decision) void {
             if (v.op == .branch and known[v.lhs] != null) {
                 d.checks += 1;
                 const dest = if (known[v.lhs].? != 0) v.rhs else v.aux;
-                pending |= (@as(Blocks, 1) << @intCast(dest)) & ~seen;
+                pending |= (@as(u64, 1) << @intCast(dest)) & ~seen;
                 continue;
             }
             if (v.op == .unwind) {
                 // What only a panic runs costs no time.
-                pending |= (@as(Blocks, 1) << @intCast(v.aux)) & ~seen;
+                pending |= (@as(u64, 1) << @intCast(v.aux)) & ~seen;
                 continue;
             }
             for (v.targets()) |target| if (target) |t| {
-                pending |= (@as(Blocks, 1) << @intCast(t.*)) & ~seen;
+                pending |= (@as(u64, 1) << @intCast(t.*)) & ~seen;
             };
             if (v.op != .ret and v.op != .jump and v.op != .copy) d.cost += 1;
         }
@@ -1077,7 +1074,7 @@ fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
 fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
     const blocks = f.blocks.items;
     if (blocks.len == 0) return .external;
-    if (blocks.len > choices.limits.blocks or f.insts.len > bodyLimit(asked)) return .size;
+    if (blocks.len > 64 or f.insts.len > bodyLimit(asked)) return .size;
     std.debug.assert(blocks[0].inst_start == 0);
     if (f.ret_type.isPair()) {
         const bw = f.ret_type.byteWidth();
@@ -1108,8 +1105,8 @@ fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph,
     if (stack and graph.pair_words == 0 and returnsStackSlot(f)) return .stack;
     // The fused entry cannot be a backedge target. Other cycles are safe
     // because relocation preassigns every value and block ID.
-    var seen: Blocks = 1;
-    var pending: Blocks = 1;
+    var seen: u64 = 1;
+    var pending: u64 = 1;
     var returns: usize = 0;
     while (pending != 0) {
         const b = blocks[@ctz(pending)];
@@ -1129,10 +1126,10 @@ fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph,
             // A trap is copied in place and never reaches the continuation.
             .trap => continue,
         }
-        var targets: Blocks = 0;
+        var targets: u64 = 0;
         for (term.targets()) |target| if (target) |t| {
             if (t.* == 0) return .recursion;
-            targets |= @as(Blocks, 1) << @intCast(t.*);
+            targets |= @as(u64, 1) << @intCast(t.*);
         };
         pending |= targets & ~seen;
         seen |= targets;

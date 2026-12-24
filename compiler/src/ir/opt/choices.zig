@@ -14,9 +14,6 @@ const A = std.mem.Allocator;
 pub const Limits = struct {
     /// The most instructions of a body with branches or calls that a call may bring in.
     graph: u16 = 768,
-    /// The most blocks of such a body. With 64 a scanner of a few short loops stayed a call in the loop that asks it. With
-    /// 256 more came in than the registers hold.
-    blocks: u16 = 128,
     /// The same for one straight line that calls nothing.
     leaf: u16 = 155,
     /// What one function may take in during one round.
@@ -30,8 +27,6 @@ pub const Limits = struct {
 };
 /// The most that `Limits.graph` can be.
 pub const most = 4096;
-/// The most that `Limits.blocks` can be: the inliner has a bit for each.
-pub const most_blocks = 256;
 
 pub var limits: Limits = .{};
 var calls: std.AutoHashMapUnmanaged([2]u32, bool) = .empty;
@@ -62,7 +57,7 @@ pub fn read(a: A, text: []const u8, bad: *[]const u8) !void {
                 switch (std.meta.stringToEnum(std.meta.FieldEnum(Limits), name) orelse return error.NoChoice) {
                     inline else => |field| @field(limits, @tagName(field)) = std.fmt.parseInt(@FieldType(Limits, @tagName(field)), value, 10) catch return error.NoChoice,
                 }
-                if (limits.graph > most or limits.blocks > most_blocks or limits.caller > most * 4) return error.NoChoice;
+                if (limits.graph > most or limits.caller > most * 4) return error.NoChoice;
             },
             .call => {
                 const pair = [2]u32{ try number(&words), try number(&words) };
