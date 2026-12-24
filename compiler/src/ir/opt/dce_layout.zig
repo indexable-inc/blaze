@@ -279,7 +279,7 @@ pub fn compactAndDce(
             links[i] = links[lhss[i]];
             links[lhss[i]] = @intCast(i);
         } else if (op.isSideEffecting() or switch (op) {
-            .sfi_load8, .sfi_load64, .memchr => true,
+            .sfi_load8, .sfi_load64, .memchr, .peek128 => true,
             .load8, .load16, .load32, .load64, .load128 => blk: {
                 const ptr = canonical[lhss[i]];
                 const width: u32 = op.accessWidth();

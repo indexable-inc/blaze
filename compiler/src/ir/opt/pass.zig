@@ -161,7 +161,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     try stores.flush();
                     stores.clear();
                 },
-                .call, .call_indirect, .syscall, .vector, .memchr, .sfi_store8, .sfi_store64 => {
+                .call, .call_indirect, .syscall, .vector, .memchr, .peek128, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
                     if (op != .call or !ssa.Attributes.movable(callees, func, i)) stores.invalidate();
                 },
@@ -255,6 +255,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .sfi_store64,
                 .atomic_cas,
                 .memchr,
+                .peek128,
                 .call,
                 .call_indirect,
                 .syscall,

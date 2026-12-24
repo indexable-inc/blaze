@@ -9,7 +9,7 @@ const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const value = ssa.meaning.lanes;
 
-/// `x y` any value, `f` a value known to be 0 or 1, `A B C` constants. Lower
+/// `x y` any value, `f` an `x` known to be 0 or 1, `A B C` constants. Lower
 /// lines see what an upper line left. Guards name the words' width W.
 /// `(gep p i S)` is p + i * S. Two forms are no instruction of their own:
 /// `(address p D)` is where a load or store at displacement D goes, and
@@ -121,6 +121,8 @@ const table = .{
     .{ "(select x y y)", "y" },
     .{ "(select f 1 0)", "f" },
     .{ "(select f 0 1)", "(cmp_eq f 0)" },
+    .{ "(select f (add y 1) y)", "(add y f)" },
+    .{ "(select f (sub y 1) y)", "(sub y f)" },
     .{ "(select (cmp_lt x 0) (cmp_le 0 x) 0)", "0" },
     .{ "(select (cmp_le 0 x) (cmp_lt x 0) 0)", "0" },
     .{ "(gep x 0 A)", "x" },
@@ -619,6 +621,7 @@ test "a wrong right side or guard of a rewrite rule is refused" {
         .{ "(bit_or (shl (bit_or (shl x A) (lsr x B)) B) (lsr (bit_or (shl x A) (lsr x B)) A))", "x", .@"A+B<W" },
         .{ "(select A x y)", "y", .@"A!=0" },
         .{ "(select A x y)", "x", .always },
+        .{ "(select x (add y 1) y)", "(add y x)", .always },
         .{ "(gep x 1 A)", "x", .always },
         .{ "(address (gep x A B) C)", "(address x A*B+C)", .@"A!=0" },
         .{ "(low16 x)", "(bit_and x 0xff)", .always },
