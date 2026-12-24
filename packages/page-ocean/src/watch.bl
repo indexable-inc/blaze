@@ -23,20 +23,6 @@ const TASKS: [Job;12] = [
     job("lead the ship","leads the ship","The crew is waiting for orders.",[-9.4,2.4,4.285],1),
 ];
 
-#[derive(Clone,Copy,Default)]
-type Choice(task: usize, score: f64)
-
-fn insert(mut list: [Choice;3], item: Choice) {
-    let mut pending = item;
-    for slot in list.iter_mut() {
-        if pending.score > slot.score {
-            let old = *slot;
-            *slot = pending;
-            pending = old;
-        }
-    }
-}
-
 // Park–Miller sequence shared with the original crew's pose generation.
 fn next(mut seed: u64) -> f64 {
     seed = seed*16807%2147483647;
@@ -50,7 +36,21 @@ fn distance(a: [f64;3], b: [f64;3]) -> f64 {
     math::sqrt(x*x+y*y+z*z)
 }
 
-fn choices(who: usize, age: f64, gale: f64, turn: f64, at: [f64;3]) -> [Choice;3] {
+fn rank(current: Option<usize>, at: [f64;3], priority: [f64;12], taste: [f64;12],
+    used: [u8;12], captain: bool) -> [Option<npc::Choice>;3] {
+    let mut actions = [npc::Action::default();12];
+    for j in 0..12 {
+        if captain != (j == 11) || priority[j] <= 0.0 { continue; }
+        let job = TASKS[j];
+        actions[j] = npc::Action(
+            open: used[j] < job.places, priority: priority[j], preference: taste[j],
+            cost: (0.005*distance(at,job.station)).min(0.16),
+        );
+    }
+    npc::Decision(current: current, stay: 0.10, ceiling: 0.99).rank::<3>(actions)
+}
+
+fn choices(who: usize, age: f64, gale: f64, turn: f64, at: [f64;3]) -> [Option<npc::Choice>;3] {
     let mut traits = 7;
     let mut seed = 7;
     // The clip starts after the forty outfits and seven scrubbing positions
@@ -58,27 +58,23 @@ fn choices(who: usize, age: f64, gale: f64, turn: f64, at: [f64;3]) -> [Choice;3
     for _ in 0..(40*12-3+7*2) { next(mut seed); }
     let mut used = [0_u8;12];
     let hatch = [-3.5,1.4,2.18];
-    let mut best = [Choice::default();3];
+    let mut best = [None;3];
     for i in 0..=who {
         for _ in 0..(if i == 0 { 5 } else { 8 }) { next(mut traits); }
         let delay = next(mut traits)*1.2;
         let tired = next(mut traits)*0.6;
         let hungry = next(mut traits)*0.7;
         next(mut traits);
-        best = [Choice::default();3];
         let mut taste = [0.0;12];
         let mut priority = [0.97,0.90,0.0,0.0,0.46*(1.0-0.606414*1.2),
             0.40*(1.0-0.606414*1.4),0.33,0.44,0.35,hungry*0.72,tired*0.72,0.99];
         for j in 0..12 {
-            let job = TASKS[j];
             if (i == 0) != (j == 11) || priority[j] <= 0.0 { continue; }
             taste[j] = next(mut seed)*0.10-0.05;
-            if used[j] >= job.places { continue; }
-            let score = priority[j]+taste[j]-(0.005*distance(hatch,job.station)).min(0.16);
-            insert(mut best, Choice { task: j, score: score.clamp(0.0,0.99) });
         }
-        if best[0].score <= 0.0 { next(mut seed); continue; }
-        let current = best[0].task;
+        best = rank(None,hatch,priority,taste,used,i == 0);
+        let Some(first) = best[0] else { next(mut seed); continue; };
+        let current = first.task;
         if current == 11 || current == 4 || current == 6 { next(mut seed); }
         next(mut seed);
         if let Some(filled) = used.get_mut(current) { *filled += 1; }
@@ -90,15 +86,7 @@ fn choices(who: usize, age: f64, gale: f64, turn: f64, at: [f64;3]) -> [Choice;3
         priority[5] = 0.40*(1.0-gale*1.4);
         priority[9] = (hungry+age*0.006).min(1.0)*0.72;
         priority[10] = (tired+age*0.005*(1.0+gale)).min(1.0)*0.72;
-        best = [Choice::default();3];
-        for j in 0..12 {
-            let job = TASKS[j];
-            if (i == 0) != (j == 11) || priority[j] <= 0.0 { continue; }
-            if current != j && used[j] >= job.places { continue; }
-            let bonus = if current == j { 0.10 } else { -(0.005*distance(at,job.station)).min(0.16) };
-            let score = (priority[j]+taste[j]+bonus).clamp(0.0,0.99);
-            insert(mut best,Choice { task: j, score });
-        }
+        best = rank(Some(current),at,priority,taste,used,i == 0);
     }
     best
 }
@@ -116,10 +104,10 @@ impl crate::Voyage {
             let f = ((self.wind-6.0)/21.0).clamp(0.0,1.0);
             let gale = f*f*(3.0-2.0*f);
             let list = choices(index,self.pose,gale,self.rate,self.aim);
-            if list[0].score <= 0.0 {
+            let Some(first) = list[0] else {
                 return write!(out,"<p><b>{}</b> looks around. There’s no urgent work.</p></template>",name);
-            }
-            let current = list[0].task;
+            };
+            let current = first.task;
             let task = TASKS.get(current).ok_or(core::fmt::Error)?;
             write!(out,"<p><b>{}</b> {}. ",name,task.doing)?;
             match current {
@@ -130,11 +118,9 @@ impl crate::Voyage {
                 _ => out.write_str(task.why)?,
             }
             out.write_str("</p><dl>")?;
-            for choice in list {
-                if choice.score > 0.0 {
-                    let call = TASKS.get(choice.task).ok_or(core::fmt::Error)?.call;
-                    write!(out,"<dt>{}</dt><dd>{:.2}</dd>",call,choice.score)?;
-                }
+            for choice in list.into_iter().flatten() {
+                let call = TASKS.get(choice.task).ok_or(core::fmt::Error)?.call;
+                write!(out,"<dt>{}</dt><dd>{:.2}</dd>",call,choice.score)?;
             }
             out.write_str("</dl>")?;
         }

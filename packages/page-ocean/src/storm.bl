@@ -31,7 +31,7 @@ fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, win
     if aboard {
         let who = if ship.deck.selected == 0 { 1 } else { ship.deck.selected-1 };
         if let Some(actor) = page_ship::station(pose as f32,crew,who) {
-            let follow = if ship.board < 0.1 || dt == 0.0 { 1.0 } else { 1.0-math::exp(-3.2*dt) };
+            let follow = if ship.board < 0.1 || dt == 0.0 { 1.0 } else { physics::response(3.2,dt) };
             for i in 0..3 { ship.aim[i] += (actor.at[i] as f64-ship.aim[i])*follow; }
         }
     }
