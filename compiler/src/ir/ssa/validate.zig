@@ -236,6 +236,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 const proof = ssa.Borrow.decode(func.insts.get(i)) orelse return error.TypeMismatch;
                 if (proof.alignment != 0 and !std.math.isPowerOfTwo(proof.alignment)) return error.TypeMismatch;
                 if (proof.frozen and proof.exclusive) return error.TypeMismatch;
+                if (proof.made and (op != .param or !proof.exclusive)) return error.TypeMismatch;
                 if (op == .param and proof.input != auxs[i]) return error.InvalidParamIndex;
                 if (op == .copy and (auxs[i] == 0 or auxs[i] == NONE)) return error.TypeMismatch;
             }

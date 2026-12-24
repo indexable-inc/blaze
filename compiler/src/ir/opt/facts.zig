@@ -136,6 +136,8 @@ last: []u32,
 /// The newest difference that takes each value away, and for each difference the one before it.
 taken: []Id,
 sooner: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+/// Words that a value was compared with and is not, where its range has room for them, as for the tag of an enum.
+bars: std.ArrayList(struct { id: Id, not: u64 }) = .empty,
 /// What each input of a phi is on its edge. `null` until the walk has left that predecessor.
 incoming: []?Range,
 /// The arms of a `select` when its condition is false and when it is true, as its definition found them.
@@ -146,7 +148,7 @@ block: Block = 0,
 supposing: bool = false,
 
 const Undo = struct { id: Id, range: Range, because: Because };
-pub const Mark = struct { undo: usize, block: Block };
+pub const Mark = struct { undo: usize, bars: usize, block: Block };
 
 pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const n = f.insts.len;
@@ -174,6 +176,7 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
 pub fn deinit(s: *Store) void {
     s.orders.deinit(s.a);
     s.arms.deinit(s.a);
+    s.bars.deinit(s.a);
     s.undo.deinit(s.a);
     s.a.free(s.home);
     s.a.free(s.ranges);
@@ -187,7 +190,7 @@ pub fn deinit(s: *Store) void {
 }
 
 pub fn mark(s: *const Store) Mark {
-    return .{ .undo = s.undo.items.len, .block = s.block };
+    return .{ .undo = s.undo.items.len, .bars = s.bars.items.len, .block = s.block };
 }
 
 pub fn leave(s: *Store, m: Mark) void {
@@ -196,6 +199,7 @@ pub fn leave(s: *Store, m: Mark) void {
         s.ranges[u.id] = u.range;
         s.why[u.id] = u.because;
     }
+    s.bars.shrinkRetainingCapacity(m.bars);
     s.block = m.block;
 }
 
@@ -294,12 +298,31 @@ pub fn define(s: *Store, id: Id) !void {
     const x = s.f.insts.get(id);
     if (x.op == .select and !s.supposing) try s.learn(id, try s.chosen(id, x), .operation);
     s.settled[id] = s.settled[id].meet(s.ranges[id]);
+    try s.remember(id, x);
     if (x.op == .sub and !s.supposing and !s.wide(x) and s.word(x.rhs) and s.of(x.rhs).single() == null and s.taken[x.rhs] != id) {
         const entry = try s.sooner.getOrPut(s.a, id);
         if (entry.found_existing) return;
         entry.value_ptr.* = s.taken[x.rhs];
         s.taken[x.rhs] = id;
     }
+}
+
+/// What a sum or a difference is to its left side, if it cannot wrap here and later nobody could tell: that a branch let
+/// control come to the definition is true wherever the value is read.
+fn remember(s: *Store, id: Id, x: ssa.Inst) !void {
+    if (x.op != .add and x.op != .sub or s.supposing or s.wide(x) or !s.word(x.lhs) or !s.word(x.rhs)) return;
+    var next = s.first[id];
+    while (next != NONE) : (next = s.orders.items[next].next) {
+        // An earlier walk came by.
+        if (s.orders.items[next].b == x.lhs) return;
+    }
+    if (s.settledOf(x.rhs).single() != null) {
+        if (s.shift(x, s.block) != null) return;
+        const step = s.shift(x, null) orelse return;
+        try s.precede(id, x.lhs, step, .operation);
+        try s.precede(x.lhs, id, -step, .operation);
+    } else if (x.op == .sub and !s.fits(x, s.block) and s.fits(x, null))
+        try s.precede(id, x.lhs, -@as(i128, s.of(x.rhs).umin), .operation);
 }
 
 /// A proof about a definition as such, for all places below it.
@@ -423,6 +446,11 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
     if (s.word(x) and s.word(y)) {
         try s.learn(x, both, because);
         try s.learn(y, both, because);
+        const before = s.bars.items.len;
+        for (before -| barred_most..before) |i| {
+            const one = s.bars.items[i];
+            for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (one.id == s.plain(p[0])) try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = one.not });
+        }
     }
     try s.precede(x, y, 0, because);
     try s.precede(y, x, 0, because);
@@ -438,6 +466,7 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
         const c = s.of(pair[1]).single() orelse continue;
         var r = s.of(pair[0]);
         if (r.umin == r.umax) continue;
+        if (r.umin < c and c < r.umax and s.word(pair[0])) try s.bars.append(s.a, .{ .id = s.plain(pair[0]), .not = c });
         if (r.umin == c) r.umin += 1;
         if (r.umax == c) r.umax -= 1;
         r.tighten();
@@ -456,6 +485,16 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
     }
     // Different and in order is strictly in order.
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (s.bounded(p[0], p[1], 0)) try s.less(p[0], p[1], true, because);
+}
+
+/// How many of the newest are looked at.
+const barred_most = 64;
+
+fn barred(s: *const Store, x: Id, c: u64) bool {
+    if (!s.word(x)) return false;
+    const id = s.plain(x);
+    for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
+    return false;
 }
 
 fn less(s: *Store, x: Id, y: Id, strict: bool, because: Because) !void {
@@ -581,6 +620,7 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
         .cmp_eq, .cmp_ne => {
             const same: ?bool = if (x == y) true else if (l.umin == l.umax and r.umin == r.umax) l.umin == r.umin else if (disjoint(s.of(x), r)) false else null;
             if (same) |v| return v == (op == .cmp_eq);
+            if (l.umin == l.umax and s.barred(y, l.umin) or r.umin == r.umax and s.barred(x, r.umin)) return op == .cmp_ne;
             if (s.bounded(x, y, -1) or s.bounded(y, x, -1)) return op == .cmp_ne;
             if (s.bounded(x, y, 0) and s.bounded(y, x, 0)) return op == .cmp_eq;
             return null;
@@ -714,12 +754,17 @@ const Walk = struct {
         }
     }
 
-    /// For `v = a + b`: a p that has at least b left without a. Then the sum does not wrap, and is at most p.
+    /// For `v = a + b`: a p that has at least b left without a. Then the sum does not wrap, and is at most p. The same if
+    /// a is what is left of p without a q that is at least b.
     fn room(w: *Walk, v: ssa.Inst, at: ?Block, left: u8) ?Id {
         const s = w.s;
-        if (at != null) return null;
         for ([_][2]Id{ .{ v.lhs, v.rhs }, .{ v.rhs, v.lhs } }) |pair| {
             if (!s.word(pair[0])) continue;
+            const rest = s.f.insts.get(pair[0]);
+            if (rest.op == .sub and !s.wide(rest) and s.word(rest.lhs) and s.word(rest.rhs) and
+                w.show(rest.rhs, rest.lhs, 0, at, left - 1) and w.show(pair[1], rest.rhs, 0, at, left - 1)) return rest.lhs;
+            // Those are about where the pass stands.
+            if (at != null) continue;
             var next = s.taken[pair[0]];
             while (next != NONE) : (next = s.sooner.get(next).?) {
                 // An earlier walk may have met one that has not run yet here.
@@ -744,6 +789,9 @@ const Walk = struct {
         defer w.depth -= 1;
         for (s.f.phi_incomings.items[v.lhs..][0..v.rhs]) |inc| {
             if (s.tree.rpo_num[inc.block] == NONE) continue;
+            if (s.edge(inc.block, block)) |e| {
+                if (e.a == s.plain(inc.value) and w.show(e.b, y, gap - e.gap, inc.block, left - 1)) continue;
+            }
             if (!w.show(inc.value, y, gap, inc.block, left - 1)) return false;
         }
         return true;
@@ -854,7 +902,7 @@ pub fn transfer(s: *const Store, id: Id) Range {
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => return .upTo(1),
         .select => return s.choice(x),
         .reinterpret => return if (x.ty == .u64 and s.f.insts.items(.ty)[x.lhs] == .f32) .upTo(0xffffffff) else if (s.word(x.lhs)) s.of(x.lhs) else .top,
-        .phi => return s.joined(x).meet(s.settled[id]),
+        .phi => return s.joined(x, s.home[id]).meet(s.settled[id]),
         .add, .sub, .mul, .umulh, .udiv, .urem, .sdiv, .bit_and, .bit_or, .bit_xor, .lsr, .asr, .shl => {},
         // The object is somewhere, and nothing is at address zero.
         .stack_alloc, .global_addr, .str_ptr => return .{ .umin = 1 },
@@ -904,14 +952,58 @@ fn input(s: *const Store, index: u32) ?Id {
 }
 
 /// Nothing is known of a phi before every way into its block was seen, unless a proof by induction settled it.
-fn joined(s: *const Store, x: ssa.Inst) Range {
+fn joined(s: *const Store, x: ssa.Inst, block: Block) Range {
     var all: ?Range = null;
     for (s.incoming[x.lhs..][0..x.rhs], s.f.phi_incomings.items[x.lhs..][0..x.rhs]) |r, inc| {
         if (s.tree.rpo_num[inc.block] == NONE) continue;
-        const one = r orelse return .top;
+        const asked = s.across(inc, block);
+        // The branch may ask another copy of the word than the one that comes in.
+        const one = if (r) |here| here.meet(asked orelse .top) else asked orelse return .top;
         all = if (all) |a| a.join(one) else one;
     }
     return all orelse .top;
+}
+
+/// What the branch at the end of `inc.block` says of the input, whoever has been there. A loop that asks before each turn
+/// has the answer in every turn, and the walk comes to its header first.
+fn across(s: *const Store, inc: ssa.PhiIncoming, to: Block) ?Range {
+    const e = s.edge(inc.block, to) orelse return null;
+    const least, const greatest = .{ s.settledOf(e.a), s.settledOf(e.b) };
+    var r: Range = .top;
+    if (e.a == s.plain(inc.value)) {
+        const high = @as(i128, greatest.umax) + e.gap;
+        if (high >= 0) r = r.meet(.upTo(@intCast(@min(high, full))));
+    }
+    if (e.b == s.plain(inc.value)) {
+        const low = @as(i128, least.umin) - e.gap;
+        if (low <= full) r = r.meet(.{ .umin = @intCast(@max(low, 0)) });
+    }
+    return if (r.eql(.top)) null else r;
+}
+
+/// The order `a - b <= gap` that a branch asks for on its way from one block to the other.
+fn edge(s: *const Store, from: Block, to: Block) ?struct { a: Id, b: Id, gap: i128 } {
+    const end = s.f.terminator(from);
+    if (end.op != .branch or end.rhs == end.aux or end.lhs >= s.f.insts.len) return null;
+    const x = s.f.insts.get(end.lhs);
+    if (x.op != .cmp_ult and x.op != .cmp_ule) return null;
+    const l = s.plain(x.lhs);
+    const r = s.plain(x.rhs);
+    if (!s.word(l) or !s.word(r)) return null;
+    const strict = -@as(i128, @intFromBool((x.op == .cmp_ult) == (end.rhs == to)));
+    return if (end.rhs == to) .{ .a = l, .b = r, .gap = strict } else .{ .a = r, .b = l, .gap = strict };
+}
+
+/// The word that a copy is.
+fn plain(s: *const Store, id: Id) Id {
+    var at = id;
+    for (0..8) |_| {
+        if (!s.word(at) or s.f.insts.items(.op)[at] != .copy) return at;
+        const from = s.f.insts.items(.lhs)[at];
+        if (!s.word(from)) return at;
+        at = from;
+    }
+    return at;
 }
 
 /// What the front end put on the definition itself.
