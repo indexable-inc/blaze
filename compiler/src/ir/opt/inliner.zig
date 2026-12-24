@@ -564,6 +564,8 @@ const Scope = struct {
     fn argument(s: Scope, plan: *Plan, f: *const ssa.Function, ci: usize, arg: ValueId) !ValueId {
         var proof = f.borrow(@intCast(ci)) orelse return arg;
         if (s.id == NONE) return arg;
+        // The place may hold a value of the caller's by now.
+        proof.made = false;
         // The next input of the caller is not the length.
         if (proof.counted) {
             proof.counted = false;
@@ -925,6 +927,10 @@ pub fn why_inlined(c: Call) Decision {
     return decide(c, c.callee.attrs.inlining);
 }
 
+/// Code that seldom runs is there to be small. A helper that is hardly longer than a call of it is smaller in place, as
+/// most of it goes away with the slots around the call.
+const cold_growth = 4;
+
 /// The decision if the source asked for `asked`.
 fn decide(c: Call, asked: Inlining) Decision {
     const f = c.callee;
@@ -951,7 +957,7 @@ fn decide(c: Call, asked: Inlining) Decision {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
-    } else if (asked != .always and (c.caller.attrs.cold or f.attrs.cold)) {
+    } else if (asked != .always and (f.attrs.cold or (c.caller.attrs.cold and d.growth > cold_growth))) {
         d.refused = .cold;
     } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, choices.limits.graph) * d.callee_samples) {
         d.refused = .rare;
@@ -1474,6 +1480,32 @@ test "inliner admits a two-word conditional update with a zero result" {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(pairLeaf(&f));
+}
+
+test "a cold caller takes in what is hardly longer than its call" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]usize{ 1, 12 }) |length| for ([_]bool{ false, true }) |cold| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "helper", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        var x = try b.param(0);
+        for (0..length) |_| x = try b.mul(x, try b.add(x, x));
+        try b.ret(x);
+        const target = try m.addFunction(a, try b.finish());
+        for (0..2) |_| {
+            var c = try ssa.SsaBuilder.init(a, "report", &.{.u64}, .u64);
+            defer c.deinit();
+            c.switchToBlock(try c.createBlock());
+            try c.ret(try c.call(target, .u64, &.{try c.param(0)}));
+            const caller = try m.addFunction(a, try c.finish());
+            m.functions.items[caller].attrs.cold = cold;
+        }
+        try t.expectEqual(@as(u32, if (cold and length != 1) 0 else 2), try inlineSmallFunctions(a, &m, 155));
+        try ssa.validateModule(a, &m);
+    };
 }
 
 test "native samples limit automatic inline growth but preserve explicit and unmeasured calls" {

@@ -51,10 +51,10 @@ pub const rotated_insts = 8;
 pub const rotated_loops = 64;
 
 /// How long the turns of a loop are when they are written out, all together and with a call counted as several, and how
-/// many turns and blocks it may have.
+/// many turns and blocks it may have. Only the blocks that a turn can come to count.
 pub const short_loop_insts = 160;
 pub const short_loop_turns = 16;
-pub const short_loop_blocks = 12;
+pub const short_loop_blocks = 64;
 pub const short_loop_call = 8;
 
 /// How much all loops of a function may grow in one run.

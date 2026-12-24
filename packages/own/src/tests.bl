@@ -568,6 +568,10 @@ fn copy_back_repeats_like_a_byte_loop() {
                 let mut vec = Vec::with_capacity_in(at + length, &alloc);
                 vec.extend_from_slice(&model[..at]);
                 assert!(vec.extend_back(distance, length) && vec[..] == model[..at + length]);
+                // With room behind the copy more is written there, and none of it counts.
+                let mut vec = Vec::with_capacity_in(at + length + 40, &alloc);
+                vec.extend_from_slice(&model[..at]);
+                assert!(vec.extend_back(distance, length) && vec[..] == model[..at + length]);
             }
         }
     }

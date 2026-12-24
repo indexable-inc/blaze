@@ -929,7 +929,13 @@ pub fn transfer(s: *const Store, id: Id) Range {
         .phi => return s.joined(x, s.home[id]).meet(s.settled[id]),
         .add, .sub, .mul, .umulh, .udiv, .urem, .sdiv, .bit_and, .bit_or, .bit_xor, .lsr, .asr, .shl => {},
         // The object is somewhere, and nothing is at address zero.
-        .stack_alloc, .global_addr, .str_ptr => return .{ .umin = 1 },
+        .stack_alloc => {
+            // A larger alignment is made with arithmetic (`aligned_slots.zig`).
+            var r: Range = .{ .umin = 1, .zeros = @min(@max(x.rhs, 1), 16) - 1 };
+            r.tighten();
+            return r;
+        },
+        .global_addr, .str_ptr => return .{ .umin = 1 },
         .gep => return if (s.within(x.lhs, x.rhs, x.aux)) .{ .umin = 1 } else .top,
         else => return .top,
     }

@@ -19,6 +19,8 @@ pub const Pass = enum {
     /// A local that calls borrow now and then is values between them.
     lent,
     slots,
+    /// A field that a loop changes in every turn is a value while the loop runs.
+    loop_fields,
     /// Two phis that are equal because each other pair of them is become one.
     twins,
     halves,
@@ -41,6 +43,8 @@ pub const Pass = enum {
     unroll,
     /// One branch asks about the checks of four turns.
     joined_checks,
+    /// Several tests of what is left, one behind the other, are one test for all of it.
+    one_test,
     scalar_evolution,
     divisions,
     hoisting,
