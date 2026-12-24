@@ -27,7 +27,7 @@ pub fn meta(ts: ty.Types, table: ?*const records.Table, whole: ty.Ty) !@import("
         .dynamic => .vtable,
         .foreign => .foreign,
         // A pattern is on an integer, a character or a pointer, which all have a size.
-        .array, .ptr, .ref, .fn_ptr, .fn_def, .pattern => .none,
+        .arbitrary_int, .array, .ptr, .ref, .fn_ptr, .fn_def, .pattern => .none,
         .adt, .closure, .coroutine, .coroutine_closure, .tuple => blk: {
             if (p == ty.Ty.unit) break :blk .none;
             const known = table orelse return if (ts.tag(p) == .tuple and values.registerTuple(ts, table, p)) .none else error.GapRecordLayout;
