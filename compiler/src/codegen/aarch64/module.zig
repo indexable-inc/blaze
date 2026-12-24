@@ -21,7 +21,7 @@ const enc = @import("enc.zig");
 const unwind_tables = @import("../unwind_tables.zig");
 
 const regalloc = @import("regalloc.zig");
-const frequency = @import("../../ir/ssa/frequency.zig");
+const frequency = @import("../../ir/ssa/mod.zig").frequency;
 const Clobbers = regalloc.Clobbers;
 
 // x18 belongs to the platform. Nothing may keep a value in it across a call.
