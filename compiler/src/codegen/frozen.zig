@@ -27,7 +27,7 @@ fn key() heap_image.Key {
     var out: heap_image.Key = undefined;
     var h = std.crypto.hash.Blake3.init(.{});
     // Not the processor: a compiler for one saves what an optimizer for another reads. `shaped` has sizes and places.
-    h.update(&.{ @intFromEnum(builtin.cpu.arch.endian()), @intFromBool(std.debug.runtime_safety) });
+    h.update(&.{ @backingInt(builtin.cpu.arch.endian()), @intFromBool(std.debug.runtime_safety) });
     h.update(std.mem.asBytes(&shaped));
     h.final(&out);
     return out;
@@ -44,13 +44,18 @@ pub fn write(io: Io, a: std.mem.Allocator, path: S, program: *const Program) !vo
 
 /// Nothing frees it: a program that reads one ends soon. `error.OtherImage` says that the instructions changed since.
 pub fn read(io: Io, a: std.mem.Allocator, path: S) !*Program {
+    return (try image(io, a, path)).root;
+}
+
+fn image(io: Io, a: std.mem.Allocator, path: S) !File {
     var open = try Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
     defer open.close(io);
-    const file = try File.open(io, open, std.fs.path.basename(path), key(), a) orelse return error.FileNotFound;
-    return file.root;
+    return try File.open(io, open, std.fs.path.basename(path), key(), a) orelse error.FileNotFound;
 }
 
 test "a saved program comes back with its columns, and only under its own shape" {
+    // No image is mapped there.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -65,7 +70,10 @@ test "a saved program comes back with its columns, and only under its own shape"
     _ = try m.addFunction(a, try b.finish());
     const path = try std.fs.path.join(a, &.{ home, "program" });
     try write(t.io, a, path, &.{ .target = .aarch64_macos, .module = m, .entry = 0, .symbols = &.{"twice"}, .libraries = &.{}, .name = "p" });
-    const back = try read(t.io, a, path);
+    const file = try image(t.io, a, path);
+    // Each image has a fixed address, which the next test needs.
+    defer file.close();
+    const back = file.root;
     try t.expectEqualStrings("twice", back.symbols[0]);
     try t.expectEqual(1, back.module.functions.items.len);
     try t.expectEqualSlices(ssa.Op, m.functions.items[0].insts.items(.op), back.module.functions.items[0].insts.items(.op));

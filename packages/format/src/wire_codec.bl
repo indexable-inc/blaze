@@ -2326,9 +2326,9 @@ mod tests {
         encode_fastlanes_u64, encode_frame, inspect_code_frame, lz_rans4_encode, rans4_encode_into,
         usize_to_u64,
     };
-    use blaze_format_core::declared::{Fields, Reflected, assert_declared};
+    use blaze_format_core::{WriterOpts, open, declared::{Fields, Reflected, assert_declared}};
     use blaze_format_core::test_writer::TestHeap;
-    use crate::{Part, Record, SchemaHash, Slice, Writer, WriterOpts, must_ok, open, schema_of};
+    use crate::{Part, Record, SchemaHash, Slice, Writer, must_ok, schema_of};
 
     fn heap() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()

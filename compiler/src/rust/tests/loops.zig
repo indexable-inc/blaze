@@ -12,6 +12,7 @@ const library = mono.fixture_items ++
     \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A:Tuple>:FnMut<A>{extern "rust-call" fn call(&self,a:A)->Self::Output;}
     \\#[lang="panic_bounds_check"] fn bounds(_:usize,_:usize)->!{loop{}}
     \\#[lang="panic_const_add_overflow"] fn overflow()->!{loop{}}
+    \\#[lang="panic_const_div_by_zero"] fn division()->!{loop{}} #[lang="panic_const_rem_by_zero"] fn remainder()->!{loop{}}
     \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
     \\impl<T> [T] { #[inline] fn len(&self)->usize{ptr_metadata(self as *const [T])} }
     \\enum Maybe<T>{None,Some(T)}

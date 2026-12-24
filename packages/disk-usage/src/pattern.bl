@@ -1,0 +1,85 @@
+//! What to leave out of a walk: the patterns of a shell, on bytes, where `*` and `?` match a `/` too.
+
+/// `*`, `?`, `[a-z]`, `[!a-z]`, and `\` before a byte that means itself.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub type Pattern(Vec<u8>)
+
+impl Pattern {
+    pub fn new(text: &[u8]) -> Pattern {
+        Pattern(text.to_vec())
+    }
+
+    /// Whether the end of the path matches, from the start of any name in it: `target` finds `a/target`.
+    pub fn finds(self, path: &[u8]) -> bool {
+        let starts = path.windows(2).enumerate().filter(|(_, pair)| pair.first() == Some(&b'/') && pair.last() != Some(&b'/')).map(|(at, _)| at + 1);
+        std::iter::once(0).chain(move starts).any(|at| path.get(at..).is_some_and(|end| self.matches(end)))
+    }
+
+    /// Whether the whole text matches.
+    pub fn matches(self, text: &[u8]) -> bool {
+        let (mut pattern, mut rest) = (&self.0[..], text);
+        // After the last star, and the text that it has not taken yet. A star before it never has to take more.
+        let mut star: Option<(&[u8], &[u8])> = None;
+        loop {
+            if let Some(after) = pattern.strip_prefix(b"*") {
+                star = Some((after, rest));
+                pattern = after;
+                continue;
+            }
+            match rest.split_first() {
+                None if pattern.is_empty() => return true,
+                None => return false,
+                Some((byte, after)) => {
+                    if let Some(next) = one(pattern, *byte) {
+                        (pattern, rest) = (next, after);
+                        continue;
+                    }
+                },
+            }
+            // Without a star nothing can take more.
+            let Some((after, left)) = star.and_then(|(after, taken)| Some((after, taken.get(1..)?))) else { return false };
+            star = Some((after, left));
+            (pattern, rest) = (after, left);
+        }
+    }
+}
+
+/// The pattern after its first part, if that part matches the byte.
+fn one<'a>(pattern: &'a [u8], byte: u8) -> Option<&'a [u8]> {
+    match pattern {
+        [b'?', rest @ ..] => Some(&rest),
+        [b'\\', only, rest @ ..] => (only == byte).then_some(&rest),
+        [b'[', set @ ..] => match among(&set, byte) {
+            Some((found, rest)) => found.then_some(rest),
+            // Without an end it is only a bracket.
+            None => (byte == b'[').then_some(&set),
+        },
+        [only, rest @ ..] => (only == byte).then_some(&rest),
+        [] => None,
+    }
+}
+
+/// Whether the byte is in the set, and what follows the set.
+fn among<'a>(set: &'a [u8], byte: u8) -> Option<(bool, &'a [u8])> {
+    let (not, mut set) = match set {
+        [b'!' | b'^', rest @ ..] => (true, &rest),
+        all => (false, all),
+    };
+    let mut found = false;
+    let mut first = true;
+    loop {
+        set = match set {
+            [b']', rest @ ..] if !first => return Some((found != not, &rest)),
+            [low, b'-', high, rest @ ..] if high != b']' => {
+                found |= (low..=high).contains(&byte);
+                &rest
+            },
+            [only, rest @ ..] => {
+                found |= only == byte;
+                &rest
+            },
+            [] => return None,
+        };
+        first = false;
+    }
+}

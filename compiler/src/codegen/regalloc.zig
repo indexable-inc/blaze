@@ -354,6 +354,10 @@ pub fn For(comptime Config: type) type {
                     .triple => if (!uses.record(lhs[i], i) or !uses.record(rhs[i], i) or !uses.record(aux[i], i)) return null,
                     .arguments, .indirect => {
                         const args = func.callArgsOf(i);
+                        if (op == .encoded) {
+                            for (args) |arg| if (!uses.record(arg, i)) return null;
+                            continue;
+                        }
                         if (count == calls.len or args.len > arg_regs.len) return null;
                         if (op == .call_indirect and !uses.record(aux[i], i)) return null;
                         for (args) |arg| if (!uses.record(arg, i)) return null;
@@ -486,7 +490,11 @@ pub fn For(comptime Config: type) type {
                                 const t = auxs[u];
                                 if (t < n_insts and ops[t] == .const_u64) non_imm[t] +|= cost;
                             }
-                            for (func.callArgsOf(u)) |arg| {
+                            const args = func.callArgsOf(u);
+                            // The instruction itself holds the constant before the result.
+                            const held = op == .vector and if (ssa.VectorOp.decode(auxs[u])) |v| v.sources() != null else false;
+                            for (args, 0..) |arg, k| {
+                                if (held and k + 2 == args.len) continue;
                                 if (arg < n_insts and ops[arg] == .const_u64) non_imm[arg] +|= cost;
                             }
                         },

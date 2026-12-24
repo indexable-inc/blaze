@@ -73,6 +73,7 @@ impl SipKey {
     /// Deprecated: take the key from the runtime's `Io::sip_key` and hand it to [`SipKey::new`] (or
     /// [`LazyKey::get_or`]). Callers: intern/src/table.rs:48, and through [`LazyKey::get`]
     /// intern/src/intern.rs:62 and intern/src/intern_slice.rs:60.
+    #[blaze::may(io)]
     pub fn random() -> SipKey {
         let mut bytes = [0_u8; 16];
         #[cfg(not(windows))]
@@ -149,6 +150,7 @@ impl LazyKey {
     /// [`LazyKey::get_or`] with the caller's draw. Deleted by batch P4-lazy once its callers
     /// have moved.
     #[inline]
+    #[blaze::may(io)]
     pub fn get(&self) -> SipKey {
         self.get_or(SipKey::random)
     }

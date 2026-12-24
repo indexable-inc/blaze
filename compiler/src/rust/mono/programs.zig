@@ -3,7 +3,7 @@
 pub const Program = struct { name: []const u8, body: []const u8 };
 
 /// What `all` uses beyond stable Rust.
-pub const features = "#![feature(specialization, c_variadic, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
+pub const features = "#![feature(specialization, c_variadic, const_raw_ptr_comparison, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "stringify", .body =
@@ -220,6 +220,30 @@ pub const whole = [_]Program{
     \\        all[14] = sum(vld1q_u8(out.as_ptr().add(5))) ^ sum(vld1q_u8(out.as_ptr().add(48))).rotate_left(7);
     \\        all[15] = sum(vreinterpretq_u8_u16(vqshluq_n_s16::<4>(h)));
     \\        for x in all { println!("{x}"); }
+    \\        // Chains, where the result of one is an operand of the next, and an operand is read again after it was written over.
+    \\        let (mut s, mut t, mut m, mut n) = (w, k, vaddq_u32(w, k), veorq_u32(w, k));
+    \\        let (mut e, mut c) = (13u32, 0u32);
+    \\        for i in 0..40u32 {
+    \\            let old = s;
+    \\            let more = vaddq_u32(m, vdupq_n_u32(i));
+    \\            s = vsha256hq_u32(s, t, more);
+    \\            t = vsha256h2q_u32(t, old, more);
+    \\            let next = vsha256su1q_u32(vsha256su0q_u32(m, n), s, n);
+    \\            m = n;
+    \\            n = next;
+    \\            let hash = vsha1pq_u32(old, e, m);
+    \\            e = vsha1h_u32(vgetq_lane_u32::<0>(hash));
+    \\            let mixed = vaesmcq_u8(vaeseq_u8(vreinterpretq_u8_u32(hash), vreinterpretq_u8_u32(old)));
+    \\            let table = vqtbl1q_u8(mixed, vandq_u8(vreinterpretq_u8_u32(s), vdupq_n_u8(31)));
+    \\            n = veorq_u32(n, vreinterpretq_u32_u8(vqtbx1q_u8(table, mixed, vreinterpretq_u8_u32(old))));
+    \\            if i % 3 == 0 { t = vreinterpretq_u32_p128(vmull_p64(vgetq_lane_u64::<1>(vreinterpretq_u64_u32(t)), e as u64 | 1 << 40)); }
+    \\            c = __crc32w(__crc32cd(__crc32h(c, i as u16), vgetq_lane_u64::<0>(vreinterpretq_u64_u8(table))), e);
+    \\        }
+    \\        println!("{} {} {} {} {e} {c}", sum(vreinterpretq_u8_u32(s)), sum(vreinterpretq_u8_u32(t)), sum(vreinterpretq_u8_u32(m)), sum(vreinterpretq_u8_u32(n)));
+    \\        // Vectors of eight bytes, and scalars in vector registers.
+    \\        let (p, q) = (vget_low_s16(h), vget_high_s16(h));
+    \\        let narrow = vqrshrun_n_s16::<2>(vcombine_s16(vqdmulh_s16(p, q), vrshl_s16(q, p)));
+    \\        println!("{narrow:?} {} {} {}", vqaddd_u64(u64::MAX - 5, i64::MAX as u64), vqshld_s64(3, 61), vrecpes_f32(3.25));
     \\    } }
     \\}
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
@@ -800,6 +824,23 @@ pub const all = [_]Program{
     \\const fn hash() -> u32 { let mut h = 7u32; mix!(h: u8, i8, u16, i16, u32, i32, u64, i64, usize, u128, i128); h }
     \\const EVALUATED: u32 = hash();
     \\fn run() -> i32 { let h = hash(); if h != EVALUATED { return 1; } ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32 }
+    },
+    .{ .name = "pointer_equal", .body =
+    \\#[repr(align(4))] struct Four([u8; 8]);
+    \\static HELD: Four = Four([1; 8]);
+    \\const fn seen(p: *const u8, q: *const u8) -> i32 { match p.guaranteed_eq(q) { Some(true) => 1, Some(false) => 0, None => 2 } }
+    \\const fn known() -> i32 {
+    \\    let (p, null) = (&raw const HELD as *const u8, core::ptr::null());
+    \\    let mut n = p.is_null() as i32 + null.is_null() as i32 * 10;
+    \\    n += seen(p, p) * 100 + seen(p, p.wrapping_add(1)) * 200 + seen(p.wrapping_add(8), null) * 400;
+    \\    n + seen(p.wrapping_add(12), null) * 1000 + seen(p, 3usize as *const u8) * 4000
+    \\}
+    \\const KNOWN: i32 = known();
+    \\fn run() -> i32 {
+    \\    let made = Box::new(5u8);
+    \\    // Each answer is known in the running program.
+    \\    (KNOWN - 2110) + (known() - 110) + made.as_ref().eq(&4) as i32 + seen(&*made, &*made) * 7
+    \\}
     },
     .{ .name = "raw_equal", .body =
     \\use core::intrinsics::raw_eq;

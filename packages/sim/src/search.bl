@@ -9,7 +9,7 @@
 
 #![blaze::limit(io)]
 
-use blaze_own::{DropWith, cap::Vec as CapVec, replace_linear};
+use blaze_own::cap::Vec as CapVec;
 use blaze_rng::SplitMix64;
 
 use crate::board::u64_of;
@@ -553,9 +553,8 @@ pub struct Search {
 impl Drop for Search {
     #[blaze::consumes]
     fn drop(&mut self) {
-        let alloc = crate::root_alloc();
-        replace_linear(&mut self.reached, CapVec::new()).drop_with(alloc);
-        replace_linear(&mut self.expected, CapVec::new()).drop_with(alloc);
+        crate::release(&mut self.reached);
+        crate::release(&mut self.expected);
     }
 }
 

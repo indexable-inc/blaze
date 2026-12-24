@@ -70,6 +70,7 @@ unsafe impl Allocator for TestHeap {
     /// # Safety
     /// Relinquish a live block from this allocator with a layout that fits it.
     #[inline]
+    #[blaze::limit(alloc, trusted = "it names the heap only to give a block back to it")]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: the caller's contract for `deallocate`, passed on; the block is the heap's.
         unsafe { heap().shared().deallocate(ptr, layout) }

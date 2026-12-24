@@ -199,9 +199,10 @@ pub use status::{
 };
 #[cfg(target_os = "macos")]
 pub use status::{
-    ATTR_BIT_MAP_COUNT, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_DEVID, ATTR_CMN_FILEID,
-    ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
-    ATTR_DIR_DATALENGTH, ATTR_FILE_DATALENGTH, CloneFlags, CloneFlagsDomain, MNT_IGNORE_OWNERSHIP,
+    ATTR_BIT_MAP_COUNT, ATTR_CMN_ACCESSMASK, ATTR_CMN_ACCTIME, ATTR_CMN_CHGTIME, ATTR_CMN_DEVID,
+    ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+    ATTR_DIR_ALLOCSIZE, ATTR_DIR_DATALENGTH, ATTR_DIR_MOUNTSTATUS, ATTR_FILE_ALLOCSIZE,
+    ATTR_FILE_DATALENGTH, ATTR_FILE_LINKCOUNT, CloneFlags, CloneFlagsDomain, MNT_IGNORE_OWNERSHIP,
     MNT_LOCAL, XATTR_CREATE, XATTR_REPLACE, attrgroup_t, attrlist, clone_file, clonefile, fchmod,
     fchmodat, fclonefile_at, fclonefileat, fstore_t, getattrlistbulk, mkdir, radvisory, renameat,
     stat_fs_fd, unlink, unlinkat, utimensat,
@@ -230,4 +231,4 @@ mod tests;
 #[cfg(target_os = "macos")]
 mod darwin;
 #[cfg(target_os = "macos")]
-pub use darwin::{DarwinCaps, clonefile_at, directory_batch, ulock_wait2, ulock_wake};
+pub use darwin::{Attributes, DarwinCaps, attribute_batch, clonefile_at, directory_batch, ulock_wait2, ulock_wake};

@@ -125,6 +125,7 @@ pub fn WriterBy(comptime By: type) type {
             return switch (@typeInfo(T)) {
                 .void => 0,
                 .optional => |x| 1 + most(x.child),
+                .array => |x| if (points(x.child)) @compileError("no array of " ++ @typeName(x.child) ++ " can be squeezed") else x.len * most(x.child),
                 .@"struct" => |x| if (x.layout == .@"packed") @sizeOf(T) else sum: {
                     var n: usize = 0;
                     for (std.meta.fieldNames(T)) |name| n += @intFromBool(elided(T, name)) + most(@FieldType(T, name));
@@ -167,6 +168,7 @@ pub fn WriterBy(comptime By: type) type {
                     const Number = @Int(.unsigned, @sizeOf(T) * 8);
                     if (comptime counted(T)) count(at, Number, @backingInt(v.*)) else put(at, Number, @backingInt(v.*));
                 },
+                .array => |x| for (v) |*inner| w.value(at, x.child, inner),
                 .optional => |x| {
                     put(at, bool, v.* != null);
                     if (v.*) |*inner| w.value(at, x.child, inner);
@@ -290,6 +292,7 @@ pub fn ReaderBy(comptime By: type) type {
                     const Number = @Int(.unsigned, @sizeOf(T) * 8);
                     to.* = @fromBackingInt(@as(x.tag_type, @truncate(if (comptime counted(T)) count(at, Number) else take(at, Number))));
                 },
+                .array => |x| for (to) |*inner| r.value(at, x.child, inner),
                 .optional => |x| if (take(at, bool)) {
                     if (@typeInfo(x.child) == .pointer) {
                         var known: x.child = undefined;
@@ -329,7 +332,7 @@ pub fn ReaderBy(comptime By: type) type {
 
 test "fast.squeeze values of every size come back" {
     const Id = enum(u32) { none = 0, _ };
-    const Sum = union(enum) { nothing, one: Id, two: struct { a: u32, b: ?u32, c: bool }, three: enum { x, y, z } };
+    const Sum = union(enum) { nothing, one: Id, two: struct { a: u32, b: ?u32, c: bool, d: [3]u16 }, three: enum { x, y, z } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var random: std.Random.DefaultPrng = .init(7);
@@ -340,7 +343,7 @@ test "fast.squeeze values of every size come back" {
         s.* = switch (r.uintLessThan(u8, 4)) {
             0 => .nothing,
             1 => .{ .one = @fromBackingInt(n) },
-            2 => .{ .two = .{ .a = n, .b = if (r.boolean()) ~n else null, .c = r.boolean() } },
+            2 => .{ .two = .{ .a = n, .b = if (r.boolean()) ~n else null, .c = r.boolean(), .d = @splat(@truncate(n)) } },
             else => .{ .three = r.enumValue(@FieldType(Sum, "three")) },
         };
     }

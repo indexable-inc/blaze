@@ -312,6 +312,7 @@ pub fn kill_group(group: i32, signal: u32) -> Result<(), Errno> {
 /// `sched_yield`: the CPU given to another runnable thread, if one is waiting; back at once
 /// otherwise. A spin's back-off before it parks (blaze-core's locks, blaze-spin). Linux's
 /// call returns 0; a filter that refuses it is the error.
+#[blaze::limit(io, trusted = "it only lets another thread run")]
 pub fn sched_yield() -> Result<(), Errno> {
     // SAFETY: the call takes nothing.
     raw::check(unsafe { raw::syscall0(nr::SCHED_YIELD) }).map(|_| ())

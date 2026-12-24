@@ -13,6 +13,7 @@ const Queue = @import("../mod.zig").Queue;
 const Def = @import("../../ids.zig").Def;
 const T = @import("../../types/ty.zig").Term;
 const Map = @import("../../map.zig").Map;
+const by_constant = @import("chosen.zig");
 
 pub const Definitions = struct {
     queue: *Queue,
@@ -20,6 +21,8 @@ pub const Definitions = struct {
     /// The calls of the program, by vertex.
     starts: []const usize,
     edges: []const u32,
+    /// The same with what each call chose.
+    by_value: *const by_constant.Graph,
     roots: Map(Def, reach.Node) = .empty,
     /// Once `settle` ran.
     whole: View = .{},
@@ -27,15 +30,15 @@ pub const Definitions = struct {
     /// What each function does by itself and in all, by number in `effects`.
     const View = struct { starts: []const usize = &.{}, edges: []const u32 = &.{}, local: []row.Row = &.{}, rows: []const row.Row = &.{} };
 
-    pub fn init(queue: *Queue, starts: []const usize, edges: []const u32) Definitions {
-        return .{ .queue = queue, .starts = starts, .edges = edges, .effects = .{
+    pub fn init(queue: *Queue, starts: []const usize, edges: []const u32, by_value: *const by_constant.Graph) Definitions {
+        return .{ .queue = queue, .starts = starts, .edges = edges, .by_value = by_value, .effects = .{
             .a = queue.scratch,
             .q = queue.q,
             .ts = queue.ts,
             .cache = &queue.solve_cache,
             .keep = null,
             .question = .contract,
-            .program = .{ .context = queue, .find = find },
+            .program = .{ .context = queue, .by_value = by_value, .find = find },
         } };
     }
 

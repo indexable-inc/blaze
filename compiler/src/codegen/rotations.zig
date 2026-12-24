@@ -15,13 +15,13 @@ const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const F = ssa.Function;
 const Id = ssa.ValueId;
-const wanted_bits = @import("../ir/opt/wanted.zig");
-const Wanted = wanted_bits.Wanted;
-const BitCount = @import("../ir/opt/bit_count.zig");
+const opt = @import("../ir/opt.zig");
+const Wanted = opt.wanted.Wanted;
+const BitCount = opt.BitCount;
 
 /// `lowered` is a copy of `original` that may change. It is made here when there was none.
 pub fn lower(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
-    if (!@import("../ir/opt/passes.zig").runs(.rotations)) return;
+    if (!opt.passes.runs(.rotations)) return;
     const seen: *const F = if (lowered.*) |*f| f else original;
     var whole = false;
     var halves = false;
@@ -138,8 +138,8 @@ fn turnHalves(scratch: std.mem.Allocator, f: *F) !bool {
             if (inner != input.value and ops[inner] == .ror32) input.set(f, i, inner);
         }
     }
-    var none: wanted_bits.Inputs = .empty;
-    _ = try wanted_bits.reread(f, &.{}, order, &none, scratch);
+    var none: opt.wanted.Inputs = .empty;
+    _ = try opt.wanted.reread(f, &.{}, order, &none, scratch);
     std.debug.assert(none.items.len == 0);
     return true;
 }

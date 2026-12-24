@@ -143,6 +143,30 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
     }
 }
 
+test "rust.kept an instance that is taken still says what it does for each constant that a call passes" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = try std.mem.concat(a, u8, &.{
+        try std.mem.replaceOwned(u8, a, program, "small(&Square { side: x }) +", "small(&Square { side: x }) + near() +"),
+        \\enum Way { Here, There }
+        \\extern "C" { fn away(); }
+        \\fn go(way: Way) { match way { Way::Here => {} Way::There => unsafe { away() } } }
+        \\fn through(way: Way) { go(way) }
+        \\#[blaze::limit(io)] fn near() -> i32 { through(Way::Here); 1 }
+        \\
+    });
+    const first: Built = try .of(a, lease.pool, source, .{}, .asked);
+    const edited = try std.mem.replaceOwned(u8, a, source, "{ s.side }", "{ s.side + 1 }");
+    const again: Built = try .of(a, lease.pool, edited, first.left, .asked);
+    try t.expectEqual(null, std.mem.find(u8, again.made, "through"));
+    try t.expectEqualSlices(u8, (try Built.of(a, lease.pool, edited, .{}, .asked)).code, again.code);
+    const far = try std.mem.replaceOwned(u8, a, source, "through(Way::Here)", "through(Way::There)");
+    try t.expectError(error.EffectViolation, Built.of(a, lease.pool, far, first.left, .asked));
+}
+
 test "rust.mono native program reads reject a reached edit and expose a missing owner" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
