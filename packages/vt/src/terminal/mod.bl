@@ -419,6 +419,8 @@ pub struct Terminal<'a, P: Planted<VtPlant> = NoPlant> {
     modes: ModeState,
     flags: Flags,
     previous_char: Option<u32>,
+    /// The Unicode width table is fixed. Remember recently printed code points across feeds.
+    widths: [(u32, usize); 32],
     status_display: StatusDisplay,
     title: Vec<u8>,
     pwd: Vec<u8>,
@@ -498,6 +500,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             modes: ModeState::new(opts.grapheme_cluster),
             flags: Flags::DEFAULT,
             previous_char: None,
+            widths: [(0, 0); 32],
             status_display: StatusDisplay::Main,
             title: Vec::new(),
             pwd: Vec::new(),

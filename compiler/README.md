@@ -26,7 +26,18 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Files no program or suite imports | `dev reach` |
 | Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
+CI runs `quick-native`, `quick-cross` and `quick-tools` in parallel. Together they form
+`zig build quick`. The cross checks also exercise the package and scorer target tables.
+For a full run, `zig build test` combines `test-suite` (the correctness tests) and
+`test-tools` (the generated corpus, MCP and maintainer tools). CI builds them on separate
+runners so the CLI and the test binary can compile at the same time on arm64 Linux.
+On Linux and macOS, CI runs `zig build test-suite -Dshard=1/2` and `-Dshard=2/2`
+in parallel. Each runner builds for its own CPU. The full test name determines which
+part runs it, even if discovery order changes. Omit `-Dshard` to run both parts locally.
+
 `test_runner.zig` reports results in declaration order across parallel workers (`BLAZE_TEST_JOBS`).
+Use `BLAZE_TEST_TIMES=1 zig build test` or `dev ci RUN '^TIME '` to see tests that took
+at least a second, including the time to start a worker. Timings never decide a verdict.
 Tests must be independent. Bound loops by input size or charge fuel for each step. Assert outcomes,
 cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
 deadlock needs external cancellation. An interrupted run has no test verdict.

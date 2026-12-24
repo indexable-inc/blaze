@@ -1,5 +1,9 @@
 name: zig
 description: Put the pinned Zig on PATH, checked against its SHA-256.
+inputs:
+  bootstrap:
+    description: Restore Zig's build runner in CI. Use seed on one job per system to populate a missing cache.
+    default: 'off'
 runs:
   using: composite
   steps:
@@ -8,10 +12,12 @@ runs:
       with:
         path: ${{ runner.temp }}/zig-download
         key: zig-0.17.1-${{ runner.arch }}-${{ runner.os }}
-    - shell: bash
+    - id: install
+      shell: bash
       env:
         VERSION: 0.17.1
         HOST: ${{ runner.arch }}-${{ runner.os }}
+        BOOTSTRAP: ${{ inputs.bootstrap }}
       run: |
         set -euo pipefail
         # Checksums are the ones https://ziglang.org/download/index.json lists.
@@ -33,3 +39,24 @@ runs:
         [ "$got" = "$sha" ] || { echo "::error::$package.$ext has SHA-256 $got, expected $sha"; exit 1; }
         if [ "$ext" = zip ]; then 7z x -y "$file" >/dev/null; else tar -xf "$file"; fi
         if command -v cygpath >/dev/null; then cygpath -w "$PWD/$package"; else echo "$PWD/$package"; fi >> "$GITHUB_PATH"
+        if [[ $BOOTSTRAP != off ]]; then
+          echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-global" >> "$GITHUB_ENV"
+          echo "key=zig-bootstrap-$sha" >> "$GITHUB_OUTPUT"
+        fi
+    # In Zig 0.17, init and build both compile and invoke Maker. Asking for init's help
+    # warms it without reading the checkout. Save before building any project code.
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: bootstrap
+      if: inputs.bootstrap != 'off'
+      with:
+        path: ${{ runner.temp }}/zig-global
+        key: ${{ steps.install.outputs.key }}
+    - if: inputs.bootstrap == 'seed' && steps.bootstrap.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: zig init --help
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.bootstrap == 'seed' && steps.bootstrap.outputs.cache-hit != 'true'
+      with:
+        path: ${{ runner.temp }}/zig-global
+        key: ${{ steps.install.outputs.key }}

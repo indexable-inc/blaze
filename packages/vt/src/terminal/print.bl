@@ -60,14 +60,46 @@ fn continues(cps: &[u32], c: u32) -> bool {
 }
 
 impl<P: Planted<VtPlant>> Terminal<'_, P> {
-    /// Prints a run of printable ASCII, as [`print`](Self::print) would each of its characters: up to the margin at
+    fn width(&mut self, c: u32) -> usize {
+        if c <= 0xFF {
+            return 1;
+        }
+        let [low, ..] = c.to_le_bytes();
+        let i = usize::from(low) % self.widths.len();
+        let slot = &mut self.widths[i];
+        if slot.0 != c {
+            *slot = (c, cp_width(c));
+        }
+        slot.1
+    }
+
+    /// A wide glyph, a combining mark or the kitty placeholder needs its own cell handling.
+    /// With grapheme clustering, even a narrow character can join the preceding cell.
+    pub(super) fn print_decoded(&mut self, mut rest: &[char]) {
+        if self.modes.get(Mode::GraphemeCluster) {
+            for &c in rest {
+                self.print(u32::from(c));
+            }
+            return;
+        }
+        while !rest.is_empty() {
+            let n = rest.iter().position(|&c| c == '\u{10EEEE}' || self.width(u32::from(c)) != 1);
+            let (run, remaining) = rest.split_at(n.unwrap_or(rest.len()));
+            self.print_run(run, Text::Narrow);
+            let Some((&c, tail)) = remaining.split_first() else { break };
+            self.print(u32::from(c));
+            rest = tail;
+        }
+    }
+
+    /// Prints a run of single-column characters, as [`print`](Self::print) would each of them: up to the margin at
     /// once where the cells just take them, else one by one.
-    pub(super) fn print_ascii(&mut self, run: &[u8]) {
+    pub(super) fn print_run<'a, T: Copy + Into<u32>>(&mut self, run: &'a [T], text: impl Fn(&'a [T]) -> Text<'a>) {
         let mut rest = run;
         while let Some((&first, tail)) = rest.split_first() {
-            let done = self.print_plain(rest);
+            let done = self.print_plain(rest, &text);
             if done == 0 {
-                self.print(u32::from(first));
+                self.print(first.into());
                 rest = tail;
             } else {
                 rest = rest.get(done..).unwrap_or(&[]);
@@ -78,7 +110,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
     /// Writes the front of `run` up to the margin into the cursor's row and moves the cursor. Gives how much that was, 0
     /// if the next character needs [`print`](Self::print): a wrap is pending, cells are to be inserted, or the screen
     /// refuses.
-    fn print_plain(&mut self, run: &[u8]) -> usize {
+    fn print_plain<'a, T: Copy + Into<u32>>(&mut self, run: &'a [T], text: impl Fn(&'a [T]) -> Text<'a>) -> usize {
         if self.status_display != StatusDisplay::Main || self.modes.get(Mode::Insert) {
             return 0;
         }
@@ -91,17 +123,17 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         if s.cursor.pending_wrap {
             return 0;
         }
-        if !s.print_plain(Text::Ascii(run)) {
+        if !s.print_plain(text(run)) {
             // A wide character at the far end would otherwise make us look through
             // every suffix of this row before reaching it.
-            for &byte in run {
-                self.print(u32::from(byte));
+            for &c in run {
+                self.print(c.into());
             }
             return run.len();
         }
         s.cursor.pending_wrap = x + run.len() == limit;
         s.cursor.x = (x + run.len()).min(limit - 1);
-        self.previous_char = Some(u32::from(last));
+        self.previous_char = Some(last.into());
         run.len()
     }
 
@@ -131,7 +163,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             return;
         }
 
-        let width = cp_width(c);
+        let width = self.width(c);
         if width == 0 {
             if self.modes.get(Mode::GraphemeCluster) {
                 return;

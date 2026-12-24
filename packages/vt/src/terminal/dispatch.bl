@@ -28,7 +28,11 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
     }
 
     fn print_ascii(&mut self, run: &[u8]) {
-        Terminal::print_ascii(self, run);
+        self.print_run(run, crate::page::Text::Ascii);
+    }
+
+    fn print_chars(&mut self, run: &[char]) {
+        self.print_decoded(run);
     }
 
     fn execute(&mut self, c0: u8) {
