@@ -287,17 +287,6 @@ pub fn learn(s: *Store, id: Id, r: Range, because: Because) !void {
     }
 }
 
-/// The word that a copy is of. What is learned of one is learned of both, so an order stands only here.
-fn source(s: *const Store, id: Id) Id {
-    var v = id;
-    // Code that nothing reaches may name itself.
-    for (0..32) |_| {
-        if (v >= s.f.insts.len or s.f.insts.items(.op)[v] != .copy) break;
-        v = s.f.insts.items(.lhs)[v];
-    }
-    return v;
-}
-
 /// The definition of `id` runs now. What an earlier walk settled stays true.
 pub fn define(s: *Store, id: Id) !void {
     if (!s.word(id)) return;
@@ -324,11 +313,8 @@ pub fn precede(s: *Store, x: Id, y: Id, gap: i128, because: Because) !void {
     return s.order(x, y, gap, false, because);
 }
 
-fn order(s: *Store, of_x: Id, of_y: Id, gap: i128, signed: bool, because: Because) !void {
-    if (!s.word(of_x) or !s.word(of_y)) return;
-    const x = s.source(of_x);
-    const y = s.source(of_y);
-    if (x == y) return;
+fn order(s: *Store, x: Id, y: Id, gap: i128, signed: bool, because: Because) !void {
+    if (x == y or !s.word(x) or !s.word(y)) return;
     const place = if (s.supposing) null else s.block;
     try s.orders.append(s.a, .{ .a = x, .b = y, .gap = gap, .signed = signed, .block = place, .because = because, .next = s.first[x], .before = s.last[y] });
     s.first[x] = @intCast(s.orders.items.len - 1);
@@ -816,7 +802,7 @@ fn fits(s: *const Store, v: ssa.Inst, at: ?Block) bool {
 /// The greatest that `id` can be here, also by what it is known to be below.
 fn most(s: *const Store, id: Id) u64 {
     var all: i128 = s.of(id).umax;
-    var next = if (id < s.first.len) s.first[s.source(id)] else NONE;
+    var next = if (id < s.first.len) s.first[id] else NONE;
     while (next != NONE) {
         const o = s.orders.items[next];
         next = o.next;
@@ -826,9 +812,8 @@ fn most(s: *const Store, id: Id) u64 {
 }
 
 /// Whether a branch said just this.
-fn ordered(s: *const Store, x: Id, of_y: Id, gap: i128, signed: bool) bool {
-    const y = s.source(of_y);
-    var next = s.first[s.source(x)];
+fn ordered(s: *const Store, x: Id, y: Id, gap: i128, signed: bool) bool {
+    var next = s.first[x];
     while (next != NONE) {
         const o = s.orders.items[next];
         next = o.next;

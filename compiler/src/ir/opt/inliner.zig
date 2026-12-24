@@ -1315,7 +1315,11 @@ test "inliner separates exclusive inputs only within the same call" {
     const caller = try m.addFunction(a, try b.finish());
     try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     const f = &m.functions.items[caller];
-    _ = try pipeline.optimizeFunc(a, f);
+    // Its last round takes the names of the borrows away.
+    var scratch: ssa.jobs.Scratch = undefined;
+    scratch.init(a);
+    defer scratch.deinit();
+    _ = try pipeline.optimize(.release, a, f, &scratch, &.{}, .{ .last = false }, null);
     try ssa.validateModule(a, &m);
     var copies: [4]ValueId = undefined;
     var count: usize = 0;
