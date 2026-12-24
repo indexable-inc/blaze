@@ -38,6 +38,7 @@ pub const Fetched = struct { name: S, url: S, sha256: S };
 
 const json_benchmark = "https://raw.githubusercontent.com/serde-rs/json-benchmark/17b13dd2d7a5e5fdd5594e847077932f955b5e2b/data/";
 pub const fetched = [_]Fetched{
+    .{ .name = "brotli_text.br", .url = "https://raw.githubusercontent.com/anomalyco/blood/aca318dd3399d2e5fd63f1c4ac201eb34419c615/bench/compress/corpora/brotli_text.br", .sha256 = "b92e301ca045d463671fbb684caf6a6c3561c266429ef45a5cc8571921c3d4cb" },
     .{ .name = "canada.json", .url = json_benchmark ++ "canada.json", .sha256 = "f83b3b354030d5dd58740c68ac4fecef64cb730a0d12a90362a7f23077f50d78" },
     .{ .name = "citm_catalog.json", .url = json_benchmark ++ "citm_catalog.json", .sha256 = "a73e7a883f6ea8de113dff59702975e60119b4b58d451d518a929f31c92e2059" },
     .{ .name = "twitter.json", .url = json_benchmark ++ "twitter.json", .sha256 = "a08b769f32b95f426cbc3abafcec65c1a19d3eb544d4ddf320eae142c99efc5d" },
@@ -226,6 +227,7 @@ pub const rows = [_]Row{
     packing("gzip.encode.text", "gzip-encode", "compress-text", 30),
     packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
     packing("gzip.encode.random", "gzip-encode", "compress-random", 60),
+    packing("brotli.decode.text", "brotli-decode", "brotli_text.br", 500),
     // Reading one file into a value or into the types of that file, and there and back.
     json("canada DOM", "dom", "canada.json", 60),
     json("canada DOM and back", "dom-rt", "canada.json", 40),
@@ -241,7 +243,6 @@ pub const rows = [_]Row{
     json("twitter STRUCT and back", "struct-rt", "twitter.json", 160),
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
-    ++ missing("compress", &.{"brotli.decode.text"}, "we have no brotli package") //
     ++ missing("ui", &.{ "short", "typical", "typical_memo", "long", "adversarial", "noop_warm_frame", "steady_hover" }, "nearest: packages/ui with graphics") //
     ++ missing("zoekt", &.{ "scan", "index" }, "nearest: packages/ripgrep and automaton; the trigram index is missing") //
     ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
