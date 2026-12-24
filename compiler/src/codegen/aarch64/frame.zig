@@ -157,7 +157,7 @@ pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tab
     var left = allocation.saved_vectors;
     var at = allocation.vectorsAt();
     while (left != 0) : (left &= left - 1) {
-        f.save(@intCast(tables.arm_vectors + 8 + @ctz(left)), at);
+        f.save(@as(u8, tables.arm_vectors + 8) + @ctz(left), at);
         at += 8;
     }
     return f;
