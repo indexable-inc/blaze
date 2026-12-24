@@ -156,6 +156,7 @@ packages/bitflags
 packages/block
 packages/boot
 packages/brc
+packages/brotli	brotli decompression
 packages/budget	nested byte budgets
 packages/build-id
 packages/bulk-io
@@ -219,6 +220,7 @@ packages/foldhash
 packages/format
 packages/format-text
 packages/freeze	immutable sharing after construction
+packages/fuzzy	fuzzy search and ranking
 packages/git-fetch
 packages/git-meta
 packages/git-status

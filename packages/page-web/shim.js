@@ -12,6 +12,7 @@ const still = matchMedia('(prefers-reduced-motion: reduce)');
 import {graphics} from './cloth.js';
 import {ocean} from './gl.js';
 import {cadGraphics} from './cad.js';
+import {blockGraphics} from './blocks.js';
 import {mountHill} from './hill.js';
 
 const pick = s => document.querySelector(s);
@@ -21,13 +22,22 @@ const templates = document.createElement('template');
 function patch(source, surface) {
   if (!source) return;
   const offset = source.indexOf('<template ');
-  if (surface && offset !== 0) surface.innerHTML = offset < 0 ? source : source.slice(0,offset);
+  if (surface && offset !== 0) {
+    const active = document.activeElement;
+    const restore = surface.contains(active) && active.matches('[data-control][data-value]');
+    surface.innerHTML = offset < 0 ? source : source.slice(0,offset);
+    if (restore) {
+      const {control,value} = active.dataset;
+      surface.querySelector(`[data-control="${CSS.escape(control)}"][data-value="${CSS.escape(value)}"]`)?.focus({preventScroll:true});
+    }
+  }
   if (offset < 0) return;
   templates.innerHTML = source.slice(offset);
   for (const fragment of templates.content.children) {
     const {target,attr,remove} = fragment.dataset;
     for (const node of document.querySelectorAll(target)) {
-      if (remove) node.removeAttribute(remove);
+      if (fragment.hasAttribute('data-focus')) node.focus({preventScroll:true});
+      else if (remove) node.removeAttribute(remove);
       else if (attr) {
         const value = fragment.content.textContent;
         if (node.getAttribute(attr) !== value) node.setAttribute(attr,value);
@@ -59,10 +69,11 @@ async function start() {
     for (const entry of entries) {
       const view = views.get(entry.target);
       view.visible = entry.isIntersecting;
+      view.entered = entry.isIntersecting;
       view.dirty = true;
     }
   });
-  const adapters = {1:ocean,6:graphics,8:cadGraphics};
+  const adapters = {1:ocean,6:graphics,8:cadGraphics,30:blockGraphics,31:blockGraphics,32:blockGraphics,33:blockGraphics};
   for (const el of document.querySelectorAll('[data-surface]')) {
     const id = +el.dataset.surface;
     let last;
@@ -71,8 +82,8 @@ async function start() {
       if (source !== last) patch(last = source,el);
     }};
     if (adapters[id]) view.paint = t => {
-      view.paint = adapters[id](el,w,text,patch);
-      view.paint(t);
+      view.paint = adapters[id](el,w,text,patch,() => { view.dirty = true; });
+      view.paint(t,view.entered);
     };
     if (id === 22) view.paint = () => {
       view.paint = () => {};
@@ -101,7 +112,7 @@ async function start() {
     for (const [el,v] of views) {
       if (!v.visible || (v.id === 47 && el.parentElement.inert)) continue;
       if (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id,+still.matches))) continue;
-      try { v.paint(ms/1000); }
+      try { v.paint(ms/1000,v.entered); v.entered = false; }
       catch (e) { report(e); v.visible = false; }
       v.last = ms;
       v.dirty = false;
@@ -113,6 +124,22 @@ async function start() {
   send(100);
   send(181,0,'');
   requestAnimationFrame(tick);
+
+  // Offer small pieces of idle time to the module. Rendering never waits for this queue.
+  const pending = [...views].filter(([el]) => el.closest('.card'));
+  function prepare(deadline) {
+    const end = clock() + .005;
+    while (pending.length && clock() < end && (!deadline || deadline.timeRemaining() > 2)) {
+      const [el,view] = pending[0];
+      if (w.prepare(view.id,el.clientWidth,el.clientHeight)) pending.shift();
+    }
+    if (pending.length) idle();
+  }
+  function idle() {
+    if ('requestIdleCallback' in window) requestIdleCallback(prepare);
+    else setTimeout(prepare,16);
+  }
+  idle();
 
   // Map DOM sliders, keyboard activation and text fields to the same control events.
   const slider = '[data-min][data-max]';
@@ -140,6 +167,38 @@ async function start() {
     node.addEventListener('dblclick',()=>adjust(node,0));
   });
   const dialog = pick('#play');
+  // Translate the native history stack into the same events as the gallery links.
+  const cards = [...document.querySelectorAll('#cards a[data-control]')];
+  const coarse = matchMedia('(pointer: coarse)');
+  function syncLocation() {
+    const card = cards.find(a => a.hash === location.hash);
+    const current = pick('#index [aria-current]');
+    const previous = cards.find(a => a.dataset.control === current?.dataset.control);
+    if (!card && dialog.inert) return;
+    if (dialog.inert || !card) {
+      const tile = (card || previous)?.querySelector('.stage');
+      if (tile && !still.matches) {
+        const {left,top,width,height} = tile.getBoundingClientRect();
+        const drawing = dialog.querySelector('.drawing');
+        drawing.getAnimations().forEach(a => a.cancel());
+        drawing.animate([
+          {left:left+'px',top:top+'px',width:width+'px',height:height+'px',borderRadius:'14px'},
+          {left:'0',top:'0',width:'100%',height:'100%',borderRadius:'0'}
+        ], {duration:320,easing:'cubic-bezier(.25,.9,.3,1)',direction:card?'normal':'reverse'});
+      }
+    }
+    send(card?.dataset.control ?? 408, +coarse.matches);
+  }
+  function leave() {
+    if (history.state?.fromGallery) history.back();
+    else {
+      history.replaceState(null,'',location.pathname+location.search);
+      syncLocation();
+    }
+  }
+  addEventListener('popstate',syncLocation);
+  addEventListener('blur',() => { if (!dialog.inert) send(409); });
+  syncLocation();
   document.addEventListener('click',async e => {
     const node = e.target.closest('[data-control],[data-set],[data-copy],.load,[data-id],[data-of]');
     if (!node || node.matches('input,form,[data-min]')) return;
@@ -152,6 +211,15 @@ async function start() {
     }
     if (node.matches('.load')) return node.closest('.deck').querySelector('.pick').click();
     if (node.matches('#ask [data-id]')) return send(131,+node.dataset.id);
+    if (node.matches('#close')) return leave();
+    if (node.matches('#cards a,#index button')) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+      e.preventDefault();
+      const link = cards.find(a => a.dataset.control === node.dataset.control);
+      if (dialog.inert) history.pushState({fromGallery:true},'',link.hash);
+      else history.replaceState(history.state,'',link.hash);
+      return syncLocation();
+    }
     if (node.matches('a[data-control]')) e.preventDefault();
     let value = node.dataset.value ?? +(node.getAttribute('aria-pressed') === 'true');
     if (node.dataset.set) {
@@ -182,8 +250,12 @@ async function start() {
   for (const event of ['keydown','keyup']) document.addEventListener(event,e => {
     const node=e.target;
     if (!dialog.inert) {
-      if (e.key === 'Escape') { send(408); return; }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'Escape') { if (event==='keydown' && !e.repeat) leave(); return; }
+      if (event==='keydown' && node.tagName==='BUTTON') return;
       const key = ['','ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' ','1','2','3','4','5','6'].indexOf(e.key);
+      const direction = 'adws'.indexOf(e.key.toLowerCase());
+      if (direction>=0) { e.preventDefault(); w.key(direction+1,+(event==='keydown')); }
       if (key>0) { e.preventDefault(); w.key(key,+(event==='keydown')); }
       return;
     }
@@ -194,7 +266,9 @@ async function start() {
       const step = +node.dataset.step * (['ArrowRight','ArrowUp'].includes(e.key)?1:-1);
       adjust(node,+node.getAttribute('aria-valuenow') + step);
     } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {
-      e.preventDefault(); node.click();
+      e.preventDefault();
+      if (node instanceof SVGElement) node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+      else node.click();
     }
   });
 }

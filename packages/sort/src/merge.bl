@@ -1,5 +1,5 @@
 //! The stable comparison sort for any type, with its scratch from the caller's allocator: runs
-//! of [`RUN`] sorted by insertion, then merged bottom-up, widths doubling, no recursion. A
+//! of up to [`RUN`] sorted by insertion, then merged bottom-up, widths doubling, no recursion. A
 //! merge copies the shorter run out (at most half the slice, the scratch's size) and merges
 //! back into the gap, forward or backward; a merge of two runs already in order is skipped by
 //! one comparison.
@@ -27,8 +27,7 @@ pub(crate) fn insertion<T>(v: &mut [T], is_less: &mut impl FnMut(&T, &T) -> bool
     for i in 1..v.len() {
         let mut j = i;
         while j > 0 {
-            let Some([left, right]) = v.get(j - 1..=j) else { break };
-            if !is_less(right, left) {
+            if !is_less(&v[j], &v[j - 1]) {
                 break;
             }
             v.swap(j, j - 1);
@@ -54,10 +53,12 @@ pub(crate) fn sort<T>(
         return Ok(());
     }
     crate::sort::with_scratch::<T>(alloc, n / 2, |scratch| {
-        for run in v.chunks_mut(RUN) {
+        // Shorter runs limit swaps when a value takes several words to move.
+        let first = if size_of::<T>() > size_of::<usize>() { 8 } else { RUN };
+        for run in v.chunks_mut(first) {
             insertion(run, is_less);
         }
-        let mut width = RUN;
+        let mut width = first;
         while width < n {
             let span = width.saturating_mul(2);
             for runs in v.chunks_mut(span) {

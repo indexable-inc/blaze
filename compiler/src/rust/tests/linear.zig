@@ -403,6 +403,22 @@ test "rust.ext_effects linear obligations are judged in each instance" {
     try audit.expect(.{ .drop_with = 10 });
 }
 
+test "rust.ext_effects the borrow of an opaque walk is distinct from the lifetime inside its item" {
+    // Ending T in the heap makes the instance check the concrete walk again.
+    const walk = contexts ++ walks ++
+        \\impl<A> Table<A> { fn borrow(&mut self) -> impl Walk<Item = &A> + '_ { By(&self.0) } }
+        \\fn first<'a, A, T>(t: &'a mut Table<A>, h: &mut Heap, value: T) -> &'a A {
+        \\    let mut w = t.borrow();
+        \\    w.step()
+        \\}
+    ;
+    try run(&.{
+        .{ null, walk, "let n = 3; let mut t = Table(&n, 0); let mut h = Heap(0); **first(&mut t, &mut h, Buf(1))" },
+        .{ "dangling", walk, "let n = 3; let mut h = Heap(0); let x = { let mut t = Table(&n, 0); first(&mut t, &mut h, Buf(1)) }; **x" },
+    }, true);
+    try audit.expect(.{ .drop_with = 1 });
+}
+
 test "rust.ext_effects drop_with transfers glue on return, residual and unwind" {
     const unwind = @import("unwinding.zig");
     const fixture =

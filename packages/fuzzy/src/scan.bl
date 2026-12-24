@@ -1,0 +1,202 @@
+//! Score several records in one scan. Each bit in a word names one byte.
+impl super::Matcher {
+    /// Visit matches in input order, with the same scores as calling score on
+    /// each separated record. Like split_terminator, omit a final empty record.
+    pub fn scan<'a>(mut self, terms: &[super::Term<'_>], input: &'a str, separator: char, move visit: impl FnMut(super::Hit<'a>)) {
+        let mut visit = visit;
+        let mut rest = input;
+        let mut index = 0;
+        let simple = |t: &super::Term<'_>| {
+            t.text.len() < 64 && t.text.is_ascii() &&
+                (t.kind == super::Kind::Fuzzy || (t.negative && t.kind == super::Kind::Exact))
+        };
+        if !terms.is_empty() && separator.is_ascii() && terms.iter().all(simple) {
+            let mut rows = [0u64; 64];
+            let mut totals = [0i64; 64];
+            let probe = rare(terms, input.as_bytes());
+            while let Some(block) = rest.as_bytes().first_chunk::<64>() {
+                let ends = memchr::simd::positions(block, separator as u8);
+                if ends == 0 {
+                    let Some((line, after)) = rest.split_once(separator) else { break };
+                    if let Some(score) = self.score(terms, line) {
+                        visit(super::Hit { index, text: line, score });
+                    }
+                    rest = after;
+                    index += 1;
+                    continue;
+                }
+                // A non-ASCII letter may fold to an ASCII one. Score just those
+                // records as Unicode, even in a block containing both kinds.
+                let unicode = following(ends, memchr::simd::ByteChunk::positions(block, |chunk| chunk)) & ends;
+                let mut found = ends & !unicode;
+                if let Some(byte) = probe {
+                    found &= following(ends, positions(block, byte, true) & !ends);
+                }
+                // The first positive term overwrites scratch left by the
+                // previous block. Negative-only queries always score zero.
+                let mut first = true;
+                for term in terms {
+                    if found == 0 {
+                        break;
+                    }
+                    let (matches, consecutive) = candidates(term, block, ends, mut rows);
+                    if term.negative {
+                        found &= !(if term.kind == super::Kind::Exact { following(ends, consecutive) } else { matches });
+                        continue;
+                    }
+                    found &= matches;
+                    let mut pending = found;
+                    while pending != 0 {
+                        let end = pending.trailing_zeros() as usize;
+                        let start = 64 - (ends & ((1u64 << end) - 1)).leading_zeros() as usize;
+                        let score = self.sparse(term, block, &rows, start, end, consecutive);
+                        if end < totals.len() {
+                            let base = if first { 0 } else { totals[end] };
+                            if let Some(sum) = score.and_then(|value| base.checked_add(value)) {
+                                totals[end] = sum;
+                            } else {
+                                found &= !(1u64 << end);
+                            }
+                        }
+                        pending &= pending - 1;
+                    }
+                    first = false;
+                }
+                found |= unicode;
+                while found != 0 {
+                    let end = found.trailing_zeros() as usize;
+                    let before = ends & ((1u64 << end) - 1);
+                    let start = 64 - before.leading_zeros() as usize;
+                    let text = &rest[start..end];
+                    let score = if unicode & (1 << end) != 0 {
+                        self.score(terms, text)
+                    } else {
+                        totals.get(end).copied()
+                    };
+                    if let Some(score) = score {
+                        visit(super::Hit { index: index + before.count_ones() as usize, text, score });
+                    }
+                    found &= found - 1;
+                }
+                rest = &rest[64 - ends.leading_zeros() as usize..];
+                index += ends.count_ones() as usize;
+            }
+        }
+        for (offset, text) in rest.split_terminator(separator).enumerate() {
+            if let Some(score) = self.score(terms, text) {
+                visit(super::Hit { index: index + offset, text, score });
+            }
+        }
+    }
+
+    // The same recurrence as subsequence, visiting only reachable cells. Keep
+    // the previous and current scores in alternating halves of the scratch.
+    fn sparse(mut self, term: &super::Term<'_>, block: &[u8; 64], rows: &[u64; 64], start: usize, end: usize, consecutive: u64) -> Option<i64> {
+        let valid = (1u64 << end) - (1u64 << start);
+        // A gap gives up 12 points and costs at least 3, recovering at most
+        // 10 for a boundary. When the only contiguous hit beats that upper
+        // bound, no scattered hit can improve on it.
+        let runs = consecutive & valid;
+        if runs.is_power_of_two() {
+            let after = runs.trailing_zeros() as usize + 1;
+            let at = after - term.text.len();
+            let prev = if at == start { None } else { Some(*block.get(at - 1)? as char) };
+            let bonus = super::bonus(prev, Some(*block.get(at)? as char));
+            let upper = if rows[0] & (1 << start) != 0 { super::FIRST } else { super::PATH };
+            let loss = super::ADJACENT + super::OPEN_GAP - super::PATH;
+            if bonus >= upper - loss && block.get(at..after)? == term.text.as_bytes() {
+                return Some(super::points(term.text.len()) + bonus);
+            }
+        }
+        let mut previous = 0u64;
+        let mut best = super::IMPOSSIBLE;
+        let mut bank = 0;
+        for (&mask, want) in rows.iter().zip(term.text.bytes()) {
+            let mut hits = mask & valid;
+            let first = previous == 0;
+            let mut prior = previous;
+            previous = hits;
+            let mut gap = super::IMPOSSIBLE;
+            best = super::IMPOSSIBLE;
+            while hits != 0 {
+                let at = hits.trailing_zeros() as usize;
+                let ch = *block.get(at)?;
+                let prev = if at == start { None } else { Some(*block.get(at - 1)? as char) };
+                let mut prefix = super::bonus(prev, Some(ch as char));
+                if !first {
+                    let mut adjacent = super::IMPOSSIBLE;
+                    while (prior.trailing_zeros() as usize) < at {
+                        let from = prior.trailing_zeros() as usize;
+                        let last = *self.row.get((bank ^ 64) + from)?;
+                        gap = gap.max(last + from as i64);
+                        if from + 1 == at {
+                            adjacent = last + super::ADJACENT;
+                        }
+                        prior &= prior - 1;
+                    }
+                    prefix = adjacent.max(gap - at as i64 - (super::OPEN_GAP - 2) + prefix);
+                }
+                let value = prefix + super::MATCH - (ch != want) as i64;
+                *self.row.get_mut(bank + at)? = value;
+                best = best.max(value);
+                hits &= hits - 1;
+            }
+            bank ^= 64;
+        }
+        Some(best)
+    }
+}
+
+// A required byte occurring less than once a block is worth checking first.
+// Only the choice of probe depends on this sample, never the answer.
+fn rare(terms: &[super::Term<'_>], bytes: &[u8]) -> Option<u8> {
+    let mut counts = [0usize; 256];
+    let sample = bytes.len().min(16384);
+    for &byte in &bytes[..sample] {
+        counts[byte.to_ascii_lowercase() as usize] += 1;
+    }
+    let mut fewest = sample / 64;
+    let mut probe = None;
+    for term in terms {
+        if !term.negative {
+            for ch in term.text.bytes() {
+                let count = counts[ch.to_ascii_lowercase() as usize];
+                if count < fewest {
+                    fewest = count;
+                    probe = Some(ch);
+                }
+            }
+        }
+    }
+    probe
+}
+
+fn positions(block: &[u8; 64], want: u8, fold: bool) -> u64 {
+    let mask = if fold && want.is_ascii_alphabetic() { 32 } else { 0 };
+    let lower = memchr::simd::ByteChunk::splat(want | mask);
+    let bits = memchr::simd::ByteChunk::splat(mask);
+    memchr::simd::ByteChunk::positions(block, |chunk| chunk.or(bits).eq(lower))
+}
+
+fn candidates(term: &super::Term<'_>, block: &[u8; 64], ends: u64, rows: &mut [u64; 64]) -> (u64, u64) {
+    // Only complete records count. The partial tail starts the next block.
+    let mut reachable = (1u64 << (63 - ends.leading_zeros())) - 1;
+    let mut consecutive = !0u64;
+    for (row, want) in rows.iter_mut().zip(term.text.bytes()) {
+        let hits = positions(block, want, term.fold) & reachable & !ends;
+        if hits == 0 {
+            return (0, 0);
+        }
+        *row = hits;
+        consecutive = (consecutive & hits) << 1;
+        reachable = following(ends, hits);
+    }
+    (reachable & ends, consecutive >> 1)
+}
+
+// The borrow from a hit runs to the next separator. XOR away the operands
+// to leave just the incoming borrows, i.e. all positions after a match in
+// this record, including its closing separator.
+fn following(ends: u64, hits: u64) -> u64 {
+    ends.wrapping_sub(hits) ^ ends ^ hits
+}

@@ -278,3 +278,92 @@ test "a search that asks nothing of the page, or looks at bytes that are not its
         if (!right) return found;
     }
 }
+
+/// Count a prefix of equal words. The caller can only read up to the first unequal word.
+fn prefix(a: A, width: u32, masked: bool) !ssa.Function {
+    var b = try ssa.SsaBuilder.init(a, "prefix", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const count = try b.createBlock();
+    const on = try b.createBlock();
+    const done = try b.createBlock();
+    const over = try b.createBlock();
+    b.switchToBlock(entry);
+    const base = try b.param(0);
+    const n = try b.param(1);
+    const mask = try b.param(2);
+    const expected = try b.param(3);
+    const start = try b.param(4);
+    const end = try b.gep(base, n, width);
+    try b.writeVar(0, entry, base);
+    try b.writeVar(1, entry, start);
+    try b.branch(try b.cmp(.cmp_ne, base, end), head, done);
+    b.switchToBlock(head);
+    const p = try b.readVar(0, head);
+    const i = try b.readVar(1, head);
+    const x = switch (width) {
+        2 => try b.load16(p, 0),
+        4 => try b.load32(p, 0),
+        8 => try b.load64(p, 0),
+        else => unreachable,
+    };
+    const same = try b.cmp(.cmp_eq, expected, if (masked) try b.bitAnd(x, mask) else x);
+    try b.branch(same, count, done);
+    b.switchToBlock(count);
+    const one = try b.constU64(1);
+    const next = try b.add(i, one);
+    try b.branch(try b.cmp(.cmp_ult, next, i), over, on);
+    b.switchToBlock(on);
+    const q = try b.gep(p, one, width);
+    try b.writeVar(0, on, q);
+    try b.writeVar(1, on, next);
+    try b.branch(try b.cmp(.cmp_eq, q, end), done, head);
+    b.switchToBlock(done);
+    try b.ret(try b.readVar(1, done));
+    b.switchToBlock(over);
+    try b.ret(try b.constU64(42));
+    return b.finish();
+}
+
+test "word searches respect masked mismatches, page boundaries and counter overflow" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 2, 4, 8 }) |width| for ([_]bool{ false, true }) |masked| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const before = try m.addFunction(a, try prefix(a, width, masked));
+        const after = try m.addFunction(a, try prefix(a, width, masked));
+        try std.testing.expect(try lanes.run(a, &m.functions.items[after], a));
+        try ssa.validateModule(a, &m);
+        try std.testing.expect(std.mem.containsAtLeastScalar(ssa.Op, m.functions.items[after].insts.items(.op), .peek128, 4));
+        const group = 64 / width;
+        const high: u64 = @as(u64, 1) << @intCast(8 * width - 1);
+        const mask = high | 1;
+        for (0..group * 2 + 2) |match| {
+            var run: Interp = .init(a, &m, .{});
+            const object = try run.allocate(@intCast(width * (match + 1)), 1);
+            for (0..match + 1) |i| {
+                const x = if (i == match) 1 else high | 1;
+                try run.store(.{ .slot = object }, @intCast(i * width), width, .{ .word = if (masked) x | 2 else x });
+            }
+            for ([_]u64{ 0, 3, ssa.smallest_page - 64, ssa.smallest_page - 63, ssa.smallest_page - 1 }) |at| {
+                run.place = at;
+                // The bound may exceed the allocation. Only a mismatch keeps that loop in bounds.
+                for ([_]u64{ match, group * 3, 0 }) |n| {
+                    const last = std.math.maxInt(u64);
+                    for ([_]u64{ 0, last - @as(u64, group), last - 1 }) |start| {
+                        var expected = mask;
+                        if (start == 0 and at == 3 and width < 8) expected |= high * 2;
+                        if (start == 0 and at == ssa.smallest_page - 64 and masked) expected |= 2;
+                        const values = [_]Interp.Value{ .{ .slot = object }, .{ .word = n }, .{ .word = mask }, .{ .word = expected }, .{ .word = start } };
+                        run.fuel = 10000;
+                        const want = try run.call(before, &values);
+                        run.fuel = 10000;
+                        const got = try run.call(after, &values);
+                        try std.testing.expectEqual(want.word, got.word);
+                    }
+                }
+            }
+        }
+    };
+}

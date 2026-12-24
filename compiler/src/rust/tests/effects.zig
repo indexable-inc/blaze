@@ -192,7 +192,11 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
     const atomic = "trait Primitive { type Storage; } #[repr(C,align(1))] struct Align1<T>(T); #[repr(C,align(8))] struct Align8<T>(T); #[repr(transparent)] struct Cell<T>(T); " ++
         "impl Primitive for bool { type Storage = Align1<u8>; } impl<T> Primitive for *mut T { type Storage = Align8<*mut T>; } #[repr(C)] struct Atomic<T: Primitive> { v: Cell<T::Storage> } ";
     const turn = "#[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; ";
+    const refined = "#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}} ";
     for ([_]struct { []const u8, ?[]const u8 }{
+        .{ turn ++ refined ++ "struct Count(refined!(usize is 1..)); fn f(n:usize)->i32{ let x: Count = unsafe(transmute) { transmute(n) }; let y: usize = unsafe(transmute) { transmute(x) }; y as i32 } " ++ entry ++ "/ {} { f(3) }", null },
+        .{ turn ++ refined ++ "struct Address(refined!(*const u8 is !null)); fn f(p:Address)->i32 / {} { let x: usize = unsafe(transmute) { transmute(p) }; 3 } " ++ entry ++ "{ f(unsafe(transmute) {transmute(&1u8)}) }", "Forbidden effect state in f" },
+        .{ turn ++ "fn f(n:u24)->i32{ let x: i24 = unsafe(transmute) { transmute(n) }; x as i32 } " ++ entry ++ "/ {} { f(3) }", null },
         .{ "fn f(s:&str)->i32{ let p = s as *const str as *const u8; 3 } " ++ entry ++ "/ {} { f(\"a\") }", null },
         .{ "fn f(s:&[u8;2])->i32{ let p = s as *const [u8;2] as *const [i8;2]; 3 } " ++ entry ++ "/ {} { f(&[1,2]) }", null },
         .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; " ++

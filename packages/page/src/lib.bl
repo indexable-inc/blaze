@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 mod document;
+mod play;
 fn html() -> &'static str { document::HTML }
 
 /// The largest text or SVG frame that the browser can read in one call.
@@ -49,6 +50,19 @@ fn the_page_examples_fit_the_browser_and_use_the_listed_packages() {
         page_games::draw(mut games, &mut out, id, 0.0, 1.0, true).unwrap();
         assert!(out.len() <= FRAME_BYTES && out.contains("<rect"));
     }
+}
+
+#[test]
+fn the_query_counts_every_entry_in_the_directory() {
+    let mut names: std::vec::Vec<_> = page_directory::INDEX.lines().map(|row| {
+        row.split('\t').next().unwrap().strip_prefix("packages/").unwrap()
+    }).collect();
+    names.sort_unstable();
+    assert!(names.into_iter().eq(page_lessons::packages::DATA.lines().map(|row| row.split(',').next().unwrap())));
+    let mut lessons = page_lessons::Lessons::default();
+    let mut html = std::string::String::new();
+    lessons.ask(&mut html, "packages.count()").unwrap();
+    assert!(html.contains(&std::format!(">{}</p>", page_directory::INDEX.lines().count())));
 }
 
 #[test]

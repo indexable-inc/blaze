@@ -1,0 +1,141 @@
+#[test]
+fn gaps_can_win_over_a_contiguous_match() {
+    let term = super::Term::parse("abc", super::Case::Smart, false).unwrap();
+    assert_eq!(super::Matcher::new().score(&[term], "a_b_c xabc"), Some(74));
+}
+
+fn score(query: &str, line: &str) -> Option<i64> {
+    let term = super::Term::parse(query, super::Case::Smart, false)?;
+    super::Matcher::new().score(&[term], line)
+}
+
+#[test]
+fn contiguous_and_scattered_matches() {
+    assert_eq!(score("abc", "aBc"), Some(87));
+    assert_eq!(score("abc", "xabc"), Some(72));
+    assert_eq!(score("abc", "a-b-c"), Some(74));
+    assert_eq!(score("abc", "ABcabc"), Some(86));
+    assert_eq!(score("abc", "acb"), None);
+    assert_eq!(score("aaa", "aa"), None);
+    assert_eq!(score("b", "éB"), Some(24));
+    assert_eq!(score("x", "a/x"), Some(26));
+}
+
+#[test]
+fn smart_case_and_cross_width_matches() {
+    assert_eq!(score("sky", "ſky"), Some(87));
+    assert_eq!(score("key", "Key"), Some(87));
+    assert_eq!(score("Key", "key"), None);
+    assert_eq!(score("ß", "ẞ"), Some(59));
+    assert_eq!(score("σ", "ς"), Some(59));
+    assert_eq!(score("你好", "你好"), Some(172));
+    assert_eq!(score("i", "ı"), None);
+    assert_eq!(score("ss", "ß"), None);
+}
+
+#[test]
+fn anchors_and_negative_terms() {
+    assert_eq!(score("'foo'", "foo_b"), Some(120));
+    assert_eq!(score("'foo'", "foot"), None);
+    assert_eq!(score("'foo'", "αfoo"), None);
+    assert_eq!(score("'foo", "foot"), Some(120));
+    assert_eq!(score("^foo", "afoo"), None);
+    assert_eq!(score("foo$", "afoo"), Some(104));
+    assert_eq!(score("^foo$", "FOO"), Some(117));
+    assert_eq!(score("!foo", "fo-o"), Some(0));
+    assert_eq!(score("!'foo", "fo-o"), None);
+    let terms = ["foo", "!x", "bar"].map(|token| super::Term::parse(token, super::Case::Smart, false).unwrap());
+    let mut matcher = super::Matcher::new();
+    assert_eq!(matcher.score(&terms, "foo bar"), Some(168));
+    assert_eq!(matcher.score(&terms, "foo x bar"), None);
+    assert_eq!(matcher.score(&terms, "foo"), None);
+    assert_eq!(matcher.score(&[], ""), Some(0));
+}
+
+#[test]
+fn escaped_space_belongs_to_its_token() {
+    assert!(super::tokens(" x\\ y  \t zz\nlast\\").eq(["x\\ y", "zz", "last\\"]));
+    assert_eq!(score("foo bar", "foo bar"), Some(200));
+}
+
+#[test]
+fn preserve_the_order_of_ties() {
+    let mut hits = [
+        super::Hit { text: "xyz", index: 0, score: 1 },
+        super::Hit { text: "xy", index: 1, score: 1 },
+        super::Hit { text: "zz", index: 2, score: 1 },
+        super::Hit { text: "zzzz", index: 3, score: 2 },
+    ];
+    super::rank(mut hits);
+    assert_eq!(hits.map(|hit| hit.index), [3, 1, 2, 0]);
+}
+
+#[test]
+fn explicit_case_and_exactness() {
+    let mut matcher = super::Matcher::new();
+    let plain = super::Term::parse("ab", super::Case::Sensitive, true).unwrap();
+    assert_eq!(matcher.score(&[plain], "a_b"), None);
+    assert_eq!(matcher.score(&[plain], "AB"), None);
+    let flipped = super::Term::parse("'AB", super::Case::Insensitive, true).unwrap();
+    assert_eq!(matcher.score(&[flipped], "a_b"), Some(51));
+}
+
+#[test]
+fn a_long_window_considers_the_last_possible_start() {
+    let mut line = [b'x'; 4100];
+    line[0] = b'a';
+    line[4098] = b'a';
+    line[4099] = b'b';
+    assert_eq!(score("ab", core::str::from_utf8(&line).unwrap()), Some(44));
+}
+
+fn check_scan<const N: usize>(tokens: [&str; N], text: &str, separator: char) {
+    let terms = tokens.map(|t| super::Term::parse(t, super::Case::Smart, false).unwrap());
+    let mut reference = super::Matcher::new();
+    let mut expected = text.split_terminator(separator).enumerate().filter_map(|(index, line)| {
+        Some((index, line, reference.score(&terms, line)?))
+    });
+    super::Matcher::new().scan(&terms, text, separator, |hit| {
+        assert_eq!(expected.next(), Some((hit.index, hit.text, hit.score)));
+    });
+    assert_eq!(expected.next(), None);
+}
+
+#[test]
+fn scanning_scores_each_record_as_if_on_its_own() {
+    let text = "\nA\nb\na_b\naaaabbbb\na_B\nabbab\na.b\nempty\nZZAB\nAaBb\nendaba\n0123456789\naab\naba\nA_b\n";
+    check_scan(["ab"], text, '\n');
+    check_scan(["aa"], text, '\n');
+    check_scan(["ab", "a", "!bb"], text, '\n');
+    check_scan(["!ab"], text, '\n');
+    check_scan(["!'ab", "a"], text, '\n');
+    check_scan(["aB"], text, '\n');
+}
+
+#[test]
+fn a_mixed_block_can_fold_across_utf8_widths() {
+    let text = "ſky\0SKY\0ſKy\0silly kitten yesterday\0abc\0σ\0sk\0\0s\0y\0ሴsky\0sk-y\0ſKY\0ß\0ſK";
+    check_scan(["sky"], text, '\0');
+    check_scan(["sk", "!y"], text, '\0');
+    check_scan(["ſ"], text, '\0');
+}
+
+#[test]
+fn records_at_every_offset_include_long_lines_and_a_final_fragment() {
+    let mut bytes = [b'a'; 512];
+    for n in 1..=80 {
+        bytes.fill(b'a');
+        for record in bytes.chunks_mut(n) {
+            if let Some((end, body)) = record.split_last_mut() {
+                *end = b'\n';
+                if let Some(ch) = body.last_mut() {
+                    *ch = b'b';
+                }
+            }
+        }
+        let text = core::str::from_utf8(&bytes[..511]).unwrap();
+        check_scan(["ab"], text, '\n');
+        check_scan(["ba"], text, '\n');
+        check_scan(["aa", "b", "!c"], text, '\n');
+    }
+}

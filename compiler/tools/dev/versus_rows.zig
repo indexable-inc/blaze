@@ -58,6 +58,8 @@ pub const Row = struct {
     check_args: ?[]const S = null,
     /// What bench-inputs writes for it.
     inputs: []const S = &.{},
+    /// Reopen the first input as standard input for every invocation of either program.
+    stdin: bool = false,
     /// Of the measured input. Large enough that both do twenty times the work of starting.
     scale: u64 = 1,
     exit: u8 = 0,
@@ -119,16 +121,16 @@ const nums = "nums500k.txt";
 
 pub const rows = [_]Row{
     // Blood's own command line suites, with its files and its arguments (bench/README.md there, "Workloads").
-    cli("cli-bgrep", "count lines", "line-search", "bgrep", &.{ "-c", "ERROR", log }, &.{log}, 8),
+    cli("cli-bgrep", "count lines", "line-search", "bgrep", &.{ "-c", "ERROR", log }, &.{log}, 24),
     cli("cli-bgrep", "count in a tree", "line-search", "bgrep", &.{ "-c", "--sort", "path", "NEEDLE_A", "tree" }, &.{"tree"}, 1),
-    with(cli("cli-bfd", "by extension", "find-files", "bfd", &.{ "-t", "f", "-e", "log", ".", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
-    with(cli("cli-bfd", "by name", "find-files", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
-    cli("cli-bjq", "one field", "jq", "bjq", &.{ "-r", ".level", "events.ndjson" }, &.{"events.ndjson"}, 4),
+    with(cli("cli-bfd", "by extension", "find-files", "bfd", &.{ "-t", "f", "-e", "log", ".", "tree" }, &.{"tree"}, 20), .{ .any_order = true }),
+    with(cli("cli-bfd", "by name", "find-files", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 20), .{ .any_order = true }),
+    cli("cli-bjq", "one field", "jq", "bjq", &.{ "-r", ".level", "events.ndjson" }, &.{"events.ndjson"}, 12),
     cli("cli-bjq", "select and build", "jq", "bjq", &.{ "-c", "select(.status >= 400) | {id, level, ms}", "events.ndjson" }, &.{"events.ndjson"}, 4),
     cli("cli-bjq", "filter an array", "jq", "bjq", &.{ "-r", ".[] | select(.status >= 500) | .id", "array15m.json" }, &.{"array15m.json"}, 4),
     cli("cli-bawk", "sum a column", "line-script", "bawk2", &.{ "-F", "\\t", "{s+=$3} END{printf \"%.0f\\n\", s}", "rows500k.tsv" }, &.{"rows500k.tsv"}, 8),
     cli("cli-bawk", "count rows", "line-script", "bawk2", &.{ "-F,", "NR>1 && $5==500 {n++} END{print n}", "rows500k.csv" }, &.{"rows500k.csv"}, 8),
-    with(cli("cli-bdiff", "unified", "file-diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 16), .{ .exit = 1 }),
+    with(cli("cli-bdiff", "unified", "file-diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 160), .{ .exit = 1 }),
     cli("cli-bwc", "lines", "wc", "bwc", &.{ "-l", log }, &.{log}, 16),
     // With one byte for each character, the size of the file is the answer.
     with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16), .{ .locale = "en_US.UTF-8" }),
@@ -137,28 +139,28 @@ pub const rows = [_]Row{
     cli("bsed", "delete", "line-edit", "bsed", &.{ "/DEBUG/d", log }, &.{log}, 8),
     cli("bsed", "print", "line-edit", "bsed", &.{ "-n", "/ERROR/p", log }, &.{log}, 8),
     cli("bsed", "several expressions", "line-edit", "bsed", &.{ "-E", "-e", "s/svc-([0-9]+)/S\\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log }, &.{log}, 4),
-    cli("bsort", "by bytes", "sort-lines", "bsort", &.{ "--parallel=1", log }, &.{log}, 1),
+    cli("bsort", "by bytes", "sort-lines", "bsort", &.{ "--parallel=1", log }, &.{log}, 3),
     cli("bsort", "by number", "sort-lines", "bsort", &.{ "--parallel=1", "-n", nums }, &.{nums}, 8),
     cli("bsort", "each once", "sort-lines", "bsort", &.{ "--parallel=1", "-u", nums }, &.{nums}, 8),
     cli("bsort", "reversed", "sort-lines", "bsort", &.{ "--parallel=1", "-r", nums }, &.{nums}, 8),
-    with(cli("bdu", "bytes in all", "disk-usage", "bdu", &.{ "-j", "1", "-sb", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-sb", "tree" } }),
-    with(cli("bdu", "blocks in all", "disk-usage", "bdu", &.{ "-j", "1", "-sk", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-sk", "tree" } }),
-    with(cli("bdu", "each folder", "disk-usage", "bdu", &.{ "-j", "1", "-b", "tree" }, &.{"tree"}, 1), .{ .our_args = &.{ "-b", "tree" }, .any_order = true }),
+    with(cli("bdu", "bytes in all", "disk-usage", "bdu", &.{ "-j", "1", "-sb", "tree" }, &.{"tree"}, 10), .{ .our_args = &.{ "-sb", "tree" } }),
+    with(cli("bdu", "blocks in all", "disk-usage", "bdu", &.{ "-j", "1", "-sk", "tree" }, &.{"tree"}, 10), .{ .our_args = &.{ "-sk", "tree" } }),
+    with(cli("bdu", "each folder", "disk-usage", "bdu", &.{ "-j", "1", "-b", "tree" }, &.{"tree"}, 10), .{ .our_args = &.{ "-b", "tree" }, .any_order = true }),
     cli("bhash", "SHA-256", "checksum", "bhash", &.{ "--sha256", log }, &.{log}, 4),
     cli("bhash", "SHA-256 of seven files", "checksum", "bhash", &.{ "--sha256", log, "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt" }, &.{ log, "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt" }, 2),
     cli("bhash", "BLAKE3", "checksum", "bhash", &.{ "--blake3", log }, &.{log}, 8),
     // Planned there: it has the program and no runner. The workloads are ours.
     cli("1brc", "ten million rows", "brc", "brc", &.{"measurements.txt"}, &.{"measurements.txt"}, 1),
-    cli("bcsv", "count", "csv-rows", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 16),
-    with(cli("bcsv", "statistics", "csv-rows", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4), .{ .our_args = &.{ "stats", "bytes", "rows500k.csv" } }),
-    cli("bcsv", "filter", "csv-rows", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
+    cli("bcsv", "count", "csv-rows", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 64),
+    with(cli("bcsv", "statistics", "csv-rows", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 20), .{ .our_args = &.{ "stats", "bytes", "rows500k.csv" } }),
+    cli("bcsv", "filter", "csv-rows", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 20),
     cli("btoml", "format", "toml-layout", "btoml", &.{ "fmt", "toml" }, &.{"toml"}, 2),
-    with(cli("bmd", "render Markdown", "markdown-html", "bmd", &.{ "--commonmark", "--unsafe-html", "manual.md" }, &.{"manual.md"}, 1), .{ .our_args = &.{"manual.md"} }),
+    with(cli("bmd", "render Markdown", "markdown-html", "bmd", &.{ "--commonmark", "--unsafe-html", "manual.md" }, &.{"manual.md"}, 3), .{ .our_args = &.{"manual.md"} }),
     // Our packages against Blood's, by their public functions.
-    pair("ansi", 1),
+    pair("ansi", 3),
     pair("arrow", 3),
     pair("cbor", 3),
-    pair("bitmap", 1),
+    pair("bitmap", 10),
     pair("color", 1),
     pair("git", 2),
     pair("image", 8),
@@ -167,7 +169,8 @@ pub const rows = [_]Row{
     pair("regex", 2),
     pair("snappy", 2),
     pair("time", 1),
-    pair("toml", 2),
+    // Doubling 4 keeps the generated document within the parser's 64 MiB limit. Doubling 5 exceeds it.
+    pair("toml", 4),
     pair("vt", 1),
     pair("zstd", 2),
     substrate("words build", "words", &.{"words-build"}, "words-build", 5),
@@ -179,19 +182,19 @@ pub const rows = [_]Row{
     substrate("ordered map remove", "ordered", &.{ "remove", "ordered-remove" }, "ordered-remove", 1),
     substrate("ordered map walk", "ordered", &.{ "walk", "ordered-walk" }, "ordered-walk", 1),
     // Its suite of 41 loops, whose own checksums both sides print. The scale is how often one runs.
-    turning("bvr", "vec_sum_i64", 300),
-    turning("bvr", "bytes_eq", 600),
+    turning("bvr", "vec_sum_i64", 900),
+    turning("bvr", "bytes_eq", 4200),
     turning("bvr", "str_split_lines", 200),
     turning("bvr", "u64_to_str", 5),
-    turning("bvr", "str_to_u64", 100),
-    turning("bvr", "hex_encode", 200),
-    turning("bvr", "hex_decode", 40),
+    turning("bvr", "str_to_u64", 300),
+    turning("bvr", "hex_encode", 1200),
+    turning("bvr", "hex_decode", 600),
     turning("bvr", "json_parse", 40),
     turning("bvr", "blake3_16mb", 40),
     turning("bvr", "arena_alloc_20k", 200),
-    turning("bvr", "interner_100k", 100),
-    turning("bvr", "bitset_and", 6000),
-    turning("bvr", "map_u64_lookup", 150),
+    turning("bvr", "interner_100k", 300),
+    turning("bvr", "bitset_and", 72000),
+    turning("bvr", "map_u64_lookup", 450),
     turning("bvr", "map_str_insert", 60),
     turning("bvr", "diff_10k", 30),
     turning("bvr", "str_push", 80),
@@ -202,7 +205,7 @@ pub const rows = [_]Row{
     turning("bvr", "bytes_push", 30),
     turning("bvr", "map_insert_u64", 3),
     turning("bvr", "vec_index_write", 50),
-    turning("bvr", "vec_push_pop", 10),
+    turning("bvr", "vec_push_pop", 30),
     turning("bvr", "vec_push", 20),
     turning("bvr", "heapsort", 1),
     turning("bvr", "nbody", 2),
@@ -213,27 +216,27 @@ pub const rows = [_]Row{
     turning("bvr", "fails_propagate", 20),
     turning("bvr", "service_dispatch", 10),
     turning("bvr", "alloc_churn_mixed", 3),
-    turning("bvr", "nested_map_vec_mut", 6),
-    turning("bvr", "bytes_find_any", 20),
-    turning("bvr", "utf8_validate_16mb", 80),
+    turning("bvr", "nested_map_vec_mut", 18),
+    turning("bvr", "bytes_find_any", 100),
+    turning("bvr", "utf8_validate_16mb", 800),
     turning("bvr", "f64_parse_and_fmt", 20),
-    turning("bvr", "wire_varint_codec", 20),
+    turning("bvr", "wire_varint_codec", 60),
     with(turning("bvr", "zstd_decompress", 20), .{ .args = &.{ "zstd_decompress", "{scale}", "zstd-frame" }, .inputs = &.{"zstd-frame"} }),
     turning("bvr", "sha256_16mb", 60),
     // Coded once and decoded once is the start. The codes differ, so what counts is that the plain bytes come back.
-    packing("zstd.decode.bvr", "zstd-decode", "zstd-frame", 20),
+    packing("zstd.decode.bvr", "zstd-decode", "zstd-frame", 100),
     packing("zstd.encode.bvr", "zstd-encode", "compress-source", 20),
-    packing("gzip.decode.text", "gzip-decode", "compress-text.gz", 100),
+    packing("gzip.decode.text", "gzip-decode", "compress-text.gz", 360),
     packing("gzip.encode.text", "gzip-encode", "compress-text", 30),
     packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
-    packing("gzip.encode.random", "gzip-encode", "compress-random", 60),
+    packing("gzip.encode.random", "gzip-encode", "compress-random", 600),
     packing("brotli.decode.text", "brotli-decode", "brotli_text.br", 500),
     // Reading one file into a value or into the types of that file, and there and back.
-    json("canada DOM", "dom", "canada.json", 60),
-    json("canada DOM and back", "dom-rt", "canada.json", 40),
+    json("canada DOM", "dom", "canada.json", 90),
+    json("canada DOM and back", "dom-rt", "canada.json", 80),
     json("canada STRUCT", "struct", "canada.json", 60),
     json("canada STRUCT and back", "struct-rt", "canada.json", 40),
-    json("citm_catalog DOM", "dom", "citm_catalog.json", 60),
+    json("citm_catalog DOM", "dom", "citm_catalog.json", 100),
     json("citm_catalog DOM and back", "dom-rt", "citm_catalog.json", 80),
     json("citm_catalog STRUCT", "struct", "citm_catalog.json", 180),
     json("citm_catalog STRUCT and back", "struct-rt", "citm_catalog.json", 120),
@@ -253,8 +256,22 @@ pub const rows = [_]Row{
         "INDEXED_EQ", "RANGE_SUM", "RANGE_ROWS", "APPEND_INSERT", "RANDOM_INSERT", "PLAIN_UPDATE", "ARITH_UPDATE", "DELETE",    "WAL_AUTOCOMMIT_INSERT", "SPILLED_UPDATE", "CREATE_INDEX",
         "VACUUM",
     }, "nearest: packages/db and sql") //
-    ++ missing("blood-sd", &.{"find and replace"}, "nearest: packages/regex and the program sed") //
-    ++ missing("bfzf", &.{ "instclose", "cli_verdict", "test", "compiler blood !test" }, "no package ranks a fuzzy match") //
+    ++ [_]Row{
+        // Blood plans a suite on the CLI log and text corpora but supplies no commands.
+        // Its filter writes a named file in place. Give both filters stdin and compare all of stdout.
+        with(cli("blood-sd", "find and replace", "line-edit", "blood_sd", &.{ "-F", "svc-", "service-" }, &.{log}, 8), .{
+            .stdin = true,
+            .our_args = &.{"s/svc-/service-/g"},
+        }),
+        with(cli("blood-sd", "capture", "line-edit", "blood_sd", &.{ "value=([0-9]+)", "[$1]" }, &.{"old50k.txt"}, 64), .{
+            .stdin = true,
+            .our_args = &.{ "-E", "s/value=([0-9]+)/[\\1]/g" },
+        }),
+        with(fuzzy("instclose", 64), .{ .exit = 1 }),
+        fuzzy("cli_verdict", 64),
+        fuzzy("test", 32),
+        fuzzy("compiler blood !test", 32),
+    } //
     ++ missing("terminal", &.{"vtebench"}, "nearest: packages/vt, whose parser is measured as packages vt") //
     ++ missing("blood-test", &.{ "cold", "warm", "after an edit" }, "measures the compiler: `blaze test` against `blood test`") //
     // In its bench/ and not in its manifest.
@@ -268,6 +285,10 @@ pub const rows = [_]Row{
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //
     ++ missing("packages", &.{"shader"}, "we have no parser of a shading language") //
     ++ missing("packages", &.{"xz"}, "we have no xz package");
+
+fn fuzzy(comptime query: S, comptime scale: u64) Row {
+    return cli("bfzf", query, "fuzzy", "bfzf", &.{ "-j", "1", "-f", query, "paths100k.txt" }, &.{"paths100k.txt"}, scale);
+}
 
 test "every suite of Blood's manifest has a row" {
     const manifest = [_]S{
@@ -293,4 +314,20 @@ test "a silent DOM loop also compares the whole encoded document" {
         count += 1;
     }
     try std.testing.expectEqual(6, count);
+}
+
+test "find and replace uses the real Blood filter and checks complete output" {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "blood-sd")) continue;
+        const theirs = row.rival orelse return error.MissingFilter;
+        try std.testing.expectEqualStrings("blood_sd.main", theirs.blood_app);
+        try std.testing.expect(row.ours != null and row.our_args != null);
+        try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
+        try std.testing.expect(row.stdin and row.inputs.len == 1);
+        for (row.args) |arg| try std.testing.expect(!std.mem.eql(u8, arg, row.inputs[0]));
+        for (row.our_args.?) |arg| try std.testing.expect(!std.mem.eql(u8, arg, row.inputs[0]));
+        count += 1;
+    }
+    try std.testing.expectEqual(2, count);
 }

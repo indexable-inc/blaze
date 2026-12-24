@@ -32,11 +32,15 @@ The last line removed by sed is the unit result printed by the REPL.
 - [page-hill](/packages/page-hill/README.md) owns particle buffers in a second
   module loaded when the hill enters view.
 - [shim.js](/packages/page-web/shim.js) forwards browser input and applies returned
-  markup and attribute changes. Its four WebGL adapters bind the browser's GPU
+  markup and attribute changes. Its five WebGL adapters bind the browser's GPU
   APIs. Keep shader sources, geometry, search and application state in Blaze.
+- [page-diagrams](/packages/page-diagrams/src/scene.bl) supplies the four block
+  illustrations. Compare the canvas pixels after settling, in light and dark
+  mode. Exercise the switches, restart the race, change the mask and switch
+  between rows and columns. The browser binds the mesh and the shadow texture.
 - [page-directory](/packages/page-directory/README.md) indexes real packages.
-  Regenerate its index after adding packages. The editor demo has a separate
-  [snapshot](/packages/page-lessons/README.md) and a bounded set of queries.
+  Regenerate its index after adding packages. The editor demo uses that index
+  for its [source counts](/packages/page-lessons/README.md) and supports a bounded set of queries.
 
 ## Check a change
 
@@ -51,11 +55,15 @@ ranked jobs. Return with Escape, select another sailor, then tap the sea to retu
 A drag rotates the ship without selecting a sailor. Change a relation,
 submit a rename and inspect the draft. Toggle Photos, change gravity, switch the
 hill from GPU to CPU, tear and rehang the fabric, rotate the impeller, drag both
-map pins and close a street. Open each game and press Escape. Search for
+map pins and close a street. Open Plop. Check the mouse or touch hint, the
+highlighted game and the address. Switch to Sandbox and check that Start again
+is hidden. Back closes the gallery and restores focus to the tile. Forward
+reopens the game. Escape closes it. Opening a game link directly and closing it
+must leave the user on the page. Search for
 `shortest path` and check the [route](/packages/route/src/lib.bl) link.
 
 The mixer is a silent visual demo. The crew uses recorded poses with live
 wave, wind and camera updates. The hanging diagram models job assignments
-separately. The map, block illustrations and games use vector graphics.
+separately. The map and games use vector graphics.
 The examples include language designs. Check the features panel for tested
 syntax and the boundaries of each example.

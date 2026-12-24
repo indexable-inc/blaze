@@ -11,6 +11,8 @@ fn a_package_is_also_found_by_its_job() {
     assert!(search(" MP4  video ").contains("/packages/video\""));
     assert!(search("page-directory").contains("/packages/page-directory\""));
     assert!(search("bfind-expr").contains("/packages/bfind/crates/bfind-expr\""));
+    assert!(search("brotli").contains("/packages/brotli\""));
+    assert!(search("rank fuzzy matches").contains("/packages/fuzzy\""));
 }
 
 #[test]

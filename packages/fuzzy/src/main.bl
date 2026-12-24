@@ -1,0 +1,80 @@
+//! Rank UTF-8 lines by a fuzzy query.
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "fuzzy",
+    about: "Print the lines that match every term, best first.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "ignore-case", short: Some('i'), help: "fold every term", .. },
+        cli::FlagSpec { long: "case-sensitive", help: "compare case exactly", .. },
+        cli::FlagSpec { long: "exact", help: "match plain terms as substrings", .. },
+        cli::FlagSpec { long: "no-sort", help: "keep input order", .. },
+        cli::FlagSpec { long: "score", help: "prefix each line with its score and a tab", .. },
+        cli::FlagSpec { long: "read0", help: "read NUL-separated records", .. },
+        cli::FlagSpec { long: "print0", help: "terminate records with NUL", .. },
+    ],
+    opts: &[
+        cli::OptSpec { long: "query", short: Some('f'), value_name: "QUERY", help: "the terms to match", .. },
+        cli::OptSpec { long: "filter", value_name: "QUERY", help: "alias of --query", .. },
+        cli::OptSpec { long: "limit", value_name: "N", help: "print the best N results (0 for all)", .. },
+        cli::OptSpec { long: "threads", short: Some('j'), value_name: "N", help: "maximum workers (1 to 8, currently uses one)", .. },
+    ],
+    positionals: &[cli::PositionalSpec { name: "ARG", multiple: true, help: "the query and an optional file (default stdin)", .. }],
+    after_help: "Use ^prefix, suffix$, 'substring, 'word', !exclude or backslash-space for a literal space.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> std::io::Result<u8> {
+    let mut args = matches.positionals().iter().copied();
+    let query = matches.opt("query").or(matches.opt("filter")).or_else(|| args.next()).unwrap_or("");
+    let name = args.next();
+    if args.next().is_some() {
+        tool.complain("give one query and at most one input file");
+        return Ok(2);
+    }
+    let Ok(1..=8) = matches.opt("threads").unwrap_or("1").parse::<usize>() else {
+        tool.complain("give a thread limit from 1 to 8");
+        return Ok(2);
+    };
+    let Ok(limit) = matches.opt("limit").unwrap_or("0").parse::<usize>() else {
+        tool.complain("give a nonnegative result limit");
+        return Ok(2);
+    };
+    let case = if matches.flag("case-sensitive") {
+        fuzzy::Case::Sensitive
+    } else if matches.flag("ignore-case") {
+        fuzzy::Case::Insensitive
+    } else {
+        fuzzy::Case::Smart
+    };
+    let words: Vec<String> = fuzzy::tokens(query).map(|word| word.replace("\\ ", " ")).collect();
+    let terms: Vec<_> = words.iter().filter_map(|word| fuzzy::Term::parse(word, case, matches.flag("exact"))).collect();
+    let input = std::io::read_to_string(tool::open(name)?)?;
+    let separator = if matches.flag("read0") { '\0' } else { '\n' };
+    let mut matcher = fuzzy::Matcher::new();
+    let mut hits = Vec::new();
+    matcher.scan(&terms, &input, separator, |hit| hits.push(hit));
+    if !matches.flag("no-sort") && !terms.is_empty() {
+        fuzzy::rank(mut hits);
+    }
+    if limit > 0 {
+        hits.truncate(limit);
+    }
+    let last = if matches.flag("print0") { b'\0' } else { b'\n' };
+    let score = matches.flag("score");
+    let mut out = pieces::Gather::new(std::io::stdout().lock());
+    for hit in &hits {
+        if score {
+            out.put(format!("{}\t", hit.score).as_bytes())?;
+        }
+        out.put_ended(hit.text.as_bytes(), last)?;
+    }
+    out.finish()?;
+    Ok(hits.is_empty() as u8)
+}

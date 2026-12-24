@@ -7,7 +7,7 @@ use crate::{Error, Expected, What, read::unexpected};
 
 pub(crate) struct Number<'t> {
     pub(crate) at: usize,
-    written: &'t str,
+    pub(crate) written: &'t str,
     pub(crate) negative: bool,
     /// Without a fraction and an exponent.
     pub(crate) whole: bool,
