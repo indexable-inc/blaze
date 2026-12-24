@@ -241,6 +241,10 @@ theorem flag_and (p q : Prop) [Decidable p] [Decidable q] :
     (if p then 1#w else 0#w) &&& (if q then 1#w else 0#w) = if p ∧ q then 1#w else 0#w := by
   by_cases h : p <;> by_cases k : q <;> simp [h, k]
 
+theorem flag_or (p q : Prop) [Decidable p] [Decidable q] :
+    (if p then 1#w else 0#w) ||| (if q then 1#w else 0#w) = if p ∨ q then 1#w else 0#w := by
+  by_cases h : p <;> by_cases k : q <;> simp [h, k]
+
 theorem toNat_last (a : BitVec w) (W : Word w) : (a &&& BitVec.ofNat w (w - 1)).toNat = a.toNat % w := by
   rw [BitVec.toNat_and, BitVec.toNat_ofNat, last_fits W]
   obtain ⟨k, rfl⟩ := W.pow
@@ -485,6 +489,26 @@ theorem and_or_whole (x : BitVec w) {a b : BitVec w} (h : a ||| b = BitVec.allOn
   simp [hi] at this ⊢
   cases x[i] <;> simp_all
 
+/-! ### From one end to another -/
+
+/-- Between two ends, both included. Below the first end the distance goes around, and is more than from end to end. -/
+theorem within {a b : BitVec w} (x : BitVec w) (h : b.toNat ≤ a.toNat) : (x - b ≤ a - b) = (b ≤ x ∧ x ≤ a) := by
+  have := a.isLt; have := b.isLt; have := x.isLt
+  have ends : (a - b).toNat = a.toNat - b.toNat := BitVec.toNat_sub_of_le h
+  apply propext
+  rw [BitVec.le_def, BitVec.le_def, BitVec.le_def, ends]
+  by_cases c : b.toNat ≤ x.toNat
+  · rw [BitVec.toNat_sub_of_le c]; omega
+  · rw [BitVec.toNat_sub, Nat.mod_eq_of_lt (by omega)]; omega
+
+/-- And the opposite. -/
+theorem beyond {a b : BitVec w} (x : BitVec w) (h : b.toNat ≤ a.toNat) : (a - b < x - b) = (x < b ∨ a < x) := by
+  have := within x h
+  simp only [BitVec.le_def, BitVec.lt_def] at this ⊢
+  apply propext
+  have := this.to_iff
+  omega
+
 /-! ### Guards -/
 
 /-- The guards on the numbers that the words stand for. -/
@@ -568,6 +592,8 @@ macro "rule" : tactic => `(tactic| (
   try obtain ⟨needs, h⟩ := h
   -- `f` is 0 or 1, and `m` is 0 or all ones.
   try rcases needs with rfl | rfl
+  -- A question about both ends of a range.
+  all_goals try (simp only [within _ g, beyond _ g, flag_and, flag_or] at h ⊢; exact h)
   all_goals try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
     toNat_last _ W, count_cut W, counts_fit W, sum_count, lt_width, width_le, last_le W, asr_over _ W,
     add_lt, add_lt', le_add, not_lt, le_not, lt_add, add_le, ones_sub, lt_sub, sub_le,
