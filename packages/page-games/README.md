@@ -6,6 +6,8 @@ Each call to `draw` advances one round and emits the inside of an SVG with
 `viewBox="0 0 1000 1000" preserveAspectRatio="none"`. Supply monotonic time in seconds
 and the actual width divided by height. Use the same aspect ratio for pointer input.
 The browser owns the controls. These games have no script, sound or network dependency.
+Sandbox uses [grain](/packages/grain/README.md) for falling materials. The game
+owns the brush controls, preview, frame clock and palette.
 Before a tile comes into view, call `prepare(mut games, id, aspect)` during idle
 time until it returns true. Each call advances a bounded batch of 16 ms simulation
 steps without emitting SVG. Use the same aspect as `draw`. Changing it before
@@ -28,7 +30,9 @@ Pass `true` to press and `false` to release. Call `reset` with the game ID to st
 Call `clear_input` on blur to release the controls. When `lost` is true, use `record`
 to distinguish a new high score from a tie. The `best` score survives a restart.
 Drift reports hundredths of a second, showing elapsed time until a lap is complete and then the best lap.
-`lap_complete` tells the score panel when to make this change.
+`lap_complete` tells the score panel when to make this change. The best lap's
+[recording](/packages/replay/src/lib.bl) holds 1,024 samples at 20 Hz. The ghost
+disappears after the last available sample on a longer lap.
 
 To inspect the same frame from every tile without opening a browser, run these commands from the repository root.
 

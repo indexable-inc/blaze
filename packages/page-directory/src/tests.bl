@@ -13,6 +13,10 @@ fn a_package_is_also_found_by_its_job() {
     assert!(search("bfind-expr").contains("/packages/bfind/crates/bfind-expr\""));
     assert!(search("brotli").contains("/packages/brotli\""));
     assert!(search("rank fuzzy matches").contains("/packages/fuzzy\""));
+    assert!(search("damped spring").contains("/packages/physics\""));
+    assert!(search("npc actions").contains("/packages/npc\""));
+    assert!(search("falling grains").contains("/packages/grain\""));
+    assert!(search("sampled motion").contains("/packages/replay\""));
 }
 
 #[test]

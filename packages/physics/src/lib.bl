@@ -1,0 +1,59 @@
+//! Scalar motion in a fixed time step. Use one axis for height, a wheel's
+//! angle or a camera rail. Times are in seconds and mass is normalized to one.
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// Position and velocity along one axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+type Motion(x: f64, v: f64)
+
+impl Motion {
+    /// Semi-implicit Euler. Update velocity before using it to advance position.
+    fn accelerate(mut self, acceleration: f64, dt: f64) {
+        self.v += acceleration * dt;
+        self.x += self.v * dt;
+    }
+
+    /// Approach a moving target with a damped spring. Stiffness and drag are
+    /// the spring and damping coefficients divided by mass. Use a small time
+    /// step satisfying stiffness * dt² + 2 * drag * dt < 4 for stability.
+    fn spring(mut self, target: f64, stiffness: f64, drag: f64, dt: f64) {
+        let acceleration = (target - self.x) * stiffness - self.v * drag;
+        self.accelerate(acceleration, dt);
+    }
+}
+
+/// Fraction of the distance to a constant target covered under exponential
+/// damping. The rate is in inverse seconds. Two half steps compose to one step.
+fn response(rate: f64, dt: f64) -> f64 {
+    1.0 - math::exp(-rate * dt)
+}
+
+#[test]
+fn free_fall_uses_the_new_velocity() {
+    let mut stone = Motion(x: 20.0, v: 2.0);
+    stone.accelerate(-10.0, 0.5);
+    assert_eq!(stone, Motion(x: 18.5, v: -3.0));
+    stone.accelerate(0.0, 0.5);
+    assert_eq!(stone.x, 17.0);
+}
+
+#[test]
+fn moving_the_target_preserves_momentum() {
+    let mut lift = Motion(x: 3.0, v: 2.0);
+    lift.spring(9.0, 2.0, 1.0, 0.0);
+    assert_eq!(lift, Motion(x: 3.0, v: 2.0));
+    lift.spring(4.0, 2.0, 1.0, 0.25);
+    assert_eq!(lift, Motion(x: 3.5, v: 2.0));
+    for _ in 0..600 { lift.spring(-4.0, 5.0, 3.0, 1.0/30.0); }
+    assert!((lift.x + 4.0).abs() < 1e-10);
+    assert!(lift.v.abs() < 1e-10);
+}
+
+#[test]
+fn response_depends_on_elapsed_time() {
+    assert_eq!(response(0.0, 1.0), 0.0);
+    assert_eq!(response(4.0, 0.0), 0.0);
+    let half = response(4.0, 0.125);
+    assert!((half + (1.0-half)*half - response(4.0, 0.25)).abs() < 1e-15);
+}

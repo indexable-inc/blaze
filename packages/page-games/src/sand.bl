@@ -1,8 +1,10 @@
-//! Falling materials. A tick visits each moving grain once, from bottom to top.
+//! Sandbox layout, brushes, preview and SVG rendering. The materials evolve in grain.
 use super::*;
 
 const W: usize = 220;
-const N: usize = 30360;
+const H: usize = 138;
+const N: usize = W*H;
+const MATERIALS: [grain::Material;7] = [.Air,.Sand,.Water,.Seed,.Fire,.Stone,.Oil];
 const COLORS: [&str;7] = [INK, PEACH, "#36869c", "#78b06e", ORANGE, "#626068", PLUM];
 const NAMES: [&str;7] = ["","Sand","Water","Seed","Fire","Stone","Oil"];
 
@@ -13,139 +15,27 @@ const SHADES: [[&str;4];6] = [
     ["#605e66","#5c5a62","#58565e","#535159"], ["#572682","#4f1e7a","#461571","#3d0c68"],
 ];
 
+#[derive(Default)]
 type Box(
-    cell: [u8; N], life: [u8; N], shade: [u8; N], done: [bool; N], right: bool,
+    world: grain::Grid<W,H>,
     spare: f64, brush: u8, taken: bool, drawing: bool, x: f64, y: f64,
 )
 
-impl Default for Box {
-    fn default() -> Self {
-        Self { cell: [0; N], life: [0; N], shade: [0; N], done: [false; N], right: false, spare: 0.0,
-            brush: 1, taken: false, drawing: false, x: 0.0, y: 0.0 }
-    }
+fn shade(p: grain::Cell) -> usize {
+    if p.material == .Fire { (p.life as usize/20).min(3) }
+    else { p.variation as usize*4/34 }
 }
 
 impl Box {
-    fn pour(mut self, mut s: Turn, x: f64, y: f64, r: i32, kind: u8, density: f64) {
-        for dy in -r..=r {
-            for dx in -r..=r {
-                let a = (x+0.5) as i32 + dx;
-                let b = (y+0.5) as i32 + dy;
-                if a < 1 || a >= 219 || b < 1 || b >= 137 || dx*dx+dy*dy > r*r { continue; }
-                let i = b as usize*W + a as usize;
-                if kind == 5 || (self.cell[i] == 0 && s.random() < density) {
-                    self.cell[i] = kind;
-                    self.shade[i] = (s.random()*34.0) as u8;
-                    self.life[i] = match kind {
-                        3 => 14+(s.random()*26.0) as u8,
-                        4 => 30+(s.random()*30.0) as u8,
-                        _ => 0,
-                    };
-                }
-            }
-        }
-    }
-
-    fn swap(mut self, i: usize, j: usize) {
-        if j < W || j >= N-W || j%W == 0 || j%W == W-1 || i >= N { return; }
-        self.cell.swap(i,j);
-        self.life.swap(i,j);
-        self.shade.swap(i,j);
-        self.done[i] = true;
-        self.done[j] = true;
-    }
-
-    fn step(mut self, mut s: Turn) {
-        self.done.fill(false);
-        self.right = !self.right;
-        for row in 1..137 {
-            let base = (137-row)*W;
-            for col in 1..219 {
-                let x = if self.right { col } else { W-1-col };
-                let i = base+x;
-                if i >= N-W || i < W { continue; }
-                let c = self.cell[i];
-                if c == 0 || c == 5 || self.done[i] { continue; }
-                let a = if s.random() < 0.5 { i-1 } else { i+1 };
-                if a >= N-W { continue; }
-                let down = i+W;
-                let up = i-W;
-                if c == 1 {
-                    if matches!(self.cell[down],0|2|6) { self.swap(i,down); }
-                    else if matches!(self.cell[a+W],0|2|6) && matches!(self.cell[a],0|2|6) { self.swap(i,a+W); }
-                } else if c == 2 || c == 6 {
-                    if self.cell[down] == 0 || (c == 2 && self.cell[down] == 6) { self.swap(i,down); }
-                    else if self.cell[a+W] == 0 || (c == 2 && self.cell[a+W] == 6) { self.swap(i,a+W); }
-                    else {
-                        let mut target = i;
-                        for _ in 0..if c == 2 { 5 } else { 2 } {
-                            let j = if self.shade[i]&1 == 1 { target+1 } else { target-1 };
-                            if j <= base || j >= base+W-1 || j >= N || self.cell[j] != 0 { break; }
-                            target = j;
-                        }
-                        if target != i { self.swap(i,target); } else { self.shade[i] ^= 1; }
-                    }
-                } else if c == 3 {
-                    if self.life[i] > 0 && self.cell[down] == 0 && self.life[up] == 0
-                        && self.cell[i-1] != 3 && self.cell[i+1] != 3 && self.cell[up] != 3 {
-                        self.swap(i,down);
-                        continue;
-                    }
-                    // Drinking water lets a seed branch out and grow above the waterline.
-                    for j in [i-1,i+1,down,up] {
-                        if j >= N || self.cell[j] != 2 || s.random() >= 0.1 { continue; }
-                        self.cell[j] = 0;
-                        if self.life[i] < 90 { self.life[i] += 8; }
-                        let u = if s.random() < 0.55 { up } else { a-W };
-                        if u > W && u < N && u%W > 0 && u%W < W-1 && matches!(self.cell[u],0|2) {
-                            self.cell[u] = 3;
-                            self.life[u] = self.life[i]-2;
-                            self.shade[u] = (s.random()*34.0) as u8;
-                        }
-                    }
-                    if self.life[i] > 2 && s.random() < 0.02 {
-                        let u = if s.random() < 0.5 { up } else { a-W };
-                        if u > W && u < N && u%W > 0 && u%W < W-1 && self.cell[u] == 0 {
-                            self.cell[u] = 3;
-                            self.life[u] = self.life[i]-2;
-                            self.shade[u] = (s.random()*34.0) as u8;
-                            self.life[i] = 1;
-                        }
-                    }
-                } else {
-                    for j in [i-1,i+1,down,up,down+1,down-1] {
-                        if j >= N { continue; }
-                        let kind = self.cell[j];
-                        if kind == 2 {
-                            self.cell[i] = 0;
-                            if s.random() < 0.5 { self.cell[j] = 0; }
-                        } else if (kind == 3 && s.random() < 0.09) || (kind == 6 && s.random() < 0.22) {
-                            self.cell[j] = 4;
-                            self.life[j] = if kind == 6 { 50+(s.random()*40.0) as u8 } else { 30+(s.random()*30.0) as u8 };
-                            self.done[j] = true;
-                        }
-                    }
-                    if self.life[i] < 2 || self.cell[i] != 4 { self.cell[i] = 0; continue; }
-                    self.life[i] -= 1;
-                    let u = if s.random() < 1.0/3.0 { up } else { a-W };
-                    if u < N && self.cell[u] == 0 && s.random() < 0.55 { self.swap(i,u); }
-                }
-            }
-        }
-    }
-
-    fn tone(self, i: usize) -> usize {
-        if i >= N { return 0; }
-        if self.cell[i] == 4 { (self.life[i] as usize/20).min(3) }
-        else { self.shade[i] as usize*4/34 }
+    fn pour(mut self, mut s: Turn, x: f64, y: f64, radius: u8, brush: u8, density: f64) {
+        if brush >= 7 { return; }
+        self.world.pour((x+0.5) as i32, (y+0.5) as i32, radius, MATERIALS[brush as usize], density, || s.random());
     }
 
     fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         let t = s.t%46.0;
         if f.first || (f.demo && t < f.dt) {
-            self.cell.fill(0);
-            self.life.fill(0);
-            self.right = false;
+            self.world.clear();
             self.drawing = false;
             self.taken = false;
             self.spare = 0.0;
@@ -193,18 +83,19 @@ impl Box {
             if !s.down() { self.drawing = false; self.taken = false; }
         }
         self.spare = (self.spare+80.0*f.dt).min(4.0);
-        while self.spare > 1.0 { self.step(mut s); self.spare -= 1.0; }
+        while self.spare > 1.0 { self.world.step(|| s.random()); self.spare -= 1.0; }
         if f.skip { return Ok(()); }
         out.write_str(r#"<g transform="translate(-110 -69)" stroke-width="1.03" shape-rendering="crispEdges">"#)?;
+        let cells = self.world.cells.as_flattened();
         for k in 1..7 {
             for tone in 0..4 {
                 write!(out,r#"<path stroke="{}" d=""#,SHADES[(k-1)%6][tone])?;
                 let mut i = W;
-                while i < N-W {
-                    if self.cell[i] != k as u8 || self.tone(i) != tone { i += 1; continue; }
+                while i < N-W && i < cells.len() {
+                    if cells[i].material != MATERIALS[k] || shade(cells[i]) != tone { i += 1; continue; }
                     let start = i;
                     i += 1;
-                    while i < N-W && self.cell[i] == k as u8 && self.tone(i) == tone { i += 1; }
+                    while i < N-W && i < cells.len() && cells[i].material == MATERIALS[k] && shade(cells[i]) == tone { i += 1; }
                     write!(out,"M{} {}h{}",start%W,start/W,i-start)?;
                 }
                 out.write_str("\"/>")?;

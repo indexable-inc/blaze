@@ -1,0 +1,72 @@
+//! Rank possible actions for a character using the current world state.
+//! The caller supplies the priorities and costs, and owns any reservations.
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// One task in the caller's action table. A nonpositive priority disables it.
+/// Preference belongs to the character, cost is the effort to start the task.
+#[derive(Clone, Copy, Default)]
+type Action(open: bool, priority: f64, preference: f64, cost: f64)
+
+/// Index into the action table and its positive utility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+type Choice(task: usize, score: f64)
+
+/// Staying on the current task earns a bonus instead of paying the start
+/// cost. A slot already held by this character can be kept even when full.
+type Decision(current: Option<usize>, stay: f64, ceiling: f64)
+
+impl Decision {
+    /// Return up to N choices, highest utility first. Equal scores keep
+    /// input order. Ineligible actions and nonfinite scores leave no entry.
+    fn rank<const N: usize>(self, actions: [Action]) -> [Option<Choice>; N] {
+        let mut best: [Option<Choice>; N] = [None; N];
+        for (task, action) in actions.iter().enumerate() {
+            let keep = self.current == Some(task);
+            if (!action.open && !keep) || action.priority <= 0.0 { continue; }
+            let bonus = if keep { self.stay } else { -action.cost };
+            let utility = action.priority + action.preference + bonus;
+            if !utility.is_finite() || utility <= 0.0 || !(self.ceiling > 0.0) { continue; }
+            let score = utility.min(self.ceiling);
+            let mut pending = Some(Choice { task, score });
+            let mut shifting = false;
+            for slot in best.iter_mut() {
+                if !shifting && slot.is_some_and(|prior| prior.score >= score) { continue; }
+                shifting = true;
+                core::mem::swap(mut *slot, mut pending);
+                if pending.is_none() { break; }
+            }
+        }
+        best
+    }
+}
+
+#[test]
+fn full_stations_only_accept_the_current_worker() {
+    let closed = Action(open: false, priority: 0.8, preference: 0.0, cost: 0.4);
+    let open = Action(open: true, priority: 0.9, preference: 0.1, cost: 0.2);
+    let jobs = [closed, open, closed];
+    let first = Decision(current: None, stay: 0.2, ceiling: 1.0).rank::<2>(jobs);
+    assert_eq!(first, [Some(Choice(task: 1, score: 0.8)), None]);
+    let next = Decision(current: Some(2), stay: 0.2, ceiling: 0.95).rank::<2>(jobs);
+    assert_eq!(next, [Some(Choice(task: 2, score: 0.95)), first[0]]);
+}
+
+#[test]
+fn a_better_offer_keeps_earlier_ties_in_order() {
+    let mut jobs = [Action(open: true, priority: 1.0, preference: 0.0, cost: 0.0); 4];
+    jobs[3].priority = 2.0;
+    let agent = Decision(current: None, stay: 0.0, ceiling: 3.0);
+    let best = agent.rank::<3>(jobs);
+    assert_eq!(best.map(|choice| choice.map(|c| c.task)), [Some(3), Some(0), Some(1)]);
+}
+
+#[test]
+fn no_profitable_action() {
+    let mut jobs = [Action(open: true, priority: 0.0, preference: 1.0, cost: 0.0); 3];
+    jobs[1].priority = 1.0;
+    jobs[1].cost = 2.0;
+    jobs[2].priority = f64::NAN;
+    let best = Decision(current: Some(0), stay: 1.0, ceiling: 1.0).rank::<2>(jobs);
+    assert_eq!(best, [None, None]);
+}

@@ -19,7 +19,7 @@ type State(
     keys_time: f64, press: [f64; 24], glow: [f64; 24],
     rows: bool, columns_time: f64, scan: f64, rest: f64, words: [[f64; 3]; 168],
     scene: scene::Scene,
-    live: balls::Live, replay: u32,
+    live: balls::Live, replay: u32, recording: balls::Recording,
 )
 
 fn new() -> State {
@@ -29,7 +29,7 @@ fn new() -> State {
         keys_time: -1.0, press: [0.0; 24], glow: [0.0; 24],
         rows: false, columns_time: -1.0, scan: -8.0, rest: 0.0, words: [[0.0; 3]; 168],
         scene: scene::new(),
-        live: balls::start(), replay: 320,
+        live: balls::start(), replay: 320, recording: balls::record(),
     )
 }
 
@@ -89,7 +89,7 @@ fn draw(out: &mut impl core::fmt::Write, s: &mut State, id: u32, t: f64) -> core
         32 => blocks::proof(mut *out, mut *s, t),
         33 => blocks::crew(mut *out, mut *s, t),
         34 => balls::live(mut *out, mut s.live, t),
-        35 => balls::replay(mut *out, s.replay),
+        35 => balls::seek(mut *out, s.recording, s.replay),
         850..=855 => light::shader(mut *out, id),
         856 => scene::mesh(mut *out),
         _ => Err(core::fmt::Error),
