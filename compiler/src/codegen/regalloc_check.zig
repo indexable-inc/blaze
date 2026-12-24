@@ -639,7 +639,7 @@ pub fn For(comptime Isa: type) type {
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
                     for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                    if (!c.own_consts and c.own != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
+                    if (!c.own_consts and c.own != c.consts.items[cell.val] and c.farOffset() != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
                 },
                 .addr => blk: {
@@ -650,6 +650,13 @@ pub fn For(comptime Isa: type) type {
             };
             c.seen |= deps;
             return deps;
+        }
+
+        /// The offset of an access where no instruction has the bits for it, so it is in a register.
+        fn farOffset(c: *const Self) ?u64 {
+            const op = c.ops[c.first];
+            const offset = if (op.isLoad()) c.rhs[c.first] else if (op.isStore()) c.aux[c.first] else return null;
+            return if (offset >> 24 != 0) offset else null;
         }
 
         /// SSE2 widens with a zero vector and counts bits with broadcast masks.
@@ -1500,6 +1507,15 @@ pub fn For(comptime Isa: type) type {
             switch (op) {
                 .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
                 .thread_addr => {
+                    // What the call loses may be saved first.
+                    const list = c.in.patches.thread_addr;
+                    const k = c.used[std.meta.fieldIndex(Patches, "thread_addr").?];
+                    while (k < list.len and c.pos < @min(until, list[k].pos)) {
+                        const s = try c.next();
+                        if (s.kind != .store) return c.fail(.unsupported, NONE, NONE, .junk);
+                        try c.step(s);
+                        c.pos = s.next;
+                    }
                     c.clobber(c.in.abi.thread);
                     try c.patched("thread_addr", c.lhs[first]);
                 },
