@@ -690,6 +690,34 @@ fn scroll_up_keeps_pending_wrap() {
 }
 
 #[test]
+fn shifting_lines_breaks_wraps_and_moves_wide_glyphs_intact() {
+    check_shift(3);
+    check_shift(6);
+}
+
+fn check_shift(page_rows: usize) {
+    let mut opts = crate::test_support::opts(5, 6);
+    opts.page_rows = page_rows;
+    let mut t = crate::terminal::Terminal::new_in(opts, crate::test_support::heap()).unwrap();
+    t.feed("abcd中".as_bytes());
+    assert_eq!(wide_at(&t, 4, 0), Wide::SpacerHead);
+    t.feed(b"\x1b[H\x1b[2L");
+    assert_eq!(wide_at(&t, 4, 2), Wide::Narrow);
+    assert_eq!(wide_at(&t, 0, 3), Wide::Wide);
+    assert_eq!(wide_at(&t, 1, 3), Wide::SpacerTail);
+    let s = t.screen();
+    assert!(!s.pages.row(s.r(2)).wrap);
+    assert!(!s.pages.row(s.r(3)).wrap_continuation);
+    t.feed(b"\x1b[2M\x1b[2;1H\x1b[2@");
+    assert_eq!(wide_at(&t, 2, 1), Wide::Wide);
+    assert_eq!(wide_at(&t, 3, 1), Wide::SpacerTail);
+    t.feed(b"\x1b[P");
+    assert_eq!(wide_at(&t, 1, 1), Wide::Wide);
+    assert_eq!(wide_at(&t, 2, 1), Wide::SpacerTail);
+    assert!(t.screen().pages.used_is_true());
+}
+
+#[test]
 fn insert_lines_resets_pending_wrap() {
     // Terminal.zig:7222
     let t = fed(5, 5, b"ABCDE\x1b[L");

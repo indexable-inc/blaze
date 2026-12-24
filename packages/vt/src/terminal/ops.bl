@@ -332,36 +332,15 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
 
     /// IL (2470).
     pub(super) fn insert_lines(&mut self, n: usize) {
-        let region = self.region;
-        let (y, x) = {
-            let s = self.scr();
-            (s.cursor.y, s.cursor.x)
-        };
-        if n == 0 || y < region.top || y > region.bottom || x < region.left || x > region.right {
-            return;
-        }
-        let rem = region.bottom - y + 1;
-        let count = n.min(rem);
-        let base = self.scr().r(y);
-        let mut i = rem;
-        while i > 0 {
-            let cur = base + i - 1;
-            if i > count {
-                self.shift_row(cur, cur - count);
-            } else {
-                self.blank_shifted_row(cur);
-            }
-            i -= 1;
-        }
-        let s = self.scr();
-        s.shift_pins(base, base + rem - 1, region.left, region.right, count, true);
-        s.cursor.x = region.left;
-        s.cursor.y = y;
-        s.cursor.pending_wrap = false;
+        self.shift_lines(n, true);
     }
 
     /// DL (2677).
     pub(super) fn delete_lines(&mut self, n: usize) {
+        self.shift_lines(n, false);
+    }
+
+    fn shift_lines(&mut self, n: usize, down: bool) {
         let region = self.region;
         let (y, x) = {
             let s = self.scr();
@@ -373,16 +352,23 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         let rem = region.bottom - y + 1;
         let count = n.min(rem);
         let base = self.scr().r(y);
-        for i in 0..rem {
-            let cur = base + i;
-            if i < rem - count {
-                self.shift_row(cur, cur + count);
-            } else {
-                self.blank_shifted_row(cur);
+        let moved = rem - count;
+        let whole = region.left == 0 && region.right + 1 == self.cols;
+        if !whole || !self.scr().pages.shift_lines(base, rem, count, down) {
+            for i in 0..moved {
+                if down {
+                    let dst = base + rem - 1 - i;
+                    self.shift_row(dst, dst - count);
+                } else {
+                    self.shift_row(base + i, base + i + count);
+                }
             }
         }
+        for i in 0..count {
+            self.blank_shifted_row(if down { base + count - 1 - i } else { base + moved + i });
+        }
         let s = self.scr();
-        s.shift_pins(base, base + rem - 1, region.left, region.right, count, false);
+        s.shift_pins(base, base + rem - 1, region.left, region.right, count, down);
         s.cursor.x = region.left;
         s.cursor.y = y;
         s.cursor.pending_wrap = false;
@@ -414,14 +400,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             if s.pages.cell(r, end).wide() == Wide::Wide {
                 s.clear_cells(r, end, end + 2);
             }
-            let mut i = end + 1;
-            while i > x {
-                i -= 1;
-                let a = s.pages.cell(r, i);
-                let b = s.pages.cell(r, i + count);
-                s.pages.set_cell(r, i, b);
-                s.pages.set_cell(r, i + count, a);
-            }
+            s.pages.shift_cells(r, x..x + rem, count, true);
         }
         s.clear_cells(r, x, x + count);
         s.mark_cursor_dirty();
@@ -442,12 +421,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         s.split_cell_boundary(region.right + 1);
         let r = s.cursor_r();
         let scroll = rem - count;
-        for i in x..x + scroll {
-            let a = s.pages.cell(r, i);
-            let b = s.pages.cell(r, i + count);
-            s.pages.set_cell(r, i, b);
-            s.pages.set_cell(r, i + count, a);
-        }
+        s.pages.shift_cells(r, x..x + rem, count, false);
         s.clear_cells(r, x + scroll, x + rem);
         s.cursor_reset_wrap();
         s.mark_cursor_dirty();

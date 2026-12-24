@@ -333,10 +333,26 @@ fn c1_string_introducers_separate_apc_payloads() {
 
 #[test]
 fn default_decoder_accepts_the_first_multibyte_scalar() {
-    use crate::utf8::{Decoder, Step};
+    use crate::utf8::Decoder;
     let mut decoder = Decoder::default();
-    assert_eq!(decoder.next(0xc2), Step::More);
-    assert_eq!(decoder.next(0x80), Step::Char('\u{80}'));
+    assert_eq!(decoder.next(&[0xc2]), None);
+    let (c, rest) = decoder.next(&[0x80, 0x1b]).unwrap();
+    assert_eq!(c, '\u{80}');
+    assert_eq!(rest, &[0x1b]);
+}
+
+#[test]
+fn utf8_scalar_limits_preserve_maximal_subparts_across_feeds() {
+    let bytes = b"\xc2\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf\xed\xa0\x80\xf4\x90\x80\x80\xef\xbfX";
+    let expected = prints("\u{80}\u{7ff}\u{800}\u{d7ff}\u{10000}\u{10ffff}��������X");
+    for at in 0..=bytes.len() {
+        let mut p = Parser::new();
+        let mut r = Rec::default();
+        p.feed(&bytes[..at], &mut r);
+        p.feed(&bytes[at..], &mut r);
+        assert_eq!(r.evs, expected, "split at {at}");
+        assert!(p.at_rest());
+    }
 }
 
 #[test]
