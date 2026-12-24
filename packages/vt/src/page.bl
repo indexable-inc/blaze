@@ -106,6 +106,16 @@ fn page_count(rows: usize, page_rows: usize) -> usize {
     rows / page_rows + usize::from(rows % page_rows != 0)
 }
 
+/// Move without copying a style or a link. Swap in the same order as across
+/// page boundaries, so the displaced entries are released in the same order.
+fn shift<T>(slots: &mut [T], count: usize, forward: bool) {
+    let moved = slots.len().saturating_sub(count);
+    for i in 0..moved {
+        let at = if forward { moved - 1 - i } else { i };
+        slots.swap(at, at + count);
+    }
+}
+
 /// Terminal widths fit in a u16. Wider standalone pages use MAX for an unknown end.
 fn columns(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
@@ -686,6 +696,41 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
                 row.dirty = true;
             }
         }
+    }
+
+    /// Shift within one row. The caller splits glyphs at the margins first
+    /// and clears the displaced cells afterwards, releasing their references.
+    pub(crate) fn shift_cells(&mut self, r: usize, range: Range<usize>, count: usize, right: bool) {
+        let (row, cells) = self.parts_mut(r);
+        let used = row.written(cells.len());
+        if range.start >= used { return; }
+        let end = range.end;
+        let Some(slots) = cells.get_mut(range) else { return };
+        shift(slots, count, right);
+        // Even a left shift can move a displaced reference to the far end.
+        row.used = row.used.max(columns(end));
+    }
+
+    /// Whole rows within a page move as a slice of headers. No wide glyph
+    /// can straddle either margin, but a wrapped glyph may leave a spacer.
+    pub(crate) fn shift_lines(&mut self, base: usize, len: usize, count: usize, down: bool) -> bool {
+        if len > self.total.saturating_sub(base) || len == 0 { return false; }
+        let (p, start) = self.locate(base);
+        let Some(page) = self.pages.get_mut(p) else { return false };
+        let Some(rows) = page.rows.get_mut(start..start + len) else { return false };
+        for row in rows.iter_mut() {
+            if row.written(self.cols) == self.cols {
+                let last = row.cells as usize + self.cols - 1;
+                if let Some(end) = page.cells.get_mut(last) && end.wide() == Wide::SpacerHead {
+                    end.set_wide(Wide::Narrow);
+                }
+            }
+            row.wrap = false;
+            row.wrap_continuation = false;
+            row.dirty = true;
+        }
+        shift(rows, count, down);
+        true
     }
 
     /// Swaps rows `a` and `b`, header (flags) and cells.
