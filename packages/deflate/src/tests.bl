@@ -1056,6 +1056,11 @@ fn vector_helpers_bound_extreme_arguments() {
     }
     assert_eq!(adler_run(u32::MAX, u32::MAX, &[1; 33]), (32, 527));
     assert_eq!(adler_run_scalar(u32::MAX, u32::MAX, &[1; 33]), (32, 527));
+    // The longest run of the largest byte fills each lane as far as it goes.
+    for start in [(1, 0), (65_520, 65_520), (u32::MAX, u32::MAX)] {
+        let run = [255; 5552];
+        assert_eq!(adler_run(start.0, start.1, &run), adler_run_scalar(start.0, start.1, &run));
+    }
 }
 
 #[test]

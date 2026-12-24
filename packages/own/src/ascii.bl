@@ -1,0 +1,156 @@
+//! [`Ascii`]: digits and other ASCII written into the caller's buffer, read as a `str` with no
+//! check of the bytes.
+//!
+//! The invariant: every byte of `bytes[..len]` is below 0x80. It holds whatever a writer is
+//! given: [`Ascii::byte`] refuses any other byte, [`Ascii::digits`] makes its bytes itself and
+//! [`Ascii::lanes`] clears bit 7 of each. ASCII is UTF-8, so a package that writes digits needs
+//! neither `unsafe` nor a second look at them.
+
+use core::simd::Simd;
+
+use crate::blaze_int::Cast;
+
+/// ASCII from the start of a buffer.
+pub struct Ascii<'b> {
+    bytes: &'b mut [u8],
+    len: usize,
+}
+
+impl<'b> Ascii<'b> {
+    /// No text yet. What `bytes` held is never read.
+    #[inline]
+    #[must_use]
+    pub const fn new(bytes: &'b mut [u8]) -> Ascii<'b> {
+        Ascii { bytes, len: 0 }
+    }
+
+    /// `byte` after the last. The check of a literal is gone when the call is inlined.
+    ///
+    /// # Panics
+    ///
+    /// When `byte` is not ASCII or the buffer is full: a fault of the writer that sized it.
+    #[inline]
+    pub fn byte(&mut self, byte: u8) {
+        assert!(byte.is_ascii(), "blaze_own::Ascii: {byte:#04x} is not ASCII");
+        self.bytes[self.len] = byte;
+        self.len += 1;
+    }
+
+    /// The last `places` decimal digits of `n` after the last, with leading zeros.
+    ///
+    /// # Panics
+    ///
+    /// When fewer than `places` bytes are free: a fault of the writer that sized the buffer.
+    #[inline]
+    pub fn digits(&mut self, mut n: u64, places: usize) {
+        let end = self.len + places;
+        for place in self.bytes[self.len..end].iter_mut().rev() {
+            let [units, ..] = (n % 10).to_le_bytes();
+            *place = b'0' + units;
+            n /= 10;
+        }
+        self.len = end;
+    }
+
+    /// `n` in decimal after the last, as `Display` writes it.
+    ///
+    /// # Panics
+    ///
+    /// As [`Ascii::digits`]. Twenty bytes hold any `n`.
+    #[inline]
+    pub fn decimal(&mut self, n: u64) {
+        self.digits(n, n.checked_ilog10().map_or(1, |power| Cast::<u32, usize>::widen(power) + 1));
+    }
+
+    /// The low seven bits of each of `lanes` after the last, with no branch on their values: for
+    /// digits made by arithmetic. A test build panics if that changed a lane.
+    ///
+    /// # Panics
+    ///
+    /// When fewer than `N` bytes are free: a fault of the writer that sized the buffer.
+    #[inline]
+    pub fn lanes<const N: usize>(&mut self, lanes: Simd<u8, N>) {
+        let ascii = lanes & Simd::splat(0x7f);
+        debug_assert!(ascii == lanes, "blaze_own::Ascii: {lanes:02x?} is not ASCII");
+        let end = self.len + N;
+        ascii.copy_to_slice(&mut self.bytes[self.len..end]);
+        self.len = end;
+    }
+
+    /// The text, for as long as the buffer was lent.
+    #[inline]
+    #[must_use]
+    pub fn finish(self) -> &'b str {
+        let Ascii { bytes, len } = self;
+        let text: &'b [u8] = &bytes[..len];
+        // SAFETY: `byte`, `digits` and `lanes` are the only writers of `bytes[..len]` and store only bytes
+        // below 0x80 (the module's invariant). They have the buffer to themselves until now.
+        unsafe { core::str::from_utf8_unchecked(text) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::fmt::Write as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    fn panics(run: impl FnOnce()) -> bool {
+        catch_unwind(AssertUnwindSafe(run)).is_err()
+    }
+
+    /// Every number of up to three digits, and the first and the last of each longer length.
+    #[test]
+    fn numbers_are_what_display_writes() {
+        let powers = (3..20).map(|power| 10u64.pow(power));
+        for n in (0..1_000).chain(powers.flat_map(|power| [power - 1, power])).chain([u64::MAX]) {
+            let mut want = crate::FixedString::<32>::new();
+            write!(want, "{n}").unwrap();
+            let mut buffer = [0xff; 20];
+            let mut text = Ascii::new(&mut buffer);
+            text.decimal(n);
+            assert_eq!(text.finish(), want.as_str());
+
+            write!(want, "{:03}", n % 1_000).unwrap();
+            let mut buffer = [0xff; 23];
+            let mut text = Ascii::new(&mut buffer);
+            text.decimal(n);
+            text.digits(n, 3);
+            assert_eq!(text.finish(), want.as_str());
+        }
+    }
+
+    #[test]
+    fn what_it_stores_is_ascii_for_every_byte() {
+        for byte in 0..=u8::MAX {
+            let mut buffer = [0xff; 4];
+            let kept = !panics(|| {
+                let mut text = Ascii::new(&mut buffer);
+                text.byte(byte);
+                assert_eq!(text.finish().as_bytes(), [byte]);
+            });
+            assert_eq!(kept, byte < 0x80, "{byte:#04x}");
+            assert_eq!(buffer[1..], [0xff; 3]);
+
+            let mut buffer = [0xff; 4];
+            let kept = !panics(|| {
+                let mut text = Ascii::new(&mut buffer);
+                text.byte(b'-');
+                text.lanes(Simd::from_array([b'0', byte]));
+                assert_eq!(text.finish().as_bytes(), [b'-', b'0', byte]);
+            });
+            assert_eq!(kept, byte < 0x80, "{byte:#04x}");
+            // Without the check of a test build the lane would hold this.
+            assert!((byte & 0x7f).is_ascii());
+        }
+    }
+
+    #[test]
+    fn a_full_buffer_refuses_and_an_empty_one_is_no_text() {
+        assert_eq!(Ascii::new(&mut []).finish(), "");
+        assert!(panics(|| Ascii::new(&mut []).byte(b'a')));
+        assert!(panics(|| Ascii::new(&mut [0; 3]).lanes(Simd::from_array(*b"abcd"))));
+        assert!(panics(|| Ascii::new(&mut [0; 3]).digits(7, 4)));
+    }
+}

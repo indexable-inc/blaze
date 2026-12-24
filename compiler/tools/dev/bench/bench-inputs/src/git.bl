@@ -1,0 +1,26 @@
+//! A `.git/index` of version 2: 300,000 files in directories of 25, as after a checkout.
+fn make(scale: u64) -> Vec<u8> {
+    let count = if scale == 0 { 1 } else { scale * 300_000 };
+    let mut rng = rng::SplitMix64::new(15);
+    let mut out = b"DIRC".to_vec();
+    for word in [2, count as u32] { out.extend(word.to_be_bytes()); }
+    for at in 0..count {
+        let (package, module) = (at / 1_250, at / 25 % 50);
+        let kind = match rng.below(5) { 0 => "bl", 1 => "zig", 2 => "md", 3 => "json", _ => "toml" };
+        let path = format!("packages/part-{package:05}/src/module_{module:02}/file_{:02}_{:x}.{kind}", at % 25, rng.below(1 << 24));
+        let changed = 1_760_000_000 + rng.below(1 << 22) as u32;
+        let mode = if rng.below(50) == 0 { 0o100755 } else { 0o100644 };
+        let start = out.len();
+        let words = [changed, rng.below(1_000_000_000) as u32, changed, rng.below(1_000_000_000) as u32, 16_777_234, at as u32, mode, 501, 20, rng.below(1 << 16) as u32];
+        for word in words { out.extend(word.to_be_bytes()); }
+        for _ in 0..5 { out.extend((rng.next_u64() as u32).to_be_bytes()); }
+        out.extend((path.len() as u16).to_be_bytes());
+        out.extend(path.as_bytes());
+        // One to eight zeros, so that every entry is a multiple of 8 bytes long.
+        let length = out.len() - start;
+        out.resize(start + (length + 8) / 8 * 8, 0);
+    }
+    let sum = sha1::digest(&out);
+    out.extend(sum);
+    out
+}

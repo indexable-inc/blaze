@@ -15,6 +15,7 @@ comptime {
     _ = @import("ir/opt/halves.zig");
     _ = @import("ir/opt/honest.zig");
     _ = @import("ir/opt/inliner.zig");
+    _ = @import("ir/opt/landing.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loads.zig");
     _ = @import("ir/opt/loops.zig");

@@ -45,7 +45,7 @@ use core::{
     marker::PhantomData,
     mem::{self, DropGuard, ManuallyDrop, MaybeUninit},
     ops::{Bound, Index, RangeBounds},
-    ptr::NonNull,
+    ptr::{self, NonNull},
     slice,
 };
 
@@ -331,11 +331,11 @@ impl<K, V> Leaf<K, V> {
         let count = n - from;
         let dst_n = dst.len();
         debug_assert!(dst_n + count <= CAPACITY);
-        if let (Some(sk), Some(dk)) = (self.keys.get_mut(from..n), dst.keys.get_mut(dst_n..dst_n + count)) {
-            sk.swap_with_slice(dk);
+        if let (Some(sk), Some(dk)) = (self.keys.get(from..n), dst.keys.get_mut(dst_n..dst_n + count)) {
+            copy_slots(sk, dk);
         }
-        if let (Some(sv), Some(dv)) = (self.vals.get_mut(from..n), dst.vals.get_mut(dst_n..dst_n + count)) {
-            sv.swap_with_slice(dv);
+        if let (Some(sv), Some(dv)) = (self.vals.get(from..n), dst.vals.get_mut(dst_n..dst_n + count)) {
+            copy_slots(sv, dv);
         }
         self.set_len(from);
         dst.set_len(dst_n + count);
@@ -348,11 +348,11 @@ impl<K, V> Leaf<K, V> {
         debug_assert!(count <= n);
         let dst_n = dst.len();
         debug_assert!(dst_n + count <= CAPACITY);
-        if let (Some(sk), Some(dk)) = (self.keys.get_mut(..count), dst.keys.get_mut(dst_n..dst_n + count)) {
-            sk.swap_with_slice(dk);
+        if let (Some(sk), Some(dk)) = (self.keys.get(..count), dst.keys.get_mut(dst_n..dst_n + count)) {
+            copy_slots(sk, dk);
         }
-        if let (Some(sv), Some(dv)) = (self.vals.get_mut(..count), dst.vals.get_mut(dst_n..dst_n + count)) {
-            sv.swap_with_slice(dv);
+        if let (Some(sv), Some(dv)) = (self.vals.get(..count), dst.vals.get_mut(dst_n..dst_n + count)) {
+            copy_slots(sv, dv);
         }
         self.set_len(0);
         dst.set_len(dst_n + count);
@@ -371,20 +371,38 @@ impl<K, V> Leaf<K, V> {
 /// held is forgotten: it is the free one.
 #[inline]
 fn push_front<T>(slots: &mut [MaybeUninit<T>], value: T) {
-    let mut carried = MaybeUninit::new(value);
-    for slot in slots {
-        carried = mem::replace(slot, carried);
-    }
+    assert!(!slots.is_empty());
+    let count = slots.len() - 1;
+    shift(slots, 0, 1, count);
+    OutRef::from_uninit(&mut slots[0]).write(value);
 }
 
 /// Takes the first of `slots` and moves each of the others one slot back. The last is free after it.
 #[inline]
 fn pop_front<T>(slots: &mut [MaybeUninit<T>]) -> MaybeUninit<T> {
-    let mut carried = MaybeUninit::uninit();
-    for slot in slots.iter_mut().rev() {
-        carried = mem::replace(slot, carried);
-    }
-    carried
+    let Some((first, others)) = slots.split_first_mut() else { return MaybeUninit::uninit() };
+    let value = mem::replace(first, MaybeUninit::uninit());
+    let count = others.len();
+    shift(slots, 1, 0, count);
+    value
+}
+
+/// Copies `count` slots, those at `from` and after it, to `to` and after it. The two runs may share slots.
+#[inline]
+fn shift<T>(slots: &mut [MaybeUninit<T>], from: usize, to: usize, count: usize) {
+    assert!(count <= slots.len() && from <= slots.len() - count && to <= slots.len() - count);
+    let base = slots.as_mut_ptr();
+    // SAFETY: both runs are in `slots`. A slot says nothing about what is in it, so a second copy of one is a
+    // slot like any other: who takes a value out promises that it is there, and once.
+    unsafe { ptr::copy(base.add(from), base.add(to), count) };
+}
+
+/// Copies the slots `from` to `to`, which has as many.
+#[inline]
+fn copy_slots<T>(from: &[MaybeUninit<T>], to: &mut [MaybeUninit<T>]) {
+    assert!(from.len() == to.len());
+    // SAFETY: as many slots at both ends, and `to` is borrowed alone, so they lie apart. For the copies, see `shift`.
+    unsafe { ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr(), from.len()) };
 }
 
 impl<K, V> Internal<K, V> {

@@ -19,13 +19,11 @@ pub const Refusal = enum {
     size,
     /// It calls too many different functions.
     calls,
-    /// It calls what only the running program knows.
-    indirect,
     /// It gives out the address of a local that would live on in the caller.
     stack,
     /// It does not come back.
     diverges,
-    /// Its own calls would need the landing pad of this one, or it has landing pads.
+    /// It cannot panic, so the landing pad of this call goes first.
     unwinds,
     /// It asks the kernel, or reads its arguments by address.
     system,

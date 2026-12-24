@@ -12,6 +12,8 @@
 use core::fmt;
 use core::time::Duration;
 
+use blaze_own::Ascii;
+
 pub mod req;
 
 const SECS_PER_MINUTE: i64 = 60;
@@ -366,9 +368,10 @@ impl Date {
 
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut text = Text::new();
+        let mut buffer = [0; TEXT_BYTES];
+        let mut text = Text(Ascii::new(&mut buffer));
         text.date(self);
-        text.write(f)
+        f.write_str(text.0.finish())
     }
 }
 
@@ -445,9 +448,10 @@ impl Time {
 
 impl fmt::Display for Time {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut text = Text::new();
+        let mut buffer = [0; TEXT_BYTES];
+        let mut text = Text(Ascii::new(&mut buffer));
         text.time(self);
-        text.write(f)
+        f.write_str(text.0.finish())
     }
 }
 
@@ -501,9 +505,10 @@ impl UtcOffset {
 
 impl fmt::Display for UtcOffset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut text = Text::new();
+        let mut buffer = [0; TEXT_BYTES];
+        let mut text = Text(Ascii::new(&mut buffer));
         text.offset(*self);
-        text.write(f)
+        f.write_str(text.0.finish())
     }
 }
 
@@ -675,12 +680,13 @@ impl DateTime {
 
 impl fmt::Display for DateTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut text = Text::new();
+        let mut buffer = [0; TEXT_BYTES];
+        let mut text = Text(Ascii::new(&mut buffer));
         text.date(&self.date);
-        text.push(b'T');
+        text.0.byte(b'T');
         text.time(&self.time);
         text.offset(self.offset);
-        text.write(f)
+        f.write_str(text.0.finish())
     }
 }
 
@@ -728,99 +734,59 @@ fn two_digits(bytes: &[u8], offset: usize, tens: u8, ones: u8) -> Result<u8, Tim
 
 /// The text of a time, put together before it is written: one write is cheaper than twelve.
 /// The longest is `+2147483647-12-31T23:59:59.999999999+23:59:59`.
-struct Text {
-    bytes: [u8; 48],
-    len: usize,
-}
+struct Text<'b>(Ascii<'b>);
 
-impl Text {
-    const fn new() -> Self {
-        Self { bytes: [0; 48], len: 0 }
-    }
+const TEXT_BYTES: usize = 48;
 
-    #[inline]
-    fn push(&mut self, byte: u8) {
-        if let Some(place) = self.bytes.get_mut(self.len) {
-            *place = byte;
-            self.len += 1;
-        }
-    }
-
-    /// The last `places` decimal digits of `n`.
-    #[inline]
-    fn digits(&mut self, n: u32, places: usize) {
-        let mut rest = n;
-        let end = self.len + places;
-        if let Some(place) = self.bytes.get_mut(self.len..end) {
-            for slot in place.iter_mut().rev() {
-                // A remainder of ten fits a byte.
-                *slot = b'0' + (rest % 10).to_le_bytes()[0];
-                rest /= 10;
-            }
-            self.len = end;
-        }
-    }
-
+impl Text<'_> {
     fn date(&mut self, date: &Date) {
         let year = date.year.unsigned_abs();
         if date.year < 0 {
-            self.push(b'-');
+            self.0.byte(b'-');
         } else if year > 9_999 {
-            self.push(b'+');
+            self.0.byte(b'+');
         }
-        self.digits(year, if year > 9_999 { places(year) } else { 4 });
-        self.push(b'-');
-        self.digits(u32::from(date.month), 2);
-        self.push(b'-');
-        self.digits(u32::from(date.day), 2);
+        match u64::from(year) {
+            year @ ..=9_999 => self.0.digits(year, 4),
+            year => self.0.decimal(year),
+        }
+        self.0.byte(b'-');
+        self.0.digits(u64::from(date.month), 2);
+        self.0.byte(b'-');
+        self.0.digits(u64::from(date.day), 2);
     }
 
     fn time(&mut self, time: &Time) {
-        self.digits(u32::from(time.hour), 2);
-        self.push(b':');
-        self.digits(u32::from(time.minute), 2);
-        self.push(b':');
-        self.digits(u32::from(time.second), 2);
+        self.0.digits(u64::from(time.hour), 2);
+        self.0.byte(b':');
+        self.0.digits(u64::from(time.minute), 2);
+        self.0.byte(b':');
+        self.0.digits(u64::from(time.second), 2);
         if time.nanosecond != 0 {
             let (mut part, mut wide) = (time.nanosecond, 9);
             while part % 10 == 0 {
                 part /= 10;
                 wide -= 1;
             }
-            self.push(b'.');
-            self.digits(part, wide);
+            self.0.byte(b'.');
+            self.0.digits(u64::from(part), wide);
         }
     }
 
     fn offset(&mut self, offset: UtcOffset) {
         let abs = offset.seconds.unsigned_abs();
         if abs == 0 {
-            return self.push(b'Z');
+            return self.0.byte(b'Z');
         }
-        self.push(if offset.seconds < 0 { b'-' } else { b'+' });
-        self.digits(abs / 3_600, 2);
-        self.push(b':');
-        self.digits(abs % 3_600 / 60, 2);
+        self.0.byte(if offset.seconds < 0 { b'-' } else { b'+' });
+        self.0.digits(u64::from(abs / 3_600), 2);
+        self.0.byte(b':');
+        self.0.digits(u64::from(abs % 3_600 / 60), 2);
         if abs % 60 != 0 {
-            self.push(b':');
-            self.digits(abs % 60, 2);
+            self.0.byte(b':');
+            self.0.digits(u64::from(abs % 60), 2);
         }
     }
-
-    fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = self.bytes.get(..self.len).and_then(|text| core::str::from_utf8(text).ok());
-        f.write_str(text.ok_or(fmt::Error)?)
-    }
-}
-
-/// How many decimal digits `n` has.
-fn places(n: u32) -> usize {
-    let (mut rest, mut count) = (n / 10, 1);
-    while rest != 0 {
-        rest /= 10;
-        count += 1;
-    }
-    count
 }
 
 /// Parse a human-readable compound duration string into [`core::time::Duration`].
