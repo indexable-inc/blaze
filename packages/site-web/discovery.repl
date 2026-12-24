@@ -1,0 +1,24 @@
+{
+    use own::LinearGuard;
+    let alloc = own::testing::heap().alloc();
+    let files = site_gen::generate_site(&site_gen::BuildInputs::default(), alloc).unwrap();
+    let generated = LinearGuard::new(move files, move |files| files.drop_with_alloc_elems(alloc));
+    let page = |name: &str| {
+        let mut matches = generated.iter().filter(|file| !file.is_gen_meta && file.rel_path == name);
+        let file = matches.next().unwrap_or_else(|| panic!("missing {name}"));
+        assert!(matches.next().is_none(), "duplicate {name}");
+        std::str::from_utf8(file.bytes.as_slice()).unwrap()
+    };
+    let search = page("search.json");
+    let sitemap = page("sitemap.xml");
+    for &(_, route, name, _) in site_web::GUIDES {
+        assert!(page(name).contains("<h1"), "no heading in {name}");
+        let entry = format!("\"u\":\"/blaze{route}\"");
+        let loc = format!("<loc>https://ix.dev/blaze{route}</loc>");
+        assert_eq!(search.matches(entry.as_str()).count(), 1, "search entry for {route}");
+        assert_eq!(sitemap.matches(loc.as_str()).count(), 1, "sitemap entry for {route}");
+    }
+    assert!(page("install.html").contains("blaze-releases.ix.dev/install.sh"));
+    assert!(page("benchmarks.html").contains("One edit"));
+    println!("{} guides rendered, indexed and listed once", site_web::GUIDES.len());
+}

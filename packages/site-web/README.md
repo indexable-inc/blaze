@@ -27,11 +27,20 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
 
 ## Build
 
-Run from the repository root. Check the guide registry first. That test checks for duplicate
-routes and missing guide links even when the full generator cannot build.
+Run from the repository root. Check the guide registry first, then render the
+site in memory with the [discovery check](/packages/site-web/discovery.repl).
+It runs the production generator with empty optional assets and checks every
+registered guide against its HTML file, the search index and the sitemap.
+It needs neither a browser module nor a writable output directory.
 
 ```sh
 blaze test packages/site-web
+blaze eval - < packages/site-web/discovery.repl
+```
+
+To include the browser module and publish files to the local output directory, run
+
+```sh
 blaze build packages/site-wasm --target wasm32-unknown-unknown -o packages/site-web/static/blaze_site.wasm
 blaze run ./packages/site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
 ```
