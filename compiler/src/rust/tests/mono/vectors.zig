@@ -377,11 +377,11 @@ test "rust.code a square root has the bits of the C library's" {
             \\#[lang="copy"] trait Duplicable {{}} impl Duplicable for {1s} {{}}
             \\trait Float: Duplicable {{ fn other(self)->Self; }} impl Float for {1s} {{ fn other(self)->{1s}{{1.0}} }}
             \\#[rustc_intrinsic] fn sqrt<T:Float>(x:T)->T {{ x.other() }}
-            \\#[unsafe(no_mangle)] pub extern "C" fn main(x:{1s})->{1s}{{ sqrt(x) }}
+            \\#[unsafe(no_mangle)] pub extern "C" fn main(_:i32,x:*mut {1s})->i32{{ unsafe{{*x=sqrt(*x)}} 37 }}
         , .{ mono.fixture_items, @typeName(E) }), null, &product);
         var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
         defer code.deinit();
-        const root = try code.getFn(*const fn (E) callconv(.c) E, 0);
+        const root = try code.getFn(*const fn (i32, *E) callconv(.c) i32, product.entry);
         const sign = @as(Bits, 1) << (@bitSizeOf(E) - 1);
         const inf: Bits = @bitCast(std.math.inf(E));
         const quiet = (inf >> 1) & ~inf;
@@ -396,10 +396,12 @@ test "rust.code a square root has the bits of the C library's" {
     }
 }
 
-fn same(comptime E: type, root: *const fn (E) callconv(.c) E, wanted: *const fn (E) callconv(.c) E, bits: @Int(.unsigned, @bitSizeOf(E))) !void {
+fn same(comptime E: type, root: *const fn (i32, *E) callconv(.c) i32, wanted: *const fn (E) callconv(.c) E, bits: @Int(.unsigned, @bitSizeOf(E))) !void {
     errdefer std.debug.print("root of {s} 0x{x}\n", .{ @typeName(E), bits });
     const Bits = @TypeOf(bits);
-    try std.testing.expectEqual(@as(Bits, @bitCast(wanted(@bitCast(bits)))), @as(Bits, @bitCast(root(@bitCast(bits)))));
+    var got = bits;
+    try std.testing.expectEqual(37, root(0, @ptrCast(&got)));
+    try std.testing.expectEqual(@as(Bits, @bitCast(wanted(@bitCast(bits)))), got);
 }
 
 test "rust.code half vectors round once, as Zig's halves do" {
