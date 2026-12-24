@@ -29,6 +29,9 @@ pub const Wish = struct {
     value: u32,
     other: u32,
     often: u32,
+    /// The blocks in which `value` and `other` are when it is done.
+    at: u32,
+    other_at: u32,
 
     pub const fixed: u32 = 1 << 31;
 
@@ -68,12 +71,12 @@ pub fn build(a: Allocator, f: *const Function, alive: *const Alive, often: []con
         switch (op) {
             .phi => for (f.phiArgsOf(i)) |inc| {
                 if (inc.value == v or inc.value >= ops.len or alone[inc.value] or alive.of(inc.value).len == 0) continue;
-                try moves.append(a, .{ .value = v, .other = inc.value, .often = often[inc.block] });
+                try moves.append(a, .{ .value = v, .other = inc.value, .often = often[inc.block], .at = alive.home[i], .other_at = inc.block });
             },
             .copy => {
                 const from = f.insts.items(.lhs)[i];
                 if (from >= ops.len or alone[from] or alive.of(from).len == 0) continue;
-                try moves.append(a, .{ .value = v, .other = from, .often = often[alive.home[i]] });
+                try moves.append(a, .{ .value = v, .other = from, .often = often[alive.home[i]], .at = alive.home[i], .other_at = alive.home[i] });
             },
             else => {},
         }
@@ -83,7 +86,7 @@ pub fn build(a: Allocator, f: *const Function, alive: *const Alive, often: []con
         const x = webs.find(m.value);
         const y = webs.find(m.other);
         if (x == y) continue;
-        const apart = given.len != 0 and given[m.value].web != given[m.other].web;
+        const apart = given.len != 0 and !std.meta.eql(given[m.value], given[m.other]);
         if (apart or alive_.meet(webs.web[x].spans, webs.web[y].spans)) {
             try wishes.append(a, m);
             continue;

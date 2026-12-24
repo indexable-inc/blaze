@@ -129,10 +129,13 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, allow_high: boo
 
 /// Caller registers and argument registers fit the IPRA low-half mask.
 /// Registers that no value gets, by bit. Tests take some away, so that small programs have too few.
+pub threadlocal var told = false;
+pub threadlocal var tellgiven: []const webs_.Given = &.{};
 pub threadlocal var withheld: u32 = 0;
 
 pub fn For(comptime Config: type) type {
     return struct {
+        pub const MAX_REGS = Config.MAX_REGS;
         const CodegenMode = Config.CodegenMode;
         const CodegenError = Config.CodegenError;
         const arg_regs: []const u5 = Config.ARG_REGS;
@@ -287,6 +290,8 @@ pub fn For(comptime Config: type) type {
                     .saves = &.{},
                 };
                 const order = try self.placing.byWorth(loose);
+                told = false;
+                tellgiven = given;
                 for (order) |w| {
                     if (given.len == 0 or !try self.placing.put(w, given[w].place)) try self.placing.place(w);
                 }
@@ -473,25 +478,26 @@ pub fn For(comptime Config: type) type {
             var wide = false;
             for (func.insts.items(.op), 0..) |op, i| {
                 const v: u32 = @intCast(i);
-                const here = often[alive.home[i]];
+                const home = alive.home[i];
+                const here = often[home];
                 switch (op) {
-                    .thread_addr => try wishes.append(scratch, .{ .value = v, .other = result, .often = here }),
+                    .thread_addr => try wishes.append(scratch, .{ .value = v, .other = result, .often = here, .at = home, .other_at = home }),
                     .ret => {
                         const x = func.insts.items(.lhs)[i];
-                        if (x < tys.len and tys[x].isIntOrPtr()) try wishes.append(scratch, .{ .value = x, .other = result, .often = here });
+                        if (x < tys.len and tys[x].isIntOrPtr()) try wishes.append(scratch, .{ .value = x, .other = result, .often = here, .at = home, .other_at = home });
                     },
                     .call, .call_indirect => {
                         for (func.callArgsOf(i)[@intFromBool(tys[i].isPair())..], 0..) |arg, k| {
                             if (k == arg_regs.len or !tys[arg].isIntOrPtr()) break;
-                            try wishes.append(scratch, .{ .value = arg, .other = result + arg_regs[k], .often = here });
+                            try wishes.append(scratch, .{ .value = arg, .other = result + arg_regs[k], .often = here, .at = home, .other_at = home });
                         }
-                        if (tys[i].isIntOrPtr()) try wishes.append(scratch, .{ .value = v, .other = result, .often = here });
+                        if (tys[i].isIntOrPtr()) try wishes.append(scratch, .{ .value = v, .other = result, .often = here, .at = home, .other_at = home });
                     },
                     .param => {
                         if (wide or func.insts.items(.aux)[i] != next) continue;
                         wide = next == arg_regs.len or !tys[i].isIntOrPtr();
                         if (wide) continue;
-                        try wishes.append(scratch, .{ .value = v, .other = result + arg_regs[next], .often = often[0] });
+                        try wishes.append(scratch, .{ .value = v, .other = result + arg_regs[next], .often = often[0], .at = 0, .other_at = 0 });
                         next += 1;
                     },
                     else => {},
@@ -587,7 +593,7 @@ pub fn For(comptime Config: type) type {
                     first[x + 1] += 1;
                     if (m.other >= webs_.Wish.fixed) continue;
                     const y = self.webs.find(m.other);
-                    wishes[first[y + 1]] = .{ .value = m.other, .other = m.value, .often = m.often };
+                    wishes[first[y + 1]] = .{ .value = m.other, .other = m.value, .often = m.often, .at = m.other_at, .other_at = m.at };
                     first[y + 1] += 1;
                 }
                 self.wishes = wishes;
@@ -644,7 +650,7 @@ pub fn For(comptime Config: type) type {
                 k: usize = 0,
                 call: u32 = 0,
 
-                fn next(self: *Crossed) ?*const Call {
+                pub fn next(self: *Crossed) ?*const Call {
                     while (self.k < self.spans.len) : (self.k += 1) {
                         const s = self.spans[self.k];
                         self.call = @max(self.call, self.p.first_call[s.chunk]);
@@ -664,7 +670,7 @@ pub fn For(comptime Config: type) type {
                 }
             };
 
-            fn crossed(self: *const Placing, web: u32) Crossed {
+            pub fn crossed(self: *const Placing, web: u32) Crossed {
                 return .{ .p = self, .web = web, .spans = self.webs.web[web].spans };
             }
 
@@ -720,11 +726,19 @@ pub fn For(comptime Config: type) type {
                 }
                 const r: u5 = @intCast(wanted);
                 if (!self.free(r, self.webs.web[web].spans)) {
-                    if (std.c.getenv("SPLITS") != null) {
-                        std.debug.print("TAKEN insts {d} web {d} reg {d}:", .{ self.func.insts.len, web, r });
-                        for (self.where, 0..) |l, x| if (self.webs.of[x] == x and l.tag == .reg and l.val == r and alive_.meet(self.webs.web[x].spans, self.webs.web[web].spans)) std.debug.print(" {d}", .{x});
-                        for (self.webs.web[web].spans) |sp| if (self.taken[@as(usize, r) * self.chunks + sp.chunk] & sp.bits != 0) std.debug.print(" at {d}+{x}", .{ sp.chunk * 32, self.taken[@as(usize, r) * self.chunks + sp.chunk] & sp.bits });
-                        std.debug.print("\n", .{});
+                    if (std.c.getenv("SPLITS") != null and !told) {
+                        told = true;
+                        for (self.where, 0..) |l, x| if (self.webs.of[x] == x and l.tag == .reg and l.val == r and alive_.meet(self.webs.web[x].spans, self.webs.web[web].spans)) {
+                            std.debug.print("TAKEN insts {d} web {d} reg {d} by {d}:", .{ self.func.insts.len, web, r, x });
+                            for (self.webs.web[web].spans) |sp| for (self.webs.web[x].spans) |sq| if (sq.chunk == sp.chunk and sq.bits & sp.bits != 0) std.debug.print(" at {d}+{x}", .{ sp.chunk * 32, sq.bits & sp.bits });
+                            std.debug.print("\n", .{});
+                            for ([_]usize{ x, web }) |y| {
+                                std.debug.print("  web {d} given {any}:", .{ y, tellgiven[y] });
+                                for (0..self.func.insts.len) |z| if (self.webs.find(@intCast(z)) == y) std.debug.print(" %{d}={t}@b{d}", .{ z, self.func.insts.items(.op)[z], self.alive.home[z] });
+                                for (self.webs.web[y].spans) |sp| std.debug.print(" {d}+{x}", .{ sp.chunk * 32, sp.bits });
+                                std.debug.print("\n", .{});
+                            }
+                        };
                     }
                     return false;
                 }

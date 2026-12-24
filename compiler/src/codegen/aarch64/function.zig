@@ -692,12 +692,18 @@ pub fn compileFunction(
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
     var given: []const @import("../webs.zig").Given = &.{};
+    var scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     if (mode == .native) if (try regalloc.Splits.run(scratch, scratch, if (lowered) |*f| f else original, mode, callee_clobbers)) |parted| {
         if (lowered) |*f| f.deinit(scratch);
         lowered = parted.func;
         given = parted.given;
+        if (scalars.len != 0) {
+            const moved = try scratch.alloc(emit.Scalar, parted.given.len);
+            @memset(moved, .ordinary);
+            for (scalars, parted.map[0..scalars.len]) |kind, to| moved[to] = kind;
+            scalars = moved;
+        }
     };
-    const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;
     if (trace) |t| if (func != source) try t.lower(func);

@@ -33,6 +33,8 @@ pub const Parted = struct {
     func: Function,
     /// For `Plan.init`.
     given: []const Given,
+    /// Where each instruction of the old function is.
+    map: []const Id,
 };
 
 pub fn For(comptime Ra: type) type {
@@ -367,15 +369,46 @@ pub fn For(comptime Ra: type) type {
                 return limits[0..n];
             }
 
+            /// The register of `v` in block `b`, or NONE.
+            fn registerOf(s: *const Search, v: Id, b: u32) u32 {
+                const web = s.plan.placing.webs.find(v);
+                const cut = s.of[web];
+                if (cut != NONE) {
+                    const side = s.cuts.items[cut].side[b];
+                    return if (side == 0) NONE else s.cuts.items[cut].registers[side - 1];
+                }
+                const loc = s.plan.at(v);
+                return if (loc.tag == .reg) loc.val else NONE;
+            }
+
+            /// For each register, how often `w` is moved to or from another one on side `k` if it is in that one. In memory
+            /// each of these is a load or a store.
+            fn moves(s: *const Search, w: Id, k: u16) [Ra.MAX_REGS]i64 {
+                const p = &s.plan.placing;
+                var saved: [Ra.MAX_REGS]i64 = @splat(0);
+                var all: i64 = 0;
+                for (p.wishes[p.first_wish[w]..p.first_wish[w + 1]]) |x| {
+                    if (s.side[x.at] != k) continue;
+                    const r = if (x.other >= webs_.Wish.fixed) x.other - webs_.Wish.fixed else s.registerOf(x.other, x.other_at);
+                    if (r == NONE) continue;
+                    const often: i64 = @min(s.plan.often[x.at], s.plan.often[x.other_at]);
+                    all += often;
+                    saved[r] += often;
+                }
+                for (&saved) |*x| x.* = all - x.*;
+                return saved;
+            }
+
             const Offer = struct { net: i64, register: u5 };
 
             /// The register that is free for `spans` and costs least.
-            fn offer(s: *const Search, w: Id, spans: []const Span, gain: i64) ?Offer {
+            fn offer(s: *const Search, w: Id, k: u16, spans: []const Span, gain: i64) ?Offer {
                 const p = &s.plan.placing;
                 const costs = p.prices(w, spans);
+                const moved = s.moves(w, k);
                 var best: ?Offer = null;
                 for ([_][]const u5{ p.pool, p.kept }) |pool| for (pool) |r| {
-                    const net = gain - costs[r];
+                    const net = gain - costs[r] - moved[r];
                     if (net <= (if (best) |b| b.net else 0) or !p.free(r, spans)) continue;
                     best = .{ .net = net, .register = r };
                 };
@@ -399,7 +432,7 @@ pub fn For(comptime Ra: type) type {
                     var net: i64 = 0;
                     for (1..count + 1) |k| {
                         if (sums[k] <= 0) continue;
-                        const x = s.offer(w, try s.spansOf(w, life, @intCast(k)), sums[k]) orelse continue;
+                        const x = s.offer(w, @intCast(k), try s.spansOf(w, life, @intCast(k)), sums[k]) orelse continue;
                         registers[k - 1] = x.register;
                         drop[k] = false;
                         net += x.net;
@@ -468,10 +501,11 @@ pub fn For(comptime Ra: type) type {
                 const p = &s.plan.placing;
                 const spans = try s.spansOf(w, life, k);
                 const costs = p.prices(w, spans);
+                const moved = s.moves(w, k);
                 var best: ?Theft = null;
                 for ([_][]const u5{ p.pool, p.kept }) |pool| for (pool) |r| {
                     const bound = if (best) |b| b.net else least;
-                    var x: Theft = .{ .net = gain - costs[r], .register = r, .side = &.{}, .victims = undefined, .count = 0 };
+                    var x: Theft = .{ .net = gain - costs[r] - moved[r], .register = r, .side = &.{}, .victims = undefined, .count = 0 };
                     if (x.net <= bound) continue;
                     const stolen = try s.a.alloc(u64, spans.len);
                     for (spans, stolen) |span, *left| left.* = span.bits & p.taken[@as(usize, r) * p.chunks + span.chunk];
@@ -480,7 +514,7 @@ pub fn For(comptime Ra: type) type {
                         const theirs = p.webs.web[v].spans;
                         if (!alive_.meet(theirs, spans)) continue;
                         if (s.of[v] != NONE or x.count == most_victims or !s.words(@intCast(v))) break;
-                        x.net -= try s.loss(@intCast(v), k);
+                        x.net -= try s.loss(@intCast(v), k, r);
                         if (x.net <= bound) break;
                         x.victims[x.count] = @intCast(v);
                         x.count += 1;
@@ -521,8 +555,8 @@ pub fn For(comptime Ra: type) type {
                 return false;
             }
 
-            /// What it costs `v` to be in memory in the blocks of side `k`.
-            fn loss(s: *Search, v: Id, k: u16) !i64 {
+            /// What it costs `v` to be in memory in the blocks of side `k`, and not in register `r`.
+            fn loss(s: *Search, v: Id, k: u16, r: u5) !i64 {
                 const life = try s.lifeOf(v);
                 var sum: u64 = 0;
                 for (life.blocks, life.inside) |b, cost| {
@@ -533,7 +567,15 @@ pub fn For(comptime Ra: type) type {
                     const to = s.side[e.to] == k;
                     if (to and !from and s.side[e.home] != k or from and !to) sum += e.often;
                 }
-                return @intCast(sum);
+                const p = &s.plan.placing;
+                var saves: i64 = 0;
+                if (std.mem.findScalar(u5, p.pool, r) != null) {
+                    var calls = p.crossed(v);
+                    while (calls.next()) |c| {
+                        if (c.lost >> @intCast(r) & 1 != 0 and s.side[s.plan.alive.home[c.at]] == k) saves += 2 * @as(i64, c.often);
+                    }
+                }
+                return @as(i64, @intCast(sum)) - s.moves(v, k)[r] - saves;
             }
         };
 
@@ -663,7 +705,7 @@ pub fn For(comptime Ra: type) type {
                 std.debug.assert(next == by_block.len and out.insts.len == map.len);
                 e.map = map;
                 ssa.remap.values(&out, map);
-                return .{ .func = out, .given = given };
+                return .{ .func = out, .given = given, .map = map };
             }
 
             fn givenTo(e: *const Edit, v: Id) Given {
