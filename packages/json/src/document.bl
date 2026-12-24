@@ -1,0 +1,92 @@
+//! A DOM which can round-trip numbers outside the range of the machine.
+//! Reuse the ordinary tree for strings, containers, duplicate keys and iteration.
+//! Its integer leaves are private offsets into the validated input.
+
+use core::alloc::Allocator;
+
+use blaze_data::{Int, Order, Sink, Tell, Value, Visit, Walk, pointer};
+use blaze_own::String;
+
+use crate::{Error, Event, Limits, StreamError, Unwritable, What, WriteOptions, Writer};
+
+/// JSON with every number kept exactly as written, including negative zero, exponent
+/// signs and trailing zeros. Whitespace and string escapes are not preserved.
+pub struct Document<'t, A: Allocator> {
+    root: Value<A>,
+    text: &'t str,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Spelling<'t>(&'t str);
+
+impl<'t> Spelling<'t> {
+    pub(crate) fn text(self) -> &'t str { self.0 }
+}
+
+/// The value at a JSON Pointer. Containers give the number of members or elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Node<'t> {
+    Null,
+    Bool(bool),
+    Number(&'t str),
+    Text(&'t str),
+    List(usize),
+    Map(usize),
+}
+
+impl<'t, A: Allocator + Clone> Document<'t, A> {
+    /// Check one entire JSON text under the same limits as [`crate::read_in`].
+    /// Number syntax and length are checked even when no numeric type could hold the value.
+    pub fn read_in(bytes: &'t [u8], limits: Limits, alloc: A) -> Result<Self, Error> {
+        let (root, text) = crate::tree::build(bytes, limits, alloc, |token| {
+            let index = u64::try_from(token.at).map_err(|_| Error { at: token.at, what: What::IntegerOutOfRange })?;
+            Ok(Event::Int(Int::from_u64(index)))
+        })?;
+        Ok(Self { root, text })
+    }
+
+    fn spelling(&self, index: Int) -> Option<Spelling<'t>> {
+        // The reader has already checked the full text. A number ends only at
+        // whitespace, a separator, a closing bracket or the end of the text.
+        let rest = self.text.get(usize::try_from(index.as_u64()?).ok()?..)?;
+        let end = rest.as_bytes().iter().position(|&b| b <= b' ' || matches!(b, b',' | b']' | b'}'));
+        Some(Spelling(rest.get(..end.unwrap_or(rest.len()))?))
+    }
+
+    /// Look up a node by RFC 6901 JSON Pointer. The empty pointer addresses the root.
+    pub fn get(&self, path: &str) -> Result<Option<Node<'_>>, pointer::PointerError> {
+        let Some(value) = pointer::get(&self.root, path)? else { return Ok(None); };
+        Ok(match value {
+            Value::Null => Some(Node::Null),
+            Value::Bool(b) => Some(Node::Bool(*b)),
+            Value::Text(s) => Some(Node::Text(s.as_str())),
+            Value::Int(i) => self.spelling(*i).map(|s| Node::Number(s.text())),
+            Value::Map(m) => Some(Node::Map(m.len())),
+            Value::List(v) => Some(Node::List(v.len())),
+            // No JSON token produces bytes. All numbers in this tree are offsets.
+            Value::Bytes(_) | Value::Float(_) => None,
+        })
+    }
+
+    /// Write the tree with the requested key order and layout, preserving number spellings.
+    pub fn to_string_in<B: Allocator + Clone>(&self, options: WriteOptions, alloc: B) -> Result<String<B>, StreamError> {
+        let mut out = String::new_in(alloc.clone());
+        let mut writer = Writer::with_options_in(&mut out, options, alloc.clone());
+        for (event, visit) in Walk::new_in(&self.root, Order::Insertion, alloc).enumerate() {
+            match visit {
+                Visit::Leaf(Value::Int(i)) => {
+                    let spelling = self.spelling(*i).ok_or(StreamError { event, what: Unwritable::Unfinished })?;
+                    writer.number(spelling)?;
+                }
+                Visit::Leaf(other) => other.tell(&mut writer)?,
+                Visit::StartList(items) => writer.start_list(items.len())?,
+                Visit::StartMap(map) => writer.start_map(map.len())?,
+                Visit::Item(_) => {}
+                Visit::Key(_, key) => writer.key(key)?,
+                Visit::EndList(_) | Visit::EndMap(_) => writer.end()?,
+            }
+        }
+        writer.finish()?;
+        Ok(out)
+    }
+}
