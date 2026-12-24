@@ -15,6 +15,48 @@ comptime {
     _ = @import("tests/operands.zig");
 }
 
+test "arm64 double spills move directly between the stack and scalar registers" {
+    const t = std.testing;
+    const types = @import("types.zig");
+    const f: ssa.Function = .{ .name = "ratio" };
+    const last: comptime_int = std.math.maxInt(u12);
+    const Case = struct { mode: aarch64.CodegenMode, single: bool = false, far: bool = false };
+    const cases = [_]Case{
+        .{ .mode = .native },
+        .{ .mode = .linux },
+        .{ .mode = .native, .far = true },
+        .{ .mode = .native, .single = true },
+        .{ .mode = .sfi_aarch64_v1 },
+    };
+    var code: std.ArrayList(u32) = .empty;
+    defer code.deinit(t.allocator);
+    for (cases) |c| {
+        code.clearRetainingCapacity();
+        const slots = [_]types.Loc{
+            .{ .tag = .spill, .val = 0 },
+            .{ .tag = .spill, .val = if (c.far) 8 * (last + 1) else 8 * last },
+            .{ .tag = .spill, .val = 16 },
+        };
+        try @import("arithmetic.zig").emitFloat(t.allocator, &code, &f, c.mode, &slots, 2, .{
+            .op = .fp,
+            .lhs = @fromBackingInt(0),
+            .rhs = @fromBackingInt(1),
+            .fp = .{ .op = .div, .bank = if (c.single) .s else .d },
+        }, .zero);
+        if (c.far or c.single or c.mode.isSfi()) {
+            const transfer = enc.precision(enc.fmovGprToD(1, types.SCR1), c.single);
+            try t.expect(std.mem.findScalar(u32, code.items, transfer) != null);
+        } else {
+            try t.expectEqualSlices(u32, &.{
+                enc.ldrD(0, SP, 0),
+                enc.ldrD(1, SP, last),
+                enc.fdivD(0, 0, 1),
+                enc.strD(0, SP, 2),
+            }, code.items);
+        }
+    }
+}
+
 test "native parallel emission preserves function order and fuses carry and immediate masks" {
     const a = std.testing.allocator;
     var module: Module = .{};

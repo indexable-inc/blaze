@@ -248,8 +248,20 @@ pub fn floatHome(loc: Loc) ?u5 {
     return if (loc.tag == .reg and loc.val >= fp) @intCast(loc.val - fp) else null;
 }
 
+/// A spill always occupies eight bytes. A single still needs the integer
+/// transfer to clear its upper word. Keep the sandbox's instruction set.
+fn doubleSpill(mode: CodegenMode, loc: Loc, single: bool) ?u12 {
+    if (single or mode.isSfi() or loc.tag != .spill) return null;
+    if (loc.val % 8 != 0 or loc.val / 8 > std.math.maxInt(u12)) return null;
+    return @intCast(loc.val / 8);
+}
+
 fn floatOperand(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, loc: Loc, single: bool, scratch: u5, temp: u5) CodegenError!u5 {
     if (floatHome(loc)) |r| return r;
+    if (doubleSpill(mode, loc, single)) |at| {
+        try code.append(a, enc.ldrD(temp, types.SP, at));
+        return temp;
+    }
     if (mode == .native and loc.tag == .remat) {
         const val = f.constValueAt(loc.val);
         if (val == 0) {
@@ -286,6 +298,7 @@ pub fn emitFloat(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Fun
     };
     try code.append(a, enc.precision(word, single));
     if (inst.fp.forward or target != 0) return;
+    if (doubleSpill(mode, dst, single)) |at| return code.append(a, enc.strD(0, types.SP, at));
     const rd = dstRegOr(dst, SCR0);
     try code.append(a, enc.precision(enc.fmovDToGpr(rd, 0), single));
     if (dst.tag != .reg) try emitStoreToLoc(a, code, dst, rd);
