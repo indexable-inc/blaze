@@ -355,6 +355,22 @@ pub fn run(table: []const Case, comptime generic: bool) !void {
 test "rust.ext_effects linear values and errors end exactly once" {
     try run(&cases, false);
 }
+test "rust.ext_effects a refused instance names its types and who called it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try rust.session.Session.init(a, &.{});
+    var out: mono.Product = .{};
+    const text = header ++ "fn forget<T>(x: T) { let _k = Keep { value: x }; } fn both() { forget(1); forget(open()); }\n" ++ entry ++ "{ both(); 0 }";
+    const root = try rust.compile.add(&session, text, &out, .rust2024, &.{});
+    var db = try session.queries(1);
+    var coverage: mono.Coverage = .{ .root = root.options.id, .ways = true };
+    try mono.fromDatabase(a, &db, root, null, &out, .{ .backing = std.testing.allocator, .coverage = &coverage, .from = .entry });
+    try std.testing.expectEqual(1, coverage.failures.items.len);
+    const way = coverage.failures.items[0].way;
+    try std.testing.expectEqualStrings("entry::forget<entry::Token>", way.instance);
+    for ([_][]const u8{ "both", "main" }, way.callers) |name, caller| try std.testing.expectEqualStrings(name, caller.name);
+}
 test "rust.ext_effects drop_with takes the only binding that provides its context" {
     var table = teardowns;
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
