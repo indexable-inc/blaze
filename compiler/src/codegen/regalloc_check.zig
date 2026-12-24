@@ -857,6 +857,26 @@ pub fn For(comptime Isa: type) type {
             return .{ .tag = .temp, .deps = deps | c.s.guard, .val = c.pos * 2 + half };
         }
 
+        /// For an indexed stack access the field displacement may be part
+        /// of the base. Require exactly the original object and offset.
+        fn readBase(c: *Self, s: Step) Error!u28 {
+            if (s.index == NO or s.base == NO or c.in.abi.x86 or c.block == NONE) return c.read(s.base);
+            const op = c.ops[c.first];
+            if (!op.isLoad() and !op.isStore()) return c.read(s.base);
+            const sum = c.lhs[c.first];
+            if (c.ops[sum] != .gep and c.ops[sum] != .add) return c.read(s.base);
+            const base = c.lhs[sum];
+            if (c.ops[base] != .stack_alloc) return c.read(s.base);
+            const bit = c.leaf(base) orelse return c.read(s.base);
+            const start = c.objectAt(base) orelse return c.read(s.base);
+            const off = if (op.isLoad()) c.rhs[c.first] else c.aux[c.first];
+            const cell = try c.raw(s.base);
+            if (cell.tag != .addr or cell.val + s.disp != start + off)
+                return c.fail(.wrong_value, s.base, base, cell);
+            c.seen |= bit;
+            return bit;
+        }
+
         /// Frame offset, or null when the address is computed from values.
         fn frameAddress(c: *Self, s: Step) Error!?i64 {
             if (s.index != NO or s.base == NO) return null;
@@ -970,7 +990,7 @@ pub fn For(comptime Isa: type) type {
                 c.s.regs[FLAGS] = c.temp(c.seen, 1);
             };
             const offset = try c.frameAddress(s) orelse {
-                const d0 = try c.read(s.base);
+                const d0 = try c.readBase(s);
                 const d1 = try c.read(s.index);
                 try c.ordered(s.order, d0, d1);
                 try c.addressed(s, d0 | d1);
@@ -1031,7 +1051,7 @@ pub fn For(comptime Isa: type) type {
                         continue;
                     }
                 } else {
-                    const d0 = try c.read(s.base);
+                    const d0 = try c.readBase(s);
                     const d1 = try c.read(s.index);
                     try c.ordered(s.order, d0, d1);
                     where = d0 | d1;

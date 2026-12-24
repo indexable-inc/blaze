@@ -17,15 +17,15 @@ fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, 
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (lhs[u] != i or (op != .branch and op != .select)) return false,
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (lhs[u] != i or op != .branch) return false,
         .gep => {
-            if (a.locs[lhs[i]].tag == .stack_obj) return false;
-            const size = addresses(func, i, u) orelse return false;
+            const size = addresses(func, i, u, a.locs[lhs[i]]) orelse return false;
             if (aux[i] != 1 and aux[i] != size) return false;
         },
         .add => {
-            _ = addresses(func, i, u) orelse return false;
+            _ = addresses(func, i, u, a.locs[lhs[i]]) orelse return false;
             if (ops[i + 1] == .adds_c) return false;
             // A sum with a constant is one instruction, and the constant would take one too.
-            for ([_]u32{ lhs[i], rhs[i] }) |v| if (a.locs[v].tag != .reg and a.locs[v].tag != .spill) return false;
+            if (a.locs[lhs[i]].tag != .stack_obj and a.locs[lhs[i]].tag != .reg and a.locs[lhs[i]].tag != .spill) return false;
+            if (a.locs[rhs[i]].tag != .reg and a.locs[rhs[i]].tag != .spill) return false;
         },
         .bit_xor => {
             if (constant(func, rhs[i]) != std.math.maxInt(u64)) return false;
@@ -87,7 +87,7 @@ fn whole(m: *const mir.MFunc, i: u32) bool {
 }
 
 /// How many bytes `u` reads or writes at the address `i`, and nowhere beside it.
-fn addresses(f: *const Function, i: u32, u: u32) ?u32 {
+fn addresses(f: *const Function, i: u32, u: u32, base: @import("types.zig").Loc) ?u32 {
     const x = f.insts.get(u);
     const size: u32 = switch (x.op) {
         .load8, .store8 => 1,
@@ -97,7 +97,10 @@ fn addresses(f: *const Function, i: u32, u: u32) ?u32 {
         else => return null,
     };
     const off = if (x.op.isLoad()) x.rhs else x.aux;
-    return if (x.lhs == i and off == 0 and f.insts.items(.ty)[i].byteWidth() == 8) size else null;
+    // An indexed access has no immediate. For a local, include the field
+    // offset in the instruction that forms the base from the stack pointer.
+    if (off != 0 and (base.tag != .stack_obj or off > 4095 -| base.val)) return null;
+    return if (x.lhs == i and f.insts.items(.ty)[i].byteWidth() == 8) size else null;
 }
 
 /// Whether both values are still where they were at `i` when `u` runs. Expired registers and spill slots survive gaps
@@ -250,7 +253,7 @@ fn scaled(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, end
     if (m.op(i) != .add or a.use_count[i] != 1) return false;
     const u = a.single_user[i];
     if (u <= i or u >= end) return false;
-    const size = addresses(f, i, u) orelse return false;
+    const size = addresses(f, i, u, .{}) orelse return false;
     var inst = m.get(i);
     if (inst.shift.how != .lsl or @as(u64, 1) << inst.shift.amount != size) return false;
     if (a.locs[inst.lhs.id()].tag != .reg and a.locs[inst.lhs.id()].tag != .spill) return false;

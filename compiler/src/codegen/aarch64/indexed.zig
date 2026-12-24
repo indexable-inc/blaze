@@ -18,7 +18,9 @@ pub fn indexed(
     const op = func.insts.items(.op)[i];
     const rhs = func.insts.items(.rhs);
     const shifted = inst.shift.amount != 0;
-    const base = try emit.emitLoadFromLoc(allocator, code, func, mode, locs[inst.lhs.id()], types.SCR0);
+    var source = locs[inst.lhs.id()];
+    if (source.tag == .stack_obj) source.val += if (op.isLoad()) rhs[i] else func.insts.items(.aux)[i];
+    const base = try emit.emitLoadFromLoc(allocator, code, func, mode, source, types.SCR0);
     const index = try emit.emitLoadFromLoc(allocator, code, func, mode, locs[inst.rhs.id()], types.SCR1);
 
     // Large spill offsets use SCR2 as address scratch. Load the store

@@ -177,6 +177,37 @@ test "MAP_JIT native CMP feeds CSEL and CSETM directly and STR uses XZR" {
     }
 }
 
+test "MAP_JIT native scaled register addresses a field of a stack table" {
+    const a = testing.allocator;
+    const enc = aarch64.enc;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try fixture.builder("table", &.{ .u64, .u64 });
+    defer b.deinit();
+    const read = try b.param(0);
+    const write = try b.param(1);
+    const base = try b.stackAlloc(64, 8);
+    try b.store64(base, try b.constU64(41), 48);
+    try b.store64(base, try b.constU64(42), 56);
+    try b.store64(try b.gep(base, write, 8), try b.constU64(71), 48);
+    try b.ret(try b.load64(try b.gep(base, read, 8), 48));
+    const id = try mod.addFunction(a, try b.finish());
+    var compiled = try aarch64.compileModule(a, &mod, .native, .native());
+    defer compiled.deinit(a);
+    var seen: u2 = 0;
+    for (compiled.words.items) |w| {
+        if (w & 0xffe0_fc00 == enc.ldrRegShift(0, 0, 0, true)) seen |= 1;
+        if (w & 0xffe0_fc00 == enc.strRegShift(0, 0, 0, true)) seen |= 2;
+    }
+    try testing.expectEqual(@as(u2, 3), seen);
+    try fixture.requireArmJit();
+    var arena = try jit.JitArena.load(a, &compiled);
+    defer arena.deinit();
+    for (0..2) |r| for (0..2) |w| {
+        try testing.expectEqual(@as(u64, if (r == w) 71 else 41 + r), try arena.call2(id, r, w));
+    };
+}
+
 test "MAP_JIT native scaled register and unaligned immediate addressing exchange words" {
     const a = testing.allocator;
     const enc = aarch64.enc;
