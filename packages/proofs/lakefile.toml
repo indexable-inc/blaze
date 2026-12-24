@@ -53,13 +53,18 @@ globs = ["BlazeSemantics.*"]
 name = "BlazeCrypto"
 globs = ["BlazeCrypto.*"]
 
-# Every line of the compiler's table of rewrites, for all values. The table is read from the compiler's source.
+# Every line of the compiler's tables of rewrites, for all values. The tables are read from the compiler's source.
 [[input_file]]
 name = "rules"
 path = "../../compiler/src/ir/opt/rules.zig"
 text = true
 
+[[input_file]]
+name = "vector_rules"
+path = "../../compiler/src/ir/opt/vector_rules.zig"
+text = true
+
 [[lean_lib]]
 name = "BlazeIr"
 globs = ["BlazeIr.+"]
-needs = ["rules"]
+needs = ["rules", "vector_rules"]

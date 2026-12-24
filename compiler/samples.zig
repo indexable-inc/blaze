@@ -7,9 +7,11 @@
 //! - `op WIDTH OP b r..`: `a OP b` for 256 values of a, `-` where the operation is not allowed. At 8 bits these are
 //!   all bytes. Wider they are `words WIDTH a..`, which stands before.
 //! - `rule WIDTH LINE`, then `x y z A B C no`, or `x y z A B C left right` where the guard holds.
+//! - `vectors`: from here on the operations are those on vectors and the words are their lanes.
 const std = @import("std");
 const ssa = @import("src/ir/ssa/mod.zig");
 const rules = @import("src/ir/opt/rules.zig");
+const vectors = @import("src/ir/opt/vector_rules.zig");
 const Op = ssa.Op;
 
 /// Every operation on two words that a rule may name. `ror32` reads half a word whatever the width, and no rule has it.
@@ -50,6 +52,28 @@ pub fn main(init: std.process.Init) !void {
     inline for (.{ u8, u32, u64 }) |T| {
         inline for (rules.rules, rules.table) |rule, line| try compare(T, rule, line, prng.random(), out);
     }
+    try out.writeAll("vectors\n");
+    inline for (.{ u8, u16, u32, u64 }) |T| {
+        const all = rules.samples(T);
+        try out.print("words {d}", .{@bitSizeOf(T)});
+        for (all) |a| try out.print(" {x}", .{a});
+        try out.writeByte('\n');
+        inline for (comptime std.enums.values(vectors.Head)) |head| if (comptime exists(head, @bitSizeOf(T))) for (all) |b| {
+            try out.print("op {d} {t} {x}", .{ @bitSizeOf(T), head, b });
+            // Different lanes beside each other, as an operation could mix them up.
+            const lanes = 16 / @sizeOf(T);
+            for (0..all.len / lanes) |i| {
+                const some = vectors.operate(T, head, @bitCast(all[i * lanes ..][0..lanes].*), vectors.splat(T, b));
+                for (0..lanes) |k| if (some) |r| try out.print(" {x}", .{@as([lanes]T, @bitCast(r))[k]}) else try out.writeAll(" -");
+            }
+            try out.writeByte('\n');
+        };
+    }
+    inline for (.{ u8, u16, u32, u64 }) |T| {
+        inline for (vectors.rules ++ vectors.inverted_forms, vectors.table ++ vectors.inverses) |rule, line| {
+            if (comptime spelled(rule.lhs, @bitSizeOf(T)) and spelled(rule.rhs, @bitSizeOf(T))) try compareLanes(T, rule, line, prng.random(), out);
+        }
+    }
     try out.writeAll("end\n");
     try out.flush();
 }
@@ -66,12 +90,21 @@ fn binary(comptime T: type, comptime op: Op, a: T, b: T) ?T {
     return ssa.meaning.lanes(T, 1, op, .{a}, .{b})[0];
 }
 
+/// No machine compares lanes of 64 bits here, and `not` is not an operation.
+fn exists(comptime head: vectors.Head, comptime bits: u8) bool {
+    return head != .not and (head.numbers() or vectors.spelling(head, bits) != null);
+}
+
+fn spelled(comptime t: anytype, comptime bits: u8) bool {
+    if (t == .leaf) return true;
+    for (t.node.args) |arg| if (!spelled(arg, bits)) return false;
+    return t.node.head == .not or exists(t.node.head, bits);
+}
+
 fn compare(comptime T: type, comptime rule: anytype, comptime line: anytype, random: std.Random, out: *std.Io.Writer) !void {
     const V = @Vector(256, T);
     const w = @bitSizeOf(T);
-    try out.print("rule {d} .{{ \"{s}\", \"{s}\"", .{ w, line[0], line[1] });
-    if (line.len == 3) try out.print(", \"{s}\"", .{line[2]});
-    try out.writeAll(" },\n");
+    try title(w, line, out);
     const all = rules.samples(T);
     var admitted: u32 = 0;
     for (0..tries) |_| {
@@ -92,6 +125,38 @@ fn compare(comptime T: type, comptime rule: anytype, comptime line: anytype, ran
         } else try out.writeAll(" no\n");
     }
     if (admitted < admitted_min) std.debug.panic("only {d} values pass the guard of {s}", .{ admitted, line[0] });
+}
+
+fn compareLanes(comptime T: type, comptime rule: anytype, comptime line: anytype, random: std.Random, out: *std.Io.Writer) !void {
+    const w = @bitSizeOf(T);
+    try title(w, line, out);
+    const all = rules.samples(T);
+    var admitted: u32 = 0;
+    for (0..tries) |_| {
+        const x = if (comptime vectors.uses(rule.lhs, .m)) @as(T, 0) -% random.int(u1) else pick(T, random, &all);
+        const y = pick(T, random, &all);
+        const a = pick(T, random, &all);
+        const b = switch (random.uintLessThan(u8, 4)) {
+            0, 1 => w -% a,
+            2 => a | pick(T, random, &all),
+            else => pick(T, random, &all),
+        };
+        try out.print("{x} {x} 0 {x} {x} 0", .{ x, y, a, b });
+        if (vectors.allowed(rule.when, w, a, b)) {
+            admitted += 1;
+            const l = vectors.eval(T, rule.lhs, vectors.splat(T, x), vectors.splat(T, y), a, b);
+            const r = vectors.eval(T, rule.rhs, vectors.splat(T, x), vectors.splat(T, y), a, b);
+            for ([_]?[2]u64{ l, r }) |side| if (side) |v| try out.print(" {x}", .{@as(T, @truncate(v[0]))}) else try out.writeAll(" -");
+            try out.writeByte('\n');
+        } else try out.writeAll(" no\n");
+    }
+    if (admitted < admitted_min) std.debug.panic("only {d} values pass the guard of {s}", .{ admitted, line[0] });
+}
+
+fn title(w: u8, comptime line: anytype, out: *std.Io.Writer) !void {
+    try out.print("rule {d} .{{ \"{s}\", \"{s}\"", .{ w, line[0], line[1] });
+    if (line.len == 3) try out.print(", \"{s}\"", .{line[2]});
+    try out.writeAll(" },\n");
 }
 
 /// A count of a shift, a small number, a power of two or its neighbours, or any word.

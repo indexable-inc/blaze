@@ -144,10 +144,10 @@ pub const Head = union(enum) {
     low32,
     low64,
 
-    fn parse(comptime word: []const u8) Head {
+    pub fn parse(comptime word: []const u8) Head {
         return if (@hasField(Op, word)) .{ .op = @field(Op, word) } else @field(std.meta.Tag(Head), word);
     }
-    fn arity(h: Head) usize {
+    pub fn arity(h: Head) usize {
         return switch (h) {
             .op => |op| if (op == .select or op == .gep) 3 else 2,
             .address => 2,
@@ -163,7 +163,10 @@ pub const Head = union(enum) {
         };
     }
 };
-const Term = union(enum) { leaf: Leaf, node: struct { head: Head, args: []const Term } };
+const text = @import("rule_text.zig").Text(Leaf, Head);
+const Term = text.Term;
+const parse = text.parse;
+pub const uses = text.uses;
 const Rule = struct { text: []const u8, lhs: Term, rhs: Term, when: Guard };
 
 pub const rules = blk: {
@@ -175,37 +178,6 @@ pub const rules = blk: {
     }
     break :blk out;
 };
-
-fn parse(comptime text: []const u8) Term {
-    comptime {
-        var at: usize = 0;
-        const term = parseAt(text, &at);
-        if (at != text.len) @compileError("trailing text: " ++ text);
-        return term;
-    }
-}
-
-fn parseAt(comptime text: []const u8, comptime at: *usize) Term {
-    comptime {
-        const nested = text[at.*] == '(';
-        if (nested) at.* += 1;
-        const start = at.*;
-        while (at.* < text.len and text[at.*] != ' ' and text[at.*] != ')') at.* += 1;
-        const word = text[start..at.*];
-        if (!nested) return .{ .leaf = @field(Leaf, word) };
-        const head = Head.parse(word);
-        var args: [head.arity()]Term = undefined;
-        for (&args) |*arg| {
-            if (text[at.*] != ' ') @compileError("missing argument: " ++ text);
-            at.* += 1;
-            arg.* = parseAt(text, at);
-        }
-        if (text[at.*] != ')') @compileError("expected ): " ++ text);
-        at.* += 1;
-        const fixed = args;
-        return .{ .node = .{ .head = head, .args = &fixed } };
-    }
-}
 
 /// Constants of a match at word type T.
 fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
@@ -461,15 +433,6 @@ fn atMostOne(facts: *const Facts, id: Id) bool {
     return facts.is_bool.get(id) or (facts.is_const.get(id) and facts.values[id] <= 1);
 }
 
-pub fn uses(comptime t: Term, comptime leaf: Leaf) bool {
-    return switch (t) {
-        .leaf => |l| l == leaf,
-        .node => |node| for (node.args) |arg| {
-            if (uses(arg, leaf)) break true;
-        } else false,
-    };
-}
-
 /// The leaf stands only for a field of an instruction.
 pub fn isField(comptime t: Term, comptime leaf: Leaf) bool {
     if (t == .leaf) return false;
@@ -561,7 +524,7 @@ pub fn samples(comptime T: type) [256]T {
         }
         const k = i / 4;
         const p = @as(T, 1) << @intCast(k % w);
-        const base = if (k < w) p else p *% 0x5bd1e995 +% @as(T, @intCast(k));
+        const base = if (k < w) p else p *% @as(T, @truncate(0x5bd1e995)) +% @as(T, @intCast(k));
         x.* = switch (i % 4) {
             0 => base,
             1 => base -% 1,

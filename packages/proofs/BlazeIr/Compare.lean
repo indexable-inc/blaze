@@ -1,4 +1,5 @@
 import BlazeIr.Rules
+import BlazeIr.Vectors
 
 /-!
 # The meanings here are the compiler's
@@ -6,7 +7,7 @@ import BlazeIr.Rules
 A proof about `Meaning.lean` says something about the compiler only if the meanings are the same. This is a test,
 not a proof: `compiler/samples.zig` prints what the compiler's own functions give for many values, and `main`
 computes the same here. It stops at the first difference. It also reads each rule as the compiler printed it, so
-the two readers of the table are compared, and it checks that `table` is what the compiler has.
+the two readers of the table are compared, and it checks that `table` and `vectorTable` are what the compiler has.
 
 Then it runs the comparison against wrong meanings (`wrongOps`, `wrongRules`). Each of them has to be found, or the
 values are too few.
@@ -38,7 +39,14 @@ def wrongOps : List (String × Op × ({w : Nat} → BitVec w → BitVec w → Op
   ("cmp_lt has no sign", .cmp_lt, fun a b => some (flag (a < b))),
   ("cmp_le has no sign", .cmp_le, fun a b => some (flag (a ≤ b))),
   ("cmp_ult has a sign", .cmp_ult, fun a b => some (flag (a.slt b))),
-  ("cmp_ule has a sign", .cmp_ule, fun a b => some (flag (a.sle b)))]
+  ("cmp_ule has a sign", .cmp_ule, fun a b => some (flag (a.sle b))),
+  ("eq gives 1", .eq, fun a b => some (flag (a = b))),
+  ("gt is the other way", .gt, fun a b => some (lane (a.slt b))),
+  ("gt has no sign", .gt, fun a b => some (lane (b < a))),
+  ("shli takes any number", .shli, fun a b => some (a <<< count b)),
+  ("shri takes the width", .shri, fun {w} a b => if b = 0#_ then none else if b.toNat ≤ w then some (a >>> b) else none),
+  ("sari shifts in zeros", .sari, fun a b => Op.shri.eval a b),
+  ("roli turns the other way", .roli, fun {w} a b => if Turns b then some (a >>> b ||| a <<< (w - b.toNat)) else none)]
 
 def Term.map (leaf : Leaf → Leaf) (node : Term → Term) : Term → Term
   | .leaf l => .leaf (leaf l)
@@ -47,6 +55,7 @@ def Term.map (leaf : Leaf → Leaf) (node : Term → Term) : Term → Term
   | .gep p i s => node (.gep (p.map leaf node) (i.map leaf node) (s.map leaf node))
   | .address p d => node (.address (p.map leaf node) (d.map leaf node))
   | .low n a => node (.low n (a.map leaf node))
+  | .not a => node (.not (a.map leaf node))
 
 def Rule.map (leaf : Leaf → Leaf) (node : Term → Term) (r : Rule) : Rule :=
   { r with lhs := r.lhs.map leaf node, rhs := r.rhs.map leaf node }
@@ -54,15 +63,16 @@ def Rule.map (leaf : Leaf → Leaf) (node : Term → Term) (r : Rule) : Rule :=
 /-- What somebody could write in the rest of `Meaning.lean` by mistake, as a change of the rule. -/
 def wrongRules : List (String × (Rule → Rule)) :=
   let leaves : List Leaf := [.one, .ones, .sign, .smax, .low8, .low16, .low32, .log2A, .«A-1», .«A+1», .«A+B», .«A-B»,
-    .«A&B», .«A*B+C», .«A+C»]
+    .«A&B», .«A*B+C», .«A+C», .«A%W», .«W-1»]
   let guards : List Guard := [.«pow2(A)», .«A+1<W», .«A+B<W», .«A,B<W<=A+B», .«A+B=W», .«A=W-1», .«A<W», .«A<=B<W»,
-    .«A<B», .«A<=B», .«A!=0», .«A*B+C<2^(W/2)», .«A+C<2^(W/2)»]
+    .«A<B», .«A<=B», .«A!=0», .«A*B+C<2^(W/2)», .«A+C<2^(W/2)», .«A%W=0», .«A%W!=0», .«A&B=A»]
   let node (f : Term → Term) := Rule.map id f
-  leaves.map (fun l => (s!"{repr l} is zero", Rule.map (fun m => if m = l then .zero else m) id))
+  leaves.map (fun l => (s!"{repr l} is zero", Rule.map (fun k => if k = l then .zero else k) id))
   ++ guards.map (fun g => (s!"{repr g} always holds", fun r => if r.guard = g then { r with guard := .always } else r))
   ++ [("select takes the other value", node fun | .select c a b => .select c b a | t => t),
     ("gep has no scale", node fun | .gep p i _ => .op .add p i | t => t),
     ("address has no displacement", node fun | .address p _ => p | t => t),
+    ("not changes nothing", node fun | .not a => a | t => t),
     ("a load of n bits reads one more", node fun | .low n a => .low (n + 1) a | t => t)]
 
 /-- What the compiler gave for one rule and one choice of values: `none` where the guard refuses them. -/
@@ -76,6 +86,7 @@ structure State where
   words : Array Nat := #[]
   rule : Option (Nat × Line) := none
   rules : List (Nat × Rule) := []
+  vectors : Bool := false
   values : Nat := 0
   leftOps := wrongOps
   leftRules := wrongRules
@@ -83,6 +94,18 @@ structure State where
 
 def names (list : List Op) (find : List String) : Bool :=
   find.length == list.length && find.all fun n => (Op.named n).any (list.contains ·)
+
+def State.complete (s : State) (ops : Nat) (widths : List Nat) (all : List Rule) : Except String Unit := do
+  unless s.ops.length == ops do throw s!"{s.ops.length} operations were compared, and Meaning.lean has {ops}"
+  for w in widths do
+    let compared := s.rules.reverse.filterMap fun (v, r) => if v == w then some r else none
+    unless compared == all do throw s!"the rules that the compiler has at {w} bits are not those that are proved"
+
+/-- The operations and rules of words were all there. -/
+def State.first (s : State) : Except String Unit := do
+  s.complete 23 [8, 32, 64] table
+  unless names BlazeIr.commutative s.commutative do throw s!"the compiler takes {s.commutative} as commutative, and `commutes` is about others"
+  unless names BlazeIr.boolean s.boolean do throw s!"the compiler takes {s.boolean} as 0 or 1, and `boolean_values` is about others"
 
 def State.take (s : State) (line : String) : Except String State := do
   match line.splitOn " " with
@@ -112,26 +135,27 @@ def State.take (s : State) (line : String) : Except String State := do
     let e : Env w := ⟨← v x, ← v y, ← v z, ← v a, ← v b, ← v c⟩
     let r ← match result with
       | ["no"] => pure none
-      | [l, r] => pure (some (some (← v l), some (← v r)))
+      | [l, r] =>
+        let side (t : String) := if t == "-" then pure none else some <$> v t
+        pure (some (← side l, ← side r))
       | _ => throw s!"not a record: {line}"
     let mine := rule.sample e
     unless mine == r do throw s!"{text}\nat {repr e}: the compiler gives {r}, Meaning.lean {mine}"
     let left := s.leftRules.filter fun (_, f) => let other := f rule; !(other != rule && other.sample e != r)
     pure { s with leftRules := left, values := s.values + 1 }
+  | ["vectors"] =>
+    s.first
+    pure { s with vectors := true, ops := [], rules := [], rule := none }
   | ["end"] => pure { s with ended := true }
   | _ => throw s!"not a record: {line}"
 
+/-- Lanes of 64 bits have no comparison, so there some rules are missing. -/
 def State.finish (s : State) : Except String String := do
-  unless s.ended do throw "the samples end too early"
-  unless s.ops.length == 23 do throw s!"{s.ops.length} operations were compared, and Meaning.lean has 23"
-  unless names BlazeIr.commutative s.commutative do throw s!"the compiler takes {s.commutative} as commutative, and `commutes` is about others"
-  unless names BlazeIr.boolean s.boolean do throw s!"the compiler takes {s.boolean} as 0 or 1, and `boolean_values` is about others"
-  for w in [8, 32, 64] do
-    let compared := s.rules.reverse.filterMap fun (v, r) => if v == w then some r else none
-    unless compared == table do throw s!"the rules of the compiler at {w} bits are not `table`"
+  unless s.ended && s.vectors do throw "the samples end too early"
+  s.complete 12 [8, 16, 32] (vectorTable ++ inverses)
   unless s.leftOps.isEmpty do throw s!"not found by these values: {s.leftOps.map (·.1)}"
   unless s.leftRules.isEmpty do throw s!"not found by these values: {s.leftRules.map (·.1)}"
-  pure s!"{s.values} values: {s.ops.length} operations and {table.length} rules mean the same here and in the compiler. {wrongOps.length + wrongRules.length} planted mistakes were found."
+  pure s!"{s.values} values: 23 operations on words, 12 on lanes and {(table ++ vectorTable ++ inverses).length} rules mean the same here and in the compiler. {wrongOps.length + wrongRules.length} planted mistakes were found."
 
 end BlazeIr
 

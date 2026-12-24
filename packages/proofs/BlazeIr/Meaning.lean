@@ -1,7 +1,8 @@
 /-!
 # What the operations of the compiler's IR on words mean
 
-The same as `compiler/src/ir/ssa/meaning.zig`, for any width. `BlazeIr/Compare.lean` runs both on many
+The same as `compiler/src/ir/ssa/meaning.zig`, for any width. An operation on vectors does to each lane what is
+written here for one word of the lane's width. `BlazeIr/Compare.lean` runs both on many
 values and stops at the first difference.
 
 `none` is what an operation does not allow: a zero divisor, a quotient that does not fit, and a number too
@@ -14,6 +15,7 @@ inductive Op where
   | add | sub | mul | smulh | umulh | adds_c | subs_b | udiv | sdiv | urem
   | bit_and | bit_or | bit_xor | shl | lsr | asr | ror
   | cmp_eq | cmp_ne | cmp_lt | cmp_le | cmp_ult | cmp_ule
+  | eq | gt | shli | shri | sari | roli
   deriving Repr, DecidableEq
 
 variable {w : Nat}
@@ -24,7 +26,15 @@ def flag (p : Prop) [Decidable p] : BitVec w := if p then 1#w else 0#w
 /-- Shift counts wrap at the width. -/
 def count (b : BitVec w) : BitVec w := b % BitVec.ofNat w w
 
-/-- The only partial operations are `udiv`, `sdiv` and `urem`. -/
+/-- What a comparison of vectors leaves in a lane. -/
+def lane (p : Prop) [Decidable p] : BitVec w := if p then BitVec.allOnes w else 0#w
+
+/-- The number `b` can stand in a shift of vectors by a number. -/
+def Turns (b : BitVec w) : Prop := 0 < b.toNat ∧ b.toNat < w
+
+instance (b : BitVec w) : Decidable (Turns b) := by unfold Turns; infer_instance
+
+/-- The only partial operations are `udiv`, `sdiv`, `urem` and those of vectors that take a number. -/
 def Op.eval (op : Op) (a b : BitVec w) : Option (BitVec w) :=
   match op with
   | .add => some (a + b)
@@ -50,12 +60,18 @@ def Op.eval (op : Op) (a b : BitVec w) : Option (BitVec w) :=
   | .cmp_le => some (flag (a.sle b))
   | .cmp_ult => some (flag (a < b))
   | .cmp_ule => some (flag (a ≤ b))
+  | .eq => some (lane (a = b))
+  | .gt => some (lane (b.slt a))
+  | .shli => if Turns b then some (a <<< b) else none
+  | .shri => if Turns b then some (a >>> b) else none
+  | .sari => if Turns b then some (a.sshiftRight' b) else none
+  | .roli => if Turns b then some (a <<< b ||| a >>> (w - b.toNat)) else none
 
 /-- What a rule calls a term of the left or the right side besides the names of its operations. -/
 inductive Leaf where
-  | x | y | z | f | A | B | C
+  | x | y | z | f | m | A | B | C
   | zero | one | ones | sign | smax | low8 | low16 | low32
-  | log2A | «A-1» | «A+1» | «A+B» | «A-B» | «A&B» | «A*B+C» | «A+C»
+  | log2A | «A-1» | «A+1» | «A+B» | «A-B» | «A&B» | «A*B+C» | «A+C» | «A%W» | «W-1»
   deriving Repr, DecidableEq
 
 /-- What stands for the letters of a rule. -/
@@ -66,13 +82,14 @@ structure Env (w : Nat) where
 /-- `r`, unless the word of w bits is too small for the number `n`. -/
 def within (n : Nat) (r : BitVec w) : Option (BitVec w) := if n < 2 ^ w then some r else none
 
-/-- `f` stands for a value that is known to be 0 or 1. The compiler computes the sums without a wrap where
+/-- `f` stands for a value that is known to be 0 or 1, and `m` for a lane that is known to be 0 or all ones. The compiler computes the sums without a wrap where
 their name has one operation of plain arithmetic, so there an overflow is `none`. -/
 def Leaf.eval (e : Env w) : Leaf → Option (BitVec w)
   | .x => some e.x
   | .y => some e.y
   | .z => some e.z
   | .f => if e.x = 0#w ∨ e.x = 1#w then some e.x else none
+  | .m => if e.x = 0#w ∨ e.x = BitVec.allOnes w then some e.x else none
   | .A => some e.A
   | .B => some e.B
   | .C => some e.C
@@ -92,6 +109,8 @@ def Leaf.eval (e : Env w) : Leaf → Option (BitVec w)
   | .«A&B» => some (e.A &&& e.B)
   | .«A*B+C» => within (e.A.toNat * e.B.toNat + e.C.toNat) (e.A * e.B + e.C)
   | .«A+C» => within (e.A.toNat + e.C.toNat) (e.A + e.C)
+  | .«A%W» => some (count e.A)
+  | .«W-1» => some (BitVec.ofNat w (w - 1))
 
 inductive Term where
   | leaf (l : Leaf)
@@ -103,6 +122,8 @@ inductive Term where
   | address (p d : Term)
   /-- What a load of n bits reads back after a store. -/
   | low (n : Nat) (a : Term)
+  /-- The bits the other way round. -/
+  | not (a : Term)
   deriving Repr, DecidableEq
 
 /-- A field of an instruction holds half a word. -/
@@ -117,13 +138,14 @@ def Term.eval (e : Env w) : Term → Option (BitVec w)
   | .gep p i s => do some ((← p.eval e) + (← i.eval e) * (← field (← s.eval e)))
   | .address p d => do some ((← p.eval e) + (← field (← d.eval e)))
   | .low n a => do some (((← a.eval e).setWidth n).setWidth w)
+  | .not a => do some (~~~(← a.eval e))
 
 inductive Guard where
   | always | «pow2(A)» | «A+1<W» | «A+B<W» | «A,B<W<=A+B» | «A+B=W» | «A=W-1» | «A<W» | «A<=B<W»
-  | «A<B» | «A<=B» | «A!=0» | «A*B+C<2^(W/2)» | «A+C<2^(W/2)»
+  | «A<B» | «A<=B» | «A!=0» | «A*B+C<2^(W/2)» | «A+C<2^(W/2)» | «A%W=0» | «A%W!=0» | «A&B=A»
   deriving Repr, DecidableEq
 
-/-- The tests of `allowed` in `rules.zig`, each as it stands there: on words, whose sum wraps, and at twice the
+/-- The tests of `allowed` in `rules.zig` and `vector_rules.zig`, each as it stands there: on words, whose sum wraps, and at twice the
 width where the compiler computes at twice the width. -/
 def Guard.holds (e : Env w) (guard : Guard) : Prop :=
   let (a, b, c) := (e.A, e.B, e.C)
@@ -143,6 +165,9 @@ def Guard.holds (e : Env w) (guard : Guard) : Prop :=
   | .«A!=0» => a ≠ 0#w
   | .«A*B+C<2^(W/2)» => (wide a * wide b + wide c) >>> (w / 2) = 0#(2 * w)
   | .«A+C<2^(W/2)» => (wide a + wide c) >>> (w / 2) = 0#(2 * w)
+  | .«A%W=0» => a.toNat % w = 0
+  | .«A%W!=0» => a.toNat % w ≠ 0
+  | .«A&B=A» => a &&& b = a
 
 instance (e : Env w) (g : Guard) : Decidable (g.holds e) := by
   cases g <;> dsimp only [Guard.holds] <;> infer_instance

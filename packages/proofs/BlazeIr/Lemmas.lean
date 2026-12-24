@@ -35,12 +35,15 @@ theorem and_count {a : Nat} (W : Word w) : (a &&& (w - 1)) % w = a % w := by
   obtain ⟨k, rfl⟩ := W.pow
   rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
 
-/-- A sum of counts below the width is not cut. -/
-theorem sum_count {a : Nat} (h : a < w) : a % 2 ^ w % w = a := by
-  rw [Nat.mod_eq_of_lt (Nat.lt_trans h width_fits), Nat.mod_eq_of_lt h]
+/-- A number below the width is not cut. -/
+theorem sum_fits {a : Nat} (h : a < w) : a % 2 ^ w = a := Nat.mod_eq_of_lt (Nat.lt_trans h width_fits)
+theorem last_fits (W : Word w) : (w - 1) % 2 ^ w = w - 1 := sum_fits (by have := W.least; omega)
 
 theorem shl_twice (x : BitVec w) (a b : Nat) : x <<< a <<< b = x <<< (a + b) := (BitVec.shiftLeft_add ..).symm
 theorem lsr_twice (x : BitVec w) (a b : Nat) : x >>> a >>> b = x >>> (a + b) := (BitVec.shiftRight_add ..).symm
+
+theorem asr_twice (x : BitVec w) (a b : Nat) : (x.sshiftRight a).sshiftRight b = x.sshiftRight (a + b) :=
+  (BitVec.sshiftRight_add ..).symm
 
 theorem self_add (x : BitVec w) : x + x = x <<< 1 := by
   apply BitVec.eq_of_toNat_eq
@@ -138,14 +141,19 @@ theorem mod_pow2 (x : BitVec w) {a : BitVec w} (h : IsPow2 a) : x % a = x &&& (a
 theorem slt_zero (x : BitVec w) : x.slt 0#w = x.msb := by simp [BitVec.slt_zero_eq_msb]
 theorem sle_not (x y : BitVec w) : x.sle y = !y.slt x := BitVec.sle_eq_not_slt ..
 
-theorem asr_all (x : BitVec w) (W : Word w) : x.sshiftRight (w - 1) = if x.msb then BitVec.allOnes w else 0#w := by
+/-- Only copies of the sign are left. -/
+theorem asr_all (x : BitVec w) (W : Word w) {n : Nat} (h : w - 1 ≤ n) :
+    x.sshiftRight n = if x.msb then BitVec.allOnes w else 0#w := by
   have := W.least
   have last : x.msb = x[w - 1] := by rw [BitVec.msb_eq_getLsbD_last, BitVec.getLsbD_eq_getElem]
   ext i hi
-  by_cases h0 : i = 0
-  · subst h0
-    cases h : x.msb <;> simp_all [BitVec.getElem_sshiftRight]
-  · cases h : x.msb <;> simp_all [BitVec.getElem_sshiftRight, show ¬ w - 1 + i < w by omega]
+  rw [BitVec.getElem_sshiftRight]
+  by_cases top : n + i < w
+  · have at_last : n + i = w - 1 := by omega
+    simp only [at_last, ← last]
+    cases x.msb <;> simp
+  · simp only [top, dite_false]
+    cases x.msb <;> simp
 
 theorem and_sign (x : BitVec w) (W : Word w) : (x &&& BitVec.intMin w = 0#w) = (x.msb = false) := by
   have := W.least
@@ -219,6 +227,9 @@ def Guard.says (e : Env w) : Guard → Prop
   | .«A!=0» => e.A ≠ 0#w
   | .«A*B+C<2^(W/2)» => e.A.toNat * e.B.toNat + e.C.toNat < 2 ^ (w / 2)
   | .«A+C<2^(W/2)» => e.A.toNat + e.C.toNat < 2 ^ (w / 2)
+  | .«A%W=0» => e.A.toNat % w = 0
+  | .«A%W!=0» => ¬ e.A.toNat % w = 0
+  | .«A&B=A» => e.A &&& e.B = e.A
 
 theorem wide_fits {n : Nat} (h : n < 2 ^ (2 * w)) (z : BitVec.ofNat (2 * w) n >>> (w / 2) = 0#(2 * w)) :
     n < 2 ^ (w / 2) := by
@@ -266,12 +277,11 @@ macro "rule" : tactic => `(tactic| (
   -- The counts of the guard are below the width.
   try have a_lt : A.toNat < w := by omega
   try have b_lt : B.toNat < w := by omega
-  try have a_cut := Nat.mod_eq_of_lt a_lt
-  try have b_cut := Nat.mod_eq_of_lt b_lt
-  simp only [Term.eval, Leaf.eval, Op.eval, within, field, flag, shl_count, lsr_count, asr_count, bind, pure,
+  simp only [Term.eval, Leaf.eval, Op.eval, within, field, flag, lane, Turns, shl_count, lsr_count, asr_count, BitVec.shiftLeft_eq',
+    BitVec.ushiftRight_eq', BitVec.sshiftRight', toNat_count, bind, pure,
     Option.bind_some, Option.bind_eq_some_iff, Option.ite_none_left_eq_some, Option.ite_none_right_eq_some,
     Option.some.injEq] at h ⊢
-  try simp_all [and_count W, asr_all, and_sign, lt_sign, smax_lt, slt_zero, sle_not, sum_count, shl_twice, lsr_twice,
+  try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice,
     self_add, lsr_shl_lsr, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_le,
     low8_mask, low16_mask, low32_mask,
     half_fits, field_cut, BitVec.add_assoc, or_and_right, and_assoc]
