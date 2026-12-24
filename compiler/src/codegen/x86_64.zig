@@ -738,6 +738,11 @@ const Lower = struct {
                     fused = try floats.compare(c, x);
                     if (fused != null) continue;
                 }
+                // From a slot into its register, and not by way of rax. A copy of 16 bits may have to cut.
+                if (x.op == .copy and x.ty != .u16) {
+                    if (c.loc[i].tag != .none) try c.emitMove(c.loc[i], c.loc[x.lhs]);
+                    continue;
+                }
                 const selected = if (c.strict) arithmetic(c.f, @intCast(i)) orelse mir.Inst{ .op = .expand } else machine.get(@intCast(i));
                 if (selected.op == .fp) {
                     if (c.strict) return error.UnsupportedOp;

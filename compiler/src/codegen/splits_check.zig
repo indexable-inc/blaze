@@ -32,7 +32,28 @@ pub fn prove(a: Allocator, old: *const Function, new: *const Function, map: []co
     try added(new, origin);
     try agree(new, origin, map);
     for (map, 0..) |to, i| try same(old, new, origin, @intCast(i), to);
-    ssa.validateFuncWithScratch(a, new, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.WrongAllocation;
+    try defined(a, new);
+}
+
+/// Whether each value that is read was made on every way before. A block that no way leads to reads what it likes.
+fn defined(a: Allocator, f: *const Function) Error!void {
+    const home = try a.alloc(u32, f.insts.len);
+    for (f.blocks.items, 0..) |block, b| @memset(home[block.inst_start..block.inst_end], @intCast(b));
+    const tree = try ssa.computeDominators(a, f);
+    for (home, 0..) |b, i| {
+        if (tree.rpo_num[b] == NONE) continue;
+        var inputs = f.operands(i);
+        while (inputs.next()) |x| {
+            // A phi reads at the end of the block that brings the value.
+            const at = x.block orelse b;
+            if (x.value >= home.len or at >= f.blocks.items.len) return error.WrongAllocation;
+            if (tree.rpo_num[at] == NONE) continue;
+            const from = home[x.value];
+            if (x.block == null and from == at) {
+                if (x.value >= i) return error.WrongAllocation;
+            } else if (!tree.dominates(from, at)) return error.WrongAllocation;
+        }
+    }
 }
 
 /// The graph is the old one, and each instruction is in its block.
