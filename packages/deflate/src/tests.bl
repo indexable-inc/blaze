@@ -1115,6 +1115,14 @@ fn random_bytes_cost_the_stored_blocks_heads_alone() {
 }
 
 #[test]
+fn literal_gaps_and_competing_short_matches_keep_the_same_plan() {
+    let data = b"abcXabcYabcZabcabcabcXabcYabcZ!abcXabcYabcZ?";
+    let coded = compress(data, Level::Default, &[1, 8, 11], NoPlant);
+    // Keep the encoded bytes when skipping prices for one- and two-byte prefixes.
+    assert_eq!(coded.as_slice(), &[75, 76, 74, 142, 0, 226, 72, 32, 142, 2, 98, 48, 66, 136, 40, 34, 115, 236, 1]);
+}
+
+#[test]
 fn deflate_is_deterministic_across_runs() {
     // Equal input and level, equal bytes: the record keys of compressed records rest on it.
     let data = Vec::from_iter_in((0..300_000u32).map(|i| (i.wrapping_mul(i) >> 7).to_le_bytes()[0]), heap());
