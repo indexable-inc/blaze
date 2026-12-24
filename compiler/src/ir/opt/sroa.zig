@@ -85,7 +85,7 @@ pub fn byteFacts(a: Allocator, f: *Function) !Bits {
 
 const Plan = @import("rewrite.zig");
 const halves = @import("halves.zig");
-const runs = @import("passes.zig").runs;
+const runs = @import("../passes.zig").runs;
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
     return runTracked(a, f, scratch, null);

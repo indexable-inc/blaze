@@ -181,7 +181,7 @@ pub fn retarget(f: *F, from: Block, old: Block, new: Block) void {
 }
 
 /// `b` has no edge from `from` any more.
-fn leave(f: *F, b: Block, from: Block) void {
+pub fn leave(f: *F, b: Block, from: Block) void {
     const info = &f.blocks.items[b];
     const preds = f.block_preds.items[info.preds_start..][0..info.preds_len];
     preds[std.mem.findScalar(Block, preds, from).?] = preds[preds.len - 1];
