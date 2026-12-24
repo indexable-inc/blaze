@@ -1,0 +1,131 @@
+//! Steps through text that is known to be TOML.
+
+#[derive(Clone, Copy)]
+pub type Text<'t>(text: &'t str, at: usize)
+
+/// What was between two elements.
+#[derive(Clone, Copy, Default)]
+pub type Seen(pub line: bool, pub comment: bool)
+
+impl<'t> Text<'t> {
+    pub fn new(text: &'t str) -> Text<'t> { Text { text, at: 0 } }
+
+    pub fn peek(self) -> Option<u8> { self.text.as_bytes().get(self.at).copied() }
+
+    pub fn stands(self, what: &str) -> bool { self.rest().starts_with(what.as_bytes()) }
+
+    fn rest(self) -> &'t [u8] { self.text.as_bytes().get(self.at..).unwrap_or_default() }
+
+    pub fn skip(mut self, bytes: usize) { self.at += bytes; }
+
+    /// What the next `bytes` bytes are.
+    fn take(mut self, bytes: usize) -> &'t str {
+        let from = self.at;
+        self.at += bytes;
+        self.text.get(from..self.at).unwrap_or_default()
+    }
+
+    pub fn spaces(mut self) {
+        while let Some(b' ' | b'\t') = self.peek() {
+            self.at += 1;
+        }
+    }
+
+    /// Go past the end of the line if it is here.
+    pub fn line_end(mut self) -> bool {
+        let long = if self.stands("\n") { 1 } else if self.stands("\r\n") { 2 } else { 0 };
+        self.at += long;
+        long != 0
+    }
+
+    /// The comment that starts here, without the spaces at its end.
+    pub fn comment(mut self) -> &'t str {
+        let long = memchr::memchr(b'\n', self.rest()).unwrap_or(self.rest().len());
+        let text = self.take(long);
+        // The end of the line stays.
+        let text = match text.strip_suffix('\r') {
+            Some(text) if self.stands("\n") => {
+                self.at -= 1;
+                text
+            },
+            Some(_) | None => text,
+        };
+        text.trim_end_matches([' ', '\t'])
+    }
+
+    /// Go past spaces, line ends and comments.
+    pub fn skip_between(mut self) -> Seen {
+        let mut seen = Seen::default();
+        loop {
+            self.spaces();
+            if self.peek() == Some(b'#') {
+                self.comment();
+                seen.comment = true;
+            } else if self.line_end() {
+                seen.line = true;
+            } else {
+                return seen;
+            }
+        }
+    }
+
+    /// One part of a key.
+    pub fn key(mut self) -> &'t str {
+        if let Some(b'"' | b'\'') = self.peek() {
+            return self.string();
+        }
+        let long = self.rest().iter().take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')).count();
+        self.take(long)
+    }
+
+    /// A key with all its parts, the equals sign and the spaces around it.
+    pub fn whole_key(mut self) {
+        loop {
+            self.spaces();
+            self.key();
+            self.spaces();
+            let more = self.peek() == Some(b'.');
+            self.skip(1);
+            if !more {
+                return self.spaces();
+            }
+        }
+    }
+
+    /// A value that is no array and no table.
+    pub fn scalar(mut self) -> &'t str {
+        if let Some(b'"' | b'\'') = self.peek() {
+            return self.string();
+        }
+        let long = self.rest().iter().take_while(|byte| !matches!(byte, b',' | b']' | b'}' | b'#' | b'\n' | b'\r')).count();
+        let text = self.take(long).trim_end_matches([' ', '\t']);
+        self.at -= long - text.len();
+        text
+    }
+
+    /// A string in any of the four forms.
+    fn string(mut self) -> &'t str {
+        let bytes = self.rest();
+        let quote = bytes.first().copied().unwrap_or(b'"');
+        let long = bytes.get(1) == Some(&quote) && bytes.get(2) == Some(&quote);
+        let mut at = if long { 3 } else { 1 };
+        while let Some(ahead) = bytes.get(at..).and_then(|rest| memchr::memchr2(quote, b'\\', rest)) {
+            at += ahead;
+            if bytes.get(at) == Some(&b'\\') {
+                at += if quote == b'"' { 2 } else { 1 };
+                continue;
+            }
+            if !long {
+                at += 1;
+                break;
+            }
+            let quotes = bytes.iter().skip(at).take_while(|byte| **byte == quote).count();
+            at += quotes;
+            // Up to two of them before the last three belong to the text.
+            if quotes >= 3 {
+                break;
+            }
+        }
+        self.take(at)
+    }
+}
