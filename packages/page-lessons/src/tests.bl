@@ -63,3 +63,29 @@ fn upgrades_cycle_through_all_three_versions() {
     assert!(step(&mut s, 116, 0).contains("Start over"));
     assert!(step(&mut s, 116, 0).contains("Rust · 58 tokens."));
 }
+
+#[test]
+fn numeric_questions_can_be_composed() {
+    let mut s = Lessons::default();
+    let mut html = String::new();
+    s.ask(&mut html, "packages.where(.unsafe == 0).sort(-.lines).take(5)").unwrap();
+    assert_eq!(html.matches("<tr>").count(), 6);
+    assert!(html.contains("<td>vt</td>"));
+    html.clear();
+    s.ask(&mut html, "packages.where(.tests>100 && .lines<5k).count()").unwrap();
+    assert!(html.contains("packages ·"));
+    html.clear();
+    s.ask(&mut html, "packages.where(.missing>1)").unwrap();
+    assert!(html.contains("error"));
+}
+
+#[test]
+fn predicates_preserve_order_and_totals() {
+    let mut rows = [""; 160];
+    let filtered = packages::run(&mut rows, "packages.where(.tests > 100 && .lines < 5k)").unwrap();
+    assert_eq!(filtered.n, 0);
+    let sum = packages::run(&mut rows, "packages.sort(-.lines).take(2).sum(.lines)").unwrap();
+    assert_eq!(sum.sum, Some(60222 + 49832));
+    assert!(packages::run(&mut rows, "packages.count().take(2)").is_none());
+    assert!(packages::run(&mut rows, "packages.where(.lines > 999999999M)").is_none());
+}

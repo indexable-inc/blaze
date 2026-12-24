@@ -1,43 +1,129 @@
 //! Numeric questions over the prototype's package census of 2026-12-23.
+//! Apply each operation to a bounded list of rows, never to source code.
 const DATA: &str = include_str!("snapshot.csv");
+const COLUMNS: [&str; 5] = [".name", ".lines", ".functions", ".tests", ".unsafe"];
 
-fn compare(fields: &[&str; 5], condition: &str) -> Option<bool> {
-    let mut w = condition.split_ascii_whitespace();
-    let key = match w.next()? {
-        ".lines" => 1, ".functions" => 2, ".tests" => 3, ".unsafe" => 4, _ => return None,
-    };
-    let a = fields[key].parse::<u32>().ok()?;
-    let op = w.next()?;
-    let arg = w.next()?;
-    let b = if let Some(k) = arg.strip_suffix('k') { k.parse::<u32>().ok()?.checked_mul(1000)? } else { arg.parse::<u32>().ok()? };
-    if w.next().is_some() { return None; }
-    match op {
-        ">" => Some(a > b), "<" => Some(a < b), "==" => Some(a == b),
-        ">=" => Some(a >= b), "<=" => Some(a <= b), "!=" => Some(a != b),
-        _ => None,
+fn numeric(field: &str) -> Option<usize> {
+    COLUMNS.iter().position(|&col| field.trim() == col).filter(|&i| i > 0)
+}
+
+fn number(src: &str) -> Option<u32> {
+    let s = src.trim();
+    if let Some(k) = s.strip_suffix('k') { k.parse::<u32>().ok()?.checked_mul(1000) }
+    else if let Some(m) = s.strip_suffix('M') { m.parse::<u32>().ok()?.checked_mul(1_000_000) }
+    else { s.parse::<u32>().ok() }
+}
+
+fn value(row: &str, i: usize) -> Option<u32> {
+    row.split(',').nth(i)?.parse().ok()
+}
+
+fn compare(row: &str, condition: &str) -> Option<bool> {
+    for op in [">=", "<=", "!=", "==", "<", ">"] {
+        if let Some((field, arg)) = condition.split_once(op) {
+            let a = value(row, numeric(field)?)?;
+            let b = number(arg)?;
+            return Some(match op {
+                ">" => a > b, "<" => a < b, "==" => a == b,
+                ">=" => a >= b, "<=" => a <= b, _ => a != b,
+            });
+        }
     }
+    None
+}
+
+fn matches(row: &str, condition: &str) -> Option<bool> {
+    let mut any = false;
+    for branch in condition.split("||") {
+        let mut all = true;
+        for c in branch.split("&&") { all &= compare(row, c)?; }
+        any |= all;
+    }
+    Some(any)
+}
+
+type Selection(n: usize, count: bool, sum: Option<u32>)
+
+fn run(rows: &mut [&'static str], text: &str) -> Option<Selection> {
+    let mut n = 0;
+    for row in DATA.lines() {
+        *rows.get_mut(n)? = row;
+        n += 1;
+    }
+    let mut rest = text.strip_prefix("packages")?;
+    while !rest.is_empty() {
+        let (op, after) = rest.strip_prefix('.')?.split_once('(')?;
+        let (arg, tail) = after.split_once(')')?;
+        rest = tail;
+        match op {
+            "where" => {
+                matches("sample,1,1,1,1", arg)?;
+                let mut kept = 0;
+                for i in 0..n {
+                    let row = *rows.get(i)?;
+                    if matches(row, arg)? {
+                        *rows.get_mut(kept)? = row;
+                        kept += 1;
+                    }
+                }
+                n = kept;
+            }
+            "sort" => {
+                let field = numeric(arg.trim_start_matches('-'))?;
+                let descending = arg.starts_with('-');
+                // Stable insertion sort on this small snapshot keeps ties in source order.
+                for i in 1..n {
+                    let item = *rows.get(i)?;
+                    let key = value(item, field)?;
+                    let mut j = i;
+                    while j > 0 {
+                        let prev = *rows.get(j - 1)?;
+                        let k = value(prev, field)?;
+                        if if descending { k >= key } else { k <= key } { break; }
+                        *rows.get_mut(j)? = prev;
+                        j -= 1;
+                    }
+                    *rows.get_mut(j)? = item;
+                }
+            }
+            "take" => n = n.min(number(arg)? as usize),
+            "count" if arg.is_empty() && rest.is_empty() => return Some(Selection { n, count: true, sum: None }),
+            "sum" if rest.is_empty() => {
+                let field = numeric(arg)?;
+                let mut total = 0u32;
+                for row in rows.iter().take(n) { total = total.checked_add(value(row, field)?)?; }
+                return Some(Selection { n, count: false, sum: Some(total) });
+            }
+            _ => return None,
+        }
+    }
+    Some(Selection { n, count: false, sum: None })
 }
 
 fn query(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
-    let condition = text.strip_prefix("packages.where(").and_then(|s| s.strip_suffix(')'));
-    if text != "packages" && condition.is_none() {
-        return super::say(mut *out, "ask", false, format_args!("Try packages.where(.tests &gt; 100)"));
-    }
-    let mut count = 0;
-    out.write_str("<template data-target=\"#ask .acts\"></template><template data-target=\"#ask .view\"><table><tr><th>name</th><th>lines</th><th>functions</th><th>tests</th><th>unsafe</th></tr>")?;
-    for line in DATA.lines() {
-        let mut fields = [""; 5];
-        for (slot, field) in fields.iter_mut().zip(line.split(',')) { *slot = field; }
-        if let Some(filter) = condition {
-            if !filter.split("&&").all(|c| compare(&fields, c) == Some(true)) { continue; }
-        }
-        count += 1;
-        if count <= 7 {
+    let mut rows = [""; 160];
+    let Some(selection) = run(&mut rows, text) else {
+        return super::say(mut *out, "ask", false, format_args!("error: Try packages.where(.tests &gt; 100).sort(-.lines).take(5)"));
+    };
+    out.write_str("<template data-target=\"#ask .acts\"></template><template data-target=\"#ask .view\">")?;
+    let n = selection.n;
+    if let Some(sum) = selection.sum {
+        write!(out, "<p class=\"one\">{sum}</p>")?;
+    } else if selection.count {
+        write!(out, "<p class=\"one\">{n}</p>")?;
+    } else {
+        out.write_str("<table><tr><th>name</th><th>lines</th><th>functions</th><th>tests</th><th>unsafe</th></tr>")?;
+        for row in rows.iter().take(n.min(7)) {
             out.write_str("<tr>")?;
-            for field in fields { write!(out, "<td>{field}</td>")?; }
+            for field in row.split(',') {
+                out.write_str("<td>")?;
+                super::upgrade::escaped(mut *out, field)?;
+                out.write_str("</td>")?;
+            }
             out.write_str("</tr>")?;
         }
+        out.write_str("</table>")?;
     }
-    out.write_str("</table></template>")?;
-    super::say(mut *out, "ask", true, format_args!("{count} packages · 23 December 2026"))
+    out.write_str("</template>")?;
+    super::say(mut *out, "ask", true, format_args!("{n} packages · 23 December 2026"))
 }

@@ -61,10 +61,10 @@ impl Rows {
 }
 
 #[derive(Clone, Copy, Default)]
-type Change(before: Rows, count: usize, undo: usize, undone: bool, action: &'static str)
+type Change(before: Rows, count: usize, undo: usize, undone: bool, action: Option<&'static str>)
 
 #[derive(Default)]
-type Project(main: Rows, draft: Rows, changes: [Change; 16], len: usize, mode: usize, pick: u8, selected: bool, operation: &'static str)
+type Project(main: Rows, draft: Rows, changes: [Change; 16], len: usize, mode: usize, pick: u8, selected: bool, operation: Option<&'static str>)
 
 fn input(out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
     out.write_str("<template data-target=\"#ask input\" data-attr=\"value\">")?;
@@ -91,12 +91,12 @@ impl Project {
 
     fn reset(mut self) {
         self.draft = self.main;
-        self.operation = "";
+        self.operation = None;
         self.selected = false;
     }
 
     fn record(mut self, count: usize, action: &'static str, undo: usize) {
-        let Some(slot) = self.changes.get_mut(self.len) else { return; }; *slot = Change { before: self.main, count, action, undo, undone: false };
+        let Some(slot) = self.changes.get_mut(self.len) else { return; }; *slot = Change { before: self.main, count, action: Some(action), undo, undone: false };
         self.len += 1;
     }
 
@@ -113,8 +113,8 @@ impl Project {
         let count = self.changed();
         match id {
             101..=104 => self.mode = (id - 101) as usize,
-            112 if self.draft.broken().is_none() && !self.operation.is_empty() => {
-                self.record(count, self.operation, 0);
+            112 if self.draft.broken().is_none() && self.operation.is_some() => {
+                self.record(count, self.operation.ok_or(core::fmt::Error)?, 0);
                 self.main = self.draft;
                 self.reset();
                 self.draw(mut *out)?;
@@ -209,7 +209,7 @@ impl Project {
             self.draft.removed |= 1 << i;
             "inline"
         } else { return Err("Try rename, remove, or inline the tax expression."); };
-        self.operation = if self.operation.is_empty() { verb } else { "multiple edits" };
+        self.operation = Some(if self.operation.is_none() { verb } else { "multiple edits" });
         Ok(())
     }
 }
@@ -228,7 +228,7 @@ impl Project {
             _ => {
                 out.write_str("<table><tr><th>change</th><th>operation</th><th>definitions</th></tr>")?;
                 for (i, row) in self.changes.iter().take(self.len).enumerate().rev() {
-                    write!(out, "<tr><td>{}</td><td>{}", i + 1, row.action)?;
+                    write!(out, "<tr><td>{}</td><td>{}", i + 1, row.action.ok_or(core::fmt::Error)?)?;
                     if row.undo != 0 { write!(out, " of change {}", row.undo)?; }
                     write!(out, "</td><td>{}</td></tr>", row.count)?;
                 }
@@ -237,7 +237,7 @@ impl Project {
         }
         out.write_str("</template><template data-target=\"#ask .acts\">")?;
         let broken = self.draft.broken();
-        if !self.operation.is_empty() {
+        if self.operation.is_some() {
             let disabled = if broken.is_some() { " disabled" } else { "" };
             write!(out, r#"<button type="button" data-control="112"{disabled}>Apply draft</button><button type="button" data-control="113">Discard</button>"#)?;
             if !self.main.gift && broken.is_none() && self.draft.live(2) {
@@ -249,7 +249,7 @@ impl Project {
         out.write_str("</template>")?;
         if let Some((i, j)) = broken {
             super::say(mut *out, "ask", false, format_args!("Can’t apply this draft. `{}` still calls `{}`.", self.draft.name(i), self.draft.name(j)))
-        } else if !self.operation.is_empty() {
+        } else if self.operation.is_some() {
             let n = self.changed();
             let plural = if n == 1 { "" } else { "s" };
             super::say(mut *out, "ask", true, format_args!("Draft · {n} definition{plural} changed. All calls resolve."))

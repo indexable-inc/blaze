@@ -25,6 +25,7 @@ The example project has seven stable definition numbers and room for sixteen
 changes. No input runs as code. The promise messages use the original compiler
 witnesses. The package query uses the prototype's 23 December 2026 census,
 stored as CSV in name, lines, functions, tests and unsafe order. It accepts
-numeric comparisons joined with `&&` and shows the first seven matches.
+numeric comparisons joined with `&&` and `||`, plus `sort`, `take`, `count` and
+`sum` on numeric fields. It shows the first seven matches.
 Run `blaze test packages/page-lessons` to exercise the same state transitions
 and output as the page.
