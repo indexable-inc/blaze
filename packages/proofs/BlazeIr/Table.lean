@@ -39,7 +39,8 @@ def Leaf.named : String → Option Leaf
   | "0" => some .zero | "1" => some .one | "ones" => some .ones | "sign" => some .sign | "smax" => some .smax
   | "0xff" => some .low8 | "0xffff" => some .low16 | "0xffffffff" => some .low32
   | "log2A" => some .log2A | "A-1" => some .«A-1» | "A+1" => some .«A+1» | "A+B" => some .«A+B»
-  | "A-B" => some .«A-B» | "A&B" => some .«A&B» | "A*B+C" => some .«A*B+C» | "A+C" => some .«A+C»
+  | "A-B" => some .«A-B» | "A&B" => some .«A&B» | "A|B" => some .«A|B»
+  | "ones>>A" => some .«ones>>A» | "ones<<A" => some .«ones<<A» | "A*B+C" => some .«A*B+C» | "A+C" => some .«A+C»
   | "A%W" => some .«A%W» | "W-1" => some .«W-1»
   | _ => none
 
@@ -50,6 +51,8 @@ def Guard.named : String → Option Guard
   | "A<B" => some .«A<B» | "A<=B" => some .«A<=B» | "A!=0" => some .«A!=0»
   | "A*B+C<2^(W/2)" => some .«A*B+C<2^(W/2)» | "A+C<2^(W/2)" => some .«A+C<2^(W/2)»
   | "A%W=0" => some .«A%W=0» | "A%W!=0" => some .«A%W!=0» | "A&B=A" => some .«A&B=A»
+  | "B<W,A>>B=ones>>B" => some .«B<W,A>>B=ones>>B»
+  | "B<W,A<<B=ones<<B" => some .«B<W,A<<B=ones<<B»
   | _ => none
 
 /-- One term from the front of the words of a side, and the rest. -/

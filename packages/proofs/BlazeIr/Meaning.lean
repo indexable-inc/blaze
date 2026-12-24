@@ -71,7 +71,7 @@ def Op.eval (op : Op) (a b : BitVec w) : Option (BitVec w) :=
 inductive Leaf where
   | x | y | z | f | m | A | B | C
   | zero | one | ones | sign | smax | low8 | low16 | low32
-  | log2A | «A-1» | «A+1» | «A+B» | «A-B» | «A&B» | «A*B+C» | «A+C» | «A%W» | «W-1»
+  | log2A | «A-1» | «A+1» | «A+B» | «A-B» | «A&B» | «A|B» | «ones>>A» | «ones<<A» | «A*B+C» | «A+C» | «A%W» | «W-1»
   deriving Repr, DecidableEq
 
 /-- What stands for the letters of a rule. -/
@@ -107,6 +107,9 @@ def Leaf.eval (e : Env w) : Leaf → Option (BitVec w)
   | .«A+B» => some (e.A + e.B)
   | .«A-B» => some (e.A - e.B)
   | .«A&B» => some (e.A &&& e.B)
+  | .«A|B» => some (e.A ||| e.B)
+  | .«ones>>A» => some (BitVec.allOnes w >>> e.A.toNat)
+  | .«ones<<A» => some (BitVec.allOnes w <<< e.A.toNat)
   | .«A*B+C» => within (e.A.toNat * e.B.toNat + e.C.toNat) (e.A * e.B + e.C)
   | .«A+C» => within (e.A.toNat + e.C.toNat) (e.A + e.C)
   | .«A%W» => some (count e.A)
@@ -143,6 +146,7 @@ def Term.eval (e : Env w) : Term → Option (BitVec w)
 inductive Guard where
   | always | «pow2(A)» | «A+1<W» | «A+B<W» | «A,B<W<=A+B» | «A+B=W» | «A=W-1» | «A<W» | «A<=B<W»
   | «A<B» | «A<=B» | «A!=0» | «A*B+C<2^(W/2)» | «A+C<2^(W/2)» | «A%W=0» | «A%W!=0» | «A&B=A»
+  | «B<W,A>>B=ones>>B» | «B<W,A<<B=ones<<B»
   deriving Repr, DecidableEq
 
 /-- The tests of `allowed` in `rules.zig` and `vector_rules.zig`, each as it stands there: on words, whose sum wraps, and at twice the
@@ -168,6 +172,8 @@ def Guard.holds (e : Env w) (guard : Guard) : Prop :=
   | .«A%W=0» => a.toNat % w = 0
   | .«A%W!=0» => a.toNat % w ≠ 0
   | .«A&B=A» => a &&& b = a
+  | .«B<W,A>>B=ones>>B» => b.toNat < w ∧ (~~~a) >>> b.toNat = 0#w
+  | .«B<W,A<<B=ones<<B» => b.toNat < w ∧ (~~~a) <<< b.toNat = 0#w
 
 instance (e : Env w) (g : Guard) : Decidable (g.holds e) := by
   cases g <;> dsimp only [Guard.holds] <;> infer_instance

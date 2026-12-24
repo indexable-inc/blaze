@@ -51,15 +51,6 @@ theorem self_add (x : BitVec w) : x + x = x <<< 1 := by
   congr 1
   omega
 
-/-- The low bits are gone already. -/
-theorem lsr_shl_lsr (x : BitVec w) {a b : Nat} (h : a ≤ b) : x >>> a <<< a >>> b = x >>> b := by
-  ext i hi
-  simp only [BitVec.getElem_ushiftRight, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight]
-  by_cases hb : b + i < w
-  · have e : a + (b + i - a) = b + i := by omega
-    simp [hb, e, show ¬ b + i < a by omega]
-  · simp [hb, BitVec.getLsbD_of_ge x (b + i) (by omega)]
-
 /-! ### Products -/
 
 theorem smulh_zero (x : BitVec w) : ((x.signExtend (2 * w) * (0#w).signExtend (2 * w)) >>> w).setWidth w = 0#w := by
@@ -209,6 +200,17 @@ theorem half_fits {n : Nat} (h : n < 2 ^ (w / 2)) : n < 2 ^ w :=
 theorem field_cut {n : Nat} (h : n < 2 ^ (w / 2)) : n % 2 ^ w < 2 ^ (w / 2) := by
   rwa [Nat.mod_eq_of_lt (half_fits h)]
 
+/-- A shift drops the bits that the mask clears. -/
+theorem lsr_drops (x : BitVec w) {A : BitVec w} {n : Nat} (h : (~~~A) >>> n = 0#w) : (x &&& A) >>> n = x >>> n := by
+  have split : x >>> n = (x &&& A) >>> n ||| (x &&& ~~~A) >>> n := by
+    rw [← BitVec.ushiftRight_or_distrib]; congr 1; ext i hi; simp; cases x[i] <;> cases A[i] <;> rfl
+  rw [split, BitVec.ushiftRight_and_distrib x (~~~A), h]; simp
+
+theorem shl_drops (x : BitVec w) {A : BitVec w} {n : Nat} (h : (~~~A) <<< n = 0#w) : (x &&& A) <<< n = x <<< n := by
+  have split : x <<< n = (x &&& A) <<< n ||| (x &&& ~~~A) <<< n := by
+    rw [← BitVec.shiftLeft_or_distrib]; congr 1; ext i hi; simp; cases x[i] <;> cases A[i] <;> rfl
+  rw [split, BitVec.shiftLeft_and_distrib (x := x) (y := ~~~A), h]; simp
+
 /-! ### Guards -/
 
 /-- The guards on the numbers that the words stand for. -/
@@ -230,6 +232,8 @@ def Guard.says (e : Env w) : Guard → Prop
   | .«A%W=0» => e.A.toNat % w = 0
   | .«A%W!=0» => ¬ e.A.toNat % w = 0
   | .«A&B=A» => e.A &&& e.B = e.A
+  | .«B<W,A>>B=ones>>B» => e.B.toNat < w ∧ (~~~e.A) >>> e.B.toNat = 0#w
+  | .«B<W,A<<B=ones<<B» => e.B.toNat < w ∧ (~~~e.A) <<< e.B.toNat = 0#w
 
 theorem wide_fits {n : Nat} (h : n < 2 ^ (2 * w)) (z : BitVec.ofNat (2 * w) n >>> (w / 2) = 0#(2 * w)) :
     n < 2 ^ (w / 2) := by
@@ -281,8 +285,8 @@ macro "rule" : tactic => `(tactic| (
     BitVec.ushiftRight_eq', BitVec.sshiftRight', toNat_count, bind, pure,
     Option.bind_some, Option.bind_eq_some_iff, Option.ite_none_left_eq_some, Option.ite_none_right_eq_some,
     Option.some.injEq] at h ⊢
-  try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice,
-    self_add, lsr_shl_lsr, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_le,
+  try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops,
+    self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_le,
     low8_mask, low16_mask, low32_mask,
     half_fits, field_cut, BitVec.add_assoc, or_and_right, and_assoc]
   try grind))

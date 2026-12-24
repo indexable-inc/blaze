@@ -37,15 +37,15 @@ the refinement is equality.
   whose results count as 0 or 1 give nothing else. What `mask` in `vector_rules.zig` takes for a mask is one. The
   wrong rules that the tests beside the tables plant are refuted.
 - **Tested**: that [Meaning.lean](BlazeIr/Meaning.lean) means what `meaning.zig` and the two tables compute. Both run on
-  7.7 million values: every pair of bytes for each operation, and chosen words at the other widths. The run also
-  compares the rules as each side read them, and has to find 63 planted mistakes.
+  some 8 million values: every pair of bytes for each operation, and chosen words at the other widths. The run also
+  compares the rules as each side read them, and has to find every planted mistake.
 - **Trusted**: Lean's kernel with `propext`, `Classical.choice` and `Quot.sound`. The matchers and the
   builders beside the tables, with the facts about constants and flags that the pass gives them. That Zig's `mask`
   is written as the proof says, that a pass uses a rule of words only on words, and that the generated machine code
   does what the operations mean.
 
-`bv_decide` proves 93 of the 101 lines for words at 64 bits without help. We do not use it: it adds an axiom that trusts
-compiled code, and its proofs hold at one width.
+`bv_decide` proved 93 of the first 101 lines for words at 64 bits without help. We do not use it: it adds an axiom
+that trusts compiled code, and its proofs hold at one width.
 
 ## Connect each instance
 

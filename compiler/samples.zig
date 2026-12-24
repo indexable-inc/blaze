@@ -111,9 +111,20 @@ fn compare(comptime T: type, comptime rule: anytype, comptime line: anytype, ran
         const x = pick(T, random, &all) & if (comptime rules.uses(rule.lhs, .f)) 1 else ~@as(T, 0);
         const y = pick(T, random, &all);
         const z = pick(T, random, &all);
-        const a = field(T, comptime rules.isField(rule.lhs, .A), pick(T, random, &all));
+        // Also a mask that has all bits but a few at one end.
+        const end = random.uintLessThan(std.math.Log2Int(T), w - 1);
+        const some = pick(T, random, &all) | switch (random.uintLessThan(u8, 4)) {
+            0 => @as(T, std.math.maxInt(T)) << end,
+            1 => @as(T, std.math.maxInt(T)) >> end,
+            else => 0,
+        };
+        const a = field(T, comptime rules.isField(rule.lhs, .A), some);
         // Often the count that makes a whole turn together with A.
-        const other = if (random.boolean()) w -% a else pick(T, random, &all);
+        const other = switch (random.uintLessThan(u8, 8)) {
+            0...3 => w -% a,
+            4 => end,
+            else => pick(T, random, &all),
+        };
         const b = field(T, comptime rules.isField(rule.lhs, .B), other);
         const c = field(T, comptime rules.isField(rule.lhs, .C), pick(T, random, &all));
         try out.print("{x} {x} {x} {x} {x} {x}", .{ x, y, z, a, b, c });
