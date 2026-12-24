@@ -267,6 +267,17 @@ fn narrow32(a: u32, b: u32, tail: []const u32, last_use: bool) ?u32 {
     if (d != t and !last_use and !dead(tail, t, false)) return null;
     return (a & 0x7FFF_FFE0) | d;
 }
+/// `ldrb wT; sxtb xD, wT`, and the same with 2 and 4 bytes: the load that brings the sign with it.
+fn signedLoad(a: u32, b: u32, tail: []const u32, last_use: bool) ?u32 {
+    const size = a >> 30;
+    // LDR with an unsigned offset, with a small signed one, and with a register.
+    if (size == 3 or (a & 0x3FC0_0000 != 0x3940_0000 and a & 0x3FE0_0C00 != 0x3840_0000 and a & 0x3FE0_0C00 != 0x3860_0800)) return null;
+    const last = (@as(u32, 8) << @intCast(size)) - 1;
+    const t = rd(a);
+    if (b & 0xFFFF_FC00 != 0x9340_0000 | last << 10 or rn(b) != t or t == 31 or rd(b) == 31) return null;
+    if (rd(b) != t and !last_use and !dead(tail, t, false)) return null;
+    return (a & ~@as(u32, 0x00C0_001F)) | 0x0080_0000 | rd(b);
+}
 fn subCompare(a: u32, b: u32) ?u32 {
     const r = rd(a);
     if (r == 31) return null;
@@ -565,7 +576,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
                     }
                 }
             }
-            if (pair(a, b) orelse subCompare(a, b) orelse narrow32(a, b, w[2..], entries[i].last_use)) |fused| {
+            if (pair(a, b) orelse subCompare(a, b) orelse narrow32(a, b, w[2..], entries[i].last_use) orelse signedLoad(a, b, w[2..], entries[i].last_use)) |fused| {
                 map[i + 1] = out;
                 words[out] = fused;
                 out += 1;

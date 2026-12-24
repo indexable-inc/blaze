@@ -76,6 +76,9 @@ const rewrites = [_]Rewrite{
     .{ .name = "add32 imm", .old = &.{ enc.addImm(0, 1, 13, false), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
     .{ .name = "mul32", .old = &.{ enc.mulReg(0, 1, 2), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
     .{ .name = "madd32", .old = &.{ enc.mulReg(9, 1, 2), enc.addReg(9, 3, 9), enc.andImm(0, 9, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
+    .{ .name = "ldrsb", .old = &.{ enc.ldrbImm(9, 1, 3), enc.sbfx(0, 9, .{ .first = 0, .last = 7 }), enc.RET } },
+    .{ .name = "ldursh", .old = &.{ 0x785f_e020, enc.sbfx(0, 0, .{ .first = 0, .last = 15 }), enc.RET } },
+    .{ .name = "ldrsw with a register", .old = &.{ enc.ldrWRegShift(9, 1, 2, true), enc.sbfx(0, 9, .{ .first = 0, .last = 31 }), enc.RET } },
     // AND; CBZ; ADD shifted; ADD; MOV; B; LSR; MOV in a counted loop.
     // Where word 3 counts, word 2 has just made both of its sources equal.
     .{ .name = "shifted diamond", .live = returned | 3 << 9, .same = 0x9100_054b, .old = &.{
@@ -278,6 +281,16 @@ test "peephole integer, shift and explicitly contracted FP words" {
         .{ .name = "shift add", .first = enc.lslImm(0, 2, 5), .second = enc.addReg(0, 1, 0), .fused = 0x8b02_1420 },
         .{ .name = "shift subtract", .first = enc.lslImm(0, 2, 63), .second = enc.subReg(0, 1, 0), .fused = 0xcb02_fc20 },
     };
+    // The words are from LLVM's assembler. One of another width, or with the narrow value read again, stays.
+    const byte, const half, const word = .{ enc.sbfx(0, 9, .{ .first = 0, .last = 7 }), enc.sbfx(0, 9, .{ .first = 0, .last = 15 }), enc.sbfx(0, 9, .{ .first = 0, .last = 31 }) };
+    try expectStream(&.{ enc.ldrbImm(9, 1, 3), byte, enc.RET }, &.{ 0x3980_0c20, enc.RET });
+    try expectStream(&.{ 0x785f_e029, half, enc.RET }, &.{ 0x789f_e020, enc.RET });
+    try expectStream(&.{ enc.ldrWRegShift(9, 1, 2, true), word, enc.RET }, &.{ 0xb8a2_7820, enc.RET });
+    for ([_][3]u32{
+        .{ enc.ldrbImm(9, 1, 3), half, enc.RET },
+        .{ enc.ldr64Imm(9, 1, 3), word, enc.RET },
+        .{ enc.ldrbImm(9, 1, 3), byte, enc.strbImm(9, 1, 4) },
+    }) |stays| try expectStream(&(stays ++ .{enc.RET}), &(stays ++ .{enc.RET}));
     for (cases) |case| {
         errdefer std.debug.print("peephole {s}\n", .{case.name});
         try expectStream(&.{ case.first, case.second, enc.RET }, &.{ case.fused, enc.RET });

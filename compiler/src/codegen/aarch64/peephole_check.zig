@@ -50,6 +50,8 @@ const Tag = enum(u32) {
     sub,
     mul,
     shl,
+    /// The low `k` bytes with their sign above them.
+    extend,
     band,
     zero,
     zero32,
@@ -534,6 +536,11 @@ const Check = struct {
             const last = w >> 10 & 63;
             if (last != 63 and turn == last + 1) return set(s, x.rd, try c.shifted(l, @intCast(63 - last)));
         }
+        // SBFM from bit 0: SXTB, SXTH and SXTW.
+        if (w & 0xFFFF0000 == 0x93400000) switch (w >> 10 & 63) {
+            7, 15, 31 => |last| return set(s, x.rd, try c.term(.{ .tag = .extend, .a = l, .k = (last + 1) / 8 })),
+            else => {},
+        };
         // CSEL, CSINC, CSINV and CSNEG.
         if (w & 0xBFE00800 == 0x9A800000) {
             const when = try c.condition(s.r[FLAGS], w >> 12 & 15);
@@ -569,7 +576,8 @@ const Check = struct {
             if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, x.width), v[1], x.width);
             return;
         }
-        const first = try c.load(s, at, x.width);
+        const plain = try c.load(s, at, x.width);
+        const first = if (x.signed) try c.term(.{ .tag = .extend, .a = plain, .k = x.width }) else plain;
         const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, x.width), x.width) else NONE;
         set(s, x.rd, first);
         set(s, x.rd2, second);

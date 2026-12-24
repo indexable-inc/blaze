@@ -39,6 +39,8 @@ pub const Step = struct {
     base: u8 = NO,
     index: u8 = NO,
     width: u8 = 8,
+    /// A load that fills what is above the value with its sign.
+    signed: bool = false,
     /// `a` and `b` cannot be exchanged.
     order: Order = .none,
     /// The low words of `a` and `b` become the two words of vector register `rd`.
@@ -957,6 +959,8 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn load(c: *Self, s: Step) Error!void {
+            // Only the peephole makes these, and it comes later.
+            if (s.signed) return c.fail(.unsupported, NONE, NONE, .junk);
             const old = try c.read(s.c);
             defer if (s.flags_out) {
                 c.s.regs[FLAGS] = c.temp(c.seen, 1);
