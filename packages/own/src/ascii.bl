@@ -92,6 +92,22 @@ impl<'b> Ascii<'b> {
         self.len = end;
     }
 
+    /// Write a group of vectors in order with one check for the whole group.
+    /// As in [`Ascii::lanes`], only the low seven bits of each byte are stored.
+    ///
+    /// # Panics
+    ///
+    /// When the group does not fit, or in debug builds if a byte is not ASCII.
+    #[inline]
+    pub fn vectors<const N: usize>(&mut self, vectors: &[Simd<u8, N>]) {
+        let end = self.len + vectors.len() * N;
+        let mut block = Ascii::new(&mut self.bytes[self.len..end]);
+        for &vector in vectors {
+            block.lanes(vector);
+        }
+        self.len = end;
+    }
+
     /// As [`Ascii::lanes`], for eight bytes made in one word.
     ///
     /// # Panics
@@ -213,6 +229,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vector_groups_respect_the_prefix_and_check_space_before_writing() {
+        let pair = [Simd::from_array(*b"ab"), Simd::from_array(*b"cd")];
+        let mut bytes = [0xff; 6];
+        let mut text = Ascii::new(&mut bytes);
+        text.byte(b'-');
+        text.vectors(&pair[..0]);
+        text.vectors(&pair);
+        assert_eq!(text.finish(), "-abcd");
+        assert_eq!(bytes[5], 0xff);
+
+        let mut short = [0xff; 3];
+        assert!(panics(|| Ascii::new(&mut short).vectors(&pair)));
+        assert_eq!(short, [0xff; 3]);
+    }
     #[test]
     fn a_full_buffer_refuses_and_an_empty_one_is_no_text() {
         assert_eq!(Ascii::new(&mut []).finish(), "");

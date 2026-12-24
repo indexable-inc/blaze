@@ -282,13 +282,16 @@ fn the_vector_path_is_the_scalar_one() {
         *byte = u8::try_from(at % 256).unwrap();
     }
     for start in 0..17 {
-        for len in [0, 1, 15, 16, 17, 31, 32, 33, 100, 255, 256, 257, 495] {
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 255, 256, 257, 495] {
             let input = &bytes[start..start + len];
             let mut vector = [0u8; 2 * 495];
             let mut scalar = [0u8; 2 * 495];
             let encoded = encode_into(input, &mut vector[..2 * len]).unwrap();
             encode_scalar(input, &mut scalar[..2 * len]);
             assert_eq!(encoded.as_bytes(), &scalar[..2 * len], "start {start}, len {len}");
+            scalar[..2 * len].make_ascii_uppercase();
+            let upper = encode_upper_into(input, &mut vector[..2 * len]).unwrap();
+            assert_eq!(upper.as_bytes(), &scalar[..2 * len], "upper start {start}, len {len}");
         }
     }
 }
