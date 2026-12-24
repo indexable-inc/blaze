@@ -90,6 +90,23 @@ fn scan_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 }
 
 #[test]
+fn json_string_stops_at_the_first_special_byte_in_each_lane_or_tail() {
+    let mut input = [b'x'; 49];
+    for at in 0..48 {
+        for byte in 0..=u8::MAX {
+            input[at] = byte;
+            // A later quote must not hide an earlier control byte or escape.
+            input[at + 1] = b'"';
+            for bytes in [&input[..at], &input[..=at], &input[..]] {
+                assert_eq!(find_json_string_special(bytes), scalar_oracle::find_json_string_special(bytes));
+            }
+        }
+        input[at] = b'x';
+        input[at + 1] = b'x';
+    }
+}
+
+#[test]
 fn scanners_match_the_scalar_oracle_through_bstd() {
     blaze_sim::check(Config::cases(256), |tape| scan_case(tape, Plant::Clean));
 }
