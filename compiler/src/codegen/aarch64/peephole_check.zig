@@ -269,6 +269,9 @@ const Check = struct {
         if (f.tag == .flags_add or f.tag == .flags_sub) if (c.valueOf(f.a)) |x| if (c.valueOf(f.b)) |y| {
             return .{ .term = try c.constant(1), .is = holds(f.tag == .flags_sub, x, y, code >> 1) == is };
         };
+        // A word less itself is a difference of constants too, and nothing carries out of a sum with 0.
+        if (f.tag == .flags_sub and f.a == f.b) return .{ .term = try c.constant(1), .is = holds(true, 0, 0, code >> 1) == is };
+        if (f.tag == .flags_add and code >> 1 == 1 and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = !is };
         if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0))) {
             const z = try c.isZero(f.a, true);
             return .{ .term = z.term, .is = z.is == is };
@@ -782,11 +785,15 @@ fn gpr(n: u32) u8 {
 
 test "conditions after a sum and a difference are those of the numbers" {
     const t = std.testing;
+    const less_of = 7;
     const words = [_]u64{ 0, 1, 5, 13, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) };
     for (words) |x| for (words) |y| {
         const a: i64 = @bitCast(x);
         const b: i64 = @bitCast(y);
-        const less = [_]bool{ x == y, x >= y, x -% y >> 63 != 0, @subWithOverflow(a, b)[1] != 0, x > y, a >= b, a > b };
+        // What is said without the words of a word less itself, and of the carry of a sum with 0.
+        for (0..less_of) |pair| try t.expectEqual(Check.holds(true, 0, 0, @intCast(pair)), Check.holds(true, x, x, @intCast(pair)));
+        try t.expect(!Check.holds(false, x, 0, 1) and !Check.holds(false, 0, x, 1));
+        const less = [less_of]bool{ x == y, x >= y, x -% y >> 63 != 0, @subWithOverflow(a, b)[1] != 0, x > y, a >= b, a > b };
         for (less, 0..) |want, pair| try t.expectEqual(want, Check.holds(true, x, y, @intCast(pair)));
         try t.expectEqual(@addWithOverflow(x, y)[1] != 0, Check.holds(false, x, y, 1));
         try t.expectEqual(@addWithOverflow(a, b)[1] != 0, Check.holds(false, x, y, 3));
