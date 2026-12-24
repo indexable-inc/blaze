@@ -594,7 +594,7 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
     <div class="centre">
       <div class="display">
         <div class="readout"><span class="bpm">128</span> BPM</div>
-        <svg class="scope" viewBox="0 0 400 84" aria-hidden="true" style="grid-area:1/2;width:100%;height:3.2em;min-width:0"></svg>
+        <svg class="scope" viewBox="0 0 400 84" preserveAspectRatio="none" aria-hidden="true" style="grid-area:1/2;width:100%;height:3.2em;min-width:0"></svg>
         <div class="adjust" aria-hidden="true"><span></span><strong></strong></div>
         <div class="meters" aria-hidden="true"><div style="--meter: 0%;"></div><div style="--meter: 0%;"></div></div>
       </div>
