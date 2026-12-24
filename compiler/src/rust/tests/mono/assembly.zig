@@ -281,3 +281,35 @@ test "rust.code what a function may use of the processor is what it and its crat
         try std.testing.expect(std.mem.find(u8, image.bytes.items, row[3]) != null);
     }
 }
+
+test "rust.code an instruction of the ARM processor stays one operation in the body that asks for it" {
+    const ssa = @import("../../../ir/ssa/mod.zig");
+    const Value = @import("../../names/cfg.zig").Value;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{ .target = .apple_arm64, .cfg = &[_]Value{ .{ .key = "target_os", .value = "macos" }, .{ .key = "target_arch", .value = "aarch64" } } };
+    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    // The round is a function of its own, so its body reaches `g` as a block that then joins the one around it.
+    const source = try std.mem.concat(a, u8, &.{
+        mono.fixture[0..std.mem.find(u8, mono.fixture, "fn leaf").?],
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[repr(simd)] struct V([i32;4]); impl Duplicable for V{}
+        \\unsafe extern "llvm-intrinsic"{#[link_name="llvm.aarch64.crypto.sha256h"] fn first(_:V,_:V,_:V)->V; #[link_name="llvm.aarch64.crypto.sha256h2"] fn second(_:V,_:V,_:V)->V;}
+        \\#[inline] #[target_feature(enable="sha2")] unsafe fn round(p:V,q:V,k:V)->V{unsafe{first(second(q,p,k),q,k)}}
+        \\#[inline(never)] #[target_feature(enable="sha2")] unsafe fn g(p:V,q:V,k:V)->V{unsafe{round(round(p,q,k),q,k)}}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{unsafe{g(V([1,2,3,4]),V([5,6,7,8]),V([9,10,11,12]));} 0}
+    });
+    try compile.single(a, source, null, &product);
+    const m = &product.module;
+    _ = try @import("../../../ir/opt.zig").optimizeModule(a, m);
+    var most: usize = 0;
+    for (m.functions.items) |*f| {
+        if (f.machine != null) continue;
+        try ssa.validateFunc(a, f, m);
+        const ops = f.insts.items(.op);
+        const n = std.mem.countScalar(ssa.Op, ops, .encoded);
+        most = @max(most, n);
+        if (n != 0) try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .call));
+    }
+    try std.testing.expectEqual(4, most);
+}

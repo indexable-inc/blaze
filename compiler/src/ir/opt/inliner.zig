@@ -1210,16 +1210,15 @@ pub const BlockMap = struct {
 pub fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i: usize, inst: *Inst, map: []const ValueId, blocks: BlockMap) !void {
     operands(inst, map);
     blocks.remap(inst);
-    switch (inst.op) {
-        .phi => {
-            inst.lhs = @intCast(out.phi_incomings.items.len);
-            for (source.phiArgsOf(i)) |inc| try out.phi_incomings.append(a, .{ .block = blocks.exit(inc.block), .value = map[inc.value] });
-        },
-        .call, .call_indirect, .syscall, .vector, .encoded => {
+    if (inst.op == .phi) {
+        inst.lhs = @intCast(out.phi_incomings.items.len);
+        for (source.phiArgsOf(i)) |inc| try out.phi_incomings.append(a, .{ .block = blocks.exit(inc.block), .value = map[inc.value] });
+    } else switch (inst.op.operands()) {
+        .arguments, .indirect => {
             inst.lhs = @intCast(out.call_args.items.len);
             for (source.callArgsOf(i)) |arg| try out.call_args.append(a, map[arg]);
         },
-        else => {},
+        .none, .lhs, .pair, .triple => {},
     }
 }
 
