@@ -63,6 +63,7 @@ pub const Target = enum {
         return switch (t) {
             .aarch64_macos, .aarch64_linux => aarch64.VECTOR_VALUES,
             .x86_64_linux, .x86_64_windows => x86_64.VECTOR_VALUES,
+            .wasm32 => @import("wasm.zig").VECTOR_VALUES,
         };
     }
     /// Of a program's file. Windows starts none without it.
