@@ -285,6 +285,31 @@ const Bench = struct {
         try std.testing.expectEqual(null, fetched("generated"));
     }
 
+    /// Blood's tui-stack cycles the paths of its git tree to 100,000 records. Its shallow
+    /// release checkout uses the release commit for the corpus (the older tree is absent).
+    fn cyclePaths(a: std.mem.Allocator, paths: S, count: u64) !S {
+        if (paths.len == 0) return error.EmptyTree;
+        var bytes: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, paths, '\n');
+        for (0..count) |_| {
+            const line = lines.next() orelse first: {
+                lines.reset();
+                break :first lines.next().?;
+            };
+            try bytes.appendSlice(a, line);
+            try bytes.append(a, '\n');
+        }
+        return bytes.toOwnedSlice(a);
+    }
+
+    test "versus path corpus wraps to the first path and ends on a complete line" {
+        const a = std.testing.allocator;
+        const data = try cyclePaths(a, "a\nb c", 3);
+        defer a.free(data);
+        try std.testing.expectEqualStrings("a\nb c\na\n", data);
+        try std.testing.expectEqualStrings("", try cyclePaths(a, "a", 0));
+    }
+
     /// One directory for each scale, with the same names in it: both sides get the same arguments at every scale.
     fn input(b: *Bench, scale: u64, names: []const S) !S {
         const d = b.d;
@@ -295,6 +320,12 @@ const Bench = struct {
             if (fetched(name)) |one| {
                 try d.run(.{ .argv = &.{ "curl", "-fsSL", "-o", file, one.url } });
                 try checksum(d, file, one.sha256);
+            } else if (r.eql(name, "paths100k.txt")) {
+                const paths = try d.text(.{ .argv = &.{ "git", "-C", try d.path(&.{ b.blood, "src" }), "ls-tree", "-r", "--name-only", pin.commit } });
+                const corpus = try cyclePaths(d.a, paths, 100_000);
+                const out = try std.Io.Dir.cwd().createFile(d.io, file, .{});
+                defer out.close(d.io);
+                for (0..scale) |_| try out.writeStreamingAll(d.io, corpus);
             } else try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
         }
         return dir;
