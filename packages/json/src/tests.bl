@@ -351,6 +351,10 @@ fn deep_nesting_reads_writes_and_drops_at_one_million_levels() {
         }
         ok(writer.finish());
         assert_eq!(out.as_str(), text.as_str(), "the event writer at the same depth");
+        let doc = ok(crate::Document::read_in(text.as_bytes(), limits, alloc));
+        assert_eq!(doc.nodes_in(alloc).count(), n + 1);
+        assert_eq!(ok(doc.to_string_in(WriteOptions::COMPACT, alloc)).as_str(), text.as_str());
+        drop(doc);
         let past = nested_text(n + 1);
         // Avoid recursively formatting a million-level value if the depth check regresses.
         let error = err(read_in(past.as_bytes(), limits, alloc).map(drop));
@@ -566,6 +570,13 @@ fn round_trip(tape: &Tape, plant: impl Planted<JsonPlant> + Copy) -> Result<(), 
         writer.event(&item.event).map_err(|error| Broken::Oracle(TripBroken::Writer { error }))?;
     }
     writer.finish().map_err(|error| Broken::Oracle(TripBroken::Writer { error }))?;
+    if out.as_str() != text.as_str() {
+        return Err(Broken::Oracle(TripBroken::Events { events: out, text }));
+    }
+    let doc = crate::Document::read_in(text.as_bytes(), Limits::SHIPPED, heap())
+        .map_err(|error| Broken::Oracle(TripBroken::Reader { error }))?;
+    let out = doc.to_string_in(WriteOptions::COMPACT, heap())
+        .map_err(|error| Broken::Oracle(TripBroken::Writer { error }))?;
     if out.as_str() != text.as_str() {
         return Err(Broken::Oracle(TripBroken::Events { events: out, text }));
     }
@@ -895,6 +906,47 @@ fn document_nodes_visit_each_live_child_once_with_its_decoded_key() {
         (None, Number("1.00")),
         (Some("second"), Bool(false)),
     ]));
+}
+
+#[test]
+fn a_document_releases_its_tree_on_success_and_error() {
+    let alloc = blaze_own::testing::Counting::new(heap());
+    let mut text = String::from_str_in(r#"[{"name":"\u0061","n":200}"#, heap());
+    for _ in 0..512 {
+        text.push_str(",true");
+    }
+    text.push(']');
+    for _ in 0..3 {
+        {
+            let doc = ok(crate::Document::read_in(text.as_bytes(), Limits::SHIPPED, &alloc));
+            assert_eq!(doc.nodes_in(&alloc).count(), 516);
+            assert_eq!(ok(doc.get("/512")), Some(crate::Node::Bool(true)));
+        }
+        ok(alloc.check());
+        let bad = br#"[{"name":"\u0061","name":3}]"#;
+        assert!(crate::Document::read_in(bad, Limits::SHIPPED, &alloc).is_err());
+        ok(alloc.check());
+    }
+}
+
+#[test]
+fn wide_documents_keep_distinct_keys_and_replace_at_the_first_position() {
+    let mut input = String::from_str_in("{", heap());
+    for n in 0..64 {
+        blaze_own::format_into(&mut input, core::format_args!(r#""key{n}":{n},"#));
+    }
+    let at = input.len();
+    input.push_str(r#""\u006bey0":{"x":1e+9999}}"#);
+    let refused = err(crate::Document::read_in(input.as_bytes(), Limits::SHIPPED, heap()).map(drop));
+    assert_eq!(refused, Error { at, what: What::DuplicateKey });
+    let limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+    let doc = ok(crate::Document::read_in(input.as_bytes(), limits, heap()));
+    assert_eq!(ok(doc.get("/key0/x")), Some(crate::Node::Number("1e+9999")));
+    assert_eq!(ok(doc.get("/key63")), Some(crate::Node::Number("63")));
+    assert_eq!(doc.nodes_in(heap()).count(), 66);
+    let preserve = WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
+    let out = ok(doc.to_string_in(preserve, heap()));
+    assert!(out.as_str().starts_with(r#"{"key0":{"x":1e+9999},"key1":1,"#));
 }
 
 #[test]

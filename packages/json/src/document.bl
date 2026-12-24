@@ -1,19 +1,19 @@
-//! A DOM which can round-trip numbers outside the range of the machine.
-//! Reuse the ordinary tree for strings, containers, duplicate keys and iteration.
-//! Its integer leaves are private offsets into the validated input.
+//! An immutable DOM. Keep plain text and all numbers in the input, decoded
+//! escapes in one string and the tree in flat pages. Sibling links preserve
+//! insertion order even when a duplicate replaces a whole subtree.
 
 use core::alloc::Allocator;
 
-use blaze_data::{Int, Order, Sink, Tell, Value, Visit, Walk, pointer};
-use blaze_own::String;
+use blaze_data::{Sink, pointer};
+use blaze_own::{BTreeMap, String, Vec};
 
-use crate::{Error, Event, Limits, StreamError, Unwritable, What, WriteOptions, Writer};
+use crate::{Duplicates, Error, Event, Expected, Limits, Reader, Str, StreamError, What, WriteOptions, Writer, read::Raw};
 
 /// JSON with every number kept exactly as written, including negative zero, exponent
 /// signs and trailing zeros. Whitespace and string escapes are not preserved.
 pub struct Document<'t, A: Allocator> {
-    root: Value<A>,
-    text: &'t str,
+    slots: Slots<'t, A>,
+    decoded: String<A>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,59 +34,259 @@ pub enum Node<'t> {
     Map(usize),
 }
 
+#[derive(Clone, Copy)]
+enum Text<'t> {
+    Plain(&'t str),
+    Decoded(usize, usize),
+}
+
+impl<'t> Text<'t> {
+    fn store<A: Allocator>(s: Str<'t>, decoded: &mut String<A>) -> Self {
+        if let Some(text) = s.as_plain() { return Self::Plain(text); }
+        let start = decoded.len();
+        s.decode_into(decoded);
+        Self::Decoded(start, decoded.len())
+    }
+
+    fn read<'a>(self, decoded: &'a str) -> Option<&'a str> where 't: 'a {
+        match self {
+            Self::Plain(text) => Some(text),
+            Self::Decoded(start, end) => decoded.get(start..end),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind<'t> {
+    Null,
+    Bool(bool),
+    Number(Spelling<'t>),
+    Text(Text<'t>),
+    List(usize),
+    Map(usize),
+}
+
+// Slot zero is the root, so no child or sibling link can point at it.
+struct Slot<'t> {
+    key: Option<Text<'t>>,
+    kind: Kind<'t>,
+    first: usize,
+    next: usize,
+}
+
+// Growing a single contiguous buffer can copy megabytes on each resize.
+// Only grow the directory of pages, keeping each node where it was built.
+const PAGE: usize = 256;
+
+struct Slots<'t, A: Allocator> {
+    pages: Vec<Vec<Slot<'t>, A>, A>,
+    len: usize,
+}
+
+impl<'t, A: Allocator + Clone> Slots<'t, A> {
+    fn get(&self, i: usize) -> Option<&Slot<'t>> {
+        self.pages.get(i / PAGE)?.get(i % PAGE)
+    }
+
+    fn get_mut(&mut self, i: usize) -> Option<&mut Slot<'t>> {
+        self.pages.get_mut(i / PAGE)?.get_mut(i % PAGE)
+    }
+
+    fn push(&mut self, slot: Slot<'t>) -> Option<usize> {
+        let i = self.len;
+        if i % PAGE == 0 {
+            let alloc = self.pages.allocator().clone();
+            // Tiny inputs only pay for a few nodes.
+            let page = if i == 0 { Vec::new_in(alloc) } else { Vec::with_capacity_in(PAGE, alloc) };
+            self.pages.push(page);
+        }
+        self.pages.last_mut()?.push(slot);
+        self.len += 1;
+        Some(i)
+    }
+}
+
+impl Slot<'_> {
+    fn node<'a>(&'a self, decoded: &'a str) -> Option<Node<'a>> {
+        Some(match self.kind {
+            Kind::Null => Node::Null,
+            Kind::Bool(b) => Node::Bool(b),
+            Kind::Number(n) => Node::Number(n.text()),
+            Kind::Text(s) => Node::Text(s.read(decoded)?),
+            Kind::List(n) => Node::List(n),
+            Kind::Map(n) => Node::Map(n),
+        })
+    }
+}
+
+struct Open<A: Allocator> {
+    slot: usize,
+    first: usize,
+    last: usize,
+    len: usize,
+    keys: BTreeMap<String<A>, usize, A>,
+}
+
+impl<A: Allocator + Clone> Open<A> {
+    /// Small objects need no separate index. For wide objects, bound the cost
+    /// of duplicate detection by switching to an ordered index once.
+    fn position(&self, key: &str, doc: &Document<'_, A>) -> Option<usize> {
+        if !self.keys.is_empty() { return self.keys.get(key).copied(); }
+        let mut i = self.first;
+        while i != 0 {
+            let child = doc.slots.get(i)?;
+            let name = child.key?.read(doc.decoded.as_str())?;
+            if name == key { return Some(i); }
+            i = child.next;
+        }
+        None
+    }
+
+    fn append(&mut self, doc: &mut Document<'_, A>, i: usize) -> Option<()> {
+        if self.last == 0 {
+            self.first = i;
+        } else {
+            doc.slots.get_mut(self.last)?.next = i;
+        }
+        self.last = i;
+        self.len += 1;
+        if self.len >= 16 && doc.slots.get(i)?.key.is_some() {
+            let mut child = if self.keys.is_empty() { self.first } else { i };
+            while child != 0 {
+                let slot = doc.slots.get(child)?;
+                let name = slot.key?.read(doc.decoded.as_str())?;
+                let owned = String::from_str_in(name, doc.slots.pages.allocator().clone());
+                let _old = self.keys.insert(owned, child);
+                child = slot.next;
+            }
+        }
+        Some(())
+    }
+}
+
+enum Step<'a> {
+    Value(Option<&'a str>, Node<'a>),
+    End,
+}
+
 impl<'t, A: Allocator + Clone> Document<'t, A> {
     /// Check one entire JSON text under the same limits as [`crate::read_in`].
     /// Number syntax and length are checked even when no numeric type could hold the value.
     pub fn read_in(bytes: &'t [u8], limits: Limits, alloc: A) -> Result<Self, Error> {
-        let (root, text) = crate::tree::build(bytes, limits, alloc, |token| {
-            let index = u64::try_from(token.at).map_err(|_| Error { at: token.at, what: What::IntegerOutOfRange })?;
-            Ok(Event::Int(Int::from_u64(index)))
-        })?;
-        Ok(Self { root, text })
-    }
-
-    fn spelling(&self, index: Int) -> Option<Spelling<'t>> {
-        // The reader has already checked the full text. A number ends only at
-        // whitespace, a separator, a closing bracket or the end of the text.
-        let rest = self.text.get(usize::try_from(index.as_u64()?).ok()?..)?;
-        let end = rest.as_bytes().iter().position(|&b| b <= b' ' || matches!(b, b',' | b']' | b'}'));
-        Some(Spelling(rest.get(..end.unwrap_or(rest.len()))?))
+        let mut reader = Reader::new_in(bytes, limits, alloc.clone())?;
+        let mut open: Vec<Open<A>, A> = Vec::new_in(alloc.clone());
+        let mut doc = Self {
+            slots: Slots { pages: Vec::new_in(alloc.clone()), len: 0 },
+            decoded: String::new_in(alloc.clone()),
+        };
+        let unfinished = Error { at: bytes.len(), what: What::End { expected: Expected::Value } };
+        let mut key = None;
+        let mut replace = None;
+        while let Some(raw) = reader.advance()? {
+            let kind = match raw {
+                Raw::Number(n) => Kind::Number(Spelling(n.written)),
+                Raw::Item(item) => match item.event {
+                    Event::Null => Kind::Null,
+                    Event::Bool(b) => Kind::Bool(b),
+                    Event::Text(s) => Kind::Text(Text::store(s, &mut doc.decoded)),
+                    Event::StartList => Kind::List(0),
+                    Event::StartMap => Kind::Map(0),
+                    Event::Key(s) => {
+                        let text = Text::store(s, &mut doc.decoded);
+                        let name = text.read(doc.decoded.as_str()).ok_or(unfinished)?;
+                        replace = open.last().ok_or(unfinished)?.position(name, &doc);
+                        if replace.is_some() && limits.duplicates == Duplicates::Refuse {
+                            return Err(Error { at: item.at, what: What::DuplicateKey });
+                        }
+                        key = Some(text);
+                        continue;
+                    }
+                    Event::EndList | Event::EndMap => {
+                        let parent = open.pop().ok_or(unfinished)?;
+                        let slot = doc.slots.get_mut(parent.slot).ok_or(unfinished)?;
+                        slot.first = parent.first;
+                        slot.kind = if item.event == Event::EndMap { Kind::Map(parent.len) } else { Kind::List(parent.len) };
+                        continue;
+                    }
+                    // Only Reader::next converts raw numbers to machine types.
+                    Event::Int(_) | Event::Float(_) => return Err(unfinished),
+                },
+            };
+            let i = match replace.take() {
+                Some(i) => {
+                    let slot = doc.slots.get_mut(i).ok_or(unfinished)?;
+                    slot.kind = kind;
+                    slot.first = 0;
+                    key = None;
+                    i
+                }
+                None => {
+                    let i = doc.slots.push(Slot { key: key.take(), kind, first: 0, next: 0 }).ok_or(unfinished)?;
+                    if let Some(parent) = open.last_mut() {
+                        parent.append(&mut doc, i).ok_or(unfinished)?;
+                    }
+                    i
+                }
+            };
+            if matches!(kind, Kind::List(_) | Kind::Map(_)) {
+                open.push(Open { slot: i, first: 0, last: 0, len: 0, keys: BTreeMap::new_in(alloc.clone()) });
+            }
+        }
+        Ok(doc)
     }
 
     /// Look up a node by RFC 6901 JSON Pointer. The empty pointer addresses the root.
     pub fn get(&self, path: &str) -> Result<Option<Node<'_>>, pointer::PointerError> {
-        let Some(value) = pointer::get(&self.root, path)? else { return Ok(None); };
-        Ok(self.node(value))
+        let mut current = self.slots.get(0);
+        for token in pointer::tokens(path)? {
+            let Some(slot) = current else { return Ok(None); };
+            let mut first = slot.first;
+            let mut children = core::iter::from_fn(|| {
+                if first == 0 { return None; }
+                let child = self.slots.get(first)?;
+                first = child.next;
+                Some(child)
+            });
+            current = match slot.kind {
+                Kind::Map(_) => children.find(|child| child.key.and_then(|k| k.read(self.decoded.as_str())).is_some_and(|k| token.matches(k))),
+                Kind::List(_) => token.index().and_then(|i| children.nth(i)),
+                _ => None,
+            };
+        }
+        Ok(current.and_then(|slot| slot.node(self.decoded.as_str())))
     }
 
-    fn node<'a>(&'a self, value: &'a Value<A>) -> Option<Node<'a>> {
-        match value {
-            Value::Null => Some(Node::Null),
-            Value::Bool(b) => Some(Node::Bool(*b)),
-            Value::Text(s) => Some(Node::Text(s.as_str())),
-            Value::Int(i) => self.spelling(*i).map(|s| Node::Number(s.text())),
-            Value::Map(m) => Some(Node::Map(m.len())),
-            Value::List(v) => Some(Node::List(v.len())),
-            // No JSON token produces bytes. All numbers in this tree are offsets.
-            Value::Bytes(_) | Value::Float(_) => None,
-        }
+    fn walk_in<'a, S: Allocator + 'a>(&'a self, scratch: S) -> impl Iterator<Item = Step<'a>> + 'a {
+        let mut resume = Vec::new_in(scratch);
+        let mut next = Some(0);
+        core::iter::from_fn(move || {
+            let Some(i) = next else {
+                let sibling = resume.pop()?;
+                next = (sibling != 0).then_some(sibling);
+                return Some(Step::End);
+            };
+            let slot = self.slots.get(i)?;
+            let key = slot.key.and_then(|k| k.read(self.decoded.as_str()));
+            let node = slot.node(self.decoded.as_str())?;
+            let following = if matches!(node, Node::Map(_) | Node::List(_)) {
+                resume.push(slot.next);
+                slot.first
+            } else {
+                slot.next
+            };
+            next = (following != 0).then_some(following);
+            Some(Step::Value(key, node))
+        })
     }
 
     /// Visit the root, then each child in insertion order, before its descendants.
     /// A map entry carries its decoded key. The root and list items have no key.
-    pub fn nodes_in<'a, S: Allocator + Clone + 'a>(
+    pub fn nodes_in<'a, S: Allocator + 'a>(
         &'a self, scratch: S,
     ) -> impl Iterator<Item = (Option<&'a str>, Node<'a>)> + 'a {
-        let mut key = None;
-        Walk::new_in(&self.root, Order::Insertion, scratch).filter_map(move |visit| {
-            let node = match visit {
-                Visit::Key(_, name) => { key = Some(name); return None; }
-                Visit::StartMap(map) => Node::Map(map.len()),
-                Visit::StartList(items) => Node::List(items.len()),
-                Visit::Leaf(value) => self.node(value)?,
-                Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => return None,
-            };
-            Some((key.take(), node))
+        self.walk_in(scratch).filter_map(|step| match step {
+            Step::Value(key, node) => Some((key, node)),
+            Step::End => None,
         })
     }
 
@@ -94,18 +294,16 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
     pub fn to_string_in<B: Allocator + Clone>(&self, options: WriteOptions, alloc: B) -> Result<String<B>, StreamError> {
         let mut out = String::new_in(alloc.clone());
         let mut writer = Writer::with_options_in(&mut out, options, alloc.clone());
-        for (event, visit) in Walk::new_in(&self.root, Order::Insertion, alloc).enumerate() {
-            match visit {
-                Visit::Leaf(Value::Int(i)) => {
-                    let spelling = self.spelling(*i).ok_or(StreamError { event, what: Unwritable::Unfinished })?;
-                    writer.number(spelling)?;
-                }
-                Visit::Leaf(other) => other.tell(&mut writer)?,
-                Visit::StartList(items) => writer.start_list(items.len())?,
-                Visit::StartMap(map) => writer.start_map(map.len())?,
-                Visit::Item(_) => {}
-                Visit::Key(_, key) => writer.key(key)?,
-                Visit::EndList(_) | Visit::EndMap(_) => writer.end()?,
+        for step in self.walk_in(alloc) {
+            let Step::Value(key, node) = step else { writer.end()?; continue; };
+            if let Some(key) = key { writer.key(key)?; }
+            match node {
+                Node::Null => writer.null()?,
+                Node::Bool(b) => writer.bool(b)?,
+                Node::Number(n) => writer.number(Spelling(n))?,
+                Node::Text(text) => writer.text(text)?,
+                Node::List(n) => writer.start_list(n)?,
+                Node::Map(n) => writer.start_map(n)?,
             }
         }
         writer.finish()?;
