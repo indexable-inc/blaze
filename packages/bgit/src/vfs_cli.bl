@@ -1059,15 +1059,12 @@ fn import_os_dir_into_vfs<'a>(
         }
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&path)?;
-            let target = target.to_str().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 symlink: {}", path.display()))
-            })?;
             *work_root = MerkleVfs::put_file(
                 store,
                 work_root.b3,
                 rel_str,
                 0o120000,
-                target.as_bytes(),
+                target.as_os_str().as_encoded_bytes(),
                 alloc,
             )
             .map_err(vfs_io_err)?;
@@ -1102,7 +1099,8 @@ fn export_b3_tree_to_dir<'a>(
     let mut entries_left = blaze_git::Limits::SHIPPED.most_worktree_entries;
     let mut directory_bytes_left = 64usize << 20;
     let mut stack = Scratch::new_in(alloc);
-    stack.push_in((root, out_dir.to_path_buf(), blaze_git::Limits::SHIPPED.most_dir_depth));
+    let most_depth = blaze_git::Limits::SHIPPED.most_dir_depth;
+    stack.push_in((root, out_dir.to_path_buf(), most_depth));
     let mut tree_buf = Scratch::new_in(alloc);
     let mut blob_buf = Scratch::new_in(alloc);
     let mut written = 0u32;
@@ -1160,7 +1158,7 @@ fn export_b3_tree_to_dir<'a>(
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("blob checksum mismatch: {child}")));
             }
             match entry.mode {
-                0o120000 => write_symlink_atomic(&target, data)?,
+                0o120000 => write_symlink_atomic(&target, usize::from(most_depth - depth_left), data)?,
                 0o100644 => write_file_atomic_mode(&target, data, 0o644)?,
                 0o100755 => write_file_atomic_mode(&target, data, 0o755)?,
                 mode => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected mode {mode:o}"))),
@@ -1646,4 +1644,33 @@ fn transaction_preserves_base_index_and_excludes_other_writers() {
     assert_ne!(result.exit_code, 0);
     assert!(String::from_utf8_lossy(&result.stderr).contains("index"));
     assert_eq!(run(&["tx", "abort"]).exit_code, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn any_link_is_committed_and_only_those_inside_are_written() {
+    use blaze_own::Erased;
+    use std::alloc::Global;
+
+    let root = std::env::temp_dir().join(format!("bgit-any-link-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let _removed = crate::removed::Removed(root.clone());
+    let erased = Erased::new(Global);
+    fs::create_dir_all(root.join("inside/d")).unwrap();
+    std::os::unix::fs::symlink("../x", root.join("inside/d/link")).unwrap();
+    fs::create_dir(root.join("outside")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", root.join("outside/link")).unwrap();
+    for (from, written) in [("inside", true), ("outside", false)] {
+        let run = |at: &Path, args: &[&str]| {
+            let done = crate::run_bgit_in_process(args, at, false, erased.handle());
+            (done.exit_code == 0, String::from_utf8_lossy(&done.stderr).into_owned())
+        };
+        let repo = root.join(format!("repo-{from}"));
+        let (imported, error) = run(&root, &["vfs", "import", from, repo.to_str().unwrap()]);
+        assert!(imported, "{error}");
+        let (exported, error) = run(&repo, &["vfs", "export", "--dir", "out"]);
+        assert_eq!(exported, written, "{error}");
+        assert_eq!(fs::symlink_metadata(repo.join("out/d/link")).is_ok(), written);
+        assert!(fs::symlink_metadata(repo.join("out/link")).is_err());
+    }
 }

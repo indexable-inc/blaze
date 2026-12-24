@@ -1071,12 +1071,6 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         self.record_worktree_entry(path_bytes, FileStatus::TypeChanged);
                         continue;
                     };
-                    let depth = path_bytes.iter().filter(|&&b| b == b'/').count();
-                    if !crate::valid_symlink_target(target, depth) {
-                        return Err(GitError {
-                            file: GitFile::Worktree, at: u64::from(entry.path_start), kind: ErrorKind::Malformed,
-                        });
-                    }
                     if oid_of(ObjectKind::Blob, target) != entry.oid {
                         self.counts.modified = self.counts.modified.saturating_add(1);
                         self.record_sample_bytes(path_bytes, ChangeKind::Modified);
