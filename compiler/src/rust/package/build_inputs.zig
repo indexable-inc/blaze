@@ -164,7 +164,9 @@ fn lints(p: *m.Package, tables: []const Table, of_workspace: bool) void {
                 else => continue,
             };
             if (eq(name, m.overflowing_lint)) {
-                p.overflowing = if (eq(field.value, "allow") or eq(field.value, "warn")) .allowed else .wrong;
+                p.overflowing = if (eq(field.value, "allow") or eq(field.value, "warn"))
+                    .allowed
+                else if (eq(field.value, "forbid")) .forbidden else .wrong;
             } else if (m.uncheckedLint(name, field.value)) p.unchecked_lints = true;
         }
     }
@@ -254,10 +256,14 @@ test "rust.package a manifest lets numbers wrap that their type cannot hold" {
         .{ "", ws, .wrong },
         .{ "[lints.rust]\noverflowing_literals = 'allow'", null, .allowed },
         .{ "[lints.rust]\noverflowing_literals = 'deny'", null, .wrong },
+        .{ "[lints.rust]\noverflowing_literals = 'forbid'", null, .forbidden },
+        .{ "[lints.rust]\noverflowing_literals = { level = 'forbid', priority = 1 }", null, .forbidden },
+        .{ "[lints.rust.overflowing_literals]\nlevel = 'forbid'", null, .forbidden },
         .{ "[lints.rust]\noverflowing_literals = { level = 'warn', priority = 1 }", null, .allowed },
         .{ "[lints.rust]\nunused = 'allow'", null, .wrong },
         .{ "[lints.clippy]\noverflowing_literals = 'allow'", null, .wrong },
         .{ "[lints]\nworkspace = true", ws, .allowed },
+        .{ "[lints]\nworkspace = true", "[workspace.lints.rust]\noverflowing_literals = 'forbid'\nunsafe_code = 'forbid'\n", .forbidden },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         const parsed = try parse(a, try std.mem.concat(a, u8, &.{ package, case[0] }), "a", case[1]);

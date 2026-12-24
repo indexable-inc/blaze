@@ -475,6 +475,8 @@ pub const Plan = struct {
             };
             for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| put.text(&h, s);
             put.number(&h, u.package.limit.bits);
+            // A manifest edit alone can make a previously accepted literal an error.
+            put.number(&h, @backingInt(u.package.overflowLevel()));
             // What a crate may name decides whether it has a fault.
             put.text(&h, u.package.workspace orelse "");
             if (u.primary) if (p.rust_version) |v| {
@@ -731,7 +733,7 @@ pub const Plan = struct {
             .proc_macro_target = u.target.kind == .proc_macro,
             .harness = u.harness,
             .published = u.package.checksum != null,
-            .overflowing = if (u.package.checksum != null) .capped else u.package.overflowing,
+            .overflowing = u.package.overflowLevel(),
         };
     }
 };
