@@ -12,7 +12,6 @@
 //! the read its own task and select on a borrow of its handle.
 #![forbid(unsafe_code)]
 
-#[path = "future.rs"]
 mod future;
 pub mod scope;
 
