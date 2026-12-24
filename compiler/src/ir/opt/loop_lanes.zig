@@ -112,13 +112,19 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     const r = try l.know();
     var drafts: std.ArrayList(*Draft) = .empty;
     var products: std.ArrayList(Product) = .empty;
+    const Fields = @import("field_pairs.zig").Draft;
+    var fields: std.ArrayList(Fields) = .empty;
     for (heads) |head| {
         if (!r.plain(head)) continue;
         const form = try s.create(Form);
         form.* = try r.form(head);
         const d = draft(s, r, form) catch |err| switch (err) {
             error.No => {
-                if (runs(.loop_lanes)) if (Product.choose(f, form)) |p| try products.append(s, p);
+                if (runs(.loop_lanes)) {
+                    if (try Fields.choose(s, f, form)) |pairs| {
+                        try fields.append(s, pairs);
+                    } else if (Product.choose(f, form)) |p| try products.append(s, p);
+                }
                 continue;
             },
             error.OutOfMemory => return error.OutOfMemory,
@@ -128,12 +134,13 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     // Only now, as each draft was written about the function as it is.
     for (drafts.items) |d| try d.commit(a, f);
     if (drafts.items.len != 0) try @import("cfg.zig").rebuildPreds(a, f);
-    if (products.items.len != 0) {
+    if (products.items.len != 0 or fields.items.len != 0) {
         var plan = Rewrite{ .a = s, .base = f.insts.len };
         for (products.items) |p| try p.carry(a, f, &plan);
+        for (fields.items) |p| try p.carry(a, f, &plan);
         _ = try plan.commit(a, f);
     }
-    return drafts.items.len != 0 or products.items.len != 0;
+    return drafts.items.len != 0 or products.items.len != 0 or fields.items.len != 0;
 }
 
 const Rewrite = @import("rewrite.zig");
