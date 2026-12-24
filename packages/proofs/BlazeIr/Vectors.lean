@@ -3,7 +3,7 @@ import BlazeIr.Commands
 /-!
 # Every rewrite of vectors is right for all values
 
-The same for `vector_rules.zig`. A rule speaks of one lane, and an operation on vectors does the same to each. The
+The same for `vectors.rules`. A rule speaks of one lane, and an operation on vectors does the same to each. The
 operations `and`, `or`, `xor` and `not` on 128 bits do the same to lanes of every width (`bitwise_lanes`).
 
 The matcher has two kinds of facts beside the lines: which vectors are masks, and which are constant. The function
@@ -12,9 +12,9 @@ The matcher has two kinds of facts beside the lines: which vectors are masks, an
 
 namespace BlazeIr
 
-prove_rules vectorTable "compiler/src/ir/opt/vector_rules.zig" "pub const table = .{" "};"
-prove_rules inverses "compiler/src/ir/opt/vector_rules.zig" "pub const inverses = .{" "};"
-refuse_rules vectorPlanted "compiler/src/ir/opt/vector_rules.zig" "const planted = .{" "};"
+prove_rules vectorTable "compiler/src/learned/vectors.rules" "rule"
+prove_rules inverses "compiler/src/learned/vectors.rules" "inverse"
+refuse_rules vectorPlanted "compiler/src/learned/vectors.rules" "wrong"
 
 /-! ### Masks -/
 
