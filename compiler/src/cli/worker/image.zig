@@ -36,9 +36,10 @@ fn hostPointer(value: u64) bool {
 }
 
 // Compiler callbacks, including the panic landing pad, move across exec.
-// Request real four-word relocations before selection. A raw immediate may
-// be shorter than the new address and cannot be patched after selection.
+// So they are imports before selection. An immediate may be shorter than
+// the new address and cannot be patched after selection.
 const relative = "\x00self";
+const known = jit.JitArena.known;
 pub fn compile(a: Allocator, module: *const ssa.Module) !arm.CompiledModule {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
@@ -75,30 +76,17 @@ pub fn compile(a: Allocator, module: *const ssa.Module) !arm.CompiledModule {
     return @field(try native.emit(a, target, &input, .build), @tagName(target));
 }
 
+/// Gives the callbacks their addresses in this process.
 fn relocate(m: *arm.CompiledModule) !void {
-    var first = m.extern_syms.items.len;
-    for (m.extern_syms.items, 0..) |name, i| {
-        if (std.mem.startsWith(u8, name, relative)) {
-            if (name.len != relative.len + 8) return error.Corrupt;
-            first = @min(i, first);
-        } else if (i >= first) return error.Corrupt;
-    }
-    var used: usize = 0;
-    for (m.extern_patches.items) |p| {
-        if (p.sym_id < first) {
-            m.extern_patches.items[used] = p;
-            used += 1;
-            continue;
-        }
-        const delta = std.mem.readInt(u64, m.extern_syms.items[p.sym_id][relative.len..][0..8], .little);
+    for (m.extern_syms.items) |name| {
+        if (!std.mem.startsWith(u8, name, relative)) continue;
+        if (name.len != relative.len + 8) return error.Corrupt;
+        const delta = std.mem.readInt(u64, name[relative.len..][0..8], .little);
         const address = @intFromPtr(&jit.blazeTestPanicUnwind) +% delta;
         if (!hostPointer(address)) return error.Corrupt;
-        const words = m.words.items[p.word_idx..][0..4];
-        words[0] = arm.enc.movz(p.rd, @truncate(address), 0);
-        inline for (1..4) |i| words[i] = arm.enc.movk(p.rd, @truncate(address >> (16 * i)), i);
+        name[0..relative.len].* = known.*;
+        std.mem.writeInt(u64, name[relative.len..][0..8], address, .little);
     }
-    m.extern_patches.items.len = used;
-    m.extern_syms.items.len = first;
 }
 
 pub fn encode(a: Allocator, compiled: *const arm.CompiledModule, ids: []const u32, argc: u64, argv_ptr: u64) ![]const u8 {
