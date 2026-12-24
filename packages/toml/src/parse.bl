@@ -3,10 +3,11 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Alloc, BrandedAlloc, Erased, LinearGuard,
+    Alloc, BrandedAlloc, Erased, FixedString, LinearGuard,
     cap::{CompactString, CompactVec},
     planted::{NoPlant, Planted},
 };
+use blaze_text::Put;
 
 use crate::{
     Error, Expected, Limits, MOST_FLOAT_LEN, MOST_KEY_PARTS, TomlPlant, What,
@@ -869,8 +870,8 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
 
     /// Whether the digits at the cursor start a date (`1979-`) or a time (`07:`).
     fn is_datetime(&self) -> bool {
-        let digits = self.doc.text.as_bytes().iter().skip(self.at).take_while(|b| b.is_ascii_digit()).count();
-        matches!((digits, self.peek_at(digits)), (4, Some(b'-')) | (2, Some(b':')))
+        let digits = |n| (0..n).all(|i| self.peek_at(i).is_some_and(|b| b.is_ascii_digit()));
+        (self.peek_at(4) == Some(b'-') && digits(4)) || (self.peek_at(2) == Some(b':') && digits(2))
     }
 
     /// Two decimal digits, always in 0..=99.
@@ -1027,16 +1028,19 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         let negative = sign == Some(b'-');
         let most = self.most_float_len;
         // Pin the quiet NaN payload and sign even on targets with a different default NaN.
-        for (word, bits) in [("inf", f64::INFINITY.to_bits()), ("nan", 0x7ff8_0000_0000_0000)] {
-            if bytes.get(i..).is_some_and(|tail| tail.starts_with(word.as_bytes())) {
-                let end = i + word.len();
-                if end - start > most {
-                    return Err(self.err(start, What::NumberTooLong { most }));
-                }
-                self.at = end;
-                let sign_bit = if negative { 1u64 << 63 } else { 0 };
-                return Ok((Kind::Float, bits | sign_bit));
+        let named = match bytes.get(i..) {
+            Some([b'i', b'n', b'f', ..]) => Some(f64::INFINITY.to_bits()),
+            Some([b'n', b'a', b'n', ..]) => Some(0x7ff8_0000_0000_0000),
+            Some(_) | None => None,
+        };
+        if let Some(bits) = named {
+            let end = i + 3;
+            if end - start > most {
+                return Err(self.err(start, What::NumberTooLong { most }));
             }
+            self.at = end;
+            let sign_bit = if negative { 1u64 << 63 } else { 0 };
+            return Ok((Kind::Float, bits | sign_bit));
         }
         if sign.is_none() && bytes.get(i) == Some(&b'0') {
             let radix = match bytes.get(i + 1) {
@@ -1086,19 +1090,19 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         }
         self.at = end;
         if float {
-            let mut buf = [0u8; MOST_FLOAT_LEN];
-            let invalid = self.err(start, What::FloatOutOfRange);
-            let number = bytes.get(start..end).ok_or(invalid)?;
-            let mut slots = buf.iter_mut().take(most);
-            let mut len = 0;
-            for &b in number.iter().filter(|&&b| b != b'_') {
-                *slots.next().ok_or_else(|| self.err(start, What::NumberTooLong { most }))? = b;
-                len += 1;
+            let written = self.doc.text.get(start..end).unwrap_or_default();
+            let digits = written.bytes().filter(|&b| b != b'_');
+            if written.len() > most && digits.clone().count() > most {
+                return Err(self.err(start, What::NumberTooLong { most }));
             }
-            let Ok(written) = core::str::from_utf8(buf.get(..len).ok_or(invalid)?) else {
-                return Err(invalid);
+            let number = if written.contains('_') {
+                let mut plain = FixedString::<MOST_FLOAT_LEN>::new();
+                digits.for_each(|b| plain.put_byte(b));
+                plain.as_str().parse::<f64>()
+            } else {
+                written.parse::<f64>()
             };
-            return match written.parse::<f64>() {
+            return match number {
                 Ok(f) if f.is_finite() => Ok((Kind::Float, f.to_bits())),
                 Ok(_) => Err(self.err(start, What::FloatOutOfRange)),
                 Err(_) => Err(self.err(start, What::FloatOutOfRange)),

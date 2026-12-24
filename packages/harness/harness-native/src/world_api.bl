@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use core::time::Duration;
 
-use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
+use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell};
 use harness_proto::frame::{MAX_FRAME, T_CBOR};
 
 use crate::frame_io;
@@ -89,64 +89,48 @@ impl Call {
     }
 }
 
-/// `v` with every map's keys in sorted order (serde_json's map was sorted, so what it wrote was).
-fn sorted(v: &Value, a: H) -> Value {
-    use blaze_data::{Build, Order, Visit, Walk};
-    let mut build = Build::new_in(a, a);
-    for visit in Walk::new_in(v, Order::Sorted, a) {
-        match visit {
-            Visit::Leaf(leaf) => build.value(leaf.copy_in(a)),
-            Visit::StartList(list) => build.start_list(list.len()),
-            Visit::StartMap(map) => build.start_map(map.len()),
-            Visit::Item(_) => {}
-            // The source's keys are unique, so none replaces.
-            Visit::Key(_, key) => build.key_last_wins(proto::text(key, a)),
-            Visit::EndList(_) | Visit::EndMap(_) => build.end(),
-        }
-    }
-    match build.finish() {
-        Some(v) => v,
-        None => {
-            eprintln!("harness-native: could not sort journal value, preserving its original key order");
-            v.copy_in(a)
-        }
+/// A value with every map's keys in sorted order (serde_json's map was sorted, so what it wrote was).
+struct Sorted<'v>(&'v Value);
+
+impl Tell for Sorted<'_> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.0.tell_sorted(to)
     }
 }
 
-impl ToValue<H> for Call {
-    fn to_value(&self, a: H) -> Value {
-        let mut m = Map::new_in(a);
-        let mut put = |k: &str, v: Value| drop(m.insert(proto::text(k, a), v));
-        put("op", Value::Text(proto::text(self.op(), a)));
+impl Tell for Call {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("op", self.op())?;
         match self {
             Self::Emotion { device, session, emotion, reason } => {
-                put("device", device.to_value(a));
-                put("session", session.to_value(a));
-                put("emotion", emotion.to_value(a));
-                put("reason", reason.to_value(a));
+                to.field("device", device)?;
+                to.field("session", session)?;
+                to.field("emotion", emotion)?;
+                to.field("reason", reason)?;
             }
-            Self::Query { expr } => put("expr", expr.to_value(a)),
-            Self::Get { path } => put("path", path.to_value(a)),
+            Self::Query { expr } => to.field("expr", expr)?,
+            Self::Get { path } => to.field("path", path)?,
             Self::Set { path, component, value, save } => {
-                put("path", path.to_value(a));
-                put("component", component.to_value(a));
-                put("value", sorted(value, a));
-                put("save", Value::Bool(*save));
+                to.field("path", path)?;
+                to.field("component", component)?;
+                to.field("value", &Sorted(value))?;
+                to.field("save", save)?;
             }
             Self::Token { name, value, save } => {
-                put("name", name.to_value(a));
-                put("value", value.as_ref().map_or(Value::Null, |v| sorted(v, a)));
-                put("save", Value::Bool(*save));
+                to.field("name", name)?;
+                to.field("value", &value.as_ref().map(Sorted))?;
+                to.field("save", save)?;
             }
             Self::Script { code, save } => {
-                put("code", code.to_value(a));
-                put("save", Value::Bool(*save));
+                to.field("code", code)?;
+                to.field("save", save)?;
             }
-            Self::Schema { component } => put("component", component.to_value(a)),
+            Self::Schema { component } => to.field("component", component)?,
             Self::Saved => {}
-            Self::Forget { index } => put("index", index.to_value(a)),
+            Self::Forget { index } => to.field("index", index)?,
         }
-        Value::Map(m)
+        to.end()
     }
 }
 
@@ -387,7 +371,7 @@ impl Kept {
     /// Its value in the journal.
     fn value(&self, a: H) -> Value {
         match self {
-            Self::Edit(c) => c.to_value(a),
+            Self::Edit(c) => Value::from_in(c, a),
             Self::Unread { raw, .. } => raw.copy_in(a),
         }
     }

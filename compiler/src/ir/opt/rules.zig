@@ -110,6 +110,8 @@ const table = .{
     .{ "(cmp_ne (cmp_le x y) 1)", "(cmp_lt y x)" },
     .{ "(cmp_ne (cmp_ult x y) 1)", "(cmp_ule y x)" },
     .{ "(cmp_ne (cmp_ule x y) 1)", "(cmp_ult y x)" },
+    .{ "(cmp_eq (bit_xor x y) 0)", "(cmp_eq x y)" },
+    .{ "(cmp_ne (bit_xor x y) 0)", "(cmp_ne x y)" },
     .{ "(cmp_eq x x)", "1" },
     // A distance other than zero leads to another word, however the sum wraps.
     .{ "(cmp_eq (add x A) x)", "0", "A!=0" },

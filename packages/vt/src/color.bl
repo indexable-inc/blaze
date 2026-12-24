@@ -8,6 +8,8 @@
 //! derives a palette from base16 colours; no escape sequence reaches it), the contrast and
 //! luminance helpers (renderer), and `parsePaletteEntry` (config `N=COLOR` syntax).
 
+use blaze_phf::{Phf, buckets, slots};
+
 pub use crate::style::Rgb;
 
 /// A colour spec ghostty's `RGB.parse` refuses.
@@ -44,6 +46,15 @@ pub fn parse(value: &[u8]) -> Result<Rgb, InvalidFormat> {
     if hash || matches!(digits.len(), 3 | 6) {
         if !matches!(digits.len(), 3 | 6 | 9 | 12) {
             return Err(InvalidFormat);
+        }
+        // The usual digits all at once. What is wrong with others is for `from_hex` to say.
+        let pairs = match *digits {
+            [r, g, b] => Some([r, r, g, g, b, b, b'0', b'0']),
+            [r, rr, g, gg, b, bb] => Some([r, rr, g, gg, b, bb, b'0', b'0']),
+            _ => None,
+        };
+        if let Some([r, g, b, _]) = pairs.and_then(blaze_hex::decode_word) {
+            return Ok(Rgb { r, g, b });
         }
         let mut channels = digits.chunks_exact(digits.len() / 3);
         return Ok(Rgb {
@@ -171,43 +182,45 @@ pub(crate) fn zig_parse_int(buf: &[u8], min: i64, max: i64) -> Option<i64> {
 /// because rgb.txt lists `forest green`).
 pub fn x11(name: &[u8]) -> Option<Rgb> {
     let mut lower = [0u8; LONGEST_NAME];
-    let key = lower.get_mut(..name.len())?;
-    for (to, from) in key.iter_mut().zip(name) {
-        *to = from.to_ascii_lowercase();
+    lower.get_mut(..name.len())?.copy_from_slice(name);
+    let (words, _) = lower.as_chunks_mut::<8>();
+    for word in words {
+        *word = lowercase(*word);
     }
-    let key: &[u8] = key;
-    // Names that begin with one letter are neighbours.
-    let letter = usize::from(key.first()?.wrapping_sub(b'a'));
-    let (from, to) = (*BY_LETTER.get(letter)?, *BY_LETTER.get(letter + 1)?);
-    let named = X11.get(usize::from(from)..usize::from(to))?;
-    let at = named.binary_search_by(|(name, ..)| (*name).cmp(key)).ok()?;
-    let &(_, r, g, b) = named.get(at)?;
+    let &(_, r, g, b) = X11.get(NAMES.index(lower.get(..name.len())?)?)?;
     Some(Rgb { r, g, b })
 }
 
 /// `light goldenrod yellow`, and a little room.
 const LONGEST_NAME: usize = 24;
 
-/// Where the names of each letter begin in `X11`, and at the end where the last ones stop.
-static BY_LETTER: [u16; 27] = {
-    let mut starts = [0u16; 27];
-    let mut letter = b'a';
-    let mut slots: &mut [u16] = &mut starts;
-    while let Some((slot, rest)) = slots.split_first_mut() {
-        let mut names: &[(&[u8], u8, u8, u8)] = &X11;
-        while let [(name, ..), more @ ..] = names {
-            if let [first, ..] = *name {
-                if *first < letter {
-                    *slot += 1;
-                }
-            }
-            names = more;
+/// Each byte as `to_ascii_lowercase` makes it.
+#[inline]
+const fn lowercase(bytes: [u8; 8]) -> [u8; 8] {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let word = u64::from_le_bytes(bytes);
+    let low = word & (ONES * 0x7f);
+    // Bit 7 of the first is set from `A` on, of the second behind `Z`. No lane carries.
+    let upper = (low + ONES * 0x3f) & !(low + ONES * 0x25) & !word & (ONES * 0x80);
+    (word | upper >> 2).to_le_bytes()
+}
+
+/// The place of each name in `X11`.
+static NAMES: Phf<{ slots(X11.len()) }, { buckets(X11.len()) }> = Phf::new({
+    const ALL: [&str; X11.len()] = {
+        let mut all = [""; X11.len()];
+        let mut at = 0;
+        while at < all.len() {
+            all[at] = match core::str::from_utf8(X11[at].0) {
+                Ok(name) => name,
+                Err(_) => panic!("a name that is not text"),
+            };
+            at += 1;
         }
-        letter += 1;
-        slots = rest;
-    }
-    starts
-};
+        all
+    };
+    &ALL
+});
 
 /// The 16 named colours' defaults (color.zig:387 `Name.default`).
 pub const BASE16: [Rgb; 16] = [
@@ -1535,6 +1548,17 @@ mod tests {
         assert_eq!(HighlightBackground.next(), Some(TektronixCursor));
         assert_eq!(TektronixCursor.next(), Some(HighlightForeground));
         assert_eq!(HighlightForeground.next(), None);
+    }
+
+    #[test]
+    fn eight_bytes_are_lowered_as_one_is() {
+        for lane in 0..8 {
+            for byte in 0..=u8::MAX {
+                let mut bytes = *b"aZ[@z`A\xff";
+                bytes[lane] = byte;
+                assert_eq!(lowercase(bytes), bytes.map(|b| b.to_ascii_lowercase()));
+            }
+        }
     }
 
     // x11_color.zig:81 (the unnamed test)

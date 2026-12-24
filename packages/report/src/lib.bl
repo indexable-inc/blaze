@@ -32,7 +32,7 @@
 //!   them whole.
 //!
 //! Every struct declares its fields in the order of their keys' encoding (shorter names first,
-//! then bytewise), as blaze-api's types do, and its value (`data`: blaze-data's `ToValue` and
+//! then bytewise), as blaze-api's types do, and its value (`data`: blaze-data's `Tell` and
 //! `FromValue`) puts them in that order, so JSON shows them so and deterministic CBOR has
 //! nothing to reorder.
 //!

@@ -123,9 +123,9 @@ trait __BlazeEmit<'a> {
     fn __blaze_emit(&self, frame: &'a ::blaze_mem::Frame) -> __BlazeJson<'a>;
 }
 
-impl<'a, T: ::blaze_data::ToValue<&'a ::blaze_mem::Frame>> __BlazeEmit<'a> for &__BlazeWrap<T> {
+impl<'a, T: ::blaze_data::Tell> __BlazeEmit<'a> for &__BlazeWrap<T> {
     fn __blaze_emit(&self, frame: &'a ::blaze_mem::Frame) -> __BlazeJson<'a> {
-        ::core::result::Result::Ok(::blaze_json::to_string_of_in(&self.0, ::blaze_json::WriteOptions::COMPACT, frame)?)
+        ::core::result::Result::Ok(::blaze_json::to_string_in(&self.0, ::blaze_json::WriteOptions::COMPACT, frame)?)
     }
 }
 
@@ -133,7 +133,7 @@ impl<'a, T: ::core::fmt::Debug> __BlazeEmit<'a> for __BlazeWrap<T> {
     fn __blaze_emit(&self, frame: &'a ::blaze_mem::Frame) -> __BlazeJson<'a> {
         let mut text = ::blaze_own::String::new_in(frame);
         ::core::fmt::write(&mut text, ::core::format_args!("{:?}", self.0))?;
-        ::core::result::Result::Ok(::blaze_json::to_string_of_in(text.as_str(), ::blaze_json::WriteOptions::COMPACT, frame)?)
+        ::core::result::Result::Ok(::blaze_json::to_string_in(text.as_str(), ::blaze_json::WriteOptions::COMPACT, frame)?)
     }
 }
 
