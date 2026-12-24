@@ -78,7 +78,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Complete enum matches | no `_` arm over a finite enum in the blaze edition | body | [rust.ext_safe a match on a finite enum names every variant][safe] |
 | Invariants | `#[blaze::invariant(...)]` | pending | — |
 | Proven unreachable | `blaze::unreachable!()` | pending | — |
-| [Function conditions](/compiler/design/contracts.md) | `#[blaze::requires(x > 0)]`, `#[blaze::ensures(\|out\| *out > 0)]` | pending verification | [rust.contracts](tests/solve.zig) |
+| [Function conditions](/compiler/design/contracts.md) | `#[blaze::requires(x > 0)]`, `#[blaze::ensures(\|out\| *out > 0)]` | pending verification | [rust.contracts](tests/solve.zig), [rust.contracts a claim over a slice is tried on small slices](tests/solve.zig) |
 | Compile-time iteration | `inline for f in fields_of::<T>()`, `inline for v in variants_of::<E>()`; fields of a struct, a tuple or a variant, and variants | syntax, types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |
 | Finite field bounds | `where for<F: Field<T>> F::Type: Debug`, also written `where each T: Debug`, in Blaze editions. A caller proves the trait for every field in declaration order or supplies the same bound for generic `T`. In an inline field loop the bound applies to `x.[f]`. | syntax, names, items, types, body, flow | [rust.ext_comptime each field implements Debug](tests/comptime.zig) |
 | Computed fields | `x.[f]` | types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |

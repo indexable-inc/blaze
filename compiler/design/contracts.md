@@ -52,7 +52,10 @@ sample always leaves `not proved, N inputs tried`. N counts completed cases.
 The generator flattens up to eight scalar fields of simple public records,
 tuples and fixed arrays. It tries small values, extremes, literal neighbors
 and mutations of inputs that opened branches. It refuses records with
-attributes rather than inventing values for constrained types. A failure
+attributes rather than inventing values for constrained types.
+A slice of scalars that is only read is tried empty, with one element and with two, and every combination of edge
+values comes before the sample. Longer slices are never tried, so this proves nothing. The interpreter follows
+assignment to locals, `while`, `loop`, `for` over a range or such a slice, `len`, subscripts and casts. A failure
 is reduced by changing one argument at a time while preserving the same
 failed clause. The diagnostic includes a call and can propose a test for
 a free function. Checked bodies retain their findings. An unchanged body
@@ -84,8 +87,8 @@ Without the `ensures`, or with `x & 31`, `digits[low(x)]` is refused.
 
 ## Remaining work
 
-- Evaluate arbitrary pure calls in the sandbox. Reflect nested and variable
-  length values, starting with empty and repeated elements. Construct only
+- Evaluate arbitrary pure calls in the sandbox. Reflect nested values, a list that a
+  function changes, and slices of records. Construct only
   values admitted by the type's invariant.
 - Charge deterministic steps against a project allowance. Persist the
   frontier, visited inputs and coverage so a later check can extend a search.
