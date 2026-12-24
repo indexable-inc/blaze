@@ -1,268 +1,301 @@
-# Tables
+# The world and its tables
 
-Everything that has many of something is a table: the stars of a game, the files of a folder, the functions of a program, the rows of a
-database. One type holds them, one way asks about them, and one primitive of the language is enough to write it as a library.
+A program with many things of many kinds is a world: a game, a drawing, the state of a server. Packages bring the kinds and what happens to
+them, and none has to know the others. What lies underneath are tables, and a program that has one kind of thing uses a table alone.
+
+```
+let mut world = World(ocean, physics, npc, Wind(18))
+let ship = world.spawn(cad::frigate())
+world.spawn(Sailor(), Aboard(ship), count: 24)
+world.run()
+```
+
+```
+// package npc
+type Sailor(strength: f32 = 1)
+type Aboard(ship: Entity<Ship>)
+type Does(job: Entity): Many
+
+step haul(Does((mut sail: Sail))) using dt: Time { sail.set += 0.1 * dt }
+step row(s: Sailor, Aboard((mut v: Velocity))) using dt: Time { v.x += s.strength * dt }
+
+for (Sailor, Does(job), (mate: Entity, Does(job))) in world { .. }
+```
+
+- An **entity** has any components, one of each type unless the type says [`Many`](#relations). A **component** is a value of an ordinary type. Any package may add one of
+  its own to an entity that another package made.
+- A **relation** is a component that holds an entity.
+- A **system** is a function whose parameters are a question. The world runs it for every answer.
+- A **module** is a package. Its types and systems are there because it stands in `World(..)`, and gone when it does not.
+
+## Patterns
+
+A question about entities is a pattern, and there is one grammar for `match`, `let`, `is`, `for` and parameters. A pattern in round
+brackets asks a value for its parts: a tuple by place, a record by name, an entity **by type**.
+
+| Written | Meaning |
+|---|---|
+| `Sailor` | it has one |
+| `s: Sailor`, `mut s: Sailor` | and lends it, to read or to change |
+| `Sail(area:, mut set:, ..)` | lends these fields. Another system may change `area`'s neighbours at the same time |
+| `fire: Burning?` | the component or `None`, so this one never fails |
+| `me: Entity` | the entity itself |
+| `!Burning`, `!Does(Duty)` | nothing fits |
+| `Does(job)` | what the relation holds, once for each if there are several |
+| `Does(Aloft)`, `Aboard((Ship, at: Position))` | a pattern in the place of an entity follows the relation |
+| `(Sailor, ..), (Ship, ..)` | **brackets hold one entity.** A comma means the same entity, brackets beside brackets another one, never the same |
+| the same name twice | equal. That is the join, as in [questions](queries.md) |
+| `In+(Harbor)`, `In*(Harbor)` | the relation one or more times, or also not at all |
+
+```
+for (me: Entity, Sailor, Aboard(ship), Friend((other: Entity, Aboard(ship)))) in world { cheer(me, other) }
+for (ship: Entity, Ship, !(Aboard(ship))) in world { drift(ship) }
+match world[it] { (Ship, Burning) => .., Sailor => .., _ => .. }
+```
+
+Why it is `Does((mut sail: Sail))` and not `Does(mut sail: Sail)`: inside the brackets of a type a name with a colon is a field.
+In `Likes(who: Entity, since: Date)` the pattern `Likes(since: Date)` could otherwise mean two things, and adding a field would change the
+meaning of patterns elsewhere. The short form is an error that offers the long one. For the same reason another entity is
+`(mate: Entity, ..)` and not `mate: Entity(..)`: `Entity` in a pattern is already the entity itself.
+
+A name that stands only inside `!` is an error, write `_`. A relation of a pattern that nothing connects to the rest is an error
+unless `cross` says that it is meant.
+
+## Systems
+
+`step haul(..)` is a function of the kind `step`, as `test name { }` is one of the kind `test`. A plain `fn` is a helper and is never run by
+the world. Without a mark, a helper that changes a sail would run by itself, and nobody would see it. A system can still be called, with values.
+
+- **Entity or world.** Parameters are asked of entities. What there is once, such as time, wind or a log, stands behind `using`, where
+  the language already keeps what a function takes from its surroundings. The world supplies it, from its own values or from what the
+  program handed to `run`. A system that uses `Net` runs only in a world that was given one.
+- **Conditions**: `requires hull.strength <= 0` chooses the entities. In a plain call it is what the caller has to make true.
+- **Spawn, add, remove**: `using later: Later` collects them, and they happen in order when the system has ended.
+- **What is new**: `Added(Burning)`, `Changed(..)`, `Gone(..)` hold for what happened since this system last ran. So an observer is a
+  system. Lending with `mut` counts as a change. `world.changes(since)` gives the same as rows, to save or to send. In flecs the order of two observers of one event is undefined.
+- **An event** is an entity: `world.send(Hit(ship, 10))` spawns one that is gone when each system had its turn.
+
+### Two sailors on one sail
+
+A system runs once for each answer, **one after the other**: in the order in which the entities were made, and for one entity in the
+order of its relations. Each turn borrows the sail anew, so `mut` is never lent twice at a time. The loan ends with the turn and cannot
+be kept or collected.
+
+- Turns that have no changed entity in common may run at once, all others run in order. So the result has the same bits on any number of cores,
+  also for sums of floats.
+- Within one turn, a component that is asked for twice, once with `mut`, has to belong to two entities. Brackets beside brackets are
+  two entities, and so are both ends of a `Tree`. An entity that another relation leads to may be the same one: then it is an error that
+  names both places.
+- Through its own `mut` a turn sees what the turns before it left, as `+=` needs. **A turn that reads by another way what other turns of the
+  system write** would depend on the order without saying so. Along a `Tree` it is
+  allowed and runs parents first, so one line places everything below the roots. Elsewhere it is an error that offers `Before<Velocity>`, the value
+  from before the system.
+
+```
+step place(local: Local, PartOf((above: Place)), mut place: Place) { place = above * local }
+```
+
+### The schedule
+
+A kind is a phase: `start`, `step`, `draw`, or one of a package. Inside a phase the signatures give the order:
+
+1. Who changes a component runs before who only reads it.
+2. If that leaves two open, the order in `World(..)` decides, then the order in the text.
+3. `#[after(ocean::blow)]` where a program knows better. A circle, also one over many systems, is an error that shows it.
+
+Neighbours that do not clash run at once. `world.plan()` gives the order and the reason of each place as rows. `world.step()` is one turn,
+for a test.
+
+## Relations
+
+`type Aboard(ship: Entity<Ship>)` is all. As an entity has one component of each type, it is aboard one ship, and `set` moves it. What is
+different from that is a fact at the type, an ordinary trait of the package with nothing to write:
+
+| Fact | Meaning | What it gives |
+|---|---|---|
+| `Many` | several, one for each target | |
+| `Mutual` | holds from both ends, stored once | the ends cannot differ |
+| `Tree` | never leads back. `set` refuses it, with the way that it would close | parents first, two known entities |
+| `Owned` | the entity goes with its target | |
+| `From<Kind>`, on any component | an entity without one has that of its `Kind`, any number of steps up | shared data, one copy |
+
+`PartOf(parent)` is `Tree` and `Owned`, and nothing in it is special.
+
+**An `Entity<Ship>` in a component is a ship that is there.** When it goes or stops being a ship, the world takes the component away.
+`Option` becomes `None`, a list loses the element. So following a relation never fails and needs no check. In a variable it may be old, and
+`world[ship]` gives an `Option`. `Entity` without a type may be anything.
+
+Both ends are kept in an index, so `Aboard(ship)` is as fast from the ship as from the sailor.
+
+| flecs | here |
+|---|---|
+| `(Likes, Alice)`, with data | `Likes(alice, since: 3)` |
+| `Exclusive`, `Union` | the normal case |
+| `Symmetric`, `Acyclic` | `Mutual`, `Tree` |
+| `Transitive`, `Reflexive` | `In+(..)`, `In*(..)` in the question. `In(..)` stays the direct one |
+| `Traversable`, `up`, `self\|up` | the same, or `From` for the nearest |
+| `cascade`, `ParentDepth` | a system that reads above what it writes below |
+| `(Likes, *)`, `(Likes, _)`, `(*, Alice)` | `Likes(who)`, `Likes(_)`, `world.mentions(alice)` |
+| `OnDeleteTarget`: remove, delete, panic | the normal case, `Owned`, ask first |
+| `IsA`, `Inherit`, `Override` | `Kind(brig)` with `From<Kind>`. An own component wins |
+| `OneOf`, `Target`, `Relationship`, `TargetKind` | the type of the field: `Entity<Food>` |
+| `With` | a scene, or one component. For relations `Likes(x) \| Loves(x)` |
+| `Singleton` | `using` |
+| `Sparse`, `DontFragment`, `CanToggle` | nothing to say, see [underneath](#underneath) |
+| `DependsOn` | the schedule |
+
+What is left are conditions of a program: one ship at a berth, a captain from the crew. They are laws over an entity. `world.broken()` gives the
+entities for which one does not hold. It is asked after each step in a test, when a state is loaded, and where the program says so.
+
+A question that no pattern can say, such as the shortest way, is a function that uses itself and `rows(f)` ([questions](queries.md)).
+
+## Scenes
+
+**An entity is written as it is matched**: a record, whose elements without a name are components. An element with a name is a part of it,
+an entity of its own. This is the scope of flecs script with the records that the language has.
+
+```
+fn frigate(speed: f32 = 8, guns: u32 = 4) -> Scene<Ship> {
+    (
+        Ship(speed:),
+        masts: [2, 8].map(|x| (Mast(x:, height: 12), sails: [Sail(area: 40), Sail(area: 25)])),
+        cannons: (0..guns).map(|i| Cannon(x: i / 2, port: i % 2 == 0)),
+        bo: (Sailor(name: "Bo"), Aboard(.Up)),
+        anne: (Sailor(name: "Anne"), Aboard(.Up), Friend("bo")),
+        cy: (Sailor(name: "Cy"), Aboard(.Up), Friend("bo")),
+    )
+}
+
+world.add(
+    swift: frigate(),
+    fury: (Burning(until: 60), ..frigate(speed: 11, guns: 8)),
+)
+```
+
+- `Scene<Ship>` is any such record that has a `Ship`. It is a value: it can be kept, compared, changed and spawned many times.
+- A named element is `PartOf` what is around it. Another relation is written: `Aboard(.Up)`, where `.Up` is the entity around.
+- In the place of an entity a text names a part, looked for from the inside out: `Friend("bo")`, `Friend("fury.bo")`. `add` finds the entity for each
+  name and for `.Up`, and checks its type. In a scene, and only there, an `Entity` may be a name that is still to be found.
+- **`..base` stands last**, as in every [record](records.md#identity), and what is written wins: a component by its type, a part by its name.
+- `world.add` takes the same record for the world itself, so `Wind(18)` among its elements replaces the wind.
+- **A template is the difference of two scenes.** `world.change(ship, from: frigate(guns: 4), to: frigate(guns: 6))` writes what differs, adds
+  what is new and takes out what is gone. All else stays, such as the place to which the ship has sailed. A part is known by its name, in a
+  list by its place. A system over `Changed` calls it, so the schedule says when.
+
+| flecs script | here |
+|---|---|
+| `Position: {10, 20}`, tag, pair, kind | an element: `Position(10, 20)`, `Docked()`, `Friend(bo)`, `Ship()` |
+| `Position = {y: 30}` | `Patch<Position>(y: 30)`, over what the base has |
+| `prefab`, `: SpaceShip`, variants | a function, `..frigate()` for a copy, `Kind(..)` for shared data |
+| children, slots, paths | names: `world.at("fury.bo")` |
+| `template`, `prop` with a default | a function and its parameters |
+| `prop facade: value(Facade)` | a parameter `fn(height: f32) -> Scene<Facade>` |
+| `mut` of a template | a component |
+| `const`, functions, `match`, `with` | the language |
+| `if lit { Emissive: {1} }` | an element `Emissive?`, present or not |
+| `for` | a list |
+| `this`, `parent` | `.Up` |
+| `$`, singletons | an element of `world.add` |
+| reactive to all that it reads | to its parameters |
+| `async`, `await` | not here |
+| loaded while the program runs | a [file of literals](records.md#reading-a-file-planned), without loops and calls |
+
+The same two ships, in tokens as [counted elsewhere](syntax-without-habits.md#how-to-read-the-numbers), without declarations. None was compiled or run.
+
+| | Tokens | A wrong component or field | A wrong name of a part |
+|---|---:|---|---|
+| flecs script | 175 | when it is read | when it is read |
+| the record | 200 | when compiled | in `world.add`, with the names there are |
+| calls: `let bo = s.spawn(..)` | 220 | when compiled | when compiled |
+| `SceneBuilder` in `packages/ecs`, without `Aboard` | 452 | when compiled | when it runs |
+
+**The record is the one form.** It is shorter than the calls, it can be varied with `..`, its names give the slots and what `change` needs. It
+falls short of flecs script in three things: 25 tokens, loading a scene with loops while the
+program runs, and following by itself what it read. It falls short of the calls in one: a misspelled part is found by `add` and not by the checker,
+unless the scene is a constant. A new name can always be meant as a new part, so `..frigate()` with `mast:` for `masts:` adds one, as in flecs.
+
+Questions both ways, against the query language of flecs, which is text:
+
+| | here | tokens | flecs | tokens |
+|---|---|---:|---|---:|
+| up: a sailor pulls the ship | `s: Sailor, Aboard((mut v: Velocity))` | 13 | `[in] Sailor, (Aboard, $ship), [inout] Velocity($ship)` | 20 |
+| down: who is aboard | `Sailor, Aboard(ship)` | 6 | `Sailor, (Aboard, $ship)` | 8 |
+| friends on one ship | `me: Entity, Sailor, Aboard(ship), Friend((other: Entity, Aboard(ship)))` | 24 | `Sailor, (Aboard, $ship), (Friend, $other), Aboard($other, $ship)` | 24 |
+| nobody aboard | `ship: Entity, Ship, !(Aboard(ship))` | 13 | `Ship, !Aboard($sailor, $this)` | 11 |
+
+## What the checker knows
+
+`World(ocean, physics, npc)` has the modules in its type. **Closed is which code runs. Open is what an entity has.**
+
+| Mistake | Found |
+|---|---|
+| a question about a component of a package that is not in the world | compiled: `npc::row asks for physics::Velocity. Add physics to World(..)` |
+| a resource that nothing supplies | compiled, names the systems that use it |
+| `Aboard(bo)` where `bo` is a sailor | compiled: `Aboard` holds an `Entity<Ship>`. By name in a scene: in `add` |
+| the same component lent twice, one with `mut` | compiled |
+| a circle in the order | compiled |
+| a relation that leads back | `set` fails |
+| a question that no entity ever fits | `world.plan()` shows the count of answers |
+
+A function that takes `world: World<_>` needs not list what it asks for. The set is inferred, as the errors of `T ! _`, and checked at the call.
+The components belong to the package that declares them, and the program's own package is always there.
+
+**A module that arrives while the program runs** is another call: `world.load(module)?` makes the same checks and gives the same words as an
+error. `world.unload` takes its systems and components away, or says who still asks for them.
+
+A state holds components by the name of their type, so a snapshot, a reload of code and another version of a package meet in one place:
+[`Each`](#the-one-primitive) reads the old shape into the new one. A component of a module that is gone is reported, never dropped in silence.
+
+## Underneath
+
+The entities that were spawned with the same components share a table with a column for each. This is what flecs and Bevy do. EnTT keeps
+one packed list for each component. Two choices differ from flecs, and nobody has to write a word about storage:
+
+1. **A relation does not split a table.** The target is a column with an index. flecs makes a table for each parent, and offers `Parent` and
+   `DontFragment` against it.
+2. **An entity never moves.** A component that is added later is kept beside the table. When an eighth of a table's rows have it, it becomes a
+   column with a bit for each row. Removing clears the bit. So adding `Burning` costs the same for a large entity as for a small one.
+
+| Add one pair of `f32` to another, 200,000 entities | ns an entity |
+|---|---:|
+| one table | 0.41 to 0.45 |
+| one table with a bit for each row, all set | 0.42 to 0.46 |
+| a table for each target: 1,000, 100, 8, 1 rows | 0.45, 0.56, 0.66, 2.2 at best |
+| two packed lists in the same order | 0.75 |
+| two packed lists after many adds and removes | 1.8 to 2.2 |
+| a rare component beside, one entity in 100, for each that has it | 1.8 to 2.0 |
+| follow a relation, targets at random | 0.70 |
+| follow a relation, 24 in a row to the same target | 4.0 to 4.9 |
+
+🔅 one core of an M5 Max, best of 300, two runs, on a machine under heavy load. A model of the layouts in Zig, neither our code nor flecs, Bevy or EnTT. Real queries over a real world are still to be measured, and may change the choice. The columns fit in the
+cache, so larger worlds favour columns more. The last row is a surprise. Probably each addition waits for the one before it to reach memory. So the
+turns on one target are run as a group that borrows it once and keeps the field in a register. That is to be measured. The limit of an
+eighth is a guess from these rows.
+
+### `Table<T, K = Key<T>>`
+
+What a program with one kind of thing uses, and what the world is made of.
 
 ```
 type Body(at: Vec2, speed: Vec2)
-type Burning(until: Tick)
-
-type World(bodies: Table<Body>, burning: Table<Burning, Key<Body>>)
-
 fn move(mut bodies: Table<Body>) {
     for b in mut bodies { b.at += b.speed }
 }
-
-let k = world.bodies.add(Body(at: start, speed: up))
-world.burning.set(k, Burning(until: now + 60))
-
-for (b, fire) in world.bodies.with(world.burning) { smoke(b.at) }
-world.bodies.where(.at.y < 0).count()
+bodies.where(.at.y < 0).count()
 ```
 
-## The words of an ECS
-
-Nothing here is an entity component system, and nothing of one is missing.
-
-| There | Here |
-|---|---|
-| entity | `Key<Body>`. It says what it is the key of |
-| component | a field, or a table with the key of another one when few have it |
-| tag | such a table with an empty row |
-| system | a function. Its parameters say what it reads and changes |
-| schedule | the calls, in order. Functions that change different tables may run at once, which their signatures show |
-| query | `for`, `where`, `with`, as for every other table |
-| relation, parent, child | what the rows of a table [belong to](#relations), or a field of type `Key<Node>` |
-| prefab, template | a function that returns [a scene](#scenes) |
-| observer | `table.changes(since)` |
-| resource, singleton | a field of `World` |
-| reflection, snapshot | [`Each`](#the-one-primitive), as for every other type |
-
-## `Table<T, K = Key<T>>`
-
 - **A key names one row for ever.** It is not used again after the row is gone: `table.get(key)` is then `None`, never another row.
-  `Key<Body>` is no `Key<Star>`.
-- With the default the table makes the keys and has `add(row) -> Key<T>`. The other kinds of `K` say what a row [belongs to](#relations).
+  `Key<Body>` is no `Key<Star>`. An `Entity` is such a key.
+- With the default the table makes the keys and has `add(row) -> Key<T>`. With a key of another kind it has `set(key, row)`. `Owner<Ship>` as
+  `K` allows many rows for one ship, with an index, and is what a relation is kept in.
 - **Rows go in the order in which they came**, on every machine and in every run. So a run can be repeated. Removing a row leaves the
   order of the others.
 - **Fields are columns.** A loop reads only the fields that its body names. `table.at` is the slice of one column. It compiles to what one pointer
   for each used column would, and vectorizes like loops over plain slices. All columns have one length, and the range proof uses that.
 - A `T` with a cleanup of its own works: rows leave as whole values. A field that is a record stays together.
-- `remove(mut world, key)` takes out the row and every row that belongs to it, in all tables of `world`. It is an ordinary function
-  over the fields of the world.
 - An index is a query that is [kept up to date](queries.md#what-each-answer-can-do): `nodes.per(.parent).keep()`.
 
 There is no index into the rows from outside, so no bounds check and no way to pair row 3 of one table with row 4 of another. `with` pairs by key.
-
-## Relations
-
-**The second parameter of a table says what its rows belong to, and they go with it.** A key in an ordinary field only mentions a row.
-There is no list of kinds of relation and no setting for one.
-
-```
-type World(
-    ships: Table<Ship>,                                             // rows of their own
-    burning: Table<Burning, Key<Ship>>,                             // at most one for each ship
-    masts: Table<Mast, Owner<Ship>>,                                // any number for each ship, with keys of their own
-    likes: Table<Likes, (from: Key<Sailor>, to: Key<Sailor>)>,      // one for each pair, with data
-    friends: Table<(), Both<Sailor>>,                               // one for each pair, in no order
-    nodes: Table<Node, Owner<Node, Option<Key<Node>>>>,             // a tree: a root has no owner
-)
-
-world.masts.add(ship, Mast(x: 2, height: 12))
-world.masts.of(ship)                              // down
-world.masts.with(world.ships)                     // up: each mast and its ship
-world.friends.set(both(anne, bo), ())
-world.friends.of(bo)                              // from either end
-world.likes.where(.to == anne)
-```
-
-- `of(key)` gives the rows that belong to `key`. `remove` takes out exactly these. Both look them up in one index for each part of
-  `K`, so removing a ship does not read the other ships' masts.
-- **An owner stands before what it owns**, in a tree too. So a plain loop meets parents first. `move(key, to: owner)` puts the row and all
-  below it at the end, and refuses an owner that is below the row. So a tree has no circle, and nobody asks for that.
-- A row in a loop has the fields of `T`, its `key`, and the parts of `K` by name: `owner`, or `from` and `to`. A `T` that has such a
-  field itself is an error at the table.
-- `Owner` and `Both` are types of the package. A kind of your own implements the same trait: which keys it holds, and in which order.
-
-What follows a chain is a function that uses itself ([questions](queries.md)). It names the tables that it reads with `using`.
-
-```
-type Places = Table<Place, Owner<Place, Option<Key<Place>>>>
-
-fn inside(place: Key<Place>, of: Key<Place>) -> bool using places: &Places {
-    places.get(place) is Some(p) && p.owner is Some(up) && (up == of || inside(up, of:))
-}
-fn color(place: Key<Place>) -> Option<Color> using places: &Places {
-    let p = places.get(place)?
-    p.color ?? color(p.owner?)
-}
-```
-
-`inside(kitchen, of: house)` asks once, and `rows(inside).where(.of == house)` gives all. The same holds for a function with a value:
-`rows(color)` has the column `value`, and leaves out a place without one. With `keep()` a change of one color reaches the places
-below it and no others. **A function is a table of its answers**: this one idea stands for the settings of flecs that follow a chain.
-
-| flecs | here |
-|---|---|
-| `ChildOf`, `Parent`, `OnDeleteTarget: Delete` | `Owner<Ship>` |
-| `Exclusive`, `Union` | a table with `Key<Ship>`, or a field. A state is a field with a type of variants |
-| `(Likes, Alice)`, a pair with data, many targets | a table for each pair, the data is its row |
-| a pair with a value, `TargetKind` | `K` holds any value: `(Key<Unit>, u8)` |
-| `Symmetric` | `Both<Sailor>`: one row, so its two sides cannot differ |
-| `Transitive`, `Reflexive` | a function that uses itself, `a == b \|\|` in front |
-| `Traversable`, `up`, `self\|up`, events along the chain | the same with a value, as `color` |
-| `cascade`, `desc`, `ParentDepth` | the order of the table, or `.reversed()` |
-| `Acyclic` | `move` refuses, for a tree. For others a law |
-| `(Likes, *)`, `(*, Alice)`, `(Likes, _)` | `where(.from == k)`, `where(.to == k)`, `some` |
-| `(*, *)`: whatever names this row | `mentions(world, key)`, a function over the fields of the world, for an inspector |
-| variables that join | the same name twice in a function |
-| `OnDeleteTarget: Remove` | the default for every `K`. A key in a field stays, and `get` gives `None` |
-| `OnDeleteTarget: Panic` | ask `of(key).is_empty()` first |
-| `IsA`, `Inherit`, `Override` | a kind is a row: `ship.speed ?? kinds.get(ship.kind)?.speed`. A copy is a value |
-| `IsA` as a question: every vehicle | a type of variants, or `inside` over the kinds |
-| `OneOf` | a type of variants, or `Key<Food>` |
-| `With` | both in one row. For relations `likes(a, to: b) \|\| loves(a, to: b)` |
-| `Relationship`, `Target`, `Trait`, `PairIsTag`, `Final` | the types say it |
-| `OrderedChildren` | rows have an order |
-| `DependsOn` | the order of the calls |
-| `SlotOf` | a label in the scene |
-| `Sparse`, `DontFragment` | nothing to say: a new fact about a row never moves the row |
-
-### What must hold
-
-A condition over several rows is a law with a key: it is asked for every row. This covers what is left of the settings: no circle among
-tasks, one ship at a berth, a captain who is in the crew.
-
-```
-#[blaze::law]
-fn no_circle(task: Key<Task>) -> bool using needs: &Needs { !before(task, task) }
-```
-
-`broken(world)` gives the rows for which a law does not hold, each with `why`. Nothing is taken back in silence. On a circle a
-question still ends, because `rows` finds the smallest set. flecs does not promise to find a circle.
-
-## Scenes
-
-**A scene is a value: the fields of a row, and below the names of tables what belongs to it.** `Scene<Ship>` is made from the type of the
-world. It has the fields of `Ship` and one for each table whose rows belong to a ship: `Option<Burning>`, `List<Scene<Mast>>`. Left out,
-they are empty.
-
-```
-fn sloop(speed: f32 = 8, guns: u32 = 4) -> Scene<Ship> {
-    (
-        speed:,
-        masts: [2, 8].map(|x| (x:, height: 12, sails: [(area: 40), (area: 25)])),
-        cannons: (0..guns).map(|i| (x: i / 2, port: i % 2 == 0)),
-        crew: [
-            (label: "bo", name: "Bo"),
-            (name: "Anne", friends: ["bo"]),
-            (name: "Cy", friends: ["bo"]),
-        ],
-    )
-}
-
-world.add(sloop())
-world.add<Ship>((burning: (until: 60), ..sloop(speed: 11, guns: 8)))
-```
-
-- `add` puts each part into its table, below the key that the row above just got, and gives the key of the ship. The parts need no
-  `Mast` or `Sail` in front, since the place gives the type. A mast in a sail, a wrong field or a table that the world does not have
-  is an error at that word when the program is compiled.
-- A **label** names a row inside its scene. Below a row stand its relations, each with the other end, which is a label or a `Key`, and
-  with the data if there is some: `likes: [(to: "bo", since: 3)]`. An unknown label is an error of `add` that lists the labels.
-- A **prefab** is a function, its parameters are the parameters. A **variant** is an update of the value. A part that a caller chooses, such
-  as a facade of a building, is a parameter `fn(height: f32) -> Scene<Wall>`.
-- Constants, loops, conditions and functions are those of the language.
-
-**A template is the difference of two scenes.** `change(mut world, key, from: a, to: b)` does to the rows below `key` what turns `a` into `b`:
-it writes the fields that differ, adds what is new and takes out what is gone. All else stays, such as the place to which the ship has
-sailed or a fire that another package lit. A row is the same in both if its label is the same, or without a label its place in the list.
-
-```
-for (key, was, now) in world.yards.changes(since).collect() {
-    world.change(key, from: sloop(guns: was.guns), to: sloop(guns: now.guns))
-}
-```
-
-So the step says when a template runs and what it depends on. flecs script finds both out at run time, and needs a call to `modified` when
-a system wrote the value directly.
-
-The same scene in four forms, in tokens as [counted before](syntax-without-habits.md#how-to-read-the-numbers), without the declarations of
-the components. None was run.
-
-| | Tokens | Lines | A wrong name is found |
-|---|---:|---:|---|
-| flecs script | 157 | 22 | when the script is read |
-| the value above | 172 | 14 | when the program is compiled |
-| a function that calls `add` on each table | 235 | 18 | when the program is compiled |
-| `SceneBuilder` of `packages/ecs` | 452 | 36 | when the program is compiled, a name of an entity when it runs |
-
-flecs script wins by the type of the result and by `.map(|x| ..)` against `for`. It can also be loaded while the program runs. A scene
-without loops can be a [file of literals](records.md#reading-a-file-planned) for that.
-
-<details><summary>The same ships in flecs script</summary>
-
-```
-template Sloop {
-  prop speed: f32 = 8
-  prop guns: i32 = 4
-
-  Ship: {speed: speed}
-  for x in [2, 8] {
-    {
-      Mast: {x: x, height: 12}
-      { Sail: {area: 40} }
-      { Sail: {area: 25} }
-    }
-  }
-  for i in 0..guns {
-    { Cannon: {x: i / 2, port: i % 2 == 0} }
-  }
-  bo { Sailor: {name: "Bo"} }
-  anne { Sailor: {name: "Anne"}; (Friend, bo) }
-  cy { Sailor: {name: "Cy"}; (Friend, bo) }
-}
-
-Sloop swift()
-Sloop fury(speed: 11, guns: 8) {
-  Burning: {until: 60}
-}
-```
-
-</details>
-
-## Packages
-
-A package brings types and functions over the tables that it is handed. It never sees the world. The program writes the world, so its type is
-the list of what is in the game.
-
-```
-// package fire, which knows no ship
-type Burning(until: Tick)
-fn step<T>(mut burning: Table<Burning, Key<T>>, now: Tick) { burning.remove_where(.until < now) }
-
-// the program
-type World(
-    ships: Table<Ship>, masts: Table<Mast, Owner<Ship>>, sails: Table<Sail, Owner<Mast>>,
-    burning: Table<fire::Burning, Key<Ship>>, waves: Table<sea::Wave>,
-)
-
-fn step(mut world: World, now: Tick) {
-    sea::step(mut world.waves, now)
-    wind::step(mut world.ships.speed, world.sails)
-    fire::step(mut world.burning, now)
-}
-```
-
-- **To add data to rows of another package**: a table that belongs to `Key<T>`, with `T` left open. The owner is not changed and does not
-  know. The row goes when the owner's row goes.
-- **Ask for the column, not the table.** `mut world.ships.speed` says that the speed is changed and nothing else, and the package need not
-  know `Ship`. A column knows the keys of its table, so `with` works on it.
-- **At once**: `together(|| sea::step(..), || fire::step(..))`. The borrows and the effects of the two calls are the proof. If they clash, the
-  error names the column. There is no schedule to declare and no system that can lie about what it touches. The answer is that of the written order.
-- **To take one out**: delete its fields in `World`. Each place that still uses them is an error, and nothing is registered elsewhere. An
-  old saved state names the table that has no place now, and the program says whether to drop it.
 
 ## Who may change a table
 
@@ -311,23 +344,23 @@ What is written with it, and is today in the compiler, in a macro or written aga
 
 So a user can write a table of another kind, or another format to save in, that is as good as ours.
 
-## Open
+## What it asks of the language
 
-What this page asks of the language beyond `Each`. Each has a recommendation, and none blocks `Each` or the package without scenes.
+The compiler learns no word of this page. Each point is a general form with other users, and has a recommendation. `Each` and `Table` need only the
+last one.
 
-1. **The fields of a mapped type as own fields**: `type Table<T, K>(..Each<T, Columns>, keys: K::Store)`. Without it `world.ships.speed` and
-   `world.ships.at` go through one borrow of the table, and two packages cannot have one each. It is the open row of
-   [records](records.md#identity) in a declaration. Recommended. It serves `Scene` and a type that wraps another as well.
-2. **`Scene<T>` is a type computed from the type of the world**: [`const { scene::<World, T>() }`](type-of.md) with a name around it, which
-   lets a tree contain itself. Recommended over a choice by type inside `Map`, since that would be a second way to compute a type.
-   Until it runs, a scene is the function with `add`, which needs nothing new. A package that does not know the world cannot name `Scene`:
-   it returns rows of its own.
-3. **`rows(f)` for a function with a value**, and tables read through `using`. Recommended: `bool` is the case with no value.
-4. **When a law over keys is asked.** Recommended: after each step in a test, when a state is loaded, and where the program calls
-   `broken(world)`. Not after each change in a release, which would hide a cost.
-5. **Which row came from which part of a scene.** `change` has to know it after some of the rows were removed. Recommended: a table
-   `parts` of the world that `add` fills. A world without it has no `change`, and the error says which field to add. So it is in the
-   snapshot, and who has no templates pays nothing.
+1. **Patterns ask by type.** A trait `Has<T>` says that a value can be asked for its part `T`. Also for an error with its causes, a request with its
+   headers, a syntax node with its facts. With it `!P`, `R+(P)` and the same name twice. Yes.
+2. **A library reads a pattern**, as it reads [the code of a closure](/compiler/src/rust/flow/quoted-code.md), so that `for P in world` and
+   `for P in ls("src")` choose a plan. A `for` over such a thing takes what fits. Over a list a pattern that can fail stays an error. Yes.
+3. **A module is a value** whose types and functions can be listed and called, and **a function has a kind**: `test`, `step`, `draw`, `route`, declared by
+   a package. It replaces the runners of tests, entries and commands as well ([open there](without-macros.md)). Yes. Until then
+   `#[step] fn haul(..)`.
+4. **`type Does(job: Entity): Many`** states a trait that needs nothing written. Also for `Copy`. Yes.
+5. **A record becomes a `Scene<Ship>`** where one is expected, through a trait of the library. Yes.
+6. **`Entity<(Ship, Hull)>` is accepted where `Entity<Ship>` is expected**: `spawn` knows all that it put in. Yes, by the rule for unions, read the other way.
+7. **The fields of a mapped type as own fields**: `type Table<T, K>(..Each<T, Columns>, keys: K::Store)`. Without it two systems cannot borrow two
+   columns of one table. Yes.
 
 ## What goes
 
@@ -335,8 +368,8 @@ What this page asks of the language beyond `Each`. Each has a recommendation, an
 |---|---|---|
 | `own::Soa` over tuples, `raw_soa`, `indexed_soa`, the macro `soa!` in `lir` | | `Table` |
 | `typed-table` | 1,039 | `Table` |
-| `ecs` | 23,006 | `Table` |
-| `harness-native-flecs` and its derive | 7,335 | `Table` |
+| `ecs` | 23,006 | `World` |
+| `harness-native-flecs` and its derive | 7,335 | `World` |
 | `frame`, which nothing uses | 3,486 | `where`, `with`, `per` of [questions](queries.md) |
 
 `columns` stays: it holds tables whose fields are known only when the program runs, for Parquet and Arrow.
@@ -344,7 +377,8 @@ What this page asks of the language beyond `Each`. Each has a recommendation, an
 ## Order
 
 1. `Each` in the checker, with a test type of its own and a test on the emitted code.
-2. `packages/table` with what rows belong to, and the example game on it. Scenes as functions with `add`.
-   Then the fields of a mapped type as own fields, `Scene` and `change`.
-3. The tables in `lir`, `own::Soa` and `typed-table`.
-4. `ui`, the site and the explorer, then the harness, and `ecs` is gone. One user at a time, each with its tests.
+2. `packages/table`.
+3. The world over it: spawn, relations with their facts, scenes, and the questions as calls. Then patterns, kinds and modules as they arrive in
+   the checker, with the storm as the example: ocean, physics and npc.
+4. The tables in `lir`, `own::Soa` and `typed-table`.
+5. `ui`, the site and the explorer, then the harness, and `ecs` is gone. One user at a time, each with its tests.

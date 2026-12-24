@@ -26,7 +26,8 @@ It reads in the order in which it happens, and each step can be looked at alone.
   Called as a plain function on a circle of calls it would not end, so `diverge` is in its row and the engine answers the single question too.
 - `!tests(of: from)` and `size > 10k` are what they always are.
 - **A function with a value** has it in the column `value`: `rows(depth).sort(.value)`. With an `Option` the rows are those that have one.
-- In a program the tables that a function reads stand behind `using`, so that a call to itself does not repeat them ([example](tables.md#relations)).
+- In a program the tables that a function reads stand behind `using`, so that a call to itself does not repeat them.
+- About the entities of a [world](tables.md#patterns) the question is a pattern, and the function is for what no pattern can say.
 - Order does not matter to the answer. The planner chooses it from the number of rows.
 
 ### What the language needs for it
