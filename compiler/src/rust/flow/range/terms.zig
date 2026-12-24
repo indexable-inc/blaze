@@ -96,6 +96,8 @@ pub const Terms = struct {
     fuel: u32 = 0,
     /// Steps left for all questions together.
     left: u64 = std.math.maxInt(u64),
+    /// Reuse storage across questions. Only Query.valid grants a read.
+    intervals: [64]struct { id: Id, depth: u32, steps: u32, value: Range } = undefined,
 
     pub fn get(s: *const Terms, id: Id) Term {
         return s.rows.items[@backingInt(id)];
@@ -177,6 +179,7 @@ pub const Terms = struct {
     /// A query and all its subqueries read one unchanged set of facts.
     const Query = struct {
         facts: *const Facts,
+        valid: u64 = 0,
     };
 
     /// Every value `id` can have where `f` holds.
@@ -189,6 +192,21 @@ pub const Terms = struct {
         const t = s.get(id);
         var r: Range = .{ .lo = t.lo, .hi = t.hi };
         if (t.kind == .int or depth == 0 or !s.step()) return r;
+        // Following a gap asks in both directions. The same term and
+        // remaining depth have the same answer until the facts change.
+        const slot: u6 = @truncate(@backingInt(id) +% depth *% 13);
+        const bit = @as(u64, 1) << slot;
+        const previous = &s.intervals[slot];
+        const before = s.fuel;
+        // The first visit already cost a step. If either budget runs out
+        // part way through the rest, walk it to get the same partial proof.
+        if (q.valid & bit != 0 and previous.id == id and previous.depth == depth and
+            previous.steps <= before and previous.steps <= s.left)
+        {
+            s.fuel -= previous.steps;
+            s.left -= previous.steps;
+            return previous.value;
+        }
         for (q.facts.bounds.items) |b| if (b.t == id) {
             r.lo = @max(r.lo, b.lo);
             r.hi = @min(r.hi, b.hi);
@@ -200,6 +218,11 @@ pub const Terms = struct {
         if (s.compute(q, t, depth)) |c| {
             r.lo = @max(r.lo, c.lo);
             r.hi = @min(r.hi, c.hi);
+        }
+        // An exhausted search may have used a type bound instead of a fact.
+        if (s.fuel != 0 and s.left != 0) {
+            previous.* = .{ .id = id, .depth = depth, .steps = before - s.fuel, .value = r };
+            q.valid |= bit;
         }
         return r;
     }

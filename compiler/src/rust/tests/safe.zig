@@ -656,6 +656,10 @@ test "rust.ext_safe a shared subexpression pays for both visits even at the proo
     try s.bound(&f, x, 4, 4);
     try t.expectEqual(terms.Range{ .lo = 16, .hi = 16 }, s.range(&f, four, 3));
     try t.expectEqual(terms.Range{ .lo = 0, .hi = 400 }, s.range(&f, four, 2));
+    // The same term appears at two depths in one query. Only the second
+    // occurrence of twice reaches the bound on x.
+    const six = try s.op(.add, four, twice, 0, 600);
+    try t.expectEqual(terms.Range{ .lo = 8, .hi = 408 }, s.range(&f, six, 3));
 }
 
 test "rust.ext_safe what the terms decide holds for every value" {
