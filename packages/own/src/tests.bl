@@ -582,22 +582,33 @@ fn copy_back_repeats_like_a_byte_loop() {
     assert_eq!(held, [1, 2, 3, 4]);
 }
 
+/// A short append may write 32 bytes where it was asked for fewer.
 #[test]
-fn extend_until_takes_what_stands_before_the_stop() -> Result<(), Broke> {
+fn short_appends_keep_what_was_there_and_take_nothing_else() -> Result<(), Broke> {
     let alloc = Counting::new();
-    for len in 0..50 {
-        for stop in 0..=len {
-            let mut bytes = [b'.'; 50];
-            bytes[len] = b'!';
-            bytes[stop] = b'!';
-            let mut v = Vec::new_in(&alloc);
-            v.extend_from_slice(b"ab");
-            // The stop past the end is not seen.
-            assert_eq!(v.try_extend_until(&bytes[..len], b'!').expect("room"), stop);
-            assert_eq!(v.len(), 2 + stop);
-            assert_eq!(&v[..2], b"ab");
-            assert!(v[2..].iter().all(|&byte| byte == b'.'));
+    let mut bytes = [b'#'; 60];
+    for (byte, at) in bytes[10..50].iter_mut().zip(b'0'..) {
+        *byte = at;
+    }
+    for len in 0..=40 {
+        for room in [len, len + 1, 31, 32, 33, 64] {
+            let Ok(mut v) = Vec::try_with_capacity_in(3 + room.max(len), &alloc) else { panic!("room") };
+            v.extend_from_slice(b"abc");
+            v.extend_from_slice(&bytes[10..10 + len]);
+            assert_eq!(&v[..3], b"abc");
+            assert_eq!(&v[3..], &bytes[10..10 + len]);
+            v.extend_from_slice(b"d");
+            assert_eq!(v.len(), len + 4);
+            assert!(v[3..3 + len] == bytes[10..10 + len] && v[3 + len] == b'd');
         }
+    }
+    let words: [u32; 12] = [7, 6, 5, 4, 3, 2, 1, 0, u32::MAX, 9, 8, 7];
+    for len in 0..=words.len() {
+        let mut v = Vec::new_in(&alloc);
+        for _ in 0..5 {
+            v.extend_from_slice(&words[..len]);
+        }
+        assert!(v.len() == 5 * len && (0..5).all(|k| v[k * len..][..len] == words[..len]));
     }
     alloc.check()
 }

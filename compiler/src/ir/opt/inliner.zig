@@ -564,6 +564,8 @@ const Scope = struct {
     fn argument(s: Scope, plan: *Plan, f: *const ssa.Function, ci: usize, arg: ValueId) !ValueId {
         var proof = f.borrow(@intCast(ci)) orelse return arg;
         if (s.id == NONE) return arg;
+        // The place may hold a value of the caller's by now.
+        proof.made = false;
         // The next input of the caller is not the length.
         if (proof.counted) {
             proof.counted = false;
