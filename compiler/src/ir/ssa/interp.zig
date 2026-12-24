@@ -416,3 +416,36 @@ test "a copy that says what is not so stops the run and is named" {
         try t.expectEqualStrings("claim", m.lie.?.in);
     }
 }
+
+test "f64x2 arithmetic keeps the order, sign and precision of each lane" {
+    const x: [2]u64 = @bitCast([2]f64{ 7.5, -0.0 });
+    const y: [2]u64 = @bitCast([2]f64{ 2.5, 0x1p-1074 });
+    for ([_]ssa.VectorOp{ .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2 }, [_][2]f64{
+        .{ 10, 0x1p-1074 },
+        .{ 5, -0x1p-1074 },
+        .{ 18.75, -0.0 },
+        .{ 3, -0.0 },
+    }) |op, expected| {
+        try std.testing.expectEqual(@as([2]u64, @bitCast(expected)), (try packet(op.encode(), .{ .packet = x }, .{ .packet = y })).packet);
+    }
+}
+
+test "the interpreter divides f64x2 by signed zero in just one lane" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const module: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "divide", &.{ .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    const one = try b.param(0);
+    const x = try b.v128(.vsplat64, one, NONE);
+    const y = try b.v128(.vwords, one, try b.param(1));
+    const result = try b.v128(.vdiv_f64x2, x, y);
+    try b.ret(try b.v128(.vword1, result, NONE));
+    const f = try b.finish();
+    try ssa.validateFunc(a, &f, null);
+    var m = init(a, &module, .{});
+    const value = try m.run(&f, &.{ .{ .word = @bitCast(@as(f64, 1)) }, .{ .word = @bitCast(@as(f64, -0.0)) } });
+    try t.expectEqual(@as(u64, @bitCast(-std.math.inf(f64))), try value.bits());
+}

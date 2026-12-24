@@ -27,8 +27,8 @@ impl Decoder {
     /// Return a scalar and the unconsumed suffix. Only an incomplete
     /// sequence at the end of a feed needs to survive to the next call.
     pub(crate) fn next<'a>(&mut self, mut bytes: &'a [u8]) -> Option<(char, &'a [u8])> {
-        let mut seq = *self;
-        if seq.pending() {
+        let Decoder { mut code, mut needed, mut lower, mut upper } = *self;
+        if needed != 0 {
             *self = Decoder::new();
         } else {
             let (&b, tail) = bytes.split_first()?;
@@ -36,39 +36,39 @@ impl Decoder {
             match b {
                 0x00..=0x7F => return Some((char::from(b), bytes)),
                 0xC2..=0xDF => {
-                    seq.needed = 1;
-                    seq.code = u32::from(b & 0x1F);
+                    needed = 1;
+                    code = u32::from(b & 0x1F);
                 }
                 0xE0..=0xEF => {
-                    if b == 0xE0 { seq.lower = 0xA0; }
-                    if b == 0xED { seq.upper = 0x9F; }
-                    seq.needed = 2;
-                    seq.code = u32::from(b & 0x0F);
+                    if b == 0xE0 { lower = 0xA0; }
+                    if b == 0xED { upper = 0x9F; }
+                    needed = 2;
+                    code = u32::from(b & 0x0F);
                 }
                 0xF0..=0xF4 => {
-                    if b == 0xF0 { seq.lower = 0x90; }
-                    if b == 0xF4 { seq.upper = 0x8F; }
-                    seq.needed = 3;
-                    seq.code = u32::from(b & 0x07);
+                    if b == 0xF0 { lower = 0x90; }
+                    if b == 0xF4 { upper = 0x8F; }
+                    needed = 3;
+                    code = u32::from(b & 0x07);
                 }
                 _ => return Some((char::REPLACEMENT_CHARACTER, bytes)),
             }
         }
-        while seq.pending() {
+        while needed != 0 {
             let Some((&b, tail)) = bytes.split_first() else {
-                *self = seq;
+                *self = Decoder { code, needed, lower, upper };
                 return None;
             };
             // The byte breaking the sequence starts another character or a control.
-            if b < seq.lower || b > seq.upper {
+            if b < lower || b > upper {
                 return Some((char::REPLACEMENT_CHARACTER, bytes));
             }
-            seq.code = (seq.code << 6) | u32::from(b & 0x3F);
-            seq.needed -= 1;
-            seq.lower = 0x80;
-            seq.upper = 0xBF;
+            code = (code << 6) | u32::from(b & 0x3F);
+            needed -= 1;
+            lower = 0x80;
+            upper = 0xBF;
             bytes = tail;
         }
-        Some((char::from_u32(seq.code).unwrap_or(char::REPLACEMENT_CHARACTER), bytes))
+        Some((char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER), bytes))
     }
 }
