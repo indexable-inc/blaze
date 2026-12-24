@@ -14,7 +14,7 @@ const system_libraries = @import("../fast/system_libraries.zig");
 pub const DataPointer = @import("common.zig").DataPointer;
 const Tables = @import("unwind_tables.zig").Tables;
 /// Where the code refers to something. On x86-64 `offset` names a trailing disp32, and the instruction of
-/// an import reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of four instructions that leave an address in `rd`.
+/// an import reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of the instructions that leave an address in `rd`: two, and four for a thread-local.
 /// `target` is an offset in the globals, the number of an import or the number of a thread-local.
 /// For a thread-local on x86-64 `offset` names the first of `thread_site` bytes.
 /// Another `part` than a site names one instruction of compiled C on arm64.
@@ -87,7 +87,8 @@ const Site = enum {
                 .thread => thread_site,
             },
             .aarch64 => switch (s) {
-                .data, .slot, .thread => 16,
+                .data, .slot => 8,
+                .thread => 16,
             },
         };
     }
@@ -105,11 +106,11 @@ const Site = enum {
             },
             .aarch64 => {
                 const low: u12 = @truncate(@as(u64, @bitCast(target)));
-                const words: [4]u32 = switch (s) {
-                    .data => .{ page(rd, at, @intCast(target)), enc.addImm(rd, rd, low, false), enc.NOP, enc.NOP },
-                    .slot => .{ page(rd, at, @intCast(target)), enc.ldr64Imm(rd, rd, low >> 3), enc.NOP, enc.NOP },
+                const words: []const u32 = switch (s) {
+                    .data => &.{ page(rd, at, @intCast(target)), enc.addImm(rd, rd, low, false) },
+                    .slot => &.{ page(rd, at, @intCast(target)), enc.ldr64Imm(rd, rd, low >> 3) },
                     // R_AARCH64_TLSLE_ADD_TPREL_HI12 and _LO12_NC reach 16 MiB.
-                    .thread => .{
+                    .thread => &.{
                         mrs_tpidr | @as(u32, rd),
                         enc.addImm(rd, rd, std.math.cast(u12, target >> 12) orelse return error.ThreadLocalsTooLarge, true),
                         enc.addImm(rd, rd, low, false),
@@ -792,7 +793,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             .thread => input.thread_patches,
         }) |p| {
             const len = if (p.part == .site) site.len(machine) else 4;
-            if (@as(usize, p.offset) + len > input.code.len) return error.InvalidPatch;
+            if (@as(usize, p.offset) + len > input.code.len or (machine == .aarch64 and p.offset % 4 != 0)) return error.InvalidPatch;
             // Any other instruction would take the slot for the function.
             if (site == .slot and machine == .x86_64) {
                 const before = input.code[0..p.offset];

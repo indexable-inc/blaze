@@ -75,6 +75,15 @@ const rewrites = [_]Rewrite{
         enc.lsrImm(9, 0, 1), enc.movReg(11, 9), enc.movReg(0, 11),          enc.movz(9, 1, 0),           enc.cmpImm(0, 7),  enc.cset(0, .eq),
         enc.RET,
     } },
+    // Two uses of one literal, another, and two words, which stay.
+    .{ .name = "literals", .live = returned | 7 << 9, .old = &.{
+        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2),      enc.movk(9, 0x2d30, 3), enc.cbz(0, 6), enc.movz(10, 1, 0),
+        enc.movk(10, 2, 2),     enc.movk(10, 3, 3),     enc.movz(11, 5, 0),          enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0),
+        enc.movk(0, 0x3a30, 1), enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3),      enc.RET,
+    } },
+    .{ .name = "entry into a constant", .live = returned | 1 << 9, .old = &.{
+        enc.movz(9, 1, 0), enc.movk(9, 2, 1), enc.movk(9, 3, 2), enc.movk(9, 4, 3), enc.subsImm(0, 0, 1), enc.bCond(.ne, -2), enc.movReg(1, 1), enc.RET,
+    } },
     // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
     .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
         enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0),   enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
@@ -413,11 +422,11 @@ test "peephole preserves every module relocation and reserved word" {
     var functions = [_]t.FnAddrPatch{.{ .word_idx = 3, .target_fn = 9, .rd = 0 }};
     var rodata = [_]t.RodataPatch{.{ .word_idx = 5, .rodata_offset = 24, .rd = 1 }};
     var globals = [_]t.GlobalPatch{.{ .word_idx = 7, .target = .{ .global = 16 }, .rd = 2 }};
-    var externs = [_]t.ExternPatch{.{ .word_idx = 11, .sym_id = 7, .rd = 3 }};
-    var words: [16]u32 = @splat(enc.NOP);
+    var externs = [_]t.ExternPatch{.{ .word_idx = 9, .sym_id = 7, .rd = 3 }};
+    var words: [12]u32 = @splat(enc.NOP);
     words[0] = enc.movReg(0, 0);
     words[2] = enc.movReg(1, 1);
-    words[15] = enc.RET;
+    words[11] = enc.RET;
     const n = try ph.optimize(std.testing.allocator, &words, .strict, .{
         .calls = &calls,
         .functions = &functions,
@@ -425,10 +434,10 @@ test "peephole preserves every module relocation and reserved word" {
         .globals = &globals,
         .externs = &externs,
     });
-    try std.testing.expectEqual(14, n);
-    for (words[0..13]) |w| try std.testing.expectEqual(enc.NOP, w);
-    try std.testing.expectEqual(enc.RET, words[13]);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 5, 9 }, &.{ calls[0].word_idx, functions[0].word_idx, rodata[0].word_idx, globals[0].word_idx, externs[0].word_idx });
+    try std.testing.expectEqual(10, n);
+    for (words[0..9]) |w| try std.testing.expectEqual(enc.NOP, w);
+    try std.testing.expectEqual(enc.RET, words[9]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 5, 7 }, &.{ calls[0].word_idx, functions[0].word_idx, rodata[0].word_idx, globals[0].word_idx, externs[0].word_idx });
 }
 
 test "peephole selects shifted arms only with dead flags and a single entry" {
