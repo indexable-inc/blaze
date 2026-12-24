@@ -75,3 +75,21 @@ test "walks that count keep what random programs do" {
         }
     }.pass));
 }
+
+test "a local that calls borrow keeps what random programs do" {
+    const Lent = struct {
+        var moved: usize = 0;
+        fn change(a: Allocator, m: *ssa.Module) !void {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer scratch.deinit();
+            const facts = try @import("../effects.zig").infer(scratch.allocator(), m);
+            for (m.functions.items) |*f| {
+                if (try @import("../lent.zig").run(a, f, facts, scratch.allocator())) moved += 1;
+                // The copies are no reason for more of them.
+                if (try @import("../lent.zig").run(a, f, facts, scratch.allocator())) return error.Different;
+            }
+        }
+    };
+    try check(std.testing.allocator, 400, Lent.change);
+    try std.testing.expect(Lent.moved != 0);
+}

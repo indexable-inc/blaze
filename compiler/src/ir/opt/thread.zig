@@ -32,14 +32,15 @@ pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
 
 fn header(f: *const F, tree: *const ssa.DomInfo, b: Block) bool {
     for (f.predsOf(b)) |from| {
-        // A copy that this run made is no way back: none is made of a header, and none goes to one.
+        // A copy that this run made is a way back only to a header that had one before: `run` takes no other.
         if (from < tree.tin.len and tree.dominates(b, from)) return true;
     }
     return false;
 }
 
+/// With `late` nothing asks for the shape of a loop any more, so one may get another way back.
 /// `ways` are in no order. Takes those that do not touch each other, as far as the function may grow.
-pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, scratch: A) !bool {
+pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, late: bool, scratch: A) !bool {
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const s = arena.allocator();
@@ -66,8 +67,9 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, scratch: A) !bool
         const info = f.blocks.items[over];
         const size = info.inst_end - info.inst_start;
         if (roles[over] != .none or size * 2 > budget) continue;
+        // From outside its loop a way to a header would be one more entry.
         const free = for (group) |way| {
-            if (roles[way.from] == .over or roles[way.to] == .over or header(f, tree, way.to)) break false;
+            if (roles[way.from] == .over or roles[way.to] == .over or (header(f, tree, way.to) and !(late and tree.dominates(way.to, over)))) break false;
         } else true;
         if (!free) continue;
         roles[over] = .over;

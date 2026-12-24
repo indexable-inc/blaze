@@ -182,7 +182,8 @@ fn addOverflow(a: u32, b: u32, c: u32) ?[2]u32 {
         return null;
     };
     if (c & 0xFF00_000E == 0x5400_0002) return .{ adds, c ^ 1 };
-    if (c & 0xFFE0_0800 == 0x9A80_0000 and (c >> 12 & 14) == 2) return .{ adds, c ^ (1 << 12) };
+    // Any of the four conditional selects.
+    if (c & 0xBFE0_0800 == 0x9A80_0000 and (c >> 12 & 14) == 2) return .{ adds, c ^ (1 << 12) };
     return null;
 }
 fn flagsDead(words: []const u32) bool {

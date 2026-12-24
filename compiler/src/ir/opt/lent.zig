@@ -200,7 +200,8 @@ fn rewrite(a: Allocator, scratch: Allocator, l: *Lent, fields: []Field) !void {
         }
     }
     // The slots go to the top, before anything that names them.
-    const top = f.blocks.items[0].inst_start + 1;
+    var top = f.blocks.items[0].inst_start + 1;
+    while (f.insts.items(.op)[top] == .param) top += 1;
     for (0..n) |i| {
         const at: Id = @intCast(i);
         const start = plan.code.items.len;
@@ -246,5 +247,61 @@ fn copy(plan: *Plan, l: *const Lent, fields: []const Field, call: Id, way: enum 
                 .aux = if (way == .out) field.offset else 0,
             });
         }
+    }
+}
+
+test "a position that a rare call moves on is a value in the loop, whichever way the call ends" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |lands| {
+        var b = try ssa.SsaBuilder.init(a, "parse", &.{ .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const rare = try b.createBlock();
+        const back = if (lands) try b.createBlock() else rare;
+        const pad = if (lands) try b.createBlock() else undefined;
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const bytes = try b.param(0);
+        const end = try b.param(1);
+        const at = try b.stackAlloc(8, 8);
+        try b.store64(at, try b.constU64(0), 0);
+        try b.jump(head);
+        b.switchToBlock(head);
+        try b.branch(try b.cmp(.cmp_ult, try b.load64(at, 0), end), body, exit);
+        b.switchToBlock(body);
+        const now = try b.load64(at, 0);
+        const byte = try b.load8(try b.add(bytes, now), 0);
+        try b.store64(at, try b.add(now, try b.constU64(1)), 0);
+        try b.branch(byte, head, rare);
+        b.switchToBlock(rare);
+        _ = try b.call(0, .void, &.{at});
+        if (lands) {
+            try b.unwind(back, pad);
+            b.switchToBlock(pad);
+            _ = try b.caught(.cleanup);
+            try b.ret(try b.load64(at, 0));
+            b.switchToBlock(back);
+        }
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(at, 0));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        // Without the promise of the callee nothing moves.
+        try t.expect(!try run(a, &f, &.{.{ .cold = true }}, a));
+        const facts = [_]ssa.Attributes{.{ .cold = true, .lent = 1 }};
+        try t.expect(try run(a, &f, &facts, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expect(!try run(a, &f, &facts, a));
+        try t.expect(try @import("sroa.zig").runSroa(a, &f));
+        try ssa.validateFunc(a, &f, null);
+        // One store before the call and one load on each way out of it.
+        const ops = f.insts.items(.op);
+        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .store64));
+        try t.expectEqual(@as(usize, 1) + @intFromBool(lands), std.mem.countScalar(ssa.Op, ops, .load64));
     }
 }

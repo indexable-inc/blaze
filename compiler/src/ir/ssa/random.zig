@@ -219,6 +219,8 @@ const Generator = struct {
     own: Id = undefined,
     /// A slot whose address nothing else uses, so that its words can be values.
     pair: Id = undefined,
+    /// A slot that calls borrow, and that is read and written at known places between them.
+    loan: Id = undefined,
     borrowed: Id = undefined,
     behind: Id = undefined,
     alone: bool = false,
@@ -261,6 +263,8 @@ const Generator = struct {
         for (words..state + 1) |v| try b.writeVar(@intCast(v), g.block, try b.constU64(v));
         g.own = try b.stackAlloc(array_bytes, 8);
         for (0..array_bytes / 8) |k| try b.store64(g.own, try b.constU64(k * 11), @intCast(8 * k));
+        g.loan = try b.stackAlloc(array_bytes, 8);
+        for (0..array_bytes / 8) |k| try b.store64(g.loan, try b.constU64(k * 13), @intCast(8 * k));
         g.pair = try b.stackAlloc(16, 8);
         for (0..2) |k| try b.store64(g.pair, try g.read(g.operand()), @intCast(8 * k));
         for (0..8 + g.below(32)) |_| try g.statement();
@@ -299,8 +303,23 @@ const Generator = struct {
         try g.b.writeVar(@intCast(g.below(variables)), g.block, v);
     }
 
+    /// A sum or a difference that stops at the end of its range, or that is taken only where it did not wrap.
+    fn saturated(g: *Generator) !void {
+        const b = g.b;
+        const add = g.below(2) == 0;
+        const x = try g.read(g.operand());
+        const y = try g.read(g.operand());
+        const v = if (add) try b.add(x, y) else try b.sub(x, y);
+        const wrapped = if (add) try b.cmp(.cmp_ult, v, if (g.below(2) == 0) x else y) else try b.cmp(.cmp_ult, x, y);
+        try g.write(switch (g.below(3)) {
+            0 => try b.select(.u64, wrapped, try g.read(g.operand()), v),
+            1 => try b.select(.u64, try b.cmp(.cmp_eq, wrapped, try b.constU64(0)), v, try b.constU64(std.math.maxInt(u64))),
+            else => if (add) try b.bitOr(v, try b.sub(try b.constU64(0), wrapped)) else try b.bitAnd(v, try b.sub(wrapped, try b.constU64(1))),
+        });
+    }
+
     fn statement(g: *Generator) !void {
-        switch (g.below(45)) {
+        switch (g.below(50)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -310,7 +329,7 @@ const Generator = struct {
             16 => try g.write(try g.condition()),
             17 => try g.write(try g.b.select(.u64, try g.condition(), try g.read(g.operand()), try g.read(g.operand()))),
             18 => if (g.callees != 0) {
-                try g.write(try g.call(if (g.below(2) == 0) g.array else g.own, .{ try g.read(g.operand()), try g.read(g.operand()), try g.read(g.operand()) }));
+                try g.write(try g.call(([_]Id{ g.array, g.own, g.loan })[g.below(3)], .{ try g.read(g.operand()), try g.read(g.operand()), try g.read(g.operand()) }));
             },
             19 => try g.access(try g.b.bitAnd(try g.read(g.operand()), try g.b.constU64(7))),
             20, 21 => try g.signed(),
@@ -323,11 +342,13 @@ const Generator = struct {
             31, 32 => try g.wide(),
             33 => if (g.loops == 0) try g.machine(),
             34, 35 => try g.guarded(),
+            48, 49 => try g.saturated(),
             36, 37, 38 => try g.shared(),
             39 => try g.choice(),
             40, 41 => try g.bytewise(),
             42, 43 => try g.part(),
             44 => try g.either(),
+            45, 46, 47 => try g.lent(),
             else => unreachable,
         }
     }
@@ -423,6 +444,20 @@ const Generator = struct {
         const v = try g.b.binop(op, .u64, l, r);
         const masks = [_]u64{ 0xff, 0xffff, std.math.maxInt(u32), 7 };
         try g.write(if (g.below(3) == 0) try g.b.bitAnd(v, try g.b.constU64(masks[g.below(masks.len)])) else v);
+    }
+
+    /// A field of the slot that calls borrow.
+    fn lent(g: *Generator) !void {
+        const b = g.b;
+        const at: u32 = @intCast(8 * g.below(3));
+        const v = if (g.below(2) == 0) try g.read(g.operand()) else null;
+        // The third word is also used by its halves, or by one of its bytes.
+        const width = if (at == 16) g.below(3) else 0;
+        switch (width) {
+            0 => if (v) |x| try b.store64(g.loan, x, at) else try g.write(try b.load64(g.loan, at)),
+            1 => if (v) |x| try b.store32(g.loan, x, at + 4) else try g.write(try b.load32(g.loan, at + 4)),
+            else => if (v) |x| try b.store8(g.loan, x, 24) else try g.write(try b.load8(g.loan, 24)),
+        }
     }
 
     /// One of eight words of an array, or a part of one.

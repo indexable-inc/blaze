@@ -484,9 +484,11 @@ const Check = struct {
             const last = w >> 10 & 63;
             if (last != 63 and turn == last + 1) return set(s, x.rd, try c.shifted(l, @intCast(63 - last)));
         }
-        if (w & 0xFFE00C00 == 0x9A800000 or w & 0xFFE00C00 == 0x9A800400) {
+        // CSEL, CSINC, CSINV and CSNEG.
+        if (w & 0xBFE00800 == 0x9A800000) {
             const when = try c.condition(s.r[FLAGS], w >> 12 & 15);
-            const other = if (w >> 10 & 1 == 1) try c.plus(r, 1) else r;
+            const turned = if (w >> 30 & 1 == 1) try c.minus(try c.constant(std.math.maxInt(u64)), r) else r;
+            const other = if (w >> 10 & 1 == 1) try c.plus(turned, 1) else turned;
             if (c.decided(c.path, when)) |yes| return set(s, x.rd, if (yes) l else other);
             const arms = if (when.is) [2]u32{ l, other } else [2]u32{ other, l };
             return set(s, x.rd, try c.term(.{ .tag = .choose, .a = when.term, .b = arms[0], .c = arms[1] }));
