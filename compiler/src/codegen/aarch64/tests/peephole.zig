@@ -77,17 +77,17 @@ const rewrites = [_]Rewrite{
     } },
     // Two uses of one literal, another, and two words, which stay.
     .{ .name = "literals", .live = returned | 7 << 9, .old = &.{
-        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2),      enc.movk(9, 0x2d30, 3), enc.cbz(0, 6), enc.movz(10, 1, 0),
-        enc.movk(10, 2, 2),     enc.movk(10, 3, 3),     enc.movz(11, 5, 0),          enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0),
-        enc.movk(0, 0x3a30, 1), enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3),      enc.RET,
+        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2), enc.movk(9, 0x2d30, 3), enc.cbz(0, 6),          enc.movz(10, 1, 0),
+        enc.movk(10, 2, 2),     enc.movk(10, 3, 3),     enc.movz(11, 5, 0),     enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0), enc.movk(0, 0x3a30, 1),
+        enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3), enc.RET,
     } },
     .{ .name = "entry into a constant", .live = returned | 1 << 9, .old = &.{
         enc.movz(9, 1, 0), enc.movk(9, 2, 1), enc.movk(9, 3, 2), enc.movk(9, 4, 3), enc.subsImm(0, 0, 1), enc.bCond(.ne, -2), enc.movReg(1, 1), enc.RET,
     } },
     // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
     .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
-        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0),   enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
-        enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9),    enc.RET,
+        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0), enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
+        enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2),       enc.addReg(0, 3, 9),    enc.RET,
     } },
 };
 
@@ -251,6 +251,26 @@ test "a sum is compared with a part that is a sum itself" {
         try proof.prove(a, in);
         // Asked of another sum, or the other way around, it is wrong.
         if (k == 0) words[3] = enc.cset(0, .cc) else words[2] = enc.addsReg(9, 16, 11);
+        try std.testing.expect(try refused(in));
+    }
+}
+
+test "a sum with two constants is compared with the last" {
+    const a = std.testing.allocator;
+    for (0..3) |k| {
+        const old = [_]u32{ enc.addImm(2, 11, 5, false), enc.addImm(9, 2, 8, false), enc.cmpImm(9, 8), enc.cset(0, .cc), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        try std.testing.expectEqualSlices(u32, &.{ old[0], enc.addsImm(9, 2, 8, false), enc.cset(0, .cs), enc.RET }, words[0..n]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        try proof.prove(a, in);
+        // Asked the other way around, of the first sum, or of both constants at once, it is wrong.
+        switch (k) {
+            0 => words[2] = enc.cset(0, .cc),
+            1 => words[1] = enc.addsImm(9, 11, 8, false),
+            else => words[1] = enc.addsImm(9, 11, 13, false),
+        }
         try std.testing.expect(try refused(in));
     }
 }
