@@ -63,6 +63,12 @@ fn root_alloc() -> blaze_own::Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+/// Give the storage of `values` back to the test root and leave it empty.
+#[blaze::limit(alloc, trusted = "it names the root only to give storage back to it")]
+fn release<T>(values: &mut blaze_own::cap::Vec<T>) {
+    blaze_own::DropWith::drop_with(blaze_own::replace_linear(values, blaze_own::cap::Vec::new()), root_alloc());
+}
+
 /// Borrow a capability vector with its concrete usize length index.
 #[blaze::limit(panic, trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length")]
 #[blaze::limit(alloc, trusted = "RawParts::ptr_non_null for usize borrows existing storage without growth")]
