@@ -53,6 +53,8 @@ pub const Row = struct {
     args: []const S = &.{"input"},
     /// Ours, where the two programs spell an option differently.
     our_args: ?[]const S = null,
+    /// Some timing loops are silent. Also require the complete, nonempty answer from this invocation.
+    check_args: ?[]const S = null,
     /// What bench-inputs writes for it.
     inputs: []const S = &.{},
     /// Of the measured input. Large enough that both do twenty times the work of starting.
@@ -99,7 +101,9 @@ fn packing(comptime name: S, comptime job: S, comptime file: S, comptime turns: 
 
 /// Its program answers "failed" to no turns at all, so one is the start.
 fn json(comptime name: S, comptime mode: S, comptime file: S, comptime turns: u64) Row {
-    return cli("jsonbench", name, "json-bench", "jsonbench", &.{ "loop", mode, file, "{scale+1}" }, &.{file}, turns);
+    var row = cli("jsonbench", name, "json-bench", "jsonbench", &.{ "loop", mode, file, "{scale+1}" }, &.{file}, turns);
+    if (std.mem.startsWith(u8, mode, "dom")) row.check_args = &.{ "emit", "dom", file };
+    return row;
 }
 
 /// One row for each workload that a suite of Blood's names, while we have no program for it.
@@ -223,8 +227,8 @@ pub const rows = [_]Row{
     packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
     packing("gzip.encode.random", "gzip-encode", "compress-random", 60),
     // Reading one file into a value or into the types of that file, and there and back.
-    with(json("canada DOM", "dom", "canada.json", 60), .{ .same_work = false, .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
-    with(json("canada DOM and back", "dom-rt", "canada.json", 40), .{ .same_work = false, .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
+    json("canada DOM", "dom", "canada.json", 60),
+    json("canada DOM and back", "dom-rt", "canada.json", 40),
     json("canada STRUCT", "struct", "canada.json", 60),
     json("canada STRUCT and back", "struct-rt", "canada.json", 40),
     json("citm_catalog DOM", "dom", "citm_catalog.json", 60),
@@ -275,4 +279,17 @@ test "every suite of Blood's manifest has a row" {
             if (std.mem.eql(u8, row.suite, suite)) break;
         } else return error.SuiteLeftOut;
     }
+}
+
+test "a silent DOM loop also compares the whole encoded document" {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "jsonbench") or !std.mem.startsWith(u8, row.args[1], "dom")) continue;
+        const check = row.check_args orelse return error.MissingOutputCheck;
+        try std.testing.expectEqualStrings("emit", check[0]);
+        try std.testing.expectEqualStrings("dom", check[1]);
+        try std.testing.expectEqualStrings(row.args[2], check[2]);
+        count += 1;
+    }
+    try std.testing.expectEqual(6, count);
 }
