@@ -120,8 +120,6 @@ test "rust.code locals share a place only while one of them matters" {
         .{ "fn run(p:*mut i32){let x=[1;20]; let mut y=x; y[0]=2; log(p,x[0]); log(p,y[0]); let z=y; y[0]=3; log(p,z[0]); log(p,y[0]);}", 1223 },
         // Arguments and the result come with a place each, and an argument is there before the first statement.
         .{ "fn over(a:Flat,mut b:Flat,p:*mut i32)->Flat{log(p,b.1); b=a; log(p,b.1); b} fn run(p:*mut i32){log(p,over(flat(1),flat(2),p).1);}", 211 },
-        // A table of one long row ends where that row does.
-        .{ "struct Two([[i64;40];1],i64); fn rows(n:i64)->[[i64;40];1]{[[n;40];1]} fn run(p:*mut i32){let mut x=Two(rows(3),8); x.0=rows(4); log(p,x.0[0][39] as i32); log(p,x.1 as i32);}", 48 },
         // The old value is needed on the way of a panic.
         .{ "fn next(p:*mut i32)->Big{let r=big(p,7); if r.2==7 {let c=r; raise()} r} fn run(p:*mut i32){let mut x=big(p,1); let y=x; x=next(p);}", 1000071 },
         .{ "fn both(a:Flat,b:Flat)->Flat{let mut a=a; let mut b=b; a.1=a.1+b.1; b.1=0; a} fn run(p:*mut i32){let a=flat(1); let b=flat(2); let c=both(a,b); let d=both(c,flat(4)); log(p,d.1);}", 7 },
@@ -160,6 +158,20 @@ test "rust.code a table's method and the C convention leave the caller's value a
             \\    let c=C([0,1,2,3,4,5,6,7,8],1); if put(c)!=2 {return 4;} if put(c)!=2 {return 5;} if c.1!=1 {return 6;}
             \\    if over(c,C([0,1,2,3,4,5,6,7,8],2))!=21 {return 7;} 0
             \\}
+        , &product, optimized);
+    }
+}
+
+// A copy past the end of a row changes what lies behind it in the frame, so the numbers are wrong or the program crashes.
+test "rust.code a table of one long row ends where that row does" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |optimized| {
+        var product: @import("../mono/mod.zig").Product = .{};
+        try native(arena.allocator(),
+            \\#[inline(never)] fn see(t:&mut [[i64;40];1])->i64{t[0][0]+t[0][39]}
+            \\#[inline(never)] fn all(n:i64)->i64{let mut c=[[n+2;40];1]; let mut b=[[n+1;40];1]; let mut a=[[n;40];1]; c=[[n+5;40];1]; see(&mut a)*10000+see(&mut b)*100+see(&mut c)}
+            \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{if all(1)==20412 {0} else {1}}
         , &product, optimized);
     }
 }
