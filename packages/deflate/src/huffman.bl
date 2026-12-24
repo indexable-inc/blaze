@@ -6,8 +6,9 @@
 //! | bits | hold |
 //! |---|---|
 //! | 0..8 | how far the step moves on: all codes of the entry and their extra bits. Nothing else is in the way of a shift by the entry |
-//! | 8..16 | the code's length: where the extra bits begin. Of a pair, the first code's; of a match, the bits before the distance's extra ones; with [`SUB`] the subtable's index bits |
-//! | 16..32 | the kind, one bit each |
+//! | 8..12 | the code's length: where the extra bits begin. Of a pair, the first code's; of a match, the bits before the distance's extra ones; with [`SUB`] the subtable's index bits |
+//! | 12..25 | mask for the extra bits of a length or distance |
+//! | 25..32 | the kind, one bit each |
 //! | 32..48 | a length's or distance's base, a literal's byte (a pair's second in 40..48), a reserved symbol, or a subtable's start |
 //! | 48..64 | how many bytes the step writes: a match's length, 1 for a literal, 2 for a pair |
 //!
@@ -29,12 +30,12 @@ use crate::{
     tables::{DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, reverse},
 };
 
-pub(crate) const LITERAL: u64 = 1 << 16;
-pub(crate) const VALUE: u64 = 1 << 18;
-pub(crate) const MATCH: u64 = 1 << 19;
-pub(crate) const END: u64 = 1 << 20;
-pub(crate) const RESERVED: u64 = 1 << 21;
-pub(crate) const SUB: u64 = 1 << 22;
+pub(crate) const LITERAL: u64 = 1 << 25;
+pub(crate) const MATCH: u64 = 1 << 26;
+pub(crate) const VALUE: u64 = 1 << 27;
+pub(crate) const END: u64 = 1 << 28;
+pub(crate) const RESERVED: u64 = 1 << 29;
+pub(crate) const SUB: u64 = 1 << 30;
 
 pub(crate) type Literals = Code<11, 2342>;
 pub(crate) type Distances = Code<8, 402>;
@@ -56,6 +57,12 @@ pub(crate) fn step(entry: u64) -> u32 {
 #[inline(always)]
 pub(crate) fn code_len(entry: u64) -> u32 {
     ((entry >> 8) & 15).truncate_to::<u32>()
+}
+
+/// The extra bits after this code, using the mask made with its table entry.
+#[inline(always)]
+pub(crate) fn extra_bits(bits: u64, entry: u64) -> usize {
+    field((bits >> code_len(entry)) & (entry >> 12), 13)
 }
 
 /// How many bytes an entry's step writes, if it is of literals or a match.
@@ -208,7 +215,7 @@ impl<const WIDTH: u32, const SLOTS: usize> Code<WIDTH, SLOTS> {
                 if after & VALUE == 0 || len + code_len(after) > WIDTH {
                     continue;
                 }
-                let length = base(entry) + (field(at.widen_to::<u64>(), len) >> code_len(entry));
+                let length = base(entry) + extra_bits(at.widen_to::<u64>(), entry);
                 // The distance's entry, with the length's bits before its own.
                 (after ^ (VALUE | MATCH)) + u64::from(len + (len << 8)) + (length.widen_to::<u64>() << 48)
             } else {
@@ -225,7 +232,7 @@ impl<const WIDTH: u32, const SLOTS: usize> Code<WIDTH, SLOTS> {
 fn entry(tree: Tree, symbol: usize) -> u64 {
     let upper = symbol.widen_to::<u64>() << 32;
     let value = |base: Option<&u16>, extra: Option<&u8>| match (base, extra) {
-        (Some(&base), Some(&extra)) => VALUE | (u64::from(base) << 32) | u64::from(extra),
+        (Some(&base), Some(&extra)) => VALUE | (u64::from(base) << 32) | (((1u64 << extra) - 1) << 12) | u64::from(extra),
         (None, _) | (_, None) => RESERVED | upper,
     };
     match (tree, symbol) {
