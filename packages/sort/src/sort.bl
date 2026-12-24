@@ -76,9 +76,10 @@ fn sort_word<T: RadixKey, W: Word>(v: &mut [T]) {
     }
 }
 
-/// [`sort`] with scratch of `v.len()` keys from `alloc` for unordered input. The radix
-/// path starts at [`lsd_from`] of the varying digits for word keys, or [`LSD_FROM`] for
-/// keys wider than 16 bytes. Both skip digits every key shares.
+/// [`sort`] with scratch of `v.len()` keys from `alloc` for unordered input. For
+/// 4–8 byte images a single high digit may suffice to leave only small runs.
+/// Otherwise the low-digit path starts at [`lsd_from`] of the varying digits
+/// for word keys, or [`LSD_FROM`] for keys wider than 16 bytes.
 pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
     // A ZST slice can have usize::MAX entries, all with the same image.
     if size_of::<T>() == 0 {
@@ -106,6 +107,11 @@ pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFa
     }
 }
 
+/// Two bytes per bin keep the histogram in 8 KiB. Aim for half a key to four
+/// keys per bin on average. Above that range, collisions make long runs likely.
+const BINS: usize = 1 << 12;
+const _: () = assert!(4 * BINS <= u16::MAX as usize);
+
 fn sort_in_word<T: RadixKey, W: Word>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
     let n = v.len();
     if n <= TINY {
@@ -124,6 +130,11 @@ fn sort_in_word<T: RadixKey, W: Word>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(
         }
         Run::Neither => {}
     }
+    if const { T::BYTES >= 4 && T::BYTES <= 8 } {
+        if (BINS / 2..=4 * BINS).contains(&n) && distribute(alloc, v)? {
+            return Ok(());
+        }
+    }
     let digits = radix::varying(v, image::<T, W>);
     if digits.as_slice().is_empty() {
         return Ok(());
@@ -137,6 +148,77 @@ fn sort_in_word<T: RadixKey, W: Word>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(
         // image is pure (its first promise).
         unsafe { radix::lsd(v, scratch.as_mut_ptr(), digits.as_slice(), image::<T, W>) };
         Ok(())
+    })
+}
+
+/// Distribute on a single high digit when that leaves small runs. Reject skew
+/// before allocating scratch. Insertion then compares at most 15 neighbors.
+fn distribute<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<bool, AllocFailure> {
+    fn bin<T: RadixKey>(x: &T) -> usize {
+        let shift = (8 * T::BYTES).saturating_sub(BINS.ilog2() as usize);
+        (image::<T, u64>(x) >> shift) as usize & (BINS - 1)
+    }
+    fn each<T: Copy>(v: &[T], mut run: impl FnMut(T)) {
+        let (groups, tail) = v.as_chunks::<4>();
+        for group in groups { group.map(&mut run); }
+        for &x in tail { run(x); }
+    }
+    // Keep the counter base in a register during counting.
+    #[inline(never)]
+    fn starts<T: RadixKey>(v: &[T], counts: &mut [u16; BINS]) -> bool {
+        use core::simd::Simd;
+        each(v, |x| {
+            let count = &mut counts[bin(&x)];
+            // The entire slice fits in u16.
+            *count = count.wrapping_add(1);
+        });
+        let mut sum = 0u16;
+        let mut used = Simd::splat(0);
+        for group in counts.as_chunks_mut::<8>().0 {
+            let mut x = Simd::from_array(*group);
+            used |= x;
+            // Inclusive sums of 2, 4, then 8 adjacent bins. Shift once more
+            // to get the start of each bin, adding the previous groups' total.
+            x += x.shift_elements_right::<1>(0);
+            x += x.shift_elements_right::<2>(0);
+            x += x.shift_elements_right::<4>(0);
+            *group = (x.shift_elements_right::<1>(0) + Simd::splat(sum)).to_array();
+            sum = sum.wrapping_add(x[7]);
+        }
+        // Every count fits in four bits exactly when their OR does.
+        used & Simd::splat(!15) == Simd::splat(0)
+    }
+    let mut counts = [0u16; BINS];
+    if !starts(v, &mut counts) { return Ok(false); }
+    BrandedAlloc::scope(alloc, |cx| {
+        let storage = BrandedVec::<T>::try_from_slice_in(cx, v)?;
+        let mut guard = LinearGuard::new(storage, |buf| buf.free(cx));
+        let tmp = guard.as_mut_slice();
+        each(v, |x| {
+            // Each bin receives precisely the number of copies counted above.
+            let pos = &mut counts[bin(&x)];
+            let i = usize::from(*pos);
+            *pos = pos.wrapping_add(1);
+            tmp[i] = x;
+        });
+        // Finish in scratch so unwinding during an image lookup preserves the input.
+        let mut high = image::<T, u64>(&tmp[0]);
+        for i in 1..tmp.len() {
+            let x = tmp[i];
+            let key = image::<T, u64>(&x);
+            if high <= key {
+                high = key;
+                continue;
+            }
+            let mut j = i;
+            while j > 0 && key < image::<T, u64>(&tmp[j - 1]) {
+                tmp[j] = tmp[j - 1];
+                j -= 1;
+            }
+            tmp[j] = x;
+        }
+        v.copy_from_slice(tmp);
+        Ok(true)
     })
 }
 
@@ -398,6 +480,19 @@ unsafe fn gather<T, P: Copy, I: Index>(v: &mut [T], order: &[(P, I)], out: *mut 
 /// the same. For any other type a bottom-up merge sort with `v.len() / 2` values of scratch.
 pub fn sort_stable_in<T: Ord>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
     <T as Spec>::stable_in(alloc, v)
+}
+
+/// Stable lexicographic sort. A big-endian word compares the first eight bytes
+/// in byte order. Short keys and ties use the full text order.
+pub fn sort_text_in<T: AsRef<str>>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
+    sort_stable_by_in(alloc, v, |a, b| {
+        let left = a.as_ref().as_bytes();
+        let right = b.as_ref().as_bytes();
+        if let (Some(x), Some(y)) = (left.first_chunk(), right.first_chunk()) {
+            if x != y { return u64::from_be_bytes(*x) < u64::from_be_bytes(*y); }
+        }
+        left < right
+    })
 }
 
 /// Stable sort of `v` by `is_less`, scratch of `v.len() / 2` values from `alloc` (none for 20
