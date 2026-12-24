@@ -1,0 +1,234 @@
+//! The ship's watch. Only the opening state is settled instantly. New
+//! assignments reserve a place right away, then work waits for the walk.
+use crate::deck;
+
+const FREE: usize = 23;
+const LEAD: usize = 22;
+const SLEEP: usize = 21;
+const EAT: usize = 20;
+const TALK: usize = 19;
+const MEND: usize = 18;
+const PUMP: usize = 14;
+
+#[derive(Clone,Copy,Default)]
+type Sailor(
+    path: deck::Path, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
+    delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3],
+)
+
+type Watch(
+    hands: [Sailor;40], n: usize, seed: u64, water: f64, wind: f64, gale: f64, turn: f64,
+    set: [f64;12], want: [f64;11],
+)
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self { hands: [Sailor::default();40], n: 0, seed: 0, water: 0.1, wind: 18.0,
+            turn: 0.0, gale: 0.0, set: [0.0;12], want: [0.0;11] }
+    }
+}
+
+impl Watch {
+    fn random(mut self) -> f64 {
+        self.seed = self.seed*16807%2147483647;
+        self.seed as f64/2147483647.0
+    }
+
+    fn settle(mut self, n: usize) {
+        self.n = n;
+        self.seed = 7;
+        self.water = 0.1;
+        for (i,(limit,_)) in crate::CANVAS.iter().enumerate() {
+            let value = if self.wind > *limit as f64 { 0.0 } else { 1.0 };
+            if let Some(target) = self.want.get_mut(i) { *target = value; }
+            if let Some(set) = self.set.get_mut(i) { *set = value; }
+        }
+        // Identity, outfit and starting stride are drawn before the needs.
+        // The captain has a uniform. Each scrubbing spot gets a direction.
+        for i in 0..40 {
+            let mut q = Sailor::default();
+            for _ in 0..if i == 0 { 5 } else { 8 } { self.random(); }
+            q.delay = self.random()*1.2;
+            q.tired = self.random()*0.6;
+            q.hungry = self.random()*0.7;
+            self.random();
+            q.slot = FREE;
+            q.path.n = deck::HATCH;
+            q.path.at = deck::node(deck::HATCH);
+            self.hands[i] = q;
+        }
+        for _ in 0..14 { self.random(); }
+        for i in 0..40 {
+            if i >= n { break; }
+            let mut q = self.hands[i];
+            self.choose(mut q,i,true);
+            q.since = self.random()*8.0;
+            self.hands[i] = q;
+        }
+    }
+
+    fn worth(self, q: Sailor, j: usize) -> f64 {
+        match j {
+            0 => 0.97,
+            1 => 0.90,
+            2..=12 => {
+                let index = j-2;
+                if (self.want[index]-self.set[index]).abs() > 0.02 {
+                    0.74 + (4-crate::CANVAS[index].1) as f64*0.035
+                } else { 0.0 }
+            }
+            13 => (self.turn.abs()*6.0).min(1.0)*0.86,
+            PUMP => if self.water > 0.22 { 0.42+self.water*0.5 } else { 0.0 },
+            15 => 0.46*(1.0-self.gale*1.2),
+            16 => 0.40*(1.0-self.gale*1.4),
+            17 => 0.33,
+            MEND => 0.44,
+            TALK => 0.35,
+            EAT => q.hungry*0.72,
+            SLEEP => q.tired*0.72,
+            LEAD => 0.99,
+            _ => 0.0,
+        }
+    }
+
+    fn take(mut self, mut q: Sailor, index: usize, job: usize, jump: bool) {
+        let draw = if job == LEAD || job == 15 || job == 17 { self.random() } else { 0.0 };
+        let occupied = |s: &usize| self.hands[..self.n].iter().enumerate()
+            .any(|(i,o)| i != index && o.slot == job && o.spot == *s);
+        let mut spots = deck::spots(job).filter(|s| !occupied(s));
+        let pick = (draw*spots.clone().count() as f64) as usize;
+        let Some(spot) = spots.nth(pick) else { return; };
+        q.slot = job;
+        q.spot = spot;
+        q.since = 0.0;
+        if jump { q.path.arrive(spot); }
+        else if q.path.route(spot).is_none() { q.slot = FREE; }
+    }
+
+    fn choose(mut self, mut q: Sailor, index: usize, jump: bool) {
+        let mut actions = [npc::Action::default();FREE];
+        let mut current = 0.0;
+        for j in 0..FREE {
+            if (index == 0) != (j == LEAD) { continue; }
+            let priority = self.worth(q,j);
+            if priority <= 0.0 { continue; }
+            if q.known & (1<<j) == 0 {
+                q.known |= 1<<j;
+                q.taste[j] = self.random()*0.10-0.05;
+            }
+            let first = deck::station(deck::spots(j).start);
+            let count = self.hands[..self.n].iter().enumerate()
+                .filter(|(i,o)| *i != index && o.slot == j).count();
+            let preference = q.taste[j];
+            if j == q.slot { current = (priority+preference+0.10).clamp(0.0,0.99); }
+            actions[j] = npc::Action(open:count < deck::room(j),priority:priority,preference:preference,
+                cost:(deck::distance(q.path.at,first)*0.005).min(0.16));
+        }
+        let hold = if q.slot == FREE { None } else { Some(q.slot) };
+        q.choices = npc::Decision(current:hold,stay:0.10,ceiling:0.99).rank::<3>(actions);
+        if let Some(best) = q.choices[0] {
+            if q.slot != best.task && (q.slot == FREE || best.score >= current+0.06) {
+                self.take(mut q,index,best.task,jump);
+            }
+        }
+    }
+
+    fn workers(self, task: usize) -> f64 {
+        self.hands[..self.n].iter().filter(|q| q.slot == task && q.path.left == 0).count() as f64
+    }
+
+    fn step(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64) {
+        let n = size.clamp(4,40) as usize;
+        self.wind = wind;
+        self.gale = gale;
+        self.turn = turn;
+        if self.seed == 0 { self.settle(n); }
+        self.water = (self.water+dt*(gale*gale*0.030-0.004-0.011*self.workers(PUMP))).clamp(0.0,1.0);
+        for i in 0..11 {
+            let limit = crate::CANVAS[i].0 as f64;
+            if wind > limit { self.want[i] = 0.0; }
+            else if wind < limit-1.5 { self.want[i] = 1.0; }
+            let hands = self.workers(i+2);
+            if hands > 1.0 {
+                let d = self.want[i]-self.set[i];
+                self.set[i] += d.signum()*d.abs().min(dt*0.055*hands);
+            }
+        }
+        self.n = n;
+        for i in 0..40 {
+            let mut q = self.hands[i];
+            q.start = (q.start-dt).max(0.0);
+            if flash > 0.95 && q.start == 0.0 { q.start = 0.5+self.random()*0.6; }
+            if i >= n {
+                q.slot = FREE;
+                q.path = deck::Path::default();
+                q.path.n = deck::HATCH;
+                q.path.at = deck::node(deck::HATCH);
+                self.hands[i] = q;
+                continue;
+            }
+            q.tired = (q.tired+dt*0.005*(1.0+gale)).min(1.0);
+            q.hungry = (q.hungry+dt*0.006).min(1.0);
+            q.since += dt;
+            let j = q.slot;
+            if j < FREE {
+                let time = deck::duration(j);
+                let done = q.since > time*(0.7+(i%7) as f64*0.1);
+                let idle = self.worth(q,j) <= 0.0;
+                if q.path.left == 0 && (done || idle) {
+                    if j == EAT { q.hungry = 0.0; }
+                    if j == SLEEP { q.tired = 0.0; }
+                    q.slot = FREE;
+                    if time < 60.0 { q.taste[j] = -0.14+self.random()*0.10; }
+                    if j == LEAD { self.take(mut q,i,j,false); }
+                } else if idle { q.slot = FREE; }
+            }
+            q.delay -= dt;
+            if q.delay < 0.0 || q.slot == FREE {
+                q.delay = 0.8+self.random()*0.7;
+                self.choose(mut q,i,false);
+            }
+            let rush = self.worth(q,q.slot) > 0.7;
+            q.path.walk(dt,i,rush);
+            self.hands[i] = q;
+        }
+    }
+}
+
+#[test]
+fn watch_changes_while_the_ship_sails() {
+    let mut crew = Watch::default();
+    let gale = 12.0/21.0;
+    let gale = gale*gale*(3.0-2.0*gale);
+    crew.step(0.0,24,18.0,gale,0.0,0.0);
+    assert_eq!(crew.hands[14].slot,TALK);
+    for _ in 0..180 { crew.step(1.0/30.0,24,18.0,gale,0.0,0.0); }
+    assert_eq!(crew.hands[14].slot,17);
+    for _ in 180..600 { crew.step(1.0/30.0,24,18.0,gale,0.0,0.0); }
+    assert_eq!(crew.hands.iter().take(24).filter(|q| q.slot == PUMP).count(),4);
+    assert!((crew.water-0.23294275939447523).abs() < 1e-9);
+    for _ in 600..3600 { crew.step(1.0/30.0,24,18.0,gale,0.0,0.0); }
+    // Independent snapshot from the prototype after two minutes at 30 Hz.
+    let roles = [22,0,1,14,17,14,19,14,17,20,17,19,17,19,19,21,21,21,21,18,19,18,21,20];
+    assert!(crew.hands[..24].iter().map(|q| q.slot).eq(roles));
+}
+
+#[test]
+fn squall_then_change_of_course_then_calm() {
+    let mut crew = Watch::default();
+    for frame in 0..=3600 {
+        let wind = if frame < 90 { 18.0 } else if frame < 1320 { 30.0 } else { 10.0 };
+        let f = ((wind-6.0)/21.0_f64).clamp(0.0,1.0);
+        let turn = if (180..300).contains(&frame) { 0.24 } else { 0.0 };
+        let dt = if frame == 0 { 0.0 } else { 1.0/30.0 };
+        crew.step(dt,24,wind,f*f*(3.0-2.0*f),turn,0.0);
+        if frame == 600 {
+            assert_eq!(crew.hands[3].slot,4);
+            assert_eq!(crew.hands[16].slot,2);
+            assert!((crew.water-0.5637286759768501).abs() < 1e-9);
+        }
+    }
+    let roles = [22,0,1,18,15,21,20,15,20,19,19,18,20,15,20,15,17,19,15,21,15,21,21,21];
+    assert!(crew.hands[..24].iter().map(|q| q.slot).eq(roles));
+    assert!((crew.water-0.0778622862353647).abs() < 1e-9);
+}
