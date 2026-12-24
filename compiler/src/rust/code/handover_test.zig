@@ -54,12 +54,14 @@ test "rust.code handover a destination is new until it is written or lent, and a
     const away: g.Statement = .{ .assign = .{ .place = at(4), .value = .{ .use = .{ .move = at(3) } } } };
     const read: g.Statement = .{ .assign = .{ .place = at(4), .value = .{ .use = .{ .copy = at(3) } } } };
     const lend: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .raw_ref = .{ .mutability = .mut, .place = at(3) } } } };
-    const Row = struct { bool, []const g.Statement, struct { dest: u32 = 3, arg: ?g.Operand = null, again: bool = false } };
+    const Row = struct { bool, []const g.Statement, struct { dest: u32 = 3, arg: ?g.Operand = null, again: bool = false, pad: bool = false } };
     for ([_]Row{
         .{ true, &.{live}, .{} },
         .{ true, &.{}, .{} },
-        .{ false, &.{ live, write }, .{} },
-        .{ false, &.{ live, write, read }, .{} },
+        // What it holds matters only if a panic of the callee leaves it to the caller.
+        .{ true, &.{ live, write, read }, .{} },
+        .{ false, &.{ live, write }, .{ .pad = true } },
+        .{ true, &.{ live, write, away }, .{ .pad = true } },
         .{ true, &.{ live, write, away }, .{} },
         .{ true, &.{ live, write, dead, live }, .{} },
         .{ false, &.{ live, lend }, .{} },
@@ -70,25 +72,81 @@ test "rust.code handover a destination is new until it is written or lent, and a
         .{ false, &.{ live, write }, .{ .arg = .{ .move = at(3) } } },
         .{ true, &.{ live, write }, .{ .dest = 4, .arg = .{ .move = at(3) } } },
         // The caller made what a parameter holds, and nothing for the result.
-        .{ false, &.{}, .{ .dest = 1 } },
+        .{ false, &.{}, .{ .dest = 1, .pad = true } },
         .{ true, &.{}, .{ .dest = 0 } },
         // The second time round it holds the first result.
-        .{ false, &.{}, .{ .again = true } },
-        .{ true, &.{live}, .{ .again = true } },
+        .{ false, &.{}, .{ .again = true, .pad = true } },
+        .{ true, &.{live}, .{ .again = true, .pad = true } },
         .{ false, &.{ live, lend }, .{ .again = true } },
         .{ true, &.{ live, lend, dead, live }, .{ .again = true } },
     }, 0..) |row, i| {
         errdefer std.debug.print("row {d}\n", .{i});
-        var b = try s.body("1 u64 u64 u64 u64 u64 u64; goto 1; switch 2 2 1 0; ret", &.{ 0, 1, 3, 4 });
+        var b = try s.body("1 u64 u64 u64 u64 u64 u64; goto 1; switch 2 2 1 0; ret; 4 copy 1; ret", &.{ 0, 1, 3, 4 });
         const args: []const g.Operand = if (row[2].arg) |*op| op[0..1] else &.{};
         b.operands = args;
-        b.statements = row[1];
+        const last: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .discriminant = at(row[2].dest) } } };
+        b.statements = try std.mem.concat(s.arena.allocator(), g.Statement, &.{ row[1], &.{last} });
         const blocks = @constCast(b.blocks);
         blocks[0].statements.len = @intCast(row[1].len);
-        blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = at(2) }, .args = .{ .len = @intCast(args.len) }, .dest = at(row[2].dest), .target = @fromBackingInt(if (row[2].again) 1 else 2), .unwind = .resume_ } };
-        var h = try handover.plan(std.testing.allocator, s.ts, null, &b);
+        blocks[3].statements = .{ .start = @intCast(row[1].len), .len = 1 };
+        blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = at(2) }, .args = .{ .len = @intCast(args.len) }, .dest = at(row[2].dest), .target = @fromBackingInt(if (row[2].again) 1 else 2), .unwind = if (row[2].pad) .{ .cleanup = @fromBackingInt(3) } else .resume_ } };
+        var l = (try @import("lives.zig").of(std.testing.allocator, s.ts, null, &b)).?;
+        defer l.deinit();
+        var h = try handover.plan(std.testing.allocator, &l);
         defer h.deinit(std.testing.allocator);
         try std.testing.expectEqual(row[0], h.results.isSet(0));
+    }
+}
+
+test "rust.code handover an argument is the caller's own place only if nobody sees it again" {
+    var s: Test = undefined;
+    try s.init();
+    defer s.deinit();
+    const write: g.Statement = .{ .assign = .{ .place = at(3), .value = .{ .use = .{ .copy = at(1) } } } };
+    const read: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .discriminant = at(3) } } };
+    const raw: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .raw_ref = .{ .mutability = .mut, .place = at(3) } } } };
+    const lend: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .ref = .{ .kind = .shared, .region = undefined, .place = at(3) } } } };
+    const Row = struct {
+        gives: bool,
+        /// Null: it is written.
+        before: ?[]const g.Statement = null,
+        args: []const g.Operand = &.{.{ .move = at(3) }},
+        /// What the ways out read: that of a return, and that of a panic.
+        after: []const g.Statement = &.{},
+        pad: []const g.Statement = &.{},
+    };
+    for ([_]Row{
+        .{ .gives = true },
+        .{ .gives = true, .args = &.{.{ .copy = at(3) }} },
+        .{ .gives = false, .args = &.{.{ .copy = at(3) }}, .after = &.{read} },
+        .{ .gives = false, .args = &.{.{ .copy = at(3) }}, .before = &.{ write, lend } },
+        .{ .gives = false, .after = &.{read} },
+        .{ .gives = false, .pad = &.{read} },
+        // A new value may come into the place afterwards.
+        .{ .gives = true, .after = &.{ write, read }, .pad = &.{ write, read } },
+        .{ .gives = true, .before = &.{ write, lend } },
+        .{ .gives = false, .before = &.{ write, raw } },
+        .{ .gives = false, .args = &.{ .{ .move = at(3) }, .{ .copy = at(3) } } },
+        .{ .gives = false, .args = &.{ .{ .move = at(3) }, .{ .move = at(3) } } },
+        .{ .gives = true, .args = &.{ .{ .move = at(3) }, .{ .copy = at(1) } } },
+    }, 0..) |row, i| {
+        errdefer std.debug.print("row {d}\n", .{i});
+        var b = try s.body("1 u64 u64 u64 u64 u64 u64; goto 1; goto 2; ret; ret", &.{ 0, 1, 3, 4 });
+        b.operands = row.args;
+        const before = row.before orelse &.{write};
+        b.statements = try std.mem.concat(s.arena.allocator(), g.Statement, &.{ before, row.after, row.pad });
+        const blocks = @constCast(b.blocks);
+        var start: u32 = 0;
+        for ([_][]const g.Statement{ before, row.after, row.pad }, [_]usize{ 0, 1, 3 }) |list, k| {
+            blocks[k].statements = .{ .start = start, .len = @intCast(list.len) };
+            start += @intCast(list.len);
+        }
+        blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = at(2) }, .args = .{ .len = @intCast(row.args.len) }, .dest = at(4), .target = @fromBackingInt(1), .unwind = .{ .cleanup = @fromBackingInt(3) } } };
+        var l = (try @import("lives.zig").of(std.testing.allocator, s.ts, null, &b)).?;
+        defer l.deinit();
+        var h = try handover.plan(std.testing.allocator, &l);
+        defer h.deinit(std.testing.allocator);
+        try std.testing.expectEqual(row.gives, h.arguments.isSet(0));
     }
 }
 

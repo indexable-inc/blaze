@@ -376,28 +376,24 @@ pub fn bindSlots(c: *C, table: V, slots: []const ?u32) !void {
     }
 }
 
-/// Gives each local that needs an address its home. `result` is one that the caller made for the return slot.
-pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table, result: ?V) !void {
-    const frame = @import("frame.zig");
-    var planned = c.homes != null;
-    var lives: []frame.Life = &.{};
-    defer a.free(lives);
+/// The result or an argument lies in memory that the caller made for it.
+pub fn given(c: *C, local: usize, at: V) !void {
+    std.debug.assert(local <= c.body.args);
+    (try ensureHomes(c, c.b.allocator))[local * lower.stride].base = at;
+}
+
+/// Gives each other local that needs an address its home.
+pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table) !void {
     for (c.body.locals, 0..) |local, i| {
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
         if (homes[i * lower.stride].base != ssa.NONE) continue;
-        if (i == 0) if (result) |ptr| {
-            homes[0].base = ptr;
-            continue;
-        };
-        if (!planned and i > c.body.args and i + 1 < c.body.locals.len) {
-            lives = try frame.plan(a, c.body);
-            planned = true;
-        }
-        const root = if (lives.len == 0) i else lives[i].root;
-        const base = &homes[root * lower.stride].base;
-        if (base.* == ssa.NONE) base.* = try values.reserve(c, try values.layoutOf(c.ts, c.records, local.ty));
-        homes[i * lower.stride].base = base.*;
+        const root = if (c.sharing) |roots| roots[i] else i;
+        // The first local with a place is the one that the others have it from.
+        std.debug.assert(root <= i);
+        const base = if (root == i) try values.reserve(c, try values.layoutOf(c.ts, c.records, local.ty)) else homes[root * lower.stride].base;
+        std.debug.assert(base != ssa.NONE);
+        homes[i * lower.stride].base = base;
     }
     for (c.body.statements) |stmt| {
         if (stmt != .assign) continue;

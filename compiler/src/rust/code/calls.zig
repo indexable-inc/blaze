@@ -219,6 +219,31 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
     return proof;
 }
 
+/// The caller gives a new place for a result in memory, so it is made there, and an argument in memory comes in a place
+/// that is the callee's own from now on. See `handover.zig`. C promises neither.
+fn takePlaces(c: *Context, plan: *const Plan, args: []const V) !void {
+    const first: u32 = @intFromBool(plan.output.isPair());
+    if (plan.indirect) {
+        try places.given(c, 0, args[0]);
+        alone(c, args[0], first, try values.layoutOf(c.ts, c.records, c.body.locals[0].ty));
+    }
+    var index: u32 = @intFromBool(plan.hidden());
+    for (c.body.locals[1..][0..plan.fixed], 1..) |local, i| {
+        const as = try abi.carrier(c.ts, c.records, local.ty, false);
+        defer index += words(c.ts, as, false, c.records) catch unreachable;
+        if (as != local.ty or !try values.inMemory(c.ts, c.records, as)) continue;
+        const at = try wordAt(c.b, plan, args, index);
+        if (plan.offset(index) == null) alone(c, at, index - first, try values.layoutOf(c.ts, c.records, as));
+        try places.given(c, i, at);
+    }
+}
+
+/// Nobody but this function uses the bytes behind an input while it runs.
+fn alone(c: *Context, v: V, input: u32, info: @import("../layout/mod.zig").Extent) void {
+    if (input >= ssa.MAX_PARAMS) return;
+    c.b.insts.items(.rhs)[v] = @bitCast(ssa.Borrow{ .input = @intCast(input), .exclusive = true, .alignment = @intCast(@min(info.alignment, 128)), .bytes = @intCast(@min(info.size, 255)) });
+}
+
 pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
     var args: [limit]V = undefined;
     const first: u32 = @intFromBool(plan.output.isPair());
@@ -228,8 +253,8 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
         if (plan.hidden() or plan.count == 0 or plan.fixed == 0) return error.InvalidBody;
         try places.bindSlots(c, args[0], opts.slots);
     }
-    // The caller gives a new place for the result, so it is made there: see `handover.zig`. C says less of its callers.
-    try places.reserve(c, c.b.allocator, opts.drops, if (plan.indirect and plan.c == null) args[0] else null);
+    if (plan.c == null) try takePlaces(c, plan, &args);
+    try places.reserve(c, c.b.allocator, opts.drops);
     const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes(), plan.convention) else ssa.NONE;
     var cursor = if (plan.c) |p| p.start else null;
     var index: u32 = @intFromBool(plan.hidden());
@@ -261,6 +286,11 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
             continue;
         }
         const n = try words(c.ts, local.ty, false, c.records);
+        // See `takePlaces`.
+        if (try values.inMemory(c.ts, c.records, local.ty)) {
+            index += n;
+            continue;
+        }
         for (0..n) |j| {
             defer index += 1;
             var v = try wordAt(c.b, plan, &args, index);
@@ -272,10 +302,6 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
                 // The function carries this in its mask, which `Function.borrow` reads.
                 proof.exclusive = i <= ssa.MAX_PARAMS and opts.exclusive_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
                 c.b.insts.items(.rhs)[v] = @bitCast(proof);
-            }
-            if (try values.inMemory(c.ts, c.records, local.ty)) {
-                try values.put(c, dest, .{ .memory = v });
-                continue;
             }
             if (!records_api.nominal(c.ts, local.ty) or n != 1) {
                 if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
@@ -479,7 +505,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         } else if (is_c) {
             try out.cArgument(c, &cursor.?, item, try carried(c, op, whole, item));
         } else switch (value: {
-            const value = try carried(c, op, whole, item);
+            var value = try carried(c, op, whole, item);
+            if (value == .memory and !c.givesAway(call.args.start + i)) value = .{ .memory = try spill(c, item, value) };
             if (i < held.len) held[i] = value;
             break :value value;
         }) {

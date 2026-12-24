@@ -148,12 +148,16 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .watched = if (opts.checks) |checks| checks.ub else false, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances, .routines = opts.routines, .target = opts.target };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
+    // The host has the addresses of a cell's locals.
+    var lives = if (opts.slots.len == 0) try @import("lives.zig").of(a, ts, opts.records, body) else null;
+    defer if (lives) |*l| l.deinit();
+    if (lives) |*l| c.handover = try @import("handover.zig").plan(a, l);
+    defer c.handover.deinit(a);
+    c.sharing = if (lives) |*l| try @import("frame.zig").plan(a, ts, opts.records, l) else null;
+    defer if (c.sharing) |x| a.free(x);
     const entry = try calls.parameters(&c, &plan, opts);
     c.location = entry.location;
     const entered = try unwind.entered(&c, a, opts);
-    // The host has the addresses of a cell's locals.
-    if (opts.slots.len == 0) c.handover = try @import("handover.zig").plan(a, ts, opts.records, body);
-    defer c.handover.deinit(a);
     defer if (entered) |x| a.free(x);
     if (opts.variadic_definition != .none) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
@@ -374,6 +378,8 @@ pub const Context = struct {
     routines: ?*const soft.Routines = null,
     target: ?@import("abi.zig").Target = null,
     handover: @import("handover.zig").Handover = .{},
+    /// By local, the one whose place in memory it has: see `frame.zig`.
+    sharing: ?[]const u32 = null,
     /// The hidden argument of a body that is `Instance.location`.
     location: V = ssa.NONE,
     /// The terminator of the block being lowered.
@@ -388,6 +394,11 @@ pub const Context = struct {
     pub fn makesInPlace(c: *const Context) bool {
         const results = c.handover.results;
         return results.capacity() != 0 and results.isSet(@backingInt(c.block));
+    }
+    /// Whether a call may give away the place of its operand with this number.
+    pub fn givesAway(c: *const Context, operand_number: usize) bool {
+        const arguments = c.handover.arguments;
+        return arguments.capacity() != 0 and arguments.isSet(operand_number);
     }
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();

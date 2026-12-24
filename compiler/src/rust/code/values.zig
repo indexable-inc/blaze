@@ -166,6 +166,8 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
     switch (value) {
         .none => unreachable,
         .memory => |src| {
+            // Two locals with one place: see `frame.zig`.
+            if (src == base) return;
             const record = if (tag == .array) null else try records.lookup(c.records, t);
             const info = if (record) |rec| rec.info.extent() else try arrays.shape(c.ts, c.records, t);
             if (info.class == .vector) return @import("vectors.zig").copy(c, base, src, info.size);

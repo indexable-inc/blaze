@@ -3,8 +3,9 @@ const std = @import("std");
 const g = @import("graph.zig");
 const A = std.mem.Allocator;
 
-/// How a statement or a terminator touches a place.
-pub const How = enum { write, set, copy, move, borrow, tag, drop, result, live, dead, index };
+/// How a statement or a terminator touches a place. `borrow` makes a reference, which nobody uses once the place moves
+/// away or ends. `raw` takes the address, and nothing says how long that is used.
+pub const How = enum { write, set, copy, move, borrow, raw, tag, drop, result, live, dead, index };
 
 /// Tells `sink.at(place, how)` each place that `node`, a statement or a terminator, touches.
 pub fn visit(b: *const g.Body, node: anytype, sink: anytype) !void {
@@ -44,7 +45,8 @@ fn Visit(comptime Sink: type) type {
             switch (value) {
                 .use => |op| try v.operand(op),
                 inline .repeat, .cast, .unary => |x| try v.operand(x.value),
-                inline .ref, .raw_ref => |x| try v.place(x.place, .borrow),
+                .ref => |x| try v.place(x.place, .borrow),
+                .raw_ref => |x| try v.place(x.place, .raw),
                 inline .binary, .checked, .unchecked => |x| {
                     try v.operand(x.lhs);
                     try v.operand(x.rhs);
@@ -79,7 +81,7 @@ fn Visit(comptime Sink: type) type {
                 .switch_int => |x| try v.operand(x.value),
                 .drop => |x| {
                     try v.place(x.place, .drop);
-                    if (x.with) |w| if (w == .call) try v.place(w.call.context, .borrow);
+                    if (x.with) |w| if (w == .call) try v.place(w.call.context, .raw);
                 },
                 .call => |x| {
                     try v.operand(x.callee);
