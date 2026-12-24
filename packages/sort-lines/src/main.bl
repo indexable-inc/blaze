@@ -94,13 +94,17 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
     }
     let mut out = pieces::Gather::new(Out { file: output, begun: false });
     let mut writing = false;
-    let mut give = |line: &[u8]| {
+    let mut give = |line: &[u8], copies: u32| {
         writing = true;
-        out.put_ended(line, sorter.last)?;
+        sort_lines::put_copies(mut out, line, sorter.last, copies)?;
         writing = false;
         Ok(())
     };
-    let done = if merging { sorter.merge(move files, mut give) } else { sorter.sort(move files, mut give) };
+    let done = if merging {
+        sorter.merge(move files, mut |line: &[u8]| give(line, 1))
+    } else {
+        sorter.sort_batches(move files, mut give)
+    };
     match move done {
         Ok(()) => {
             out.finish()?;

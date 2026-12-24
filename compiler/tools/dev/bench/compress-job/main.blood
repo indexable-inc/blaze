@@ -3,9 +3,11 @@
 /// The two libraries choose their own codes, so the coded length goes to the standard error.
 namespace compress_job;
 
-priv fn unpacked(name: str, coded: [u8]) -> Vec<u8> fails { std.compress.zstd.Error, std.compress.gzip.Error } {
+priv fn unpacked(name: str, coded: [u8]) -> Vec<u8> fails { std.compress.zstd.Error, std.compress.gzip.Error, brotli.Error } {
     if std.text.starts_with(name, "zstd") {
         std.compress.zstd.decompress(coded, 1_073_741_824u64)?
+    } else if std.text.starts_with(name, "brotli") {
+        brotli.decompress(coded, 1_073_741_824u64)?
     } else {
         std.compress.gzip.decompress(coded, 1_073_741_824u64)?
     }
@@ -22,6 +24,7 @@ pub fn main() -> u8 {
             let turns: u64 = std.text.parse_u64(std.sys.Env.arg(1u64) ?? "") ?? 0
             let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(2u64) ?? "")?
             let encodes: bool = std.text.ends_with(name, "encode")
+            if encodes && std.text.starts_with(name, "brotli") { return 1u8 }
             let first: Vec<u8> = if encodes { packed(name, input.view_of()) } else { unpacked(name, input.view_of())? }
             let total: u64 = first.len()
             for _ in 0..turns {

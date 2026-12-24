@@ -56,6 +56,15 @@ pub type Disorder(
 impl Sorter {
     /// Gives the lines of all files in order, each without its end.
     pub fn sort(self, move files: Vec<File>, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.sort_batches(move files, mut |line: &[u8], copies: u32| {
+            for _ in 0..copies { sink(line)?; }
+            Ok(())
+        })
+    }
+
+    /// Like sort, with a count of how often to give this line. Adjacent
+    /// batches may still have the same bytes, particularly across files.
+    pub fn sort_batches(self, move files: Vec<File>, mut sink: impl FnMut(&[u8], u32) -> Result<()>) -> Result<()> {
         let mut run = Run::default();
         let mut runs = Vec::new();
         let limit = self.memory.min(3 << 30);
@@ -66,7 +75,9 @@ impl Sorter {
             while !run.fill(mut file, &self.order, self.last, limit)? {
                 let mut file = self.temporary(runs.len())?;
                 let mut out = pieces::Gather::new(&mut file);
-                run.give(&self.order, self.threads, self.unique, mut |line: &[u8]| out.put_ended(line, self.last))?;
+                run.give(&self.order, self.threads, self.unique, mut |line: &[u8], copies: u32| {
+                    put_copies(mut out, line, self.last, copies)
+                })?;
                 out.finish()?;
                 file.rewind()?;
                 runs.push(move file);
@@ -87,9 +98,9 @@ impl Sorter {
                 all.push(Either::There(Stream::new(move file, self.last)?));
             }
             all.extend(move last);
-            return merge::merge(move all, &self.order, self.unique, mut sink);
+            return merge::merge(move all, &self.order, self.unique, mut |line: &[u8]| sink(line, 1));
         }
-        self.merge(move runs, mut sink)
+        self.merge(move runs, mut |line: &[u8]| sink(line, 1))
     }
 
     /// Gives the lines of files that are in order already.
@@ -195,4 +206,29 @@ impl<A: Source, B: Source> Source for Either<A, B> {
             .There(source) => source.advance(),
         }
     }
+}
+
+/// Write a batch in bounded chunks. Double the filled prefix each time.
+pub fn put_copies<W: Write>(mut out: pieces::Gather<W>, line: &[u8], last: u8, copies: u32) -> Result<()> {
+    const BLOCK: usize = 1024;
+    if copies < 2 || line.len() >= BLOCK / 2 {
+        for _ in 0..copies { out.put_ended(line, last)?; }
+        return Ok(());
+    }
+    let mut block = [0u8; BLOCK];
+    block[..line.len()].copy_from_slice(line);
+    block[line.len()] = last;
+    let width = line.len() + 1;
+    let batch = (BLOCK / width).min(copies as usize);
+    let length = batch * width;
+    let mut filled = width;
+    while filled < length {
+        let n = filled.min(length - filled);
+        block.copy_within(..n, filled);
+        filled += n;
+    }
+    for _ in 0..copies as usize / batch { out.put(&block[..length])?; }
+    let tail = copies as usize % batch;
+    if tail != 0 { out.put(&block[..tail * width])?; }
+    Ok(())
 }

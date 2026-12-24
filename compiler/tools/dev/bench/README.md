@@ -26,7 +26,10 @@ several rows use one program. Check `same_work` and `fault` before comparing the
 counters. A failed row records the reason and has no TSV. A missing program has no executable.
 Use the listings for instruction selection and the measured counters for work done at run time.
 
-Apple silicon only. The exit code is 0 when every workload was measured and won, so it is 1 today.
+The summary compares median retired instructions before rounding. It counts only measured workloads
+with equal answers and equivalent work. A tie on any of the four required metrics rules out a win.
+On Apple silicon the command exits 0 only when every selected workload wins in at least five runs.
+Missing programs, different work and failed measurements keep the exit code at 1.
 
 ## What is compared
 
@@ -50,6 +53,9 @@ loop made for speed, and nothing in a program or a package may know the input of
 ## How it is measured
 
 - Both sides must give the same output and exit code at each of three sizes before anything counts.
+  For a silent timing loop, set `check_args` to a command that prints the whole answer.
+  Both invocations must succeed and print identical, nonempty bytes outside the timing.
+  JSON DOM jobs use `emit dom FILE` to compare the complete document, including number spellings.
 - Five runs of each side, alternating, before anything counts as won. The median of each counter by itself.
 - Cycles, instructions and peak memory are those that the system counts for the process. The sandbox that confines both
   programs starts before the counters.

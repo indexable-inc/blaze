@@ -166,6 +166,117 @@ fn a_new_stream_begins_after_the_end() {
 }
 
 #[test]
+fn file_views_keep_the_input_and_distinguish_null_empty_and_unicode() {
+    let alloc = &Arena::new();
+    let names = [
+        Field::new("price", Type::One(Scalar::I64), true),
+        Field::new("ratio", Type::One(Scalar::F64), true),
+        Field::new("live", Type::One(Scalar::Bool), true),
+        Field::new("name", Type::One(Scalar::Text), true),
+    ];
+    let columns = [
+        Column::options([Some(i64::MIN), None, Some(i64::MAX)], alloc),
+        Column::options([Some(1.5), Some(-0.0), None], alloc),
+        Column::options([None, Some(false), Some(true)], alloc),
+        Column::opt_texts(&[Some("λ🍎"), None, Some("")], alloc),
+    ];
+    let batch = Batch::try_new(Vec::from_iter_in(names.clone(), alloc), Vec::from_iter_in(columns, alloc)).unwrap();
+    let input = file(&names, &[("test", "yes")], &[batch], alloc).unwrap();
+    let view = crate::view_file(&input, alloc).unwrap();
+    assert_eq!(view.value("test"), Some("yes"));
+    assert_eq!(view.fields.as_slice(), &names);
+    let cols = &view.batches[0];
+    for col in cols.iter() {
+        assert_eq!(col.len(), 3);
+        assert_eq!(col.null_count(), 1);
+    }
+    assert!(cols[0].i64s().unwrap().eq([Some(i64::MIN), None, Some(i64::MAX)]));
+    assert!(cols[0].i32s().is_none());
+    assert!(cols[1].f64s().unwrap().map(|v| v.map(f64::to_bits)).eq([Some(1.5f64.to_bits()), Some((-0.0f64).to_bits()), None]));
+    assert!(cols[2].bools().unwrap().eq([None, Some(false), Some(true)]));
+    assert!(cols[3].strs().unwrap().eq([Some("λ🍎"), None, Some("")]));
+    let first = cols[3].utf8_bytes().unwrap().next().unwrap().unwrap();
+    assert!(input.as_ptr_range().contains(&first.as_ptr()));
+}
+
+#[test]
+fn views_reject_bad_offsets_split_characters_and_false_null_counts() {
+    let alloc = &Arena::new();
+    let fields = [Field::new("text", Type::One(Scalar::Text), true)];
+    let values = Values::Text(texts(alloc, &["?", "é", "z"]));
+    let col = Column::try_new(values, Some(Vec::from_slice_in(&[false, true, true], alloc))).unwrap();
+    let batch = Batch::try_new(Vec::from_iter_in(fields.clone(), alloc), Vec::from_iter_in([col], alloc)).unwrap();
+    let bytes = file(&fields, &[], &[batch], alloc).unwrap();
+    let at = bytes.windows(4).position(|v| v == "?éz".as_bytes()).unwrap();
+    let offsets = at - 16;
+    let bitmap = offsets - 8;
+    let mut hidden = bytes.clone();
+    hidden[at] = 0xff;
+    let view = crate::view_file(&hidden, alloc).unwrap();
+    assert!(view.batches[0][0].strs().unwrap().eq([None, Some("é"), Some("z")]));
+    // A nonzero first offset excludes the prefix from the array.
+    let mut rebased = hidden.clone();
+    rebased[offsets] = 1;
+    let view = crate::view_file(&rebased, alloc).unwrap();
+    assert!(view.batches[0][0].strs().unwrap().eq([None, Some("é"), Some("z")]));
+    for (index, value) in [
+        (bitmap, 7), (at + 1, 0xff), (offsets + 4, 2), (offsets + 8, 2),
+        (offsets + 8, 0), (offsets + 11, 0xff), (offsets + 12, 5),
+    ] {
+        let mut bad = bytes.clone();
+        bad[index] = value;
+        assert!(read_file(&bad, alloc).is_err());
+        assert!(crate::view_file(&bad, alloc).is_err());
+    }
+    assert!(crate::view_file(&bytes[..bytes.len() - 1], alloc).is_err());
+}
+
+#[test]
+fn views_refuse_nonflat_schemas_before_the_first_batch() {
+    let alloc = &Arena::new();
+    for ty in [Type::One(Scalar::Dict), Type::List(Scalar::U64)] {
+        let fields = [Field::new("nested", ty, true)];
+        let bytes = file(&fields, &[], &[], alloc).unwrap();
+        assert!(read_file(&bytes, alloc).is_ok());
+        assert!(matches!(crate::view_file(&bytes, alloc), Err(IpcError::Unsupported { field: Some(0), .. })));
+    }
+}
+
+#[test]
+fn views_read_all_written_integer_widths_and_bitmap_tails() {
+    let alloc = &Arena::new();
+    let fields = [
+        Field::new("count", Type::One(Scalar::I32), false),
+        Field::new("u16", Type::One(Scalar::U16), false),
+        Field::new("u32", Type::One(Scalar::U32), false),
+        Field::new("u64", Type::One(Scalar::U64), false),
+        Field::new("bit", Type::One(Scalar::Bool), true),
+    ];
+    let bits = [None, Some(false), Some(true), None, Some(true), None, Some(false), Some(true), None];
+    let cols = [
+        Column::values([i32::MIN; 9], alloc),
+        Column::values([u16::MAX; 9], alloc),
+        Column::values([u32::MAX; 9], alloc),
+        Column::values([u64::MAX; 9], alloc),
+        Column::options(bits, alloc),
+    ];
+    let batch = Batch::try_new(Vec::from_iter_in(fields.clone(), alloc), Vec::from_iter_in(cols, alloc)).unwrap();
+    let bytes = file(&fields, &[], &[batch], alloc).unwrap();
+    let mut unaligned = Vec::from_slice_in(&[0], alloc);
+    unaligned.extend_from_slice(&bytes);
+    let view = crate::view_file(&unaligned[1..], alloc).unwrap();
+    let cols = &view.batches[0];
+    assert!(cols[0].i32s().unwrap().eq([Some(i32::MIN); 9]));
+    assert!(cols[1].u16s().unwrap().eq([Some(u16::MAX); 9]));
+    assert!(cols[2].u32s().unwrap().eq([Some(u32::MAX); 9]));
+    assert!(cols[3].u64s().unwrap().eq([Some(u64::MAX); 9]));
+    assert_eq!(cols[4].null_count(), 4);
+    assert!(cols[4].bools().unwrap().eq(bits));
+    assert_eq!(cols[4].count_true(), Some(3));
+    assert_eq!(cols[1].count_true(), None);
+}
+
+#[test]
 fn a_file_reads_back_as_written() {
     let alloc = &Arena::new();
     let batches = [batch(alloc, ["a", "bb"], ["main", "f", "g"]), batch(alloc, ["bb", "c"], ["main", "h", "f"])];
@@ -474,6 +585,7 @@ fn footer_cannot_repeat_a_record_block() {
     let mut broken = bytes.clone();
     broken[at + 24..at + 48].copy_from_slice(&records[..24]);
     assert!(matches!(read_file(broken.as_slice(), alloc), Err(IpcError::NotArrow { .. })));
+    assert!(matches!(crate::view_file(&broken, alloc), Err(IpcError::NotArrow { .. })));
 }
 
 #[test]

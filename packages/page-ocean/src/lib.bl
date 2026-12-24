@@ -131,6 +131,8 @@ fn sample() {
 mod graph;
 mod storm;
 mod voyage;
+mod deck;
+mod watch;
 pub use storm::render;
 pub use voyage::Voyage;
 

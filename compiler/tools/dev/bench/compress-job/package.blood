@@ -1,1 +1,1 @@
-Package { name: "compress_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [] }
+Package { name: "compress_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "brotli" }] }

@@ -416,6 +416,30 @@ const ALPHABET: &[u8] = &[
 ];
 
 #[test]
+fn csi_parameters_and_utf8_agree_across_every_feed_boundary() {
+    for bytes in [
+        &b"\x1b[1;2:3;4m\x1b[;H\x1b[:3m\x1b[?25h\x1b[K"[..],
+        b"\x1b[65535;65536;9999999;0;:m\x1b[;:;H\x1b[1\x18A",
+        b"\x1b[1;2;3;4;5;6;7;8;9;0;1;2;3;4;5;6;7;8;9;0;1;2;3;4;5mABC",
+        b"\xc2\x1b[5m\xe2\x82\xac\x1b[2;4H\x1b[1\x1b[;m\r\n",
+    ] {
+        let mut single = Parser::new();
+        let mut expected = Rec::default();
+        for byte in bytes {
+            single.feed(core::slice::from_ref(byte), &mut expected);
+        }
+        for at in 0..=bytes.len() {
+            let mut p = Parser::new();
+            let mut r = Rec::default();
+            p.feed(&bytes[..at], &mut r);
+            p.feed(&bytes[at..], &mut r);
+            assert_eq!(r.evs, expected.evs, "split at {at} in {bytes:02x?}");
+            assert_eq!(p.at_rest(), single.at_rest());
+        }
+    }
+}
+
+#[test]
 fn any_split_into_feeds_gives_the_events_of_one_feed() {
     blaze_sim::check(blaze_sim::Config::cases(400), |tape| {
         let bytes = tape.vec(0..=64, "bytes", |t| *t.pick(ALPHABET, "byte").unwrap_or(&0));

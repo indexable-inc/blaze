@@ -639,6 +639,18 @@ const DEC_SPECIAL: [u32; 31] = [
     0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,
 ];
 
+/// Gives back what `n` cells like `cell` held: references on its style, its out-of-line entry and that one's link. Only
+/// a single cell has an entry.
+fn give_up(styles: &mut StyleSet<'_>, ext: &mut ExtTable<'_>, links: &mut LinkTable<'_>, cell: Cell, n: u32) {
+    styles.release(cell.style_id(), n);
+    if cell.ext() != 0 {
+        if cell.has_hyperlink() {
+            links.release(ext.link(cell.ext()));
+        }
+        ext.give(cell.ext());
+    }
+}
+
 /// `cp` through charset `set` (Terminal.zig `printCell`, 1242): UTF-8 and ASCII as is; a
 /// table charset maps a byte, and anything past 0xFF becomes a space.
 pub fn map_charset(set: Charset, cp: u32) -> u32 {
@@ -1080,14 +1092,14 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// Lets go of what `cell` names.
     fn release(&mut self, cell: Cell) {
-        self.styles.release(cell.style_id(), 1);
-        if cell.ext() != 0 {
-            if cell.has_hyperlink() {
-                let link = self.ext.link(cell.ext());
-                self.links.release(link);
-            }
-            self.ext.give(cell.ext());
-        }
+        give_up(&mut self.styles, &mut self.ext, &mut self.links, cell, 1);
+    }
+
+    /// Sets cells `x0..x1` of row `r` to `with`, releasing what they named. The caller holds the references of the new
+    /// ones.
+    pub(crate) fn replace_cells(&mut self, r: usize, x0: usize, x1: usize, with: Cell) {
+        let (styles, ext, links) = (&mut self.styles, &mut self.ext, &mut self.links);
+        self.pages.fill(r, x0..x1, with, |cell, n| give_up(styles, ext, links, cell, n));
     }
 
     /// The cell an erase leaves (ghostty's `blankCell`): the cursor's background, if its style
@@ -1117,11 +1129,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             return;
         }
         let blank = self.blank(x1 - x0);
-        for x in x0..x1 {
-            let old = self.pages.cell(r, x);
-            self.release(old);
-            self.pages.set_cell(r, x, blank);
-        }
+        self.replace_cells(r, x0, x1, blank);
         if x0 == 0 && x1 == self.cols() {
             let row = self.pages.row_mut(r);
             row.kitty_placeholder = false;
@@ -1131,11 +1139,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// Clears to empty cells, not the cursor's background (ghostty's page `clearCells`, a
     /// resize's and an erased row's zeroing).
     fn zero_cells(&mut self, r: usize, x0: usize, x1: usize) {
-        for x in x0..x1 {
-            let old = self.pages.cell(r, x);
-            self.release(old);
-            self.pages.set_cell(r, x, Cell::BLANK);
-        }
+        self.replace_cells(r, x0, x1, Cell::BLANK);
     }
 
     /// Clears the unprotected cells of `x0..x1` (ghostty's `clearUnprotectedCells`).
@@ -1306,6 +1310,33 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
     }
 
+    /// Writes text at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
+    /// characters one by one. Does nothing and says so with false where that takes more than one look at the run: a
+    /// character set that maps it, an open link, a wide character in the way, the row's end.
+    pub(crate) fn print_plain(&mut self, run: crate::page::Text<'_>) -> bool {
+        let Some(set) = self.charset.sets.get(self.charset.gl.index()) else { return false };
+        if self.charset.single_shift.is_some()
+            || !matches!(set, Charset::Utf8 | Charset::Ascii)
+            || self.cursor.hyperlink != 0
+            || self.cursor.y >= self.rows()
+            || self.plant.has(VtPlant::StyleFreedWhileNamed)
+        {
+            return false;
+        }
+        let Ok(n) = u32::try_from(run.len()) else { return false };
+        let mut like = Cell::new(0, self.cursor.style_id, Wide::Narrow);
+        like.set_protected(self.cursor.protected);
+        like.set_semantic(self.cursor.semantic);
+        let r = self.cursor_r();
+        let (styles, ext, links) = (&mut self.styles, &mut self.ext, &mut self.links);
+        let done = self.pages.write(r, self.cursor.x, run, like, |cell, n| give_up(styles, ext, links, cell, n));
+        if done {
+            // The cursor holds the style too, so it cannot have gone with the old cells.
+            self.styles.add(self.cursor.style_id, n);
+        }
+        done
+    }
+
     /// A wide character that wrapped from the row above leaves a spacer head there; writing
     /// over its first cells drops it (Terminal.zig:1288).
     fn unhead_prev(&mut self, r: usize, glyph_x: usize) {
@@ -1443,11 +1474,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         let cols = self.cols();
         let blank = self.blank(cols);
         if blank != Cell::BLANK {
-            for x in 0..cols {
-                let old = self.pages.cell(r, x);
-                self.release(old);
-                self.pages.set_cell(r, x, blank);
-            }
+            self.replace_cells(r, 0, cols, blank);
         }
     }
 
@@ -1905,11 +1932,8 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             }
             self.zero_cells(r, n, old_cols);
             let row = *self.pages.row(r);
-            let (dst_row, dst) = list.row_and_cells_mut(r - pruned);
-            for (slot, cell) in dst.iter_mut().zip(self.pages.cells(r)).take(n) {
-                *slot = *cell;
-            }
-            copy_row_flags(dst_row, &row);
+            list.copy_cells(r - pruned, self.pages.cells(r).get(..n).unwrap_or(&[]));
+            copy_row_flags(list.row_mut(r - pruned), &row);
         }
         self.pages = list;
         Ok(())

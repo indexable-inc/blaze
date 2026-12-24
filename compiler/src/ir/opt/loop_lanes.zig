@@ -228,7 +228,7 @@ pub const Draft = struct {
         d.now = d.ready;
         for (form.accesses, 0..) |*x, i| if (x.write) for (form.accesses, 0..) |*o, k| {
             if (o.write and k < i) continue;
-            const clear = try d.apart(x, o, i, k) orelse continue;
+            const clear = try d.apart(x, o, i, k, turns) orelse continue;
             turns = try d.select(clear, turns, try d.word(0));
         };
         try d.groups(turns);
@@ -288,6 +288,17 @@ pub const Draft = struct {
             // A sum that nobody asks about is added up behind the groups.
             if (g.asked != 0 or g.terms.len != 1 or d.ones(g.terms[0].value) != null or d.bits(g.terms[0].value) != 64) continue;
             g.vectors = @min(most_at_once, d.most / 2);
+        }
+        // When the loaded words go straight into a sum there are no other vectors
+        // to keep live. Reuse the accumulators for four loads each before the next
+        // test of the counter. The tail still uses one register at a time.
+        if (d.growths.len == 1 and form.accesses.len == 1) {
+            const g = d.growths[0];
+            if (g.vectors != 0 and g.terms[0].value == form.accesses[0].inst) {
+                std.debug.assert(g.asked == 0);
+                std.debug.assert(d.least == 64);
+                d.most = d.lanes() * g.vectors * 4;
+            }
         }
     }
 
@@ -639,14 +650,15 @@ pub const Draft = struct {
     }
 
     /// Whether a group may write `w` after all that it reads, and before what it writes later. Null where that is so.
-    fn apart(d: *Draft, w: *const Access, o: *const Access, i: usize, k: usize) Error!?Id {
+    fn apart(d: *Draft, w: *const Access, o: *const Access, i: usize, k: usize, count: Id) Error!?Id {
         // One write goes on by its own width, so it never meets itself.
         if (i == k) return null;
         const p = for (d.form.pairs) |p| {
             if (p.write == i and p.other == k) break p;
         } else return keep(.overlap);
         if (p.how == .apart and !p.within) return null;
-        if (o.how != .steps or w.stride() != o.stride()) return keep(.overlap);
+        if (o.how != .steps) return keep(.overlap);
+        if (w.stride() != o.stride()) return try d.disjoint(w, o, count);
         // By `d`, how far the other one starts behind the write in the same turn. It meets what a write put there `t`
         // turns before if `-o.width < d + t * stride < w.width`, here for a step up. A read is also in danger in the
         // turn itself if it comes behind the write.
@@ -665,6 +677,25 @@ pub const Draft = struct {
         const far_ = try d.binary(.sub, try d.sumAt(o.place), try d.sumAt(w.place));
         const from = try d.binary(.add, far_, try d.word(@bitCast(@as(i64, @intCast(-low)))));
         return try d.binary(.cmp_ult, try d.word(@intCast(high - low)), from);
+    }
+
+    /// Streams of different widths drift past one another. Check their whole spans once:
+    /// in the direction of travel each must fit before the other's first byte, even if
+    /// the distance wraps around zero. Divide the distances so a byte count cannot wrap.
+    fn disjoint(d: *Draft, w: *const Access, o: *const Access, count: Id) Error!Id {
+        std.debug.assert(@abs(w.stride()) == w.width);
+        std.debug.assert(@abs(o.stride()) == o.width);
+        var a = try d.sumAt(w.place);
+        var b = try d.sumAt(o.place);
+        // For descending streams take the distance between the two high ends, reversed.
+        if (d.down) {
+            a = try d.immediate(.add, a, w.width);
+            b = try d.immediate(.add, b, o.width);
+            std.mem.swap(Id, &a, &b);
+        }
+        const room_w = try d.divided(try d.binary(.sub, b, a), w.width);
+        const room_o = try d.divided(try d.binary(.sub, a, b), o.width);
+        return d.binary(.bit_and, try d.binary(.cmp_ule, count, room_w), try d.binary(.cmp_ule, count, room_o));
     }
 
     // The groups

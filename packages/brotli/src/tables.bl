@@ -1,0 +1,253 @@
+//! RFC 7932 tables, including all Appendix B word transforms. See LICENSE.
+#[derive(Clone, Copy)]
+type TrSpec(kind: usize, prefix: usize, prefix_len: usize, suffix: usize, suffix_len: usize)
+
+const DICT: &[u8; 122784] = include_bytes!("dictionary.bin");
+
+const TR_SPEC: [TrSpec; 121] = [
+
+    TrSpec { kind: 0, prefix: 0, prefix_len: 0, suffix: 0, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 0, prefix_len: 0, suffix: 0, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 1, prefix_len: 1, suffix: 2, suffix_len: 1 },
+    TrSpec { kind: 3, prefix: 3, prefix_len: 0, suffix: 3, suffix_len: 0 },
+    TrSpec { kind: 1, prefix: 3, prefix_len: 0, suffix: 3, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 4, prefix_len: 0, suffix: 4, suffix_len: 5 },
+    TrSpec { kind: 0, prefix: 9, prefix_len: 1, suffix: 10, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 10, prefix_len: 2, suffix: 12, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 13, prefix_len: 0, suffix: 13, suffix_len: 4 },
+    TrSpec { kind: 1, prefix: 17, prefix_len: 0, suffix: 17, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 17, prefix_len: 0, suffix: 17, suffix_len: 5 },
+    TrSpec { kind: 4, prefix: 22, prefix_len: 0, suffix: 22, suffix_len: 0 },
+    TrSpec { kind: 12, prefix: 22, prefix_len: 0, suffix: 22, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 22, prefix_len: 2, suffix: 24, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 25, prefix_len: 0, suffix: 25, suffix_len: 2 },
+    TrSpec { kind: 1, prefix: 27, prefix_len: 1, suffix: 28, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 29, prefix_len: 0, suffix: 29, suffix_len: 4 },
+    TrSpec { kind: 0, prefix: 33, prefix_len: 0, suffix: 33, suffix_len: 4 },
+    TrSpec { kind: 0, prefix: 37, prefix_len: 2, suffix: 39, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 40, prefix_len: 0, suffix: 40, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 41, prefix_len: 0, suffix: 41, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 42, prefix_len: 0, suffix: 42, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 44, prefix_len: 0, suffix: 44, suffix_len: 1 },
+    TrSpec { kind: 14, prefix: 45, prefix_len: 0, suffix: 45, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 45, prefix_len: 0, suffix: 45, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 46, prefix_len: 0, suffix: 46, suffix_len: 5 },
+    TrSpec { kind: 5, prefix: 51, prefix_len: 0, suffix: 51, suffix_len: 0 },
+    TrSpec { kind: 13, prefix: 51, prefix_len: 0, suffix: 51, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 51, prefix_len: 0, suffix: 51, suffix_len: 3 },
+    TrSpec { kind: 0, prefix: 54, prefix_len: 0, suffix: 54, suffix_len: 6 },
+    TrSpec { kind: 1, prefix: 60, prefix_len: 1, suffix: 61, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 61, prefix_len: 0, suffix: 61, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 63, prefix_len: 1, suffix: 64, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 64, prefix_len: 1, suffix: 65, suffix_len: 2 },
+    TrSpec { kind: 6, prefix: 67, prefix_len: 0, suffix: 67, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 67, prefix_len: 0, suffix: 67, suffix_len: 6 },
+    TrSpec { kind: 0, prefix: 73, prefix_len: 0, suffix: 73, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 74, prefix_len: 0, suffix: 74, suffix_len: 6 },
+    TrSpec { kind: 0, prefix: 80, prefix_len: 0, suffix: 80, suffix_len: 4 },
+    TrSpec { kind: 7, prefix: 84, prefix_len: 0, suffix: 84, suffix_len: 0 },
+    TrSpec { kind: 8, prefix: 84, prefix_len: 0, suffix: 84, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 84, prefix_len: 5, suffix: 89, suffix_len: 0 },
+    TrSpec { kind: 15, prefix: 89, prefix_len: 0, suffix: 89, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 89, prefix_len: 0, suffix: 89, suffix_len: 6 },
+    TrSpec { kind: 2, prefix: 95, prefix_len: 0, suffix: 95, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 95, prefix_len: 0, suffix: 95, suffix_len: 4 },
+    TrSpec { kind: 0, prefix: 99, prefix_len: 0, suffix: 99, suffix_len: 4 },
+    TrSpec { kind: 0, prefix: 103, prefix_len: 0, suffix: 103, suffix_len: 4 },
+    TrSpec { kind: 18, prefix: 107, prefix_len: 0, suffix: 107, suffix_len: 0 },
+    TrSpec { kind: 12, prefix: 107, prefix_len: 0, suffix: 107, suffix_len: 4 },
+    TrSpec { kind: 0, prefix: 111, prefix_len: 0, suffix: 111, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 113, prefix_len: 0, suffix: 113, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 114, prefix_len: 1, suffix: 115, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 117, prefix_len: 0, suffix: 117, suffix_len: 3 },
+    TrSpec { kind: 11, prefix: 120, prefix_len: 0, suffix: 120, suffix_len: 0 },
+    TrSpec { kind: 9, prefix: 120, prefix_len: 0, suffix: 120, suffix_len: 0 },
+    TrSpec { kind: 17, prefix: 120, prefix_len: 0, suffix: 120, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 120, prefix_len: 0, suffix: 120, suffix_len: 1 },
+    TrSpec { kind: 1, prefix: 121, prefix_len: 0, suffix: 121, suffix_len: 2 },
+    TrSpec { kind: 19, prefix: 123, prefix_len: 0, suffix: 123, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 123, prefix_len: 0, suffix: 123, suffix_len: 4 },
+    TrSpec { kind: 0, prefix: 127, prefix_len: 0, suffix: 127, suffix_len: 3 },
+    TrSpec { kind: 0, prefix: 130, prefix_len: 5, suffix: 135, suffix_len: 4 },
+    TrSpec { kind: 16, prefix: 139, prefix_len: 0, suffix: 139, suffix_len: 0 },
+    TrSpec { kind: 20, prefix: 139, prefix_len: 0, suffix: 139, suffix_len: 0 },
+    TrSpec { kind: 1, prefix: 139, prefix_len: 1, suffix: 140, suffix_len: 2 },
+    TrSpec { kind: 1, prefix: 142, prefix_len: 0, suffix: 142, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 143, prefix_len: 1, suffix: 144, suffix_len: 1 },
+    TrSpec { kind: 2, prefix: 145, prefix_len: 0, suffix: 145, suffix_len: 1 },
+    TrSpec { kind: 1, prefix: 146, prefix_len: 0, suffix: 146, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 148, prefix_len: 0, suffix: 148, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 150, prefix_len: 1, suffix: 151, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 152, prefix_len: 5, suffix: 157, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 157, prefix_len: 5, suffix: 162, suffix_len: 8 },
+    TrSpec { kind: 1, prefix: 170, prefix_len: 0, suffix: 170, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 171, prefix_len: 0, suffix: 171, suffix_len: 7 },
+    TrSpec { kind: 0, prefix: 178, prefix_len: 0, suffix: 178, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 179, prefix_len: 1, suffix: 180, suffix_len: 1 },
+    TrSpec { kind: 1, prefix: 181, prefix_len: 0, suffix: 181, suffix_len: 1 },
+    TrSpec { kind: 1, prefix: 182, prefix_len: 0, suffix: 182, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 183, prefix_len: 0, suffix: 183, suffix_len: 5 },
+    TrSpec { kind: 0, prefix: 188, prefix_len: 1, suffix: 189, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 191, prefix_len: 0, suffix: 191, suffix_len: 3 },
+    TrSpec { kind: 2, prefix: 194, prefix_len: 1, suffix: 195, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 196, prefix_len: 0, suffix: 196, suffix_len: 3 },
+    TrSpec { kind: 2, prefix: 199, prefix_len: 1, suffix: 200, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 200, prefix_len: 0, suffix: 200, suffix_len: 2 },
+    TrSpec { kind: 2, prefix: 202, prefix_len: 0, suffix: 202, suffix_len: 1 },
+    TrSpec { kind: 1, prefix: 203, prefix_len: 0, suffix: 203, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 205, prefix_len: 1, suffix: 206, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 207, prefix_len: 0, suffix: 207, suffix_len: 4 },
+    TrSpec { kind: 1, prefix: 211, prefix_len: 1, suffix: 212, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 214, prefix_len: 0, suffix: 214, suffix_len: 4 },
+    TrSpec { kind: 0, prefix: 218, prefix_len: 0, suffix: 218, suffix_len: 5 },
+    TrSpec { kind: 2, prefix: 223, prefix_len: 0, suffix: 223, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 224, prefix_len: 0, suffix: 224, suffix_len: 4 },
+    TrSpec { kind: 1, prefix: 228, prefix_len: 1, suffix: 229, suffix_len: 1 },
+    TrSpec { kind: 2, prefix: 230, prefix_len: 0, suffix: 230, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 232, prefix_len: 1, suffix: 233, suffix_len: 2 },
+    TrSpec { kind: 1, prefix: 235, prefix_len: 0, suffix: 235, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 236, prefix_len: 0, suffix: 236, suffix_len: 4 },
+    TrSpec { kind: 2, prefix: 240, prefix_len: 0, suffix: 240, suffix_len: 1 },
+    TrSpec { kind: 0, prefix: 241, prefix_len: 2, suffix: 243, suffix_len: 0 },
+    TrSpec { kind: 0, prefix: 243, prefix_len: 1, suffix: 244, suffix_len: 1 },
+    TrSpec { kind: 1, prefix: 245, prefix_len: 0, suffix: 245, suffix_len: 2 },
+    TrSpec { kind: 2, prefix: 247, prefix_len: 0, suffix: 247, suffix_len: 2 },
+    TrSpec { kind: 0, prefix: 249, prefix_len: 0, suffix: 249, suffix_len: 4 },
+    TrSpec { kind: 2, prefix: 253, prefix_len: 0, suffix: 253, suffix_len: 2 },
+    TrSpec { kind: 1, prefix: 255, prefix_len: 0, suffix: 255, suffix_len: 2 },
+    TrSpec { kind: 1, prefix: 257, prefix_len: 1, suffix: 258, suffix_len: 1 },
+    TrSpec { kind: 2, prefix: 259, prefix_len: 1, suffix: 260, suffix_len: 2 },
+    TrSpec { kind: 2, prefix: 262, prefix_len: 1, suffix: 263, suffix_len: 2 },
+    TrSpec { kind: 2, prefix: 265, prefix_len: 0, suffix: 265, suffix_len: 1 },
+    TrSpec { kind: 2, prefix: 266, prefix_len: 0, suffix: 266, suffix_len: 1 },
+    TrSpec { kind: 2, prefix: 267, prefix_len: 0, suffix: 267, suffix_len: 2 },
+    TrSpec { kind: 2, prefix: 269, prefix_len: 1, suffix: 270, suffix_len: 1 },
+    TrSpec { kind: 2, prefix: 271, prefix_len: 0, suffix: 271, suffix_len: 2 },
+    TrSpec { kind: 2, prefix: 273, prefix_len: 1, suffix: 274, suffix_len: 2 },
+    TrSpec { kind: 1, prefix: 276, prefix_len: 1, suffix: 277, suffix_len: 2 },
+    TrSpec { kind: 2, prefix: 279, prefix_len: 1, suffix: 280, suffix_len: 2 },
+    TrSpec { kind: 1, prefix: 282, prefix_len: 1, suffix: 283, suffix_len: 2 },
+];
+
+const DICT_BITS: [u8; 25] = [
+    0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8,
+    7, 7, 8, 7, 7, 6, 6, 5, 5,
+];
+
+const DICT_OFF: [u32; 25] = [
+    0, 0, 0, 0, 0, 4096, 9216, 21504, 35840, 44032, 53248, 63488, 74752, 87040, 93696, 100864,
+    104704, 106752, 108928, 113536, 115968, 118528, 119872, 121280, 122016,
+];
+
+const LUT0: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12,
+    44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12,
+    12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48,
+    52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12,
+    12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56,
+    60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+];
+
+const LUT1: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+    1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+    1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+];
+
+const LUT2: [u8; 256] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
+];
+
+const BLOCK_OFF: [u16; 26] = [
+    1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209,
+    241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625,
+];
+
+const BLOCK_EXTRA: [u8; 26] = [
+    2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
+    6, 6, 7, 8, 9, 10, 11, 12, 13, 24,
+];
+
+const INSERT_OFF: [u16; 24] = [
+    0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98,
+    130, 194, 322, 578, 1090, 2114, 6210, 22594,
+];
+
+const INSERT_EXTRA: [u8; 24] = [
+    0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
+    6, 7, 8, 9, 10, 12, 14, 24,
+];
+
+const COPY_OFF: [u16; 24] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54,
+    70, 102, 134, 198, 326, 582, 1094, 2118,
+];
+
+const COPY_EXTRA: [u8; 24] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4,
+    5, 5, 6, 7, 8, 9, 10, 24,
+];
+
+const CMD_INSERT_BASE: [u8; 11] = [
+    0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16,
+];
+
+const CMD_COPY_BASE: [u8; 11] = [
+    0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16,
+];
+
+const CL_ORDER: [u8; 18] = [
+    1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13,
+    14, 15,
+];
+
+const CL_PREFIX_LEN: [u8; 16] = [
+    2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4,
+];
+
+const CL_PREFIX_VALUE: [u8; 16] = [
+    0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5,
+];
+
+/// The six signed offsets the four short distance codes apply to the last distances.
+const SHORT_DELTA: [i8; 6] = [-1, 1, -2, 2, -3, 3];
+/// RFC 7932 Appendix B: every transform's prefix and suffix bytes, concatenated.
+const TR_STR: &[u8; 285] = b"     the  s   of  and ,  ,    in  to e  \".\">\x0a] for  a  that  . . ,  with ' from  by  the . The  on  as  is ing \x0a\x09: . ed (,  at ly  the  of  , \".( \">=\" ..com/ the  of the '. This ,. (. not  =\"er   al  ='\".  (ful  . ive less 'est  .\"> =',ize .\xc2\xa0 ,=\"=\"ous , =' , =\" , ,(.  .=' .  =\" =' ='";

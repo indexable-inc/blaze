@@ -38,6 +38,7 @@ pub const Fetched = struct { name: S, url: S, sha256: S };
 
 const json_benchmark = "https://raw.githubusercontent.com/serde-rs/json-benchmark/17b13dd2d7a5e5fdd5594e847077932f955b5e2b/data/";
 pub const fetched = [_]Fetched{
+    .{ .name = "brotli_text.br", .url = "https://raw.githubusercontent.com/anomalyco/blood/aca318dd3399d2e5fd63f1c4ac201eb34419c615/bench/compress/corpora/brotli_text.br", .sha256 = "b92e301ca045d463671fbb684caf6a6c3561c266429ef45a5cc8571921c3d4cb" },
     .{ .name = "canada.json", .url = json_benchmark ++ "canada.json", .sha256 = "f83b3b354030d5dd58740c68ac4fecef64cb730a0d12a90362a7f23077f50d78" },
     .{ .name = "citm_catalog.json", .url = json_benchmark ++ "citm_catalog.json", .sha256 = "a73e7a883f6ea8de113dff59702975e60119b4b58d451d518a929f31c92e2059" },
     .{ .name = "twitter.json", .url = json_benchmark ++ "twitter.json", .sha256 = "a08b769f32b95f426cbc3abafcec65c1a19d3eb544d4ddf320eae142c99efc5d" },
@@ -53,6 +54,8 @@ pub const Row = struct {
     args: []const S = &.{"input"},
     /// Ours, where the two programs spell an option differently.
     our_args: ?[]const S = null,
+    /// Some timing loops are silent. Also require the complete, nonempty answer from this invocation.
+    check_args: ?[]const S = null,
     /// What bench-inputs writes for it.
     inputs: []const S = &.{},
     /// Of the measured input. Large enough that both do twenty times the work of starting.
@@ -99,7 +102,9 @@ fn packing(comptime name: S, comptime job: S, comptime file: S, comptime turns: 
 
 /// Its program answers "failed" to no turns at all, so one is the start.
 fn json(comptime name: S, comptime mode: S, comptime file: S, comptime turns: u64) Row {
-    return cli("jsonbench", name, "json-bench", "jsonbench", &.{ "loop", mode, file, "{scale+1}" }, &.{file}, turns);
+    var row = cli("jsonbench", name, "json-bench", "jsonbench", &.{ "loop", mode, file, "{scale+1}" }, &.{file}, turns);
+    if (std.mem.startsWith(u8, mode, "dom")) row.check_args = &.{ "emit", "dom", file };
+    return row;
 }
 
 /// One row for each workload that a suite of Blood's names, while we have no program for it.
@@ -222,22 +227,22 @@ pub const rows = [_]Row{
     packing("gzip.encode.text", "gzip-encode", "compress-text", 30),
     packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
     packing("gzip.encode.random", "gzip-encode", "compress-random", 60),
+    packing("brotli.decode.text", "brotli-decode", "brotli_text.br", 500),
     // Reading one file into a value or into the types of that file, and there and back.
-    with(json("canada DOM", "dom", "canada.json", 60), .{ .same_work = false, .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
-    with(json("canada DOM and back", "dom-rt", "canada.json", 40), .{ .same_work = false, .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
+    json("canada DOM", "dom", "canada.json", 60),
+    json("canada DOM and back", "dom-rt", "canada.json", 40),
     json("canada STRUCT", "struct", "canada.json", 60),
     json("canada STRUCT and back", "struct-rt", "canada.json", 40),
     json("citm_catalog DOM", "dom", "citm_catalog.json", 60),
-    json("citm_catalog DOM and back", "dom-rt", "citm_catalog.json", 40),
-    json("citm_catalog STRUCT", "struct", "citm_catalog.json", 60),
-    json("citm_catalog STRUCT and back", "struct-rt", "citm_catalog.json", 40),
-    json("twitter DOM", "dom", "twitter.json", 60),
-    json("twitter DOM and back", "dom-rt", "twitter.json", 40),
-    json("twitter STRUCT", "struct", "twitter.json", 60),
-    json("twitter STRUCT and back", "struct-rt", "twitter.json", 40),
+    json("citm_catalog DOM and back", "dom-rt", "citm_catalog.json", 80),
+    json("citm_catalog STRUCT", "struct", "citm_catalog.json", 180),
+    json("citm_catalog STRUCT and back", "struct-rt", "citm_catalog.json", 120),
+    json("twitter DOM", "dom", "twitter.json", 180),
+    json("twitter DOM and back", "dom-rt", "twitter.json", 160),
+    json("twitter STRUCT", "struct", "twitter.json", 240),
+    json("twitter STRUCT and back", "struct-rt", "twitter.json", 160),
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
-    ++ missing("compress", &.{"brotli.decode.text"}, "we have no brotli package") //
     ++ missing("ui", &.{ "short", "typical", "typical_memo", "long", "adversarial", "noop_warm_frame", "steady_hover" }, "nearest: packages/ui with graphics") //
     ++ missing("zoekt", &.{ "scan", "index" }, "nearest: packages/ripgrep and automaton; the trigram index is missing") //
     ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
@@ -275,4 +280,17 @@ test "every suite of Blood's manifest has a row" {
             if (std.mem.eql(u8, row.suite, suite)) break;
         } else return error.SuiteLeftOut;
     }
+}
+
+test "a silent DOM loop also compares the whole encoded document" {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "jsonbench") or !std.mem.startsWith(u8, row.args[1], "dom")) continue;
+        const check = row.check_args orelse return error.MissingOutputCheck;
+        try std.testing.expectEqualStrings("emit", check[0]);
+        try std.testing.expectEqualStrings("dom", check[1]);
+        try std.testing.expectEqualStrings(row.args[2], check[2]);
+        count += 1;
+    }
+    try std.testing.expectEqual(6, count);
 }
