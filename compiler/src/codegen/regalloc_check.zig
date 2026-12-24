@@ -77,6 +77,8 @@ pub const Abi = struct {
     /// Bits by location. Registers a call may change, unless its mask says less.
     volatiles: u64,
     preserved: u64,
+    /// Those of them of which only the low half is. `entry` is that half.
+    halves: u64 = 0,
     pinned: u64 = 0,
     /// Always lost at a call, whatever the callee's mask says.
     linker: u64 = 0,
@@ -250,7 +252,8 @@ pub fn signatures(m: *const ssa.Module) Error!void {
     }
 }
 
-const Tag = enum(u4) { junk, in, id, temp, res, constant, addr, mem, entry, arg, object, undef, joined };
+const Tag = enum(u4) { junk, in, id, temp, res, constant, addr, mem, entry, arg, object, undef, joined, low };
+/// `low`: only the low half of what the location had where the block begins, as a call leaves it.
 /// `deps`: operands of the current group this value was computed from.
 pub const Cell = packed struct(u64) {
     tag: Tag,
@@ -525,6 +528,8 @@ pub fn For(comptime Isa: type) type {
         /// Whether a cell is value `v`; `in` cells answer null.
         fn holds(c: *const Self, cell: Cell, want: Cell) ?bool {
             if (cell.tag == .in) return null;
+            // All homes of vectors are 16 bytes.
+            if (cell.tag == .low) return if (want.tag == .object) false else null;
             if (Cell.same(cell, want)) return true;
             if (want.tag == .object) return cell.tag == .undef;
             if (want.tag != .id) return false;
@@ -647,7 +652,7 @@ pub fn For(comptime Isa: type) type {
                 .addr => blk: {
                     break :blk c.addressOf(cell) orelse return c.fail(.wrong_value, r, NONE, cell);
                 },
-                .undef, .junk, .entry, .arg, .joined => return c.fail(.wrong_value, r, NONE, cell),
+                .undef, .junk, .entry, .arg, .joined, .low => return c.fail(.wrong_value, r, NONE, cell),
             };
             c.seen |= deps;
             return deps;
@@ -1117,7 +1122,16 @@ pub fn For(comptime Isa: type) type {
 
         fn clobber(c: *Self, mask: u64) void {
             var m = mask;
-            while (m != 0) : (m &= m - 1) c.write(@intCast(@ctz(m)), .junk);
+            while (m != 0) : (m &= m - 1) {
+                const r: u6 = @intCast(@ctz(m));
+                const cell = c.s.regs[r];
+                const half = c.in.abi.halves >> r & 1 != 0;
+                c.write(r, if (!half) .junk else switch (cell.tag) {
+                    .in => .{ .tag = .low, .val = cell.val },
+                    .low, .entry => cell,
+                    else => .junk,
+                });
+            }
             c.s.regs[FLAGS] = .junk;
         }
 
@@ -1186,7 +1200,7 @@ pub fn For(comptime Isa: type) type {
                 const cell = c.s.regs[r];
                 const want = Cell{ .tag = .entry, .val = r };
                 if (Cell.same(cell, want)) continue;
-                if (cell.tag != .in) return c.fail(.callee_register_lost, r, NONE, cell);
+                if (cell.tag != .in and cell.tag != .low) return c.fail(.callee_register_lost, r, NONE, cell);
                 if (cell.val == r) late |= @as(u64, 1) << @intCast(r) else try c.need(c.block, cell.val, want);
             }
             if (late != 0) try c.returns.append(c.a, .{ .block = c.block, .regs = late });
@@ -1261,7 +1275,7 @@ pub fn For(comptime Isa: type) type {
                     };
                     break :blk null;
                 },
-                .junk, .joined, .entry, .arg, .undef => null,
+                .junk, .joined, .entry, .arg, .undef, .low => null,
             };
         }
 
@@ -1383,8 +1397,12 @@ pub fn For(comptime Isa: type) type {
             std.mem.sort(Slot, c.finals.items[edge..], {}, lessSlot);
             const start: u32 = @intCast(c.cells.items.len);
             var m = c.s.written;
-            c.ever |= m;
-            while (m != 0) : (m &= m - 1) try c.cells.append(c.a, c.s.regs[@ctz(m)]);
+            while (m != 0) : (m &= m - 1) {
+                const cell = c.s.regs[@ctz(m)];
+                // A call that leaves the caller's half where it was changes nothing for the caller.
+                if (cell.tag != .low or cell.val != @ctz(m)) c.ever |= m & (~m + 1);
+                try c.cells.append(c.a, cell);
+            }
             try c.exits.append(c.a, .{ .block = c.block, .target = target, .mask = c.s.written, .cells = start, .body = c.body, .edge = .{ edge, @intCast(c.finals.items.len) } });
         }
 

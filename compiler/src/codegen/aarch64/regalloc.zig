@@ -12,6 +12,7 @@ const Arm = @import("../regalloc.zig").For(struct {
     /// Whether the back end saves registers around calls.
     pub const SAVES = true;
     pub const NATIVE_CALLER_REGS = CALLER_REGS ++ ARG_REGS;
+    pub const savedVector = @import("vector_registers.zig").saved;
     pub const MAX_FRAME = std.math.maxInt(u24);
     pub fn guardedFrame(mode: types.CodegenMode) bool {
         return mode == .sc_sfi_guard4g;

@@ -432,6 +432,16 @@ pub const stp64 = Pair(0xA900_0000).encode;
 pub const ldp64 = Pair(0xA940_0000).encode;
 pub const stp32 = Pair(0x2900_0000).encode;
 pub const ldp32 = Pair(0x2940_0000).encode;
+/// The low halves of two vector registers.
+pub const stpD = Pair(0x6D00_0000).encode;
+pub const ldpD = Pair(0x6D40_0000).encode;
+/// The low half of a vector register, at a multiple of 8 bytes.
+pub fn strD(t: u5, n: u5, at: u12) u32 {
+    return 0xFD00_0000 | @as(u32, at) << 10 | @as(u32, n) << 5 | t;
+}
+pub fn ldrD(t: u5, n: u5, at: u12) u32 {
+    return 0xFD40_0000 | @as(u32, at) << 10 | @as(u32, n) << 5 | t;
+}
 pub const stpQ = Pair(0xAD00_0000).encode;
 pub const ldpQ = Pair(0xAD40_0000).encode;
 pub const stpPre = Pair(0xA980_0000).encode;

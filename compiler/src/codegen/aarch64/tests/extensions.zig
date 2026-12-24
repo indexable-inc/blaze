@@ -485,11 +485,11 @@ test "native MFunc FP bank materializes shared results and keeps vector slots di
     try b.ret(try b.fadd(product, delta));
     const f = try b.finish();
     const allocation = try regalloc.allocate(a, &f, .native, null);
-    const slots = try @import("../../vector_homes.zig").registers(a, &f, allocation.use_count);
+    const slots = try @import("../../vector_homes.zig").registers(a, &f, allocation.use_count, &.{ssa.frequency.once});
     var m = try mir.MFunc.init(a, f.blocks.items);
     defer m.deinit(a);
     const body = f.blocks.items[0];
-    @import("../selection.zig").block(&m, &f, allocation, &.{}, slots, body.inst_start + 1, body.inst_end);
+    @import("../selection.zig").block(&m, &f, allocation, &.{}, &slots, body.inst_start + 1, body.inst_end);
     const ops = f.insts.items(.op);
     const mul = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .fmul).?));
     try t.expect(mul.op == .fp and mul.fp.bank == .d and !mul.fp.forward);
