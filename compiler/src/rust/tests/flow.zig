@@ -2323,6 +2323,22 @@ test "rust.flow a projection that method lookup leaves as it is owes nothing" {
     });
 }
 
+test "rust.flow a deref step before inference knows its type owes nothing unless it is taken" {
+    const items = " struct V<T>(*const T); impl<T> V<T>{fn len(&self)->u8{0} fn get(&self)->T{loop{}}} struct L<T>(V<T>); struct W<T>(T); impl<T:Deref> Deref for W<T>{type Target=T::Target; fn deref(&self)->&T::Target{self.0.deref()}} impl<T> W<L<T>>{fn new()->W<L<T>>{loop{}} fn put(&mut self,_x:T){}}";
+    const any = items ++ " impl<T> Deref for L<T>{type Target=V<T>; fn deref(&self)->&V<T>{&self.0}}";
+    const static = items ++ " impl<T:'static> Deref for L<T>{type Target=V<T>; fn deref(&self)->&V<T>{&self.0}}";
+    const passed = "fn f(){let v=1u8; let mut w=W::<L<_>>::new(); w.put(&v);}";
+    const taken = "fn f()->u8{let v=1u8; let mut w=W::<L<_>>::new(); let n=w.len(); w.put(&v); n}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ passed ++ any, 0 },
+        .{ passed ++ static, 0 },
+        .{ taken ++ any, 0 },
+        .{ taken ++ static, 597 },
+        .{ "fn f()->u8{let v=1u8; let mut w=W::<L<_>>::new(); w.put(&v); let u=2u8; w.put(&u); w.len()}" ++ static, 597 },
+        .{ "fn f()->&'static u8{let v=1u8; let mut w=W::<L<_>>::new(); let r=w.get(); w.put(&v); r}" ++ any, 515 },
+    });
+}
+
 test "rust.flow an object at the end of a struct behind a pointer coerces to a shorter bound" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,'b>(x:&'a mut W<dyn T+'b>)->&'a mut W<dyn T+'a>{x} trait T{} struct W<X:?S>(u8,X);", 0 },
