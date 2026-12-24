@@ -147,9 +147,17 @@ const Passes = struct {
         defer p.scratch.reset();
         if (!runs(.slots)) return false;
         p.begin();
+        const lent = runs(.lent) and try @import("lent.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
+        try p.done("lent", lent);
+        p.begin();
         const changed = try sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
-        try p.before.check(p.func, "sroa", changed);
-        return changed;
+        try p.done("sroa", changed);
+        if (!changed) return lent;
+        // A slot of this round may hold what a value of an earlier one does.
+        p.begin();
+        const joined = runs(.twins) and try @import("twins.zig").run(p.func, p.scratch.allocator());
+        try p.done("twins", joined);
+        return true;
     }
 
     fn hasSlots(p: *const Passes) bool {

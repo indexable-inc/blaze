@@ -519,3 +519,36 @@ test "native SSA compiles unsigned add overflow to ADDS+B.CS and 32-bit arithmet
         try t.expectEqual(@as(usize, 2), csels);
     }
 }
+
+test "a sum and a difference that saturate take the flags of their own instruction" {
+    const t = std.testing;
+    const a = t.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    inline for (.{ .add, .sub }) |op| {
+        var b = try ssa.SsaBuilder.init(a, "saturate", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const v = if (op == .add) try b.add(x, y) else try b.sub(x, y);
+        const wrapped = if (op == .add) try b.cmp(.cmp_ult, v, x) else try b.cmp(.cmp_ult, x, y);
+        // As the front end writes them.
+        try b.ret(if (op == .add) try b.bitOr(v, try b.sub(try b.constU64(0), wrapped)) else try b.bitAnd(v, try b.sub(wrapped, try b.constU64(1))));
+        _ = try module.addFunction(a, try b.finish());
+    }
+    _ = try @import("../../../ir/opt.zig").optimizeModule(a, &module);
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var csets: usize = 0;
+    var inverses: usize = 0;
+    var selects: usize = 0;
+    var sums: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        if (w & 0xffff_0fe0 == 0x9a9f_07e0) csets += 1;
+        if (w & 0xffff_0c00 == 0xda9f_0000) inverses += 1;
+        if (w & 0xffe0_0c00 == 0x9a80_0000) selects += 1;
+        if (w & 0xffe0_fc00 == enc.addsReg(0, 0, 0)) sums += 1;
+    }
+    try t.expectEqual([4]usize{ 0, 1, 1, 1 }, .{ csets, inverses, selects, sums });
+}

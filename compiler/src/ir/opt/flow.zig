@@ -43,7 +43,7 @@ pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
     }
     try w.publish(a);
     // Copies are only made in a graph without dead edges.
-    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, scratch);
+    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, last, scratch);
     if (w.edges or threaded) _ = try cfg.simplify(a, f, scratch, null);
     if (sunk or w.changed or w.edges or threaded) return true;
     // Nothing moved, so what the walk settled is about the function as it is.
