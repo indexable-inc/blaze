@@ -100,7 +100,10 @@ const Emitter = struct {
     phi_moves: std.ArrayListUnmanaged(Move) = .empty,
     marks: std.ArrayListUnmanaged(check.Mark) = .empty,
 
-    const Selected = union(enum) { done: u32, expand: ?u32 };
+    /// What the flags say: whether `value` is true, under `cond`. Row `at` found or left that.
+    flags: ?struct { value: u32, cond: types.Cond, at: u32 } = null,
+
+    const Selected = union(enum) { done: u32, expand: types.Asked };
 
     fn emitBlock(e: *Emitter, b_idx: BlockId, blk: ssa.BlockInfo) CodegenError!void {
         const rhss = e.func.insts.items(.rhs);
@@ -113,7 +116,12 @@ const Emitter = struct {
         }
         if (e.mode == .native) selection.block(e.machine, e.func, e.allocation, e.scalars, e.vectors, i, blk.inst_end);
         var held: mir.VReg = .zero;
+        e.flags = null;
         while (i < blk.inst_end) : (i += 1) {
+            const first = i;
+            defer if (e.flags) |s| if (s.at != first and !selection.keepsFlags(e.machine, e.func, e.scalars, first)) {
+                e.flags = null;
+            };
             if (check.on and held == .zero) try e.marks.append(e.scratch, .{ .inst = i, .pos = @intCast(e.code.items.len) });
             if (e.scalars.len != 0) switch (e.scalars[i]) {
                 .ordinary => {},
@@ -125,10 +133,9 @@ const Emitter = struct {
             };
             const saves = e.allocation.savesAt(i);
             for (saves) |x| if (x.store and x.place.tag == .spill) try emitStoreToLoc(e.allocator, e.code, x.place, x.register);
-            const first = i;
             switch (try e.emitSelected(e.machine.get(i), i, blk.inst_end, &held)) {
                 .done => |last| i = last,
-                .expand => |fused| i = try e.emitInst(b_idx, i, blk.inst_end, fused),
+                .expand => |asked| i = try e.emitInst(b_idx, i, blk.inst_end, asked),
             }
             if (saves.len == 0) continue;
             // What loses registers is one instruction of its own.
@@ -148,9 +155,21 @@ const Emitter = struct {
         const locs = e.allocation.locs;
         const dst = locs[i];
         switch (inst.op) {
-            .expand => return .{ .expand = null },
+            .expand => return .{ .expand = .value },
             .folded => return .{ .done = i },
-            .cmp_branch, .cmp_select => return .{ .expand = inst.lhs.id() },
+            .cmp_branch, .cmp_select => return .{ .expand = .{ .comparison = inst.lhs.id() } },
+            .flag_branch, .flag_select => {
+                std.debug.assert(e.flags.?.value == inst.lhs.id());
+                return .{ .expand = e.asksFlags() };
+            },
+            .cmp_value => {
+                e.says(i, i, try arithmetic.compare(e.allocator, e.code, e.func, e.mode, locs, i));
+                return .{ .done = i };
+            },
+            .cmp_flags => {
+                e.says(i, i, try arithmetic.flags(e.allocator, e.code, e.func, e.mode, locs, i));
+                return .{ .done = i };
+            },
             .neon => {
                 try e.calls.vector(i, inst);
                 return .{ .done = i };
@@ -179,6 +198,23 @@ const Emitter = struct {
                 try e.code.append(e.allocator, enc.extrReg(rd, hi, lo, inst.shift.amount));
                 try emitStoreToLoc(e.allocator, e.code, locs[inst.result.id()], rd);
                 return .{ .done = inst.result.id() };
+            },
+            .adds_flags, .subs_flags => {
+                const sub = inst.op == .subs_flags;
+                const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
+                const rd = dstRegOr(dst, SCR0);
+                const other = locs[rhss[i]];
+                if (other.tag == .remat and e.func.constValueAt(other.val) <= arithmetic.compare_limit) {
+                    const k: u12 = @intCast(e.func.constValueAt(other.val));
+                    try e.code.append(e.allocator, if (sub) enc.subsImm(rd, a, k) else enc.addsImm(rd, a, k, false));
+                } else {
+                    const b = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, other, SCR1);
+                    try e.code.append(e.allocator, if (sub) enc.subsReg(rd, a, b) else enc.addsReg(rd, a, b));
+                }
+                if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
+                // A sum that wraps has a carry. A difference that wraps has none.
+                e.says(i, i + 1, if (sub) .cc else .cs);
+                return .{ .done = i + 1 };
             },
             .adds_adc, .subs_sbc => {
                 const sub = inst.op == .subs_sbc;
@@ -229,7 +265,18 @@ const Emitter = struct {
         }
     }
 
-    fn emitInst(e: *Emitter, b_idx: BlockId, i: u32, blk_end: u32, fused: ?u32) CodegenError!u32 {
+    /// Row `at` leaves flags that say whether `value` is true.
+    fn says(e: *Emitter, at: u32, value: u32, cond: types.Cond) void {
+        e.flags = .{ .value = value, .cond = cond, .at = at };
+    }
+
+    /// For the row that was marked last, which reads the flags instead of its condition.
+    fn asksFlags(e: *Emitter) types.Asked {
+        if (check.on) e.marks.items[e.marks.items.len - 1].flags = true;
+        return .{ .flags = e.flags.?.cond };
+    }
+
+    fn emitInst(e: *Emitter, b_idx: BlockId, i: u32, blk_end: u32, asked: types.Asked) CodegenError!u32 {
         const ops = e.func.insts.items(.op);
         const lhss = e.func.insts.items(.lhs);
         const rhss = e.func.insts.items(.rhs);
@@ -260,12 +307,20 @@ const Emitter = struct {
                     if (is_madd or is_narrow32) try e.last_use.append(e.scratch, @intCast(e.code.items.len - 1));
                 }
             },
-            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try arithmetic.compare(e.allocator, e.code, e.func, e.mode, locs, i),
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
+                const cond = try arithmetic.compare(e.allocator, e.code, e.func, e.mode, locs, i);
+                if (e.mode == .native) e.says(i, i, cond);
+            },
             .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => try arithmetic.emitFloat(e.allocator, e.code, e.func, e.mode, locs, i, selection.float(e.func, i).?, .zero),
             .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(e.allocator, e.code, e.func, e.mode, locs, i),
             .select => {
                 const user = if (e.mode == .native and e.allocation.use_count[i] == 1) e.allocation.single_user[i] else NONE;
-                try arithmetic.select(e.allocator, e.code, e.func, e.mode, e.cpu, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
+                const c = lhss[i];
+                const known = if (e.flags) |s| s.value == c else false;
+                // With more readers than this one the comparison has to leave its flags.
+                const extrema = e.cpu.cssc and e.allocation.use_count[c] == 1;
+                const cond = try arithmetic.select(e.allocator, e.code, e.func, e.mode, extrema, locs, i, if (asked == .value and known) e.asksFlags() else asked, user != NONE and ops[user] == .store8 and rhss[user] == i);
+                if (cond) |s| e.says(i, c, s) else e.flags = null;
             },
             .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return e.emitMemory(i, blk_end),
             .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, e.allocation.frame_size, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
@@ -276,7 +331,7 @@ const Emitter = struct {
             .memchr => try e.calls.memchr(i, e.page_safe),
             // The unwinder put it in x0, which nothing before this has written.
             .caught => if (dst.tag != .none) try emitStoreToLoc(e.allocator, e.code, dst, 0),
-            .jump, .unwind, .branch, .trap, .ret => try e.emitControl(b_idx, i, fused),
+            .jump, .unwind, .branch, .trap, .ret => try e.emitControl(b_idx, i, asked),
         }
         return i;
     }
@@ -443,7 +498,7 @@ const Emitter = struct {
         return i;
     }
 
-    fn emitControl(e: *Emitter, b_idx: BlockId, i: u32, fused: ?u32) CodegenError!void {
+    fn emitControl(e: *Emitter, b_idx: BlockId, i: u32, asked: types.Asked) CodegenError!void {
         const op = e.func.insts.items(.op)[i];
         const lhs = e.func.insts.items(.lhs)[i];
         const rhs = e.func.insts.items(.rhs)[i];
@@ -461,7 +516,7 @@ const Emitter = struct {
                 }
                 if (aux != b_idx + 1) try e.appendBranch(aux, .b, 0);
             },
-            .branch => try e.emitBranch(b_idx, i, lhs, rhs, aux, fused),
+            .branch => try e.emitBranch(b_idx, i, lhs, rhs, aux, asked),
             .trap => try e.code.append(e.allocator, enc.brk(3)),
             .ret => try e.emitRet(lhs),
             else => unreachable,
@@ -474,7 +529,7 @@ const Emitter = struct {
         try e.branch_patches.append(e.scratch, .{ .word_idx = patch_idx, .target_block = target, .kind = kind, .rt = rt });
     }
 
-    fn emitBranch(e: *Emitter, b_idx: BlockId, i: u32, cond: u32, t_blk: BlockId, f_blk: BlockId, fused: ?u32) CodegenError!void {
+    fn emitBranch(e: *Emitter, b_idx: BlockId, i: u32, cond: u32, t_blk: BlockId, f_blk: BlockId, asked: types.Asked) CodegenError!void {
         const locs = e.allocation.locs;
         var t_moves: std.ArrayListUnmanaged(Move) = .empty;
         var f_moves: std.ArrayListUnmanaged(Move) = .empty;
@@ -482,7 +537,7 @@ const Emitter = struct {
         try collectPhiMoves(e.scratch, e.func, b_idx, f_blk, locs, &f_moves);
 
         if (e.mode == .native) {
-            return @import("branch.zig").native(e.cold, e.allocator, e.code, e.scratch, &e.branch_patches, e.func, locs, i, b_idx + 1, t_moves.items, f_moves.items, fused);
+            return @import("branch.zig").native(e.cold, e.allocator, e.code, e.scratch, &e.branch_patches, e.func, locs, i, b_idx + 1, t_moves.items, f_moves.items, asked);
         }
         const cond_reg = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[cond], SCR2);
         const direct = t_moves.items.len == 0 and f_moves.items.len == 0;
@@ -630,6 +685,7 @@ pub fn compileFunction(
     var lowered: ?Function = null;
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
+    if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;

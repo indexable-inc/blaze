@@ -152,8 +152,8 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
             var given: [4]u8 = undefined;
             var n: usize = 0;
             inline for (params, 0..) |T, k| switch (T.?) {
-                // ROR W takes a five-bit immediate after its two registers.
-                u5 => if (comptime k == 2 and named(name, .{"rorW"})) {
+                // ROR W takes a five-bit immediate after its two registers, CCMP one after its first.
+                u5 => if (comptime (k == 2 and named(name, .{"rorW"})) or (k == 1 and named(name, .{"ccmpImm"}))) {
                     args[k] = if (flag) 31 else 0;
                 } else {
                     args[k] = regs[n];
@@ -390,7 +390,7 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 /// These have no x86-64 code to check.
 fn neonOnly(op: ssa.VectorOp) bool {
     return switch (op) {
-        .veven_u8x16, .veven_u16x8, .veven_u32x4 => true,
+        .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 => true,
         else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null or op.sources() != null,
     };
 }

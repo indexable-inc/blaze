@@ -32,7 +32,7 @@ pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block, late: bool) bool
     return body <= cost.threaded_most;
 }
 
-fn header(f: *const F, tree: *const ssa.DomInfo, b: Block) bool {
+pub fn header(f: *const F, tree: *const ssa.DomInfo, b: Block) bool {
     for (f.predsOf(b)) |from| {
         // A copy that this run made is a way back only to a header that had one before: `run` takes no other.
         if (from < tree.tin.len and tree.dominates(b, from)) return true;
@@ -175,7 +175,7 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *std.ArrayList(repair.Copy
     try arrive(a, f, end.aux, over, new, map, info.inst_start);
 }
 
-fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
+pub fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
     for (f.phi_incomings.items[phi.lhs..][0..phi.rhs]) |inc| if (inc.block == from) return inc.value;
     unreachable;
 }

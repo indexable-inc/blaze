@@ -213,7 +213,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             insts.items(.aux)[i] = c;
             const known = self.facts();
             var proof: explain.Rule = undefined;
-            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| {
+            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| replaced: {
                 switch (found) {
                     .value => |v| {
                         if (tracing) try self.log.rule(i, insts.get(i), proof, v);
@@ -228,14 +228,14 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     // One instruction takes the place of one, so an address stays as it is.
                     .address => unreachable,
                     .op => |to| {
-                        std.debug.assert(to.third == null);
-                        if (try self.materialize(to.r)) |r| {
-                            if (tracing) try self.log.rule(i, insts.get(i), proof, null);
-                            self.stats.folded += 1;
-                            const result: ssa.IrType = if (to.op.isCompare()) .i1 else ty;
-                            insts.set(i, .{ .op = to.op, .ty = result, .lhs = to.l.value, .rhs = r });
-                            return self.binary(i, to.op, result);
-                        }
+                        const l = try self.materialize(to.l) orelse break :replaced;
+                        const r = try self.materialize(to.r) orelse break :replaced;
+                        const third = if (to.third) |operand| try self.materialize(operand) orelse break :replaced else NONE;
+                        if (tracing) try self.log.rule(i, insts.get(i), proof, null);
+                        self.stats.folded += 1;
+                        const result: ssa.IrType = if (to.op.isCompare()) .i1 else ty;
+                        insts.set(i, .{ .op = to.op, .ty = result, .lhs = l, .rhs = r, .aux = third });
+                        return if (to.third == null) self.binary(i, to.op, result) else self.ternary(i, .select, result);
                     },
                 }
             }
@@ -294,6 +294,14 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     insts.items(.ty)[i] = ssa.VectorOp.decode(turned.aux).?.valueType();
                     insts.items(.lhs)[i] = self.canonical[turned.of];
                     insts.items(.rhs)[i] = self.canonical[turned.of];
+                    self.stats.folded += 1;
+                    return false;
+                },
+                .joined => |joined| {
+                    insts.items(.aux)[i] = joined.op.encode();
+                    insts.items(.ty)[i] = joined.op.valueType();
+                    insts.items(.lhs)[i] = self.canonical[joined.x];
+                    insts.items(.rhs)[i] = self.canonical[joined.y];
                     self.stats.folded += 1;
                     return false;
                 },

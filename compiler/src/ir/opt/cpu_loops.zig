@@ -36,7 +36,8 @@ pub fn lower(a: Allocator, f: *const Function) !Lowered {
     if (!search and !bounds and (!runs(.rotation) or !rotate.candidate(f_now.*))) return made;
     if (made.function == null) made.function = try f.clone(a);
     const g = &made.function.?;
-    if (runs(.rotation)) _ = try rotate.run(a, g, a);
+    // The top asks once now, so its phis are copies. Each would be a move of its own in front of the loop.
+    if (runs(.rotation) and try rotate.run(a, g, a)) try pipeline.unname(g, a);
     if (search) _ = try byte_search.run(a, g, a);
     // The search reads a set of bytes from its bounds, so they stay as they are written until here.
     if (bounds) _ = try sets.ranges(a, g, a);

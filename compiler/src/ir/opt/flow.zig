@@ -138,7 +138,7 @@ const Walk = struct {
         const start = f.terminator(from);
         if (start.op != .jump and (start.op != .branch or start.rhs == start.aux)) return;
         const left = try w.through(from, to);
-        if (left > cost.threaded_insts) return;
+        if (left > @import("choices.zig").limits.thread) return;
         const end_ = f.terminator(to);
         const r = s.of(end_.lhs);
         if (!r.has(0) or r.umax == 0) {
@@ -152,7 +152,7 @@ const Walk = struct {
             const case = s.suppose();
             defer s.forget(case);
             try w.passed(to, next);
-            if (left + try w.through(to, next) > cost.threaded_insts) continue;
+            if (left + try w.through(to, next) > @import("choices.zig").limits.thread) continue;
             const answer = s.of(f.terminator(next).lhs);
             if (answer.has(0) and answer.umax != 0) continue;
             try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = ssa.NONE });
@@ -174,10 +174,20 @@ const Walk = struct {
                 for (f.phiArgsOf(i)) |arg| if (arg.block == from) try s.equal(id, arg.value, .operation);
                 continue;
             }
+            // What is left of the room was asked before the ways met, and here again of the phis.
+            if (x.op == .sub) if (s.difference(on(f, to, from, x.lhs), on(f, to, from, x.rhs))) |same| try s.equal(id, same, .operation);
             try s.learn(id, s.transfer(id), .operation);
             left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
         }
         return left;
+    }
+
+    /// What `v` is for whoever comes to `to` from `from`.
+    fn on(f: *const F, to: Block, from: Block, v: Id) Id {
+        const info = f.blocks.items[to];
+        if (v <= info.inst_start or v >= info.inst_end or f.insts.items(.op)[v] != .phi) return v;
+        for (f.phiArgsOf(v)) |arg| if (arg.block == from) return arg.value;
+        unreachable;
     }
 
     fn operands(w: *Walk, id: Id) !void {

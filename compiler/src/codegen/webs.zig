@@ -116,7 +116,7 @@ test "a loop's counter is one web with its next value, unless the old one is rea
         const alone = try a.alloc(bool, f.insts.len);
         @memset(alone, false);
         var wishes: std.ArrayListUnmanaged(Wish) = .empty;
-        const webs = try build(a, &f, &alive, try ssa.frequency.run(a, &f, u32, &.{}, ssa.frequency.marked), alone, &wishes);
+        const webs = try build(a, &f, &alive, try @import("../ir/ssa/mod.zig").frequency.run(a, &f, u32, &.{}, @import("../ir/ssa/mod.zig").frequency.marked), alone, &wishes);
         const ops = f.insts.items(.op);
         const phi: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .phi).?);
         const step: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .sub).?);

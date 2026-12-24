@@ -23,7 +23,7 @@ const ssa = @import("../ssa/mod.zig");
 const Place = @import("memory_ssa.zig").Place;
 const Plan = @import("rewrite.zig");
 const mem2reg = @import("mem2reg.zig");
-const frequency = ssa.frequency;
+const frequency = @import("../ssa/mod.zig").frequency;
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
@@ -47,16 +47,7 @@ const Use = struct {
 /// `writes`: the callee may write there.
 const Loan = struct { slot: Id, call: Id, writes: bool };
 /// A field that gets a slot of its own. `read` is one of its loads. `slot` is the local or the input that it is in.
-const Field = struct {
-    slot: Id,
-    offset: u32,
-    width: u8,
-    read: Id,
-    /// This function writes it. If only callees do, the old slot has it already in front of each call: what they wrote
-    /// last, or nothing yet. So has the place for the result of a call.
-    written: bool,
-    own: Id = NONE,
-};
+const Field = struct { slot: Id, offset: u32, width: u8, read: Id, own: Id = NONE };
 
 const Lent = struct {
     f: *ssa.Function,
@@ -186,16 +177,15 @@ pub fn run(a: Allocator, f: *ssa.Function, callees: ssa.CalleeFacts, scratch: Al
 
 fn choose(a: Allocator, l: *Lent, often: []const u32, home: []const ssa.BlockId) ![]Field {
     const f = l.f;
-    const Copies = struct { out: u64 = 0, back: u64 = 0 };
-    var cost: std.array_hash_map.Auto(Id, Copies) = .empty;
+    var cost: std.array_hash_map.Auto(Id, u64) = .empty;
     for (l.loans.items) |loan| {
-        const entry = try cost.getOrPutValue(a, loan.slot, .{});
+        const entry = try cost.getOrPutValue(a, loan.slot, 0);
         const b = home[loan.call];
-        if (!l.outlives(loan.slot)) entry.value_ptr.out += often[b];
+        if (!l.outlives(loan.slot)) entry.value_ptr.* += often[b];
         if (!loan.writes) continue;
         if (f.unwinds(loan.call)) {
-            for (f.insts.get(loan.call + 1).edges()) |to| entry.value_ptr.back += often[to];
-        } else entry.value_ptr.back += often[b];
+            for (f.insts.get(loan.call + 1).edges()) |to| entry.value_ptr.* += often[to];
+        } else entry.value_ptr.* += often[b];
     }
     std.mem.sortUnstable(Use, l.uses.items, {}, Use.before);
     var fields: std.ArrayListUnmanaged(Field) = .empty;
@@ -209,11 +199,8 @@ fn choose(a: Allocator, l: *Lent, often: []const u32, home: []const ssa.BlockId)
         const outlives = l.outlives(x.slot);
         while (end < uses.len and uses[end].same(x)) end += 1;
         var gain: u64 = 0;
-        var written = false;
         for (uses[first..end]) |use| {
-            const store = f.insts.items(.op)[use.at].isStore();
-            written = written or store;
-            if (!outlives or !store) gain += often[home[use.at]];
+            if (!outlives or !f.insts.items(.op)[use.at].isStore()) gain += often[home[use.at]];
         }
         defer first = end;
         const overlaps = (reach.slot == x.slot and x.offset < reach.end) or
@@ -223,11 +210,10 @@ fn choose(a: Allocator, l: *Lent, often: []const u32, home: []const ssa.BlockId)
         reach = .{ .slot = x.slot, .end = @max(x.offset + x.width, before) };
         if (overlaps or l.kept.isSet(x.slot)) continue;
         // A local that no call borrows is for `sroa` alone.
-        const each = cost.get(x.slot) orelse if (outlives) Copies{} else continue;
-        const copies = each.back + if (written) each.out else 0;
+        const copies = cost.get(x.slot) orelse if (outlives) 0 else continue;
         if (gain <= copies + if (outlives) often[0] else 0) continue;
         const read = alike(f, uses[first..end]) orelse continue;
-        try fields.append(a, .{ .slot = x.slot, .offset = x.offset, .width = x.width, .read = read, .written = written });
+        try fields.append(a, .{ .slot = x.slot, .offset = x.offset, .width = x.width, .read = read });
     }
     return fields.items;
 }
@@ -291,7 +277,7 @@ fn copy(plan: *Plan, l: *const Lent, fields: []const Field, call: Id, way: enum 
         // What an input points to always has the fields.
         if (if (way == .out) l.outlives(loan.slot) else !loan.writes) continue;
         for (fields) |field| {
-            if (field.slot != loan.slot or (way == .out and !field.written)) continue;
+            if (field.slot != loan.slot) continue;
             if (way == .out) try move(plan, l, field, field.own, 0, field.slot, field.offset) else try fetch(plan, l, field);
         }
     }
@@ -420,45 +406,5 @@ test "a field behind an exclusive input is read once and again where a call may 
         try t.expectEqual(2 * (@as(usize, 1) + @intFromBool(case == .writes)), std.mem.countScalar(ssa.Op, ops, .load64));
         // The caller finds it where it was.
         try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .store64));
-    }
-}
-
-test "the place for the result of a call goes to the call as it is" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_]bool{ false, true }) |written| {
-        // A loop that calls now and then for a new word, and reads it in every turn. The slot may start with one.
-        var b = try ssa.SsaBuilder.init(a, "fill", &.{.u64}, .u64);
-        const entry = try b.createBlock();
-        const head = try b.createBlock();
-        const rare = try b.createBlock();
-        const next = try b.createBlock();
-        const exit = try b.createBlock();
-        b.switchToBlock(entry);
-        const end = try b.param(0);
-        const place = try b.stackAlloc(8, 8);
-        if (written) try b.store64(place, end, 0);
-        try b.jump(rare);
-        b.switchToBlock(head);
-        try b.branch(try b.load64(place, 0), next, rare);
-        b.switchToBlock(rare);
-        _ = try b.call(0, .void, &.{place});
-        try b.jump(next);
-        b.switchToBlock(next);
-        const sum = try b.add(try b.load64(place, 0), try b.load64(place, 0));
-        try b.branch(try b.cmp(.cmp_ult, sum, end), head, exit);
-        b.switchToBlock(exit);
-        try b.ret(try b.load64(place, 0));
-        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
-        var f = try b.finish();
-        const facts = [_]ssa.Attributes{.{ .cold = true, .lent = 1 }};
-        try t.expect(try run(a, &f, &facts, a));
-        try t.expect(try @import("sroa.zig").runSroa(a, &f));
-        try ssa.validateFunc(a, &f, null);
-        const ops = f.insts.items(.op);
-        try t.expectEqual(@as(usize, @intFromBool(written)), std.mem.countScalar(ssa.Op, ops, .store64));
-        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load64));
     }
 }
