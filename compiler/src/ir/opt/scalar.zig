@@ -15,9 +15,8 @@ const GvnSlot = @import("gvn.zig").GvnSlot;
 /// Constants that one pass can add. They get the ids after the last instruction.
 pub const max_hoisted = 128;
 const rules = @import("rules.zig");
-const bit_count = @import("bit_count.zig");
 const vector_rules = @import("vector_rules.zig");
-const passes = @import("passes.zig");
+const passes = @import("../passes.zig");
 const OptStats = @import("pipeline.zig").OptStats;
 
 /// A constant a debug build already has in this block.
@@ -119,6 +118,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         /// A phi is its only incoming value, if it has only one besides itself.
+        /// `f` and `phi(f, 0)` are the same question, so no second test makes a boolean of it.
         pub fn phi(self: *const Self, i: ValueId) void {
             const start = self.func.insts.items(.lhs)[i];
             const count = self.func.insts.items(.rhs)[i];
@@ -131,7 +131,12 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 if (inc.value == i or inc.value == same) continue;
                 if (same == NONE) same = inc.value else trivial = false;
             }
-            if (!trivial or same == NONE) return;
+            if (!trivial or same == NONE) {
+                if (!release) return;
+                const known = self.facts();
+                for (self.func.phi_incomings.items[start .. start + count]) |inc| if (inc.value != i and !rules.atMostOne(&known, inc.value)) return;
+                return self.gvn.is_bool.set(i);
+            }
             self.alias(i, same);
             self.stats.folded += 1;
         }
@@ -410,6 +415,19 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             if (release) _ = try self.intern(i, .{ .op = @backingInt(inst.op), .ty = @backingInt(ty), .lhs = inst.lhs, .rhs = inst.rhs, .aux = NONE });
         }
 
+        /// Whether `id` is the sum of the bytes of a word, which is how a count of its bits ends.
+        fn total(self: *const Self, id: ValueId) bool {
+            const insts = &self.func.insts;
+            if (id >= insts.len or insts.items(.op)[id] != .lsr) return false;
+            const by = self.canonical[insts.items(.rhs)[id]];
+            const sum = self.canonical[insts.items(.lhs)[id]];
+            if (!self.is_const.get(by) or self.const_val[by] != 56 or sum >= insts.len or insts.items(.op)[sum] != .mul) return false;
+            for ([_]ValueId{ self.canonical[insts.items(.lhs)[sum]], self.canonical[insts.items(.rhs)[sum]] }) |side| {
+                if (self.is_const.get(side) and self.const_val[side] == 0x0101_0101_0101_0101) return true;
+            }
+            return false;
+        }
+
         pub fn binary(self: *const Self, i: ValueId, op: Op, ty: IrType) !void {
             const func = self.func;
             const orig_n = func.insts.len;
@@ -477,11 +495,8 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 stats.folded += 1;
                 return;
             }
-            // A machine has one instruction for a count of bits. A quarter of it is a second one, and joined with the last
-            // shift of the count it would take all the steps apart again.
-            const counted = cur_op == .lsr and a < orig_n and ops[a] == .lsr and is_const.get(b) and const_val[b] % 64 != 0 and
-                (bit_count.init(func).source(a, u64) != null or bit_count.init(func).source(a, u32) != null);
-            while (if (counted) null else rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
+            // The target has one instruction for a count of bits, whose last step is a shift. It stays apart from the next one.
+            while (if (cur_op == .lsr and self.total(a)) null else rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
                 .value => |id| {
                     if (tracing) try self.log.rule(i, func.insts.get(i), proof, id);
                     canonical[i] = id;

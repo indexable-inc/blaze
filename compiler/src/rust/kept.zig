@@ -141,8 +141,11 @@ pub const Kept = struct {
     };
 
     /// `a` can be used by many threads. `past` is what a check of the same database left, and `key` names all that
-    /// decides about an instance and is not in the program's own crates.
-    pub fn open(a: A, backing: A, db: *DB, past: ?*const reuse.Past, key: portable.Key, bytes: []align(16) const u8, team: Team) !*Kept {
+    /// decides about an instance and is not in the program's own crates, but for the passes that are left out.
+    pub fn open(a: A, backing: A, db: *DB, past: ?*const reuse.Past, given: portable.Key, bytes: []align(16) const u8, team: Team) !*Kept {
+        var key = given;
+        const left_out = std.mem.readInt(u64, key[0..8], .little) ^ @import("../ir/passes.zig").key();
+        std.mem.writeInt(u64, key[0..8], left_out, .little);
         const k = try a.create(Kept);
         k.main = fresh(a, db);
         // A check that found every verdict in its file asked nothing, not even for the index.

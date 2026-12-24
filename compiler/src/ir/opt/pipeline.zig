@@ -8,7 +8,7 @@ const cfg = @import("cfg.zig");
 const licm = @import("licm.zig");
 const sroa = @import("sroa.zig");
 const optimizePass = @import("pass.zig").optimizePass;
-const runs = @import("passes.zig").runs;
+const runs = @import("../passes.zig").runs;
 const Before = @import("honest.zig").Before;
 
 pub const OptLevel = enum { dev, release };

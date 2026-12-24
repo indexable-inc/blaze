@@ -167,6 +167,8 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
 
 /// Copy a whole value. The source is the destination itself or disjoint from it.
 pub fn copyBytes(c: *C, dest: V, src: V, size: u64) !void {
+    // Two locals with one place: see `frame.zig`.
+    if (dest == src) return;
     const b = c.b;
     var at: u64 = 0;
     if (size > 128) {

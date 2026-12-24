@@ -21,7 +21,7 @@ const BitCount = @import("../ir/opt/bit_count.zig");
 
 /// `lowered` is a copy of `original` that may change. It is made here when there was none.
 pub fn lower(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
-    if (!@import("../ir/opt/passes.zig").runs(.rotations)) return;
+    if (!@import("../ir/passes.zig").runs(.rotations)) return;
     const seen: *const F = if (lowered.*) |*f| f else original;
     var whole = false;
     var halves = false;
@@ -138,9 +138,11 @@ fn turnHalves(scratch: std.mem.Allocator, f: *F) !bool {
             if (inner != input.value and ops[inner] == .ror32) input.set(f, i, inner);
         }
     }
-    var none: wanted_bits.Inputs = .empty;
-    _ = try wanted_bits.reread(f, &.{}, order, &none, scratch);
-    std.debug.assert(none.items.len == 0);
+    // Two shifts stay two here: one would need a new constant.
+    var later: wanted_bits.Later = .{};
+    defer later.deinit(scratch);
+    _ = try wanted_bits.reread(f, &.{}, order, &later, scratch);
+    std.debug.assert(later.zeroed.items.len == 0);
     return true;
 }
 

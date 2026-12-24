@@ -72,8 +72,8 @@ pub fn verify(a: std.mem.Allocator, in: check.Input, words: []const u32) types.C
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const isa = Decoder{ .words = words };
-    if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
     try check.For(Decoder).prove(arena.allocator(), in, isa);
+    if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
 }
 
 /// What each call word reads and loses, from the signatures alone.
