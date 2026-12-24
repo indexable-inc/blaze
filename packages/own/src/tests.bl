@@ -583,16 +583,6 @@ fn copy_back_repeats_like_a_byte_loop() {
 }
 
 #[test]
-fn a_part_of_a_block_is_what_counts() {
-    let alloc = Counting::new();
-    let mut v = Vec::with_capacity_in(10, &alloc);
-    assert!(v.extend_from_block(b"abcd", 3) && v.extend_from_block(b"xy", 0));
-    assert!(!v.extend_from_block(b"abcd", 5) && !v.extend_from_block(b"12345678", 1));
-    assert!(v.extend_from_block(b"def", 3));
-    assert_eq!(&v[..], b"abcdef");
-}
-
-#[test]
 fn extend_until_takes_what_stands_before_the_stop() -> Result<(), Broke> {
     let alloc = Counting::new();
     for len in 0..50 {

@@ -306,24 +306,6 @@ impl<T, A: Allocator> Vec<T, A> {
         // SAFETY: both blocks are in the buffer, as the caller says, and `MaybeUninit` needs no value there.
         unsafe { end.write(end.cast::<T>().sub(distance).cast::<[MaybeUninit<T>; N]>().read()) };
     }
-
-    /// Appends the first `length` of `values`. False, with the vector as it was, when there are not as many, or no room
-    /// for all of `values`: they are copied together, whatever `length` is.
-    #[inline]
-    pub fn extend_from_block<const N: usize>(&mut self, values: &[T; N], length: usize) -> bool
-    where
-        T: Copy,
-    {
-        let Some(room) = self.spare_capacity_mut().first_chunk_mut::<N>() else {
-            return false;
-        };
-        if length > N {
-            return false;
-        }
-        room.write_copy_of_slice(values);
-        self.len += length;
-        true
-    }
 }
 
 impl<A: Allocator> Vec<u8, A> {
