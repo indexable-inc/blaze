@@ -433,8 +433,10 @@ test "a rotated word is an operand of the logical operation that uses it" {
             break :run try jit.JitArena.load(a, &x86);
         } else if (jit.arm_host) try jit.JitArena.load(a, &arm) else continue;
         defer arena.deinit();
+        // On x86-64 `.native` is the convention of System V, on Windows too.
+        const c: std.lang.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_sysv = .{} } else .c;
         for (m.functions.items, 0..) |*f, id| {
-            const machine = try arena.getFn(*const fn (u64, u64) callconv(.c) u64, @intCast(id));
+            const machine = try arena.getFn(*const fn (u64, u64) callconv(c) u64, @intCast(id));
             for ([_]u64{ 0x8000_0000_0000_0001, 0x0123_4567_89ab_cdef, std.math.maxInt(u64) }) |x| for (0..70) |y| {
                 try t.expectEqual(value(f, .{ x, y }), machine(x, y));
             };

@@ -200,7 +200,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     var again = false;
     for (module.functions.items, 0..) |*f, i| {
         if (runs(.local_slots)) sroa.promoteLocal(f, module.functions.items);
-        _ = pipeline.forget(f);
+        _ = pipeline.forget(f, .words);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
         const claimed: Before = .of(f);

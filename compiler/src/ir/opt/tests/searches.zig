@@ -8,7 +8,16 @@ const Interp = ssa.Interp;
 const Id = ssa.ValueId;
 
 /// One comparison of the byte.
-const Term = union(enum) { byte: u8, span: [2]u8, bits: u8, needle };
+const Term = union(enum) {
+    byte: u8,
+    span: [2]u8,
+    bits: u8,
+    needle,
+    /// A span but for one byte in it, asked in a block of its own behind the span: both ways out of it go on.
+    except: [3]u8,
+    /// A span but for the needle, which is asked first.
+    unless: [2]u8,
+};
 const most_terms = 12;
 
 const Shape = struct {
@@ -29,15 +38,26 @@ const Shape = struct {
         var s: Shape = .{ .terms = undefined, .len = if (r.boolean()) r.intRangeAtMost(usize, 1, 5) else r.intRangeAtMost(usize, 6, most_terms), .apart = false, .asks_first = r.boolean(), .equal = false, .pointer = r.boolean(), .step = r.int(u8), .needle = r.int(u8) };
         s.equal = s.asks_first and r.boolean();
         s.apart = s.len <= 3 and r.boolean();
-        for (s.terms[0..s.len]) |*t| t.* = switch (r.uintLessThan(u8, 8)) {
-            0...2 => .{ .byte = r.int(u8) },
-            3...5 => blk: {
+        // At most three of these fit into the blocks of a turn beside three others.
+        var ways: usize = 3;
+        for (s.terms[0..s.len]) |*t| {
+            if (ways != 0 and r.uintLessThan(u8, 6) == 0) {
                 const x = r.int(u8);
-                break :blk .{ .span = .{ x, x +| r.uintLessThan(u8, if (s.len > 5) 5 else if (r.boolean()) 12 else 160) } };
-            },
-            6 => if (s.len > 5) .{ .byte = r.int(u8) } else .{ .bits = @as(u8, 0xff) << r.intRangeAtMost(u3, 5, 7) },
-            else => .needle,
-        };
+                const last = x +| r.uintLessThan(u8, if (s.len > 5) 6 else 60);
+                t.* = if (r.boolean()) .{ .except = .{ x, last, r.intRangeAtMost(u8, x, last) } } else .{ .unless = .{ x, last } };
+                ways -= 1;
+                continue;
+            }
+            t.* = switch (r.uintLessThan(u8, 8)) {
+                0...2 => .{ .byte = r.int(u8) },
+                3...5 => blk: {
+                    const x = r.int(u8);
+                    break :blk .{ .span = .{ x, x +| r.uintLessThan(u8, if (s.len > 5) 5 else if (r.boolean()) 12 else 160) } };
+                },
+                6 => if (s.len > 5) .{ .byte = r.int(u8) } else .{ .bits = @as(u8, 0xff) << r.intRangeAtMost(u3, 5, 7) },
+                else => .needle,
+            };
+        }
         return s;
     }
 
@@ -47,12 +67,16 @@ const Shape = struct {
             .span => |c| c[0] <= x and x <= c[1],
             .bits => |c| x & c != 0,
             .needle => x == s.needle,
+            .except => |c| c[0] <= x and x <= c[1] and x != c[2],
+            .unless => |c| c[0] <= x and x <= c[1] and x != s.needle,
         }) return true;
         return false;
     }
 
     /// `fn(bytes, from, n, needle)`: what the loop leaves in its counters, and which way it left.
-    fn function(s: *const Shape, a: A) !ssa.Function {
+    fn function(s: *const Shape, a: A, joins: *bool) !ssa.Function {
+        var ways: usize = 0;
+        defer joins.* = ways != 0;
         var b = try ssa.SsaBuilder.init(a, "search", &.{ .ptr, .u64, .u64, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -76,11 +100,29 @@ const Shape = struct {
         const byte = try b.load8(if (s.pointer) place else try b.gep(p, i, 1), 0);
         var any: Id = ssa.NONE;
         for (s.terms[0..s.len], 0..) |t, k| {
+            const within = switch (t) {
+                .except => |c| c[0..2].*,
+                .unless => |c| c,
+                else => null,
+            };
+            if (within) |c| {
+                const inner = try b.createBlock();
+                const next = try b.createBlock();
+                const spans = try b.cmp(.cmp_ule, try b.sub(byte, try b.constU64(c[0])), try b.constU64(c[1] - c[0]));
+                const free = try b.cmp(.cmp_eq, byte, if (t == .except) try b.constU64(t.except[2]) else needle);
+                if (t == .except) try b.branch(spans, inner, next) else try b.branch(free, next, inner);
+                b.switchToBlock(inner);
+                if (t == .except) try b.branch(free, next, hit) else try b.branch(spans, hit, next);
+                b.switchToBlock(next);
+                ways += 1;
+                continue;
+            }
             const is = switch (t) {
                 .byte => |c| try b.cmp(.cmp_eq, byte, try b.constU64(c)),
                 .span => |c| try b.cmp(.cmp_ule, try b.sub(byte, try b.constU64(c[0])), try b.constU64(c[1] - c[0])),
                 .bits => |c| try b.cmp(.cmp_ne, try b.bitAnd(byte, try b.constU64(c)), try b.constU64(0)),
                 .needle => try b.cmp(.cmp_eq, byte, needle),
+                .except, .unless => unreachable,
             };
             if (s.apart and k + 1 < s.len) {
                 const next = try b.createBlock();
@@ -88,7 +130,7 @@ const Shape = struct {
                 b.switchToBlock(next);
             } else any = if (any == ssa.NONE) is else try b.bitOr(any, is);
         }
-        try b.branch(any, hit, on);
+        if (any == ssa.NONE) try b.jump(on) else try b.branch(any, hit, on);
         b.switchToBlock(on);
         const i_next = try b.add(i, try b.constU64(1));
         try b.writeVar(0, on, i_next);
@@ -106,8 +148,9 @@ const Shape = struct {
     }
 };
 
-/// How many searches looked the bytes up in tables.
+/// How many searches looked the bytes up in tables, and how many turns had ways that meet again.
 var tables: usize = 0;
+var joined: usize = 0;
 
 /// Whether the search took the loop.
 fn compare(a: A, seed: u64, loud: bool) !bool {
@@ -117,12 +160,14 @@ fn compare(a: A, seed: u64, loud: bool) !bool {
     const shape: Shape = .init(r);
     var m: ssa.Module = .{};
     defer m.deinit(a);
-    const before = try m.addFunction(a, try shape.function(a));
-    const after = try m.addFunction(a, try shape.function(a));
+    var branches = false;
+    const before = try m.addFunction(a, try shape.function(a, &branches));
+    const after = try m.addFunction(a, try shape.function(a, &branches));
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     if (!try search.run(a, &m.functions.items[after], arena.allocator())) return false;
     try ssa.validateModule(a, &m);
+    joined += @intFromBool(branches);
     const lookup: ssa.VectorOp = .tbl;
     const insts = m.functions.items[after].insts;
     for (insts.items(.op), insts.items(.aux)) |op, aux| if (op == .v128 and aux == lookup.encode()) {
@@ -183,9 +228,10 @@ test "searches for random sets keep what random programs do" {
     const count = @max(600, try number("BLAZE_RANDOM_SEEDS") orelse 0);
     var taken: usize = 0;
     tables = 0;
+    joined = 0;
     for (0..count) |seed| taken += @intFromBool(try compare(a, seed, true));
-    errdefer std.debug.print("{d} taken of {d}, {d} by tables\n", .{ taken, count, tables });
-    try std.testing.expect(taken > count / 4 and tables > count / 20);
+    errdefer std.debug.print("{d} taken of {d}, {d} by tables, {d} with ways\n", .{ taken, count, tables, joined });
+    try std.testing.expect(taken > count / 4 and tables > count / 20 and joined > count / 20);
 }
 
 test "a search that asks nothing of the page, or looks at bytes that are not its own, is found out" {
@@ -194,7 +240,8 @@ test "a search that asks nothing of the page, or looks at bytes that are not its
     for ([_]search.Plant{ .page, .before, .behind }) |plant| {
         search.planted = plant;
         errdefer std.debug.print("planted {t}\n", .{plant});
-        const found = for (0..600) |seed| {
+        // One before the text is seen only if the text begins right behind the start of a page.
+        const found = for (0..20_000) |seed| {
             _ = compare(a, seed, false) catch |err| break err;
         } else return error.NotFound;
         // A turn too many reads what nothing wrote.

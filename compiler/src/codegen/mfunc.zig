@@ -22,6 +22,10 @@ pub const Op = enum(u8) {
     folded, // scheduled at its sole consumer
     cmp_branch,
     cmp_select,
+    cmp_value, // joined comparisons whose truth value is the result
+    cmp_flags, // no result but the flags, which every reader still finds
+    flag_branch, // asks the flags that an earlier row left
+    flag_select,
     ldr_index,
     str_index,
     add,
@@ -33,6 +37,8 @@ pub const Op = enum(u8) {
     extr,
     fp,
     neon,
+    adds_flags, // a sum or a difference, whose carry stays in the flags for every reader
+    subs_flags,
     adds_adc,
     subs_sbc,
 };
