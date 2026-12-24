@@ -17,6 +17,7 @@ mod tests;
 
 #[derive(Default)]
 type Arcade(
+    visit: u64,
     games: [[Turn; 7]; 2],
     balls: [drop::Balls; 2],
     piles: [drop::Pile; 2],
@@ -81,6 +82,11 @@ fn clear_input(mut g: Arcade, id: u32) {
     s.up = false;
     s.hit = false;
     s.space = false;
+}
+
+/// Set once before preparing or drawing. A visit can be replayed from this value.
+fn seed(mut g: Arcade, visit: u64) {
+    g.visit = visit;
 }
 
 fn reset(mut g: Arcade, id: u32) {
@@ -167,7 +173,9 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
     }
     for step in 0..steps {
         if first {
-            s.seed = s.seed.wrapping_add(317 + id as u64);
+            // Each preview and playable round has its own stream. Scrolling
+            // past one game must not change the opening of another.
+            s.seed = rng::mix(g.visit.wrapping_add(s.seed) ^ (2 * id as u64 + side as u64));
             s.points = 0;
             s.record = false;
             s.over = 0.0;
