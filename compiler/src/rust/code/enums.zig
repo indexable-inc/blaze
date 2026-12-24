@@ -249,6 +249,14 @@ pub fn assign(c: *C, dest: places.Slot, e: *const Enum, r: g.Rvalue) !void {
         else => return error.GapEnumRvalue,
     }
 }
+const NicheTag = @FieldType(layout.Tag, "niche");
+
+fn wideNiche(b: *ssa.SsaBuilder, tag: wide.Pair, n: NicheTag) !wide.Pair {
+    const delta = try wide.minus(b, tag, try wide.constant(b, n.value));
+    const other = try wide.compare(b, .le, delta, try wide.constant(b, n.last - n.first), false);
+    return .{ .lo = try b.select(.u64, other, try b.add(delta.lo, try b.constU64(n.first)), try b.constU64(n.payload)), .hi = try b.constU64(0) };
+}
+
 /// Both words of the declared value. The upper one counts only for a type of sixteen bytes.
 pub fn discriminant(c: *C, p: g.Place) !wide.Pair {
     const s = try c.slot(p);
@@ -263,10 +271,7 @@ pub fn discriminant(c: *C, p: g.Place) !wide.Pair {
         const halves = e.wideTag(try s.address(c));
         const tag: wide.Pair = .{ .lo = try halves[0].load(b), .hi = try halves[1].load(b) };
         if (e.info.tag == .direct) return tag;
-        const n = e.info.tag.niche;
-        const delta = try wide.minus(b, tag, try wide.constant(b, n.value));
-        const other = try wide.compare(b, .le, delta, try wide.constant(b, n.last - n.first), false);
-        return .{ .lo = try b.select(.u64, other, try b.add(delta.lo, try b.constU64(n.first)), try b.constU64(n.payload)), .hi = try b.constU64(0) };
+        return wideNiche(b, tag, e.info.tag.niche);
     }
     const raw = if (e.memory or s.projected()) try e.tagHome(try s.address(c)).load(b) else try c.read(s.id);
     const zero = try b.constU64(0);
