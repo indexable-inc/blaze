@@ -1,0 +1,268 @@
+//! The player steers. The gun tracks the closest enemy in range.
+use super::*;
+
+const GAIN: [&str;6] = ["One more barrel","Faster","Moons","Through and through","Harder","A longer reach"];
+
+#[derive(Default, Clone, Copy)]
+type Foe(x: f64, y: f64, r: f64, hp: i32, speed: f64, flash: f64)
+
+#[derive(Default, Clone, Copy)]
+type Shot(x: f64, y: f64, vx: f64, vy: f64, left: i32, time: f64, last: usize)
+
+#[derive(Default, Clone, Copy)]
+type Gem(x: f64, y: f64, value: u32)
+
+#[derive(Default)]
+type Crowd(
+    x: f64, y: f64, vx: f64, vy: f64, aim: f64, hp: u32, safe: f64,
+    fire: f64, next: f64, xp: u32, level: u32, note: usize, noted: f64,
+    barrels: usize, rate: f64, hit: i32, orbit: usize, pierce: i32, pull: f64,
+    foes: [[Foe;32];8], shots: [[Shot;32];2], gems: [[Gem;32];8],
+    shot: usize, gem: usize,
+)
+
+impl Crowd {
+    fn walk(mut self, s: Turn, f: Frame) {
+        let mut x = s.horizontal();
+        let mut y = s.vertical();
+        if f.demo {
+            x = -self.x*0.02;
+            y = -self.y*0.02;
+            for i in 0..256 {
+                let foe = self.foes[i/32%8][i%32];
+                if foe.hp > 0 {
+                    let dx = self.x-foe.x;
+                    let dy = self.y-foe.y;
+                    let d = (dx*dx+dy*dy).max(0.01);
+                    if d < 49.0 { x += dx/d*1.6; y += dy/d*1.6; }
+                }
+                let g = self.gems[i/32][i%32];
+                if g.value > 0 {
+                    let dx = g.x-self.x;
+                    let dy = g.y-self.y;
+                    let d = norm(dx,dy)+1.0;
+                    x += dx/d/d*0.8;
+                    y += dy/d/d*0.8;
+                }
+            }
+        } else if x == 0.0 && y == 0.0 && (s.moved || s.down()) {
+            let d = norm(f.x,f.y);
+            if d > 0.8 { x = f.x/d.max(4.0); y = f.y/d.max(4.0); }
+        }
+        let speed = 8.4/norm(x,y).max(1.0);
+        self.vx += (x*speed-self.vx)*(1.0-math::exp(-f.dt*10.0));
+        self.vy += (y*speed-self.vy)*(1.0-math::exp(-f.dt*10.0));
+        self.x += self.vx*f.dt;
+        self.y += self.vy*f.dt;
+    }
+
+    fn wave(mut self, mut s: Turn, f: Frame) {
+        self.next -= f.dt;
+        if self.next >= 0.0 { return; }
+        self.next = (0.7-s.t*0.009).max(0.05);
+        let mut count = 1+(s.t/14.0) as usize;
+        for i in 0..256 {
+            if self.foes[i/32%8][i%32].hp > 0 { continue; }
+            let a = s.random()*TAU;
+            let d = norm(f.w,f.h)*0.5+1.0+s.random()*3.0;
+            let big = s.t > 20.0 && s.random() < 0.06;
+            let quick = s.t > 10.0 && s.random() < 0.22;
+            let hp = (if big { 12 } else { 1 })+(s.t/40.0) as i32;
+            let r = if big { 1.05 } else if quick { 0.34 } else { 0.48 };
+            let speed = if big { 2.0 } else if quick { 5.2 } else { 3.0+s.random()*0.6 };
+            self.foes[i/32%8][i%32] = Foe(x:self.x+math::cos(a)*d,y:self.y+math::sin(a)*d,r:r,hp:hp,speed:speed,flash:0.0);
+            count -= 1;
+            if count == 0 { break; }
+        }
+    }
+
+    fn hurt(mut self, mut s: Turn, i: usize, hit: i32) {
+        let p = &mut self.foes[i/32%8][i%32];
+        p.hp -= hit;
+        p.flash = 0.08;
+        if p.hp > 0 { return; }
+        s.points += 1;
+        self.gems[self.gem/32%8][self.gem%32] = Gem(x:p.x,y:p.y,value:if p.r > 0.7 { 5 } else { 1 });
+        self.gem = (self.gem+1)%256;
+    }
+
+    fn update(mut self, mut s: Turn, f: Frame) {
+        self.walk(s,f);
+        self.wave(mut s,f);
+        self.safe -= f.dt;
+        self.fire -= f.dt;
+        self.noted -= f.dt;
+        let mut closest = 13.0;
+        let mut hurt = false;
+        for i in 0..256 {
+            let mut p = self.foes[i/32%8][i%32];
+            if p.hp <= 0 { continue; }
+            let dx = self.x-p.x;
+            let dy = self.y-p.y;
+            let d = norm(dx,dy).max(0.01);
+            p.x += dx/d*p.speed*f.dt;
+            p.y += dy/d*p.speed*f.dt;
+            p.flash -= f.dt;
+            for j in 0..256 {
+                let q = self.foes[j/32][j%32];
+                if i == j || q.hp <= 0 { continue; }
+                let x = p.x-q.x;
+                let y = p.y-q.y;
+                let r = p.r+q.r;
+                if x*x+y*y < r*r {
+                    let dist = norm(x,y).max(0.01);
+                    p.x += x/dist*(r-dist)*0.3;
+                    p.y += y/dist*(r-dist)*0.3;
+                }
+            }
+            if d < p.r+0.5 && self.safe <= 0.0 { hurt = true; }
+            if d < closest { closest = d; self.aim = math::atan2(-dy,-dx); }
+            if d > 60.0 { p.hp = 0; }
+            self.foes[i/32%8][i%32] = p;
+        }
+        if hurt {
+            self.hp -= 1;
+            self.safe = 1.1;
+            if self.hp == 0 { s.over = 0.001; }
+            for i in 0..256 {
+                let p = &mut self.foes[i/32%8][i%32];
+                let dx = p.x-self.x;
+                let dy = p.y-self.y;
+                let d = norm(dx,dy).max(0.01);
+                if d < 4.5 { p.x += dx/d*2.4; p.y += dy/d*2.4; }
+            }
+        }
+        if self.fire <= 0.0 && closest < 13.0 {
+            self.fire = self.rate;
+            for k in 0..self.barrels {
+                let a = self.aim+(k as f64-(self.barrels-1) as f64*0.5)*0.17;
+                let x = math::cos(a);
+                let y = math::sin(a);
+                self.shots[self.shot/32%2][self.shot%32] = Shot(x:self.x+x*0.7,y:self.y+y*0.7,vx:x*24.0,vy:y*24.0,left:self.pierce,time:0.7,last:256);
+                self.shot = (self.shot+1)%64;
+            }
+        }
+        let hit = self.hit;
+        for j in 0..64 {
+            let mut b = self.shots[j/32%2][j%32];
+            if b.time <= 0.0 { continue; }
+            b.x += b.vx*f.dt;
+            b.y += b.vy*f.dt;
+            b.time -= f.dt;
+            for i in 0..256 {
+                let p = self.foes[i/32%8][i%32];
+                if p.hp <= 0 || b.last == i || norm(p.x-b.x,p.y-b.y) >= p.r+0.28 { continue; }
+                self.hurt(mut s,i,hit);
+                b.last = i;
+                b.left -= 1;
+                if b.left < 0 { b.time = 0.0; break; }
+            }
+            self.shots[j/32%2][j%32] = b;
+        }
+        for k in 0..self.orbit {
+            let a = s.t*3.2+k as f64/self.orbit as f64*TAU;
+            let x = self.x+math::cos(a)*2.7;
+            let y = self.y+math::sin(a)*2.7;
+            for i in 0..256 {
+                let p = self.foes[i/32%8][i%32];
+                if p.hp > 0 && p.flash <= 0.0 && norm(p.x-x,p.y-y) < p.r+0.4 { self.hurt(mut s,i,hit); }
+            }
+        }
+        for i in 0..256 {
+            let g = &mut self.gems[i/32][i%32];
+            if g.value == 0 { continue; }
+            let dx = self.x-g.x;
+            let dy = self.y-g.y;
+            let d = norm(dx,dy);
+            if d <= 0.7 { self.xp += g.value; g.value = 0; }
+            else if d < self.pull { g.x += dx/d*15.0*f.dt; g.y += dy/d*15.0*f.dt; }
+            else if d > 60.0 { g.value = 0; }
+        }
+        if self.xp >= 4+self.level*5 {
+            self.xp = 0;
+            self.level += 1;
+            self.note = if self.level == 2 { 0 } else { (s.random()*6.0) as usize };
+            self.noted = 1.8;
+            match self.note {
+                0 => self.barrels += 1,
+                1 => self.rate *= 0.78,
+                2 => self.orbit += 2,
+                3 => self.pierce += 1,
+                4 => self.hit += 1,
+                _ => self.pull += 2.0,
+            }
+            for i in 0..256 {
+                let p = self.foes[i/32%8][i%32];
+                if p.hp > 0 && norm(p.x-self.x,p.y-self.y) < 5.0 { self.hurt(mut s,i,2); }
+            }
+        }
+        if f.demo && s.t > 75.0 { s.over = 3.0; }
+    }
+
+    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        if f.first {
+            self = Self::default();
+            self.hp = 5;
+            self.level = 1;
+            self.barrels = 1;
+            self.hit = 1;
+            self.rate = 0.34;
+            self.pull = 3.0;
+            if f.demo {
+                // Start the preview in the middle of a wave without simulating thirty seconds.
+                s.t = 28.0;
+                for i in 0..26 {
+                    let a = s.random()*TAU;
+                    let d = 5.0+s.random()*11.0;
+                    let quick = i%5 == 0;
+                    self.foes[0][i] = Foe(x:d*math::cos(a), y:d*math::sin(a),
+                        r:if quick { 0.34 } else { 0.48 }, hp:1, speed:if quick { 5.2 } else { 3.3 }, flash:0.0);
+                    self.gems[0][i] = Gem(x:s.random()*22.0-11.0, y:s.random()*16.0-8.0, value:1);
+                }
+                self.gem = 26;
+            }
+        }
+        if s.over == 0.0 { self.update(mut s,f); }
+        let id = if f.demo { "preview-grid" } else { "grid" };
+        write!(out,r##"<defs><pattern id="{id}" x="{:.2}" y="{:.2}" width="3" height="3" patternUnits="userSpaceOnUse"><path d="M1.32 1.5h.36M1.5 1.32v.36" stroke="#d9d3c6" stroke-width=".06"/></pattern></defs><rect x="-80" y="-90" width="160" height="180" fill="url(#{id})"/>"##,-self.x,-self.y)?;
+        for i in 0..256 {
+            let g = self.gems[i/32][i%32];
+            if g.value > 0 {
+                let r = if g.value > 1 { 0.3 } else { 0.17 };
+                write!(out,r#"<path transform="translate({:.2} {:.2}) scale({r})" fill="{PETROL}" d="M0 -1L1 0 0 1 -1 0Z"/>"#,g.x-self.x,g.y-self.y)?;
+            }
+            let p = self.foes[i/32%8][i%32];
+            if p.hp <= 0 { continue; }
+            let x = p.x-self.x;
+            let y = p.y-self.y;
+            if x.abs() > f.w*0.5+p.r || y.abs() > f.h*0.5+p.r { continue; }
+            let c = if p.flash > 0.0 { "white" } else if p.r > 0.7 { PLUM } else if p.r < 0.4 { PETROL } else { INK };
+            dot(mut out,x,y,p.r*(1.0+math::sin(s.t*9.0+i as f64)*0.06),c)?;
+            for e in [-0.5,0.5] {
+                let a = math::atan2(-y,-x)+e;
+                dot(mut out,x+math::cos(a)*p.r*0.55,y+math::sin(a)*p.r*0.55,p.r*0.17,if p.flash > 0.0 { INK } else { "white" })?;
+            }
+        }
+        write!(out,r#"<path stroke="{ORANGE}" stroke-linecap="round" stroke-width=".26" d=""#)?;
+        for i in 0..64 {
+            let b = self.shots[i/32][i%32];
+            if b.time > 0.0 { write!(out,"M{:.2} {:.2}l{:.2} {:.2}",b.x-self.x,b.y-self.y,-b.vx*0.02,-b.vy*0.02)?; }
+        }
+        out.write_str("\"/>")?;
+        for k in 0..self.orbit {
+            let a = s.t*3.2+k as f64/self.orbit as f64*TAU;
+            dot(mut out,math::cos(a)*2.7,math::sin(a)*2.7,0.34,ORANGE)?;
+        }
+        if s.over == 0.0 && (self.safe < 0.0 || math::sin(s.t*40.0) > 0.0) {
+            write!(out,r#"<g transform="rotate({:.2})" fill="{ORANGE}"><circle r=".58"/><rect x=".2" y="-.17" width=".68" height=".34"/><circle r=".2" fill="{BONE}"/></g>"#,self.aim*360.0/TAU)?;
+        }
+        let y = f.h*0.5-1.0;
+        let width = 10.0*self.xp as f64/(4+self.level*5) as f64;
+        write!(out,r##"<rect x="-5" y="{y:.2}" width="10" height=".22" fill="#15151518"/><rect x="-5" y="{y:.2}" width="{width:.2}" height=".22" fill="{PETROL}"/>"##)?;
+        for k in 0..5 {
+            dot(mut out,-1.4+k as f64*0.7,y-0.7,0.22,if k < self.hp { ORANGE } else { "#15151518" })?;
+        }
+        if self.noted > 0.0 { write!(out,r#"<text y="-5.4" text-anchor="middle" font-size="1.3">{}</text>"#,GAIN[self.note%6])?; }
+        Ok(())
+    }
+}

@@ -1,0 +1,89 @@
+//! One bit per switch. The example, results and warning all use the same bits.
+const PARAMETERS: [(&str, &str); 4] = [("photos", "Dir"), ("home", "Dir"), ("net", "Net"), ("mic", "Mic")];
+const TRIES: [(&str, u32); 4] = [
+    ("Read your photos", 0), ("Read your home folder", 1),
+    ("Record audio", 3), ("Send data online", 2),
+];
+
+fn arguments(out: &mut impl core::fmt::Write, grants: u32, typed: bool) -> core::fmt::Result {
+    let mut comma = false;
+    for (i, (name, ty)) in PARAMETERS.iter().enumerate() {
+        if grants & (1 << i) == 0 { continue; }
+        if comma { out.write_str(r#"<span class="q">,</span> "#)?; }
+        out.write_str(name)?;
+        if typed { write!(out, r#"<span class="q">:</span> {ty}"#)?; }
+        comma = true;
+    }
+    Ok(())
+}
+
+fn explain(out: &mut impl core::fmt::Write, grants: u32) -> core::fmt::Result {
+    out.write_str(r##"<template data-target="#grants pre"><span class="q">fn</span> main<span class="q">()</span>"##)?;
+    if grants != 0 {
+        out.write_str("\n    <span class=\"m\">using</span> ")?;
+        arguments(mut *out, grants, true)?;
+    }
+    out.write_str(r#"
+<span class="q">{</span>
+    <span class="p">thumbs</span><span class="q">::</span>make<span class="q">(</span>"#)?;
+    arguments(mut *out, grants, false)?;
+    out.write_str(r##"<span class="q">)</span>
+<span class="q">}</span></template><template data-target="#grants ul">"##)?;
+    for (name, i) in TRIES {
+        if grants & (1 << i) != 0 {
+            write!(out, "<li>{name}<span>allowed</span></li>")?;
+        } else {
+            write!(out, r#"<li class="cut">{name}<span>blocked</span></li>"#)?;
+        }
+    }
+    out.write_str("</template>")?;
+    for i in 0..4 {
+        let pressed = grants & (1 << i) != 0;
+        write!(out, r##"<template data-target="#grants .tags button:nth-child({})" data-attr="aria-pressed">{pressed}</template>"##, i + 1)?;
+    }
+    let risk = grants & 4 != 0 && grants & 10 != 0;
+    let status = if grants & 1 == 0 {
+        "Enable Photos to make thumbnails."
+    } else if risk && grants & 2 != 0 {
+        "The package could upload files from your home folder."
+    } else if risk {
+        "The package could stream microphone audio."
+    } else if grants != 1 {
+        "Only Photos is necessary. Try switching the other permissions off."
+    } else {
+        "The package can make thumbnails. All three extra requests are blocked."
+    };
+    super::say(mut *out, "#grants", !risk, status)
+}
+
+fn draw(out: &mut impl core::fmt::Write, s: &mut super::State, t: f64) -> core::fmt::Result {
+    let ease = 1.0 - math::exp(-20.0 * (t - s.switch_time).max(0.0));
+    s.switch_time = t;
+    out.write_str(r##"<defs>
+<linearGradient id="porcelain" x1=".4" x2=".62" y2="1"><stop stop-color="#fff" stop-opacity=".38"/><stop offset=".13" stop-color="#fff" stop-opacity=".12"/><stop offset=".86" stop-color="#64503a" stop-opacity=".04"/><stop offset="1" stop-color="#201609" stop-opacity=".25"/></linearGradient>
+<linearGradient id="inset" x2=".2" y2="1"><stop stop-color="#130f09" stop-opacity=".58"/><stop offset=".33" stop-color="#000" stop-opacity=".06"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>
+<g id="rim" style="filter:drop-shadow(8px 9px 6px #0003)">
+<rect x="-81" y="-48" width="162" height="100" rx="8" fill="light-dark(#b6b3aa,#242423)"/>
+<rect x="-81" y="-52" width="162" height="99" rx="8" fill="light-dark(#e7e4dc,#474746)" stroke="#fff4" stroke-width="2"/>
+<rect x="-81" y="-52" width="162" height="99" rx="8" fill="url(#porcelain)"/></g>
+<g id="slider" style="filter:drop-shadow(4px 5px 4px #0006)">
+<rect x="-36" y="-36" width="72" height="72" rx="13" fill="light-dark(#ada99e,#535352)"/>
+<rect x="-36" y="-39" width="72" height="71" rx="13" fill="light-dark(#f7f5ef,#b9b9b8)" stroke="#fff7" stroke-width="2"/>
+<rect x="-36" y="-39" width="72" height="71" rx="13" fill="url(#porcelain)"/>
+<path d="M-8 -20v35M0 -20v35M8 -20v35" stroke="#fff8" stroke-width="4" stroke-linecap="round"/>
+<path d="M-9 -21v35M-1 -21v35M7 -21v35" stroke="light-dark(#cbc8be,#888)" stroke-width="3.6" stroke-linecap="round"/></g>
+</defs>"##)?;
+    for (i, at) in s.switches.iter_mut().enumerate() {
+        let active = s.grants & (1 << i) != 0;
+        *at += ((active as u32) as f64 - *at) * ease;
+        let x = 150 + i * 300;
+        let color = if i == 0 { "#196678" } else { "#ff6505" };
+        let slide = (*at * 2.0 - 1.0) * 33.0;
+        write!(out, r##"<g transform="translate({x} 120)" style="cursor:pointer">
+<use href="#rim"/><rect x="-66" y="-35" width="132" height="65" rx="4" fill="light-dark(#9d9b94,#20201f)"/>
+<rect x="-66" y="-35" width="132" height="65" rx="4" fill="{color}" opacity="{:.3}"/>
+<rect x="-66" y="-35" width="132" height="65" rx="4" fill="url(#inset)"/>
+<use href="#slider" x="{slide:.2}"/></g>"##, *at)?;
+    }
+    explain(mut *out, s.grants)
+}

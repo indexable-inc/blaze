@@ -13,10 +13,11 @@ mkdir -p "$out"
 blaze test packages/page
 blaze build packages/page-wasm --target wasm32-unknown-unknown --opt speed -o "$out/page.wasm"
 blaze eval 'println!("{}", page::html());' | sed '${/^()$/d;}' > "$out/index.html"
-cp packages/page-web/shim.js packages/site-prototype/blaze-mono.woff2 "$out"
+blaze build packages/page-hill --target wasm32-unknown-unknown --opt size -o "$out/hill.wasm"
+cp packages/page-web/*.js packages/site-prototype/blaze-mono.woff2 "$out"
 ```
 
-Serve only the four files in `dist` over HTTP on localhost. The page needs
+Serve only the files in `dist` over HTTP on localhost. The page needs
 WebAssembly SIMD and the cloth uses WebGL 2. No package manager is involved.
 The last line removed by sed is the unit result printed by the REPL.
 
@@ -28,15 +29,31 @@ The last line removed by sed is the unit result printed by the REPL.
   drawing. The browser sends pointer coordinates, UTF-8 bytes and control values.
   The module has no imports. Read a frame before the next call, since the buffer
   is reused and a memory allocation can invalidate a host view.
-- [page-code](/packages/page-code/src/lib.bl) shows the source of the functions it calls.
-  New examples belong in a module that the lesson includes and the tests execute.
-- [page-directory](/packages/page-directory/README.md) lists the real packages.
-  Regenerate the index when packages or their subjects change.
-- [shim.js](/packages/page-web/shim.js) connects DOM events, drawing surfaces,
-  visibility and WebGL. Keep scene logic, geometry, search and shaders in Blaze.
+- [page-hill](/packages/page-hill/README.md) owns particle buffers in a second
+  module loaded when the hill enters view.
+- [shim.js](/packages/page-web/shim.js) forwards browser input and applies returned
+  markup and attribute changes. Its four WebGL adapters bind the browser's GPU
+  APIs. Keep shader sources, geometry, search and application state in Blaze.
+- [page-directory](/packages/page-directory/README.md) indexes real packages.
+  Regenerate its index after adding packages. The editor demo has a separate
+  [snapshot](/packages/page-lessons/README.md) and a bounded set of queries.
 
-For a browser check, change crew size and switch watch queries. Set Errors to 13
-and check the one extra passenger. Drag the linen, move a pin and reset it. Turn
-the impeller, close a bridge with the keyboard, start a round and search for
-`shortest path`. The result links to [route](/packages/route/src/lib.bl).
-Check the same actions with reduced motion enabled.
+## Check a change
+
+Compare against the original Blaze Plain prototype at 390, 768, 1280 and 1440
+CSS pixels after the font and package shelf load. Compare the rounded bounding
+rectangles of `header, header h1, header .lead, header nav, main > section, footer, .stage, h2`.
+Check moving content separately in both color schemes and with reduced motion.
+The prototype scripts are not needed at build time or in the browser.
+
+Raise wind to 30 and switch the crew count to 40. Go aboard, change a relation,
+submit a rename and inspect the draft. Toggle Photos, change gravity, switch the
+hill from GPU to CPU, tear and rehang the fabric, rotate the impeller, drag both
+map pins and close a street. Open each game and press Escape. Search for
+`shortest path` and check the [route](/packages/route/src/lib.bl) link.
+
+The mixer is a silent visual demo. The crew uses recorded poses with live
+wave, wind and camera updates. The hanging diagram models job assignments
+separately. The map, block illustrations and games use vector graphics.
+The examples include language designs. Check the features panel for tested
+syntax and the boundaries of each example.

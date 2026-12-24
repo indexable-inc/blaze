@@ -24,11 +24,81 @@ fn count_and_highlights_agree_through_every_change_of_crew() {
     for crew in 4..=40 {
         for query in 0..4 {
             let mut svg = std::string::String::new();
-            draw(&mut svg, 0.0, crew, query).unwrap();
-            let highlights = svg.matches("fill=\"#ff6a00\"").count();
-            assert!(svg.contains(&std::format!("{highlights} of {crew} sailors")));
-            assert!(highlights > 0 && highlights < crew as usize);
-            assert!(svg.len() < 48000);
+            let mut scene = Mobile::new();
+            scene.draw(&mut svg, 0.0, crew, query, 960.0, 430.0).unwrap();
+            let mut answer = std::string::String::new();
+            scene.answer(&mut answer, crew, query).unwrap();
+            let highlights = svg.matches("data-match=").count();
+            if query == 0 {
+                assert_eq!(highlights, 0);
+                assert!(answer.contains("have a job"));
+            } else {
+                assert!(answer.starts_with(&std::format!("{highlights} of {crew} sailors")));
+                assert!(highlights > 0 && highlights < crew as usize);
+            }
+            assert!(svg.len() < 64000);
         }
     }
+}
+
+#[test]
+fn the_print_and_query_diagram_track_the_same_roster() {
+    let mut scene = Mobile::new();
+    let mut svg = std::string::String::new();
+    scene.draw(&mut svg, 0.0, 24, 0, 1280.0, 470.0).unwrap();
+    assert!(svg.contains("Ida") && svg.contains("watch-print"));
+    assert!(!svg.contains("data-match="));
+    svg.clear();
+    outline(&mut svg, 2).unwrap();
+    assert_eq!(svg.matches("Sailor").count(), 2);
+    assert!(svg.contains("?job"));
+}
+
+#[test]
+fn drag_and_hover_follow_the_same_tag_on_a_phone() {
+    let mut scene = Mobile::new();
+    let mut svg = std::string::String::new();
+    scene.draw(&mut svg, 0.0, 24, 1, 375.0, 773.0).unwrap();
+    let ida = scene.tags[FIRST];
+    scene.pointer(1, ida.x, ida.y + 11.0);
+    scene.pointer(0, 120.0, 150.0);
+    svg.clear();
+    scene.draw(&mut svg, 0.02, 24, 1, 375.0, 773.0).unwrap();
+    assert!(svg.contains("Ida steers"));
+    assert_eq!(scene.tags[FIRST].x, 120.0);
+    let mut answer = std::string::String::new();
+    scene.answer(&mut answer, 24, 1).unwrap();
+    assert!(answer.starts_with("Ida: Sailor(), Does(steer)"));
+    scene.pointer(2, 120.0, 150.0);
+    scene.pointer(3, 120.0, 150.0);
+    svg.clear();
+    scene.draw(&mut svg, 7.0, 4, 1, 375.0, 773.0).unwrap();
+    assert_eq!(scene.held, 0);
+    assert_eq!(scene.over, 0);
+    assert_eq!(svg.matches("data-sailor=").count(), 4);
+    assert!(!svg.contains("Ida steers"));
+}
+
+#[test]
+fn the_ship_pin_shows_the_ship_and_the_current_head_count() {
+    let mut scene = Mobile::new();
+    let mut svg = std::string::String::new();
+    scene.draw(&mut svg, 0.0, 24, 1, 1200.0, 400.0).unwrap();
+    scene.pointer(0, scene.tags[1].x, 20.0);
+    svg.clear();
+    scene.draw(&mut svg, 0.05, 22, 1, 1200.0, 400.0).unwrap();
+    assert!(svg.contains("The ship, with 22"));
+}
+
+#[test]
+fn a_full_watch_leaves_room_for_each_label_on_a_phone() {
+    let mut scene = Mobile::new();
+    let mut svg = std::string::String::new();
+    scene.draw(&mut svg, 0.0, 40, 0, 375.0, 773.0).unwrap();
+    let a = scene.tags[FIRST + 1];
+    let b = scene.tags[FIRST + 2];
+    assert!(b.y - a.y >= scene.font * 1.75);
+    // A frozen animation still needs to lay out the labels on resize.
+    scene.draw(&mut svg, 0.0, 40, 0, 1280.0, 430.0).unwrap();
+    assert!(scene.tags[1].x > 375.0);
 }

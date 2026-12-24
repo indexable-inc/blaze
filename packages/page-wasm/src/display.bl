@@ -1,5 +1,5 @@
-//! All the triangles of a picture, from far to near. The host transfers one buffer
-//! of three vec4 attributes a vertex and issues one draw with premultiplied alpha.
+//! The sheet and its pins share one WebGL buffer. The light and the eye
+//! see the same mesh. Only the projection and shading differ.
 #![forbid(unsafe_code)]
 
 type Vertex = [f32; 12];
@@ -7,24 +7,46 @@ type Picture = own::Vec<Vertex, own::Alloc<'static>>;
 
 fn reserve(triangles: usize, alloc: own::Alloc<'static>) -> Picture ! own::AllocFailure {
     // A tear splits points but leaves the number of triangles unchanged.
-    own::Vec::try_with_capacity_in(triangles * 6 + 8 * 6, alloc)?
+    own::Vec::try_with_capacity_in(triangles * 3 + 8 * 6, alloc)?
+}
+
+#[derive(Default)]
+type Margin(wide: bool, calm: f64, gone: f64)
+
+impl Margin {
+    /// Let a moving sheet and its shadow reach outside the stage without
+    /// paying for a large canvas when the sheet hangs close to the wall.
+    fn update(mut self, mut sheet: cloth::Sheet, dt: f64, aspect: f64, scale: f64) -> f64 {
+        let near = 0.16;
+        let far = 0.66;
+        let mut out = false;
+        let mut seen = 0;
+        for p in sheet.at.iter() {
+            if p.y * scale > -1.25 && (p.x * scale).abs() < aspect + 2.0 * far { seen += 1; }
+            if p.y < cloth::FLOOR + 0.3 { continue; }
+            let k = 1.0 / (1.0 - p.z * 0.16);
+            let x = (p.x * k).abs().max(p.x + p.z * 0.52);
+            let y = (p.y * k).abs().max(p.z * 0.50 - p.y);
+            out |= x * scale + 0.09 > aspect + 2.0 * near || y * scale + 0.09 > 1.0 + 2.0 * near;
+        }
+        self.gone = if seen * 100 < sheet.at.len() * 22 && sheet.grip.is_empty() && sheet.carried.is_none() {
+            self.gone + dt
+        } else { 0.0 };
+        if self.gone > 1.3 {
+            let pins = sheet.pins.len();
+            sheet.again(pins);
+            self.gone = 0.0;
+        }
+        self.calm = if out || !sheet.grip.is_empty() { 0.0 } else { self.calm + dt };
+        self.wide = out || self.wide && self.calm < 0.8;
+        if self.wide { far } else { near }
+    }
 }
 
 fn draw(sheet: cloth::Sheet, mut out: Picture) {
     out.clear();
     let width = sheet.linen.gap() * (sheet.linen.wide - 1) as f64;
     let height = sheet.linen.long();
-    for triangle in sheet.corners.iter() {
-        for i in triangle.iter().copied() {
-            let p = sheet.at[i];
-            let uv = sheet.flat[i];
-            out.push([
-                p.x as f32, p.y as f32, p.z as f32, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                (uv.x / width) as f32, (uv.y / height) as f32, 0.0, 0.0,
-            ]);
-        }
-    }
     for triangle in sheet.corners.iter() {
         for i in triangle.iter().copied() {
             let p = sheet.at[i];
@@ -40,110 +62,153 @@ fn draw(sheet: cloth::Sheet, mut out: Picture) {
     for pin in sheet.pins.iter() {
         let p = pin.at;
         for [x, y] in [[-1.0f32, -1.0f32], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
-            out.push([p.x as f32, p.y as f32, p.z as f32, 2.0, 0.0, 0.0, 0.0, 0.0, x, y, 0.0, 0.0]);
+            out.push([p.x as f32, p.y as f32, 0.12, 2.0, 0.0, 0.0, 0.0, 0.0, x, y, 0.0, 0.0]);
         }
     }
 }
 
 const VERTEX: &str = r#"#version 300 es
 precision highp float;
+precision highp int;
 layout(location=0) in vec4 point;
 layout(location=1) in vec4 facing;
 layout(location=2) in vec4 detail;
-uniform float aspect;
-uniform float scale;
+uniform int phase;
+uniform vec2 at;
 out vec4 surface;
 out vec4 weave;
+out vec2 shadow;
 flat out int layer;
+
+vec2 fall(vec3 p) { return (p.xy + p.z * vec2(0.52,-0.50)) * at; }
 void main() {
   layer = int(point.w);
-  vec2 at = point.xy / (1.0 - point.z * 0.16);
-  float depth = -point.z * 0.8;
-  if (layer == 0) {
-    vec2 spread = vec2(detail.x - 0.5, 0.5 - detail.y);
-    at = point.xy + vec2(0.39, -0.46) * point.z + spread * (0.04 + 0.27 * point.z);
-    depth = 0.92;
-  } else if (layer == 2) {
-    at += detail.xy * 0.068;
-    depth = -0.98;
-  }
-  gl_Position = vec4(at * vec2(scale / aspect, scale), depth, 1.0);
   surface = facing;
-  weave = vec4(detail.xyz, point.z);
+  weave = vec4(detail.xyz,point.z);
+  shadow = fall(point.xyz + facing.xyz * 0.004) * 0.5 + 0.5;
+  if (phase == 0) {
+    gl_Position = vec4(fall(point.xyz),0.0,1.0);
+  } else if (phase < 6) {
+    shadow = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(shadow * 2.0 - 1.0,0.0,1.0);
+  } else {
+    vec2 p = point.xy / (1.0 - point.z * 0.16);
+    if (layer == 2) p += detail.xy / 30.0;
+    gl_Position = vec4(p * at,layer == 2 ? -0.95 : -point.z * 0.8,1.0);
+  }
 }
 "#;
 
 const FRAGMENT: &str = r#"#version 300 es
 precision highp float;
+precision highp int;
 in vec4 surface;
 in vec4 weave;
+in vec2 shadow;
 flat in int layer;
+uniform int phase;
+uniform float night;
+uniform sampler2D up;
+uniform sampler2D soft;
+uniform vec2 by;
 out vec4 color;
-float noise1(float x) { return fract(sin(x * 91.732 + 0.321) * 43758.5453); }
-float stripe(float x, float at, float halfWidth, float aa) {
-  return 1.0 - smoothstep(halfWidth - aa, halfWidth + aa, abs(x-at));
-}
-vec4 pinHead(vec2 uv) {
-  vec2 p = uv * 1.82;
-  float r = length(p);
-  float aa = max(fwidth(r) * 0.64, 0.001);
-  float mask = 1.0 - smoothstep(0.93-aa, 0.93+aa, r);
-  float shadow = 0.55 * (1.0 - smoothstep(0.49, 1.42, length(p-vec2(0.22,-0.26))));
-  vec3 normal = normalize(vec3(p, sqrt(max(0.001, 1.0-dot(p,p)))));
-  vec3 light = normalize(vec3(-0.55,0.76,0.86));
-  float gloss = pow(max(0.0,dot(normal,normalize(vec3(-0.36,0.40,1.0)))),36.0);
-  vec3 brass = mix(vec3(0.16,0.058,0.015),vec3(1.0,0.74,0.33),
-                   max(0.0,dot(light,normal)));
-  brass += vec3(0.78,0.74,0.58) * gloss;
-  brass += vec3(0.72,0.36,0.13) * stripe(r,0.83,0.036,aa);
-  return vec4(brass * mask, mask + shadow * (1.0-mask));
-}
-void main() {
-  vec2 uv = weave.xy;
-  vec2 edge = min(uv,1.0-uv);
-  float hem = min(edge.x,edge.y);
-  if (layer == 0) {
-    float a = smoothstep(0.0, 0.037 + 0.09 * weave.w, hem);
-    a *= mix(0.32, 0.11, smoothstep(0.04,0.60,weave.w));
-    color = vec4(vec3(0.18,0.055,0.015) * a,a);
-    return;
-  }
-  if (layer == 2) {
-    color = pinHead(uv);
-    return;
-  }
 
-  vec2 textile = uv * vec2(208.0,184.0);
-  vec2 thread = floor(textile);
-  float slub = noise1(thread.x) * 0.55 + noise1(thread.y + 11.0) * 0.45;
-  float aa = max(fwidth(hem) * 0.58,0.0001);
-  vec2 width = fwidth(textile);
-  float detail = 1.0 - smoothstep(0.52,1.25,max(width.x,width.y));
-  if (weave.z > 0.6 + 0.4 * slub) discard;
-  vec2 phase = textile * 3.14159265;
-  vec2 strand = abs(sin(phase));
-  float over = sign(cos(phase.x * 0.5) * cos(phase.y * 0.5));
-  float raised = over > 0.0 ? strand.y : strand.x;
-  vec2 relief = over > 0.0 ? vec2(0.0,cos(phase.y)) : vec2(cos(phase.x),0.0);
-  vec3 n = normalize(surface.xyz + vec3(0.0,0.0,0.0001));
-  if (!gl_FrontFacing) n = -n;
-  n = normalize(n + vec3(relief * (0.14 * detail),0.0));
-  vec3 light = normalize(vec3(-0.66,0.63,1.0));
-  float diffuse = dot(n,light);
-  float occlusion = exp(-max(surface.w,0.0)*16.0);
-  float ridge = 1.0 - abs(n.z);
-  float sheen = pow(ridge,2.4) + pow(max(dot(n,normalize(vec3(-0.29,0.3,1.0))),0.0),18.0)*0.22;
-  vec3 base = vec3(1.0,0.285,0.024);
-  float fold = stripe(hem,0.016,0.0022,aa);
-  float stitch = stripe(hem,0.011,0.0016,aa) * smoothstep(-0.55,0.15,sin((textile.x+textile.y)*2.3));
-  base *= 1.0 - 0.22 * fold - 0.075 * (1.0-smoothstep(0.013,0.017,hem));
-  base = mix(base,vec3(1.0,0.72,0.44),stitch*0.80);
-  float sunlight = max(diffuse,0.0);
-  float bounce = max(-diffuse,0.0);
-  vec3 lit = base * (vec3(0.36,0.26,0.20) * occlusion +
-                     vec3(0.81,0.90,0.90) * (sunlight + 0.29*bounce) * mix(0.6,1.0,occlusion));
-  lit += vec3(0.44,0.21,0.078) * sheen * (0.4+sunlight);
-  lit *= (0.945+0.11*slub) * (1.0 - (1.0-raised)*0.24*detail);
-  color = vec4(lit,1.0);
+float noise1(float x) { return fract(sin(x * 91.7) * 43758.5); }
+float band(float y, float lo, float hi, float w) {
+  return smoothstep(lo-w, lo+w, y) * (1.0 - smoothstep(hi-w, hi+w, y));
+}
+
+vec4 blur() {
+  vec2 sum = vec2(0.0);
+  float total = 0.0;
+  for (int i=-9; i<=9; i++) {
+    float weight = exp(-float(i*i)/28.0);
+    sum += texture(up, shadow + by * float(i)).rg * weight;
+    total += weight;
+  }
+  return vec4(sum/total,0.0,1.0);
+}
+
+vec4 wall() {
+  vec2 a = texture(up,shadow).rg;
+  vec2 b = texture(soft,shadow).rg;
+  float h = b.g/max(b.r,0.02);
+  float shade = mix(a.r,b.r,smoothstep(0.03,0.34,h));
+  vec2 e = min(shadow,1.0-shadow);
+  shade *= smoothstep(0.0,0.05,min(e.x,e.y));
+  return vec4(0.0,0.0,0.0,shade*mix(0.42,0.62,night)*mix(1.0,0.72,smoothstep(0.1,0.9,h)));
+}
+
+vec4 pinHead(vec2 p) {
+  float r = dot(p,p);
+  if (r > 1.0) discard;
+  vec3 n = vec3(p,sqrt(1.0-r));
+  float d = max(dot(n,normalize(vec3(-0.52,0.5,1.0))),0.0);
+  float specular = pow(max(dot(n,normalize(vec3(-0.3,0.3,1.0))),0.0),60.0)*0.8;
+  return vec4(vec3(1.0,0.40,0.03)*(0.32+d*0.8)+specular,1.0)*(1.0-smoothstep(0.86,1.0,r));
+}
+
+// The light through this point meets the wall at shadow. Threads higher
+// along the same ray take sunlight away from this fold.
+float sunlight() {
+  float sum = 0.0;
+  float start = fract(sin(dot(gl_FragCoord.xy,vec2(12.9,78.2)))*43758.5)*6.283;
+  vec2 px = 1.5 / vec2(textureSize(up,0));
+  for (int i=0; i<10; i++) {
+    float a = start + float(i)*2.4;
+    float r = sqrt((float(i)+0.5)/10.0)*3.6;
+    float h = texture(up,shadow+vec2(cos(a),sin(a))*r*px).g;
+    sum += 1.0-smoothstep(0.030,0.075,h-weave.w);
+  }
+  return sum / 10.0;
+}
+
+vec4 linen() {
+  vec2 u = weave.xy;
+  vec2 ed = u * vec2(228.0,201.0);
+  float cut = weave.z;
+  float cutWidth = fwidth(cut);
+  vec2 t = ed * 3.14159;
+  float fine = 1.0-smoothstep(0.7,2.2,max(fwidth(t.x),fwidth(t.y)));
+  float y = u.y, w = fwidth(y)*0.7;
+  vec2 edge = min(u,1.0-u);
+  float hem = min(edge.x,edge.y), wh = fwidth(hem);
+  if (cut > 0.02 && cutWidth > 1e-5) {
+    float fray = max(noise1(floor(ed.x)+3.0),noise1(floor(ed.y)+71.0));
+    if (cut > 0.62+0.38*fray) discard;
+  }
+  vec3 m = normalize(surface.xyz);
+  if (!gl_FrontFacing) m = -m;
+  if (m.z < 0.0) m.z *= 0.3;
+  m = normalize(m);
+  vec3 face = m, light = normalize(vec3(-0.52,0.50,1.0));
+  float over = sign(sin(t.x*0.5+1.57)*sin(t.y*0.5+1.57)+1e-4);
+  float raised = mix(abs(sin(t.y)),abs(sin(t.x)),over*0.5+0.5);
+  float slub = noise1(floor(ed.x))*0.5+noise1(floor(ed.y)+40.0)*0.5;
+  m = normalize(m + vec3(over>0.0?cos(t.x)*0.15:0.0,over<0.0?-cos(t.y)*0.15:0.0,0.0)*fine);
+  vec3 k = vec3(0.905,0.875,0.81)*(1.0-(slub-0.5)*0.075);
+  k = mix(k,vec3(0.055,0.27,0.33),band(y,0.795,0.875,w));
+  float line = band(y,0.76,0.772,w)+band(y,0.898,0.910,w)+band(y,0.09,0.102,w);
+  k = mix(k,vec3(1.0,0.40,0.02),min(line,1.0));
+  if (!gl_FrontFacing) k = mix(k,vec3(0.8),0.12);
+  k *= 1.0-0.16*(1.0-smoothstep(0.0,0.0015+wh,abs(hem-0.014)));
+  k *= 1.0+0.03*step(hem,0.014);
+  float sun = sunlight(), d = dot(m,light);
+  float lit = max(d*0.90+0.10,0.0)*sun, back = max(-d,0.0)*0.35*sun;
+  float ao = exp(-max(surface.w,0.0)*15.0)*(1.0+clamp(-surface.w,0.0,0.03)*3.0);
+  ao *= mix(0.80,1.0,sun);
+  float sheen = pow(1.0-abs(m.z),3.0)*0.18;
+  vec3 r = k * (mix(vec3(0.23,0.22,0.21),vec3(0.33,0.36,0.41),face.y*0.5+0.5)*ao
+    + vec3(1.04,0.985,0.91)*(lit*mix(0.6,1.0,ao)+back)*0.84) + sheen*lit*k;
+  r *= 1.0-(1.0-raised)*0.20*fine;
+  return vec4(pow(r*mix(1.0,0.86,night),vec3(0.88)),1.0);
+}
+
+void main() {
+  if (phase == 0) color = vec4(1.0,weave.w,0.0,1.0);
+  else if (phase < 5) color = blur();
+  else if (phase == 5) color = wall();
+  else if (layer == 2) color = pinHead(weave.xy);
+  else color = linen();
 }
 "#;

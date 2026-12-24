@@ -21,7 +21,11 @@ fn the_query_cannot_introduce_markup() {
 #[test]
 fn every_package_has_a_source_link() {
     assert!(INDEX.lines().count() > 100);
-    assert_eq!(search("").matches("href=").count(), INDEX.lines().count());
+    for row in INDEX.lines() {
+        let mut text = std::string::String::new();
+        link(&mut text, &package(row), true).unwrap();
+        assert!(text.contains(package(row).path));
+    }
 }
 
 #[test]
@@ -29,4 +33,40 @@ fn subjects_are_text_even_when_they_contain_markup() {
     let mut text = std::string::String::new();
     subject(&mut text, "read & write <T>").unwrap();
     assert_eq!(text, "read &amp; write &lt;T&gt;");
+}
+
+#[test]
+fn shelf_and_results_keep_their_separate_layouts() {
+    let shelf = search("");
+    assert!(shelf.starts_with("<dl><dt>Web</dt><dd>"));
+    assert!(shelf.contains("data-about=\"Send HTTP requests and read responses.\">http</a>"));
+    assert!(shelf.contains("<dt>Graphics &amp; maths</dt>"));
+    assert_eq!(shelf.matches("<dl>").count(), 11);
+    assert_eq!(shelf.matches("data-about=").count(), include_str!("shelf.txt").lines().count());
+    let hits = search("how do I parse JOSN");
+    assert!(hits.contains("<b>json</b><span>Read and write JSON</span>"));
+    assert!(hits.matches("class=\"hit\"").count() <= 9);
+    assert!(search("shortest path").contains("<b>route</b>"));
+}
+
+#[test]
+fn show_and_hide_keep_controls_in_sync() {
+    let mut html = std::string::String::new();
+    update(&mut html, 180, "").unwrap();
+    assert!(html.contains("Hide features and limits"));
+    assert!(html.contains("data-remove=\"hidden\""));
+    assert_eq!(html.matches("<section>").count(), 5);
+    assert_eq!(html.matches("aria-label=").count(), 34);
+    assert!(html.contains("/compiler/src/rust/tests/unions.zig#L17"));
+    assert!(html.contains(r#"<span class="q">match</span> shape"#));
+    html.clear();
+    update(&mut html, 182, "").unwrap();
+    assert!(html.contains("Show features and limits"));
+    assert!(html.contains("data-attr=\"hidden\""));
+    html.clear();
+    update(&mut html, 181, "zzzxxxyyyy").unwrap();
+    assert!(html.contains("No matches. Try a shorter search or a package name."));
+    html.clear();
+    update(&mut html, 183, "</template><script>").unwrap();
+    assert!(html.contains("&lt;/template&gt;&lt;script&gt;"));
 }

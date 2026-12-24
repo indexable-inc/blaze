@@ -1,0 +1,60 @@
+//! The two sides of each punched label and the threads holding the mobile together.
+use super::Tag;
+
+fn begin(out: &mut impl core::fmt::Write, font: f64) -> core::fmt::Result {
+    out.write_str(r##"<defs>
+<filter id="tag-shadow" x="-50%" y="-100%" width="220%" height="360%">
+<feDropShadow dx="5" dy="8" stdDeviation="5.5" flood-color="light-dark(#0005,#000b)"/>
+</filter>
+<filter id="print-shadow" x="-40%" y="-40%" width="190%" height="200%">
+<feDropShadow dx="9" dy="15" stdDeviation="10" flood-color="light-dark(#0006,#000c)"/>
+</filter>
+<linearGradient id="tag-gloss" x2="0" y2="1">
+<stop stop-color="white" stop-opacity=".33"/><stop offset=".12" stop-color="white" stop-opacity="0"/>
+<stop offset=".85" stop-opacity="0"/><stop offset="1" stop-opacity=".13"/>
+</linearGradient>
+</defs>"##)?;
+    write!(out, r#"<g text-anchor="middle" dominant-baseline="central" font-family="Blaze Mono,monospace" font-size="{font:.2}">"#)
+}
+
+fn line(out: &mut impl core::fmt::Write, x: f64, y: f64, a: f64, b: f64, hot: bool, dim: bool) -> core::fmt::Result {
+    let dx = x - a;
+    let dy = y - b;
+    let sag = (math::sqrt(dx * dx + dy * dy) * 0.06).min(18.0) * (dx.abs() / 40.0).min(1.0);
+    let ink = if hot { "#ff6a00" } else { "light-dark(#77736a,#8f8d86)" };
+    let opacity = if dim { ".28" } else { "1" };
+    let weight = if hot { "1.8" } else { "1.1" };
+    write!(out, r#"<g fill="none" opacity="{opacity}">"#)?;
+    for shadow in [true, false] {
+        let style = if shadow { r#"transform="translate(5 8)" stroke="black" opacity=".2" stroke-width="2""# } else { "" };
+        write!(out, r#"<path d="M{:.1} {:.1}Q{:.1} {:.1} {:.1} {:.1}" "#, x, y, (x + a) * 0.5, (y + b) * 0.5 + sag, a, b)?;
+        if shadow { out.write_str(style)?; } else { write!(out, r#"stroke="{ink}" stroke-width="{weight}""#)?; }
+        out.write_str("/>")?;
+    }
+    out.write_str("</g>")
+}
+
+fn thread(out: &mut impl core::fmt::Write, from: Tag, to: Tag, font: f64, hot: bool, dim: bool) -> core::fmt::Result {
+    line(&mut *out, from.x, from.y + font * 1.55, to.x, to.y + font * 0.3, hot, dim)
+}
+
+fn tag(out: &mut impl core::fmt::Write, place: Tag, name: &str, font: f64, kind: u32, hot: bool, dim: bool, ring: bool) -> core::fmt::Result {
+    let w = place.width;
+    let h = font * 1.75;
+    let color = if hot { "#ff6a00" } else if kind == 0 { "#17586a" } else if kind == 1 { "light-dark(#e6e3da,#3a3a39)" } else { "light-dark(#fbf9f3,#d9d4c7)" };
+    let ink = if hot { "#1a0d00" } else if kind == 0 { "#fff" } else if kind == 1 { "light-dark(#1b1b1a,#eee)" } else { "#1b1b1a" };
+    let tilt = (-place.vx * 0.0012).clamp(-0.35, 0.35).to_degrees();
+    let dimmed = if dim { ".38" } else { "1" };
+    write!(out, r#"<g transform="translate({:.1} {:.1}) rotate({tilt:.2})"><g opacity="{dimmed}">"#, place.x, place.y)?;
+    write!(out, r##"<rect x="{:.1}" width="{w:.1}" height="{h:.2}" rx="3" fill="{color}" filter="url(#tag-shadow)"/><rect x="{:.1}" width="{w:.1}" height="{h:.2}" rx="3" fill="url(#tag-gloss)"/>"##, -w * 0.5, -w * 0.5)?;
+    if ring {
+        write!(out, r##"</g><g><rect x="{:.1}" y="-3" width="{:.1}" height="{:.2}" rx="5" fill="none" stroke="#ff6a00" stroke-width="1.6"/>"##, -w * 0.5 - 3.0, w + 6.0, h + 6.0)?;
+    }
+    write!(out, r##"<circle cy="{:.1}" r="1.7" fill="light-dark(#fff,#1a1a1a)"/><text y="{:.1}" fill="{ink}">{name}</text></g></g>"##, h * 0.17, h * 0.58)
+}
+
+fn outline(out: &mut impl core::fmt::Write, x: i32, y: i32, text: &str, hole: bool) -> core::fmt::Result {
+    let w = text.len() as f64 * 8.4 + 20.0;
+    let kind = if hole { r#" class="hole""# } else { "" };
+    write!(out, r#"<g{kind}><rect x="{:.1}" y="{y}" width="{w:.1}" height="26" rx="3"/><text x="{x}" y="{}">{text}</text></g>"#, x as f64 - w * 0.5, y + 14)
+}

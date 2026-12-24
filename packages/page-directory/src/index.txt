@@ -1,9 +1,143 @@
-packages/actors
+packages/http		Web	Send HTTP requests and read responses
+packages/h1		Web	Encode HTTP/1.1 requests and parse responses
+packages/h2		Web	Handle HTTP/2 streams and header compression
+packages/quic		Web	Manage QUIC connections over UDP
+packages/tls		Web	Open encrypted connections with TLS 1.3
+packages/ws		Web	Exchange messages over WebSockets
+packages/sse		Web	Parse and format server-sent events
+packages/router		Web	Match URL paths to request handlers
+packages/url	url	Web	Parse and validate URLs
+packages/query		Web	Read and write query strings and form data
+packages/cookie	http cookies	Web	Read and write HTTP cookies
+packages/jwt	json web tokens	Web	Sign and verify JSON Web Tokens
+packages/dns		Web	Encode DNS queries and decode replies
+packages/cidr		Web	Check whether an IP address falls in a range
+packages/rate		Web	Limit requests and retry with backoff
+packages/html		Web	Parse and render HTML5 documents
+packages/markup	html and xml escaping	Web	Parse and escape HTML and XML
+packages/graphql	graphql	Web	Check GraphQL queries against a schema
+packages/net		Web	Open connections and listen for clients
+packages/sql		Data	Check SQL statements against a schema
+packages/sqlite		Data	Run checked queries on SQLite files
+packages/db		Data	Run SQL on an embedded B+ tree database
+packages/pg		Data	Connect to Postgres
+packages/kv		Data	Store blobs by key in a directory
+packages/storage		Data	Manage transactions on disk
+packages/parquet		Data	Read and write columnar Parquet files
+packages/arrow-ipc		Data	Read and write Apache Arrow streams
+packages/columns	column buffers, dictionaries and random access encodings	Data	Store rows by column in memory
+packages/frame		Data	Plan and run queries on data frames
+packages/rows	closure code as text, row queries	Data	Filter and sort rows
+packages/json	json	Data	Read and write JSON
+packages/toml	toml	Data	Read and write TOML config files
+packages/yaml		Data	Read and write YAML config files
+packages/csv		Data	Read and write CSV and TSV files for spreadsheets
+packages/cbor	cbor	Data	Encode and decode binary data as CBOR
+packages/format-core	binary records and checked cursors	Data	Define and validate binary records
+packages/memo	memoization and incremental dependency graphs	Data	Cache function results
+packages/search		Data	Rank documents by search terms
+packages/converge		Data	Merge changes made offline across replicas
+packages/file-system		Files	Read and write files
+packages/glob	glob (cargo workspace.members), glob (path segments: gitignore, declared files)	Files	Match file names against wildcard patterns
+packages/watch		Files	Detect file changes
+packages/vfs		Files	Mount a virtual file system
+packages/tar	tar	Files	Read and write tar archives
+packages/zip		Files	Read and write ZIP archives
+packages/zstd	zstd	Files	Compress and decompress data with Zstandard
+packages/deflate	deflate, gzip, crc32, adler32	Files	Compress data with gzip or zlib
+packages/lz4	lz4	Files	Compress and decompress LZ4 blocks
+packages/snappy	snappy	Files	Compress and decompress Snappy streams
+packages/bzip2	bzip2 (decode)	Files	Decompress bzip2 files
+packages/git		Files	Check the status of a Git repository
+packages/diff	diff and patch	Files	Compare text and apply patches
+packages/sniff		Files	Identify file types from their contents
+packages/regex		Text	Search text with regular expressions
+packages/automaton		Text	Search for many words in a single pass
+packages/memchr	memchr, simd byte scanning	Text	Find a byte in a buffer
+packages/text	json string escaping, text formatting (Show, Writes, debug)	Text	Convert values to and from text
+packages/strx	string transformations	Text	Split, transform and sort strings
+packages/template		Text	Fill Mustache templates with data
+packages/markdown	markdown	Text	Render Markdown as HTML or terminal text
+packages/commonmark		Text	Parse Markdown using CommonMark rules
+packages/highlight		Text	Colour source code by syntax
+packages/bidi		Text	Lay out mixed left-to-right and right-to-left text
+packages/unicode	unicode tables	Text	Look up Unicode character properties
+packages/semver	semver	Text	Compare semantic versions
+packages/time		Text	Parse dates, times and UTC offsets
+packages/cron		Text	Find the next run in a cron schedule
+packages/uuid	uuid	Text	Generate unique IDs
+packages/bpe		Text	Count tokens for a language model
+packages/cad		Graphics & maths	Model solid parts in 3D
+packages/cad-cloth		Graphics & maths	Draft sewing patterns and simulate fabric
+packages/cad-print		Graphics & maths	Check parts for 3D printing
+packages/cad-mesh		Graphics & maths	Turn solids into triangle meshes
+packages/pbr		Graphics & maths	Render materials with physically based lighting
+packages/gpu		Graphics & maths	Write GPU shaders in Blaze
+packages/image	png	Graphics & maths	Read and write PNG images
+packages/video	video frames and mp4 muxing	Graphics & maths	Package video frames in MP4 files
+packages/video-encoder		Graphics & maths	Compress video frames
+packages/ui		Graphics & maths	Lay out windows and text
+packages/window		Graphics & maths	Open a window to draw in
+packages/units		Graphics & maths	Check units of measurement in calculations
+packages/math		Graphics & maths	Reproduce floating-point results across machines
+packages/autodiff	automatic differentiation	Graphics & maths	Compute derivatives and gradients for machine learning
+packages/audio		Audio	Play and record sound
+packages/tts		Audio	Convert text to speech
+packages/crypto	authenticated encryption and key derivation	Security	Encrypt data and exchange keys
+packages/pqc		Security	Use post-quantum key exchange and signatures
+packages/ed25519		Security	Verify Ed25519 signatures
+packages/frost		Security	Combine partial signatures into a threshold signature
+packages/blake3	blake3	Security	Hash data with BLAKE3
+packages/sha256	sha-256	Security	Hash data with SHA-256
+packages/sha1	sha-1	Security	Compute SHA-1 hashes for Git
+packages/secret	secrets and constant-time equality	Security	Clear secrets from memory after use
+packages/otp	one-time passwords, base32 and pem	Security	Generate one-time passwords for two-factor login
+packages/keys		Security	Access keys in the system keychain
+packages/random		Security	Generate random numbers
+packages/parallel		Concurrency	Split work across CPU cores
+packages/tasks		Concurrency	Run async tasks
+packages/actors		Concurrency	Exchange messages between services
+packages/queue		Concurrency	Pass work between threads through queues
+packages/work-queue		Concurrency	Distribute jobs across a worker pool
+packages/atomics	atomic counters and publication	Concurrency	Update shared values without locks
+packages/lock		Concurrency	Protect shared data with a mutex
+packages/timer-wheel	timer wheel	Concurrency	Schedule and cancel timers
+packages/channel		Concurrency	Give each reader a cursor in a shared log
+packages/ecs	entity component system and relations	Concurrency	Organise entities, components and systems for games
+packages/own	arena collections (no stored allocator), ascii text built from checked bytes, ragged rows (CSR), repeating earlier output (an LZ77 match)	Collections	Store values in lists, maps and boxes
+packages/hash	arena hash map and set (no stored allocator), fnv-1a	Collections	Build hash maps and sets
+packages/swiss		Collections	Probe SwissTable hash tables
+packages/inline-vec	inline vectors with spill	Collections	Store small lists without heap allocation
+packages/pool	pools and links	Collections	Track items in a pool with checked references
+packages/alloc_stacks	stack and size class allocators	Collections	Allocate memory from stacks or by size class
+packages/persistent		Collections	Keep earlier versions of a tree
+packages/intern		Collections	Store one copy of each distinct value
+packages/static-search	static sorted key search	Collections	Search a fixed set of sorted keys
+packages/union-find	union find with rollback	Collections	Merge sets and test membership
+packages/radix	radix sort	Collections	Sort numbers by digit
+packages/sort		Collections	Order values with a comparison function
+packages/cli	cli parsing, man pages, and completions	Terminal	Parse command-line arguments and generate help
+packages/terminal	ansi styling and terminal tables	Terminal	Style text and display tables
+packages/vt		Terminal	Emulate a terminal
+packages/vim		Terminal	Edit text with Vim key bindings
+packages/tiling		Terminal	Split a screen into panes
+packages/process		Terminal	Start and monitor programs
+packages/shell		Terminal	Run a desktop shell on macOS
+packages/sh		Terminal	Write shell scripts with structured data
+packages/ssh		Terminal	Open a remote shell over SSH
+packages/sysmon		Terminal	Monitor system and process activity
+packages/sim		Testing & tools	Run tests in a repeatable simulation
+packages/check		Testing & tools	Look for race conditions in lock-free code
+packages/sandbox		Testing & tools	Restrict a program’s access to system resources
+packages/snapshot	snapshot assertions and text differences	Testing & tools	Compare output with a saved snapshot
+packages/benchmark	benchmark timing	Testing & tools	Measure how long code takes to run
+packages/trace		Testing & tools	Record events and their timing
+packages/replay_trace	capability trace recording and replay	Testing & tools	Replay a run with recorded inputs
+packages/meter		Testing & tools	Measure resource use in a thread
+packages/live	code that is loaded and replaced	Testing & tools	Reload code while a program runs (hot reload)
 packages/algebra
 packages/alloc-count
-packages/alloc_stacks	stack and size class allocators
 packages/args
-packages/arrow-ipc
 packages/ask-measure
 packages/assert	assertions and comparison diagnostics
 packages/site/assets
@@ -11,48 +145,30 @@ packages/astlog/ast-merge-langs
 packages/astlog/astlog
 packages/astlog/astlog-core
 packages/astlog/astlog-engine
-packages/atomics	atomic counters and publication
-packages/audio
-packages/autodiff	automatic differentiation
 packages/automation
-packages/automaton
 packages/base64	base64
-packages/benchmark	benchmark timing
 packages/bfind
 packages/bfind/crates/bfind-expr
 packages/bfind/crates/bfind-extract
 packages/bfind/crates/bfind-gpu
 packages/bgit
-packages/bidi
 packages/bitflags
-packages/blake3	blake3
 packages/block
 packages/boot
-packages/bpe
 packages/brc
 packages/budget	nested byte budgets
 packages/build-id
 packages/bulk-io
 packages/bytes
-packages/bzip2	bzip2 (decode)
 packages/c
-packages/cad
-packages/cad-cloth
 packages/cad-field
 packages/cad-impeller	radial compressor blades and splitters
-packages/cad-mesh
 packages/cad-out
 packages/cad-picture
 packages/cad-poly
-packages/cad-print
-packages/cbor	cbor
 packages/cell
 packages/cert
-packages/channel
-packages/check
 packages/checksum
-packages/cidr
-packages/cli	cli parsing, man pages, and completions
 packages/cli-output
 packages/cli-spec
 packages/clock
@@ -62,38 +178,25 @@ packages/code-facts
 packages/code-store
 packages/codemod	codemod (syntax-aware rust rewrites)
 packages/collection-check	collection failure and leak checks
-packages/columns	column buffers, dictionaries and random access encodings
-packages/commonmark
 packages/comptime
 packages/cond
-packages/converge
-packages/cookie	http cookies
 packages/core
 packages/cpu	cpu instruction set capabilities
-packages/cron
-packages/crypto	authenticated encryption and key derivation
-packages/csv
 packages/csv-rows
 packages/data
-packages/db
-packages/deflate	deflate, gzip, crc32, adler32
 packages/defmerge
 packages/delta
 packages/comptime/rungs/derive-hello
 packages/device
 packages/diag-parse
-packages/diff	diff and patch
 packages/digest	digests and checksums
 packages/disk-ledger
 packages/disk-usage
 packages/dispatch
-packages/dns
 packages/dotenv
 packages/dust
-packages/ecs	entity component system and relations
 packages/ecs-explorer
 packages/ecs-wasm
-packages/ed25519
 packages/astlog/edit-applier
 packages/edition
 packages/entry
@@ -106,7 +209,6 @@ packages/file-diff
 packages/file-effects
 packages/file-lines
 packages/file-options
-packages/file-system
 packages/file-walk
 packages/find-files
 packages/fixed
@@ -115,28 +217,19 @@ packages/flat	address-free values
 packages/fmt
 packages/foldhash
 packages/format
-packages/format-core	binary records and checked cursors
 packages/format-text
-packages/frame
 packages/freeze	immutable sharing after construction
-packages/frost
-packages/git
 packages/git-fetch
 packages/git-meta
 packages/git-status
 packages/git-view
 packages/git-view-store
-packages/glob	glob (cargo workspace.members), glob (path segments: gitignore, declared files)
 packages/glob-dir
-packages/gpu
 packages/gpu-device
 packages/gpu-emit	gpu IR and compute graphs
 packages/gpu-macros
 packages/grant	capability grants at startup
 packages/graphics
-packages/graphql	graphql
-packages/h1
-packages/h2
 packages/harness/harness
 packages/harness/harness-browser
 packages/harness/harness-chat
@@ -176,13 +269,9 @@ packages/harness/harness-native-ui-view
 packages/harness/harness-proto
 packages/harness/harness-video
 packages/harness/harness-vt
-packages/hash	arena hash map and set (no stored allocator), fnv-1a
 packages/hashcons
 packages/hex	hex
-packages/highlight
 packages/live-game/host
-packages/html
-packages/http
 packages/hw	hardware and network queue planning
 packages/hw-probe
 packages/harness/hyperion-abi
@@ -193,214 +282,131 @@ packages/harness/hyperion-panic
 packages/harness/hyperion-wyhash
 packages/id-set	sparse and interval id sets
 packages/ids	key encoding (KeyPart, KeyWriter)
-packages/image	png
-packages/inline-vec	inline vectors with spill
 packages/input
 packages/int	integer casts
-packages/intern
 packages/iter
 packages/jq
 packages/js
-packages/json	json
 packages/json-bench
 packages/json-pick
-packages/jwt	json web tokens
-packages/keys
-packages/kv
 packages/leb128	leb128
 packages/lex
 packages/line-edit
 packages/line-script
 packages/line-search
 packages/lir	affine dependence and bounds proofs, cpu LIR optimization and verified rewrites, isolated LIR execution
-packages/live	code that is loaded and replaced
 packages/locale
-packages/lock
-packages/lz4	lz4
 packages/lz77	lz77 match finding
 packages/machine
 packages/machine-config
 packages/manifest
-packages/markdown	markdown
 packages/markdown-html
-packages/markup	html and xml escaping
-packages/math
 packages/measured-run
 packages/mem
-packages/memchr	memchr, simd byte scanning
-packages/memo	memoization and incremental dependency graphs
 packages/memo-map	memo (claimed, published, shared)
 packages/memo-row
-packages/meter
 packages/miniz
 packages/module_region	module lifetimes and stable backing
 packages/name
-packages/net
 packages/newtype	newtypes and affine offsets
 packages/objc
 packages/ocean	deep-water waves and wind
 packages/opener
 packages/order
-packages/otp	one-time passwords, base32 and pem
 packages/output
-packages/own	arena collections (no stored allocator), ascii text built from checked bytes, ragged rows (CSR), repeating earlier output (an LZ77 match)
 packages/ownership
 packages/page
 packages/page-cad
 packages/page-city
 packages/page-code
+packages/page-diagrams
 packages/page-directory
+packages/page-games
+packages/page-hill
+packages/page-lessons
+packages/page-mixer
 packages/page-ocean
 packages/page-play
 packages/page-relations
+packages/page-ship
 packages/page-wasm
-packages/parallel
-packages/parquet
 packages/parser
 packages/path
 packages/paths	blaze home and checkout paths
 packages/pattern_domain	interval, semver and cidr pattern domains
-packages/pbr
-packages/persistent
-packages/pg
 packages/phf	phf
 packages/pieces
 packages/pins
-packages/pool	pools and links
 packages/portable-pgo	portable PGO profiles
 packages/posix-patterns
 packages/power
-packages/pqc
 packages/prelude
 packages/preview
-packages/process
 packages/process-effects
 packages/process-terminal
 packages/profile-advice
 packages/profile-rpc
 packages/program
-packages/query
-packages/queue
-packages/quic
-packages/radix	radix sort
-packages/random
-packages/rate
 packages/reach	ownership and capability reachability
 packages/reclaim
 packages/reflect	compile-time reflection
-packages/regex
 packages/registry
 packages/release
-packages/replay_trace	capability trace recording and replay
 packages/report
 packages/requests
 packages/rng
 packages/roaring
 packages/roots
 packages/route	shortest path through a directed network
-packages/router
 packages/row-delta
-packages/rows	closure code as text, row queries
 packages/live-game/rules
 packages/runtime	task context and I/O driver
 packages/runtime-bl
 packages/rustc_lexer
 packages/safety	checked values and wire reads
-packages/sandbox
 packages/sandbox-plan
 packages/script
-packages/search
-packages/secret	secrets and constant-time equality
-packages/semver	semver
 packages/session
 packages/session-contract
 packages/session-store
-packages/sh
-packages/sha1	sha-1
-packages/sha256	sha-256
-packages/shell
 packages/shell-config
 packages/short-map
 packages/silicon
-packages/sim
 packages/sim-test
 packages/site
 packages/site-gen
 packages/site-wasm
 packages/site-web
-packages/snappy	snappy
-packages/snapshot	snapshot assertions and text differences
-packages/sniff
 packages/solve
-packages/sort
 packages/sort-lines
 packages/sort-records
 packages/spin
-packages/sql
-packages/sqlite
-packages/sse
-packages/ssh
 packages/live-game/state
-packages/static-search	static sorted key search
 packages/std-convert
 packages/stdio-effects
 packages/stop
-packages/storage
 packages/store
 packages/streams
-packages/strx	string transformations
-packages/swiss
 packages/syntax
 packages/syntax-tree
 packages/sys
-packages/sysmon
 packages/tab
-packages/tar	tar
-packages/tasks
 packages/telemetry
-packages/template
 packages/term-api
-packages/terminal	ansi styling and terminal tables
 packages/terminal-list
 packages/test-collections	arena-backed test collections
-packages/text	json string escaping, text formatting (Show, Writes, debug)
 packages/text-size	text size and ranges
-packages/tiling
-packages/time
-packages/timer-wheel	timer wheel
-packages/tls
-packages/toml	toml
 packages/toml-layout
 packages/tool
-packages/trace
 packages/transact
 packages/trust-roots
-packages/tts
 packages/typed
 packages/typed-table	typed dense tables and side maps
-packages/ui
-packages/unicode	unicode tables
-packages/union-find	union find with rollback
-packages/units
-packages/url	url
 packages/user
-packages/uuid	uuid
-packages/vfs
-packages/video	video frames and mp4 muxing
-packages/video-encoder
 packages/video-toolbox
 packages/view
-packages/vim
-packages/vt
-packages/watch
 packages/wc
-packages/window
 packages/wire
 packages/words
-packages/work-queue
 packages/workspace-root	workspace root for test files
-packages/ws
 packages/xpbd	points that keep their distances (XPBD)
-packages/yaml
-packages/zip
-packages/zstd	zstd

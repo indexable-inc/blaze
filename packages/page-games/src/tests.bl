@@ -1,0 +1,87 @@
+use super::*;
+
+#[test]
+fn each_tile_plays_and_its_own_game_survives_a_change_of_tile() {
+    let mut games = Arcade::default();
+    let mut image = std::string::String::new();
+    for id in 0..7 {
+        for demo in [true, false] {
+            for frame in 0..8 {
+                image.clear();
+                let t = frame as f64 * 0.031;
+                pointer(mut games, id, frame % 3, t, 0.5);
+                draw(mut games, &mut image, id, t, 1.5, demo).unwrap();
+                assert!(image.starts_with("<rect"));
+                assert!(image.ends_with("</g>"));
+                assert!(!image.contains("NaN"));
+                assert!(image.len() < 262144);
+            }
+        }
+        reset(mut games, id);
+        assert!(!lost(games, id));
+        assert_eq!(score(games, id), 0);
+        assert!(games.games[1][id as usize].ready);
+    }
+}
+
+#[test]
+fn inputs_drive_the_player_and_restart_consumes_the_tap() {
+    let mut games = Arcade::default();
+    let mut image = std::string::String::new();
+    pointer(mut games,0,1,0.58,0.5);
+    pointer(mut games,0,2,0.58,0.5);
+    draw(mut games,&mut image,0,0.0,1.5,false).unwrap();
+    assert_eq!(games.balls[0].len,1);
+    assert!(games.balls[0].all[0].x > 1.0);
+    key(mut games,1,2,true);
+    draw(mut games,&mut image,1,0.0,1.5,false).unwrap();
+    assert!(games.crowds[0].vx > 0.0);
+    assert_eq!(games.crowds[0].hp,5);
+    draw(mut games,&mut image,2,0.0,1.5,false).unwrap();
+    assert!(games.ropes[0].hook >= 0);
+    key(mut games,3,5,true);
+    draw(mut games,&mut image,3,0.0,1.5,false).unwrap();
+    for n in 1..30 {
+        image.clear();
+        draw(mut games,&mut image,3,n as f64/30.0,1.5,false).unwrap();
+    }
+    assert!(lost(games,3));
+    assert!(image.contains("Tap to play again"));
+    pointer(mut games,3,1,0.4,0.5);
+    draw(mut games,&mut image,3,1.0,1.5,false).unwrap();
+    assert_eq!(games.games[0][3].over,0.0);
+    key(mut games,4,10,true);
+    pointer(mut games,4,1,0.5,0.5);
+    draw(mut games,&mut image,4,0.0,1.5,false).unwrap();
+    assert_eq!(games.boxes[0].cell[69*220+110],5);
+    reset(mut games,4);
+    draw(mut games,&mut image,4,0.1,1.5,false).unwrap();
+    assert_eq!(games.boxes[0].cell[69*220+110],0);
+    key(mut games,5,1,true);
+    draw(mut games,&mut image,5,0.0,1.5,false).unwrap();
+    draw(mut games,&mut image,5,0.03,1.5,false).unwrap();
+    assert!(games.tracks[0].spin < 0.0);
+    assert!(score(games,5) > 0);
+    pointer(mut games,6,1,0.5,0.9);
+    draw(mut games,&mut image,6,0.0,1.5,false).unwrap();
+    assert!(games.snakes[0].worms[0].len < 18.0);
+}
+
+#[test]
+fn previews_keep_playing_without_input() {
+    let mut games = Arcade::default();
+    let mut image = std::string::String::new();
+    for id in 0..7 {
+        for n in 0..200 {
+            image.clear();
+            draw(mut games,&mut image,id,n as f64/30.0,1.5,true).unwrap();
+            assert!(image.len() < 262144);
+            assert!(!image.contains("NaN"));
+        }
+        assert!(!games.games[0][id as usize].ready);
+    }
+    assert!(games.games[1][0].points > 0);
+    assert!(games.games[1][1].points > 0);
+    assert!(games.games[1][3].points > 10);
+    assert!(games.games[1][5].points > 600);
+}

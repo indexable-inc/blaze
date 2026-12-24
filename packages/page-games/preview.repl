@@ -1,0 +1,13 @@
+{
+    let mut games = page_games::Arcade::default();
+    let mut frame = std::string::String::new();
+    println!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="906" height="1218">"#);
+    for id in 0..7 {
+        for step in 0..12 {
+            frame.clear();
+            page_games::draw(mut games, &mut frame, id, step as f64 / 30.0, 1.5, true).unwrap();
+        }
+        println!(r#"<svg x="{}" y="{}" width="450" height="300" viewBox="0 0 1000 1000" preserveAspectRatio="none">{frame}</svg>"#, id%2*456, id/2*306);
+    }
+    println!("</svg>");
+}

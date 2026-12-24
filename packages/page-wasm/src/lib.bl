@@ -15,7 +15,7 @@ fn stop(_: &core::panic::PanicInfo<'_>) -> ! {
 type Sheet = cloth::Sheet<'static>;
 type Pool = own::Inline<8388608>;
 type Storage = own::Erased<&'static Pool>;
-type Surface(sheet: Sheet, picture: display::Picture)
+type Surface(sheet: Sheet, picture: display::Picture, margin: display::Margin)
 type Page(surface: Surface, store: Storage, pool: Pool)
 
 static LIVE: core::sync::atomic::AtomicPtr<Surface> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -44,7 +44,7 @@ pub extern "C" fn new_sheet(coarse: u32, n: usize) -> usize {
     let Ok(sheet) = cloth::hang(linen, n.clamp(1, 8), alloc) else { return 0; };
     let Ok(picture) = display::reserve(sheet.corners.len(), alloc) else { return 0; };
     // SAFETY: publish only after the sheet and frame storage have been initialized.
-    unsafe(contract) { slot.write(Surface { sheet, picture }); }
+    unsafe(contract) { slot.write(Surface { sheet, picture, margin: display::Margin::default() }); }
     LIVE.store(slot, RELAXED);
     slot as usize
 }
@@ -85,7 +85,14 @@ pub extern "C" fn again(h: usize, n: usize) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pin(h: usize, n: usize) { access(h, |s| s.pin(n.clamp(1, 8))); }
+pub extern "C" fn pin(h: usize, n: usize) {
+    if torn(h) != 0 { again(h, n); } else {
+        access(h, |s| {
+            s.pin(n.clamp(1, 8));
+            s.look();
+        });
+    }
+}
 
 /// A pin takes priority over what hangs beneath it. Zero means the hand missed.
 #[unsafe(no_mangle)]
@@ -185,7 +192,13 @@ pub extern "C" fn triangle_count(h: usize) -> usize { access(h, |s| s.corners.le
 #[unsafe(no_mangle)]
 pub extern "C" fn corners(h: usize) -> usize { access(h, |s| s.corners.as_ptr() as usize) }
 
-/// Refresh the shadow, sheet and pins. The result points to vertex_count vertices.
+/// Extra canvas on each side of the stage, in units of its height.
+#[unsafe(no_mangle)]
+pub extern "C" fn room(h: usize, dt: f64, aspect: f64) -> f64 {
+    surface(h, |s| s.margin.update(mut s.sheet, dt.clamp(0.0, 0.034), aspect, app::scale()))
+}
+
+/// Refresh the sheet and pins. The shadow uses the same vertices as the sheet.
 #[unsafe(no_mangle)]
 pub extern "C" fn draw(h: usize) -> usize {
     surface(h, |s| {

@@ -1,4 +1,4 @@
-//! The package directory from project.packages() and the checked list of shared concepts.
+//! The shelf is a selection. Search covers every package discovered by project.packages().
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -6,17 +6,12 @@
 extern crate std;
 #[cfg(test)]
 mod tests;
+mod features;
 
 const INDEX: &str = include_str!("index.txt");
 const ROOT: &str = "https://github.com/indexable-inc/blaze/tree/main/";
-const LIST: &str = r#"<ul style="list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16em),1fr));gap:.65em 1em">"#;
-const SHOWN: usize = 12;
-
-fn matches(row: &str, query: &str) -> bool {
-    query.split_ascii_whitespace().all(|word|
-        row.as_bytes().windows(word.len()).any(|at| at.eq_ignore_ascii_case(word.as_bytes()))
-    )
-}
+const HELP: &str = "Hover over a name for a description. Select it to read the source.";
+const EMPTY: &str = "No matches. Try a shorter search or a package name.";
 
 fn subject(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
     for ch in text.chars() {
@@ -24,36 +19,171 @@ fn subject(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
             '<' => out.write_str("&lt;")?,
             '>' => out.write_str("&gt;")?,
             '&' => out.write_str("&amp;")?,
+            '"' => out.write_str("&quot;")?,
             _ => out.write_char(ch)?,
         }
     }
     Ok(())
 }
 
-/// All words must occur in the path or the package's subjects. No query text goes into HTML.
-fn draw(out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
-    let n = INDEX.lines().filter(|row| matches(row, query)).count();
-    if n == 0 { return out.write_str("<p>No matching packages. Try a shorter name or a different subject.</p>"); }
-    if n == 1 { out.write_str("<p>1 package</p>")?; } else { write!(out, "<p>{n} packages</p>")?; }
-    out.write_str(LIST)?;
-    for (i, row) in INDEX.lines().filter(|row| matches(row, query)).enumerate() {
-        if i == SHOWN {
-            write!(out, r#"</ul><details style="margin-top:1em"><summary style="cursor:pointer;color:var(--num)">Show {} more</summary>{LIST}"#, n - SHOWN)?;
+type Package(path: &'static str, name: &'static str, subjects: &'static str, area: &'static str, about: &'static str)
+
+fn package(row: &'static str) -> Package {
+    let mut fields = row.split('\t');
+    let path = fields.next().unwrap_or("");
+    let name = path.rsplit('/').next().unwrap_or("");
+    let subjects = fields.next().unwrap_or("");
+    let area = fields.next().unwrap_or("");
+    let about = fields.next().unwrap_or(if subjects.is_empty() { path } else { subjects });
+    Package { path, name, subjects, area, about }
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '.' | '/'))
+        .filter(|s| !s.is_empty() && !"a an the to of in i want need and for with my from on is it that how do can"
+            .split_ascii_whitespace().any(|skip| skip.eq_ignore_ascii_case(s)))
+}
+
+fn contains(text: &str, word: &str) -> bool {
+    !word.is_empty() && text.as_bytes().windows(word.len()).any(|s| s.eq_ignore_ascii_case(word.as_bytes()))
+}
+
+fn starts(text: &str, word: &str) -> bool {
+    text.as_bytes().get(..word.len()).is_some_and(|s| s.eq_ignore_ascii_case(word.as_bytes()))
+}
+
+fn stem(word: &str) -> &str {
+    for suffix in ["ing", "ion", "es", "ed", "s"] {
+        if let Some(i) = word.len().checked_sub(suffix.len()) {
+            if word[i..].eq_ignore_ascii_case(suffix) { return &word[..i]; }
         }
-        let (path, about) = row.split_once('\t').unwrap_or((row, ""));
-        if !path.starts_with("packages/") || !path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'/')) {
-            return Err(core::fmt::Error);
-        }
-        let name = path.rsplit('/').next().ok_or(core::fmt::Error)?;
-        write!(out, r#"<li><a href="{ROOT}{path}">{name}</a>"#)?;
-        if !about.is_empty() && about != name {
-            out.write_str(r#"<small style="display:block;color:var(--soft)">"#)?;
-            subject(mut *out, about)?;
-            out.write_str("</small>")?;
-        }
-        out.write_str("</li>")?;
     }
-    out.write_str("</ul>")?;
-    if n > SHOWN { out.write_str("</details>")?; }
+    word
+}
+
+// Only a yes or no is needed. At the first differing byte, try spending one
+// of at most two edits on insertion, deletion, substitution or a swap.
+fn close(a: &[u8], b: &[u8], left: usize) -> bool {
+    if a.len().abs_diff(b.len()) > left { return false; }
+    if left == 0 { return a.eq_ignore_ascii_case(b); }
+    let same = a.iter().zip(b).take_while(|(x, y)| x.eq_ignore_ascii_case(y)).count();
+    let a = &a[same..];
+    let b = &b[same..];
+    if a.is_empty() || b.is_empty() { return true; }
+    if close(&a[1..], &b[1..], left - 1)
+        || close(&a[1..], b, left - 1)
+        || close(a, &b[1..], left - 1) { return true; }
+    if let ([x, y, rest_a @ ..], [u, v, rest_b @ ..]) = (a, b) {
+        return x.eq_ignore_ascii_case(v) && y.eq_ignore_ascii_case(u) && close(rest_a, rest_b, left - 1);
+    }
+    false
+}
+
+// Twice the score, so fractional weights and ties stay exact. The index puts the
+// display order first, then all remaining packages in name order.
+fn score(p: &Package, w: &str) -> usize {
+    if p.name.eq_ignore_ascii_case(w) { return 20; }
+    if starts(p.name, w) { return 14; }
+    let limit = if w.len() > 6 { 2 } else if w.len() > 3 { 1 } else { 0 };
+    let near = |s: &str| limit > 0 && close(w.as_bytes(), s.as_bytes(), limit);
+    if near(p.name) { return 12; }
+    if w.len() > 2 && contains(p.name, w) { return 10; }
+    let mut best = if w.len() > 2 && contains(p.area, w) { 3 } else { 0 };
+    let extra = if p.area.is_empty() { "" } else { p.subjects };
+    for q in words(p.about).chain(words(extra)) {
+        if q.eq_ignore_ascii_case(w) { return 9; }
+        let points = if w.len() > 2 && starts(q, w) { 8 }
+            else if w.len() > 3 && stem(q).len() > 2 && stem(q).eq_ignore_ascii_case(stem(w)) { 7 }
+            else if near(q) { 4 } else { 0 };
+        best = best.max(points);
+    }
+    best
+}
+
+fn link(out: &mut impl core::fmt::Write, p: &Package, hit: bool) -> core::fmt::Result {
+    if !p.path.starts_with("packages/") || !p.path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'/')) {
+        return Err(core::fmt::Error);
+    }
+    write!(out, r#"<a href="{ROOT}{}""#, p.path)?;
+    if hit {
+        write!(out, r#" class="hit"><b>{}</b><span>"#, p.name)?;
+        subject(mut *out, p.about)?;
+        out.write_str("</span></a>")
+    } else {
+        out.write_str(" data-about=\"")?;
+        subject(mut *out, p.about)?;
+        write!(out, ".\">{}</a>", p.name)
+    }
+}
+
+fn shelf(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let mut area = "";
+    for p in INDEX.lines().map(package) {
+        if p.area.is_empty() { break; }
+        if area != p.area {
+            if !area.is_empty() { out.write_str("</dd></dl>")?; }
+            area = p.area;
+            out.write_str("<dl><dt>")?;
+            subject(mut *out, area)?;
+            out.write_str("</dt><dd>")?;
+        }
+        link(mut *out, &p, false)?;
+    }
+    out.write_str("</dd></dl>")
+}
+
+fn results(out: &mut impl core::fmt::Write, query: &str) -> Result<bool, core::fmt::Error> {
+    let mut hits = [(0usize, ""); 9];
+    let count = words(query).count();
+    if count == 0 {
+        for p in INDEX.lines().map(package) {
+            if p.area.is_empty() { break; }
+            link(mut *out, &p, true)?;
+        }
+        return Ok(true);
+    }
+    for row in INDEX.lines() {
+        let p = package(row);
+        let mut points = 0;
+        for w in words(query) { points += score(&p, w); }
+        if p.name.eq_ignore_ascii_case(query) { points = 20 * count + 1; }
+        if points < 2 * count || points == 0 { continue; }
+        let mut hit = (points, row);
+        for slot in &mut hits {
+            if hit.0 > slot.0 { core::mem::swap(mut *slot, mut hit); }
+        }
+    }
+    for (points, row) in &hits {
+        if *points == 0 { break; }
+        link(mut *out, &package(row), true)?;
+    }
+    Ok(hits[0].0 != 0)
+}
+
+fn draw(out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
+    if query.trim().is_empty() { return shelf(mut *out); }
+    results(mut *out, query.trim())?;
     Ok(())
+}
+
+/// One browser event updates either the feature list or the search results.
+fn update(out: &mut impl core::fmt::Write, id: u32, query: &str) -> core::fmt::Result {
+    match id {
+        180 | 182 => features::toggle(mut *out, id == 180),
+        181 => {
+            out.write_str(r##"<template data-target="#shelf">"##)?;
+            let q = query.trim();
+            let about = if q.is_empty() {
+                shelf(mut *out)?;
+                HELP
+            } else if results(mut *out, q)? { "" } else { EMPTY };
+            write!(out, r##"</template><template data-target="#about">{about}</template>"##)
+        }
+        183 => {
+            out.write_str(r##"<template data-target="#about">"##)?;
+            subject(mut *out, query)?;
+            out.write_str("</template>")
+        }
+        _ => Err(core::fmt::Error),
+    }
 }

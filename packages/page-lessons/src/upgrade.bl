@@ -1,0 +1,68 @@
+//! Count and highlight the same tokens, with whitespace left alone.
+const AGES: [(&str, &str); 3] = [
+    ("Rust", "pub struct Route { pub path: String, pub time: Duration }
+
+pub fn slow(routes: &[Route], over: Duration) -> Vec<&Route> {
+    routes.iter().filter(|r| r.time > over).collect()
+}"),
+    ("Blaze today", "type Route(path: String, time: Duration)
+
+fn slow(routes: &[Route], over: Duration) -> Vec<&Route> {
+    routes.iter().filter(|r| r.time > over).collect()
+}"),
+    ("Proposed Blaze syntax", "type Route(path: String, time: Duration)
+
+fn slow(routes: [Route], over: Duration) -> [Route] {
+    routes.where(.time > over)
+}"),
+];
+
+fn escaped(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
+    for ch in text.chars() {
+        match ch {
+            '<' => out.write_str("&lt;")?,
+            '&' => out.write_str("&amp;")?,
+            '>' => out.write_str("&gt;")?,
+            _ => out.write_char(ch)?,
+        }
+    }
+    Ok(())
+}
+
+fn tokens(out: &mut impl core::fmt::Write, source: &str, wrap: bool) -> Result<usize, core::fmt::Error> {
+    let mut text = source;
+    let mut count = 0;
+    while let Some(ch) = text.chars().next() {
+        if ch.is_whitespace() {
+            out.write_char(ch)?;
+            text = &text[ch.len_utf8()..];
+            continue;
+        }
+        let word = ch.is_ascii_alphanumeric() || ch == '_';
+        let end = if word {
+            text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
+        } else if text.starts_with("->") || text.starts_with("::") || text.starts_with("&&") {
+            2
+        } else { ch.len_utf8() };
+        let token = &text[..end];
+        let quiet = !word || matches!(token, "pub" | "fn" | "struct" | "type" | "let");
+        if wrap { out.write_str("<span style=\"display:inline-block\">")?; }
+        if quiet { out.write_str("<span class=\"q\">")?; }
+        escaped(mut *out, token)?;
+        if quiet { out.write_str("</span>")?; }
+        if wrap { out.write_str("</span>")?; }
+        count += 1;
+        text = &text[end..];
+    }
+    Ok(count)
+}
+
+fn show(out: &mut impl core::fmt::Write, age: usize) -> core::fmt::Result {
+    let (name, text) = *AGES.get(age).ok_or(core::fmt::Error)?;
+    out.write_str("<template data-target=\"#change pre\">")?;
+    let n = tokens(mut *out, text, true)?;
+    write!(out, "</template><template data-target=\"#change output\">{name} · {n} tokens")?;
+    if age != 0 { write!(out, " ({} fewer than Rust)", 58 - n)?; }
+    let button = if age == 2 { "Start over" } else { "project.upgrade()" };
+    write!(out, ".</template><template data-target=\"#change button\">{button}</template>")
+}

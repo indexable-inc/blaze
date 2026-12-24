@@ -43,6 +43,11 @@ impl Pattern {
         self.needle.is_some()
     }
 
+    /// The nonempty bytes matched literally. No case folding or metacharacters.
+    pub fn literal(self) -> Option<&[u8]> {
+        self.needle.as_deref()
+    }
+
     /// What searches for it, for one thread. `groups` says if [`Hunt::group`] will be asked.
     pub fn finder(self, groups: bool) -> Finder<'_> {
         let groups = groups && self.needle.is_none();

@@ -1,0 +1,84 @@
+//! A pair of waves and a bowl. Hold a finger on the surface to pour grains,
+//! or drag outside it to turn the camera.
+#![no_std]
+#![blaze::trust(unsafe, reason = "Single-threaded WebAssembly instance storage and exports")]
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+mod browser;
+
+#[derive(Clone, Copy)]
+type Wave(rate: f64, cosine: bool)
+
+impl Wave {
+    // The chain rule. The signed factor and the function it multiplies are
+    // shared by the equation, the one-core loop and the shader uniforms.
+    fn factor(self) -> f64 { if self.cosine { -self.rate } else { self.rate } }
+
+    fn sample(self, x: f64) -> (f64, f64) {
+        let (s, c) = math::sin_cos(self.rate * x);
+        if self.cosine { (c, self.factor() * s) } else { (s, self.factor() * c) }
+    }
+
+    fn show(self, out: &mut impl core::fmt::Write, coordinate: &str, derivative: bool) -> core::fmt::Result {
+        out.write_str(if self.cosine != derivative { "cos(" } else { "sin(" })?;
+        scale(mut out, self.rate)?;
+        write!(out, "{coordinate})")
+    }
+}
+
+fn scale(out: &mut impl core::fmt::Write, factor: f64) -> core::fmt::Result {
+    if factor < 0.0 { out.write_str("-")?; }
+    let n = (factor.abs() * 10.0 + 0.5) as u32;
+    if n != 10 {
+        write!(out, "{}", n / 10)?;
+        if n % 10 != 0 { write!(out, ".{}", n % 10)?; }
+        out.write_str(" ")?;
+    }
+    Ok(())
+}
+
+fn equation(out: &mut impl core::fmt::Write, a: Wave, b: Wave) -> core::fmt::Result {
+    out.write_str("grad(hill) = (")?;
+    scale(mut out, a.factor())?;
+    a.show(mut out, "x", true)?;
+    out.write_str(" ")?;
+    b.show(mut out, "y", false)?;
+    out.write_str(" + 0.4 x,\n              ")?;
+    scale(mut out, b.factor())?;
+    a.show(mut out, "x", false)?;
+    out.write_str(" ")?;
+    b.show(mut out, "y", true)?;
+    out.write_str(" + 0.4 y)")
+}
+
+fn gradient(a: Wave, b: Wave, x: f64, y: f64) -> (f64, f64) {
+    let (u, dx) = a.sample(x);
+    let (v, dy) = b.sample(y);
+    (dx * v + 0.4 * x, u * dy + 0.4 * y)
+}
+
+#[cfg(test)]
+extern crate std;
+
+#[test]
+fn partials_agree_with_the_surface() {
+    for cosine in [false, true] {
+        for second in [false, true] {
+            let a = Wave(rate: 3.0, cosine: cosine);
+            let b = Wave(rate: 2.0, cosine: second);
+            let h = |x: f64, y: f64| a.sample(x).0 * b.sample(y).0 + 0.2 * (x*x + y*y);
+            let (x,y) = (0.3, -0.4);
+            let (dx,dy) = gradient(a, b, x, y);
+            let e = 0.00001;
+            assert!((dx - (h(x+e,y) - h(x-e,y))/(2.0*e)).abs() < 0.000001);
+            assert!((dy - (h(x,y+e) - h(x,y-e))/(2.0*e)).abs() < 0.000001);
+        }
+    }
+}
+
+#[test]
+fn unit_factors_disappear() {
+    let mut out = std::string::String::new();
+    equation(mut out, Wave(rate: 1.0, cosine: true), Wave(rate: 1.5, cosine: false)).unwrap();
+    assert_eq!(out, "grad(hill) = (-sin(x) sin(1.5 y) + 0.4 x,\n              1.5 cos(x) cos(1.5 y) + 0.4 y)");
+}

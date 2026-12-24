@@ -241,28 +241,47 @@ pub fn count_leading_byte(bytes: &[u8], needle: u8, limit: usize) -> usize {
     bytes.get(..end).map_or(0, |prefix| scan_run(prefix, |v| v.eq(vector), |b| b == needle))
 }
 
-/// How many positions hold a pair that matches: `before` and `bytes` are read side by side.
+// Reduce sixteen complete vectors as a tree. Checking the length once
+// leaves the loads independent and lets the backend pair adjacent ones.
+const GROUP: usize = 16 * ByteChunk::WIDTH;
+
 #[inline]
-fn count_pairs(
-    before: &[u8],
+fn reduce_group(
+    group: &[u8; GROUP],
+    map: impl Fn(ByteChunk) -> ByteChunk,
+    join: impl Fn(ByteChunk, ByteChunk) -> ByteChunk,
+) -> Option<ByteChunk> {
+    let load = |i: usize| ByteChunk::load_unaligned(&group[i * ByteChunk::WIDTH..]);
+    let four = |i: usize| {
+        let (a, b, c, d) = (load(i)?, load(i + 1)?, load(i + 2)?, load(i + 3)?);
+        Some(join(join(map(a), map(b)), join(map(c), map(d))))
+    };
+    Some(join(join(four(0)?, four(4)?), join(four(8)?, four(12)?)))
+}
+
+/// A matching lane is 0xff, so adding it subtracts one. Start at 255 and
+/// complement once at the end. Fifteen groups of sixteen fit in a byte.
+#[inline]
+fn count_matching(
     bytes: &[u8],
-    vector: impl Fn(ByteChunk, ByteChunk) -> ByteChunk,
-    scalar: impl Fn(u8, u8) -> bool,
+    vector: impl Fn(ByteChunk) -> ByteChunk,
+    scalar: impl Fn(u8) -> bool,
 ) -> usize {
-    // A lane is a byte, so it counts 255 chunks and is added up.
-    const PIECE: usize = 255 * ByteChunk::WIDTH;
-    let one = ByteChunk::splat(1);
+    const W: usize = ByteChunk::WIDTH;
+    let full = ByteChunk::splat(255);
     let mut count = 0;
-    for (a, b) in before.chunks(PIECE).zip(bytes.chunks(PIECE)) {
-        let mut lanes = ByteChunk::splat(0);
-        for (x, y) in a.chunks_exact(ByteChunk::WIDTH).zip(b.chunks_exact(ByteChunk::WIDTH)) {
-            if let (Some(x), Some(y)) = (ByteChunk::load_unaligned(x), ByteChunk::load_unaligned(y)) {
-                lanes = lanes.wrapping_add(vector(x, y).and(one));
-            }
+    for mut piece in bytes.chunks(15 * GROUP) {
+        let mut lanes = full;
+        while let Some(group) = crate::simd::load_prefix::<GROUP>(piece) {
+            let Some(sum) = reduce_group(group, &vector, ByteChunk::wrapping_add) else { break };
+            lanes = lanes.wrapping_add(sum);
+            piece = &piece[GROUP..];
         }
-        let whole = a.len().min(b.len()) / ByteChunk::WIDTH * ByteChunk::WIDTH;
-        let rest = a[whole..].iter().zip(&b[whole..]);
-        count += lanes.sum_bytes() + rest.filter(|&(&x, &y)| scalar(x, y)).count();
+        while let Some(chunk) = ByteChunk::load_unaligned(piece) {
+            lanes = lanes.wrapping_add(vector(chunk));
+            piece = &piece[W..];
+        }
+        count += full.andnot(lanes).sum_bytes() + piece.iter().filter(|&&b| scalar(b)).count();
     }
     count
 }
@@ -302,23 +321,53 @@ pub fn positions(block: &[u8; 64], needle: u8) -> u64 {
 /// carriage return, and space). `after_space` says whether a word may start at the first byte.
 #[inline]
 pub fn count_ascii_words(bytes: &[u8], after_space: bool) -> usize {
-    let Some((&first, rest)) = bytes.split_first() else { return 0 };
-    let space = |v: ByteChunk| v.eq(ByteChunk::splat(b' ')).or(in_range(v, b'\t', b'\r'));
-    let is_space = |b: u8| matches!(b, b' ' | b'\t'..=b'\r');
-    usize::from(after_space && !is_space(first))
-        + count_pairs(bytes, rest, |a, b| space(a).andnot(space(b)), |a, b| is_space(a) && !is_space(b))
+    count_byte_words(bytes, after_space, b' ')
+}
+
+/// Count runs between ASCII white space or one additional byte separator.
+/// A mask bit says that the byte is a separator. Shift it one place to
+/// identify potential word starts, carrying the last bit to the next block.
+#[inline]
+pub fn count_byte_words(mut bytes: &[u8], after_space: bool, separator: u8) -> usize {
+    let mut count = 0usize;
+    let mut carry = u64::from(after_space);
+    let difference = separator ^ b' ';
+    while let Some(block) = crate::simd::load_prefix::<64>(bytes) {
+        let spaces = ByteChunk::positions(block, |v| {
+            let tabs = v.wrapping_add(ByteChunk::splat(0u8.wrapping_sub(b'\t'))).le(ByteChunk::splat(b'\r' - b'\t'));
+            // If only one bit distinguishes both delimiters, ignore that bit.
+            let space = if difference.is_power_of_two() {
+                v.or(ByteChunk::splat(difference)).eq(ByteChunk::splat(separator | b' '))
+            } else {
+                v.eq(ByteChunk::splat(b' ')).or(v.eq(ByteChunk::splat(separator)))
+            };
+            space.or(tabs)
+        });
+        let starts = ((spaces << 1) | carry) & !spaces;
+        // There cannot be more starts than bytes already consumed.
+        count = count.wrapping_add(starts.count_ones() as usize);
+        carry = spaces >> 63;
+        bytes = &bytes[64..];
+    }
+    let mut after_space = carry != 0;
+    for &byte in bytes {
+        let space = byte == separator || matches!(byte, b' ' | b'\t'..=b'\r');
+        count += usize::from(after_space && !space);
+        after_space = space;
+    }
+    count
 }
 
 /// Counts the bytes that do not continue a UTF-8 sequence: the characters of valid UTF-8.
 #[inline]
 pub fn count_utf8_starts(bytes: &[u8]) -> usize {
-    bytes.len() - count_pairs(bytes, bytes, |_, b| in_range(b, 0x80, 0xBF), |_, b| b & 0xC0 == 0x80)
+    bytes.len() - count_matching(bytes, |b| in_range(b, 0x80, 0xBF), |b| b & 0xC0 == 0x80)
 }
 
 /// Counts all occurrences of a byte.
 #[inline]
 pub fn count_byte(bytes: &[u8], needle: u8) -> usize {
-    count_pairs(bytes, bytes, |_, b| b.eq(ByteChunk::splat(needle)), |_, b| b == needle)
+    count_matching(bytes, |b| b.eq(ByteChunk::splat(needle)), |b| b == needle)
 }
 
 /// Counts LF bytes.
@@ -445,6 +494,15 @@ pub fn for_each_structural(bytes: &[u8], mut f: impl FnMut(usize, u8)) {
 /// Returns whether every byte is ASCII.
 #[inline]
 pub fn is_all_ascii(mut bytes: &[u8]) -> bool {
+    let bits = |part: &[u8]| reduce_group(crate::simd::load_prefix::<GROUP>(part)?, |v| v, ByteChunk::or);
+    while let Some(pair) = crate::simd::load_prefix::<{ 2 * GROUP }>(bytes) {
+        let Some(a) = bits(pair) else { break };
+        let Some(b) = bits(&pair[GROUP..]) else { break };
+        if a.or(b).any_non_ascii() {
+            return false;
+        }
+        bytes = &bytes[pair.len()..];
+    }
     if matches!(ByteChunk::WIDTH, 16 | 32) {
         while let Some(block) = crate::simd::load_prefix::<64>(bytes) {
             let Some(a) = ByteChunk::load_unaligned(block) else { break };

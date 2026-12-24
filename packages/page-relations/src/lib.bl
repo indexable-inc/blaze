@@ -1,8 +1,10 @@
-//! A ship's watch bill. A sailor has one job relation or an off-duty tag.
-//! The strings, highlights and count come from the same rows.
+//! The ship's watch bill. The strings, highlights and answers come from the same ECS rows.
+//! Positions are in page pixels. Each tag hangs from the one above it and can be dragged.
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod print;
+mod paper;
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]
@@ -11,13 +13,13 @@ mod tests;
 const DOES: ecs::Entity = ecs::Entity::from_parts(1, 1);
 const ANY: ecs::Entity = ecs::Entity::from_parts(2, 1);
 const REST: ecs::Entity = ecs::Entity::from_parts(3, 1);
-const JOBS: [&str; 8] = ["Steer", "Rigging", "Lookout", "Pumps", "Trim", "Deck", "Galley", "Rest"];
+const JOBS: [&str; 8] = ["steer", "fix ropes", "look out", "pump", "scrub", "turn sails", "eat", "rest"];
 const NAMES: [&str; 40] = [
-    "Ada", "Ash", "Bo", "Cato", "Dara", "Emil", "Fern", "Gale",
-    "Hana", "Idris", "Jo", "Kai", "Lin", "Mara", "Nico", "Ola",
-    "Paz", "Quin", "Ren", "Sam", "Tess", "Uli", "Vic", "Wren",
-    "Xavi", "Yara", "Zoe", "Arlo", "Bea", "Cy", "Dee", "Elio",
-    "Finn", "Gio", "Hugo", "Iris", "Jae", "Kit", "Luz", "Mo",
+    "Ida", "Tomas", "Wren", "Kofi", "Mira", "Sol", "Anouk", "Bram",
+    "Yuki", "Oren", "Lena", "Dario", "Asa", "Nils", "Pia", "Juno",
+    "Emeka", "Rosa", "Finn", "Tala", "Ivo", "Maren", "Kit", "Suri",
+    "Otto", "Noor", "Elio", "Greta", "Ravi", "Una", "Pavel", "Zadie",
+    "Hugo", "Inés", "Sami", "Vera", "Lars", "Amara", "Cy", "Edda",
 ];
 
 fn job(slot: usize) -> ecs::Id {
@@ -25,7 +27,6 @@ fn job(slot: usize) -> ecs::Id {
     ecs::Id::pair(DOES, ecs::Entity::from_parts(slot as u32 + 4, 1))
 }
 
-/// One person at the wheel and two in the rigging. Reinforcements join each watch in turn.
 fn assignment(i: usize) -> usize {
     match i {
         0 => 0,
@@ -40,7 +41,7 @@ fn example(query: u32) -> &'static str {
         0 => "task.matches_pattern(ecs::Id::pair(DOES, ANY), ANY)",
         1 => "task == rigging || task == lookout",
         2 => "crew.iter().filter(|o| o.as_pair().is_some())\n    .filter(|o| **o == task).nth(1).is_some()",
-        _ => "task == ecs::Id::tag(REST)",
+        _ => "task == scrub || task == eat || task == ecs::Id::tag(REST)",
     }
 }
 
@@ -49,7 +50,7 @@ fn summary(query: u32) -> &'static str {
         0 => "Match any job on the frigate.",
         1 => "Find the sailors working high in the rigging or on lookout.",
         2 => "Find sailors who share a job with someone else.",
-        _ => "Find the sailors resting between watches.",
+        _ => "Find sailors with no urgent work.",
     }
 }
 
@@ -57,77 +58,234 @@ fn summary(query: u32) -> &'static str {
 fn selected(task: ecs::Id, crew: [ecs::Id], query: u32) -> bool {
     let rigging = job(1);
     let lookout = job(2);
+    let scrub = job(4);
+    let eat = job(6);
     match query {
         0 => task.matches_pattern(ecs::Id::pair(DOES, ANY), ANY),
         1 => task == rigging || task == lookout,
         2 => crew.iter().filter(|o| o.as_pair().is_some())
             .filter(|o| **o == task).nth(1).is_some(),
-        _ => task == ecs::Id::tag(REST),
+        _ => task == scrub || task == eat || task == ecs::Id::tag(REST),
     }
 }
 
-#[derive(Clone, Copy)]
-type Place(x: i32, y: i32, tilt: i32)
+type Roster(rows: [ecs::Id; 40], n: usize)
 
-fn thread(out: &mut impl core::fmt::Write, from: Place, to: Place, hot: bool) -> core::fmt::Result {
-    let ink = if hot { "#ff6a00" } else { "currentColor" };
-    let opacity = if hot { "1" } else { ".36" };
-    let x = from.x;
-    let y = from.y + 10;
-    let a = to.x;
-    let b = to.y - 10;
-    let mid = (x + a) / 2;
-    let sag = (y + b) / 2 + (x - a).abs() / 12;
-    write!(out, r#"<path d="M{x} {y}Q{mid} {sag} {a} {b}" fill="none" stroke="{ink}" opacity="{opacity}" stroke-width="1.8"/>"#)
-}
-
-fn paper(out: &mut impl core::fmt::Write, at: Place, label: &str, width: i32, color: &str, ink: &str) -> core::fmt::Result {
-    let x = at.x;
-    let y = at.y;
-    let angle = at.tilt;
-    let left = -width / 2;
-    write!(out, r##"<g transform="translate({x} {y}) rotate({angle})"><rect x="{}" y="-11" width="{width}" height="32" rx="4" opacity=".11"/><rect x="{left}" y="-16" width="{width}" height="32" rx="4" fill="{color}" stroke="#0002"/><rect x="{left}" y="-16" width="{width}" height="32" rx="4" fill="url(#tag-gloss)"/><circle cy="-10" r="2.1" fill="#0007" stroke="#fff7"/><text y="8" fill="{ink}">{label}</text></g>"##, left + 3)
-}
-
-/// Inner SVG for a 960 by 430 stage. Each column is a watch and each tag is one person.
-fn draw(out: &mut impl core::fmt::Write, t: f64, crew: u32, query: u32) -> core::fmt::Result {
-    let n = crew.clamp(4, 40) as usize;
+fn roster(size: u32) -> Roster {
+    let n = size.clamp(4, 40) as usize;
     let mut rows = [ecs::Id::tag(REST); 40];
     for (i, row) in rows.iter_mut().take(n).enumerate() { *row = job(assignment(i)); }
-    let crew = &rows[..n];
-    let mut total = 0;
+    Roster { rows, n }
+}
 
-    out.write_str(r##"<defs><linearGradient id="tag-gloss" x2="0" y2="1"><stop stop-color="white" stop-opacity=".26"/><stop offset=".52" stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="#704e1a" stop-opacity=".09"/></linearGradient></defs><g text-anchor="middle" font-family="Blaze Mono,monospace" font-size="16">"##)?;
-    let ship = Place(x: 480 + (math::sin(t) * 4.0) as i32, y: 27, tilt: 0);
-    let columns = (0..JOBS.len()).filter(|slot| crew.contains(&job(*slot))).count() as i32;
-    let spacing = (940 / columns).min(148);
-    let mut column = 0;
-    for (slot, title) in JOBS.iter().enumerate() {
-        let task = job(slot);
-        if !crew.contains(&task) { continue; }
-        let x = 480 + (2 * column + 1 - columns) * spacing / 2;
-        let phase = t * 1.3 + slot as f64 * 0.7;
-        let sway = math::sin(phase);
-        let tag = Place(x: x + (sway * 5.0) as i32, y: 106 + (slot % 2) as i32 * 11, tilt: (sway * 3.0) as i32);
-        let hot = selected(task, crew, query);
-        thread(&mut *out, ship, tag, hot)?;
-        let mut above = tag;
-        let mut row = 0;
-        for (i, name) in NAMES.iter().take(n).enumerate() {
-            if job(assignment(i)) != task { continue; }
-            if hot { total += 1; }
-            row += 1;
-            let lean = math::sin(phase - row as f64 * 0.36);
-            let sailor = Place(x: tag.x + (lean * 9.0) as i32, y: tag.y + row * 43, tilt: (lean * 5.0) as i32);
-            thread(&mut *out, above, sailor, hot)?;
-            write!(out, r#"<g data-sailor="{i}" opacity="{}">"#, if hot { "1" } else { ".56" })?;
-            paper(&mut *out, sailor, *name, 78, if hot { "#ff6a00" } else { "#f6f2e9" }, "#191711")?;
-            out.write_str("</g>")?;
-            above = sailor;
-        }
-        paper(&mut *out, tag, *title, 98, if hot { "#17586a" } else { "#dedbd2" }, if hot { "white" } else { "#242321" })?;
-        column += 1;
+#[derive(Clone, Copy, Default)]
+type Tag(x: f64, y: f64, vx: f64, vy: f64, width: f64)
+
+/// Zero is no tag. One is the ship, then the jobs, then each sailor.
+const FIRST: usize = 10;
+type Mobile(
+    tags: [Tag; 50], held: usize, over: usize, seen: usize,
+    until: f64, turn: usize, last: f64, font: f64,
+    px: f64, py: f64, dx: f64, dy: f64,
+)
+
+#[derive(Clone, Copy)]
+type Stage(w: f64, h: f64, font: f64, dt: f64)
+
+impl Mobile {
+    fn new() -> Mobile {
+        Mobile { tags: [Tag::default(); 50], held: 0, over: 0, seen: 0, until: 0.0, turn: 0,
+            last: 0.0, font: 0.0, px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 }
     }
-    paper(&mut *out, ship, "Frigate", 122, "#17586a", "white")?;
-    write!(out, r#"<text x="480" y="421" fill="currentColor">{total} of {n} sailors</text></g>"#)
+
+    fn pointer(mut self, kind: u32, x: f64, y: f64) {
+        if kind == 3 {
+            if self.held == 0 { self.over = 0; }
+            return;
+        }
+        self.px = x;
+        self.py = y;
+        if kind == 2 { self.held = 0; }
+        if self.held != 0 { return; }
+        self.over = 0;
+        for (i, tag) in self.tags.iter().enumerate().rev() {
+            if tag.width > 0.0 && (tag.x - x).abs() < tag.width * 0.5 + 5.0 && y > tag.y - 5.0 && y < tag.y + self.font * 1.75 + 5.0 {
+                self.over = i;
+                if kind == 1 {
+                    self.held = i;
+                    self.dx = tag.x - x;
+                    self.dy = tag.y - y;
+                }
+                break;
+            }
+        }
+    }
+
+    fn pull(mut self, stage: Stage, id: usize, label: &str, x: f64, y: f64, spring: f64) {
+        let Some(tag) = self.tags.get_mut(id) else { return; };
+        let width = stage.font * (label.chars().count() as f64 * 0.6 + 1.3);
+        let dt = stage.dt;
+        if self.held == id {
+            let a = self.px + self.dx;
+            let b = self.py + self.dy;
+            tag.vx = (a - tag.x) * 0.5 / dt.max(0.008);
+            tag.vy = (b - tag.y) * 0.5 / dt.max(0.008);
+            tag.x = a;
+            tag.y = b;
+        } else if tag.width == 0.0 || dt == 0.0 {
+            tag.x = x;
+            tag.y = y;
+            tag.vx = 0.0;
+            tag.vy = 0.0;
+        } else {
+            tag.vx += ((x - tag.x) * spring * 0.42 - tag.vx * 3.4) * dt;
+            tag.vy += ((y - tag.y) * spring - tag.vy * 9.0) * dt;
+            tag.x += tag.vx * dt;
+            tag.y += tag.vy * dt;
+        }
+        tag.width = width;
+        let edge = width * 0.5 + 9.0;
+        let a = tag.x.max(edge).min(stage.w - edge - 5.0);
+        let b = tag.y.max(9.0).min(stage.h - stage.font * 1.75 - 17.0);
+        if a != tag.x { tag.x = a; tag.vx *= -0.3; }
+        if b != tag.y { tag.y = b; tag.vy *= -0.3; }
+    }
+
+    fn answer(self, out: &mut impl core::fmt::Write, size: u32, query: u32) -> core::fmt::Result {
+        let all = roster(size);
+        let crew = &all.rows[..all.n];
+        if self.over >= FIRST && self.over - FIRST < all.n {
+            let i = self.over - FIRST;
+            if let (Some(name), Some(task)) = (NAMES.get(i), JOBS.get(assignment(i))) {
+                if assignment(i) == 7 { return write!(out, "{name}: Sailor(), Rest()"); }
+                return write!(out, "{name}: Sailor(), Does({task})");
+            }
+        }
+        let count = crew.iter().filter(|task| selected(**task, crew, query)).count();
+        let what = match query {
+            0 => "have a job",
+            1 => "are doing something risky, high up in the masts",
+            2 => "share a job",
+            _ => "are doing nothing urgent",
+        };
+        write!(out, "{count} of {} sailors {what}.", all.n)
+    }
+
+    fn follow(mut self, n: usize, t: f64) {
+        if self.over != 0 {
+            self.seen = if self.over >= FIRST { self.over } else {
+                (0..n).find(|i| assignment(*i) + 2 == self.over).map(|i| i + FIRST).unwrap_or(1)
+            };
+            self.until = t + 5.0;
+        } else if t >= self.until || self.seen == 0 || self.seen >= FIRST + n {
+            self.turn = if self.until == 0.0 { 1 } else { (self.turn + 1) % n };
+            self.seen = FIRST + self.turn;
+            self.until = t + 6.0;
+        }
+    }
+
+    fn draw(mut self, out: &mut impl core::fmt::Write, t: f64, size: u32, query: u32, width: f64, height: f64) -> core::fmt::Result {
+        let all = roster(size);
+        let crew = &all.rows[..all.n];
+        let w = width.max(260.0);
+        let h = height.max(300.0);
+        let phone = w < 600.0;
+        let base: f64 = if phone { 12.0 } else { 15.0 };
+        let caption = base.min(13.0);
+        let pw = if phone { w * 0.78 } else { (w * 0.29).min(320.0) };
+        let ph = (pw - 18.0) * 0.75 + 22.0 + caption * 6.0;
+        let px = if phone { (w - pw) * 0.5 - 6.0 } else { w - pw - 40.0 };
+        let py = if phone { h - ph - 26.0 } else { 9.0 };
+        let columns = (0..JOBS.len()).filter(|slot| crew.contains(&job(*slot))).count();
+        let deep = (0..JOBS.len()).map(|slot| crew.iter().filter(|id| **id == job(slot)).count()).max().unwrap_or(1);
+        let tiers = if phone { 2 } else { 1 };
+        let across = columns.div_ceil(tiers);
+        let mw = if phone { w } else { w - pw - 66.0 };
+        let mh = if phone { h - ph - 44.0 } else { h };
+        // Reserve room for the longest name and at least one tag height per sailor.
+        let rows = (deep as f64 - 0.4).max(4.0);
+        let width_limit = mw / (across as f64 * if phone { 7.4 } else { 4.9 });
+        let height_limit = mh / (5.0 + tiers as f64 * (6.4 + rows * 2.0));
+        let font = base.min(width_limit).min(height_limit).max(9.0);
+        let stage = Stage(w: mw, h: mh, font: font, dt: (t - self.last).clamp(0.0, 0.034));
+        self.font = font;
+        self.last = t;
+        for tag in self.tags.iter_mut().skip(FIRST + all.n) { tag.width = 0.0; }
+        if self.over >= FIRST + all.n { self.over = 0; self.held = 0; }
+        self.follow(all.n, t);
+        let wind = math::sin(t * 0.8) * 3.0 + math::sin(t * 1.9) * 1.5;
+        let home = stage.w * 0.5;
+        self.pull(stage, 1, "ship", home, 12.0, 90.0);
+        let ship = self.tags[1];
+        let stagger = if phone || columns as f64 * font * 7.2 <= stage.w { 0.0 } else { font * 2.3 };
+        let top = font * 5.0;
+        let tall = (stage.h - top) / tiers as f64;
+        let down = font * 3.4;
+        let step = (font * 2.4).min((tall - down - stagger - font * 3.0) / rows);
+
+        paper::begin(&mut *out, font)?;
+        let mut k = 0usize;
+        for (slot, label) in JOBS.iter().enumerate() {
+            let task = job(slot);
+            if !crew.contains(&task) { self.tags.get_mut(slot + 2).ok_or(core::fmt::Error)?.width = 0.0; continue; }
+            let x = stage.w * ((k / tiers) as f64 + 0.5) / across as f64;
+            let rise = (k % 2) as f64 * stagger;
+            let y = top + (k % tiers) as f64 * tall + rise;
+            self.pull(stage, slot + 2, *label, x + wind + (ship.x - home) * 0.55, y + (ship.y - 12.0) * 0.55, 60.0);
+            let tag = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
+            let hot = query > 0 && selected(task, crew, query);
+            let dim = query > 0 && !hot;
+            paper::thread(&mut *out, ship, tag, font, false, dim)?;
+            let mut up = tag;
+            let mut row = 0.0;
+            for (i, name) in NAMES.iter().take(all.n).enumerate() {
+                if assignment(i) != slot { continue; }
+                self.pull(stage, FIRST + i, *name, tag.x + wind * (0.6 + row * 0.5), tag.y - rise + stagger + down + row * step, 34.0);
+                let here = *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?;
+                paper::thread(&mut *out, up, here, font, hot, dim)?;
+                row += 1.0;
+                up = here;
+            }
+            k += 1;
+        }
+        let near = self.tags.get(self.seen).copied().unwrap_or(ship);
+        let a = if phone { near.x } else { near.x + near.width * 0.5 };
+        let b = near.y + font * if phone { 1.75 } else { 0.875 };
+        paper::line(&mut *out, a, b, px + pw * 0.5, py + 4.0, true, false)?;
+        paper::tag(&mut *out, ship, "ship", font, 0, false, false, self.seen == 1)?;
+        for (slot, label) in JOBS.iter().enumerate() {
+            let tag = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
+            if tag.width == 0.0 { continue; }
+            let dim = query > 0 && !selected(job(slot), crew, query);
+            paper::tag(&mut *out, tag, *label, font, 1, false, dim, false)?;
+        }
+        for (i, name) in NAMES.iter().take(all.n).enumerate() {
+            let hot = query > 0 && selected(job(assignment(i)), crew, query);
+            write!(out, r#"<g data-sailor="{i}"{}>"#, if hot { " data-match=\"1\"" } else { "" })?;
+            paper::tag(&mut *out, *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?, *name, font, 2, hot, query > 0 && !hot, self.seen == FIRST + i)?;
+            out.write_str("</g>")?;
+        }
+        out.write_str("</g>")?;
+        print::show(&mut *out, px, py, pw, caption, self.seen, all.n, t)
+    }
+}
+
+fn draw(out: &mut impl core::fmt::Write, t: f64, crew: u32, query: u32) -> core::fmt::Result {
+    let mut mobile = Mobile::new();
+    mobile.draw(&mut *out, t, crew, query, 960.0, 430.0)
+}
+
+fn outline(out: &mut impl core::fmt::Write, query: u32) -> core::fmt::Result {
+    let path = match query {
+        2 => "M83 27Q61.5 48 40 66M83 27Q104.5 48 126 66",
+        3 => "M40 27v9M40 65v-9M34 40l12 12M46 40l-12 12",
+        _ => "M40 27Q40 48 40 66",
+    };
+    let key = match query { 1 => "Risky", 3 => "Urgent", _ => "?job" };
+    let x = if query == 2 { 83 } else { 40 };
+    write!(out, r#"<path d="{path}"/>"#)?;
+    paper::outline(&mut *out, x, 1, key, query == 0 || query == 2)?;
+    paper::outline(&mut *out, 40, 65, "Sailor", false)?;
+    if query == 2 { paper::outline(&mut *out, 126, 65, "Sailor", false)?; }
+    Ok(())
 }

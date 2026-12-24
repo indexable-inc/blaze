@@ -1,0 +1,137 @@
+http	Web	Send HTTP requests and read responses
+h1	Web	Encode HTTP/1.1 requests and parse responses
+h2	Web	Handle HTTP/2 streams and header compression
+quic	Web	Manage QUIC connections over UDP
+tls	Web	Open encrypted connections with TLS 1.3
+ws	Web	Exchange messages over WebSockets
+sse	Web	Parse and format server-sent events
+router	Web	Match URL paths to request handlers
+url	Web	Parse and validate URLs
+query	Web	Read and write query strings and form data
+cookie	Web	Read and write HTTP cookies
+jwt	Web	Sign and verify JSON Web Tokens
+dns	Web	Encode DNS queries and decode replies
+cidr	Web	Check whether an IP address falls in a range
+rate	Web	Limit requests and retry with backoff
+html	Web	Parse and render HTML5 documents
+markup	Web	Parse and escape HTML and XML
+graphql	Web	Check GraphQL queries against a schema
+net	Web	Open connections and listen for clients
+sql	Data	Check SQL statements against a schema
+sqlite	Data	Run checked queries on SQLite files
+db	Data	Run SQL on an embedded B+ tree database
+pg	Data	Connect to Postgres
+kv	Data	Store blobs by key in a directory
+storage	Data	Manage transactions on disk
+parquet	Data	Read and write columnar Parquet files
+arrow-ipc	Data	Read and write Apache Arrow streams
+columns	Data	Store rows by column in memory
+frame	Data	Plan and run queries on data frames
+rows	Data	Filter and sort rows
+json	Data	Read and write JSON
+toml	Data	Read and write TOML config files
+yaml	Data	Read and write YAML config files
+csv	Data	Read and write CSV and TSV files for spreadsheets
+cbor	Data	Encode and decode binary data as CBOR
+format-core	Data	Define and validate binary records
+memo	Data	Cache function results
+search	Data	Rank documents by search terms
+converge	Data	Merge changes made offline across replicas
+file-system	Files	Read and write files
+glob	Files	Match file names against wildcard patterns
+watch	Files	Detect file changes
+vfs	Files	Mount a virtual file system
+tar	Files	Read and write tar archives
+zip	Files	Read and write ZIP archives
+zstd	Files	Compress and decompress data with Zstandard
+deflate	Files	Compress data with gzip or zlib
+lz4	Files	Compress and decompress LZ4 blocks
+snappy	Files	Compress and decompress Snappy streams
+bzip2	Files	Decompress bzip2 files
+git	Files	Check the status of a Git repository
+diff	Files	Compare text and apply patches
+sniff	Files	Identify file types from their contents
+regex	Text	Search text with regular expressions
+automaton	Text	Search for many words in a single pass
+memchr	Text	Find a byte in a buffer
+text	Text	Convert values to and from text
+strx	Text	Split, transform and sort strings
+template	Text	Fill Mustache templates with data
+markdown	Text	Render Markdown as HTML or terminal text
+commonmark	Text	Parse Markdown using CommonMark rules
+highlight	Text	Colour source code by syntax
+bidi	Text	Lay out mixed left-to-right and right-to-left text
+unicode	Text	Look up Unicode character properties
+semver	Text	Compare semantic versions
+time	Text	Parse dates, times and UTC offsets
+cron	Text	Find the next run in a cron schedule
+uuid	Text	Generate unique IDs
+bpe	Text	Count tokens for a language model
+cad	Graphics & maths	Model solid parts in 3D
+cad-cloth	Graphics & maths	Draft sewing patterns and simulate fabric
+cad-print	Graphics & maths	Check parts for 3D printing
+cad-mesh	Graphics & maths	Turn solids into triangle meshes
+pbr	Graphics & maths	Render materials with physically based lighting
+gpu	Graphics & maths	Write GPU shaders in Blaze
+image	Graphics & maths	Read and write PNG images
+video	Graphics & maths	Package video frames in MP4 files
+video-encoder	Graphics & maths	Compress video frames
+ui	Graphics & maths	Lay out windows and text
+window	Graphics & maths	Open a window to draw in
+units	Graphics & maths	Check units of measurement in calculations
+math	Graphics & maths	Reproduce floating-point results across machines
+autodiff	Graphics & maths	Compute derivatives and gradients for machine learning
+audio	Audio	Play and record sound
+tts	Audio	Convert text to speech
+crypto	Security	Encrypt data and exchange keys
+pqc	Security	Use post-quantum key exchange and signatures
+ed25519	Security	Verify Ed25519 signatures
+frost	Security	Combine partial signatures into a threshold signature
+blake3	Security	Hash data with BLAKE3
+sha256	Security	Hash data with SHA-256
+sha1	Security	Compute SHA-1 hashes for Git
+secret	Security	Clear secrets from memory after use
+otp	Security	Generate one-time passwords for two-factor login
+keys	Security	Access keys in the system keychain
+random	Security	Generate random numbers
+parallel	Concurrency	Split work across CPU cores
+tasks	Concurrency	Run async tasks
+actors	Concurrency	Exchange messages between services
+queue	Concurrency	Pass work between threads through queues
+work-queue	Concurrency	Distribute jobs across a worker pool
+atomics	Concurrency	Update shared values without locks
+lock	Concurrency	Protect shared data with a mutex
+timer-wheel	Concurrency	Schedule and cancel timers
+channel	Concurrency	Give each reader a cursor in a shared log
+ecs	Concurrency	Organise entities, components and systems for games
+own	Collections	Store values in lists, maps and boxes
+hash	Collections	Build hash maps and sets
+swiss	Collections	Probe SwissTable hash tables
+inline-vec	Collections	Store small lists without heap allocation
+pool	Collections	Track items in a pool with checked references
+alloc_stacks	Collections	Allocate memory from stacks or by size class
+persistent	Collections	Keep earlier versions of a tree
+intern	Collections	Store one copy of each distinct value
+static-search	Collections	Search a fixed set of sorted keys
+union-find	Collections	Merge sets and test membership
+radix	Collections	Sort numbers by digit
+sort	Collections	Order values with a comparison function
+cli	Terminal	Parse command-line arguments and generate help
+terminal	Terminal	Style text and display tables
+vt	Terminal	Emulate a terminal
+vim	Terminal	Edit text with Vim key bindings
+tiling	Terminal	Split a screen into panes
+process	Terminal	Start and monitor programs
+shell	Terminal	Run a desktop shell on macOS
+sh	Terminal	Write shell scripts with structured data
+ssh	Terminal	Open a remote shell over SSH
+sysmon	Terminal	Monitor system and process activity
+sim	Testing & tools	Run tests in a repeatable simulation
+check	Testing & tools	Look for race conditions in lock-free code
+sandbox	Testing & tools	Restrict a program’s access to system resources
+snapshot	Testing & tools	Compare output with a saved snapshot
+benchmark	Testing & tools	Measure how long code takes to run
+trace	Testing & tools	Record events and their timing
+replay_trace	Testing & tools	Replay a run with recorded inputs
+meter	Testing & tools	Measure resource use in a thread
+live	Testing & tools	Reload code while a program runs (hot reload)
