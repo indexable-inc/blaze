@@ -584,6 +584,125 @@ test "native regalloc keeps multi-word constants hoisted over 1-word constants a
     }
 }
 
+test "a counter and its next value share a register unless one is alive where the other is made" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = enum { two_ways_out, old_value_behind_the_loop, old_value_in_the_turn, two_ways_back };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "count", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const on = try b.createBlock();
+        const again = try b.createBlock();
+        const hit = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        const x = try b.param(2);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+        b.switchToBlock(body);
+        const byte = try b.load8(try b.gep(p, i, 1), 0);
+        try b.branch(try b.cmp(.cmp_eq, byte, x), hit, on);
+        b.switchToBlock(on);
+        const next = try b.add(i, try b.constU64(1));
+        // The byte behind is the next one to look at if it is even, and else the one after it.
+        const old = if (case == .old_value_in_the_turn) try b.load8(try b.gep(p, i, 1), 0) else byte;
+        try b.writeVar(0, on, next);
+        const far = try b.add(next, try b.constU64(1));
+        if (case == .two_ways_back) {
+            try b.branch(try b.cmp(.cmp_eq, try b.bitAnd(byte, try b.constU64(1)), try b.constU64(0)), head, again);
+        } else if (case == .old_value_behind_the_loop) {
+            try b.branch(try b.cmp(.cmp_eq, old, try b.constU64(7)), hit, again);
+        } else try b.branch(try b.cmp(.cmp_eq, old, try b.constU64(7)), done, again);
+        b.switchToBlock(again);
+        try b.writeVar(0, again, if (case == .two_ways_back) far else next);
+        try b.jump(head);
+        b.switchToBlock(hit);
+        try b.ret(try b.add(i, try b.constU64(100)));
+        b.switchToBlock(done);
+        try b.ret(try b.readVar(0, done));
+        _ = try module.addFunction(a, try b.finish());
+        const f = &module.functions.items[0];
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const alloc = try regalloc.allocate(arena.allocator(), f, .native, &.{});
+        const phi = f.blocks.items[head].inst_start + 1;
+        var shared: usize = 0;
+        for (f.phiArgsOf(phi)) |inc| shared += @intFromBool(inc.block != entry and std.meta.eql(alloc.locs[phi], alloc.locs[inc.value]));
+        try t.expectEqual(@as(usize, if (case == .two_ways_out or case == .two_ways_back) 1 else 0), shared);
+        // The check of the allocation reads this code.
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        if (builtin.cpu.arch != .aarch64 or builtin.os.tag == .windows or !@import("../../executable_memory.zig").live) continue;
+        const code = try jit.loadJitBytes(std.mem.sliceAsBytes(image.words.items));
+        defer @import("../../../fast/os_fast.zig").unmapPages(code);
+        const bytes = [_]u8{ 2, 4, 5, 6, 3, 9, 8, 7, 2, 1 };
+        for (0..bytes.len + 1) |size| for ([_]u64{ 1, 2, 3, 8, 77 }) |want| {
+            var at: usize = 0;
+            const expected: u64 = while (at < size) {
+                if (bytes[at] == want) break at + 100;
+                const seven = bytes[at] == 7;
+                if (case == .old_value_behind_the_loop and seven) break at + 100;
+                at += 1;
+                if (case == .two_ways_back) at += bytes[at - 1] & 1 else if (seven) break at;
+            } else at;
+            const run: *const fn ([*]const u8, u64, u64) callconv(.c) u64 = @ptrCast(code.ptr);
+            try t.expectEqual(expected, run(&bytes, size, want));
+        };
+    }
+}
+
+test "vectors that have registers cost a leaf function no frame and leave its words where they are" {
+    const t = std.testing;
+    const a = t.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{ .ptr, .ptr, .ptr, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    var params: [6]ssa.ValueId = undefined;
+    for (&params, 0..) |*v, i| v.* = try b.param(@intCast(i));
+    try b.writeVar(0, entry, params[0]);
+    try b.writeVar(1, entry, try b.load128(.u64x2, params[2], 0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const p = try b.readVar(0, head);
+    const sum = try b.v128(.vadd_u64x2, try b.readVar(1, head), try b.load128(.u64x2, p, 0));
+    const next = try b.gep(p, try b.constU64(2), 8);
+    try b.writeVar(0, head, next);
+    try b.writeVar(1, head, sum);
+    try b.branch(try b.cmp(.cmp_ult, next, params[1]), head, done);
+    try b.sealBlock(head);
+    b.switchToBlock(done);
+    try b.store128(params[2], sum, 0);
+    try b.ret(try b.add(params[3], try b.mul(params[4], params[5])));
+    _ = try module.addFunction(a, try b.finish());
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+    try t.expectEqual(@as(u32, 0), image.fn_frame_sizes.items[0]);
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag == .windows or !@import("../../executable_memory.zig").live) return;
+    const code = try jit.loadJitBytes(std.mem.sliceAsBytes(image.words.items));
+    defer @import("../../../fast/os_fast.zig").unmapPages(code);
+    const input = [_]u64{ 1, 10, 2, 20, 3, 30, 4, 40 };
+    var total = [_]u64{ 100, 1000 };
+    const run: *const fn ([*]const u64, [*]const u64, *[2]u64, u64, u64, u64) callconv(.c) u64 = @ptrCast(code.ptr);
+    try t.expectEqual(@as(u64, 7 + 5 * 3), run(&input, input[input.len..].ptr, &total, 7, 5, 3));
+    try t.expectEqual([2]u64{ 110, 1100 }, total);
+}
+
 test "tail cycle changes arity, swaps possibly overlapping pointers and emits no calls" {
     const a = std.testing.allocator;
     var m: Module = .{};

@@ -350,6 +350,11 @@ test "rust.code a block for Linux names the file of a library that every system 
         .{ "#[link(name=\"X11\")] #[link(name=\"z\")]", "libX11.so.6 or z!f", false },
         .{ "#[link(name=\"asound\", kind=\"static\")]", "asound!f", false },
         .{ "#[link(name=\"asound\", kind=\"framework\")]", "asound!f", false },
+        // As std has it for its unwinder.
+        .{ "#[link(name=\"asound\", cfg(not(target_feature=\"crt-static\")))]", "libasound.so.2!f", true },
+        .{ "#[link(cfg(all()), name=\"asound\",)]", "libasound.so.2!f", true },
+        .{ "#[link(name=\"asound\", kind=\"static\", cfg(target_feature=\"crt-static\"))]", "f", true },
+        .{ "#[link(name=\"z\", cfg(any()))] #[link(name=\"asound\", cfg(all()),)]", "libasound.so.2!f", true },
     }) |case| for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .aapcs64 }) |target| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();

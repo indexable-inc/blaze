@@ -471,5 +471,6 @@ test "rust.syntax a function says what it yields" {
         _ = try f.read(edition, .file, "const fn f() yields i32 {}", "remove const before fn");
         _ = try f.read(edition, .file, "fn f() yields i32 -> i32 {}", "remove the result");
     }
-    _ = try f.read(.rust2024, .file, "fn f() yields i32 {}", "");
+    _ = try f.read(.rust2024, .file, "fn f() yields i32 {}", "write `gen fn f() -> T`, or move the package to Blaze 2027");
+    _ = try f.read(.rust2024, .file, "gen fn f() -> i32 {}", null);
 }

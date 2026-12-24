@@ -7,6 +7,7 @@ mod arrow;
 mod cbor;
 mod color;
 mod corpus;
+mod git;
 mod image;
 mod keys;
 mod lz4;
@@ -42,6 +43,7 @@ fn main() -> Result<(), Failure> {
         "arrow" => arrow::make(scale),
         "cbor" => cbor::make(scale),
         "color" => color::make(scale),
+        "git" => git::make(scale),
         "image" => image::make(scale),
         "keys" => keys::make(scale),
         "lz4" => lz4::make(scale),

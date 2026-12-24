@@ -3335,7 +3335,7 @@ fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u
     return error.CyclicDrops;
 }
 
-const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
+pub const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
 
 /// Runs every row, and names each one that fails on a line of its own.
 /// The number of a row is what rustc says. One with a first column is refused before flow, or as a gap.

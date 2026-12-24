@@ -5,6 +5,7 @@ const std = @import("std");
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
 const builtin = @import("../names/builtin.zig");
+const cfg = @import("../names/cfg.zig");
 pub const Target = @import("../../ir/ssa/mod.zig").convention.Target;
 const Import = @import("../../ir/ssa/mod.zig").Import;
 const system = @import("../../fast/system_libraries.zig");
@@ -116,7 +117,7 @@ const win32 = std.StaticStringMap(void).initComptime(.{
 });
 
 fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !void {
-    for (q.attrs(block)) |place| {
+    attributes: for (q.attrs(block)) |place| {
         const home = q.fact(block, .shell);
         const tree = &q.src(block, place).tree;
         if (tree.tag(place.node) != .attr) continue;
@@ -133,6 +134,16 @@ fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Li
         var link: Link = .{ .name = "" };
         var host = false;
         while (i + 1 < end) : (i += 4) {
+            // std names the library of its unwinder so. Where the condition does not hold, the attribute says nothing.
+            if (i + 3 < end and v.tokens.tags[i + 1] == .l_paren and std.mem.eql(u8, v.word(i), "cfg")) {
+                const close = v.mate(i + 1);
+                var needs: cfg.Needs = .{};
+                if (!try cfg.eval(v, i + 2, close, q.db.crates.inReuseKey()[block.crate].options.cfg, &needs)) continue :attributes;
+                if (close + 2 < end and v.tokens.tags[close + 1] != .comma) return error.GapLinkedLibrary;
+                // To where a value would have ended.
+                i = close - 2;
+                continue;
+            }
             if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
             const value = try builtin.decode(a, v, i + 2);
             const key = v.word(i);

@@ -364,7 +364,7 @@ fn instruction(r: *Reader) ?Step {
         },
         0xc1, 0xd3 => {
             const kind = m.reg & 7;
-            if (!r.wide or (kind != 4 and kind != 5 and kind != 7)) return null;
+            if (kind != 1 and (!r.wide or kind != 4 and kind != 5 and kind != 7)) return null;
             if (op == 0xd3) return .{ .kind = .op, .rd = rm, .a = rm, .b = RCX, .order = .arith, .flags_out = true };
             _ = r.byte();
             return .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true };
@@ -430,6 +430,8 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             else => null,
         } else null,
         0x80...0x8f => return .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) },
+        // BSWAP of RAX, the only one that is written.
+        0xc8 => return if (prefix == .none and r.bit(0) == 0) .{ .kind = .op, .rd = RAX, .a = RAX } else null,
         else => {},
     }
     const m = modrm(r) orelse return null;

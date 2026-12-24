@@ -98,11 +98,12 @@ pub fn item(p: *P, outer: L) E!I {
 
 /// `fn f(..) yields T`. The word is a name everywhere else, and no other name can stand here.
 fn atYields(p: *P) bool {
-    return p.word("yields") and p.tokens.editionAt(p.pos).isBlaze();
+    return p.word("yields");
 }
 
 /// What each turn of a loop over a call gets. The body gives it with `yield`, and ends without a value.
 fn yields(p: *P, flags: *t.FnFlags) E!I {
+    if (!p.tokens.editionAt(p.pos).isBlaze()) return p.fail("write `gen fn f() -> T`, or move the package to Blaze 2027: this edition does not know `yields`");
     if (flags.is_async) return p.fail("remove async before fn: a function that yields can wait");
     if (flags.is_extern or flags.variadic) return p.fail("remove extern: only a function with Rust's own convention can yield");
     if (flags.is_const) return p.fail("remove const before fn: a function that yields runs only in the program");

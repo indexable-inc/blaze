@@ -23,7 +23,7 @@ const Arm = @import("../regalloc.zig").For(struct {
         const ops = func.insts.items(.op);
         return switch (ops[user]) {
             .add, .sub, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => is_rhs and val <= 4095,
-            .shl, .lsr, .asr => is_rhs,
+            .shl, .lsr, .asr, .ror, .ror32 => is_rhs,
             .bit_and, .bit_or => is_rhs and enc.encodeLogicalImm64(val) != null,
             .bit_xor => is_rhs and (val == std.math.maxInt(u64) or enc.encodeLogicalImm64(val) != null),
             .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => enc.encodeFpImm8(val, func.insts.items(.ty)[user] == .f32) != null,
@@ -59,6 +59,11 @@ const Arm = @import("../regalloc.zig").For(struct {
 
     /// The system's code behind the address of a thread-local returns in x0 and keeps x1 to x15.
     pub const THREAD_LOST: ?u16 = 1;
+    /// Whether an operation on vectors leaves all words but its result where they are. See `calls.vector`: only the
+    /// exchange of 16 bytes works in registers that a value can have. The others use x16 and x17, which none has.
+    pub fn vectorKeepsWords(op: ?ssa.VectorOp) bool {
+        return if (op) |x| x != .cas128 else false;
+    }
     pub const MAX_REGS = 32;
     pub const CALLER_REGS: []const u5 = &.{ 9, 10, 11, 12, 13, 14, 15 };
     pub const ARG_REGS: []const u5 = ssa.convention.of(.aapcs64).gp;

@@ -309,8 +309,8 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (f.attrs.inlining == .never) continue;
         const limit = switch (f.attrs.inlining) {
             .always => std.math.maxInt(usize),
-            .hint => @max(max_graph_insts, max_insts *| 2),
-            .auto, .never => @max(max_insts, max_graph_insts),
+            .hint => @max(choices.limits.graph, max_insts *| 2),
+            .auto, .never => @max(max_insts, choices.limits.graph),
         };
         var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= limit and f.insts.len >= 2;
         if (f.ret_type.isPair()) {
@@ -414,7 +414,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
     }
     const order = try CallOrder.init(scratch, module.functions.items, measured);
-    var budget = @max(call_graph.growth_limit * 4, order.size * 2);
+    var budget = @max(4 * 4096, order.size * choices.limits.program / 100);
     if (work) |w| budget = w.program_remaining orelse budget;
     if (last_use.len != 0) {
         for (order.ids, 0..) |i, rank| {
@@ -440,7 +440,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (insts.len > 8192) continue;
         var stable = true;
         var added: usize = 0;
-        var available: usize = call_graph.growth_limit;
+        var available: usize = choices.limits.caller;
         if (work) |w| available = @min(available, w.remaining[id]);
         const initial = available;
         var selected: std.ArrayList(u16) = .empty;
@@ -448,6 +448,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
             if (refusal(id, module.functions.items, i, eligible, graphs)) |why| {
+                if (choices.left) |left| if (target < n_fns) try left.append(std.heap.smp_allocator, .{ .caller = @intCast(id), .callee = target, .why = why, .cost = @intCast(module.functions.items[target].insts.len), .limit = 0 });
                 if (Trace.get(module, id)) |t| if (target < n_fns) {
                     const f = &module.functions.items[target];
                     try t.refuse(target, @tagName(why), f.insts.len, bodyLimit(f.attrs.inlining));
@@ -456,7 +457,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                     const f = &module.functions.items[target];
                     var plain: Graph = .{};
                     const other = scan(f, target, module.functions.items, &plain, .auto);
-                    const c: Call = .{ .caller = &module.functions.items[id], .callee = f, .site = i, .uses = order.uses[target], .limit = max_graph_insts, .available = available, .program = budget, .raw = f.insts.len, .room = 8192 - insts.len -| added };
+                    const c: Call = .{ .caller = &module.functions.items[id], .callee = f, .site = i, .uses = order.uses[target], .limit = choices.limits.graph, .available = available, .program = budget, .raw = f.insts.len, .room = 8192 - insts.len -| added };
                     countOrder(t, c, other, false);
                 };
                 if (specialize and id != target and target < n_fns) {
@@ -474,21 +475,24 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 if (g.call_count != 0) stable = false;
                 copies = @as(usize, g.returns) * @as(usize, g.pair_words) * 2;
             }
+            if (module.functions.items[id].unwinds(i)) copies += landing.growth(&module.functions.items[target]);
             const raw = copies + module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
             const call: Call = .{
                 .caller = &module.functions.items[id],
                 .callee = &module.functions.items[target],
                 .site = i,
                 .uses = order.uses[target],
-                .limit = if (eligible.get(target)) max_insts else max_graph_insts,
+                .limit = if (eligible.get(target)) max_insts else choices.limits.graph,
                 .available = available,
                 .program = budget,
                 .raw = raw,
                 .room = 8192 - insts.len - added,
             };
-            const decision = why_inlined(call);
+            var decision = why_inlined(call);
+            if (choices.call(id, target)) |yes| decision.refused = if (!yes) .never else if (decision.refused == .budget) .budget else null;
             if (call.callee.attrs.inlining == .always) if (Trace.get(module, target)) |t| countOrder(t, call, null, decision.refused == null);
             if (decision.refused) |why| {
+                if (choices.left) |left| try left.append(std.heap.smp_allocator, .{ .caller = @intCast(id), .callee = target, .why = why, .cost = @intCast(decision.cost), .limit = @intCast(@min(decision.limit, std.math.maxInt(u32))) });
                 if (Trace.get(module, id)) |t| try t.refuse(target, @tagName(why), decision.cost, decision.limit);
                 continue;
             }
@@ -550,6 +554,7 @@ const Batch = struct {
 };
 
 const Plan = @import("rewrite.zig");
+const landing = @import("landing.zig");
 
 // A call borrows its arguments only until it returns. Give its copies
 // a fresh scope and translate nested scopes into a disjoint range.
@@ -600,7 +605,8 @@ fn stageLeaf(plan: *Plan, f: *const ssa.Function, args: []const ValueId, local: 
     }
 }
 
-fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: []const ValueId, local: []ValueId, base: BlockId, result_type: ssa.IrType, pair_words: u8, scope: Scope) !ValueId {
+/// `within`: `f` is a body from `landing.within`, and its last block goes on in this block of the caller.
+fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: []const ValueId, local: []ValueId, base: BlockId, result_type: ssa.IrType, pair_words: u8, scope: Scope, within: ?BlockId) !ValueId {
     // Assign virtual IDs before cloning non-topological blocks and phis.
     const cont = base + @as(BlockId, @intCast(f.blocks.items.len));
     const param_off: usize = @intFromBool(pair_words != 0);
@@ -639,6 +645,9 @@ fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: 
                     }
                     clone = .{ .op = .jump, .ty = .void, .aux = cont };
                 },
+                .trap => if (within) |pad| if (ci + 1 == f.insts.len) {
+                    clone = .{ .op = .jump, .ty = .void, .aux = pad };
+                },
                 else => try relocate(plan.a, tables, f, ci, &clone, local, .{ .base = base }),
             }
             scope.nested(&clone);
@@ -662,6 +671,8 @@ fn tracePlan(t: *Trace, module: *const Module, plan: *const Plan, eligible: Bits
     std.debug.assert(caller.insts.len == plan.base);
     std.debug.assert(map.len == plan.base);
     for (plan.edits.items, 0..) |edit, removed| {
+        // The exception of a pad.
+        if (caller.insts.items(.op)[edit.at] != .call) continue;
         const target = caller.insts.items(.aux)[edit.at];
         const f = &module.functions.items[target];
         // One slot removed per preceding site, including empty substitutions.
@@ -685,6 +696,8 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     var tables = caller.emptyBody();
     var kept: std.ArrayList(struct { site: u32, start: u32 }) = .empty;
     var local: std.ArrayList(ValueId) = .empty;
+    // The calls with a landing pad, which only a jump from the new body reaches now.
+    var joined: std.ArrayList(struct { site: u32, pad: BlockId, jump: u32 }) = .empty;
     const starts = try scratch.alloc(BlockId, caller.blocks.items.len);
     const ends = try scratch.alloc(BlockId, starts.len);
     var splits: u32 = 0;
@@ -713,7 +726,9 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
             cursor += 1;
             const target = caller.insts.items(.aux)[i];
             const f = &module.functions.items[target];
-            try local.resize(scratch, f.insts.len);
+            const pad: ?BlockId = if (caller.unwinds(i)) caller.insts.items(.rhs)[i + 1] else null;
+            const body: ssa.Function = if (pad) |p| try landing.within(scratch, f, @fromBackingInt(caller.insts.items(.aux)[caller.blocks.items[p].inst_start + 1])) else f.*;
+            try local.resize(scratch, body.insts.len);
             last_scope +|= 1;
             const scope = Scope{ .id = last_scope, .last = &last_scope };
             const value = if (eligible.get(target))
@@ -721,13 +736,21 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
             else graph: {
                 if (splits == 0) try tables.phi_incomings.appendSlice(scratch, caller.phi_incomings.items);
                 const base = block + splits;
-                splits += @intCast(f.blocks.items.len);
-                break :graph try stageGraph(&plan, &tables, f, args, local.items, base, caller.insts.items(.ty)[i], graphs[target].pair_words, scope);
+                splits += @intCast(body.blocks.items.len);
+                break :graph try stageGraph(&plan, &tables, &body, args, local.items, base, caller.insts.items(.ty)[i], graphs[target].pair_words, scope, pad);
             };
             try plan.replace(@intCast(i), value);
+            if (pad) |p| {
+                const exception = local.items[body.blocks.items[body.blocks.items.len - 1].inst_start + 1];
+                try plan.replace(caller.blocks.items[p].inst_start + 1, exception);
+                try joined.append(scratch, .{ .site = @intCast(i), .pad = p, .jump = local.items[body.insts.len - 1] - @as(ValueId, @intCast(plan.base)) });
+            }
         }
         ends[bi] = block + splits;
     }
+
+    // A pad may stand after calls whose blocks were not counted then.
+    for (joined.items) |j| plan.code.items[j.jump].aux = starts[j.pad];
 
     // Finish all allocations before changing any owned column or side table.
     if (ownership == .borrowed) caller.* = try caller.clone(allocator);
@@ -746,6 +769,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
         try caller.block_preds.ensureTotalCapacity(allocator, 2 * blocks);
         try caller.phi_incomings.ensureTotalCapacity(allocator, tables.phi_incomings.items.len);
         const mapping = BlockMap{ .starts = starts, .ends = ends };
+        for (joined.items) |j| caller.insts.set(j.site + 1, .{ .op = .jump, .ty = .void, .aux = caller.insts.items(.aux)[j.site + 1] });
         for (tables.phi_incomings.items[0..caller.phi_incomings.items.len]) |*inc| inc.block = mapping.exit(inc.block);
         caller.phi_incomings.clearRetainingCapacity();
         caller.phi_incomings.appendSliceAssumeCapacity(tables.phi_incomings.items);
@@ -769,7 +793,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     }
 }
 
-fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
+pub fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
     caller.blocks.clearRetainingCapacity();
     for (caller.insts.items(.op), 0..) |op, i| {
         if (op != .block) continue;
@@ -781,9 +805,9 @@ fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
 }
 
 const operands = ssa.remap.operands;
+const choices = @import("choices.zig");
 const Graph = call_graph.Graph;
 
-const max_graph_insts = 768;
 const Inlining = @FieldType(ssa.Attributes, "inlining");
 
 pub const Call = struct {
@@ -817,7 +841,6 @@ pub const Decision = struct {
     folded: usize = 0,
     checks: usize = 0,
     direct: usize = 0,
-    indirect: usize = 0,
     uses: u32,
     available: usize,
     caller_samples: u64,
@@ -828,9 +851,9 @@ pub const Decision = struct {
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > max_graph_insts or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
+    if (f.insts.len > choices.limits.graph or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
     const args = c.caller.callArgsOf(c.site);
-    var known: [max_graph_insts]?u64 = undefined;
+    var known: [choices.most]?u64 = undefined;
     @memset(known[0..f.insts.len], null);
     var pending: u64 = 1;
     var seen: u64 = 0;
@@ -850,7 +873,6 @@ fn estimate(c: Call, d: *Decision) void {
                 continue;
             }
             if (v.op == .call_indirect) {
-                d.indirect += 1;
                 const ptr = f.insts.get(v.aux);
                 if (ptr.op == .param and ptr.aux < args.len and c.caller.insts.items(.op)[args[ptr.aux]] == .fn_ptr) d.direct += 1;
             }
@@ -867,6 +889,11 @@ fn estimate(c: Call, d: *Decision) void {
                 d.checks += 1;
                 const dest = if (known[v.lhs].? != 0) v.rhs else v.aux;
                 pending |= (@as(u64, 1) << @intCast(dest)) & ~seen;
+                continue;
+            }
+            if (v.op == .unwind) {
+                // What only a panic runs costs no time.
+                pending |= (@as(u64, 1) << @intCast(v.aux)) & ~seen;
                 continue;
             }
             for (v.targets()) |target| if (target) |t| {
@@ -904,15 +931,13 @@ fn decide(c: Call, asked: Inlining) Decision {
     if (asked == .always) d.limit = std.math.maxInt(usize);
     if (asked == .never) {
         d.refused = .never;
-    } else if (d.indirect > d.direct) {
-        d.refused = .indirect;
     } else if (c.raw > c.room or @max(1, d.cost) > c.available or d.growth > c.program) {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
     } else if (asked != .always and (c.caller.attrs.cold or f.attrs.cold)) {
         d.refused = .cold;
-    } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, max_graph_insts) * d.callee_samples) {
+    } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, choices.limits.graph) * d.callee_samples) {
         d.refused = .rare;
     }
     return d;
@@ -921,7 +946,7 @@ fn decide(c: Call, asked: Inlining) Decision {
 /// Counts a decision about a body that says `always` or `never`, and whether it would be another one without that.
 /// `plain` is what a scan without the attribute says of the body.
 fn countOrder(trace: *Trace, c: Call, plain: ?call_graph.Refusal, copied: bool) void {
-    const without = plain == null and c.callee.insts.len <= max_graph_insts and decide(c, .auto).refused == null;
+    const without = plain == null and c.callee.insts.len <= choices.limits.graph and decide(c, .auto).refused == null;
     trace.asked.decisions += 1;
     if (without != copied) trace.asked.changed += 1;
 }
@@ -932,9 +957,8 @@ fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, 
     const target = caller.insts.items(.aux)[site];
     if (target == id) return .recursion;
     if (target >= graphs.len or funcs[target].blocks.items.len == 0) return .external;
-    // `dropPads` took the pad from every callee that cannot unwind. The calls of any other body
-    // would each need an edge to this pad, which has one predecessor.
-    if (caller.unwinds(site)) return .unwinds;
+    // `dropPads` takes the pad from a callee that cannot unwind before this looks again.
+    if (caller.unwinds(site) and leaves.get(target)) return .unwinds;
     const f = &funcs[target];
     if (!leaves.get(target)) {
         const graph = graphs[target];
@@ -1018,7 +1042,7 @@ fn bodyLimit(asked: Inlining) usize {
     return switch (asked) {
         .always => 1024,
         .hint => 896,
-        .auto, .never => max_graph_insts,
+        .auto, .never => choices.limits.graph,
     };
 }
 
@@ -1035,7 +1059,6 @@ fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph,
     if (blocks.len == 0) return .external;
     if (blocks.len > 64 or f.insts.len > bodyLimit(asked)) return .size;
     std.debug.assert(blocks[0].inst_start == 0);
-    var indirect = false;
     if (f.ret_type.isPair()) {
         const bw = f.ret_type.byteWidth();
         if (bw < 16 or bw > 32 or (bw & 7) != 0) return .signature;
@@ -1046,10 +1069,6 @@ fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph,
         const is_trap_blk = blk.inst_end > blk.inst_start and f.insts.items(.op)[blk.inst_end - 1] == .trap;
         for (blk.inst_start..blk.inst_end) |i| switch (f.insts.items(.op)[i]) {
             .argument_area, .syscall => return .system,
-            .call_indirect => {
-                if (indirect or graph.call_count != 0) return .indirect;
-                indirect = true;
-            },
             .phi => if (i < blocks[0].inst_end) return .recursion,
             .stack_alloc => {
                 if (f.insts.items(.aux)[i] != ssa.NONE) return .stack;
@@ -1061,7 +1080,6 @@ fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph,
                 if (target == id) return .recursion;
                 // Cold noreturn panic targets and calls in trap-terminated blocks never return normally.
                 if (is_trap_blk or (target < funcs.len and funcs[target].attrs.noreturn_)) continue;
-                if (indirect) return .indirect;
                 if (!graph.addCall(target)) return .calls;
             },
             else => {},
@@ -1087,10 +1105,9 @@ fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph,
                 if (returns > 32) return .size;
                 continue;
             },
-            .jump, .branch => {},
+            .jump, .branch, .unwind => {},
             // A trap is copied in place and never reaches the continuation.
             .trap => continue,
-            .unwind => return .unwinds,
         }
         var targets: u64 = 0;
         for (term.targets()) |target| if (target) |t| {
@@ -1124,7 +1141,7 @@ test "inliner leaves a divergent callee without a return edge out of the caller"
     try std.testing.expectEqual(.diverges, classify(&spin, 0, &.{}).refused);
 }
 
-test "inliner keeps an unwinding call with a trapping cleanup out of the caller" {
+test "a body with a trapping cleanup may be copied" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var b = try ssa.SsaBuilder.init(arena.allocator(), "cleanup", &.{}, .u64);
@@ -1140,7 +1157,7 @@ test "inliner keeps an unwinding call with a trapping cleanup out of the caller"
     _ = try b.caught(.cleanup);
     try b.trap();
     var f = try b.finish();
-    try std.testing.expectEqual(.unwinds, classify(&f, 0, &.{}).refused);
+    try std.testing.expectEqual(null, classify(&f, 0, &.{}).refused);
 }
 
 test "inliner inlines branching pair64 callee preserving aliasing and dissolves cleanly" {
@@ -1612,7 +1629,7 @@ test "inliner charges only the reachable arm of a known length check" {
     try ssa.validateModule(a, &m);
 }
 
-test "inliner resolves a known callback but keeps an unknown callback behind the wrapper" {
+test "a wrapper of a callback goes into its callers, and a known callback becomes a direct call" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1638,10 +1655,11 @@ test "inliner resolves a known callback but keeps an unknown callback behind the
     const why = why_inlined(.{ .caller = &m.functions.items[id], .site = site, .callee = &m.functions.items[apply], .uses = 2, .limit = 32, .available = 64, .program = 64, .room = 64, .raw = 4 });
     try std.testing.expectEqual(1, why.direct);
     try std.testing.expect(why.refused == null);
-    try std.testing.expectEqual(1, try inlineSmallFunctions(a, &m, 32));
+    try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 32));
     try std.testing.expectEqual(1, try @import("devirt.zig").promote(a, &m, id, false));
     const caller = &m.functions.items[id];
-    try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
+    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
+    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call_indirect));
     try ssa.validateModule(a, &m);
 }
 
