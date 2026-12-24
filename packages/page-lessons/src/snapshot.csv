@@ -102,7 +102,7 @@ enum_int,154,10,1,0
 env,621,48,8,0
 error,1517,89,19,0
 eval,1863,154,11,0
-file-diff,227,7,0,0
+file-diff,247,9,1,0
 file-effects,486,10,1,0
 file-lines,292,13,2,0
 file-options,2259,82,10,0
@@ -252,7 +252,7 @@ own,50199,3475,319,1298
 ownership,616,48,2,0
 page,917,10,6,0
 page-cad,432,11,4,0
-page-city,1484,59,7,0
+page-city,2047,85,10,0
 page-code,156,14,5,0
 page-diagrams,820,39,11,0
 page-directory,321,22,6,0
@@ -264,7 +264,7 @@ page-ocean,889,31,10,0
 page-play,151,7,3,0
 page-relations,668,36,9,0
 page-ship,789,59,10,0
-page-wasm,744,66,0,67
+page-wasm,749,67,0,68
 parallel,1642,81,11,2
 parquet,325,19,3,0
 parser,30447,1404,323,24

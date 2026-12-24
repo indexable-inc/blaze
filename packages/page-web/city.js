@@ -44,19 +44,19 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
   }
   const land=program(870,871),road=program(872,873),route=program(872,874);
   const soft=program(870,875),high=program(876,877),light=program(870,878);
-  const city=program(876,879),over=program(870,880);
+  const city=program(876,879),over=program(870,880),actors=program(876,882);
   for(const s of shaders.values()) gl.deleteShader(s);
-  const vao=gl.createVertexArray(), objects=gl.createBuffer();
+  const vao=gl.createVertexArray(), objects=gl.createBuffer(),motion=gl.createBuffer();
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER,objects);
   for(let i=0;i<4;i++) {
     gl.enableVertexAttribArray(i);
     gl.vertexAttribDivisor(i,1);
   }
-  function draw(count,offset,mesh=false) {
+  function draw(count,offset,mesh=false,vertices=36) {
     gl.bindVertexArray(vao);
     for(let i=0;i<4;i++) gl.vertexAttribPointer(i,4,gl.FLOAT,false,64,offset*64+i*16);
-    gl.drawArraysInstanced(mesh?gl.TRIANGLES:gl.TRIANGLE_STRIP,0,mesh?36:4,count);
+    gl.drawArraysInstanced(mesh?gl.TRIANGLES:gl.TRIANGLE_STRIP,0,mesh?vertices:4,count);
     gl.bindVertexArray(null);
   }
   const full=()=>gl.drawArrays(gl.TRIANGLES,0,3);
@@ -85,18 +85,23 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     targets.push(result);
     return result;
   }
-  function bind(t) {
+  function bind(t,sample=0) {
     gl.bindFramebuffer(gl.FRAMEBUFFER,t?.f??null);
     gl.viewport(0,0,t?.width??canvas.width,t?.height??canvas.height);
     if(t?.z) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
-    gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    if(sample) {
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendColor(0,0,0,1/(sample+1));
+      gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA);
+    } else gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
   }
   function blur(src,pair,x,y,cut=0) {
     bind(pair[0]); soft({a:src,d:[x,0],cut}); full();
     bind(pair[1]); soft({a:pair[0].colors[0],d:[0,y],cut:0}); full();
     return pair[1].colors[0];
   }
-  let ground,way,halo,glare,wide,heights,lit,picture,glint,flare;
+  let ground,way,halo,glare,wide,heights,lit,picture,glint,flare,film;
   function allocate(width,height) {
     for(const t of targets) {
       t.colors.forEach(c=>gl.deleteTexture(c));
@@ -111,17 +116,61 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     heights=target(width,height,3,true);
     lit=target(width>>1,height>>1);
     picture=target(width,height,2,true);
+    film=target(width,height,1,false,gl.RGBA8);
     halo=pair(1);glare=pair(2);wide=pair(4);glint=pair(1);flare=pair(3);
+  }
+  function scene(ptr,roads,tracks,count,A,dpr,width,height,resize,turn,jit) {
+    if(resize) allocate(width,height);
+    gl.bindBuffer(gl.ARRAY_BUFFER,objects);
+    if(!turn) gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(w.memory.buffer,ptr+48,(roads+tracks+count)*16),gl.DYNAMIC_DRAW);
+    if(resize) {
+      gl.bindVertexArray(null);
+      bind(ground); land({A}); full();
+      road({A,pavement:1}); draw(roads,0);
+      road({A,pavement:0}); draw(roads,0);
+    }
+    const [skin,data]=ground.colors;
+    if(!turn) {
+      bind(way);
+      gl.enable(gl.BLEND);gl.blendEquation(gl.MAX);gl.blendFunc(gl.ONE,gl.ONE);
+      route({A});draw(tracks,roads);
+      gl.disable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);
+      const h=blur(way.colors[0],halo,.00125/A,.00125/.44444444);
+      const g=blur(h,glare,.0042/A,.0042/.44444444);
+      blur(g,wide,.019/A,.019/.44444444);
+      bind(heights); high({A,skin,above:1,jit:[0,0]});draw(count,roads+tracks,true);
+    }
+    const [tops,ups,sides]=heights.colors;
+    const scene={A,skin,data,tops,ups,sides,halo:halo[1].colors[0],glare:glare[1].colors[0],way:way.colors[0]};
+    bind(lit,turn);light({...scene,turn});full();
+    // Only the nearest face contributes to the running average. Otherwise
+    // the ground and lower floors show through each roof.
+    bind(picture,turn);
+    gl.colorMask(false,false,false,false);
+    high({A,skin,above:0,jit});draw(count,roads+tracks,true);
+    gl.colorMask(true,true,true,true);
+    gl.depthFunc(gl.EQUAL);
+    city({...scene,light:lit.colors[0],jit,above:0});draw(count,roads+tracks,true);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.BLEND);
+    const [col,more]=picture.colors;
+    const shine=blur(col,glint,1.6*dpr/width,1.6*dpr/height,.9);
+    const fog=blur(shine,flare,7*dpr/width,7*dpr/height);
+    bind(film);over({A,col,more,wide:wide[1].colors[0],shine,flare:fog,night});full();
   }
   let ms=0,previous,night,pending;
   dark.addEventListener('change',refresh);
   canvas.addEventListener('webglcontextlost',refresh);
   return t=>{
-    if(gl.isContextLost()) return vector(t);
+    if(gl.isContextLost()) { w.city_resize(0); return vector(t); }
+    w.city_resize(overlay.clientWidth/Math.max(1,overlay.clientHeight));
     const start=performance.now();
-    if(w.city_search()) ms=performance.now()-start;
-    const markup=text(w.view(881,still.matches?-1:0,ms,0));
-    if(markup!==previous) patch(previous=markup,overlay);
+    const searched=w.city_search();
+    if(searched) ms=performance.now()-start;
+    if(searched||!previous) {
+      const markup=text(w.view(881,still.matches?-1:0,ms,0));
+      if(markup!==previous) patch(previous=markup,overlay);
+    }
     // Keep at most one expensive illumination pass queued on a slow GPU.
     // The transparent hit targets and pin positions still update immediately.
     if(pending) {
@@ -134,40 +183,27 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     }
     const ptr=w.city_stage(t,+dark.matches,+still.matches);
     if(!ptr) throw Error('City mesh exceeds its frame buffer.');
-    const [roads,tracks,count,A,darkness,active,changed]=new Float32Array(w.memory.buffer,ptr,8);
+    const [roads,tracks,count,A,darkness,active,changed,moving,sample,x,y,settling]=new Float32Array(w.memory.buffer,ptr,12);
     const dpr=Math.min(2,devicePixelRatio||1,1920/Math.max(1,overlay.clientWidth));
     const width=Math.max(32,Math.round(overlay.clientWidth*dpr));
     const height=Math.max(32,Math.round(overlay.clientHeight*dpr));
     const resize=!ground||width!==canvas.width||height!==canvas.height;
-    if(!resize&&!changed&&night===darkness) return;
-    night=darkness;
-    if(resize) allocate(width,height);
-    gl.bindBuffer(gl.ARRAY_BUFFER,objects);
-    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(w.memory.buffer,ptr+32,(roads+tracks+count)*16),gl.DYNAMIC_DRAW);
-    if(resize) {
-      gl.bindVertexArray(null);
-      bind(ground); land({A}); full();
-      road({A,pavement:1}); draw(roads,0);
-      road({A,pavement:0}); draw(roads,0);
+    if(resize||changed||settling||night!==darkness) {
+      night=darkness;
+      scene(ptr,roads,tracks,count,A,dpr,width,height,resize,resize?0:sample,[x/width,y/height]);
     }
-    bind(way);
-    gl.enable(gl.BLEND);gl.blendEquation(gl.MAX);gl.blendFunc(gl.ONE,gl.ONE);
-    route({A});draw(tracks,roads);
-    gl.disable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);
-    const h=blur(way.colors[0],halo,.00125/A,.00125/.44444444);
-    const g=blur(h,glare,.0042/A,.0042/.44444444);
-    const spread=blur(g,wide,.019/A,.019/.44444444);
-    const [skin,data]=ground.colors;
-    bind(heights); high({A,skin,above:1});draw(count,roads+tracks,true);
-    const [tops,ups,sides]=heights.colors;
-    const scene={A,skin,data,tops,ups,sides,halo:h,glare:g,way:way.colors[0]};
-    bind(lit);light(scene);full();
-    bind(picture);city({...scene,light:lit.colors[0],jit:[0,0],above:0});draw(count,roads+tracks,true);
-    const [col,more]=picture.colors;
-    const shine=blur(col,glint,1.6*dpr/width,1.6*dpr/height,.9);
-    const fog=blur(shine,flare,7*dpr/width,7*dpr/height);
-    bind(null);over({A,col,more,wide:spread,shine,flare:fog,night});full();
+    bind(null);
+    soft({a:film.colors[0],d:[0,0],cut:0});full();
+    gl.bindBuffer(gl.ARRAY_BUFFER,motion);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(w.memory.buffer,ptr+48+(roads+tracks+count)*64,moving*16),gl.STREAM_DRAW);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    actors({A,light:lit.colors[0],more:picture.colors[1],night,above:0,jit:[0,0]});
+    draw(moving-2,0,true);
+    draw(2,moving-2,true,24*12*6);
+    gl.disable(gl.BLEND);
     pending=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
-    if(active) requestAnimationFrame(refresh);
+    if(active||settling||!still.matches) requestAnimationFrame(refresh);
   };
 }
