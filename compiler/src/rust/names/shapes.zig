@@ -125,7 +125,7 @@ pub fn hostLink(v: tt.View, start: u32, end: u32) bool {
         (tags[3] == .str_lit or tags[3] == .raw_str_lit) and eq(u8, inside(v.word(start + 3)), "host");
 }
 
-pub fn check(v: tt.View, name: Str, start: u32, end: u32) ?Code {
+pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool) ?Code {
     const shape = shapes.get(name) orelse return null;
     const r: Reader = .{ .v = v, .all = .{ .start = start, .end = end } };
     return switch (shape) {
@@ -189,6 +189,10 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32) ?Code {
         .lints => {
             var items = r.list(r.all) orelse return .malformed_attribute;
             while (items.next()) |item| {
+                if (r.single(item)) |tag| {
+                    if (tt.ident(tag) and @import("../package/model.zig").uncheckedLint(v.word(item.start), name)) unchecked_lints.* = true;
+                    continue;
+                }
                 const value = r.value(.{ .start = item.start + 1, .end = item.end }) orelse continue;
                 if (r.text(value, null)) |wrong| return wrong;
                 if (eq(u8, v.word(item.start), "reason") and items.next() != null) return .attribute_reason;
@@ -395,6 +399,7 @@ test "rust.names an attribute takes the arguments that rustc reads" {
     }) |row| {
         errdefer std.debug.print("{s}\n", .{row[0]});
         const v = try tt.lex(a, symbols, row[0], .rust2024);
-        try std.testing.expectEqual(row[1], check(v, v.word(0), 1, @intCast(v.tokens.tags.len - 1)));
+        var unchecked_lints = false;
+        try std.testing.expectEqual(row[1], check(v, v.word(0), 1, @intCast(v.tokens.tags.len - 1), &unchecked_lints));
     }
 }

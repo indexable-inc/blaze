@@ -52,7 +52,7 @@ const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, 
 const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
 
 /// What makes a check with no fault the last one until something changes.
-const Settling = struct { record: *const Settled, compared: ?Settled.Compared, witness: *const files.Witness };
+const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *const files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -426,6 +426,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
                     how.from.built.programs = record.built;
                     if (how.tests) how.from.built.test_plan = ready.plan;
                 }
+                if (how.from == .kept and record.unchecked_lints) try w.writeAll(lint_warning);
                 return error.Unchanged;
             },
             .no => null,
@@ -604,6 +605,19 @@ pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, re
     return checkWith(io, target, .{ .dir = dir, .from = from, .stays = stays }, w, requested);
 }
 
+const lint_warning = "warning: blaze check does not enforce every Rust lint set to deny or forbid in this project. Check those lints with the Rust toolchain.\n";
+
+fn uncheckedLints(p: *const project.Package) bool {
+    for (p.roots) |i| {
+        const u = &p.plan.units[i];
+        if (!u.primary or u.edition.isBlaze()) continue;
+        if (u.package.unchecked_lints) return true;
+        const c = p.plan.built[i] orelse continue;
+        if (c.unchecked_lints) return true;
+    }
+    return false;
+}
+
 fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
     const dir = o.dir;
     const stays = o.stays;
@@ -626,7 +640,10 @@ fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: 
     try report.without(w, lacks);
     for (lacks) |lack| try rows.add(.{ .crate = lack.crate, .code = "missing_library", .message = lack.library });
     const status = l.report.status();
+    const unchecked = uncheckedLints(&l.package);
+    if (unchecked) try w.writeAll(lint_warning);
     if (status == 0 and lacks.len == 0) {
+        if (l.settling) |s| s.record.unchecked_lints = unchecked;
         if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
         if (l.program) |p| {
             try w.flush();
@@ -2282,6 +2299,44 @@ test "native optimization goals select distinct executable records across build,
         try t.expectEqual(null, BuildOptions.parse(bad));
         try t.expectEqual(null, try RunOptions.parse(a, bad));
         try t.expectEqual(null, try TestOptions.parse(a, bad));
+    }
+}
+
+test "rust.check reports unenforced lint levels once for the roots only" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    const manifest = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n[lints.rust]\nunsafe_code='forbid'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = "#![deny(unused_variables)] pub fn f() {}" });
+    const Case = struct { S, S, usize };
+    for ([_]Case{
+        .{ "", "#![forbid(unsafe_code)] fn main() { dep::f(); }", 1 },
+        .{ "", "#![deny(unused_variables)] fn main() { let x = 7; }", 1 },
+        .{ "", "#[deny(unused_must_use)] fn main() {}", 1 },
+        .{ "", "fn main() { #[deny(unused_variables)] let v = 1; }", 1 },
+        .{ "", "#![cfg_attr(all(), forbid(unsafe_code))] fn main() {}", 1 },
+        .{ "", "#[cfg(any())] #[deny(unused)] fn hidden() {} fn main() {}", 0 },
+        .{ "[lints.rust]\nunsafe_code='forbid'", "fn main() {}", 1 },
+        .{ "[lints.rust]\nunused_variables={level='deny'}", "fn main() {}", 1 },
+        .{ "[lints.rust]\nunused_variables={level='deny'}", "#![deny(unused_must_use)] fn main() {}", 1 },
+        .{ "[lints.clippy]\nall='deny'", "#![deny(clippy::all)] fn main() {}", 0 },
+        .{ "[lints.rust]\noverflowing_literals='deny'", "#![forbid(overflowing_literals)] fn main() {}", 0 },
+        .{ "", "// #![deny(unused)]\nfn main() { let _ = \"#[forbid(unsafe_code)]\"; }", 0 },
+        .{ "[lints.rust]\nunused_variables='warn'", "#![allow(unused)] fn main() { dep::f(); }", 0 },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = try std.mem.concat(a, u8, &.{ manifest, case[0] }) });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = case[1] });
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}\n{s}", .{ case[1], out.written() });
+        try t.expectEqual(0, try check(t.io, root, .kept, &out.writer));
+        try t.expectEqual(case[2], std.mem.count(u8, out.written(), "warning: blaze check does not enforce"));
     }
 }
 
