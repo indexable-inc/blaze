@@ -198,7 +198,7 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
         else => ref.ty,
     };
     var proof = ssa.Borrow{ .input = input, .alignment = 1 };
-    const info = if (c.ts.tag(elem) == .prim) @import("../layout/mod.zig").known(c.ts.get(elem).prim) else blk: {
+    const info = if (c.ts.tag(elem) == .prim) @import("../layout/mod.zig").known(c.ts.get(elem).prim, c.ts.word()) else blk: {
         const table = c.records orelse return proof;
         const record = table.get(elem) orelse return proof;
         if (record.refused != null) return proof;

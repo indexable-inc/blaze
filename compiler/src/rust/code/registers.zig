@@ -44,12 +44,12 @@ pub const Machine = struct {
 
     fn width(m: Machine, t: T) !u32 {
         if (m.ts.tag(t) != .prim) return error.NoVectorForm;
-        return switch (m.ts.get(t).prim) {
+        return switch (m.ts.fixed(m.ts.get(t).prim)) {
             .u8, .i8 => 1,
             .u16, .i16, .f16 => 2,
             .u32, .i32, .f32 => 4,
-            .u64, .i64, .usize, .isize, .f64 => 8,
-            .u128, .i128, .f128, .bool, .char, .str, .never => error.NoVectorForm,
+            .u64, .i64, .f64 => 8,
+            .u128, .i128, .f128, .bool, .char, .str, .never, .usize, .isize => error.NoVectorForm,
         };
     }
 

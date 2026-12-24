@@ -203,9 +203,9 @@ fn bounds(a: A, scratch: A, ts: ty.Types, measure: ?Def, b: *const h.Body, t: *c
             const rhs = b.exprs[r];
             if (rhs == .lit and rhs.lit == .int and !rhs.lit.int.negated and t.resolution[r] == .builtin) {
                 // One that wraps is another number.
-                if ((Domain.of(t.expr_ty[r]) orelse continue).fit(rhs.lit.int.value) == null) continue;
+                if ((Domain.of(t.expr_ty[r], ts.word()) orelse continue).fit(rhs.lit.int.value) == null) continue;
                 try list.append(a, .{ .op = op, .number = rhs.lit.int.value });
-            } else if (rhs == .local and Domain.of(t.expr_ty[r]) != null and t.adjust_at[r] == t.adjust_at[r + 1]) {
+            } else if (rhs == .local and Domain.of(t.expr_ty[r], ts.word()) != null and t.adjust_at[r] == t.adjust_at[r + 1]) {
                 for (b.params, 0..) |id, position| {
                     const p = b.pats[@backingInt(id)];
                     if (p != .bind or p.bind.local != rhs.local or p.bind.mode.is_mut or p.bind.mode.by_ref) continue;
@@ -299,10 +299,10 @@ const Domain = struct {
     hi: Int,
     boolean: bool,
 
-    fn of(t: ty.Term) ?Domain {
+    fn of(t: ty.Term, word: u8) ?Domain {
         const p = ty.primOf(t) orelse return null;
         if (p == .char) return null;
-        const r = primRange(p) orelse return null;
+        const r = primRange(p, word) orelse return null;
         return .{ .lo = r.lo, .hi = r.hi, .boolean = p == .bool };
     }
 
@@ -631,7 +631,7 @@ const Model = struct {
         if (depth == 0 or m.fuel == 0) return null;
         m.fuel -= 1;
         const i = @backingInt(e);
-        const d = Domain.of(m.t.expr_ty[i]) orelse return null;
+        const d = Domain.of(m.t.expr_ty[i], m.ts.word()) orelse return null;
         if (m.b.exprs[i] == .call) return d.fit(m.invoke(i, depth) orelse return null);
         if (m.b.exprs[i] == .method) {
             if (m.t.resolution[i] != .item or m.measure == null or m.t.resolution[i].item.def != m.measure.?) return null;
@@ -784,7 +784,7 @@ const Proof = struct {
         const i = @backingInt(e);
         const t = p.m.t;
         const b = p.m.b;
-        const d = Domain.of(t.expr_ty[i]) orelse return null;
+        const d = Domain.of(t.expr_ty[i], p.m.ts.word()) orelse return null;
         if (t.adjust_at[i] != t.adjust_at[i + 1] or t.resolution[i] == .item) return null;
         const s = &p.table;
         if (b.exprs[i] == .local) if (entered(b, b.exprs[i].local)) |k| return p.term(b.befores[k].value, depth - 1);
@@ -878,13 +878,13 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
         const list = if (lent == .ref and lent.ref.mutability == .not) ts.get(lent.ref.ty) else lent;
         if (list == .slice) {
             if (Input.longest + 1 > slots.len - used) return null;
-            const domain = Domain.of(list.slice.elem) orelse return null;
+            const domain = Domain.of(list.slice.elem, ts.word()) orelse return null;
             slots[used] = .{ .local = local, .field = 0, .part = .length, .prefix = if (lent == .ref) "&[" else "[", .domain = .{ .lo = 0, .hi = Input.longest, .boolean = false } };
             for (slots[used + 1 ..][0..Input.longest], 0..) |*slot, j| slot.* = .{ .local = local, .field = j, .part = .element, .domain = domain };
             used += Input.longest + 1;
             continue;
         }
-        if (Domain.of(v)) |d| {
+        if (Domain.of(v, ts.word())) |d| {
             slots[used] = .{ .local = local, .domain = d };
             used += 1;
             continue;
@@ -900,7 +900,7 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
             if (fields.len == 0 or fields.len > slots.len - used) return null;
             for (fields, 0..) |field, j| {
                 if (q.column(field, .vis) != .public) return null;
-                slots[used] = .{ .local = local, .field = j, .domain = Domain.of(try q.typeOf(field)) orelse return null, .label = q.text(q.name(field)) };
+                slots[used] = .{ .local = local, .field = j, .domain = Domain.of(try q.typeOf(field), ts.word()) orelse return null, .label = q.text(q.name(field)) };
                 used += 1;
             }
             slots[start].prefix = try std.fmt.allocPrint(a, "{s} {{ ", .{q.text(q.name(def))});
@@ -909,7 +909,7 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
             const fields = ts.items(k.tuple.elems);
             if (fields.len == 0 or fields.len > slots.len - used) return null;
             for (fields, 0..) |field, j| {
-                slots[used] = .{ .local = local, .field = j, .domain = Domain.of(field.term()) orelse return null };
+                slots[used] = .{ .local = local, .field = j, .domain = Domain.of(field.term(), ts.word()) orelse return null };
                 used += 1;
             }
             slots[start].prefix = "(";
@@ -919,7 +919,7 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
             if (len != .ct_int or len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 != 0) return null;
             const n = len.ct_int.w0;
             if (n == 0 or n > slots.len - used) return null;
-            const domain = Domain.of(k.array.elem) orelse return null;
+            const domain = Domain.of(k.array.elem, ts.word()) orelse return null;
             for (0..n) |j| {
                 slots[used] = .{ .local = local, .field = j, .domain = domain };
                 used += 1;
@@ -1067,7 +1067,7 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
 
 test "rust.contracts small domains enumerate every distinct value" {
     for ([_]ty.Prim{ .bool, .i8, .u8 }) |p| {
-        var x: Input = .{ .domain = Domain.of(.prim(p)).?, .local = @fromBackingInt(0) };
+        var x: Input = .{ .domain = Domain.of(.prim(p), 8).?, .local = @fromBackingInt(0) };
         var b: h.Body = undefined;
         b.exprs = &.{};
         x.generate(&b);
@@ -1182,7 +1182,7 @@ const Fold = struct {
         const n = m.b.exprs[i];
         if (n != .binary or n.binary.op != .eq or m.t.resolution[i] != .builtin) return false;
         f.word = m.t.expr_ty[@backingInt(n.binary.lhs)];
-        _ = Domain.of(f.word) orelse return false;
+        _ = Domain.of(f.word, 8) orelse return false;
         if (!f.visit(m, n.binary.lhs, 1, 32) or !f.visit(m, n.binary.rhs, -1, 32)) return false;
         for (f.counts) |count| if (count != 0) return false;
         const op = f.op orelse return false;
@@ -1255,12 +1255,12 @@ pub fn totalScalar(scratch: A, ts: ty.Types, b: *const h.Body, t: *const Typed) 
     for (b.params) |id| {
         const i = @backingInt(id);
         const pat = b.pats[i];
-        if (pat != .bind or pat.bind.sub != .none or Domain.of(t.pat_ty[i]) == null) return false;
+        if (pat != .bind or pat.bind.sub != .none or Domain.of(t.pat_ty[i], ts.word()) == null) return false;
     }
     const args = try scratch.alloc(Input, b.params.len);
     for (b.params, args) |id, *arg| {
         const i = @backingInt(id);
-        arg.* = .{ .local = b.pats[i].bind.local, .domain = Domain.of(t.pat_ty[i]).? };
+        arg.* = .{ .local = b.pats[i].bind.local, .domain = Domain.of(t.pat_ty[i], ts.word()).? };
     }
     var model: Model = .{ .ts = ts, .args = args, .b = b, .t = t };
     var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };

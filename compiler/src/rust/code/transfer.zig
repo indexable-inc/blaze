@@ -96,7 +96,7 @@ pub fn evaluate(f: *eval.Frame, s: Spec, args: []const g.Operand) !void {
     const to = args[@intFromBool(s.source_first)];
     const from = args[@intFromBool(!s.source_first)];
     const held = try f.pointerOperand(to);
-    const dest = try f.mem.readPointer(held.address, held.by(8));
+    const dest = try f.mem.readPointer(held.address, held.by(f.mem.word));
     try f.consume(to, held);
     if (s.kind == .fill) {
         const byte = try f.operand(from);
@@ -107,7 +107,7 @@ pub fn evaluate(f: *eval.Frame, s: Spec, args: []const g.Operand) !void {
         return f.mem.fill(dest, bytes, info.alignment, @truncate(byte.bits));
     }
     const src = try f.pointerOperand(from);
-    const start = try f.mem.readPointer(src.address, src.by(8));
+    const start = try f.mem.readPointer(src.address, src.by(f.mem.word));
     try f.consume(from, src);
     const n = try f.operand(args[2]);
     const info = try f.shape(try s.check(f.ts, f.table, held.t, src.t, n.t));

@@ -349,13 +349,13 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
         if (offset > data.bytes.len or width > data.bytes.len - offset) continue;
         const at = data.at + @as(u32, @intCast(offset));
         const address = for (data.pointers) |p| {
-            if (p.at + 8 > at and p.at < at + width) break p;
+            if (p.at + module.word > at and p.at < at + width) break p;
         } else {
             _ = try plan.emit(ssa.Inst.makeConst(x.ty, std.mem.readVarInt(u64, data.bytes[@intCast(offset)..][0..width], .little)));
             try plan.stage(@intCast(i), .replace);
             continue;
         };
-        if (address.at != at or width != 8 or x.ty != .u64 and x.ty != .ptr) continue;
+        if (address.at != at or width != module.word or x.ty != .u64 and x.ty != .ptr) continue;
         const target = try plan.emit(place(address) orelse continue);
         if (x.ty != .ptr) _ = try plan.emit(.{ .op = .reinterpret, .ty = x.ty, .lhs = target });
         try plan.stage(@intCast(i), .replace);

@@ -99,8 +99,9 @@ fn shown(b: anytype, lit: h.Lit) Error!?ids.Symbol {
             if (n.width != null) return null;
             const max: u128 = switch (n.suffix orelse .i32) {
                 inline .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128 => |p| std.math.maxInt(@field(Ints, @tagName(p))),
-                .isize => std.math.maxInt(i64),
-                .usize => std.math.maxInt(u64),
+                // A larger one is still shown when the program runs, where a word can hold it.
+                .isize => std.math.maxInt(i32),
+                .usize => std.math.maxInt(u32),
                 .f16, .f32, .f64, .f128, .bool, .char, .str, .never => return null,
             };
             if (n.value > max) return null;

@@ -261,7 +261,7 @@ pub const Graphs = struct {
         const f = w.ts.flags(args);
         if (f.has_param or f.has_infer) return null;
         switch (try mono.above.constant(w.q, d, args)) {
-            .value => |t| if (w.ts.tag(t) == .ct_int) return signed(w.ts.get(t).ct_int) catch null,
+            .value => |t| if (w.ts.tag(t) == .ct_int) return signed(w.ts, w.ts.get(t).ct_int) catch null,
             .open, .cycle, .fault => {},
         }
         return null;
@@ -424,7 +424,7 @@ pub const Graphs = struct {
             .param => |x| try to.print("{{\"param\":{d}}}", .{x.index}),
             .ct_param => |x| try to.print("{{\"param\":{d}}}", .{x.index}),
             .ct_int => |x| {
-                if (signed(x)) |n| try to.print("{{\"int\":\"{d}\",\"ty\":", .{n}) else |_| try to.print("{{\"int\":\"{d}\",\"ty\":", .{bitsOf(x)});
+                if (signed(w.ts, x)) |n| try to.print("{{\"int\":\"{d}\",\"ty\":", .{n}) else |_| try to.print("{{\"int\":\"{d}\",\"ty\":", .{bitsOf(x)});
                 try w.term(x.ty);
                 try to.writeByte('}');
             },
