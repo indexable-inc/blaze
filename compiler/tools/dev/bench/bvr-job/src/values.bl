@@ -45,23 +45,20 @@ pub fn from_hex(text: &str) -> u64 {
 }
 
 pub fn json(text: [u8]) -> u64 {
-    json::read_in(text, json::Limits::SHIPPED, own::Heap::process().shared()).map_or(fold(0, 0x11), |value| walk(0, &value))
-}
-
-fn walk(sum: u64, value: data::Value<own::SharedAlloc<'_>>) -> u64 {
-    match value {
-        .Null => fold(sum, 0x11),
-        .Bool(true) => fold(sum, 0x22),
-        .Bool(false) => fold(sum, 0x33),
-        .Int(number) => fold(sum, 0x44 + number.to_string().len() as u64),
-        .Float(number) => fold(sum, 0x44 + number.to_string().len() as u64),
-        .Text(text) => fold(sum, 0x55 + text.len() as u64),
-        .Bytes(bytes) => fold(sum, 0x55 + bytes.len() as u64),
-        .List(items) => items.iter().fold(fold(sum, 0x66 + items.len() as u64), |sum, item| walk(sum, item)),
-        .Map(map) => map.iter().fold(fold(sum, 0x77 + map.len() as u64), |sum, (key, value)| {
-            walk(fold(sum, 0x88 + key.len() as u64), value)
-        }),
-    }
+    let heap = own::Heap::process().shared();
+    let Ok(doc) = json::Document::read_in(text, json::Limits::SHIPPED, heap) else { return fold(0, 0x11); };
+    doc.nodes_in(heap).fold(0, |sum, (key, value)| {
+        let sum = key.map_or(sum, |k| fold(sum, 0x88 + k.len() as u64));
+        fold(sum, match value {
+            .Null => 0x11,
+            .Bool(true) => 0x22,
+            .Bool(false) => 0x33,
+            .Number(number) => 0x44 + number.len() as u64,
+            .Text(text) => 0x55 + text.len() as u64,
+            .List(n) => 0x66 + n as u64,
+            .Map(n) => 0x77 + n as u64,
+        })
+    })
 }
 
 pub fn blake3(bytes: [u8]) -> u64 {
@@ -78,4 +75,13 @@ pub fn sha256(bytes: [u8]) -> u64 {
 pub fn common_bits(a: [u64], b: [u64]) -> u64 {
     let both: Vec<u64> = a.iter().zip(b.iter()).map(|(a, b)| a & b).collect();
     both.iter().map(|word| u64::from(word.count_ones())).sum()
+}
+
+#[test]
+fn json_counts_number_spellings_and_decoded_string_lengths() {
+    let input = br#"{"a":[-0,12.00,"\u0061",1e+42]}"#;
+    let expected = [0x78, 0x89, 0x6a, 0x46, 0x49, 0x56, 0x49].into_iter().fold(0, fold);
+    assert_eq!(json(input), expected);
+    assert_eq!(json(b"invalid"), fold(0, 0x11));
+    assert_eq!(json(&crate::data::json(20_000)), 6145850015119858939);
 }
