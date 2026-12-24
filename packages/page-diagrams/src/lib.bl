@@ -68,9 +68,11 @@ fn pointer(s: &mut State, view: u32, event: u32, u: f64, v: f64, aspect: f64, t:
 
 /// Supply the canvas geometry before drawing. The host reads the returned
 /// buffer after draw, before any other diagram changes it.
-fn stage(s: &mut State, id: u32, aspect: f64, top: f64, height: f64, window: f64, dark: bool, still: bool, entered: bool) -> usize {
+fn stage(s: &mut State, id: u32, canvas: page_cad::Canvas, top: f64, height: f64, window: f64, dark: bool, still: bool, entered: bool) -> usize {
     let b = &mut s.scene;
-    b.aspect = aspect.clamp(0.31, 64.0);
+    b.aspect = canvas.aspect().clamp(0.31, 64.0);
+    b.data[8] = canvas.width as f32;
+    b.data[9] = canvas.height as f32;
     let offset = top + (height - window) * 0.5;
     b.eye = (2.0 * offset / height.max(1.0)).clamp(-3.0, 3.0) * 0.9;
     b.close = offset.abs() < 0.45 * window;
