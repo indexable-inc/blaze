@@ -2934,6 +2934,33 @@ fn btree_matches_std() {
     blaze_sim::check(cases(300), btree_case);
 }
 
+/// Every key and gap, from the empty map through the first split. The keys are the odd numbers.
+#[test]
+fn btree_search_at_every_boundary() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    for n in 0..=crate::btree::CAPACITY + 1 {
+        let mut map = OwnMap::new_in(&alloc);
+        for i in 0..n {
+            map.insert(2 * i + 1, i);
+        }
+        for k in 0..=2 * n {
+            assert_eq!(map.get(&k).copied(), (k % 2 == 1).then_some(k / 2));
+            for (bound, at) in [(Bound::Included(k), k / 2), (Bound::Excluded(k), k.div_ceil(2))] {
+                let first = map.range((bound, Bound::Unbounded)).next().map(|(_, v)| *v);
+                assert_eq!(first, (at < n).then_some(at));
+            }
+        }
+        for i in 0..n {
+            let k = 2 * i + 1;
+            assert_eq!(map.insert(k, n), Some(i));
+            assert_eq!(map.get(&k), Some(&n));
+        }
+        assert_eq!(map.len(), n);
+        oracle(map.invariants())?;
+    }
+    alloc.check()
+}
+
 /// Keys that own a block, and values of 40 bytes: a shift that loses or doubles a key is a leak or a second free.
 fn btree_owned_keys_case(tape: &Tape) -> Result<(), Broke> {
     let alloc = Counting::new();
