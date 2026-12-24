@@ -32,7 +32,7 @@ impl Worm {
 
 #[derive(Default)]
 type Pit(
-    worms: [Worm;7], food: [[Point;20];12], cx: f64, cy: f64, zoom: f64,
+    worms: [Worm;7], food: [[Point;20];12], crumb: usize, cx: f64, cy: f64, zoom: f64,
 )
 
 impl Pit {
@@ -109,7 +109,16 @@ impl Pit {
         let w = &mut self.worms[i%7];
         let fast = player && s.down() && w.len > 14.0;
         w.angle += direction(w.angle,w.want).clamp(-f.dt*4.6,f.dt*4.6);
-        if fast { w.len -= f.dt*4.0; }
+        if fast {
+            w.len -= f.dt*4.0;
+            if s.random() < f.dt*4.0 {
+                let mut bit = w.at(w.count-1);
+                bit.value = 1.0;
+                let index = 170+self.crumb;
+                self.food[index/20%12][index%20] = bit;
+                self.crumb = (self.crumb+1)%70;
+            }
+        }
         let speed = if fast { 14.0 } else { 7.6 };
         let mut h = w.at(0);
         h.x += math::cos(w.angle)*speed*f.dt;
@@ -152,7 +161,11 @@ impl Pit {
             for j in 0..(next/2).min(70) {
                 let mut p = self.worms[i%7].at(j*2);
                 p.value = 2.0;
-                self.food[(170+j)/20%12][(170+j)%20] = p;
+                p.x += s.random()-0.5;
+                p.y += s.random()-0.5;
+                let index = 170+self.crumb;
+                self.food[index/20%12][index%20] = p;
+                self.crumb = (self.crumb+1)%70;
             }
             if i == 0 { s.over = 0.001; } else { self.hatch(mut s,i,14); }
         }
@@ -185,7 +198,8 @@ impl Pit {
         for j in 0..240 {
             let p = self.food[j/20][j%20];
             if p.value > 0.0 && (p.x-self.cx).abs() < f.w*0.5/self.zoom+2.0 && (p.y-self.cy).abs() < f.h*0.5/self.zoom+2.0 {
-                dot(mut out,p.x,p.y,0.14+p.value*0.07+math::sin(s.t*2.5+j as f64)*0.03,COLORS[j%7])?;
+                let phase = random(j as u64+359);
+                dot(mut out,p.x,p.y,0.14+p.value*0.07+math::sin(s.t*2.5+phase*TAU)*0.03,COLORS[(phase*7.0) as usize%7])?;
             }
         }
         for i in (0..7).rev() {
@@ -199,11 +213,13 @@ impl Pit {
             }
             write!(out,r##""/></defs><use href="#{id}-{i}" stroke="{INK}" stroke-width="{:.2}"/><use href="#{id}-{i}" stroke="{}" stroke-width="{:.2}"/><use href="#{id}-{i}" stroke="#0002" stroke-width="{:.2}" stroke-dasharray=".001 2.2"/></g>"##,2.0*r+0.28,COLORS[i%7],2.0*r,r*1.1)?;
             let h = w.at(0);
-            for e in [-0.74,0.74] {
-                let x = h.x+math::cos(w.angle+e)*r*0.6;
-                let y = h.y+math::sin(w.angle+e)*r*0.6;
-                dot(mut out,x,y,r*0.32,"white")?;
-                dot(mut out,x+math::cos(w.angle)*r*0.1,y+math::sin(w.angle)*r*0.1,r*0.17,INK)?;
+            let c = math::cos(w.angle);
+            let n = math::sin(w.angle);
+            for side in [-1.0,1.0] {
+                let x = h.x+c*r*0.3-n*side*r*0.48;
+                let y = h.y+n*r*0.3+c*side*r*0.48;
+                dot(mut out,x,y,r*0.36,"white")?;
+                dot(mut out,x+math::cos(w.want)*r*0.12,y+math::sin(w.want)*r*0.12,r*0.19,INK)?;
             }
         }
         out.write_str("</g>")

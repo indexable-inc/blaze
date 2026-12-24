@@ -1,8 +1,15 @@
 use super::*;
 
+// The browser allocates all fourteen rounds in zeroed WebAssembly pages.
+// Construct them on a larger stack than the native test runner provides.
+fn gallery() -> std::boxed::Box<Arcade> {
+    std::thread::Builder::new().stack_size(8 << 20)
+        .spawn(|| std::boxed::Box::<Arcade>::default()).unwrap().join().unwrap()
+}
+
 #[test]
 fn each_tile_plays_and_its_own_game_survives_a_change_of_tile() {
-    let mut games = Arcade::default();
+    let mut games = gallery();
     let mut image = std::string::String::new();
     for id in 0..7 {
         for demo in [true, false] {
@@ -26,7 +33,7 @@ fn each_tile_plays_and_its_own_game_survives_a_change_of_tile() {
 
 #[test]
 fn inputs_drive_the_player_and_restart_consumes_the_tap() {
-    let mut games = Arcade::default();
+    let mut games = gallery();
     let mut image = std::string::String::new();
     pointer(mut games,0,1,0.58,0.5);
     pointer(mut games,0,2,0.58,0.5);
@@ -71,7 +78,7 @@ fn inputs_drive_the_player_and_restart_consumes_the_tap() {
 
 #[test]
 fn previews_keep_playing_without_input() {
-    let mut games = Arcade::default();
+    let mut games = gallery();
     let mut image = std::string::String::new();
     for id in 0..7 {
         for n in 0..200 {
@@ -87,9 +94,70 @@ fn previews_keep_playing_without_input() {
     assert!(games.games[1][3].points > 10);
     assert!(games.games[1][5].points > 600);
 }
+
+#[test]
+fn overhang_perfect_drop_and_record_survive_a_restart() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    draw(mut games, &mut image, 3, 0.0, 1.5, false).unwrap();
+    games.piles[0].phase = -0.02;
+    key(mut games, 3, 5, true);
+    draw(mut games, &mut image, 3, 0.016, 1.5, false).unwrap();
+    assert_eq!(score(games, 3), 1);
+    assert_eq!(games.piles[0].glow, 1.0);
+    key(mut games, 3, 5, false);
+    key(mut games, 3, 5, true);
+    draw(mut games, &mut image, 3, 0.032, 1.5, false).unwrap();
+    assert!(record(games, 3));
+    reset(mut games, 3);
+    draw(mut games, &mut image, 3, 0.048, 1.5, false).unwrap();
+    assert!(!record(games, 3));
+    assert_eq!(score(games, 3), 0);
+    assert_eq!(best(games, 3), 1);
+}
+
+#[test]
+fn a_full_swarm_still_fits_one_frame() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    draw(mut games, &mut image, 1, 0.0, 1.5, false).unwrap();
+    let crowd = &mut games.crowds[0];
+    crowd.end = 520;
+    for i in 0..520 {
+        let p = &mut crowd.foes[i/26][i%26];
+        p.hp = 1;
+        p.r = 0.34;
+        p.x = (i%26) as f64-13.0;
+        p.y = (i/26) as f64-10.0;
+    }
+    image.clear();
+    draw(mut games, &mut image, 1, 0.0, 1.5, false).unwrap();
+    assert!(image.matches("<circle").count() >= 520*3);
+    assert!(image.len() < 262144);
+}
+
+#[test]
+fn a_full_sandbox_with_no_adjacent_identical_shades_fits_one_frame() {
+    let mut games = gallery();
+    let mut image = std::string::String::new();
+    draw(mut games, &mut image, 4, 0.0, 1.5, false).unwrap();
+    for y in 1..137 {
+        for x in 1..219 {
+            let i = y*220+x;
+            if i >= 30360 { continue; }
+            games.boxes[0].cell[i] = 5;
+            games.boxes[0].shade[i] = if x%2 == 0 { 0 } else { 30 };
+        }
+    }
+    image.clear();
+    draw(mut games, &mut image, 4, 0.0, 1.5, false).unwrap();
+    assert_eq!(image.matches("h1").count(), 218*136);
+    assert!(image.len() < 262144);
+}
+
 #[test]
 fn first_preview_is_already_playing_and_is_not_a_second_scene() {
-    let mut games = Arcade::default();
+    let mut games = gallery();
     let mut image = std::string::String::new();
     for id in 0..7 {
         image.clear();

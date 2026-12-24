@@ -169,3 +169,49 @@ fn draw(mut g: Arcade, out: &mut impl core::fmt::Write, id: u32, t: f64, aspect:
 fn dot(out: &mut impl core::fmt::Write, x: f64, y: f64, r: f64, fill: &str) -> core::fmt::Result {
     write!(out, r#"<circle cx="{x:.2}" cy="{y:.2}" r="{r:.2}" fill="{fill}"/>"#)
 }
+
+const PAINT: [&str; 9] = [BONE, PEACH, SKY, ORANGE, "#e0566f", PETROL, "white", PLUM, INK];
+
+#[derive(Clone, Copy, Default)]
+type Spark(x: f64, y: f64, vx: f64, vy: f64, life: f64, color: usize)
+
+/// Plop debris falls. Fragments in Swarm slow down on the plane.
+#[derive(Default)]
+type Sparks(items: [[Spark;32];8], count: usize)
+
+impl Sparks {
+    fn burst(mut self, mut s: Turn, x: f64, y: f64, color: usize, n: usize, falling: bool) {
+        for _ in 0..n {
+            if self.count == 256 { break; }
+            let a = s.random()*TAU;
+            let speed = 2.0+s.random()*if falling { 5.0 } else { 7.0 };
+            let life = if falling { 0.5 } else { 0.2+s.random()*0.3 };
+            self.items[self.count/32%8][self.count%32] = Spark(x:x,y:y,vx:math::cos(a)*speed,vy:math::sin(a)*speed,life:life,color:color);
+            self.count += 1;
+        }
+    }
+
+    fn tick(mut self, dt: f64, falling: bool) {
+        let mut left = 0;
+        for i in 0..self.count {
+            let mut p = self.items[i/32%8][i%32];
+            p.life -= dt;
+            if p.life <= 0.0 { continue; }
+            p.x += p.vx*dt;
+            p.y += p.vy*dt;
+            if falling { p.vy += 12.0*dt; }
+            else { p.vx *= 0.94; p.vy *= 0.94; }
+            self.items[left/32%8][left%32] = p;
+            left += 1;
+        }
+        self.count = left;
+    }
+
+    fn paint(self, out: &mut impl core::fmt::Write, x: f64, y: f64, size: f64) -> core::fmt::Result {
+        for i in 0..self.count {
+            let p = self.items[i/32%8][i%32];
+            dot(mut out,p.x-x,p.y-y,p.life*size,PAINT[p.color%9])?;
+        }
+        Ok(())
+    }
+}
