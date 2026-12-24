@@ -15,7 +15,16 @@ dev versus                          # everything; fetches the pinned release of 
 dev versus cli-bwc packages         # some suites
 dev versus --blaze EXE --tsv FILE   # another compiler, and every number behind the table
 dev versus --blaze EXE --runs 1     # a quick round for a new compiler. Nothing counts as won in it.
+dev versus packages/image --artifacts image-run
 ```
+
+Use `--artifacts DIR` to compare the actual machine code from a run. Give a new directory in an
+existing parent. It holds the compiler checksums and run count in `run.json`, one copy of each
+executable and the corresponding `otool -tvV` listing with a `.s` suffix. A `row-NNN.json`
+appears after each finished workload. Its `ours` and `theirs` keys name those files, even when
+several rows use one program. Check `same_work` and `fault` before comparing the matching TSV
+counters. A failed row records the reason and has no TSV. A missing program has no executable.
+Use the listings for instruction selection and the measured counters for work done at run time.
 
 Apple silicon only. The exit code is 0 when every workload was measured and won, so it is 1 today.
 
