@@ -369,7 +369,6 @@ comptime {
     _ = @import("rust/tests/flow/pattern.zig");
     _ = @import("rust/tests/flow/tidy.zig");
     _ = @import("rust/tests/flow/unions.zig");
-    _ = @import("rust/tests/maps.zig");
     _ = @import("rust/tests/given.zig");
     _ = @import("rust/tests/handover.zig");
     _ = @import("rust/tests/host/package.zig");
@@ -383,6 +382,7 @@ comptime {
     _ = @import("rust/tests/linear_library.zig");
     _ = @import("rust/tests/linux.zig");
     _ = @import("rust/tests/loops.zig");
+    _ = @import("rust/tests/maps.zig");
     _ = @import("rust/tests/module.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/assembly.zig");
