@@ -161,6 +161,9 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vshr_i16x8 => shifted(i16, .right, x, y),
         .vshr_i32x4 => shifted(i32, .right, x, y),
         .vshr_i64x2 => shifted(i64, .right, x, y),
+        .veven_u8x16 => .{ even(u8, x), even(u8, y) },
+        .veven_u16x8 => .{ even(u16, x), even(u16, y) },
+        .veven_u32x4 => .{ even(u32, x), even(u32, y) },
         .vand128 => .{ x[0] & y[0], x[1] & y[1] },
         .vor128 => .{ x[0] | y[0], x[1] | y[1] },
         .vxor128 => .{ x[0] ^ y[0], x[1] ^ y[1] },
@@ -247,6 +250,10 @@ fn wrapping(comptime T: type, comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
 fn ones(comptime T: type, yes: @Vector(16 / @sizeOf(T), bool)) [2]u64 {
     const V = @Vector(16 / @sizeOf(T), T);
     return @bitCast(@select(T, yes, @as(V, @splat(std.math.maxInt(T))), @as(V, @splat(0))));
+}
+fn even(comptime T: type, x: [2]u64) u64 {
+    const V = @Vector(8 / @sizeOf(T), T);
+    return @bitCast(@as(V, @truncate(split(@Int(.unsigned, 2 * @bitSizeOf(T)), x))));
 }
 fn interlaced(comptime T: type, x: u64, y: u64) [2]u64 {
     const V = @Vector(8 / @sizeOf(T), T);

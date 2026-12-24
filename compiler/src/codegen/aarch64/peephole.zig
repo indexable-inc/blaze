@@ -182,8 +182,16 @@ fn addOverflow(a: u32, b: u32, c: u32) ?[2]u32 {
         return null;
     };
     if (c & 0xFF00_000E == 0x5400_0002) return .{ adds, c ^ 1 };
-    if (c & 0xFFE0_0800 == 0x9A80_0000 and (c >> 12 & 14) == 2) return .{ adds, c ^ (1 << 12) };
+    // Any of the four conditional selects.
+    if (c & 0xBFE0_0800 == 0x9A80_0000 and (c >> 12 & 14) == 2) return .{ adds, c ^ (1 << 12) };
     return null;
+}
+/// `adc xR, xzr, xzr; cbz/cbnz xR`: the flags have the carry already. They stay as they were, so whoever reads them
+/// behind the branch reads the same.
+fn carryBranch(a: u32, b: u32) ?u32 {
+    if (a & 0xFFFF_FFE0 != 0x9A1F_03E0 or rd(a) == 31 or b & 0xFE00_001F != 0xB400_0000 | @as(u32, rd(a))) return null;
+    // Without a carry (3), or with one (2).
+    return 0x5400_0003 - (b >> 24 & 1) | (b & 0x00FF_FFE0);
 }
 fn flagsDead(words: []const u32) bool {
     for (words[0..@min(words.len, 32)]) |w| {
@@ -386,6 +394,13 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         }
         if (w.len >= 2 and entries[i + 1].incoming == 0) {
             const b = w[1];
+            if (entries[i].last_use) if (carryBranch(a, b)) |fused| {
+                map[i + 1] = out;
+                words[out] = fused;
+                out += 1;
+                i += 2;
+                continue;
+            };
             if (w.len >= 3 and entries[i + 2].incoming == 0) {
                 if (addOverflow(a, b, w[2])) |seq| {
                     const is_branch = w[2] >> 24 == 0x54;

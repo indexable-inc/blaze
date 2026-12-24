@@ -197,7 +197,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         /// Select and gep: three operands, of which gep's last is its scale.
-        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) !void {
+        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) std.mem.Allocator.Error!void {
             const insts = &self.func.insts;
             var a = if (op == .gep) self.plain(insts.items(.lhs)[i]) else self.canonical[insts.items(.lhs)[i]];
             if (op == .gep) {
@@ -228,6 +228,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     // One instruction takes the place of one, so an address stays as it is.
                     .address => unreachable,
                     .op => |to| {
+                        std.debug.assert(to.third == null);
                         if (try self.materialize(to.r)) |r| {
                             if (tracing) try self.log.rule(i, insts.get(i), proof, null);
                             self.stats.folded += 1;
@@ -528,6 +529,13 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 .op => |to| {
                     const l = try self.materialize(to.l) orelse break;
                     const r = try self.materialize(to.r) orelse break;
+                    if (to.third) |operand| {
+                        const third = try self.materialize(operand) orelse break;
+                        if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
+                        func.insts.set(i, .{ .op = .select, .ty = ty, .lhs = l, .rhs = r, .aux = third });
+                        stats.strength_reduced += 1;
+                        return self.ternary(i, .select, ty);
+                    }
                     if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
                     cur_op = to.op;
                     a = l;

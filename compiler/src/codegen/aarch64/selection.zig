@@ -152,13 +152,27 @@ fn chain(func: *const Function, use_count: []const u32, i: u32, end: u32) ?Chain
         // group. One low comparison and two per middle limb fit three.
         const limit = 3 * limb_rows;
         while (p - (carry + 1) < limit and end - p >= limb_rows and use_count[p - 1] == 1 and limb(func, use_count, p)) p += limb_rows;
-        return high(func, use_count, p - 1, end, false);
+        const carries = high(func, use_count, p - 1, end, false);
+        // Where nothing adds the carry it is a question, and a branch or a select asks the flags of the sum itself.
+        return if (carries.last == carry and asked(func, use_count, carry, end)) null else carries;
     }
     const flag_op: Op = if (sub) .subs_b else .adds_c;
     if (ops[carry] == flag_op and lhss[carry] == lhss[i] and rhss[carry] == rhss[i]) {
         return high(func, use_count, carry, end, sub);
     }
     return null;
+}
+
+/// Whether the comparison `i` has one user, and that takes it from the flags.
+fn asked(func: *const Function, use_count: []const u32, i: u32, end: u32) bool {
+    if (use_count[i] != 1) return false;
+    for (i + 1..end) |u| {
+        if (func.insts.items(.lhs)[u] == i) switch (func.insts.items(.op)[u]) {
+            .branch, .select => return true,
+            else => {},
+        };
+    }
+    return false;
 }
 
 fn high(func: *const Function, use_count: []const u32, carry: u32, end: u32, sub: bool) Chain {

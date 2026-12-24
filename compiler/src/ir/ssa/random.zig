@@ -216,9 +216,14 @@ const Generator = struct {
     r: std.Random,
     callees: u32,
     array: Id = undefined,
+    /// What is read and written where only the running program knows. In some functions that is never the array of the
+    /// caller, so that its words can be values between the calls that get it.
+    far: Id = undefined,
     own: Id = undefined,
     /// A slot whose address nothing else uses, so that its words can be values.
     pair: Id = undefined,
+    /// A slot that calls borrow, and that is read and written at known places between them.
+    loan: Id = undefined,
     borrowed: Id = undefined,
     behind: Id = undefined,
     alone: bool = false,
@@ -253,6 +258,7 @@ const Generator = struct {
         g.enter(try b.createBlock());
         for (0..state + 1) |v| try b.declareVar(@intCast(v), .u64);
         g.array = try b.param(0);
+        b.insts.items(.rhs)[g.array] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8, .bytes = array_bytes });
         for (0..words) |k| try b.writeVar(@intCast(k), g.block, try b.param(@intCast(k + 1)));
         g.borrowed = try b.param(1 + words);
         b.insts.items(.rhs)[g.borrowed] = @bitCast(ssa.Borrow{ .input = 1 + words, .frozen = true, .alignment = 8, .bytes = borrowed_bytes });
@@ -260,7 +266,10 @@ const Generator = struct {
         g.alone = g.below(2) == 0;
         for (words..state + 1) |v| try b.writeVar(@intCast(v), g.block, try b.constU64(v));
         g.own = try b.stackAlloc(array_bytes, 8);
+        g.far = if (g.below(3) == 0) g.own else g.array;
         for (0..array_bytes / 8) |k| try b.store64(g.own, try b.constU64(k * 11), @intCast(8 * k));
+        g.loan = try b.stackAlloc(array_bytes, 8);
+        for (0..array_bytes / 8) |k| try b.store64(g.loan, try b.constU64(k * 13), @intCast(8 * k));
         g.pair = try b.stackAlloc(16, 8);
         for (0..2) |k| try b.store64(g.pair, try g.read(g.operand()), @intCast(8 * k));
         for (0..8 + g.below(32)) |_| try g.statement();
@@ -299,8 +308,23 @@ const Generator = struct {
         try g.b.writeVar(@intCast(g.below(variables)), g.block, v);
     }
 
+    /// A sum or a difference that stops at the end of its range, or that is taken only where it did not wrap.
+    fn saturated(g: *Generator) !void {
+        const b = g.b;
+        const add = g.below(2) == 0;
+        const x = try g.read(g.operand());
+        const y = try g.read(g.operand());
+        const v = if (add) try b.add(x, y) else try b.sub(x, y);
+        const wrapped = if (add) try b.cmp(.cmp_ult, v, if (g.below(2) == 0) x else y) else try b.cmp(.cmp_ult, x, y);
+        try g.write(switch (g.below(3)) {
+            0 => try b.select(.u64, wrapped, try g.read(g.operand()), v),
+            1 => try b.select(.u64, try b.cmp(.cmp_eq, wrapped, try b.constU64(0)), v, try b.constU64(std.math.maxInt(u64))),
+            else => if (add) try b.bitOr(v, try b.sub(try b.constU64(0), wrapped)) else try b.bitAnd(v, try b.sub(wrapped, try b.constU64(1))),
+        });
+    }
+
     fn statement(g: *Generator) !void {
-        switch (g.below(45)) {
+        switch (g.below(50)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -310,7 +334,7 @@ const Generator = struct {
             16 => try g.write(try g.condition()),
             17 => try g.write(try g.b.select(.u64, try g.condition(), try g.read(g.operand()), try g.read(g.operand()))),
             18 => if (g.callees != 0) {
-                try g.write(try g.call(if (g.below(2) == 0) g.array else g.own, .{ try g.read(g.operand()), try g.read(g.operand()), try g.read(g.operand()) }));
+                try g.write(try g.call(([_]Id{ g.array, g.own, g.loan })[g.below(3)], .{ try g.read(g.operand()), try g.read(g.operand()), try g.read(g.operand()) }));
             },
             19 => try g.access(try g.b.bitAnd(try g.read(g.operand()), try g.b.constU64(7))),
             20, 21 => try g.signed(),
@@ -323,11 +347,13 @@ const Generator = struct {
             31, 32 => try g.wide(),
             33 => if (g.loops == 0) try g.machine(),
             34, 35 => try g.guarded(),
+            48, 49 => try g.saturated(),
             36, 37, 38 => try g.shared(),
             39 => try g.choice(),
             40, 41 => try g.bytewise(),
             42, 43 => try g.part(),
             44 => try g.either(),
+            45, 46, 47 => try g.lent(),
             else => unreachable,
         }
     }
@@ -425,10 +451,25 @@ const Generator = struct {
         try g.write(if (g.below(3) == 0) try g.b.bitAnd(v, try g.b.constU64(masks[g.below(masks.len)])) else v);
     }
 
+    /// A field of the slot that calls borrow, or of the array in a function that knows all its places.
+    fn lent(g: *Generator) !void {
+        const b = g.b;
+        const base = if (g.far == g.own and g.below(2) == 0) g.array else g.loan;
+        const at: u32 = @intCast(8 * g.below(3));
+        const v = if (g.below(2) == 0) try g.read(g.operand()) else null;
+        // The third word is also used by its halves, or by one of its bytes.
+        const width = if (at == 16) g.below(3) else 0;
+        switch (width) {
+            0 => if (v) |x| try b.store64(base, x, at) else try g.write(try b.load64(base, at)),
+            1 => if (v) |x| try b.store32(base, x, at + 4) else try g.write(try b.load32(base, at + 4)),
+            else => if (v) |x| try b.store8(base, x, 24) else try g.write(try b.load8(base, 24)),
+        }
+    }
+
     /// One of eight words of an array, or a part of one.
     fn access(g: *Generator, index: Id) !void {
         const b = g.b;
-        const at = try b.gep(if (g.below(2) == 0) g.array else g.own, index, 8);
+        const at = try b.gep(if (g.below(2) == 0) g.far else g.own, index, 8);
         const v = if (g.below(2) == 0) try g.read(g.operand()) else null;
         switch (g.below(5)) {
             0 => if (v) |x| try b.store8(at, x, @intCast(g.below(8))) else try g.write(try b.load8(at, @intCast(g.below(8)))),
@@ -442,14 +483,14 @@ const Generator = struct {
         const b = g.b;
         const count = ([_]u32{ 2, 3, 4, 4, 8 })[g.below(5)];
         const from: u32 = @intCast(g.below(array_bytes - 8));
-        const base = if (g.below(2) == 0) g.array else g.own;
+        const base = if (g.below(2) == 0) g.far else g.own;
         const swapped = g.below(6) == 0;
         const up = if (count <= 4 and g.below(4) == 0) 8 * g.below(4) else 0;
         const store_at = g.below(3 * count);
         const join = ([_]Op{ .bit_or, .bit_or, .add, .bit_xor })[g.below(4)];
         var bytes: [8]Id = undefined;
         for (bytes[0..count], 0..) |*byte, k| {
-            if (k == store_at) try b.store8(if (g.below(2) == 0) g.array else g.own, try g.read(g.operand()), from + @as(u32, @intCast(g.below(count))));
+            if (k == store_at) try b.store8(if (g.below(2) == 0) g.far else g.own, try g.read(g.operand()), from + @as(u32, @intCast(g.below(count))));
             const at = from + @as(u32, @intCast(k));
             byte.* = if (g.below(2) == 0) try b.load8(base, at) else try b.load8(try b.gep(base, try b.constU64(at), 1), 0);
         }
@@ -481,7 +522,7 @@ const Generator = struct {
         switch (g.below(3)) {
             0 => try b.store64(try b.gep(g.behind, index, 8), try g.read(g.operand()), 0),
             1 => try b.store32(g.behind, try g.read(g.operand()), @intCast(4 * g.below((array_bytes - borrowed_bytes) / 4))),
-            else => try g.disturb(try b.gep(g.array, index, 8)),
+            else => try g.disturb(try b.gep(g.far, index, 8)),
         }
         try g.write(try b.add(try b.mul(first, try b.constU64(3)), try b.load64(at, by)));
     }
@@ -490,9 +531,9 @@ const Generator = struct {
     fn again(g: *Generator) !void {
         const b = g.b;
         const eight = try b.constU64(7);
-        const at = try b.gep(if (g.below(2) == 0) g.array else g.own, try b.bitAnd(try g.read(g.operand()), eight), 8);
+        const at = try b.gep(if (g.below(2) == 0) g.far else g.own, try b.bitAnd(try g.read(g.operand()), eight), 8);
         // Another pointer, whose object is known only when the program runs.
-        const base = if (g.below(2) == 0) g.array else try b.select(.ptr, try g.condition(), g.array, g.own);
+        const base = if (g.below(2) == 0) g.far else try b.select(.ptr, try g.condition(), g.far, g.own);
         const other = try b.gep(base, try b.bitAnd(try g.read(g.operand()), eight), 8);
         const first = try b.load64(at, 0);
         if (g.below(3) == 0) {
@@ -527,12 +568,12 @@ const Generator = struct {
     /// Sixteen bytes at once, of an array that words and bytes are written to as well.
     fn wide(g: *Generator) !void {
         const b = g.b;
-        const base = if (g.below(2) == 0) g.array else g.own;
+        const base = if (g.below(2) == 0) g.far else g.own;
         const at: u32 = @intCast(8 * g.below(array_bytes / 8 - 1));
         const v = switch (g.below(4)) {
             0 => try b.v128(.vwords, try g.read(g.operand()), try g.read(g.operand())),
             1 => try b.v128(.vsplat64, try g.read(g.operand()), ssa.NONE),
-            else => try b.load128(.u8x16, if (g.below(2) == 0) g.array else g.own, @intCast(8 * g.below(array_bytes / 8 - 1))),
+            else => try b.load128(.u8x16, if (g.below(2) == 0) g.far else g.own, @intCast(8 * g.below(array_bytes / 8 - 1))),
         };
         const sum = switch (g.below(3)) {
             0 => v,
@@ -559,7 +600,7 @@ const Generator = struct {
         const there = try g.condition();
         const index = try b.bitAnd(try g.read(g.operand()), try b.constU64(7));
         const none = try b.reinterpret(zero, .ptr);
-        const ptr = try b.select(.ptr, there, try b.gep(g.array, index, 8), none);
+        const ptr = try b.select(.ptr, there, try b.gep(g.far, index, 8), none);
         const tag = try b.select(.u64, try b.cmp(.cmp_ne, try b.reinterpret(ptr, .u64), zero), try b.constU64(1 + g.below(2)), zero);
         const some = try b.createBlock();
         const otherwise = try b.createBlock();

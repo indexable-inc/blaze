@@ -318,7 +318,7 @@ const Nothing = struct {
     }
 };
 
-fn storeOp(width: u8) ssa.Op {
+pub fn storeOp(width: u8) ssa.Op {
     return switch (width) {
         1 => .store8,
         2 => .store16,

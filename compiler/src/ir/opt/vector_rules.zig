@@ -118,6 +118,16 @@ fn inverted(f: *const Facts, id: Id) ?Id {
     }
 }
 
+/// The operands of `id = ~mask | other`, for a mask of bytes.
+pub fn outside(f: *const Facts, id: Id) ?struct { mask: Id, other: Id } {
+    if (operation(f, id) != .vor128) return null;
+    for ([2][2]Id{ .{ f.lhs[id], f.rhs[id] }, .{ f.rhs[id], f.lhs[id] } }) |pair| {
+        const m = inverted(f, pair[0]) orelse continue;
+        if (mask(f, m, reach) != 0) return .{ .mask = m, .other = pair[1] };
+    }
+    return null;
+}
+
 /// One shift of `x` by the lanes of `y`, if they are all the same modulo the width.
 fn turned(f: *const Facts, op: VectorOp, x: Id, y: Id) ?Found {
     const bits: u7 = @intCast(8 * op.shifts().?);
