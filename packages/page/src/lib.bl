@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 mod document;
+mod play;
 fn html() -> &'static str { document::HTML }
 
 /// The largest text or SVG frame that the browser can read in one call.

@@ -1,0 +1,92 @@
+//! The page owns the dialog and the gallery owns the simulation.
+use core::fmt::{Result, Write};
+
+#[derive(Default)]
+type Play(game: u32, active: bool, touch: bool, hint_until: f64)
+
+const TIPS: [(&str, &str, &str); 7] = [
+    ("Plop", "Aim with the mouse and click to drop", "Drag to aim and release to drop"),
+    ("Swarm", "Move with the mouse or WASD", "Touch and hold to steer"),
+    ("Swing", "Hold to swing. Release to fly.", "Hold to swing. Release to fly."),
+    ("Overhang", "Click or press Space to drop", "Tap to drop"),
+    ("Sandbox", "Choose a material and drag to draw", "Choose a material and drag to draw"),
+    ("Drift", "Steer with the arrow keys", "Hold left or right"),
+    ("Long", "Steer with the mouse. Hold to sprint.", "Touch and hold to steer"),
+];
+
+impl Play {
+    fn control(mut self, out: &mut impl Write, mut games: page_games::Arcade, id: u32, touch: bool, t: f64) -> Result {
+        if id == 409 {
+            page_games::clear_input(mut games, self.game);
+            return Ok(());
+        }
+        if id == 408 {
+            if !self.active { return Ok(()); }
+            self.active = false;
+            page_games::clear_input(mut games, self.game);
+            out.write_str(r##"<template data-target="#page" data-remove="inert"></template><template data-target="#play" data-attr="inert"></template><template data-target="#play,#word" data-remove="class"></template><template data-target="#score span"></template>"##)?;
+            return write!(out, r##"<template data-target="#cards [data-control='{}']" data-focus></template>"##, 400 + self.game);
+        }
+        if id == 407 {
+            page_games::reset(mut games, self.game);
+        } else {
+            let game = id.wrapping_sub(400);
+            let Some(&(name, keys, finger)) = TIPS.get(game as usize) else { return Ok(()); };
+            if self.active && self.game == game { return Ok(()); }
+            self.active = true;
+            self.game = game;
+            self.touch = touch;
+            self.hint_until = t + 3.2;
+            page_games::clear_input(mut games, self.game);
+            if page_games::lost(games, self.game) { page_games::reset(mut games, self.game); }
+            let tip = if touch { finger } else { keys };
+            let back = page_games::back(self.game);
+            let hidden = if self.game == 4 { "data-attr" } else { "data-remove" };
+            write!(out, r##"<template data-target="#play" data-attr="style">--back:{back}</template><template data-target="#play" data-attr="aria-label">{name}</template><template data-target="#index button" data-remove="aria-current"></template><template data-target="#index [data-control='{id}']" data-attr="aria-current">true</template><template data-target="#score,#again" {hidden}="hidden"></template><template data-target="#play" data-remove="inert"></template><template data-target="#page" data-attr="inert"></template><template data-target="#word"><span>{tip}</span></template>"##)?;
+        }
+        self.overlay(mut *out, games, t)?;
+        out.write_str(r##"<template data-target="#play .drawing" data-attr="tabindex">-1</template><template data-target="#play .drawing" data-focus></template>"##)
+    }
+
+    fn overlay(mut self, out: &mut impl Write, games: page_games::Arcade, t: f64) -> Result {
+        let n = self.game;
+        let night = if matches!(n, 2 | 3 | 4 | 6) { " night" } else { "" };
+        let score = page_games::score(games, n);
+        let lost = page_games::lost(games, n);
+        if lost { self.hint_until = 0.0; }
+        let dim = if lost { " lost" } else { "" };
+        let word = if lost { "end" } else if t < self.hint_until { "on" } else { "" };
+        write!(out, r##"<template data-target="#play" data-attr="class">on open{night}{dim}</template><template data-target="#word" data-attr="class">{word}</template><template data-target="#score span">"##)?;
+        if n == 5 {
+            if page_games::lap_complete(games) { write!(out, "{}.{:02} s", score / 100, score % 100)?; }
+            else { write!(out, "{}.{}", (score + 5) / 100, (score + 5) / 10 % 10)?; }
+        } else if n != 4 { write!(out, "{score}")?; }
+        out.write_str("</template>")?;
+        if lost {
+            write!(out, r##"<template data-target="#word"><em>{score}</em><span>"##)?;
+            if page_games::record(games,n) { out.write_str("New best")?; }
+            else { write!(out, "Best · {}", page_games::best(games,n))?; }
+            let tap = if self.touch { "Tap" } else { "Click" };
+            write!(out, "</span><span>{tap} to play again</span></template>")?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn hints_follow_input_and_expire_without_closing() {
+    let mut play = Play::default();
+    let mut games = page_games::Arcade::default();
+    let mut out = std::string::String::new();
+    play.control(&mut out, mut games, 400, true, 1.0).unwrap();
+    assert!(out.contains("Drag to aim") && out.contains("aria-current"));
+    out.clear();
+    play.overlay(&mut out, games, 4.21).unwrap();
+    assert!(out.contains("on open") && !out.contains(">on<"));
+    out.clear();
+    play.control(&mut out, mut games, 401, false, 5.0).unwrap();
+    assert!(out.contains("WASD") && !out.contains("Drag to aim"));
+    out.clear();
+    play.control(&mut out, mut games, 408, false, 6.0).unwrap();
+    assert!(!play.active && out.contains("data-focus") && out.contains("401"));
+}

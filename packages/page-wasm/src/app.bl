@@ -36,7 +36,7 @@ type Browser(
     from: u32, to: u32, closed: [bool; 128], pin: u32, next: bool,
     sheet: usize, pins: usize, breeze: f64, held: bool, x: f64, y: f64, seconds: f64,
     blades: u32, twist: u32, rotor: page_cad::Motion, diagrams: page_diagrams::State,
-    lessons: page_lessons::Lessons, games: page_games::Arcade, game: u32, mixer: page_mixer::Mixer,
+    lessons: page_lessons::Lessons, games: page_games::Arcade, play: page::play::Play, mixer: page_mixer::Mixer,
     search: [u8; 512], size: usize,
 )
 static STATE: core::sync::atomic::AtomicPtr<Browser> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -83,6 +83,7 @@ pub extern "C" fn control(id: u32, value: f32, t: f64) -> usize {
             },
             180..=183 => page_directory::update(mut *out, id, query),
             200..=399 => s.mixer.update(mut *out, id, value, t),
+            400..=409 => s.play.control(mut *out, mut s.games, id, n != 0, t),
             _ => action(mut *s, id, n),
         };
         s.frame.finish(result)
@@ -127,14 +128,6 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
             s.voyage.deck.choose(select);
             s.voyage.panel(mut *out,s.voyage.last)?;
         },
-        400..=407 => {
-            if id != 407 { s.game = id - 400; }
-            if id == 407 || page_games::lost(s.games, s.game) { page_games::reset(mut s.games, s.game); }
-            let theme = if matches!(s.game, 2 | 3 | 4 | 6) { "night" } else { "" };
-            let visible = if s.game == 4 { "data-attr" } else { "data-remove" };
-            write!(out, r##"<template data-target="#play" data-remove="inert"></template><template data-target="#play" data-attr="class">on open {theme}</template><template data-target="#score,#again" {visible}="hidden"></template>"##)?;
-        },
-        408 => out.write_str(r##"<template data-target="#play" data-attr="inert"></template><template data-target="#play" data-remove="class"></template>"##)?,
         _ => {},
     }
     Ok(())
@@ -142,7 +135,7 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn key(code: u32, down: u32) {
-    browser(|s| page_games::key(mut s.games, s.game, code, down != 0))
+    browser(|s| page_games::key(mut s.games, s.play.game, code, down != 0))
 }
 
 /// The host passes UTF-8 bytes without writing into module memory.
@@ -178,7 +171,7 @@ pub extern "C" fn pointer(view: u32, event: u32, u: f64, v: f64, aspect: f64, t:
             }
         }
         if view == 8 { s.rotor.pointer(event, u, v, aspect); }
-        if view == 47 { page_games::pointer(mut s.games, s.game, event, u, v); }
+        if view == 47 { page_games::pointer(mut s.games, s.play.game, event, u, v); }
         if (30..=35).contains(&view) {
             page_diagrams::pointer(mut s.diagrams, view, event, u, v, aspect, t);
         }
@@ -242,14 +235,10 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
             802 => out.write_str(page_cad::PASTE),
             30..=35 => page_diagrams::draw(mut *out, mut s.diagrams, id, t),
             40..=47 => {
-                let game = if id == 47 { s.game } else { id - 40 };
+                let game = if id == 47 { s.play.game } else { id - 40 };
                 page_games::draw(mut s.games, mut *out, game, t, w / h, id != 47).and_then(|_| {
                     if id != 47 { return Ok(()); }
-                    let score = page_games::score(s.games, game);
-                    out.write_str(r##"<template data-target="#score span">"##)?;
-                    if game == 5 { write!(out, "{}.{:02} s", score / 100, score % 100)?; }
-                    else { write!(out, "{score}")?; }
-                    out.write_str("</template>")
+                    s.play.overlay(mut *out, s.games, t)
                 })
             },
             399 => s.mixer.update(mut *out, id, 0.0, t),

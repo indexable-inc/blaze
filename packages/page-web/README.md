@@ -51,7 +51,11 @@ ranked jobs. Return with Escape, select another sailor, then tap the sea to retu
 A drag rotates the ship without selecting a sailor. Change a relation,
 submit a rename and inspect the draft. Toggle Photos, change gravity, switch the
 hill from GPU to CPU, tear and rehang the fabric, rotate the impeller, drag both
-map pins and close a street. Open each game and press Escape. Search for
+map pins and close a street. Open Plop. Check the mouse or touch hint, the
+highlighted game and the address. Switch to Sandbox and check that Start again
+is hidden. Back closes the gallery and restores focus to the tile. Forward
+reopens the game. Escape closes it. Opening a game link directly and closing it
+must leave the user on the page. Search for
 `shortest path` and check the [route](/packages/route/src/lib.bl) link.
 
 The mixer is a silent visual demo. The crew uses recorded poses with live

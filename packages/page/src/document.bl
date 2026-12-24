@@ -117,7 +117,8 @@ footer{padding:16vh 0 9vh;color:var(--soft);font-size:14px}footer p{max-width:62
 #play :is(canvas, .drawing),.card :is(canvas, .drawing){position:absolute;inset:0;width:100%;height:100%;display:block;border-radius:14px;outline:0;touch-action:none;-webkit-user-select:none;user-select:none}.card :is(canvas, .drawing){touch-action:auto}
 .card:hover .stage,.card:focus-visible .stage{transform:translateY(-4px)}.card:focus-visible .stage{box-shadow:0 0 0 3px var(--page),0 0 0 5px var(--name)}
 .tell{display:grid;grid-template-columns:1fr auto;gap:0 1em;padding-top:14px}.tell b{font-size:20px}.tell i{font-size:14px;align-self:center}.tell span{grid-column:1/3;color:var(--soft);font-size:15px}.card:hover b{color:var(--name)}
-#play{position:fixed;inset:0;z-index:9;visibility:hidden}#play.on{visibility:visible}
+#play{position:fixed;inset:0;z-index:9;visibility:hidden;transition:visibility 0s .33s}#play.on{visibility:visible;transition:none}
+html:has(#play.open){overflow:hidden}#score{color:#151515}#play.night #score{color:#fff}
 #play :is(canvas, .drawing){inset:auto;border-radius:0;transition:left .32s,top .32s,width .32s,height .32s,border-radius .32s;transition-timing-function:cubic-bezier(.25,.9,.3,1);cursor:default}
 #bar{position:absolute;left:0;right:0;top:0;background:var(--back);padding:calc(8px + env(safe-area-inset-top)) 22px 8px;display:flex;align-items:center;gap:20px;font-size:15px;color:#151515;opacity:0;transition:opacity .2s .18s;pointer-events:none}
 #play.night #bar,#play.night #word{color:#fff}#play.open #bar{opacity:1}#bar>*{pointer-events:auto}
