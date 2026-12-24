@@ -1,36 +1,31 @@
 // Each backend supplies its own chunk and hardware flag.
 use super::{ByteChunk, is_hardware_simd_active};
 
-// Only one to four needles. Slice::contains would dispatch to another memchr.
+// `vector` and `scalar` take the same bytes.
 #[inline]
-fn matches_byte<const N: usize>(needles: &[u8; N], byte: u8) -> bool {
-    needles.iter().any(|&needle| needle == byte)
-}
-
-#[inline]
-fn first_of<const N: usize>(bytes: &[u8], needles: [u8; N]) -> Option<usize> {
-    let vectors = needles.map(|needle| ByteChunk::splat(needle));
-    let matches = |chunk: ByteChunk| {
-        vectors.iter().fold(ByteChunk::splat(0), |mask, &needle| mask.or(chunk.eq(needle)))
-    };
+fn first_of(
+    bytes: &[u8],
+    vector: impl Fn(ByteChunk) -> ByteChunk,
+    scalar: impl Fn(u8) -> bool,
+) -> Option<usize> {
     let mut rest = bytes;
     // A combined mask avoids four scalar mask transfers on a NEON miss.
     if matches!(ByteChunk::WIDTH, 16 | 32) {
         while let Some(block) = crate::simd::load_prefix::<64>(rest) {
-            if let Some(lane) = first_in_block(block, matches) {
+            if let Some(lane) = first_in_block(block, &vector) {
                 return Some(bytes.len() - rest.len() + lane);
             }
             rest = rest.split_at(block.len()).1;
         }
     }
     while let Some(chunk) = ByteChunk::load_unaligned(rest) {
-        if let Some(lane) = matches(chunk).to_mask().first_set() {
+        if let Some(lane) = vector(chunk).to_mask().first_set() {
             return Some(bytes.len() - rest.len() + lane);
         }
         rest = rest.get(ByteChunk::WIDTH..)?;
     }
     let base = bytes.len() - rest.len();
-    rest.iter().position(|&byte| matches_byte(&needles, byte)).map(|lane| base + lane)
+    rest.iter().position(|&byte| scalar(byte)).map(|lane| base + lane)
 }
 
 #[inline]
@@ -60,6 +55,12 @@ fn first_in_block(
     None
 }
 
+// Only one to three needles. Slice::contains would dispatch to another memchr.
+#[inline]
+fn matches_byte<const N: usize>(needles: &[u8; N], byte: u8) -> bool {
+    needles.iter().any(|&needle| needle == byte)
+}
+
 #[inline]
 fn last_of<const N: usize>(mut bytes: &[u8], needles: [u8; N]) -> Option<usize> {
     let vectors = needles.map(|needle| ByteChunk::splat(needle));
@@ -80,25 +81,34 @@ fn last_of<const N: usize>(mut bytes: &[u8], needles: [u8; N]) -> Option<usize> 
 /// Finds the first occurrence of a byte.
 #[inline]
 pub fn find_byte(bytes: &[u8], b0: u8) -> Option<usize> {
-    first_of(bytes, [b0])
+    let v0 = ByteChunk::splat(b0);
+    first_of(bytes, |v| v.eq(v0), |b| b == b0)
 }
 
 /// Finds the first occurrence of either byte.
 #[inline]
 pub fn find_byte2(bytes: &[u8], b0: u8, b1: u8) -> Option<usize> {
-    first_of(bytes, [b0, b1])
+    let (v0, v1) = (ByteChunk::splat(b0), ByteChunk::splat(b1));
+    first_of(bytes, |v| v.eq(v0).or(v.eq(v1)), |b| b == b0 || b == b1)
 }
 
 /// Finds the first occurrence of any of the three bytes.
 #[inline]
 pub fn find_byte3(bytes: &[u8], b0: u8, b1: u8, b2: u8) -> Option<usize> {
-    first_of(bytes, [b0, b1, b2])
+    let (v0, v1, v2) = (ByteChunk::splat(b0), ByteChunk::splat(b1), ByteChunk::splat(b2));
+    first_of(bytes, |v| v.eq(v0).or(v.eq(v1)).or(v.eq(v2)), |b| b == b0 || b == b1 || b == b2)
 }
 
 /// Finds the first occurrence of any of the four bytes.
 #[inline]
 pub fn find_byte4(bytes: &[u8], b0: u8, b1: u8, b2: u8, b3: u8) -> Option<usize> {
-    first_of(bytes, [b0, b1, b2, b3])
+    let (v0, v1) = (ByteChunk::splat(b0), ByteChunk::splat(b1));
+    let (v2, v3) = (ByteChunk::splat(b2), ByteChunk::splat(b3));
+    first_of(
+        bytes,
+        |v| v.eq(v0).or(v.eq(v1)).or(v.eq(v2).or(v.eq(v3))),
+        |b| b == b0 || b == b1 || b == b2 || b == b3,
+    )
 }
 
 /// Finds the last occurrence of a byte.

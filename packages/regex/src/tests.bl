@@ -1019,12 +1019,16 @@ fn all_slots(
     slots: usize,
     tables: Option<(Room, usize)>,
 ) -> Result<Vec<Option<usize>>, RegexError> using alloc: Alloc<'_> {
-    let vm = PikeVmScratch::for_scan(re.nfa.state_count(), slots, alloc)?;
-    let mut search = Search::new(&re.nfa, vm, slots, "", usize::MAX, alloc)?;
-    if let Some((room, reads)) = tables {
-        search.tables = re.nfa.tables_with(room, reads, text.len(), usize::MAX, alloc)?;
-        assert!(search.tables.is_some(), "few sorts of characters");
-    }
+    let mut vm = PikeVmScratch::for_scan(re.nfa.state_count(), slots, alloc)?;
+    let mut made = match tables {
+        Some((room, reads)) => {
+            let made = re.nfa.tables_with(room, reads, text.len(), usize::MAX, alloc)?;
+            assert!(made.is_some(), "few sorts of characters");
+            made
+        }
+        None => None,
+    };
+    let mut search = Search::new(&re.nfa, &mut vm, made.as_mut(), slots, usize::MAX);
     let mut out = LinearGuard::new(Vec::new(), move |v: Vec<Option<usize>>| v.drop_with(alloc));
     let mut at = 0usize;
     while at <= text.len() && search.next(text, at)? {

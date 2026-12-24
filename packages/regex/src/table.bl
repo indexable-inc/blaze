@@ -56,7 +56,7 @@ const READS: usize = 8;
 /// Steps that may be made for a text of any length.
 const FIRST_MAKES: usize = 8192;
 /// A shorter text is over before a table has paid for itself.
-const SHORT: usize = 128;
+const SHORT: usize = 96;
 
 // A step is the start of the next row, with these bits above it.
 /// The match ends at the position that this step leaves.
@@ -495,10 +495,12 @@ struct Table {
     room: Room,
 }
 
-/// Where a scan had to stop reading the table.
+/// Where a scan had to stop reading the table, and the step that it met there. An UNMADE one stands
+/// for the end of the text and for every character above ASCII as well.
 struct Halt {
     at: usize,
     row: u32,
+    step: u32,
 }
 
 impl Table {
@@ -529,30 +531,40 @@ impl Table {
     /// Follows the text while every step is made and only moves on.
     fn forward(&self, of_byte: &[u8; 256], bytes: &[u8], from: usize, mut row: u32) -> Halt {
         let steps = self.steps.as_slice();
-        let rest = bytes.get(from..).unwrap_or(&[]);
-        for (ahead, &byte) in rest.iter().enumerate() {
-            let column = usize::from(of_byte[usize::from(byte)]);
-            let step = steps.get(idx(row).wrapping_add(column)).copied().unwrap_or(UNMADE);
+        let mut at = from;
+        while at < bytes.len() {
+            let place = idx(row).wrapping_add(usize::from(of_byte[usize::from(bytes[at])]));
+            if place >= steps.len() {
+                break;
+            }
+            let step = steps[place];
             if step >= IDLE {
-                return Halt { at: from.saturating_add(ahead), row };
+                return Halt { at, row, step };
             }
             row = step;
+            at = at.wrapping_add(1);
         }
-        Halt { at: bytes.len(), row }
+        Halt { at, row, step: UNMADE }
     }
 
-    /// [`Self::forward`] from the end of `bytes` to its start.
-    fn backward(&self, of_byte: &[u8; 256], bytes: &[u8], mut row: u32) -> Halt {
+    /// [`Self::forward`] from `from` back to `floor`.
+    fn backward(&self, of_byte: &[u8; 256], bytes: &[u8], floor: usize, from: usize, mut row: u32) -> Halt {
         let steps = self.steps.as_slice();
-        for (at, &byte) in bytes.iter().enumerate().rev() {
-            let column = usize::from(of_byte[usize::from(byte)]);
-            let step = steps.get(idx(row).wrapping_add(column)).copied().unwrap_or(UNMADE);
+        let mut at = from;
+        while at > floor && at <= bytes.len() {
+            let before = at.wrapping_sub(1);
+            let place = idx(row).wrapping_add(usize::from(of_byte[usize::from(bytes[before])]));
+            if place >= steps.len() {
+                break;
+            }
+            let step = steps[place];
             if step >= IDLE {
-                return Halt { at: at.saturating_add(1), row };
+                return Halt { at, row, step };
             }
             row = step;
+            at = before;
         }
-        Halt { at: 0, row }
+        Halt { at, row, step: UNMADE }
     }
 
     fn row(&self, start: u32) -> Option<Row> {
@@ -844,15 +856,19 @@ impl<S: Allocator + Copy> Tables<S> {
             }
             let halt = self.ends.forward(&sorts.of_byte, bytes, at, row);
             at = halt.at;
-            row = halt.row;
-            let ch = char_after(text, at);
-            let sort = ch.map_or(sorts.end(), |ch| sorts.of(ch));
-            let mut step = self.ends.step(row, sort);
+            let mut step = halt.step;
+            let mut width = 1;
             if step == UNMADE {
-                let Some(made) = self.make_end_step(nfa, row, sort, ch)? else {
-                    return Ok(Reach::GaveUp);
-                };
-                step = made;
+                let ch = char_after(text, at);
+                let sort = ch.map_or(sorts.end(), |ch| sorts.of(ch));
+                width = ch.map_or(0, char::len_utf8);
+                step = self.ends.step(halt.row, sort);
+                if step == UNMADE {
+                    let Some(made) = self.make_end_step(nfa, halt.row, sort, ch)? else {
+                        return Ok(Reach::GaveUp);
+                    };
+                    step = made;
+                }
             }
             if step & MATCH != 0 {
                 end = Some(at);
@@ -863,7 +879,7 @@ impl<S: Allocator + Copy> Tables<S> {
             if step & STOP != 0 {
                 break;
             }
-            at = at.saturating_add(ch.map_or(0, char::len_utf8));
+            at = at.saturating_add(width);
             idle = step & IDLE != 0;
             row = step & !(MATCH | IDLE);
         }
@@ -884,17 +900,21 @@ impl<S: Allocator + Copy> Tables<S> {
         let mut start = None;
         let mut row = self.starts.first_row(nfa.last, sorts.edge(char_after(text, end)))?;
         loop {
-            let halt = self.starts.backward(&sorts.of_byte, bytes.get(floor..at).unwrap_or(&[]), row);
-            at = floor.saturating_add(halt.at);
-            row = halt.row;
-            let ch = char_before(text, at);
-            let sort = ch.map_or(sorts.end(), |ch| sorts.of(ch));
-            let mut step = self.starts.step(row, sort);
+            let halt = self.starts.backward(&sorts.of_byte, bytes, floor, at, row);
+            at = halt.at;
+            let mut step = halt.step;
+            let mut width = 1;
             if step == UNMADE {
-                let Some(made) = self.make_start_step(nfa, row, sort, ch)? else {
-                    return Ok(None);
-                };
-                step = made;
+                let ch = char_before(text, at);
+                let sort = ch.map_or(sorts.end(), |ch| sorts.of(ch));
+                width = ch.map_or(0, char::len_utf8);
+                step = self.starts.step(halt.row, sort);
+                if step == UNMADE {
+                    let Some(made) = self.make_start_step(nfa, halt.row, sort, ch)? else {
+                        return Ok(None);
+                    };
+                    step = made;
+                }
             }
             if step & MATCH != 0 {
                 start = Some(at);
@@ -902,7 +922,7 @@ impl<S: Allocator + Copy> Tables<S> {
             if step & STOP != 0 || at <= floor {
                 break;
             }
-            at = at.saturating_sub(ch.map_or(0, char::len_utf8));
+            at = at.saturating_sub(width);
             row = step & !MATCH;
         }
         self.read(end.saturating_sub(at));
