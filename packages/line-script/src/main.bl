@@ -1,0 +1,74 @@
+//! The program `awk`.
+
+use line_script::parse;
+use line_script::run::{Options, run as script};
+use std::io::{self, Read};
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "awk",
+    about: "Run a small program on each line of a text.",
+    version: Some("0.1.0"),
+    flags: &[cli::FlagSpec { long: "safe", help: "no commands, and no files but those named here", .. }],
+    opts: &[
+        cli::OptSpec { long: "field-separator", short: Some('F'), value_name: "TEXT", help: "what stands between fields, the value of FS", .. },
+        cli::OptSpec { long: "assign", short: Some('v'), value_name: "NAME=TEXT", multiple: true, help: "set a variable before the program begins", .. },
+        cli::OptSpec { long: "file", short: Some('f'), value_name: "FILE", multiple: true, help: "a file with a part of the program", .. },
+        cli::OptSpec { long: "source", short: Some('e'), value_name: "PROGRAM", multiple: true, help: "a part of the program", .. },
+    ],
+    positionals: &[
+        cli::PositionalSpec { name: "PROGRAM", help: "the program, without -f and -e", .. },
+        cli::PositionalSpec { name: "FILE", multiple: true, help: "a file, - for standard input, which is also what is read without one, or NAME=TEXT, which sets a variable once the files before it are read", .. },
+    ],
+    after_help: "Patterns know letters, digits and case in ASCII. `for (key in array)` goes in the order in which keys came.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
+    let mut parts = Vec::new();
+    for (name, value) in matches.each_of(&["source", "file"]) {
+        if name == "source" {
+            parts.push(value.to_owned());
+            continue;
+        }
+        let mut text = String::new();
+        if let Err(error) = tool::open(Some(value)).and_then(|mut file| file.read_to_string(&mut text)) {
+            return Ok(tool.misused(&format!("{value}: {}", tool::why(&error))));
+        }
+        parts.push(move text);
+    }
+    let mut names = matches.positionals();
+    if parts.is_empty() {
+        let [program, files @ ..] = names else { return Ok(tool.misused("a PROGRAM is missing")) };
+        parts.push((*program).to_owned());
+        names = &files;
+    }
+    let program = match parse::program(&parts.join("\n")) {
+        Ok(program) => program,
+        Err(error) => return Ok(tool.misused(&error)),
+    };
+    let mut set = Vec::new();
+    if let Some(by) = matches.opt("field-separator") {
+        // As POSIX has it, a single t is a tab.
+        set.push(("FS".to_owned(), if by == "t" { "\t" } else { by }.to_owned()));
+    }
+    for (_, one) in matches.each_of(&["assign"]) {
+        let Some((name, text)) = one.split_once('=') else { return Ok(tool.misused(&format!("{one} is not NAME=TEXT"))) };
+        set.push((name.to_owned(), text.to_owned()));
+    }
+    let mut words = vec!["awk".to_owned()];
+    words.extend(names.iter().map(|name| (*name).to_owned()));
+    let options = Options { set, words, safe: matches.flag("safe") };
+    match script(&program, &options, Box::new(io::stdout())) {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            tool.complain(&error);
+            Ok(2)
+        },
+    }
+}

@@ -1,0 +1,12 @@
+//! The program `sed`: edits a text line by line, as a script says.
+//!
+//! A line on which no command of the script would act goes through without being looked at: the patterns are searched
+//! for in whole blocks of the input, and all before the next match is written as it is.
+
+pub mod out;
+pub mod run;
+pub mod script;
+pub mod source;
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,159 @@
+//! Where lines come from: all files, one after the other, in blocks of whole lines.
+
+use std::fs::File;
+use std::io::{self, Read};
+
+pub type Source(
+    names: Vec<String>,
+    /// How many of the names are opened.
+    opened: usize = 0,
+    /// The file of which there is more, and its name.
+    file: Option<File> = None,
+    /// It is a file with an end, and no stream that has more only when somebody writes it.
+    whole: bool = false,
+    /// The lines in hand, of the file with the number `from`.
+    pub block: Block = Block::Bytes(Vec::new()),
+    pub from: usize = 0,
+    /// What was read behind them, and of which file.
+    rest: Vec<u8> = Vec::new(),
+    rest_from: usize = 0,
+    /// The byte that ends a line.
+    end: u8,
+    /// Make blocks text if they are.
+    text: bool,
+    /// Each file is an input of its own.
+    apart: bool,
+    /// What could not be read.
+    pub faults: Vec<String> = Vec::new(),
+)
+
+pub type Block { Text(String) | Bytes(Vec<u8>) }
+
+impl Block {
+    pub fn bytes(self) -> &[u8] {
+        match self {
+            Block::Text(text) => text.as_bytes(),
+            Block::Bytes(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+/// Read at once.
+#[cfg(not(test))]
+const SIZE: usize = 256 << 10;
+/// The tests have small files.
+#[cfg(test)]
+const SIZE: usize = 8;
+
+impl Source {
+    pub fn new(move names: Vec<String>, end: u8, text: bool, apart: bool) -> Source {
+        Source { names, end, text, apart, .. }
+    }
+
+    /// The name of the file that the lines in hand are of.
+    pub fn name(self) -> &str {
+        self.names.get(self.from).map_or("-", String::as_str)
+    }
+
+    /// Whether any line follows those in hand. If each file stands alone it has to be one of the same file.
+    pub fn more(mut self) -> bool {
+        while self.rest.is_empty() {
+            if self.file.is_none() && (self.apart || !self.open()) {
+                return false;
+            }
+            self.read();
+        }
+        !self.apart || self.rest_from == self.from
+    }
+
+    /// Takes the next lines in hand, or none at the end of all files.
+    pub fn take(mut self) -> bool {
+        let mut block = match std::mem::replace(&mut self.block, Block::Bytes(Vec::new())) {
+            Block::Text(text) => text.into_bytes(),
+            Block::Bytes(bytes) => bytes,
+        };
+        block.clear();
+        while self.rest.is_empty() {
+            if self.file.is_none() && !self.open() {
+                return false;
+            }
+            self.read();
+        }
+        std::mem::swap(&mut block, &mut self.rest);
+        self.from = self.rest_from;
+        // More of the same file goes behind it, until there is a whole line.
+        let mut looked = 0;
+        loop {
+            if let Some(last) = memchr::memrchr(self.end, &block[looked..]) {
+                let end = looked + last + 1;
+                if self.file.is_some() || end < block.len() {
+                    self.rest.extend_from_slice(&block[end..]);
+                    block.truncate(end);
+                }
+                break;
+            }
+            if self.file.is_none() {
+                break;
+            }
+            looked = block.len();
+            // `read` adds to the rest, so that is what the block is for now.
+            std::mem::swap(&mut block, &mut self.rest);
+            self.read();
+            std::mem::swap(&mut block, &mut self.rest);
+        }
+        self.block = if self.text {
+            match String::from_utf8(move block) {
+                Ok(text) => Block::Text(text),
+                Err(error) => Block::Bytes(error.into_bytes()),
+            }
+        } else {
+            Block::Bytes(block)
+        };
+        true
+    }
+
+    /// Opens the next file that can be read.
+    fn open(mut self) -> bool {
+        while let Some(name) = self.names.get(self.opened) {
+            self.opened += 1;
+            let opened = tool::open(Some(name));
+            match move opened {
+                Ok(file) if file.metadata().is_ok_and(|data| data.is_dir()) => {
+                    self.faults.push(format!("{name} is a directory"));
+                },
+                Ok(file) => {
+                    self.whole = file.metadata().is_ok_and(|data| data.is_file());
+                    self.rest_from = self.opened - 1;
+                    self.file = Some(file);
+                    return true;
+                },
+                Err(error) => self.faults.push(format!("{name}: {}", tool::why(&error))),
+            }
+        }
+        false
+    }
+
+    /// Reads some more, behind what is left, and closes the file at its end.
+    fn read(mut self) {
+        let Some(file) = &mut self.file else { return };
+        let mut room = [0; 4096];
+        let got = loop {
+            let read = if self.whole { file.take(SIZE as u64).read_to_end(&mut self.rest) } else { file.read(&mut room) };
+            match move read {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+                Err(error) => {
+                    let name = self.names.get(self.rest_from).map_or("-", String::as_str);
+                    self.faults.push(format!("{name}: {}", tool::why(&error)));
+                    break 0;
+                },
+                Ok(got) => break got,
+            }
+        };
+        if !self.whole {
+            self.rest.extend_from_slice(&room[..got]);
+        }
+        if got == 0 {
+            self.file = None;
+        }
+    }
+}

@@ -1,0 +1,364 @@
+//! The line that the program works on, and its fields.
+
+use crate::marks::Marks;
+use crate::print::push_number;
+use crate::streams::{End, Reader};
+use crate::value::Value;
+use posix_patterns::{Dialect, Finder, Pattern, Walk, With};
+use std::io;
+
+pub type Record(
+    /// The file that the lines come from.
+    source: Option<Reader> = None,
+    /// Where the line is in what was read of `source`. If it is not there it is `text`.
+    place: Option<(usize, usize)> = None,
+    text: Vec<u8> = Vec::new(),
+    /// Some field has changed since the line was made.
+    stale: bool = false,
+    /// Where the fields are in the line, as far as they were looked for.
+    fields: Vec<(usize, usize)> = Vec::new(),
+    /// From where on they were not, or none if all are known.
+    left: Option<usize> = None,
+    /// The fields once one of them has changed.
+    own: Option<Vec<Value>> = None,
+    split: Split = Split::Blanks,
+    /// The bytes between fields in what was read of `source`.
+    marks: Marks = Marks::new(0),
+)
+
+/// What stands between fields.
+pub type Split {
+    /// Blanks, tabs and newlines, and none of them at the ends counts.
+    Blanks
+    | Byte(u8)
+    | /// Either a byte or a newline.
+      Line(u8)
+    | /// Every character is a field.
+      Each
+    | Pattern(Finder<'static>)
+}
+
+impl Split {
+    /// What the value of `FS` means. In records of many lines a newline ends a field too.
+    pub fn new(by: &[u8], lines: bool) -> Result<Split, String> {
+        Ok(match by {
+            b" " => Split::Blanks,
+            [] => Split::Each,
+            [byte] if byte != b'\\' => if lines { Split::Line(byte) } else { Split::Byte(byte) },
+            _ => {
+                let mut text = String::from_utf8_lossy(by).into_owned();
+                if lines {
+                    text = format!("({text})|\n");
+                }
+                // It is kept as long as the program runs, as any other pattern.
+                let pattern = Pattern::new(&text, Dialect::Awk, With::default())?;
+                Split::Pattern(Box::leak(Box::new(move pattern)).finder(false))
+            },
+        })
+    }
+
+    /// Calls `each` with the place of every field from `from` on, until it says to stop. Gives where it stopped, if that
+    /// is before the last field.
+    pub fn each(mut self, text: &[u8], from: usize, move each: impl FnMut(usize, usize) -> bool) -> Option<usize> {
+        let mut each = each;
+        let mut at = from;
+        match &mut self {
+            Split::Blanks => loop {
+                while let Some(b' ' | b'\t' | b'\n') = text.get(at) {
+                    at += 1;
+                }
+                let start = at;
+                while let Some(&byte) = text.get(at) && !matches!(byte, b' ' | b'\t' | b'\n') {
+                    at += 1;
+                }
+                if at == start {
+                    return None;
+                }
+                if !each(start, at) {
+                    return Some(at);
+                }
+            },
+            Split::Byte(_) | Split::Line(_) => {
+                if text.is_empty() {
+                    return None;
+                }
+                loop {
+                    let rest = text.get(at..)?;
+                    let ahead = match self {
+                        Split::Line(byte) => memchr::memchr2(byte, b'\n', rest),
+                        Split::Byte(byte) => rest.iter().position(|own| own == byte),
+                        Split::Blanks | Split::Each | Split::Pattern(_) => None,
+                    };
+                    let end = ahead.map_or(text.len(), |ahead| at + ahead);
+                    let more = each(at, end);
+                    ahead?;
+                    at = end + 1;
+                    if !more {
+                        return Some(at);
+                    }
+                }
+            },
+            Split::Each => {
+                while at < text.len() {
+                    let end = at + posix_patterns::width(&text[at..]);
+                    if !each(at, end) {
+                        return Some(end);
+                    }
+                    at = end;
+                }
+                None
+            },
+            Split::Pattern(finder) => {
+                apart(mut finder, text, |start, end| {
+                    each(start, end);
+                });
+                None
+            },
+        }
+    }
+}
+
+/// Calls `each` with the place of every part of `text` that stands between two matches.
+pub fn apart(mut finder: Finder<'static>, text: &[u8], move each: impl FnMut(usize, usize)) {
+    let mut each = each;
+    if text.is_empty() {
+        return;
+    }
+    let mut hunt = finder.on(text);
+    let mut walk = Walk::default();
+    let mut at = 0;
+    while let Some(found) = hunt.next(mut walk) {
+        // An empty match is no end of a part.
+        if found.end > found.start {
+            each(at, found.start);
+            at = found.end;
+        }
+    }
+    each(at, text.len());
+}
+
+impl Record {
+    /// From here on the lines come from this.
+    pub fn open(mut self, move source: Reader) {
+        self.leave();
+        self.source = Some(source);
+    }
+
+    pub fn is_open(self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Reads no more of the source. The line stays.
+    pub fn leave(mut self) {
+        self.keep();
+        if let Some(source) = self.source.take() {
+            source.close();
+        }
+    }
+
+    /// Goes to the next line of the source, or says that there is none.
+    pub fn next(mut self, mut end: End) -> io::Result<bool> {
+        let Some(source) = &mut self.source else { return Ok(false) };
+        if let Some(place) = source.ready(&end) {
+            self.place = Some(place);
+            self.filled();
+            return Ok(true);
+        }
+        self.keep();
+        let Some(source) = &mut self.source else { return Ok(false) };
+        let place = source.place(mut end)?;
+        self.marks.clear();
+        if place.is_none() {
+            return Ok(false);
+        }
+        self.place = place;
+        self.filled();
+        Ok(true)
+    }
+
+    /// Takes the line out of the buffer of the source.
+    fn keep(mut self) {
+        if self.place.is_some() {
+            self.text.clear();
+            if let (Some((from, to)), Some(source)) = (self.place, &self.source) {
+                self.text.extend_from_slice(&source.buffer()[from..to]);
+            }
+            self.place = None;
+        }
+    }
+
+    #[inline]
+    fn line(self) -> &[u8] {
+        match (self.place, &self.source) {
+            (Some((from, to)), Some(source)) => source.buffer().get(from..to).unwrap_or(b""),
+            (Some(_), None) | (None, Some(_) | None) => &self.text,
+        }
+    }
+
+    /// The line is new, so all fields are.
+    #[inline]
+    fn filled(mut self) {
+        self.stale = false;
+        self.fields.clear();
+        self.own = None;
+        self.left = Some(0);
+    }
+
+    pub fn set(mut self, text: &[u8]) {
+        self.place = None;
+        self.text.clear();
+        self.text.extend_from_slice(text);
+        self.filled();
+    }
+
+    /// From the next line on this stands between fields.
+    pub fn set_split(mut self, move split: Split) {
+        self.know(usize::MAX);
+        if let Split::Byte(byte) = &split {
+            self.marks = Marks::new(*byte);
+        }
+        self.split = split;
+    }
+
+    /// Cuts another text as a line is cut.
+    pub fn split_as(mut self, text: &[u8], move each: impl FnMut(usize, usize) -> bool) {
+        self.split.each(text, 0, move each);
+    }
+
+    /// Looks for the fields up to this number.
+    fn know(mut self, count: usize) {
+        if self.fields.len() >= count {
+            return;
+        }
+        let Some(first) = self.left else { return };
+        let mut from = first;
+        if let (Some((start, to)), Some(source), Split::Byte(_)) = (self.place, &self.source, &self.split) && start < to {
+            // The line lies among others, so what is seen of them is used for more than one.
+            let text = source.buffer();
+            let fields = &mut self.fields;
+            let more = self.marks.each(text, start + from, to, |end| {
+                fields.push((from, end - start));
+                from = end - start + 1;
+                fields.len() < count
+            });
+            if !more {
+                fields.push((from, to - start));
+                self.left = None;
+                return;
+            }
+            self.left = Some(from);
+            return;
+        }
+        let line = match (self.place, &self.source) {
+            (Some((start, to)), Some(source)) => &source.buffer()[start..to],
+            (Some(_), None) | (None, Some(_) | None) => &self.text,
+        };
+        let fields = &mut self.fields;
+        self.left = self.split.each(line, from, |start, end| {
+            fields.push((start, end));
+            fields.len() < count
+        });
+    }
+
+    /// The whole line. `between` stands between the fields if one has changed.
+    pub fn whole(mut self, between: &[u8], format: &[u8]) -> &[u8] {
+        if self.stale {
+            self.stale = false;
+            self.place = None;
+            self.text.clear();
+            for (at, value) in self.own.iter().flatten().enumerate() {
+                if at > 0 {
+                    self.text.extend_from_slice(between);
+                }
+                value.push(format, mut self.text);
+            }
+        }
+        self.line()
+    }
+
+    /// The bytes of a field from 1 on, if none has changed, or nothing if there is no such field.
+    #[inline]
+    pub fn field(mut self, number: usize) -> Option<&[u8]> {
+        if self.fields.len() < number {
+            self.know(number);
+        }
+        let (start, end) = *self.fields.get(number - 1)?;
+        self.line().get(start..end)
+    }
+
+    /// The field as a value, once one has changed.
+    #[inline]
+    pub fn changed(self) -> Option<&[Value]> {
+        self.own.as_deref()
+    }
+
+    pub fn count(mut self) -> usize {
+        match &self.own {
+            Some(own) => own.len(),
+            None => {
+                self.know(usize::MAX);
+                self.fields.len()
+            },
+        }
+    }
+
+    fn own(mut self) -> &mut Vec<Value> {
+        if self.own.is_none() {
+            self.know(usize::MAX);
+            let line = self.line();
+            let all = self.fields.iter().map(|(start, end)| Value::input(&line[*start..*end])).collect();
+            self.own = Some(all);
+        }
+        self.stale = true;
+        self.own.get_or_insert_default()
+    }
+
+    pub fn set_field(mut self, number: usize, move value: Value) {
+        let own = self.own();
+        while own.len() < number {
+            own.push(Value::Unset);
+        }
+        own[number - 1] = value;
+    }
+
+    pub fn set_count(mut self, count: usize) {
+        let own = self.own();
+        own.truncate(count);
+        while own.len() < count {
+            own.push(Value::Unset);
+        }
+    }
+}
+
+#[test]
+fn fields_are_found_as_they_are_needed() {
+    let fields = |split: Split, text: &str| {
+        let mut record = Record { .. };
+        record.set_split(move split);
+        record.set(text.as_bytes());
+        // One at a time gives the same as all at once.
+        let mut one = Vec::new();
+        while let Some(field) = record.field(one.len() + 1) {
+            one.push(String::from_utf8_lossy(field).into_owned());
+        }
+        record.set(text.as_bytes());
+        assert_eq!(record.count(), one.len());
+        one
+    };
+    assert_eq!(fields(.Blanks, "  a \t b\nc "), ["a", "b", "c"]);
+    assert_eq!(fields(.Blanks, " "), Vec::<String>::new());
+    assert_eq!(fields(.Byte(b','), "a,,b,"), ["a", "", "b", ""]);
+    assert_eq!(fields(.Byte(b','), ""), Vec::<String>::new());
+    assert_eq!(fields(.Line(b','), "a,b\nc"), ["a", "b", "c"]);
+    assert_eq!(fields(.Each, "aéb"), ["a", "é", "b"]);
+    assert_eq!(fields(Split::new(b"[0-9]+", false).unwrap(), "a1b22c"), ["a", "b", "c"]);
+    let mut record = Record { .. };
+    record.set(b"a b c");
+    record.set_field(5, Value::text(b"e"));
+    assert_eq!(record.whole(b"-", b"%.6g"), b"a-b-c--e");
+    record.set_count(2);
+    assert_eq!(record.whole(b"-", b"%.6g"), b"a-b");
+    let mut out = Vec::new();
+    push_number(0.5, b"%.6g", mut out);
+    assert_eq!(out, b"0.5");
+}

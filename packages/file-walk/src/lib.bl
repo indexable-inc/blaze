@@ -11,10 +11,11 @@
 //! Each thread has a value of its own, here a list, and the caller gets them all. The order is that in which
 //! the threads come by. One thread does small trees alone. Links are given and never followed.
 
-use disk_usage::{Clock, Folder, Kind};
 use ignored::{Files, Levels};
+use std::fs::FileType;
 use std::io::Error;
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -38,10 +39,36 @@ pub type Rules(
     pub users: bool = true,
     /// Patterns of `.gitignore` for what is left out in any case.
     pub excluded: Vec<String> = Vec::new(),
+    /// Give only the files for which `excluded` has a pattern with `!`.
+    pub only_named: bool = false,
     /// How many directories down. What stands in a start itself is at 1.
     pub depth: usize = usize::MAX,
     pub threads: NonZeroUsize = NonZeroUsize::MIN,
 )
+
+/// What an entry is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Kind { File | Directory | Link | Other }
+
+impl Kind {
+    fn of(kind: FileType) -> Kind {
+        match () {
+            () if kind.is_file() => Kind::File,
+            () if kind.is_dir() => Kind::Directory,
+            () if kind.is_symlink() => Kind::Link,
+            () => Kind::Other,
+        }
+    }
+}
+
+/// How many threads a walk that only looks at names is worth: on macOS directories are read one at a time, whoever
+/// asks, and the others would only wait.
+pub fn threads_for_names() -> NonZeroUsize {
+    let all = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    if cfg!(target_os = "macos") { NonZeroUsize::MIN } else { all.min(MOST_THREADS) }
+}
+
+const MOST_THREADS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 /// Something below a start, or a start itself.
 #[derive(Clone, Copy)]
@@ -51,7 +78,6 @@ pub type Entry<'a>(
     /// Where the name begins in the path.
     pub name: usize,
     pub kind: Kind,
-    pub len: u64,
     /// How many directories below the start. The start is at 0.
     pub depth: usize,
 )
@@ -107,11 +133,12 @@ pub fn walk<S: Send>(
     let mut tasks = Vec::new();
     for start in starts {
         let path = start.as_bytes();
-        let entry = |kind: Kind, len: u64| Found::Entry(Entry { path, name: name_of(path), kind, len, depth: 0 });
-        let next = match disk_usage::facts(None, path, true, .Written) {
+        // A link that is named is followed.
+        let next = match std::fs::metadata(start) {
             Ok(facts) => {
-                let next = each(&mut state, entry(facts.kind, facts.len));
-                if facts.kind == .Directory && next == .On && rules.depth > 0 {
+                let kind = Kind::of(facts.file_type());
+                let next = each(&mut state, Found::Entry(Entry { path, name: name_of(path), kind, depth: 0 }));
+                if kind == .Directory && next == .On && rules.depth > 0 {
                     tasks.push(Task { path: path.to_vec(), depth: 0, levels: Arc::new(Levels::above(start, rules)) });
                 }
                 next
@@ -125,10 +152,9 @@ pub fn walk<S: Send>(
     // The last one is taken first.
     tasks.reverse();
     let mut waiting = tasks.len();
-    let mut room = vec![0; disk_usage::ROOM];
     while waiting < ENOUGH || rules.threads.get() == 1 {
         let Some(task) = tasks.pop() else { return vec![state] };
-        if look(&task, &shared, mut state, mut tasks, &each, mut room) {
+        if look(&task, &shared, mut state, mut tasks, &each) {
             return vec![state];
         }
         waiting = tasks.len();
@@ -157,7 +183,6 @@ pub fn walk<S: Send>(
 
 /// Takes directories until all are done.
 fn work<S>(shared: &Shared<'_>, mut state: S, each: &impl Fn(&mut S, Found<'_>) -> Next) {
-    let mut room = vec![0; disk_usage::ROOM];
     let mut found = Vec::new();
     let mut held = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
@@ -169,7 +194,7 @@ fn work<S>(shared: &Shared<'_>, mut state: S, each: &impl Fn(&mut S, Found<'_>) 
             continue;
         };
         drop(move held);
-        if look(&task, shared, mut state, mut found, each, mut room) {
+        if look(&task, shared, mut state, mut found, each) {
             shared.stop.store(true, Ordering::Relaxed);
             found.clear();
         }
@@ -193,8 +218,8 @@ fn work<S>(shared: &Shared<'_>, mut state: S, each: &impl Fn(&mut S, Found<'_>) 
     }
 }
 
-/// What a directory holds: where the name begins among the names, and the facts.
-type Listed(start: usize, facts: std::io::Result<disk_usage::Facts>)
+/// What a directory holds: where the name begins among the names, and what it is.
+type Listed(start: usize, kind: std::io::Result<Kind>)
 
 /// Gives what is in one directory, and puts its directories in `below`. True if that is all.
 fn look<S>(
@@ -203,10 +228,9 @@ fn look<S>(
     mut state: S,
     mut below: Vec<Task>,
     each: &impl Fn(&mut S, Found<'_>) -> Next,
-    mut room: Vec<u8>,
 ) -> bool {
     let rules = shared.rules;
-    let folder = match Folder::open(None, &task.path, task.depth == 0) {
+    let folder = match std::fs::read_dir(place(&task.path)) {
         Ok(folder) => folder,
         Err(error) => return each(&mut state, Found::Unread(&task.path, move error)) == .Stop,
     };
@@ -214,16 +238,23 @@ fn look<S>(
     let mut names = Vec::new();
     let mut entries = Vec::new();
     let mut files = Files::default();
-    let read = folder.each(.Written, &mut room, mut |entry: &[u8], facts| {
-        files.note(entry, rules);
-        if rules.hidden || entry.first() != Some(&b'.') {
-            entries.push(Listed { start: names.len(), facts });
-            names.extend_from_slice(entry);
+    for entry in move folder {
+        let entry = match move entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                if each(&mut state, Found::Unread(&task.path, move error)) == .Stop {
+                    return true;
+                }
+                break;
+            },
+        };
+        let whole = entry.file_name();
+        let name = whole.as_encoded_bytes();
+        files.note(name, rules);
+        if rules.hidden || name.first() != Some(&b'.') {
+            entries.push(Listed { start: names.len(), kind: entry.file_type().map(|kind| Kind::of(kind)) });
+            names.extend_from_slice(name);
         }
-        Ok(())
-    });
-    if let Err(error) = move read && each(&mut state, Found::Unread(&task.path, move error)) == .Stop {
-        return true;
     }
     let levels = Levels::with(&task.levels, &task.path, files, rules);
     let mut path = task.path.clone();
@@ -234,17 +265,17 @@ fn look<S>(
     let depth = task.depth + 1;
     let mut end = names.len();
     // From the last one on, so that each name ends where the one before it began.
-    while let Some(Listed { start, facts }) = entries.pop() {
+    while let Some(Listed { start, kind }) = entries.pop() {
         path.truncate(name);
         path.extend_from_slice(&names[start..end]);
         end = start;
-        let next = match move facts {
-            Ok(facts) => {
-                let folder = facts.kind == .Directory;
+        let next = match move kind {
+            Ok(kind) => {
+                let folder = kind == .Directory;
                 if levels.verdict(&path, name, folder) == .Out {
                     continue;
                 }
-                let next = each(&mut state, Found::Entry(Entry { path: &path, name, kind: facts.kind, len: facts.len, depth }));
+                let next = each(&mut state, Found::Entry(Entry { path: &path, name, kind, depth }));
                 if folder && next == .On && depth < rules.depth {
                     below.push(Task { path: path.clone(), depth, levels: levels.clone() });
                 }
@@ -258,6 +289,13 @@ fn look<S>(
         }
     }
     false
+}
+
+/// A path for the system, which takes any bytes.
+#[cfg(unix)]
+pub fn place(path: &[u8]) -> &Path {
+    use std::os::unix::ffi::OsStrExt;
+    Path::new(std::ffi::OsStr::from_bytes(path))
 }
 
 /// Where the last part of a path begins.
