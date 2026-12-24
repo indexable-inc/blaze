@@ -1,103 +1,98 @@
-//! Each job has a station and room for a limited number of sailors. At the
-//! hatch, cost is the walk to that station. On watch the sailor gets a bonus
-//! for finishing the current task before changing jobs.
-#[derive(Clone,Copy)]
-type Job(call: &'static str, doing: &'static str, why: &'static str, station: [f64;3], places: u8)
+//! The mobile and the ship's thoughts describe the same live assignments.
+use page_ship::watch::{FREE, MEND, TALK, LEAD, SLEEP, PUMP};
 
-const fn job(call: &'static str, doing: &'static str, why: &'static str, station: [f64;3], places: u8) -> Job {
-    Job { call, doing, why, station, places }
+#[derive(Clone, Copy, Default)]
+type Role(slot: usize, at: [f64;3], going: bool, climbing: bool)
+#[derive(Clone, Copy)]
+type Report(
+    roles: [Role;40], n: usize, gale: f64, turn: f64, wind: f64, water: f64, want: [f64;11],
+)
+
+fn report(crew: page_ship::Watch) -> Report {
+    let mut roles = [Role::default();40];
+    for (r,q) in roles.iter_mut().zip(crew.hands.iter()) {
+        *r = Role(slot:q.slot, at:q.path.at, going:q.path.going(), climbing:q.path.climbing());
+    }
+    Report { roles, n:crew.n, gale:crew.gale, wind:crew.wind, turn:crew.turn, water:crew.water, want:crew.want }
 }
 
-const TASKS: [Job;12] = [
-    job("steer the ship","steers the ship","The ship needs a steady hand at the helm.",[-14.1,0.0,4.52],1),
-    job("keep a lookout","keeps a lookout","You can see farther from up here.",[-1.25,-1.242,18.83],1),
-    job("turn the sails","turns the sails","The ship is turning.",[-6.4,-1.75,2.18],10),
-    job("pump","pumps","Water is rising in the hull.",[-1.15,0.95,2.18],4),
-    job("scrub the deck","scrubs the deck","It’s calm enough to scrub the salt off.",[1.2,-2.2,2.18],7),
-    job("fish","fishes","There’s time to catch supper.",[-15.5,-3.05,4.59],4),
-    job("look at the sea","looks at the sea","Even sailors like the view.",[-10.0,-3.3824,4.315],6),
-    job("check the ropes high up","checks the ropes high up","A broken rope could cost the ship a mast.",[9.45,1.15,16.59],3),
-    job("talk","talks","",[-9.8,-1.2,4.305],6),
-    job("eat","eats","The kitchen is warm.",[13.6,1.0,3.95],4),
-    job("go below and sleep","sleeps below","It’s been a long watch.",[-3.6,1.35,2.18],5),
-    job("lead the ship","leads the ship","The crew is waiting for orders.",[-9.4,2.4,4.285],1),
+const SAILS: [&str;11] = ["fore course","fore topsail","fore topgallant","fore royal",
+    "main course","main topsail","main topgallant","main royal",
+    "mizzen topsail","mizzen topgallant","mizzen royal"];
+
+const TASKS: [(&str,&str,&str);12] = [
+    ("steer the ship","steers the ship","The ship needs a steady hand at the helm."),
+    ("keep a lookout","keeps a lookout","You can see farther from up here."),
+    ("turn the sails","turns the sails","The ship is turning."),
+    ("pump","pumps","Water is rising in the hull."),
+    ("scrub the deck","scrubs the deck","It’s calm enough to scrub the salt off."),
+    ("fish","fishes","There’s time to catch supper."),
+    ("look at the sea","looks at the sea","Even sailors like the view."),
+    ("check the ropes high up","checks the ropes high up","A broken rope could cost the ship a mast."),
+    ("talk","talks",""),
+    ("eat","eats","The kitchen is warm."),
+    ("go below and sleep","sleeps below","It’s been a long watch."),
+    ("lead the ship","leads the ship","The crew is waiting for orders."),
 ];
 
-// Park–Miller sequence shared with the original crew's pose generation.
-fn next(mut seed: u64) -> f64 {
-    seed = seed*16807%2147483647;
-    seed as f64/2147483647.0
-}
-
-fn distance(a: [f64;3], b: [f64;3]) -> f64 {
-    let x = a[0]-b[0];
-    let y = a[1]-b[1];
-    let z = a[2]-b[2];
-    math::sqrt(x*x+y*y+z*z)
-}
-
-fn rank(current: Option<usize>, at: [f64;3], priority: [f64;12], taste: [f64;12],
-    used: [u8;12], captain: bool) -> [Option<npc::Choice>;3] {
-    let mut actions = [npc::Action::default();12];
-    for j in 0..12 {
-        if captain != (j == 11) || priority[j] <= 0.0 { continue; }
-        let job = TASKS[j];
-        actions[j] = npc::Action(
-            open: used[j] < job.places, priority: priority[j], preference: taste[j],
-            cost: (0.005*distance(at,job.station)).min(0.16),
-        );
-    }
-    npc::Decision(current: current, stay: 0.10, ceiling: 0.99).rank::<3>(actions)
-}
-
-fn plan(mut slots: [usize], who: usize, age: f64, gale: f64, turn: f64, at: [f64;3]) -> [Option<npc::Choice>;3] {
-    let mut traits = 7;
-    let mut seed = 7;
-    // The clip starts after the forty outfits and seven scrubbing positions
-    // were drawn. The captain's uniform needs three fewer draws.
-    for _ in 0..(40*12-3+7*2) { next(mut seed); }
-    let mut used = [0_u8;12];
-    let hatch = [-3.5,1.4,2.18];
-    let mut best = [None;3];
-    for i in 0..=who {
-        for _ in 0..(if i == 0 { 5 } else { 8 }) { next(mut traits); }
-        let delay = next(mut traits)*1.2;
-        let tired = next(mut traits)*0.6;
-        let hungry = next(mut traits)*0.7;
-        next(mut traits);
-        let mut taste = [0.0;12];
-        let mut priority = [0.97,0.90,0.0,0.0,0.46*(1.0-0.606414*1.2),
-            0.40*(1.0-0.606414*1.4),0.33,0.44,0.35,hungry*0.72,tired*0.72,0.99];
-        for j in 0..12 {
-            if (i == 0) != (j == 11) || priority[j] <= 0.0 { continue; }
-            taste[j] = next(mut seed)*0.10-0.05;
+impl Report {
+    fn label(self, slot: usize) -> &'static str {
+        match slot {
+            0 => "steer",
+            1 => "look out",
+            2..=12 => if self.want.get(slot-2) == Some(&1.0) { "open sail" } else { "fold sail" },
+            13 => "turn sails",
+            PUMP => "pump",
+            15 => "scrub",
+            16 => "fish",
+            17 => "rest",
+            MEND => "fix ropes",
+            TALK => "talk",
+            20 => "eat",
+            SLEEP => "sleep",
+            LEAD => "lead",
+            _ => "free",
         }
-        best = rank(None,hatch,priority,taste,used,i == 0);
-        let Some(first) = best[0] else { next(mut seed); continue; };
-        let current = first.task;
-        if let Some(slot) = slots.get_mut(i) { *slot = current; }
-        if current == 11 || current == 4 || current == 6 { next(mut seed); }
-        next(mut seed);
-        if let Some(filled) = used.get_mut(current) { *filled += 1; }
-        if i != who || age < delay { continue; }
-        priority[2] = (turn.abs()*6.0).min(1.0)*0.86;
-        let water = (0.1+age*(gale*gale*0.030-0.004)).clamp(0.0,1.0);
-        if water > 0.22 { priority[3] = 0.42+0.5*water; }
-        priority[4] = 0.46*(1.0-gale*1.2);
-        priority[5] = 0.40*(1.0-gale*1.4);
-        priority[9] = (hungry+age*0.006).min(1.0)*0.72;
-        priority[10] = (tired+age*0.005*(1.0+gale)).min(1.0)*0.72;
-        best = rank(Some(current),at,priority,taste,used,i == 0);
     }
-    best
-}
 
+    fn say(self, out: &mut impl core::fmt::Write, slot: usize, doing: bool) -> core::fmt::Result {
+        if (2..13).contains(&slot) {
+            let name = SAILS.get(slot-2).ok_or(core::fmt::Error)?;
+            let fold = self.want.get(slot-2) == Some(&0.0);
+            let action = match (doing,fold) {
+                (false,true) => "take in", (true,true) => "takes in", (false,false) => "set", (true,false) => "sets",
+            };
+            return write!(out,"{action} the {name}");
+        }
+        let i = if slot < 2 { slot } else { slot-11 };
+        let task = TASKS.get(i).ok_or(core::fmt::Error)?;
+        out.write_str(if doing { task.1 } else { task.0 })
+    }
 
-fn opening(mut slots: [usize]) {
-    let n = slots.len();
-    if n > 0 { plan(mut slots,n-1,0.0,0.0,0.0,[0.0;3]); }
-}
-
-fn choices(who: usize, age: f64, gale: f64, turn: f64, at: [f64;3]) -> [Option<npc::Choice>;3] {
-    plan(mut [],who,age,gale,turn,at)
+    fn tell(self, out: &mut impl core::fmt::Write, index: usize) -> core::fmt::Result {
+        let role = self.roles.get(index).ok_or(core::fmt::Error)?;
+        let slot = role.slot;
+        if slot == FREE { return out.write_str("looks around. There’s no urgent work."); }
+        if role.going {
+            out.write_str(if role.climbing { "climbs to " } else { "goes to " })?;
+            if slot == SLEEP { out.write_str("sleep")?; } else { self.say(mut *out,slot,false)?; }
+        } else { self.say(mut *out,slot,true)?; }
+        out.write_str(". ")?;
+        match slot {
+            0 if self.turn.abs() > 0.06 => out.write_str("You’ve changed course."),
+            2..=12 => {
+                let speed = math::round(self.wind) as u32;
+                if self.want.get(slot-2) == Some(&0.0) { write!(out,"The sail could split in winds of {speed} m/s.") }
+                else { write!(out,"The wind has eased to {speed} m/s.") }
+            }
+            PUMP => write!(out,"There are {} cm of water in the hull.",math::round(self.water*100.0) as u32),
+            MEND if self.gale <= 0.5 => out.write_str("The ropes are due for a check."),
+            TALK => write!(out,"{} has a story.",super::NAMES.get(index^1).ok_or(core::fmt::Error)?),
+            LEAD if self.gale <= 0.6 => out.write_str("The ship is in order."),
+            _ => {
+                let i = if slot < 2 { slot } else { slot-11 };
+                out.write_str(TASKS.get(i).ok_or(core::fmt::Error)?.2)
+            }
+        }
+    }
 }

@@ -33,13 +33,23 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     }
     let wind = if mask & 1 == 0 { wind as f64 } else { 2.5 };
     let night = display & 1;
+    let repeated = ship.started && ship.last == t;
     let saved = (ship.pan,ship.tilt,ship.board);
     let dt = ship.advance(t,wind,steer,mask,aboard,mouse,parallax,display & 2 != 0);
     let pose = ship.pose;
+    let gale = ramp(6.0,27.0,ship.wind);
+    let seconds = if mask & 4 == 0 { dt } else { 0.0 };
+    let mut turn = ((steer-ship.heading).abs()+ship.rate.abs()*0.6)
+        .max(ship.watch.turn*math::exp(-seconds/5.0));
+    if turn < 0.05 { turn = 0.0; }
+    if !repeated || ship.watch.n != crew as usize || ship.watch.wind != wind {
+        ship.watch.step(seconds,crew,wind,gale,turn,flash);
+    }
+    ship.deck.actors.update(ship.watch,pose as f32);
     if let Some(index) = print {
         (ship.pan,ship.tilt,ship.board) = saved;
         if index > 0 {
-            let at = page_ship::station(pose as f32,crew,index-1).map(|p| p.at).unwrap_or([-3.6,0.0,2.2]);
+            let at = ship.deck.actors.station(index-1).map(|p| p.at).unwrap_or([-3.6,0.0,2.2]);
             let blend = if ship.subject != index || display & 2 != 0 { 1.0 }
                 else { physics::response(4.0,(t-ship.exposure).max(0.0)) };
             for i in 0..3 { ship.mark[i] += (at[i] as f64-ship.mark[i])*blend; }
@@ -47,17 +57,16 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
         ship.exposure = t;
         ship.subject = index;
     } else {
-        ship.deck.check(crew,pose as f32);
+        ship.deck.check();
     }
     if aboard && print.is_none() {
         let who = if ship.deck.selected == 0 { 1 } else { ship.deck.selected-1 };
-        if let Some(actor) = page_ship::station(pose as f32,crew,who) {
+        if let Some(actor) = ship.deck.actors.station(who) {
             let follow = if ship.board < 0.1 || dt == 0.0 { 1.0 } else { physics::response(3.2,dt) };
             for i in 0..3 { ship.aim[i] += (actor.at[i] as f64-ship.aim[i])*follow; }
         }
     }
     let wind = ship.wind;
-    let gale = ramp(6.0,27.0,wind);
     let high = (0.0016 * sqrt(130000.0_f64/9.81) * wind * sqrt(1.0 + 1.6*ramp(12.0,30.0,wind))).max(0.4);
     let lift = ship.lift.x;
     let pitch = ship.pitch.x;
@@ -111,11 +120,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     if !photo { ship.deck.lens = crate::deck::Lens { eye, forward: f, right: q, up, body, lift, tall }; }
     let mut hot = [0,0];
     if !photo && !aboard && ship.deck.hover > 0 {
-        if let Some(p) = page_ship::station(pose as f32,crew,ship.deck.hover-1) {
+        if let Some(p) = ship.deck.actors.station(ship.deck.hover-1) {
             hot = [p.first,p.end];
         }
     }
-    let set = page_ship::sails(pose as f32,wind as f32);
+    let set = ship.watch.set;
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
     let strip = (2*grid[0]+4)*grid[1];
     let by = [ca*speed*dt,sa*speed*dt];

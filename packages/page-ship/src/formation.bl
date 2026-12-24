@@ -1,0 +1,60 @@
+//! The animated rigs supply local poses. The live watch controls position,
+//! visibility and how many instances belong to each sailor.
+use crate::{Station,Watch,STRIDE};
+
+type Formation(actors: [Option<Station>;40], count: usize)
+
+impl Default for Formation {
+    fn default() -> Self { Self { actors: [None;40], count: 0 } }
+}
+
+impl Formation {
+    fn station(self, index: usize) -> Option<Station> { *self.actors.get(index)? }
+
+    fn update(mut self, crew: Watch, pose: f32) {
+        self.count = 0;
+        for i in 0..40 {
+            self.actors[i] = None;
+            let hand = crew.hands[i];
+            if i >= crew.n || hand.slot == crate::watch::SLEEP && hand.path.left == 0 { continue; }
+            let Some(rig) = crate::station(pose,40,i) else { continue; };
+            let first = self.count;
+            self.count += rig.end-rig.first;
+            let at = hand.path.at.map(|v| v as f32);
+            self.actors[i] = Some(Station { at, first, end: self.count });
+        }
+    }
+
+    fn animate(self, pose: f32, wind: f32, mut out: [u8;65536]) {
+        // The full clip also contains the reserve rigs of hands who were
+        // asleep when the motion was captured but are on duty now.
+        let mut rigs = [0_u8;65536];
+        crate::animate(pose,40,wind,mut rigs);
+        for (i,actor) in self.actors.iter().enumerate() {
+            let Some(person) = actor else { continue; };
+            let Some(rig) = crate::station(pose,40,i) else { continue; };
+            let dst = &mut out[person.first*STRIDE..person.end*STRIDE];
+            dst.copy_from_slice(&rigs[rig.first*STRIDE..rig.end*STRIDE]);
+            let pivot = crate::feet(dst,i == 0);
+            crate::place(mut *dst,pivot,person.at,0.0,0.0);
+        }
+    }
+}
+
+#[test]
+fn the_camera_tracks_the_drawn_sailor_between_assignments() {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    let mut buf = [0_u8;65536];
+    for s in 0..32 {
+        for _ in 0..30 { crew.step(1.0/30.0,24,18.0,0.606414,0.0,0.0); }
+        let t = s as f32;
+        frame.update(crew,t);
+        frame.animate(t,18.0,mut buf);
+        for (i,actor) in frame.actors.iter().enumerate() {
+            let Some(p) = actor else { continue; };
+            let at = crate::feet(&buf[p.first*STRIDE..p.end*STRIDE],i==0);
+            for j in 0..3 { assert!((at[j]-p.at[j]).abs()<0.001); }
+        }
+    }
+}
