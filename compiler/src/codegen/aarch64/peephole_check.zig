@@ -300,14 +300,16 @@ const Check = struct {
                     const t = try c.term(.{ .tag = .carry_add, .a = @min(f.b, kc), .b = @max(f.b, kc) });
                     return .{ .term = t, .is = !is };
                 }
+                // A word is less than a constant if what is left without it carries when it is added again. The word may be a
+                // sum of several constants, of which the new words add the last.
+                if (c.valueOf(f.b)) |k| {
+                    const rest = try c.plus(f.a, 0 -% k);
+                    const t = try c.term(.{ .tag = .carry_add, .a = @min(rest, f.b), .b = @max(rest, f.b) });
+                    return .{ .term = t, .is = !is };
+                }
                 if (lhs.tag == .add) {
                     if (lhs.b != NONE and (lhs.a == f.b or lhs.b == f.b)) {
                         const t = try c.term(.{ .tag = .carry_add, .a = lhs.a, .b = lhs.b });
-                        return .{ .term = t, .is = !is };
-                    }
-                    if (lhs.b == NONE and c.valueOf(f.b) == lhs.k) {
-                        const kc = try c.constant(lhs.k);
-                        const t = try c.term(.{ .tag = .carry_add, .a = @min(lhs.a, kc), .b = @max(lhs.a, kc) });
                         return .{ .term = t, .is = !is };
                     }
                 }

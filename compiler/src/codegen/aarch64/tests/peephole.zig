@@ -255,6 +255,26 @@ test "a sum is compared with a part that is a sum itself" {
     }
 }
 
+test "a sum with two constants is compared with the last" {
+    const a = std.testing.allocator;
+    for (0..3) |k| {
+        const old = [_]u32{ enc.addImm(2, 11, 5, false), enc.addImm(9, 2, 8, false), enc.cmpImm(9, 8), enc.cset(0, .cc), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        try std.testing.expectEqualSlices(u32, &.{ old[0], enc.addsImm(9, 2, 8, false), enc.cset(0, .cs), enc.RET }, words[0..n]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        try proof.prove(a, in);
+        // Asked the other way around, of the first sum, or of both constants at once, it is wrong.
+        switch (k) {
+            0 => words[2] = enc.cset(0, .cc),
+            1 => words[1] = enc.addsImm(9, 11, 8, false),
+            else => words[1] = enc.addsImm(9, 11, 13, false),
+        }
+        try std.testing.expect(try refused(in));
+    }
+}
+
 test "peephole integer, shift and explicitly contracted FP words" {
     const cases = [_]struct { name: []const u8, first: u32, second: u32, fused: u32 }{
         .{ .name = "multiply add", .first = enc.mulReg(0, 1, 2), .second = enc.addReg(0, 3, 0), .fused = 0x9b02_0c20 },
