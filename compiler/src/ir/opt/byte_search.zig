@@ -10,7 +10,8 @@
 //! - What a turn leaves for the next one is its phis, and each grows by a constant. So the state after any number of
 //!   turns is known without them.
 //! - Whether a turn leaves the loop is a function of its byte alone, or of its byte and values that the loop does not
-//!   change. `Stops` holds at least all bytes that stop it. A byte that only looks as if it did costs time: the loop
+//!   change. A turn may take different ways through its blocks, as `x < 32 && x != 9` does, and each byte is followed
+//!   on all ways it may take. `Stops` holds at least all bytes that stop it. A byte that only looks as if it did costs time: the loop
 //!   takes over there and goes on by itself.
 //!
 //! The reads are `peek128`, which asks for two things and promises little:
@@ -47,7 +48,7 @@ fn plant(comptime which: Plant) bool {
     return @import("builtin").is_test and planted == which;
 }
 
-const most_blocks = 6;
+const most_blocks = 16;
 const most_insts = 64;
 
 /// Whether a look at the loops may pay.
@@ -128,7 +129,7 @@ const Loop = struct {
     latch: Block,
     /// Where it goes when the counter meets the bound.
     exit: Block,
-    /// The blocks of a turn, in order, from the header to the latch.
+    /// The blocks of a turn from the header to the latch, each behind those that lead to it.
     chain: [most_blocks]Block = undefined,
     len: usize = 0,
     /// What the latch asks, which only it reads.
@@ -142,8 +143,12 @@ const Loop = struct {
     load: Id = NONE,
     stops: Stops = .{},
 
+    fn place(l: *const Loop, b: Block) ?usize {
+        return std.mem.findScalar(Block, l.chain[0..l.len], b);
+    }
+
     fn holdsBlock(l: *const Loop, b: Block) bool {
-        return std.mem.findScalar(Block, l.chain[0..l.len], b) != null;
+        return l.place(b) != null;
     }
 
     fn holds(l: *const Loop, f: *const F, v: Id) bool {
@@ -198,26 +203,42 @@ fn match(f: *const F, latch: Block) ?Loop {
     return l;
 }
 
-/// The loop from `header` to `latch`, if a turn is one chain of blocks that nothing else enters.
+/// The loop from `header` to `latch`, if a turn runs each of its blocks at most once and nothing else enters them.
 fn closes(f: *const F, header: Block, latch: Block) ?Loop {
     const ways = f.predsOf(header);
     if (ways.len != 2 or header == latch or header == 0) return null;
     if ((ways[0] == latch) == (ways[1] == latch)) return null;
     var l: Loop = .{ .entry = if (ways[0] == latch) ways[1] else ways[0], .header = header, .latch = latch, .exit = NONE, .question = NONE, .counter = NONE, .next = NONE, .bound = NONE, .below = false };
-    // Upwards each block has one way in, so the chain is found without a choice.
-    var b = latch;
-    var up: [most_blocks]Block = undefined;
-    while (true) {
-        if (l.len == up.len) return null;
-        up[l.len] = b;
-        l.len += 1;
-        if (b == header) break;
-        const preds = f.predsOf(b);
-        if (preds.len != 1 or preds[0] == b) return null;
-        b = preds[0];
+    // All that the latch is reached from.
+    var found: [most_blocks]Block = undefined;
+    found[0] = latch;
+    found[1] = header;
+    var len: usize = 2;
+    var seen: usize = 0;
+    while (seen < len) : (seen += 1) {
+        if (found[seen] == header) continue;
+        const preds = f.predsOf(found[seen]);
+        if (preds.len == 0) return null;
+        for (preds) |p| {
+            if (std.mem.findScalar(Block, found[0..len], p) != null) continue;
+            if (len == found.len or p == l.entry) return null;
+            found[len] = p;
+            len += 1;
+        }
     }
-    for (0..l.len) |i| l.chain[i] = up[l.len - 1 - i];
-    return if (l.holdsBlock(l.entry)) null else l;
+    // Each block behind all that lead to it. None is left over, unless they are a loop of their own.
+    l.chain[0] = header;
+    l.len = 1;
+    while (l.len < len) {
+        l.chain[l.len] = for (found[0..len]) |b| {
+            if (l.holdsBlock(b)) continue;
+            for (f.predsOf(b)) |p| {
+                if (!l.holdsBlock(p)) break;
+            } else break b;
+        } else return null;
+        l.len += 1;
+    }
+    return l;
 }
 
 /// Operations that depend on their operands alone and never trap.
@@ -321,12 +342,34 @@ fn settled(f: *const F, l: *const Loop, phi: Id, yes: bool) bool {
 fn leaves(f: *const F, l: *Loop) bool {
     var known: Known = .{ .f = f, .l = l };
     known.fill();
-    for (l.chain[0 .. l.len - 1], l.chain[1..l.len]) |b, on| {
+    // The bytes that may bring a turn to each block. The latch comes last, as all lead to it.
+    var here: [most_blocks]std.StaticBitSet(256) = @splat(.empty);
+    here[0] = .full;
+    var read = false;
+    for (l.chain[0 .. l.len - 1], 0..) |b, i| {
+        const info = f.blocks.items[b];
+        read = read or l.load > info.inst_start and l.load < info.inst_end;
         const end = f.terminator(b);
-        if (end.op == .jump) continue;
-        if (end.op != .branch or end.rhs == end.aux) return false;
-        if (l.holdsBlock(if (end.rhs == on) end.aux else end.rhs)) return false;
-        if (!known.stops(end.lhs, end.rhs != on, 6, &l.stops)) return false;
+        if (end.op == .jump) {
+            here[l.place(end.aux).?].setUnion(here[i]);
+            continue;
+        }
+        // Every turn has to read its byte.
+        if (!read or end.op != .branch or end.rhs == end.aux) return false;
+        for ([_]Block{ end.rhs, end.aux }, [_]bool{ true, false }) |to, yes| {
+            var some = here[i];
+            if (l.place(to)) |k| {
+                if (known.at(end.lhs)) |v| some.setIntersection(if (yes) known.truth[v] else known.truth[v].complement());
+                here[k].setUnion(some);
+                continue;
+            }
+            var out: Stops = .{ .needles = l.stops.needles, .len = l.stops.len };
+            if (!known.stops(end.lhs, yes, 6, &out)) return false;
+            some.setIntersection(out.set);
+            out.set = l.stops.set;
+            out.set.setUnion(some);
+            l.stops = out;
+        }
     }
     const count = l.stops.set.count();
     var room: [cost.searched_tests]Span = undefined;

@@ -77,7 +77,7 @@ const rewrites = [_]Rewrite{
     } },
     // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
     .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
-        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpEq(7, 3),    enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
+        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0),   enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
         enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9),    enc.RET,
     } },
 };

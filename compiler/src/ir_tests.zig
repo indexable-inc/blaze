@@ -17,6 +17,8 @@ comptime {
     _ = @import("ir/opt/halves.zig");
     _ = @import("ir/opt/honest.zig");
     _ = @import("ir/opt/inliner.zig");
+    _ = @import("ir/opt/joined_branches.zig");
+    _ = @import("ir/opt/joins.zig");
     _ = @import("ir/opt/landing.zig");
     _ = @import("ir/opt/lent.zig");
     _ = @import("ir/opt/licm.zig");

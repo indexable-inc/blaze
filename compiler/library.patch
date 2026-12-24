@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..04ef05bb46ce3d8c3220e296b9a47969c22689c9
+index 0000000000000000000000000000000000000000..570e17dbe1cc7cab8f9c66c3d168f510d14f15fe
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+2dbb36fb7137c5b94b16b98186d72af9dc169d7ce985369ba23d13529aafa1a6
++16d57cded0b69deaf1d541442b975891770e577d42ca0214131dfee195647e15
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..8b88406f106d45a2ab5d624075aa5608a3fea268
@@ -2773,6 +2773,31 @@ index 43fbda2adf4760f2a5b2f881187359f759087539..cf08c812f3d023d0746a99aad4618dca
 +    #[blaze::footprint(location, trusted = "exposes the source position to the caller")]
      fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
          write!(formatter, "{}:{}:{}", self.file(), self.line, self.col)
+     }
+diff --git a/core/src/ptr/const_ptr.rs b/core/src/ptr/const_ptr.rs
+index b5c4636cbb3843048d8f8c275ad360b4656a0013..7eaed46cceda813601535ca7e7e4d6c28c2d18ec 100644
+--- a/core/src/ptr/const_ptr.rs
++++ b/core/src/ptr/const_ptr.rs
+@@ -616,8 +616,8 @@ impl<T: PointeeSized> *const T {
+     where
+         T: Sized,
+     {
+-        let pointee_size = size_of::<T>();
+-        assert!(0 < pointee_size && pointee_size <= isize::MAX as usize);
++        // blaze: a constant, so that a function that must not panic may call this.
++        assert!(const { 0 < size_of::<T>() && size_of::<T>() <= isize::MAX as usize });
+         // SAFETY: the caller must uphold the safety contract for `ptr_offset_from`.
+         unsafe { intrinsics::ptr_offset_from(self, origin) }
+     }
+@@ -726,8 +726,7 @@ impl<T: PointeeSized> *const T {
+             ) => runtime_ptr_ge(this, origin)
+         );
+ 
+-        let pointee_size = size_of::<T>();
+-        assert!(0 < pointee_size && pointee_size <= isize::MAX as usize);
++        assert!(const { 0 < size_of::<T>() && size_of::<T>() <= isize::MAX as usize });
+         // SAFETY: the caller must uphold the safety contract for `ptr_offset_from_unsigned`.
+         unsafe { intrinsics::ptr_offset_from_unsigned(self, origin) }
      }
 diff --git a/core/src/reflect.rs b/core/src/reflect.rs
 new file mode 100644

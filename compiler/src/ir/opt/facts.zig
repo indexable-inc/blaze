@@ -5,6 +5,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const bit_count = @import("bit_count.zig");
+const choices = @import("choices.zig");
 const A = std.mem.Allocator;
 const F = ssa.Function;
 const Op = ssa.Op;
@@ -116,7 +117,7 @@ pub const Answer = struct { truth: bool, because: Because };
 
 /// `a - b <= gap`, wherever `block` dominates. One that was only supposed for an edge has no block.
 /// Over the integers that the words are, or that they are with a sign.
-pub const Order = struct { a: Id, b: Id, gap: i128, signed: bool, block: ?Block, because: Because, next: u32 };
+pub const Order = struct { a: Id, b: Id, gap: i128, signed: bool, block: ?Block, because: Because, next: u32, before: u32 };
 
 pub const Store = @This();
 a: A,
@@ -129,8 +130,12 @@ ranges: []Range,
 settled: []Range,
 why: []Because,
 orders: std.ArrayList(Order) = .empty,
-/// The newest order that starts at each value.
+/// The newest order that starts at each value, and the newest that ends there.
 first: []u32,
+last: []u32,
+/// The newest difference that takes each value away, and for each difference the one before it.
+taken: []Id,
+sooner: std.AutoHashMapUnmanaged(Id, Id) = .empty,
 /// What each input of a phi is on its edge. `null` until the walk has left that predecessor.
 incoming: []?Range,
 /// The arms of a `select` when its condition is false and when it is true, as its definition found them.
@@ -151,15 +156,19 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const settled = try a.alloc(Range, n);
     const why = try a.alloc(Because, n);
     const first = try a.alloc(u32, n);
+    const last = try a.alloc(u32, n);
+    const taken = try a.alloc(Id, n);
     const incoming = try a.alloc(?Range, f.phi_incomings.items.len);
     @memset(incoming, null);
     @memset(first, NONE);
+    @memset(last, NONE);
+    @memset(taken, NONE);
     @memset(why, .operation);
     for (ranges, settled, 0..) |*r, *s, i| {
         r.* = if (f.insts.items(.op)[i] == .const_u64) .exact(f.constValueAt(i)) else .top;
         s.* = r.*;
     }
-    return .{ .a = a, .f = f, .tree = tree, .home = home, .ranges = ranges, .settled = settled, .why = why, .first = first, .incoming = incoming };
+    return .{ .a = a, .f = f, .tree = tree, .home = home, .ranges = ranges, .settled = settled, .why = why, .first = first, .last = last, .taken = taken, .incoming = incoming };
 }
 
 pub fn deinit(s: *Store) void {
@@ -171,6 +180,9 @@ pub fn deinit(s: *Store) void {
     s.a.free(s.settled);
     s.a.free(s.why);
     s.a.free(s.first);
+    s.a.free(s.last);
+    s.a.free(s.taken);
+    s.sooner.deinit(s.a);
     s.a.free(s.incoming);
 }
 
@@ -203,6 +215,7 @@ pub fn forget(s: *Store, c: Case) void {
         const o = s.orders.pop().?;
         std.debug.assert(o.block == null);
         s.first[o.a] = o.next;
+        s.last[o.b] = o.before;
     }
     s.leave(c.mark);
 }
@@ -281,6 +294,12 @@ pub fn define(s: *Store, id: Id) !void {
     const x = s.f.insts.get(id);
     if (x.op == .select and !s.supposing) try s.learn(id, try s.chosen(id, x), .operation);
     s.settled[id] = s.settled[id].meet(s.ranges[id]);
+    if (x.op == .sub and !s.supposing and !s.wide(x) and s.word(x.rhs) and s.of(x.rhs).single() == null and s.taken[x.rhs] != id) {
+        const entry = try s.sooner.getOrPut(s.a, id);
+        if (entry.found_existing) return;
+        entry.value_ptr.* = s.taken[x.rhs];
+        s.taken[x.rhs] = id;
+    }
 }
 
 /// A proof about a definition as such, for all places below it.
@@ -297,8 +316,9 @@ pub fn precede(s: *Store, x: Id, y: Id, gap: i128, because: Because) !void {
 fn order(s: *Store, x: Id, y: Id, gap: i128, signed: bool, because: Because) !void {
     if (x == y or !s.word(x) or !s.word(y)) return;
     const place = if (s.supposing) null else s.block;
-    try s.orders.append(s.a, .{ .a = x, .b = y, .gap = gap, .signed = signed, .block = place, .because = because, .next = s.first[x] });
+    try s.orders.append(s.a, .{ .a = x, .b = y, .gap = gap, .signed = signed, .block = place, .because = because, .next = s.first[x], .before = s.last[y] });
     s.first[x] = @intCast(s.orders.items.len - 1);
+    s.last[y] = s.first[x];
 }
 
 /// Control passes a branch on `id`, so this is what it was. Follows the
@@ -446,6 +466,26 @@ fn less(s: *Store, x: Id, y: Id, strict: bool, because: Because) !void {
     if (high >= step) try s.learn(x, .upTo(high - step), because);
     if (low <= full - @as(u64, step)) try s.learn(y, .{ .umin = low + step }, because);
     try s.precede(x, y, -@as(i128, step), because);
+    // What is left of p without q is at least that: q is as far below p.
+    if (s.remainder(y)) |v| if (s.of(y).umin > 0) try s.precede(v.rhs, v.lhs, -@as(i128, s.of(y).umin), because);
+    if (s.remainder(x)) |v| if (s.of(x).umax <= highest) try s.precede(v.lhs, v.rhs, s.of(x).umax, because);
+}
+
+/// A value from before that is `p - q`.
+pub fn difference(s: *const Store, p: Id, q: Id) ?Id {
+    if (!s.word(q)) return null;
+    var next = s.taken[q];
+    while (next != NONE) : (next = s.sooner.get(next).?) {
+        if (s.f.insts.items(.lhs)[next] == p and s.tree.dominates(s.home[next], s.block)) return next;
+    }
+    return null;
+}
+
+/// The difference of two values that `id` is over the integers too.
+fn remainder(s: *const Store, id: Id) ?ssa.Inst {
+    const v = s.f.insts.get(id);
+    if (v.op != .sub or s.wide(v) or !s.word(v.lhs) or !s.word(v.rhs) or s.of(v.rhs).single() != null) return null;
+    return if (s.bounded(v.rhs, v.lhs, 0)) v else null;
 }
 
 /// `x - y <= gap` with a sign, for a gap of 0 or -1.
@@ -576,14 +616,14 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
 /// this form. A phi needs all its inputs, and may use itself as long as a
 /// turn of the loop does not make the claim stronger.
 pub fn bounded(s: *const Store, x: Id, y: Id, gap: i128) bool {
-    var walk: Walk = .{ .s = s, .goal = y };
-    return walk.show(x, y, gap, null, 6);
+    var walk: Walk = .{ .s = s, .goal = y, .fuel = @intCast(choices.limits.proof) };
+    return walk.show(x, y, gap, null, @intCast(choices.limits.reach));
 }
 
 const Walk = struct {
     s: *const Store,
     goal: Id,
-    fuel: u16 = 96,
+    fuel: u16,
     active: [4]struct { phi: Id, y: Id, gap: i128 } = undefined,
     depth: usize = 0,
 
@@ -603,6 +643,12 @@ const Walk = struct {
             next = o.next;
             if (!o.signed and s.holds(o, at) and w.show(o.b, y, gap - o.gap, at, left - 1)) return true;
         }
+        next = s.last[y];
+        while (next != NONE) {
+            const o = s.orders.items[next];
+            next = o.before;
+            if (!o.signed and s.holds(o, at) and w.show(x, o.a, gap - o.gap, at, left - 1)) return true;
+        }
         return w.above(x, y, gap, at, left) or w.below(x, y, gap, at, left);
     }
 
@@ -614,7 +660,7 @@ const Walk = struct {
         switch (v.op) {
             .copy => return w.show(v.lhs, y, gap, at, left),
             .add, .sub => {
-                const step = s.shift(v, at) orelse return v.op == .sub and s.fits(v, at) and w.show(v.lhs, y, gap, at, left - 1);
+                const step = s.shift(v, at) orelse return if (v.op == .sub) s.fits(v, at) and w.show(v.lhs, y, gap, at, left - 1) else if (w.room(v, at, left)) |p| w.show(p, y, gap, at, left - 1) else false;
                 return w.show(v.lhs, y, gap - step, at, left - 1);
             },
             .bit_and => return w.show(v.lhs, y, gap, at, left - 1) or w.show(v.rhs, y, gap, at, left - 1),
@@ -624,7 +670,15 @@ const Walk = struct {
             .select => {
                 if (s.rangeAt(v.lhs, at).single()) |c| return w.show(if (c != 0) v.rhs else v.aux, y, gap, at, left - 1);
                 if (s.minimum(v)) return w.show(v.rhs, y, gap, at, left - 1) or w.show(v.aux, y, gap, at, left - 1);
-                return w.show(v.rhs, y, gap, at, left - 1) and w.show(v.aux, y, gap, at, left - 1);
+                for ([_]bool{ true, false }) |truth| {
+                    const taken = if (truth) v.rhs else v.aux;
+                    const t = s.unwrapped(.sub, v.lhs, truth, taken) orelse {
+                        if (w.show(taken, y, gap, at, left - 1)) continue;
+                        return false;
+                    };
+                    if (!w.show(t.lhs, y, gap + s.settledOf(t.rhs).umin, at, left - 1)) return false;
+                }
+                return true;
             },
             .phi => return w.merge(x, v, y, gap, left),
             else => return false,
@@ -639,16 +693,43 @@ const Walk = struct {
         switch (v.op) {
             .copy => return w.show(x, v.lhs, gap, at, left),
             .add, .sub => {
-                const step = s.shift(v, at) orelse return v.op == .add and s.fits(v, at) and
+                const step = s.shift(v, at) orelse return v.op == .add and (s.fits(v, at) or w.room(v, at, left) != null) and
                     (w.show(x, v.lhs, gap, at, left - 1) or w.show(x, v.rhs, gap, at, left - 1));
                 return w.show(x, v.lhs, gap + step, at, left - 1);
             },
             .select => {
                 if (s.rangeAt(v.lhs, at).single()) |c| return w.show(x, if (c != 0) v.rhs else v.aux, gap, at, left - 1);
-                return w.show(x, v.rhs, gap, at, left - 1) and w.show(x, v.aux, gap, at, left - 1);
+                for ([_]bool{ true, false }) |truth| {
+                    const taken = if (truth) v.rhs else v.aux;
+                    const t = s.unwrapped(.add, v.lhs, truth, taken) orelse {
+                        if (w.show(x, taken, gap, at, left - 1)) continue;
+                        return false;
+                    };
+                    if (w.show(x, t.lhs, gap + s.settledOf(t.rhs).umin, at, left - 1)) continue;
+                    if (!w.show(x, t.rhs, gap + s.settledOf(t.lhs).umin, at, left - 1)) return false;
+                }
+                return true;
             },
             else => return false,
         }
+    }
+
+    /// For `v = a + b`: a p that has at least b left without a. Then the sum does not wrap, and is at most p.
+    fn room(w: *Walk, v: ssa.Inst, at: ?Block, left: u8) ?Id {
+        const s = w.s;
+        if (at != null) return null;
+        for ([_][2]Id{ .{ v.lhs, v.rhs }, .{ v.rhs, v.lhs } }) |pair| {
+            if (!s.word(pair[0])) continue;
+            var next = s.taken[pair[0]];
+            while (next != NONE) : (next = s.sooner.get(next).?) {
+                // An earlier walk may have met one that has not run yet here.
+                const home = s.home[next];
+                if (!s.tree.dominates(home, s.block) or home == s.block and !s.supposing) continue;
+                const p = s.f.insts.items(.lhs)[next];
+                if (w.show(pair[0], p, 0, at, left - 1) and w.show(pair[1], next, 0, at, left - 1)) return p;
+            }
+        }
+        return null;
     }
 
     /// Every way into the block. `y` must be one value for all of them.
@@ -678,12 +759,30 @@ fn rangeAt(s: *const Store, id: Id, at: ?Block) Range {
     return if (at == null) s.of(id) else s.settledOf(id);
 }
 
+/// The `op` that `id` is, a sum or a difference, if it is one over the integers whenever `asked` is `truth`: that is how a saturating
+/// operation asks whether it has to stop at the end.
+fn unwrapped(s: *const Store, op: Op, asked: Id, truth: bool, id: Id) ?ssa.Inst {
+    if (!s.word(asked) or !s.word(id)) return null;
+    const c = s.f.insts.get(asked);
+    const v = s.f.insts.get(id);
+    if (v.op != op or s.wide(v) or !s.word(v.lhs) or !s.word(v.rhs)) return null;
+    // As a comparison that is false.
+    const low, const high = switch (c.op) {
+        .cmp_ult => if (truth) return null else .{ c.lhs, c.rhs },
+        .cmp_ule => if (truth) .{ c.rhs, c.lhs } else return null,
+        .adds_c => return if (!truth and op == .add and pairs(v, c.lhs, c.rhs)) v else null,
+        .subs_b => return if (!truth and op == .sub and v.lhs == c.lhs and v.rhs == c.rhs) v else null,
+        else => return null,
+    };
+    return if (if (op == .add) low == id and (high == v.lhs or high == v.rhs) else low == v.lhs and high == v.rhs) v else null;
+}
+
 /// The step of `v = lhs + step` over the integers, if it is a constant and cannot wrap.
 fn shift(s: *const Store, v: ssa.Inst, at: ?Block) ?i128 {
     const c = s.settledOf(v.rhs).single() orelse return null;
     const x = s.rangeAt(v.lhs, at);
     if (v.op == .sub) return if (x.umin >= c) -@as(i128, c) else null;
-    if (x.umax <= full - c) return c;
+    if (x.umax <= full - c or at == null and s.most(v.lhs) <= full - c) return c;
     // Adding 2^64 - k takes k away.
     const down = 0 -% c;
     return if (down != 0 and x.umin >= down) -@as(i128, down) else null;

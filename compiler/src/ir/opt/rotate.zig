@@ -46,6 +46,10 @@ fn round(a: A, f: *F, s: A) !bool {
         const top = tree.rpo_order[i];
         const back = wayBack(f, &tree, top) orelse continue;
         if (!movable(f, top) or fills(f, top) or !try leaves(f, s, inside, top, back)) continue;
+        // A loop that begins right behind the question keeps its one way in. Who takes 16 bytes a turn looks for that.
+        const inner = f.terminator(top);
+        const in = if (inside.get(inner.rhs)) inner.rhs else inner.aux;
+        if (in != top and thread.header(f, &tree, in)) continue;
         // Two copies in one round must not touch: each changes the edges of its neighbours.
         const end = f.terminator(top);
         for (ways.items) |w| {
@@ -144,5 +148,39 @@ test "a turn of a loop that asks at its top takes one branch" {
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .jump));
     const turn = f.terminator(1);
     try t.expect(turn.op == .branch and turn.rhs == 1 and turn.aux == 2);
+    try t.expect(!try run(a, &f, a));
+}
+
+test "a loop right behind the question of another keeps its one way in" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "inner", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const top = try b.createBlock();
+    const inner = try b.createBlock();
+    const back = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const m = try b.param(1);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(top);
+    b.switchToBlock(top);
+    const i = try b.readVar(0, top);
+    try b.writeVar(1, top, i);
+    try b.branch(try b.cmp(.cmp_ult, i, n), inner, exit);
+    b.switchToBlock(inner);
+    const j = try b.add(try b.readVar(1, inner), try b.constU64(1));
+    try b.writeVar(1, inner, j);
+    try b.branch(try b.cmp(.cmp_ult, j, m), inner, back);
+    b.switchToBlock(back);
+    try b.writeVar(0, back, try b.add(j, i));
+    try b.jump(top);
+    b.switchToBlock(exit);
+    try b.ret(i);
+    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+    var f = try b.finish();
+    defer f.deinit(a);
     try t.expect(!try run(a, &f, a));
 }

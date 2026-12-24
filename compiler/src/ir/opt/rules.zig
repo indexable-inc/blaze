@@ -1,6 +1,7 @@
 //! Every algebraic rewrite of the scalar pass, one per line. The left side is
 //! the matcher and the right side is the builder, so a rewrite that is not in
-//! this table has no code. The test below evaluates both sides of each line.
+//! this table has no code. The test below evaluates both sides of each line for many values. Lean reads the same
+//! lines and proves them for all values (`packages/proofs/BlazeIr`, `lake build BlazeIr`): a line without a proof fails there.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
@@ -165,7 +166,7 @@ pub const Head = union(enum) {
     low32,
     low64,
 
-    fn parse(comptime word: []const u8) Head {
+    pub fn parse(comptime word: []const u8) Head {
         return if (@hasField(Op, word)) .{ .op = @field(Op, word) } else @field(std.meta.Tag(Head), word);
     }
     pub fn arity(h: Head) usize {
@@ -184,10 +185,13 @@ pub const Head = union(enum) {
         };
     }
 };
-pub const Term = union(enum) { leaf: Leaf, node: struct { head: Head, args: []const Term } };
+const text = @import("rule_text.zig").Text(Leaf, Head);
+pub const Term = text.Term;
+const parse = text.parse;
+pub const uses = text.uses;
 const Rule = struct { text: []const u8, lhs: Term, rhs: Term, when: Guard };
 
-const rules = blk: {
+pub const rules = blk: {
     @setEvalBranchQuota(200_000);
     var out: [table.len]Rule = undefined;
     for (&out, table) |*r, line| {
@@ -196,37 +200,6 @@ const rules = blk: {
     }
     break :blk out;
 };
-
-fn parse(comptime text: []const u8) Term {
-    comptime {
-        var at: usize = 0;
-        const term = parseAt(text, &at);
-        if (at != text.len) @compileError("trailing text: " ++ text);
-        return term;
-    }
-}
-
-fn parseAt(comptime text: []const u8, comptime at: *usize) Term {
-    comptime {
-        const nested = text[at.*] == '(';
-        if (nested) at.* += 1;
-        const start = at.*;
-        while (at.* < text.len and text[at.*] != ' ' and text[at.*] != ')') at.* += 1;
-        const word = text[start..at.*];
-        if (!nested) return .{ .leaf = @field(Leaf, word) };
-        const head = Head.parse(word);
-        var args: [head.arity()]Term = undefined;
-        for (&args) |*arg| {
-            if (text[at.*] != ' ') @compileError("missing argument: " ++ text);
-            at.* += 1;
-            arg.* = parseAt(text, at);
-        }
-        if (text[at.*] != ')') @compileError("expected ): " ++ text);
-        at.* += 1;
-        const fixed = args;
-        return .{ .node = .{ .head = head, .args = &fixed } };
-    }
-}
 
 /// Constants of a match at word type T.
 pub fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
@@ -491,17 +464,8 @@ pub fn atMostOne(facts: *const Facts, id: Id) bool {
     return facts.is_bool.get(id) or (facts.is_const.get(id) and facts.values[id] <= 1);
 }
 
-fn uses(comptime t: Term, comptime leaf: Leaf) bool {
-    return switch (t) {
-        .leaf => |l| l == leaf,
-        .node => |node| for (node.args) |arg| {
-            if (uses(arg, leaf)) break true;
-        } else false,
-    };
-}
-
 /// The leaf stands only for a field of an instruction.
-fn isField(comptime t: Term, comptime leaf: Leaf) bool {
+pub fn isField(comptime t: Term, comptime leaf: Leaf) bool {
     if (t == .leaf) return false;
     for (t.node.args, 0..) |arg, i| {
         if (t.node.head.field() == i and uses(arg, leaf)) return true;
@@ -510,39 +474,40 @@ fn isField(comptime t: Term, comptime leaf: Leaf) bool {
     return false;
 }
 
-/// Both sides agree for every x of `lanes`, with the other leaves from `words`.
-fn agrees(comptime T: type, comptime rule: Rule, words: *const [256]T) bool {
+/// What a side of a rule gives for 256 values of x. The Lean proofs are compared with it too (`samples.zig`).
+pub fn eval(comptime T: type, comptime t: Term, x: @Vector(256, T), y: @Vector(256, T), z: @Vector(256, T), a: T, b: T, c: T) @Vector(256, T) {
     const w = @bitSizeOf(T);
     const V = @Vector(256, T);
-    const Side = struct {
-        fn low(comptime bits: u16, x: V) V {
-            return @as(@Vector(256, @Int(.unsigned, @min(w, bits))), @truncate(x));
-        }
-        fn eval(comptime t: Term, x: V, y: V, z: V, a: T, b: T, c: T) V {
-            if (t == .leaf) return switch (t.leaf) {
-                .x => x,
-                .f => x & @as(V, @splat(1)),
-                .y => y,
-                .z => z,
-                else => @splat(constant(T, t.leaf, a, b, c)),
-            };
-            var args: [3]V = undefined;
-            inline for (t.node.args, 0..) |arg, i| args[i] = eval(arg, x, y, z, a, b, c);
-            return switch (t.node.head) {
-                .op => |op| switch (op) {
-                    .select => @select(T, args[0] != @as(V, @splat(0)), args[1], args[2]),
-                    .gep => args[0] +% args[1] *% args[2],
-                    else => value(T, 256, op, args[0], args[1]),
-                },
-                // The field holds half a word; what does not fit is lost.
-                .address => args[0] +% low(w / 2, args[1]),
-                .low8 => low(8, args[0]),
-                .low16 => low(16, args[0]),
-                .low32 => low(32, args[0]),
-                .low64 => low(64, args[0]),
-            };
-        }
+    if (t == .leaf) return switch (t.leaf) {
+        .x => x,
+        .f => x & @as(V, @splat(1)),
+        .y => y,
+        .z => z,
+        else => @splat(constant(T, t.leaf, a, b, c)),
     };
+    var args: [3]V = undefined;
+    inline for (t.node.args, 0..) |arg, i| args[i] = eval(T, arg, x, y, z, a, b, c);
+    return switch (t.node.head) {
+        .op => |op| switch (op) {
+            .select => @select(T, args[0] != @as(V, @splat(0)), args[1], args[2]),
+            .gep => args[0] +% args[1] *% args[2],
+            else => value(T, 256, op, args[0], args[1]),
+        },
+        // The field holds half a word; what does not fit is lost.
+        .address => args[0] +% low(T, w / 2, args[1]),
+        .low8 => low(T, 8, args[0]),
+        .low16 => low(T, 16, args[0]),
+        .low32 => low(T, 32, args[0]),
+        .low64 => low(T, 64, args[0]),
+    };
+}
+
+fn low(comptime T: type, comptime bits: u16, x: @Vector(256, T)) @Vector(256, T) {
+    return @as(@Vector(256, @Int(.unsigned, @min(@bitSizeOf(T), bits))), @truncate(x));
+}
+
+/// Both sides agree for every x of `lanes`, with the other leaves from `words`.
+fn agrees(comptime T: type, comptime rule: Rule, words: *const [256]T) bool {
     const one = [_]T{0};
     const halves = fields(T);
     const ys: []const T = if (comptime uses(rule.lhs, .y)) words else &one;
@@ -559,8 +524,8 @@ fn agrees(comptime T: type, comptime rule: Rule, words: *const [256]T) bool {
             if (yi % z_stride != 0) continue;
             for (zs, 0..) |z, zi| {
                 if (zi % z_stride != 0) continue;
-                const l = Side.eval(rule.lhs, words.*, @splat(y), @splat(z), a, b, c);
-                const r = Side.eval(rule.rhs, words.*, @splat(y), @splat(z), a, b, c);
+                const l = eval(T, rule.lhs, words.*, @splat(y), @splat(z), a, b, c);
+                const r = eval(T, rule.rhs, words.*, @splat(y), @splat(z), a, b, c);
                 if (!@reduce(.And, l == r)) return false;
             }
         }
@@ -580,7 +545,7 @@ fn fields(comptime T: type) [16]T {
 }
 
 /// All bytes, or words around every power of two and its complement.
-fn samples(comptime T: type) [256]T {
+pub fn samples(comptime T: type) [256]T {
     var out: [256]T = undefined;
     const w = @bitSizeOf(T);
     for (&out, 0..) |*x, i| {
@@ -590,7 +555,7 @@ fn samples(comptime T: type) [256]T {
         }
         const k = i / 4;
         const p = @as(T, 1) << @intCast(k % w);
-        const base = if (k < w) p else p *% 0x5bd1e995 +% @as(T, @intCast(k));
+        const base = if (k < w) p else p *% @as(T, @truncate(0x5bd1e995)) +% @as(T, @intCast(k));
         x.* = switch (i % 4) {
             0 => base,
             1 => base -% 1,

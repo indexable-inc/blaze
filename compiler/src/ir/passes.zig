@@ -31,6 +31,8 @@ pub const Pass = enum {
     disjoint,
     facts,
     threading,
+    /// Ways that meet twice in a row meet once.
+    joins,
     sinking,
     wanted_bits,
     private_layout,
@@ -70,6 +72,8 @@ pub const Pass = enum {
     /// One of many small constants is a bit of a mask.
     sets,
     rotation,
+    /// One branch asks two questions, where a target compares under a condition.
+    joined_branches,
     /// The exchange of bytes that a target has one instruction for.
     byte_order,
     renames,
