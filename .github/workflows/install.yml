@@ -56,6 +56,11 @@ jobs:
       - name: Use it as a new user does, on a small program and on ripgrep
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze" "$VERSION" "$RUNNER_TEMP/use"
+      # The release has put the library at its place by now, so a cell that cannot fetch it stops the promotion.
+      - name: Give it a cell as its first command, in an empty home folder
+        if: inputs.version && !cancelled()
+        working-directory: compiler
+        run: zig build test-first-cell -Dblaze="$HOME/.blaze/bin/blaze"
 
   # A PR may predate the first published Windows archive. Check both shells without downloading.
   windows:
@@ -89,3 +94,8 @@ jobs:
         shell: bash
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze.exe" "$BLAZE_VERSION" "$RUNNER_TEMP/use"
+      - name: Give it a cell as its first command, in an empty home folder
+        if: inputs.version && !cancelled()
+        shell: bash
+        working-directory: compiler
+        run: zig build test-first-cell -Dblaze="$HOME/.blaze/bin/blaze.exe"

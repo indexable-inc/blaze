@@ -76,8 +76,12 @@ jobs:
           $sum = (Get-FileHash "$env:RUNNER_TEMP\out\$file").Hash.ToLowerInvariant()
           Set-Content "$www\v$env:VERSION\SHA256SUMS" "$('0' * 64)  $file"
           $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $www -PassThru -NoNewWindow
-          Start-Sleep 3
           $env:BLAZE_RELEASES = 'http://127.0.0.1:8765'
+          # A busy runner can take many seconds to start it.
+          for ($i = 0; ; $i++) {
+            try { Invoke-WebRequest -UseBasicParsing "$env:BLAZE_RELEASES/channels/stable" | Out-Null; break } catch { if ($i -ge 60) { throw } }
+            Start-Sleep 1
+          }
           $wrong = try { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression; 'installed' } catch { "$_" }
           if ($wrong -notmatch 'checksum' -or (Test-Path "$HOME\.blaze\bin\blaze.exe")) { throw "a wrong checksum: $wrong" }
           Set-Content "$www\v$env:VERSION\SHA256SUMS" "$sum  $file"

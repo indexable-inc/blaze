@@ -14,6 +14,13 @@ announcing the release. A failed installation can leave a version published
 without making it the latest. Fix the cause and publish a new version.
 Never replace a published archive.
 
+The installation also gives the new version a cell as its first command, in
+an empty home folder. To repeat that with any published version, run
+
+    zig build test-first-cell -Dblaze="$HOME/.blaze/bin/blaze"
+
+in `compiler`.
+
 ## Homebrew
 
 The [tap](https://github.com/indexable-inc/homebrew-tap) checks for updates
