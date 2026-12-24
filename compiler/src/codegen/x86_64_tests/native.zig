@@ -41,9 +41,11 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.callIndirect(try b.fnPtr(callee), .u64, &.{n});
     _ = try b.syscall(39, &.{});
     const packet = try b.load128(.u8x16, ptr, 0);
+    try b.store128(ptr, try b.v128(.vxor128, packet, packet), 0);
+    // Only the optimizer makes one, from an address and a distance as a load has them.
     const peeked = try b.load128(.u8x16, ptr, 0);
     b.insts.items(.op)[peeked] = .peek128;
-    try b.store128(ptr, try b.v128(.vxor128, packet, peeked), 0);
+    try b.store128(ptr, peeked, 16);
     _ = try b.vector(.vxor128, ptr, ptr, ptr);
     const fp = try b.reinterpret(n, .f64);
     const g = try b.constTyped(.f64, @bitCast(@as(f64, 3)));
@@ -106,6 +108,15 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try pads.addFunction(a, try caller.finish());
     for (pads.functions.items[0].insts.items(.op)) |op| covered.insert(op);
     try std.testing.expectError(error.NoUnwindTables, x.compileModule(a, &pads, .native));
+    // A word of an ARM processor, here CRC32CX. `codegen/vendor.zig` makes none for x86-64, so it is refused, not guessed at.
+    var foreign: ssa.Module = .{};
+    defer foreign.deinit(a);
+    var word = try builder("arm_word");
+    defer word.deinit();
+    try word.ret(try word.encoded(@bitCast(@as(u32, 0x9ac05c00)), .u64, &.{ try word.param(0), try word.constU64(3) }));
+    _ = try foreign.addFunction(a, try word.finish());
+    for (foreign.functions.items[0].insts.items(.op)) |op| covered.insert(op);
+    try std.testing.expectError(error.UnsupportedOp, x.compileModule(a, &foreign, .native));
     var missing = covered.complement().iterator();
     while (missing.next()) |op| std.debug.print("no function has {t}\n", .{op});
     try std.testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());

@@ -666,14 +666,6 @@ const fn version_after(path: &str, line: &'static str, prefix: &str) -> Result<&
 }
 
 /// Widen a byte in const evaluation, where From is unavailable.
-const fn skip_slot(skip: &mut [usize; 256], byte: u8) -> Option<&mut usize> {
-    let mut index = 0usize.to_le_bytes();
-    let [low, ..] = &mut index;
-    *low = byte;
-    let (_, rest) = skip.split_at_mut(usize::from_le_bytes(index));
-    rest.first_mut()
-}
-
 /// The string value of the top-level `key` of the JSON `text`, written as its writers write it
 /// (one key a line, `indent` spaces before a top-level key: `\n<indent>"key": "`), as its raw
 /// body (escapes kept). Search starts at the end when `from_end`. Reject repeated
@@ -708,10 +700,7 @@ pub const fn try_json_str(
     let mut i = 0;
     while i < width {
         let pos = if from_end { width - 1 - i } else { i };
-        let Some(slot) = skip_slot(&mut skip, at(needle, pos)) else {
-            return Err(PinError::new().s("invalid JSON skip table index"));
-        };
-        *slot = width - i;
+        skip[at(needle, pos) as usize] = width - i;
         i += 1;
     }
     let mut offset = 0;
@@ -727,10 +716,7 @@ pub const fn try_json_str(
             break;
         }
         let probe = if from_end { k - 1 } else { k + width };
-        let Some(shift) = skip_slot(&mut skip, at(bytes, probe)) else {
-            return Err(PinError::new().s("invalid JSON skip table index"));
-        };
-        offset += *shift;
+        offset += skip[at(bytes, probe) as usize];
     }
     let Some(found) = found else { return Err(PinError::new().s(path).s(": no top-level string `").s(key).s("`")) };
     let value = found + needle.len();
@@ -923,14 +909,7 @@ const fn missing(path: &str, key: &str) -> PinError {
 /// The byte at `k`, or 0 past the end (every caller has checked `k` against the length; 0 is
 /// no byte any form looks for).
 const fn at(bytes: &[u8], k: usize) -> u8 {
-    if k >= bytes.len() {
-        return 0;
-    }
-    let (_, rest) = bytes.split_at(k);
-    match rest.first() {
-        Some(byte) => *byte,
-        None => 0,
-    }
+    if k < bytes.len() { bytes[k] } else { 0 }
 }
 
 /// Writes `byte` at `k`; false when `k` is past the end.
@@ -938,14 +917,8 @@ const fn put(bytes: &mut [u8], k: usize, byte: u8) -> bool {
     if k >= bytes.len() {
         return false;
     }
-    let (_, rest) = bytes.split_at_mut(k);
-    match rest.first_mut() {
-        Some(slot) => {
-            *slot = byte;
-            true
-        }
-        None => false,
-    }
+    bytes[k] = byte;
+    true
 }
 
 /// `bytes[start..end]`, clamped to the slice.

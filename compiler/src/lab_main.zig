@@ -1,6 +1,7 @@
 //! `lab PROGRAM OUT [--without PASS,...] [--choices FILE] [--left FILE] [--panics end] [--show NUMBER,FILE]`: optimizes a program that
 //! `blaze build --opt speed --freeze PROGRAM` wrote, and makes its executable. `--left` writes why each call is still one.
 //! `--show NUMBER,FILE` writes one function as each pass left it.
+//! `lab doubt FILE` says of each rule in a file (`ir/opt/tried.zig`) whether it is found wrong.
 //! `lab names PROGRAM` prints the functions by number. Nothing before the optimizer is in this program, so building it takes seconds.
 const std = @import("std");
 const frozen = @import("codegen/frozen.zig");
@@ -16,6 +17,22 @@ pub fn main(init: std.process.Init) !u8 {
     const a = std.heap.smp_allocator;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 3) return usage();
+    if (std.mem.eql(u8, args[1], "doubt")) {
+        var out: std.Io.Writer.Allocating = .init(a);
+        var lines = std.mem.tokenizeScalar(u8, try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .unlimited), '\n');
+        while (lines.next()) |line| {
+            const rule = opt.tried.read(init.arena.allocator(), line) catch {
+                try out.writer.print("unreadable\t{s}\n", .{line});
+                continue;
+            };
+            if (opt.tried.wrong(rule, 1_000_000)) |x|
+                try out.writer.print("wrong\t{s}\t{d} bits, x y z = {any}, A B C = {any}: {d} against {?d}\n", .{ line, x.bits, x.values, x.constants, x.left, x.right })
+            else
+                try out.writer.print("held\t{s}\n", .{line});
+        }
+        try std.Io.File.stdout().writeStreamingAll(init.io, out.written());
+        return 0;
+    }
     if (std.mem.eql(u8, args[1], "names")) {
         const program = try load(init.io, a, args[2]);
         var out: std.Io.Writer.Allocating = .init(a);
@@ -92,7 +109,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: lab PROGRAM OUT [--without PASS,...] [--choices FILE] [--left FILE] [--panics end] [--show NUMBER,FILE]\n       lab names PROGRAM\n", .{});
+    std.debug.print("usage: lab PROGRAM OUT [--without PASS,...] [--choices FILE] [--left FILE] [--panics end] [--show NUMBER,FILE]\n       lab names PROGRAM\n       lab doubt FILE\n", .{});
     return 2;
 }
 

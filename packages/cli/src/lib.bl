@@ -409,6 +409,8 @@ pub struct Matches<'a, A: Allocator> {
     flags: Vec<(&'a str, usize), A>,
     opts: Vec<(&'a str, &'a str), A>,
     opt_spans: Vec<(&'a str, (usize, usize)), A>,
+    /// The long name of each flag and option, as they came.
+    order: Vec<&'a str, A>,
     positionals: Vec<&'a str, A>,
     passthrough_start: usize,
     saw_double_dash: bool,
@@ -422,6 +424,7 @@ impl<A: Allocator> fmt::Debug for Matches<'_, A> {
             .field("flags", &self.flags.as_slice())
             .field("opts", &self.opts.as_slice())
             .field("opt_spans", &self.opt_spans.as_slice())
+            .field("order", &self.order.as_slice())
             .field("positionals", &self.positionals.as_slice())
             .field("passthrough_start", &self.passthrough_start)
             .field("saw_double_dash", &self.saw_double_dash)
@@ -436,6 +439,7 @@ impl<A: Allocator> PartialEq for Matches<'_, A> {
             && self.flags.as_slice() == other.flags.as_slice()
             && self.opts.as_slice() == other.opts.as_slice()
             && self.opt_spans.as_slice() == other.opt_spans.as_slice()
+            && self.order.as_slice() == other.order.as_slice()
             && self.positionals.as_slice() == other.positionals.as_slice()
             && self.passthrough_start == other.passthrough_start
             && self.saw_double_dash == other.saw_double_dash
@@ -469,6 +473,12 @@ impl<'a, A: Allocator> Matches<'a, A> {
             }
         }
         0
+    }
+
+    /// Whichever of these flags and options came last on the command line, for ones of which the last counts.
+    #[must_use]
+    pub fn last_of(&self, longs: &[&str]) -> Option<&'a str> {
+        self.order.as_slice().iter().rev().copied().find(|name| longs.contains(name))
     }
 
     /// Return `true` if option `long` was explicitly passed on the command line (including
@@ -632,6 +642,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
     let mut rest_seen = BTreeSet::new_in(alloc);
     let mut values_seen = BTreeSet::new_in(alloc);
     let mut opt_spans: Vec<(&'a str, (usize, usize)), A> = Vec::new_in(alloc);
+    let mut order: Vec<&'a str, A> = Vec::new_in(alloc);
     let mut positionals: Vec<&'a str, A> = Vec::new_in(alloc);
 
     let mut after_double_dash = false;
@@ -676,13 +687,14 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                 if inline_val.is_some() {
                     return Err(CliError::UnexpectedValue { flag: flag_spec.long });
                 }
-                bump_flag(&mut flags, flag_spec.long)?;
+                bump_flag(&mut flags, &mut order, flag_spec.long)?;
                 idx += 1;
                 continue;
             }
             if let Some(opt_spec) = find_long_opt(active, name) {
                 if opt_spec.rest_until_flag {
                     let before = opts.len();
+                    order.try_push(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
                     let first = rest_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
                     if !opt_spec.multiple && !first {
                         return Err(CliError::DuplicateOpt { opt: opt_spec.long });
@@ -733,7 +745,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                         }
                     },
                 };
-                record_opt(&mut opts, &mut values_seen, opt_spec, value)?;
+                record_opt(&mut opts, &mut values_seen, &mut order, opt_spec, value)?;
                 idx += 1;
                 continue;
             }
@@ -752,7 +764,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                     }
                 }
                 if let Some(flag_spec) = find_short_flag(active, ch) {
-                    bump_flag(&mut flags, flag_spec.long)?;
+                    bump_flag(&mut flags, &mut order, flag_spec.long)?;
                     continue;
                 }
                 if let Some(opt_spec) = find_short_opt(active, ch) {
@@ -760,6 +772,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                     let tail = rest.get(val_start..).unwrap_or("");
                     if opt_spec.rest_until_flag {
                         let before = opts.len();
+                        order.try_push(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
                         let first = rest_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
                         if !opt_spec.multiple && !first {
                             return Err(CliError::DuplicateOpt { opt: opt_spec.long });
@@ -813,7 +826,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                             None => return Err(CliError::MissingValue { opt: opt_spec.long }),
                         }
                     };
-                    record_opt(&mut opts, &mut values_seen, opt_spec, value)?;
+                    record_opt(&mut opts, &mut values_seen, &mut order, opt_spec, value)?;
                     break;
                 }
                 let suggestion = suggest_short_option(active, ch);
@@ -880,6 +893,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
         flags,
         opts,
         opt_spans,
+        order,
         positionals,
         passthrough_start: final_passthrough_start,
         saw_double_dash: after_double_dash,
@@ -976,8 +990,10 @@ fn validate_possible_value<'a>(
 
 fn bump_flag<'a, A: Allocator>(
     flags: &mut Vec<(&'a str, usize), A>,
+    order: &mut Vec<&'a str, A>,
     long: &'a str,
 ) -> Result<(), CliError<'a>> {
+    order.try_push(long).map_err(|r| CliError::Alloc(r.why))?;
     for entry in flags.as_mut_slice() {
         if entry.0 == long {
             entry.1 = entry.1.saturating_add(1);
@@ -990,9 +1006,11 @@ fn bump_flag<'a, A: Allocator>(
 fn record_opt<'a, A: Allocator>(
     opts: &mut Vec<(&'a str, &'a str), A>,
     values_seen: &mut BTreeSet<&'a str, A>,
+    order: &mut Vec<&'a str, A>,
     spec: &'a OptSpec<'a>,
     value: &'a str,
 ) -> Result<(), CliError<'a>> {
+    order.try_push(spec.long).map_err(|r| CliError::Alloc(r.why))?;
     if spec.value_delimiter.is_none() {
         validate_possible_value(spec.long, value, spec.possible_values)?;
     }
@@ -1554,7 +1572,7 @@ impl<A: Allocator> fmt::Write for TryStringWriter<'_, A> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{format_in, testing::heap};
+    use blaze_own::{Alloc, format_in, testing::heap};
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
@@ -2132,6 +2150,25 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn the_last_of_several_options_is_known() {
+        const SPEC: CommandSpec<'static> = CommandSpec {
+            name: "size",
+            flags: &[FlagSpec { long: "human", short: Some('h'), .. }, FlagSpec { long: "bytes", short: Some('b'), .. }],
+            opts: &[OptSpec { long: "unit", short: Some('u'), multiple: true, .. }],
+            ..
+        };
+        let names = ["human", "bytes", "unit"];
+        for (args, last) in [
+            (&["-hb"][..], Some("bytes")), (&["-bh"], Some("human")), (&["-b", "-uK", "-b"], Some("bytes")),
+            (&["--human", "--unit=M"], Some("unit")), (&[], None), (&["--", "-h"], None),
+        ] {
+            let Ok(ParseOutcome::Matched(found)) = parse_in(&SPEC, args, Alloc::global()) else { panic!("{args:?}") };
+            assert_eq!(found.last_of(&names), last, "{args:?}");
+            assert_eq!(found.last_of(&["other"]), None);
+        }
     }
 
     #[test]

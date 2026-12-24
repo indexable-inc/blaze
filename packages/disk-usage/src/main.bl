@@ -1,0 +1,265 @@
+//! The program `du`.
+
+use disk_usage::{Clock, Follow, Found, Kind, Measure, Moment, Pattern, Rules, Unit, Walk};
+use std::io::Result;
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 1 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "du",
+    about: "Say how much the files and directories hold on disk. Without a file: the current directory.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "null", short: Some('0'), help: "end each line with a zero byte", .. },
+        cli::FlagSpec { long: "all", short: Some('a'), help: "a line for every file too", .. },
+        cli::FlagSpec { long: "apparent-size", short: Some('A'), help: "the lengths of files, not what they hold on disk", .. },
+        cli::FlagSpec { long: "bytes", short: Some('b'), help: "--apparent-size in bytes", .. },
+        cli::FlagSpec { long: "total", short: Some('c'), help: "a line for all together", .. },
+        cli::FlagSpec { long: "dereference-args", short: Some('D'), help: "follow the links that are named here", .. },
+        cli::FlagSpec { long: "dereference-named", short: Some('H'), help: "the same as -D", hidden: true, .. },
+        cli::FlagSpec { long: "human-readable", short: Some('h'), help: "amounts such as 1K, 234M and 2G", .. },
+        cli::FlagSpec { long: "si", help: "the same with powers of 1000", .. },
+        cli::FlagSpec { long: "inodes", help: "the number of files and directories, not what they hold", .. },
+        cli::FlagSpec { long: "kilobytes", short: Some('k'), help: "in blocks of 1024 bytes", .. },
+        cli::FlagSpec { long: "megabytes", short: Some('m'), help: "in blocks of 1024 * 1024 bytes", .. },
+        cli::FlagSpec { long: "dereference", short: Some('L'), help: "follow all links", .. },
+        cli::FlagSpec { long: "no-dereference", short: Some('P'), help: "follow no links; this is the default", .. },
+        cli::FlagSpec { long: "count-links", short: Some('l'), help: "count a file once for each of its names", .. },
+        cli::FlagSpec { long: "separate-dirs", short: Some('S'), help: "leave out of a directory what its directories hold", .. },
+        cli::FlagSpec { long: "summarize", short: Some('s'), help: "one line for each name given", .. },
+        cli::FlagSpec { long: "one-file-system", short: Some('x'), help: "skip what is on another file system", .. },
+    ],
+    opts: &[
+        cli::OptSpec { long: "block-size", short: Some('B'), value_name: "SIZE", multiple: true, help: "in blocks of this size", .. },
+        cli::OptSpec { long: "max-depth", short: Some('d'), value_name: "N", multiple: true, help: "lines for N directories down at most", .. },
+        cli::OptSpec {
+            long: "threshold", short: Some('t'), value_name: "SIZE", multiple: true,
+            help: "leave out lines under SIZE, or over it if it is negative", ..
+        },
+        cli::OptSpec {
+            long: "time", value_name: "WORD", multiple: true, default_missing_value: Some("mtime"),
+            help: "the last change of anything inside; or atime, access, use, ctime, status", ..
+        },
+        cli::OptSpec { long: "time-style", value_name: "STYLE", multiple: true, help: "full-iso, long-iso or iso", .. },
+        cli::OptSpec { long: "exclude", value_name: "PATTERN", multiple: true, help: "leave out what matches", .. },
+        cli::OptSpec { long: "exclude-from", short: Some('X'), value_name: "FILE", multiple: true, help: "the same for each line of FILE", .. },
+        cli::OptSpec { long: "files0-from", value_name: "FILE", help: "read the names from FILE, each with a zero byte at its end", .. },
+    ],
+    positionals: &[cli::PositionalSpec { name: "FILE", multiple: true, help: "a file or directory", .. }],
+    after_help: "SIZE is a number, a unit or both: K, M, G and so on are powers of 1024, KB, MB and GB of 1000.\n\
+        Without an option for it, the first of DU_BLOCK_SIZE, BLOCK_SIZE and BLOCKSIZE that is set counts, and then 1024.\n\
+        A file with several names counts once.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+/// What to print of what is found.
+type Lines(
+    unit: Unit,
+    all: bool,
+    depth: usize,
+    /// The least amount, or the greatest one.
+    least: u64,
+    most: u64,
+    time: Option<Style>,
+    last: u8,
+)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+type Style { Full | Long | Short }
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
+    let (rules, lines, names) = match prepare(matches) {
+        Ok(ready) => ready,
+        Err(wrong) => return Ok(tool.misused(&wrong)),
+    };
+    let zone = match lines.time {
+        Some(_) => {
+            let name = std::env::var("TZ").ok();
+            std::fs::read(blaze_time::zone::place(name.as_deref()).concat()).unwrap_or_default()
+        },
+        None => Vec::new(),
+    };
+    let mut out = pieces::Gather::new(std::io::stdout().lock());
+    let mut status = 0;
+    let mut walk = Walk::new(move rules);
+    let mut line = |amount: u64, last: Moment, name: &[u8]| {
+        out.put(lines.unit.write(amount).as_bytes())?;
+        if let Some(style) = lines.time {
+            out.put(b"\t")?;
+            out.put(moment(last, style, &zone).as_bytes())?;
+        }
+        out.put(b"\t")?;
+        out.put(name)?;
+        out.put(&[lines.last])
+    };
+    for name in &names {
+        if name.is_empty() {
+            tool.complain("invalid zero-length file name");
+            status = 1;
+            continue;
+        }
+        walk.tree(name.as_bytes(), mut |found: Found<'_>| {
+            let (what, path, error) = match move found {
+                .Entry { path, depth, kind, usage } => {
+                    let wanted = depth == 0 || depth <= lines.depth && (lines.all || kind == Kind::Directory);
+                    let amount = usage.amount;
+                    if wanted && (lines.least..=lines.most).contains(&amount) {
+                        line(amount, usage.last, path)?;
+                    }
+                    return Ok(());
+                },
+                .Unknown(path, error) => ("cannot access", path, error),
+                .Unread(path, error) => ("cannot read directory", path, error),
+            };
+            status = 1;
+            tool.complain(&format!("{what} '{}': {}", String::from_utf8_lossy(path), tool::why(&error)));
+            Ok(())
+        })?;
+    }
+    if matches.flag("total") {
+        line(walk.total.amount, walk.total.last, b"total")?;
+    }
+    out.finish()?;
+    Ok(status)
+}
+
+/// Reads the command line. The error is for the user.
+fn prepare(matches: &tool::Matches<'_>) -> core::result::Result<(Rules, Lines, Vec<String>), String> {
+    let mut names: Vec<String> = matches.positionals().iter().map(|name| (*name).to_owned()).collect();
+    if let Some(from) = matches.opt("files0-from") {
+        if let Some(extra) = names.first() {
+            return Err(format!("extra operand '{extra}'\nfile operands cannot be combined with --files0-from"));
+        }
+        let text = tool::open(Some(from)).and_then(|file| std::io::read_to_string(move file))
+            .map_err(|error| format!("cannot open '{from}' for reading: {}", tool::why(&error)))?;
+        names = text.strip_suffix('\0').unwrap_or(&text).split('\0').map(|name| name.to_owned()).collect();
+        if text.is_empty() {
+            names.clear();
+        }
+    } else if names.is_empty() {
+        names.push(".".to_owned());
+    }
+
+    let mut without = Vec::new();
+    for pattern in every(matches, "exclude")? {
+        without.push(Pattern::new(pattern.as_bytes()));
+    }
+    for from in every(matches, "exclude-from")? {
+        let text = tool::open(Some(from)).and_then(|file| std::io::read_to_string(move file))
+            .map_err(|error| format!("{from}: {}", tool::why(&error)))?;
+        without.extend(text.lines().filter(|line| !line.is_empty()).map(|line| Pattern::new(line.as_bytes())));
+    }
+
+    let clock = match matches.opt("time") {
+        None | Some("mtime" | "modification") => Clock::Written,
+        Some("ctime" | "status") => Clock::Changed,
+        Some("atime" | "access" | "use") => Clock::Read,
+        Some(other) => return Err(format!("invalid argument '{other}' for '--time'")),
+    };
+    let style = match matches.opt("time-style") {
+        None | Some("long-iso") => Style::Long,
+        Some("full-iso") => Style::Full,
+        Some("iso") => Style::Short,
+        Some(other) => return Err(format!("invalid argument '{other}' for 'time style'")),
+    };
+    let inodes = matches.flag("inodes");
+    let rules = Rules {
+        measure: if inodes {
+            Measure::Entries
+        } else if matches.flag("apparent-size") || matches.flag("bytes") {
+            Measure::Length
+        } else {
+            Measure::Held
+        },
+        follow: match matches.last_of(&["dereference", "dereference-args", "dereference-named", "no-dereference"]) {
+            Some("dereference") => Follow::All,
+            Some("dereference-args" | "dereference-named") => Follow::Named,
+            Some(_) | None => Follow::None,
+        },
+        clock,
+        every_name: matches.flag("count-links"),
+        overlap: names.len() > 1,
+        one_device: matches.flag("one-file-system"),
+        separate: matches.flag("separate-dirs"),
+        without,
+    };
+
+    let mut depth = usize::MAX;
+    if let Some(text) = matches.opt("max-depth") {
+        depth = text.parse().map_err(|_| format!("invalid maximum depth '{text}'"))?;
+    }
+    if matches.flag("summarize") {
+        if matches.flag("all") {
+            return Err("cannot both summarize and show all entries".to_owned());
+        }
+        if matches.opt_present("max-depth") && depth != 0 {
+            return Err(format!("warning: summarizing conflicts with --max-depth={depth}"));
+        }
+        depth = 0;
+    }
+    let (mut least, mut most) = (0, u64::MAX);
+    if let Some(text) = matches.opt("threshold") {
+        let wrong = || format!("invalid --threshold argument '{text}'");
+        match text.strip_prefix('-') {
+            Some(size) => most = disk_usage::size(size).filter(|most| *most > 0).ok_or_else(wrong)?,
+            None => least = disk_usage::size(text).ok_or_else(wrong)?,
+        }
+    }
+    let unit = unit(matches, inodes)?;
+    let time = matches.opt_present("time").then_some(style);
+    let last = if matches.flag("null") { 0 } else { b'\n' };
+    Ok((rules, Lines { unit, all: matches.flag("all"), depth, least, most, time, last }, names))
+}
+
+fn every<'a>(matches: &tool::Matches<'a>, long: &str) -> core::result::Result<Vec<&'a str>, String> {
+    let found = matches.opt_all(long, own::Alloc::global()).map_err(|error| error.to_string())?;
+    Ok(found.iter().copied().collect())
+}
+
+/// The last option for it counts.
+fn unit(matches: &tool::Matches<'_>, inodes: bool) -> core::result::Result<Unit, String> {
+    let last = matches.last_of(&["human-readable", "si", "kilobytes", "megabytes", "bytes", "block-size"]);
+    let unit = match last {
+        Some("human-readable") => return Ok(Unit::Fitting(1024)),
+        Some("si") => return Ok(Unit::Fitting(1000)),
+        Some("kilobytes") => Unit::blocks(1 << 10),
+        Some("megabytes") => Unit::blocks(1 << 20),
+        Some("bytes") => Unit::blocks(1),
+        Some(_) => {
+            let text = matches.opt("block-size").unwrap_or_default();
+            Unit::parse(text).ok_or_else(|| format!("invalid --block-size argument '{text}'"))?
+        },
+        None => {
+            let chosen = ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|name| std::env::var(name).ok());
+            chosen.and_then(|text| Unit::parse(&text)).unwrap_or(Unit::blocks(1 << 10))
+        },
+    };
+    // Entries are counted one by one.
+    Ok(if inodes && !matches!(unit, Unit::Fitting(_)) { Unit::blocks(1) } else { unit })
+}
+
+/// A moment in local time.
+fn moment(at: Moment, style: Style, zone: &[u8]) -> String {
+    let ahead = blaze_time::zone::offset_at(zone, at.seconds).map_or(0, |(offset, _)| offset.whole_seconds());
+    let Some(local) = at.seconds.checked_add(i64::from(ahead)).and_then(|at| blaze_time::DateTime::from_unix_secs(at)) else {
+        return at.seconds.to_string();
+    };
+    let (date, time) = (local.date, local.time);
+    let day = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+    match style {
+        .Short => day,
+        .Long => format!("{day} {:02}:{:02}", time.hour(), time.minute()),
+        .Full => {
+            let sign = if ahead < 0 { '-' } else { '+' };
+            let ahead = ahead.unsigned_abs() / 60;
+            format!(
+                "{day} {:02}:{:02}:{:02}.{:09} {sign}{:02}{:02}",
+                time.hour(), time.minute(), time.second(), at.nanos, ahead / 60, ahead % 60,
+            )
+        },
+    }
+}

@@ -345,7 +345,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                         stack = true;
                         if (f.insts.items(.aux)[ci] != ssa.NONE) ok = false;
                     }
-                    if (op == .argument_area or op == .call or op == .call_indirect or op == .syscall or op == .vector or op == .memchr or op == .peek128 or op == .phi or op == .jump or op == .branch or op == .ret) {
+                    if (op == .argument_area or op == .call or op == .call_indirect or op == .syscall or op == .vector or op == .encoded or op == .memchr or op == .peek128 or op == .phi or op == .jump or op == .branch or op == .ret) {
                         ok = false;
                         break;
                     }
@@ -400,17 +400,16 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         // Straight-line leaves have already proved they contain no calls.
         // Promote before classifying the remaining graphs, since a guard
         // changes both the block count and the caller instruction IDs.
+        // What it takes away, `transfers` reads: a call with a pad is none of a known length.
+        const quieter = try dropPads(allocator, scratch, module, i, &silent);
         const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize) +
             if (@import("../passes.zig").runs(.transfers)) try @import("transfers.zig").run(allocator, module, i) else 0;
         if (Trace.get(module, i)) |t| try t.record(f, "devirt");
         if (modified) |mask| {
-            mask[i] = promoted != 0;
+            mask[i] = promoted != 0 or quieter;
             total += promoted;
         }
-        if (try dropPads(allocator, scratch, module, i, &silent)) {
-            if (modified) |mask| mask[i] = true;
-            total += 1;
-        }
+        total += @intFromBool(quieter);
         if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
     }
     const order = try CallOrder.init(scratch, module.functions.items, measured);
@@ -974,8 +973,26 @@ fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, 
     return null;
 }
 
-/// Removes the landing pad of each direct call whose callee has a body without calls: only a call
-/// can unwind. `silent`: those callees, found once for the module and only when a pad exists.
+/// Whether the call is of a library function that always returns.
+fn callsLibrary(module: *const Module, f: *const ssa.Function, call: usize) bool {
+    if (f.insts.items(.op)[call] != .call_indirect) return false;
+    const to = f.insts.items(.aux)[call];
+    return to < f.insts.len and f.insts.items(.op)[to] == .extern_addr and
+        @import("cfg.zig").returns(module.extern_syms.items[f.insts.items(.lhs)[to]]);
+}
+
+/// Whether no call in the body can unwind, and only a call can.
+fn silentBody(module: *const Module, f: *const ssa.Function) bool {
+    for (f.insts.items(.op), 0..) |op, i| switch (op) {
+        .call => return false,
+        .call_indirect => if (!callsLibrary(module, f, i)) return false,
+        else => {},
+    };
+    return f.insts.len != 0;
+}
+
+/// Removes the landing pad of each call that cannot unwind: of the library, or of a function whose body cannot.
+/// `silent`: those functions, found once for the module and only when a pad exists.
 fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent: *?Bitset) !bool {
     const f = &module.functions.items[id];
     const ops = f.insts.items(.op);
@@ -983,17 +1000,17 @@ fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent
     if (silent.* == null) {
         const set = try Bitset.init(scratch, module.functions.items.len);
         for (module.functions.items, 0..) |*g, k| {
-            const body = g.insts.items(.op);
-            if (body.len != 0 and std.mem.findScalar(ssa.Op, body, .call) == null and std.mem.findScalar(ssa.Op, body, .call_indirect) == null) set.set(k);
+            if (silentBody(module, g)) set.set(k);
         }
         silent.* = set;
     }
     const cfg = @import("cfg.zig");
     var changed = false;
     for (f.blocks.items) |b| {
-        if (ops[b.inst_end - 1] != .unwind or ops[b.inst_end - 2] != .call) continue;
+        if (ops[b.inst_end - 1] != .unwind) continue;
         const target = f.insts.items(.aux)[b.inst_end - 2];
-        if (target >= module.functions.items.len or !silent.*.?.get(target)) continue;
+        const direct = ops[b.inst_end - 2] == .call and target < module.functions.items.len and silent.*.?.get(target);
+        if (!direct and !callsLibrary(module, f, b.inst_end - 2)) continue;
         cfg.dropPad(f, b.inst_end - 2);
         changed = true;
     }
@@ -1141,6 +1158,39 @@ test "inliner leaves a divergent callee without a return edge out of the caller"
     try std.testing.expectEqual(.diverges, classify(&spin, 0, &.{}).refused);
 }
 
+test "a call of the library has no landing pad, and one that may call the program keeps it" {
+    const t = std.testing;
+    for ([_][]const u8{ "memcmp", "free", "qsort", "frobnicate" }, [_]bool{ true, true, false, false }) |name, silent| {
+        for ([_]bool{ false, true }) |wrapped| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var m: Module = .{};
+            const sym = try m.internExternSym(a, name);
+            var inner = try ssa.SsaBuilder.init(a, "inner", &.{}, .u64);
+            inner.switchToBlock(try inner.createBlock());
+            try inner.ret(try inner.callIndirect(try inner.externAddr(sym), .u64, &.{}));
+            const callee = try m.addFunction(a, try inner.finish());
+            var b = try ssa.SsaBuilder.init(a, "outer", &.{}, .u64);
+            b.switchToBlock(try b.createBlock());
+            const normal = try b.createBlock();
+            const pad = try b.createBlock();
+            const result = if (wrapped) try b.call(callee, .u64, &.{}) else try b.callIndirect(try b.externAddr(sym), .u64, &.{});
+            try b.unwind(normal, pad);
+            b.switchToBlock(normal);
+            try b.ret(result);
+            b.switchToBlock(pad);
+            _ = try b.caught(.cleanup);
+            try b.trap();
+            const id = try m.addFunction(a, try b.finish());
+            var found: ?Bitset = null;
+            try t.expectEqual(silent, try dropPads(a, a, &m, id, &found));
+            try ssa.validateModule(a, &m);
+            try t.expectEqual(!silent, std.mem.findScalar(ssa.Op, m.functions.items[id].insts.items(.op), .unwind) != null);
+        }
+    }
+}
+
 test "a body with a trapping cleanup may be copied" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1227,16 +1277,15 @@ pub const BlockMap = struct {
 pub fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i: usize, inst: *Inst, map: []const ValueId, blocks: BlockMap) !void {
     operands(inst, map);
     blocks.remap(inst);
-    switch (inst.op) {
-        .phi => {
-            inst.lhs = @intCast(out.phi_incomings.items.len);
-            for (source.phiArgsOf(i)) |inc| try out.phi_incomings.append(a, .{ .block = blocks.exit(inc.block), .value = map[inc.value] });
-        },
-        .call, .call_indirect, .syscall, .vector => {
+    if (inst.op == .phi) {
+        inst.lhs = @intCast(out.phi_incomings.items.len);
+        for (source.phiArgsOf(i)) |inc| try out.phi_incomings.append(a, .{ .block = blocks.exit(inc.block), .value = map[inc.value] });
+    } else switch (inst.op.operands()) {
+        .arguments, .indirect => {
             inst.lhs = @intCast(out.call_args.items.len);
             for (source.callArgsOf(i)) |arg| try out.call_args.append(a, map[arg]);
         },
-        else => {},
+        .none, .lhs, .pair, .triple => {},
     }
 }
 

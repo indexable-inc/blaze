@@ -52,7 +52,7 @@ const Uses = struct {
     inline fn check(self: *const Uses, use_idx: u32, use_blk: BlockId, val: ValueId) ValidateError!void {
         const d_blk = try self.definition(val);
         if (self.func.insts.items(.ty)[val].isVector()) switch (self.ops[use_idx]) {
-            .v128, .store128, .phi, .copy => {},
+            .v128, .encoded, .store128, .phi, .copy => {},
             else => return error.TypeMismatch,
         };
         if (d_blk == NONE) return error.OperandOutOfBounds;
@@ -415,6 +415,18 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         const word = vector.scalarInput(if (unary) 0 else j);
                         if (v >= tys.len) return error.OperandOutOfBounds;
                         if (word != tys[v].isIntOrPtr() or (!word and !isPacket(tys[v]))) return error.TypeMismatch;
+                    }
+                },
+                .encoded => {
+                    const start = lhss[i];
+                    const argc = rhss[i];
+                    const x: ssa.Encoded = @bitCast(auxs[i]);
+                    if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    if (!x.takes(argc)) return error.CallArgCountMismatch;
+                    if (!isPacket(ty) and !ty.isInt()) return error.TypeMismatch;
+                    try uses.operands(i, b_idx);
+                    for (func.callArgsOf(i)) |v| {
+                        if (if (ty.isVector()) !isPacket(tys[v]) else !tys[v].isInt()) return error.TypeMismatch;
                     }
                 },
                 .syscall, .vector => {

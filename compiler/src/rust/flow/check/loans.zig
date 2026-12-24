@@ -17,6 +17,7 @@ const constrain = @import("constrain.zig");
 const fold = @import("../../types/fold.zig");
 const Facts = @import("../build/facts.zig").Facts;
 const reach = @import("reach.zig");
+const bounds = @import("promises.zig");
 const solve = @import("../../types/solve/root.zig");
 const fault = @import("../fault.zig");
 const Fault = fault.Fault;
@@ -25,11 +26,12 @@ const A = std.mem.Allocator;
 
 pub const Proof = struct {
     loans: Loans = .accepted,
-    /// Whether each lifetime of the caller got only what may outlive it.
-    held: bool = true,
-    /// Why not, when the language refuses it too.
-    fault: ?Fault = null,
+    /// Null if each lifetime of the caller got only what may outlive it.
+    refuted: ?Reason = null,
 };
+/// Every proof that does not hold says where. `unproved`: the constraint is stricter than the language there, so the
+/// body may be right.
+pub const Reason = union(enum) { fault: Fault, unproved: Fault };
 pub const Loans = union(enum) { accepted, fault: Fault, gap: anyerror };
 
 const Node = constrain.Node;
@@ -279,11 +281,11 @@ fn Analysis(comptime Q: type) type {
         sets: []u64 = &.{},
         width: usize = 0,
         queued: []bool = &.{},
-        span: usize = 0,
-        promised: []u64 = &.{},
+        /// What the signature promises, and what follows for its projections once `projections` has run.
+        promised: bounds.Rows = undefined,
+        held_projections: bool = false,
         /// What the arguments of each projection hold, by its rigid node.
         named: []std.ArrayList(Part) = &.{},
-        fault: ?Fault = null,
         /// The link that `proven` came by to each node, and the nodes that it met.
         came: []u32 = &.{},
         walk: std.ArrayList(Node) = .empty,
@@ -722,10 +724,8 @@ fn Analysis(comptime Q: type) type {
         /// outlives rigid `i`. The last row is `'static`.
         fn promises(s: *S) !void {
             const n = s.c.rigid.items.len;
-            s.span = (n + 63) / 64;
             if (n > 2048) return error.GapUniversalRegionCount;
-            s.promised = try s.a.alloc(u64, (n + 1) * s.span);
-            @memset(s.promised, 0);
+            s.promised = try .init(s.a, n);
             var index: IdMap(Node, usize) = .empty;
             try index.put(s.a, constrain.static, n);
             for (s.c.rigid.items, 0..) |r, i| {
@@ -755,11 +755,11 @@ fn Analysis(comptime Q: type) type {
                 };
             }
         }
-        /// The constraint that let `from` into `to`.
-        fn blame(s: *S, code: @FieldType(Fault, "code"), from: Node, to: Node) !void {
-            if (s.fault != null or s.c.vague and code != .thread_borrow) return;
+        /// Why `from` may not reach `to`: a fault of the body, or that the proof could not do without a guess.
+        /// Null for `code`: some promise about them may be missing.
+        fn blame(s: *S, code: ?@FieldType(Fault, "code"), from: Node, to: Node) !Reason {
             var end_names: IdMap(Origin, ids.Symbol) = .empty;
-            if (code == .lifetime and s.b.owing < s.b.locals.len) {
+            if ((code == null or code == .lifetime) and s.b.owing < s.b.locals.len) {
                 for (s.b.blocks) |block| {
                     if (block.terminator != .call) continue;
                     const c = block.terminator.call;
@@ -768,14 +768,16 @@ fn Analysis(comptime Q: type) type {
                     try end_names.put(s.a, block.origin, s.b.locals[@backingInt(value.local)].name);
                 }
             }
-            if (try s.proven(from, to, &end_names)) |link| {
+            if (code) |c| if (!s.c.vague or c == .thread_borrow) if (try s.proven(from, to, &end_names, false)) |link| {
                 const origin = s.places.items[link];
-                s.fault = .{ .code = code, .origin = origin, .through = end_names.get(origin) orelse .empty };
-            }
+                return .{ .fault = .{ .code = c, .origin = origin, .through = end_names.get(origin) orelse .empty } };
+            };
+            const origin = if (try s.proven(from, to, &end_names, true)) |link| s.places.items[link] else s.b.blocks[0].origin;
+            return .{ .unproved = .{ .code = .unproved_lifetime, .origin = origin, .through = end_names.get(origin) orelse .empty } };
         }
         /// Prefer the implicit call on the path over the final link back
         /// into a signature. Its origin names the value being ended.
-        fn proven(s: *S, from: Node, to: Node, end_names: *const IdMap(Origin, ids.Symbol)) !?u32 {
+        fn proven(s: *S, from: Node, to: Node, end_names: *const IdMap(Origin, ids.Symbol), guesses: bool) !?u32 {
             if (s.came.len == 0) {
                 s.came = try s.a.alloc(u32, s.sized);
                 @memset(s.came, none);
@@ -793,7 +795,7 @@ fn Analysis(comptime Q: type) type {
                 var next = s.heads[n];
                 while (next != none) : (next = s.flows.items[next].next) {
                     const m = s.flows.items[next].to;
-                    if (m == from or s.came[m] != none or s.flows.items[next].guess) continue;
+                    if (m == from or s.came[m] != none or s.flows.items[next].guess and !guesses) continue;
                     const prior = s.came[n];
                     s.came[m] = if (prior != none and end_names.contains(s.places.items[prior])) prior else next;
                     try s.walk.append(s.a, m);
@@ -825,40 +827,54 @@ fn Analysis(comptime Q: type) type {
         }
         const Part = union(enum) { rigid: usize, node: Node };
         fn promise(s: *S, i: usize) []u64 {
-            return s.promised[i * s.span ..][0..s.span];
+            return s.promised.row(i);
         }
 
         /// Whether rigid `j` outlives rigid `i`: by a promise, or because all
         /// that the arguments of a projection hold does.
-        fn outlives(s: *S, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
-            if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) return true;
-            if (above == 8) return false;
+        fn outlives(s: *S, j: usize, i: usize) !bool {
+            if (s.promised.known(j, i)) return true;
             if (s.c.rigid.items[j].args == null) return false;
-            for (s.named[j].items) |part| if (!switch (part) {
-                .rigid => |k| k == s.c.rigid.items.len or try s.outlives(k, i, above + 1),
-                .node => |n| try s.contents(n, j, i, above) or try s.sameAs(n, i, above),
-            }) return false;
-            return true;
-        }
-        /// Whether `n` is one of the caller's lifetimes, and that one outlives rigid `i`. What must
-        /// outlive it also reaches it, the projection that holds it included, so `contents` cannot tell.
-        fn sameAs(s: *S, n: Node, i: usize, above: usize) error{OutOfMemory}!bool {
-            const got = s.set(n);
-            for (s.c.rigid.items, 0..) |r, k| {
-                if (r.subject != null or r.args != null or r.placeholder or got[k / 64] >> @truncate(k) & 1 == 0) continue;
-                if (try s.outlives(k, i, above + 1) and try s.leads(n, r.node)) return true;
+            if (!s.held_projections) {
+                s.held_projections = true;
+                try s.promised.hold(try s.projections());
             }
-            return false;
+            return s.promised.outlives(j, i);
         }
-        /// Whether all that reaches `n` outlives rigid `i`. That `j` does is what is asked.
-        fn contents(s: *S, n: Node, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
-            const got = s.set(n);
-            const loan = s.c.rigid.items.len;
-            for (0..loan + 1) |k| {
-                if (got[k / 64] >> @truncate(k) & 1 == 0) continue;
-                if (k == loan or k == j or !try s.outlives(k, i, above + 1)) return false;
+        /// What each projection needs of its arguments. Only once every constraint is there.
+        fn projections(s: *S) ![]const bounds.Projection {
+            const rigid = s.c.rigid.items;
+            var list: std.ArrayList(bounds.Projection) = .empty;
+            for (s.named, 0..) |named, j| {
+                if (rigid[j].args == null) continue;
+                var parts: std.ArrayList(bounds.Part) = .empty;
+                for (named.items) |part| switch (part) {
+                    .rigid => |k| if (k != rigid.len) {
+                        const all = try s.a.alloc(u64, s.promised.span);
+                        @memset(all, 0);
+                        all[k / 64] |= @as(u64, 1) << @truncate(k);
+                        try parts.append(s.a, .{ .all = all });
+                    },
+                    // All that reaches the node has to outlive, and `j` itself is what is asked. Or the node is one
+                    // of the caller's lifetimes, and that one does: what must outlive that lifetime reaches the node
+                    // too, the projection that holds it included.
+                    .node => |n| {
+                        const got = s.set(n);
+                        const all = try s.a.dupe(u64, got[0..s.promised.span]);
+                        const loan = got[rigid.len / 64] >> @truncate(rigid.len) & 1 != 0;
+                        if (loan and rigid.len / 64 < all.len) all[rigid.len / 64] &= ~(@as(u64, 1) << @truncate(rigid.len));
+                        const any = try s.a.alloc(u64, all.len);
+                        @memset(any, 0);
+                        for (rigid, 0..) |r, k| {
+                            if (r.subject != null or r.args != null or r.placeholder or all[k / 64] >> @truncate(k) & 1 == 0) continue;
+                            if (try s.leads(n, r.node)) any[k / 64] |= @as(u64, 1) << @truncate(k);
+                        }
+                        try parts.append(s.a, .{ .all = all, .any = any, .never = loan or all[j / 64] >> @truncate(j) & 1 != 0 });
+                    },
+                };
+                try list.append(s.a, .{ .of = j, .parts = parts.items });
             }
-            return true;
+            return list.items;
         }
 
         /// Whether the body around this closure can prove it instead.
@@ -872,20 +888,20 @@ fn Analysis(comptime Q: type) type {
                 return true;
             }
             // A mutable input or result can equate an outer lifetime to a hidden one. If that
-            // one already outlives the call, holdsAll checks the stronger obligation separately.
+            // one already outlives the call, `refuted` checks the stronger obligation separately.
             // Asking for every other upper bound too would order unrelated input lifetimes.
             for (rigid, 0..) |r, i| {
-                if (i == from or i == to or !try s.outlives(i, to, 0)) continue;
+                if (i == from or i == to or !try s.outlives(i, to)) continue;
                 if (try s.outside(i) != null and try s.leads(rigid[from].node, r.node)) return true;
             }
             // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
             // name and is known to outlive `to` is enough: each shortest one.
             var any = false;
-            for (rigid, 0..) |_, i| if (i != to and try s.outlives(i, to, 0)) {
+            for (rigid, 0..) |_, i| if (i != to and try s.outlives(i, to)) {
                 const y = try s.outside(i) orelse continue;
                 for (rigid, 0..) |_, k| {
                     if (k == i or k == to or try s.outside(k) == null) continue;
-                    if (try s.outlives(i, k, 0) and try s.outlives(k, to, 0) and (k < i or !try s.outlives(k, i, 0))) break;
+                    if (try s.outlives(i, k) and try s.outlives(k, to) and (k < i or !try s.outlives(k, i))) break;
                 } else {
                     try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                     any = true;
@@ -899,8 +915,8 @@ fn Analysis(comptime Q: type) type {
         fn longest(s: *S, from: usize) !?usize {
             const n = s.c.rigid.items.len;
             next: for (0..n) |i| {
-                if (try s.outside(i) == null or !try s.outlives(from, i, 0)) continue;
-                for (0..n) |k| if (try s.outside(k) != null and try s.outlives(from, k, 0) and !try s.outlives(i, k, 0)) continue :next;
+                if (try s.outside(i) == null or !try s.outlives(from, i)) continue;
+                for (0..n) |k| if (try s.outside(k) != null and try s.outlives(from, k) and !try s.outlives(i, k)) continue :next;
                 return i;
             }
             return null;
@@ -946,31 +962,36 @@ fn Analysis(comptime Q: type) type {
             const rigid = s.c.rigid.items;
             if (rigid[j].subject == null) return false;
             for (rigid, 0..) |r, k| {
-                if (r.subject == null and got[k / 64] >> @truncate(k) & 1 != 0 and try s.outlives(j, k, 0)) return true;
+                if (r.subject == null and got[k / 64] >> @truncate(k) & 1 != 0 and try s.outlives(j, k)) return true;
             }
             return false;
         }
 
-        /// Whether each lifetime of the caller got only what may outlive it.
-        fn holdsAll(s: *S) !bool {
+        /// Null if each lifetime of the caller got only what may outlive it. A fault of the body goes before what is
+        /// only not proved.
+        fn refuted(s: *S) !?Reason {
             const rigid = s.c.rigid.items;
+            var weak: ?Reason = null;
             for (0..rigid.len + 1) |i| {
                 const got = s.set(if (i == rigid.len) constrain.static else rigid[i].node);
                 for (0..rigid.len) |j| {
                     if (got[j / 64] >> @truncate(j) & 1 == 0) continue;
-                    if (try s.outlives(j, i, 0)) continue;
+                    if (try s.outlives(j, i)) continue;
                     if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
-                    if (rigid[j].fault) |own| if (to.fault) |other| try s.blame(if (to.placeholder) other else own, rigid[j].node, to.node);
-                    return false;
+                    const code = if (rigid[j].fault) |own| if (to.fault) |other| if (to.placeholder) other else own else null else null;
+                    const why = try s.blame(code, rigid[j].node, to.node);
+                    if (why == .fault) return why;
+                    weak = weak orelse why;
                 }
             }
-            if (!try s.choosesAll()) return false;
+            if (weak) |why| return why;
+            if (try s.choosesAll()) |why| return why;
             // A placeholder is any lifetime, so nothing older can depend on it.
             var last: usize = rigid.len;
             while (last != 0 and !rigid[last - 1].placeholder) last -= 1;
-            if (last == 0) return true;
+            if (last == 0) return null;
             const mask = try s.a.alloc(u64, s.width);
             @memset(mask, 0);
             for (rigid, 0..) |r, bit| if (r.placeholder) {
@@ -983,18 +1004,17 @@ fn Analysis(comptime Q: type) type {
                 };
                 for (s.set(@intCast(n)), mask, 0..) |word, m, i| if (word & m != 0) {
                     const r = rigid[i * 64 + @ctz(word & m)];
-                    if (r.fault) |code| try s.blame(code, r.node, @intCast(n));
-                    return false;
+                    return try s.blame(r.fault, r.node, @intCast(n));
                 };
             }
-            return true;
+            return null;
         }
 
         /// Each lifetime in the value of an opaque type is one that the type captures, or `'static`. Which one, rustc says:
         /// it asks for the lifetimes from the shortest up, and takes the shortest that fits if it compares with all that fit.
-        fn choosesAll(s: *S) !bool {
+        fn choosesAll(s: *S) !?Reason {
             const all = s.c.choices.items;
-            if (all.len == 0) return true;
+            if (all.len == 0) return null;
             var nodes: IdMap(Node, Chosen) = .empty;
             for (all) |x| {
                 const entry = try nodes.getOrPut(s.a, x.node);
@@ -1018,15 +1038,19 @@ fn Analysis(comptime Q: type) type {
                 for (done.items) |n| if (n != x.node and own.reach[n / 64] >> @truncate(n) & 1 != 0) {
                     for (nodes.get(n).?.least.items) |l| try own.need(s.a, l);
                 };
-                const to = try s.choose(x, own.least.items) orelse return false;
+                const to = switch (try s.choose(x, own.least.items)) {
+                    .rigid => |i| i,
+                    .none => |why| return why,
+                };
                 if (std.mem.findScalar(usize, own.least.items, to) == null) {
                     if (own.took == 0) try done.append(s.a, x.node);
                     own.took += 1;
                     try own.need(s.a, to);
                 }
             }
-            return true;
+            return null;
         }
+        const Chose = union(enum) { rigid: usize, none: Reason };
         const Chosen = struct {
             /// The nodes that the node leads to, and how many.
             reach: []u64,
@@ -1061,7 +1085,7 @@ fn Analysis(comptime Q: type) type {
             return out;
         }
         /// The rigid lifetime that the choice takes, if it has to outlive those of `least`.
-        fn choose(s: *S, x: constrain.Choice, least: []const usize) !?usize {
+        fn choose(s: *S, x: constrain.Choice, least: []const usize) !Chose {
             const rigid = s.c.rigid.items;
             const got = s.set(x.node);
             var fit: std.ArrayList(usize) = .empty;
@@ -1081,18 +1105,13 @@ fn Analysis(comptime Q: type) type {
             }
             const to = best orelse rigid.len;
             for (rigid, 0..) |_, j| if (got[j / 64] >> @truncate(j) & 1 != 0 and !try s.covers(j, to)) {
-                try s.blame(.lifetime, rigid[j].node, x.node);
-                return null;
+                return .{ .none = try s.blame(.lifetime, rigid[j].node, x.node) };
             };
-            if (best == null) for (least) |l| {
-                try s.blame(.lifetime, x.node, if (l == rigid.len) constrain.static else rigid[l].node);
-                return null;
-            };
-            return best;
+            return if (best) |i| .{ .rigid = i } else .{ .none = try s.blame(.lifetime, x.node, if (least.len == 0 or least[0] == rigid.len) constrain.static else rigid[least[0]].node) };
         }
         /// Whether rigid `j` is known to outlive rigid `i`; the last one is `'static`.
         fn covers(s: *S, j: usize, i: usize) !bool {
-            return j == i or j == s.c.rigid.items.len or try s.outlives(j, i, 0);
+            return j == i or j == s.c.rigid.items.len or try s.outlives(j, i);
         }
 
         // Where each local is live.
@@ -1769,8 +1788,7 @@ fn Analysis(comptime Q: type) type {
             for (s.c.rigid.items, 0..) |r, i| try s.start(r.node, i);
             for (s.loans.items) |loan| try s.start(loan.region, s.c.rigid.items.len);
             try s.spread();
-            proof.held = try s.holdsAll();
-            proof.fault = s.fault;
+            proof.refuted = try s.refuted();
             if (s.c.own_hidden.len != 0) try s.c.needs.?.put(s.a, s.b.owner, s.needs.keys());
             return proof;
         }
@@ -1778,7 +1796,7 @@ fn Analysis(comptime Q: type) type {
         /// The proof of a body that `prove` need not check. Where asked, the full check has to find the same.
         fn shortcut(s: *S) !Proof {
             if (!@import("builtin").is_test and second == null) return .{};
-            const same = if (s.run()) |p| p.held and p.fault == null and p.loans == .accepted else |_| false;
+            const same = if (s.run()) |p| p.refuted == null and p.loans == .accepted else |_| false;
             _ = seconds.fetchAdd(1, .monotonic);
             if (second) |fd| _ = std.c.write(fd, if (same) "." else "X", 1);
             return if (same) .{} else error.ShortcutDiffers;

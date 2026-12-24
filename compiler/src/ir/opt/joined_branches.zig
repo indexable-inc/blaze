@@ -7,7 +7,6 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
 const Plan = @import("rewrite.zig");
-const runsAnyway = @import("fast_math.zig").isSafeToSpeculate;
 const A = std.mem.Allocator;
 const F = ssa.Function;
 const Id = ssa.ValueId;
@@ -241,6 +240,14 @@ const Work = struct {
         return p.emit(.{ .op = j.op, .ty = .i1, .lhs = l, .rhs = r });
     }
 };
+
+/// Whether it only computes: no trap, no memory, and no harm where nobody asked for it.
+fn runsAnyway(op: ssa.Op) bool {
+    return switch (op) {
+        .const_u64, .copy, .select, .nop, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .reinterpret => true,
+        else => false,
+    };
+}
 
 /// The values of one block that nothing but one other value or the branch reads.
 const Private = struct {

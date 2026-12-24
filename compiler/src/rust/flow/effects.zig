@@ -12,17 +12,30 @@ pub fn globals(b: *const g.Body, r: g.Range) bool {
     return false;
 }
 
+/// Whether an operand is the address of memory that the program may write to. A static that nobody can write to is a
+/// constant: the tables of `char::is_whitespace`.
+fn changing(sink: anytype, op: g.Operand) error{OutOfMemory}!bool {
+    if (!global(op)) return false;
+    if (comptime @TypeOf(sink) == @TypeOf(null)) return true;
+    return !try all(sink, try sink.unwritten(op.constant.value.static) orelse return true, .still);
+}
+fn anyChanging(sink: anytype, b: *const g.Body, r: g.Range) error{OutOfMemory}!bool {
+    for (b.operands[r.start..][0..r.len]) |op| if (try changing(sink, op)) return true;
+    return false;
+}
+
 /// Whether a cast of pointers hides nothing: it does not make a pointer that writes from one that only reads, and it
 /// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
 /// `MaybeUninit<T>` and `ManuallyDrop<T>` show what a `T` does.
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
+/// New bits for a value that holds no address lead nowhere: `AtomicBool::new` makes its cell from a `bool`.
 fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
     const value = try sink.whole(g.operandType(sink.ts(), b.locals, b.projections, c.value) catch return false) orelse return false;
-    return shows(sink, value, try sink.whole(c.ty) orelse return false);
+    return try shows(sink, value, try sink.whole(c.ty) orelse return false);
 }
-pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) bool {
+pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) error{OutOfMemory}!bool {
     const ts = sink.ts();
-    const from = pointee(sink, value) orelse return false;
+    const from = pointee(sink, value) orelse return try addressless(sink, value) and try addressless(sink, made);
     const to = pointee(sink, made) orelse return false;
     if (to.writes and !from.writes) return false;
     const a = unwrapped(sink, from.ty);
@@ -37,6 +50,32 @@ fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
         .adt => |x| if (sink.isNonNull(x.def)) .{ .ty = ts.items(x.args)[0].term(), .writes = true } else null,
         else => null,
     };
+}
+fn addressless(sink: anytype, whole: ty.Ty) error{OutOfMemory}!bool {
+    return all(sink, whole, .addressless);
+}
+/// Whether no value of the type holds a pointer, a reference or a function (`addressless`), or whether nothing can be
+/// written through a shared reference to one, however deep (`still`). False where nobody can say.
+fn all(sink: anytype, whole: ty.Ty, comptime what: enum { addressless, still }) error{OutOfMemory}!bool {
+    const types_max = 512;
+    const ts = sink.ts();
+    const a = sink.scratch();
+    var seen: @import("../map.zig").Map(ty.Ty, void) = .empty;
+    var open: std.ArrayList(ty.Ty) = .empty;
+    try open.append(a, whole);
+    while (open.pop()) |t| {
+        if ((try seen.getOrPut(a, t)).found_existing) continue;
+        if (seen.count() > types_max) return false;
+        switch (ts.get(t)) {
+            .prim => {},
+            inline .array, .slice => |x| try open.append(a, x.elem),
+            .tuple => |x| for (ts.items(x.elems)) |e| try open.append(a, e.term()),
+            .adt => |x| if (what == .still and sink.isCell(x.def) or !try sink.fields(t, &open)) return false,
+            .ref => |x| if (what == .still and x.mutability == .not) try open.append(a, x.ty) else return false,
+            else => return false,
+        }
+    }
+    return true;
 }
 fn unwrapped(sink: anytype, t: ty.Ty) ty.Ty {
     const ts = sink.ts();
@@ -55,24 +94,23 @@ fn plain(ts: ty.Types, t: ty.Ty) bool {
     return ts.tag(e) == .prim or (e != t and plain(ts, e));
 }
 
-// Flow has no Freeze proof for static addresses.
 pub fn state(sink: anytype, b: *const g.Body, st: g.Statement) !bool {
     return switch (st) {
         .assign => |x| switch (x.value) {
             .thread_local => true,
-            .use => |op| global(op),
-            .cast => |c| global(c.value) or switch (c.kind) {
+            .use => |op| try changing(sink, op),
+            .cast => |c| try changing(sink, c.value) or switch (c.kind) {
                 .with_exposed_provenance => true,
                 .transmute, .ptr_to_ptr => if (comptime @TypeOf(sink) == @TypeOf(null)) true else !try harmless(sink, b, c),
                 .unsize => if (comptime @TypeOf(sink) == @TypeOf(null)) true else try sink.rebuilds(c.ty),
                 else => false,
             },
-            inline .binary, .checked, .unchecked => |v| global(v.lhs) or global(v.rhs),
-            inline .repeat, .unary => |v| global(v.value),
-            .aggregate => |v| globals(b, v.fields),
+            inline .binary, .checked, .unchecked => |v| try changing(sink, v.lhs) or try changing(sink, v.rhs),
+            inline .repeat, .unary => |v| try changing(sink, v.value),
+            .aggregate => |v| try anyChanging(sink, b, v.fields),
             .ref, .raw_ref, .discriminant, .size_of, .align_of, .runtime_check => false,
         },
-        .assume => |op| global(op),
+        .assume => |op| try changing(sink, op),
         .copy_nonoverlapping => true,
         .set_discriminant, .storage_live, .storage_dead, .fake_read, .ascribe, .mention => false,
     };
@@ -133,24 +171,24 @@ fn visit(b: *const g.Body, id: usize, sink: anytype, filter: ?Filter) !?g.Block 
     if (filter) |f| if (!f.contains(block.origin)) return on;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
-            if (globals(b, c.args)) sink.seed(.state);
+            if (try anyChanging(sink, b, c.args)) sink.seed(.state);
             for (b.operands[c.args.start..][0..c.args.len]) |op| try constant(sink, op);
             try constant(sink, c.callee);
             try sink.invoke(b, c);
         },
         .assert => |c| {
-            if (global(c.cond)) sink.seed(.state);
+            if (try changing(sink, c.cond)) sink.seed(.state);
             if (on == null) {
                 sink.seed(.panic);
                 try sink.asserted(id, c.message);
             }
         },
         .yield => |y| {
-            if (global(y.value)) sink.seed(.state);
+            if (try changing(sink, y.value)) sink.seed(.state);
             try constant(sink, y.value);
             sink.seed(.@"suspend");
         },
-        .switch_int => |sw| if (global(sw.value)) sink.seed(.state),
+        .switch_int => |sw| if (try changing(sink, sw.value)) sink.seed(.state),
         .drop => |d| try sink.drop(b, d),
         .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
     }

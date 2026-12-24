@@ -45,6 +45,7 @@ const opcodes = @import("ops.zig");
 pub const IrType = opcodes.IrType;
 pub const Op = opcodes.Op;
 pub const Neon = opcodes.Neon;
+pub const Encoded = opcodes.Encoded;
 pub const VectorOp = opcodes.VectorOp;
 pub const SMULH = opcodes.SMULH;
 pub const Barrier = @import("barrier.zig").Barrier;
@@ -324,6 +325,19 @@ pub const Machine = struct {
     vendor: bool = false,
     /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
     register_only: bool = false,
+    /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
+    one: ?One = null,
+
+    /// Operands from the memory of the first parameter, and the result to that of the second one.
+    pub const One = struct {
+        code: Encoded,
+        /// The operands are integers in general registers, not vectors.
+        words: bool,
+        in: [Encoded.most]Part,
+        count: u8,
+        out: Part,
+        pub const Part = struct { offset: u32, size: u8 };
+    };
 
     pub const Field = struct {
         at: u32,

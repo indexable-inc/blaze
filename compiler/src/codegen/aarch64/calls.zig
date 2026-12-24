@@ -302,6 +302,23 @@ pub fn syscall(self: Calls, i: ValueId, syscall_target: CodegenMode) CodegenErro
     try self.result(i, 0);
 }
 
+/// An instruction on words. The one on vectors became an operation of `vector`.
+pub fn encoded(self: Calls, i: ValueId) CodegenError!void {
+    if (self.mode.isSfi()) return error.UnsupportedOp;
+    const x = self.func.insts.get(i);
+    const word: ssa.Encoded = @bitCast(x.aux);
+    const args = self.func.callArgsOf(i);
+    if (x.ty.isVector() or word.onto or args.len > 2) return error.UnsupportedOp;
+    var sources: [2]u5 = undefined;
+    // For operands that are in memory.
+    const spare: [2]u5 = .{ SCR0, SCR1 };
+    for (args, sources[0..args.len], spare[0..args.len]) |v, *r, free| r.* = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[v], free);
+    const dst = self.locs[i];
+    const rd = dstRegOr(dst, SCR0);
+    try self.code.append(self.allocator, word.with(rd, sources[0..args.len]));
+    try emitStoreToLoc(self.allocator, self.code, dst, rd);
+}
+
 pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) CodegenError!void {
     const plan = inst_mir.vector;
     const neon = plan.op;
@@ -384,8 +401,14 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     }
     const n = inputs[0];
     const m = inputs[1];
-    if (load_acc) {
+    var third = plan.third;
+    if (neon == .vcode3 and third == 0) {
+        third = 2;
         const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[2]], SCR0);
+        try self.code.append(self.allocator, enc.ldrQ(third, base, 0));
+    }
+    if (load_acc) {
+        const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[count - 1]], SCR0);
         try self.code.append(self.allocator, enc.ldrQ(0, base, 0));
     }
     const inst: ?u32 = switch (neon) {
@@ -402,6 +425,12 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             return;
         },
         .cas128, .vwords, .vword0, .vword1 => unreachable, // returned above
+        .vcode1, .vcode2, .vcode3, .vonto1, .vonto2 => code: {
+            const given = args[neon.sources().?];
+            if (self.func.insts.items(.op)[given] != .const_u64) return error.UnsupportedOp;
+            const word: ssa.Encoded = @bitCast(std.math.cast(u32, self.func.constValueAt(given)) orelse return error.UnsupportedOp);
+            break :code word.with(out_reg, ([3]u5{ n, m, third })[0..neon.sources().?]);
+        },
         .splat, .vsplat64, .vsplat32, .viota64 => null,
         .vor128 => enc.orr16B(out_reg, n, m),
         .vadd_u8x16 => enc.neonBinary(0x4e208400, out_reg, n, m),

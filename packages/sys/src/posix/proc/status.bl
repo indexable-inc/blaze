@@ -819,6 +819,10 @@ pub const ATTR_CMN_MODTIME: attrgroup_t = 0x0000_0400;
 /// replaces libc::ATTR_CMN_CHGTIME
 #[cfg(target_os = "macos")]
 pub const ATTR_CMN_CHGTIME: attrgroup_t = 0x0000_0800;
+/// `ATTR_CMN_ACCTIME`: last read.
+/// replaces libc::ATTR_CMN_ACCTIME
+#[cfg(target_os = "macos")]
+pub const ATTR_CMN_ACCTIME: attrgroup_t = 0x0000_1000;
 /// `ATTR_CMN_ACCESSMASK`: its permissions.
 /// replaces libc::ATTR_CMN_ACCESSMASK
 #[cfg(target_os = "macos")]
@@ -831,10 +835,26 @@ pub const ATTR_CMN_FILEID: attrgroup_t = 0x0200_0000;
 /// replaces libc::ATTR_CMN_RETURNED_ATTRS
 #[cfg(target_os = "macos")]
 pub const ATTR_CMN_RETURNED_ATTRS: attrgroup_t = 0x8000_0000;
+/// `ATTR_DIR_MOUNTSTATUS`: whether a volume is mounted on a directory (a `u32`, bit 0).
+/// replaces libc::ATTR_DIR_MOUNTSTATUS
+#[cfg(target_os = "macos")]
+pub const ATTR_DIR_MOUNTSTATUS: attrgroup_t = 0x0000_0004;
+/// `ATTR_DIR_ALLOCSIZE`: the bytes a directory holds on disk.
+/// replaces libc::ATTR_DIR_ALLOCSIZE
+#[cfg(target_os = "macos")]
+pub const ATTR_DIR_ALLOCSIZE: attrgroup_t = 0x0000_0008;
 /// `ATTR_DIR_DATALENGTH`: a directory's length.
 /// replaces libc::ATTR_DIR_DATALENGTH
 #[cfg(target_os = "macos")]
 pub const ATTR_DIR_DATALENGTH: attrgroup_t = 0x0000_0020;
+/// `ATTR_FILE_LINKCOUNT`: a file's links.
+/// replaces libc::ATTR_FILE_LINKCOUNT
+#[cfg(target_os = "macos")]
+pub const ATTR_FILE_LINKCOUNT: attrgroup_t = 0x0000_0001;
+/// `ATTR_FILE_ALLOCSIZE`: the bytes a file holds on disk, all forks.
+/// replaces libc::ATTR_FILE_ALLOCSIZE
+#[cfg(target_os = "macos")]
+pub const ATTR_FILE_ALLOCSIZE: attrgroup_t = 0x0000_0004;
 /// `ATTR_FILE_DATALENGTH`: a file's data fork's length.
 /// replaces libc::ATTR_FILE_DATALENGTH
 #[cfg(target_os = "macos")]

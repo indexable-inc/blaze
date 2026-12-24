@@ -1,0 +1,90 @@
+//! Amounts as a person reads them, always rounded up.
+
+/// How to write an amount.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub type Unit {
+    /// In blocks of so many bytes, with a text after the number.
+    Blocks(bytes: u64, after: String) |
+    /// With one letter for the power of 1024 or 1000 that fits: `4.0K`, `17M`.
+    Fitting(u64)
+}
+
+const POWERS: &str = "KMGTPEZYRQ";
+
+impl Unit {
+    pub fn blocks(bytes: u64) -> Unit {
+        Unit::Blocks { bytes, after: String::new() }
+    }
+
+    /// Reads `4096`, `2K`, `M`, `KB` for 1000, `KiB`, `human-readable` and `si`. A unit without a number stands
+    /// after each amount too.
+    pub fn parse(text: &str) -> Option<Unit> {
+        match text {
+            "human-readable" => return Some(.Fitting(1024)),
+            "si" => return Some(.Fitting(1000)),
+            _ => {},
+        }
+        let bytes = size(text).filter(|bytes| *bytes > 0)?;
+        let after = match text.starts_with(|c: char| c.is_ascii_digit()) {
+            true => String::new(),
+            false => {
+                let text = text.to_ascii_uppercase().replace("IB", "iB");
+                // 1000 has a small letter.
+                if text == "KB" { "kB".to_owned() } else { text }
+            },
+        };
+        Some(.Blocks { bytes, after })
+    }
+
+    pub fn write(self, amount: u64) -> String {
+        match self {
+            .Blocks { bytes, after } => format!("{}{after}", amount.div_ceil(bytes)),
+            .Fitting(base) => fitting(amount, base),
+        }
+    }
+}
+
+fn fitting(amount: u64, base: u64) -> String {
+    let (amount, base) = (u128::from(amount), u128::from(base));
+    if amount < base {
+        return amount.to_string();
+    }
+    let mut unit = base;
+    for letter in POWERS.chars() {
+        // Rounding up may reach the next letter.
+        if amount.div_ceil(unit) < base {
+            let letter = if base == 1000 && letter == 'K' { 'k' } else { letter };
+            let tenths = (amount * 10).div_ceil(unit);
+            return if tenths < 100 {
+                format!("{}.{}{letter}", tenths / 10, tenths % 10)
+            } else {
+                format!("{}{letter}", amount.div_ceil(unit))
+            };
+        }
+        unit *= base;
+    }
+    amount.to_string()
+}
+
+/// A number of bytes: digits, then a letter for a power of 1024, or a letter and `B` for one of 1000. One of the
+/// two may be left out.
+pub fn size(text: &str) -> Option<u64> {
+    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let number = if number.is_empty() { 1 } else { number.parse::<u64>().ok()? };
+    let (letter, base) = match (unit.strip_suffix("iB"), unit.strip_suffix('B')) {
+        (Some(letter), _) => (letter, 1024_u64),
+        (None, Some(letter)) => (letter, 1000),
+        (None, None) => (unit, 1024),
+    };
+    if letter.is_empty() {
+        return (unit.is_empty() && digits > 0).then_some(number);
+    }
+    let [letter] = letter.as_bytes() else { return None };
+    let power = POWERS.bytes().position(|known| known == letter.to_ascii_uppercase())?;
+    // Only these two have a small form.
+    if letter.is_ascii_lowercase() && !b"km".contains(letter) {
+        return None;
+    }
+    number.checked_mul(base.checked_pow(power as u32 + 1)?)
+}
