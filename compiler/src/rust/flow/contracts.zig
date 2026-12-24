@@ -567,7 +567,7 @@ const Model = struct {
             .tuple => |x| return x.len == 0,
             .assign => |x| return m.t.resolution[i] == .builtin and m.store(x.lhs, m.eval(x.rhs, depth - 1) orelse return false),
             .assign_op => |x| {
-                const d = Domain.of(m.t.expr_ty[@backingInt(x.lhs)]) orelse return false;
+                const d = Domain.of(m.t.expr_ty[@backingInt(x.lhs)], m.ts.word()) orelse return false;
                 if (m.t.resolution[i] != .builtin) return false;
                 const l = m.eval(x.lhs, depth - 1) orelse return false;
                 const r = m.eval(x.rhs, depth - 1) orelse return false;
