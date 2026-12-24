@@ -287,6 +287,7 @@ comptime {
     _ = @import("rust/host/linux_acts.zig");
     _ = @import("rust/host/linux_answers.zig");
     _ = @import("rust/host/linux_tree.zig");
+    _ = @import("rust/host/linux_worker.zig");
     _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");
     _ = @import("rust/host/modules.zig");
