@@ -5,6 +5,11 @@ Use `Arcade::default()` for a new gallery. Fresh zeroed WebAssembly storage is a
 Call `seed(mut games, visit)` once before preparing or drawing. The page uses the browser's
 time origin in milliseconds. Reuse a seed to replay a visit with the same inputs and clock.
 The gallery and the playable rounds use independent streams, regardless of scroll order.
+When checking a port, replay both versions with the same draws and the same clock.
+Count automatic restarts during preparation. The preview keeps using the next draw
+in its stream. Compare objects in draw order before comparing screenshots.
+The Plop tests in [tests.bl](/packages/page-games/src/tests.bl) cover both a
+normal opening and a restart during preparation.
 Each call to `draw` advances one round and emits the inside of an SVG with
 `viewBox="0 0 1000 1000" preserveAspectRatio="none"`. Supply monotonic time in seconds
 and the actual width divided by height. Use the same aspect ratio for pointer input.
