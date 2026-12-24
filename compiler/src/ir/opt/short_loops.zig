@@ -97,10 +97,14 @@ fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo
             return t.rpo_num[x] < t.rpo_num[y];
         }
     }.less);
-    const turning = blocks.items.len;
-    for (0..turning) |k| {
+    // A cleanup can itself call a function that unwinds. Each new unwind
+    // edge needs a pad of its own, all the way down the cleanup chain.
+    var k: usize = 0;
+    while (k < blocks.items.len) : (k += 1) {
         const end = f.terminator(blocks.items[k]);
-        if (end.op == .unwind and std.mem.findScalar(Block, blocks.items[0..turning], end.rhs) == null) try blocks.append(s, end.rhs);
+        if (end.op != .unwind or std.mem.findScalar(Block, blocks.items, end.rhs) != null) continue;
+        if (blocks.items.len == cost.short_loop_blocks) return null;
+        try blocks.append(s, end.rhs);
     }
     const sizes = try s.alloc(usize, blocks.items.len);
     for (blocks.items, sizes) |b, *size| {
@@ -579,6 +583,49 @@ test "the borrows of one turn say nothing of those of another" {
     for (named.items, 0..) |x, n| for (named.items[n + 1 ..], n + 1..) |y, m| {
         try t.expectEqual(n / 2 == m / 2, f.separate(x, y));
     };
+}
+
+test "a cleanup that can unwind has its own landing pad on every turn" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "nested", &.{}, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const latch = try b.createBlock();
+    const cleanup = try b.createBlock();
+    const nested = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(header);
+    b.switchToBlock(header);
+    const i = try b.readVar(0, header);
+    try b.branch(try b.cmp(.cmp_ult, i, try b.constU64(2)), body, exit);
+    b.switchToBlock(body);
+    _ = try b.call(0, .void, &.{});
+    try b.unwind(latch, cleanup);
+    b.switchToBlock(latch);
+    try b.writeVar(0, latch, try b.add(i, try b.constU64(1)));
+    try b.jump(header);
+    b.switchToBlock(cleanup);
+    _ = try b.caught(.cleanup);
+    _ = try b.call(1, .void, &.{});
+    try b.unwind(exit, nested);
+    b.switchToBlock(nested);
+    _ = try b.caught(.cleanup);
+    try b.trap();
+    b.switchToBlock(exit);
+    try b.ret(null);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+    try t.expect(try run(a, &f, null, a));
+    try ssa.validateFunc(a, &f, null);
+    _ = try @import("cfg.zig").simplify(a, &f, a, null);
+    try ssa.validateFunc(a, &f, null);
+    try t.expectEqual(4, std.mem.countScalar(ssa.Op, f.insts.items(.op), .caught));
 }
 
 test "an interpreter with a constant program becomes what the program says" {

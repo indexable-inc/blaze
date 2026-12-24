@@ -128,7 +128,7 @@ fn armUse(comptime name: []const u8) Use {
     if (named(name, .{"prfm"})) return "";
     return if (named(name, .{ "ldp64", "ldp32", "ldp", "ldaxp" })) "wwr" else if (named(name, .{ "stp64", "stp32", "stp" }))
         "rrr"
-    else if (named(name, .{"ldpQ"})) "WWr" else if (named(name, .{"stpQ"})) "RRr" else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrrr" else if (starts(name, .{ "st", "cmp", "ccmp", "cbz", "cbnz", "blr" }) or named(name, .{"br"}))
+    else if (named(name, .{ "ldpQ", "ldpD" })) "WWr" else if (named(name, .{ "stpQ", "stpD" })) "RRr" else if (named(name, .{ "strQ", "strD" })) "Rr" else if (named(name, .{ "ldrQ", "ldrD" })) "Wr" else if (starts(name, .{"stlx"})) "wrrr" else if (starts(name, .{ "st", "cmp", "ccmp", "cbz", "cbnz", "blr" }) or named(name, .{"br"}))
         "rrr"
     else if (named(name, .{"movk"})) "u" else if (named(name, .{"fmovGprToHigh"})) "Ur" else if (named(name, .{ "fmovGprToD", "ucvtfD", "scvtfD", "dup16B" })) "Wr" else if (named(name, .{ "fmovDToGpr", "fmovHighToGpr", "fcvtzuD", "fcvtzsD", "umovW_B0", "umovX_D1" })) "wR" else if (named(name, .{"fcmpD"})) "RR" else if (name[0] == 'f' or named(name, .{ "orr16B", "eor16B", "cmeq16B", "umaxv16B" })) "WRRR" else "wrrr";
 }
@@ -177,6 +177,43 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
     }
     try testing.expectEqual(0, bad);
     try testing.expect(tried > 400);
+}
+
+test "arm64 saves and restores the last vector pair within reach of the stack pointer" {
+    const frame = @import("aarch64/frame.zig");
+    const allocation = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "frame", &.{}, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(ssa.NONE);
+    const func = try b.finish();
+    var alloc = try allocation.allocate(a, &func, .native, null);
+    alloc.has_calls = true;
+    alloc.lr_save_bytes = 16;
+    alloc.saved_callee_len = 10;
+    for (alloc.saved_callee[0..10], 19..) |*r, i| r.* = @intCast(i);
+    alloc.saved_vectors = 0xff;
+    // The frame record, ten words and eight halves take 160 bytes. At 512 bytes the last pair still fits.
+    for ([_]u32{ 352, 368 }, [_]i64{ 496, 144 }) |outgoing, offset| {
+        alloc.outgoing_bytes = outgoing;
+        alloc.locals_base = outgoing + 160;
+        alloc.frame_size = alloc.locals_base;
+        var words: std.ArrayListUnmanaged(u32) = .empty;
+        try frame.prologue(a, a, &words, &func, .native, &alloc);
+        try frame.undo(a, &words, .native, &alloc);
+        const decoder = arm_decode.Decoder{ .words = words.items };
+        var seen_pair: u8 = 0;
+        for (0..words.items.len) |pos| {
+            const step = decoder.decode(@intCast(pos)).?;
+            if (step.kind == .store and step.b == FP + 15) seen_pair |= 1 else if (step.kind == .load and step.rd2 == FP + 15) seen_pair |= 2 else continue;
+            try testing.expectEqual(SP, step.base);
+            try testing.expectEqual(offset, step.disp);
+        }
+        try testing.expectEqual(3, seen_pair);
+    }
 }
 
 /// What one operand of the operation is instead of a parameter.

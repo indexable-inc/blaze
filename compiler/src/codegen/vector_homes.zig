@@ -294,8 +294,9 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     return b.out;
 }
 
-pub const first_register = 16;
-const pool = 16;
+const arm = @import("aarch64/vector_registers.zig");
+/// A line of `Given` for each register, with those that nobody gets.
+const lines_of_all = 32;
 
 /// How an instruction uses its operand `j`, where that is a vector in memory that may be a register too.
 const Access = enum { none, read, write, update };
@@ -319,6 +320,8 @@ const Home = struct {
     spans: u32 = NONE,
     length: u32 = 0,
     weight: u64 = 0,
+    /// How often it is read and written.
+    gain: u64 = 0,
     /// The home that a copy joined this one to, or itself.
     parent: u32,
     register: u5 = 0,
@@ -360,7 +363,7 @@ fn fill(line: []usize, from: u32, to: u32) void {
     }
 }
 
-fn free(line: []const usize, from: u32, to: u32) bool {
+fn freeOn(line: []const usize, from: u32, to: u32) bool {
     var at = from;
     while (at <= to) {
         const end = @min(to, at | 63);
@@ -374,12 +377,31 @@ fn mask(from: u32, to: u32) usize {
     return (~@as(usize, 0) >> @intCast(63 - (to - from))) << @intCast(from & 63);
 }
 
-/// The vector register of each home, or 0 where it stays in memory. A home qualifies when nothing but vector
+/// What the vectors of a function have, and what they leave.
+pub const Given = struct {
+    /// The register of each home, or 0 where it stays in memory. By the number of its slot, or empty.
+    registers: []const u5 = &.{},
+    /// Where each register is taken: a home needs it, or an instruction does. `words` words of positions each.
+    lines: []usize = &.{},
+    words: usize = 0,
+
+    fn line(g: *const Given, r: u5) []usize {
+        return g.lines[r * g.words ..][0..g.words];
+    }
+
+    /// Whether nothing wants `r` from position `from` to `to`.
+    pub fn free(g: *const Given, r: u5, from: u32, to: u32) bool {
+        return g.lines.len == 0 or freeOn(g.line(r), from, to);
+    }
+};
+
+/// A vector register for each home that can have one. A home qualifies when nothing but vector
 /// operations uses its address. Two homes share a register when no instruction needs both, and a copy
 /// between two such homes joins them, so a value that goes round a loop stays where it is.
-pub fn registers(scratch: Allocator, f: *const Function, counts: []const u32) ![]const u5 {
-    var v = try survey(scratch, f, counts) orelse return &.{};
-    return v.assign();
+/// `often` says how often each block runs.
+pub fn registers(scratch: Allocator, f: *const Function, counts: []const u32, often: []const u32) !Given {
+    var v = try survey(scratch, f, counts) orelse return .{};
+    return v.assign(often);
 }
 
 /// The homes that may be registers, and where each is needed.
@@ -394,8 +416,8 @@ const Survey = struct {
     /// Whether there are any such bits.
     across: bool,
 
-    fn assign(v: *Survey) ![]const u5 {
-        return give(&v.s, v.index, v.bit, v.across, v.live_out);
+    fn assign(v: *Survey, often: []const u32) !Given {
+        return give(&v.s, v.index, v.bit, v.across, v.live_out, often);
     }
 };
 
@@ -460,7 +482,7 @@ fn survey(scratch: Allocator, f: *const Function, counts: []const u32) !?Survey 
     return .{ .s = s, .index = index, .bit = bit, .live_in = live_in, .live_out = live_out, .across = bounded and globals != 0 };
 }
 
-fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out: []const Bits) ![]const u5 {
+fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out: []const Bits, often: []const u32) !Given {
     const scratch = s.a;
     const f = s.f;
     const ops = f.insts.items(.op);
@@ -470,8 +492,10 @@ fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out:
     const depth = try scratch.alloc(u32, blocks.len);
     try ssa.loopDepths(scratch, f, try scratch.alloc(ssa.BlockId, blocks.len), depth);
     const words = 2 * ops.len / 64 + 1;
-    const lines = try scratch.alloc(usize, pool * words);
-    @memset(lines, 0);
+    const regs = try scratch.alloc(u5, ops.len);
+    @memset(regs, 0);
+    const given: Given = .{ .registers = regs, .lines = try scratch.alloc(usize, lines_of_all * words), .words = words };
+    @memset(given.lines, 0);
     // The position up to which a home is needed, while a block is read from its end.
     const until = try scratch.alloc(u32, homes.len);
     @memset(until, NONE);
@@ -484,7 +508,9 @@ fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out:
         var i = block.inst_end;
         while (i > block.inst_start) {
             i -= 1;
-            if (loses(ops[i])) for (0..pool) |r| fill(lines[r * words ..][0..words], 2 * i + 1, 2 * i + 1);
+            var takes = arm.taken(ops[i], aux[i]);
+            // What a call reads it has read before it takes the registers.
+            while (takes != 0) : (takes &= takes - 1) fill(given.line(@intCast(@ctz(takes))), 2 * i + @intFromBool(loses(ops[i])), 2 * i + 1);
             switch (ops[i]) {
                 .vector => {
                     const op = ssa.VectorOp.decode(aux[i]).?;
@@ -494,6 +520,7 @@ fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out:
                         const how = access(op, j, args.len);
                         if (k == NONE or how == .none or how == .read) continue;
                         homes[k].weight += weight;
+                        homes[k].gain += often[n];
                         try s.add(k, 2 * i + 1, if (until[k] == NONE) 2 * i + 1 else until[k]);
                         until[k] = NONE;
                     }
@@ -502,6 +529,7 @@ fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out:
                         const how = access(op, j, args.len);
                         if (k == NONE or how == .none or how == .write) continue;
                         homes[k].weight += weight;
+                        homes[k].gain += often[n];
                         if (until[k] == NONE) until[k] = 2 * i;
                     }
                     if ((op == .vload128 or op == .vstore128) and index[args[0]] != NONE and index[args[1]] != NONE)
@@ -518,13 +546,12 @@ fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out:
         };
     }
     try join(s, words);
-    const regs = try scratch.alloc(u5, ops.len);
-    @memset(regs, 0);
-    colour(s, lines, words, index);
+    // Two moves for each register that has to be saved, however often this function runs.
+    colour(s, &given, index, 2 * @as(u64, often[0]));
     for (homes) |h| if (index[h.slot] != NONE) {
         regs[h.slot] = homes[s.root(index[h.slot])].register;
     };
-    return regs;
+    return given;
 }
 
 /// A vector that lives across a call has no register of its own, for no call keeps all of one. Here it gets one for the
@@ -537,14 +564,14 @@ pub fn split(a: Allocator, scratch: Allocator, f: *const Function, masks: []cons
     } else return null;
     const counts = try useCounts(scratch, f);
     var v = try survey(scratch, f, counts) orelse return null;
-    const given = try v.assign();
     const often = try ssa.frequency.run(scratch, f, u32, masks, ssa.frequency.marked);
+    const given = (try v.assign(often)).registers;
     const splits = try Splits.look(scratch, &v, given, often) orelse return null;
     // One that finds no free register would only add moves. Without it others may find one.
     for (0..4) |_| {
         var out = try splits.apply(a);
         errdefer out.deinit(a);
-        const now = try registers(scratch, &out, try useCounts(scratch, &out));
+        const now = (try registers(scratch, &out, try useCounts(scratch, &out), often)).registers;
         var all = true;
         for (splits.each, 0..) |*x, k| if (x.how != .stays) {
             const slot = splits.map[v.s.homes.items[k].slot];
@@ -858,7 +885,7 @@ fn join(s: *State, words: usize) !void {
         }
         at = s.homes.items[y].spans;
         const apart = while (at != NONE) : (at = s.spans.items[at].next) {
-            if (!free(line, s.spans.items[at].from, s.spans.items[at].to)) break false;
+            if (!freeOn(line, s.spans.items[at].from, s.spans.items[at].to)) break false;
         } else true;
         at = s.homes.items[x].spans;
         while (at != NONE) : (at = s.spans.items[at].next) {
@@ -869,6 +896,7 @@ fn join(s: *State, words: usize) !void {
         s.spans.items[last].next = s.homes.items[y].spans;
         s.homes.items[x].length += s.homes.items[y].length;
         s.homes.items[x].weight += s.homes.items[y].weight;
+        s.homes.items[x].gain += s.homes.items[y].gain;
         s.homes.items[y].parent = x;
     }
 }
@@ -881,8 +909,9 @@ fn loses(op: ssa.Op) bool {
     };
 }
 
-/// Homes with the most uses for the room they take choose first. A register keeps one line of positions.
-fn colour(s: *State, lines: []usize, words: usize, index: []const u32) void {
+/// Homes with the most uses for the room they take choose first. A register keeps one line of positions. One
+/// that the caller wants back costs `price`, and that is paid once for all homes in it.
+fn colour(s: *State, given: *const Given, index: []const u32, price: u64) void {
     const homes = s.homes.items;
     var count: usize = 0;
     // `block` is no longer needed: it keeps the order.
@@ -906,21 +935,28 @@ fn colour(s: *State, lines: []usize, words: usize, index: []const u32) void {
         }
     };
     std.sort.heapContext(0, count, Order{ .homes = homes, .order = homes[0..count] });
+    var paid: u32 = 0;
     for (0..count) |n| {
         const h = &homes[homes[n].block];
-        for (0..pool) |r| {
-            const line = lines[r * words ..][0..words];
+        for (arm.order) |r| {
+            if (arm.saved(r) and paid & @as(u32, 1) << r == 0 and h.gain <= price) continue;
+            const line = given.line(r);
             var at = h.spans;
             while (at != NONE) : (at = s.spans.items[at].next) {
-                if (!free(line, s.spans.items[at].from, s.spans.items[at].to)) break;
+                if (!freeOn(line, s.spans.items[at].from, s.spans.items[at].to)) break;
             } else {
                 at = h.spans;
                 while (at != NONE) : (at = s.spans.items[at].next) fill(line, s.spans.items[at].from, s.spans.items[at].to);
-                h.register = @intCast(first_register + r);
+                h.register = r;
+                paid |= @as(u32, 1) << r;
                 break;
             }
         }
     }
+}
+
+fn usual(a: Allocator, f: *const Function) ![]u32 {
+    return ssa.frequency.run(a, f, u32, &.{}, ssa.frequency.marked);
 }
 
 /// Two accumulators that swap in a loop of `rounds`, then a call that the caller may leave out.
@@ -968,7 +1004,7 @@ test "vector values that go round a loop and swap have registers, and none acros
         for (f.insts.items(.op), 0..) |op, i| if (op == .vector) for (f.callArgsOf(@intCast(i))) |v| {
             counts[v] += 1;
         };
-        const regs = try registers(a, &f, counts);
+        const regs = (try registers(a, &f, counts, try usual(a, &f))).registers;
         var held: usize = 0;
         var kept: usize = 0;
         for (f.insts.items(.op), 0..) |op, i| {
@@ -1128,16 +1164,18 @@ test "a vector that goes round loops within loops keeps its register, however de
         for (heads ++ ends) |k| try b.sealBlock(k);
         const f = try b.finish();
         const homes = (try lower(a, &f)).?;
-        const given = try registers(a, &homes, try useCounts(a, &homes));
+        const given = (try registers(a, &homes, try useCounts(a, &homes), try usual(a, &homes))).registers;
         var held: usize = 0;
         for (given) |r| held += @intFromBool(r != 0);
         try t.expect(held != 0);
     }
 }
 
+/// Some that need registers for themselves, and some that need none.
+const mixed = [_]ssa.VectorOp{ .vadd_u8x16, .vxor128, .vadd_u32x4, .vmul_u64x2, .vshr_u32x4, .vshl_u8x16, .vsub_u8x16 };
+
 /// Blocks in any order with sums of vectors, words from memory and calls, some of which have a pad.
-fn tangle(a: Allocator, random: std.Random) !Function {
-    const variables = 5;
+fn tangle(a: Allocator, random: std.Random, comptime variables: usize) !Function {
     var b = try ssa.SsaBuilder.init(a, "tangle", &.{ .ptr, .u64 }, .void);
     var blocks: [9]ssa.BlockId = undefined;
     var pads: [3]ssa.BlockId = undefined;
@@ -1165,7 +1203,7 @@ fn tangle(a: Allocator, random: std.Random) !Function {
                 },
                 1 => try b.store128(p, here[v], @intCast(16 * random.uintLessThan(u32, 8))),
                 2 => here[v] = try b.load128(.u8x16, p, @intCast(16 * random.uintLessThan(u32, 8))),
-                else => here[v] = try b.v128(.vadd_u8x16, here[random.uintLessThan(usize, variables)], here[random.uintLessThan(usize, variables)]),
+                else => here[v] = try b.v128(if (variables == 5) .vadd_u8x16 else mixed[random.uintLessThan(usize, mixed.len)], here[random.uintLessThan(usize, variables)], here[random.uintLessThan(usize, variables)]),
             }
         }
         for (here, 0..) |x, v| try b.writeVar(@intCast(v), block, x);
@@ -1265,13 +1303,13 @@ test "a vector that lives across calls is what it was, in its register or back f
         defer arena.deinit();
         const a = arena.allocator();
         var prng: std.Random.DefaultPrng = .init(seed);
-        const source = try tangle(a, prng.random());
+        const source = try tangle(a, prng.random(), 5);
         const f = try lower(a, &source) orelse continue;
         const out = try split(a, a, &f, &.{}) orelse continue;
         try ssa.validateFunc(a, &out, null);
         parted += 1;
-        const old: Trip = .{ .f = &f, .given = try registers(a, &f, try useCounts(a, &f)), .held = try a.alloc(u64, f.insts.len) };
-        const new: Trip = .{ .f = &out, .given = try registers(a, &out, try useCounts(a, &out)), .held = try a.alloc(u64, out.insts.len) };
+        const old: Trip = .{ .f = &f, .given = (try registers(a, &f, try useCounts(a, &f), try usual(a, &f))).registers, .held = try a.alloc(u64, f.insts.len) };
+        const new: Trip = .{ .f = &out, .given = (try registers(a, &out, try useCounts(a, &out), try usual(a, &out))).registers, .held = try a.alloc(u64, out.insts.len) };
         for (0..60) |way| try t.expectEqual(try old.run(way), try new.run(way));
         // One that goes to memory in front of a call and not where it is written.
         for (1..out.insts.len) |i| {
@@ -1282,4 +1320,59 @@ test "a vector that lives across calls is what it was, in its register or back f
     }
     try t.expect(parted > 40);
     try t.expect(late > 10 and late < 1000);
+}
+
+/// A module whose second function is `tangle`. It calls the first one.
+fn tangled(a: Allocator, seed: u64, comptime variables: usize) !ssa.Module {
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "called", &.{.ptr}, .void);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    _ = try b.param(0);
+    try b.ret(NONE);
+    _ = try m.addFunction(a, try b.finish());
+    var prng: std.Random.DefaultPrng = .init(seed);
+    _ = try m.addFunction(a, try tangle(a, prng.random(), variables));
+    return m;
+}
+
+test "more vectors than registers use all registers, and the proof finds each where it has to be" {
+    const t = std.testing;
+    var seen: u32 = 0;
+    inline for (.{ 12, 24, 40 }) |variables| for (0..40) |seed| {
+        errdefer std.debug.print("{d} vectors, program {d}\n", .{ variables, seed });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const m = try tangled(a, seed, variables);
+        const f = try lower(a, &m.functions.items[1]) orelse continue;
+        for ((try registers(a, &f, try useCounts(a, &f), try usual(a, &f))).registers) |r| seen |= @as(u32, 1) << r;
+        // Its own check refuses a wrong one. Without a personality a landing pad has no table.
+        var out = @import("aarch64.zig").compileModule(a, &m, .native, .native()) catch |err| {
+            try t.expectEqual(error.NoUnwindTables, err);
+            continue;
+        };
+        out.deinit(a);
+    };
+    // Bit 0 stands for memory, and nobody gets v1.
+    try t.expectEqual(~@as(u32, 1 << 1), seen);
+}
+
+test "a whole vector that a call leaves half of is refused" {
+    const t = std.testing;
+    arm.planted = true;
+    defer arm.planted = false;
+    var refused: usize = 0;
+    for (0..20) |seed| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const m = try tangled(a, seed, 5);
+        var out = @import("aarch64.zig").compileModule(a, &m, .native, .native()) catch |err| {
+            refused += @intFromBool(err == error.WrongAllocation);
+            continue;
+        };
+        out.deinit(a);
+    }
+    try t.expect(refused > 5);
 }
