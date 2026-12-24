@@ -670,7 +670,7 @@ pub const Body = struct {
             // A tail call has this function's frame for its own.
             if (b.layout.stack()) try b.frameAddress(if (tail) 0 else b.frame);
             try b.w.byte(if (tail) code.return_call else code.call);
-            try b.w.uleb(x.aux);
+            try b.w.uleb(try b.calls.number(x.aux));
         } else {
             if (b.f.callConvention(i) != .system) return error.UnsupportedWasmOperation;
             if (try b.imported(x.aux)) |import| return b.library(import, args, x.ty);

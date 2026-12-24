@@ -1,4 +1,4 @@
-//! Import-free WebAssembly. Function indices match SSA IDs. Routines that the code needs and ABI wrappers follow them.
+//! Import-free WebAssembly. Number functions as exports, data and calls reach them. ABI wrappers follow them.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
@@ -116,7 +116,7 @@ pub const Signature = struct {
         return wrap;
     }
 
-    fn wrapper(s: Signature, out: *Writer, id: u32, f: *const ssa.Function, stack: bool) !void {
+    fn wrapper(s: Signature, out: *Writer, at: u32, f: *const ssa.Function, stack: bool) !void {
         try out.byte(0); // no locals
         for (s.params, 0..) |p, i| {
             try out.byte(0x20); // local.get
@@ -129,7 +129,7 @@ pub const Signature = struct {
             try out.sleb(Layout.page);
         }
         try out.byte(0x10); // call
-        try out.uleb(id);
+        try out.uleb(at);
         if (s.result != f.ret_type) {
             if (s.result.isFloat()) try out.reinterpret(f.ret_type, s.result) else try out.byte(0xa7);
         }
@@ -154,25 +154,33 @@ pub const Routine = enum {
 /// public ABI wrappers cannot be called with the internal frame convention.
 pub const Calls = struct {
     a: Allocator,
+    /// Of the module. The image has only those that something in it names.
     functions: usize,
+    /// In the order of the image. `functions` itself is the one that compares bytes.
+    numbers: std.array_hash_map.Auto(u32, void) = .empty,
     targets: std.array_hash_map.Auto(u32, void) = .empty,
     types: std.array_hash_map.Auto([ssa.MAX_PARAMS + 3]u8, void) = .empty,
     indirect: bool = false,
-    /// Whether anything compares bytes. That function comes right behind those of the module.
-    compares: bool = false,
+
+    /// Where the image has function `id`. The first who asks brings it in.
+    pub fn number(c: *Calls, id: usize) !u32 {
+        if (id > c.functions) return error.InvalidWasmCall;
+        return size((try c.numbers.getOrPut(c.a, try size(id))).index);
+    }
 
     pub fn compare(c: *Calls) !u32 {
-        c.compares = true;
-        return size(c.functions);
+        return c.number(c.functions);
     }
 
     fn deinit(c: *Calls) void {
+        c.numbers.deinit(c.a);
         c.targets.deinit(c.a);
         c.types.deinit(c.a);
     }
 
     pub fn slot(c: *Calls, id: u32) !u32 {
         if (id >= c.functions) return error.InvalidWasmCall;
+        _ = try c.number(id);
         return size((try c.targets.getOrPut(c.a, id)).index + 1);
     }
 
@@ -353,20 +361,48 @@ pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []con
 fn image(a: Allocator, module: *const ssa.Module, exports: []const Exported, offsets: ?*std.ArrayListUnmanaged(u32)) ![]const u8 {
     const functions = module.functions.items;
     if (exports.len == 0) return error.InvalidWasmExport;
-    var compares = false;
     for (module.extern_syms.items) |text| {
-        const routine = Routine.of(try ssa.Import.parse(text)) orelse return error.UnresolvedWasmExternal;
-        compares = compares or routine == .memcmp or routine == .bcmp;
+        if (Routine.of(try ssa.Import.parse(text)) == null) return error.UnresolvedWasmExternal;
     }
-    var count = try size(functions.len + @intFromBool(compares));
     const layout = try Layout.plan(module);
     const memory = layout.pages != 0;
 
-    const Wrapper = struct { id: u32, sig: Signature };
-    var wrappers: std.ArrayList(Wrapper) = .empty;
-    defer wrappers.deinit(a);
+    var calls = Calls{ .a = a, .functions = functions.len };
+    defer calls.deinit();
     var names: std.StringHashMapUnmanaged(void) = .empty;
     defer names.deinit(a);
+    for (exports) |x| {
+        if (x.function >= functions.len) return error.InvalidWasmExport;
+        _ = try calls.number(x.function);
+    }
+    var data = Writer{ .a = a };
+    defer data.deinit();
+    const segments = try layout.data(a, &data, module, &calls);
+
+    if (offsets) |list| try list.appendNTimes(a, 0, functions.len);
+    var code = Writer{ .a = a };
+    defer code.deinit();
+    var body = Writer{ .a = a };
+    defer body.deinit();
+    var declarations = Writer{ .a = a };
+    defer declarations.deinit();
+    var next: usize = 0;
+    while (next < calls.numbers.count()) : (next += 1) {
+        const id = calls.numbers.keys()[next];
+        if (id == functions.len) {
+            try declarations.uleb(try calls.typeId(.{ .params = &.{ .u32, .u32, .u32 }, .result = .u32 }, false));
+            try code.vector(compare_bytes);
+            continue;
+        }
+        const f = &functions[id];
+        try declarations.uleb(try calls.typeId(Signature.internal(f), layout.stack()));
+        body.bytes.clearRetainingCapacity();
+        try @import("wasm_body.zig").write(a, &body, module, f, layout, &calls);
+        if (offsets) |list| list.items[id] = try size(code.bytes.items.len);
+        try code.vector(body.bytes.items);
+    }
+
+    var count = try size(calls.numbers.count());
     var table = Writer{ .a = a };
     defer table.deinit();
     try table.uleb(try size(exports.len + @intFromBool(memory)));
@@ -377,50 +413,21 @@ fn image(a: Allocator, module: *const ssa.Module, exports: []const Exported, off
     }
     for (exports) |x| {
         const name = x.name;
-        if (x.function >= functions.len) return error.InvalidWasmExport;
         const f = &functions[x.function];
+        const at = try calls.number(x.function);
         if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidWasmExport;
         if ((try names.getOrPut(a, name)).found_existing) return error.DuplicateWasmExport;
         try table.vector(name);
         try table.byte(0); // function
         if (try x.signature.needsWrapper(f) or layout.stack()) {
-            try wrappers.append(a, .{ .id = x.function, .sig = x.signature });
+            body.bytes.clearRetainingCapacity();
+            try x.signature.wrapper(&body, at, f, layout.stack());
+            try code.vector(body.bytes.items);
+            try declarations.uleb(try calls.typeId(x.signature, false));
             try table.uleb(count);
             count = std.math.add(u32, count, 1) catch return error.WasmTooLarge;
-        } else try table.uleb(x.function);
+        } else try table.uleb(at);
     }
-
-    var calls = Calls{ .a = a, .functions = functions.len };
-    defer calls.deinit();
-    var declarations = Writer{ .a = a };
-    defer declarations.deinit();
-    try declarations.uleb(count);
-    for (functions) |*f| try declarations.uleb(try calls.typeId(Signature.internal(f), layout.stack()));
-    if (compares) try declarations.uleb(try calls.typeId(.{ .params = &.{ .u32, .u32, .u32 }, .result = .u32 }, false));
-    for (wrappers.items) |wrap| try declarations.uleb(try calls.typeId(wrap.sig, false));
-
-    var code = Writer{ .a = a };
-    defer code.deinit();
-    var body = Writer{ .a = a };
-    defer body.deinit();
-    try code.uleb(count);
-    for (functions) |*f| {
-        body.bytes.clearRetainingCapacity();
-        try @import("wasm_body.zig").write(a, &body, module, f, layout, &calls);
-        if (offsets) |list| try list.append(a, try size(code.bytes.items.len));
-        try code.vector(body.bytes.items);
-    }
-    std.debug.assert(compares or !calls.compares);
-    if (compares) try code.vector(compare_bytes);
-    for (wrappers.items) |wrap| {
-        body.bytes.clearRetainingCapacity();
-        try wrap.sig.wrapper(&body, wrap.id, &functions[wrap.id], layout.stack());
-        try code.vector(body.bytes.items);
-    }
-
-    var data = Writer{ .a = a };
-    defer data.deinit();
-    const segments = try layout.data(a, &data, module, &calls);
 
     var out = Writer{ .a = a };
     defer out.deinit();
@@ -429,7 +436,9 @@ fn image(a: Allocator, module: *const ssa.Module, exports: []const Exported, off
     try out.slice("\x00asm\x01\x00\x00\x00");
     try calls.writeTypes(&payload);
     try out.section(1, &payload);
-    try out.section(3, &declarations);
+    try payload.uleb(count);
+    try payload.slice(declarations.bytes.items);
+    try out.section(3, &payload);
     const targets = calls.targets.keys();
     if (calls.indirect or targets.len != 0) {
         try payload.slice(&.{ 1, 0x70, 0 }); // one funcref table
@@ -445,10 +454,12 @@ fn image(a: Allocator, module: *const ssa.Module, exports: []const Exported, off
     if (targets.len != 0) {
         try payload.slice(&.{ 1, 0, 0x41, 1, 0x0b }); // active segment at slot one
         try payload.uleb(try size(targets.len));
-        for (targets) |target| try payload.uleb(target);
+        for (targets) |target| try payload.uleb(try calls.number(target));
         try out.section(9, &payload);
     }
-    try out.section(10, &code);
+    try payload.uleb(count);
+    try payload.slice(code.bytes.items);
+    try out.section(10, &payload);
     if (segments != 0) {
         try payload.uleb(segments);
         try payload.slice(data.bytes.items);
@@ -582,9 +593,11 @@ test "wasm nested frames pass the next aligned base privately and check exhausti
     outer.switchToBlock(try outer.createBlock());
     const slot = try outer.stackAlloc(8, 8);
     try outer.store64(slot, try outer.constU64(40), 0);
-    const result = try outer.call(1, .u64, &.{});
+    const result = try outer.call(2, .u64, &.{});
     try outer.ret(try outer.add(try outer.load64(slot, 0), result));
     _ = try m.addFunction(a, try outer.finish());
+    // Function 1 goes uncalled. Its result cannot cross this ABI, and it should occupy no slot in the image.
+    _ = try m.addFunction(a, .{ .name = "unused", .ret_type = .u8x8 });
     var inner = try ssa.SsaBuilder.init(a, "inner", &.{}, .u64);
     defer inner.deinit();
     inner.switchToBlock(try inner.createBlock());
@@ -598,7 +611,7 @@ test "wasm nested frames pass the next aligned base privately and check exhausti
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\x20\x00\x42\x20\x7c\x10\x01") != null);
     // The export wrapper takes no stack argument and starts at 65536.
     try std.testing.expect(std.mem.endsWith(u8, bytes, "\x00\x42\x80\x80\x04\x10\x00\x0b"));
-    const f = &m.functions.items[1];
+    const f = &m.functions.items[2];
     const id = std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?;
     f.insts.items(.lhs)[id] = Layout.stack_limit - Layout.page + 1;
     try std.testing.expectError(error.WasmFrameTooLarge, emit(a, &m, &.{"outer"}));
@@ -642,13 +655,13 @@ test "wasm function pointers share a private table across globals and virtual ca
     const a = std.testing.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
-    const methods = try m.addVtable(a, &.{}, &.{1});
+    const methods = try m.addVtable(a, &.{}, &.{2});
     const pointer = try m.addGlobal(a, &@as([8]u8, @splat(0)), 8);
-    try m.addDataPointer(a, .{ .at = pointer, .target = .{ .function = 1 } });
+    try m.addDataPointer(a, .{ .at = pointer, .target = .{ .function = 2 } });
     var b = try ssa.SsaBuilder.init(a, "invoke", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    const reified = try b.reinterpret(try b.fnPtr(1), .u64);
+    const reified = try b.reinterpret(try b.fnPtr(2), .u64);
     const first = try b.callIndirect(reified, .u64, &.{try b.constU64(39)});
     const second = try b.callIndirect(try b.load64(try b.globalAddr(pointer), 0), .u64, &.{first});
     const entry = try b.strPtr(methods, 4);
@@ -656,6 +669,8 @@ test "wasm function pointers share a private table across globals and virtual ca
     const delta = try b.binop(.asr, .u64, try b.binop(.shl, .u64, try b.load32(entry, 0), shift), shift);
     try b.ret(try b.callIndirect(try b.add(entry, delta), .u64, &.{second}));
     _ = try m.addFunction(a, try b.finish());
+    // Sparse IDs must agree in each of the table, data and code.
+    _ = try m.addFunction(a, .{ .name = "unused" });
     var target = try ssa.SsaBuilder.init(a, "increment", &.{.u64}, .u64);
     defer target.deinit();
     target.switchToBlock(try target.createBlock());

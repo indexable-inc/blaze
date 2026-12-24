@@ -662,7 +662,9 @@ pub const Plan = struct {
     fn options(p: *Plan, s: anytype, index: usize, id: usize, read: Read) !names.Options {
         var u = p.units[index];
         if (s.triple.len != 0 and !std.mem.eql(u8, s.triple, u.triple)) return error.UnitOfAnotherSystem;
+        // A face has no code, so of its configuration only what its whole session agrees on counts.
         if (index < p.faces.len) if (p.faces[index]) |source| return .{
+            .cfg = .{ .values = try s.a.dupe(cfg.Value, &.{.{ .key = "target_pointer_width", .value = try @import("package/cfg.zig").pointerWidth(u.triple) }}) },
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
             .file = u.root,

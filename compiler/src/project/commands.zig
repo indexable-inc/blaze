@@ -3031,13 +3031,13 @@ test "wasm a package and what it depends on are one module of its exported funct
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "app/src");
-    try tmp.dir.createDirPath(t.io, "spring/src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nspring={path='../spring'}\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "spring/Cargo.toml", .data = "[package]\nname='spring'\nversion='1.0.0'\nedition='2024'\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "spring/src/lib.rs", .data =
+    try tmp.dir.createDirPath(t.io, "app/spring/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nspring={path='spring'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/spring/Cargo.toml", .data = "[package]\nname='spring'\nversion='1.0.0'\nedition='2024'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/spring/src/lib.rs", .data =
         \\pub fn pull(x: f32, rest: f32) -> f32 { (x - rest) * 0.5 }
         \\// The app does not export what only its dependency marks.
-        \\pub fn unused() -> u32 { 7 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn unused() -> u32 { 7 }
     });
     const app =
         \\#![feature(link_llvm_intrinsics, lang_items)]
