@@ -15,6 +15,7 @@ fn shader(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
         879 => &[HASH, HOUSE, AIR, LAMPS, SKIN],
         880 => &[FILM, OVER],
         882 => &[FILM, MOVING],
+        883 => &[SETTLE],
         _ => return Err(core::fmt::Error),
     };
     for part in parts { out.write_str(part)?; }
@@ -223,10 +224,22 @@ vec3 lamps(vec3 p,vec3 N,float j){
   }
   return s*.0000300;
 }
+uniform float turn;
+vec3 illuminate(vec3 p,vec3 normal){
+  vec2 seat=fract(52.9829189*fract(vec2(dot(gl_FragCoord.xy,vec2(.06711056,.00583715)),dot(gl_FragCoord.yx+47.,vec2(.06711056,.00583715)))));
+  const vec2 step_=vec2(.754877666,.569840291);
+  vec3 E=vec3(0.);
+  for(int i=0;i<3;i++){
+    vec2 r=fract(seat+(turn*6.+float(i))*step_);
+    float z=1.-2.*r.x,t=6.2832*r.y;
+    vec3 d=normalize(normal*1.0001+vec3(sqrt(1.-z*z)*vec2(cos(t),sin(t)),z));
+    E+=trace(p,d,.0022,fract(r.x*7.31+r.y),0.);
+  }
+  return E/3.+lamps(p,normal,fract(seat.x+(turn*6.+5.)*step_.x));
+}
 "#;
 
 const GATHER: &str = r#"in vec2 v;
-uniform float turn;
 out vec4 o;
 void main(){
   vec2 p=(v*2.-1.)*vec2(A,H);
@@ -234,16 +247,7 @@ void main(){
   // canopy or the top of a parked car. A roof has its own receiving plane.
   vec4 h=texture(tops,v);
   vec3 w=vec3(p,(h.a>.5||h.r<.004?0.:h.r)+.0021);
-  // Cosine-weighted sky rays against the same depth field used by the
-  // reflections. Opposite azimuths keep the shadow stable when the map moves.
-  vec3 E=vec3(0.);
-  float j=fract(rnd(gl_FragCoord.xy)+turn*.61803399);
-  for(int i=0;i<10;i++){
-    float z=sqrt((float(i)+.5)*.1),t=2.39996*float(i)+j*6.28318;
-    vec3 d=vec3(sqrt(1.-z*z)*vec2(cos(t),sin(t)),z);
-    E+=trace(w,d,.0022,fract(j*7.31),0.);
-  }
-  o=vec4(E*.1+lamps(w,vec3(0,0,1),j),1.);
+  o=vec4(illuminate(w,vec3(0,0,1)),1.);
 }
 "#;
 
@@ -362,7 +366,7 @@ vec3 back(vec3 q,vec3 d,vec4 t,float hot){vec2 g=on(q.xy);bool top=t.r-q.z<.0030
 vec3 trace(vec3 p,vec3 d,float t0,float j,float hot){float t=t0*pow(1.55,j);for(int i=0;i<13;i++){vec3 q=p+d*t;if(q.z>.52||abs(q.x)>A-.02444||q.y>.35556||q.y<-.41333){if(d.z>0.)break;return vec3(.05,.055,.07);}vec4 h=textureLod(tops,on(q.xy),0.);if(q.z<h.r){float a=t/1.55,b=t;for(int k=0;k<3;k++){float c=(a+b)*.5;vec3 e=p+d*c;if(e.z<textureLod(tops,on(e.xy),0.).r)b=c;else a=c;}q=p+d*b;return back(q,d,textureLod(tops,on(q.xy),0.),hot);}t*=1.55;}return sky(d);}
 "#;
 
-const SKIN: &str = r#"uniform float turn;uniform sampler2D skin,light,way,glare;uniform vec2 jit;in vec3 w,n,k;in vec2 u,l;flat in vec2 m;flat in float b;layout(location=0)out vec4 o;layout(location=1)out vec4 more;
+const SKIN: &str = r#"uniform sampler2D skin,light,way,glare;uniform vec2 jit;in vec3 w,n,k;in vec2 u,l;flat in vec2 m;flat in float b;layout(location=0)out vec4 o;layout(location=1)out vec4 more;
 const float FL=.01180;
 float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*val(p);p=p*2.03+7.1;a*=.5;}return s;}
 float I(float t,float a,float b){return floor(t)*(b-a)+clamp(fract(t)-a,0.,b-a);}
@@ -371,18 +375,8 @@ vec3 dome(vec3 N){return mix(vec3(.052,.060,.078),vec3(.125,.165,.250),N.z*.5+.5
 void main(){
  vec3 N=normalize(n),V=normalize(vec3(EX,-EY,D)-w),a=k,glow=vec3(0),shiny=N,E=texture(light,on(w.xy)).rgb;float F=0.,kind=m.x,s=m.y,wet=0.,core=0.;vec2 g=on(w.xy);float dirt=fbm(w.xy*70.+w.z*50.+s*9.);
  if(b>.5 && w.z<-.0002) discard;
- if(n.z<.5&&kind<8.){
-   vec2 seat=fract(vec2(52.9829189)*fract(vec2(dot(gl_FragCoord.xy,vec2(.06711056,.00583715)),dot(gl_FragCoord.yx+47.,vec2(.06711056,.00583715)))));
-   vec3 p=w+N*.0021;
-   E=vec3(0.);
-   for(int i=0;i<3;i++){
-     vec2 r=fract(seat+(turn*3.+float(i))*vec2(.754877666,.569840291));
-     float z=1.-2.*r.x,t=6.2832*r.y;
-     vec3 d=normalize(N*1.0001+vec3(sqrt(1.-z*z)*vec2(cos(t),sin(t)),z));
-     E+=trace(p,d,.0022,fract(r.x*7.31+r.y),0.);
-   }
-   E=E/3.+lamps(p,N,seat.x);
- }else if(kind==8.)E=texture(light,on(w.xy+N.xy*.003)).rgb;
+ if(n.z<.5&&kind<8.)E=illuminate(w+N*.0021,N);
+ else if(kind==8.)E=texture(light,on(w.xy+N.xy*.003)).rgb;
  if(kind<.5)a*=.86+.26*dirt;
  else if(kind<5.5||(kind>6.5&&kind<7.5)){
   float x0,x1,y0,y1,small=max(fwidth(u.x)*.55,fwidth(u.y)),seen=1.-smoothstep(.40,.85,small);vec2 c=floor(u),f=fract(u);float r=rnd(c+s*91.),r2=rnd(c*1.7+s*37.),r3=rnd(c*2.3+s*17.),r4=rnd(c*.7+s*63.),shop=step(u.y,1.12)*step(kind,5.5)*step(N.z,.5),of=office(kind);bool sheer=kind>3.5&&kind<4.5;
@@ -451,6 +445,32 @@ const HASH: &str = r#"float rnd(vec2 p){p=fract(p*vec2(.1031,.1030));p+=dot(p,p.
 "#;
 
 const HOUSE: &str = r#"float office(float k){return step(2.5,k)*step(k,5.5);}float busy(float k,float s){float r=rnd(vec2(s*71.3,3.1));return mix(.06+.12*r,.06+.26*r*r,office(k));}
+"#;
+
+// Accumulate in compressed colour space to keep a single bright reflection
+// from leaving a trail. When the route moves, restrict the history to colours
+// and depths that still exist within one pixel of the current sample.
+const SETTLE: &str = r#"uniform sampler2D now,now2,old,old2;
+uniform float keep,strict;
+layout(location=0)out vec4 o;
+layout(location=1)out vec4 more;
+vec4 soft(vec4 c){return vec4(c.rgb/(1.+max(c.r,max(c.g,c.b))),c.a);}
+vec4 hard(vec4 c){return vec4(c.rgb/max(1.-max(c.r,max(c.g,c.b)),1e-3),c.a);}
+void main(){
+  ivec2 i=ivec2(gl_FragCoord.xy);
+  vec4 c=soft(texelFetch(now,i,0)),a=soft(texelFetch(old,i,0));
+  vec4 m=texelFetch(now2,i,0),b=texelFetch(old2,i,0);
+  if(strict>.5){
+    vec4 lo=c,hi=c,l2=m,h2=m;
+    for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){
+      ivec2 j=clamp(i+ivec2(x,y),ivec2(0),textureSize(now,0)-1);
+      vec4 e=soft(texelFetch(now,j,0)),f=texelFetch(now2,j,0);
+      lo=min(lo,e);hi=max(hi,e);l2=min(l2,f);h2=max(h2,f);
+    }
+    a=clamp(a,lo,hi);b=clamp(b,l2,h2);
+  }
+  o=hard(mix(c,a,keep));more=mix(m,b,keep);
+}
 "#;
 
 const SOFT: &str = r#"uniform sampler2D a;uniform vec2 d;uniform float cut;in vec2 v;out vec4 o;void main(){

@@ -2,7 +2,11 @@
 use core::fmt::{Result, Write};
 
 #[derive(Default)]
-type Play(game: u32, active: bool, touch: bool, hint_until: f64)
+type Play(game: u32, active: bool, touch: bool, hint_until: f64, pushed: bool)
+
+/// A click requests a new address. Loading a page, Back and Forward report
+/// an address the browser already chose. A history marker can survive reload.
+type Navigation(id: u32, clicked: bool, marked: bool, still: bool, touch: bool)
 
 const TIPS: [(&str, &str, &str); 7] = [
     ("Plop", "Aim with the mouse and click to drop", "Drag to aim and release to drop"),
@@ -15,6 +19,35 @@ const TIPS: [(&str, &str, &str); 7] = [
 ];
 
 impl Play {
+    fn navigate(mut self, out: &mut impl Write, mut games: page_games::Arcade, event: Navigation, t: f64) -> Result {
+        let id = event.id;
+        let closing = id == 408;
+        let current = 400 + self.game;
+        if closing {
+            if !self.active { return Ok(()); }
+            if event.clicked {
+                // Back will send another event with the actual destination.
+                if self.pushed && event.marked {
+                    return out.write_str(r#"<template data-target="html" data-history="back"></template>"#);
+                }
+                out.write_str(r#"<template data-target="html" data-history="clear"></template>"#)?;
+            }
+        } else {
+            if !(400..=406).contains(&id) || self.active && id == current { return Ok(()); }
+            if event.clicked {
+                let action = if self.active { "replace" } else { "push" };
+                if !self.active { self.pushed = true; }
+                write!(out, r##"<template data-target="#cards [data-control='{id}']" data-history="{action}"></template>"##)?;
+            }
+        }
+        if !event.still && (closing || !self.active) {
+            let card = if closing { current } else { id };
+            let direction = if closing { "reverse" } else { "normal" };
+            write!(out, r##"<template data-target="#play .drawing" data-from="#cards [data-control='{card}'] .stage" data-zoom="{direction}"></template>"##)?;
+        }
+        self.control(mut *out, mut games, id, event.touch, t)
+    }
+
     fn control(mut self, out: &mut impl Write, mut games: page_games::Arcade, id: u32, touch: bool, t: f64) -> Result {
         if id == 409 {
             page_games::clear_input(mut games, self.game);
@@ -71,6 +104,55 @@ impl Play {
         }
         Ok(())
     }
+}
+
+#[test]
+fn gallery_links_own_one_history_entry_and_focus_the_last_tile() {
+    let mut play = Play::default();
+    let mut games = page_games::Arcade::default();
+    let mut out = std::string::String::new();
+    let mut event = Navigation { id: 400, clicked: true, marked: false, still: false, touch: false };
+    play.navigate(&mut out, mut games, event, 0.0).unwrap();
+    assert!(out.contains("data-history=\"push\"") && out.contains("data-zoom=\"normal\""));
+    assert!(out.contains("data-control='400'] .stage"));
+    out.clear();
+    event.marked = true;
+    play.navigate(&mut out, mut games, event, 1.0).unwrap();
+    assert!(out.is_empty());
+    event.id = 404;
+    play.navigate(&mut out, mut games, event, 1.0).unwrap();
+    assert!(out.contains("data-history=\"replace\"") && !out.contains("data-zoom"));
+    assert!(out.contains("data-attr=\"hidden\""));
+    out.clear();
+    event.id = 408;
+    play.navigate(&mut out, mut games, event, 2.0).unwrap();
+    assert!(play.active && out.contains("data-history=\"back\"") && !out.contains("data-focus"));
+    out.clear();
+    event.clicked = false;
+    event.marked = false;
+    play.navigate(&mut out, mut games, event, 2.1).unwrap();
+    assert!(!play.active && out.contains("data-zoom=\"reverse\"") && !out.contains("data-history"));
+    assert!(out.contains("data-control='404']\" data-focus"));
+    out.clear();
+    event.id = 404;
+    event.marked = true;
+    play.navigate(&mut out, mut games, event, 3.0).unwrap();
+    assert!(play.active && !out.contains("data-history"));
+}
+
+#[test]
+fn closing_a_reloaded_link_stays_here_and_reduced_motion_never_zooms() {
+    let mut play = Play::default();
+    let mut games = page_games::Arcade::default();
+    let mut out = std::string::String::new();
+    let mut event = Navigation { id: 400, clicked: false, marked: true, still: true, touch: true };
+    play.navigate(&mut out, mut games, event, 0.0).unwrap();
+    assert!(out.contains("Drag to aim") && !out.contains("data-zoom") && !out.contains("data-history"));
+    out.clear();
+    event.id = 408;
+    event.clicked = true;
+    play.navigate(&mut out, mut games, event, 1.0).unwrap();
+    assert!(!play.active && out.contains("data-history=\"clear\"") && !out.contains("data-zoom"));
 }
 
 #[test]

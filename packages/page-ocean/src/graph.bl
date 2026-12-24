@@ -3,10 +3,47 @@
 //! The deep-water spectrum, inverse transform and wake follow the original prototype in site-prototype.
 use math::{cos,sin};
 
+/// One array slice and one displacement pass per band in the spectrum.
+const BANDS: u32 = 3;
+const EDGE: u32 = 256;
+
+/// Only the reflection and the silhouette depend on the drawing buffer.
+fn resized(out: &mut impl core::fmt::Write, width: u32, height: u32) -> core::fmt::Result {
+    let half = |n: u32| (n / 2).max(32);
+    let quarter = |n: u32| (n / 4).max(32);
+    write!(out, r#""targets":{{"mirror":[{},{},"RGBA16F","smooth",null,0,1,true],"ghost":[{},{},"RGBA8","smooth"]}},"#,
+        half(width), half(height), quarter(width), quarter(height))
+}
+
+/// Draw ranges use vertex counts from the same meshes the browser uploads.
+fn geometry(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let solid = page_ship::SOLID;
+    let all = page_ship::COUNT;
+    let limb = page_ship::capsule().len() / core::mem::size_of::<[f32;4]>();
+    write!(out, r#""buffers":{{
+  "ship":[{all},[3,3,2,2,4]],
+  "capsule":[{limb},[4],[4,4,4,4],"limbs","limb_count"]
+}},
+"geometry":{{
+  "solid":[["ship","TRIANGLES",0,{solid}]],
+  "lines":[["ship","TRIANGLES",0,{solid}],["ship","LINES",{solid},{}]],
+  "instances":[["capsule","TRIANGLES",0,{limb}]],
+  "screen":[[null,"TRIANGLES",0,3]],
+  "grid":[[null,"TRIANGLE_STRIP",0,"strip"]],
+  "points":[[null,"POINTS",0,"points"]]
+}},"#, all - solid)
+}
+
 /// Rebuild the trail that already exists at the settled opening pose.
 /// Each camera has its own textures. No step advances the shared ship clock.
 fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("{")?;
+    geometry(mut *out)?;
     out.write_str(SETUP)?;
+    let levels = EDGE.ilog2() + 1;
+    write!(out, r#""past":[{EDGE},{EDGE},"RGBA16F","tile",null,{BANDS},{levels}],
+  "disp":[{EDGE},{EDGE},"RGBA16F","tile","slope",{BANDS},{levels}]}},"#)?;
+    out.write_str(ONCE)?;
     let dt = crate::voyage::STEP;
     let mut speed = 5.5;
     for tick in 1..=70 {
@@ -17,10 +54,14 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
         write!(out,r#",["draw","churn","wake",{{"was":"trail","dt":{},"by":{:?},"speed":{}}}],"#,dt,by,speed)?;
         out.write_str(r#"["swap","trail","wake"]"#)?;
     }
+    out.write_str(WAVES)?;
+    for band in 0..BANDS {
+        write!(out, r#",["draw","keep","disp",{{"a":"a","b":"b","was":"past","layer":{band},"chop":1.12}},"screen",{band}]"#)?;
+    }
     out.write_str(PASSES)
 }
 
-const SETUP: &str = r###"{
+const SETUP: &str = r###"
 "sources":{
   "drops":"uniform vec4 spray[24];\nuniform float speed;\nuniform vec2 view;\nout float opacity;\nfloat dice(float i){return fract(sin(i)*43758.5453);}\nvoid main(){\n  vec4 launch=spray[gl_VertexID/16];\n  int n=gl_VertexID%16;\n  float age=max(0.,time-46.3-launch.y);\n  float seed=launch.y*83.+float(n)*13.;\n  float life=.75+.25*dice(seed)-.62*age;\n  if(life<=0. || float(n)>=floor((launch.w-.8)*5.+.5)){\n    gl_Position=vec4(2,2,2,1);gl_PointSize=1.;opacity=0.;return;\n  }\n  vec2 along=vec2(cos(launch.x),sin(launch.x));\n  vec2 across=vec2(-along.y,along.x)*(n%2==0?1.:-1.);\n  vec2 p=17.5*along+2.*across+2.*(vec2(dice(seed+1.),dice(seed+2.))-.5);\n  vec2 velocity=4.5*across-(2.+.8*speed)*along+5.*(vec2(dice(seed+3.),dice(seed+4.))-.5);\n  float up=(3.5+launch.w*2.2)*(.4+.8*dice(seed+5.));\n  vec3 q=vec3(p+age*velocity,launch.z+age*(up-4.9*age))-eye;\n  float f=dot(q,F);\n  gl_Position=vec4(dot(q,Q)/(T*A),dot(q,U)/T,f*((FA+NE)/(FA-NE))-2.*FA*NE/(FA-NE),f);\n  gl_PointSize=(.35+.9*(1.-life))*view.y/(max(f,NE)*T);\n  opacity=life*.42;\n}",
   "droplet":"in float opacity;out vec4 o;\nvoid main(){vec2 p=gl_PointCoord*2.-1.;float r=dot(p,p);o=vec4(vec3(.62,.66,.68),1.)*opacity*exp(-r*2.6)*step(r,1.);}",
@@ -83,28 +124,32 @@ const SETUP: &str = r###"{
   "mirrorman":["cam see man down","cam noise sky paint glass shade raw"],
   "shademan":["shadow man dark","empty"]
 },
-"targets":[
-  ["under",3,1,"RGBA32F"],
-  ["noise",768,256,"RGBA32F"],
-  ["a",768,256,"RGBA32F","b"],
-  ["c",768,256,"RGBA32F","d"],
-  ["past",256,256,"ARRAY"],
-  ["disp",256,256,"ARRAY","slope"],
-  ["foam",1024,1024,"RGBA8",null,"repeat"],
-  ["dome",512,256,"RGBA16F",null,"horizon"],
-  ["wake",640,640,"RGBA16F"],
-  ["trail",640,640,"RGBA16F"],
-  ["dark",2048,2048,"DEPTH_COMPONENT24"],
-  ["mirror",2,2,"RGBA16F",null,"depth"],
-  ["ghost",4,4,"RGBA8",null,"resize"]
-],
+"samplers":{
+  "exact":["NEAREST","NEAREST","CLAMP_TO_EDGE","CLAMP_TO_EDGE"],
+  "smooth":["LINEAR","LINEAR","CLAMP_TO_EDGE","CLAMP_TO_EDGE"],
+  "shadow":["LINEAR","LINEAR","CLAMP_TO_EDGE","CLAMP_TO_EDGE",0,"COMPARE_REF_TO_TEXTURE"],
+  "tile":["LINEAR_MIPMAP_LINEAR","LINEAR","REPEAT","REPEAT",8],
+  "horizon":["LINEAR_MIPMAP_LINEAR","LINEAR","REPEAT","CLAMP_TO_EDGE"]
+},
+"targets":{
+  "under":[3,1,"RGBA32F","exact"],
+  "noise":[768,256,"RGBA32F","exact"],
+  "a":[768,256,"RGBA32F","exact","b"],
+  "c":[768,256,"RGBA32F","exact","d"],
+  "foam":[1024,1024,"RGBA8","tile",null,0,11],
+  "dome":[512,256,"RGBA16F","horizon",null,0,10],
+  "wake":[640,640,"RGBA16F","smooth"],
+  "trail":[640,640,"RGBA16F","smooth"],
+  "dark":[2048,2048,"DEPTH_COMPONENT24","shadow"],
+  "###;
+const ONCE: &str = r###"
 "once":[
   ["depth",false],
   ["draw","gaussian","noise"],
   ["draw","foam","foam"],
   ["mips","foam"]"###;
 
-const PASSES: &str = r###"],
+const WAVES: &str = r###"],
 "waves":[
   ["draw","spectrum","a",{"noise":"noise","dir":-2.35,"size":[397,61,9.7],"cut":[0,0.618018226935697,3.886506375575002,10000]}],
   ["draw","fft","c",{"a":"a","b":"b","S":2,"flat_":1}],
@@ -122,10 +167,8 @@ const PASSES: &str = r###"],
   ["draw","fft","c",{"a":"a","b":"b","S":32,"flat_":0}],
   ["draw","fft","a",{"a":"c","b":"d","S":64,"flat_":0}],
   ["draw","fft","c",{"a":"a","b":"b","S":128,"flat_":0}],
-  ["draw","fft","a",{"a":"c","b":"d","S":256,"flat_":0}],
-  ["draw","keep","disp",{"a":"a","b":"b","was":"past","layer":0,"chop":1.12},"screen",0],
-  ["draw","keep","disp",{"a":"a","b":"b","was":"past","layer":1,"chop":1.12},"screen",1],
-  ["draw","keep","disp",{"a":"a","b":"b","was":"past","layer":2,"chop":1.12},"screen",2]
+  ["draw","fft","a",{"a":"c","b":"d","S":256,"flat_":0}]"###;
+const PASSES: &str = r###"
 ],
 "passes":[
   ["depth",false],

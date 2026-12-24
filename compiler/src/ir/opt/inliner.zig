@@ -895,7 +895,13 @@ fn decide(c: Call, asked: Inlining) Decision {
     d.growth = c.growth(d.cost);
     if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
     if (c.uses == 1) d.limit +|= c.limit / 2;
-    if (d.direct != 0 or d.checks != 0 or d.folded != 0) d.limit +|= c.limit / 2;
+    const specializes = d.direct != 0 or d.checks != 0 or d.folded != 0;
+    if (specializes) d.limit +|= c.limit / 2;
+    // Keep room for one small body. Its only call takes the body with it,
+    // so even without specialization the program can shrink.
+    const small_once = c.uses == 1 and c.raw <= choices.limits.leaf;
+    if (c.room -| c.raw < choices.limits.leaf and !small_once and asked == .auto and d.callee_samples == 0 and !specializes)
+        d.limit = @min(d.limit, native_size);
     if (asked == .hint) d.limit *|= 2;
     if (asked == .always) d.limit = std.math.maxInt(usize);
     if (asked == .never) {
@@ -1495,6 +1501,61 @@ test "a cold caller takes in what is hardly longer than its call" {
         try t.expectEqual(@as(u32, if (cold and length != 1) 0 else 2), try inlineSmallFunctions(a, &m, 155));
         try ssa.validateModule(a, &m);
     };
+}
+
+test "inliner saves scarce caller space for small or specialized calls" {
+    for ([_]u16{ native_size, choices.limits.leaf }) |fields| try expectRoom(fields);
+}
+
+fn expectRoom(fields: u16) !void {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "table", &.{ .ptr, .u64 }, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const out = try b.param(0);
+    const base = try b.param(1);
+    for (0..fields) |i| try b.store64(out, try b.add(base, try b.constU64(i)), @intCast(8 * i));
+    try b.ret(null);
+    var table = try b.finish();
+    var c = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .void);
+    defer c.deinit();
+    c.switchToBlock(try c.createBlock());
+    const x = try c.param(0);
+    const slot = try c.stackAlloc(8 * fields, 8);
+    _ = try c.call(0, .void, &.{ slot, x });
+    _ = try c.call(0, .void, &.{ slot, try c.constU64(8) });
+    try c.ret(null);
+    const caller = try c.finish();
+    const ops = caller.insts.items(.op);
+    const site = std.mem.findScalar(ssa.Op, ops, .call).?;
+    var call = Call{
+        .caller = &caller,
+        .site = site,
+        .callee = &table,
+        .uses = 1,
+        .limit = choices.limits.graph,
+        .available = choices.limits.caller,
+        .program = choices.limits.caller,
+        .room = table.insts.len + choices.limits.leaf,
+        .raw = table.insts.len,
+    };
+    try t.expect(why_inlined(call).refused == null);
+    call.room -= 1;
+    const expected: ?call_graph.Refusal = if (fields == native_size) null else .cost;
+    try t.expectEqual(expected, why_inlined(call).refused);
+    call.uses = 2;
+    try t.expect(why_inlined(call).refused == .cost);
+    try t.expect(decide(call, .hint).refused == null);
+    table.profile_count = 1;
+    try t.expect(why_inlined(call).refused == null);
+    table.profile_count = 0;
+    call.site = std.mem.findScalarPos(ssa.Op, ops, site + 1, .call).?;
+    try t.expect(why_inlined(call).refused == null);
+    call.room = call.raw - 1;
+    try t.expect(why_inlined(call).refused == .budget);
 }
 
 test "native samples limit automatic inline growth but preserve explicit and unmeasured calls" {
