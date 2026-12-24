@@ -1734,7 +1734,10 @@ pub const Queue = struct {
                     error.GapFreezeTrait => false,
                     else => return err,
                 };
-                if (alone) self.workOf(i).exclusive_inputs |= @as(u32, 1) << @intCast(index);
+                if (!alone) continue;
+                // Behind a wrapper nothing else asks how large it is. Without an answer the promise has no size.
+                code.records_api.remember(&self.records, self.a, &self.layout, target) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                self.workOf(i).exclusive_inputs |= @as(u32, 1) << @intCast(index);
                 continue;
             }
             if (self.ts.tag(arg.ty) != .ref) continue;

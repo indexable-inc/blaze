@@ -126,6 +126,14 @@ test "rust.code facts a struct that is nothing but a unique borrow is one" {
         } else return error.NoParameter;
         try t.expectEqual(null, f.borrow(@intCast(at)));
     }
+    // No body names what is behind it, so nothing else asks for its size.
+    const only = try probe(arena.allocator(),
+        \\#[lang="unpin"] auto trait Unpin{} struct Far{a:u64,b:u64,c:u64} struct Cursor<'a>{far:&'a mut Far} fn use_up(x:Cursor<'_>)->u64{0} fn probe(x:Cursor<'_>)->u64{use_up(x)}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{let f:fn(Cursor<'_>)->u64=probe;(f as usize==0) as i32}
+    );
+    const at = std.mem.findScalar(ssa.Op, only.insts.items(.op), .param).?;
+    try t.expect(only.borrow(@intCast(at)).?.exclusive);
+    try t.expectEqual(24, only.borrow(@intCast(at)).?.bytes);
 }
 
 /// The ways that the front end proved are never taken.
