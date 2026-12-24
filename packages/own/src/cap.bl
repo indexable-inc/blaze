@@ -943,11 +943,36 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     /// `self` if allocation fails or overflows `I::MAX`.
     #[inline]
     pub fn try_push(#[blaze::consumes] &mut self, #[blaze::consumes] value: T) -> Result<(), Refused<T>> using alloc: Alloc<'_> {
-        if self.raw.len() == self.raw.capacity() {
-            if let Err(why) = self.try_reserve(1) {
-                return Err(Refused { value, why });
-            }
+        self.try_push_from(value, |value| value)
+    }
+
+    /// Append a nested owner. Keep its teardown armed until the vector has space.
+    /// On refusal or unwind during reserve, release it through the active allocator.
+    /// Use [`Self::try_push`] to recover the original value instead.
+    #[inline]
+    pub fn try_push_or_drop<'a>(
+        #[blaze::consumes] &mut self,
+        #[blaze::consumes] value: T,
+    ) -> Result<(), AllocFailure>
+    using alloc: Alloc<'a>
+    where
+        T: DropWith<Alloc<'a>>,
+    {
+        let guarded = crate::LinearGuard::new(value, |value| value.drop_with(alloc));
+        self.try_push_from(guarded, crate::LinearGuard::dismiss).map_err(|r| r.why)
+    }
+
+    #[inline]
+    fn try_push_from<V>(
+        #[blaze::consumes] &mut self,
+        #[blaze::consumes] input: V,
+        take: impl FnOnce(V) -> T,
+    ) -> Result<(), Refused<V>>
+    using alloc: Alloc<'_> {
+        if let Err(why) = self.try_reserve(1) {
+            return Err(Refused { value: input, why });
         }
+        let value = take(input);
         // SAFETY: `self.raw.len() < self.raw.capacity()` after reserving at least 1 slot.
         unsafe { self.raw.push_unchecked(value) };
         Ok(())
