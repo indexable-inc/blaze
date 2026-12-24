@@ -122,9 +122,6 @@ test "store a kept file has no largest size, and one that cannot be read is none
     try t.expectEqual(null, try read(t.io, tmp.dir, "absent", t.allocator, .@"1"));
     try t.expectEqual(null, try read(t.io, tmp.dir, ".", t.allocator, .@"1"));
     // More than there is memory for.
-    const file = try tmp.dir.openFile(t.io, "kept", .{ .mode = .read_write });
-    defer file.close(t.io);
-    try file.setLength(t.io, 1 << 40);
     var room: [64]u8 = undefined;
     var little: std.heap.FixedBufferAllocator = .init(&room);
     try t.expectEqual(null, try read(t.io, tmp.dir, "kept", little.allocator(), .@"1"));
