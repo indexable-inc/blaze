@@ -194,7 +194,6 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     try Trace.capture(module, "tail-cycle");
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
     // now. What stands for a division comes last, when no pass wants to read the division any more.
-    var again = false;
     const settled = try scratch.alloc(bool, module.functions.items.len);
     @memset(settled, false);
     var copies: @import("short_copies.zig") = .{};
@@ -205,39 +204,21 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         const claimed: Before = .of(f);
         const trusted = runs(.proofs) and try cfg.trust(allocator, f);
         try claimed.check(f, "proofs", trusted);
-        if (trusted) {
-            changes[i] = true;
-            again = true;
-        }
         // A caller that has the bytes as values wants to see them read one by one, so not before everything is inlined.
         const apart: Before = .of(f);
         const gathered = runs(.gather) and try @import("gather.zig").run(allocator, f, local.allocator());
         try apart.check(f, "gather", gathered);
-        if (gathered) {
-            changes[i] = true;
-            again = true;
-        }
         const called: Before = .of(f);
         const written = runs(.short_copies) and try copies.run(allocator, module, i, local.allocator());
         try called.check(f, "short_copies", written);
-        if (written) {
-            changes[i] = true;
-            again = true;
-        }
-        for (f.insts.items(.op)) |op| switch (op) {
-            .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
-                changes[i] = true;
-                again = true;
-                break;
-            },
-            else => {},
-        };
+        const divides = std.mem.findAny(ssa.Op, f.insts.items(.op), &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul }) != null;
+        if (trusted or gathered or written or divides) changes[i] = true;
         if (opts.vectors and !changes[i] and @import("loop_lanes.zig").candidate(f)) {
             changes[i] = true;
             settled[i] = true;
-            again = true;
         }
     }
+    const again = std.mem.findScalar(bool, changes[0..module.functions.items.len], true) != null;
     if (pending == null and again) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .settled = settled, .layout = opts.hot_cold_layout, .vectors = opts.vectors }));
     return total;
 }

@@ -648,3 +648,50 @@ test "a branch that says a proof removes the same check after it, then itself" {
         try std.testing.expectEqual(left, std.mem.countScalar(Op, ops, .trap));
     }
 }
+
+test "a loop body may read what its second counter is next" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var module: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "ring", &.{ .u64, .u64 }, .u64);
+    const head = blk: {
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        break :blk try b.createBlock();
+    };
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    for ([_]u64{ 0, 5, 0 }, 0..) |init, v| try b.writeVar(@intCast(v), 0, try b.constU64(init));
+    const n = try b.param(0);
+    const x = try b.param(1);
+    try b.jump(head);
+    b.switchToBlock(head);
+    try b.branch(try b.cmp(.cmp_ult, try b.readVar(0, head), n), body, exit);
+    try b.sealBlock(body);
+    b.switchToBlock(body);
+    const i = try b.readVar(0, body);
+    const next = try b.add(try b.readVar(1, body), try b.constU64(3));
+    const seen = try b.mul(try b.bitXor(next, x), try b.add(i, x));
+    try b.writeVar(2, body, try b.add(try b.readVar(2, body), seen));
+    try b.writeVar(1, body, next);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try b.sealBlock(exit);
+    b.switchToBlock(exit);
+    try b.ret(try b.readVar(2, exit));
+    try module.functions.append(a, try b.finish());
+    var want: [14]u64 = undefined;
+    const Run = struct {
+        fn one(m: *const ssa.Module, to: std.mem.Allocator, count: usize) !u64 {
+            var run_: ssa.Interp = .init(to, m, .{});
+            return (try run_.call(0, &.{ .{ .word = count }, .{ .word = 77 } })).bits();
+        }
+    };
+    for (&want, 0..) |*w, count| w.* = try Run.one(&module, a, count);
+    _ = try opt.optimizeModule(a, &module);
+    try ssa.validateModule(a, &module);
+    for (want, 0..) |w, count| try t.expectEqual(w, try Run.one(&module, a, count));
+}

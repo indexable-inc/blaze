@@ -130,28 +130,18 @@ pub const EscapeScan = struct {
     slots: Bitset,
     ops: []const ssa.Op,
     base: []const ValueId,
-    ignore_ret: bool = false,
 
+    /// Marks the stack slots whose address goes nowhere but into loads and stores.
     pub fn direct(f: *Function, slots: Bitset) void {
-        directWith(f, slots, false);
+        for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc) {
+            slots.set(i);
+        };
+        among(f, slots);
     }
 
     /// Keeps of `values` those that are only the bases of loads and stores.
     pub fn among(f: *Function, values: Bitset) void {
-        const proof = EscapeScan{ .slots = values, .ops = f.insts.items(.op), .base = f.insts.items(.lhs), .f = f, .ignore_ret = false };
-        proof.scan();
-    }
-
-    pub fn directExceptRet(f: *Function, slots: Bitset) void {
-        directWith(f, slots, true);
-    }
-
-    fn directWith(f: *Function, slots: Bitset, ignore_ret: bool) void {
-        const ops = f.insts.items(.op);
-        for (ops, 0..) |op, i| if (op == .stack_alloc) {
-            slots.set(i);
-        };
-        const proof = EscapeScan{ .slots = slots, .ops = ops, .base = f.insts.items(.lhs), .f = f, .ignore_ret = ignore_ret };
+        const proof = EscapeScan{ .slots = values, .ops = f.insts.items(.op), .base = f.insts.items(.lhs), .f = f };
         proof.scan();
     }
 
@@ -168,7 +158,6 @@ pub const EscapeScan = struct {
 
     fn scan(self: @This()) void {
         for (self.ops, 0..) |op, i| {
-            if (op == .ret and self.ignore_ret) continue;
             var inputs = self.f.operands(i);
             while (inputs.next()) |input| {
                 if (input.kind == .lhs and (op.accessWidth() != 0 or op == .gep))

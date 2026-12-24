@@ -227,7 +227,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
 /// Inlines straight-line leaves and small control-flow graphs
 /// directly at call sites across the module, returning the number of inlined call sites.
 pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: usize) !u32 {
-    return inlineSmallFunctionsTracked(allocator, module, max_insts, null, false, null);
+    return inlineActive(allocator, module, max_insts, null, false, null, null);
 }
 
 // Last use is a traversal position, independent of the caller's ID.
@@ -291,10 +291,6 @@ const CallOrder = struct {
         return order.ids[rank];
     }
 };
-
-pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool, specialize: bool, team: ?*pool.WorkPool) !u32 {
-    return inlineActive(allocator, module, max_insts, modified, specialize, team, null);
-}
 
 pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool, specialize: bool, team: ?*pool.WorkPool, work: ?*call_graph.Work) !u32 {
     if (modified) |mask| @memset(mask, false);
@@ -1016,7 +1012,7 @@ fn straight(f: *ssa.Function, limit: usize) bool {
         const end = f.insts.get(block.inst_end - 1);
         switch (end.op) {
             .jump => at = end.aux,
-            .ret => return !slots or (!returnsStackSlot(f) and localStack(f)),
+            .ret => return !slots or localStack(f),
             else => return false,
         }
     }
@@ -1030,11 +1026,7 @@ fn localStack(f: *ssa.Function) bool {
     var buffer = std.heap.FixedBufferAllocator.init(&storage);
     const a = buffer.allocator();
     const slots = Bitset.init(a, f.insts.len) catch return false;
-    if (f.ret_type.isPair()) {
-        @import("store_forward.zig").EscapeScan.directExceptRet(f, slots);
-    } else {
-        @import("store_forward.zig").EscapeScan.direct(f, slots);
-    }
+    @import("store_forward.zig").EscapeScan.direct(f, slots);
     for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc and !slots.get(i)) return false;
     return true;
 }
