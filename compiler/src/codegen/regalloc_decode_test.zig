@@ -476,6 +476,34 @@ test "an instruction of the processor passes the allocation check on words" {
     try testing.expectError(error.UnsupportedOp, compile(a, &m, 1));
 }
 
+test "a register is saved in front of the address of a thread's own data" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The input stays in the register that it comes in and that the call wants, but on one way the address comes there.
+    var m = ssa.Module{};
+    var b = try ssa.SsaBuilder.init(a, "counted", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const again = try b.createBlock();
+    const x = try b.param(0);
+    // Seldom.
+    for (1..6) |bit| {
+        const next = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, try b.bitAnd(x, try b.constU64(@as(u64, 1) << @intCast(bit))), try b.constU64(0)), again, next);
+        b.switchToBlock(next);
+    }
+    const own = try b.threadAddr(0);
+    // The input is wanted more in a register than the address, which waits.
+    var sum = x;
+    for (0..64) |k| sum = try b.bitXor(try b.mul(sum, x), try b.constU64(k));
+    try b.store64(own, sum, 0);
+    try b.jump(again);
+    b.switchToBlock(again);
+    try b.ret(try b.call(0, .u64, &.{x}));
+    _ = try m.addFunction(a, try b.finish());
+    for ([_]u32{ 0, 1 }) |processor| try compile(a, &m, processor);
+}
+
 test "every operation passes the allocation check with every kind of constant" {
     var s = Sweep{ .arena = .init(testing.allocator) };
     defer s.arena.deinit();

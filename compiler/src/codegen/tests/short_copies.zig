@@ -53,21 +53,23 @@ test "a copy to where there is room gives the bytes and zeros, and reads nothing
             errdefer std.debug.print("{d} bytes, {d} behind them, room for {d}\n", .{ n, behind, room });
             try t.expectEqual(@intFromPtr(dest.ptr), run(dest.ptr, source.ptr, n, room));
             try t.expectEqualSlices(u8, source, dest[0..n]);
-            const zeros = n != 0 and n < @min(32, room) and dest[n] == 0;
+            const zeros = n < @min(32, room) and dest[n] == 0;
             const written = if (zeros) 32 else n;
             for (dest[n..written]) |byte| try t.expectEqual(0, byte);
             for (dest[written..]) |byte| try t.expectEqual(0xcc, byte);
             for (to.page[0 .. to.page.len - room]) |byte| try t.expectEqual(0xcc, byte);
             // It is the fast way that is tested, and where the source or the room ends too early it is not taken.
-            if (n != 0 and n < @min(32, room)) try t.expectEqual(room >= 32 and n + behind >= 32, zeros);
+            if (n < @min(32, room)) try t.expectEqual(room >= 32 and (n + behind >= 32 or n + behind == 0), zeros);
             wide += @intFromBool(zeros);
         }
     };
     try t.expect(wide > 100);
     // With no bytes the source may be anywhere.
-    @memset(to.page, 0xcc);
-    _ = run(to.page.ptr, @ptrFromInt(1), 0, 64);
-    try t.expect(std.mem.allEqual(u8, to.page, 0xcc));
+    for ([_]usize{ 1, @intFromPtr(from.page.ptr) + from.page.len, std.math.maxInt(u64) }) |nowhere| {
+        @memset(to.page, 0xcc);
+        _ = run(to.page.ptr, @ptrFromInt(nowhere), 0, 64);
+        try t.expect(std.mem.allEqual(u8, to.page[32..], 0xcc));
+    }
 }
 
 test "a copy from a small object of the frame brings nothing of its neighbours along" {

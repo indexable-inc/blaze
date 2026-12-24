@@ -162,9 +162,6 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     /// Returns `false` if `literals` or spare capacity is insufficient.
     #[inline(always)]
     pub fn write_lits_wild(&mut self, literals: &[u8], lit_pos: usize, lit_len: usize) -> bool {
-        if lit_len == 0 {
-            return true;
-        }
         let Some(end) = lit_pos.checked_add(lit_len) else {
             return false;
         };
@@ -173,10 +170,6 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         };
         if lit_len > self.spare() {
             return false;
-        }
-        // Most literals are short, and mostly more input stands behind them.
-        if lit_len <= 16 && let Some(block) = literals[lit_pos..].first_chunk::<16>() && self.vec.extend_from_block(block, lit_len) {
-            return true;
         }
         self.vec.extend_from_slice(src);
         true

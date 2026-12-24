@@ -6,7 +6,8 @@
 //! The front end says how much room there is, as a fourth argument of `memcpy` that the library does not look at
 //! (`rust/code/transfer.zig`). Only an append knows it, and what lies in the room behind the copied bytes has no value
 //! afterwards. The program checks each of the three things that this needs, and calls the library where one is missing:
-//! - There are 1 to 32 bytes. With none, the address of the source may be that of nothing.
+//! - There are at most 32 bytes. With none, the address of the source may be that of nothing, and the copy reads the
+//!   masks in its place. No branch asks for that: whether a text is empty is hard to guess.
 //! - There is room for 32.
 //! - The 32 bytes from the source on lie in the page of the first, so the hardware has them, see `peek128`.
 //! What lies behind the source is masked off before it goes anywhere. So the bytes that this writes are those of the
@@ -69,8 +70,7 @@ fn copy(a: A, m: *ssa.Module, at: u32) !F {
     const source = try b.param(1);
     const n = try b.param(2);
     const room = try b.param(3);
-    const most = try b.constU64(wide);
-    try b.branch(try b.cmp(.cmp_ult, try b.sub(n, try b.constU64(1)), most), few, far);
+    try b.branch(try b.cmp(.cmp_ule, n, try b.constU64(wide)), few, far);
     b.switchToBlock(few);
     // A second question of one branch has five bits for its number.
     try b.branch(try b.cmp(.cmp_ult, try b.constU64(wide - 1), room), fits, far);
@@ -78,11 +78,13 @@ fn copy(a: A, m: *ssa.Module, at: u32) !F {
     const low = try b.bitAnd(source, try b.constU64(ssa.smallest_page - 1));
     try b.branch(try b.cmp(.cmp_ule, low, try b.constU64(ssa.smallest_page - wide)), near, far);
     b.switchToBlock(near);
-    const mask = try b.add(try b.strPtr(at + wide, 0), try b.sub(try b.constU64(0), n));
+    const none = try b.constU64(0);
+    const mask = try b.add(try b.strPtr(at + wide, 0), try b.sub(none, n));
+    const from = try b.select(.u64, try b.cmp(.cmp_eq, n, none), mask, source);
     var parts: [2]ssa.ValueId = undefined;
     for (&parts, 0..) |*part, i| {
         const offset: u32 = @intCast(16 * i);
-        part.* = try b.v128(.vand128, try b.peek128(source, offset), try b.load128(.u8x16, mask, offset));
+        part.* = try b.v128(.vand128, try b.peek128(from, offset), try b.load128(.u8x16, mask, offset));
     }
     for (parts, 0..) |part, i| try b.store128(dest, part, @intCast(16 * i));
     try b.jump(end);
@@ -120,23 +122,24 @@ test "a short copy to where there is room depends on nothing but its bytes, wher
     try ssa.validateModule(a, &m);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    for (1..33) |n| for (0..64) |place| {
+    for (0..33) |n| for (0..64) |place| {
         var i = ssa.Interp.init(arena.allocator(), &m, .{});
         i.place = 64 * place;
         const dest = try i.allocate(40, 8);
-        const source = try i.allocate(@intCast(n), 1);
+        const source = try i.allocate(@intCast(@max(1, n)), 1);
         for (0..5) |w| try i.store(.{ .slot = dest }, @intCast(8 * w), 8, .{ .word = 0xcccc_cccc_cccc_cccc });
         for (0..n) |k| try i.store(.{ .slot = source }, @intCast(k), 1, .{ .word = 0x80 + k });
         const args = [_]ssa.Interp.Value{ .{ .slot = dest }, .{ .slot = source }, .{ .word = n }, .{ .word = 32 } };
         const low = (64 * place + source.base) % ssa.smallest_page;
-        if (low + wide > ssa.smallest_page) {
+        const near = low + wide <= ssa.smallest_page;
+        if (!near and n != 0) {
             // The call of the library, which only a machine has.
             try t.expectError(error.Unknown, i.call(id, &args));
             continue;
         }
         _ = try i.call(id, &args);
         for (0..40) |k| {
-            const byte: u64 = if (k < n) 0x80 + k else if (k < 32) 0 else 0xcc;
+            const byte: u64 = if (k < n) 0x80 + k else if (near and k < wide) 0 else 0xcc;
             try t.expectEqual(byte, try (try i.load(.{ .slot = dest }, @intCast(k), 1)).bits());
         }
     };
