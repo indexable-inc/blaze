@@ -416,11 +416,8 @@ fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !vo
         try b.store128(dest, try b.v128(z.op, first, try b.load128(t, if (z.y) x else y, 0)), 0);
         return;
     }
-    const packed_ = op.size == 16 and len * op.lane == 16 and switch (c.target) {
-        .apple_arm64, .aapcs64 => true,
-        // SSE2 has no table.
-        .sysv, .win64 => false,
-    };
+    // SSE2 has no table.
+    const packed_ = op.size == 16 and len * op.lane == 16 and (c.target == .apple_arm64 or c.target == .aapcs64);
     if (packed_) if (halved(op, idx)) |every| {
         const first = try b.load128(every.valueType(), x, 0);
         return b.store128(dest, try b.v128(every, first, try b.load128(every.valueType(), y, 0)), 0);
