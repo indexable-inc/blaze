@@ -611,13 +611,12 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 .address => unreachable,
             };
 
-            // An unsigned sum wraps exactly when it is less than either addend.
-            // Test the other addend so the sum can reuse the accumulator's register.
-            if (cur_op == .cmp_ult and a < orig_n and b < orig_n and ops[a] == .add and tys[a] == .u64 and ops[b] == .phi and tys[b] == .u64) {
-                const other = if (lhss[a] == b) rhss[a] else if (rhss[a] == b) lhss[a] else b;
-                // A preceding rewrite may refer to an instruction still waiting for insertion.
-                if (other < orig_n and ops[other] != .phi and tys[other] == .u64 and !is_const.get(other)) {
-                    b = other;
+            // Test the same addend in both orderings so a no-carry branch also settles a carry test.
+            if (cur_op == .cmp_ult or cur_op == .cmp_ule) {
+                const sum, const old = if (cur_op == .cmp_ult) .{ a, b } else .{ b, a };
+                if (otherAddend(&known, sum, old)) |other| {
+                    if (cur_op == .cmp_ult) b = other else a = other;
+                    lhss[i] = a;
                     rhss[i] = b;
                     stats.strength_reduced += 1;
                 }
@@ -875,7 +874,7 @@ test "select of one and zero needs a proven boolean to reuse its condition" {
 
 test "the overflow comparison lets the sum replace its accumulator" {
     const a = std.testing.allocator;
-    for ([_]Op{ .cmp_ult, .cmp_lt }) |op| {
+    for ([_]Op{ .cmp_ult, .cmp_lt, .cmp_ule, .cmp_le }) |op| {
         var b = try ssa.SsaBuilder.init(a, "carry", &.{.u64}, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -889,7 +888,8 @@ test "the overflow comparison lets the sum replace its accumulator" {
         const old = try b.readVar(0, body);
         const sum = try b.add(old, amount);
         try b.writeVar(0, body, sum);
-        try b.branch(try b.cmp(op, sum, old), exit, body);
+        const inverse = op == .cmp_ule or op == .cmp_le;
+        if (inverse) try b.branch(try b.cmp(op, old, sum), body, exit) else try b.branch(try b.cmp(op, sum, old), exit, body);
         b.switchToBlock(exit);
         try b.ret(sum);
         var f = try b.finish();
@@ -897,7 +897,8 @@ test "the overflow comparison lets the sum replace its accumulator" {
         _ = try @import("pipeline.zig").optimizeFunc(a, &f);
         try ssa.validateFunc(a, &f, null);
         const cmp = std.mem.findScalar(Op, f.insts.items(.op), op) orelse return error.MissingComparison;
-        try std.testing.expectEqual(if (op == .cmp_ult) Op.param else Op.phi, f.insts.items(.op)[f.insts.items(.rhs)[cmp]]);
+        const operand = if (inverse) f.insts.items(.lhs)[cmp] else f.insts.items(.rhs)[cmp];
+        try std.testing.expectEqual(if (op == .cmp_ult or op == .cmp_ule) Op.param else Op.phi, f.insts.items(.op)[operand]);
     }
 }
 
@@ -992,4 +993,15 @@ test "an inner instruction of a rule is a value like any other" {
             try t.expectEqual(if (way[0]) inside +% (x -% 48) else inside, try (try i.run(&f, &.{ .{ .word = x }, .unknown })).bits());
         };
     };
+}
+
+/// An unsigned sum wraps exactly when it is less than either addend.
+/// Test against the non-accumulator so the sum can reuse the old register.
+fn otherAddend(f: *const rules.Facts, sum: ValueId, old: ValueId) ?ValueId {
+    // A preceding rewrite may refer to an instruction still waiting for insertion.
+    if (sum >= f.ops.len or old >= f.ops.len) return null;
+    if (f.ops[sum] != .add or f.tys[sum] != .u64 or f.ops[old] != .phi or f.tys[old] != .u64) return null;
+    const other = if (f.lhs[sum] == old) f.rhs[sum] else if (f.rhs[sum] == old) f.lhs[sum] else return null;
+    if (other >= f.ops.len or f.ops[other] == .phi or f.tys[other] != .u64 or f.is_const.get(other)) return null;
+    return other;
 }
