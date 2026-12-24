@@ -46,7 +46,9 @@ fn inputs_drive_the_player_and_restart_consumes_the_tap() {
         draw(mut games,&mut image,3,n as f64/30.0,1.5,false).unwrap();
     }
     assert!(lost(games,3));
-    assert!(image.contains("Tap to play again"));
+    assert!(!image.contains("Tap to play again"));
+    assert_eq!(best(games,3),0);
+    assert!(!record(games,3));
     pointer(mut games,3,1,0.4,0.5);
     draw(mut games,&mut image,3,1.0,1.5,false).unwrap();
     assert_eq!(games.games[0][3].over,0.0);
