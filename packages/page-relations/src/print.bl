@@ -26,13 +26,13 @@ fn caption(out: &mut impl core::fmt::Write, seen: usize, all: Roster, width: f64
     let text = core::str::from_utf8(&words.bytes[..words.len]).map_err(|_|core::fmt::Error)?;
     let mut used = 0;
     let mut line = 0;
-    write!(out, r#"<text x="9" y="{h:.1}">"#)?;
+    write!(out, r#"<text x="9" y="{h:.3}">"#)?;
     for word in text.split_whitespace() {
         let n = word.chars().count();
         if used > 0 && used + 1 + n > limit {
             line += 1;
             if line >= 4 { break; }
-            write!(out, r#"</text><text x="9" y="{:.1}">"#, h + size * 1.5 * line as f64)?;
+            write!(out, r#"</text><text x="9" y="{:.3}">"#, h + size * 1.5 * line as f64)?;
             used = 0;
         }
         if used != 0 { out.write_str(" ")?; used += 1; }
@@ -46,9 +46,9 @@ fn show(out: &mut impl core::fmt::Write, x: f64, y: f64, w: f64, size: f64, seen
     let fw = w - 18.0;
     let h = fw * 0.75;
     let total = h + 22.0 + size * 6.0;
-    write!(out, r##"<g id="watch-print" transform="translate({x:.1} {y:.1})" font-family="Blaze Mono,monospace" font-size="{size:.0}" dominant-baseline="central" fill="#1b1b1a">
+    write!(out, r##"<svg overflow="hidden"><g id="watch-print" transform="translate({x:.3} {y:.3})" font-family="Blaze Mono,monospace" font-size="{size:.0}" fill="#1b1b1a">
 <rect width="{w:.1}" height="{total:.1}" rx="2" fill="light-dark(#fbf9f3,#d9d4c7)" filter="url(#print-shadow)"/>
 <circle cx="{:.1}" cy="4" r="3" fill="#ff6a00"/>"##, w * 0.5)?;
-    caption(mut *out, seen, all, fw, 9.0 + h + size * 1.5 * 0.85, size)?;
-    write!(out, r##"</g><template data-target="#watch-film" data-attr="style">position:absolute;pointer-events:none;overflow:hidden;left:{:.1}px;top:{:.1}px;width:{fw:.1}px;height:{h:.1}px</template>"##, x+9.0, y+9.0)
+    caption(mut *out, seen, all, fw, super::paper::baseline(9.0 + h + size * 1.5 * 0.85, size), size)?;
+    write!(out, r##"</g></svg><template data-target="#watch-film" data-attr="style">position:absolute;pointer-events:none;overflow:hidden;outline:1px solid #0003;outline-offset:-1px;left:{:.3}px;top:{:.3}px;width:{fw:.3}px;height:{h:.3}px</template>"##, x+9.0, y+9.0)
 }

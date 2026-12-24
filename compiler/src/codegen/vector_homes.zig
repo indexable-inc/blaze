@@ -157,9 +157,9 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     try out.insts.ensureTotalCapacity(a, source.insts.len + 4 * count);
 
     // Every edge writes the phi's second home, and the block copies it when all its phis are there.
-    // So a phi may read another phi of its block, and an edge needs no block of its own. Phis of several blocks have one
-    // such home together, unless some block would write two values to it: whoever leaves a loop reads what the next turn
-    // would have read, and no turn copies it for him.
+    // So a phi may read another phi of its block, and an edge needs no block of its own.
+    // The exit and the next turn of a loop can share a write. Keep unrelated joins
+    // independent so that one loop's register choices do not constrain another.
     const incoming = try a.alloc(Id, source.insts.len);
     defer a.free(incoming);
     var all_phis: std.ArrayList(Id) = .empty;
@@ -327,15 +327,34 @@ fn readExit(b: *Builder, n: ssa.BlockId, incoming: []const Id, uses: []const u32
     }
 }
 
+test "unrelated vector joins leave their registers independent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Function = .{ .name = "joins" };
+    for (0..2) |i| try f.insts.append(a, .{ .op = .phi, .ty = .u64x2, .lhs = @intCast(i * 2), .rhs = 2 });
+    for (0..4) |i| try f.phi_incomings.append(a, .{ .block = @intCast(i), .value = @intCast(i + 2) });
+    const inc = &f.phi_incomings.items[2];
+    const incoming = [_]Id{ 7, NONE };
+    try std.testing.expect(!together(&f, &incoming, &.{0}, 7, 1));
+    inc.block = 1;
+    try std.testing.expect(!together(&f, &incoming, &.{0}, 7, 1));
+    inc.value = 3;
+    try std.testing.expect(together(&f, &incoming, &.{0}, 7, 1));
+}
+
 /// Whether `p` can get its values through `home`, as those of `before` do that have it.
 fn together(f: *const Function, incoming: []const Id, before: []const Id, home: Id, p: Id) bool {
+    var shared = false;
     for (before) |q| {
         if (incoming[q] != home) continue;
         for (f.phiArgsOf(q)) |x| for (f.phiArgsOf(p)) |y| {
-            if (x.block == y.block and x.value != y.value) return false;
+            if (x.block != y.block) continue;
+            if (x.value != y.value) return false;
+            shared = true;
         };
     }
-    return true;
+    return shared;
 }
 
 const arm = @import("aarch64/vector_registers.zig");

@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn each_query_answers_even_without_a_drawing_frame() {
+    let scene = Mobile::new();
+    for (query, count) in [(0,24), (1,4), (2,21), (3,18)] {
+        let mut patch = std::string::String::new();
+        scene.ask(&mut patch, 24, query).unwrap();
+        let answer = std::format!(r##"<template data-target="#relations .says">{count} of 24 sailors"##);
+        assert!(patch.contains(answer.as_str()));
+        assert_eq!(patch.matches("aria-checked").count(), 4);
+        assert!(patch.contains(&std::format!("data-value='{query}']\" data-attr=\"aria-checked\">true")));
+    }
+}
+
+#[test]
+fn labels_and_captions_center_the_em_square() {
+    // Blaze Mono canvas text metrics at the phone, caption and desktop sizes.
+    for (font, offset) in [(12.0, 2.89), (13.0, 3.125), (15.0, 3.61)] {
+        assert!((paper::baseline(0.0, font) - offset).abs() < 0.01);
+    }
+    let mut scene = Mobile::new();
+    let mut svg = std::string::String::new();
+    scene.draw(&mut svg, 0.0, 24, 0, 342.0, 803.0).unwrap();
+    assert!(!svg.contains("dominant-baseline=\"central\""));
+    assert!(svg.contains(r#"<text y="15.072""#));
+    assert!(svg.contains(r#"<text x="9" y="213.762">Wren"#));
+}
+
+#[test]
 fn opening_watch() {
     let mut scene = Mobile::new();
     let mut svg = std::string::String::new();
@@ -91,6 +118,8 @@ fn drag_and_hover_follow_the_same_tag_on_a_phone() {
     svg.clear();
     scene.draw(&mut svg, 0.02, 24, 1, 375.0, 773.0).unwrap();
     assert!(svg.contains("Ida goes to lead"));
+    assert_eq!(svg.matches("data-sailor=").count(), 24);
+    assert!(svg.rsplit("data-sailor=").next().unwrap().starts_with("\"0\""));
     assert_eq!(scene.tags[FIRST].x, 120.0);
     let mut answer = std::string::String::new();
     scene.answer(&mut answer, 24, 1).unwrap();
@@ -103,6 +132,25 @@ fn drag_and_hover_follow_the_same_tag_on_a_phone() {
     assert_eq!(scene.over, 0);
     assert_eq!(svg.matches("data-sailor=").count(), 4);
     assert!(!svg.contains("Ida goes to lead"));
+}
+
+#[test]
+fn dragging_past_the_edge_stops_the_tag() {
+    let mut scene = Mobile::new();
+    let mut svg = std::string::String::new();
+    scene.draw(&mut svg, 0.0, 24, 0, 342.0, 803.0).unwrap();
+    let ida = scene.tags[FIRST];
+    scene.pointer(1, ida.x, ida.y + 10.0);
+    scene.pointer(0, -100.0, -100.0);
+    for t in [0.01, 0.02] {
+        svg.clear();
+        scene.draw(&mut svg, t, 24, 0, 342.0, 803.0).unwrap();
+    }
+    let tag = scene.tags[FIRST];
+    assert_eq!(tag.x, tag.width * 0.5 + 9.0);
+    assert_eq!(tag.y, 9.0);
+    assert_eq!(tag.vx, 0.0);
+    assert_eq!(tag.vy, 0.0);
 }
 
 #[test]
