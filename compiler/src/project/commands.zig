@@ -1087,11 +1087,13 @@ const Permissions = struct {
     env: std.ArrayList(S) = .empty,
     net: bool = false,
     stdin: bool = false,
+    audio: bool = false,
 
     fn add(self: *Permissions, a: A, grant: grants.Grant) !void {
         switch (grant) {
             .net => self.net = true,
             .stdin => self.stdin = true,
+            .audio => self.audio = true,
             .read => |path_name| try self.read.append(a, path_name),
             .write => |path_name| try self.write.append(a, path_name),
             .env => |name| try self.env.append(a, name),
@@ -1104,6 +1106,7 @@ const Permissions = struct {
         o.env = self.env.items;
         o.net = self.net;
         o.stdin = self.stdin;
+        o.audio = self.audio;
     }
 };
 
@@ -1120,6 +1123,7 @@ pub const RunOptions = struct {
     build: BuildOptions,
     member: ?S = null,
     net: bool = false,
+    audio: bool = false,
     read: []const S = &.{},
     write: []const S = &.{},
     /// Variables of the environment, for a program that does not get all of them.
@@ -1161,7 +1165,7 @@ pub const RunOptions = struct {
             }
         }
         permissions.apply(&o);
-        if (o.saved and (o.net or o.stdin or o.read.len != 0 or o.write.len != 0 or o.env.len != 0 or o.member != null)) return null;
+        if (o.saved and (o.net or o.stdin or o.audio or o.read.len != 0 or o.write.len != 0 or o.env.len != 0 or o.member != null)) return null;
         o.build = BuildOptions.parseArgs(rest.items, o.member == null) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         o.build.limits = limits.items;
@@ -1298,6 +1302,8 @@ pub fn runFile(a: A, io: Io, given: RunOptions, package_dir: ?S, isolated: bool,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,
         .net = given.net or !others,
+        // Never without a word, also for the own package: what it plays reaches everybody in the room.
+        .audio = given.audio,
         .env = if (others) given.env else null,
     }, file, args);
     if (status == 0 and captured.len != 0) {
@@ -2360,7 +2366,9 @@ test "rust.check the words of run: grants beside those of a build" {
     const a = arena.allocator();
     const o = (try RunOptions.parse(a, &.{ "--grant", "net", "gh:a/b", "--grant", "fs=ro:x", "--bin", "c", "--grant", "fs=rw:y", "--grant", "env=TOKEN" })).?;
     try t.expectEqualStrings("TOKEN", o.env[0]);
-    try t.expect(o.net and o.read.len == 1 and o.write.len == 1);
+    try t.expect(o.net and !o.audio and o.read.len == 1 and o.write.len == 1);
+    try t.expect((try RunOptions.parse(a, &.{ "--grant", "audio" })).?.audio);
+    try t.expectEqual(null, try RunOptions.parse(a, &.{ "--use-grants", "--grant", "audio" }));
     try t.expectEqualStrings("gh:a/b", o.build.dir);
     try t.expectEqualStrings("x", o.read[0]);
     try t.expectEqualStrings("y", o.write[0]);
@@ -2508,6 +2516,38 @@ test "rust.check a test starts its package's programs, and they are as confined 
     // A program that is no test starts nothing.
     try t.expectEqual(1, try confined.run(a, t.io, .{ .package = root }, app, &.{ other, outside }));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
+}
+
+test "rust.check run makes a program responsible for itself with the grant of audio, and only then" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\unsafe extern "C" { fn getpid() -> i32; fn responsibility_get_pid_responsible_for_pid(pid: i32) -> i32; }
+        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 {
+        \\    unsafe {
+        \\        let one = responsibility_get_pid_responsible_for_pid(getpid());
+        \\        if one <= 0 { 1 } else if one == getpid() { 42 } else { 41 }
+        \\    }
+        \\}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    // An own package, and one of others.
+    for ([_]bool{ false, true }) |restricted| for ([_]bool{ false, true }) |audio| {
+        const o: RunOptions = .{ .build = .{ .dir = root }, .restricted = restricted, .audio = audio };
+        try t.expectEqual(@as(u8, if (audio) 42 else 41), try run(t.io, o, &.{}, &out.writer));
+    };
 }
 
 test "rust.check run builds a program and confines it" {

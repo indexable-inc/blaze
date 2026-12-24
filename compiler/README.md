@@ -136,7 +136,7 @@ What the main commands do (`blaze --help` lists all):
   network, and starts nothing else.
 - `blaze run github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]` asks GitHub which commit that is each
   time and fetches a commit once. Such a program only reads its package and the folder it is started in,
-  and has no network. `--grant net`, `--grant fs=ro:PATH`, `--grant fs=rw:PATH` and `--grant env=NAME` before `--` give more.
+  and has no network. `--grant net`, `--grant audio`, `--grant fs=ro:PATH`, `--grant fs=rw:PATH` and `--grant env=NAME` before `--` give more.
 - `blaze eval EXPR` (or `-` for stdin) prints a value. A cell can read the working directory; `--grant` gives it more.
   [`blaze repl`](/packages/site-web/guides/repl.md) evaluates one cell after another.
 - `blaze mono` runs every step on one file without std.
