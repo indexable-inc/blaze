@@ -5,6 +5,7 @@
 #![blaze::limit(io)]
 
 use core::alloc::Allocator;
+use core::simd::Simd;
 
 use blaze_deflate::{Crc32 as Crc, Level, ZlibInto};
 use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap};
@@ -25,10 +26,11 @@ const CHUNK_MOST: u32 = (1 << 31) - 1;
 /// The most data an IDAT chunk [`encode`] writes holds.
 const IDAT_MOST: usize = 1 << 20;
 
-/// One chunk: its name, its data, and the byte its length field starts at.
+/// One chunk and the byte its length field starts at.
 struct Chunk<'a> {
     name: ChunkName,
     data: &'a [u8],
+    crc: u32,
     at: usize,
 }
 
@@ -39,8 +41,20 @@ struct Chunks<'a> {
 }
 
 impl<'a> Chunks<'a> {
-    /// The next chunk, or `None` once the input is used up.
+    /// Check every chunk before allocating, even after the zlib stream ends.
     fn next(&mut self) -> Result<Option<Chunk<'a>>, ImageError> {
+        let Some(chunk) = self.frame()? else { return Ok(None) };
+        let mut sum = Crc::new();
+        sum.update(&chunk.name.0);
+        sum.update(chunk.data);
+        if sum.finish() != chunk.crc {
+            return Err(ImageError::Crc { chunk: chunk.name, at: chunk.at });
+        }
+        Ok(Some(chunk))
+    }
+
+    /// Bound a chunk by its length, leaving the checksum to the first pass.
+    fn frame(&mut self) -> Result<Option<Chunk<'a>>, ImageError> {
         let at = self.at;
         let Some(rest) = self.bytes.get(at..) else { return Ok(None) };
         if rest.is_empty() {
@@ -58,14 +72,9 @@ impl<'a> Chunks<'a> {
         let (Some(data), Some(crc)) = (rest.get(8..end), rest.get(end..end + 4)) else {
             return Err(ImageError::Truncated { what: "a chunk's data and CRC", at });
         };
-        let mut sum = Crc::new();
-        sum.update(&name.0);
-        sum.update(data);
-        if sum.finish() != u32::from_be_bytes([crc[0], crc[1], crc[2], crc[3]]) {
-            return Err(ImageError::Crc { chunk: name, at });
-        }
+        let crc = u32::from_be_bytes([crc[0], crc[1], crc[2], crc[3]]);
         self.at = at + end + 4;
-        Ok(Some(Chunk { name, data, at }))
+        Ok(Some(Chunk { name, data, crc, at }))
     }
 }
 
@@ -124,7 +133,8 @@ fn header(chunk: &Chunk<'_>) -> Result<Header, ImageError> {
 }
 
 struct Data<'a> {
-    idats: usize,
+    /// Complete, consecutive frames already checked by `Chunks::next`.
+    idats: &'a [u8],
     palette: &'a [u8],
     transparency: &'a [u8],
 }
@@ -132,7 +142,8 @@ struct Data<'a> {
 /// Check order and CRCs before allocating. Palette and transparency borrow the input.
 fn data<'a>(bytes: &'a [u8], from: usize, h: &Header) -> Result<Data<'a>, ImageError> {
     let mut chunks = Chunks { bytes, at: from };
-    let (mut idats, mut idat_ended, mut palette, mut transparency) = (0usize, false, &[][..], &[][..]);
+    let mut idats = 0..0;
+    let (mut palette, mut transparency) = (&[][..], &[][..]);
     loop {
         let Some(chunk) = chunks.next()? else {
             return Err(ImageError::Missing { chunk: IEND });
@@ -142,14 +153,13 @@ fn data<'a>(bytes: &'a [u8], from: usize, h: &Header) -> Result<Data<'a>, ImageE
             break;
         }
         if name == IDAT {
-            if idat_ended {
+            if idats.is_empty() {
+                idats.start = at;
+            } else if idats.end != at {
                 return Err(ImageError::Order { chunk: name, at, why: "IDAT chunks must be consecutive" });
             }
-            idats += 1;
+            idats.end = chunks.at;
             continue;
-        }
-        if idats > 0 {
-            idat_ended = true;
         }
         if name == IHDR {
             return Err(ImageError::Order { chunk: name, at, why: "IHDR may appear only once, first" });
@@ -158,7 +168,7 @@ fn data<'a>(bytes: &'a [u8], from: usize, h: &Header) -> Result<Data<'a>, ImageE
             if !h.indexed && matches!(h.color, Color::Grey | Color::GreyAlpha) {
                 return Err(ImageError::Order { chunk: name, at, why: "a grey image may not have PLTE" });
             }
-            if !palette.is_empty() || !transparency.is_empty() || idats > 0 {
+            if !palette.is_empty() || !transparency.is_empty() || !idats.is_empty() {
                 return Err(ImageError::Order { chunk: name, at, why: "PLTE comes once, before IDAT" });
             }
             let len = chunk.data.len();
@@ -180,7 +190,7 @@ fn data<'a>(bytes: &'a [u8], from: usize, h: &Header) -> Result<Data<'a>, ImageE
                     Color::GreyAlpha | Color::Rgba => false,
                 }
             };
-            if !valid || !transparency.is_empty() || idats > 0 {
+            if !valid || !transparency.is_empty() || !idats.is_empty() {
                 return Err(ImageError::Order { chunk: name, at, why: "invalid or misplaced transparency" });
             }
             transparency = chunk.data;
@@ -190,13 +200,13 @@ fn data<'a>(bytes: &'a [u8], from: usize, h: &Header) -> Result<Data<'a>, ImageE
             return Err(ImageError::UnknownCritical { chunk: name, at });
         }
     }
-    if idats == 0 {
+    if idats.is_empty() {
         return Err(ImageError::Missing { chunk: IDAT });
     }
     if h.indexed && palette.is_empty() {
         return Err(ImageError::Missing { chunk: PLTE });
     }
-    Ok(Data { idats, palette, transparency })
+    Ok(Data { idats: &bytes[idats], palette, transparency })
 }
 
 #[blaze::limit(block, io, suspend, positions, trusted = "blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row")]
@@ -236,19 +246,30 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba:
         let (stride, rows) = pass.shape(&h);
         raw = raw.saturating_add((stride + 1).saturating_mul(u64::from(rows)));
     }
-    // For conversion and interlacing reserve a disjoint destination in the same allocation.
+    // Charge the full input and output sizes to the caller's conversion limit.
     let output = pixels.saturating_mul(u64::from(bpp));
     let asked = if direct { raw } else { raw.saturating_add(output) };
     let most = Cast::<usize, u64>::widen(limits.bytes).min(Cast::<usize, u64>::widen(usize::MAX / 2));
     if asked > most {
         return Err(ImageError::Limit { limit: "bytes", asked, most });
     }
-    let mut buf = zeroed(Cast::<u64, usize>::truncate(asked), alloc, "the image's rows")?;
     let raw = Cast::<u64, usize>::truncate(raw);
     let output = Cast::<u64, usize>::truncate(output);
-    let (source, dest) = buf.split_at_mut(raw);
-    inflate_rows(bytes, chunks.at, data.idats, source)?;
-    let mut at = 0;
+    // Inflate at the end, then write pixels from the front. For rows in order,
+    // the last output byte of each row must precede its first input byte.
+    // The gap changes by a constant per row, so only the first and last
+    // constraints matter. Adam7 visits rows out of order and needs both areas.
+    let len = if direct {
+        raw
+    } else if h.adam7 {
+        raw + output
+    } else {
+        let rows = int::idx(height);
+        (raw + output / rows).max(output + raw / rows)
+    };
+    let mut buf = zeroed(len, alloc, "the image's rows")?;
+    let mut at = len - raw;
+    inflate_rows(&data, &mut buf[at..])?;
     let size = int::idx(bpp);
     for pass in passes {
         let (stride, rows) = pass.shape(&h);
@@ -257,16 +278,17 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba:
         }
         let stride = Cast::<u64, usize>::truncate(stride);
         let end = at + (stride + 1) * int::idx(rows);
-        let block = &mut source[at..end];
+        let base = at;
         at = end;
-        unfilter(block, rows, stride, int::idx(h.color.channels() * h.depth.bytes()))?;
+        unfilter(&mut buf[base..end], rows, stride, int::idx(h.color.channels() * h.depth.bytes()))?;
         for r in 0..int::idx(rows) {
-            let start = r * (stride + 1) + 1;
+            let start = base + r * (stride + 1) + 1;
             if direct {
-                block.copy_within(start..start + stride, r * stride);
+                buf.copy_within(start..start + stride, r * stride);
                 continue;
             }
-            let row = &block[start..start + stride];
+            let (dest, remaining) = buf.split_at_mut(start);
+            let row = &remaining[..stride];
             let y = int::idx(pass.y) + r * int::idx(pass.dy);
             if pass.dx == 1 && size == 4 && h.whole_row(&data, row, &mut dest[y * int::idx(width) * 4..][..int::idx(width) * 4]) {
                 continue;
@@ -276,9 +298,6 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba:
                 h.pixel(&data, row, i, depth, &mut dest[offset..offset + size])?;
             }
         }
-    }
-    if !direct {
-        buf.copy_within(raw.., 0);
     }
     buf.truncate(output);
     Image::new(width, height, color, depth, buf)
@@ -314,9 +333,23 @@ impl Pass {
     }
 }
 
-/// Each `N` bytes of `row` as the four of one pixel.
-fn spread<const N: usize>(row: &[u8], out: &mut [u8], pixel: impl Fn([u8; N]) -> [u8; 4]) {
-    let (from, to) = (row.as_chunks::<N>().0, out.as_chunks_mut::<4>().0);
+/// Each `N` bytes of `row` as the four of one pixel. Each output channel
+/// copies an input byte or is opaque. Applying this same map to byte
+/// positions selects four pixels at once. Index 255 selects zero, so
+/// applying the map to zeros supplies just the opaque channels.
+fn spread<const N: usize>(mut row: &[u8], out: &mut [u8], pixel: impl Fn([u8; N]) -> [u8; 4]) {
+    let pick = Simd::<u8, 16>::from_array(core::array::from_fn(|i| {
+        pixel(core::array::from_fn(|c| Cast::<usize, u8>::truncate(i / 4 * N + c)))[i % 4]
+    }));
+    let solid = Simd::<u8, 16>::from_array(core::array::from_fn(|i| pixel([0; N])[i % 4]));
+    let mut written = 0;
+    for pixels in out.as_chunks_mut::<16>().0 {
+        let Some((&bytes, _)) = row.split_first_chunk::<16>() else { break };
+        *pixels = (Simd::from_array(bytes).swizzle_dyn(pick) | solid).to_array();
+        row = &row[4 * N..];
+        written += 16;
+    }
+    let (from, to) = (row.as_chunks::<N>().0, out[written..].as_chunks_mut::<4>().0);
     let count = from.len().min(to.len());
     let (from, to) = (&from[..count], &mut to[..count]);
     for at in 0..count {
@@ -393,18 +426,13 @@ impl Header {
     }
 }
 
-fn inflate_rows(bytes: &[u8], after_ihdr: usize, mut idats: usize, buf: &mut [u8]) -> Result<(), ImageError> {
+fn inflate_rows(data: &Data<'_>, buf: &mut [u8]) -> Result<(), ImageError> {
     let asked = Cast::<usize, u64>::widen(buf.len());
     let limits = blaze_deflate::Limits { most_out: asked, most_ratio: blaze_deflate::MAX_RATIO, most_header: 0 };
     let mut inflate = ZlibInto::new(limits);
-    let mut chunks = Chunks { bytes, at: after_ihdr };
+    let mut chunks = Chunks { bytes: data.idats, at: 0 };
     // Bytes after the stream's end are ignored, as libpng does (it warns of them).
-    while idats > 0 {
-        let Some(chunk) = chunks.next()? else { break };
-        if chunk.name != IDAT {
-            continue;
-        }
-        idats -= 1;
+    while let Some(chunk) = chunks.frame()? {
         if inflate.feed(chunk.data, buf).map_err(ImageError::Inflate)?.done {
             break;
         }
@@ -416,21 +444,27 @@ fn inflate_rows(bytes: &[u8], after_ihdr: usize, mut idats: usize, buf: &mut [u8
     Ok(())
 }
 
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let (ia, ib, ic) = (i16::from(a), i16::from(b), i16::from(c));
-    let p = ia + ib - ic;
-    let (pa, pb, pc) = ((p - ia).abs(), (p - ib).abs(), (p - ic).abs());
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
+/// The closest of a, b, c to a+b-c. When c is in the middle third of
+/// [lo, hi] it wins. Outside it the opposite endpoint wins, including ties.
+pub(super) fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    if b == c { return a; }
+    if a == c { return b; }
+    let (lo, hi) = (a.min(b), a.max(b));
+    let t = 3 * i16::from(c) - i16::from(a) - i16::from(b);
+    let upper = if t >= i16::from(hi) { lo } else { c };
+    if t <= i16::from(lo) { hi } else { upper }
 }
 
 /// Undo the filter `kind` of a row, whose pixels have `N` bytes, below the row `up`.
 fn unfilter_row<const N: usize>(kind: u8, cur: &mut [u8], up: &[u8]) {
+    match kind {
+        1 => predict::<N>(cur, up, |a, _, _| a),
+        3 => predict::<N>(cur, up, |a, b, _| Cast::<u16, u8>::truncate((u16::from(a) + u16::from(b)) / 2)),
+        _ => predict::<N>(cur, up, paeth),
+    }
+}
+
+fn predict<const N: usize>(cur: &mut [u8], up: &[u8], value: impl Fn(u8, u8, u8) -> u8) {
     let (cur, up) = (cur.as_chunks_mut::<N>().0, up.as_chunks::<N>().0);
     let count = cur.len().min(up.len());
     let (cur, up) = (&mut cur[..count], &up[..count]);
@@ -438,11 +472,7 @@ fn unfilter_row<const N: usize>(kind: u8, cur: &mut [u8], up: &[u8]) {
     for at in 0..count {
         let (mut pixel, above) = (cur[at], up[at]);
         for c in 0..N {
-            pixel[c] = pixel[c].wrapping_add(match kind {
-                1 => left[c],
-                3 => Cast::<u16, u8>::truncate((u16::from(left[c]) + u16::from(above[c])) / 2),
-                _ => paeth(left[c], above[c], corner[c]),
-            });
+            pixel[c] = pixel[c].wrapping_add(value(left[c], above[c], corner[c]));
         }
         cur[at] = pixel;
         (left, corner) = (pixel, above);
@@ -458,47 +488,29 @@ fn unfilter(buf: &mut [u8], height: u32, stride: usize, bpp: usize) -> Result<()
         let cur = &mut rest[..stride];
         // The row above, already unfiltered; none above the first.
         let up: Option<&[u8]> = if r == 0 { None } else { Some(&before[start - stride..start]) };
-        if let (1 | 3 | 4, Some(up)) = (kind, up) {
-            match bpp {
+        match (kind, up) {
+            (0, _) | (2, None) => {}
+            (2, Some(up)) => {
+                for i in 0..stride {
+                    cur[i] = cur[i].wrapping_add(up[i]);
+                }
+            }
+            // With no row above, Paeth equals Sub and Average uses half the left byte.
+            (1 | 3 | 4, None) => {
+                for i in bpp..stride {
+                    let left = cur[i - bpp];
+                    cur[i] = cur[i].wrapping_add(if kind == 3 { left / 2 } else { left });
+                }
+            }
+            (1 | 3 | 4, Some(up)) => match bpp {
                 1 => unfilter_row::<1>(kind, cur, up),
                 2 => unfilter_row::<2>(kind, cur, up),
                 3 => unfilter_row::<3>(kind, cur, up),
                 4 => unfilter_row::<4>(kind, cur, up),
                 6 => unfilter_row::<6>(kind, cur, up),
                 _ => unfilter_row::<8>(kind, cur, up),
-            }
-            continue;
-        }
-        match kind {
-            0 => {}
-            1 => {
-                for i in bpp..stride {
-                    cur[i] = cur[i].wrapping_add(cur[i - bpp]);
-                }
-            }
-            2 => {
-                if let Some(up) = up {
-                    for i in 0..stride {
-                        cur[i] = cur[i].wrapping_add(up[i]);
-                    }
-                }
-            }
-            3 => {
-                for i in 0..stride {
-                    let a = if i >= bpp { u16::from(cur[i - bpp]) } else { 0 };
-                    let b = up.map_or(0, |up| u16::from(up[i]));
-                    cur[i] = cur[i].wrapping_add(Cast::<u16, u8>::truncate((a + b) / 2));
-                }
-            }
-            4 => {
-                for i in 0..stride {
-                    let a = if i >= bpp { cur[i - bpp] } else { 0 };
-                    let b = up.map_or(0, |up| up[i]);
-                    let c = if i >= bpp { up.map_or(0, |up| up[i - bpp]) } else { 0 };
-                    cur[i] = cur[i].wrapping_add(paeth(a, b, c));
-                }
-            }
-            other => return Err(ImageError::Filter { row: Cast::<usize, u32>::truncate(r), kind: other }),
+            },
+            (other, _) => return Err(ImageError::Filter { row: Cast::<usize, u32>::truncate(r), kind: other }),
         }
     }
     Ok(())

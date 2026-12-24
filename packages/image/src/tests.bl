@@ -320,6 +320,130 @@ fn fixture(header: [u8; 13], palette: &[u8], alpha: &[u8], rows: &[u8]) -> OwnVe
 }
 
 #[test]
+fn every_idat_must_be_checked_and_consecutive_before_allocation() {
+    let frame = Frame::with_reserve(1 << 16, Tag::Other).unwrap();
+    let mut bad = RGB_2X4_SPLIT;
+    // The second chunk starts at 46. Corrupt its first payload byte.
+    bad[46 + 8] ^= 1;
+    assert_eq!(
+        decode(&bad, &frame, Limits::DEFAULT).map(|_| ()),
+        Err(ImageError::Crc { chunk: crate::ChunkName(*b"IDAT"), at: 46 })
+    );
+    let mut gap = OwnVec::from_slice_in(&RGB_2X4_SPLIT[..46], alloc());
+    crate::png::chunk(&mut gap, crate::ChunkName(*b"tEXt"), b"key\0value");
+    let second = gap.len();
+    gap.extend_from_slice(&RGB_2X4_SPLIT[46..]);
+    assert!(matches!(
+        decode(&gap, &frame, Limits::DEFAULT),
+        Err(ImageError::Order { chunk: crate::ChunkName(name), at, .. }) if name == *b"IDAT" && at == second
+    ));
+    assert_eq!(frame.peak(), 0);
+}
+
+#[test]
+fn the_first_row_predicts_zero_above_every_channel() {
+    let header = [0,0,0,3, 0,0,0,1, 8,4,0,0,0];
+    for (kind, expected) in [
+        (0, [255, 3, 2, 4, 5, 6]),
+        (1, [255, 3, 1, 7, 6, 13]),
+        (2, [255, 3, 2, 4, 5, 6]),
+        (3, [255, 3, 129, 5, 69, 8]),
+        (4, [255, 3, 1, 7, 6, 13]),
+    ] {
+        let bytes = fixture(header, &[], &[], &[kind, 255, 3, 2, 4, 5, 6]);
+        let image = decode(&bytes, alloc(), Limits::DEFAULT).unwrap();
+        assert_eq!(image.pixels(), &expected, "filter {kind}");
+    }
+}
+
+#[test]
+fn paeth_matches_png_including_distance_ties() {
+    // Subtracting the smallest of a, b, c leaves every distance unchanged.
+    // Placing zero in each position therefore covers all byte triples.
+    for x in 0..=255u8 {
+        for y in 0..=255u8 {
+            for (a, b, c) in [(0, x, y), (x, 0, y), (x, y, 0)] {
+                let p = i16::from(a) + i16::from(b) - i16::from(c);
+                let da = (p - i16::from(a)).abs();
+                let db = (p - i16::from(b)).abs();
+                let dc = (p - i16::from(c)).abs();
+                let expected = if da <= db && da <= dc { a } else if db <= dc { b } else { c };
+                assert_eq!(crate::png::paeth(a, b, c), expected, "left {a}, up {b}, corner {c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rgba_expansion_keeps_channels_across_every_short_row_tail() {
+    for width in 1..=33u8 {
+        for color in Color::ALL {
+            let mut pixels = Vec::new();
+            let mut expected = Vec::new();
+            for r in 0..width {
+                let g = 255 - r;
+                let b = r.wrapping_mul(57);
+                pixels.push(r);
+                match color {
+                    Color::Grey => expected.extend_from_slice(&[r, r, r, 255]),
+                    Color::GreyAlpha => {
+                        pixels.push(g);
+                        expected.extend_from_slice(&[r, r, r, g]);
+                    }
+                    Color::Rgb => {
+                        pixels.extend_from_slice(&[g, b]);
+                        expected.extend_from_slice(&[r, g, b, 255]);
+                    }
+                    Color::Rgba => {
+                        pixels.extend_from_slice(&[g, b, r]);
+                        expected.extend_from_slice(&[r, g, b, r]);
+                    }
+                }
+            }
+            let original = image(u32::from(width), 1, color, Depth::Eight, &pixels);
+            let png = encode(&original, alloc()).unwrap();
+            let out = crate::decode_rgba8(&png, alloc(), Limits::DEFAULT, u64::from(width)).unwrap();
+            assert_eq!(out.pixels(), expected.as_slice(), "{color:?} width {width}");
+        }
+    }
+}
+
+#[test]
+fn converted_rows_reuse_the_space_of_finished_rows() {
+    // Odd widths also leave a tail after a group of whole pixels.
+    for depth in Depth::ALL {
+        let mut rgb = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..17 * 13 {
+            let x = u8::try_from(i).unwrap();
+            for channel in [x, x.wrapping_mul(47), 255 - x] {
+                rgb.push(channel);
+                if depth == Depth::Sixteen {
+                    rgb.push(x ^ 0x55);
+                }
+                expected.push(channel);
+            }
+            expected.push(255);
+        }
+        let original = image(17, 13, Color::Rgb, depth, &rgb);
+        let encoded = encode(&original, alloc()).unwrap();
+        let frame = Frame::with_reserve(1 << 16, Tag::Other).unwrap();
+        let decoded = crate::decode_rgba8(&encoded, &frame, Limits::DEFAULT, 17 * 13).unwrap();
+        assert_eq!(decoded.pixels(), expected.as_slice());
+        // Expanding or shrinking, only one row of the smaller format needs separate space.
+        let source = rgb.len() + 13;
+        let output = expected.len();
+        assert!(frame.peak() <= source.max(output) + source.min(output) / 13 + ALIGN_SLACK);
+        // The public byte budget still counts both complete images.
+        let short = Limits { bytes: source + output - 1, ..Limits::DEFAULT };
+        assert!(matches!(
+            crate::decode_rgba8(&encoded, alloc(), short, 17 * 13),
+            Err(ImageError::Limit { limit: "bytes", .. })
+        ));
+    }
+}
+
+#[test]
 fn adam7_resets_up_at_each_pass() {
     let rows = [
         2, 0, 2, 4, 2, 20, 24, 2, 2, 2, 20, 2, 10, 12, 14,
