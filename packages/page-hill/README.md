@@ -22,9 +22,12 @@ The adapter forwards pointer events, binds labels and issues WebGL calls.
 device, wraps the shader clock every 97 seconds and updates the CPU label
 every half second on the original clock. Control changes refresh the label
 immediately. After `frame`, read `label(0)` for the equation and `label(1)`
-for the count. A zero length leaves the current text in place. Read `count()`
-before sending timings to `budget`. A nonzero `simulate()` result points to
-the CPU grains to upload. Zero selects the WebGL update pass.
+for the count. A zero length leaves the current text in place. The browser
+passes CSS dimensions, pixel density and raw pointer bounds. Blaze returns
+four shader vectors followed by the canvas dimensions, vertex counts, grain
+count, texture rows and the GPU initialization flag. Read this geometry before
+sending timings to `budget`. A nonzero `simulate()` result points to the CPU
+grains to upload. Zero selects the WebGL update pass.
 
 With reduced motion enabled the camera stays put until dragged. Hold the
 pointer over the slope to check that sand still pours, drag outside the
