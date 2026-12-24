@@ -242,15 +242,7 @@ fn evalArgExpr(env: *const EntryEnv, f: *const Function, id: ValueId, dom: *Doma
     }
 }
 
-/// What each value is more than the one before, if that is always the same.
-fn stepOf(vals: []const u64) ?u64 {
-    if (vals.len < 2) return null;
-    const step = vals[1] -% vals[0];
-    for (vals[1..], vals[0 .. vals.len - 1]) |next, before| if (next -% before != step) return null;
-    return step;
-}
-
-fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, f: *const Function, ty: IrType, k_id: ValueId, vals: []const u64) !ValueId {
+fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: ValueId, vals: []const u64) !ValueId {
     var all_same = true;
     var all_bool = true;
     for (vals) |v| {
@@ -276,13 +268,6 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, f: *const Function
         const one = try plan.emit(Inst.makeConst(.u64, 1));
         return plan.emit(.{ .op = .bit_and, .ty = ty, .lhs = shifted, .rhs = one });
     }
-    // Values on a line are computed: that takes no longer than a load, and later passes see how large they get. Sums and
-    // products of 64 bits wrap as the differences did.
-    if (ty == .u64 and f.insts.items(.ty)[k_id] == .u64) if (stepOf(vals)) |step| {
-        const scaled = if (step == 1) k_id else try plan.emit(.{ .op = .mul, .ty = ty, .lhs = k_id, .rhs = try plan.emit(Inst.makeConst(ty, step)) });
-        if (vals[0] == 0) return scaled;
-        return plan.emit(.{ .op = .add, .ty = ty, .lhs = scaled, .rhs = try plan.emit(Inst.makeConst(ty, vals[0])) });
-    };
     // Emit a read-only 8-byte aligned lookup table in module.rodata.
     var bytes: [max_domain * 8]u8 = undefined;
     for (vals, 0..) |v, idx| {
@@ -390,13 +375,13 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
         if (!all_ok) continue;
 
         if (is_pair) {
-            const w0_id = try emitTableValue(a, module, &plan, f, .u64, dom.var_id, res0[0..dom.count]);
-            const w1_id = try emitTableValue(a, module, &plan, f, .u64, dom.var_id, res1[0..dom.count]);
+            const w0_id = try emitTableValue(a, module, &plan, .u64, dom.var_id, res0[0..dom.count]);
+            const w1_id = try emitTableValue(a, module, &plan, .u64, dom.var_id, res1[0..dom.count]);
             _ = try plan.emit(.{ .op = .store64, .ty = .void, .lhs = cargs[0], .rhs = w0_id, .aux = 0 });
             _ = try plan.emit(.{ .op = .store64, .ty = .void, .lhs = cargs[0], .rhs = w1_id, .aux = 8 });
             try plan.replace(@intCast(i), cargs[0]);
         } else {
-            const out_id = try emitTableValue(a, module, &plan, f, ty, dom.var_id, res0[0..dom.count]);
+            const out_id = try emitTableValue(a, module, &plan, ty, dom.var_id, res0[0..dom.count]);
             try plan.replace(@intCast(i), out_id);
         }
     }
@@ -553,47 +538,5 @@ test "peval leaves a call whose table is not what the load reads" {
         const f = &m.functions.items[caller];
         try t.expectEqual(@as(u32, @intFromBool(change == .same)), try runModule(a, &m, null));
         try t.expectEqual(change != .same, std.mem.findScalar(Op, f.insts.items(.op), .call) != null);
-    }
-}
-
-test "peval computes values on a line, and looks up what is off it" {
-    const a = std.testing.allocator;
-    // Of the number k below 16: k itself, 3k + 7, 5 - k, and k * k.
-    for (0..4) |which| {
-        var m: Module = .{};
-        defer m.deinit(a);
-        var c = try ssa.SsaBuilder.init(a, "of", &.{.u64}, .u64);
-        defer c.deinit();
-        c.switchToBlock(try c.createBlock());
-        const x = try c.param(0);
-        try c.ret(switch (which) {
-            0 => x,
-            1 => try c.add(try c.mul(x, try c.constU64(3)), try c.constU64(7)),
-            2 => try c.sub(try c.constU64(5), x),
-            else => try c.mul(x, x),
-        });
-        const callee = try m.addFunction(a, try c.finish());
-        var b = try ssa.SsaBuilder.init(a, "asks", &.{.u64}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        try b.ret(try b.call(callee, .u64, &.{try b.bitAnd(try b.param(0), try b.constU64(15))}));
-        const id = try m.addFunction(a, try b.finish());
-        try std.testing.expectEqual(1, try runModule(a, &m, null));
-        try ssa.validateModule(a, &m);
-        const loads = std.mem.countScalar(Op, m.functions.items[id].insts.items(.op), .load64);
-        try std.testing.expectEqual(@intFromBool(which >= 3), loads);
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        for (0..40) |n| {
-            const k: u64 = n & 15;
-            const want = switch (which) {
-                0 => k,
-                1 => 3 * k + 7,
-                2 => 5 -% k,
-                else => k * k,
-            };
-            var i = Interp.init(arena.allocator(), &m, .{});
-            try std.testing.expectEqual(want, try (try i.call(id, &.{.{ .word = n }})).bits());
-        }
     }
 }
