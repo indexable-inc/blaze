@@ -50,6 +50,9 @@ loop made for speed, and nothing in a program or a package may know the input of
 ## How it is measured
 
 - Both sides must give the same output and exit code at each of three sizes before anything counts.
+  For a silent timing loop, set `check_args` to a command that prints the whole answer.
+  Both invocations must succeed and print identical, nonempty bytes outside the timing.
+  JSON DOM jobs use `emit dom FILE` to compare the complete document, including number spellings.
 - Five runs of each side, alternating, before anything counts as won. The median of each counter by itself.
 - Cycles, instructions and peak memory are those that the system counts for the process. The sandbox that confines both
   programs starts before the counters.

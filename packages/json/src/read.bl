@@ -252,7 +252,11 @@ impl<'t, S: Allocator> Reader<'t, S> {
     /// The next event, or `None` once the top value is whole and only blanks follow.
     /// An error is terminal. Later calls return it without rescanning or accepting a suffix.
     pub fn next(&mut self) -> Result<Option<Item<'t>>, Error> {
-        let result = self.advance();
+        self.next_with(&mut numeric)
+    }
+
+    pub(crate) fn next_with(&mut self, number: &mut impl FnMut(Number<'t>) -> Result<Event<'t>, Error>) -> Result<Option<Item<'t>>, Error> {
+        let result = self.advance(number);
         if let Err(error) = result {
             self.at = error.at;
             self.state = State::Failed(error.what);
@@ -260,7 +264,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         result
     }
 
-    fn advance(&mut self) -> Result<Option<Item<'t>>, Error> {
+    fn advance(&mut self, number: &mut impl FnMut(Number<'t>) -> Result<Event<'t>, Error>) -> Result<Option<Item<'t>>, Error> {
         loop {
             if !matches!(self.state, State::Failed(_)) {
                 self.spaces();
@@ -306,7 +310,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
                 }
                 State::Value | State::FirstInList => {
                     let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
-                    return self.value(expected).map(Some);
+                    return self.value(expected, number).map(Some);
                 }
             }
         }
@@ -337,7 +341,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         Ok(())
     }
 
-    fn value(&mut self, expected: Expected) -> Result<Item<'t>, Error> {
+    fn value(&mut self, expected: Expected, number: &mut impl FnMut(Number<'t>) -> Result<Event<'t>, Error>) -> Result<Item<'t>, Error> {
         let at = self.at;
         let event = match self.peek() {
             Some(b'{') => {
@@ -352,7 +356,11 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Some(b't') => self.literal("true", Event::Bool(true))?,
             Some(b'f') => self.literal("false", Event::Bool(false))?,
             Some(b'n') => self.literal("null", Event::Null)?,
-            Some(b'-' | b'0'..=b'9') => self.number()?,
+            Some(b'-' | b'0'..=b'9') => {
+                let token = Number::read(self.text, self.at, self.most_number_len)?;
+                self.at = token.end();
+                number(token)?
+            }
             None | Some(_) => return Err(self.unexpected(at, expected)),
         };
         self.state = State::AfterValue;
@@ -397,13 +405,11 @@ impl<'t, S: Allocator> Reader<'t, S> {
         Ok(Str { raw, decoded_len: raw.len() - saved })
     }
 
-    /// The number at the cursor.
-    fn number(&mut self) -> Result<Event<'t>, Error> {
-        let number = Number::read(self.text, self.at, self.most_number_len)?;
-        self.at = number.end();
-        if number.whole {
-            return number.int().map(Event::Int).ok_or_else(|| self.err(number.at, What::IntegerOutOfRange));
-        }
-        number.float().map(Event::Float).ok_or_else(|| self.err(number.at, What::FloatOutOfRange))
+}
+
+pub(crate) fn numeric(number: Number<'_>) -> Result<Event<'_>, Error> {
+    if number.whole {
+        return number.int().map(Event::Int).ok_or(Error { at: number.at, what: What::IntegerOutOfRange });
     }
+    number.float().map(Event::Float).ok_or(Error { at: number.at, what: What::FloatOutOfRange })
 }
