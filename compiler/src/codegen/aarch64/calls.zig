@@ -23,6 +23,7 @@ const emitStoreToLoc = emit.emitStoreToLoc;
 const emitParallelMoves = emit.emitParallelMoves;
 const emitMemchr = emit.emitMemchr;
 const enc = @import("enc.zig");
+const vector_registers = @import("vector_registers.zig");
 const frame = @import("frame.zig");
 const regalloc = @import("regalloc.zig");
 
@@ -379,9 +380,9 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     const count = neon.arity();
     if (args.len != count) return error.UnsupportedOp;
     const out_reg = plan.dst;
-    // Only a read-modify-write needs v0 distinct from both inputs.
     const load_acc = neon.updates() and out_reg == 0;
-    var inputs: [2]u5 = if (load_acc) .{ 1, 2 } else .{ 0, 1 };
+    const hands = vector_registers.hands(neon, .{ plan.lhs, plan.rhs, plan.third }, out_reg);
+    const inputs = hands.inputs;
     if (neon == .vwords) {
         // FMOV clears the high half, so the other word can only come after it.
         const low = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[0]], SCR0);
@@ -410,24 +411,21 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     const byte = if (scalar and self.func.insts.items(.op)[args[0]] == .const_u64) neon.repeated(self.func.constValueAt(args[0])) else null;
     if (byte) |b| {
         // MOVI
-        try self.code.append(self.allocator, 0x4f00e400 | @as(u32, b >> 5) << 16 | @as(u32, b & 31) << 5 | out_reg);
+        try self.code.append(self.allocator, enc.moviSplat(out_reg, b, 1).?);
         if (out_reg != 0) return;
         const out = try self.home(args[1], 0);
         return self.code.append(self.allocator, enc.strQ(0, out.base, out.at));
     }
-    for (inputs[0..if (neon.binary() and neon != .vstore128) @as(usize, 2) else 1], 0..) |*reg, j| {
+    for (inputs[0..if (neon.binary() and neon != .vstore128) @as(usize, 2) else 1], 0..) |reg, j| {
         const v = args[j];
         const slot = if (j == 0) plan.lhs else plan.rhs;
-        if (!scalar and slot != 0) {
-            reg.* = slot;
-        } else {
+        if (scalar or slot == 0) {
             const folded_base = if (j == 0) inst_mir.lhs else inst_mir.rhs;
             const addr_v = if (!scalar and folded_base != .zero) folded_base.id() else v;
             const imm12: u12 = if (!scalar and folded_base != .zero) (if (j == 0) plan.lhs_off else plan.rhs_off) else 0;
-            if (neon == .load or neon == .vload128) reg.* = out_reg;
             if (!scalar) {
                 const from = try self.home(addr_v, imm12);
-                try self.code.append(self.allocator, enc.ldrQ(reg.*, from.base, from.at));
+                try self.code.append(self.allocator, enc.ldrQ(reg, from.base, from.at));
                 continue;
             }
             const size: u7 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
@@ -448,9 +446,8 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     }
     const n = inputs[0];
     const m = inputs[1];
-    var third = plan.third;
-    if (neon == .vcode3 and third == 0) {
-        third = 2;
+    const third = inputs[2];
+    if (neon == .vcode3 and plan.third == 0) {
         const from = try self.home(args[2], 0);
         try self.code.append(self.allocator, enc.ldrQ(third, from.base, from.at));
     }
@@ -554,7 +551,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
                 else => 0x4ea00800,
             });
             // SHL, then SRI puts the bits that left the lane below, where the source still has to be there.
-            const to: u5 = if (out_reg != n) out_reg else 2;
+            const to: u5 = if (out_reg != n) out_reg else hands.spare;
             try self.code.appendSlice(self.allocator, &.{ 0x4f005400 | left | from | to, 0x6f004400 | left | from | to });
             break :turn if (to == out_reg) null else enc.orr16B(out_reg, to, to);
         },
@@ -571,12 +568,12 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             };
             const mask = 8 * @as(u32, width) - 1;
             try self.code.appendSlice(self.allocator, &.{
-                0x4f00e402 | (mask >> 5) << 16 | (mask & 31) << 5, // movi v2.16b, #mask
-                enc.neonBinary(0x4e201c00, 2, 2, m),
+                0x4f00e400 | (mask >> 5) << 16 | (mask & 31) << 5 | hands.spare, // movi spare.16b, #mask
+                enc.neonBinary(0x4e201c00, hands.spare, hands.spare, m),
             });
-            if (!left) try self.code.append(self.allocator, 0x6e20b842); // neg v2.16b, v2.16b
+            if (!left) try self.code.append(self.allocator, 0x6e20b800 | @as(u32, hands.spare) << 5 | hands.spare); // neg
             const size = @as(u32, std.math.log2_int(u8, width)) << 22;
-            break :shift enc.neonBinary(size | @as(u32, if (signed) 0x4e204400 else 0x6e204400), out_reg, n, 2);
+            break :shift enc.neonBinary(size | @as(u32, if (signed) 0x4e204400 else 0x6e204400), out_reg, n, hands.spare);
         },
         .vpick128 => enc.neonBinary(0x6e601c00, out_reg, n, m), // BSL
         .vmul_u64x2 => blk_mul: {

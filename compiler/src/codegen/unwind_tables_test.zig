@@ -31,7 +31,7 @@ const Reader = struct {
     }
 };
 
-const Found = struct { lsda: ?usize, personality: ?usize, size: u64, saved: [32]?u64 };
+const Found = struct { lsda: ?usize, personality: ?usize, size: u64, saved: [80]?u64 };
 
 /// The entry at `at` of `.eh_frame`, checked to belong to `start..end`.
 fn frame(image: []const u8, machine: tables.Machine, at: usize, start: usize, end: usize) !Found {
@@ -70,6 +70,11 @@ fn frame(image: []const u8, machine: tables.Machine, at: usize, start: usize, en
         0x0c => {
             try t.expectEqual(@as(u64, if (machine.ret == 16) 6 else 29), r.uleb());
             out.size = r.uleb();
+        },
+        0x05 => {
+            const reg = r.uleb();
+            try t.expect(reg >= 64);
+            out.saved[reg] = r.uleb() * 8;
         },
         0x80...0xbf => |op| out.saved[op & 0x3f] = r.uleb() * 8,
         else => return error.Rule,
@@ -144,6 +149,8 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
         own.save(29, 0);
         own.save(30, 8);
         if (own.size >= 32) own.save(19, 16);
+        // The low half of v9.
+        if (own.size >= 48) own.save(tables.arm_vectors + 9, 32);
         f.frame = own;
         if (i % 5 != 1) continue;
         var list: std.ArrayList(@import("common.zig").Landing) = .empty;
@@ -177,6 +184,7 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
             try t.expectEqual(want.size, got.saved[29]);
             try t.expectEqual(want.size - 8, got.saved[30]);
             try t.expectEqual(if (want.size >= 32) @as(?u64, want.size - 16) else null, got.saved[19]);
+            try t.expectEqual(if (want.size >= 48) @as(?u64, want.size - 32) else null, got.saved[tables.arm_vectors + 9]);
             try t.expectEqual(f.landings.len != 0, got.lsda != null);
             const lsda = got.lsda orelse continue;
             try t.expectEqual(functions[1].start, got.personality);

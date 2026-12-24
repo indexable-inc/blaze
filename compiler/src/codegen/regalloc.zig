@@ -18,6 +18,8 @@ const frequency = @import("../ir/ssa/mod.zig").frequency;
 const mir = @import("mfunc.zig");
 const fp_base = @import("regalloc_check.zig").FP;
 
+const Homes = @import("vector_homes.zig").Given;
+
 const fp_pool = [_]u5{ 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
 
 fn isFpProducer(m: *const mir.MFunc, f: *const Function, id: ValueId) bool {
@@ -30,12 +32,12 @@ fn isFpProducer(m: *const mir.MFunc, f: *const Function, id: ValueId) bool {
     };
 }
 
-/// Reserve v0/v1 for arithmetic scratch and v16..v31 for promoted vectors
-/// (reused for scalar floats when `allow_high` is true: no vectors and no calls).
+/// Reserve v0/v1 for arithmetic scratch. `homes` says what the vectors of the function left.
+/// v16..v31 are only used when `allow_high` is true: no calls.
 /// Walk backwards from each last use, committing a bank change only after
 /// every read has been seen in this region. Otherwise the GP or spill home
 /// remains valid. Calls and NEON/vector operations split regions.
-pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, allow_high: bool, first: u32, end: u32) void {
+pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const Homes, allow_high: bool, first: u32, end: u32) void {
     const Pending = struct { id: ValueId = NONE, reads: u32 = 0 };
     var active: [fp_pool.len]Pending = @splat(.{});
     const pool_len: usize = if (allow_high) fp_pool.len else 6;
@@ -107,12 +109,12 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, allow_high: boo
             if (expected_ty) |ty| if (types[id] != ty) continue;
             if (multi_only and a.use_count[id] <= 1) continue;
             var free: ?*Pending = null;
-            for (active[0..pool_len]) |*r| {
+            for (active[0..pool_len], fp_pool[0..pool_len]) |*r, v| {
                 if (r.id == id) {
                     r.reads += 1;
                     break;
                 }
-                if (free == null and r.id == NONE) free = r;
+                if (free == null and r.id == NONE and homes.free(v, 2 * id, 2 * i + 1)) free = r;
             } else if (a.alive.last[id] == ssa_user) {
                 if (free) |r| r.* = .{ .id = id, .reads = 1 };
             }
@@ -167,6 +169,8 @@ pub fn For(comptime Config: type) type {
             saves: []Save = &.{},
             saved_callee: [12]u5,
             saved_callee_len: usize,
+            /// Vector registers whose low half the caller wants back, from v8 up. See `leaveOut`.
+            saved_vectors: u8 = 0,
             has_calls: bool,
             outgoing_bytes: u32,
             locals_base: u32,
@@ -189,10 +193,21 @@ pub fn For(comptime Config: type) type {
                 return a.saves[range[0]..range[1]];
             }
 
+            /// How far above the outgoing arguments the halves in `saved_vectors` lie.
+            pub fn vectorsAt(a: *const @This()) u32 {
+                return a.lr_save_bytes + alignUp(@as(u32, @intCast(a.saved_callee_len * 8)), 16);
+            }
+
             /// Closes the frame over the stack objects that `register` puts in a register, which nothing reads or
-            /// writes in memory. A function whose vectors all fit then needs no frame for them.
+            /// writes in memory. A function whose vectors all fit then needs no frame for them. Gives those registers a
+            /// place that the caller wants back.
             pub fn leaveOut(a: *@This(), func: *const Function, register: []const u5) CodegenError!void {
                 const ops = func.insts.items(.op);
+                std.debug.assert(a.saved_vectors == 0);
+                for (register) |r| if (Config.savedVector(r)) {
+                    a.saved_vectors |= @as(u8, 1) << @intCast(r - 8);
+                };
+                a.locals_base += alignUp(@popCount(a.saved_vectors) * @as(u32, 8), 16);
                 var bytes: u32 = 0;
                 for (ops, a.locs, register, 0..) |op, *loc, r, i| if (op == .stack_alloc) {
                     if (r != 0) {
@@ -203,19 +218,20 @@ pub fn For(comptime Config: type) type {
                     loc.val += a.locals_base;
                 };
                 const spills = alignUp(a.locals_base + bytes, 8);
-                const less = a.spills_base - spills;
+                const old = a.spills_base;
                 // Both ends of the spills are at 8 bytes, and the frame ends at 16.
                 var end = spills;
                 for (a.locs) |*loc| if (loc.tag == .spill) {
-                    loc.val -= less;
+                    loc.val = loc.val - old + spills;
                     end = @max(end, loc.val + 8);
                 };
                 for (a.saves) |*save| if (save.place.tag == .spill) {
-                    save.place.val -= less;
+                    save.place.val = save.place.val - old + spills;
                     end = @max(end, save.place.val + 8);
                 };
                 a.spills_base = spills;
                 a.frame_size = alignUp(end, 16);
+                if (a.frame_size > Config.MAX_FRAME) return error.FrameTooLarge;
                 for (ops, func.insts.items(.aux), a.locs) |op, aux, *loc| {
                     if (op == .argument_area and aux == @backingInt(ssa.Area.incoming)) loc.val = a.frame_size;
                 }
@@ -1029,7 +1045,7 @@ test "regalloc FP bank keeps simultaneous values distinct and leaves excess home
             const alloc = try arm.allocate(a, &f, .native, null);
             const before = try a.dupe(Loc, alloc.locs);
             const blk = f.blocks.items[0];
-            floatSlots(&m, &f, alloc, allow_high, blk.inst_start + 1, blk.inst_end);
+            floatSlots(&m, &f, alloc, &.{}, allow_high, blk.inst_start + 1, blk.inst_end);
             var seen: u32 = 0;
             for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
                 if (op != .fmul or loc.tag != .reg or loc.val < fp_base) {
@@ -1073,7 +1089,7 @@ test "regalloc FP bank requires every read before a call or other barrier" {
     const alloc = try arm.allocate(a, &f, .native, null);
     const before = try a.dupe(Loc, alloc.locs);
     const blk = f.blocks.items[0];
-    floatSlots(&m, &f, alloc, false, blk.inst_start + 1, blk.inst_end);
+    floatSlots(&m, &f, alloc, &.{}, false, blk.inst_start + 1, blk.inst_end);
     for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
         if (op == .fadd or op == .fsub) {
             try t.expect(loc.tag == .reg and loc.val >= fp_base + 2 and loc.val <= fp_base + 7);

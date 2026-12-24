@@ -661,7 +661,9 @@ fn forward(m: *mir.MFunc, a: regalloc.Allocation, scalars: []const Scalar, first
     }
 }
 
-pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, vectors: []const u5, first: u32, end: u32) void {
+const Homes = @import("../vector_homes.zig").Given;
+
+pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, vectors: *const Homes, first: u32, end: u32) void {
     if (m.rows.len == 0) prepare(m, f);
     const ops = f.insts.items(.op);
     const lhs = f.insts.items(.lhs);
@@ -681,7 +683,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
             },
             .neon => {
                 const v = &m.rows.items(.vector)[i];
-                v.* = vector(m, f, a, first, i, v.op, vectors);
+                v.* = vector(m, f, a, first, i, v.op, vectors.registers);
                 continue;
             },
             .add, .sub, .and_, .orr, .eor => if (whole(m, i)) {
@@ -737,7 +739,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
     change(m, f, a, scalars, first, end);
     if (has_fp) {
         forward(m, a, scalars, first, end);
-        @import("../regalloc.zig").floatSlots(m, f, a, vectors.len == 0 and !a.has_calls, first, end);
+        @import("../regalloc.zig").floatSlots(m, f, a, vectors, !a.has_calls, first, end);
     }
 }
 

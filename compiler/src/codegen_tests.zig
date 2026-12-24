@@ -11,6 +11,7 @@ comptime {
     _ = @import("codegen/aarch64/tests/joined.zig");
     _ = @import("codegen/aarch64/tests/operands.zig");
     _ = @import("codegen/aarch64/tests/peephole.zig");
+    _ = @import("codegen/aarch64/vector_registers.zig");
     _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/alive.zig");
     _ = @import("codegen/assembler.zig");
