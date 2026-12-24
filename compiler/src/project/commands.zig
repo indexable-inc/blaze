@@ -3125,6 +3125,27 @@ test "project.world loops in a function that must not panic" {
     try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
 
+test "project.world a function that takes a lock does no io, though the harness of a test can end there" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}\n", .{out.written()});
+    const made = try trial.build(
+        \\#![feature(register_tool)] #![register_tool(blaze)]
+        \\use std::sync::Mutex;
+        \\#[blaze::limit(io)] fn next(count: &Mutex<u32>) -> u32 { let mut held = count.lock().unwrap(); *held += 1; *held }
+        \\#[test] fn counts() { let count = Mutex::new(1); assert_eq!((next(&count), next(&count)), (2, 3)); }
+        \\
+    , &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+}
+
 /// A package whose tests are built and run here, with the library open for all its builds.
 const Trial = struct {
     a: A,

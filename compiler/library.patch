@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb549653d5dc78b58256c95bbe9766ab18dda390
+index 0000000000000000000000000000000000000000..fc29f86e8096227e1d5166a647cad7208ca34818
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+263332dc4835e4da8263ff467b746a784ce8266eafcca6b5581fe3a506cf1b4d
++3441c43600b3c938274559f553b784fa11e7b2a04f5ef541634697dc167c0509
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -7663,10 +7663,10 @@ index 0000000000000000000000000000000000000000..c70af66835f5eb053a624284d37df427
 +}
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4bd706cff19186420e61c238f438eeeef0781ad9
+index 0000000000000000000000000000000000000000..e451235a62c587d81e78d35bfe1aacbf5d640ccf
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,650 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -7711,6 +7711,11 @@ index 0000000000000000000000000000000000000000..4bd706cff19186420e61c238f438eeee
 +}
 +
 +// The scheduler itself uses native std locks and real time.
++// Every hook of a lock, a channel or a thread goes through here, and it does no io for the one that is hooked. What is done
++// here is the work of the harness: it chooses which thread runs, from the seed, in time that it counts itself. It reads a
++// clock, writes a note or ends the process only to throw an attempt away or to report that nobody can go on, and then it
++// does not return. The same holds of `step`. Outside a test no schedule is active.
++#[blaze::limit(io, trusted = "it only chooses which thread of a test runs")]
 +fn with<T>(f: impl FnOnce(&Schedule, MutexGuard<'_, State>, usize) -> T) -> Option<T> {
 +    if !active() {
 +        return None;
@@ -8027,6 +8032,7 @@ index 0000000000000000000000000000000000000000..4bd706cff19186420e61c238f438eeee
 +    }
 +}
 +
++#[blaze::limit(io, trusted = "it only chooses which thread of a test runs")]
 +fn step(change: impl FnOnce(&mut State) -> Wait, timeout: Option<Duration>) -> Option<bool> {
 +    with(|s, mut state, me| {
 +        let wait = change(&mut state);
