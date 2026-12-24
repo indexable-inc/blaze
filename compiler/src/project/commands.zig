@@ -1107,6 +1107,7 @@ pub fn buildWith(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows, 
 }
 
 const grants = @import("grants.zig");
+const machine_files = @import("loaded.zig");
 
 const Permissions = struct {
     read: std.ArrayList(S) = .empty,
@@ -1307,6 +1308,7 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     try w.flush();
     var run_options = given;
     run_options.build.sample_run = o.sample_run;
+    if (try machine_files.refused(a, io, made.programs[0], w)) return 1;
     return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
 }
 
@@ -1442,6 +1444,7 @@ pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, 
                 continue;
             }
         };
+        if (try machine_files.refused(a, io, file, w)) return 1;
         try w.print("running {s}\n", .{file});
         try w.flush();
         var retries: passed.Retries = .{};
@@ -1941,7 +1944,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         return null;
     }
     var q = db.worker(a, 0);
-    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+    if (target != .x86_64_windows) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
     const external = linked.archives.len != 0 or linked.libraries.count() != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
     const early = dest != null and place != null and !external and policy == null and optimization.inventory == null and root.harness != Def.none;
@@ -2038,9 +2041,12 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     switch (image) {
         inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
+    switch (image) {
+        inline .aarch64_linux, .aarch64_macos, .x86_64_linux => |*machine| machine.libraries = linked.libraries.keys(),
+        .x86_64_windows => {},
+    }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
-        machine.libraries = linked.libraries.keys();
         if (builtin.os.tag == .macos) if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
             if (x.name) |name| {
                 try w.print("not built: `{s}`: `{s}` is in no library that it links\n", .{ root.options.name, name });
