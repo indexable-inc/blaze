@@ -308,13 +308,20 @@ pub const rows = [_]Row{
     ++ missing("everyday", &.{ "etl", "todobackend", "webhook-hub" }, "small services; no timings there, only tests") //
     ++ missing("concurrency-arena", &.{ "normal", "http", "ws", "workflows" }, "nearest: packages/http, ws and tasks") //
     ++ missing("scheduler-eval", &.{ "w1 compute scaling", "w2 fork and join", "w3 mixed blocking", "w4 channels", "w5 server shards", "w6 mutex storm", "w7 preemption", "w8 fork flood", "w9 dead connections", "w10 process limit", "w11 cancelled agents", "w12 caller runs", "w13 locked shards", "w14 wake-ups", "w15 join order", "w16 drain" }, "nearest: packages/parallel and tasks") //
-    // Packages of Blood's without a counterpart here.
+    // More public package APIs.
     ++ missing("packages", &.{"binfmt"}, "nearest: packages/machine and link; no reader with a public function of the same job") //
-    ++ missing("packages", &.{"math"}, "theirs is vectors, matrices and boxes of f32, ours functions of one number") //
-    ++ missing("packages", &.{"proto"}, "we have no protobuf package") //
+    // Both jobs consume the entire file of random words, including the two header words.
+    ++ [_]Row{
+        wordFile("math", 12, "all Vec3 cross products, Blaze gpu and Blood math"),
+        wordFile("proto", 32, "all unsigned varint lengths, Blaze leb128 and Blood proto"),
+    } //
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //
     ++ missing("packages", &.{"shader"}, "we have no parser of a shading language") //
     ++ missing("packages", &.{"xz"}, "we have no xz package");
+
+fn wordFile(comptime name: S, comptime scale: u64, comptime note: S) Row {
+    return with(pair(name, scale), .{ .args = &.{"ordered-insert"}, .inputs = &.{"ordered-insert"}, .note = note });
+}
 
 fn fuzzy(comptime query: S, comptime scale: u64) Row {
     return cli("bfzf", query, "fuzzy", "bfzf", &.{ "-j", "1", "-f", query, "paths100k.txt" }, &.{"paths100k.txt"}, scale);
@@ -357,6 +364,24 @@ test "find and replace uses the real Blood filter and checks complete output" {
         try std.testing.expect(row.stdin and row.inputs.len == 1);
         for (row.args) |arg| try std.testing.expect(!std.mem.eql(u8, arg, row.inputs[0]));
         for (row.our_args.?) |arg| try std.testing.expect(!std.mem.eql(u8, arg, row.inputs[0]));
+        count += 1;
+    }
+    try std.testing.expectEqual(2, count);
+}
+
+test "cross products and varint lengths compare the full word file in order" {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "packages")) continue;
+        if (!std.mem.eql(u8, row.name, "math") and !std.mem.eql(u8, row.name, "proto")) continue;
+        try std.testing.expect(row.ours != null and row.ours.? == .job);
+        try std.testing.expect(row.rival != null and row.rival.? == .blood_job);
+        try std.testing.expectEqualStrings(row.name, row.ours.?.job);
+        try std.testing.expectEqualStrings(row.name, row.rival.?.blood_job);
+        try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
+        try std.testing.expect(row.our_args == null and row.args.len == 1 and row.inputs.len == 1);
+        try std.testing.expectEqualStrings(row.inputs[0], row.args[0]);
+        try std.testing.expectEqualStrings("ordered-insert", row.inputs[0]);
         count += 1;
     }
     try std.testing.expectEqual(2, count);
