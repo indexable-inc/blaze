@@ -14,8 +14,10 @@ pub const Step = struct {
     /// Relative to the current directory.
     cwd: ?S = null,
     env: []const [2]S = &.{},
-    /// This file gets everything that it prints, in order. Null: it prints where `dev` does.
+    /// Both streams in order, or just stderr when the answer goes elsewhere. Null inherits.
     log: ?S = null,
+    /// Capture stdout verbatim in a separate file when it is the result of the step.
+    answer: ?S = null,
     /// Of the log, printed when it fails.
     tail: usize = 0,
     /// Says nothing when it fails, for a caller that says it better.
@@ -103,6 +105,8 @@ pub const Dev = struct {
         var file: ?std.Io.File = null;
         defer if (file) |f| f.close(d.io);
         if (step.log) |log| file = try std.Io.Dir.cwd().createFile(d.io, log, .{});
+        const answer = if (step.answer) |name| try std.Io.Dir.cwd().createFile(d.io, name, .{}) else null;
+        defer if (answer) |f| f.close(d.io);
         const in: ?std.Io.File = if (step.reads) |name| try std.Io.Dir.cwd().openFile(d.io, name, .{}) else null;
         defer if (in) |f| f.close(d.io);
         const out: std.process.SpawnOptions.StdIo = if (file) |f| .{ .file = f } else .inherit;
@@ -111,7 +115,7 @@ pub const Dev = struct {
             .cwd = if (step.cwd) |c| .{ .path = c } else .inherit,
             .environ_map = &env,
             .stdin = if (in) |f| .{ .file = f } else if (step.input) .inherit else .ignore,
-            .stdout = out,
+            .stdout = if (answer) |f| .{ .file = f } else out,
             .stderr = out,
         }) catch |err| {
             try d.note("dev: cannot start `{s}`: {t}\n", .{ step.argv[0], err });
@@ -411,4 +415,34 @@ pub fn testSummary(log: S) !S {
 test "test reports require a completed test run" {
     try std.testing.expectEqualStrings("8 passed, 0 failed", try testSummary("noise\n8 passed, 0 failed\n"));
     try std.testing.expectError(error.NoTestsRan, testSummary("compiling"));
+}
+
+test "a separate answer keeps all bytes, diagnostics and exit status" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var d: Dev = .{ .a = a, .io = io, .env = &env, .root = root, .compiler = "", .home = "" };
+    const answer = try d.path(&.{ root, "answer" });
+    const log = try d.path(&.{ root, "log" });
+    const input = try d.path(&.{ root, "in" });
+    const bytes = "x\x00y\n\n";
+    try d.write(input, bytes);
+    var step: Step = .{ .cwd = root, .argv = &.{ "/bin/cat", "in", "missing" }, .answer = answer, .log = log, .quiet = true };
+    try std.testing.expectEqual(1, try d.runFor(step, &.{ 0, 1 }));
+    try std.testing.expectEqualStrings(bytes, try d.read(answer));
+    try std.testing.expect(has(try d.read(log), "missing"));
+    try d.write(input, "z");
+    try std.testing.expectError(error.StepFailed, d.run(step));
+    try std.testing.expectEqual(1, d.code);
+    try std.testing.expectEqualStrings("z", try d.read(answer));
+    step.answer = null;
+    try std.testing.expectEqual(1, try d.runFor(step, &.{ 0, 1 }));
+    const merged = try d.read(log);
+    try std.testing.expect(starts(merged, "z") and has(merged, "missing"));
 }
