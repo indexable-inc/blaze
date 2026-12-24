@@ -7,6 +7,7 @@ comptime {
     _ = @import("ir/opt/checked.zig");
     _ = @import("ir/opt/choices.zig");
     _ = @import("ir/opt/dce_layout.zig");
+    _ = @import("ir/opt/devirt.zig");
     _ = @import("ir/opt/divide.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/effects.zig");
@@ -23,8 +24,10 @@ comptime {
     _ = @import("ir/opt/lent.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loads.zig");
+    _ = @import("ir/opt/loop_fields.zig");
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
+    _ = @import("ir/opt/one_test.zig");
     _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/pointer_walks.zig");
@@ -38,6 +41,7 @@ comptime {
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/sets.zig");
     _ = @import("ir/opt/settled.zig");
+    _ = @import("ir/opt/short_copies.zig");
     _ = @import("ir/opt/short_loops.zig");
     _ = @import("ir/opt/sink.zig");
     _ = @import("ir/opt/slot_words.zig");

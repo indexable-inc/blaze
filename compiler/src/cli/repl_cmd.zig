@@ -8,7 +8,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
 
-pub const flag_usage = "[--session NAME] [--limit SECONDS] [--behavior NAME=VALUE] [--json] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME]";
+pub const flag_usage = "[--session NAME] [--limit SECONDS] [--behavior NAME=VALUE] [--json] [--grant net | audio | fs=ro:PATH | fs=rw:PATH | env=NAME]";
 pub const usage = "blaze repl " ++ flag_usage ++ " | blaze repl --launchers DIR";
 const help =
     \\Enter statements and an optional expression. Use rN for result N and undo() to go back. Open delimiters continue a cell.

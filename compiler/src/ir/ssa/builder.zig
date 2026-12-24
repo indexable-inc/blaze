@@ -721,6 +721,11 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .load128, .ty = t, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
+    pub fn peek128(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .peek128, .ty = .u8x16, .lhs = self.resolve(ptr), .rhs = offset });
+    }
+
     pub fn store128(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
         self.flushPendingStores();
         const v = self.resolve(val);

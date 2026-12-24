@@ -1,0 +1,42 @@
+//! The program `markdown-html`: CommonMark in, HTML out.
+use commonmark::{Extension, Options, Parser};
+use std::io::{Read, Result};
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "markdown-html",
+    about: "Turn Markdown into HTML. HTML in the text stays as it is, so do not show the page of a stranger.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "github", help: "also tables, struck text, task lists and alerts, as GitHub has them", .. },
+        cli::FlagSpec { long: "footnotes", help: "also footnotes", .. },
+    ],
+    positionals: &[cli::PositionalSpec { name: "FILE", help: "a file; `-`, or nothing, is the standard input", .. }],
+    after_help: "Without options it is CommonMark and nothing more.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
+    let name = matches.positionals().first().copied();
+    let mut text = String::new();
+    if let Err(error) = tool::open(name).and_then(|mut file| file.read_to_string(mut text)) {
+        tool.complain(&format!("{}: {}", tool::quoted(name.unwrap_or("standard input")), tool::why(&error)));
+        return Ok(2);
+    }
+    let mut options = Options::empty();
+    if matches.flag("github") {
+        options |= Extension::ENABLE_TABLES | Extension::ENABLE_STRIKETHROUGH | Extension::ENABLE_TASKLISTS | Extension::ENABLE_GFM;
+    }
+    if matches.flag("footnotes") {
+        options |= Extension::ENABLE_FOOTNOTES;
+    }
+    let mut page = String::with_capacity(text.len() + text.len() / 2);
+    commonmark::html::push_specified_html(mut page, Parser::new_ext(&text, options));
+    std::io::Write::write_all(mut std::io::stdout(), page.as_bytes())?;
+    Ok(0)
+}

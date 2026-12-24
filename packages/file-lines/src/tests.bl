@@ -1,0 +1,64 @@
+use super::*;
+
+/// All lines that `for_pieces` gives, in the order of the text of each line.
+fn lines(input: &Input, threads: usize) -> Vec<Vec<u8>> {
+    let threads = NonZeroUsize::new(threads).unwrap();
+    let parts = for_pieces(input, threads, Vec::new, |all: &mut Vec<Vec<u8>>, piece| {
+        assert!(!piece.is_empty());
+        all.extend(piece.split_inclusive(|&byte| byte == b'\n').map(<[u8]>::to_vec));
+        Ok::<(), String>(())
+    });
+    let mut all: Vec<Vec<u8>> = parts.unwrap().into_iter().flatten().collect();
+    all.sort();
+    all
+}
+
+/// Numbered lines, so that no two are the same, some of them of the lengths in `long`.
+fn text(count: usize, long: &[usize]) -> Vec<u8> {
+    let mut text = Vec::new();
+    for n in 0..count {
+        text.extend_from_slice(format!("{n:07} ").as_bytes());
+        text.resize(text.len() + long.get(n % 50).copied().unwrap_or(n % 13), b'x');
+        text.push(b'\n');
+    }
+    text
+}
+
+#[test]
+fn every_line_comes_once_from_a_file_and_from_a_stream() {
+    let path = std::env::temp_dir().join(format!("blaze-file-lines-{}", std::process::id()));
+    let mut one = text(9_000, &[]);
+    let whole = one.len();
+    one.truncate(whole - 1);
+    let cases = [
+        Vec::new(),
+        b"\n".to_vec(),
+        b"one".to_vec(),
+        // The last line without its end.
+        one,
+        // Lines over more than two pieces, and one that ends where a piece does.
+        text(130, &[PIECE * 2 + 5, 3, PIECE - 9]),
+        vec![b'\n'; PIECE + 1],
+        vec![b'x'; PIECE * 3],
+    ];
+    for case in cases {
+        std::fs::write(&path, &case).unwrap();
+        let mut wanted: Vec<Vec<u8>> = case.split_inclusive(|&byte| byte == b'\n').map(<[u8]>::to_vec).collect();
+        wanted.sort();
+        for threads in [1, 4] {
+            assert!(lines(&Input::open(&path).unwrap(), threads) == wanted, "file of {} bytes, {threads} threads", case.len());
+            let stream = Input::stream(io::Cursor::new(case.clone()));
+            assert!(lines(&stream, threads) == wanted, "stream of {} bytes, {threads} threads", case.len());
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_failure_is_the_result() {
+    let input = Input::stream(io::Cursor::new(text(9_000, &[])));
+    let threads = NonZeroUsize::new(3).unwrap();
+    let got = for_pieces(&input, threads, || (), |_, piece| if piece.starts_with(b"0000000") { Err("first") } else { Ok(()) });
+    assert!(matches!(got, Err(Failed::Work("first"))));
+    assert!(Input::open(&std::env::temp_dir()).is_err());
+}

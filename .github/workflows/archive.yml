@@ -1,11 +1,13 @@
 # Builds the archives of a release and tests what is in them. It publishes nothing: release.yaml does.
 # It takes a quarter of an hour, so it runs on main after the merge, one run at a time as in ci.yml.
+# If it fails there, the quick job of every pull request says so.
 name: archive
 
 on:
   push:
     branches: [main]
-    paths: ['compiler/tools/release/**', 'compiler/tools/mcp/**', 'compiler/src/main.zig', 'compiler/src/cli/**', 'compiler/src/store/pins.zig', 'compiler/src/project/**', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'packages/site-web/install.ps1', 'packages/site-web/guides/docker/**', '.github/actions/library/**', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
+    # Any file of the compiler can break an archive: derive macros on Linux once broke only here.
+    paths: ['compiler/**', 'packages/site-web/install.ps1', 'packages/site-web/guides/docker/**', '.github/actions/library/**', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
   workflow_call:
     inputs:
       version:

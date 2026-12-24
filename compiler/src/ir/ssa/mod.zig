@@ -9,12 +9,12 @@ const Allocator = std.mem.Allocator;
 
 pub const convention = @import("convention.zig");
 pub const digest = @import("digest.zig");
-pub const frequency = @import("frequency.zig");
 pub const order = @import("order.zig");
 pub const byte_map = @import("byte_map.zig");
 pub const jobs = @import("jobs.zig");
 pub const remap = @import("remap.zig");
 pub const meaning = @import("meaning.zig");
+pub const frequency = @import("frequency.zig");
 pub const Interp = @import("interp.zig");
 
 const dom = @import("dom.zig");
@@ -125,6 +125,9 @@ pub const Inst = struct {
         const first = (other orelse return .{ last, NONE }).*;
         return .{ last, if (first == last) NONE else first };
     }
+
+    /// `lhs` of a `.block` that is seldom entered (`Function.isRare`).
+    pub const rarely: ValueId = NONE - 1;
 
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
         return .{
@@ -542,8 +545,22 @@ pub const Function = struct {
         return self.insts.len == 0 and self.machine == null;
     }
 
+    /// Whether a pass knows that control seldom comes here. Only cost may depend on it: a pass that builds the block
+    /// again may forget it.
+    pub fn isRare(self: *const Function, blk: BlockId) bool {
+        return self.insts.items(.lhs)[self.blocks.items[blk].inst_start] == Inst.rarely;
+    }
+
     pub fn terminator(self: *const Function, blk: BlockId) Inst {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
+    }
+
+    /// The first instruction of a block that is no part of its entry: behind the phis and what a landing pad takes.
+    pub fn bodyOf(self: *const Function, blk: BlockId) ValueId {
+        const ops = self.insts.items(.op);
+        var at = self.blocks.items[blk].inst_start + 1;
+        while (ops[at] == .phi or ops[at] == .caught) at += 1;
+        return at;
     }
 
     /// Whether call `i` has a landing pad. The unwinder restores only callee-saved registers, so
@@ -554,6 +571,7 @@ pub const Function = struct {
     }
 
     pub fn isColdBlock(self: *const Function, blk_id: BlockId, callees: CalleeFacts) bool {
+        if (self.isRare(blk_id)) return true;
         const blk = self.blocks.items[blk_id];
         const ops = self.insts.items(.op);
         const auxs = self.insts.items(.aux);

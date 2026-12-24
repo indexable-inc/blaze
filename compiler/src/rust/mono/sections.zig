@@ -21,7 +21,7 @@ const Os = enum {
 
     /// The system that the crate's cfg names. A crate without one is a test's, and runs here.
     fn of(crate: anytype) error{GapLinkSection}!Os {
-        for (crate.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) return std.meta.stringToEnum(Os, v.value) orelse error.GapLinkSection;
+        if (crate.options.os) |os| return std.meta.stringToEnum(Os, os) orelse error.GapLinkSection;
         return switch (@import("builtin").os.tag) {
             .windows => .windows,
             .linux => .linux,

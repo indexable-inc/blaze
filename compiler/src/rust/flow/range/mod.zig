@@ -56,7 +56,7 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
 /// What it cannot follow it does not name: a raw pointer, a union, a cell. A write through one ends what was known of
 /// every place whose address was taken.
 fn spares(q: anytype, owner: ids.Def) bool {
-    return follows(q, owner) and !q.db.crates.inReuseKey()[owner.crate].options.cfg.overflow();
+    return follows(q, owner) and !q.db.crates.inReuseKey()[owner.crate].options.overflow;
 }
 
 pub const Observations = range.Observations;

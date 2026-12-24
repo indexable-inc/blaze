@@ -146,7 +146,7 @@ What the main commands do (`blaze --help` lists all):
   network, and starts nothing else.
 - `blaze run github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]` asks GitHub which commit that is each
   time and fetches a commit once. Such a program only reads its package and the folder it is started in,
-  and has no network. `--grant net`, `--grant fs=ro:PATH`, `--grant fs=rw:PATH` and `--grant env=NAME` before `--` give more.
+  and has no network. `--grant net`, `--grant audio`, `--grant fs=ro:PATH`, `--grant fs=rw:PATH` and `--grant env=NAME` before `--` give more.
 - `blaze eval EXPR` (or `-` for stdin) prints a value. A cell can read the working directory; `--grant` gives it more.
   [`blaze repl`](/packages/site-web/guides/repl.md) evaluates one cell after another.
 - `blaze mono` runs every step on one file without std.
@@ -156,6 +156,11 @@ What the main commands do (`blaze --help` lists all):
 
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
+
+A test program gets an empty TMPDIR, HOME and XDG folder of each kind, and a test in a file of its own the folder of
+CARGO_TARGET_TMPDIR (`project/test_folders.zig`). They are gone when it has ended. A write elsewhere is refused, with the path,
+the test and the line for the manifest that would allow it: `test-writes` ([design](design/outside.md#what-a-test-may-write)).
+A write by C code, or by a program that the test starts, is refused with the system's error alone.
 
 A write grant is the right to change all that lies below its directory: what a file holds, its mode, owner, times and
 `user.*` attributes. The same rule holds for `blaze run`, `blaze test`, build scripts and macros. On Linux Landlock covers

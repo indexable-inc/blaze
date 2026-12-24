@@ -13,16 +13,14 @@ const most = 64;
 /// The same for a comparison, which loads both sides.
 const most_compared = 32;
 
-const Kind = enum { memcpy, memmove, memset, memcmp };
+const library = @import("derived.zig").library;
+const Kind = @import("derived.zig").Library;
 const Transfer = struct { kind: Kind, dest: Id, second: Id, size: u32 };
 
 fn transferAt(m: *const ssa.Module, f: *const ssa.Function, i: usize) ?Transfer {
-    if (f.insts.items(.op)[i] != .call_indirect or f.unwinds(i)) return null;
-    const callee = f.insts.items(.aux)[i];
-    if (callee >= f.insts.len or f.insts.items(.op)[callee] != .extern_addr) return null;
-    const kind = std.meta.stringToEnum(Kind, m.extern_syms.items[f.insts.items(.lhs)[callee]]) orelse return null;
+    const kind = library(m, f, i) orelse return null;
+    if (f.unwinds(i)) return null;
     const args = f.callArgsOf(i);
-    if (args.len != 3) return null;
     const n = f.insts.get(args[2]);
     if (n.op != .const_u64 or n.constVal() > @as(u64, if (kind == .memcmp) most_compared else most)) return null;
     const ty = f.insts.items(.ty)[i];

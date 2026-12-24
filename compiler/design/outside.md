@@ -27,6 +27,21 @@ A script's output reaches the code only through expansion: a `cfg` that keeps an
 file. After it, the text of each function says all. So a kept check depends on the expanded function and not on what the
 script printed. A script that prints another hash at each edit then costs the function that reads the hash, not the crate.
 
+There are two keys, and types keep them apart:
+
+- A crate that is read from an image, and an answer about a whole crate, need equal *input*. `Plan.keys` has all of it,
+  what the script printed too.
+- The answers about single bodies are found by `Plan.asked`, which leaves that out. `rust/facts.zig` then compares the
+  definitions as they are after expansion. An answer stands while all that it read is equal.
+
+The second is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the
+later stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest. A test names the few files that
+may read `unkeyed`: they expand, link, or show the configuration to a person. A stage that needs one more value gets it
+in `Settings`, and then the key has it by itself.
+
+What a macro decided and no token of the item says is in the facts as well: a symbol from `#[export_name = env!(..)]`,
+the text of `global_asm!`, and the attribute that a `cfg_attr` gave.
+
 ## The name of code
 
 A project that hashes its source files wants to know whether *the code that made this answer* changed. A hash of files is
@@ -37,9 +52,33 @@ const TERRAIN: CodeDigest = code_digest(terrain::generate);
 ```
 
 It covers the function and all that it calls, by meaning: a comment, a new name of a local or a moved file change nothing.
-A call that is not known at compile time is refused with its place, since the digest would leave something out.
 `memo` takes this as the key of a kept answer, so most code never writes it. With it the last use of a script that
 hashes sources is gone, which `blaze-2027` needs because it has no scripts.
+
+[`mono/code_digest.zig`](/compiler/src/rust/mono/code_digest.zig) makes it, over the graphs of the checked bodies with
+the arguments of the instance. The functions are numbered as they are reached, so functions that call each other need no
+rule of their own. A constant counts by its value, a type by what it holds. A function that asks for its own digest gets
+one too.
+
+**A pointer or an object is no gap by itself.** Every function whose address is taken and every table that is made is in
+the digest, so what a pointer calls is in it as well, whichever it is. Only when one can come from elsewhere is the call
+refused with its place: from an argument, a mutable static, a number, a foreign function. Refusing every such call would
+refuse all that formats a number.
+
+**It is one number on every target.** The graph is read before anything of the target is put into it. Another number
+means other code: a `cfg` chose another body, or a constant such as `usize::MAX / size_of::<T>()` has another value.
+
+What it does not cover:
+
+- What happens after a panic, and what a panic prints.
+- The allocator, and the system behind the functions that the standard library calls. Their names count. A foreign
+  function that another package calls is refused, since its code is in no graph.
+- What a mutable static holds when the function runs, and which of the functions a pointer was set to.
+- A function in memory that a union or a cast of the memory around it made. `transmute` of a number is seen.
+- The version of the compiler. It is left out on purpose: a new compiler that reads the same source as the same code
+  gives the same digest, so a cache lives through an update. One that has another graph for it gives another digest,
+  which costs a calculation and no wrong answer. A compiler that generated wrong code before has the same digest, so
+  who keeps answers over a fix of such a fault clears them.
 
 ## Libraries of the system
 
@@ -60,13 +99,40 @@ that the loader looks for and the oldest version that is promised. Zig does the 
 - A library whose name or meaning changes between systems gets no row. It is compiled along or written in Blaze.
 - A program of ours that is confined needs the right to the device: `--grant audio`, with sound as an effect of its own.
 
+`--grant audio` is the right to *play*. No program has it without a word, and none gets the microphone with it.
+
+- macOS: the two services `com.apple.audio.audiohald` and `com.apple.audio.AudioComponentRegistrar`. Without `device-microphone`
+  the system gives silence to a program that records. The program is started as its own responsible program, so no right of
+  the terminal counts for it. It may ask you, under its own name, for the right to hear other programs, and has it only if you
+  say yes. macOS may remember the answer for the program's path, where a later build lies too. It may also ask anew for
+  folders such as Documents. A macOS that cannot start a program so refuses the grant (`GapAudioResponsibility`).
+- Linux: `/etc/alsa` and `/etc/asound.conf`, and in `/dev/snd` the control device and the playing devices of each card that is
+  there at the start. The filter names each request: none that reads samples or changes a volume.
+- Not the socket of PulseAudio or PipeWire: such a server does more for its clients than play. So a program plays only
+  where no other holds the device.
+- Windows: refused (`GapAudioGrant`), because nobody has tried what else a container would get.
+
 In the end `packages/audio` speaks to the kernel and to PipeWire itself, and needs no row.
 
 ## What a test may write
 
-A test gets folders of its own for everything that is not source: `TMPDIR`, `HOME`, the cache folders and Cargo's
-`CARGO_TARGET_TMPDIR`. They are empty at the start and gone after it, so a cache works in a test and no test sees what
-another one left. The source is read only during a test, or the second run would be about other code than the first.
+A test gets folders of its own for everything that is not source: `TMPDIR`, `HOME` and the four XDG folders for a cache,
+data, settings and state. They are empty at the start and gone after it, so a cache works in a test, no test sees what
+another run left, and none can touch the real ones. On macOS `NSHomeDirectory` and `~` lead to the same home. What macOS
+answers for `NSTemporaryDirectory` goes by no variable: it stays the machine's, and a test may not write there.
 
-A refused write names the path, the test and the grant that would allow it. A package whose tests must write elsewhere says so once in its
-manifest, not on each command line.
+`CARGO_TARGET_TMPDIR` is one more, for a test in a file of its own. Cargo gives it to `env!`, which is answered as the test
+is compiled. So this folder cannot have a new place in each run: it is `target/blaze/tmp/NAME` in the package. It is
+emptied before the run and removed after it.
+
+The tests of a Rust package may write in their package, as with Cargo. The tests of a `blaze-2027` package only read it:
+otherwise the second run is about other code than the first.
+
+A refused write names the path, the test and what would allow it. A package whose tests must write elsewhere in the workspace says
+so once in its manifest, not on each command line:
+
+    [package.metadata.blaze]
+    test-writes = ["target/fixtures"]
+
+In `package.bl` it is `test_writes: ["target/fixtures"]`. The names are checked like those of `build-reads`, and what they
+name is there already. Such a test can change source and built programs there, so name the smallest folder.

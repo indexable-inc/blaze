@@ -1,64 +1,91 @@
 # The optimizer
 
-What the machine code of 18 small loops showed, and the shape the optimizer gets because of it.
+How Blaze gets past LLVM and stays there. **LLVM guesses and forgets. We know and remember.**
 
-## What costs most today, worst first
+LLVM is given code without its reasons: which references are apart, what a call may do, how long a list is, where a panic ends. It works
+much of that back, for one file at a time, and throws the answer away. We own the language, the packages, the optimizer and the machine
+code, so we need not lose any of it. That is the only lasting lead. A better peephole is not one.
 
-1. **`Option`, `Range` and slice iterators are never dissolved.** `next` gives a tag or a null pointer, and the caller tests
-   it twice. Nothing sends the edge that made `Some` straight to the arm that wants it. `for x in xs` keeps 13 to 16
-   instructions an element, where 3 to 5 do the work, and no loop pass sees a counted loop. Of 18 loops, no loop pass changed one.
-2. **Straight-line blocks stay apart.** 29,731 jumps in 12,539 functions of one small program go to a block that nothing else
-   enters. Each pattern that asks "in the same block" or "a loop of four blocks" then fails: the bounds check `i < n` after the
-   test `i < n` survives for this reason alone.
-3. **A fact dies with the pass that found it.** Three range analyses, six recognizers of a counted loop. `&T` is never null, but
-   the constructor of `Some(&T)` knows that and the test for `None` does not.
-4. **Five vectorizers, each for one control-flow shape**, one of them inside code generation. None takes a reduction narrower
-   than a word with a check, a minimum, a loop in a loop, or a loop that can leave early.
-5. **Arrays returned by value are copied two and three times**, and zeroed by a loop of words.
-6. **Selection sees too little**: `cset` then `cbnz` for one `b.cond`, moves in threes at the back edge.
-7. **The same scalar pass runs up to eight times for a function in a round**, and each run rebuilds dominators and constants.
+## State on 23 December 2026
 
-## The design
+| | |
+|---|---|
+| One fact store, with a reason for each fact | done: `facts.zig`, `flow.zig` |
+| Control flow is data flow: `Option`, `match` and drop flags dissolve | done: `thread.zig`, `joins.zig` |
+| Scalar rules are data, each proved for all values | done: `rules.zig`, `vector_rules.zig`, proofs in `packages/proofs` |
+| The front end hands over a loop with its body in it | done: [loops](/compiler/design/loops.md) |
+| **One loop form** | **no.** Eight files each match loops of their own shape, about 7,000 lines, and none takes an ordinary loop |
+| **One plan for registers, order and calls** | **no.** A value has one place for its whole life, instructions stay in the order they were written |
+| **What was learned is kept** | **no.** The search finds rules, people carry them over |
 
-**One fact store.** A fact says something of a value at a place: its range, its known bits, not a niche, aligned, less than
-another value, points into an object nobody else can reach. It comes from a type (the front end writes it on the
-definition), from a branch (true below that edge) or from a proof. Each keeps its **because**: the definition, the edge, or the facts it
-follows from. So the rows of [seeing-code](/compiler/design/seeing-code.md) are read from this store and not worked out a second time,
-and only what is `proved` or `assumed` can be in it. `facts.zig` holds them on a walk of the dominator tree and takes back what a
-subtree learned. Every rewrite asks it, and none walks dominators for itself.
+## 1. One loop form
 
-**What memory holds is asked at a place.** A value stays the same everywhere, a byte of memory does not. So the only question is
-`memory.at(place).read(object, offset, width)`, where the place is an instruction, and the answer is a value and the store that wrote
-it, or nothing. There is no call without a place, and nobody gets the state at the end of a block to read from. A store that cannot be
-followed makes its whole object unknown from there on, for every pointer into it. `peval` broke both halves of this rule: it
-answered a load from the state after a later store, and through an old pointer into an object it had given up on.
+`Form.of(loop)` reads a loop and changes nothing. It is the only place that knows what a loop looks like.
 
-**Rewrites are data.** `rules.zig` stays the only place for a scalar identity: a left side, a right side of any size, a condition
-over facts, a cost. Each is checked on all bytes and all conditions when it is added, and planted wrong ones must be refused.
+- **Counters**: start, step and the number of turns, as values or bounds from the fact store.
+- **Accesses**: the object, the index as a sum of counters, the width, read or write. Two objects are apart because the type says so
+  (`mut` is alone), or one comparison before the loop asks.
+- **What is carried**: a sum, a minimum, a last value, or a chain where each turn needs the one before.
+- **Ways out**: the count, a check that ends in a panic, or something found.
+- **What a turn does to the world**, from its effects.
 
-**Control flow is data flow.** An edge into a block that decides the block's branch goes to the arm it decides. That one
-transformation, with the join of blocks and the repair of values, removes `Option`, `Result`, `Range`, `match` after `match` and drop
-flags. It knows no library type. A branch becomes a `select` only at the end, by cost, since a `select` hides what the branch proved.
+A **schedule** says how the turns run: how many at once, in lanes or side by side, where the checks are asked. One emitter writes it, and
+one cost table for the machine picks it. Unrolling, vectors, a byte search, `memset` and a sum with a check are schedules, not passes.
 
-**One loop form.** A loop is a nest of counters, a trip count, memory accesses as affine functions of the counters, reductions,
-and exits. Unrolling, vectors, interchange, fusion, tiling and idioms (`memset`, a byte search, a byte sum) are schedules of
-that form with one cost model. A check that can fail (overflow, a bound) is gathered over a group of iterations. When one fires, the
-scalar loop runs the group again from its start and reports the first failure in program order.
+**The rule that makes all of them right.** A group of turns first computes and writes nothing. Then one branch asks whether a turn might
+have left the loop. If surely none did, the group writes. If one might have, its results are thrown away and the old loop runs these turns
+again, one by one. So the old loop stays in the program and finds the first failure in the order that was written. A wrong "might" costs
+time and nothing else, so the question may be a simple one: the sum so far and the sum of the sizes of what is added fit, and not that the
+last sum fits, which says nothing of the middle. This is one argument to prove, not one for each pattern. `checked.zig` is its first case.
 
-**Order.** For each function, callees first: simplify to a fixed point under a budget (scalar, control flow, memory), inline.
-After the last inlining: loops, once. Then `select`, layout, instructions. An early round never runs a loop pass, since the result
-would be inlined into a place where it is wrong. Every phase is a function of its input's digest and never of time.
+After a failed group the old loop gives control back. When groups keep failing, it keeps more and more turns before the next try.
 
-## What proves it
+A group may read ahead for one of two reasons, named for each access: a type says that the bytes are there, or they lie in the same aligned
+16 bytes as one that is proved readable. A sum of floats keeps its order unless the program frees it.
 
-- Each rule: exhaustively on bytes. Each transformation of control flow or loops: random programs, run before and after by the plain
-  interpreter, with a planted wrong version that the same test catches.
-- Native code against the interpreter on the same programs.
-- Instructions executed for each element, which a busy machine does not change, beside time.
+## 2. One plan for the machine
 
-## Slices
+Registers, the order of instructions and the way a function is called are one question with one cost, counted in cycles of a named machine.
 
-1. Join blocks. Facts from types and branches. Thread edges. Delete `range_iteration`, `slice_iteration`, `correlate`, `guarded`.
-2. The loop form. Delete `loops.counted`, `findCountedLoop`, the matchers of `scev`, `periodic`, `reductions`, `autovec`.
-3. Vectors as a schedule of it, with gathered checks. Delete the kernels.
-4. Arrays by value, `memset`, `memcpy`. 5. Selection and scheduling by machine cost. 6. One scalar pass per change.
+- A value may live in different places at different times. A hot loop does not pay for a cold path.
+- **No fixed calling convention between our own functions.** Each function says which registers it takes, gives back and destroys, so small
+  results, numbers and floats stay where they are. Only a call from or to the outside follows the system.
+- The order follows what the machine can do at once, from measured numbers.
+
+## 3. The compiler remembers
+
+A build has milliseconds. A search has all night. So the search runs apart, and the build looks up what it found.
+
+- Kept as text beside the compiler: a pattern, what replaces it, the name of its proof, and the cycles it saved. Review is a diff.
+- A choice for a hot function (a schedule, an order, what to inline) is kept the same way, with the shape it is for. A choice can only be
+  slow and never wrong, so it needs a measurement and no proof.
+- Half of the programs are never used to find anything. They say whether it was learned or only memorized.
+
+## 4. The best algorithm, once, in a package
+
+No optimizer turns a byte loop into a better way to unpack gzip. That is written once, in short safe Blaze, and every program gets it. If it
+cannot be written so without loss, that is [a bug](/compiler/design/fastest-from-safe.md) of sections 1 to 3.
+
+## 5. The compiler owns the layout
+
+Nobody can see how a private value lies in memory. So fields that are read together lie together, a list of records may become a list for each
+field, and a flag goes into spare bits. This comes after 1 and 2, since they say what is read together.
+
+## Rules
+
+- **No new recognizer.** A loop that is slow is a gap in the form or in the schedule. Each step deletes the files that it replaces.
+- What memory holds is asked at a place: `memory.at(place).read(object, offset, width)`. Nobody gets the state at the end of a block.
+- A fact keeps its reason. Only what is proved or assumed can be in the store.
+- Each rule is proved once for all values. Each pass is run before and after by the plain interpreter on random programs, with a planted
+  wrong version that the test must catch.
+- Winning is decided on cycles, in turns with the other program.
+- A build must not get slower. One scalar pass for each change, not eight for each round, pays for what is added.
+
+## Order
+
+1. The form alone, as text for every loop of every program, with the reason where it is refused. Four numbers, as shares of the executed
+   instructions: in innermost loops, in those that the form reads completely, in those where a schedule is possible, and where it also pays.
+2. The emitter for maps and sums with checks. Delete `checked`, `reductions`, `autovec`.
+3. Ways out: searches. Delete `byte_search`, `loop_egraph`, `fusion`. Then conditions as masks, then `periodic` and `scev`.
+4. Lives that split, own conventions, order. At the same time as 1 to 3, since it touches only `codegen`.
+5. The kept results. At the same time as well.

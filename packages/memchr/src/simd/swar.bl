@@ -89,6 +89,12 @@ impl ByteChunk {
         u32::from(pack_bits_8(self.0 & HIGH_BITS))
     }
 
+    /// The bytes of the block that match, bit `i` for `block[i]`.
+    #[inline]
+    pub fn positions(block: &[u8; 64], matches: impl Fn(Self) -> Self) -> u64 {
+        crate::simd::joined_masks(block, Self::WIDTH, |part| Some(matches(Self::load_unaligned(part)?).compact_mask()))
+    }
+
     /// Add each pair of lanes modulo 256.
     #[inline]
     pub fn wrapping_add(self, other: Self) -> Self {

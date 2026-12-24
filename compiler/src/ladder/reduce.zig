@@ -880,8 +880,8 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
         const whole = try a.create(Whole);
         try whole.load(a, io, lib, try Io.Dir.cwd().realPathFileAlloc(io, root, a));
         o.edition = whole.root.options.edition;
-        o.cfg = whole.root.options.cfg;
-        o.env = whole.root.options.env;
+        o.cfg = whole.root.unkeyed.cfg;
+        o.env = whole.root.unkeyed.env;
         var b: Bodies = undefined;
         try b.init(a, whole.db, o.flow);
         const d = try find(a, whole.root, &b, item, w);

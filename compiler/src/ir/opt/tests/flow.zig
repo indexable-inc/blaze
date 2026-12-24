@@ -558,6 +558,58 @@ test "the arms of a match test the length once and load the element once" {
     }
 }
 
+test "a place in what is left of a slice lies in the slice, and nothing asks" {
+    const t = std.testing;
+    for ([_]u64{ 15, 16, 17 }) |most| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "position", &.{ .ptr, .u64 }, .u64);
+        var blocks: [9]ssa.BlockId = undefined;
+        for (&blocks) |*x| x.* = try b.createBlock();
+        const entry, const top, const body, const found, const next, const sum, const place, const none, const wrong = blocks;
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        // No slice is longer than half of memory.
+        const len = try b.lsr(try b.param(1), try b.constU64(1));
+        const step = try b.constU64(16);
+        try b.writeVar(0, entry, len);
+        try b.jump(top);
+        // while 16 <= rest { if let Some(lane) = find(..) { return Some(len - rest + lane) } rest -= 16 }
+        b.switchToBlock(top);
+        const rest = try b.readVar(0, top);
+        try b.branch(try b.cmp(.cmp_ule, step, rest), body, none);
+        b.switchToBlock(body);
+        const byte = try b.load8(p, 0);
+        try b.branch(byte, found, next);
+        b.switchToBlock(next);
+        try b.writeVar(0, next, try b.sub(rest, step));
+        try b.jump(top);
+        b.switchToBlock(found);
+        const lane = try b.urem(byte, try b.constU64(most + 1));
+        const before = try b.sub(len, rest);
+        try b.branch(try b.cmp(.cmp_ult, len, rest), wrong, sum);
+        b.switchToBlock(sum);
+        const at = try b.add(before, lane);
+        try b.branch(try b.cmp(.cmp_ult, at, lane), wrong, place);
+        b.switchToBlock(place);
+        const fine = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ule, at, len), fine, wrong);
+        b.switchToBlock(fine);
+        try b.ret(at);
+        b.switchToBlock(none);
+        try b.ret(try b.constU64(7));
+        b.switchToBlock(wrong);
+        try b.ret(try b.constU64(9));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        // The end of the loop and whether the byte is there. One place more is behind the end.
+        try t.expectEqual(@as(usize, if (most <= 16) 2 else 3), std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+    }
+}
+
 /// A saturating operation, and now and then one that takes the wrong arm.
 fn arms(b: *ssa.SsaBuilder, r: std.Random, wraps: ssa.ValueId, end: u64, inside: ssa.ValueId) !ssa.ValueId {
     const stop = try b.constU64(end);

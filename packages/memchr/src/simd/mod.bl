@@ -14,6 +14,17 @@ fn load_prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
     }
 }
 
+/// The mask of 64 bytes from those of its parts: bit `i` for `block[i]`.
+#[inline]
+fn joined_masks(block: &[u8; 64], width: usize, mask: impl Fn(&[u8]) -> Option<u32>) -> u64 {
+    let mut all = 0;
+    for (at, part) in block.chunks_exact(width).enumerate() {
+        let Some(bits) = mask(part) else { break };
+        all |= u64::from(bits) << (at * width);
+    }
+    all
+}
+
 /// The high bits of a byte chunk, with lane zero corresponding to its first byte.
 ///
 /// Pass the number of lanes to consider, up to the chunk's width, to methods

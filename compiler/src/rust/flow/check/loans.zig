@@ -32,7 +32,8 @@ pub const Proof = struct {
 /// Every proof that does not hold says where. `unproved`: the constraint is stricter than the language there, so the
 /// body may be right.
 pub const Reason = union(enum) { fault: Fault, unproved: Fault };
-pub const Loans = union(enum) { accepted, fault: Fault, gap: anyerror };
+/// `unproved`: as for a `Reason`.
+pub const Loans = union(enum) { accepted, fault: Fault, unproved: Fault, gap: anyerror };
 
 const Node = constrain.Node;
 const Origin = @FieldType(Fault, "origin");
@@ -1734,7 +1735,8 @@ fn Analysis(comptime Q: type) type {
             } else if (!s.reached(constrain.unknown)) return .{ .fault = found };
             s.held = try s.grid(rows, s.loans.items.len);
             try s.carry(false);
-            return if (try s.decide()) |f| .{ .fault = f } else .{ .gap = error.GapLoanGuess };
+            if (try s.decide()) |f| return .{ .fault = f };
+            return .{ .unproved = .{ .code = .unproved_loan, .origin = found.origin, .related = found.related } };
         }
         /// Brings each loan to the nodes that it reaches.
         fn carry(s: *S, guesses: bool) !void {

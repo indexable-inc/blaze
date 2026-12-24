@@ -174,6 +174,7 @@ fn published(a: A, p: m.Package) !m.Package {
     out.deps = deps;
     // It has no workspace here.
     out.wanted_reads = &.{};
+    out.wanted_test_writes = &.{};
     return out;
 }
 
@@ -251,6 +252,7 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
         n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
     };
     try @import("build_reads.zig").settle(a, c.io, w.dir, c.src_dir, try c.checkoutDirs(a), nodes, &c.clash);
+    if (opts.testing) try @import("test_writes.zig").settle(a, c.io, w.dir, .cargo, nodes, &c.clash);
     return nodes;
 }
 

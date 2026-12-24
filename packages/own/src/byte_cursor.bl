@@ -174,6 +174,10 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         if lit_len > self.spare() {
             return false;
         }
+        // Most literals are short, and mostly more input stands behind them.
+        if lit_len <= 16 && let Some(block) = literals[lit_pos..].first_chunk::<16>() && self.vec.extend_from_block(block, lit_len) {
+            return true;
+        }
         self.vec.extend_from_slice(src);
         true
     }

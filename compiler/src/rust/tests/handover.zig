@@ -38,6 +38,32 @@ test "rust.code a result is made in the caller's place only where nobody else ne
     });
 }
 
+test "rust.code a small result comes back with all its bytes" {
+test "rust.code a small result comes back in registers with all its bytes" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const small =
+        \\enum Res{Ok(()),Err(())} enum Pick{A,B(u8,u32),C([u8;5])} struct Odd(u8,u8,u8); struct Wide(u32,u64); struct Six(u16,u16,u16);
+        \\fn res(b:bool)->Res{if b {Res::Ok(())} else {Res::Err(())}}
+        \\fn is(r:Res)->i32{match r {Res::Ok(_)=>1,Res::Err(_)=>2}}
+        \\fn pick(n:i32)->Pick{if n==0 {Pick::A} else if n==1 {Pick::B(3,4)} else {Pick::C([5,6,7,8,9])}}
+        \\fn see(p:*mut i32,x:Pick){match x {Pick::A=>log(p,1),Pick::B(a,b)=>{log(p,a as i32); log(p,b as i32)},Pick::C(c)=>{log(p,c[0] as i32); log(p,c[4] as i32)}}}
+        \\
+    ;
+    try all(arena.allocator(), &.{
+        .{ small ++ "fn run(p:*mut i32){log(p,is(res(true))); log(p,is(res(false))); let f:fn(bool)->Res=res; log(p,is(f(true)));}", 121 },
+        .{ small ++ "fn run(p:*mut i32){see(p,pick(0)); see(p,pick(1)); see(p,pick(2));}", 13459 },
+        // One to sixteen bytes, some with no whole word at their end.
+        .{ small ++ "fn odd(n:u8)->Odd{Odd(n,n+1,n+2)} fn run(p:*mut i32){let mut all=[odd(0),odd(1),odd(2)]; all[1]=odd(4); log(p,all[0].2 as i32); log(p,all[1].0 as i32); log(p,all[1].2 as i32); log(p,all[2].0 as i32);}", 2462 },
+        .{ small ++ "fn wide(n:u32)->Wide{Wide(n,(n as u64)+1)} fn six(n:u16)->Six{Six(n,n+1,n+2)} fn run(p:*mut i32){let w=wide(3); log(p,w.0 as i32); log(p,w.1 as i32); let s=six(5); log(p,s.0 as i32); log(p,s.2 as i32);}", 3457 },
+        .{ "fn row(n:u8)->[u8;11]{let mut r=[n;11]; r[10]=n+1; r} fn run(p:*mut i32){let r=row(3); log(p,r[0] as i32); log(p,r[8] as i32); log(p,r[10] as i32);}", 334 },
+        // The right side runs first, then the place is found.
+        .{ small ++ "fn next(q:*mut *mut Odd,o:*mut Odd)->Odd{unsafe{*q=o} Odd(7,7,7)} fn run(p:*mut i32){let mut x=Odd(1,1,1); let mut y=Odd(2,2,2); let mut q=&raw mut x; let o=&raw mut y; unsafe{*q=next(&raw mut q,o);} log(p,x.1 as i32); log(p,y.1 as i32);}", 17 },
+        // A panic after the result is there leaves the old value.
+        .{ small ++ "fn next(p:*mut i32)->Odd{let b=Bomb(p); Odd(7,7,7)} struct See(*mut Odd,*mut i32); impl Dispose for See{fn drop(&mut self){unsafe{log(self.1,(*self.0).1 as i32)}}} fn run(p:*mut i32){let mut x=Odd(1,1,1); let l=See(&raw mut x,p); x=next(p);}", 1000091 },
+    });
+}
+
 const Case = struct { []const u8, i32 };
 /// Runs each program as it is and optimized. What it logs, digit by digit, and 1000000 more if a panic was caught.
 fn all(a: std.mem.Allocator, cases: []const Case) !void {

@@ -1,0 +1,175 @@
+//! How fast JSON is read and written, on the files of
+//! [json-benchmark](https://github.com/serde-rs/json-benchmark).
+//!
+//! ```sh
+//! json-bench DIR [TRIALS]           megabytes a second, the fastest of the trials
+//! json-bench once MODE FILE         reads FILE; prints 1, or how long the text is that is written
+//! json-bench loop MODE FILE TIMES   the same, many times
+//! json-bench emit KIND FILE         reads FILE and prints it: canada, citm, twitter or dom
+//! ```
+//!
+//! MODE is `struct` or `dom`, with `-rt` for writing too. In `dom` the text becomes a
+//! [`Value`](blaze_data::Value), in `struct` the type of that file.
+
+mod types;
+
+use std::{alloc::Global, hint::black_box, io::Write, process::ExitCode, time::Instant};
+
+use blaze_data::{Tell, Value};
+use blaze_json::{BytesAs, KeyOrder, Limits, Style, StreamError, WriteOptions, Writer, from_slice, read_in, to_string_in};
+use blaze_typed::Take;
+
+use crate::types::{Canada, CitmCatalog, Twitter};
+
+const LIMITS: Limits = Limits::SHIPPED;
+
+const AS_READ: WriteOptions = WriteOptions { style: Style::Compact, keys: KeyOrder::Insertion, bytes: BytesAs::Refuse };
+
+type Text = blaze_own::String<Global>;
+
+fn dom(bytes: [u8]) -> Result<Value<Global>, String> {
+    read_in(bytes, LIMITS, Global).map_err(|error| error.to_string())
+}
+
+fn typed<T: Take>(bytes: [u8]) -> Result<T, String> {
+    from_slice(bytes).map_err(|error| error.to_string())
+}
+
+fn fail(error: StreamError) -> String {
+    format!("{error:?}")
+}
+
+fn write_typed<T: Tell>(value: T, mut out: Text) -> Result<(), String> {
+    let mut writer = Writer::new_in(mut out, Global);
+    value.tell(mut writer).map_err(|error| fail(error))?;
+    writer.finish().map_err(|error| fail(error))
+}
+
+fn write_dom(value: Value<Global>) -> Result<Text, String> {
+    to_string_in(value, AS_READ, Global).map_err(|error| error.to_string())
+}
+
+/// Reads `bytes` as a `T`, and writes it if `write`. The length of the text, or 1.
+fn once_typed<T: Take + Tell>(bytes: [u8], write: bool) -> Result<usize, String> {
+    let value = typed::<T>(bytes)?;
+    if !write {
+        black_box(&value);
+        return Ok(1);
+    }
+    let mut text = Text::new_in(Global);
+    write_typed(value, mut text)?;
+    Ok(text.len())
+}
+
+fn once(mode: &str, path: &str, bytes: [u8]) -> Result<usize, String> {
+    match mode {
+        "dom" => {
+            black_box(&dom(bytes)?);
+            Ok(1)
+        }
+        "dom-rt" => Ok(write_dom(dom(bytes)?)?.len()),
+        "struct" | "struct-rt" => {
+            let write = mode == "struct-rt";
+            if path.contains("canada") {
+                once_typed::<Canada>(bytes, write)
+            } else if path.contains("citm") {
+                once_typed::<CitmCatalog>(bytes, write)
+            } else {
+                once_typed::<Twitter>(bytes, write)
+            }
+        }
+        _ => Err(format!("{mode} is no mode")),
+    }
+}
+
+fn emit(kind: &str, bytes: [u8]) -> Result<Text, String> {
+    let mut text = Text::new_in(Global);
+    match kind {
+        "canada" => write_typed(typed::<Canada>(bytes)?, mut text)?,
+        "citm" => write_typed(typed::<CitmCatalog>(bytes)?, mut text)?,
+        "twitter" => write_typed(typed::<Twitter>(bytes)?, mut text)?,
+        "dom" => return write_dom(dom(bytes)?),
+        _ => return Err(format!("{kind} is no kind")),
+    }
+    Ok(text)
+}
+
+/// The least time that `run` takes, in nanoseconds.
+fn best(trials: usize, run: &mut dyn FnMut() -> Result<(), String>) -> Result<u128, String> {
+    let mut best = u128::MAX;
+    for _ in 0..trials {
+        let start = Instant::now();
+        run()?;
+        best = best.min(start.elapsed().as_nanos());
+    }
+    Ok(best.max(1))
+}
+
+fn speed(bytes: usize, nanoseconds: u128) -> String {
+    format!("{:>6} MB/s", bytes as u128 * 1000 / nanoseconds)
+}
+
+fn row<T: Take + Tell>(name: &str, bytes: [u8], trials: usize) -> Result<String, String> {
+    let read_dom = best(trials, &mut || { black_box(&dom(bytes)?); Ok(()) })?;
+    let value = dom(bytes)?;
+    let dom_len = write_dom(value)?.len();
+    let written_dom = best(trials, &mut || { black_box(&write_dom(value)?); Ok(()) })?;
+    let read_typed = best(trials, &mut || { black_box(&typed::<T>(bytes)?); Ok(()) })?;
+    let value = typed::<T>(bytes)?;
+    let mut text = Text::new_in(Global);
+    let written_typed = best(trials, &mut || {
+        text.clear();
+        write_typed(value, mut text)
+    })?;
+    Ok(format!(
+        "{name:<20}{} {} {} {}",
+        speed(bytes.len(), read_dom),
+        speed(dom_len, written_dom),
+        speed(bytes.len(), read_typed),
+        speed(text.len(), written_typed),
+    ))
+}
+
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|error| format!("{path}: {error}"))
+}
+
+fn table(folder: &str, trials: usize) -> Result<(), String> {
+    println!("{:<20}{:>11} {:>11} {:>11} {:>11}", "", "dom parse", "stringify", "type parse", "stringify");
+    println!("{}", row::<Canada>("canada", &read(&format!("{folder}/canada.json"))?, trials)?);
+    println!("{}", row::<CitmCatalog>("citm_catalog", &read(&format!("{folder}/citm_catalog.json"))?, trials)?);
+    println!("{}", row::<Twitter>("twitter", &read(&format!("{folder}/twitter.json"))?, trials)?);
+    Ok(())
+}
+
+fn run(args: &[&str]) -> Result<(), String> {
+    let number = |text: &str| text.parse::<usize>().map_err(|_| format!("{text} is no number"));
+    match args {
+        ["once", mode, path] => println!("{}", once(mode, path, &read(path)?)?),
+        ["loop", mode, path, times] => {
+            for _ in 0..number(times)? {
+                once(mode, path, &read(path)?)?;
+            }
+        }
+        ["emit", kind, path] => {
+            let text = emit(kind, &read(path)?)?;
+            std::io::stdout().write_all(text.as_bytes()).map_err(|error| error.to_string())?;
+        }
+        [folder] => table(folder, 256)?,
+        [folder, trials] => table(folder, number(trials)?)?,
+        _ => return Err("usage: json-bench DIR [TRIALS] | once MODE FILE | loop MODE FILE TIMES | emit KIND FILE".to_string()),
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("json-bench: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}

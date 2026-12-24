@@ -308,6 +308,14 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     self.stats.folded += 1;
                     return false;
                 },
+                .joined => |joined| {
+                    insts.items(.aux)[i] = joined.op.encode();
+                    insts.items(.ty)[i] = joined.op.valueType();
+                    insts.items(.lhs)[i] = self.canonical[joined.x];
+                    insts.items(.rhs)[i] = self.canonical[joined.y];
+                    self.stats.folded += 1;
+                    return false;
+                },
                 .zeros, .ones => {
                     const same = vector_rules.spelled(found);
                     insts.items(.aux)[i] = same.encode();
