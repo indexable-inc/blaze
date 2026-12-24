@@ -2,7 +2,7 @@
 
 use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
 
-use blaze_data::{Map, ToValue, Value};
+use blaze_data::{Map, Value};
 use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions, to_string_in};
 use blaze_own::{Alloc, CollectIn, String as OwnString};
 
@@ -313,35 +313,35 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
     let mut root = Map::new_in(alloc);
     root.insert(
         OwnString::from_str_in("crates", alloc),
-        analysis.crates.len().to_value(alloc),
+        Value::from_in(&analysis.crates.len(), alloc),
     );
     root.insert(
         OwnString::from_str_in("rs_files", alloc),
-        analysis.total_rs_files.to_value(alloc),
+        Value::from_in(&analysis.total_rs_files, alloc),
     );
     root.insert(
         OwnString::from_str_in("functions", alloc),
-        analysis.total_functions.to_value(alloc),
+        Value::from_in(&analysis.total_functions, alloc),
     );
     root.insert(
         OwnString::from_str_in("effect_sites", alloc),
-        analysis.total_effect_sites.to_value(alloc),
+        Value::from_in(&analysis.total_effect_sites, alloc),
     );
     root.insert(
         OwnString::from_str_in("sm_fn_candidates", alloc),
-        analysis.total_sm_fn_candidates.to_value(alloc),
+        Value::from_in(&analysis.total_sm_fn_candidates, alloc),
     );
     root.insert(
         OwnString::from_str_in("sm_struct_candidates", alloc),
-        analysis.total_sm_struct_candidates.to_value(alloc),
+        Value::from_in(&analysis.total_sm_struct_candidates, alloc),
     );
     root.insert(
         OwnString::from_str_in("proc_macro_crates", alloc),
-        analysis.total_proc_macro_crates.to_value(alloc),
+        Value::from_in(&analysis.total_proc_macro_crates, alloc),
     );
     root.insert(
         OwnString::from_str_in("c_interop_crates", alloc),
-        analysis.total_c_interop_crates.to_value(alloc),
+        Value::from_in(&analysis.total_c_interop_crates, alloc),
     );
 
     let advisories = analysis.crates.iter().flat_map(|c| &c.advisories).map(|site| {
@@ -349,7 +349,7 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
         for (key, text) in [("file", site.file.as_str()), ("rule", site.rule), ("detail", site.detail)] {
             entry.insert(OwnString::from_str_in(key, alloc), Value::Text(OwnString::from_str_in(text, alloc)));
         }
-        entry.insert(OwnString::from_str_in("line", alloc), site.line.to_value(alloc));
+        entry.insert(OwnString::from_str_in("line", alloc), Value::from_in(&site.line, alloc));
         Value::Map(entry)
     });
     root.insert(OwnString::from_str_in("advisories", alloc), Value::List(advisories.collect_in(alloc)));
@@ -365,7 +365,7 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
             );
             entry.insert(
                 OwnString::from_str_in("users", alloc),
-                users.len().to_value(alloc),
+                Value::from_in(&users.len(), alloc),
             );
             let disp = lookup_crate(pkg)
                 .map(|m| disposition_label(m.disposition))

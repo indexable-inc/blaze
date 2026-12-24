@@ -174,7 +174,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+const How = struct { script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null, profile: @FieldType(graph.Options, "profile") = .dev };
 
 fn matchesTarget(bin: ?S, name: S) bool {
     return std.mem.eql(u8, bin orelse return true, name);
@@ -355,7 +355,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     if (how.until == null) cache.configure_registry = project.configureRegistry;
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .single_package = how.single_package, .features = how.features, .all_features = how.all_features };
+    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .single_package = how.single_package, .features = how.features, .all_features = how.all_features, .profile = how.profile };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -1645,7 +1645,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
     const from: From = if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until, .profile = if (o.goal == .build or o.tests) .dev else .optimized }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
     };

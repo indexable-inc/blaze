@@ -14,6 +14,7 @@
 
 use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
+use core::simd::{Simd, cmp::SimdPartialOrd as _};
 
 use blaze_own::{AllocFailure, String, Vec};
 
@@ -78,6 +79,18 @@ fn skip_while(bytes: &[u8], at: usize, passes: impl Fn(u8) -> bool) -> usize {
     at
 }
 
+/// The first place at or after `at` that is no parameter of a CSI sequence, `0x30..=0x3f`. Most end in 16 bytes.
+#[inline]
+fn skip_parameters(bytes: &[u8], at: usize) -> usize {
+    if let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<16>) {
+        let above = Simd::from_array(*chunk) - Simd::splat(0x30);
+        if let Some(lane) = above.simd_ge(Simd::splat(16)).first_set() {
+            return at + lane;
+        }
+    }
+    skip_while(bytes, at, |b| matches!(b, 0x30..=0x3f))
+}
+
 /// [`scan_escape_len`] for [`EscapeMode::Segments`]. `bytes` start with ESC.
 fn escape_len(bytes: &[u8]) -> usize {
     let Some(&second) = bytes.get(1) else {
@@ -86,7 +99,7 @@ fn escape_len(bytes: &[u8]) -> usize {
     match second {
         // CSI: ESC [ <param 0x30..=0x3f>* <intermediate 0x20..=0x2f>* <final 0x40..=0x7e>
         b'[' => {
-            let at = skip_while(bytes, 2, |b| matches!(b, 0x30..=0x3f));
+            let at = skip_parameters(bytes, 2);
             let at = skip_while(bytes, at, |b| matches!(b, 0x20..=0x2f));
             skip_one(bytes, at, |b| matches!(b, 0x40..=0x7e))
         }
@@ -237,14 +250,13 @@ fn strip_into_planted<W: fmt::Write>(
 /// other byte is kept, also where it is not UTF-8. Of text this makes what [`strip_into`] makes.
 pub fn strip_bytes_into<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result<(), AllocFailure> {
     let mut rest = input;
-    while let Some((escape, len)) = first_segment(rest) {
-        let (piece, tail) = rest.split_at(len);
-        if !escape {
-            out.try_extend_from_slice(piece)?;
+    loop {
+        rest = rest.split_at(out.try_extend_until(rest, 0x1b)?).1;
+        if rest.is_empty() {
+            return Ok(());
         }
-        rest = tail;
+        rest = rest.split_at(escape_len(rest)).1;
     }
-    Ok(())
 }
 
 /// Return a copy of `input` with all ANSI escape sequences stripped, allocated in `alloc`.
@@ -518,6 +530,33 @@ mod tests {
         assert_eq!(visible_width("日本"), 4);
         assert_eq!(visible_width("e\u{0301}"), 1);
         assert_eq!(visible_width("\x1b[31m🚀\x1b[0m hi"), 5);
+    }
+
+    /// Sixteen bytes at a time give what one at a time gives, wherever the sequences stand.
+    #[test]
+    fn stripped_bytes_are_the_text_segments() {
+        let h = heap();
+        const PIECES: &[&[u8]] = &[
+            b"\x1b[0m", b"\x1b[38;2;142;165;194;1;2;3m", b"\x1b[1 q", b"\x1b[ 0", b"\x1b[", b"\x1b", b"\x1b]0;title\x07", b"\x1b]8;;x\x1b\\",
+            b"\x1bM", b"\x1b(B", b"a", b"seven..", b"exactly sixteen!", b"more than sixteen bytes", b"\xff\n", b"0;1",
+        ];
+        blaze_sim::check(Config::cases(2_000), |tape| {
+            let mut input = Vec::new_in(h.alloc());
+            for _ in 0..tape.index(12, "pieces") {
+                input.extend_from_slice(PIECES[tape.index(PIECES.len(), "piece")]);
+            }
+            let mut want = Vec::new_in(h.alloc());
+            let mut rest = input.as_slice();
+            while let Some((escape, len)) = first_segment(rest) {
+                if !escape {
+                    want.extend_from_slice(&rest[..len]);
+                }
+                rest = &rest[len..];
+            }
+            let mut got = Vec::new_in(h.alloc());
+            strip_bytes_into(&input, &mut got).expect("room");
+            assert_eq!(got.as_slice(), want.as_slice(), "{input:?}");
+        });
     }
 
     /// The invariant: stripping ANSI styling recovers the original text and preserves visible width.

@@ -516,7 +516,7 @@ impl Link {
                                 pid.store(p, Ordering::Relaxed);
                             }
                             // The model reads each row by its fields' names (the schema's SessionInfo).
-                            let records = sessions.iter().map(|session| blaze_data::ToValue::to_value(session, a));
+                            let records = sessions.iter().map(|session| Value::from_in(session, a));
                             match Msg::from_records(Answer::List, records, a) {
                                 Ok(m) => tx.send(m),
                                 Err(e) => eprintln!("harness-native: list: {}", blaze_text::Shown(&e)),

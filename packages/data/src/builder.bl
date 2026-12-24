@@ -6,12 +6,26 @@ use core::alloc::Allocator;
 
 use blaze_own::{AllocFailure, Refused, String, Vec};
 
-use crate::{Map, ToValue, Value};
+use crate::{Build, Map, Tell, Value};
 
 impl<A: Allocator + Clone> Value<A> {
-    /// Encode a borrowed value in the given allocator.
-    pub fn from_in<T: ToValue<A> + ?Sized>(value: &T, alloc: A) -> Self {
-        value.to_value(alloc)
+    /// The tree of what `value` says of itself, in `alloc`. A format's writer takes any [`Tell`] as
+    /// it is, so this is for whoever wants a tree.
+    ///
+    /// # Panics
+    ///
+    /// When `alloc` refuses memory, or `value` says pieces that make no value: a key without a value,
+    /// an end of nothing.
+    #[track_caller]
+    pub fn from_in<T: Tell + ?Sized>(value: &T, alloc: A) -> Self {
+        let mut build = Build::new_in(alloc.clone(), alloc);
+        let Ok(()) = value.tell(&mut build);
+        let failed = build.alloc_failed();
+        match build.finish() {
+            Some(value) => value,
+            None if failed => panic!("no memory for the tree of a value"),
+            None => panic!("a value that says pieces which make no value"),
+        }
     }
 
     /// Copy UTF-8 text into the given allocator.
@@ -91,11 +105,11 @@ impl<'a, A: Allocator> Field<'a, A> {
     }
 
     /// Encode a borrowed value and pair it with a name.
-    pub fn of<T: ToValue<A> + ?Sized>(name: &'a str, value: &T, alloc: A) -> Self
+    pub fn of<T: Tell + ?Sized>(name: &'a str, value: &T, alloc: A) -> Self
     where
         A: Clone,
     {
-        Self::new(name, value.to_value(alloc))
+        Self::new(name, Value::from_in(value, alloc))
     }
 }
 
@@ -116,7 +130,7 @@ impl<A: Allocator + Clone> RecordBuilder<A> {
     }
 
     /// Encode and insert a field.
-    pub fn field<T: ToValue<A> + ?Sized>(mut self, name: impl AsRef<str>, value: &T) -> Self {
+    pub fn field<T: Tell + ?Sized>(mut self, name: impl AsRef<str>, value: &T) -> Self {
         self.push_field(name, value);
         self
     }
@@ -128,18 +142,18 @@ impl<A: Allocator + Clone> RecordBuilder<A> {
     }
 
     /// Insert a present field. `None` leaves the record unchanged.
-    pub fn opt_field<T: ToValue<A>>(mut self, name: impl AsRef<str>, value: &Option<T>) -> Self {
+    pub fn opt_field<T: Tell>(mut self, name: impl AsRef<str>, value: &Option<T>) -> Self {
         self.push_opt_field(name, value);
         self
     }
 
     /// Encode and insert a field through a mutable borrow.
-    pub fn push_field<T: ToValue<A> + ?Sized>(
+    pub fn push_field<T: Tell + ?Sized>(
         &mut self,
         name: impl AsRef<str>,
         value: &T,
     ) -> &mut Self {
-        let value = value.to_value(self.map.allocator().clone());
+        let value = Value::from_in(value, self.map.allocator().clone());
         self.push_entry(name, value)
     }
 
@@ -151,7 +165,7 @@ impl<A: Allocator + Clone> RecordBuilder<A> {
     }
 
     /// Insert a present field through a mutable borrow, skipping `None`.
-    pub fn push_opt_field<T: ToValue<A>>(
+    pub fn push_opt_field<T: Tell>(
         &mut self,
         name: impl AsRef<str>,
         value: &Option<T>,
@@ -199,7 +213,7 @@ impl<A: Allocator + Clone> ArrayBuilder<A> {
     }
 
     /// Encode and append an item.
-    pub fn item<T: ToValue<A> + ?Sized>(mut self, value: &T) -> Self {
+    pub fn item<T: Tell + ?Sized>(mut self, value: &T) -> Self {
         self.push_item(value);
         self
     }
@@ -211,8 +225,8 @@ impl<A: Allocator + Clone> ArrayBuilder<A> {
     }
 
     /// Encode and append an item through a mutable borrow.
-    pub fn push_item<T: ToValue<A> + ?Sized>(&mut self, value: &T) -> &mut Self {
-        let value = value.to_value(self.items.allocator().clone());
+    pub fn push_item<T: Tell + ?Sized>(&mut self, value: &T) -> &mut Self {
+        let value = Value::from_in(value, self.items.allocator().clone());
         self.push_value(value)
     }
 

@@ -9,7 +9,7 @@
 //! reads the same. With a width, the lines of the box wrap at words; a command never wraps,
 //! so it pastes whole.
 
-use blaze_data::{ToValue, Value};
+use blaze_data::{Sink, Tell};
 use blaze_json::{BytesAs, KeyOrder, WriteOptions};
 use blaze_own::{Alloc, cap};
 
@@ -309,21 +309,29 @@ const JSON: WriteOptions =
 /// `report` as one line of JSON in `alloc`, without its newline: every field, nothing
 /// shortened.
 pub fn json(report: &Report) -> cap::String using alloc: Alloc<'_> {
-    json_text(&report.to_value(alloc))
+    json_text(report)
 }
 
 /// `report` as a `--message-format=json` line in `alloc`, without its newline:
 /// `{"reason":"blaze-report","report":{...}}`.
 pub fn json_message(report: &Report) -> cap::String using alloc: Alloc<'_> {
-    let message = crate::data::map_of(
-        [("reason", "blaze-report".to_value(alloc)), ("report", report.to_value(alloc))],
-        alloc,
-    );
-    json_text(&message)
+    json_text(&Message(report))
+}
+
+/// A report as a line of the machine-readable messages.
+struct Message<'r>(&'r Report);
+
+impl Tell for Message<'_> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(2)?;
+        to.field("reason", "blaze-report")?;
+        to.field("report", self.0)?;
+        to.end()
+    }
 }
 
 // The JSON writer still produces its own allocator-bound string.
-fn json_text(value: &Value<Alloc<'_>>) -> cap::String using alloc: Alloc<'_> {
+fn json_text<T: Tell>(value: &T) -> cap::String using alloc: Alloc<'_> {
     match blaze_json::to_string_in(value, JSON, alloc) {
         Ok(text) => cap::String::from_str(text.as_str()),
         Err(error) => {

@@ -1,11 +1,11 @@
 //! Comprehensive tests for `blaze-tab`: lossless round-trip across all `Value` variants,
 //! homogeneous and sparse union-schema tables (`_` vs `null` fidelity), comments and optional
-//! commas, typed `FromValue`/`ToValue` API, adversarial error and depth tests, and a 50-item
+//! commas, typed `FromValue`/`Tell` API, adversarial error and depth tests, and a 50-item
 //! CI diagnostic byte-size comparison against compact JSON (`blaze-json`).
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, Sink, Tell, Value};
 use blaze_own::{Alloc, DropWith, Int as _, String, cap};
 
 use crate::{
@@ -386,17 +386,17 @@ impl<A: Allocator + Clone> FromValue<A> for Diagnostic<A> {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Diagnostic<A> {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        Value::record(alloc)
-            .field("kind", &self.kind)
-            .field("file", &self.file)
-            .field("line", &self.line)
-            .field("col", &self.col)
-            .field("message", &self.message)
-            .opt_field("code", &self.code)
-            .opt_field("suggestion", &self.suggestion)
-            .build()
+impl<A: Allocator> Tell for Diagnostic<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("kind", &self.kind)?;
+        to.field("file", &self.file)?;
+        to.field("line", &self.line)?;
+        to.field("col", &self.col)?;
+        to.field("message", &self.message)?;
+        to.opt_field("code", &self.code)?;
+        to.opt_field("suggestion", &self.suggestion)?;
+        to.end()
     }
 }
 

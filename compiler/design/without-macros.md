@@ -63,7 +63,7 @@ from the packages after the type migration. Each appears once.
   own `vec_in` constructs or repeats elements and `format_in` allocates formatted
   text. Use the vector constructors and `text::format`. data `value` builds
   nested values in one allocator, including harness fixtures. Use
-  `Value::object_from`, `Value::array_from` and `ToValue`. phf `phf_table`
+  `Value::object_from`, `Value::array_from` and `Value::from_in`. phf `phf_table`
   sizes the syntax attribute index. Use `Phf::new` with `slots` and `buckets`.
 - **Names and conversions.** typed-table `id` gives an index a distinct type and debug
   name. Use `TypedId<Tag>` with a named tag. own `enum_from` gives each payload
