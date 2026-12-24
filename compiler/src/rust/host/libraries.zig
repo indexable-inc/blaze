@@ -95,7 +95,7 @@ pub fn asked(name: S, found: Found) Asked {
 
 /// Names of libraries must be file names. The script chooses the word, and so does a `Requires`.
 fn isFileName(name: S) bool {
-    return name.len != 0 and name.len < 250 and std.mem.findAny(u8, name, "/\x00") == null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+    return name.len != 0 and name.len < 250 and std.mem.findAny(u8, name, "/\\:\x00") == null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
 }
 
 /// The `-I` directories of `lib` that the C compiler may read after its answer: those of the system's packages, each
@@ -407,7 +407,7 @@ test "rust.host pkg-config takes only a file name for the name of a library, als
     const dirs = [_]S{try std.fs.path.join(a, &.{ root, "places" })};
     try t.expect((try machine(a, t.io, &dirs, "x")).library != null);
     const own = try std.fs.path.join(a, &.{ root, "out", "x" });
-    for ([_]S{ "../out/x", "./x", own, "", ".", "..", "x\x00", &@as([300]u8, @splat('x')), "asks" }) |name| {
+    for ([_]S{ "../out/x", "./x", own, "", ".", "..", "x\x00", "..\\out\\x", "C:x", &@as([300]u8, @splat('x')), "asks" }) |name| {
         try t.expectEqual(null, (try machine(a, t.io, &dirs, name)).library);
     }
 }
