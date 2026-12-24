@@ -1,0 +1,129 @@
+//! Orthographic projection of the radial wheel. Order the strips along the
+//! viewing axis and light each curved face in the room, independently of spin.
+#![no_std]
+#![forbid(unsafe_code)]
+
+type V = math::Vec3;
+const STRIPS: usize = 18;
+
+#[derive(Clone, Copy, Default)]
+type Point(x: i32, y: i32)
+
+impl core::fmt::Display for Point {
+    fn fmt(self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} {}", self.x, self.y)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+type Tile(depth: i32, a: Point, b: Point, c: Point, d: Point, e: Point, f: Point, light: i32, gloss: i32)
+
+#[derive(Clone, Copy)]
+type Camera(cos: f64, sin: f64)
+
+impl Camera {
+    fn turn(self, p: V) -> V {
+        V::new(self.cos * p.x - self.sin * p.y, self.sin * p.x + self.cos * p.y, p.z)
+    }
+}
+
+// Project in tenths of a pixel. Axis points towards the viewer and up.
+fn project(p: V) -> Point {
+    Point(x: 3200 + (2490.0 * p.x) as i32, y: 2910 + (1770.0 * p.y - 1751.0 * p.z) as i32)
+}
+
+fn tile(camera: Camera, first: cad_impeller::Section, last: cad_impeller::Section) -> Tile {
+    let a = camera.turn(first.root);
+    let b = camera.turn(last.root);
+    let c = camera.turn(last.crown);
+    let d = camera.turn(first.crown);
+    let tangent = c - d;
+    let normal = tangent.cross(d - a).normalized().unwrap_or(V::ZERO);
+    let sign = if normal.y + normal.z >= 0.0 { 1.0 } else { -1.0 };
+    let n = normal * sign;
+    let lit = n.dot(V::new(-0.74, 0.22, 0.63)).max(0.0);
+    let shine = n.dot(V::new(0.62, 0.74, 0.25)).abs();
+    let shine = shine * shine * shine * shine;
+    let shine = shine * shine * shine;
+    let light = (56.0 + 130.0 * lit + 107.0 * shine).min(236.0) as i32;
+    let gloss = (180.0 + 74.0 * (0.45 * n.x + 0.85 * n.y).abs()) as i32;
+    let s = if tangent.cross(d - a).dot(camera.turn(first.half)) * sign > 0.0 { 1.0 } else { -1.0 };
+    let h = camera.turn(first.half) * s;
+    let k = camera.turn(last.half) * s;
+    let depth = (a.y + b.y + c.y + d.y + a.z + b.z + c.z + d.z) * 2500.0;
+    Tile {
+        depth: depth as i32,
+        a: project(a + h), b: project(b + k), c: project(c + k),
+        d: project(d + h), e: project(c - k), f: project(d - h),
+        light, gloss,
+    }
+}
+
+const BASE: &str = r##"<defs>
+<linearGradient id="cad-rim">
+<stop stop-color="#363b43"/><stop offset=".06" stop-color="#eff2f4"/><stop offset=".15" stop-color="#93989d"/><stop offset=".35" stop-color="#424751"/><stop offset=".6" stop-color="#d2d6da"/><stop offset=".78" stop-color="#787f89"/><stop offset=".93" stop-color="#e9edf1"/><stop offset="1" stop-color="#282d35"/>
+</linearGradient>
+<radialGradient id="cad-lathe" fx=".32" fy=".31"><stop stop-color="#f8f9fa"/><stop offset=".38" stop-color="#a0a7ae"/><stop offset=".7" stop-color="#656b72"/><stop offset=".98" stop-color="#b9bfc4"/><stop offset="1" stop-color="#f2f5f6"/></radialGradient>
+<radialGradient id="cad-shade"><stop stop-color="#131923" stop-opacity=".66"/><stop offset=".77" stop-color="#131923" stop-opacity=".42"/><stop offset="1" stop-color="#131923" stop-opacity="0"/></radialGradient>
+</defs>
+<g transform="scale(.1)" stroke-linejoin="round">
+<ellipse cx="3300" cy="2940" rx="2930" ry="1810" fill="url(#cad-shade)"/>
+<path d="M710 2665v178a2490 1770 0 0 0 4980 0v-178Z" fill="url(#cad-rim)" stroke="#454b51" stroke-width="6"/>
+<ellipse cx="3200" cy="2665" rx="2490" ry="1770" fill="url(#cad-lathe)" stroke="#e4e6e9" stroke-width="12"/>
+<g fill="none" stroke="#242932" stroke-width="6" opacity=".32">"##;
+
+const HUB: &str = r##"<path d="M2770 1509V2030L2510 2370Q3200 2790 3890 2370L3630 2030V1509Z" fill="url(#cad-rim)" stroke="#454b51" stroke-width="7"/>
+<ellipse cx="3200" cy="1509" rx="430" ry="305" fill="url(#cad-lathe)" stroke="#f9fafb" stroke-width="14"/>
+<ellipse cx="3200" cy="1509" rx="372" ry="264" fill="none" stroke="#e9edf0" stroke-width="6"/>
+<ellipse cx="3200" cy="1509" rx="235" ry="167" fill="#222830" stroke="#e7e9eb" stroke-width="12"/>
+<path d="M2970 1515Q3200 1380 3430 1515A230 165 0 0 1 2970 1515" fill="url(#cad-rim)" opacity=".42"/>"##;
+
+fn draw(out: &mut impl core::fmt::Write, blades: u32, twist: u32, angle: f64) -> core::fmt::Result {
+    let Some(rotor) = cad_impeller::impeller(blades, twist) else { return Err(core::fmt::Error); };
+    if !angle.is_finite() { return Err(core::fmt::Error); }
+    let camera = Camera(cos: math::cos(angle), sin: math::sin(angle));
+    let mut tiles = [Tile::default(); 26 * STRIPS];
+    let mut used = 0;
+    for index in 0..rotor.blades * 2 {
+        let mut first = rotor.blade(index, 0.0).ok_or(core::fmt::Error)?;
+        for i in 1..=STRIPS {
+            let last = rotor.blade(index, i as f64 / STRIPS as f64).ok_or(core::fmt::Error)?;
+            *tiles.get_mut(used).ok_or(core::fmt::Error)? = tile(camera, first, last);
+            used += 1;
+            first = last;
+        }
+    }
+    let visible = &mut tiles[..used];
+    visible.sort_unstable_by_key(|face| face.depth);
+    out.write_str(BASE)?;
+    for i in 1..=33 {
+        let r = 2490 - 56 * i;
+        write!(out, r#"<ellipse cx="3200" cy="2665" rx="{r}" ry="{}"/>"#, r * 177 / 249)?;
+    }
+    out.write_str("</g>")?;
+    let mut hub = false;
+    for face in visible.iter() {
+        if !hub && face.depth > 5100 {
+            out.write_str(HUB)?;
+            hub = true;
+        }
+        let Tile { a, b, c, d, e, f, light: l, gloss: g, .. } = *face;
+        write!(out, r#"<path d="M{a}L{b} {c} {d}Z" fill="rgb({l},{},{})" stroke="rgb({l},{},{})" stroke-width="4"/>"#, l + 5, l + 11, l + 5, l + 11)?;
+        write!(out, r#"<path d="M{d}L{c} {e} {f}Z" fill="rgb({g},{g},{})" stroke="white" stroke-width="3"/>"#, g + 1)?;
+    }
+    if !hub { out.write_str(HUB)?; }
+    out.write_str("</g>")
+}
+
+#[cfg(test)]
+extern crate std;
+
+#[test]
+fn all_blades_have_a_splitter_and_both_faces_fit_the_display() {
+    for (n, degrees) in [(3u32, 0u32), (7, 58), (13, 90)] {
+        let mut svg = std::string::String::new();
+        draw(&mut svg, n, degrees, 0.3).unwrap();
+        assert_eq!(svg.matches("rgb(").count(), n as usize * 2 * STRIPS * 3);
+        assert!(svg.len() < 256 * 1024);
+    }
+}

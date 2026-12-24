@@ -1,0 +1,6 @@
+fn watch(crew: u32) -> u32
+    never panic, alloc
+    ensures result <= crew
+{
+    crew / 2
+}

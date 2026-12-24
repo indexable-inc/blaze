@@ -1,0 +1,90 @@
+//! The browser and the tests call the functions printed beside each example.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod errors;
+mod promises;
+mod replay;
+mod bounds;
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;
+
+/// The module text here is the same source the compiler lowers for each call below.
+fn draw(out: &mut impl core::fmt::Write, t: f64, lesson: u32, value: u32) -> core::fmt::Result {
+    let n = value.clamp(1, 20);
+    let (title, hint, source) = match lesson {
+        0 => ("Will the crew fit?", "A launch seats twelve. Try a crew of thirteen. The type after ! tells the caller which error to handle.", include_str!("errors.bl")),
+        1 => ("Split the watch", "The watch can’t exceed the crew size. That makes it safe to subtract the watch from the crew. The function also promises to run without panicking or allocating memory.", include_str!("promises.bl")),
+        2 => ("Replay a bounce", "Each tick is 1/120 of a second. Pick the strength of gravity. The same tick and gravity always give the same height.", include_str!("replay.bl")),
+        3 => ("Keep the low four bits", "The mask leaves a number from 0 to 15, always a valid index. Try 16 to see the first digit again.", include_str!("bounds.bl")),
+        _ => return Err(core::fmt::Error),
+    };
+    write!(out, r#"<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,22em),1fr));gap:1.75em"><div><h2>{title}</h2><p>{hint}</p></div><pre style="overflow:auto;font:inherit;color:var(--ink)">"#)?;
+    for ch in source.trim_end().chars() {
+        match ch {
+            '<' => out.write_str("&lt;")?,
+            '&' => out.write_str("&amp;")?,
+            _ => out.write_char(ch)?,
+        }
+    }
+    out.write_str(r#"</pre></div><svg viewBox="0 0 520 116" style="display:block;width:100%;max-width:50em;margin:1.25em auto .5em" aria-hidden="true" fill="var(--ink)">"#)?;
+    match lesson {
+        0 => seats(mut *out, n),
+        1 => watches(mut *out, n),
+        2 => bounce(mut *out, n, t),
+        3 => digits(mut *out, n),
+        _ => Err(core::fmt::Error),
+    }
+}
+
+fn seats(out: &mut impl core::fmt::Write, n: u32) -> core::fmt::Result {
+    out.write_str(r#"<path d="M16 72H320L294 104H49Z" fill="var(--line)"/><path d="M8 72H328" stroke="var(--ink)" stroke-width="2"/>"#)?;
+    for i in 0..20 {
+        let x = 20 + (i * 24) + if i >= 12 { 24 } else { 12 };
+        let color = if i >= n { "--line" } else if i >= 12 { "--name" } else { "--ink" };
+        write!(out, r#"<g transform="translate({x} 21)" fill="var({color})"><circle cy="8" r="7"/><rect x="-9" y="19" width="18" height="26" rx="6"/></g>"#)?;
+    }
+    out.write_str("</svg>")?;
+    match errors::seats(n) {
+        Ok(1) => write!(out, "<p><code>seats({n})</code> leaves one seat free.</p>"),
+        Ok(left) => write!(out, "<p><code>seats({n})</code> leaves {left} seats free.</p>"),
+        Err(full) => write!(out, "<p><code>seats({n})</code> fails with <code>Full(extra: {})</code>.</p>", full.extra),
+    }
+}
+
+fn watches(out: &mut impl core::fmt::Write, n: u32) -> core::fmt::Result {
+    let on = promises::watch(n);
+    for i in 0..20 {
+        let x = 19 + i * 24;
+        let color = if i >= n { "--line" } else if i < on { "--name" } else { "--ink" };
+        let y = if i < on { 12 } else { 44 };
+        write!(out, r#"<rect x="{x}" y="{y}" width="18" height="60" rx="3" fill="var({color})"/>"#)?;
+    }
+    write!(out, "</svg><p><code>watch({n})</code> puts {on} on watch and leaves {} off duty.</p>", n - on)
+}
+
+fn digits(out: &mut impl core::fmt::Write, n: u32) -> core::fmt::Result {
+    let digit = bounds::hex(n as usize) as char;
+    for i in 0..16 {
+        let x = 20 + i * 30;
+        let letter = bounds::hex(i) as char;
+        let (back, ink) = if letter == digit { ("--name", "#171717") } else { ("--line", "var(--ink)") };
+        write!(out, r#"<g transform="translate({x} 30)"><rect width="27" height="56" rx="4" fill="var({back})"/><text x="13.5" y="34" text-anchor="middle" fill="{ink}">{letter}</text></g>"#)?;
+    }
+    write!(out, "</svg><p><code>{n} &amp; 15 = {}</code> selects <code>{digit}</code>.</p>", n & 15)
+}
+
+fn bounce(out: &mut impl core::fmt::Write, g: u32, t: f64) -> core::fmt::Result {
+    let tick = (t * 120.0) as u32 % 480;
+    let height = replay::height(tick, g);
+    let scale = replay::height((1200 / g).min(480), g);
+    let y = |h: u32| 100 - h * 88 / scale;
+    out.write_str(r#"<path d="M20 101H500" stroke="var(--soft)"/><path fill="none" stroke="var(--num)" stroke-width="1.5" d="M20 100"#)?;
+    for i in (4..=480).step_by(4) {
+        write!(out, " L{} {}", i + 20, y(replay::height(i, g)))?;
+    }
+    write!(out, r#""/><circle cx="{}" cy="{}" r="8" fill="var(--name)"/></svg><p><code>height({tick}, {g}) = {height}</code> over a four-second replay.</p>"#, tick + 20, y(height))
+}

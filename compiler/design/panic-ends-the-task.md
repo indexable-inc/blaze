@@ -26,8 +26,8 @@ called passes by its `catch_unwind` and ends the task. Else that crate could go 
 ## What the optimizer gets
 
 The owner gets the first panic in program order, with its message and place, and all output before it stands. So
-checks are joined only where nothing is lost by it: `ir/opt/checked.zig` runs four turns of a loop that write nothing,
-asks once whether one of them would have stopped, and if so runs them again as they are written.
+checks are joined only where nothing is lost by it: `ir/opt/loop_lanes.zig` asks once in front of a group of turns whether one of
+them might stop, and if so the loop does them one by one, as they are written.
 
 Writes to memory that only the task can reach need no order before a check that can panic. So a bounds check in a loop no longer
 stops the loop from being vectorized, and checks can be joined in front of it. Writes that another task or the outside can see keep

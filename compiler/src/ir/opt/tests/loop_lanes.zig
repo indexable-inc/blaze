@@ -1,0 +1,343 @@
+//! Loops run in lanes do what they did turn by turn. Random loops over two stretches of memory, which may lie on each other,
+//! run in the interpreter before and after. A fault that is planted in the emitter must be found.
+const std = @import("std");
+const ssa = @import("../../ssa/mod.zig");
+const loop_lanes = @import("../loop_lanes.zig");
+const random = ssa.testing.random;
+const A = std.mem.Allocator;
+const Id = ssa.ValueId;
+const Op = ssa.Op;
+
+/// All memory of a loop. Its two stretches start somewhere in the middle.
+pub const bytes = 1024;
+const longest = 90;
+
+pub const Input = struct {
+    /// Where the stretches start.
+    p: u64,
+    q: u64,
+    n: u64,
+    x: u64,
+    fill: u64,
+
+    /// Equal bytes and zeros are often what is asked for.
+    pub fn memory(in: Input) [bytes]u8 {
+        var fill = std.Random.DefaultPrng.init(in.fill);
+        var out: [bytes]u8 = undefined;
+        for (&out) |*byte| byte.* = if (in.fill % 3 == 0) fill.random().int(u8) else fill.random().uintLessThan(u8, 3) *% 85;
+        return out;
+    }
+};
+
+/// `fn(object, p, q, n, x)`.
+const Generator = struct {
+    b: *ssa.SsaBuilder,
+    r: std.Random,
+    p: Id = undefined,
+    q: Id = undefined,
+    x: Id = undefined,
+    /// The number of elements before this turn's.
+    i: Id = undefined,
+    /// The turn's number from the end, for loops that go down.
+    down: bool,
+    values: [16]Id = undefined,
+    len: usize = 0,
+    fault: ssa.BlockId = undefined,
+
+    fn below(g: *Generator, n: u64) u64 {
+        return g.r.uintLessThan(u64, n);
+    }
+    fn some(g: *Generator) Id {
+        return g.values[g.below(g.len)];
+    }
+    fn know(g: *Generator, v: Id) void {
+        if (g.len == g.values.len) g.values[g.below(g.len)] = v else {
+            g.values[g.len] = v;
+            g.len += 1;
+        }
+    }
+
+    fn place(g: *Generator, log: u2) !struct { Id, u32 } {
+        const b = g.b;
+        const width = @as(u32, 1) << log;
+        const base = if (g.below(2) == 0) g.p else g.q;
+        const more: u32 = if (g.below(4) == 0) @intCast(g.below(20)) else 0;
+        const at = if (g.below(8) == 0) try b.add(try b.gep(base, g.i, width), try b.constU64(more)) else try b.gep(try b.gep(base, try b.constU64(more), 1), g.i, width);
+        return .{ at, @intCast(g.below(2) * g.below(20)) };
+    }
+
+    fn load(g: *Generator, log: u2) !void {
+        const at, const more = try g.place(log);
+        g.know(switch (log) {
+            0 => try g.b.load8(at, more),
+            1 => try g.b.load16(at, more),
+            2 => try g.b.load32(at, more),
+            3 => try g.b.load64(at, more),
+        });
+    }
+
+    fn store(g: *Generator, log: u2) !void {
+        const at, const more = try g.place(log);
+        const v = g.some();
+        switch (log) {
+            0 => try g.b.store8(at, v, more),
+            1 => try g.b.store16(at, v, more),
+            2 => try g.b.store32(at, v, more),
+            3 => try g.b.store64(at, v, more),
+        }
+    }
+
+    fn compute(g: *Generator) !void {
+        const b = g.b;
+        const l = g.some();
+        const r = g.some();
+        g.know(switch (g.below(16)) {
+            0, 1 => try b.add(l, r),
+            2 => try b.sub(l, r),
+            3 => try b.mul(l, r),
+            4 => try b.bitAnd(l, r),
+            5 => try b.bitOr(l, r),
+            6 => try b.bitXor(l, r),
+            7 => try b.shl(l, try b.constU64(g.below(20))),
+            8 => try b.lsr(l, try b.constU64(g.below(40))),
+            9, 10 => try b.bitAnd(l, try b.constU64(([_]u64{ 0xff, 0xffff, 0xffff_ffff, 0x7f })[g.below(4)])),
+            11, 12 => try g.ones(l, g.below(2) == 0),
+            13, 14 => try b.select(.u64, try g.question(), l, r),
+            else => try b.cmp(([_]Op{ .cmp_eq, .cmp_ult })[g.below(2)], l, r),
+        });
+    }
+
+    /// How many bits are one, of a word or of its lower half.
+    fn ones(g: *Generator, v: Id, wide: bool) !Id {
+        const b = g.b;
+        const all: u64 = if (wide) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const Each = struct {
+            fn get(to: *ssa.SsaBuilder, x: Id, c: u64) !Id {
+                return to.bitAnd(x, try to.constU64(c));
+            }
+        };
+        const x = if (wide) v else try Each.get(b, v, all);
+        const pairs = try b.sub(x, try Each.get(b, try b.lsr(x, try b.constU64(1)), 0x5555_5555_5555_5555 & all));
+        const fours = 0x3333_3333_3333_3333 & all;
+        const nibbles = try b.add(try Each.get(b, pairs, fours), try Each.get(b, try b.lsr(pairs, try b.constU64(2)), fours));
+        const eight = try Each.get(b, try b.add(nibbles, try b.lsr(nibbles, try b.constU64(4))), 0x0f0f_0f0f_0f0f_0f0f & all);
+        const product = try b.mul(eight, try b.constU64(0x0101_0101_0101_0101 & all));
+        return b.lsr(if (wide) product else try Each.get(b, product, all), try b.constU64(if (wide) 56 else 24));
+    }
+
+    fn question(g: *Generator) !Id {
+        const ops = [_]Op{ .cmp_eq, .cmp_ne, .cmp_ult, .cmp_ule };
+        return g.b.cmp(ops[g.below(ops.len)], g.some(), g.some());
+    }
+
+    /// Goes on where `cond` holds, and else to the block that says at which turn.
+    fn insist(g: *Generator, cond: Id) !void {
+        const on = try g.b.createBlock();
+        try g.b.branch(cond, on, g.fault);
+        try g.b.sealBlock(on);
+        g.b.switchToBlock(on);
+    }
+
+    fn function(g: *Generator) !void {
+        const b = g.b;
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const done = try b.createBlock();
+        g.fault = try b.createBlock();
+        b.switchToBlock(entry);
+        const object = try b.param(0);
+        g.p = try b.gep(object, try b.param(1), 1);
+        g.q = try b.gep(object, try b.param(2), 1);
+        const n = try b.param(3);
+        g.x = try b.param(4);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        // 0 is the counter, 1 a sum, 2 one that must stay a word, 3 a second counter.
+        const checked = g.below(2) == 0;
+        const signed = g.below(3) == 0;
+        // One in fewer bits. What stands above them is of no interest until the end.
+        const bits: u6 = if (g.below(3) == 0) ([_]u6{ 32, 16 })[g.below(2)] else 0;
+        try b.writeVar(0, entry, if (g.down) n else zero);
+        try b.writeVar(1, entry, zero);
+        try b.writeVar(2, entry, g.x);
+        // It takes its step before the turn reads it, as the index of a ring does.
+        const ring: u64 = if (g.below(3) == 0) 1 + g.below(9) else 0;
+        try b.writeVar(3, entry, if (g.below(2) == 0) g.x else zero);
+        try b.branch(try b.cmp(.cmp_eq, n, zero), done, head);
+        b.switchToBlock(head);
+        const from = try b.readVar(0, head);
+        g.i = if (g.down) try b.sub(from, one) else from;
+        for ([_]Id{ g.x, g.i, try b.constU64(g.below(300)) }) |v| g.know(v);
+        if (ring != 0) {
+            const old = try b.readVar(3, head);
+            const next = if (g.below(4) == 0) try b.sub(old, try b.constU64(ring)) else try b.add(old, try b.constU64(ring));
+            try b.writeVar(3, head, next);
+            // The number of the next turn too.
+            for ([_]Id{ old, next, next, try b.add(from, one) }) |v| g.know(v);
+        }
+        // Most loops have one width, or two.
+        const logs = [_]u2{ @intCast(g.below(4)), @intCast(g.below(4)) };
+        if (g.below(4) == 0) try g.insist(try b.cmp(.cmp_ult, g.i, try b.bitAnd(g.x, try b.constU64(63))));
+        for (0..1 + g.below(3)) |_| try g.load(logs[g.below(2)]);
+        for (0..g.below(6)) |_| try g.compute();
+        const added = if (g.below(4) == 0) g.some() else try b.bitAnd(g.some(), try b.constU64(0xffff));
+        const s = try b.readVar(1, b.current_block);
+        try b.writeVar(1, b.current_block, try b.add(s, added));
+        if (checked) {
+            const old = try b.readVar(2, b.current_block);
+            const new = try b.add(old, added);
+            try b.writeVar(2, b.current_block, new);
+            if (bits != 0) {
+                const mask = try b.constU64((@as(u64, 1) << bits) - 1);
+                const low = try b.bitAnd(new, mask);
+                const before = try b.bitAnd(if (g.below(2) == 0) old else added, mask);
+                try g.insist(if (g.below(2) == 0) try b.cmp(.cmp_ule, before, low) else try b.cmp(.cmp_eq, try b.cmp(.cmp_ult, low, before), zero));
+            } else try g.insist(if (signed)
+                try b.cmp(.cmp_ult, try b.bitAnd(try b.bitXor(new, old), try b.bitXor(new, added)), try b.constU64(1 << 63))
+            else if (g.below(2) == 0) try b.cmp(.cmp_ule, old, new) else try b.cmp(.cmp_eq, try b.cmp(.cmp_ult, new, added), zero));
+        }
+        for (0..g.below(3)) |_| try g.store(logs[g.below(2)]);
+        const last = b.current_block;
+        const next = if (g.down) g.i else try b.add(from, one);
+        try b.writeVar(0, last, next);
+        const end = if (g.down) zero else n;
+        const more = switch (g.below(3)) {
+            0 => try b.cmp(.cmp_ne, next, end),
+            1 => if (g.down) try b.cmp(.cmp_ult, end, next) else try b.cmp(.cmp_ult, next, end),
+            else => if (g.down) try b.cmp(.cmp_lt, end, next) else try b.cmp(.cmp_lt, next, end),
+        };
+        try b.branch(more, head, done);
+        for ([_]ssa.BlockId{ head, g.fault, done }) |block| try b.sealBlock(block);
+        b.switchToBlock(g.fault);
+        // It left in this turn, with this in the memory.
+        try b.ret(try b.add(try b.mul(try b.readVar(0, g.fault), try b.constU64(1 << 40)), try b.readVar(1, g.fault)));
+        b.switchToBlock(done);
+        const words = try b.bitXor(try b.readVar(1, done), try b.mul(try b.readVar(2, done), try b.constU64(31)));
+        try b.ret(if (ring == 0) words else try b.add(words, try b.readVar(3, done)));
+    }
+};
+
+pub fn program(a: A, seed: u64) !ssa.Module {
+    var m: ssa.Module = .{};
+    errdefer m.deinit(a);
+    var prng = std.Random.DefaultPrng.init(seed);
+    var b = try ssa.SsaBuilder.init(a, "loop", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    for (0..4) |v| try b.declareVar(@intCast(v), .u64);
+    var g: Generator = .{ .b = &b, .r = prng.random(), .down = false };
+    g.down = g.below(4) == 0;
+    try g.function();
+    var f = try b.finish();
+    errdefer f.deinit(a);
+    _ = try m.addFunction(a, f);
+    return m;
+}
+
+pub const Outcome = struct { returned: u64, mem: [bytes]u8 };
+
+pub fn outcome(a: A, m: *const ssa.Module, input: Input) !?Outcome {
+    var i = ssa.Interp.init(a, m, .{ .fuel = 1 << 18 });
+    const object = i.allocate(bytes, 8) catch unreachable;
+    for (input.memory(), 0..) |byte, k| i.store(.{ .slot = object }, @intCast(k), 1, .{ .word = byte }) catch unreachable;
+    const args = [_]ssa.Interp.Value{ .{ .slot = object }, .{ .word = input.p }, .{ .word = input.q }, .{ .word = input.n }, .{ .word = input.x } };
+    const v = i.call(0, &args) catch |err| switch (err) {
+        error.Unknown => return null,
+        else => return err,
+    };
+    var out: Outcome = .{ .returned = v.word, .mem = undefined };
+    @memcpy(&out.mem, i.mem[object.base..][0..bytes]);
+    return out;
+}
+
+pub fn inputs(seed: u64) [6]Input {
+    var prng = std.Random.DefaultPrng.init(~seed);
+    const r = prng.random();
+    var all: [6]Input = undefined;
+    for (&all, 0..) |*in, k| {
+        in.p = 64 + 8 * r.uintLessThan(u64, 8);
+        // On each other, next to each other, or apart.
+        in.q = switch (k % 3) {
+            0 => in.p + r.uintLessThan(u64, 80) - 40,
+            1 => in.p + (@as(u64, 32) << r.uintLessThan(u6, 4)),
+            else => 500 + r.uintLessThan(u64, 64),
+        };
+        // Many turns of narrow elements, or few of wide ones.
+        in.n = r.uintAtMost(u64, if (r.boolean()) longest else longest / 2);
+        const all_ones: u64 = std.math.maxInt(u64);
+        in.x = switch (r.uintLessThan(u8, 8)) {
+            0 => r.int(u64),
+            1 => all_ones - r.uintLessThan(u64, 1 << 18),
+            2 => (all_ones >> 1) - r.uintLessThan(u64, 1 << 18),
+            3 => (@as(u64, 1) << 62) - r.uintLessThan(u64, 1 << 12),
+            // The last words of fewer bits, or where a group begins to ask.
+            4 => (@as(u64, 1) << (([_]u6{ 14, 16, 30, 32 })[r.uintLessThan(u8, 4)])) - r.uintLessThan(u64, 1 << 12),
+            5 => r.int(u64) << 32 | @as(u64, 0xffff_ffff) - r.uintLessThan(u64, 1 << 18),
+            else => r.uintLessThan(u64, 300),
+        };
+        in.fill = r.int(u64);
+    }
+    return all;
+}
+
+const Count = struct { made: usize = 0, compared: usize = 0, different: usize = 0 };
+
+/// The number of programs that came out in lanes, and the runs of them that were compared.
+fn compare(a: A, first: u64, number: usize, optimized: bool) !Count {
+    var n: Count = .{};
+    for (first..first + number) |seed| {
+        errdefer std.debug.print("random loop {d}\n", .{seed});
+        var m = try program(a, seed);
+        defer m.deinit(a);
+        if (optimized) _ = try @import("../../opt.zig").optimizeModule(a, &m);
+        try ssa.validateModule(a, &m);
+        var before: [6]?Outcome = undefined;
+        for (inputs(seed), &before) |input, *o| o.* = try outcome(a, &m, input);
+        if (!try loop_lanes.run(a, &m.functions.items[0], a)) continue;
+        n.made += 1;
+        try ssa.validateModule(a, &m);
+        for (inputs(seed), before) |input, o| {
+            const want = o orelse continue;
+            n.compared += 1;
+            const got = try outcome(a, &m, input);
+            if (got != null and std.meta.eql(want, got.?)) continue;
+            n.different += 1;
+            if (loop_lanes.planted != .nothing) break;
+            var again = try program(a, seed);
+            defer again.deinit(a);
+            random.show(&again, "written");
+            random.show(&m, "in lanes");
+            std.debug.print("with {any}: {?d} for {d}\n", .{ input, if (got) |x| x.returned else null, want.returned });
+            return error.Different;
+        }
+    }
+    return n;
+}
+
+test "random loops do in lanes what they do turn by turn" {
+    const a = std.testing.allocator;
+    const more = try random.number("BLAZE_RANDOM_SEEDS") orelse 0;
+    for ([_]bool{ false, true }) |optimized| {
+        const number = @max(more, 600);
+        const n = try compare(a, 0, number, optimized);
+        errdefer std.debug.print("{any} of {d}\n", .{ n, number });
+        try std.testing.expect(n.made > number / 6 and n.compared > 4 * n.made);
+    }
+}
+
+test "random programs do in lanes what they do turn by turn" {
+    try random.check(std.testing.allocator, 400, struct {
+        fn change(a: A, m: *ssa.Module) !void {
+            for (m.functions.items) |*f| _ = try loop_lanes.run(a, f, a);
+        }
+    }.change);
+}
+
+test "a wrong emitter of lanes is found out" {
+    defer loop_lanes.planted = .nothing;
+    for (std.enums.values(loop_lanes.Plant)) |fault| {
+        loop_lanes.planted = fault;
+        const n = try compare(std.testing.allocator, 0, 600, false);
+        errdefer std.debug.print("{t} was not found: {any}\n", .{ fault, n });
+        try std.testing.expectEqual(fault == .nothing, n.different == 0);
+    }
+}

@@ -217,6 +217,7 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vhigh_u32x4 => interlaced(u32, x[1], y[1]),
         .vhigh_u64x2 => .{ x[1], y[1] },
         .vsplat64 => .{ x[0], x[0] },
+        .vsplat32 => @splat(@as(u64, @as(u32, @truncate(x[0]))) * 0x0000_0001_0000_0001),
         .tbl => blk: {
             const table: [16]u8 = @bitCast(x);
             var out: [16]u8 = @bitCast(y);
@@ -234,6 +235,7 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .max => .{ @reduce(.Max, split(u8, x)), 0 },
         .min => .{ @reduce(.Min, split(u8, x)), 0 },
         .vmask_u8x16 => .{ @as(u16, @bitCast(split(i8, x) < @as(@Vector(16, i8), @splat(0)))), 0 },
+        .vcnt128 => @bitCast(@as(@Vector(16, u8), @popCount(split(u8, x)))),
         .vsum_u64x2 => .{ x[0] +% x[1], 0 },
         .vsum_u8x16 => .{ @reduce(.Add, @as(@Vector(16, u64), split(u8, x))), 0 },
         .vsum_u32x4 => .{ @reduce(.Add, @as(@Vector(4, u64), split(u32, x))), 0 },

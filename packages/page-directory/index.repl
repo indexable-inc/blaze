@@ -1,0 +1,15 @@
+project.packages().sort(.name)
+{
+    let homes = std::fs::read_to_string("compiler/tools/dev/homes.txt")?;
+    for package in r1.run()?.iter() {
+        let path = package.path.as_str();
+        if !path.starts_with("packages/") { continue; }
+        let mut subjects = Vec::new();
+        for row in homes.lines() {
+            let mut fields = row.split('\t');
+            let subject = fields.next().unwrap_or("");
+            if fields.next() == Some(path) { subjects.push(subject); }
+        }
+        if subjects.is_empty() { println!("{}", path); } else { println!("{}\t{}", path, subjects.join(", ")); }
+    }
+}

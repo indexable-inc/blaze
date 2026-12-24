@@ -310,6 +310,12 @@ pub const Reader = struct {
 
     /// Null when no block of the function is a loop, or when it is too long to ask.
     pub fn init(a: A, f: *const F, callees: ssa.CalleeFacts) !?*Reader {
+        const r = try look(a, f, callees) orelse return null;
+        return try r.know();
+    }
+
+    /// Only where the loops are. For `form` it has to `know` too.
+    pub fn look(a: A, f: *const F, callees: ssa.CalleeFacts) !?*Reader {
         if (f.blocks.items.len < 2 or f.insts.len > cost.flow_insts) return null;
         const r = try a.create(Reader);
         r.* = .{ .a = a, .f = f, .callees = callees, .tree = try ssa.computeDominators(a, f), .nodes = undefined, .store = undefined };
@@ -317,9 +323,37 @@ pub const Reader = struct {
         for (r.nodes) |n| {
             if (n.header) break;
         } else return null;
-        r.store = try facts.init(a, f, &r.tree);
+        return r;
+    }
+
+    pub fn know(r: *Reader) !*Reader {
+        r.store = try facts.init(r.a, r.f, &r.tree);
         try learn(&r.store);
         return r;
+    }
+
+    /// Whether the loop reads or writes, and has nothing at first sight that `form` refuses. An innermost one without calls
+    /// and vectors.
+    pub fn plain(r: *const Reader, head: Block) bool {
+        const ops = r.f.insts.items(.op);
+        var insts: u32 = 0;
+        var touches = false;
+        var b = head;
+        while (b != NONE) : (b = if (b == head) r.nodes[head].first else r.nodes[b].next) {
+            if (b != head and r.nodes[b].header) return false;
+            const info = r.f.blocks.items[b];
+            insts += info.inst_end - info.inst_start - 1;
+            if (insts > most_insts) return false;
+            for (ops[info.inst_start + 1 .. info.inst_end], info.inst_start + 1..) |op, i| switch (op) {
+                .call => if (!ssa.Attributes.movable(r.callees, r.f, @intCast(i))) return false,
+                .vector, .v128, .peek128, .encoded, .call_indirect => return false,
+                else => {
+                    if (op.isSideEffecting() and !op.isStore() and op.terminator() == null) return false;
+                    touches = touches or op.accessWidth() != 0;
+                },
+            };
+        }
+        return touches;
     }
 
     /// The heads of all loops, in the order in which control gets to them.
@@ -845,9 +879,13 @@ const Build = struct {
                 .cmp_ule => .{ x.rhs, x.lhs },
                 else => return false,
             };
-            const made_ = b.f.insts.get(all);
-            if (made_.op != .add or made_.lhs != part and made_.rhs != part) return false;
-            break :no all;
+            // In fewer bits both stand behind the same mask.
+            const own = b.masked(all);
+            const other = b.masked(part);
+            const made_ = b.f.insts.get(own.of);
+            if (made_.op != .add or made_.lhs != part and made_.rhs != part and
+                (own.mask != other.mask or made_.lhs != other.of and made_.rhs != other.of)) return false;
+            break :no own.of;
         };
         const own = b.between.get(sum_) orelse return false;
         if (own & mask == 0 or mask & ~own != 0) return false;
@@ -858,6 +896,12 @@ const Build = struct {
             };
         };
         return true;
+    }
+
+    fn masked(b: *const Build, v: Id) struct { of: Id, mask: u64 } {
+        const x = b.f.insts.get(v);
+        if (x.op == .bit_and) if (b.constantOf(x.rhs)) |c| if (c & (c +% 1) == 0) return .{ .of = x.lhs, .mask = c };
+        return .{ .of = v, .mask = std.math.maxInt(u64) };
     }
 
     /// Whether every way from here ends the program, or what a pass or a callee calls rare.

@@ -42,13 +42,11 @@ fn vectors(source: []const u8) !usize {
     errdefer std.debug.print("{s}\nfault {?s}\n", .{ source, product.fault });
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ let x=[9u8,8,7,6]; kept(&x,3) as i32 }";
     try compile.single(a, try std.mem.concat(a, u8, &.{ library, source, entry }), null, &product);
-    _ = try opt.optimizeModule(a, &product.module);
+    _ = try opt.optimizeModuleWithOptions(a, &product.module, .{ .vectors = true });
     for (product.module.functions.items) |*f| {
         if (f.attrs.inlining != .never) continue;
-        const lowered = try opt.lowerLoops(a, f);
-        const g = if (lowered.function) |*g| g else f;
         var count: usize = 0;
-        for (g.insts.items(.op)) |op| count += @intFromBool(op == .v128 or op == .vector);
+        for (f.insts.items(.op)) |op| count += @intFromBool(op == .v128 or op == .vector);
         return count;
     }
     return error.NoFunction;
@@ -99,7 +97,7 @@ test "rust.loops a walk by addresses gives what it did for every length" {
     var product: mono.Product = .{};
     errdefer std.debug.print("fault {?s}\n", .{product.fault});
     try compile.single(a, library ++ source, null, &product);
-    _ = try opt.optimizeModule(a, &product.module);
+    try @import("../../codegen/tests/calling.zig").optimize(a, &product.module);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     try std.testing.expectEqual(0, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());

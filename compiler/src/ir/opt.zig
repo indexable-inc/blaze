@@ -7,6 +7,7 @@ const pipeline = @import("opt/pipeline.zig");
 pub const OptStats = pipeline.OptStats;
 pub const OptLevel = pipeline.OptLevel;
 pub const optimizeFunc = pipeline.optimizeFunc;
+pub const optimizeFuncFor = pipeline.optimizeFuncFor;
 pub const optimizeFuncDev = pipeline.optimizeFuncDev;
 pub const optimizeScalar = pipeline.optimizeScalar;
 
@@ -40,7 +41,6 @@ pub const dropPads = @import("opt/cfg.zig").dropPads;
 const cpu_loops = @import("opt/cpu_loops.zig");
 pub const joined_branches = @import("opt/joined_branches.zig");
 pub const lowerLoops = cpu_loops.lower;
-pub const LoweredLoops = cpu_loops.Lowered;
 pub const writeLoops = @import("opt/loop_text.zig").write;
 pub const inferEffects = @import("opt/effects.zig").infer;
 pub const mapModule = cpu_loops.mapModule;
@@ -48,6 +48,9 @@ pub const BitCount = @import("opt/bit_count.zig");
 pub const Rewrite = @import("opt/rewrite.zig");
 /// Which bits of a word anything reads.
 pub const wanted = @import("opt/wanted.zig");
+
+/// Which blocks are the loops of a function, and which loop is in which.
+pub const loop_tree = @import("opt/loop_tree.zig");
 
 // What was counted while a program ran.
 pub const profile = @import("opt/profile.zig");
@@ -57,9 +60,9 @@ pub const explainOrder = @import("opt/effects.zig").explain;
 
 /// Single passes, for tests of what a code generator makes of their output.
 pub const testing = if (@import("builtin").is_test) struct {
-    pub const autovec = @import("opt/autovec.zig");
     pub const forwardStores = @import("opt/dse.zig").run;
+    pub const loop_lanes = @import("opt/loop_lanes.zig");
+    pub const random_loops = @import("opt/tests/loop_lanes.zig");
     pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions;
-    pub const periodic = @import("opt/periodic.zig").run;
     pub const valId = @import("opt/poly_dedup.zig").valId;
 } else struct {};

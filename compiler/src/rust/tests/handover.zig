@@ -132,7 +132,7 @@ fn native(a: std.mem.Allocator, comptime source: []const u8, product: *@import("
     const prelude = comptime mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?];
     errdefer std.debug.print("fault {?s}\n", .{product.fault});
     try @import("../compile.zig").single(a, prelude ++ "#[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop {}}" ++ source, null, product);
-    if (optimized) _ = try @import("../../ir/opt.zig").optimizeModule(a, &product.module);
+    if (optimized) try @import("../../codegen/tests/calling.zig").optimize(a, &product.module);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     try t.expectEqual(0, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());

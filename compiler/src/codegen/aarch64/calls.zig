@@ -208,10 +208,10 @@ pub fn call(self: Calls, i: ValueId, target: Target, allocation: *const regalloc
     try self.result(i, 0);
 }
 
-pub fn memchr(self: Calls, i: ValueId, page_safe: bool) CodegenError!void {
+pub fn memchr(self: Calls, i: ValueId) CodegenError!void {
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
     try self.arguments(&.{ self.func.insts.items(.lhs)[i], self.func.insts.items(.rhs)[i], self.func.insts.items(.aux)[i] }, null);
-    try emitMemchr(self.allocator, self.code, page_safe);
+    try emitMemchr(self.allocator, self.code);
     try self.result(i, 3);
 }
 
@@ -408,6 +408,14 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         return emitStoreToLoc(self.allocator, self.code, dst, rd);
     }
     const scalar = neon == .splat or neon == .vsplat64 or neon == .vsplat32 or neon == .viota64;
+    const byte = if (scalar and self.func.insts.items(.op)[args[0]] == .const_u64) neon.repeated(self.func.constValueAt(args[0])) else null;
+    if (byte) |b| {
+        // MOVI
+        try self.code.append(self.allocator, enc.moviSplat(out_reg, b, 1).?);
+        if (out_reg != 0) return;
+        const out = try self.home(args[1], 0);
+        return self.code.append(self.allocator, enc.strQ(0, out.base, out.at));
+    }
     for (inputs[0..if (neon.binary() and neon != .vstore128) @as(usize, 2) else 1], 0..) |reg, j| {
         const v = args[j];
         const slot = if (j == 0) plan.lhs else plan.rhs;
@@ -448,7 +456,11 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         try self.code.append(self.allocator, enc.ldrQ(0, from.base, from.at));
     }
     const inst: ?u32 = switch (neon) {
-        .load, .vload128 => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
+        .load, .vload128 => move: {
+            if (out_reg != 0 or n == 0) break :move if (n == out_reg) null else enc.orr16B(out_reg, n, n);
+            const out = try self.home(args[1], 0);
+            return self.code.append(self.allocator, enc.strQ(n, out.base, out.at));
+        },
         .vstore128 => {
             if (plan.rhs != 0) {
                 if (plan.rhs != n) try self.code.append(self.allocator, enc.orr16B(plan.rhs, n, n));

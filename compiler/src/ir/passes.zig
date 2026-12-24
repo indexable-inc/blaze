@@ -12,8 +12,8 @@ pub const Pass = enum {
     /// Two locals in memory have one place.
     shared_places,
     // One function.
-    loop_kernels,
-    vector_maps,
+    /// A function that is one search for a byte, for targets that take no vectors as values.
+    whole_search,
     diamonds,
     aligned_slots,
     /// A local that calls borrow now and then is values between them.
@@ -35,16 +35,12 @@ pub const Pass = enum {
     joins,
     sinking,
     wanted_bits,
-    pointer_walks,
     /// A loop of a few turns, whose number is known, is written out.
     short_loops,
-    periodic,
-    unroll,
-    /// One branch asks about the checks of four turns.
-    joined_checks,
+    /// The turns of a loop that do not touch each other are done several at once.
+    loop_lanes,
     /// Several tests of what is left, one behind the other, are one test for all of it.
     one_test,
-    scalar_evolution,
     divisions,
     hoisting,
     /// `vector_rules`: what is known of vectors, above all of masks.
@@ -64,13 +60,12 @@ pub const Pass = enum {
     /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
     proofs,
     // A function that is about to be emitted.
-    reductions,
     rotations,
     /// A mask as part of the operation that makes the word.
     low_parts,
     /// Whether a running sum wraps, asked of the operand that ends there.
     carries,
-    byte_search,
+    loop_search,
     /// One of many small constants is a bit of a mask.
     sets,
     rotation,
@@ -82,6 +77,8 @@ pub const Pass = enum {
     register_wishes,
     /// `vector_homes`: a choice by a mask as one instruction.
     picks,
+    /// `vector_homes`: a vector of a constant is made where it is read.
+    late_constants,
     /// `vector_homes`: a vector that lives across a call has a register where no call is.
     vector_splits,
     /// `codegen/splits.zig`: a word that has no register for its whole life has one where it is read often.

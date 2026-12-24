@@ -303,7 +303,7 @@ pub fn comparePasses(a: std.mem.Allocator, module: *ssa.Module, level: opt.OptLe
     std.debug.assert(module.traces == null);
     module.traces = traces;
     defer module.traces = null;
-    const stats = try opt.optimizeModuleWithOptions(a, module, .{ .level = level, .jobs = 1 });
+    const stats = try opt.optimizeModuleWithOptions(a, module, .{ .level = level, .jobs = 1, .vectors = @import("codegen/executable.zig").host_vectors });
     // Replay entry snapshots against the final callees, including new specializations.
     const entry = &module.functions.items[0];
     const final = entry.*;

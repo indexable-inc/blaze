@@ -159,34 +159,60 @@ pub const Neon = enum(u8) {
 pub const SMULH = 0x534d0000;
 
 /// One instruction of an ARM processor that works on registers alone: what `encoded` holds in `aux`. It is the word
-/// with zeros where the registers go, and those follow from the operands. The result is in bits 0 to 4. The operands
-/// are in bits 5 to 9, 16 to 20 and 10 to 14, in this order. Which operands there are is all that code around it may
-/// ask: the word says what it does, and only for the processor.
+/// without its registers, which follow from the operands. The result is in bits 0 to 4. The operands are in bits 5 to
+/// 9, 16 to 20 and 10 to 14, in this order. Until the registers are known, the two lowest bits of an operand's place
+/// say how much of it the instruction reads, see `reads`. That and which operands there are is all that code around it
+/// may ask: the word says what it does, and only for the processor.
 pub const Encoded = packed struct(u32) {
     /// The first operand is in the register of the result, and the others follow. In the word this bit is zero.
     onto: bool,
     rest: u31,
 
     pub const most = 3;
+    const places: [most]u5 = .{ 5, 16, 10 };
+    /// How much of an operand it reads. A processor writes zeros above such a result, but nobody asks for that yet.
+    pub const Part = enum(u2) { whole, low4, low8, _ };
 
     /// The word with these registers. `sources`: without the operand that `onto` speaks of.
     pub fn with(self: Encoded, to: u5, sources: []const u5) u32 {
-        const plain: Encoded = .{ .onto = false, .rest = self.rest };
-        var word = @as(u32, @bitCast(plain)) | to;
-        const places: [most]u5 = .{ 5, 16, 10 };
+        var word = self.encode() & ~fields(sources.len) | to;
         for (sources, places[0..sources.len]) |r, at| word |= @as(u32, r) << at;
         return word;
     }
     /// Whether it leaves room for this many operands.
     pub fn takes(self: Encoded, operands: usize) bool {
         if (operands == 0 or operands > most) return false;
-        const sources: usize = operands - @intFromBool(self.onto);
-        return self.with(0, &.{}) & self.fields(sources) == 0;
+        var known: u32 = @intFromBool(self.onto);
+        for (0..operands) |j| {
+            if (self.part(j) == @as(Part, @fromBackingInt(3))) return false;
+            known |= @as(u32, 3) << self.place(j);
+        }
+        return self.encode() & fields(operands - @intFromBool(self.onto)) & ~known == 0;
     }
-    fn fields(_: Encoded, sources: usize) u32 {
-        const none: Encoded = .{ .onto = false, .rest = 0 };
-        const all: [most]u5 = @splat(31);
-        return none.with(31, all[0..sources]);
+    /// How many of the low bytes of operand `j` it reads. Null: maybe all.
+    pub fn reads(self: Encoded, j: usize) ?u32 {
+        return switch (self.part(j)) {
+            .low4 => 4,
+            .low8 => 8,
+            else => null,
+        };
+    }
+    /// `x`: how much it reads of operand `j`, of which nothing was said before.
+    pub fn reading(self: Encoded, j: usize, x: Part) Encoded {
+        return @bitCast(self.encode() | @as(u32, @backingInt(x)) << self.place(j));
+    }
+    fn part(self: Encoded, j: usize) Part {
+        return @fromBackingInt(@as(u2, @truncate(self.encode() >> self.place(j))));
+    }
+    /// Of the operand in the register of the result, the place starts behind the bit of `onto`.
+    fn place(self: Encoded, j: usize) u5 {
+        if (!self.onto) return places[j];
+        return if (j == 0) 1 else places[j - 1];
+    }
+    fn fields(sources: usize) u32 {
+        var all: u32 = 31;
+        for (places[0..sources]) |at| all |= @as(u32, 31) << at;
+        return all;
     }
     pub fn encode(self: Encoded) u32 {
         return @bitCast(self);
@@ -374,6 +400,20 @@ pub const VectorOp = enum(u8) {
             .vshl_u64x2, .vshr_u64x2, .vshr_i64x2 => 8,
             else => null,
         };
+    }
+
+    /// The byte that is in all 16 places of the vector that this fills with the word. Null if they are not all the same.
+    pub fn repeated(op: VectorOp, value: u64) ?u8 {
+        const size: u32 = switch (op) {
+            .splat => 1,
+            .vsplat32 => 4,
+            .vsplat64 => 8,
+            else => return null,
+        };
+        const byte: u8 = @truncate(value);
+        return for (std.mem.asBytes(&std.mem.nativeToLittle(u64, value))[0..size]) |b| {
+            if (b != byte) break null;
+        } else byte;
     }
 
     /// Whether operand `i` is a general register. Every other operand is a vector.
@@ -598,7 +638,7 @@ pub const Op = enum(u8) {
     /// that the program may not read, or that nothing wrote, has no value that anything may depend on, and it may
     /// differ each time: what makes this must mask such bytes before it looks. It tells nothing of what memory holds
     /// or of what may be read, so no pass takes it for a load. Only for plain memory that the loop reads anyway.
-    /// Only `opt/byte_search.zig` and `opt/short_copies.zig` make these.
+    /// Only `opt/loop_search.zig` and `opt/short_copies.zig` make these.
     peek128 = 91,
     /// An instruction of the processor on its registers. `aux` is the `Encoded`. The operands and the result are all
     /// vectors or all words. It depends on them alone, but a processor may lack it. So nothing may run it where the
