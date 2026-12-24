@@ -18,7 +18,13 @@ snapshot=$(mktemp)
 blaze repl < "$directory/index.repl" | sed -n '/^packages\//p' > "$snapshot" &&
   test -s "$snapshot" && cp "$snapshot" "$directory/src/index.txt" &&
   blaze test "$directory"
+blaze eval - < "$directory/links.repl"
 ```
+
+The [link check](/packages/page-directory/links.repl) uses the same search
+and explanations as the browser. Each exact package name must return its own
+source first. Each dotted word must link to a path in this checkout. Run this
+from the repository root so the REPL can check paths without network access.
 
 Then refresh the [example query counts](/packages/page-lessons/README.md).
 The browser reads the embedded snapshot. It needs no file access or network requests to search.

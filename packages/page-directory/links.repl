@@ -1,0 +1,29 @@
+{
+    let html = page::html();
+    let mut out = String::new();
+    let mut packages = 0;
+    for row in page_directory::INDEX.lines() {
+        let path = row.split('\t').next().unwrap();
+        assert!(std::path::Path::new(path).is_dir(), "missing {path}");
+        let name = path.rsplit('/').next().unwrap();
+        out.clear();
+        page_directory::update(&mut out,181,name).unwrap();
+        let first = out.split_once("href=\"").unwrap().1.split('"').next().unwrap();
+        let source = format!("https://github.com/indexable-inc/blaze/tree/main/{path}");
+        assert_eq!(first,source,"first result for {name}");
+        packages += 1;
+    }
+    let mut words = Vec::new();
+    for item in html.split("data-more=\"").skip(1) {
+        let word = item.split('"').next().unwrap();
+        if words.contains(&word) { continue; }
+        words.push(word);
+        out.clear();
+        page_lessons::hint(&mut out,word).unwrap();
+        let link = out.split_once("href=\"").unwrap().1.split('"').next().unwrap();
+        let path = link.split_once("/main/").unwrap().1.split('#').next().unwrap();
+        assert!(std::path::Path::new(path).exists(), "missing source for {word} at {path}");
+    }
+    assert!(packages > 0 && !words.is_empty());
+    println!("{packages} exact names ranked first, {} explanations linked to source",words.len());
+}
