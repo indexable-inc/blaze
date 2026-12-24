@@ -3,6 +3,63 @@ const std = @import("std");
 const ssa = @import("../../ssa/mod.zig");
 const flow = @import("../flow.zig");
 
+test "only a full word overflow comparison can use hardware flags" {
+    const a = std.testing.allocator;
+    for ([_]u6{ 7, 15, 31, 63 }) |bit| {
+        var b = try ssa.SsaBuilder.init(a, "flags", &.{ .u64, .u64 }, .i1);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const sign = try b.constU64(@as(u64, 1) << bit);
+        const sum = try b.add(x, y);
+        const both = try b.bitAnd(try b.bitXor(x, sum), try b.bitXor(y, sum));
+        const test_ = try b.cmp(.cmp_ule, sign, both);
+        try b.ret(test_);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try ssa.validateFunc(a, &f, null);
+        const first = f.terminator(0).lhs - 4;
+        try std.testing.expectEqual(@as(?bool, if (bit == 63) true else null), ssa.overflow.group(&f, first, first + 4));
+    }
+}
+
+test "flow proves signed overflow tests after narrowing a difference" {
+    const a = std.testing.allocator;
+    for ([_]u6{ 3, 7, 15, 23, 31, 62 }) |bit| {
+        const sign = @as(u64, 1) << bit;
+        for ([_]bool{ false, true }) |add| {
+            for ([_]enum { fits, overflow, high_bits }{ .fits, .overflow, .high_bits }) |case| {
+                // On subtraction an unmasked negative input sets bits above the sign in both XORs.
+                if (case == .high_bits and add) continue;
+                var b = try ssa.SsaBuilder.init(a, "distance", &.{ .u64, .u64 }, .i1);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const first = try b.param(0);
+                const second = try b.param(1);
+                const limit = try b.constU64(if (case == .overflow) sign - 1 else sign / 2 - 1);
+                const left = try b.bitAnd(first, limit);
+                const right = try b.bitAnd(second, limit);
+                const distance = try b.sub(left, right);
+                const mask = try b.constU64(2 * sign - 1);
+                const x = if (case == .high_bits) distance else try b.bitAnd(distance, mask);
+                const y = if (add) left else right;
+                const result = if (add) try b.add(distance, y) else try b.sub(distance, y);
+                const narrowed = try b.bitAnd(result, mask);
+                const both = try b.bitAnd(try b.bitXor(x, narrowed), try b.bitXor(y, if (add) narrowed else x));
+                try b.ret(try b.cmp(.cmp_ule, try b.constU64(sign), both));
+                var f = try b.finish();
+                defer f.deinit(a);
+                _ = try flow.run(a, &f, a, false);
+                try ssa.validateFunc(a, &f, null);
+                const value = f.terminator(0).lhs;
+                try std.testing.expectEqual(case == .fits, f.insts.items(.op)[value] == .const_u64);
+                if (case == .fits) try std.testing.expectEqual(0, f.constValueAt(value));
+            }
+        }
+    }
+}
+
 test "flow needs the guarded edge to reach a masked induction increment" {
     const a = std.testing.allocator;
     for ([_]bool{ true, false }) |guarded| {
