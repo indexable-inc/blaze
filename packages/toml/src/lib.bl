@@ -64,11 +64,10 @@ pub struct Limits {
     pub most_depth: usize,
     /// The most nodes (tables, arrays and values).
     pub most_nodes: usize,
-    /// The most parts of one dotted key (`a.b.c` has three); at most [`MOST_KEY_PARTS`], the
-    /// parts a key holds in place.
+    /// The most parts of one dotted key (`a.b.c` has three); at most [`MOST_KEY_PARTS`].
     pub most_key_parts: usize,
     /// The most characters of a float as written, underscores aside; at most
-    /// [`MOST_FLOAT_LEN`], the characters a float is read from in place.
+    /// [`MOST_FLOAT_LEN`], the room for one without its underscores.
     pub most_float_len: usize,
 }
 
@@ -83,11 +82,11 @@ impl Limits {
 }
 
 /// The most parts of one dotted key (`a.b.c` has three) the shipped limits allow, and the most
-/// any limits can: a key's parts are held in place.
+/// any limits can. The writer keeps to it too, so what it writes can be read.
 pub const MOST_KEY_PARTS: usize = Limits::SHIPPED.most_key_parts;
 
 /// The most characters of a float as written the shipped limits allow, and the most any limits
-/// can: a float is read from a buffer in place.
+/// can: a float with underscores is copied to a buffer of this size without them.
 pub const MOST_FLOAT_LEN: usize = Limits::SHIPPED.most_float_len;
 
 /// What a reader wanted where it found something else.
