@@ -617,6 +617,7 @@ fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result) !void {
         .ours = if (row.ours) |prog| try prog.key(d.a) else null,
         .theirs = if (row.rival) |prog| try prog.key(d.a) else null,
         .args = row.our_args orelse row.args,
+        .check_args = row.check_args,
         .rival_args = row.args,
         .inputs = row.inputs,
         .locale = row.locale,
