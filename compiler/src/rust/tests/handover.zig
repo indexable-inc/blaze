@@ -38,7 +38,6 @@ test "rust.code a result is made in the caller's place only where nobody else ne
     });
 }
 
-test "rust.code a small result comes back with all its bytes" {
 test "rust.code a small result comes back in registers with all its bytes" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
