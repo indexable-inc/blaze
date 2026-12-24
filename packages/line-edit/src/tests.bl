@@ -19,13 +19,17 @@ impl Write for Shared {
     }
 }
 
-fn file(name: &str, text: &str) -> PathBuf {
+fn file(name: &str, text: &[u8]) -> PathBuf {
     let path = std::env::temp_dir().join(format!("line-edit-{}-{name}", std::process::id()));
     std::fs::write(&path, text).unwrap();
     path
 }
 
 fn edited(script: &str, text: &str, name: &str, options: &Options) -> String {
+    String::from_utf8(edited_bytes(script, text.as_bytes(), name, options)).unwrap()
+}
+
+fn edited_bytes(script: &str, text: &[u8], name: &str, options: &Options) -> Vec<u8> {
     let script = Script::new(script, How { dialect: .Extended, .. }).unwrap();
     let path = file(name, text);
     let all = Arc::new(Mutex::new(Vec::new()));
@@ -33,7 +37,7 @@ fn edited(script: &str, text: &str, name: &str, options: &Options) -> String {
     assert!(done.faults.is_empty());
     std::fs::remove_file(&path).unwrap();
     let all = all.lock().unwrap();
-    String::from_utf8(all.clone()).unwrap()
+    all.clone()
 }
 
 #[test]
@@ -81,7 +85,7 @@ fn going_over_lines_changes_nothing() {
 
 #[test]
 fn files_are_written_anew() {
-    let path = file("anew", "a\nb");
+    let path = file("anew", b"a\nb");
     let script = Script::new("s/b/c/;1d", How { dialect: .Basic, .. }).unwrap();
     let options = Options { in_place: Some(".old".to_owned()), .. };
     run(&script, vec![path.to_str().unwrap().to_owned()], &options, Box::new(io::sink())).unwrap();
@@ -118,10 +122,26 @@ fn block_edits_preserve_line_boundaries() {
 }
 
 #[test]
+fn global_substitutions_agree_with_one_line_at_a_time() {
+    for text in [
+        b"".as_slice(), b"\n\n", b"aaba\naba\n\nb", b"ab\na\nb\n", b"zzz\nzza",
+        "αb\néé\nα\nβ".as_bytes(), b"a\nb\n\xffa\nab\n",
+    ] {
+        for script in [
+            "s/(a)+([ab])/\\2\\1\\1/g", "s/(a)?b/<\\1>/g", "s/(α|é)/\\u\\1/g",
+            "s/(.)/\\1&/g", "s/(x*)/[\\1]/g", "s/^|$/!/g", "s/^(.+)$/\\1\\n/g",
+        ] {
+            let expected = edited_bytes(script, text, "line", &Options { now: true, .. });
+            let got = edited_bytes(script, text, "block", &Options { .. });
+            assert_eq!(got, expected, "{script} on {text:?}");
+        }
+    }
+}
+
+#[test]
 fn edited_files_keep_their_unterminated_lines() {
-    let first = file("unterminated", "a");
-    let second = file("binary", "");
-    std::fs::write(&second, b"\xffa\na").unwrap();
+    let first = file("unterminated", b"a");
+    let second = file("binary", b"\xffa\na");
     for (script, expected) in [
         ("s/a//g", b"\n\xff\n".as_slice()),
         ("s/a/\\n/g", b"\n\n\xff\n\n\n".as_slice()),

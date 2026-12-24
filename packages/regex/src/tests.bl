@@ -1201,6 +1201,22 @@ fn a_scanner_gives_groups() {
 }
 
 #[test]
+fn capture_steps_resume_after_wide_characters() {
+    let a = heap().alloc();
+    let regex = must_ok(Regex::compile("((ab|α)+)(c)?", RegexLimits::SHIPPED, a), "compile");
+    let mut scanner = must_ok(regex.scanner(true, a), "scanner");
+    for text in ["ababαabc", "αα", "abab", "abαc", "abαab"] {
+        scanner.begin(text);
+        let found = must_ok(scanner.find_from(text, 0), text);
+        let expected = must_ok(regex.captures(text, usize::MAX, a), text).unwrap();
+        assert_eq!(span(found), span(expected.get(0)));
+        for group in 1..regex.capture_count() {
+            assert_eq!(span(scanner.group(group)), span(expected.get(group)), "group {group} in {text}");
+        }
+    }
+}
+
+#[test]
 fn the_longest_match_wins_in_posix() {
     let a = heap().alloc();
     let options = ParseOptions { longest: true, ..ParseOptions::DEFAULT };
@@ -1239,7 +1255,7 @@ fn groups_are_the_same_by_one_thread_and_by_all() {
     let a = heap().alloc();
     let patterns = [
         "(a)(b*)", "(a|b)(b)?a*", "((a)|b)+", "(a*)(b*)(a?)", "(?:(a)|(b))*", "(a*)*b", "^(a+)(b+)$", "(a*?)(b+)", "(\\ba+)|(b)", "(a|ab)(b?)",
-        "((ab)|(a))+(b*)", "()(a)()", "(a(b)?)+",
+        "((ab)|(a))+(b*)", "()(a)()", "(a(b)?)+", "aba(b+)", "(ab)()(ab)?", "((ab)+)a?",
     ];
     for longest in [false, true] {
         for pattern in patterns {
