@@ -449,6 +449,8 @@ theorem shl_asr (x : BitVec w) (n : Nat) : x.sshiftRight n <<< n = x &&& BitVec.
   · simp [low]
   · simp [low, BitVec.getElem_sshiftRight, show n + (i - n) = i by omega, hi]
 
+theorem neg_one : -1#w = BitVec.allOnes w := BitVec.neg_one_eq_allOnes
+theorem zero_sub_one : 0#w - 1#w = BitVec.allOnes w := by rw [BitVec.zero_sub, neg_one]
 theorem and_and_not (x a : BitVec w) : x &&& a &&& ~~~a = 0#w := by
   ext i hi; simp
 
@@ -562,16 +564,18 @@ macro "rule" : tactic => `(tactic| (
     Option.some.injEq] at h ⊢
   -- What the left side needs to have a value, such as a divisor that is not 0.
   try simp only [and_assoc, exists_and_left, exists_eq_left'] at h
-  try obtain ⟨_, h⟩ := h
-  try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
+  try obtain ⟨needs, h⟩ := h
+  -- `f` is 0 or 1, and `m` is 0 or all ones.
+  try rcases needs with rfl | rfl
+  all_goals try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
     toNat_last _ W, count_cut W, counts_fit W, sum_count, lt_width, width_le, last_le W, asr_over _ W,
     add_lt, add_lt', le_add, not_lt, le_not, lt_add, add_le, ones_sub, lt_sub, sub_le,
     div_zero, umulh_eq_zero, le_ones_div, ones_div_lt, lsr_lt, lsr_zero _ W, asr_lt,
-    lsr_and_shl, asr_shl_and, shl_asr_shl, shl_asr, and_and_not, lsr_keeps, shl_keeps, shl_clears,
+    lsr_and_shl, asr_shl_and, shl_asr_shl, shl_asr, neg_one, zero_sub_one, and_and_not, lsr_keeps, shl_keeps, shl_clears,
     or_and_apart, xor_and_apart, and_or_whole,
     self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_le, not_lt_and,
     low8_mask, low16_mask, low32_mask,
     half_fits, field_cut, BitVec.add_assoc, or_and_right, and_assoc]
-  try grind))
+  all_goals try grind))
 
 end BlazeIr
