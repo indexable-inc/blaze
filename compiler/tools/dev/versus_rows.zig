@@ -153,7 +153,7 @@ pub const rows = [_]Row{
     with(cli("cli-bfd", "by name", "find-files", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 20), .{ .any_order = true }),
     cli("cli-bjq", "one field", "jq", "bjq", &.{ "-r", ".level", "events.ndjson" }, &.{"events.ndjson"}, 12),
     cli("cli-bjq", "select and build", "jq", "bjq", &.{ "-c", "select(.status >= 400) | {id, level, ms}", "events.ndjson" }, &.{"events.ndjson"}, 4),
-    cli("cli-bjq", "filter an array", "jq", "bjq", &.{ "-r", ".[] | select(.status >= 500) | .id", "array15m.json" }, &.{"array15m.json"}, 4),
+    cli("cli-bjq", "filter an array", "jq", "bjq", &.{ "-r", ".[] | select(.status >= 500) | .id", "array15m.json" }, &.{"array15m.json"}, 8),
     cli("cli-bawk", "sum a column", "line-script", "bawk2", &.{ "-F", "\\t", "{s+=$3} END{printf \"%.0f\\n\", s}", "rows500k.tsv" }, &.{"rows500k.tsv"}, 8),
     cli("cli-bawk", "count rows", "line-script", "bawk2", &.{ "-F,", "NR>1 && $5==500 {n++} END{print n}", "rows500k.csv" }, &.{"rows500k.csv"}, 8),
     with(cli("cli-bdiff", "unified", "file-diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 160), .{ .exit = 1 }),
@@ -166,9 +166,9 @@ pub const rows = [_]Row{
     cli("bsed", "print", "line-edit", "bsed", &.{ "-n", "/ERROR/p", log }, &.{log}, 16),
     cli("bsed", "several expressions", "line-edit", "bsed", &.{ "-E", "-e", "s/svc-([0-9]+)/S\\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log }, &.{log}, 4),
     cli("bsort", "by bytes", "sort-lines", "bsort", &.{ "--parallel=1", log }, &.{log}, 3),
-    cli("bsort", "by number", "sort-lines", "bsort", &.{ "--parallel=1", "-n", nums }, &.{nums}, 8),
-    cli("bsort", "each once", "sort-lines", "bsort", &.{ "--parallel=1", "-u", nums }, &.{nums}, 8),
-    cli("bsort", "reversed", "sort-lines", "bsort", &.{ "--parallel=1", "-r", nums }, &.{nums}, 8),
+    cli("bsort", "by number", "sort-lines", "bsort", &.{ "--parallel=1", "-n", nums }, &.{nums}, 14),
+    cli("bsort", "each once", "sort-lines", "bsort", &.{ "--parallel=1", "-u", nums }, &.{nums}, 14),
+    cli("bsort", "reversed", "sort-lines", "bsort", &.{ "--parallel=1", "-r", nums }, &.{nums}, 14),
     with(cli("bdu", "bytes in all", "disk-usage", "bdu", &.{ "-j", "1", "-sb", "tree" }, &.{"tree"}, 10), .{ .our_args = &.{ "-sb", "tree" } }),
     with(cli("bdu", "blocks in all", "disk-usage", "bdu", &.{ "-j", "1", "-sk", "tree" }, &.{"tree"}, 10), .{ .our_args = &.{ "-sk", "tree" } }),
     with(cli("bdu", "each folder", "disk-usage", "bdu", &.{ "-j", "1", "-b", "tree" }, &.{"tree"}, 10), .{ .our_args = &.{ "-b", "tree" }, .any_order = true }),
@@ -216,7 +216,7 @@ pub const rows = [_]Row{
     turning("bvr", "hex_encode", 1200),
     turning("bvr", "hex_decode", 600),
     turning("bvr", "json_parse", 40),
-    turning("bvr", "blake3_16mb", 40),
+    turning("bvr", "blake3_16mb", 80),
     turning("bvr", "arena_alloc_20k", 200),
     turning("bvr", "interner_100k", 300),
     turning("bvr", "bitset_and", 72000),
@@ -236,7 +236,7 @@ pub const rows = [_]Row{
     turning("bvr", "heapsort", 1),
     turning("bvr", "nbody", 2),
     turning("bvr", "particles", 1),
-    turning("bvr", "hashmap", 8),
+    turning("bvr", "hashmap", 14),
     turning("bvr", "ast_enum_fold", 30),
     turning("bvr", "closure_hof_chain", 100),
     turning("bvr", "fails_propagate", 20),
@@ -312,7 +312,7 @@ pub const rows = [_]Row{
     ++ missing("packages", &.{"binfmt"}, "nearest: packages/machine and link; no reader with a public function of the same job") //
     // Both jobs consume the entire file of random words, including the two header words.
     ++ [_]Row{
-        wordFile("math", 12, "all Vec3 cross products, Blaze gpu and Blood math"),
+        wordFile("math", 18, "all Vec3 cross products, Blaze gpu and Blood math"),
         wordFile("proto", 32, "all unsigned varint lengths, Blaze leb128 and Blood proto"),
     } //
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //

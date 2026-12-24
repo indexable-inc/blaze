@@ -26,6 +26,7 @@ const Head = extern struct {
     count: u64,
     /// Bytes of `Uses` in JSON, which come first.
     uses: u64,
+    unchecked_lints: u64,
 };
 
 /// After the name of a file and a zero.
@@ -81,6 +82,8 @@ pub const Settled = struct {
     known: std.StringHashMapUnmanaged(Row) = .empty,
     /// What `holds` found that a build wrote.
     built: Programs = .{},
+    /// A check with no errors can still owe the user a warning on every hit.
+    unchecked_lints: bool = false,
 
     /// `base` is the key of the library's names, and `by` the compiler. Files and what the library's own scripts left are
     /// not part of the key, but in the record. `build` says what was built, and is empty for a check.
@@ -91,7 +94,7 @@ pub const Settled = struct {
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 6", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
+        for ([_]S{ "settled check 7", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
         for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
@@ -130,6 +133,8 @@ pub const Settled = struct {
         if (bytes.len < @sizeOf(Head)) return .no;
         const head = std.mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
         if (!std.mem.eql(u8, &head.key, &s.key) or !std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return .no;
+        if (head.unchecked_lints > 1) return error.CorruptCheckRecord;
+        s.unchecked_lints = head.unchecked_lints == 1;
         const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
         if (count > bytes.len / @sizeOf(Row)) return error.CorruptCheckRecord;
         const rows = try a.alloc(struct { file: S, at: usize, row: Row }, count);
@@ -226,7 +231,12 @@ pub const Settled = struct {
         const shapes = if (built == null) try plain(a, crates) else std.StringHashMapUnmanaged(Source).empty;
         var out: std.ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
-        try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count() + if (built) |b| b.made.len + b.started.len + b.modules.len else 0, .uses = library.len }));
+        try out.appendSlice(a, std.mem.asBytes(&Head{
+            .key = s.key,
+            .count = w.files.count() + if (built) |b| b.made.len + b.started.len + b.modules.len else 0,
+            .uses = library.len,
+            .unchecked_lints = @intFromBool(s.unchecked_lints),
+        }));
         try out.appendSlice(a, library);
         for (w.files.keys(), w.files.values()) |file, is| {
             try out.appendSlice(a, file);
@@ -336,6 +346,7 @@ test "rust.check a package is settled until a file that its check read or missed
         var record: Settled = .of(t.io, root, @splat(0), @splat(0), &before, dir, null, "");
         // What an older record knows of the files is still true.
         _ = try record.holds(a, root, before.reader(t.io), .{});
+        record.unchecked_lints = i % 2 == 0;
         try record.keep(a, uses, &witness, try opened.made(a), null);
         if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
@@ -346,6 +357,7 @@ test "rust.check a package is settled until a file that its check read or missed
         var now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null, "");
         try t.expectEqual(case.settled, try now.holds(a, corpus, after.reader(t.io), .{}) == .yes);
         if (!case.settled) continue;
+        try t.expectEqual(record.unchecked_lints, now.unchecked_lints);
         // Every byte counts, and so does every length of a write that stopped early.
         const file = try now.path(a);
         const whole = try Io.Dir.cwd().readFileAlloc(t.io, file, a, .unlimited);

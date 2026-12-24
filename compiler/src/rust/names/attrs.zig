@@ -531,7 +531,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         for (c.unkeyed.cfg.values) |fact| {
             if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
         } else return c.fault(at, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
-    } else if (shapes.check(v, name, start, end)) |code| return c.fault(at, code, name);
+    } else if (shapes.check(v, name, start, end, &c.unchecked_lints)) |code| return c.fault(at, code, name);
     const transparency = word == known("rustc_macro_transparency");
     const limit = word == known("recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
     if (limit or transparency or word == known("path") or word == known("lang") or word == known("rustc_diagnostic_item") or word == known("link_name") or word == known("export_name") or word == known("link_section")) {
