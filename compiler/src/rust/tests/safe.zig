@@ -322,6 +322,9 @@ test "rust.ext_safe only what is not proved keeps a check" {
         // Both fields of the union are the same bytes.
         .{ "union U { a: usize, b: usize } fn f(t: &[u8; 4], n: usize) -> u8 { let mut u = U { a: 9 }; u.a = 1; u.b = n; t[unsafe { u.a }] }", .rust2021, .{ .checks = 1 } },
         .{ "struct U { a: usize, b: usize } fn f(t: &[u8; 4], n: usize) -> u8 { let mut u = U { a: 9, b: 9 }; u.a = 1; u.b = n; t[u.a] }", .rust2021, .{} },
+        // A promise not to panic is proved in Rust's editions too. What is not proved keeps its check, and the effects refuse it.
+        .{ "#[blaze::limit(panic)] fn f(s: &[u8], i: usize) -> u8 { if i < s.len() { s[i] } else { 0 } }", .rust2024, .{} },
+        .{ "#[blaze::limit(panic)] fn f(s: &[u8], i: usize) -> u8 { s[i] }", .rust2024, .{ .checks = 1 } },
     };
     for (counts) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);

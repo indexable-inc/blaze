@@ -15,6 +15,7 @@ use core::time::Duration;
 use blaze_own::{Ascii, eight_digits};
 
 pub mod req;
+pub mod zone;
 
 const SECS_PER_DAY: i64 = 86_400;
 const DAY_SECS: i32 = 86_400;

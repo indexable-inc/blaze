@@ -5,7 +5,7 @@
 
 #![blaze::limit(io)]
 
-use blaze_own::{DropWith, cap::Vec, replace_linear};
+use blaze_own::cap::Vec;
 
 use crate::tape::Tape;
 
@@ -41,7 +41,7 @@ pub struct Flight<T> {
 impl<T> Drop for Flight<T> {
     #[blaze::consumes]
     fn drop(&mut self) {
-        replace_linear(&mut self.waiting, Vec::new()).drop_with(crate::root_alloc());
+        crate::release(&mut self.waiting);
     }
 }
 

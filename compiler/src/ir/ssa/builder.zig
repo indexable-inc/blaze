@@ -741,6 +741,26 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = b, .aux = op.encode() });
     }
 
+    /// One instruction of the processor. `t`: the type of the result, a vector or a word as the operands are.
+    pub fn encoded(self: *SsaBuilder, x: ssa.Encoded, t: IrType, args: []const ValueId) !ValueId {
+        if (!x.takes(args.len) or (t.isVector() and t.byteWidth() != 16)) return error.InvalidNeonOperands;
+        for (args) |v| {
+            const of = self.insts.items(.ty)[self.resolve(v)];
+            if (if (t.isVector()) !of.isVector() or of.byteWidth() != 16 else !of.isInt()) return error.InvalidNeonOperands;
+        }
+        return self.emitCall(.encoded, x.encode(), t, args);
+    }
+
+    /// The same from the memory at each of `sources` to that at `dest`, which with `onto` is an operand too.
+    pub fn encodedAt(self: *SsaBuilder, x: ssa.Encoded, sources: []const ValueId, dest: ValueId) !void {
+        const count = sources.len + @intFromBool(x.onto);
+        if (sources.len == 0 or !x.takes(count)) return error.InvalidNeonOperands;
+        var all: [ssa.Encoded.most + 2]ValueId = undefined;
+        @memcpy(all[0..sources.len], sources);
+        all[sources.len..][0..2].* = .{ try self.constU64(x.encode()), dest };
+        _ = try self.emitCall(.vector, VectorOp.encoded(x.onto, count).encode(), .void, all[0 .. sources.len + 2]);
+    }
+
     /// Every lane by the same constant.
     pub fn turned(self: *SsaBuilder, op: VectorOp, x: ValueId, by: VectorOp.Turn) !ValueId {
         const a = self.resolve(x);

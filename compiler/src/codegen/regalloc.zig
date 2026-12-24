@@ -336,7 +336,15 @@ pub fn For(comptime Config: type) type {
         fn foldable(func: *const Function, c: ValueId, i: u32) bool {
             const x = func.insts.get(i);
             return switch (x.op.operands()) {
-                .none, .arguments, .indirect => false,
+                .arguments => held: {
+                    // An instruction on vectors names itself by the constant before its result.
+                    const args = func.callArgsOf(i);
+                    const own = x.op == .vector and if (ssa.VectorOp.decode(x.aux)) |v| v.sources() != null else false;
+                    break :held own and for (args, 0..) |arg, k| {
+                        if (arg == c and k + 2 != args.len) break false;
+                    } else true;
+                },
+                .none, .indirect => false,
                 .lhs => Config.canFoldConst(func, c, i, false),
                 .pair => (x.lhs != c or Config.canFoldConst(func, c, i, false)) and (x.rhs != c or Config.canFoldConst(func, c, i, true)),
                 .triple => (x.lhs != c or Config.canFoldConst(func, c, i, false)) and (x.rhs != c and x.aux != c or Config.canFoldConst(func, c, i, true)),
@@ -507,7 +515,8 @@ pub fn For(comptime Config: type) type {
                 for (loose, 0..) |l, v| {
                     const web = self.webs.web[v];
                     if (l or self.webs.of[v] != v or web.spans.len == 0) continue;
-                    try next.append(self.a, .{ .web = @intCast(v), .rate = web.worth *| 1024 / self.room(web.spans) });
+                    // A block that no way leads to never runs, so what lives only there takes no room.
+                    try next.append(self.a, .{ .web = @intCast(v), .rate = web.worth *| 1024 / @max(1, self.room(web.spans)) });
                 }
                 std.mem.sort(Next, next.items, {}, Next.before);
                 const order = try self.a.alloc(u32, next.items.len);
@@ -801,6 +810,25 @@ test "regalloc leaves a value where the calling convention has it or wants it" {
     const wanted = [_]u32{ scan.locs[param + 1].val, at(scan.locs, ops, .load64) };
     try std.testing.expect((wanted[0] == 1) != (wanted[1] == 1));
     for ([_]Op{ .sub, .call, .add }) |op| try std.testing.expectEqual(0, at(scan.locs, ops, op));
+}
+
+test "regalloc places a value in a block that no way leads to" {
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "unreached", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    try b.ret(try b.load64(x, 0));
+    b.switchToBlock(try b.createBlock());
+    const y = try b.load64(try b.constTyped(.ptr, 64), 0);
+    try b.ret(try b.sub(y, y));
+    const func = try b.finish();
+    const scan = try arm.allocate(a, &func, .native, &.{});
+    const made = std.mem.findScalarLast(Op, func.insts.items(.op), .load64).?;
+    try std.testing.expect(func.blocks.items.len == 2 and (scan.locs[made].tag == .reg or scan.locs[made].tag == .spill));
 }
 
 test "regalloc spills a cold parameter before a longer live loop condition" {
