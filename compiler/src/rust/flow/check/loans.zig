@@ -1502,7 +1502,10 @@ fn Analysis(comptime Q: type) type {
                     if (ev.access == .suspended) {
                         try s.settle();
                         var it = s.scope.iterate();
-                        while (it.next()) |x| if (s.holders[x] != 0 and s.class(x) != .fake) s.refuse(error.GapSuspendedLoan);
+                        // The walk can be moved between two turns, and what it owns moves with it. What lies behind a
+                        // reference or in a box stays where it is.
+                        while (it.next()) |x| if (s.holders[x] != 0 and s.class(x) != .fake and !s.loans.items[x].through)
+                            return .{ .code = .suspended_borrow, .origin = s.loans.items[x].origin, .related = ev.origin };
                     }
                     if (ev.use_ends) try s.off.append(s.a, u);
                     if (d == none) return null;

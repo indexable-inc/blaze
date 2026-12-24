@@ -111,7 +111,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     /// Iterates live entries in slot order.
     #[inline]
     pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter(self.table.iter())
+        self.table.iter()
     }
 
     /// Drops every entry, keeping the allocation.
@@ -360,24 +360,7 @@ impl<K: fmt::Debug, V: fmt::Debug, S> fmt::Debug for UnmanagedMap<'_, K, V, S> {
 }
 
 /// Iterator over live `(&K, &V)` entries of an [`UnmanagedMap`].
-pub struct Iter<'a, K, V>(crate::cap::Iter<'a, K, V>);
-
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
-impl<K, V> FusedIterator for Iter<'_, K, V> {}
+pub use crate::cap::Iter;
 
 #[cfg(test)]
 mod tests {

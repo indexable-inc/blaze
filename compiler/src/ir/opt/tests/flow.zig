@@ -243,6 +243,128 @@ test "a tag made from a tested pointer asks the test once" {
     try t.expect(std.mem.countScalar(ssa.Op, ops, .select) + std.mem.countScalar(ssa.Op, ops, .branch) <= 1);
 }
 
+test "`?` after a tested index asks the test once" {
+    const t = std.testing;
+    // `Some(self.keys.get(at)?)`: an option of a reference, then a result of it, then whether to go on. Without the word
+    // of the front end the pointer may be null, and then there are two questions.
+    for ([_]bool{ true, false }) |reference| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "try", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const back = try b.createBlock();
+        const on = try b.createBlock();
+        b.switchToBlock(entry);
+        const at = try b.param(1);
+        const len = try b.param(2);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const address = try b.add(try b.param(0), try b.shl(at, try b.constU64(3)));
+        const place = if (reference) try b.know(address, .{ .nonzero = true }) else address;
+        const got = try b.select(.u64, try b.cmp(.cmp_ult, at, len), place, zero);
+        const some = try b.select(.u64, try b.cmp(.cmp_ule, len, at), got, one);
+        const kept = try b.select(.u64, some, got, zero);
+        const leaves = try b.select(.u64, try b.cmp(.cmp_eq, kept, zero), try b.add(kept, one), zero);
+        try b.branch(leaves, back, on);
+        b.switchToBlock(back);
+        try b.ret(zero);
+        b.switchToBlock(on);
+        try b.ret(try b.add(kept, one));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        var tests: usize = 0;
+        var choices: usize = 0;
+        for (f.insts.items(.op)) |op| {
+            tests += @intFromBool(op.isCompare());
+            choices += @intFromBool(op == .select or op == .branch);
+        }
+        if (reference) try t.expectEqual(1, tests);
+        try t.expectEqual(@as(usize, if (reference) 1 else 2), choices);
+    }
+}
+
+test "a tested index compared with a constant option asks for the index and the byte" {
+    const t = std.testing;
+    // `bytes.get(at) == Some(&b'-')`: both sides are references or null, and the right one lies in a constant.
+    // Where nobody says that the word stays as it is, it has to be read.
+    for ([_]bool{ true, false }) |fixed| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        const byte = try m.addRodata(a, "-");
+        const slot = try m.addGlobal(a, &@as([8]u8, @splat(0)), 8);
+        if (fixed) try m.fix(a, slot, 8);
+        try m.addDataPointer(a, .{ .at = slot, .target = .{ .rodata = byte }, .len = 1, .object = byte });
+        var b = try ssa.SsaBuilder.init(a, "minus", &.{ .ptr, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        const both = try b.createBlock();
+        const same = try b.createBlock();
+        const other = try b.createBlock();
+        b.switchToBlock(entry);
+        const at = try b.param(1);
+        const zero = try b.constU64(0);
+        const place = try b.know(try b.reinterpret(try b.gep(try b.param(0), at, 1), .u64), .{ .nonzero = true });
+        const got = try b.select(.u64, try b.cmp(.cmp_ult, at, try b.param(2)), place, zero);
+        const wanted = try b.load64(try b.globalAddr(slot), 0);
+        try b.branch(try b.cmp(.cmp_ne, got, zero), left, right);
+        b.switchToBlock(left);
+        try b.branch(try b.cmp(.cmp_ne, wanted, zero), both, other);
+        b.switchToBlock(right);
+        try b.branch(try b.cmp(.cmp_ne, wanted, zero), other, same);
+        b.switchToBlock(both);
+        try b.ret(try b.reinterpret(try b.cmp(.cmp_eq, try b.load8(got, 0), try b.load8(wanted, 0)), .u64));
+        b.switchToBlock(same);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(other);
+        try b.ret(zero);
+        _ = try m.addFunction(a, try b.finish());
+        _ = try @import("../../opt.zig").optimizeModule(a, &m);
+        try ssa.validateModule(a, &m);
+        const ops = m.functions.items[0].insts.items(.op);
+        try t.expectEqual(@as(usize, if (fixed) 0 else 1), std.mem.countScalar(ssa.Op, ops, .load64));
+        if (!fixed) continue;
+        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load8));
+        var tests: usize = 0;
+        for (ops) |op| tests += @intFromBool(op.isCompare());
+        try t.expectEqual(2, tests);
+        try t.expect(std.mem.countScalar(ssa.Op, ops, .branch) <= 1);
+    }
+}
+
+test "the question which of two constants was chosen is the condition, whatever word that is" {
+    const t = std.testing;
+    for ([_]ssa.Op{ .cmp_eq, .cmp_ne }) |op| for ([_]u64{ 3, 7 }) |asked| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "which", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const one = try b.select(.u64, try b.param(0), try b.constU64(3), try b.constU64(7));
+        try b.ret(try b.cmp(op, one, try b.constU64(asked)));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        var asks = false;
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            asks = asks or x.op.isCompare() and f.insts.items(.op)[x.lhs] == .select;
+        }
+        try t.expect(!asks);
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, f);
+        for ([_]u64{ 0, 1, 2, 1 << 63 }) |word| {
+            var i = ssa.Interp.init(a, &m, .{});
+            const same = (word != 0) == (asked == 3);
+            try t.expectEqual(@intFromBool(same == (op == .cmp_eq)), (try i.call(0, &.{.{ .word = word }})).bits());
+        }
+    };
+}
+
 test "a pointer that is its own answer is not selected again, and one of two that may differ is" {
     const t = std.testing;
     // `NonNull::new(p).ok_or(..)?`: `p != 0 ? p : 0`, whichever way it is asked.

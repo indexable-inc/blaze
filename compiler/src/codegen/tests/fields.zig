@@ -7,6 +7,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const opt = @import("../../ir/opt.zig");
 const fixture = @import("fixture.zig");
 const fold = ssa.meaning.binary;
+const lanes = ssa.meaning.packet;
 const Id = ssa.ValueId;
 
 const word_vars = 5;
@@ -16,7 +17,32 @@ const first_counter = 16;
 const buffer_size = 64;
 const slot_sizes = [_]u32{ 16, 32, 48, 24 };
 
-const vector_ops = [_]ssa.VectorOp{ .vadd_u8x16, .vsub_u64x2, .vadd_u32x4, .vxor128, .vand128, .veq_u8x16, .vlow_u8x16, .vhigh_u8x16, .vqadd_u8x16, .vmul_u64x2 };
+const vector_ops = [_]ssa.VectorOp{
+    .vand128,     .vor128,      .vxor128,     .vadd_u8x16,  .vadd_u16x8,  .vadd_u32x4,  .vadd_u64x2,
+    .vsub_u8x16,  .vsub_u16x8,  .vsub_u32x4,  .vsub_u64x2,  .vmul_u16x8,  .vmul_u64x2,  .veq_u8x16,
+    .veq_u16x8,   .veq_u32x4,   .vgt_i8x16,   .vgt_i16x8,   .vgt_i32x4,   .vqadd_u8x16, .vqadd_u16x8,
+    .vqadd_i8x16, .vqadd_i16x8, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8, .vlow_u8x16,
+    .vlow_u16x8,  .vlow_u32x4,  .vlow_u64x2,  .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2,
+};
+/// What makes a mask of a vector, and asks one whether it is.
+const mask_ops = [_]ssa.VectorOp{ .veq_u8x16, .veq_u16x8, .veq_u32x4, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vxor128, .vand128, .vor128 };
+const word_ops = [_]ssa.VectorOp{ .vword0, .vword1, .vmask_u8x16, .vsum_u64x2, .vsum_u8x16, .vsum_u32x4 } ++
+    if (@import("builtin").cpu.arch == .aarch64) [_]ssa.VectorOp{ .max, .min } else [_]ssa.VectorOp{};
+const lane_shifts = [_]ssa.VectorOp{ .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 };
+/// By lanes that differ, by one number for all, and round in a circle.
+fn shift(g: *Generator) !Id {
+    const b = g.b;
+    const x = try g.vector();
+    const op = lane_shifts[g.r.uintLessThan(usize, lane_shifts.len)];
+    if (g.r.uintLessThan(u32, 3) == 0) return b.v128(op, x, try g.vector());
+    const bits = 8 * op.shifts().?;
+    const by = g.r.uintLessThan(u64, bits);
+    const lane = std.math.maxInt(u64) / (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - @as(u7, @intCast(bits))));
+    const first = try b.v128(op, x, try b.v128(.vsplat64, try b.constU64(by * lane), ssa.NONE));
+    if (g.r.boolean()) return first;
+    const back = try b.v128(lane_shifts[g.r.uintLessThan(usize, 8) / 4 * 4 + std.math.log2_int(u64, bits / 8)], x, try b.v128(.vsplat64, try b.constU64((bits - by) % bits * lane), ssa.NONE));
+    return b.v128(if (g.r.boolean()) .vor128 else .vxor128, first, back);
+}
 
 const types = [_]ssa.IrType{ .u8x16, .u32x4, .u64x2, .f64x2 };
 
@@ -110,11 +136,20 @@ const Generator = struct {
                 const from = g.place(16);
                 try g.setVector(try b.load128(types[g.r.uintLessThan(usize, types.len)], from.base, from.offset));
             },
-            10 => try g.setVector(try b.v128(vector_ops[g.r.uintLessThan(usize, vector_ops.len)], try g.vector(), try g.vector())),
-            11 => try g.setVector(if (g.r.boolean()) try b.v128(.vsplat64, try g.word(), ssa.NONE) else try b.v128(.vwords, try g.word(), try g.word())),
+            10 => if (@import("builtin").cpu.arch == .aarch64 and g.r.uintLessThan(u32, 4) == 0) try g.setVector(try shift(g)) else if (g.r.boolean()) try g.setVector(try b.v128(vector_ops[g.r.uintLessThan(usize, vector_ops.len)], try g.vector(), try g.vector())) else {
+                const known = try b.v128(.vsplat64, try b.constU64(if (g.r.boolean()) 0 else std.math.maxInt(u64)), ssa.NONE);
+                const x = try g.vector();
+                const op = mask_ops[g.r.uintLessThan(usize, mask_ops.len)];
+                try g.setVector(if (g.r.boolean()) try b.v128(op, x, known) else try b.v128(op, known, x));
+            },
+            11 => if (g.r.uintLessThan(u32, 4) == 0) {
+                // A choice by a mask, which one instruction makes.
+                const x = try g.vector();
+                const y = try g.vector();
+                try g.setVector(try b.v128(.vxor128, y, try b.v128(.vand128, try g.vector(), try b.v128(.vxor128, x, y))));
+            } else try g.setVector(if (g.r.boolean()) try b.v128(.vsplat64, try g.word(), ssa.NONE) else try b.v128(.vwords, try g.word(), try g.word())),
             12 => {
-                const ops = [_]ssa.VectorOp{ .vword0, .vword1, .vmask_u8x16, .vsum_u64x2 };
-                try g.setWord(try b.v128(ops[g.r.uintLessThan(usize, ops.len)], try g.vector(), ssa.NONE));
+                try g.setWord(try b.v128(word_ops[g.r.uintLessThan(usize, word_ops.len)], try g.vector(), ssa.NONE));
             },
             13 => {
                 const size: u32 = if (g.r.boolean()) 16 else 8;
@@ -229,31 +264,6 @@ const Memory = struct {
     }
 };
 
-fn lanes(op: ssa.VectorOp, x: Value, y: Value) Value {
-    const B = @Vector(16, u8);
-    const a: B = @bitCast(x);
-    const b: B = @bitCast(y);
-    return switch (op) {
-        .vadd_u8x16 => @bitCast(a +% b),
-        .vqadd_u8x16 => @bitCast(a +| b),
-        .veq_u8x16 => @bitCast(@select(u8, a == b, @as(B, @splat(255)), @as(B, @splat(0)))),
-        .vadd_u32x4 => @bitCast(@as(@Vector(4, u32), @bitCast(x)) +% @as(@Vector(4, u32), @bitCast(y))),
-        .vsub_u64x2 => .{ x[0] -% y[0], x[1] -% y[1] },
-        .vmul_u64x2 => .{ x[0] *% y[0], x[1] *% y[1] },
-        .vxor128 => .{ x[0] ^ y[0], x[1] ^ y[1] },
-        .vand128 => .{ x[0] & y[0], x[1] & y[1] },
-        .vlow_u8x16 => @bitCast(std.simd.interlace(.{ @as([16]u8, @bitCast(a))[0..8].*, @as([16]u8, @bitCast(b))[0..8].* })),
-        .vhigh_u8x16 => @bitCast(std.simd.interlace(.{ @as([16]u8, @bitCast(a))[8..16].*, @as([16]u8, @bitCast(b))[8..16].* })),
-        .vsplat64 => .{ x[0], x[0] },
-        .vwords => .{ x[0], y[0] },
-        .vword0 => .{ x[0], 0 },
-        .vword1 => .{ x[1], 0 },
-        .vsum_u64x2 => .{ x[0] +% x[1], 0 },
-        .vmask_u8x16 => .{ @as(u16, @bitCast(a >= @as(B, @splat(128)))), 0 },
-        else => unreachable,
-    };
-}
-
 fn interpret(a: std.mem.Allocator, f: *const ssa.Function, memory: Memory, args: [2]u64) !u64 {
     const values = try a.alloc(Value, f.insts.len);
     var top: u64 = buffer_size;
@@ -295,12 +305,12 @@ fn interpret(a: std.mem.Allocator, f: *const ssa.Function, memory: Memory, args:
                     const width = x.op.accessWidth();
                     @memcpy(try memory.at(values[x.lhs][0] + x.aux, width), std.mem.asBytes(&values[x.rhs])[0..width]);
                 },
-                .v128 => values[i] = lanes(ssa.VectorOp.decode(x.aux).?, values[x.lhs], values[x.rhs]),
+                .v128 => values[i] = lanes(x.aux, values[x.lhs], values[x.rhs]) orelse return error.UnexpectedOp,
                 .vector => {
                     const operands = f.callArgsOf(i);
                     var in: [2]Value = undefined;
                     for (&in, operands[0..2]) |*v, address| @memcpy(std.mem.asBytes(v), try memory.at(values[address][0], 16));
-                    const out = lanes(ssa.VectorOp.decode(x.aux).?, in[0], in[1]);
+                    const out = lanes(x.aux, in[0], in[1]) orelse return error.UnexpectedOp;
                     @memcpy(try memory.at(values[operands[2]][0], 16), std.mem.asBytes(&out));
                 },
                 .jump => {

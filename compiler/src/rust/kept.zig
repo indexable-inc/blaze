@@ -418,7 +418,7 @@ pub const Kept = struct {
                     const fun = c.ast(p.buffer).as(.item_fn, p.node);
                     // A method can inherit constness from a const trait impl.
                     const method = row.kind == .assoc_fn and c.metadata.items[0].features.items.len != 0;
-                    if (!method and !fun.flags.is_const and !fun.flags.is_async and !fun.flags.is_gen and
+                    if (!method and !fun.flags.is_const and !fun.flags.suspends() and
                         !c.options.edition.isBlaze() and c.definesOpaque(p).len == 0 and
                         (fun.ret == .none or !c.ast(p.buffer).inferred(fun.ret))) continue;
                 }

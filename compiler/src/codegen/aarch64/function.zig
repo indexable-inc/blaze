@@ -118,7 +118,7 @@ const Emitter = struct {
             if (e.scalars.len != 0) switch (e.scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
-                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .abs, .ror32 => {
+                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .rev, .rev32, .abs, .ror32 => {
                     try emit.emitScalar(e.allocator, e.code, e.func, e.allocation.locs[e.func.insts.items(.lhs)[i]], e.allocation.locs[i], e.scalars[i], e.cpu.cssc);
                     continue;
                 },

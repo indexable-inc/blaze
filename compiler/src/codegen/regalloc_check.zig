@@ -702,7 +702,8 @@ pub fn For(comptime Isa: type) type {
                         const l = try c.operand(args[0]);
                         const r = try c.operand(args[1]);
                         if (v == .vwords) c.words = .{ .data = .{ l, r }, .to = args[2] };
-                        if (v == .cas128) c.shared = r else try c.pair(.arith, l, r);
+                        // Without a register that both other inputs share, a pick takes the second one by the mask first.
+                        if (v == .cas128) c.shared = r else try c.pair(.arith, if (v == .vpick128) l | try c.operand(args[2]) else l, r);
                     };
                     return;
                 },

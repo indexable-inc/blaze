@@ -77,6 +77,57 @@ const tasks =
     \\ #[lang="iterator"] trait Iterator{type Item;}
     \\ struct V; impl D for V{fn release(&mut self){}} async fn tick(){} fn use_<T>(x:T){} fn look<T>(x:&T){}
 ;
+test "rust.flow what a raw pointer reaches is not known after a suspension" {
+    const rust = @import("../../mod.zig");
+    // How many checks each keeps, in the two machines together. The build is optimized.
+    const rows = [_]struct { []const u8, usize }{
+        .{ "async fn f(a:[u8;4],mut n:usize)->u8 {let p=&raw mut n; if n<4 {tick().await; a[n]} else {0}}", 1 },
+        .{ "async fn f(a:[u8;4],mut n:usize)->u8 {let r=&mut n; let p=r as *mut usize; if *r<4 {tick().await; a[*r]} else {0}}", 1 },
+        .{ "async fn f(a:[u8;4],mut n:usize)->u8 {let p=&raw mut n; tick().await; if n<4 {unsafe{*p=9}; a[n]} else {0}}", 1 },
+        .{ "async fn f(a:[u8;4],n:&mut usize)->u8 {if *n<4 {tick().await; a[*n]} else {0}}", 1 },
+        .{ "async fn f(a:[u8;4],n:usize)->u8 {if n<4 {tick().await; a[n]} else {0}}", 0 },
+    };
+    const Source = struct {
+        threadlocal var text: []const u8 = "";
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return text;
+        }
+    };
+    for (rows) |row| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        const a = arena.allocator();
+        Source.text = try std.mem.concat(a, u8, &.{ row[0], tasks, @import("../flow.zig").markers });
+        const symbols = try a.create(rust.names.Symbols);
+        try symbols.init(a);
+        const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+        try ts.global.init(a);
+        try ts.local.?.init(a);
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Source.read, .edition = .rust2024 });
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const owner = for (names.children(names.table.root)) |d| {
+            if (std.mem.eql(u8, symbols.get(q.name(d)), "f")) break d;
+        } else unreachable;
+        const h = try rust.body.lower(a, &names, owner, symbols);
+        const t = try rust.body.check(a, ts, &q, &h);
+        try std.testing.expectEqual(0, t.faults.len);
+        const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
+        var children: std.ArrayList(g.Body) = .empty;
+        var cache: flow.Cache = .{};
+        const parent = try flow.family(a, ts, &q, &cache, &h, &t, sig[sig.len - 1].term(), .rust2024, false, &children, .whole);
+        try std.testing.expect(parent == .body);
+        try std.testing.expectEqual(2, children.items.len);
+        var checks: usize = 0;
+        for (children.items) |child| for (child.blocks) |block| {
+            checks += @intFromBool(block.terminator == .assert and block.terminator.assert.message == .bounds);
+        };
+        try std.testing.expectEqual(row[1], checks);
+    }
+}
+
 test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
     // What rustc 1.102 says of each, in edition 2024.
     const rows = .{
@@ -101,6 +152,9 @@ test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
         .{ "async fn f(t:(V,V)) {use_(t.0); tick().await; use_(t)}", 382 },
         .{ "async fn f(d:V)->u8 {let c=|x:u8| {look(&d); x}; tick().await; c(1)}", 0 },
         .{ "fn f(d:V) {let mut g=gen move {let e=V; yield 1u8; use_(e); yield 2;}; use_(g);}", 0 },
+        .{ "fn f(d:V) {let mut g=gen move {let e=V; let r=&e; yield 1u8; look(r);}; use_(g);}", 626 },
+        .{ "fn f(d:V) {let mut g=gen move {let e=V; look(&e); yield 1u8; look(&e);}; use_(g);}", 0 },
+        .{ "fn f(d:&mut V) {let mut g=gen move {let r=&mut *d; yield 1u8; look(r);}; use_(g);}", 0 },
         .{ "async fn f(d:V) {let a=[1u8,2]; let mut i=0; while i<2 {tick().await; look(&a[i]); i=i+1;}}", 0 },
         .{ "fn f<'a>(x:&'a mut u8)->impl Future<Output=()> {let e=async {*x=1; tick().await;}; *x=2; e}", 506 },
         .{ "async fn f<I:Into>(i:I,p:I::Output)->(I::Output,u8) {tick().await; (p,1)}", 0 },

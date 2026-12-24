@@ -13,6 +13,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
 | Test the optimizer alone, or it and the code generators | `zig build test-ir`, `zig build test-codegen` |
+| Reuse a linked `all_tests` binary | Pass `--filter=rust.ownership` to the binary. Repeat for the union of topics, or use `--one=<exact test title>` for a single case. |
 | Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
 | Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp`, or with `-Dblaze=PATH` to a built program |

@@ -528,7 +528,8 @@ pub const Rewrite = struct {
         defer r.a.free(args);
         const generics = r.ts.items(r.ts.get(c.callee.constant.ty).fn_def.args);
         if (rule == .unreachable_) {
-            block.terminator = .unreachable_;
+            // The source claims it. In a program that ends like a proof, a match would leave out the test before it.
+            block.terminator = if (queue.program == null) .unwind_terminate else .unreachable_;
             return;
         }
         if (rule == .abort) {

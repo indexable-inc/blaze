@@ -18,7 +18,8 @@ pub fn row(counts: &Counts, want: Want, width: usize, name: Option<&str>) -> Str
     }
     if let Some(name) = name {
         row.push(' ');
-        row += &tool::quoted(name);
+        // Only an end of a line would spoil the table.
+        row += &if name.contains('\n') { tool::quoted(name) } else { name.into() };
     }
     row.push('\n');
     row

@@ -285,6 +285,15 @@ const Printer = struct {
         try p.spelling(&out.writer, p.d, start, end);
         try out.writer.writeAll(if (blaze) " / " else " // effects: ");
         try out.writer.writeAll(effects);
+        if (try facts.provider(a, q, p.d, sig.sig)) |index| {
+            const params = try q.active(p.d, f.params);
+            const param = src.tree.as(.param, params[index]);
+            if (param.pat != .none and src.tree.tag(param.pat) == .pat_bind) {
+                const v = q.db.crates.unkept[p.d.crate].view(q.bufferOf(p.d));
+                const name = v.word(@backingInt(src.tree.as(.pat_bind, param.pat).name));
+                try out.writer.print(" // result ends with {s}", .{name});
+            }
+        }
         if (per_callback) try out.writer.writeAll(" // compiled per callback");
         return out.written();
     }

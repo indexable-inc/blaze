@@ -22,7 +22,7 @@ pub const Locations = struct {
     pub fn body(self: *Locations, queue: anytype, b: *const g.Body, opts: code.calls.Options) !void {
         for (b.blocks, 0..) |block, i| {
             if (!try code.calls.needsLocation(queue.ts, b, opts, @fromBackingInt(@intCast(i)))) continue;
-            try self.at(queue, .{ .crate = b.owner.crate, .origin = block.origin }, block.terminator == .call);
+            try self.at(queue, .{ .crate = b.crateOf(block), .origin = block.origin }, block.terminator == .call);
         }
     }
 

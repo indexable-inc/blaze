@@ -1,0 +1,211 @@
+//! The numbers that lines begin with, read as `sort` reads them, and compared without rounding.
+
+use std::cmp::Ordering;
+
+/// Blanks between fields.
+pub(crate) fn blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n')
+}
+
+pub(crate) fn unblank(bytes: &[u8]) -> &[u8] {
+    let blanks = bytes.iter().take_while(|&&byte| blank(byte)).count();
+    &bytes[blanks..]
+}
+
+/// The digits that `bytes` begins with, and what follows.
+fn digits(bytes: &[u8]) -> (&[u8], &[u8]) {
+    bytes.split_at(bytes.iter().take_while(|byte| byte.is_ascii_digit()).count())
+}
+
+/// A decimal number of any length. Text that is no number is zero.
+pub(crate) type Number<'a>(
+    /// Below zero, so never of a zero.
+    negative: bool,
+    /// Without zeros at the front.
+    whole: &'a [u8],
+    /// Without zeros at the end.
+    part: &'a [u8],
+)
+
+impl<'a> Number<'a> {
+    /// Reads `-12.5` after any blanks. Also gives what follows the number.
+    pub(crate) fn read(bytes: &'a [u8]) -> (Number<'a>, &'a [u8]) {
+        let bytes = unblank(bytes);
+        let (negative, bytes) = match bytes.strip_prefix(b"-") {
+            Some(rest) => (true, rest),
+            None => (false, bytes),
+        };
+        let (whole, rest) = digits(bytes);
+        let (part, rest) = match rest.strip_prefix(b".") {
+            Some(rest) => digits(rest),
+            None => (&[][..], rest),
+        };
+        let zeros = whole.iter().take_while(|&&digit| digit == b'0').count();
+        let whole = &whole[zeros..];
+        let zeros = part.iter().rev().take_while(|&&digit| digit == b'0').count();
+        let part = &part[..part.len() - zeros];
+        let zero = whole.is_empty() && part.is_empty();
+        (Number { negative: negative && !zero, whole, part }, rest)
+    }
+
+    pub(crate) fn compare(self, other: &Number<'_>) -> Ordering {
+        if self.negative != other.negative {
+            return if self.negative { .Less } else { .Greater };
+        }
+        let sizes = (self.whole.len(), self.whole, self.part).cmp(&(other.whole.len(), other.whole, other.part));
+        if self.negative { sizes.reverse() } else { sizes }
+    }
+
+    fn is_zero(self) -> bool {
+        self.whole.is_empty() && self.part.is_empty()
+    }
+
+    /// A number that is not larger than that of a larger number: the count of the whole digits and the first
+    /// `DIGITS` digits. It is below `2^(BITS + 1)`.
+    fn image<const DIGITS: usize, const BITS: u32>(self) -> u64 {
+        const { assert!(DIGITS < POWERS.len() && (LONGEST as u64 + 1) * POWERS[DIGITS] <= 1 << BITS) };
+        let count = self.whole.len().min(LONGEST);
+        let mut size = count as u64;
+        let mut used = 0;
+        // Longer numbers are equal here.
+        if count < LONGEST {
+            for digit in self.whole.iter().chain(self.part).take(DIGITS) {
+                size = size * 10 + u64::from(digit.wrapping_sub(b'0'));
+                used += 1;
+            }
+        }
+        size = size.wrapping_mul(POWERS.get(DIGITS - used).copied().unwrap_or(1));
+        let middle = 1 << BITS;
+        if self.negative { middle - 1 - size } else { middle + size }
+    }
+}
+
+const LONGEST: usize = 63;
+const POWERS: [u64; 18] = {
+    let mut powers = [1; 18];
+    let mut at = 1;
+    while at < 18 {
+        powers[at] = powers[at - 1] * 10;
+        at += 1;
+    }
+    powers
+};
+
+/// Of [`Number::compare`]. Numbers of up to 17 digits have the same one only if they are equal.
+pub(crate) fn numeric_image(bytes: &[u8]) -> u64 {
+    Number::read(bytes).0.image::<17, 63>()
+}
+
+/// `2K` and `1G`: the letter counts for more than the number.
+pub(crate) type Human<'a>(unit: i8, number: Number<'a>)
+
+impl<'a> Human<'a> {
+    pub(crate) fn read(bytes: &'a [u8]) -> Human<'a> {
+        let (number, rest) = Number::read(bytes);
+        let letter = match rest.first() {
+            Some(b'k') => Some(0),
+            Some(byte) => b"KMGTPEZYRQ".iter().position(|unit| unit == byte),
+            None => None,
+        };
+        let unit = match letter {
+            Some(at) if !number.is_zero() => at as i8 + 1,
+            Some(_) | None => 0,
+        };
+        Human { unit: if number.negative { -unit } else { unit }, number }
+    }
+
+    pub(crate) fn compare(self, other: &Human<'_>) -> Ordering {
+        self.unit.cmp(&other.unit).then_with(|| self.number.compare(&other.number))
+    }
+
+    pub(crate) fn image(self) -> u64 {
+        ((self.unit + 16) as u64) << 55 | self.number.image::<14, 54>()
+    }
+}
+
+/// The place in the year of the month whose three letters stand after any blanks. Other text comes before.
+pub(crate) fn month(bytes: &[u8]) -> u64 {
+    let Some(name) = unblank(bytes).first_chunk::<3>() else { return 0 };
+    let names = b"JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC";
+    let at = names.chunks_exact(3).position(|month| month.eq_ignore_ascii_case(name));
+    at.map_or(0, |at| at as u64 + 1)
+}
+
+/// The place among all floating point numbers of the one that `bytes` begins with, after any blanks. No
+/// number comes first, then `nan`, then minus infinity.
+pub(crate) fn general_image(bytes: &[u8]) -> u64 {
+    let Some(value) = float(unblank(bytes)) else { return 0 };
+    if value.is_nan() {
+        return 1;
+    }
+    // One zero, and the numbers below it the other way round.
+    let bits = (value + 0.0).to_bits();
+    if bits >> 63 == 1 { !bits } else { bits | 1 << 63 }
+}
+
+fn float(bytes: &[u8]) -> Option<f64> {
+    let sign = bytes.iter().take(1).filter(|byte| matches!(byte, b'+' | b'-')).count();
+    let negative = bytes.first() == Some(&b'-');
+    let rest = &bytes[sign..];
+    let begins = |word: &str| rest.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word.as_bytes()));
+    let size = if begins("inf") {
+        f64::INFINITY
+    } else if begins("nan") {
+        f64::NAN
+    } else if begins("0x") && let Some(size) = hexadecimal(&rest[2..]) {
+        size
+    } else {
+        let (whole, after) = digits(rest);
+        let (part, after) = match after.strip_prefix(b".") {
+            Some(after) => digits(after),
+            None => (&[][..], after),
+        };
+        if whole.is_empty() && part.is_empty() {
+            return None;
+        }
+        let mut len = rest.len() - after.len();
+        if let Some(power) = exponent(after, b'e') {
+            len += power.len();
+        }
+        str::from_utf8(&rest[..len]).ok()?.parse().ok()?
+    };
+    Some(if negative { -size } else { size })
+}
+
+/// The `e-12` that `bytes` begins with.
+fn exponent(bytes: &[u8], letter: u8) -> Option<&[u8]> {
+    let (first, rest) = bytes.split_first()?;
+    let sign = rest.iter().take(1).filter(|byte| matches!(byte, b'+' | b'-')).count();
+    let count = digits(&rest[sign..]).0.len();
+    if first.eq_ignore_ascii_case(&letter) && count > 0 { Some(&bytes[..1 + sign + count]) } else { None }
+}
+
+/// The value of `1f.8p3`. Digits beyond the 13th change no more than the last place.
+fn hexadecimal(bytes: &[u8]) -> Option<f64> {
+    let mut size = 0u64;
+    let mut power = 0i32;
+    let mut any = false;
+    let mut point = false;
+    let mut len = 0;
+    for &byte in bytes {
+        if byte == b'.' && !point {
+            point = true;
+        } else if let Some(digit) = (byte as char).to_digit(16) {
+            any = true;
+            if size >> 58 == 0 {
+                size = size << 4 | u64::from(digit);
+                power -= if point { 4 } else { 0 };
+            } else {
+                power += if point { 0 } else { 4 };
+            }
+        } else {
+            break;
+        }
+        len += 1;
+    }
+    if !any {
+        return None;
+    }
+    let written = exponent(&bytes[len..], b'p').and_then(|text| str::from_utf8(&text[1..]).ok()?.parse::<i32>().ok());
+    Some(size as f64 * 2f64.powi(power.saturating_add(written.unwrap_or(0))))
+}
