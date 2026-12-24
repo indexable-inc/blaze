@@ -24,6 +24,7 @@ const words = blk: {
         // Attributes and tools the front end compares by identity.
         // One a line, sorted: branches add words all the time.
         "allow",
+        "automatically_derived",
         "blaze",
         "cfg",
         "cfg_attr",

@@ -11,7 +11,9 @@ those effects across all targets. An inner attribute adds limits to a
 module and its descendants. This includes private functions, methods and
 tests. Tests may still report results through inherited I/O limits.
 Foreign declarations describe code elsewhere. The generated test
-runner has its own effects.
+runner has its own effects. So have the functions of a derived impl, whose
+text is not in the file: a function of the module that calls one has to keep
+the limit with it.
 
 ```rust
 #![blaze::limit(alloc, block)]

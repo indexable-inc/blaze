@@ -145,7 +145,9 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
         if (range.start != range.end) allowed &= try written(q, d, range);
     }
     const crate = q.db.crates.inReuseKey()[d.crate];
-    if (!foreign) if (q.parent(d)) |p| {
+    // Nor is the text of a derived impl in the file, which has no place for an exception there. What its functions do
+    // is inferred, and counts for whoever calls them.
+    if (!foreign) if (q.parent(d)) |p| if (!data.hasAttribute(q, p, .automatically_derived)) {
         // Tests may report what they saw. Other inherited limits still cover migrated promises.
         const reporting: Row = if (tested(q, d)) effect.bit(.io) else 0;
         const inherited = (try within(q, p) | crate.options.limit.bits) & ~(attrs.exceptions | reporting);

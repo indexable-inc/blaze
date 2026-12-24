@@ -281,6 +281,28 @@ test "rust.ext_effects a module limits private functions and may only lifts inhe
     }
 }
 
+test "rust.ext_effects the limit of a module leaves a derived impl to its callers" {
+    const prefix = "#![blaze::limit(alloc, block)]\n" ++ header ++ "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose { fn drop(&mut self); } unsafe extern \"C\" { fn leaf()->i32; } trait Show {fn show(&self)->i32;} struct S; ";
+    const show = " impl Show for S {fn show(&self)->i32 {unsafe(ffi){leaf()}}} ";
+    const main_ = "#[blaze::may(alloc, block)] " ++ entry;
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "#[automatically_derived]" ++ show ++ main_ ++ "{S.show()}", null },
+        .{ show ++ main_ ++ "{S.show()}", "Forbidden effect alloc in show -> leaf" },
+        .{ "#[automatically_derived]" ++ show ++ "fn uses(s:&S)->i32 {s.show()} " ++ main_ ++ "{uses(&S)}", "Forbidden effect alloc in uses -> show -> leaf" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const result = rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ prefix, case[0] }), null, &out, .blaze);
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], out.fault orelse "" });
+        if (case[1]) |expected| {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expect(std.mem.startsWith(u8, out.fault.?, expected));
+        } else try result;
+    }
+}
+
 test "rust.ext_effects a generic function answers for its walk and not for what its caller gave" {
     const fixture = @import("unwinding.zig");
     const far = "unsafe extern \"C\" { fn leaf(n:i32); } fn far(n:i32) {unsafe{leaf(n)}} struct K(i32); impl Dispose for K {fn drop(&mut self) {far(self.0)}} ";

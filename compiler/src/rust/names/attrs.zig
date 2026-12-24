@@ -21,6 +21,7 @@ pub const Transparency = enum { transparent, semiopaque, @"opaque" };
 
 /// The attributes that later stages ask of an item by name, often once for each use of it. The answer is made once.
 pub const Asked = enum {
+    automatically_derived,
     cold,
     ignore,
     @"inline",
