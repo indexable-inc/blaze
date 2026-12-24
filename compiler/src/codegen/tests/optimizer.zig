@@ -152,12 +152,13 @@ test "dev flattens both users of a forward select chain to their dominating root
 
 test "optimizer keeps faulting operations and stores on both sides of division and fence" {
     const a = testing.allocator;
-    var b = try SsaBuilder.init(a, "ordered", &.{ .ptr, .u64 }, .u64);
+    var b = try SsaBuilder.init(a, "ordered", &.{ .ptr, .u64, .u64 }, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     const exit = try b.createBlock();
     const p = try b.param(0);
     const n = try b.param(1);
+    const divisor = try b.param(2);
     const one = try b.constU64(1);
     try b.store64(p, one, 0);
     _ = try b.udiv(one, n);
@@ -165,7 +166,9 @@ test "optimizer keeps faulting operations and stores on both sides of division a
     try b.atomicFence();
     try b.store64(p, one, 0);
     _ = try b.sdiv(n, try b.constU64(std.math.maxInt(u64)));
+    // Reaching here proves n nonzero. Only the independent divisor can still trap.
     _ = try b.urem(one, n);
+    _ = try b.urem(one, divisor);
     _ = try b.load64(p, 0);
     try b.jump(exit);
     b.switchToBlock(exit);
@@ -177,6 +180,11 @@ test "optimizer keeps faulting operations and stores on both sides of division a
     var rest: []const ssa.Op = f.insts.items(.op);
     // Both loads read what was stored just before them.
     try testing.expectEqual(null, std.mem.findScalar(ssa.Op, rest, .load64));
+    const rem = std.mem.findScalar(ssa.Op, rest, .urem) orelse return error.MissingRemainder;
+    const d = f.insts.items(.rhs)[rem];
+    try testing.expectEqual(ssa.Op.param, rest[d]);
+    try testing.expectEqual(2, f.insts.items(.aux)[d]);
+    try testing.expectEqual(null, std.mem.findScalar(ssa.Op, rest[rem + 1 ..], .urem));
     for ([_]ssa.Op{ .store64, .udiv, .store64, .atomic_fence, .store64, .sdiv, .urem, .ret }) |op| {
         const pos = std.mem.findScalar(ssa.Op, rest, op) orelse return error.MissingOrderedOperation;
         rest = rest[pos + 1 ..];
