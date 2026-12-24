@@ -21,6 +21,7 @@ pub const Unit = graph.Unit;
 
 pub const Options = struct {
     dir: S,
+    rust_version: ?[3]u16 = null,
     /// For what is needed only while a crate is built. It takes back what is freed.
     backing: A,
     /// One program without a manifest: a file in `dir`.
@@ -100,6 +101,7 @@ pub const Ready = struct {
                 try roots.appendSlice(a, try c.roots(a));
             },
         };
+        plan.rust_version = o.rust_version;
         const keys = try plan.keys(a);
         var whole = std.hash.Wyhash.init(0);
         for (main) |i| whole.update(&keys[i]);
@@ -291,6 +293,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     const flags = try @import("../rust/package/cfg.zig").flags(o.target, .target);
     return .{
         .package = .{ .dir = dir, .name = name, .version = "0.0.0" },
+        .primary = true,
         .target = .{ .kind = .bin, .name = name, .path = file },
         .crate_name = crate_name,
         .root = try path.join(a, &.{ dir, file }),

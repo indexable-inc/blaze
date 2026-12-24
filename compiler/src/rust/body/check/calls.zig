@@ -1332,6 +1332,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
             }
         }
     }
+    if (comptime @hasDecl(@TypeOf(c.q.*), "newerAssociated")) if (miss.newer) |n| return assoc.newerItem(c, n, x.name);
     return c.fault(e, .no_method, initial, .err);
 }
 

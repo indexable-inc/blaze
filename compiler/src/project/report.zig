@@ -594,6 +594,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .invalid_cast => return if (both) w.print("a cast from `{s}` to `{s}` is not allowed", .{ l, r }) else w.writeAll("this cast is not allowed"),
                 .no_field => return if (one) w.print("`{s}` has no such field", .{l}) else w.writeAll("there is no such field"),
                 .no_method => return if (one) w.print("`{s}` has no such method", .{l}) else w.writeAll("there is no such method"),
+                .newer_method => return w.writeAll(l),
                 .not_callable => return if (one) w.print("a `{s}` cannot be called", .{l}) else w.writeAll("this cannot be called"),
                 .ambiguous_member_type => return w.writeAll("write `<Type as Trait>::Name`: a type has no such names of its own"),
                 .ambiguous_method => return if (r.len != 0) w.print("more than one trait gives this method. Name one of {s}", .{r}) else w.writeAll("more than one trait gives this method: name the trait"),

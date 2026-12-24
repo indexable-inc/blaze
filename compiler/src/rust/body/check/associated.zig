@@ -269,6 +269,7 @@ fn boundTraits(c: anytype, env: T, base: T) ![]const Def {
 pub const Miss = struct {
     private: bool = false,
     gated: bool = false,
+    newer: ?@import("../../names/stability.zig").Newer = null,
     /// Accept a gated item: a search that found nothing else runs again so.
     open: bool = false,
 
@@ -337,6 +338,12 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                     }
                 }
                 // Std may add a method that a crate's own trait already has.
+                if (comptime @hasDecl(@TypeOf(c.q.*), "newerAssociated")) {
+                    if (try c.q.newerAssociated(c.b.owner, item, c.b.expr_origins[@backingInt(at)].place)) |newer| {
+                        if (miss.newer == null) miss.newer = newer;
+                        continue;
+                    }
+                }
                 if (comptime @hasDecl(@TypeOf(c.q.*), "gated")) if (!miss.open and c.q.gated(c.b.owner, item)) {
                     miss.gated = true;
                     continue;
@@ -351,9 +358,22 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     return chosen;
 }
 
+pub fn newerItem(c: anytype, n: @import("../../names/stability.zig").Newer, name: ids.Symbol) !T {
+    const message = try n.message(c.a, c.q.text(name));
+    return c.add(.{ .origin = n.origin, .code = .newer_method, .name = try c.q.symbol(message) });
+}
+
 pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
     if (p.args.len > 2) return error.ExplicitPathArguments;
     const result = try value(c, e, p);
+    if (comptime @hasDecl(@TypeOf(c.q.*), "newerAssociated")) if (p.rest.len != 0) {
+        const resolution = c.resolution[@backingInt(e)];
+        if (resolution == .item) {
+            const item = resolution.item.def;
+            if (try c.q.newerAssociated(c.b.owner, item, c.b.expr_origins[@backingInt(e)].place)) |n|
+                return newerItem(c, n, c.q.name(item));
+        }
+    };
     for (p.args) |*syntax| {
         if (syntax.on_owner and p.rest.len != 0) continue;
         const resolution = c.resolution[@backingInt(e)];
@@ -686,6 +706,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
         if (try probe(c, &s, e, name, base, null, .all, &miss)) |found| break found;
         if (miss.retry()) continue;
         if (miss.private) return c.fault(e, .private_item, base, .err);
+        if (comptime @hasDecl(@TypeOf(c.q.*), "newerAssociated")) if (miss.newer) |n| return newerItem(c, n, name);
         return c.fault(e, .no_method, base, .err);
     };
     const m = try attempt(c, &s, e, base, candidate, false, true) orelse return error.AssociatedProbeChanged;

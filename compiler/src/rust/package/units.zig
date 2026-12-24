@@ -10,6 +10,8 @@ const Env = std.ArrayList(m.Env);
 pub const Dependency = struct { extern_name: S, unit: usize };
 pub const Unit = struct {
     package: m.Package,
+    /// Selected by the caller, as for CARGO_PRIMARY_PACKAGE.
+    primary: bool = false,
     target: m.Target,
     crate_name: S,
     root: S,
@@ -207,6 +209,7 @@ const Plan = struct {
         for (n.features) |feature| try flags.append(a, try std.fmt.allocPrint(a, "feature=\"{s}\"", .{feature}));
         const unit: Unit = .{
             .package = n.pkg,
+            .primary = n.root,
             .target = t,
             .crate_name = name,
             .root = try std.fs.path.resolveAlloc(a, &.{ n.pkg.dir, t.path }),

@@ -604,7 +604,7 @@ const Walk = struct {
             .item_use => |x| {
                 const at: Place = .{ .buffer = p.buffer, .node = x.tree };
                 if (m.prelude_import) w.prelude = at;
-                try w.useTree(ctx.scope, at, vis, c.table.root, &.{}, .scope, 0);
+                try w.useTree(ctx.scope, at, vis, c.table.root, &.{}, .scope, 0, d);
             },
             .item_extern_crate => |x| {
                 const target = try c.externalCrate(name) orelse return c.fault(p, .unresolved_import, c.text(name));
@@ -668,7 +668,7 @@ const Walk = struct {
         // Of another crate where an `extern crate` gave the name.
         if (first.owner() == c.options.id) c.issues.items[c.issues.items.len - 1].first = first;
     }
-    fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, above: Def, prefix: []const Symbol, begin: @import("imports.zig").Start, depth: u32) anyerror!void {
+    fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, above: Def, prefix: []const Symbol, begin: @import("imports.zig").Start, depth: u32, owner: Def) anyerror!void {
         const c = w.c;
         if (depth >= 128) return c.fault(p, .recursion_limit, "nested import");
         const t = c.ast(p.buffer);
@@ -688,7 +688,7 @@ const Walk = struct {
             if (prefix.len == 0 and start == .scope) start = c.useStart(.{ .buffer = p.buffer, .node = u.prefix });
         }
         if (u.kind == .nested) {
-            for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, root, path, start, depth + 1);
+            for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, root, path, start, depth + 1, owner);
         } else {
             var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .start = start, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
             if (start == .scope and !request.glob and path.len == 1) {
@@ -696,6 +696,8 @@ const Walk = struct {
                 if (textual) |d| request.textual = exported(c, d);
                 try w.reexports.append(c.work, .{ .snapshot = c.current, .scope = scope, .name = path[0], .use = @intCast(c.table.uses.items.len), .textual = textual });
             }
+            request.declaration = owner;
+            if (c.options.rust_version != null) request.route = try c.work.alloc(Def, path.len);
             try c.table.add(request);
         }
     }

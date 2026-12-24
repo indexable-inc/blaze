@@ -10,8 +10,72 @@ const Def = ids.Def;
 
 pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
 
-/// Every path of `c`, imports last. Methods and associated items are named
-/// by types, so the body check answers for those through `Crate.needs`.
+pub const Newer = struct {
+    origin: defs.Origin,
+    since: [3]u16,
+    requested: [3]u16,
+
+    pub fn message(n: Newer, a: std.mem.Allocator, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "`{s}` requires Rust {d}.{d}.{d}. This check requested --rust-version {d}.{d}.{d}", .{
+            name, n.since[0], n.since[1], n.since[2], n.requested[0], n.requested[1], n.requested[2],
+        });
+    }
+};
+
+/// The first segment that needs a newer library. A named import is
+/// checked where it is written, so its local alias needs no further check.
+pub fn checkPath(c: *Crate, at: defs.Place, names: []const ids.Symbol, route: []const Def) !void {
+    const t = c.ast(at.buffer);
+    for (route, names, 0..) |item, name, i| {
+        if (item == Def.none or item.owner() == c.options.id) continue;
+        const token = switch (t.get(at.node)) {
+            .path => |p| t.token(t.list(p.segments)[i]),
+            .use_tree => t.token(at.node),
+            else => unreachable,
+        };
+        const n = newer(c, item, at, token) orelse continue;
+        if (!c.home(item).enables(try c.intern("staged_api"))) continue;
+        return c.issues.append(c.a, .{ .place = at, .token = token, .code = .compile_error, .text = try n.message(c.a, c.text(name)) });
+    }
+}
+
+pub fn associated(c: *const Crate, item: Def, at: defs.Place) ?Newer {
+    if (at.node == .none) return null;
+    const t = c.ast(at.buffer);
+    const token = switch (t.get(at.node)) {
+        .expr_method => |method| method.name,
+        .expr_path => |expr| blk: {
+            const segments = t.list(t.as(.path, expr.path).segments);
+            if (segments.len == 0) return null;
+            break :blk t.token(segments[segments.len - 1]);
+        },
+        else => return null,
+    };
+    return newer(c, item, at, token);
+}
+
+/// In `foreign!(x.m())` the method belongs to the caller, in
+/// `foreign!(x)` the macro can supply its own.
+fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
+    const requested = c.options.rust_version orelse return null;
+    if (item.owner() == c.options.id) return null;
+    const since = switch (c.stability(item)) {
+        .stable => |v| v orelse return null,
+        else => return null,
+    };
+    if (std.mem.order(u16, &since, &requested) != .gt) return null;
+    const source = &c.sources()[@backingInt(at.buffer)];
+    if (source.from != .file) {
+        const context = @backingInt(source.tokens.context(@backingInt(token)));
+        if (context != 0 and context <= c.contexts.items.len) {
+            if (c.contexts.items[context - 1].macro.owner() != c.options.id) return null;
+        } else if (!passed(c, source, token)) return null;
+    }
+    return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
+}
+
+/// Unstable library paths of `c`, imports last. Methods and associated
+/// items are named by types, so the body check answers for those.
 pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
     for (c.sources(), 0..) |*source, b| {
         for (0..source.tree.len()) |i| {

@@ -177,7 +177,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { select: ?passed.Filter = null, script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null, profile: @FieldType(graph.Options, "profile") = .dev };
+const How = struct { select: ?passed.Filter = null, script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null, profile: @FieldType(graph.Options, "profile") = .dev, rust_version: ?[3]u16 = null };
 
 fn matchesTarget(bin: ?S, name: S) bool {
     return std.mem.eql(u8, bin orelse return true, name);
@@ -370,7 +370,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     var lib: ?*Library = null;
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| done(l, w, false);
-    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers, .rust_version = how.rust_version };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
     const planned = project.Ready.of(a, &cache, from, o);
     if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
@@ -572,7 +572,7 @@ fn loadFailure(a: A, w: *Io.Writer, rows: ?*Rows, action: S, dir: S, err: anyerr
 
 pub const Command = union(enum) {
     commands: struct { filter: S, collect: *const fn (A, Io, *Io.Writer, *Rows, S) anyerror!u8 },
-    check: struct { dir: S, from: From, stays: bool },
+    check: CheckOptions,
     build: BuildOptions,
     tests: struct { options: TestOptions, args: []const S },
 
@@ -582,7 +582,7 @@ pub const Command = union(enum) {
         var rows = initial;
         const status = switch (command) {
             .commands => |o| try o.collect(rows.a, io, w, &rows, o.filter),
-            .check => |o| try checkRows(io, o.dir, o.from, w, &rows, o.stays),
+            .check => |o| try checkWith(io, checked, o, w, &rows),
             .build => |o| try buildRows(io, o, w, &rows),
             .tests => |o| try runTestsRows(io, o.options, o.args, w, &rows),
         };
@@ -601,6 +601,12 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
 }
 
 pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
+    return checkWith(io, target, .{ .dir = dir, .from = from, .stays = stays }, w, requested);
+}
+
+fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
+    const dir = o.dir;
+    const stays = o.stays;
     var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
@@ -608,7 +614,7 @@ pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, re
     const rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = o.from, .depth = .flow, .rust_version = o.rust_version }) catch |err| {
         if (err == error.Unchanged) return 0;
         return loadFailure(a, w, rows, "checked", dir, err);
     };
@@ -956,19 +962,38 @@ fn expectsValue(args: []const S, i: usize) bool {
     return i != 0 and std.mem.eql(u8, args[i - 1], "--opt");
 }
 
-pub fn checkOptions(args: []const S) ?struct { of: S, from: From } {
+pub const CheckOptions = struct { dir: S, from: From, stays: bool = false, rust_version: ?[3]u16 = null };
+
+pub fn checkOptions(args: []const S) ?CheckOptions {
     var fresh = false;
     var selected: ?S = null;
-    for (args) |arg| {
+    var release: ?[3]u16 = null;
+    var words: Words = .{ .args = args };
+    while (words.next()) |arg| {
         if (std.mem.eql(u8, arg, "--fresh")) {
             if (fresh) return null;
             fresh = true;
+        } else if (std.mem.eql(u8, arg, "--rust-version")) {
+            if (release != null) return null;
+            release = @import("../rust/names/cfg.zig").version(words.next() orelse return null) orelse return null;
         } else {
             if (selected != null or std.mem.startsWith(u8, arg, "-")) return null;
             selected = arg;
         }
     }
-    return .{ .of = selected orelse ".", .from = if (fresh) .fresh else .kept };
+    return .{ .dir = selected orelse ".", .from = if (fresh) .fresh else .kept, .rust_version = release };
+}
+
+test "rust.check rust-version accepts a single explicit release" {
+    const t = std.testing;
+    const selected = checkOptions(&.{ "pkg", "--rust-version", "1.81", "--fresh" }).?;
+    try t.expectEqualStrings("pkg", selected.dir);
+    try t.expect(selected.from == .fresh);
+    try t.expectEqual([3]u16{ 1, 81, 0 }, selected.rust_version.?);
+    try t.expectEqual(null, checkOptions(&.{}).?.rust_version);
+    for ([_][]const S{ &.{"--rust-version"}, &.{ "--rust-version", "old" }, &.{ "--rust-version", "1.81", "--rust-version", "1.82" } }) |args| {
+        try t.expect(checkOptions(args) == null);
+    }
 }
 
 pub const BuildOptions = struct {
@@ -2449,6 +2474,135 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(verdicts.checkedKey(key)));
         try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null, null)).status());
+    }
+}
+
+test "rust.check rust-version changes library method availability even with a warm body cache" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data =
+        \\#![feature(staged_api)]
+        \\#[stable(feature="old", since="1")] pub struct Shelf;
+        \\#[stable(feature="new", since=r"1.81.1")] impl Shelf {
+        \\    pub fn recent(&self) -> bool { true }
+        \\    #[stable(feature="old", since="1.0")] pub fn early(&self) -> bool { false }
+        \\}
+        \\pub fn internal(s:&Shelf) -> bool { s.recent() }
+        \\#[macro_export] macro_rules! supplied { ($s:expr) => { $s.recent() } }
+        \\#[macro_export] macro_rules! passed { ($e:expr) => { $e } }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\use dep::Shelf;
+        \\pub fn caller(s:&Shelf) -> bool { dep::passed!(s.recent()) }
+        \\pub fn supplied(s:&Shelf) -> bool { dep::supplied!(s) }
+        \\pub fn early(s:&Shelf) -> bool { s.early() }
+        \\mod other { use dep::Shelf;
+        \\    trait Fallback { fn recent(&self) -> bool; }
+        \\    impl Fallback for Shelf { fn recent(&self) -> bool { false } }
+        \\    pub fn available(s:&Shelf) -> bool { s.recent() } }
+    });
+    const lease = try pool.acquirePool(t.io, 2);
+    defer lease.release();
+    const manifest = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nrust-version='1.80'\n[dependencies]\ndep={path='dep'}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = manifest });
+    const old = [3]u16{ 1, 81, 0 };
+    const equal = [3]u16{ 1, 81, 1 };
+    // Only the requested release varies. The manifest sets no API ceiling.
+    for ([_]struct { ?[3]u16, bool, bool }{
+        .{ old, false, true },
+        .{ equal, false, false },
+        .{ equal, true, false },
+        .{ old, false, true },
+        .{ null, false, false },
+        .{ equal, true, false },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var cache = try project.registry(a, t.io, null);
+        var p = try project.Package.open(a, null, &cache, null, .{ .dir = root, .backing = t.allocator, .goal = .targets, .pool = lease.pool, .rust_version = case[0] });
+        defer p.release();
+        var db = try p.front.queries(@intCast(lease.pool.threadCount()));
+        const at: verdicts.At = .{ .home = root, .base = @splat(0) };
+        const team: Team = .{ .pool = lease.pool };
+        const stored = try verdicts.Verdicts.open(t.io, root);
+        defer stored.close();
+        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
+        try t.expectEqual(null, p.plan.built[0].?.options.rust_version);
+        try t.expectEqual(i != 0, try stored.has(verdicts.checkedKey(keys[0])));
+        try t.expectEqual(case[1], try stored.has(verdicts.checkedKey(keys[keys.len - 1])));
+        const result = try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null, null);
+        var out = Io.Writer.Allocating.init(a);
+        try report.diagnose(a, &out.writer, root, "app", result, null, &db);
+        errdefer std.debug.print("{s}", .{out.written()});
+        try t.expectEqual(@as(u8, @intFromBool(case[2])), result.status());
+        if (case[2]) {
+            try t.expectEqual(1, result.faults.len);
+            for ([_]S{ "recent", "1.81.1", "rust-version", "1.81.0" }) |word| try t.expect(std.mem.find(u8, out.written(), word) != null);
+        }
+    }
+}
+
+test "rust.check rust-version follows the written library path and each public reexport" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data =
+        \\#![feature(staged_api)]
+        \\#[stable(feature="s", since="1.64")] pub struct Shelf;
+        \\#[stable(feature="s", since="1.0")] pub use Shelf as Early;
+        \\#[stable(feature="s", since="1.0")] pub fn old() -> bool { true }
+        \\#[stable(feature="s", since="1.64")] pub use old as later;
+        \\#[stable(feature="s", since="1.64")] pub fn recent() -> bool { true }
+        \\#[stable(feature="s", since="1.64")] pub mod newer {
+        \\    #[stable(feature="s", since="1.0")] pub fn old() -> bool { true }
+        \\}
+        \\impl Shelf {
+        \\    #[stable(feature="s", since="1.64")] pub fn make() -> bool { true }
+        \\    #[stable(feature="s", since="1.64")] pub const SIGN: bool = true;
+        \\}
+        \\#[macro_export] macro_rules! supplied { () => { $crate::recent() } }
+        \\#[macro_export] macro_rules! passed { ($e:expr) => { $e } }
+    });
+    for ([_]struct { S, ?S }{
+        .{ "use dep::Early as E; pub fn good(_: &E) -> bool { dep::supplied!() }", null },
+        .{ "pub fn bad(_: &dep::Shelf) {}", "Shelf" },
+        .{ "use dep::{recent as renamed}; pub fn f() -> bool { renamed() }", "recent" },
+        .{ "pub fn f() -> bool { dep::passed!(dep::recent()) }", "recent" },
+        .{ "pub fn f() -> bool { dep::later() }", "later" },
+        .{ "pub fn f() -> bool { dep::newer::old() }", "newer" },
+        .{ "pub fn f() -> bool { dep::Early::make() }", "make" },
+        .{ "pub fn f() -> bool { dep::Early::SIGN }", "SIGN" },
+        .{ "trait T { fn make() -> bool; } impl T for dep::Early { fn make() -> bool { false } } pub fn f() -> bool { dep::Early::make() }", null },
+        .{ "use dep::*; pub fn f() -> bool { later() }", "later" },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = case[0] });
+        for ([_]?u16{ null, 64, 60 }) |minor| {
+            var out = Io.Writer.Allocating.init(a);
+            errdefer std.debug.print("{s} {any}\n{s}", .{ case[0], minor, out.written() });
+            const command: Command = .{ .check = .{ .dir = root, .from = .fresh, .rust_version = if (minor) |n| .{ 1, n, 0 } else null } };
+            const result = try command.execute(t.io, &out.writer, .{ .a = a });
+            const wrong = case[1] != null and minor == 60;
+            try t.expectEqual(@as(u8, @intFromBool(wrong)), result.status);
+            if (wrong) {
+                try t.expectEqual(1, result.rows.items.items.len);
+                for ([_]S{ case[1].?, "1.64.0", "--rust-version 1.60.0" }) |word| try t.expect(std.mem.find(u8, out.written(), word) != null);
+            }
+        }
     }
 }
 

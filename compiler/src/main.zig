@@ -83,7 +83,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const check_usage = "blaze check [--fresh] [DIR | FILE.rs]";
+const check_usage = "blaze check [--fresh] [--rust-version VERSION] [DIR | FILE.rs]";
 const opt_usage = " [--opt build|speed|size]";
 const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--explain FILE [--explain-only TEXT]] [--without PASS,...] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]\n  --inventory emits JSON lines before and during execution, --list stops after discovery. Use name filters or --exact. Require finished.complete=true.\nblaze test --weak [--limit N] [DIR]\n  Changes the code in up to N places (default 50), one at a time in a copy, and lists the changes that no test notices.";
@@ -443,8 +443,9 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         if (eq(arg, "--json")) json = true;
     }
     if (eq(cmd, "check")) {
-        const o = commands.checkOptions(args) orelse return usageError(stderr, "usage: " ++ check_usage, .{});
-        return projectCommand(a, io, .{ .check = .{ .dir = o.of, .from = o.from, .stays = state != null } }, stderr, json, ci);
+        var o = commands.checkOptions(args) orelse return usageError(stderr, "usage: " ++ check_usage, .{});
+        o.stays = state != null;
+        return projectCommand(a, io, .{ .check = o }, stderr, json, ci);
     }
     if (eq(cmd, "world")) {
         const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached] | --duplicates | --facts[=KIND] [--definition ID]]", .{});
