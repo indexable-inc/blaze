@@ -1,0 +1,29 @@
+name: lean
+description: Install the Lean that packages/proofs pins, unless a cache brought it, and put its lake into PINNED_LAKE.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        pin=$(tr -d '[:space:]' < packages/proofs/lean-toolchain)
+        analysis_pin=$(tr -d '[:space:]' < packages/proofs/analysis/lean-toolchain)
+        if [ "$pin" != "$analysis_pin" ]; then
+          echo "::error::lean-toolchain mismatch: packages/proofs/ ($pin) vs packages/proofs/analysis/ ($analysis_pin)"
+          exit 1
+        fi
+        lake="$HOME/.elan/toolchains/$(echo "$pin" | sed 's|/|--|g; s|:|---|g')/bin/lake"
+        if [ ! -x "$lake" ]; then
+          case "$RUNNER_ARCH" in
+            ARM64) arch=aarch64 sum=05febd124d84ebf994b2e7479922a5650b1e950c17ae3bd1ddd776b65bb72bf9 ;;
+            *) echo "::error::no pinned elan for $RUNNER_ARCH"; exit 1 ;;
+          esac
+          tgz="$RUNNER_TEMP/elan.tar.gz"
+          curl -fsSL --retry 3 -o "$tgz" "https://github.com/leanprover/elan/releases/download/v4.2.4/elan-$arch-unknown-linux-gnu.tar.gz"
+          echo "$sum  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C "$RUNNER_TEMP" elan-init
+          "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain none
+          "$HOME/.elan/bin/elan" toolchain install "$pin"
+        fi
+        "$lake" --version
+        echo "PINNED_LAKE=$lake" >> "$GITHUB_ENV"
