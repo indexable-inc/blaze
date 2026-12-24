@@ -72,7 +72,8 @@ fn copy(a: A, m: *ssa.Module, at: u32) !F {
     const most = try b.constU64(wide);
     try b.branch(try b.cmp(.cmp_ult, try b.sub(n, try b.constU64(1)), most), few, far);
     b.switchToBlock(few);
-    try b.branch(try b.cmp(.cmp_ule, most, room), fits, far);
+    // A second question of one branch has five bits for its number.
+    try b.branch(try b.cmp(.cmp_ult, try b.constU64(wide - 1), room), fits, far);
     b.switchToBlock(fits);
     const low = try b.bitAnd(source, try b.constU64(ssa.smallest_page - 1));
     try b.branch(try b.cmp(.cmp_ule, low, try b.constU64(ssa.smallest_page - wide)), near, far);

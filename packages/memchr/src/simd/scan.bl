@@ -293,12 +293,7 @@ pub fn count_newlines_with_stats(bytes: &[u8]) -> crate::simd::CountedNewlines {
 #[inline]
 pub fn positions(block: &[u8; 64], needle: u8) -> u64 {
     let needle = ByteChunk::splat(needle);
-    let mut found = 0;
-    for (at, part) in block.chunks_exact(ByteChunk::WIDTH).enumerate() {
-        let Some(chunk) = ByteChunk::load_unaligned(part) else { break };
-        found |= u64::from(chunk.eq(needle).compact_mask()) << (at * ByteChunk::WIDTH);
-    }
-    found
+    ByteChunk::positions(block, |chunk| chunk.eq(needle))
 }
 
 /// Counts the first bytes of words: a word is a run of anything but ASCII white space (tab to

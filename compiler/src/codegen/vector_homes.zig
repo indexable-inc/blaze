@@ -235,12 +235,13 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
                 continue;
             }
             if (x.ty.isVector()) {
+                try b.home(id);
+                // Right before the load, whose instruction then has the sum in it.
                 const from = switch (x.op) {
                     .load128, .peek128 => try b.address(x.lhs, x.rhs),
                     .copy => x.lhs,
                     else => return error.UnsupportedOp,
                 };
-                try b.home(id);
                 try b.vector(.vload128, .void, &.{ from, id });
                 continue;
             }
