@@ -6,6 +6,8 @@ mod errors;
 mod promises;
 mod replay;
 mod bounds;
+const BOUNDS: &str = include_str!("bounds.bl");
+const KEYS: [u8; 16] = *b"0123456789ABCDEF";
 
 #[cfg(test)]
 extern crate std;
@@ -19,7 +21,7 @@ fn draw(out: &mut impl core::fmt::Write, t: f64, lesson: u32, value: u32) -> cor
         0 => ("Will the crew fit?", "A launch seats twelve. Try a crew of thirteen. The type after ! tells the caller which error to handle.", include_str!("errors.bl")),
         1 => ("Split the watch", "The watch can’t exceed the crew size. That makes it safe to subtract the watch from the crew. The function also promises to run without panicking or allocating memory.", include_str!("promises.bl")),
         2 => ("Replay a bounce", "Each tick is 1/120 of a second. Pick the strength of gravity. The same tick and gravity always give the same height.", include_str!("replay.bl")),
-        3 => ("Keep the low four bits", "The mask leaves a number from 0 to 15, always a valid index. Try 16 to see the first digit again.", include_str!("bounds.bl")),
+        3 => ("Keep the low four bits", "The mask leaves a number from 0 to 15, always a valid index. Try 16 to see the first digit again.", BOUNDS),
         _ => return Err(core::fmt::Error),
     };
     write!(out, r#"<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,22em),1fr));gap:1.75em"><div><h2>{title}</h2><p>{hint}</p></div><pre style="overflow:auto;font:inherit;color:var(--ink)">"#)?;
@@ -67,10 +69,10 @@ fn watches(out: &mut impl core::fmt::Write, n: u32) -> core::fmt::Result {
 }
 
 fn digits(out: &mut impl core::fmt::Write, n: u32) -> core::fmt::Result {
-    let digit = bounds::hex(n as usize) as char;
+    let digit = bounds::hex(KEYS, n as usize) as char;
     for i in 0..16 {
         let x = 20 + i * 30;
-        let letter = bounds::hex(i) as char;
+        let letter = bounds::hex(KEYS, i) as char;
         let (back, ink) = if letter == digit { ("--name", "#171717") } else { ("--line", "var(--ink)") };
         write!(out, r#"<g transform="translate({x} 30)"><rect width="27" height="56" rx="4" fill="var({back})"/><text x="13.5" y="34" text-anchor="middle" fill="{ink}">{letter}</text></g>"#)?;
     }
