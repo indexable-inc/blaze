@@ -19,6 +19,8 @@ pub type Mixer(
     phase: f64,
     angle: [f64; 2],
     tick: i32,
+    pads: [u16; 6],
+    muted: u8,
     fade: i32,
     since: f64,
     from: i32,
@@ -35,6 +37,9 @@ fn text(mut out: impl core::fmt::Write, target: impl core::fmt::Display, value: 
 }
 
 const SIDES: [&str; 2] = ["A", "B"];
+
+// Each bit is the initial aria-pressed state of one button in the document.
+const PRESSED: [u16; 6] = [0x1111, 0x1010, 0xc444, 0, 0x0909, 0x4040];
 
 type Reading(filter: bool, value: i32)
 
@@ -55,10 +60,12 @@ impl Mixer {
     /// Zeroed storage is an untouched panel. The first event sets its defaults.
     pub fn update(mut self, mut out: impl core::fmt::Write, id: u32, value: f32, t: f64) -> core::fmt::Result {
         if !value.is_finite() || !t.is_finite() { return Ok(()); }
+        let redraw = self.bpm == 0 || matches!(id, 206 | 207 | 230..=235 | 240..=335);
         if self.bpm == 0 {
             self.bpm = 128;
             self.cross = 50;
             self.level = [85; 2];
+            self.pads = PRESSED;
             self.last = t;
         }
         let dt = (t - self.last).clamp(0.0, 0.25);
@@ -99,6 +106,8 @@ impl Mixer {
                 self.fade = if self.cross <= 50 { 1 } else { -1 };
             }
             206 | 207 => {
+                self.pads = if id == 207 { PRESSED } else { [0; 6] };
+                self.muted = 0;
                 attr(mut out, ".pad, #audio .mute", "aria-pressed", "false")?;
                 attr(mut out, ".track.off", "class", "track")?;
                 if id == 207 { attr(mut out, ".pad[data-default='true']", "aria-pressed", "true")?; }
@@ -112,10 +121,19 @@ impl Mixer {
             210..=229 => self.deck(mut out, id, value, t)?,
             230..=235 => {
                 let n = id - 228;
-                attr(mut out, format_args!(".track:nth-child({n})"), "class", if value == 0.0 { "track off" } else { "track" })?;
-                attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", value == 0.0)?;
+                let bit = 1 << (id - 230);
+                self.muted ^= bit;
+                let muted = self.muted & bit != 0;
+                attr(mut out, format_args!(".track:nth-child({n})"), "class", if muted { "track off" } else { "track" })?;
+                attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", muted)?;
             }
-            240..=335 => attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", value == 0.0)?,
+            240..=335 => {
+                let pad = (id - 240) as usize;
+                let row = self.pads.get_mut(pad / 16).ok_or(core::fmt::Error)?;
+                let bit = 1 << (pad % 16);
+                *row ^= bit;
+                attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", *row & bit != 0)?;
+            }
             399 => {}
             _ => return Ok(()),
         }
@@ -126,7 +144,7 @@ impl Mixer {
             if next != self.cross { self.move_cross(mut out, next)?; }
             if p == 1.0 { self.fade = 0; }
         }
-        self.frame(mut out)
+        self.frame(mut out, redraw)
     }
 
     fn console(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
@@ -197,10 +215,31 @@ impl Mixer {
         Ok(())
     }
 
-    fn frame(mut self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+    // The template passes through an HTML parser before it reaches the SVG.
+    // Close each shape explicitly so that the bars remain siblings.
+    fn idle(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+        out.write_str(r##"<template data-target="#audio .scope"><path fill="none" stroke="#26302f" d="M0 42.5H400"##)?;
+        for col in 0..16 { write!(out, "M{}.5 0V84", col * 25)?; }
+        out.write_str(r#""></path>"#)?;
+        for col in 0..16 {
+            let mut count = 0;
+            for (row, bits) in self.pads.iter().enumerate() {
+                if self.muted & (1 << row) == 0 && *bits & (1 << col) != 0 { count += 1; }
+            }
+            let color = if count == 0 { "#39413f" } else { "#ff8b35" };
+            let h = 3 + 9 * count;
+            let y = (84 - h) as f64 * 0.5;
+            write!(out, r#"<rect x="{}" y="{y:.1}" width="17" height="{h}" fill="{color}"></rect>"#, col * 25 + 4)?;
+        }
+        out.write_str("</template>")
+    }
+
+    fn frame(mut self, mut out: impl core::fmt::Write, redraw: bool) -> core::fmt::Result {
         let active = self.running[0] || self.running[1];
         let tick = if active { 1 + self.phase as i32 } else { 0 };
-        if tick == 0 && self.tick == 0 { return Ok(()); }
+        if tick == 0 && self.tick == 0 {
+            return if redraw { self.idle(mut out) } else { Ok(()) };
+        }
         if tick != self.tick {
             self.tick = tick;
             attr(mut out, ".ticks .now", "class", "")?;
@@ -223,6 +262,7 @@ impl Mixer {
             }
             attr(mut out, format_args!(".meters div:nth-child({})", i + 1), "style", format_args!("--meter:{level}%"))?;
         }
+        if !active { return self.idle(mut out); }
         out.write_str(r##"<template data-target="#audio .scope"><path fill="none" stroke="#ffb066" stroke-width="4" d="M0 42"##)?;
         for x in 1..=64 {
             let a = x as f64 * 0.45;
