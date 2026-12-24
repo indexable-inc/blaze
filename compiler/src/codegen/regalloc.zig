@@ -21,6 +21,11 @@ const fp_base = @import("regalloc_check.zig").FP;
 const Homes = @import("vector_homes.zig").Given;
 
 const fp_pool = [_]u5{ 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+const all_fp = fp_pool ++ [_]u5{ 8, 9, 10, 11, 12, 13, 14, 15 };
+
+fn availableFp(r: u5, saved: u8) bool {
+    return r < 8 or r >= 16 or saved & (@as(u8, 1) << @intCast(r - 8)) != 0;
+}
 
 fn isFpProducer(m: *const mir.MFunc, f: *const Function, id: ValueId) bool {
     const ty = f.insts.items(.ty)[id];
@@ -33,14 +38,14 @@ fn isFpProducer(m: *const mir.MFunc, f: *const Function, id: ValueId) bool {
 }
 
 /// Reserve v0/v1 for arithmetic scratch. `homes` says what the vectors of the function left.
-/// All of the pool is caller-saved. A call ends the region, so even a
-/// function with calls can use the full pool between them.
+/// Also use the low halves of registers the frame already preserves.
 /// Walk backwards from each last use, committing a bank change only after
 /// every read has been seen in this region. Otherwise the GP or spill home
-/// remains valid. Calls and NEON/vector operations split regions.
+/// remains valid. A vector operation can be crossed when the register
+/// map covers both its operands and its scratch registers.
 pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const Homes, first: u32, end: u32) void {
     const Pending = struct { id: ValueId = NONE, reads: u32 = 0 };
-    var active: [fp_pool.len]Pending = @splat(.{});
+    var active: [all_fp.len]Pending = @splat(.{});
     const ops = f.insts.items(.op);
     const lhss = f.insts.items(.lhs);
     const rhss = f.insts.items(.rhs);
@@ -50,6 +55,7 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
         i -= 1;
         const op = ops[i];
         const mop = m.op(i);
+        if (op == .vector and homes.words != 0) continue;
         if (mop == .neon or op == .call or op == .call_indirect or op == .syscall or
             op == .memchr or op == .thread_addr or op == .vector or
             (op == .ret and f.ret_type.isPair()))
@@ -109,7 +115,8 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
             if (expected_ty) |ty| if (types[id] != ty) continue;
             if (multi_only and a.use_count[id] <= 1) continue;
             var free: ?*Pending = null;
-            for (&active, fp_pool) |*r, v| {
+            for (&active, all_fp) |*r, v| {
+                if (!availableFp(v, a.saved_vectors)) continue;
                 if (r.id == id) {
                     r.reads += 1;
                     break;
@@ -122,27 +129,41 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
         // Retire after the reads so the destination is distinct from both sources.
         for (&active, 0..) |*r, k| {
             if (r.id != i) continue;
-            if (r.reads == a.use_count[i]) a.locs[i] = .{ .tag = .reg, .val = fp_base + @as(u32, fp_pool[k]) };
+            if (r.reads == a.use_count[i]) a.locs[i] = .{ .tag = .reg, .val = fp_base + @as(u32, all_fp[k]) };
             r.* = .{};
             break;
         }
     }
-    keepInputs(m, a, homes, first, end);
+    keepInputs(m, a, homes, ops, first, end);
+}
+
+/// Only when the vector map accounts for scratch registers.
+fn preserves(op: ssa.Op) bool {
+    return switch (op) {
+        .vector, .stack_alloc, .reinterpret, .nop => true,
+        else => false,
+    };
 }
 
 /// Estimate how many more doubles could stay in registers across a run of
 /// arithmetic. A repeated input lives back to its definition or the start
 /// of the run. Saving and restoring one register costs two transfers.
-pub fn savedInputs(m: *const mir.MFunc, f: *const Function, counts: []const u32, depth: []const u32) u8 {
-    var live: [fp_pool.len + 8]ValueId = undefined;
+pub fn savedInputs(m: *const mir.MFunc, f: *const Function, counts: []const u32, depth: []const u32, homes: *const Homes) u8 {
+    var live: [all_fp.len]ValueId = undefined;
     var peak: usize = fp_pool.len;
     for (f.blocks.items, depth) |block, loops| {
         if (loops == 0 or block.inst_end - block.inst_start <= fp_pool.len) continue;
+        // Input copies use only registers free of vectors for the whole block.
+        var busy: usize = 0;
+        if (homes.words != 0) for (fp_pool) |r| {
+            busy += @intFromBool(!homes.free(r, 2 * (block.inst_start + 1), 2 * block.inst_end - 1));
+        };
         var n: usize = 0;
         var i = block.inst_end;
         while (i > block.inst_start + 1) {
             i -= 1;
             if (m.op(i) != .fp) {
+                if (homes.words != 0 and preserves(f.insts.items(.op)[i])) continue;
                 n = 0;
                 continue;
             }
@@ -155,8 +176,8 @@ pub fn savedInputs(m: *const mir.MFunc, f: *const Function, counts: []const u32,
                 if (std.mem.findScalar(ValueId, live[0..n], operand.id()) != null) continue;
                 live[n] = operand.id();
                 n += 1;
-                if (n == live.len) return 0xff;
-                peak = @max(peak, n);
+                if (n + busy >= live.len) return 0xff;
+                peak = @max(peak, n + busy);
             }
         }
     }
@@ -164,21 +185,16 @@ pub fn savedInputs(m: *const mir.MFunc, f: *const Function, counts: []const u32,
 }
 
 /// Inputs retain their ordinary homes. A read can also put the value in a spare
-/// floating register for the rest of a run of consecutive arithmetic instructions.
-fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u32) void {
+/// floating register until its next use, a conflicting result or a barrier.
+fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, ops: []const ssa.Op, first: u32, end: u32) void {
     if (end - first < 2) return;
     var used: u32 = 0;
     for (a.locs[first..end]) |loc| {
         if (loc.tag == .reg and loc.val >= fp_base) used |= @as(u32, 1) << @intCast(loc.val - fp_base);
     }
     var free: u32 = 0;
-    for (fp_pool) |reg| {
-        const bit = @as(u32, 1) << reg;
-        if (homes.free(reg, 2 * first, 2 * end - 1)) free |= bit;
-    }
-    for (8..16) |v| {
-        const r: u5 = @intCast(v);
-        if (a.saved_vectors & (@as(u8, 1) << @intCast(v - 8)) != 0 and homes.free(r, 2 * first, 2 * end - 1))
+    for (all_fp) |r| {
+        if (availableFp(r, a.saved_vectors) and homes.free(r, 2 * first, 2 * end - 1))
             free |= @as(u32, 1) << r;
     }
     if (free == 0) return;
@@ -195,6 +211,7 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u
             taken &= free;
         }
         if (m.op(i) != .fp) {
+            if (homes.words != 0 and ops.len != 0 and preserves(ops[i])) continue;
             taken = 0;
             continue;
         }
@@ -1251,7 +1268,7 @@ test "a spare floating register belongs to its result from definition through la
     const last = [_]u32{ 0, 9, 9, 0, 0, 7 };
     var lines: [32]usize = @splat(std.math.maxInt(usize));
     lines[2] = 0;
-    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &last }, .saved_vectors = 0 }, &.{ .lines = &lines, .words = 1 }, 3, 10);
+    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &last }, .saved_vectors = 0 }, &.{ .lines = &lines, .words = 1 }, &.{}, 3, 10);
     try t.expectEqual(2, m.get(3).fp.left.reg);
     try t.expect(m.get(4).fp.left.ready);
     for (5..8) |i| {
@@ -1278,7 +1295,7 @@ test "two spare floating registers retain the left input through eviction and fo
     const counts = [_]u32{ 4, 5, 6 };
     var lines: [32]usize = @splat(std.math.maxInt(usize));
     @memset(lines[2..5], 0);
-    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &counts }, .saved_vectors = 0 }, &.{ .lines = &lines, .words = 1 }, 4, 10);
+    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &counts }, .saved_vectors = 0 }, &.{ .lines = &lines, .words = 1 }, &.{}, 4, 10);
     try t.expectEqual(2, m.get(4).fp.left.reg);
     try t.expectEqual(3, m.get(4).fp.right.reg);
     try t.expect(m.get(5).fp.left.ready and !m.get(5).fp.right.ready);
@@ -1348,7 +1365,10 @@ test "regalloc FP bank requires every read before a call or other barrier" {
     const across = try b.fmul(x, y);
     _ = try b.call(0, .void, &.{});
     const private = try b.fadd(across, y);
+    const buffer = try b.stackAlloc(16, 16);
+    _ = try b.vector(.vadd_u32x4, out, out, buffer);
     const shared = try b.fsub(private, private);
+    _ = try b.vector(.vsub_u32x4, buffer, out, out);
     _ = try b.reinterpret(shared, .u64);
     const stored = try b.fdiv(shared, x);
     try b.store64(out, stored, 0);
@@ -1360,7 +1380,8 @@ test "regalloc FP bank requires every read before a call or other barrier" {
     const alloc = try arm.allocate(a, &f, .native, null);
     const before = try a.dupe(Loc, alloc.locs);
     const blk = f.blocks.items[0];
-    floatSlots(&m, &f, alloc, &.{}, blk.inst_start + 1, blk.inst_end);
+    const vectors = try @import("vector_homes.zig").registers(a, &f, alloc.use_count, &.{1});
+    floatSlots(&m, &f, alloc, &vectors, blk.inst_start + 1, blk.inst_end);
     for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
         if (op == .fadd or op == .fsub) {
             try t.expect(loc.tag == .reg and loc.val >= fp_base + 2 and loc.val <= fp_base + 7);
