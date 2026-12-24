@@ -734,6 +734,50 @@ const Forgotten = struct {
     }
 };
 
+test "an indexed stack load from an adjacent field is refused" {
+    const machine = @import("aarch64/regalloc_decode.zig");
+    const Probe = struct {
+        witness: machine.Witness = .{ .see = see },
+        a: std.mem.Allocator,
+        seen: bool = false,
+
+        fn see(w: *machine.Witness, in: check.Input, isa: machine.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            self.plant(in, isa) catch |err| std.debug.panic("checking stack displacement: {t}", .{err});
+        }
+
+        fn plant(self: *@This(), in: check.Input, isa: machine.Decoder) !void {
+            var fault = check.Fault{};
+            try check.For(machine.Decoder).run(self.a, in, isa, &fault);
+            var f = try in.f.clone(self.a);
+            const load = std.mem.findScalar(ssa.Op, f.insts.items(.op), .load64).?;
+            f.insts.items(.rhs)[load] = 8;
+            var changed = in;
+            changed.f = &f;
+            try testing.expectError(error.WrongAllocation, check.For(machine.Decoder).run(self.a, changed, isa, &fault));
+            try testing.expect(fault.have.tag == .addr);
+            self.seen = true;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = ssa.Module{};
+    var b = try ssa.SsaBuilder.init(a, "stack field", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const i = try b.param(0);
+    const tab = try b.stackAlloc(64, 8);
+    try b.store64(tab, try b.constU64(19), 16);
+    try b.ret(try b.load64(try b.gep(tab, i, 8), 16));
+    _ = try m.addFunction(a, try b.finish());
+    var probe = Probe{ .a = a };
+    machine.witness = &probe.witness;
+    defer machine.witness = null;
+    _ = try arm.compileModule(a, &m, .native, .native());
+    try testing.expect(probe.seen);
+}
+
 test "a shift that stands where the whole word should be is refused, though both depend on one word" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
