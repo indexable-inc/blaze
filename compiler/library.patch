@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..f882b860f3752bcbc461533fdd5318048c1c26f7
+index 0000000000000000000000000000000000000000..c9f9a93a4e9bcca83924f8bc6a18e522f5e9e963
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+0e2b63dba99ba52d2e96a34ac253c04d854778adc7260c175c4bdf4d172927d7
++8d2d47e01a130f37e432524d93490d85a417e8c0fc07c3a1ba24576d39d6eef8
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -3515,10 +3515,106 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/core/src/str/validations.rs b/core/src/str/validations.rs
-index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..eb4bb88083b7fbc7b72cd0907885e2c924ff0d9d 100644
+index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..beb3c89b68096aad050e59e1d0a189658e32c93e 100644
 --- a/core/src/str/validations.rs
 +++ b/core/src/str/validations.rs
-@@ -129,18 +129,8 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+@@ -119,28 +119,103 @@ const fn contains_nonascii(x: usize) -> bool {
+     (x & NONASCII_MASK) != 0
+ }
+ 
++/// How many bytes at the start of `v` are whole and valid characters, as far as blocks of 64 bytes tell. The rest,
++/// and which byte is wrong in it, is for the caller to find.
++///
++/// "Validating UTF-8 In Less Than One Instruction Per Byte", Keiser and Lemire, 2020: two bytes next to each other
++/// say what can be wrong with them by three tables of 16 entries, and only the third and fourth byte of a character
++/// need a look further back.
++fn valid_blocks(v: &[u8]) -> usize {
++    use crate::simd::num::SimdUint;
++    use crate::simd::{Simd, simd_swizzle, u8x16 as Block};
++
++    const SHORT: u8 = 1 << 0;
++    const LONG: u8 = 1 << 1;
++    const OVERLONG_3: u8 = 1 << 2;
++    const LARGE: u8 = 1 << 3;
++    const SURROGATE: u8 = 1 << 4;
++    const OVERLONG_2: u8 = 1 << 5;
++    /// Also a character of four bytes above F4 8F, whose second byte is 80 to 8F.
++    const OVERLONG_4: u8 = 1 << 6;
++    const TWO_TAILS: u8 = 1 << 7;
++    const ANY: u8 = SHORT | LONG | TWO_TAILS;
++    const LEAD: Block = Simd::from_array([
++        LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG,
++        TWO_TAILS, TWO_TAILS, TWO_TAILS, TWO_TAILS,
++        SHORT | OVERLONG_2, SHORT, SHORT | OVERLONG_3 | SURROGATE, SHORT | LARGE | OVERLONG_4,
++    ]);
++    const LEAD_LOW: Block = Simd::from_array([
++        ANY | OVERLONG_2 | OVERLONG_3 | OVERLONG_4, ANY | OVERLONG_2, ANY, ANY,
++        ANY | LARGE, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4,
++        ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4,
++        ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4 | SURROGATE, ANY | LARGE | OVERLONG_4, ANY | LARGE | OVERLONG_4,
++    ]);
++    const NEXT: Block = Simd::from_array([
++        SHORT, SHORT, SHORT, SHORT, SHORT, SHORT, SHORT, SHORT,
++        LONG | OVERLONG_2 | TWO_TAILS | OVERLONG_3 | OVERLONG_4, LONG | OVERLONG_2 | TWO_TAILS | OVERLONG_3 | LARGE,
++        LONG | OVERLONG_2 | TWO_TAILS | SURROGATE | LARGE, LONG | OVERLONG_2 | TWO_TAILS | SURROGATE | LARGE,
++        SHORT, SHORT, SHORT, SHORT,
++    ]);
++
++    /// Bits set where a byte of `block`, which follows `before`, breaks a rule.
++    #[inline(always)]
++    fn wrong(before: Block, block: Block) -> Block {
++        let one: Block = simd_swizzle!(before, block, [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]);
++        let two: Block = simd_swizzle!(before, block, [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
++        let three: Block = simd_swizzle!(before, block, [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
++        let pair = LEAD.swizzle_dyn(one >> Simd::splat(4))
++            & LEAD_LOW.swizzle_dyn(one & Simd::splat(15))
++            & NEXT.swizzle_dyn(block >> Simd::splat(4));
++        let tail = two.saturating_sub(Simd::splat(0xE0 - 0x80)) | three.saturating_sub(Simd::splat(0xF0 - 0x80));
++        pair ^ (tail & Simd::splat(0x80))
++    }
++
++    let (blocks, _) = v.as_chunks::<64>();
++    let mut before = Block::splat(0);
++    let mut at = 0;
++    for block in blocks {
++        let (parts, _) = block.as_chunks::<16>();
++        let [a, b, c, d] = [parts[0], parts[1], parts[2], parts[3]].map(Block::from_array);
++        let bad = if (a | b | c | d).reduce_max() < 0x80 {
++            // Only a character that the block before began and did not end is wrong here.
++            const ENDED: Block = Simd::from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF]);
++            before.saturating_sub(ENDED)
++        } else {
++            wrong(before, a) | wrong(a, b) | wrong(b, c) | wrong(c, d)
++        };
++        if bad.reduce_max() != 0 {
++            break;
++        }
++        before = d;
++        at += 64;
++    }
++    // The last character may go on behind the last block that was looked at.
++    let tail = v[..at].iter().rev().take(3).take_while(|&&b| b as i8 < -64).count();
++    match v[..at - tail].last() {
++        Some(&lead) if utf8_char_width(lead) > tail + 1 => at - tail - 1,
++        _ => at,
++    }
++}
++
+ /// Walks through `v` checking that it's a valid UTF-8 sequence,
+ /// returning `Ok(())` in that case, or, if it is invalid, `Err(err)`.
+ #[inline(always)]
+ #[rustc_allow_const_fn_unstable(const_eval_select)] // fallback impl has same behavior
+ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+-    let mut index = 0;
++    let mut index = const_eval_select!(
++        @capture { v: &[u8] } -> usize:
++        if const {
++            0
++        } else {
++            valid_blocks(v)
++        }
++    );
+     let len = v.len();
  
      const USIZE_BYTES: usize = size_of::<usize>();
  
@@ -3539,7 +3635,7 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..eb4bb88083b7fbc7b72cd0907885e2c9
  
      while index < len {
          let old_offset = index;
-@@ -216,32 +206,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+@@ -216,32 +291,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
              }
              index += 1;
          } else {
