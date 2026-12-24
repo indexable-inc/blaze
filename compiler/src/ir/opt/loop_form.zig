@@ -310,6 +310,12 @@ pub const Reader = struct {
 
     /// Null when no block of the function is a loop, or when it is too long to ask.
     pub fn init(a: A, f: *const F, callees: ssa.CalleeFacts) !?*Reader {
+        const r = try look(a, f, callees) orelse return null;
+        return try r.know();
+    }
+
+    /// Only where the loops are. For `form` it has to `know` too.
+    pub fn look(a: A, f: *const F, callees: ssa.CalleeFacts) !?*Reader {
         if (f.blocks.items.len < 2 or f.insts.len > cost.flow_insts) return null;
         const r = try a.create(Reader);
         r.* = .{ .a = a, .f = f, .callees = callees, .tree = try ssa.computeDominators(a, f), .nodes = undefined, .store = undefined };
@@ -317,9 +323,37 @@ pub const Reader = struct {
         for (r.nodes) |n| {
             if (n.header) break;
         } else return null;
-        r.store = try facts.init(a, f, &r.tree);
+        return r;
+    }
+
+    pub fn know(r: *Reader) !*Reader {
+        r.store = try facts.init(r.a, r.f, &r.tree);
         try learn(&r.store);
         return r;
+    }
+
+    /// Whether the loop reads or writes, and has nothing at first sight that `form` refuses. An innermost one without calls
+    /// and vectors.
+    pub fn plain(r: *const Reader, head: Block) bool {
+        const ops = r.f.insts.items(.op);
+        var insts: u32 = 0;
+        var touches = false;
+        var b = head;
+        while (b != NONE) : (b = if (b == head) r.nodes[head].first else r.nodes[b].next) {
+            if (b != head and r.nodes[b].header) return false;
+            const info = r.f.blocks.items[b];
+            insts += info.inst_end - info.inst_start - 1;
+            if (insts > most_insts) return false;
+            for (ops[info.inst_start + 1 .. info.inst_end], info.inst_start + 1..) |op, i| switch (op) {
+                .call => if (!ssa.Attributes.movable(r.callees, r.f, @intCast(i))) return false,
+                .vector, .v128, .peek128, .encoded, .call_indirect => return false,
+                else => {
+                    if (op.isSideEffecting() and !op.isStore() and op.terminator() == null) return false;
+                    touches = touches or op.accessWidth() != 0;
+                },
+            };
+        }
+        return touches;
     }
 
     /// The heads of all loops, in the order in which control gets to them.

@@ -48,6 +48,8 @@ const Round = struct {
     /// Nothing looks at a division after this round.
     last: bool = true,
     vectors: bool = true,
+    /// An earlier round left these functions as they are, and only their loops have to be looked at.
+    settled: ?[]const bool = null,
 };
 
 const Goal = enum { dev, release, compact };
@@ -75,7 +77,7 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
             if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
             if (self.round.borrowed) f.* = try f.clone(output);
             const level = if (goal == .dev) .dev else .release;
-            self.stats[lane].merge(try pipeline.optimize(level, output, f, scratch, self.callees, .{ .layout = self.round.layout, .last = self.round.last, .vectors = self.round.vectors, .module = self.module }, trace));
+            self.stats[lane].merge(try pipeline.optimize(level, output, f, scratch, self.callees, .{ .layout = self.round.layout, .last = self.round.last, .vectors = self.round.vectors, .settled = if (self.round.settled) |s| s[i] else false, .module = self.module }, trace));
         }
     };
     const order = try allocator.alloc(usize, module.functions.items.len);
@@ -201,6 +203,8 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
     // now. What stands for a division comes last, when no pass wants to read the division any more.
     var again = false;
+    const settled = try scratch.alloc(bool, module.functions.items.len);
+    @memset(settled, false);
     var copies: @import("short_copies.zig") = .{};
     for (module.functions.items, 0..) |*f, i| {
         if (runs(.local_slots)) sroa.promoteLocal(f, module.functions.items);
@@ -233,11 +237,6 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             changes[i] = true;
             again = true;
         }
-        if (opts.vectors and @import("loop_lanes.zig").candidate(f)) {
-            changes[i] = true;
-            again = true;
-            continue;
-        }
         for (f.insts.items(.op)) |op| switch (op) {
             .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
                 changes[i] = true;
@@ -246,7 +245,12 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             },
             else => {},
         };
+        if (!changes[i] and @import("loop_lanes.zig").candidate(f)) {
+            changes[i] = true;
+            settled[i] = true;
+            again = true;
+        }
     }
-    if (pending == null and again) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .layout = opts.hot_cold_layout, .vectors = opts.vectors }));
+    if (pending == null and again) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .settled = settled, .layout = opts.hot_cold_layout, .vectors = opts.vectors }));
     return total;
 }

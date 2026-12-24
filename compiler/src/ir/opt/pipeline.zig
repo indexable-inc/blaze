@@ -75,6 +75,8 @@ pub const To = struct {
     last: bool = true,
     /// The code generator takes vectors as values.
     vectors: bool = true,
+    /// An earlier round left the function as it is, and only its loops have to be looked at.
+    settled: bool = false,
     /// Where the read-only data is that the function points at.
     module: ?*const ssa.Module = null,
 };
@@ -83,14 +85,17 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (level == .dev) return optimizePass(.dev, allocator, func, scratch.allocator(), callees, to.layout, trace);
     if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
     var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .vectors = to.vectors, .trace = trace };
-    try passes.straighten();
-    _ = try passes.short();
-    try passes.walks();
-    try passes.narrow(6);
-    if (try passes.short()) try passes.narrow(5);
-    if (try passes.select()) try passes.narrow(5);
+    if (!to.settled) {
+        try passes.straighten();
+        _ = try passes.short();
+        try passes.walks();
+        try passes.narrow(6);
+        if (try passes.short()) try passes.narrow(5);
+        if (try passes.select()) try passes.narrow(5);
+    }
     // A loop is changed once, when nothing moves into it or out of it any more. The passes before see it as it is written.
     const loops = try passes.loops(to.last);
+    if (to.settled and !loops) return passes.stats;
     // Nothing makes more of these after this, and nobody has to look at the copies again.
     if (to.last and try passes.once()) try passes.narrow(2);
     const cheaper = to.last and try passes.divisions();

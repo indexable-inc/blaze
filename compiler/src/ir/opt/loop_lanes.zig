@@ -42,7 +42,7 @@ fn smallEnd(width: u32) u64 {
 const most_at_once = 4;
 
 /// A fault for the tests to find.
-pub const Plant = enum { nothing, limit, apart, sum, small, width, order, masked, vectors };
+pub const Plant = enum { nothing, limit, apart, sum, small, width, order, narrow, vectors };
 pub var planted: Plant = .nothing;
 
 fn plant(comptime which: Plant) bool {
@@ -87,6 +87,7 @@ pub fn keep(why: Why) error{No} {
     return error.No;
 }
 
+/// Cheap, and wrong only when it says yes.
 pub fn candidate(f: *const F) bool {
     if (f.attrs.cold or f.blocks.items.len < 2 or f.insts.len > cost.flow_insts or f.phi_incomings.items.len < 2) return false;
     // Every loop has an edge to a block that stands above it, or behind one that the layout has moved.
@@ -100,9 +101,16 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const s = arena.allocator();
-    const r = try Reader.init(s, f, &.{}) orelse return false;
+    // What the values are is asked last, as it costs the most.
+    const l = try Reader.look(s, f, &.{}) orelse return false;
+    const heads = try l.heads();
+    for (heads) |head| {
+        if (l.plain(head)) break;
+    } else return false;
+    const r = try l.know();
     var drafts: std.ArrayList(*Draft) = .empty;
-    for (try r.heads()) |head| {
+    for (heads) |head| {
+        if (!r.plain(head)) continue;
         const form = try s.create(Form);
         form.* = try r.form(head);
         const d = draft(s, r, form) catch |err| switch (err) {
@@ -705,8 +713,8 @@ pub const Draft = struct {
                 try ends.append(d.a, .{ .from = d.number(top), .state = here });
                 var any: Id = NONE;
                 for (d.growths, here.sums) |g, s| if (g.asked != 0) {
-                    const low = if (g.asked == 64 or plant(.masked)) s[0] else try d.binary(.bit_and, s[0], try d.word(@as(u64, full) >> @intCast(64 - g.asked)));
-                    const large_ = try d.binary(.cmp_ule, try d.word(if (plant(.small)) full else smallEnd(g.asked)), low);
+                    const low = if (g.asked == 64) s[0] else try d.binary(.bit_and, s[0], try d.word(@as(u64, full) >> @intCast(64 - g.asked)));
+                    const large_ = try d.binary(.cmp_ule, try d.word(if (plant(.small)) full else smallEnd(if (plant(.narrow)) 64 else g.asked)), low);
                     any = if (any == NONE) large_ else try d.binary(.bit_or, any, large_);
                 };
                 try d.branch(any, NONE, d.number(work));
