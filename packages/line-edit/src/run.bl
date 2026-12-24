@@ -339,8 +339,9 @@ impl<'a> Machine<'a> {
                         self.at = block.len();
                         self.space.whole = block.ends_with(b"\n");
                         self.space.line = Some((0, self.at - usize::from(self.space.whole)));
-                        self.substitute(how, true)?;
-                        self.print(0)?;
+                        if !self.substitute(how, true)? {
+                            self.print(0)?;
+                        }
                     },
                 }
             }
@@ -819,7 +820,8 @@ impl<'a> Machine<'a> {
         Ok(Some(line))
     }
 
-    /// Replaces what matches in the line, and says if anything did.
+    /// Replaces what matches and says if anything did. A stream sends
+    /// changed text straight to the output, leaving the buffer reusable.
     fn substitute(mut self, how: &Substitute, stream: bool) -> io::Result<bool> {
         let which = self.used(how.which)?;
         let place = self.space.line.filter(|_| self.in_block(which));
@@ -889,8 +891,12 @@ impl<'a> Machine<'a> {
         }
         if any {
             new.extend_from_slice(&text[copied..end]);
-            std::mem::swap(&mut self.space.own, &mut self.spare);
-            self.space.line = None;
+            if stream {
+                self.outs[0].line(new, self.space.whole)?;
+            } else {
+                std::mem::swap(&mut self.space.own, &mut self.spare);
+                self.space.line = None;
+            }
         }
         Ok(any)
     }
