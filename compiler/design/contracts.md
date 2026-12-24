@@ -68,7 +68,9 @@ whoever calls it: a direct call, a function pointer, a trait object or foreign c
 on it, and `#[blaze::requires(i < xs.len())]` is all that `xs[i]` needs. No caller is trusted, and no
 build leaves the check out. A caller that breaks a requirement compiles, and the program stops there.
 
-A proved `ensures` has no check. Any other is checked before the parameters are dropped.
+A proved `ensures` has no check. Any other is checked before the parameters are dropped. So `blaze run` and
+`blaze build` start a program with an open condition, and `blaze check` reports it and ends with 2. A condition
+with a counterexample stops all of them.
 
 A caller believes a proved `ensures` and nothing else. "Not proved, N inputs tried" is evidence for a
 person: it removes no check here or in a caller, and neither does running out of fuel. What a caller

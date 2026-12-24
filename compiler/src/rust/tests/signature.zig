@@ -226,7 +226,7 @@ test "rust.signature conditions speak of the answer by its name" {
         .{ "fn f(x: i32) -> i32 ensures result == x { x }", null },
         .{ "fn f(x: i32) -> i32 ! Zero ensures result == x { x }", null },
         .{ "fn f(x: i32) -> i32 ! Zero ensures result == x { if x == 0 { fail Zero() } x }", null },
-        .{ "fn f(x: i32) -> i32 ! Zero ensures result ^ x == 0 { if x == 0 { fail Zero() } x }", "inputs tried" },
+        .{ "fn f(x: i32) -> i32 ! Zero ensures result ^ x == 0 { if x == 0 { fail Zero() } x }", "inputs tried, so the program checks it at every exit" },
         .{ "struct Pair { left: i32 } fn f() -> Pair ensures result.left == 1 { Pair { left: 1 } }", "not proved" },
         .{ "fn f(result: i32) -> i32 ensures result > 0 { 1 }", "give the parameter `result` another name" },
         .{ "fn f(x: i32) -> i32 requires result > 0 { x }", "result" },

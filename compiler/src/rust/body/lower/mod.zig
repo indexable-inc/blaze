@@ -146,8 +146,10 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
             }
             const clause_node = b.tree().tag(attr.node) == .condition;
             b.clause = @intCast(contracts.items.len);
+            // An argument that a macro made moves to its own source.
+            const text = try conditionText(&b, attr.node, clause.ensures);
             const condition = try b.expr(if (clause_node) b.tree().as(.condition, attr.node).value else try b.expand(attr.node));
-            try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native, .success = clause_node and clause.ensures and b.success });
+            try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native, .success = clause_node and clause.ensures and b.success, .text = text });
         };
     }
     b.scope.fails = b.success;
@@ -159,6 +161,29 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     // Blocks and loops reserve their id before their children. Each operand has one parent.
     std.mem.sortUnstable(h.Pass, b.passes.items, {}, passBefore);
     return .{ .input_bounds = bounds.items, .output_limit = output_limit, .contracts = contracts.items, .befores = b.befores.items, .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+}
+
+fn spelled(a: A, v: anytype, start: u32, end: u32) Error![]const u8 {
+    return @import("../../names/builtin.zig").stringify(a, v, start, end) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.ExpressionSyntax;
+}
+
+/// `requires x > 0`, also of the attribute, and `x is 0..100` of the type of a parameter.
+fn conditionText(b: anytype, n: I, ensures: bool) Error!ids.Symbol {
+    const tr = b.tree();
+    const v = b.names.view(b.buffer);
+    if (tr.tag(n) == .condition) {
+        const x = tr.as(.condition, n);
+        const start = @backingInt(tr.token(n));
+        const words = try spelled(b.a, v, start, @backingInt(x.end));
+        const e = if (x.kind == .ensures) tr.as(.expr_closure, x.value).body else x.value;
+        if (tr.tag(e) != .expr_within) return b.symbols.intern(words);
+        const binding = tr.as(.expr_within, e).binding;
+        const name = if (binding == .none) "result" else v.word(@backingInt(tr.token(binding)));
+        return b.symbols.intern(try std.fmt.allocPrint(b.a, "{s} is {s}", .{ name, words }));
+    }
+    const args = tr.as(.attr, n).args;
+    const words = try spelled(b.a, v, @backingInt(args.start) + 1, @backingInt(args.end) - 1);
+    return b.symbols.intern(try std.fmt.allocPrint(b.a, "{s} {s}", .{ if (ensures) "ensures" else "requires", words }));
 }
 
 fn passBefore(_: void, x: h.Pass, y: h.Pass) bool {

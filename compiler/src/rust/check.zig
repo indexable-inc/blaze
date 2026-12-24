@@ -119,6 +119,8 @@ pub const Fault = struct {
     operation: ?@import("flow/fault.zig").Operation = null,
     /// The program is wrong, whatever blaze does not support yet.
     certain: bool = false,
+    /// A condition on a result that is neither proved nor disproved. Every exit of the function checks it.
+    watched: bool = false,
 };
 
 pub const Report = struct {
@@ -126,6 +128,10 @@ pub const Report = struct {
     bodies: usize = 0,
     /// Bodies with neither a fault nor a skipped part.
     checked: usize = 0,
+    /// Bodies whose only faults are `watched`.
+    watched: usize = 0,
+    /// By root: as `clean`, but conditions that the program checks may be open.
+    runs: []const bool = &.{},
     /// By root: nothing in it, in its rules or in what they asked for was refused or skipped.
     clean: []const bool = &.{},
     /// Time of all threads together in the types of bodies, and in their moves and borrows.
@@ -136,6 +142,12 @@ pub const Report = struct {
     pub fn status(r: Report) u8 {
         for (r.faults) |f| if (f.certain) return 1;
         return if (r.faults.len == 0 and r.checked == r.bodies) 0 else 2;
+    }
+
+    /// Whether a program can be made and started: what is open, it checks itself.
+    pub fn starts(r: Report) bool {
+        for (r.faults) |f| if (!f.watched) return false;
+        return r.checked + r.watched == r.bodies;
     }
 };
 
@@ -289,6 +301,7 @@ const Lane = struct {
     /// Bodies whose own faults are in `faults`. Who asks for such a body leaves its first reason at the item too.
     refused: std.ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
     checked: usize = 0,
+    watched: usize = 0,
     typed_ns: u64 = 0,
     flow_ns: u64 = 0,
     /// How many query faults became `faults`.
@@ -465,6 +478,7 @@ const Lane = struct {
         switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, l.depth, &cost)) {
             .ok => {
                 const before = l.faults.items.len;
+                var watched = true;
                 for (cost.findings) |finding| {
                     if (finding.state() == .proven) continue;
                     if (finding.law) {
@@ -473,15 +487,18 @@ const Lane = struct {
                         if (finding.evidence()) |e| if (e != .broken) continue;
                     }
                     const code: typed_tree.Code = if (finding.call.len == 0) .unproved else .counterexample;
+                    const open = code == .unproved and !finding.law;
+                    watched = watched and open;
                     try l.faults.append(l.keep, .{
+                        .watched = open,
                         .cause = .{ .typed = code },
                         .fixes = try l.regression(d, finding.call, finding.index, finding.law),
                         .state = code.state(),
-                        .reason = if (finding.call.len == 0) try std.fmt.allocPrint(l.keep, "not proved, {d} inputs tried", .{finding.tried}) else try std.fmt.allocPrint(l.keep, "{s} fails for {s}", .{ if (finding.law) "law" else "postcondition", finding.call }),
+                        .reason = if (finding.call.len == 0) try std.fmt.allocPrint(l.keep, "not proved, {d} inputs tried, so the program checks it at every exit", .{finding.tried}) else try std.fmt.allocPrint(l.keep, "{s} fails for {s}", .{ if (finding.law) "law" else "postcondition", finding.call }),
                         .at = .{ .crate = c, .place = finding.origin.place, .token = @backingInt(finding.origin.token) },
                     });
                 }
-                if (l.faults.items.len == before) l.checked += 1;
+                if (l.faults.items.len == before) l.checked += 1 else if (watched) l.watched += 1;
             },
             .typed => |fs| {
                 try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
@@ -841,7 +858,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         for (e.added) |d| own += @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
         for (e.gone) |d| own -= @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
         total = known + own;
-    } else if (all.items.len == 0 and (past == null or past.?.also == null)) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
+    } else if (all.items.len == 0 and (past == null or past.?.also == null)) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean, .runs = clean };
     const refused = try a.alloc(std.atomic.Value(bool), db.offsets.len);
     @memset(refused, .init(false));
     // What is missing in a crate that is not open could be the reason for anything.
@@ -979,9 +996,12 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
     var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
     var cuts: std.ArrayList(Fault) = .empty;
+    const unsettled = try a.alloc(bool, db.offsets.len);
+    @memset(unsettled, false);
     for (lanes) |*l| {
         try l.queries();
         report.checked += l.checked;
+        report.watched += l.watched;
         report.typed_ns += l.typed_ns;
         report.flow_ns += l.flow_ns;
         for (l.faults.items) |f| {
@@ -991,7 +1011,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }
             const site = f.at.?;
-            refused[@backingInt(site.crate.options.id)].store(true, .monotonic);
+            if (f.watched) unsettled[@backingInt(site.crate.options.id)] = true else refused[@backingInt(site.crate.options.id)].store(true, .monotonic);
             if (f.cause == .cut) {
                 try cuts.append(a, f);
                 continue;
@@ -1012,7 +1032,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         const at = f.at.?;
         if (!(try spots.getOrPut(a, .{ .crate = @backingInt(at.crate.options.id), .buffer = @backingInt(at.place.buffer), .node = @backingInt(at.place.node) })).found_existing) try out.append(a, f);
     }
-    for (roots, clean) |root, *yes| yes.* = yes.* and indexed and !refused[@backingInt(root.crate.options.id)].load(.monotonic);
+    const running = try a.alloc(bool, roots.len);
+    for (roots, clean, running) |root, *yes, *runs| {
+        const c = @backingInt(root.crate.options.id);
+        runs.* = yes.* and indexed and !refused[c].load(.monotonic);
+        yes.* = runs.* and !unsettled[c];
+    }
+    report.runs = running;
     report.faults = out.items;
     return report;
 }

@@ -237,8 +237,8 @@ pub const Body = struct {
     /// `before(value)` in the condition `clause`: the value on entry, which `local` keeps.
     pub const Before = struct { value: Expr, local: Local, clause: u32 };
     /// `success`: an `ensures` that speaks of the value of a function that can fail. Its closure is a `match` whose
-    /// first arm has the condition.
-    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false, success: bool = false };
+    /// first arm has the condition. `text`: the condition as it is written, for the program that stops at it.
+    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false, success: bool = false, text: ids.Symbol = .empty };
 
     owner: Def,
     exprs: []const Node,

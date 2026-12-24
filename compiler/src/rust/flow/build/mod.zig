@@ -860,7 +860,7 @@ const Builder = struct {
         const ft = try s.ts.make(.{ .fn_def = .{ .def = panic, .args = .no_args } });
         const text = try s.ts.make(.{ .ref = .{ .ty = .prim(.str), .region = .re_erased, .mutability = .not } });
         const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        try s.operands.append(s.a, try s.literal(text, .{ .str = s.facts.contract_message }));
+        try s.operands.append(s.a, try s.literal(text, .{ .str = s.facts.contract_messages[index] }));
         const dest = try s.local(.never, true, .empty, o);
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = .of(dest), .target = null, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(yes);

@@ -92,17 +92,15 @@ with that name is called by its path there.
 
 A limit on one number belongs in its type and not in `requires`, as in `x: 0..100`.
 
-### Question: should a program with an unproved `ensures` run?
+### What is not proved
 
-[Contracts](/compiler/design/contracts.md#who-checks-what-and-what-may-be-believed) says yes: whatever is not proved is checked before the
-parameters are dropped, in every build. The compiler emits that check. But `blaze run` does not start the program, since `blaze check` calls a
-condition that was only tried "not checked in full" and ends with 2. That holds for the attribute too, and nothing here changes it.
-
-Recommended: run it. The check is there, so no false answer can leave the function. `blaze check` keeps its exit code 2 for whoever wants proof,
-and the message says that the condition is checked while the program runs.
+`blaze run` and `blaze build` start a program whose `ensures` is neither proved nor disproved. Every exit checks it, and the program stops with
+the condition in its message. `blaze check` says which conditions are open and ends with 2. A condition with a counterexample is an error
+everywhere, and so is one whose check cannot be emitted, as `before(e)` of something that cannot be copied.
 
 ## Open
 
+- A cell of a session still refuses a function whose `ensures` is open.
 - A constant range as the type of a field, a `let`, a parameter of a closure or a `using` parameter. There it is still a type apart from its
   integer, which nothing converts to.
 - `ensures Missing => e`, a condition on one error.

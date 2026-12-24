@@ -531,11 +531,17 @@ const stopping = @import("programs.zig").items ++
 
 /// What a program ends with after the release passes, in a process of its own. A check that failed ends it with 101.
 fn ends(a: std.mem.Allocator, source: []const u8) !u8 {
+    return endsHolding(a, source, "");
+}
+
+/// `words` are in the data of the program.
+fn endsHolding(a: std.mem.Allocator, source: []const u8, words: []const u8) !u8 {
     const fork = @import("../../codegen/executable_memory.zig").fork;
     var out: rust.mono.Product = .{};
     errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
     try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
+    if (std.mem.indexOf(u8, out.module.rodata.items, words) == null) return error.NoSuchWords;
     for (out.module.functions.items) |*f| _ = try @import("../../ir/opt.zig").optimizeFunc(a, f);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
     defer code.deinit();
@@ -586,6 +592,43 @@ test "rust.contracts a condition compares what a mutable loan holds with what it
         defer arena.deinit();
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try ends(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ list, case[0], run })));
+    }
+}
+
+test "rust.contracts every exit checks a condition that is not proved" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const given = "#[lang=\"panic\"] fn broken(_: &'static str) -> ! { stop() } type Outcome<T, E> { #[lang=\"Ok\"] Ok(T) | #[lang=\"Err\"] Err(E) } type Bad() " ++
+        "type Flow<B, C> { #[lang=\"Continue\"] Go(C) | #[lang=\"Break\"] Stop(B) } #[lang=\"Try\"] trait Try { type Output; type Residual; #[lang=\"branch\"] fn branch(move self) -> Flow<Self::Residual, Self::Output>; } " ++
+        "#[lang=\"FromResidual\"] trait FromResidual<R> { #[lang=\"from_residual\"] fn from_residual(move r: R) -> Self; } type Failed<E>(E) " ++
+        "impl<T, E> Try for Outcome<T, E> { type Output = T; type Residual = Failed<E>; fn branch(move self) -> Flow<Failed<E>, T> { match move self { Outcome::Ok(x) => Flow::Go(move x), Outcome::Err(e) => Flow::Stop(Failed(move e)) } } } " ++
+        "impl<T, E> FromResidual<Failed<E>> for Outcome<T, E> { fn from_residual(move r: Failed<E>) -> Self { let Failed(e) = move r; Outcome::Err(move e) } } ";
+    // The answer is outside the promise at one exit only: the tail, an early `return`, and the value of `T ! E`.
+    const plain = "fn f(x: u32) -> u32 ensures result ^ 77 != 0 { if x == 4000001 { return 77 } if x == 4000002 { 77 } else { 5 } } ";
+    const old = "#[blaze::ensures(|out| *out ^ 77 != 0)] fn f(x: u32) -> u32 { if x == 4000001 { return 77 } if x == 4000002 { 77 } else { 5 } } ";
+    const fails = "fn f(x: u32) -> u32 ! Bad ensures result ^ 77 != 0 { if x == 4000001 { return 77 } if x == 4000003 { fail Bad() } if x == 4000002 { 77 } else { 5 } } " ++
+        "fn g(x: u32) -> u32 ! Bad ensures result ^ 78 != 0 { f(x)? + 1 } fn h(x: u32) -> i32 { match g(x) { Outcome::Ok(n) => n as i32, Outcome::Err(_) => 9 } } ";
+    const plain_run = "fn run() -> i32 { f(XX) as i32 }";
+    const fails_run = "fn run() -> i32 { h(XX) }";
+    for ([_]struct { []const u8, []const u8, []const u8, u8 }{
+        .{ plain, plain_run, "1", 5 },
+        .{ plain, plain_run, "4000001", 101 },
+        .{ plain, plain_run, "4000002", 101 },
+        .{ old, plain_run, "1", 5 },
+        .{ old, plain_run, "4000001", 101 },
+        .{ old, plain_run, "4000002", 101 },
+        .{ fails, fails_run, "1", 6 },
+        .{ fails, fails_run, "4000001", 101 },
+        .{ fails, fails_run, "4000002", 101 },
+        // Neither `fail` nor `?` has a value to speak of.
+        .{ fails, fails_run, "4000003", 9 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[2] });
+        const run = try std.mem.replaceOwned(u8, a, case[1], "XX", case[2]);
+        const words = if (case[0].ptr == old.ptr) "contract failed in f: ensures |out| *out ^ 77 != 0" else "contract failed in f: ensures result ^ 77 != 0";
+        try t.expectEqual(case[3], try endsHolding(a, try std.mem.concat(a, u8, &.{ given, case[0], run }), words));
     }
 }
 
