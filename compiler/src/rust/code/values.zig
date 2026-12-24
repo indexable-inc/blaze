@@ -68,13 +68,13 @@ pub fn registerTuple(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool 
     for (fields) |field| {
         const elem = field.term();
         if (places.pointer(ts, elem)) places.thinWith(ts, elem, table) catch return false;
-        if (!registerField(ts, elem, 8)) return false;
+        if (!registerField(ts, elem, ts.word())) return false;
     }
     return true;
 }
-/// A pointer that takes 8 bytes has no metadata.
+/// A pointer that takes one word has no metadata.
 pub fn registerField(ts: ty.Types, t: ty.Ty, size: u64) bool {
-    if (places.pointer(ts, t)) return size == 8 or size == ts.word();
+    if (places.pointer(ts, t)) return size == ts.word();
     return if (lower.Integer.of(ts, t)) |_| true else |_| false;
 }
 

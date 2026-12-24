@@ -88,7 +88,7 @@ test "rust.check a package for another system has the macros of this one and not
         .{ "app", "[dependencies]\nmade={path='../made'}\nboth={path='../both'}\n", "use made::{Give, at}; use both::THERE; struct Give;" },
         // The library of its dependency writes one of its macros.
         .{ "made", "[lib]\nproc-macro=true\n[dependencies]\nboth={path='../both'}\n", "use both::HERE; both::made!(at); #[proc_macro_derive(Give, attributes(give))] pub fn give(i: u8) -> u8 { i }" },
-        .{ "both", "", "#[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro] pub fn $n(i: u8) -> u8 { i } } } #[cfg(target_os = \"macos\")] pub const HERE: u8 = 1; #[cfg(target_os = \"linux\")] pub const THERE: u8 = 1;" },
+        .{ "both", "", "#[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro] pub fn $n(i: u8) -> u8 { i } } } #[cfg(target_os = \"macos\")] pub const HERE: u8 = 1; #[cfg(not(target_os = \"macos\"))] pub const THERE: u8 = 1;" },
     }) |crate| {
         try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ crate[0], "src" }));
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ crate[0], "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname='{s}'\nversion='1.0.0'\nedition='2021'\n{s}", .{ crate[0], crate[1] }) });
@@ -99,7 +99,9 @@ test "rust.check a package for another system has the macros of this one and not
     var faces: Faces = .{ .io = t.io, .dir = null, .home = null };
     defer faces.deinit();
     var o: project.Options = .{ .dir = try std.fs.path.join(a, &.{ base, "app" }), .backing = t.allocator, .roots = &.{base}, .goal = .main, .graph = .{ .host = "aarch64-apple-darwin", .target = "x86_64-unknown-linux-gnu", .use_lock = false }, .faces = &faces };
-    for (0..2) |_| {
+    // The macro crate runs here, where an address has eight bytes, whatever it has where the package runs.
+    for ([_][]const u8{ "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "wasm32-unknown-unknown" }, [_]u8{ 8, 8, 4 }) |target, word| {
+        o.graph.target = target;
         var p = try project.Package.open(a, null, &cache, null, o);
         defer p.release();
         var seen: usize = 0;
@@ -110,6 +112,7 @@ test "rust.check a package for another system has the macros of this one and not
             }
             const c = built.?;
             seen += 1;
+            try t.expectEqual(word, c.options.word);
             if (u.target.kind == .proc_macro) try t.expectEqual(2, (try macros.registered(a, c)).len);
             for (c.faults()) |f| std.debug.print("{s}: {t}: {s}\n", .{ u.crate_name, f.code, f.text });
             // A derive and a type can have one name.
@@ -121,7 +124,7 @@ test "rust.check a package for another system has the macros of this one and not
         // Whoever forgets the rule hears of it by name.
         var plan = (try project.Ready.of(a, &cache, null, o)).plan;
         var front = try session.Session.init(a, &.{});
-        front.triple = "x86_64-unknown-linux-gnu";
+        front.triple = target;
         const previous = files.enter(.{ .io = t.io, .roots = &.{base} });
         defer _ = files.enter(previous);
         try t.expectError(error.UnitOfAnotherSystem, plan.next(&front, files.Reader.read));

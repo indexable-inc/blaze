@@ -522,9 +522,10 @@ fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
                 if (word & 0xffe0fc00 == xor) break;
             } else return error.MissingVectorXor;
         },
-        .x86_64_linux, .x86_64_windows => {},
+        .x86_64_linux, .x86_64_windows, .wasm32 => {},
     }
     var code = switch (image) {
+        .wasm32 => unreachable,
         inline else => |*compiled| try @import("../../codegen/jit.zig").JitArena.load(a, compiled),
     };
     defer code.deinit();

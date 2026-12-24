@@ -195,6 +195,8 @@ pub fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target)
             if (std.mem.eql(u8, name, "synchronization")) return "api-ms-win-core-synch-l1-2-0.dll";
             return if (win32.has(name)) try std.fmt.allocPrint(a, "{s}.dll", .{name}) else name;
         },
+        // It has no system. What code needs from a library there stays without one, and the build names it.
+        .wasm32 => return null,
     }
 }
 

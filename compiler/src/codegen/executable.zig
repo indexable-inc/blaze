@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const ssa = @import("../ir/ssa/mod.zig");
 const aarch64 = @import("aarch64.zig");
 const x86_64 = @import("x86_64.zig");
+const wasm = @import("wasm.zig");
 const elf64 = @import("elf64.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -14,6 +15,11 @@ pub const Target = enum {
     aarch64_linux,
     x86_64_linux,
     x86_64_windows,
+    /// A module for a host that calls its exports. It has no system, so a library is all that can be made for it.
+    wasm32,
+
+    /// Those that run programs.
+    pub const systems = [_]Target{ .aarch64_macos, .aarch64_linux, .x86_64_linux, .x86_64_windows };
 
     /// The machine that runs this compiler.
     pub const host: ?Target = switch (builtin.os.tag) {
@@ -33,6 +39,7 @@ pub const Target = enum {
             .aarch64_linux => "aarch64-unknown-linux-gnu",
             .x86_64_linux => "x86_64-unknown-linux-gnu",
             .x86_64_windows => "x86_64-pc-windows-msvc",
+            .wasm32 => "wasm32-unknown-unknown",
         };
     }
     pub fn parse(text: S) ?Target {
@@ -45,11 +52,20 @@ pub const Target = enum {
             .aarch64_linux => .aapcs64,
             .x86_64_linux => .sysv,
             .x86_64_windows => .win64,
+            .wasm32 => .wasm32,
         };
     }
     /// Of a program's file. Windows starts none without it.
     pub fn ending(t: Target) S {
-        return if (t == .x86_64_windows) ".exe" else "";
+        return switch (t) {
+            .aarch64_macos, .aarch64_linux, .x86_64_linux => "",
+            .x86_64_windows => ".exe",
+            .wasm32 => ".wasm",
+        };
+    }
+    /// Whether a program is what is made for it. Otherwise it is a library, which its host calls.
+    pub fn programs(t: Target) bool {
+        return t != .wasm32;
     }
     /// A program for this machine may use all of it, one for another only the baseline.
     pub fn features(t: Target) aarch64.CpuFeatures {
@@ -62,6 +78,7 @@ pub const Image = union(Target) {
     aarch64_linux: aarch64.CompiledModule,
     x86_64_linux: x86_64.CompiledModule,
     x86_64_windows: x86_64.CompiledModule,
+    wasm32: wasm.CompiledModule,
 
     pub fn deinit(image: *Image, a: A) void {
         switch (image.*) {
@@ -76,6 +93,7 @@ pub const Image = union(Target) {
             .aarch64_linux => |*c| try elf64.emitExecutable(a, .{ .aarch64 = c }, entry),
             .x86_64_linux => |*c| try elf64.emitExecutable(a, .{ .x86_64 = c }, entry),
             .x86_64_windows => |*c| try @import("pe_coff.zig").emitExecutable(a, c, entry),
+            .wasm32 => |*c| try a.dupe(u8, c.bytes),
         };
     }
 
@@ -101,7 +119,7 @@ pub const Image = union(Target) {
         const macho = @import("macho.zig");
         const c = switch (image.*) {
             .aarch64_macos => |*c| c,
-            .aarch64_linux, .x86_64_linux, .x86_64_windows => return error.GapModuleTarget,
+            .aarch64_linux, .x86_64_linux, .x86_64_windows, .wasm32 => return error.GapModuleTarget,
         };
         var slots: std.ArrayList(macho.Library.Slot) = .empty;
         for (c.extern_syms.items, 0..) |text, i| {
@@ -126,7 +144,7 @@ pub const exports = struct {
 pub fn loads(t: Target) bool {
     return switch (t) {
         .aarch64_macos => true,
-        .aarch64_linux, .x86_64_linux, .x86_64_windows => false,
+        .aarch64_linux, .x86_64_linux, .x86_64_windows, .wasm32 => false,
     };
 }
 
@@ -162,7 +180,7 @@ pub fn publish(a: A, io: Io, path: S, bytes: []const u8) !void {
 pub fn writeCell(image: *const Image, a: A, io: Io, path: S, entry: ssa.FnId) !void {
     const code = switch (image.*) {
         .aarch64_macos => |*c| c,
-        .aarch64_linux, .x86_64_linux, .x86_64_windows => return error.GapModuleTarget,
+        .aarch64_linux, .x86_64_linux, .x86_64_windows, .wasm32 => return error.GapModuleTarget,
     };
     const bytes = try @import("macho.zig").emitLibrary(a, code, .{
         .functions = &.{.{ .name = "cell", .id = entry }},

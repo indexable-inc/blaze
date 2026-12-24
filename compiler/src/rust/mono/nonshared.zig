@@ -31,7 +31,7 @@ fn entryOf(import: ssa.Import) ?*const Entry {
 pub fn define(queue: anytype) !void {
     switch (queue.out.target orelse return) {
         .sysv, .aapcs64 => {},
-        .win64, .apple_arm64 => return,
+        .win64, .apple_arm64, .wasm32 => return,
     }
     const module = &queue.out.module;
     for (0..module.extern_syms.items.len) |sym| {
