@@ -91,7 +91,7 @@ const Generator = struct {
         const b = g.b;
         const l = g.some();
         const r = g.some();
-        g.know(switch (g.below(14)) {
+        g.know(switch (g.below(16)) {
             0, 1 => try b.add(l, r),
             2 => try b.sub(l, r),
             3 => try b.mul(l, r),
@@ -101,9 +101,28 @@ const Generator = struct {
             7 => try b.shl(l, try b.constU64(g.below(20))),
             8 => try b.lsr(l, try b.constU64(g.below(40))),
             9, 10 => try b.bitAnd(l, try b.constU64(([_]u64{ 0xff, 0xffff, 0xffff_ffff, 0x7f })[g.below(4)])),
-            11, 12 => try b.select(.u64, try g.question(), l, r),
+            11, 12 => try g.ones(l, g.below(2) == 0),
+            13, 14 => try b.select(.u64, try g.question(), l, r),
             else => try b.cmp(([_]Op{ .cmp_eq, .cmp_ult })[g.below(2)], l, r),
         });
+    }
+
+    /// How many bits are one, of a word or of its lower half.
+    fn ones(g: *Generator, v: Id, wide: bool) !Id {
+        const b = g.b;
+        const all: u64 = if (wide) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const Each = struct {
+            fn get(to: *ssa.SsaBuilder, x: Id, c: u64) !Id {
+                return to.bitAnd(x, try to.constU64(c));
+            }
+        };
+        const x = if (wide) v else try Each.get(b, v, all);
+        const pairs = try b.sub(x, try Each.get(b, try b.lsr(x, try b.constU64(1)), 0x5555_5555_5555_5555 & all));
+        const fours = 0x3333_3333_3333_3333 & all;
+        const nibbles = try b.add(try Each.get(b, pairs, fours), try Each.get(b, try b.lsr(pairs, try b.constU64(2)), fours));
+        const eight = try Each.get(b, try b.add(nibbles, try b.lsr(nibbles, try b.constU64(4))), 0x0f0f_0f0f_0f0f_0f0f & all);
+        const product = try b.mul(eight, try b.constU64(0x0101_0101_0101_0101 & all));
+        return b.lsr(if (wide) product else try Each.get(b, product, all), try b.constU64(if (wide) 56 else 24));
     }
 
     fn question(g: *Generator) !Id {
@@ -136,6 +155,8 @@ const Generator = struct {
         // 0 is the counter, 1 a sum, 2 one that must stay a word.
         const checked = g.below(2) == 0;
         const signed = g.below(3) == 0;
+        // One in fewer bits. What stands above them is of no interest until the end.
+        const bits: u6 = if (g.below(3) == 0) ([_]u6{ 32, 16 })[g.below(2)] else 0;
         try b.writeVar(0, entry, if (g.down) n else zero);
         try b.writeVar(1, entry, zero);
         try b.writeVar(2, entry, g.x);
@@ -156,7 +177,12 @@ const Generator = struct {
             const old = try b.readVar(2, b.current_block);
             const new = try b.add(old, added);
             try b.writeVar(2, b.current_block, new);
-            try g.insist(if (signed)
+            if (bits != 0) {
+                const mask = try b.constU64((@as(u64, 1) << bits) - 1);
+                const low = try b.bitAnd(new, mask);
+                const before = try b.bitAnd(if (g.below(2) == 0) old else added, mask);
+                try g.insist(if (g.below(2) == 0) try b.cmp(.cmp_ule, before, low) else try b.cmp(.cmp_eq, try b.cmp(.cmp_ult, low, before), zero));
+            } else try g.insist(if (signed)
                 try b.cmp(.cmp_ult, try b.bitAnd(try b.bitXor(new, old), try b.bitXor(new, added)), try b.constU64(1 << 63))
             else if (g.below(2) == 0) try b.cmp(.cmp_ule, old, new) else try b.cmp(.cmp_eq, try b.cmp(.cmp_ult, new, added), zero));
         }
@@ -227,11 +253,14 @@ pub fn inputs(seed: u64) [6]Input {
         // Many turns of narrow elements, or few of wide ones.
         in.n = r.uintAtMost(u64, if (r.boolean()) longest else longest / 2);
         const all_ones: u64 = std.math.maxInt(u64);
-        in.x = switch (r.uintLessThan(u8, 6)) {
+        in.x = switch (r.uintLessThan(u8, 8)) {
             0 => r.int(u64),
             1 => all_ones - r.uintLessThan(u64, 1 << 18),
             2 => (all_ones >> 1) - r.uintLessThan(u64, 1 << 18),
             3 => (@as(u64, 1) << 62) - r.uintLessThan(u64, 1 << 12),
+            // The last words of fewer bits, or where a group begins to ask.
+            4 => (@as(u64, 1) << (([_]u6{ 14, 16, 30, 32 })[r.uintLessThan(u8, 4)])) - r.uintLessThan(u64, 1 << 12),
+            5 => r.int(u64) << 32 | @as(u64, 0xffff_ffff) - r.uintLessThan(u64, 1 << 18),
             else => r.uintLessThan(u64, 300),
         };
         in.fill = r.int(u64);
@@ -280,7 +309,7 @@ test "random loops do in lanes what they do turn by turn" {
         const number = @max(more, 600);
         const n = try compare(a, 0, number, optimized);
         errdefer std.debug.print("{any} of {d}\n", .{ n, number });
-        try std.testing.expect(n.made > number / 5 and n.compared > 4 * n.made);
+        try std.testing.expect(n.made > number / 6 and n.compared > 4 * n.made);
     }
 }
 

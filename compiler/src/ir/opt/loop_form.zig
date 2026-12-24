@@ -845,9 +845,13 @@ const Build = struct {
                 .cmp_ule => .{ x.rhs, x.lhs },
                 else => return false,
             };
-            const made_ = b.f.insts.get(all);
-            if (made_.op != .add or made_.lhs != part and made_.rhs != part) return false;
-            break :no all;
+            // In fewer bits both stand behind the same mask.
+            const own = b.masked(all);
+            const other = b.masked(part);
+            const made_ = b.f.insts.get(own.of);
+            if (made_.op != .add or made_.lhs != part and made_.rhs != part and
+                (own.mask != other.mask or made_.lhs != other.of and made_.rhs != other.of)) return false;
+            break :no own.of;
         };
         const own = b.between.get(sum_) orelse return false;
         if (own & mask == 0 or mask & ~own != 0) return false;
@@ -858,6 +862,12 @@ const Build = struct {
             };
         };
         return true;
+    }
+
+    fn masked(b: *const Build, v: Id) struct { of: Id, mask: u64 } {
+        const x = b.f.insts.get(v);
+        if (x.op == .bit_and) if (b.constantOf(x.rhs)) |c| if (c & (c +% 1) == 0) return .{ .of = x.lhs, .mask = c };
+        return .{ .of = v, .mask = std.math.maxInt(u64) };
     }
 
     /// Whether every way from here ends the program, or what a pass or a callee calls rare.
