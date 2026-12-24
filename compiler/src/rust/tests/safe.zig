@@ -333,6 +333,21 @@ test "rust.ext_safe only what is not proved keeps a check" {
     }
 }
 
+test "rust.ext_safe a proof that takes too many steps leaves an older edition its checks" {
+    for ([_]struct { loops: usize, checks: u32 }{ .{ .loops = 2, .checks = 0 }, .{ .loops = 80, .checks = 240 } }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var text: std.Io.Writer.Allocating = .init(a);
+        try text.writer.writeAll("fn f(a: &[u32; 4], b: &[u32]) -> u32 { let mut h = 0; let mut i = 0; ");
+        for (0..case.loops) |_| try text.writer.writeAll("i = 0; while i < 4 && i < b.len() { if a[i] < b[i] { h = h ^ a[i]; } i += 1; } ");
+        try text.writer.writeAll("h }");
+        var kept: Kept = .{};
+        try t.expectEqual(null, try counted(a, text.written(), .rust2024, &kept));
+        try t.expectEqual(case.checks, kept.checks);
+    }
+}
+
 test "rust.ext_safe short circuit guards constrain the values actually read" {
     const overflow = "arithmetic_may_overflow";
     try each(.blaze, &.{

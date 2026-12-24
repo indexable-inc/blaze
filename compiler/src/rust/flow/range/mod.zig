@@ -86,6 +86,9 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         /// The proof may ask for the types of fields and the variants of enums. An older crate has functions that its
         /// types wait for, and gains nothing worth a cycle.
         items: bool,
+        /// How many steps the proof may take in all. The steps of one question have a limit, but there can be a question
+        /// for each statement and round, with each fact so far to look at. Counted, so every machine decides the same.
+        work: u64,
 
         pub fn needsSlot(s: @This(), o: hir.Origin) bool {
             return s.inferred and written.edition(s.q, s.owner, o) == .blaze2027;
@@ -101,6 +104,8 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         .q = q,
         .owner = owner,
         .items = strict,
+        // The rules of the blaze edition ask for an answer. In an older one it is a gain, and has to be cheap.
+        .work = if (strict or asked) std.math.maxInt(u64) else 20_000 + 64 * @as(u64, b.blocks.len + b.statements.len),
         .inferred = item == .item_fn and item.item_fn.effects.start == item.item_fn.effects.end,
     };
     const result = range.prove(a, ts, q, b, source, (contract.allowed | contract.trusted) & row.bit(.panic) != 0, observations) catch |err|

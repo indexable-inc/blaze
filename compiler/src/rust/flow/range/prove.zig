@@ -1313,7 +1313,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     defer arena.deinit();
     const a = arena.allocator();
     const W = Walk(@TypeOf(q));
-    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a }, .items = strict.items };
+    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a, .left = strict.work }, .items = strict.items };
     try w.measuredCalls();
     const clauses: []Clause = if (observations) |out| out.clauses else &.{};
     const measured = w.slots.count() != 0 or w.requirements.count() != 0;
@@ -1341,7 +1341,10 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         };
         w.changed = false;
         const before = try a.dupe(Id, w.fixed);
-        for (blocks) |i| if (w.entry[i] != null) try w.walk(i);
+        for (blocks) |i| if (w.entry[i] != null) {
+            if (w.t.left == 0) return error.GapRangeProofWork;
+            try w.walk(i);
+        };
         w.changed = w.changed or !std.mem.eql(Id, before, w.fixed);
         if (!w.changed) break;
     }
@@ -1366,6 +1369,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
                 return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
         }
         if (x != .assert) continue;
+        if (w.t.left == 0) return error.GapRangeProofWork;
         const holds = try w.holds(i);
         if (holds == true) {
             const root = @import("root");
