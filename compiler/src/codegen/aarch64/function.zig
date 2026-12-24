@@ -772,7 +772,7 @@ pub fn compileFunction(
     const last_pair = allocation.outgoing_bytes + allocation.vectorsAt() + saved_bytes - 2 * @sizeOf(f64);
     const extra = if (mode == .native and last_pair <= @sizeOf(f64) * @as(u32, std.math.maxInt(i7)) and
         allocation.frame_size <= std.math.maxInt(u24) - saved_bytes)
-        @import("../regalloc.zig").savedInputs(&machine, func, allocation.use_count, split.plan.depth)
+        @import("../regalloc.zig").savedInputs(&machine, func, allocation.use_count, split.plan.depth, &vectors)
     else
         0;
     if (vectors.registers.len != 0 or extra != 0) try allocation.leaveOut(func, vectors.registers, extra);
