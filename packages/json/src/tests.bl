@@ -460,6 +460,25 @@ fn what_json_cannot_say_is_refused_by_path() {
 }
 
 #[test]
+fn after_a_comma_the_reader_requires_another_item() {
+    for (text, at, what) in [
+        ("[{}, \n ]", 7, What::Unexpected { found: ']', expected: Expected::Value }),
+        ("{\"a\":[], \t}", 10, What::Unexpected { found: '}', expected: Expected::Key }),
+        ("[0, 18446744073709551616]", 4, What::IntegerOutOfRange),
+    ] {
+        let mut reader = ok(Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()));
+        let failure = loop {
+            match reader.next() {
+                Ok(Some(_)) => {},
+                other => break err(other),
+            }
+        };
+        assert_eq!(failure, Error { at, what }, "{text}");
+        assert_eq!(reader.next(), Err(failure));
+    }
+}
+
+#[test]
 fn the_reader_streams_events() {
     let text = br#"{"a": [1, "x\n"], "b": "y"}"#;
     let mut reader = ok(Reader::new_in(text, Limits::SHIPPED, heap()));

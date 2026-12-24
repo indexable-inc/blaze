@@ -167,14 +167,12 @@ pub(crate) enum Raw<'t, N> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
-    /// A value: at the top, after `:`, or after `,` in a list.
+    /// A value at the top or after `:` in a map.
     Value,
     /// Just after `[`.
     FirstInList,
     /// Just after `{`.
     FirstInMap,
-    /// After `,` in a map.
-    Key,
     /// After a whole value.
     AfterValue,
     /// Terminal. The reader's cursor now holds the diagnostic offset.
@@ -261,15 +259,10 @@ impl<'t, S: Allocator> Reader<'t, S> {
     /// The next event, or `None` once the top value is whole and only blanks follow.
     /// An error is terminal. Later calls return it without rescanning or accepting a suffix.
     pub fn next(&mut self) -> Result<Option<Item<'t>>, Error> {
-        let result = match self.advance(core::convert::identity) {
-            Ok(Some(Raw::Number(token))) => {
-                let at = token.at;
-                numeric(token).map(|event| Some(Item { at, event }))
-            }
-            Ok(Some(Raw::Item(item))) => Ok(Some(item)),
-            Ok(None) => Ok(None),
-            Err(error) => Err(error),
-        };
+        let result = self.step(core::convert::identity, |token| {
+            let at = token.at;
+            numeric(token).map(|event| Item { at, event })
+        });
         if let Err(error) = result {
             self.at = error.at;
             self.state = State::Failed(error.what);
@@ -278,64 +271,67 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     pub(crate) fn advance<N>(&mut self, keep: impl FnOnce(Number<'t>) -> N) -> Result<Option<Raw<'t, N>>, Error> {
-        loop {
-            if !matches!(self.state, State::Failed(_)) {
-                self.spaces();
-            }
-            let at = self.at;
-            match self.state {
-                State::Failed(what) => return Err(Error { at, what }),
-                State::AfterValue => match (self.stack.top(), self.peek()) {
-                    (None, None) => return Ok(None),
-                    (None, Some(_)) => return Err(self.unexpected(at, Expected::End)),
-                    (Some(true), Some(b',')) => {
-                        self.at += 1;
-                        self.state = State::Key;
-                    }
-                    (Some(false), Some(b',')) => {
-                        self.at += 1;
-                        self.state = State::Value;
-                    }
-                    (Some(true), Some(b'}')) => return Ok(Some(self.close(Event::EndMap))),
-                    (Some(false), Some(b']')) => return Ok(Some(self.close(Event::EndList))),
-                    (Some(true), None | Some(_)) => return Err(self.unexpected(at, Expected::CommaOrEndMap)),
-                    (Some(false), None | Some(_)) => return Err(self.unexpected(at, Expected::CommaOrEndList)),
-                },
-                State::FirstInList if self.peek() == Some(b']') => {
-                    return Ok(Some(self.close(Event::EndList)));
-                }
-                State::FirstInMap if self.peek() == Some(b'}') => {
-                    return Ok(Some(self.close(Event::EndMap)));
-                }
-                State::FirstInMap | State::Key => {
-                    let expected = if self.state == State::Key { Expected::Key } else { Expected::KeyOrEndMap };
-                    if self.peek() != Some(b'"') {
-                        return Err(self.unexpected(at, expected));
-                    }
-                    let key = self.string()?;
-                    self.spaces();
-                    if self.peek() != Some(b':') {
-                        return Err(self.unexpected(self.at, Expected::Colon));
-                    }
-                    self.at += 1;
-                    self.state = State::Value;
-                    return Ok(Some(Raw::Item(Item { at, event: Event::Key(key) })));
-                }
-                State::Value | State::FirstInList => {
-                    let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
-                    return self.value(expected, keep).map(Some);
-                }
-            }
+        self.step(Raw::Item, |n| Ok(Raw::Number(keep(n))))
+    }
+
+    /// Return each number in the form the caller consumes. Reading events
+    /// converts it here, while a document keeps the original spelling.
+    fn step<T>(
+        &mut self,
+        take: impl FnOnce(Item<'t>) -> T,
+        keep: impl FnOnce(Number<'t>) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        if !matches!(self.state, State::Failed(_)) {
+            self.spaces();
         }
+        let at = self.at;
+        // After a comma the next item is mandatory, even after blanks.
+        let want_key = match self.state {
+            State::Failed(what) => return Err(Error { at, what }),
+            State::AfterValue => match (self.stack.top(), self.peek()) {
+                (None, None) => return Ok(None),
+                (None, Some(_)) => return Err(self.unexpected(at, Expected::End)),
+                (Some(map), Some(b',')) => {
+                    self.at += 1;
+                    self.spaces();
+                    map
+                }
+                (Some(true), Some(b'}')) => return Ok(Some(take(self.close(Event::EndMap)))),
+                (Some(false), Some(b']')) => return Ok(Some(take(self.close(Event::EndList)))),
+                (Some(true), None | Some(_)) => return Err(self.unexpected(at, Expected::CommaOrEndMap)),
+                (Some(false), None | Some(_)) => return Err(self.unexpected(at, Expected::CommaOrEndList)),
+            },
+            State::FirstInList if self.peek() == Some(b']') => return Ok(Some(take(self.close(Event::EndList)))),
+            State::FirstInMap if self.peek() == Some(b'}') => return Ok(Some(take(self.close(Event::EndMap)))),
+            State::FirstInMap => true,
+            State::FirstInList | State::Value => false,
+        };
+        if !want_key {
+            let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
+            return self.value(expected, take, keep).map(Some);
+        }
+        let at = self.at;
+        if self.peek() != Some(b'"') {
+            let expected = if self.state == State::FirstInMap { Expected::KeyOrEndMap } else { Expected::Key };
+            return Err(self.unexpected(at, expected));
+        }
+        let key = self.string()?;
+        self.spaces();
+        if self.peek() != Some(b':') {
+            return Err(self.unexpected(self.at, Expected::Colon));
+        }
+        self.at += 1;
+        self.state = State::Value;
+        Ok(Some(take(Item { at, event: Event::Key(key) })))
     }
 
     /// The `]` or `}` at the cursor.
-    fn close<N>(&mut self, event: Event<'t>) -> Raw<'t, N> {
+    fn close(&mut self, event: Event<'t>) -> Item<'t> {
         let at = self.at;
         self.at += 1;
         self.stack.pop();
         self.state = State::AfterValue;
-        Raw::Item(Item { at, event })
+        Item { at, event }
     }
 
     fn open(&mut self, map: bool) -> Result<(), Error> {
@@ -354,16 +350,21 @@ impl<'t, S: Allocator> Reader<'t, S> {
         Ok(())
     }
 
-    fn value<N>(&mut self, expected: Expected, keep: impl FnOnce(Number<'t>) -> N) -> Result<Raw<'t, N>, Error> {
+    fn value<T>(
+        &mut self,
+        expected: Expected,
+        take: impl FnOnce(Item<'t>) -> T,
+        keep: impl FnOnce(Number<'t>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let at = self.at;
         let event = match self.peek() {
             Some(b'{') => {
                 self.open(true)?;
-                return Ok(Raw::Item(Item { at, event: Event::StartMap }));
+                return Ok(take(Item { at, event: Event::StartMap }));
             }
             Some(b'[') => {
                 self.open(false)?;
-                return Ok(Raw::Item(Item { at, event: Event::StartList }));
+                return Ok(take(Item { at, event: Event::StartList }));
             }
             Some(b'"') => Event::Text(self.string()?),
             Some(b't') => self.literal("true", Event::Bool(true))?,
@@ -372,12 +373,12 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Some(b'-' | b'0'..=b'9') => {
                 let token = Number::read(self.text, &mut self.at, self.most_number_len, keep)?;
                 self.state = State::AfterValue;
-                return Ok(Raw::Number(token));
+                return token;
             }
             None | Some(_) => return Err(self.unexpected(at, expected)),
         };
         self.state = State::AfterValue;
-        Ok(Raw::Item(Item { at, event }))
+        Ok(take(Item { at, event }))
     }
 
     fn literal(&mut self, word: &'static str, event: Event<'t>) -> Result<Event<'t>, Error> {
