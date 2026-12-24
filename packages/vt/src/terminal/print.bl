@@ -60,17 +60,61 @@ fn continues(cps: &[u32], c: u32) -> bool {
 }
 
 impl<P: Planted<VtPlant>> Terminal<'_, P> {
-    fn width(&mut self, c: u32) -> usize {
+    fn width(widths: &mut super::Widths, c: u32) -> usize {
         if c <= 0xFF {
             return 1;
         }
         let [low, ..] = c.to_le_bytes();
-        let i = usize::from(low) % self.widths.len();
-        let slot = &mut self.widths[i];
+        let i = usize::from(low) % widths.len();
+        let slot = &mut widths[i];
         if slot.0 != c {
             *slot = (c, cp_width(c));
         }
         slot.1
+    }
+
+    /// Decode straight into a blank row suffix. The parser owns the first byte we cannot
+    /// commit, including anything incomplete, malformed, wrapped or joined to a prior cell.
+    pub(super) fn append_text(&mut self, bytes: &[u8]) -> usize {
+        if self.status_display != StatusDisplay::Main || self.modes.get(Mode::Insert)
+            || self.modes.get(Mode::GraphemeCluster)
+        {
+            return 0;
+        }
+        let (cols, region) = (self.cols, self.region);
+        let (s, widths) = self.screen_and_widths();
+        let x = s.cursor.x;
+        let limit = if x > region.right { cols } else { region.right + 1 };
+        if s.cursor.pending_wrap || x >= limit {
+            return 0;
+        }
+        let mut rest = bytes;
+        let mut last = None;
+        let allow_wide = limit.saturating_sub(region.left) > 1;
+        let n = s.append_plain(limit, |room| {
+            let &first = rest.first()?;
+            if first.is_ascii() && !(0x20..=0x7E).contains(&first) {
+                return None;
+            }
+            let (ch, tail) = crate::utf8::Decoder::new().next(rest)?;
+            if ch == char::REPLACEMENT_CHARACTER || ch == '\u{10EEEE}' {
+                return None;
+            }
+            let cp = u32::from(ch);
+            let width = Self::width(widths, cp);
+            if width == 0 || width > room || (width == 2 && !allow_wide) {
+                return None;
+            }
+            last = Some(cp);
+            rest = tail;
+            Some((cp, width == 2))
+        });
+        if n == 0 {
+            return 0;
+        }
+        s.cursor.advance(n, limit);
+        self.previous_char = last;
+        bytes.len() - rest.len()
     }
 
     /// A wide glyph, a combining mark or the kitty placeholder needs its own cell handling.
@@ -83,7 +127,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             return;
         }
         while !rest.is_empty() {
-            let n = rest.iter().position(|&c| c == '\u{10EEEE}' || self.width(u32::from(c)) != 1);
+            let n = rest.iter().position(|&c| c == '\u{10EEEE}' || Self::width(&mut self.widths, u32::from(c)) != 1);
             let (run, remaining) = rest.split_at(n.unwrap_or(rest.len()));
             self.print_run(run, Text::Narrow);
             let Some((&c, tail)) = remaining.split_first() else { break };
@@ -131,8 +175,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             }
             return run.len();
         }
-        s.cursor.pending_wrap = x + run.len() == limit;
-        s.cursor.x = (x + run.len()).min(limit - 1);
+        s.cursor.advance(run.len(), limit);
         self.previous_char = Some(last.into());
         run.len()
     }
@@ -163,7 +206,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             return;
         }
 
-        let width = self.width(c);
+        let width = Self::width(&mut self.widths, c);
         if width == 0 {
             if self.modes.get(Mode::GraphemeCluster) {
                 return;

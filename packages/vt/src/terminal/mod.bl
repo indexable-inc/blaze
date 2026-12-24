@@ -34,6 +34,8 @@ pub use kitty::{KittyCells, KittyScreen};
 pub use modes::{Mode, ModeState, MouseEvents, MouseFormat};
 pub(crate) use print::cp_width;
 
+type Widths = [(u32, usize); 32];
+
 fn clamp_u16(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
@@ -420,7 +422,7 @@ pub struct Terminal<'a, P: Planted<VtPlant> = NoPlant> {
     flags: Flags,
     previous_char: Option<u32>,
     /// The Unicode width table is fixed. Remember recently printed code points across feeds.
-    widths: [(u32, usize); 32],
+    widths: Widths,
     status_display: StatusDisplay,
     title: Vec<u8>,
     pwd: Vec<u8>,
@@ -577,10 +579,15 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
 
     /// The screen shown, writable.
     pub fn screen_mut(&mut self) -> &mut Screen<'a, P> {
-        match self.active {
+        self.screen_and_widths().0
+    }
+
+    fn screen_and_widths(&mut self) -> (&mut Screen<'a, P>, &mut Widths) {
+        let screen = match self.active {
             Which::Primary => &mut self.primary,
             Which::Alternate => self.alternate.as_mut().unwrap_or(&mut self.primary),
-        }
+        };
+        (screen, &mut self.widths)
     }
 
     pub fn primary(&self) -> &Screen<'a, P> {

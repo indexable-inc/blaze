@@ -295,7 +295,8 @@ test "planted allocation faults are all refused" {
 
 /// A loop over more vectors than calls leave registers for. Then it returns, or gives its place to itself with `become`.
 fn wide(a: std.mem.Allocator, become: bool) !ssa.Module {
-    const count = 28;
+    // Keep all saved registers busy even when the exit shares the backedge values.
+    const count = 32;
     var m = ssa.Module{};
     errdefer m.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "wide", &.{ .ptr, .u64 }, .void);
@@ -312,7 +313,8 @@ fn wide(a: std.mem.Allocator, become: bool) !ssa.Module {
     for (0..count) |v| {
         const x = try b.readVar(@intCast(v), loop);
         const y = try b.readVar(@intCast((v + 1) % count), loop);
-        try b.writeVar(@intCast(v), loop, try b.v128(.vadd_u32x4, x, y));
+        // Exchanging the two reloads must change what the operation computes.
+        try b.writeVar(@intCast(v), loop, try b.v128(.vsub_u32x4, x, y));
     }
     try b.branch(n, loop, exit);
     b.switchToBlock(exit);
