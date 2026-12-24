@@ -377,6 +377,17 @@ fn interleave(op: Op, len: u32, idx: lanes.Indices) ?struct { op: VectorOp, x: b
         Op.sized(op.lane, .{ .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2 })) orelse return null };
 }
 
+/// Lanes in a row that begin inside one input and go on at the start of the other, or of the same one.
+fn window(len: u32, idx: lanes.Indices) ?struct { x: bool, y: bool, from: u32 } {
+    const first = idx.at(0);
+    const from = first % len;
+    if (from == 0) return null;
+    const next = idx.at(len - from);
+    if (next % len != 0) return null;
+    for (0..len) |i| if (idx.at(i) != if (i < len - from) first + i else next + i - (len - from)) return null;
+    return .{ .x = first < len, .y = next < len, .from = from };
+}
+
 /// The instruction that takes every second lane of both inputs.
 fn halved(op: Op, idx: lanes.Indices) ?VectorOp {
     const from = idx.at(0);
@@ -416,6 +427,10 @@ fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !vo
         try b.store128(dest, try b.v128(z.op, first, try b.load128(t, if (z.y) x else y, 0)), 0);
         return;
     }
+    if (op.size == 16 and len * op.lane == 16) if (window(len, idx)) |w| {
+        const first = try b.load128(.u8x16, if (w.x) x else y, 0);
+        return b.store128(dest, try b.window(first, try b.load128(.u8x16, if (w.y) x else y, 0), @intCast(w.from * op.lane)), 0);
+    };
     // SSE2 has no table.
     const packed_ = op.size == 16 and len * op.lane == 16 and (c.target == .apple_arm64 or c.target == .aapcs64);
     if (packed_) if (halved(op, idx)) |every| {

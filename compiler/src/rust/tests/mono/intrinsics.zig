@@ -145,6 +145,10 @@ test "rust.code fills, overlapping copies and volatile accesses" {
         "let mut a=[0u8;24]; let p=&raw mut a[3]; unaligned_volatile_store(p as *mut u32,70000); unaligned_volatile_store(&raw mut a[7] as *mut u64,1<<40); if a[2]==0&&a[3]==112&&a[12]==1&&unaligned_volatile_load(p as *const u32)==70000&&unaligned_volatile_load(&raw const a[7] as *const u64)==1<<40 {37} else {0}",
         // More units than are written out one by one.
         "let mut a=[1u32;100]; let mut b=a; b[99]=36; volatile_store(&raw mut a,b); let c=volatile_load(&raw const a); (c[0]+c[99]) as i32",
+        // Down, onto itself, and up.
+        "let mut to=0usize; let mut good=37; while to<7 { let mut a=[0u32;80]; let mut i=0usize; while i<80 {a[i]=i as u32; i+=1;} copy(&raw const a[3],&raw mut a[to],70); i=0; while i<80 { let want=if i>=to&&i<to+70 {i+3-to} else {i}; if a[i]!=want as u32 {good=0;} i+=1; } to+=1; } good",
+        "let mut to=0usize; let mut good=37; while to<7 { let mut a=[0u32;80]; let mut i=0usize; while i<80 {a[i]=i as u32; i+=1;} volatile_copy_memory(&raw mut a[to],&raw const a[3],70); i=0; while i<80 { let want=if i>=to&&i<to+70 {i+3-to} else {i}; if a[i]!=want as u32 {good=0;} i+=1; } to+=1; } good",
+        "let mut a=[1u64;40]; a[0]=30; a[39]=7; let p=&raw mut a; let q=p; *p=*q; let b=a; (b[0]+b[39]) as i32",
         "let mut x=1u128<<100; volatile_store(&raw mut x,1u128<<90|37); let y=volatile_load(&raw const x); if (y>>90) as i32==1 {y as i32} else {0}",
     }) |case| {
         dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {

@@ -322,6 +322,8 @@ pub const VectorOp = enum(u8) {
 
     /// The low byte of each product.
     vmul_u8x16,
+    /// The 16 bytes that begin `by` bytes into the first input, with the second behind it. The width is 16.
+    vwindow,
 
     /// For the instruction with this number of operands.
     pub fn encoded(onto: bool, operands: usize) VectorOp {
@@ -356,7 +358,7 @@ pub const VectorOp = enum(u8) {
     /// Whether `Turn` belongs to it. `encode` alone is not an operation then.
     pub fn immediate(self: VectorOp) bool {
         return switch (self) {
-            .vshli, .vshri, .vsari, .vroli => true,
+            .vshli, .vshri, .vsari, .vroli, .vwindow => true,
             else => false,
         };
     }
@@ -403,7 +405,7 @@ pub const VectorOp = enum(u8) {
     /// Register-only operations with two inputs and no destination read.
     pub fn packet(self: VectorOp) ?IrType {
         return switch (self) {
-            .vand128, .vor128, .vxor128, .vadd_u8x16, .vsub_u8x16, .vmul_u8x16, .veq_u8x16, .vgt_i8x16, .vqadd_u8x16, .vqadd_i8x16, .vqsub_u8x16, .vqsub_i8x16, .vlow_u8x16, .vhigh_u8x16, .vshl_u8x16, .vshr_u8x16, .vshr_i8x16, .veven_u8x16, .vodd_u8x16, .vpairs_u8x16 => .u8x16,
+            .vand128, .vor128, .vxor128, .vadd_u8x16, .vsub_u8x16, .vmul_u8x16, .vwindow, .veq_u8x16, .vgt_i8x16, .vqadd_u8x16, .vqadd_i8x16, .vqsub_u8x16, .vqsub_i8x16, .vlow_u8x16, .vhigh_u8x16, .vshl_u8x16, .vshr_u8x16, .vshr_i8x16, .veven_u8x16, .vodd_u8x16, .vpairs_u8x16 => .u8x16,
             .vadd_u16x8, .vsub_u16x8, .vmul_u16x8, .veq_u16x8, .vgt_i16x8, .vqadd_u16x8, .vqadd_i16x8, .vqsub_u16x8, .vqsub_i16x8, .vlow_u16x8, .vhigh_u16x8, .vshl_u16x8, .vshr_u16x8, .vshr_i16x8, .veven_u16x8, .vodd_u16x8, .vpairs_u16x8 => .u16x8,
             .vadd_u32x4, .vsub_u32x4, .vmul_u32x4, .veq_u32x4, .vgt_i32x4, .vlow_u32x4, .vhigh_u32x4, .vshl_u32x4, .vshr_u32x4, .vshr_i32x4, .veven_u32x4, .vodd_u32x4, .vpairs_u32x4 => .u32x4,
             .vadd_u64x2, .vsub_u64x2, .vmul_u64x2, .vlow_u64x2, .vhigh_u64x2, .vshl_u64x2, .vshr_u64x2, .vshr_i64x2 => .u64x2,
@@ -421,7 +423,7 @@ pub const VectorOp = enum(u8) {
         return switch (self) {
             .vcode1, .vonto1 => false,
             .vcode2, .vcode3, .vonto2 => true,
-            .tbl, .vwords, .vpick128, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
+            .tbl, .vwindow, .vwords, .vpick128, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
             .vsub_f32x4, .vsub_f64x2, .vdiv_f32x4, .vdiv_f64x2, .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2, .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 => true,
             .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2, .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 => true,
             .vshli, .vshri, .vsari, .vroli => false,
@@ -454,7 +456,7 @@ pub const VectorOp = enum(u8) {
         if (self.lanewise() or self.shifts() != null) return true;
         return switch (self) {
             .vshli, .vshri, .vsari, .vroli => false,
-            .eq, .and_, .or_, .xor, .tbl, .pmax, .vwords, .vstore128, .vadd_u64x2, .vmul_u64x2, .vmul_u8x16, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vpick128, .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4, .cas128 => true,
+            .vwindow, .eq, .and_, .or_, .xor, .tbl, .pmax, .vwords, .vstore128, .vadd_u64x2, .vmul_u64x2, .vmul_u8x16, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vpick128, .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4, .cas128 => true,
             .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             else => unreachable,
         };

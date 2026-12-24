@@ -70,6 +70,8 @@ pub const Pass = enum {
     // A function that is about to be emitted.
     reductions,
     rotations,
+    /// A mask as part of the operation that makes the word.
+    low_parts,
     byte_search,
     /// One of many small constants is a bit of a mask.
     sets,

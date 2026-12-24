@@ -3,6 +3,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const inliner = @import("inliner.zig");
+const Address = @import("address.zig");
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 
@@ -31,7 +32,7 @@ const Domain = struct {
         switch (v.op) {
             .copy, .reinterpret => d.visit(f, v.lhs),
             .fn_ptr => d.found(v.aux),
-            .add => if (method(d.module, f, v)) |id_| d.found(id_) else {
+            .add => if (method(d.module, f, id)) |id_| d.found(id_) else {
                 d.exact = false;
             },
             .select => {
@@ -52,17 +53,19 @@ const Domain = struct {
 
 /// The function that an entry of a vtable leads to, if `sum` adds the distance that is stored there to where it is stored.
 /// So a call through `&dyn Trait` whose type is known after all is a call of one function.
-fn method(m: *const ssa.Module, f: *const ssa.Function, sum: ssa.Inst) ?u32 {
-    for ([_][2]Id{ .{ sum.lhs, sum.rhs }, .{ sum.rhs, sum.lhs } }) |side| {
-        const signed = f.insts.get(side[1]);
+fn method(m: *const ssa.Module, f: *const ssa.Function, sum: Id) ?u32 {
+    const address = Address.of(f, sum) orelse return null;
+    if (address.scale != 1) return null;
+    for (address.parts, [_]Id{ address.parts[1], address.parts[0] }) |distance, table| {
+        const signed = f.insts.get(distance);
         if (signed.op != .asr or !by32(f, signed)) continue;
         const wide = f.insts.get(signed.lhs);
         if (wide.op != .shl or !by32(f, wide)) continue;
         const load = f.insts.get(wide.lhs);
         if (load.op != .load32) continue;
-        const from = constantPlace(f, load.lhs) orelse continue;
-        const at = from + load.rhs;
-        if (constantPlace(f, side[0]) != at) continue;
+        const at = (constantPlace(f, load.lhs) orelse continue) + load.rhs;
+        const start = f.insts.get(table);
+        if (start.op != .str_ptr or start.lhs +% address.at != at) continue;
         const entries = m.vtable_entries.items;
         const i = std.sort.partitionPoint(ssa.VtableEntry, entries, at, struct {
             fn before(place: u64, e: ssa.VtableEntry) bool {
@@ -80,22 +83,9 @@ fn by32(f: *const ssa.Function, shift: ssa.Inst) bool {
 
 /// How far into the constants of the module an address is.
 fn constantPlace(f: *const ssa.Function, address: Id) ?u64 {
-    var id = address;
-    var offset: u64 = 0;
-    for (0..16) |_| {
-        const x = f.insts.get(id);
-        switch (x.op) {
-            .copy, .reinterpret => id = x.lhs,
-            .add, .gep => {
-                if (f.insts.items(.op)[x.rhs] != .const_u64) return null;
-                offset +%= f.constValueAt(x.rhs) *% (if (x.op == .gep) x.aux else 1);
-                id = x.lhs;
-            },
-            .str_ptr => return if (offset <= x.rhs) x.lhs + offset else null,
-            else => return null,
-        }
-    }
-    return null;
+    const place = Address.known(f, address);
+    const x = f.insts.get(place.from);
+    return if (x.op == .str_ptr and place.at <= x.rhs) x.lhs + place.at else null;
 }
 
 pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
@@ -217,7 +207,8 @@ test "a method that comes from a constant vtable is called by name" {
     const t = std.testing;
     const a = t.allocator;
     // Which entry the distance is read from, and to which the program adds it.
-    for ([_][2]u32{ .{ 0, 0 }, .{ 1, 1 }, .{ 0, 1 }, .{ 2, 2 } }) |entry| {
+    // The number of that place is added to the start of the constants, or at last.
+    for ([_][2]u32{ .{ 0, 0 }, .{ 1, 1 }, .{ 0, 1 }, .{ 2, 2 } }) |entry| for ([_]bool{ false, true }) |last| {
         var m: ssa.Module = .{};
         defer m.deinit(a);
         for ([_][]const u8{ "drop", "write" }) |name| {
@@ -234,7 +225,8 @@ test "a method that comes from a constant vtable is called by name" {
         const base = try b.reinterpret(try b.strPtr(table, 24), .u64);
         const by = try b.constU64(32);
         const far = try b.asr(try b.shl(try b.load32(base, 16 + 4 * entry[0]), by), by);
-        const to = try b.add(try b.add(base, try b.constU64(16 + 4 * entry[1])), far);
+        const place = try b.constU64(16 + 4 * entry[1]);
+        const to = if (last) try b.add(try b.add(base, far), place) else try b.add(try b.add(base, place), far);
         try b.ret(try b.callIndirect(to, .u64, &.{try b.param(0)}));
         const id = try m.addFunction(a, try b.finish());
         const known = entry[0] == entry[1] and entry[0] < 2;
@@ -243,5 +235,5 @@ test "a method that comes from a constant vtable is called by name" {
         const call = std.mem.findScalar(ssa.Op, f.insts.items(.op), .call);
         try t.expectEqual(known, call != null);
         if (call) |i| try t.expectEqual(entry[0], f.insts.items(.aux)[i]);
-    }
+    };
 }

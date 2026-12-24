@@ -53,10 +53,14 @@ pub fn program(a: Allocator, seed: u64) !ssa.Module {
     return m;
 }
 
+/// Sees every run until the test takes it away.
+pub threadlocal var watch: ?*ssa.Interp.Watch = null;
+
 /// Null when the program does what the interpreter cannot follow, such as a loop for longer than its fuel.
 /// `lie` is the claim of error.FalseClaim.
 pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u64, lie: *?ssa.Interp.Lie) error{ FalseClaim, OutOfMemory }!?Outcome {
     var i = ssa.Interp.init(a, m, .{ .fuel = steps });
+    i.watch = watch;
     const array = i.allocate(array_bytes, 8) catch unreachable;
     const object = i.allocate(array_bytes, 8) catch unreachable;
     i.give() catch unreachable;
@@ -193,7 +197,7 @@ fn number(name: [:0]const u8) !?u64 {
 }
 
 /// One line for each instruction, with its fields as they are.
-fn show(m: *const ssa.Module, when: []const u8) void {
+pub fn show(m: *const ssa.Module, when: []const u8) void {
     for (m.functions.items, 0..) |*f, n| {
         std.debug.print("{s}: function {d}\n", .{ when, n });
         for (0..f.insts.len) |i| {
