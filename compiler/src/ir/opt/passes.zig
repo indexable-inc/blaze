@@ -21,6 +21,7 @@ pub const Pass = enum {
     sinking,
     wanted_bits,
     private_layout,
+    pointer_walks,
     periodic,
     unroll,
     /// One branch asks about the checks of four turns.

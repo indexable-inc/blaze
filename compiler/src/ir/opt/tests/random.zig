@@ -67,3 +67,11 @@ test "an optimized module keeps what random programs do" {
         }
     }.change);
 }
+
+test "walks that count keep what random programs do" {
+    try check(std.testing.allocator, 400, each(struct {
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            _ = try @import("../pointer_walks.zig").run(a, f, scratch);
+        }
+    }.pass));
+}

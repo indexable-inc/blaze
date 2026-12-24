@@ -44,3 +44,9 @@ pub const checked_loops = 16;
 /// How long a question at the top of a loop is when each turn ends with a copy of it, and how many loops a round takes.
 pub const rotated_insts = 8;
 pub const rotated_loops = 64;
+
+/// How many comparisons one byte may take: a value, a span, or a value that the program computes.
+pub const searched_tests = 3;
+
+/// Each search takes about 90 instructions.
+pub const searched_loops = 8;
