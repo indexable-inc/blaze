@@ -65,7 +65,7 @@ code-store,1422,61,9,0
 codemod,4521,118,26,0
 collection-check,157,11,0,0
 columns,8338,558,69,0
-commonmark,15488,361,75,0
+commonmark,15527,361,76,0
 comptime,10572,422,44,0
 comptime/rungs/derive-hello,30,1,0,0
 cond,3973,206,21,0
@@ -231,7 +231,7 @@ markup,2977,106,11,0
 math,4245,383,24,0
 measured-run,61,4,0,0
 mem,29379,1545,251,606
-memchr,3269,246,23,63
+memchr,3319,249,24,63
 memo,1597,116,19,0
 memo-map,1697,86,18,19
 memo-row,6,1,0,0
