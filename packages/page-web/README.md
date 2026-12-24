@@ -2,12 +2,17 @@
 
 The page is a preview. Building it leaves the published site alone.
 From the repository root on macOS, use a native build of this checkout so the
-REPL can use the confined runner.
+REPL can use the confined runner. Refresh the [package directory](/packages/page-directory/README.md)
+after changing package membership. A change inside an existing package can also
+change an answer on the page. Check both inputs before building the WebAssembly
+module, which embeds the [source counts](/packages/page-lessons/README.md).
 
 ```sh
 set -e -o pipefail
 (cd compiler && zig build)
 export PATH="$PWD/compiler/zig-out/bin:$PATH"
+blaze repl < packages/page-directory/index.repl | sed -n '/^packages\//p' | diff -u packages/page-directory/src/index.txt -
+blaze eval - < packages/page-lessons/census.repl | sed -n 's/^row //p' | diff -u packages/page-lessons/src/snapshot.csv -
 out=packages/page-web/dist
 mkdir -p "$out"
 blaze test packages/page
