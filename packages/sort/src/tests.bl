@@ -915,3 +915,34 @@ fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() -> Result<(
     assert_eq!(counting.inner().live(), 0, "the scratch was not freed");
     Ok(())
 }
+
+#[test]
+fn scattered_prefixes_match_full_key_order() -> Result<(), AllocFailure> {
+    let mut rng = Rng::new(97);
+    for n in [2047, 2048, 3333, 4096, 8192, 10001, 16384, 16385] {
+        for mask in [u64::MAX, 0xff, 0xffff_ffff_ffff, 0xff00_0000_0000_0000] {
+            let mut values: Vec<_> = (0..n).map(|_| rng.next_u64() & mask).collect();
+            let mut expected = values.clone();
+            expected.sort_unstable();
+            crate::sort_in(blaze_own::testing::heap().alloc(), &mut values)?;
+            assert_eq!(values, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn text_order_handles_short_keys_equal_prefixes_and_duplicates() -> Result<(), AllocFailure> {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Label(&'static str, usize);
+    impl AsRef<str> for Label {
+        fn as_ref(&self) -> &str { self.0 }
+    }
+    let names = ["a", "abcdefgh", "abcdefgh\0", "abcdefghé", "abcdefghê", "中", "", "a\0", "b", "abcdefgh"];
+    let mut values: Vec<_> = names.iter().cycle().take(137).enumerate().map(|(i, &s)| Label(s, i)).collect();
+    let mut expected = values.clone();
+    expected.sort_by_key(|label| label.0);
+    crate::sort_text_in(blaze_own::testing::heap().alloc(), &mut values)?;
+    assert_eq!(values, expected);
+    Ok(())
+}

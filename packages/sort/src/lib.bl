@@ -11,7 +11,8 @@
 //! | operation | general form (core) | here, and when |
 //! |---|---|---|
 //! | [`sort`] | `sort_unstable` | core's unstable sort on the keys' integer images, `T: RadixKey`; no allocation (the in-place radix sort lost, see below) |
-//! | [`sort_in`] | `sort`, `sort_unstable` | least-significant-digit radix sort through scratch from the named allocator, `T: RadixKey` |
+//! | [`sort_in`] | `sort`, `sort_unstable` | one high digit and short runs for evenly spread keys, otherwise varying low digits or comparisons, `T: RadixKey` |
+//! | [`sort_text_in`] | `sort` | stable merge sort of text, comparing an initial word before the rest |
 //! | [`sort_by_key_in`] | `sort_by_key` (stable) | stable radix sort of (key image, index) pairs, then the values permuted in place: any `T`, `K: RadixKey`; `key` called once a value |
 //! | [`sort_stable_in`] | `sort` | [`sort_in`] when `T: RadixKey` (specialized); else a bottom-up merge sort, scratch from the named allocator |
 //! | [`sort_unstable`] | `sort_unstable` | [`sort`] when `T: RadixKey` (specialized); else core's |
@@ -42,7 +43,7 @@
 //!
 //! # Floors and measurements (rule 67)
 //!
-//! `examples/cost.bl`, best of 5 rounds, ns a key on this Mac, core against blaze (ratio is
+//! Before the high-digit path, `examples/cost.bl`, best of 5 rounds, ns a key on this Mac, core against blaze (ratio is
 //! core/blaze, above 1 is faster), random keys:
 //!
 //! | row | 4096 | 1e5 | 1e7 |
@@ -66,7 +67,7 @@
 //! are at the read floor (0.04 ns a u32 key at 4096). A search's floor is `log2 n` dependent
 //! loads: 23.79 ns a probe at 1e7 u32 against core's 22.24.
 //!
-//! Where blaze is behind core, kept and stated: [`binary_search`] on unsigned keys (0.86x to
+//! Where the original measurements were behind core: [`binary_search`] on unsigned keys (0.86x to
 //! 0.98x: core's search has no image to compute); [`min`]/[`max`] on unsigned keys below 4096
 //! (0.36x at 256 u32); [`sort_by_key_in`] below a few hundred values (0.51x at 16 u32: the
 //! pair buffer's allocation and the gather are fixed costs); [`sort_in`] on 8-digit keys at
@@ -102,6 +103,6 @@ pub use compare::{cmp, dedup, eq, is_sorted, max, min};
 pub use key::RadixKey;
 pub use search::{binary_search, contains, lower_bound, position};
 pub use sort::{
-    LSD_FROM, TINY, kernels, lsd_from, sort, sort_by_key_in, sort_in, sort_stable_by_in, sort_stable_in, sort_unstable,
+    LSD_FROM, TINY, kernels, lsd_from, sort, sort_by_key_in, sort_in, sort_stable_by_in, sort_stable_in, sort_text_in, sort_unstable,
     sort_unstable_by,
 };
