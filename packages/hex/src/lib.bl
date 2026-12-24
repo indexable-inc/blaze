@@ -204,29 +204,31 @@ pub const fn encoded_len(len: usize) -> Option<usize> {
 
 type V16 = Simd<u8, 16>;
 
-/// The input lanes are nibbles: each is the place of its digit.
+/// Sixteen bytes as 32 digits, high nibble first.
 #[inline(always)]
-fn digits(n: V16) -> V16 { V16::from_array(*b"0123456789abcdef").swizzle_dyn(n) }
-
-/// Sixteen bytes as 32 lowercase digits, high nibble first.
-#[inline(always)]
-fn encode16(bytes: [u8; 16], out: &mut Ascii<'_>) {
+fn encode16(bytes: [u8; 16], digits: V16) -> [V16; 2] {
     let v = V16::from_array(bytes);
-    let (first, second) = digits(v >> V16::splat(4)).interleave(digits(v & V16::splat(15)));
-    out.lanes(first);
-    out.lanes(second);
+    let high = digits.swizzle_dyn(v >> V16::splat(4));
+    let low = digits.swizzle_dyn(v & V16::splat(15));
+    let (first, second) = high.interleave(low);
+    [first, second]
 }
 
 /// `bytes` as two digits each, in the front of `out`, which must hold them.
-/// Only the lowercase path uses SIMD.
 #[inline]
-fn encode_text<'o>(mut bytes: &[u8], out: &'o mut [u8], upper: bool) -> &'o str {
+fn encode_text<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> &'o str {
     let mut out = Ascii::new(out);
+    let digits = V16::from_array(if upper { *UPPER } else { *LOWER });
+    let (blocks, mut bytes) = bytes.as_chunks::<16>();
+    // Share one output range check across four independent lookups.
+    let (groups, rest) = blocks.as_chunks::<4>();
+    for &group in groups {
+        out.vectors(group.map(|block| encode16(block, digits)).as_flattened());
+    }
+    for &block in rest {
+        out.vectors(&encode16(block, digits));
+    }
     if !upper {
-        while let Some((&block, rest)) = bytes.split_first_chunk::<16>() {
-            encode16(block, &mut out);
-            bytes = rest;
-        }
         while let Some((&word, rest)) = bytes.split_first_chunk::<4>() {
             out.word(encode_word(word));
             bytes = rest;
