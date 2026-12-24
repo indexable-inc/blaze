@@ -93,6 +93,11 @@ where
     }
 
     fn run(mut self) -> Result<(), W::Error> {
+        self.run_until(|_| false).map(|_| ())
+    }
+
+    /// Stop after a whole event. Return whether the output needs draining before continuing.
+    fn run_until(&mut self, full: impl Fn(&W) -> bool) -> Result<bool, W::Error> {
         while let Some(event) = self.iter.next() {
             match event {
                 Start(tag) => {
@@ -154,8 +159,11 @@ where
                     self.write("<input disabled=\"\" type=\"checkbox\"/>\n")?;
                 }
             }
+            if full(&self.writer) {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Writes the start of an HTML tag.
@@ -564,6 +572,68 @@ where
     I: Iterator<Item = Event<'a>>,
 {
     HtmlWriter::new(iter, s, Quotes::AsSpecified).run().unwrap()
+}
+
+/// Write the same HTML as [`push_specified_html`] in buffered pieces and flush the sink.
+/// Drain between events so that all fragments use the same string renderer. The buffer
+/// can grow beyond [`blaze_pieces::SIZE`] for one large event.
+pub fn write_specified_html<'a, I, W>(mut sink: W, iter: I) -> std::io::Result<()>
+where
+    I: Iterator<Item = Event<'a>>,
+    W: std::io::Write,
+{
+    let mut writer = HtmlWriter::new(iter, String::with_capacity(blaze_pieces::SIZE), Quotes::AsSpecified);
+    while writer.run_until(|output| output.len() >= blaze_pieces::SIZE).map_err(std::io::Error::other)? {
+        sink.write_all(writer.writer.as_bytes())?;
+        writer.writer.clear();
+    }
+    sink.write_all(writer.writer.as_bytes())?;
+    sink.flush()
+}
+
+#[test]
+fn specified_html_streams_escaped_text_and_propagates_errors() {
+    use std::io::{self, Write};
+
+    struct Sink {
+        bytes: Vec<u8>,
+        fail: io::ErrorKind,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail == io::ErrorKind::BrokenPipe {
+                return Err(self.fail.into());
+            }
+            let count = bytes.len().min(1024);
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(self.fail.into())
+        }
+    }
+
+    let text = format!("# Héllo \"world\"\n\n{}\n\n[β](page \"a&b\")\n", "é".repeat(150_000));
+    let mut expected = String::new();
+    push_specified_html(&mut expected, crate::Parser::new(&text));
+    let mut actual = Vec::new();
+    write_specified_html(&mut actual, crate::Parser::new(&text)).unwrap();
+    assert_eq!(actual, expected.as_bytes());
+    for fail in [io::ErrorKind::BrokenPipe, io::ErrorKind::Other] {
+        let mut sink = Sink { bytes: Vec::new(), fail };
+        let mut events = crate::Parser::new(&text);
+        let error = write_specified_html(&mut sink, &mut events).unwrap_err();
+        assert_eq!(error.kind(), fail);
+        if fail == io::ErrorKind::BrokenPipe {
+            assert!(sink.bytes.is_empty());
+            assert!(events.next().is_some());
+        } else {
+            assert_eq!(sink.bytes, expected.as_bytes());
+            assert!(events.next().is_none());
+        }
+    }
 }
 
 #[test]
