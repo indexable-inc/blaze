@@ -305,6 +305,10 @@ test "rust.ext_safe only what is not proved keeps a check" {
         // Overflow checks are off in this build, which only Rust's editions follow.
         .{ next ++ "fn f(a: &[u32]) -> u32" ++ body, .rust2021, .{ .checks = 1 } },
         .{ "fn f(a: u32, b: u32) -> u32 { a + b }", .rust2021, .{} },
+        // A promise not to panic is proved in Rust's editions too. What is not proved keeps its check, and the effects refuse it.
+        .{ "#[blaze::limit(panic)] fn f(s: &[u8], i: usize) -> u8 { if i < s.len() { s[i] } else { 0 } }", .rust2024, .{} },
+        .{ "#[blaze::limit(panic)] fn f(s: &[u8], i: usize) -> u8 { s[i] }", .rust2024, .{ .checks = 1 } },
+        .{ "fn f(s: &[u8], i: usize) -> u8 { if i < s.len() { s[i] } else { 0 } }", .rust2024, .{ .checks = 1 } },
     };
     for (counts) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
