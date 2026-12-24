@@ -234,6 +234,30 @@ const CMD_COPY_BASE: [u8; 11] = [
     0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16,
 ];
 
+// The 704 commands select two length codes. Resolve their bases and extra-bit
+// counts once, leaving only the bits that come from the stream to decode.
+#[derive(Clone, Copy)]
+type Lengths(insert: u16, copy: u16, insert_bits: u8, copy_bits: u8)
+
+const COMMANDS: [Lengths; 704] = commands();
+
+const fn commands() -> [Lengths; 704] {
+    let mut table = [Lengths { insert: 0, copy: 0, insert_bits: 0, copy_bits: 0 }; 704];
+    let mut symbol = 0;
+    while symbol < 704 {
+        let group = symbol >> 6;
+        let ins = CMD_INSERT_BASE[group] as usize + ((symbol >> 3) & 7);
+        let cp = CMD_COPY_BASE[group] as usize + (symbol & 7);
+        if ins >= INSERT_OFF.len() || cp >= COPY_OFF.len() { panic!("invalid command group"); }
+        table[symbol] = Lengths {
+            insert: INSERT_OFF[ins], copy: COPY_OFF[cp],
+            insert_bits: INSERT_EXTRA[ins], copy_bits: COPY_EXTRA[cp],
+        };
+        symbol += 1;
+    }
+    table
+}
+
 const CL_ORDER: [u8; 18] = [
     1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13,
     14, 15,

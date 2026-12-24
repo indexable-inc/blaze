@@ -83,19 +83,23 @@ impl Blocks {
     }
 
     fn next(mut self, mut b: Bits) -> Result<usize, Error> {
-        if self.left == 0 {
-            let (kind, count) = self.rules.as_ref().ok_or(Error::Invalid)?;
-            let next = match kind.read(mut b)? {
-                0 => self.previous,
-                1 => (self.current + 1) % self.types,
-                v => v - 2,
-            };
-            self.previous = self.current;
-            self.current = next;
-            self.left = block_count(mut b, count)?;
-        }
+        if self.left == 0 { self.switch(mut b)?; }
         self.left -= 1;
         Ok(self.current)
+    }
+
+    #[inline(never)]
+    fn switch(mut self, mut b: Bits) -> Result<(), Error> {
+        let (kind, count) = self.rules.as_ref().ok_or(Error::Invalid)?;
+        let next = match kind.read(mut b)? {
+            0 => self.previous,
+            1 => (self.current + 1) % self.types,
+            v => v - 2,
+        };
+        self.previous = self.current;
+        self.current = next;
+        self.left = block_count(mut b, count)?;
+        Ok(())
     }
 }
 
@@ -154,15 +158,39 @@ fn compressed<A: Allocator + Copy>(
     for _ in 0..ndist { trees.push(b.code(16 + direct + (48 << postfix))?); }
     let (literal, rest) = trees.split_at(nlit);
     let (command, distance) = rest.split_at(cmd.types);
-    let tables = Tables { literal, command, distance, modes: &modes, literals: &literals, distances: &distances, direct, postfix };
+    let tables = Tables {
+        literal, command, distance, modes: &modes, direct, postfix,
+        literals: Selection::new(&literals[..64 * lit.types], 64, nlit),
+        distances: Selection::new(&distances[..4 * dist.types], 4, ndist),
+    };
+    // The caller has checked this meta-block's exact length against max_out.
+    out.try_reserve(end - out.len()).map_err(|_| Error::Allocation)?;
     decode_body(mut b, mut out, mut recent, window, end, mut lit, mut cmd, mut dist, tables)
 }
 
 type Tables<'a>(
     literal: &'a [Code], command: &'a [Code], distance: &'a [Code],
-    modes: &'a [u8; 256], literals: &'a [u8; 16384], distances: &'a [u8; 1024],
+    modes: &'a [u8; 256], literals: Selection<'a>, distances: Selection<'a>,
     direct: usize, postfix: usize,
 )
+
+// When every context in a block selects its own tree, the previous bytes
+// cannot affect the choice. Prove that once while reading the map.
+type Selection<'a> {
+    Single
+    | Block
+    | Context(&'a [u8])
+}
+
+impl<'a> Selection<'a> {
+    fn new(map: &'a [u8], width: usize, count: usize) -> Self {
+        if count == 1 { return Self::Single; }
+        if map.chunks_exact(width).enumerate().all(|(block, row)| row.iter().all(|&id| id as usize == block)) {
+            return Self::Block;
+        }
+        Self::Context(map)
+    }
+}
 
 // Keep the large context maps and prefix-code construction scratch out of the
 // decoder's stack frame. Only the selected blocks change during a meta-block.
@@ -175,27 +203,30 @@ fn decode_body<A: Allocator>(
         let start = b.at;
         let before = out.len();
         let symbol = tables.command.get(cmd.next(mut b)?).ok_or(Error::Invalid)?.read(mut b)?;
-        let group = symbol >> 6;
-        if group >= CMD_INSERT_BASE.len() { return Err(Error::Invalid); }
-        let ins = CMD_INSERT_BASE[group] as usize + ((symbol >> 3) & 7);
-        let cp = CMD_COPY_BASE[group] as usize + (symbol & 7);
-        if ins >= INSERT_OFF.len() || cp >= COPY_OFF.len() { return Err(Error::Invalid); }
-        let insert = INSERT_OFF[ins] as usize + b.take(INSERT_EXTRA[ins] as usize)?;
-        let copy = COPY_OFF[cp] as usize + b.take(COPY_EXTRA[cp] as usize)?;
+        let lengths = COMMANDS.get(symbol).ok_or(Error::Invalid)?;
+        let insert = lengths.insert as usize + b.take(lengths.insert_bits as usize)?;
+        let copy = lengths.copy as usize + b.take(lengths.copy_bits as usize)?;
         if insert > end - out.len() { return Err(Error::Invalid); }
-        out.try_reserve(insert).map_err(|_| Error::Allocation)?;
         for _ in 0..insert {
             let kind = lit.next(mut b)?;
-            let index = if tables.literal.len() == 1 { 0 } else {
-                let mode = *tables.modes.get(kind).ok_or(Error::Invalid)?;
-                *tables.literals.get(kind * 64 + context(mode, out.as_slice())).ok_or(Error::Invalid)? as usize
+            let index = match &tables.literals {
+                .Single => 0,
+                .Block => kind,
+                .Context(map) => {
+                    let mode = *tables.modes.get(kind).ok_or(Error::Invalid)?;
+                    *map.get(kind * 64 + context(mode, out.as_slice())).ok_or(Error::Invalid)? as usize
+                }
             };
             out.push(tables.literal.get(index).ok_or(Error::Invalid)?.read(mut b)? as u8);
         }
         if out.len() == end { break; }
         let code = if symbol < 128 { 0 } else {
             let kind = dist.next(mut b)?;
-            let index = *tables.distances.get(kind * 4 + (copy - 2).min(3)).ok_or(Error::Invalid)? as usize;
+            let index = match &tables.distances {
+                .Single => 0,
+                .Block => kind,
+                .Context(map) => *map.get(kind * 4 + (copy - 2).min(3)).ok_or(Error::Invalid)? as usize,
+            };
             tables.distance.get(index).ok_or(Error::Invalid)?.read(mut b)?
         };
         let back = distance(mut b, code, recent, tables.direct, tables.postfix)?;
@@ -211,7 +242,6 @@ fn decode_body<A: Allocator>(
                 recent.rotate_right(1);
                 recent[0] = back;
             }
-            out.try_reserve(copy).map_err(|_| Error::Allocation)?;
             if !out.extend_back(back, copy) { return Err(Error::Invalid); }
         }
     }
@@ -253,7 +283,6 @@ fn dictionary<A: Allocator>(mut out: own::Vec<u8,A>, size: usize, index: usize, 
     }
     let n = spec.prefix_len + (last - first) + spec.suffix_len;
     if n > end - out.len() { return Err(Error::Invalid); }
-    out.try_reserve(n).map_err(|_| Error::Allocation)?;
     out.extend_from_slice(&TR_STR[spec.prefix..spec.prefix + spec.prefix_len]);
     out.extend_from_slice(&word[first..last]);
     out.extend_from_slice(&TR_STR[spec.suffix..spec.suffix + spec.suffix_len]);

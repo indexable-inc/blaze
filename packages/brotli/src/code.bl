@@ -1,12 +1,12 @@
 //! Brotli takes low bits first, except for the bits of a canonical prefix code.
 use super::{tables::*, Error};
 
-type Bits<'a>(src: &'a [u8], at: usize)
+type Bits<'a>(src: &'a [u8], at: usize, limit: usize)
 
 impl<'a> Bits<'a> {
     fn new(src: &'a [u8]) -> Result<Self, Error> {
-        if src.len() > usize::MAX / 8 { return Err(Error::Limit); }
-        Ok(Self { src, at: 0 })
+        let limit = src.len().checked_mul(8).ok_or(Error::Limit)?;
+        Ok(Self { src, at: 0, limit })
     }
 
     // Look ahead by up to 24 bits. Only the bits consumed need to exist.
@@ -15,20 +15,27 @@ impl<'a> Bits<'a> {
         let word = if let Some(first) = rest.first_chunk::<4>() {
             u32::from_le_bytes(*first)
         } else {
-            let mut last = [0u8; 4];
-            last[..rest.len()].copy_from_slice(rest);
-            u32::from_le_bytes(last)
+            Self::tail(rest)
         };
         (word >> (self.at % 8)) as usize
     }
 
+    #[inline(never)]
+    fn tail(rest: [u8]) -> u32 {
+        let mut last = [0u8; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        u32::from_le_bytes(last)
+    }
+
     fn advance(mut self, n: usize) -> Result<(), Error> {
-        if n > self.src.len() * 8 - self.at { return Err(Error::Truncated); }
-        self.at += n;
+        let next = self.at.checked_add(n).ok_or(Error::Truncated)?;
+        if next > self.limit { return Err(Error::Truncated); }
+        self.at = next;
         Ok(())
     }
 
     fn take(mut self, n: usize) -> Result<usize, Error> {
+        if n == 0 { return Ok(0); }
         let x = self.peek() & ((1usize << n) - 1);
         self.advance(n)?;
         Ok(x)
@@ -77,7 +84,7 @@ type Code(root: [u16; 256], limit: [u16; 16], end: [u16; 16], symbols: [u16; 704
 
 impl Code {
     fn build(lengths: [u8]) -> Result<Self, Error> {
-        let mut c = Self { root: [0; 256], limit: [0; 16], end: [0; 16], symbols: [0; 704] };
+        let mut c = Self { root: [u16::MAX; 256], limit: [0; 16], end: [0; 16], symbols: [0; 704] };
         let mut count = [0usize; 16];
         for len in lengths {
             let i = *len as usize;
@@ -101,9 +108,9 @@ impl Code {
             let len = *value as usize;
             if len == 0 { continue; }
             if len >= slot.len() { return Err(Error::Invalid); }
-            // Zero denotes a long code. Use one-based symbols so even a
-            // single symbol zero, which consumes no bits, has an entry.
-            let packed = ((sym as u16) + 1) << 4;
+            // All symbols fit in ten bits. Reserve the all-ones entry for
+            // long codes, leaving zero for a zero-bit single symbol.
+            let packed = (sym as u16) << 4;
             if used == 1 {
                 c.root.fill(packed);
                 return Ok(c);
@@ -125,10 +132,15 @@ impl Code {
     fn read(self, mut b: Bits) -> Result<usize, Error> {
         let bits = b.peek();
         let entry = self.root[bits & 255] as usize;
-        if entry != 0 {
+        if entry != u16::MAX as usize {
             b.advance(entry & 15)?;
-            return Ok((entry >> 4) - 1);
+            return Ok(entry >> 4);
         }
+        self.long(mut b, bits)
+    }
+
+    #[inline(never)]
+    fn long(self, mut b: Bits, bits: usize) -> Result<usize, Error> {
         let reversed = (bits as u16).reverse_bits();
         for n in 9..=15 {
             let key = reversed >> (16 - n);
