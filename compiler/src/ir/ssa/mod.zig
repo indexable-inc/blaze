@@ -359,10 +359,10 @@ pub const Machine = struct {
     frame: u32,
     /// Where the code is that a text in the source stands for, without what the compiler put around it.
     text: [2]u32 = @splat(0),
-    /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
+    /// The compiler chose the instruction, for a vendor intrinsic.
     vendor: bool = false,
-    /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
-    register_only: bool = false,
+    /// What the instruction can touch beyond its arguments. Unclassified instructions can even do IO.
+    touches: enum(u8) { unknown, registers, state, storage } = .unknown,
     /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
     one: ?One = null,
 

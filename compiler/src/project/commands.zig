@@ -3046,7 +3046,11 @@ test "wasm a package and what it depends on are one module of its exported funct
         \\#[lang = "panic_const_add_overflow"] fn overflow() -> ! { loop {} }
         \\unsafe extern "llvm-intrinsic" {
         \\    #[link_name = "llvm.wasm.memory.grow.i32"] fn grow(memory: u32, pages: usize) -> usize;
+        \\    #[link_name = "llvm.wasm.memory.size.i32"] fn pages(memory: u32) -> usize;
         \\}
+        \\#[blaze::limit(io, alloc)]
+        \\#[unsafe(no_mangle)] pub extern "C" fn size() -> usize { unsafe { pages(0) } }
+        \\#[blaze::limit(io)]
         \\#[unsafe(no_mangle)] pub extern "C" fn reserve(pages: usize) -> usize { unsafe { grow(0, pages) } }
         \\#[unsafe(no_mangle)] pub extern "C" fn relax(at: *mut [f32; 64], rest: f32) -> f32 {
         \\    let xs = unsafe { &mut *at };
@@ -3067,10 +3071,18 @@ test "wasm a package and what it depends on are one module of its exported funct
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(0, try build(t.io, .{ .dir = root, .output = file, .target = .wasm32 }, &out.writer));
     const exported = try wasmExports(a, try tmp.dir.readFileAlloc(t.io, "app/app.wasm", a, .unlimited));
-    try t.expectEqual(3, exported.count());
+    try t.expectEqual(4, exported.count());
+    try t.expectEqual(0, exported.get("size").?);
     try t.expectEqual(0, exported.get("reserve").?);
     try t.expectEqual(0, exported.get("relax").?);
     try t.expectEqual(2, exported.get("memory").?);
+    // Memory belongs to the instance. Reading its size needs state, and growing it needs allocation too.
+    for ([_]S{ "alloc", "state" }) |forbidden| {
+        const stricter = try std.mem.replaceOwned(u8, a, app, "#[blaze::limit(io)]", try std.fmt.allocPrint(a, "#[blaze::limit({s})]", .{forbidden}));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = stricter });
+        try t.expect(0 != try build(t.io, .{ .dir = root, .output = file, .target = .wasm32 }, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), try std.fmt.allocPrint(a, "Forbidden effect {s} in reserve", .{forbidden})) != null);
+    }
     // A host without a linker has no other name to call.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "pub fn f() -> u32 { 1 }" });
     try t.expect(0 != try build(t.io, .{ .dir = root, .output = file, .target = .wasm32 }, &out.writer));

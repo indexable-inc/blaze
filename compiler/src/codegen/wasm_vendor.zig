@@ -4,21 +4,20 @@ const code = @import("wasm_body.zig").code;
 const Slot = @import("inline_asm.zig").Slot;
 const A = std.mem.Allocator;
 
-pub const Row = struct {
-    /// What follows the operands.
-    code: []const u8,
-    /// The first argument is a number that the instruction holds: the memory, which is always the first one.
-    memory: bool,
+pub const Row = enum(u8) {
+    size = 0x3f,
+    grow = 0x40,
 
-    pub fn immediate(row: Row, index: usize, count: usize) bool {
+    /// The first argument is the number of the memory, which the instruction holds.
+    pub fn immediate(_: Row, index: usize, count: usize) bool {
         std.debug.assert(index < count);
-        return row.memory and index == 0;
+        return index == 0;
     }
 };
 
 const rows = std.StaticStringMap(Row).initComptime(.{
-    .{ "llvm.wasm.memory.size.i32", Row{ .code = "\x3f\x00", .memory = true } },
-    .{ "llvm.wasm.memory.grow.i32", Row{ .code = "\x40\x00", .memory = true } },
+    .{ "llvm.wasm.memory.size.i32", .size },
+    .{ "llvm.wasm.memory.grow.i32", .grow },
 });
 
 pub fn find(link: []const u8) ?Row {
@@ -30,14 +29,14 @@ pub fn find(link: []const u8) ?Row {
 pub fn body(a: A, row: Row, in: []const Slot, out: ?Slot) error{ OutOfMemory, InvalidVendorIntrinsic }![]const u8 {
     var text: std.ArrayList(u8) = .empty;
     const result = out orelse return error.InvalidVendorIntrinsic;
-    if (result.size != 4) return error.InvalidVendorIntrinsic;
+    if (result.size != 4 or in.len != @intFromBool(row == .grow)) return error.InvalidVendorIntrinsic;
     try text.appendSlice(a, &.{ code.get, @intFromBool(in.len != 0), code.wrap });
     for (in) |slot| {
         if (slot.size != 4) return error.InvalidVendorIntrinsic;
         try text.appendSlice(a, &.{ code.get, 0, code.wrap, 0x28, 0 });
         try offset(a, &text, slot.offset);
     }
-    try text.appendSlice(a, row.code);
+    try text.appendSlice(a, &.{ @backingInt(row), 0 });
     try text.appendSlice(a, &.{ 0x36, 0 });
     try offset(a, &text, result.offset);
     try text.append(a, code.end);
@@ -59,4 +58,5 @@ test "codegen.wasm_vendor growing memory reads its operand and writes the result
     try std.testing.expectEqualStrings("\x20\x01\xa7\x20\x00\xa7\x28\x00\xc8\x01\x40\x00\x36\x00\x00\x0b", made);
     try std.testing.expectEqual(null, find("llvm.wasm.absent"));
     try std.testing.expectError(error.InvalidVendorIntrinsic, body(arena.allocator(), row, &.{}, null));
+    try std.testing.expectError(error.InvalidVendorIntrinsic, body(arena.allocator(), row, &.{}, .{ .offset = 0, .size = 4 }));
 }

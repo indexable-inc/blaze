@@ -553,7 +553,15 @@ pub fn check(queue: anytype) !void {
             }
         } else if (made.machine) |machine| {
             // What the processor says of itself is not in the arguments, but it is no io.
-            if (asksProcessor(queue.out.target, machine)) sink.seed(.state) else if (!machine.register_only) sink.unknown();
+            switch (machine.touches) {
+                .registers => {},
+                .state => sink.seed(.state),
+                .storage => {
+                    sink.seed(.state);
+                    sink.seed(.alloc);
+                },
+                .unknown => if (asksProcessor(queue.out.target, machine)) sink.seed(.state) else sink.unknown(),
+            }
         } else if (made.external != null) {
             sink.bits |= allowed[i];
         } else if (made.bounds) |target| {
