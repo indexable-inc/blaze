@@ -249,7 +249,12 @@ pub const rows = [_]Row{
         "VACUUM",
     }, "nearest: packages/db and sql") //
     ++ missing("blood-sd", &.{"find and replace"}, "nearest: packages/regex and the program sed") //
-    ++ missing("bfzf", &.{ "instclose", "cli_verdict", "test", "compiler blood !test" }, "no package ranks a fuzzy match") //
+    ++ [_]Row{
+        with(fuzzy("instclose", 64), .{ .exit = 1 }),
+        fuzzy("cli_verdict", 64),
+        fuzzy("test", 32),
+        fuzzy("compiler blood !test", 32),
+    } //
     ++ missing("terminal", &.{"vtebench"}, "nearest: packages/vt, whose parser is measured as packages vt") //
     ++ missing("blood-test", &.{ "cold", "warm", "after an edit" }, "measures the compiler: `blaze test` against `blood test`") //
     // In its bench/ and not in its manifest.
@@ -263,6 +268,10 @@ pub const rows = [_]Row{
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //
     ++ missing("packages", &.{"shader"}, "we have no parser of a shading language") //
     ++ missing("packages", &.{"xz"}, "we have no xz package");
+
+fn fuzzy(comptime query: S, comptime scale: u64) Row {
+    return cli("bfzf", query, "fuzzy", "bfzf", &.{ "-j", "1", "-f", query, "paths100k.txt" }, &.{"paths100k.txt"}, scale);
+}
 
 test "every suite of Blood's manifest has a row" {
     const manifest = [_]S{
