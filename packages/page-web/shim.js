@@ -126,49 +126,54 @@ async function start() {
       view.dirty = true;
     }
   });
-  const adapters = {1:ocean,4:cityGraphics,6:graphics,8:cadGraphics,30:blockGraphics,31:blockGraphics,32:blockGraphics,33:blockGraphics};
+  function hill(el,w,text,patch,invalidate) {
+    let draw, last;
+    mountHill(el.closest('section'),'hill.wasm').then(render => {
+      draw = render;
+      invalidate();
+    }).catch(report);
+    return t => {
+      if (draw) draw(t-last,t);
+      last = t;
+    };
+  }
+  const adapters = {ocean,city:cityGraphics,cloth:graphics,cad:cadGraphics,blocks:blockGraphics,hill};
   for (const el of document.querySelectorAll('[data-surface]')) {
     const id = +el.dataset.surface;
+    const {render,pointer} = el.dataset;
     const camera = el.parentElement.querySelector('canvas[data-camera]');
     let last, film;
     const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,paint(t) {
-      const source = text(w.view(id,still.matches && id===4 ? -1 : still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
+      const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
       if (source !== last) patch(last = source,el);
       if (camera) {
         film ??= ocean(camera,w,text,patch,() => { view.dirty = true; });
         film(t);
       }
     }};
-    if (adapters[id]) view.paint = t => {
-      view.paint = adapters[id](el,w,text,patch,() => { view.dirty = true; });
+    if (render) view.paint = t => {
+      view.paint = adapters[render](el,w,text,patch,() => { view.dirty = true; });
       view.paint(t,view.entered);
-    };
-    if (id === 22) view.paint = () => {
-      view.paint = () => {};
-      mountHill(el.closest('section'),'hill.wasm').then(render => {
-        view.paint = t => render(t-view.last/1000,t);
-        view.dirty = true;
-      }).catch(report);
     };
     views.set(el,view);
     watch.observe(el);
-    if (id === 22 || id === 399 || id >= 40 && id < 47) continue;
-    const box = id === 6 ? el.parentElement : el;
+    if (pointer === 'none') continue;
+    const box = pointer === 'parent' ? el.parentElement : el;
     for (const [name,kind] of [['pointermove',0],['pointerdown',1],['pointerup',2],['pointercancel',2],['pointerleave',3]]) {
       box.addEventListener(name,e => {
-        if (!e.isPrimary || kind === 3 && id !== 2 && id !== 1 && id !== 6) return;
+        if (!e.isPrimary || kind === 3 && !el.hasAttribute('data-leave')) return;
         const pin = e.target.closest('[data-pin]');
-        if (kind === 1 && (id !== 4 || pin)) box.setPointerCapture(e.pointerId);
+        if (kind === 1 && (pointer !== 'pins' || pin)) box.setPointerCapture(e.pointerId);
         const r = box.getBoundingClientRect();
         w.pointer(id,kind,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height,r.width/r.height,clock(),
           pin ? +pin.dataset.pin+1 : 0,+(e.pointerType==='touch'),+(name==='pointercancel'));
-        if (id !== 4 || box.hasPointerCapture(e.pointerId)) view.dirty = true;
+        if (pointer !== 'pins' || box.hasPointerCapture(e.pointerId)) view.dirty = true;
       });
     }
   }
   function tick(ms) {
     for (const [el,v] of views) {
-      if (!v.visible || (v.id === 47 && el.parentElement.inert)) continue;
+      if (!v.visible || el.parentElement.inert) continue;
       if (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id,+still.matches))) continue;
       try { v.paint(ms/1000,v.entered); v.entered = false; }
       catch (e) { report(e); v.visible = false; }
@@ -179,19 +184,18 @@ async function start() {
   }
   addEventListener('resize',refresh);
   still.addEventListener('change',refresh);
-  send(100);
-  send(181,0,'');
+  for (const id of document.body.dataset.init.split(' ')) send(+id,0,'');
   requestAnimationFrame(tick);
 
   // Offer small pieces of idle time to the module. Rendering never waits for this queue.
-  const pending = [...views].filter(([el,v]) => v.id === 6 || el.closest('.card'));
+  const pending = [...views].filter(([el]) => el.hasAttribute('data-prepare'));
   function prepare(deadline) {
     const end = clock() + .005;
     while (pending.length && clock() < end && (!deadline || deadline.timeRemaining() > 2)) {
       const job = pending.shift(), [el,view] = job;
       const small = Math.min(innerWidth, screen.width) < 700;
       if (!w.prepare(view.id,el.clientWidth,el.clientHeight,+still.matches,+small)) pending.push(job);
-      else if (view.id === 6) view.dirty = true;
+      else view.dirty = true;
     }
     if (pending.length) idle();
   }
