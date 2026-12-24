@@ -1,0 +1,129 @@
+//! A ship crossing a sampled sea. The browser supplies a clock and draws the returned SVG.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod ship;
+
+const SKY: &str = r##"
+<defs>
+ <linearGradient id="squall" x2="0" y2="1">
+  <stop stop-color="#182b40"/><stop offset=".33" stop-color="#5b7890"/>
+  <stop offset=".56" stop-color="#e0c7a7"/><stop offset=".68" stop-color="#ff985a"/>
+ </linearGradient>
+ <radialGradient id="glare">
+  <stop stop-color="#fffbc6"/><stop offset=".32" stop-color="#ffab52" stop-opacity=".8"/><stop offset="1" stop-color="#f88331" stop-opacity="0"/>
+ </radialGradient>
+ <linearGradient id="canvas" x2="1" y2=".2">
+  <stop stop-color="#936c56"/><stop offset=".2" stop-color="#dfc099"/><stop offset=".7" stop-color="#fff3cb"/><stop offset=".96" stop-color="#e7a863"/><stop offset="1" stop-color="#ffe0a5"/>
+ </linearGradient>
+ <linearGradient id="fog" x2="0" y2="1">
+  <stop stop-color="#14293d"/><stop offset="1" stop-color="#7598a3"/>
+ </linearGradient>
+ <linearGradient id="brine" x2="0" y2="1">
+  <stop stop-color="#76a2aa"/><stop offset=".35" stop-color="#16536a"/><stop offset="1" stop-color="#082235"/>
+ </linearGradient>
+ <pattern id="scratch" width="7" height="6" patternUnits="userSpaceOnUse">
+  <path d="M-1 2L8 0M-1 5L8 3" stroke="#082438" opacity=".36" stroke-width=".8"/>
+ </pattern>
+ <pattern id="squall-rain" width="111" height="83" patternUnits="userSpaceOnUse">
+  <path d="M3 10l5 14m46 3l3 9m16 5 8 22M1 47l4 11m28 3 6 17m39-76 5 15m18 43 2 4M29 21l1 4" stroke="#e0fbff" stroke-linecap="round"/>
+ </pattern>
+ <path id="bank" d="M-100-50H1300V65Q1230 38 1177 89C1108 49 1082 103 1024 93Q987 129 891 111Q801 157 746 121C670 137 654 84 557 109Q537 89 487 109Q405 145 321 110Q285 173 192 152Q98 187 26 174L-100 220Z"/>
+ <path id="low" d="M-90 290Q64 251 138 267Q185 226 292 255Q240 219 141 230Q74 168 -90 213ZM1300 154Q1118 147 1103 192Q1066 190 1034 214L910 236Q1130 224 1300 252Z"/>
+ <path id="gull" d="M-13-4Q-6-7 0 0Q3-8 13-10" stroke="#10293c" stroke-width="2.4" fill="none"/>
+</defs>
+<path fill="url(#squall)" d="M0 0H1200V600H0Z"/>
+<circle cx="922" cy="312" r="328" fill="url(#glare)"/>
+<circle cx="922" cy="312" r="76" fill="#fff3bb"/>
+<path fill="#fd9d57" opacity=".72" d="M743 309h304l-187 5zm237 27H792l201-4zm-153 14h154l-89 6z"/>
+<use href="#bank" y="49" fill="#173757" opacity=".27"/>
+<use href="#bank" y="31" fill="url(#scratch)"/>
+<use href="#bank" fill="url(#fog)"/>
+<use href="#bank" y="-42" fill="#18293d" opacity=".52"/>
+<use href="#low" y="9" fill="url(#scratch)"/>
+<use href="#low" fill="#244459" opacity=".77"/>
+<path d="M0 327l140-17-80 14 183-11-220 23zM855 281l288-32-114 24 171-5v10l-152 5zM280 177l138-10-188 4z" fill="#2b4758" opacity=".45"/>
+<path d="M0 324l58 19 39-7 43 13 36-4 24 12 127 14 58 23H0ZM1200 275l-67 35-55 3-41 32-67 7-66 36h296z" fill="#31475b" opacity=".55"/>
+<path d="M0 354l110 7 126 18 37 20H0ZM1200 313l-55 29-54 4-75 37h184z" fill="#24384a"/>
+<g fill="#132c3d"><path d="M105 367l5-48h8l6 48M106 320v-3h16v3M107 309l7-8 7 8z"/><path fill="#fff2a2" d="M109 309h10v8h-10z"/></g>
+<use href="#gull" x="232" y="198"/>
+<use href="#gull" x="185" y="182"/>
+<use href="#gull" x="260" y="170"/>
+<use href="#gull" x="1020" y="309"/>
+"##;
+
+fn wave(out: &mut impl core::fmt::Write, sea: ocean::Sea, t: f64, layer: i32, level: i32, fill: &str) -> core::fmt::Result {
+    let scale = layer as f64;
+    let mut heights = [0i32; 81];
+    for (i, y) in heights.iter_mut().enumerate() {
+        let x = i as f64 * 15.0 / (3.0 + scale * 1.4);
+        let h = sea.height(x + scale * 26.0, t);
+        *y = level - math::round(h * (0.9 + scale * 2.4)) as i32;
+    }
+    write!(out, r##"<path fill="{fill}" stroke="#b7dfdc" stroke-width="2" d="M0 {}"##, heights[0])?;
+    for (i, y) in heights.iter().enumerate().skip(1) {
+        write!(out, "L{} {}", i * 15, *y)?;
+    }
+    out.write_str(r##"V660H0Z"/><path fill="none" stroke="#cfebe2" opacity=".66" stroke-linecap="round" d=""##)?;
+    for i in 1..80 {
+        let y = heights[i];
+        let x = i * 15;
+        if y <= heights[i - 1] && y < heights[i + 1] {
+            let d = heights[i + 1] - y;
+            write!(out, "M{x} {y}q11-6 24 1l-6 1 14 7m-32 1 19 {d}")?;
+        } else if i % 3 == 1 {
+            write!(out, "M{x} {}l23 1m-33 4h9", y + 8)?;
+        }
+    }
+    out.write_str(r#""/>"#)
+}
+
+/// Time in seconds, wind in metres per second, steering and lightning intensity normalized.
+fn draw(out: &mut impl core::fmt::Write, t: f64, wind: u32, crew: u32, steer: f64, flash: f64) -> core::fmt::Result {
+    let wind = wind.clamp(3, 32);
+    let sea = ocean::Sea(wind: wind as f64);
+    out.write_str(SKY)?;
+    if flash > 0.0 {
+        let light = (flash.min(1.0) * 100.0) as u32;
+        write!(out, r##"<g opacity="{light}%"><rect width="1200" height="600" fill="#e6faff" opacity=".52"/><path d="M210 0L292 64L256 77L315 124L301 139L361 171L309 178L402 323L280 168L323 164L281 141L303 127L236 74L274 60Z" fill="white"/><path d="M284 167l-67 12 30 26-93 58 40 13-53 49" fill="none" stroke="white" stroke-width="2"/></g>"##)?;
+    }
+    wave(mut out, sea, t, 1, 376, "#658a99")?;
+    wave(mut out, sea, t, 2, 395, "#35677c")?;
+    wave(mut out, sea, t, 3, 412, "#16475e")?;
+    let x = 580.0 + 126.0 * steer.clamp(-1.0, 1.0);
+    let sample = |at: f64| sea.height(at / 8.6 + 104.0, t);
+    let aft = sample(x - 159.0);
+    let bow = sample(x + 159.0);
+    let y = 428.0 - (aft + 2.0 * sample(x) + bow) * 2.5;
+    let pitch = math::atan((aft - bow) * 10.0 / 318.0) * 57.296;
+    let pitch = math::round(pitch * 10.0) as i32;
+    write!(out, r#"<g transform="translate({} {}) rotate({}{}.{})">"#, x as i32, y as i32, if pitch < 0 { "-" } else { "" }, pitch.abs()/10, pitch.abs()%10)?;
+    ship::draw(mut out, t, wind, crew.clamp(4, 40))?;
+    out.write_str("</g>")?;
+    wave(mut out, sea, t, 4, 438, "url(#brine)")?;
+    wave(mut out, sea, t, 5, 476, "url(#brine)")?;
+    wave(mut out, sea, t, 6, 535, "url(#brine)")?;
+    let dy = ((t * 410.0) as i64) % 83;
+    let dx = ((t * 138.0) as i64) % 111;
+    let rain = (wind - 3) * 2;
+    write!(out, r#"<path transform="translate({dx} {dy})" fill="url(#squall-rain)" opacity="{rain}%" d="M-120-90H1200V600H-120Z"/>"#)
+}
+
+#[cfg(test)]
+extern crate std;
+
+#[test]
+fn sample() {
+    let sea = ocean::Sea(wind: 18.0);
+    let height = sea.height(12.0, 3.0);
+    assert!(height.is_finite());
+    let mut out = std::string::String::new();
+    draw(mut out, 2.1, 18, 24, 0.0, 0.0).unwrap();
+    assert!(out.len() < 65536);
+    assert_eq!(out.matches("href=\"#sailor\"").count(), 24);
+    assert!(!out.contains("NaN"));
+    out.clear();
+    draw(mut out, 9.0, 32, 40, -1.0, 1.0).unwrap();
+    assert!(out.len() < 65536);
+    assert_eq!(out.matches("href=\"#reef\"").count(), 6);
+}

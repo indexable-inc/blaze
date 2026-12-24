@@ -1,0 +1,32 @@
+use super::*;
+
+fn search(q: &str) -> std::string::String {
+    let mut html = std::string::String::new();
+    draw(&mut html, q).unwrap();
+    html
+}
+
+#[test]
+fn a_package_is_also_found_by_its_job() {
+    assert!(search(" MP4  video ").contains("/packages/video\""));
+    assert!(search("page-directory").contains("/packages/page-directory\""));
+    assert!(search("bfind-expr").contains("/packages/bfind/crates/bfind-expr\""));
+}
+
+#[test]
+fn the_query_cannot_introduce_markup() {
+    assert!(!search("<img>").contains("<img>"));
+}
+
+#[test]
+fn every_package_has_a_source_link() {
+    assert!(INDEX.lines().count() > 100);
+    assert_eq!(search("").matches("href=").count(), INDEX.lines().count());
+}
+
+#[test]
+fn subjects_are_text_even_when_they_contain_markup() {
+    let mut text = std::string::String::new();
+    subject(&mut text, "read & write <T>").unwrap();
+    assert_eq!(text, "read &amp; write &lt;T&gt;");
+}

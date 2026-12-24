@@ -1,0 +1,5 @@
+fn height(tick: u32, gravity: u32) -> u32 {
+    let g = gravity.clamp(1, 20);
+    let t = tick % (2400 / g);
+    t * (2400 - t * g) / 2
+}

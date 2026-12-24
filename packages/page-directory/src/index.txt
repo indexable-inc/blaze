@@ -1,0 +1,406 @@
+packages/actors
+packages/algebra
+packages/alloc-count
+packages/alloc_stacks	stack and size class allocators
+packages/args
+packages/arrow-ipc
+packages/ask-measure
+packages/assert	assertions and comparison diagnostics
+packages/site/assets
+packages/astlog/ast-merge-langs
+packages/astlog/astlog
+packages/astlog/astlog-core
+packages/astlog/astlog-engine
+packages/atomics	atomic counters and publication
+packages/audio
+packages/autodiff	automatic differentiation
+packages/automation
+packages/automaton
+packages/base64	base64
+packages/benchmark	benchmark timing
+packages/bfind
+packages/bfind/crates/bfind-expr
+packages/bfind/crates/bfind-extract
+packages/bfind/crates/bfind-gpu
+packages/bgit
+packages/bidi
+packages/bitflags
+packages/blake3	blake3
+packages/block
+packages/boot
+packages/bpe
+packages/brc
+packages/budget	nested byte budgets
+packages/build-id
+packages/bulk-io
+packages/bytes
+packages/bzip2	bzip2 (decode)
+packages/c
+packages/cad
+packages/cad-cloth
+packages/cad-field
+packages/cad-impeller	radial compressor blades and splitters
+packages/cad-mesh
+packages/cad-out
+packages/cad-picture
+packages/cad-poly
+packages/cad-print
+packages/cbor	cbor
+packages/cell
+packages/cert
+packages/channel
+packages/check
+packages/checksum
+packages/cidr
+packages/cli	cli parsing, man pages, and completions
+packages/cli-output
+packages/cli-spec
+packages/clock
+packages/cloth	cloth, folds, wind and tearing
+packages/code
+packages/code-facts
+packages/code-store
+packages/codemod	codemod (syntax-aware rust rewrites)
+packages/collection-check	collection failure and leak checks
+packages/columns	column buffers, dictionaries and random access encodings
+packages/commonmark
+packages/comptime
+packages/cond
+packages/converge
+packages/cookie	http cookies
+packages/core
+packages/cpu	cpu instruction set capabilities
+packages/cron
+packages/crypto	authenticated encryption and key derivation
+packages/csv
+packages/csv-rows
+packages/data
+packages/db
+packages/deflate	deflate, gzip, crc32, adler32
+packages/defmerge
+packages/delta
+packages/comptime/rungs/derive-hello
+packages/device
+packages/diag-parse
+packages/diff	diff and patch
+packages/digest	digests and checksums
+packages/disk-ledger
+packages/disk-usage
+packages/dispatch
+packages/dns
+packages/dotenv
+packages/dust
+packages/ecs	entity component system and relations
+packages/ecs-explorer
+packages/ecs-wasm
+packages/ed25519
+packages/astlog/edit-applier
+packages/edition
+packages/entry
+packages/enum_int
+packages/env
+packages/error	error context and reporting
+packages/astlog/error-chain
+packages/eval
+packages/file-diff
+packages/file-effects
+packages/file-lines
+packages/file-options
+packages/file-system
+packages/file-walk
+packages/find-files
+packages/fixed
+packages/fixture-range	fixture range markers
+packages/flat	address-free values
+packages/fmt
+packages/foldhash
+packages/format
+packages/format-core	binary records and checked cursors
+packages/format-text
+packages/frame
+packages/freeze	immutable sharing after construction
+packages/frost
+packages/git
+packages/git-fetch
+packages/git-meta
+packages/git-status
+packages/git-view
+packages/git-view-store
+packages/glob	glob (cargo workspace.members), glob (path segments: gitignore, declared files)
+packages/glob-dir
+packages/gpu
+packages/gpu-device
+packages/gpu-emit	gpu IR and compute graphs
+packages/gpu-macros
+packages/grant	capability grants at startup
+packages/graphics
+packages/graphql	graphql
+packages/h1
+packages/h2
+packages/harness/harness
+packages/harness/harness-browser
+packages/harness/harness-chat
+packages/harness/harness-chat-library
+packages/harness/harness-ghostty-config
+packages/harness/harness-learn
+packages/harness/harness-mach
+packages/harness/harness-native
+packages/harness/harness-native-api
+packages/harness/harness-native-blaze
+packages/harness/harness-native-flecs
+packages/harness/harness-native-flecs-derive
+packages/harness/harness-native-kip
+packages/harness/harness-native-model
+packages/harness/harness-native-render
+packages/harness/harness-native-scroll-physics
+packages/harness/harness-native-shaders
+packages/harness/harness-native-ui-browser-api
+packages/harness/harness-native-ui-draw
+packages/harness/harness-native-ui-draw-api
+packages/harness/harness-native-ui-inline
+packages/harness/harness-native-ui-input
+packages/harness/harness-native-ui-input-api
+packages/harness/harness-native-ui-layout
+packages/harness/harness-native-ui-layout-api
+packages/harness/harness-native-ui-look-api
+packages/harness/harness-native-ui-motion
+packages/harness/harness-native-ui-motion-api
+packages/harness/harness-native-ui-node-api
+packages/harness/harness-native-ui-prims
+packages/harness/harness-native-ui-spring-api
+packages/harness/harness-native-ui-state-api
+packages/harness/harness-native-ui-text-api
+packages/harness/harness-native-ui-timeline
+packages/harness/harness-native-ui-timeline-api
+packages/harness/harness-native-ui-view
+packages/harness/harness-proto
+packages/harness/harness-video
+packages/harness/harness-vt
+packages/hash	arena hash map and set (no stored allocator), fnv-1a
+packages/hashcons
+packages/hex	hex
+packages/highlight
+packages/live-game/host
+packages/html
+packages/http
+packages/hw	hardware and network queue planning
+packages/hw-probe
+packages/harness/hyperion-abi
+packages/harness/hyperion-api-layouts
+packages/harness/hyperion-layout
+packages/harness/hyperion-manifest-types
+packages/harness/hyperion-panic
+packages/harness/hyperion-wyhash
+packages/id-set	sparse and interval id sets
+packages/ids	key encoding (KeyPart, KeyWriter)
+packages/image	png
+packages/inline-vec	inline vectors with spill
+packages/input
+packages/int	integer casts
+packages/intern
+packages/iter
+packages/jq
+packages/js
+packages/json	json
+packages/json-bench
+packages/json-pick
+packages/jwt	json web tokens
+packages/keys
+packages/kv
+packages/leb128	leb128
+packages/lex
+packages/line-edit
+packages/line-script
+packages/line-search
+packages/lir	affine dependence and bounds proofs, cpu LIR optimization and verified rewrites, isolated LIR execution
+packages/live	code that is loaded and replaced
+packages/locale
+packages/lock
+packages/lz4	lz4
+packages/lz77	lz77 match finding
+packages/machine
+packages/machine-config
+packages/manifest
+packages/markdown	markdown
+packages/markdown-html
+packages/markup	html and xml escaping
+packages/math
+packages/measured-run
+packages/mem
+packages/memchr	memchr, simd byte scanning
+packages/memo	memoization and incremental dependency graphs
+packages/memo-map	memo (claimed, published, shared)
+packages/memo-row
+packages/meter
+packages/miniz
+packages/module_region	module lifetimes and stable backing
+packages/name
+packages/net
+packages/newtype	newtypes and affine offsets
+packages/objc
+packages/ocean	deep-water waves and wind
+packages/opener
+packages/order
+packages/otp	one-time passwords, base32 and pem
+packages/output
+packages/own	arena collections (no stored allocator), ascii text built from checked bytes, ragged rows (CSR), repeating earlier output (an LZ77 match)
+packages/ownership
+packages/page
+packages/page-cad
+packages/page-city
+packages/page-code
+packages/page-directory
+packages/page-ocean
+packages/page-play
+packages/page-relations
+packages/page-wasm
+packages/parallel
+packages/parquet
+packages/parser
+packages/path
+packages/paths	blaze home and checkout paths
+packages/pattern_domain	interval, semver and cidr pattern domains
+packages/pbr
+packages/persistent
+packages/pg
+packages/phf	phf
+packages/pieces
+packages/pins
+packages/pool	pools and links
+packages/portable-pgo	portable PGO profiles
+packages/posix-patterns
+packages/power
+packages/pqc
+packages/prelude
+packages/preview
+packages/process
+packages/process-effects
+packages/process-terminal
+packages/profile-advice
+packages/profile-rpc
+packages/program
+packages/query
+packages/queue
+packages/quic
+packages/radix	radix sort
+packages/random
+packages/rate
+packages/reach	ownership and capability reachability
+packages/reclaim
+packages/reflect	compile-time reflection
+packages/regex
+packages/registry
+packages/release
+packages/replay_trace	capability trace recording and replay
+packages/report
+packages/requests
+packages/rng
+packages/roaring
+packages/roots
+packages/route	shortest path through a directed network
+packages/router
+packages/row-delta
+packages/rows	closure code as text, row queries
+packages/live-game/rules
+packages/runtime	task context and I/O driver
+packages/runtime-bl
+packages/rustc_lexer
+packages/safety	checked values and wire reads
+packages/sandbox
+packages/sandbox-plan
+packages/script
+packages/search
+packages/secret	secrets and constant-time equality
+packages/semver	semver
+packages/session
+packages/session-contract
+packages/session-store
+packages/sh
+packages/sha1	sha-1
+packages/sha256	sha-256
+packages/shell
+packages/shell-config
+packages/short-map
+packages/silicon
+packages/sim
+packages/sim-test
+packages/site
+packages/site-gen
+packages/site-wasm
+packages/site-web
+packages/snappy	snappy
+packages/snapshot	snapshot assertions and text differences
+packages/sniff
+packages/solve
+packages/sort
+packages/sort-lines
+packages/sort-records
+packages/spin
+packages/sql
+packages/sqlite
+packages/sse
+packages/ssh
+packages/live-game/state
+packages/static-search	static sorted key search
+packages/std-convert
+packages/stdio-effects
+packages/stop
+packages/storage
+packages/store
+packages/streams
+packages/strx	string transformations
+packages/swiss
+packages/syntax
+packages/syntax-tree
+packages/sys
+packages/sysmon
+packages/tab
+packages/tar	tar
+packages/tasks
+packages/telemetry
+packages/template
+packages/term-api
+packages/terminal	ansi styling and terminal tables
+packages/terminal-list
+packages/test-collections	arena-backed test collections
+packages/text	json string escaping, text formatting (Show, Writes, debug)
+packages/text-size	text size and ranges
+packages/tiling
+packages/time
+packages/timer-wheel	timer wheel
+packages/tls
+packages/toml	toml
+packages/toml-layout
+packages/tool
+packages/trace
+packages/transact
+packages/trust-roots
+packages/tts
+packages/typed
+packages/typed-table	typed dense tables and side maps
+packages/ui
+packages/unicode	unicode tables
+packages/union-find	union find with rollback
+packages/units
+packages/url	url
+packages/user
+packages/uuid	uuid
+packages/vfs
+packages/video	video frames and mp4 muxing
+packages/video-encoder
+packages/video-toolbox
+packages/view
+packages/vim
+packages/vt
+packages/watch
+packages/wc
+packages/window
+packages/wire
+packages/words
+packages/work-queue
+packages/workspace-root	workspace root for test files
+packages/ws
+packages/xpbd	points that keep their distances (XPBD)
+packages/yaml
+packages/zip
+packages/zstd	zstd

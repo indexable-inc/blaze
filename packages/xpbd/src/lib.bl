@@ -1,0 +1,89 @@
+//! Points that keep their distances: the core of extended position based dynamics (XPBD).
+//!
+//! A solver moves each point by its speed and then, thread by thread, puts pairs back to where they may be. [`keep`] and
+//! [`apart`] are the two rules for a pair, and [`Grid`] finds the pairs that could touch. What a point is, how often each
+//! rule runs and what else pulls belongs to the caller.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;
+
+/// Both points after they went to the distance `far`, each by its share of `loose`, where 0 is held fast. `stiff` is how much of
+/// the way they go, from 0 to 1.
+fn keep(a: math::Vec3, b: math::Vec3, loose: (f64, f64), far: f64, stiff: f64) -> (math::Vec3, math::Vec3) {
+    let way = b - a;
+    let long = way.length();
+    let all = loose.0 + loose.1;
+    if long == 0.0 || all == 0.0 { return (a, b); }
+    let step = way * ((long - far) / long / all * stiff);
+    (a + step * loose.0, b - step * loose.1)
+}
+
+/// The same for two points that may not be nearer than `far`. `None` if they are not.
+fn apart(a: math::Vec3, b: math::Vec3, loose: (f64, f64), far: f64) -> (math::Vec3, math::Vec3)? {
+    let way = b - a;
+    let square = way.dot(way);
+    if square >= far * far || square == 0.0 || loose.0 + loose.1 == 0.0 { None } else { Some(keep(a, b, loose, far, 1.0)) }
+}
+
+const PLACES: usize = 1 << 13;
+
+/// Which points are near each other. Its cost is that of the points and of the pairs that it finds.
+type Grid<'a>(first: own::Vec<usize, own::Alloc<'a>>, order: own::Vec<usize, own::Alloc<'a>>)
+
+impl<'a> Grid<'a> {
+    /// For at most `most` points. Nothing is allocated later.
+    fn new(most: usize, alloc: own::Alloc<'a>) -> Grid<'a> ! own::AllocFailure {
+        Grid(
+            first: own::Vec::try_build_in(PLACES + 1, |_| 0, alloc)?,
+            order: own::Vec::try_build_in(most, |_| 0, alloc)?,
+        )
+    }
+
+    /// Each pair that is at most `reach` apart, once.
+    fn pairs(mut self, points: [math::Vec3], reach: f64) yields (usize, usize) {
+        for n in self.first.iter_mut() { *n = 0; }
+        for p in points { self.first[place(cell(reach, *p))] += 1; }
+        let mut sum = 0;
+        for n in self.first.iter_mut() {
+            sum += *n;
+            *n = sum;
+        }
+        for (i, p) in points.iter().enumerate() {
+            let at = place(cell(reach, *p));
+            self.first[at] -= 1;
+            self.order[self.first[at]] = i;
+        }
+        for (i, p) in points.iter().enumerate() {
+            let [x, y, z] = cell(reach, *p);
+            // Of two cells beside each other only one looks at the other.
+            for (dx, dy, dz) in HALF.iter().copied() {
+                let there = [x + dx, y + dy, z + dz];
+                let at = place(there);
+                for k in self.first[at]..self.first[at + 1] {
+                    let j = self.order[k];
+                    if there == [x, y, z] && j <= i { continue; }
+                    let Some(other) = points.get(j) else { continue; };
+                    let way = *other - *p;
+                    // Two cells may share a place. Then the pair counts only for the cell where it is.
+                    if way.dot(way) <= reach * reach && cell(reach, *other) == there { yield (i, j); }
+                }
+            }
+        }
+    }
+}
+
+const HALF: [(i64, i64, i64); 14] = [
+    (0, 0, 0), (0, 0, 1), (0, 1, -1), (0, 1, 0), (0, 1, 1), (1, -1, -1), (1, -1, 0),
+    (1, -1, 1), (1, 0, -1), (1, 0, 0), (1, 0, 1), (1, 1, -1), (1, 1, 0), (1, 1, 1),
+];
+
+fn cell(reach: f64, p: math::Vec3) -> [i64; 3] { [p.x, p.y, p.z].map(|x| math::floor(x / reach) as i64) }
+
+fn place(cell: [i64; 3]) -> usize {
+    let mixed = cell[0].wrapping_mul(92_837_111) ^ cell[1].wrapping_mul(689_287_499) ^ cell[2].wrapping_mul(283_923_481);
+    mixed as usize & PLACES - 1
+}

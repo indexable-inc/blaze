@@ -1,0 +1,72 @@
+//! Three masts with square sails. At gale force the crew takes in the highest course first.
+const GEAR: &str = r##"
+<defs>
+ <g id="course">
+  <path stroke="#1b2632" stroke-width="4" d="M-99-5L94 3"/>
+  <path d="M-88-3Q-110 30-83 95Q-21 82 90 103Q117 44 78 3Z" fill="url(#canvas)" stroke="#482f26" stroke-width="1.8"/>
+  <path d="M-88-3Q-100 27-68 89L-83 95Q-110 30-88-3M77 4Q92 27 90 103Q118 45 77 4" fill="#542819" opacity=".32"/>
+  <path d="M-78-2Q-92 28-68 91M-60 0Q-73 36-49 90M-40 0Q-51 40-31 88M-20 0Q-27 35-10 90M0 1Q-1 44 11 91M20 1Q27 48 31 92M39 2Q56 44 51 96M59 3Q84 34 72 99M-91 58Q-22 50 100 67M-88 79Q-36 65 96 88" fill="none" stroke="#5e392f" stroke-width="1.2" opacity=".48"/>
+  <path d="M-82 90Q-29 79 88 100" stroke="#e5ba7f" fill="none" stroke-width="3"/>
+ </g>
+ <path id="reef" d="M-92 0Q-78 14-55 6Q-21 16-1 8Q21 16 39 9Q63 17 86 4Z" fill="#e6cc9c" stroke="#422f2c" stroke-width="3"/>
+ <g id="mast">
+  <path stroke="#2a2323" stroke-width="8" d="M0 12V-312"/>
+  <path d="M-72-10L0-302L56-11M-53-10L0-275L40-10M-38-11L0-215L23-12M-61-57H46M-57-68H45M-55-80H41M-52-93H39M-47-107H36M-43-122H34M-39-136H32M-36-150H29M-32-165H25M-28-180H23M-24-195H20" fill="none" stroke="#202630" stroke-width="1.4"/>
+  <path d="M-17-241h34l-7 9h-20zM-24-163h48l-10 11h-28z" fill="#352728"/>
+ </g>
+ <g id="sailor">
+  <circle cy="-13" r="3.7" fill="#152537"/>
+  <path d="M-4-10H4L5-1H-5Z" fill="#ff690f" stroke="#1d2632" stroke-width="1.6"/>
+  <path d="M-2-2L-3 4M2-2L4 4" stroke="#152537" stroke-width="3"/>
+ </g>
+</defs>
+<path d="M-287-81L-182-278L1-361L180-308L350-121M-193-38L1-361L173-33M-16-46L180-308L276-42M-272-44L-182-278L-66-32M-195-222L-1-282L190-258M1-350L367-111M-189-263L-10-39M-200-38L178-300M168-37L385-124" fill="none" stroke="#162634" stroke-width="1.7"/>
+<path d="M191-258Q220-174 337-121Q282-107 214-71Z" stroke="#714e35" fill="url(#canvas)"/>
+<path d="M218-206L315-127L216-84M189-228L308-118" stroke="#865e45" fill="none" opacity=".68"/>
+<path d="M-261-69L-310-176L-191-221L-172-99Z" stroke="#302526" stroke-width="3" fill="url(#canvas)"/>
+<path d="M-277-84L-334-233" stroke="#1e2f38" stroke-width="4"/>
+<path d="M-334-231Q-358-246-389-229L-430-242Q-414-213-385-208L-323-206Z" fill="#ff611b"/>
+<path d="M210-33L395-121" stroke="#362728" stroke-width="7"/>
+<path d="M283-17L342-91L375-111M345-100L278-25" fill="none" stroke="#251c22" stroke-width="2"/>
+"##;
+
+const HULL: &str = r##"
+<path d="M-293-68L-177-52L-143-30Q46-12 299-54L252 11Q211 38 165 41H-232L-278-5Z" fill="#172735" stroke="#130f1b" stroke-width="5"/>
+<path d="M-282-32Q-120 8 280-30L268-12Q-52 23-278-15Z" fill="#d69b55"/>
+<path d="M-287-68L-177-52L-143-30Q46-12 300-54M-279-8Q-87 34 258-4" fill="none" stroke="#ffb857" stroke-width="4"/>
+<path d="M-286-43L-209-31M-154-18Q-26 10 257-37" stroke="#a66939" stroke-width="2" fill="none"/>
+<path d="M-284-58l72 11v11l-71-10Z" fill="#ffd583"/>
+<path d="M-269-56v13m14-11v14m14-12v14m14-12v13" stroke="#33262b" stroke-width="4"/>
+<path d="M-124-40Q-14-22 260-59M-117-40v14M-77-36v13M-40-35v13M0-36v15M40-37v13M80-40v12M120-42v13M160-47v14M200-50v13M238-55v10" stroke="#1e2530" stroke-width="2" fill="none"/>
+<circle cx="256" cy="-34" r="4" fill="#fac884"/>
+<path d="M230-34v31m-12-15q9 24 24-2m-18-9h14" fill="none" stroke="#0a1523" stroke-width="4"/>
+<path d="M188 22Q274-13 313-10L277-3L319 1L242 8L273 9L190 29Z" fill="#ceeae5"/>
+<path d="M-235 9L-353-14L-307-8L-366 0L-330 2L-430 9L-343 15Z" fill="#ceeae5" opacity=".75"/>
+"##;
+
+fn draw(out: &mut impl core::fmt::Write, t: f64, wind: u32, crew: u32) -> core::fmt::Result {
+    out.write_str(GEAR)?;
+    for (i, (x, y, size)) in [(-182, -40, 76), (1, -19, 108), (180, -35, 87)].iter().copied().enumerate() {
+        write!(out, r##"<g transform="translate({x} {y}) scale({}.{:02})"><use href="#mast"/>"##, size/100, size%100)?;
+        let flap = (math::sin(t * 9.0 + i as f64) * 9.0) as i32;
+        write!(out, r##"<path fill="#ff650b" d="M0-311q-28 {flap}-55 5l-41-8 49 21 47-4Z"/>"##)?;
+        for (row, (high, scale)) in [(-286, 54), (-225, 70), (-146, 91)].iter().copied().enumerate() {
+            let reef = (wind >= 24 && row == 0) || (wind >= 29 && row == 2);
+            let sail = if reef { "reef" } else { "course" };
+            write!(out, r##"<use href="#{sail}" transform="translate(0 {high}) scale(0.{scale})"/>"##)?;
+        }
+        out.write_str(r##"<path d="M-83-151L-56-5M79-142L57-5M-64-228L-83-151M62-224L79-142M51-285L62-224M-52-289L-64-228" stroke="#342623" fill="none" stroke-width="1.8"/></g>"##)?;
+    }
+    for i in 0..crew {
+        let x = -134 + i as i32 * 382 / crew as i32;
+        let y = -27 - x * x / 3200 + (math::sin(t * 3.7 + i as f64) * 2.0) as i32;
+        write!(out, r##"<use href="#sailor" x="{x}" y="{y}"/>"##)?;
+    }
+    out.write_str(HULL)?;
+    for i in 0..19 {
+        let x = -246 + 25 * i;
+        let y = 1 - x * x / 3100;
+        write!(out, r##"<path fill="#0c1627" d="M{x} {y}h13v9h-13z"/>"##)?;
+    }
+    Ok(())
+}

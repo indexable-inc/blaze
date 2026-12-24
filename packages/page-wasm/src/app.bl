@@ -1,0 +1,173 @@
+//! The page state and drawing commands. There is one browser event at a time.
+use super::{PAGE_BYTES, RELAXED};
+use core::fmt::Write;
+
+const CAP: usize = page::FRAME_BYTES;
+const SCALE: f64 = 0.9;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn scale() -> f64 { SCALE }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn animated(view: u32, reduced: u32) -> u32 {
+    browser(|s| {
+        if view == 5 { return (s.round != 0) as u32; }
+        (reduced == 0 && (view != 3 || s.lesson == 2)) as u32
+    })
+}
+type Frame(len: usize, bytes: [u8; CAP])
+impl core::fmt::Write for Frame {
+    fn write_str(mut self, s: &str) -> core::fmt::Result {
+        if s.len() > CAP - self.len { return Err(core::fmt::Error); }
+        let end = self.len + s.len();
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+type Browser(
+    frame: Frame, wind: u32, crew: u32, steer: f64, flash: f64,
+    query: u32, lesson: u32, input: u32, from: u32, to: u32, closed: u32, next: bool,
+    boat: f64, round: u32, started: f64, sheet: usize, breeze: f64, held: bool,
+    x: f64, y: f64, seconds: f64,
+    blades: u32, twist: u32, angle: f64,
+    search: [u8; 96], size: usize,
+)
+static STATE: core::sync::atomic::AtomicPtr<Browser> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
+    // SAFETY: the zeroed pages are aligned for Browser. Every field accepts zero.
+    // Calls are synchronous, and this module has no callbacks, imports or shared memory.
+    let mut p = STATE.load(RELAXED);
+    if p.is_null() {
+        let pages = core::arch::wasm32::memory_grow::<0>(core::mem::size_of::<Browser>().div_ceil(PAGE_BYTES));
+        if pages == usize::MAX { core::arch::wasm32::unreachable(); }
+        p = (pages * PAGE_BYTES) as *mut Browser;
+        let s = unsafe(ptr) { &mut *p };
+        s.wind = 18;
+        s.crew = 24;
+        s.flash = -5.0;
+        s.input = 8;
+        s.from = 32;
+        s.to = 7;
+        s.boat = 0.5;
+        s.breeze = 3.0;
+        s.blades = 7;
+        s.twist = 58;
+        STATE.store(p, RELAXED);
+    }
+    run(unsafe(ptr) { &mut *p })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn control(id: u32, n: u32, t: f64) {
+    browser(|s| match id {
+        1 => s.wind = n.clamp(3, 32),
+        2 => s.crew = n.clamp(4, 40),
+        3 => s.query = n.min(3),
+        4 => s.lesson = n.min(3),
+        5 => s.input = n.clamp(1, 20),
+        6 => s.closed = if s.closed == n { 0 } else { n.min(67) },
+        7 => if n < 40 && n != s.from && n != s.to {
+            if s.next { s.to = n; } else { s.from = n; }
+            s.next = !s.next;
+        },
+        8 => { s.from = 32; s.to = 7; s.next = false; s.closed = 0; },
+        9 => { s.round = s.round.wrapping_add(1); s.started = t; s.boat = 0.5; },
+        10 => {
+            if s.sheet == 0 { s.sheet = super::new_sheet(1, 4); }
+            if s.sheet != 0 { super::again(s.sheet, n as usize); }
+        },
+        11 => s.breeze = n.min(10) as f64,
+        12 => if s.sheet != 0 { super::pin(s.sheet, n as usize); },
+        13 => s.flash = t,
+        14 => s.boat = n.min(100) as f64 / 100.0,
+        15 => s.blades = n.clamp(3, 13),
+        16 => s.twist = n.min(90),
+        17 => s.angle = n.min(360) as f64 * core::f64::consts::TAU / 360.0,
+        _ => {},
+    });
+}
+
+/// The host passes UTF-8 bytes without writing into module memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn search_byte(index: usize, byte: u32) {
+    browser(|s| {
+        if index == 0 { s.size = 0; }
+        if index == s.size && index < s.search.len() && byte < 256 {
+            s.search[index] = byte as u8;
+            s.size += 1;
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pointer(view: u32, event: u32, u: f64, v: f64, aspect: f64, t: f64) {
+    browser(|s| {
+        if view == 1 {
+            s.steer = u * 2.0 - 1.0;
+            if event == 1 { s.flash = t; }
+        }
+        if view == 5 { s.boat = u.clamp(0.0, 1.0); }
+        if view == 8 && event != 2 { s.angle = u * core::f64::consts::TAU; }
+        if view != 6 || s.sheet == 0 { return; }
+        let x = (2.0 * u - 1.0) * aspect / SCALE;
+        let y = (1.0 - 2.0 * v) / SCALE;
+        if event == 1 {
+            s.held = super::grab(s.sheet, x, y) != 0;
+        } else if event == 2 {
+            super::release(s.sheet);
+            s.held = false;
+        } else if s.held {
+            super::drag(s.sheet, x, y, aspect / SCALE - 0.06);
+        } else if (x - s.x).abs() + (y - s.y).abs() < 0.3 {
+            super::brush(s.sheet, x, y, x - s.x, y - s.y);
+        }
+        s.x = x;
+        s.y = y;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mesh(t: f64, still: u32) -> usize {
+    browser(|s| {
+        if s.sheet == 0 { s.sheet = super::new_sheet(1, 4); }
+        if s.sheet != 0 {
+            let steps = ((t - s.seconds) * 720.0).clamp(1.0, 14.0) as usize;
+            super::step(s.sheet, steps, if still != 0 { 0.0 } else { s.breeze });
+            s.seconds = t;
+        }
+        s.sheet
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn view(id: u32, t: f64) -> usize {
+    browser(|s| {
+        let out = &mut s.frame;
+        out.len = 0;
+        let result = match id {
+            1 => page_ocean::draw(mut *out, t, s.wind, s.crew, s.steer, (1.0 - (t - s.flash) * 3.0).clamp(0.0, 1.0)),
+            2 => page_relations::draw(mut *out, t, s.crew, s.query),
+            3 => page_code::draw(mut *out, t, s.lesson, s.input),
+            4 => page_city::draw(mut *out, t, s.from, s.to, s.closed),
+            5 => {
+                let elapsed = if s.round == 0 { 0.0 } else { t - s.started };
+                page_play::draw(mut *out, elapsed, s.boat, 0.5, s.round)
+            },
+            7 => write!(out, "<pre>{}</pre><p>{}</p>", page_relations::example(s.query), page_relations::summary(s.query)),
+            8 => page_cad::draw(mut *out, s.blades, s.twist, s.angle),
+            9 => match core::str::from_utf8(&s.search[..s.size]) {
+                Ok(query) => page_directory::draw(mut *out, query),
+                Err(_) => out.write_str("<p>Try a shorter search.</p>"),
+            },
+            _ => Err(core::fmt::Error),
+        };
+        if result.is_err() { return 0; }
+        out.bytes.as_ptr() as usize
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn length() -> usize { browser(|s| s.frame.len) }

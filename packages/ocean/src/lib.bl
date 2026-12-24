@@ -1,0 +1,39 @@
+//! A deep-water wave profile. Sampling a position never advances the sea.
+//! Heights in metres above mean water, positions in metres and time in seconds.
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// Wind along the surface, in metres per second. Negative wind reverses the waves.
+#[derive(Clone, Copy)]
+type Sea(wind: f64)
+
+impl Sea {
+    /// Add a swell, two shorter trains and wind ripples. Each travels at its own
+    /// deep-water phase speed. Wind sets the amplitude, with an upper limit for breaking waves.
+    fn height(self, x: f64, seconds: f64) -> f64 {
+        let speed = self.wind.abs().min(40.0);
+        let distance = if self.wind < 0.0 { -x } else { x };
+        let mut surface = 0.0;
+        // Wavelength, fraction of the total amplitude, initial phase.
+        for (length, part, phase) in [(73.0, 0.56, 0.0), (39.0, 0.26, 1.7), (15.0, 0.13, 4.3), (6.0, 0.05, 2.2)] {
+            let k = core::f64::consts::TAU / length;
+            let angle = k * distance - math::sqrt(9.81 * k) * seconds + phase;
+            surface += part * math::sin(angle);
+        }
+        surface * speed * 0.16
+    }
+}
+
+#[test]
+fn two_buoys_sample_the_same_sea() {
+    let sea = Sea(wind: 18.0);
+    let height = sea.height(12.0, 3.0);
+    assert_ne!(height, sea.height(13.0, 3.0));
+    assert_ne!(height, sea.height(12.0, 3.1));
+    assert_eq!(height, sea.height(12.0, 3.0));
+    assert_eq!(height, Sea(wind: -18.0).height(-12.0, 3.0));
+    assert_eq!(Sea(wind: 0.0).height(12.0, 3.0), 0.0);
+    for i in 0..500 {
+        assert!(Sea(wind: 200.0).height(i as f64, 3.0).abs() <= 6.4);
+    }
+}

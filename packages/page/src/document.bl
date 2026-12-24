@@ -1,0 +1,185 @@
+const HTML: &str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Blaze — A programming language for AI agents</title>
+<meta name="description" content="Blaze is a programming language for AI agents. Try the examples in your browser, from ocean waves to the shortest route across a city.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ff7a00'/%3E%3C/svg%3E">
+<style>@font-face{font-family:"Blaze Mono";src:url(blaze-mono.woff2);font-display:block}
+/* Light or dark, as the system is set. The colours are here, once. Orange is what can be changed. */
+:root{color-scheme:light dark;--page:light-dark(#fff,#181818);--ink:light-dark(#1a1a1a,#ececea);--soft:light-dark(#6f6f6c,#92928e);--line:light-dark(#d9d9d5,#3a3a38);--name:light-dark(#ff6a00,#ff7a14);--num:light-dark(#c24a00,#ff8c33);--sheet:light-dark(#fdfcf8,#262625);--col:min(100vw - 2*clamp(24px,4.1vw,120px),1280px)}
+*{box-sizing:border-box;margin:0}
+html{overflow-x:clip;background:var(--page);scrollbar-gutter:stable;scroll-behavior:smooth}
+body{overflow-x:clip;font:16px/1.5 "Blaze Mono",ui-monospace,monospace;color:var(--ink);-webkit-tap-highlight-color:transparent}
+#page{width:var(--col);margin:auto}
+a{color:inherit;text-underline-offset:.3em;text-decoration-thickness:1px}a:hover{color:var(--name)}
+i{font-style:normal;color:var(--soft)}
+b,h2,h3{font-weight:400}
+nav{display:flex;flex-wrap:wrap;gap:.6em 1.8em}
+button{font:inherit;color:var(--soft);background:none;border:0;padding:0;cursor:pointer;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:.3em}button:hover{color:var(--name)}
+:focus-visible{outline:2px solid var(--name);outline-offset:4px;border-radius:3px}
+header,.pack{display:grid;grid-template-columns:54fr 46fr}
+header{padding:clamp(54px,10vh,126px) 0 clamp(40px,6vh,80px)}
+h1{grid-column:1/3;line-height:0;margin-bottom:clamp(44px,8vh,90px)}
+h1 svg{width:92.5%;fill:var(--name);overflow:visible}
+h1{position:relative}h1 span{position:absolute;right:7.5%;top:0;font-size:clamp(15px,2.1vw,28px);line-height:1;color:var(--soft)}
+.lead{font-size:clamp(22px,2.65vw,36px);line-height:1.2;max-width:24ch}
+header nav{margin-top:1.4em}header div p{max-width:46ch}
+main{--gap:clamp(100px,16vh,170px);display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr)}
+p{text-wrap:pretty}h2{text-wrap:balance}p code{font:inherit;color:var(--num)}
+.hint,.guide{color:var(--soft)}.hint{margin-top:1em}.pack .guide{margin-bottom:1em;max-width:46ch}
+#ask>.hint{margin:2em 0 0;max-width:72ch}#ask>.hint+.views{margin-top:1em}
+
+body{font-size:clamp(14px,1.27vw,17px)}
+h2{font-size:clamp(23px,2.45vw,34px);line-height:1.17;letter-spacing:-.04em;margin-bottom:.65em}
+nav a{text-decoration-color:var(--line)}
+section{scroll-margin-top:2em}
+section>svg,canvas{display:block;width:100%;height:auto;overflow:hidden;user-select:none}
+canvas,[data-view="5"]{touch-action:none}
+#ocean svg{cursor:crosshair;margin:0 0 2.5em}
+#ocean{margin-top:-1em}
+.split{display:grid;grid-template-columns:54fr 46fr;align-items:start;gap:1.5em}
+.split>div{min-width:0;padding-right:1.5em}
+.split p{max-width:44ch}
+pre{font:inherit;line-height:1.56;overflow:auto;max-width:100%;tab-size:2}
+output,em{color:var(--num);font-style:normal}
+fieldset{padding:0;border:none;display:flex;gap:.8em 1.5em;flex-wrap:wrap}
+fieldset label{cursor:pointer;color:var(--soft)}
+fieldset input{accent-color:var(--name)}
+fieldset label:has(:checked){color:var(--ink)}
+label{display:inline-flex;align-items:center;gap:.55em}
+input[type=range]{accent-color:var(--name);width:min(148px,36vw);cursor:pointer}
+.controls{display:flex;align-items:center;flex-wrap:wrap;gap:.9em 1.5em;margin-top:1.4em}
+.chapter{max-width:48em;margin-inline:auto}
+#cloth{align-items:center}
+#cloth canvas{cursor:grab;aspect-ratio:640/560}
+#cloth canvas:active{cursor:grabbing}
+#cloth pre,#language [data-view]{margin-top:2em}
+#relations svg,#route svg,#play svg{margin:2em 0}
+[data-street]:hover,[data-street]:focus-visible{stroke:#ff660040}
+[data-node]:hover,[data-node]:focus-visible{fill:#ff660044}
+#packages ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,19em),1fr));gap:.7em 1.6em;list-style:none;padding:1em 0}
+#packages li{border-top:1px solid var(--line);padding-top:.8em}
+#packages a{color:var(--num);overflow-wrap:anywhere}
+#packages input{color:var(--ink);background:var(--sheet);font:inherit;border:1px solid var(--line);border-radius:4px;padding:.5em .8em;width:min(100%,32em)}
+#packages h3{font-size:1.5em;margin:2em 0 .6em}
+#packages [data-view]{margin-top:1em}
+#cad svg{cursor:ew-resize;touch-action:pan-y}
+#cad{align-items:center}
+#cad pre{margin-top:1.5em}
+#install pre{white-space:pre-wrap;overflow-wrap:anywhere}
+footer{margin:6em 0 3em;border-top:1px solid var(--line);padding-top:2em;color:var(--soft)}
+#problem{background:var(--sheet);padding:1em}
+@media(max-width:760px){header,.split{display:block}h1{margin-bottom:2.2rem}h1 span{font-size:11px}header div,.split>div+div{margin-top:1.5em}.split>div{padding:0}header{padding-top:3rem}main{--gap:5em}#ocean svg{margin:0 -5vw 1.6em;width:100vw}nav{gap:.6em 1em}#cloth canvas{margin:0 auto;max-width:440px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<div id="page">
+<header>
+<h1 aria-label="Blaze, alpha"><svg viewBox="95 219 2023 593" aria-hidden="true" fill-rule="evenodd">
+<path d="M95 252H280C371 252 431 311 431 396C431 449 414 489 388 518C424 546 446 592 446 650C446 745 385 805 290 805H95ZM153 315V490H276C339 490 374 458 374 403C374 347 338 315 276 315ZM153 551V746H286C352 746 389 711 389 649C389 586 350 551 280 551Z"/>
+<path d="M542 220H694V664C694 720 722 748 778 748H848V806H775C690 806 640 755 640 665V278H542Z"/>
+<path d="M962 525C973 446 1031 401 1118 401C1213 401 1266 457 1266 556V806H1213V756C1180 792 1130 811 1074 811C990 811 940 766 940 691C940 621 986 582 1072 572L1150 562C1178 558 1198 556 1213 552C1212 491 1178 459 1118 459C1060 459 1026 485 1015 534ZM1213 614C1195 619 1172 622 1142 625L1082 632C1023 639 994 656 994 692C994 731 1023 753 1074 753C1154 753 1213 696 1213 614Z"/>
+<path d="M1386 405H1684V455L1448 750H1672V806H1369V759L1607 463H1386Z"/>
+<path d="M1833 631C1839 709 1880 753 1950 753C2004 753 2040 732 2059 691L2108 713C2079 777 2025 811 1950 811C1844 811 1779 732 1779 607C1779 481 1843 401 1948 401C2053 401 2116 479 2116 603V631ZM1834 573H2060C2052 499 2013 459 1948 459C1883 459 1842 500 1834 573Z"/>
+</svg><span><a href="#rest" aria-label="What works in the alpha">alpha</a></span></h1>
+<p class="lead">A programming language for AI agents.</p>
+<div><p>We’re building Blaze so agents can get a program right with fewer tokens and fewer trips through the compiler. Run the examples below in your browser.</p>
+<nav><a href="#install">Install</a><a href="#language">Language</a><a href="#packages">Packages</a><a href="https://github.com/indexable-inc/blaze">GitHub</a></nav></div>
+</header>
+<main>
+
+<p id="problem" role="status" hidden></p>
+<section id="ocean">
+<svg viewBox="0 0 1200 600" data-view="1" data-fps="24" data-pointer aria-label="A frigate under sail in a storm"></svg>
+<div class="split"><div><h2>A storm in a few lines</h2>
+<p>A wave has a height at every point in time and space. The ship and the sailors ride the same waves. Change the wind, move across the sky to steer, or tap for lightning.</p></div>
+<div><pre>let sea = ocean::Sea(wind: 18.0);
+let height = sea.height(12.0, 3.0);</pre>
+<div class="controls"><label>Wind <input data-control="1" type="range" min="3" max="32" value="18"><output>18</output> m/s</label>
+<label>Crew <input data-control="2" type="range" min="4" max="40" value="24"><output>24</output></label>
+<button data-control="13">Lightning</button></div></div></div>
+</section>
+
+<section id="relations">
+<div class="split"><div><h2>Who’s working together?</h2><p>The crew size comes from the ship above. Each string connects a sailor to a job. Select a query to follow the matching strings.</p></div>
+<div><fieldset aria-label="Watch queries"><label><input type="radio" name="choice3" data-control="3" value="0" checked>On duty</label><label><input type="radio" name="choice3" data-control="3" value="1">Aloft</label><label><input type="radio" name="choice3" data-control="3" value="2">Shared jobs</label><label><input type="radio" name="choice3" data-control="3" value="3">Off watch</label></fieldset><div data-view="7" style="margin-top:1.2em" aria-live="polite"></div></div></div>
+<svg data-view="2" data-fps="12" viewBox="0 0 960 430" aria-label="A watch bill for the ship"></svg>
+</section>
+<section id="language">
+<div class="split"><div><h2>Read the code. Change its input.</h2><p>Each example shows the source of the function you’re running. Blaze compiled the same files to WebAssembly for this page.</p></div>
+<div><fieldset aria-label="Language examples"><label><input type="radio" name="choice4" data-control="4" value="0" checked>Errors</label><label><input type="radio" name="choice4" data-control="4" value="1">Promises</label><label><input type="radio" name="choice4" data-control="4" value="2">Replay</label><label><input type="radio" name="choice4" data-control="4" value="3">Bounds</label></fieldset>
+<div class="controls"><label>Input <input type="range" data-control="5" min="1" max="20" value="8"><output>8</output></label></div></div></div>
+<div data-view="3" data-fps="20"></div>
+</section>
+<section class="split" id="cloth">
+<canvas data-view="6" data-pointer data-fps="45" width="640" height="560" aria-label="A hanging sheet of linen"></canvas>
+<div><h2><i>packages/</i>cloth</h2><p>Drag a pin to move the linen. Pull a fold until a thread breaks. The solver holds the length of each thread in small steps and separates the layers when they touch.</p>
+<pre>let mut sheet = cloth::hang(
+    cloth::COARSE, 4, alloc
+)?;
+sheet.step(12);</pre>
+<div class="controls"><label>Pins <input type="range" min="1" max="8" value="4" data-control="12"><output>4</output></label>
+<label>Wind <input type="range" min="0" max="10" value="3" data-control="11"><output>3</output> m/s</label>
+<button data-control="10" data-source="12">Hang it again</button></div></div>
+</section>
+<section id="cad" class="split">
+<svg data-view="8" data-pointer viewBox="0 0 640 480" aria-label="Compressor impeller with long and short blades"></svg>
+<div><h2><i>packages/</i>cad-impeller</h2>
+<p>Move across the wheel to turn it. Each long blade has a shorter one between it and its neighbour. Change the twist to see how the tip turns away from the root.</p>
+<pre>let rotor = cad_impeller::impeller(
+    blades: 7, twist: 58
+)?;
+let tip = rotor.blade(0, 1.0)?;</pre>
+<div class="controls">
+<label>Blades <input type="range" data-control="15" min="3" max="13" value="7"><output>7</output></label>
+<label>Twist <input type="range" data-control="16" min="0" max="90" value="58"><output>58</output>°</label>
+<label>Turn <input type="range" data-control="17" min="0" max="360" value="0"></label>
+</div></div>
+</section>
+<section id="route">
+<div class="split"><div><h2><i>packages/</i>route</h2>
+<p>Close a street to reroute the trip. Select it again to reopen it. Select intersections to move the start and finish in turn.</p></div>
+<div><pre>let way = route::fastest(
+    city, from: home, to: work
+)?;</pre><div class="controls"><button data-control="6" value="25">Toggle the bridge</button><button data-control="8">Reset the map</button></div></div></div>
+<svg data-view="4" viewBox="0 0 960 500" aria-label="Route through the city"></svg>
+</section>
+<section id="play">
+<div class="split"><div><h2>Night catch</h2><p>Steer the boat left and right. Catch five of the eight falling flares before they hit the water.</p></div>
+<div><p>Every round has a seed. Blaze uses it to decide where each flare will land.</p><div class="controls"><button data-control="9">Start a round</button><label>Steer <input aria-label="Boat position" type="range" min="0" max="100" data-control="14" value="50"></label></div></div></div>
+<svg data-view="5" data-pointer data-fps="30" viewBox="0 0 960 400" aria-label="Night catch, steer the rescue boat"></svg>
+</section>
+<section id="rest" class="split">
+<h2>What works today?</h2><div><p>Blaze is in alpha. These examples run in your browser. The watch bill uses the ECS package’s pair matching. The shorter <code>world[…]</code> query syntax is still a design.</p>
+<p class="hint">In the <a href="#language">language examples</a>, <code>!</code> names an error the caller handles. A <code>never</code> clause rules out effects, and <code>ensures</code> states what the caller can rely on when the function returns.</p>
+<p class="hint"><a href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/signature.md">Function signatures</a> · <a href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">Effects</a> · <a href="https://github.com/indexable-inc/blaze/tree/main/packages/page-code/src">Example sources</a></p></div>
+</section>
+<section id="packages">
+<h2>Inside this page</h2>
+<ul>
+<li><em>ocean</em> samples wave height.</li>
+<li><em>ecs</em> matches sailors to jobs.</li>
+<li><em>cloth</em> weaves, pins and tears linen.</li>
+<li><em>cad-impeller</em> shapes the blades.</li>
+<li><em>xpbd</em> finds nearby folds.</li>
+<li><em>math</em> computes surface normals.</li>
+<li><em>route</em> finds a least-cost path.</li>
+<li><em>rng</em> places the flares.</li>
+<li><em>own</em> manages allocations.</li>
+</ul>
+<h3>Browse the packages</h3>
+<input type="search" maxlength="96" placeholder="Name or task, such as shortest path" autocomplete="off" aria-label="Find a package">
+<div data-view="9"></div>
+</section>
+<section class="split" id="install"><h2>Install the alpha</h2>
+<div><pre>curl -fsSL https://blaze-releases.ix.dev/install.sh | sh</pre><p class="hint">For macOS and Linux. <a href="https://github.com/indexable-inc/blaze#install">Installation guide</a></p></div></section>
+</main>
+<footer><nav><a href="https://github.com/indexable-inc/blaze">GitHub</a><a href="https://github.com/indexable-inc/blaze-mono">Set in Blaze Mono</a><a href="#page">Back to top</a></nav></footer>
+</div>
+<script type="module" src="shim.js"></script>
+</body>
+</html>"###;

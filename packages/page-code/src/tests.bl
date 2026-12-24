@@ -1,0 +1,46 @@
+use super::*;
+
+#[test]
+fn the_last_seat_and_the_first_refusal() {
+    assert_eq!(errors::seats(12).ok(), Some(0));
+    assert_eq!(errors::seats(13).err().unwrap().extra, 1);
+    assert_eq!(errors::seats(u32::MAX).err().unwrap().extra, u32::MAX - 12);
+}
+
+#[test]
+fn the_two_watches_cover_everyone() {
+    for n in [0, 1, 2, 3, 19, 20, u32::MAX] {
+        let a = promises::watch(n);
+        assert!(a <= n && n - a >= a && n - a - a <= 1);
+    }
+}
+
+#[test]
+fn launch_apex_and_return() {
+    assert_eq!(replay::height(0, 10), 0);
+    assert_eq!(replay::height(120, 10), 72000);
+    assert_eq!(replay::height(240, 10), 0);
+    assert_eq!(replay::height(60, 10), replay::height(300, 10));
+}
+
+#[test]
+fn the_sixteenth_key_wraps_to_zero() {
+    assert_eq!(bounds::hex(15), b'F');
+    assert_eq!(bounds::hex(16), b'0');
+    assert_eq!(bounds::hex(usize::MAX), b'F');
+}
+
+#[test]
+fn all_the_controls_draw_from_the_same_source_they_run() {
+    for lesson in 0..4 {
+        for input in 1..=20 {
+            let mut html = std::string::String::new();
+            draw(&mut html, 0.5, lesson, input).unwrap();
+            assert_eq!(html.matches("<svg ").count(), 1);
+            assert!(html.contains("</svg>"));
+            assert!(html.contains(["fn seats", "fn watch", "fn height", "fn hex"][lesson as usize]));
+            if lesson == 1 { assert!(html.contains("result &lt;= crew")); }
+            if lesson == 3 { assert!(html.contains("x &amp; 15")); }
+        }
+    }
+}
