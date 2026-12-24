@@ -332,6 +332,12 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
     // What a panic does on its way, such as printing under a lock, and how an allocator works are not the caller's
     // business. `caps` sees both.
     if (panics or allocates or has(q, d, .rustc_deallocator)) out.trusted |= ~out.seeds;
+    // `Arguments` keeps the text it was given behind a `NonNull`, which could write. Nobody else sees that field, and
+    // the functions of the type itself only read it. What an impl of a trait does, such as to print, still counts.
+    if (!foreign and q.kind(d) == .assoc_fn) if (q.parent(d)) |impl| if (q.kind(impl) == .impl and q.node(impl).item_impl.trait == .none) {
+        const named = q.types.get(try q.typeOf(impl));
+        if (named == .adt and q.langOf(named.adt.def) == .format_arguments) out.trusted |= row.bit(.state);
+    };
     return out;
 }
 
