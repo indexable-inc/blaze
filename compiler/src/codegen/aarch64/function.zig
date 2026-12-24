@@ -199,6 +199,23 @@ const Emitter = struct {
                 try emitStoreToLoc(e.allocator, e.code, locs[inst.result.id()], rd);
                 return .{ .done = inst.result.id() };
             },
+            .adds_flags, .subs_flags => {
+                const sub = inst.op == .subs_flags;
+                const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
+                const rd = dstRegOr(dst, SCR0);
+                const other = locs[rhss[i]];
+                if (other.tag == .remat and e.func.constValueAt(other.val) <= arithmetic.compare_limit) {
+                    const k: u12 = @intCast(e.func.constValueAt(other.val));
+                    try e.code.append(e.allocator, if (sub) enc.subsImm(rd, a, k) else enc.addsImm(rd, a, k, false));
+                } else {
+                    const b = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, other, SCR1);
+                    try e.code.append(e.allocator, if (sub) enc.subsReg(rd, a, b) else enc.addsReg(rd, a, b));
+                }
+                if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
+                // A sum that wraps has a carry. A difference that wraps has none.
+                e.says(i, i + 1, if (sub) .cc else .cs);
+                return .{ .done = i + 1 };
+            },
             .adds_adc, .subs_sbc => {
                 const sub = inst.op == .subs_sbc;
                 const last = inst.result.id();

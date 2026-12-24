@@ -1563,7 +1563,7 @@ pub fn For(comptime Isa: type) type {
                 written |= @as(u28, 1) << @intCast(k);
             };
 
-            const compared = c.last == c.first + 1 and c.answers();
+            const compared = c.answers();
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
@@ -1583,8 +1583,11 @@ pub fn For(comptime Isa: type) type {
         /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on they are
         /// a place of that value.
         fn answers(c: *Self) bool {
-            const i = c.first;
+            const i = c.last - 1;
+            // A sum and its carry are one instruction.
+            if (c.first != i and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub))) return false;
             const v = switch (c.ops[i]) {
+                .adds_c, .subs_b => i,
                 .select => c.lhs[i],
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .bit_and, .bit_or => i,
                 else => return false,

@@ -336,6 +336,28 @@ fn share(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []c
     return true;
 }
 
+/// Whether only selects and one branch of this block read `carry`, and all of them still find the flags of the sum before
+/// it. They ask these then. A branch alone is not in question here.
+fn carries(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, carry: u32, end: u32) bool {
+    const uses = a.use_count[carry];
+    if (uses == 0 or uses > most_readers) return false;
+    var rows: [most_readers]u32 = undefined;
+    var n: usize = 0;
+    var u = carry;
+    while (n < uses) {
+        u += 1;
+        if (u >= end or u - carry > reader_distance) return false;
+        if (reads(f, scalars, u, carry)) {
+            rows[n] = u;
+            n += 1;
+        } else if (!keepsFlags(m, f, scalars, u)) return false;
+    }
+    const ops = f.insts.items(.op);
+    if (ops[rows[0]] == .branch) return false;
+    for (rows[0..n]) |row| m.set(row, .{ .op = if (ops[row] == .branch) .flag_branch else .flag_select, .lhs = reg(carry) });
+    return true;
+}
+
 /// Whether `u` takes `v` as its condition and as nothing else.
 fn reads(f: *const Function, scalars: []const Scalar, u: u32, v: u32) bool {
     const x = f.insts.get(u);
@@ -366,7 +388,7 @@ pub fn keepsFlags(m: *const mir.MFunc, f: *const Function, scalars: []const Scal
     };
     return switch (m.op(i)) {
         .folded, .add, .sub, .and_, .orr, .eor, .ubfx, .extr, .ldr_index, .str_index, .fp => true,
-        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_adc, .subs_sbc => false,
+        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => false,
         .expand => switch (f.insts.items(.op)[i]) {
             .nop, .const_u64, .stack_alloc, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .copy, .reinterpret => true,
             .add, .sub, .mul, .umulh, .smulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => true,
@@ -538,7 +560,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 continue;
             },
             .expand => {},
-            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .extr, .adds_adc, .subs_sbc => continue,
+            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .extr, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => continue,
         }
         if (joinConditions(m, f, a, scalars, first, i, end)) continue;
         if (joined.isComparison(ops[i]) and share(m, f, a, scalars, &.{i}, end)) continue;
@@ -560,8 +582,14 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 m.rows.items(.op)[i] = .expand;
                 continue;
             }
+            const difference = ops[i] == .sub;
+            if (c.last == i + 1 and carries(m, f, a, scalars, c.last, end)) {
+                m.set(i, .{ .op = if (difference) .subs_flags else .adds_flags });
+                i = c.last;
+                continue;
+            }
             m.set(i, .{
-                .op = if (f.insts.items(.op)[i] == .sub) .subs_sbc else .adds_adc,
+                .op = if (difference) .subs_sbc else .adds_adc,
                 .lhs = reg(c.x orelse ssa.NONE),
                 .rhs = reg(c.y orelse ssa.NONE),
                 .result = reg(c.last),

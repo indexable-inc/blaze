@@ -37,6 +37,8 @@ pub const Op = enum(u8) {
     extr,
     fp,
     neon,
+    adds_flags, // a sum or a difference, whose carry stays in the flags for every reader
+    subs_flags,
     adds_adc,
     subs_sbc,
 };

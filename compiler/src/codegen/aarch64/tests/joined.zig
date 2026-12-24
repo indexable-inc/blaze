@@ -251,3 +251,39 @@ test "shared comparisons: random straight code with many readers of few conditio
         }
     }
 }
+
+test "shared comparisons: selects ask the carry of a sum and the borrow of a difference" {
+    const Form = enum { adds_c, subs_b, wraps };
+    var m: ssa.Module = .{};
+    defer m.deinit(t.allocator);
+    for (std.enums.values(Form)) |form| for ([_]bool{ false, true }) |constant| for ([_]bool{ false, true }) |twice| {
+        var b = try start();
+        defer b.deinit();
+        const p = [4]u32{ try b.param(0), try b.param(1), try b.param(2), try b.param(3) };
+        const y = if (constant) try b.constU64(7) else p[1];
+        const sum = if (form == .subs_b) try b.sub(p[0], y) else try b.add(p[0], y);
+        const carry = switch (form) {
+            .adds_c => try b.addsC(p[0], y),
+            .subs_b => try b.subsB(p[0], y),
+            .wraps => try b.cmp(.cmp_ult, sum, p[0]),
+        };
+        const one = try b.select(.u64, carry, p[2], sum);
+        try b.ret(if (twice) try b.add(one, try b.select(.u64, carry, try b.constU64(0), p[3])) else one);
+        try add(&m, &b);
+    };
+    var image = try aarch64.compileModule(t.allocator, &m, .native, .native());
+    defer image.deinit(t.allocator);
+    // `adc rd, xzr, xzr` and a compare are what this is without.
+    for (0..m.functions.items.len) |k| {
+        try t.expectEqual(0, values(&image, k));
+        const from = image.fn_byte_offsets.items[k] / 4;
+        for (image.words.items[from..][0..4]) |w| try t.expect(w & 0xFFFF_FFE0 != 0x9A1F_03E0 and w & 0xFFC0_001F != 0xF100_001F);
+    }
+    if (!jit.arm_host) return error.SkipZigTest;
+    var arena = try jit.JitArena.load(t.allocator, &image);
+    defer arena.deinit();
+    for (0..m.functions.items.len) |k| {
+        const run = try arena.getFn(Fn, @intCast(k));
+        for (sides) |l| for (sides) |r| try same(&m, run, @intCast(k), .{ l[0], l[1], r[0], r[1] });
+    }
+}
