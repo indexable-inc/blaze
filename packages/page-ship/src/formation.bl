@@ -5,30 +5,30 @@ use crate::{Watch,pose::Pose,body::{Rig,Limb}};
 #[derive(Clone,Copy)]
 type Station(at:[f32;3], first:usize, end:usize)
 const MAX: usize = 40*23;
-type Formation(actors:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize)
+type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize)
 
 impl Default for Formation {
     fn default() -> Self {
-        Self { actors:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX], count:0 }
+        Self { stations:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX], count:0 }
     }
 }
 
 impl Formation {
-    fn station(self, index: usize) -> Option<Station> { *self.actors.get(index)? }
+    fn station(self, index: usize) -> Option<Station> { *self.stations.get(index)? }
 
     fn update(mut self, crew: Watch, dt:f64, helm:f64, up:[f64;3], scale:f64) {
         self.count = 0;
         for i in 0..40 {
-            self.actors[i] = None;
+            self.stations[i] = None;
             let hand = crew.hands[i];
-            if i >= crew.n || hand.hidden { continue; }
+            if crew.n == 0 || hand.away || hand.hidden { continue; }
             self.poses[i].advance(hand,i,helm,dt);
             let first = self.count;
             let mut rig = Rig::new(hand,math::Vec3::from_array(up),scale);
             rig.draw(mut self.instances[first..],hand,self.poses[i],i==0);
             self.count += rig.count;
             let at = hand.path.at.map(|v| v as f32);
-            self.actors[i] = Some(Station { at, first, end:self.count });
+            self.stations[i] = Some(Station { at, first, end:self.count });
         }
     }
 }
@@ -59,6 +59,53 @@ fn every_drawn_limb_belongs_to_one_member_of_the_watch() {
             if i == 0 && n == 6 { assert_eq!(cursor,97); }
         }
     }
+}
+
+#[test]
+fn dismissed_sailors_release_their_jobs_and_walk_to_the_hatch() {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    let up = [0.0,0.0,1.0];
+    let dt = 1.0/30.0;
+    let f = 12.0/21.0;
+    let gale = f*f*(3.0-2.0*f);
+    crew.step(0.0,24,18.0,gale,0.0,0.0);
+    for _ in 1..30 { crew.step(dt,24,18.0,gale,0.0,0.0); }
+    let before = crew.hands[4].path.at;
+    crew.step(dt,4,18.0,gale,0.0,0.0);
+    frame.update(crew,dt,0.0,up,1.32);
+    assert_eq!(frame.count,382);
+    assert!(frame.station(4).is_some());
+    assert!(crew.hands[4..].iter().all(|q| q.slot == crate::watch::FREE));
+    let walked = crate::deck::distance(before,crew.hands[4].path.at);
+    assert!(walked > 0.0 && walked < 0.12);
+    for _ in 31..=150 { crew.step(dt,4,18.0,gale,0.0,0.0); }
+    frame.update(crew,dt,0.0,up,1.32);
+    assert_eq!(frame.count,306);
+    for _ in 151..600 { crew.step(dt,4,18.0,gale,0.0,0.0); }
+    frame.update(crew,dt,0.0,up,1.32);
+    assert_eq!(frame.count,78);
+    assert!(frame.station(4).is_none());
+    crew.step(dt,24,18.0,gale,0.0,0.0);
+    frame.update(crew,dt,0.0,up,1.32);
+    let hatch = crate::deck::node(crate::deck::HATCH);
+    assert!(frame.station(4).is_some());
+    assert!(crate::deck::distance(crew.hands[4].path.at,hatch)<0.12);
+}
+
+#[test]
+fn a_recall_while_climbing_keeps_the_current_leg() {
+    let mut crew = Watch::default();
+    let dt = 1.0/30.0;
+    crew.step(0.0,24,18.0,0.606414,0.0,0.0);
+    crew.step(dt,4,18.0,0.606414,0.0,0.0);
+    let path = crew.hands[4].path;
+    assert!(path.climbing());
+    crew.step(dt,24,18.0,0.606414,0.0,0.0);
+    let hand = crew.hands[4];
+    assert!(!hand.away && hand.slot != crate::watch::FREE);
+    assert_eq!(hand.path.next().unwrap().n,path.next().unwrap().n);
+    assert!(crate::deck::distance(hand.path.at,path.at) < 0.12);
 }
 
 #[test]

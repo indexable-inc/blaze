@@ -12,7 +12,7 @@ const PUMP: usize = 14;
 
 #[derive(Clone,Copy,Default)]
 type Sailor(
-    outfit: crate::body::Outfit, time: f64, offset: [f64;2], hidden: bool, activity: usize,
+    outfit: crate::body::Outfit, time: f64, offset: [f64;2], hidden: bool, away: bool, activity: usize,
     path: deck::Path, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
     delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3],
 )
@@ -56,6 +56,7 @@ impl Watch {
             q.time = self.random()*9.0;
             q.slot = FREE;
             q.activity = FREE;
+            q.away = i >= n;
             q.path.n = deck::HATCH;
             q.path.at = deck::node(deck::HATCH);
             self.hands[i] = q;
@@ -96,7 +97,7 @@ impl Watch {
 
     fn take(mut self, mut q: Sailor, index: usize, job: usize, jump: bool) {
         let draw = if job == LEAD || job == 15 || job == 17 { self.random() } else { 0.0 };
-        let occupied = |s: &usize| self.hands[..self.n].iter().enumerate()
+        let occupied = |s: &usize| self.hands.iter().enumerate()
             .any(|(i,o)| i != index && o.slot == job && o.spot == *s);
         let mut spots = deck::spots(job).filter(|s| !occupied(s));
         let pick = (draw*spots.clone().count() as f64) as usize;
@@ -120,7 +121,7 @@ impl Watch {
                 q.taste[j] = self.random()*0.10-0.05;
             }
             let first = deck::station(deck::spots(j).start);
-            let count = self.hands[..self.n].iter().enumerate()
+            let count = self.hands.iter().enumerate()
                 .filter(|(i,o)| *i != index && o.slot == j).count();
             let preference = q.taste[j];
             if j == q.slot { current = (priority+preference+0.10).clamp(0.0,0.99); }
@@ -157,6 +158,7 @@ impl Watch {
                 self.set[i] += d.signum()*d.abs().min(dt*0.055*hands);
             }
         }
+        let previous = self.n;
         self.n = n;
         for i in 0..40 {
             let mut q = self.hands[i];
@@ -164,12 +166,27 @@ impl Watch {
             q.start = (q.start-dt).max(0.0);
             if flash > 0.95 && q.start == 0.0 { q.start = 0.5+self.random()*0.6; }
             if i >= n {
-                q.slot = FREE;
-                q.path.left = 0;
-                q.path.n = deck::HATCH;
-                q.path.at = deck::node(deck::HATCH);
+                if i < previous {
+                    q.slot = FREE;
+                    q.activity = FREE;
+                    q.choices = [None;3];
+                    q.away = q.path.home().is_none() || q.path.left == 0;
+                } else if q.path.left == 0 { q.away = true; }
+                if !q.away {
+                    q.path.walk(dt,i,true);
+                    q.hidden = false;
+                    self.balance(mut q,i,dt);
+                }
                 self.hands[i] = q;
                 continue;
+            }
+            // A sailor recalled mid-walk starts from the current leg.
+            // Those already below return to the deck through the hatch.
+            if q.away {
+                q.away = false;
+                q.path.n = deck::HATCH;
+                q.path.at = deck::node(deck::HATCH);
+                q.path.left = 0;
             }
             q.tired = (q.tired+dt*0.005*(1.0+gale)).min(1.0);
             q.hungry = (q.hungry+dt*0.006).min(1.0);
@@ -214,8 +231,8 @@ impl Watch {
         if q.path.facing < -pi { q.path.facing += 2.0*pi; }
         let mut by = [0.0;2];
         if q.path.next().is_some_and(|leg| leg.mode == 0) {
-            for (i,o) in self.hands[..self.n].iter().enumerate() {
-                if i == index || o.hidden || (q.path.at[2]-o.path.at[2]).abs() >= 0.6 { continue; }
+            for (i,o) in self.hands.iter().enumerate() {
+                if i == index || o.hidden || o.away || (q.path.at[2]-o.path.at[2]).abs() >= 0.6 { continue; }
                 let x = q.path.at[0]+q.offset[0]-o.path.at[0]-o.offset[0];
                 let y = q.path.at[1]+q.offset[1]-o.path.at[1]-o.offset[1];
                 let d = math::sqrt(x*x+y*y);

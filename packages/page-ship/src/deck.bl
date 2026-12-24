@@ -46,22 +46,30 @@ fn distance(a: Point, b: Point) -> f64 {
 }
 
 #[derive(Clone,Copy,Default)]
-type Leg(n: usize, mode: usize)
+type Leg(n: usize, mode: u8, spot: Option<u8>)
+impl Leg {
+    // A work station can be a few steps from its navigation node. Keep
+    // that precise target with the leg when the sailor changes direction.
+    fn point(self) -> Point {
+        if let Some(spot) = self.spot { station(spot as usize) } else { node(self.n) }
+    }
+}
 #[derive(Clone,Copy,Default)]
-type Path(legs: [Leg;32], left: usize, at: Point, n: usize, goal: Point, retained: Option<Point>,
+type Path(legs: [Leg;32], left: usize, at: Point, n: usize,
     stride: f64, speed: f64, facing: f64, target: f64)
 
 impl Path {
     fn arrive(mut self, spot: usize) {
         self.left = 0;
-        self.retained = None;
         self.n = anchor(spot);
         self.at = station(spot);
         self.facing = facing(spot);
         self.target = self.facing;
     }
     fn next(self) -> Option<Leg> { self.legs.get(self.left.checked_sub(1)?).copied() }
-    fn going(self) -> bool { self.left > 1 || self.left == 1 && distance(self.at,self.goal) > 1.0 }
+    fn going(self) -> bool {
+        self.left > 1 || self.next().is_some_and(|leg| distance(self.at,leg.point()) > 1.0)
+    }
     fn climbing(self) -> bool { self.legs[..self.left].iter().any(|leg| leg.mode == 2) }
     fn push(mut self, leg: Leg) -> Option<()> {
         *self.legs.get_mut(self.left)? = leg;
@@ -70,9 +78,16 @@ impl Path {
     }
 
     fn route(mut self, spot: usize) -> Option<()> {
+        self.route_to(anchor(spot),Some(u8::try_from(spot).ok()?))
+    }
+
+    fn home(mut self) -> Option<()> {
+        self.route_to(HATCH,None)
+    }
+
+    fn route_to(mut self, end: usize, spot: Option<u8>) -> Option<()> {
         let next = self.next();
         let start = next.map(|leg| leg.n).unwrap_or(self.n);
-        let end = anchor(spot);
         let mut far = [1e9;N];
         let mut back = [Leg::default();N];
         let mut open = [(0.0,0usize);N];
@@ -97,7 +112,7 @@ impl Path {
                 let cost = *far.get(n)?+real(e+4);
                 if cost >= *far.get(m)?-1e-9 { continue; }
                 *far.get_mut(m)? = cost;
-                *back.get_mut(m)? = Leg(n:n,mode:short(e+2));
+                *back.get_mut(m)? = Leg(n:n,mode:short(e+2) as u8,spot:None);
                 *open.get_mut(count)? = (cost+distance(node(m),dest),m);
                 count += 1;
             }
@@ -110,7 +125,7 @@ impl Path {
         let mut len = 0;
         while n != start {
             let prev = *back.get(n)?;
-            *raw.get_mut(len)? = Leg(n:n,mode:prev.mode);
+            *raw.get_mut(len)? = Leg(n:n,mode:prev.mode,spot:None);
             n = prev.n;
             len += 1;
         }
@@ -129,15 +144,12 @@ impl Path {
             path.push(leg)?;
             at = leg.n;
         }
-        path.push(Leg(n:end,mode:if deck(end) { 0 } else { 3 }))?;
-        // The final few steps go from the closest node to the workbench.
-        // An interruption here must finish that leg before taking the new path.
-        if self.left == 1 { self.retained = Some(self.goal); }
-        if self.left == 0 { self.retained = None; }
+        if spot.is_some() {
+            path.push(Leg(n:end,mode:if deck(end) { 0 } else { 3 },spot:spot))?;
+        }
         self.left = path.left;
         self.legs = path.legs;
         self.legs[..self.left].reverse();
-        self.goal = station(spot);
         Some(())
     }
 
@@ -146,7 +158,7 @@ impl Path {
         let mut left = dt;
         while left > 0.0 {
             let Some(leg) = self.next() else { break; };
-            let p = if self.left == 1 { self.goal } else { self.retained.unwrap_or_else(|| node(leg.n)) };
+            let p = leg.point();
             let d = distance(self.at,p);
             let speed = match leg.mode {
                 0 => if rush { 3.1 } else { 1.35 },
@@ -162,7 +174,6 @@ impl Path {
             left -= go/speed;
             if d < 1e-3 || go >= d-1e-4 {
                 self.at = p;
-                self.retained = None;
                 self.n = leg.n;
                 self.left -= 1;
             } else {
@@ -193,6 +204,38 @@ fn rerouting_keeps_the_exact_destination_of_the_current_step() {
     path.route(spots(18).start).unwrap();
     path.walk(0.02,1,false);
     assert!(distance(path.at,station(first)) < before);
+}
+
+#[test]
+fn every_reachable_node_has_a_route_back_to_the_hatch() {
+    // The mesh includes isolated pockets. Discover the walkable component
+    // from its edges independently of the pathfinder.
+    let mut reached = [false;N];
+    reached[HATCH] = true;
+    loop {
+        let mut changed = false;
+        for n in 0..N {
+            if !reached[n] { continue; }
+            let start = short(n*28+24);
+            let len = short(n*28+26) & 32767;
+            for e in start..start+len {
+                let to = short(EDGES+12*e);
+                let visited = reached.get_mut(to).unwrap();
+                if !*visited { *visited = true; changed = true; }
+            }
+        }
+        if !changed { break; }
+    }
+    assert_eq!(reached.iter().filter(|p| **p).count(),417);
+    for (n,visible) in reached.iter().enumerate() {
+        if !*visible { continue; }
+        let mut path = Path::default();
+        path.n = n;
+        path.at = node(n);
+        path.home().unwrap();
+        path.walk(180.0,0,true);
+        assert_eq!(path.at,node(HATCH));
+    }
 }
 
 #[test]

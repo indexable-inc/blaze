@@ -21,7 +21,9 @@ pub extern "C" fn choice(current: i32, count: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn animated(view: u32, reduced: u32) -> u32 {
-    (reduced == 0 || view == 8 || view == 47 ||
+    // The hill handles reduced motion by stopping its camera. Its grains
+    // still need frames to respond to pouring and changes to the formula.
+    (reduced == 0 || view == 8 || view == 22 || view == 47 ||
         view == 6 && browser(|s| s.over || s.motion.active())) as u32
 }
 

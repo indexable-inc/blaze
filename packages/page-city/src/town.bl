@@ -10,7 +10,7 @@ mod streets;
 mod motion;
 pub use paint::shader;
 
-const HEADER: usize = 17;
+const HEADER: usize = 19;
 const STRIDE: usize = 16;
 const LIMIT: usize = 14336;
 // Two light samples per street cell cover the widest possible plate.
@@ -201,6 +201,9 @@ impl Town {
         self.data[16]=if let Some(tree)=self.model.groups[..self.model.count].get(self.model.houses) {
             (self.used-roads-tree.first) as f32
         } else {0.0};
+        // Reflections resolve the same world-space features on every screen.
+        self.data[17]=math::floor(780.0*scene.plan.a*2.25+0.5).min(2048.0) as f32;
+        self.data[18]=780.0;
         self.traffic.seed=garden.seed;
         self.data[1] = 0.0;
         self.data[2] = (self.used-roads) as f32;
@@ -228,8 +231,14 @@ impl Town {
         self.built = scene.revision;
         let sample=if dirty {0.0} else {self.data[8]+1.0};
         self.data[8]=sample.min(9.0);
-        self.data[9]=((sample*0.754877666)%1.0-0.5)*2.1;
-        self.data[10]=((sample*0.569840291)%1.0-0.5)*2.1;
+        // Begin on the pin anchors, then sample each ninth of the pixel
+        // once per axis. Opposite pairs keep the image centred as it settles.
+        let (x,y)=match sample as u32 {
+            1=>(1,3),2=>(-1,-3),3=>(2,-4),4=>(-2,4),
+            5=>(3,-1),6=>(-3,1),7=>(4,2),8=>(-4,-2),_=>(0,0),
+        };
+        self.data[9]=x as f32*2.1/9.0;
+        self.data[10]=y as f32*2.1/9.0;
         self.data[11]=(sample<=8.0) as u32 as f32;
         self.data[4] = dark as u32 as f32;
         self.data[5] = (!still && t < self.until) as u32 as f32;
@@ -245,6 +254,23 @@ fn empty() -> Town {
         model: view::NEW, reduced: false, traffic: motion::NEW,
         search: Search { revision: 0, way: [0; N], len: 0, order: [0; 128], visited: 0, lit: [false; 128], reached:[false;N] },
     }
+}
+
+#[test]
+fn a_settled_map_keeps_the_same_centre_as_the_unfiltered_pin_layer() {
+    let scene=Scene::new();
+    let mut town=empty();
+    let (mut x,mut y)=(0.0,0.0);
+    for i in 0..9 {
+        assert_ne!(town.stage(&scene,i as f64,true,true),0);
+        assert_eq!(town.data[8],i as f32);
+        assert_eq!(town.data[11],1.0);
+        x+=town.data[9];
+        y+=town.data[10];
+    }
+    assert!(x.abs()<0.0001 && y.abs()<0.0001);
+    assert_ne!(town.stage(&scene,9.0,true,true),0);
+    assert_eq!(town.data[11],0.0);
 }
 
 #[test]
@@ -298,6 +324,34 @@ fn settled_links_grow_the_path_and_a_detour_reuses_the_buildings() {
     assert_ne!(town.stage(&scene,9.0,false,false),0);
     assert_eq!(footprint(&town),original);
     assert!(town.model.groups[..town.model.count].iter().all(|g|g.current==g.target));
+}
+
+#[test]
+fn windows_keep_their_floor_when_the_facade_moves() {
+    let scene=Scene::new();
+    let mut town=empty();
+    assert_ne!(town.stage(&scene,0.0,false,false),0);
+    let wall=|model:&Town,object:usize| {
+        let base=(model.data[0]+model.data[1]) as usize;
+        let start=HEADER+(base+object)*STRIDE;
+        let end=|i:usize| *model.data.get(start+i).unwrap();
+        (end(8),end(11),end(15))
+    };
+    let mut checked=0;
+    for g in &town.model.groups[..town.model.houses] {
+        if g.target<=0.0 {continue;}
+        let (z,d,cap)=wall(&town,g.first);
+        assert_eq!((z,d),(0.0,0.0));
+        assert_eq!(cap,1024.0+houses::OPEN as f32);
+        checked+=1;
+    }
+    assert!(checked>0);
+    assert_ne!(town.stage(&scene,2.0,false,false),0);
+    for g in &town.model.groups[..town.model.houses] {
+        let (z,d,_)=wall(&town,g.first);
+        assert_eq!(d,g.target);
+        assert_eq!(z+d,0.0);
+    }
 }
 
 #[test]

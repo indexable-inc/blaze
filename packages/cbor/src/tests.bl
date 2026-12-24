@@ -210,6 +210,32 @@ fn each_deterministic_rule_refuses_its_breach() {
 }
 
 #[test]
+fn map_keys_are_strict_after_nested_values_and_across_length_heads() {
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut bytes = Vec::new_in(alloc);
+    crate::write::map(&mut bytes, 4);
+    for key in ["", "é", "zzzzzzzzzzzzzzzzzzzzzzz"] {
+        crate::write::text(&mut bytes, key);
+        crate::write::array(&mut bytes, 1);
+        crate::write::map(&mut bytes, 0);
+    }
+    let at = bytes.len();
+    for (key, why) in [("zzzzzzzzzzzzzzzzzzzzzzz", why::KEY_TWICE), ("é", why::KEY_ORDER)] {
+        crate::write::text(&mut bytes, key);
+        crate::write::null(&mut bytes);
+        let error = Error { at, why };
+        assert_eq!(crate::check(&bytes, Limits::DEFAULT, alloc), Err(error));
+        assert_eq!(read_in(&bytes, Limits::DEFAULT, alloc).map(drop), Err(error));
+        bytes.truncate(at);
+    }
+    crate::write::text(&mut bytes, "aaaaaaaaaaaaaaaaaaaaaaaa");
+    crate::write::null(&mut bytes);
+    assert_eq!(to_vec_in(&read(&bytes, alloc), alloc).as_slice(), bytes.as_slice());
+}
+
+#[test]
 fn bounds_are_parameters_and_refused() {
     let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
@@ -478,6 +504,31 @@ fn rejected_values_do_not_advance_the_stream() {
                 assert_eq!(decoder.at(), at);
             }
         }
+    }
+}
+
+#[test]
+fn field_stream_and_value_writers_agree_at_head_boundaries() {
+    for len in [0, 1, 23, 24, 255, 256] {
+        let storage = blaze_own::Inline::<16_384>::new();
+        let alloc = &storage;
+        let data = [b'x'; 256];
+        let text = must_ok(core::str::from_utf8(&data[..len]), "ASCII text");
+        let mut bytes = Vec::new_in(alloc);
+        crate::array(&mut bytes, 3);
+        crate::uint(&mut bytes, crate::wide(len));
+        crate::text(&mut bytes, text);
+        crate::bytes(&mut bytes, text.as_bytes());
+        let value = must_ok(read_in(&bytes, Limits::DEFAULT, alloc), "read fields");
+        assert_eq!(to_vec_in(&value, alloc).as_slice(), bytes.as_slice());
+        let mut streamed = Vec::new_in(alloc);
+        let mut encoder = Encoder::new_in(&mut streamed, alloc);
+        let mut decoder = must_ok(Decoder::new_in(&bytes, Limits::DEFAULT, alloc), "decode fields");
+        while let Some(item) = must_ok(decoder.next(), "read field") {
+            must_ok(encoder.event(&item.event), "write field");
+        }
+        must_ok(encoder.finish(), "finish fields");
+        assert_eq!(streamed.as_slice(), bytes.as_slice());
     }
 }
 
