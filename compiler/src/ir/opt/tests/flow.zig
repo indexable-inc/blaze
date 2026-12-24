@@ -285,6 +285,71 @@ test "`?` after a tested index asks the test once" {
     }
 }
 
+test "the address of an element that is there is not tested, and of one past the end it is" {
+    const t = std.testing;
+    // `while at <= last { let x = xs.get(at)?; .. }`, where the word of the front end was lost on the way.
+    for ([_]enum { slice, pointer, past, size }{ .slice, .pointer, .past, .size }) |case| for ([_]u32{ 1, 8 }) |size| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "next", &.{ .ptr, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const inside = try b.createBlock();
+        const there = try b.createBlock();
+        const none = try b.createBlock();
+        b.switchToBlock(entry);
+        const xs = try b.param(0);
+        if (case != .pointer) b.insts.items(.rhs)[xs] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 1, .bytes = if (case == .size) 4 else @intCast(size), .counted = true });
+        const len = try b.param(1);
+        const at = try b.param(2);
+        try b.branch(try b.cmp(if (case == .past) .cmp_ule else .cmp_ult, at, len), inside, none);
+        b.switchToBlock(inside);
+        const place = try b.gep(xs, at, size);
+        try b.branch(try b.cmp(.cmp_ne, place, try b.constU64(0)), there, none);
+        b.switchToBlock(there);
+        try b.ret(try b.load8(place, 0));
+        b.switchToBlock(none);
+        try b.ret(try b.constU64(300));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, if (case == .slice) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+    };
+}
+
+test "a place in a slice and a byte's worth more is a sum that fits" {
+    const t = std.testing;
+    // `at.checked_add(n)?`. A pointer and a number that belong to no slice say nothing of the number.
+    for ([_]bool{ true, false }) |slice| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "sum", &.{ .ptr, .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const inside = try b.createBlock();
+        const fits = try b.createBlock();
+        const none = try b.createBlock();
+        b.switchToBlock(entry);
+        const xs = try b.param(0);
+        if (slice) b.insts.items(.rhs)[xs] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 1, .bytes = 1, .counted = true });
+        const len = try b.param(1);
+        const at = try b.param(2);
+        const more = try b.bitAnd(try b.param(3), try b.constU64(0xff));
+        try b.branch(try b.cmp(.cmp_ult, at, len), inside, none);
+        b.switchToBlock(inside);
+        const end = try b.add(at, more);
+        try b.branch(try b.cmp(.cmp_ult, end, at), none, fits);
+        b.switchToBlock(fits);
+        try b.ret(try b.add(end, try b.load8(xs, 0)));
+        b.switchToBlock(none);
+        try b.ret(try b.constU64(300));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, if (slice) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+    }
+}
+
 test "a tested index compared with a constant option asks for the index and the byte" {
     const t = std.testing;
     // `bytes.get(at) == Some(&b'-')`: both sides are references or null, and the right one lies in a constant.

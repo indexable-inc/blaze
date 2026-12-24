@@ -8,7 +8,7 @@
 //! float holds it exactly (`as_f64` of `42`).
 #![blaze::limit(io)]
 
-use blaze_data::ToValue;
+use blaze_data::Tell;
 
 use crate::proto::{H, Map, Value};
 
@@ -85,12 +85,12 @@ pub fn empty(a: H) -> Value {
 }
 
 /// `m[key] = v`, `v` written in `a` (serde_json's `params["key"] = json!(v)`).
-pub fn put<T: ToValue<H> + ?Sized>(m: &mut Map, key: &str, v: &T, a: H) {
-    m.insert(crate::proto::text(key, a), v.to_value(a));
+pub fn put<T: Tell + ?Sized>(m: &mut Map, key: &str, v: &T, a: H) {
+    m.insert(crate::proto::text(key, a), Value::from_in(v, a));
 }
 
 /// Set `key` on `v` when `v` is a map (serde_json's `v["key"] = json!(val)`).
-pub fn set<T: ToValue<H> + ?Sized>(v: &mut Value, key: &str, val: &T, a: H) {
+pub fn set<T: Tell + ?Sized>(v: &mut Value, key: &str, val: &T, a: H) {
     if let Some(m) = v.as_map_mut() {
         put(m, key, val, a);
     }

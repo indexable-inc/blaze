@@ -9,7 +9,7 @@ use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 use crate::test_support::{err, ok, some};
 use crate::{
     ArrayBuilder, Cursor, DataPlant, Field, FromValue, Int, Kind, Map, RecordBuilder, Shape, ShapeError,
-    ToValue, Value,
+    Sink, Tell, Value,
 };
 
 /// The tests' allocator: blaze-own's test heap.
@@ -244,9 +244,12 @@ impl<A: Allocator + Clone> FromValue<A> for Paint<A> {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Paint<A> {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        Value::record(alloc).opt_field("color", &self.color).opt_field("size", &self.size).build()
+impl<A: Allocator> Tell for Paint<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.opt_field("color", &self.color)?;
+        to.opt_field("size", &self.size)?;
+        to.end()
     }
 }
 
@@ -261,9 +264,11 @@ impl<A: Allocator + Clone> FromValue<A> for Pen<A> {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Pen<A> {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        Value::record(alloc).field("color", &self.color).build()
+impl<A: Allocator> Tell for Pen<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("color", &self.color)?;
+        to.end()
     }
 }
 
@@ -298,7 +303,7 @@ fn reading_is_strict_by_default() {
         err(at_a_b::<Pen<Heap>>(&typo)),
         r#"a.b.color: missing (found unknown field "colour")"#
     );
-    let written = Paint::<Heap> { color: None, size: Some(2) }.to_value(heap());
+    let written = Value::from_in(&Paint::<Heap> { color: None, size: Some(2) }, heap());
     assert_eq!(written, Value::record(heap()).field("size", &2).build(), "`None` is left out");
 
     // The opt-out is named at the call and hands the extra keys back.
@@ -491,13 +496,13 @@ fn deep_values_copy_and_drop() {
 }
 
 #[test]
-fn to_value_covers_the_standard_shapes() {
+fn from_in_covers_the_standard_shapes() {
     let list = [1u8, 2, 3];
-    assert_eq!(list.to_value(heap()), Value::array_from([1, 2, 3].map(|n| Value::from_in(&n, heap())), heap()));
-    assert_eq!('é'.to_value(heap()), Value::text("é", heap()));
-    assert_eq!(Some(1i64).to_value(heap()), Value::from_in(&1, heap()));
-    assert_eq!(None::<i64>.to_value(heap()), Value::<Heap>::Null);
-    assert_eq!(i64::MIN.to_value(heap()).as_i64(), Some(i64::MIN));
+    assert_eq!(Value::from_in(&list, heap()), Value::array_from([1, 2, 3].map(|n| Value::from_in(&n, heap())), heap()));
+    assert_eq!(Value::from_in(&'é', heap()), Value::text("é", heap()));
+    assert_eq!(Value::from_in(&Some(1i64), heap()), Value::from_in(&1, heap()));
+    assert_eq!(Value::from_in(&None::<i64>, heap()), Value::<Heap>::Null);
+    assert_eq!(Value::from_in(&i64::MIN, heap()).as_i64(), Some(i64::MIN));
 }
 
 /// How the map parted from its model.

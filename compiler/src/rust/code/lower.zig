@@ -187,9 +187,12 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
                 },
                 .assume => |op| {
                     if (try c.operandType(op) != ty.Ty.bool) return error.InvalidAssumption;
-                    const next = try b.createBlock();
-                    try b.branch(try c.operand(op), next, try c.failure());
-                    b.switchToBlock(next);
+                    // A claim without a proof is no fact for the optimizer, so a test of it would only cost time.
+                    if (c.watched) {
+                        const next = try b.createBlock();
+                        try b.branch(try c.operand(op), next, try c.failure());
+                        b.switchToBlock(next);
+                    }
                 },
                 .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
                 .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
@@ -409,8 +412,8 @@ pub const Context = struct {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();
         return c.trap_block.?;
     }
-    /// The way that is not taken, for what a proof says. What the source only claims, as `assert_unchecked` does,
-    /// keeps its check. See `ssa.proved_away`.
+    /// The way that is not taken, for what a proof says. What the source only claims is no
+    /// proof: `unreachable_unchecked` stops there, and `assert_unchecked` does nothing. See `ssa.proved_away`.
     pub fn never(c: *Context) !ssa.BlockId {
         if (c.watched) return c.failure();
         if (c.never_block == null) c.never_block = try c.b.createBlock();
@@ -711,6 +714,29 @@ test "rust.code backedge argument phis and shared unreachable paths" {
         const expected = try evaluator.program(a, ts, &check, &.{}, &.{}, 10, .{ .checks = opts });
         try std.testing.expectEqual(@as(u128, @intFromBool(kind != .contracts)), expected);
         try std.testing.expectEqual(expected, @as(u128, run()));
+    }
+}
+
+test "rust.code a claim is tested only where undefined behavior is looked for" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var body = try native.parse(a, "1 bool bool; 0 copy 1; 0 copy 1; ret");
+    const st = try a.dupe(graph.Statement, body.statements);
+    body.statements = st;
+    st[0] = .{ .assume = .{ .copy = .of(@fromBackingInt(1)) } };
+    for ([_]bool{ false, true }) |ub| {
+        const f = try lowerWith(a, ts, &body, .{ .checks = .{ .contracts = false, .ub = ub, .overflow = false } });
+        var branches: usize = 0;
+        for (0..f.blocks.items.len) |block| {
+            if (f.terminator(@intCast(block)).op == .branch) branches += 1;
+        }
+        try std.testing.expectEqual(@intFromBool(ub), branches);
     }
 }
 

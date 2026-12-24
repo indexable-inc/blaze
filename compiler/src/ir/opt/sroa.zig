@@ -95,9 +95,21 @@ const Trace = @import("../explain.zig").Trace;
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     const settled = runs(.aligned_slots) and try @import("aligned_slots.zig").run(f, scratch);
     var forwarded = try forwardSlots(a, f, scratch, trace) or settled;
+    if (runs(.slot_words) and try wordsOf(a, f, scratch)) {
+        // A word that was a load is a phi now, and what stood in the way of another slot is gone.
+        _ = try forwardSlots(a, f, scratch, null);
+        forwarded = true;
+    }
     forwarded = runs(.halves) and try halves.join(a, f, scratch) or forwarded;
     if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;
+}
+
+fn wordsOf(a: Allocator, f: *Function, scratch: Allocator) !bool {
+    if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    var tracked = try directSlots(scratch, f);
+    defer tracked.deinit(scratch);
+    return @import("slot_words.zig").run(a, f, tracked, scratch);
 }
 
 /// Narrows loads from tracked local stack slots whose sole use is a low-bit mask
@@ -155,7 +167,7 @@ fn narrowMaskedLoads(f: *Function, tracked: Bits, scratch: Allocator) !bool {
     return changed;
 }
 
-fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
+pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);

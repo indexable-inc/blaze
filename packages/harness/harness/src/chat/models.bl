@@ -10,7 +10,7 @@
 use crate::err::{Context, Error, Result};
 use crate::proto::{self, H, List, ModelChoice, Str};
 use crate::sync::Mutex;
-use blaze_data::ToValue;
+
 use blaze_own::BTreeMap;
 use std::fs::File;
 use std::io::Write;
@@ -87,11 +87,7 @@ fn same(x: &[ModelChoice], y: &[ModelChoice]) -> bool {
 
 /// The file's bytes for `m`, in `a`: one map, kind to its list (each model as `Reply::Sessions` sends it).
 fn encode(m: &ByKind, a: H) -> proto::Bytes {
-    let mut out = proto::Map::new_in(a);
-    for (kind, list) in m.iter() {
-        out.insert(kind.clone(), list.to_value(a));
-    }
-    proto::encode(&out, a)
+    proto::encode(m, a)
 }
 
 /// The lists a file's bytes hold, in `a`.

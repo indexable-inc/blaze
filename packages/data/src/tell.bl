@@ -1,14 +1,15 @@
-//! A [`Build`] as the [`Sink`] of a value told: a document told to it is a [`Value`].
+//! A [`Build`] as the [`Sink`] of a value told: a document told to it is a [`Value`]. And a [`Value`]
+//! tells itself, so what writes a typed value writes a tree too.
 
 #![blaze::limit(io)]
 
 use core::{alloc::Allocator, convert::Infallible};
 
-use blaze_own::String;
+use blaze_own::{String, Vec};
 use blaze_text::Show;
-use blaze_typed::Sink;
+use blaze_typed::{Sink, Tell};
 
-use crate::{Build, Int, Value};
+use crate::{Build, Int, Map, Order, Value, Visit, Walk};
 
 /// Makes the value told. A key said twice keeps its first place and takes the last value.
 impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
@@ -45,6 +46,12 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
         Ok(())
     }
 
+    fn bytes(&mut self, value: &[u8]) -> Result<(), Infallible> {
+        let bytes = Vec::from_slice_in(value, self.alloc().clone());
+        self.value(Value::Bytes(bytes));
+        Ok(())
+    }
+
     fn shown<T: Show + ?Sized>(&mut self, value: &T) -> Result<(), Infallible> {
         let mut text = String::new_in(self.alloc().clone());
         value.show(&mut text);
@@ -78,5 +85,74 @@ impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
     fn end(&mut self) -> Result<(), Infallible> {
         Build::end(self);
         Ok(())
+    }
+}
+
+impl Tell for Int {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        match (self.as_u64(), self.as_i64()) {
+            (Some(n), _) => to.uint(n),
+            (None, Some(n)) => to.int(n),
+            (None, None) => to.null(),
+        }
+    }
+}
+
+impl<A: Allocator> Tell for Value<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.tell_in(to, if to.sorted() { Order::Sorted } else { Order::Insertion })
+    }
+}
+
+impl<A: Allocator> Value<A> {
+    /// Says the value with the keys of every map sorted, also to a sink that takes any order.
+    pub fn tell_sorted<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.tell_in(to, Order::Sorted)
+    }
+
+    /// Without recursion: the open lists and maps are on a stack in the value's own allocator.
+    fn tell_in<S: Sink>(&self, to: &mut S, order: Order) -> Result<(), S::Error> {
+        let Some(scratch) = self.scratch() else { return tell_leaf(self, to) };
+        for visit in Walk::new_in(self, order, scratch) {
+            match visit {
+                Visit::Leaf(leaf) => tell_leaf(leaf, to)?,
+                Visit::StartList(items) => to.start_list(items.len())?,
+                Visit::StartMap(map) => to.start_map(map.len())?,
+                Visit::Item(_) => {}
+                Visit::Key(_, key) => to.key(key)?,
+                Visit::EndList(_) | Visit::EndMap(_) => to.end()?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn tell_leaf<A: Allocator, S: Sink>(leaf: &Value<A>, to: &mut S) -> Result<(), S::Error> {
+    match leaf {
+        Value::Null => to.null(),
+        Value::Bool(b) => to.bool(*b),
+        Value::Int(n) => n.tell(to),
+        Value::Float(x) => to.float(*x),
+        Value::Text(text) => to.text(text.as_str()),
+        Value::Bytes(bytes) => to.bytes(bytes.as_slice()),
+        // A walk opens these two and never gives them as leaves.
+        Value::List(items) => items.tell(to),
+        Value::Map(map) => map.tell(to),
+    }
+}
+
+impl<A: Allocator> Tell for Map<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(self.len())?;
+        if to.sorted() {
+            for (key, value) in self.sorted() {
+                to.field(key, value)?;
+            }
+        } else {
+            for (key, value) in self.iter() {
+                to.field(key, value)?;
+            }
+        }
+        to.end()
     }
 }

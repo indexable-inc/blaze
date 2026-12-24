@@ -60,9 +60,8 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
         source.entries = null;
         for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
     }
-    defer if (source.traces) |ts| {
-        for (ts) |*t| t.arena.deinit();
-    };
+    // A caller that brings traces of its own reads them afterwards.
+    defer if (ex != null) for (source.traces.?) |*t| t.arena.deinit();
     try explain.Trace.capture(&source, "input");
     const session = if (cache) |c| c.session else null;
     var timer = @import("../accel/platform.zig").Timer.start();

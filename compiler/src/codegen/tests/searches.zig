@@ -13,6 +13,8 @@ const Case = enum {
     /// A text of JSON: a control byte, a quote and a backslash each leave by a way of their own.
     json,
     high,
+    /// Too many spans for comparisons, so two tables.
+    many,
     /// The byte is an argument, and may be more than a byte.
     needle,
     /// Two pointers in place of an address and a counter, until they are the same.
@@ -26,6 +28,7 @@ const Case = enum {
             .either => byte == '\n' or byte == '"',
             .json => byte < 0x20 or byte == '"' or byte == '\\',
             .high => byte >= 0x80,
+            .many => std.mem.findScalar(u8, separators, byte) != null,
             .needle => byte == x,
         };
     }
@@ -36,9 +39,12 @@ const Case = enum {
             .either => "\n\""[k % 2],
             .json => "\x00\x1f\"\\\n"[k % 5],
             .high => ([_]u8{ 0x80, 0xff, 0x90 })[k % 3],
+            .many => separators[k % separators.len],
         };
     }
 };
+
+const separators = "\x00\n\r\"(,:;[]{}\x7f\xff";
 
 const Refused = enum { write, call, ordered, counter, sum, wide, digits, other_byte, second_way_back };
 
@@ -88,6 +94,11 @@ fn program(a: std.mem.Allocator, case: Case, refused: ?Refused) !ssa.Function {
         .either => try b.bitOr(try eq(&b, byte, '\n'), try eq(&b, byte, '"')),
         .json => try b.cmp(.cmp_ult, byte, try b.constU64(0x20)),
         .high => try b.bitAnd(byte, try b.constU64(0x80)),
+        .many => blk: {
+            var any = try eq(&b, byte, separators[0]);
+            for (separators[1..]) |c| any = try b.bitOr(any, try eq(&b, byte, c));
+            break :blk any;
+        },
         .needle => try b.cmp(.cmp_eq, byte, x),
     };
     if (refused) |why| switch (why) {

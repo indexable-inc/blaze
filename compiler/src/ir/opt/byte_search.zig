@@ -93,6 +93,30 @@ const Stops = struct {
         }
         return out[0..len];
     }
+
+    /// The set as two tables of 16: a byte is in it if what its low half and its high half give have a bit in common.
+    /// Each kind of row, the 16 bytes with one high half, is a bit. The eighth would be a sign. Null if there are more.
+    fn tables(s: *const Stops) ?[2][16]u8 {
+        var kinds: [7]u16 = undefined;
+        var len: usize = 0;
+        var both: [2][16]u8 = @splat(@splat(0));
+        for (&both[1], 0..) |*high, h| {
+            var row: u16 = 0;
+            for (0..16) |low| row |= @as(u16, @intFromBool(s.set.isSet(16 * h + low))) << @intCast(low);
+            if (row == 0) continue;
+            const kind = std.mem.findScalar(u16, kinds[0..len], row) orelse blk: {
+                if (len == kinds.len) return null;
+                kinds[len] = row;
+                len += 1;
+                break :blk len - 1;
+            };
+            high.* = @as(u8, 1) << @intCast(kind);
+        }
+        for (&both[0], 0..) |*low, k| for (kinds[0..len], 0..) |row, kind| {
+            low.* |= @as(u8, @intFromBool(row >> @intCast(k) & 1 != 0)) << @intCast(kind);
+        };
+        return both;
+    }
 };
 
 const Span = struct { first: u8, more: u8 };
@@ -305,8 +329,9 @@ fn leaves(f: *const F, l: *Loop) bool {
     }
     const count = l.stops.set.count();
     var room: [cost.searched_tests]Span = undefined;
-    const spans = l.stops.spans(&room) orelse return false;
-    if (count + l.stops.len == 0 or spans.len + l.stops.len > cost.searched_tests) return false;
+    if (count + l.stops.len == 0) return false;
+    const spans = l.stops.spans(&room);
+    if (spans == null or spans.?.len + l.stops.len > cost.searched_tests) _ = l.stops.tables() orelse return false;
     var seen: usize = 0;
     for (' '..'~' + 1) |byte| seen += @intFromBool(l.stops.set.isSet(byte));
     return seen <= choices.limits.searched;
@@ -434,6 +459,8 @@ const Emit = struct {
     /// The low bytes, or the bias and the limit, of each test.
     tests: [cost.searched_tests]Test = undefined,
     len: usize = 0,
+    /// The tables for the halves of a byte, 15 and 0 in every byte, if the set has too many spans.
+    tables: ?struct { low: Id, high: Id, half: Id, zero: Id } = null,
 
     const Test = struct { value: Id, limit: Id = NONE };
 
@@ -499,9 +526,19 @@ const Emit = struct {
         return e.v128(.splat, x, x);
     }
 
+    fn packet(e: *Emit, bytes: [16]u8) !Id {
+        return e.v128(.vwords, try e.word(std.mem.readInt(u64, bytes[0..8], .little)), try e.word(std.mem.readInt(u64, bytes[8..], .little)));
+    }
+
     fn prepare(e: *Emit, stops: *const Stops) !void {
         var room: [cost.searched_tests]Span = undefined;
-        for (stops.spans(&room).?) |s| {
+        const spans = stops.spans(&room);
+        const few = spans != null and spans.?.len + stops.len <= cost.searched_tests;
+        if (!few) {
+            const both = stops.tables().?;
+            e.tables = .{ .low = try e.packet(both[0]), .high = try e.packet(both[1]), .half = try e.splat(try e.word(15)), .zero = try e.splat(try e.word(0)) };
+        }
+        for (if (few) spans.? else &.{}) |s| {
             // `x - first <= more` over words without a sign is `x - (first + 128) < more - 127` over words with one.
             const single = s.more == 0;
             // From 128 on there is nothing to take away.
@@ -519,6 +556,12 @@ const Emit = struct {
     fn stopping(e: *Emit, address: Id, offset: u32) !Id {
         const x = try e.put(.{ .op = .peek128, .ty = .u8x16, .lhs = address, .rhs = offset });
         var all: Id = NONE;
+        if (e.tables) |t| {
+            const half: ssa.VectorOp.Turn = .{ .width = 8, .by = 4 };
+            const high = try e.put(.{ .op = .v128, .ty = .u8x16, .lhs = x, .rhs = x, .aux = half.encode(.vshri) });
+            const common = try e.v128(.vand128, try e.v128(.tbl, t.low, try e.v128(.vand128, x, t.half)), try e.v128(.tbl, t.high, high));
+            all = try e.v128(.vgt_i8x16, common, t.zero);
+        }
         for (e.tests[0..e.len]) |t| {
             const found = if (t.limit == NONE) try e.v128(.veq_u8x16, x, t.value) else try e.v128(.vgt_i8x16, t.limit, if (t.value == NONE) x else try e.v128(.vsub_u8x16, x, t.value));
             all = if (all == NONE) found else try e.v128(.vor128, all, found);
