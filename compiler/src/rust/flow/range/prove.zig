@@ -1,5 +1,4 @@
-//! Proves that the arithmetic, division and indexing of one body cannot fail,
-//! in the blaze edition. It walks the flow graph with the value each place
+//! Proves that the arithmetic, division and indexing of one body cannot fail. It walks the flow graph with the value each place
 //! holds and the facts of the conditions passed. A proved check disappears, so
 //! it costs nothing and has no panic. One not proved stays and stops the
 //! program, or is a fault where the function promised not to panic. Arithmetic
@@ -97,6 +96,7 @@ fn Walk(comptime Q: type) type {
         q: Q,
         b: *const g.Body,
         t: terms.Terms,
+        items: bool,
         nodes: std.ArrayList(Node) = .empty,
         steps: std.HashMapUnmanaged(Step, u32, Step.Context, std.hash_map.default_max_load_percentage) = .empty,
         fixed: []Id = &.{},
@@ -152,7 +152,11 @@ fn Walk(comptime Q: type) type {
             var at: u32 = @backingInt(p.local);
             for (w.b.projection(p)) |x| {
                 const n = w.nodes.items[at];
-                if (w.ts.tag(n.ty) == .adt and w.langIs(w.ts.get(n.ty).adt.def, .unsafe_cell)) return .{ .id = at, .whole = false };
+                // Anyone may write what a cell holds, and a write to one field of a union is one to the others.
+                if (w.ts.tag(n.ty) == .adt) {
+                    const of = w.ts.get(n.ty).adt.def;
+                    if (w.langIs(of, .unsafe_cell) or w.q.kind(of) == .union_) return .{ .id = at, .whole = false };
+                }
                 var loose = n.loose;
                 const step: Step, const t: T = switch (x) {
                     .deref => blk: {
@@ -210,6 +214,8 @@ fn Walk(comptime Q: type) type {
             var list: std.ArrayList(Equality) = .empty;
             for (0..params.len + 1) |i| {
                 const result = i == params.len;
+                // Only a crate of the blaze edition proves what its results promise.
+                if (result and !@import("../../body/written.zig").stops(w.q, d)) continue;
                 const ty_node = if (result) f.ret else if (tr.tag(params[i]) == .param) tr.as(.param, params[i]).ty else continue;
                 const path = (if (result) tr.resultLength(ty_node) else tr.lengthPath(ty_node)) orelse continue;
                 const r = w.q.path(d, path) orelse continue;
@@ -562,6 +568,12 @@ fn Walk(comptime Q: type) type {
 
         /// The result when no assertion guards the operation: it may wrap.
         fn wrapping(w: *W, op: g.BinaryOp, x: Id, y: Id, t: T) !?Id {
+            if (op == .shr) {
+                // Where no check stands before it, the machine takes the distance modulo the width.
+                w.t.ask();
+                const by = w.t.range(&w.now.facts, y, terms.Terms.deep);
+                if (by.lo < 0 or by.hi >= @as(N, layout.primitive(w.ts.get(t).prim).size) * 8) return null;
+            }
             const v = try w.arithmetic(op, x, y, t) orelse return null;
             const k = w.t.get(v);
             switch (k.kind) {
@@ -640,7 +652,7 @@ fn Walk(comptime Q: type) type {
                         };
                         if (w.child(dest.id, .{ .parent = 0, .kind = .field, .index = 0 })) |n| {
                             // A shift may lose bits and still be right.
-                            const exact = if (shifts) try w.wrapping(x.op, l, r, t) else try w.arithmetic(x.op, l, r, t);
+                            const exact = if (x.op == .shl) try w.wrapping(x.op, l, r, t) else try w.arithmetic(x.op, l, r, t);
                             if (exact) |id| try copies.append(w.a, .{ .to = n, .value = id });
                         }
                         const flag = try w.t.make(.{
@@ -661,7 +673,11 @@ fn Walk(comptime Q: type) type {
                             result = try w.t.truth(.not, in, try w.t.int(0));
                         },
                         .neg => if (w.integer(t)) {
-                            result = try w.arithmetic(.sub, try w.t.int(0), in, t);
+                            // The check of `-x` comes before it, where there is one, and has said that `x` is not the least.
+                            w.t.ask();
+                            const least = w.typeRange(t).lo;
+                            const fits = w.t.range(&w.now.facts, in, terms.Terms.deep).lo > least or w.t.misses(&w.now.facts, in, least);
+                            if (fits) result = try w.arithmetic(.sub, try w.t.int(0), in, t);
                         },
                         .ptr_metadata => result = try w.length(in, t),
                     }
@@ -798,7 +814,7 @@ fn Walk(comptime Q: type) type {
                 },
                 .adt => |x| {
                     if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return 0;
-                    if (deep == 0) return 0;
+                    if (deep == 0 or !w.items) return 0;
                     const adt = try w.q.adt(x.def);
                     if (adt.kind != .struct_) return 0;
                     // A field whose type names a parameter counts for nothing.
@@ -813,7 +829,7 @@ fn Walk(comptime Q: type) type {
         /// How many variants the enum `t` has, if they count from zero.
         fn variants(w: *W, t: T) !?usize {
             if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return null;
-            if (w.ts.tag(t) != .adt) return null;
+            if (!w.items or w.ts.tag(t) != .adt) return null;
             const adt = try w.q.adt(w.ts.get(t).adt.def);
             if (adt.kind != .enum_ or adt.variants.len == 0) return null;
             // A written value may itself wait for this body.
@@ -1297,7 +1313,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     defer arena.deinit();
     const a = arena.allocator();
     const W = Walk(@TypeOf(q));
-    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
+    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a, .left = strict.work }, .items = strict.items };
     try w.measuredCalls();
     const clauses: []Clause = if (observations) |out| out.clauses else &.{};
     const measured = w.slots.count() != 0 or w.requirements.count() != 0;
@@ -1325,7 +1341,10 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         };
         w.changed = false;
         const before = try a.dupe(Id, w.fixed);
-        for (blocks) |i| if (w.entry[i] != null) try w.walk(i);
+        for (blocks) |i| if (w.entry[i] != null) {
+            if (w.t.left == 0) return error.GapRangeProofWork;
+            try w.walk(i);
+        };
         w.changed = w.changed or !std.mem.eql(Id, before, w.fixed);
         if (!w.changed) break;
     }
@@ -1344,11 +1363,13 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         }
         if (x == .call and measured and w.entry[i] != null) {
             try w.walk(i);
-            if (w.mismatch) |pair| return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = .{ .left = pair[0], .right = pair[1] } } };
+            // The function called tests its lengths at its start as well, so an older caller goes on.
+            if (w.mismatch) |pair| if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = .{ .left = pair[0], .right = pair[1] } } };
             if (w.missing_input and strict.at(b.blocks[i].origin))
                 return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
         }
         if (x != .assert) continue;
+        if (w.t.left == 0) return error.GapRangeProofWork;
         const holds = try w.holds(i);
         if (holds == true) {
             const root = @import("root");

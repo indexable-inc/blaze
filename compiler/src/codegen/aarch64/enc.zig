@@ -17,6 +17,8 @@ pub const rbit = Neon.rbit;
 pub inline fn rbitW(rd: u5, rn: u5) u32 {
     return rbit(rd, rn) & 0x7FFF_FFFF;
 }
+pub const rev = TwoRegisters(0xDAC0_0C00).encode;
+pub const revW = TwoRegisters(0x5AC0_0800).encode;
 pub const clz = Neon.clz;
 pub inline fn clzW(rd: u5, rn: u5) u32 {
     return clz(rd, rn) & 0x7FFF_FFFF;

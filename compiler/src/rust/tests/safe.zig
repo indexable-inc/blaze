@@ -303,8 +303,25 @@ test "rust.ext_safe only what is not proved keeps a check" {
         .{ "fn f(n: usize) { let mut i = 0; while i < n { i += 1; } }", .blaze2027, .{} },
         .{ "fn f(a: u32, b: u32) -> u32 { a + b }", .blaze2027, .{ .checks = 1, .flags = 1 } },
         // Overflow checks are off in this build, which only Rust's editions follow.
-        .{ next ++ "fn f(a: &[u32]) -> u32" ++ body, .rust2021, .{ .checks = 1 } },
+        .{ next ++ "fn f(a: &[u32]) -> u32" ++ body, .rust2021, .{} },
         .{ "fn f(a: u32, b: u32) -> u32 { a + b }", .rust2021, .{} },
+        .{ "fn f(a: &[u32]) -> u32 { let mut sum = 0; let mut i = 0; while i < a.len() { sum += a[i]; i += 1; } sum }", .rust2021, .{} },
+        .{ "fn f(a: &[u32]) -> u32 { let mut sum = 0; let mut i = 0; while i <= a.len() { sum += a[i]; i += 1; } sum }", .rust2021, .{ .checks = 1 } },
+        .{ "fn f(a: &[u8], i: usize) -> u8 { if i + 1 < a.len() { a[i] } else { 0 } }", .rust2021, .{ .checks = 1 } },
+        .{ "fn f(a: &[u8], i: usize) -> u8 { if i < a.len() { a[i] } else { 0 } }", .rust2021, .{} },
+        .{ "fn f(a: usize, b: usize) -> usize { if b == 0 { 0 } else { a / b } }", .rust2021, .{} },
+        // A distance goes by the width where nothing checks it, so `x >> 64` is `x`. The least number is its own opposite.
+        .{ "fn f(t: &[u8; 16], x: usize, n: usize) -> u8 { if n < 60 || n > 63 { return 0; } t[x >> n] }", .rust2024, .{} },
+        .{ "fn f(t: &[u8; 16], x: usize, n: usize) -> u8 { if n < 60 || n > 64 { return 0; } t[x >> n] }", .rust2024, .{ .checks = 1 } },
+        .{ "fn f(t: &[u8; 10], x: i32) -> u8 { if x > 0 || x < -99 { return 0; } let n = -x; if n > 9 { return 0; } t[n as usize] }", .rust2024, .{} },
+        .{ "fn f(t: &[u8; 10], x: i32) -> u8 { if x > 0 { return 0; } let n = -x; if n > 9 { return 0; } t[n as usize] }", .rust2024, .{ .checks = 1 } },
+        // A claim of the source is no proof, and neither is what a raw pointer may have changed.
+        .{ "unsafe fn assume(_: bool) {} fn f(a: &[u8], i: usize) -> u8 { unsafe { assume(i < a.len()) }; a[i] }", .rust2021, .{ .checks = 1 } },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { let mut i = 1; let p = &raw mut i; unsafe { *p = n; } a[i] }", .rust2021, .{ .checks = 1 } },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { let mut i = 1; let mut k = 2; let p = &raw mut k; unsafe { *p = n; } a[i] }", .rust2021, .{} },
+        // Both fields of the union are the same bytes.
+        .{ "union U { a: usize, b: usize } fn f(t: &[u8; 4], n: usize) -> u8 { let mut u = U { a: 9 }; u.a = 1; u.b = n; t[unsafe { u.a }] }", .rust2021, .{ .checks = 1 } },
+        .{ "struct U { a: usize, b: usize } fn f(t: &[u8; 4], n: usize) -> u8 { let mut u = U { a: 9, b: 9 }; u.a = 1; u.b = n; t[u.a] }", .rust2021, .{} },
     };
     for (counts) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -313,6 +330,21 @@ test "rust.ext_safe only what is not proved keeps a check" {
         var kept: Kept = .{};
         try t.expectEqual(null, try counted(arena.allocator(), case[0], case[1], &kept));
         try t.expectEqual(case[2], kept);
+    }
+}
+
+test "rust.ext_safe a proof that takes too many steps leaves an older edition its checks" {
+    for ([_]struct { loops: usize, checks: u32 }{ .{ .loops = 2, .checks = 0 }, .{ .loops = 80, .checks = 240 } }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var text: std.Io.Writer.Allocating = .init(a);
+        try text.writer.writeAll("fn f(a: &[u32; 4], b: &[u32]) -> u32 { let mut h = 0; let mut i = 0; ");
+        for (0..case.loops) |_| try text.writer.writeAll("i = 0; while i < 4 && i < b.len() { if a[i] < b[i] { h = h ^ a[i]; } i += 1; } ");
+        try text.writer.writeAll("h }");
+        var kept: Kept = .{};
+        try t.expectEqual(null, try counted(a, text.written(), .rust2024, &kept));
+        try t.expectEqual(case.checks, kept.checks);
     }
 }
 

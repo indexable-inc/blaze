@@ -104,6 +104,12 @@ pub const Cache = struct {
         try c.headers.put(c.a, try c.a.dupe(u8, name), rs);
         return rs;
     }
+    fn checkoutDirs(c: *Cache, a: A) ![]const S {
+        const out = try a.alloc(S, c.checkouts.count());
+        var roots = c.checkouts.keyIterator();
+        for (out) |*to| to.* = roots.next().?.*;
+        return out;
+    }
     pub fn local(c: *Cache, dir: S) !m.Package {
         var roots = c.checkouts.keyIterator();
         while (roots.next()) |root| {
@@ -244,7 +250,7 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     if (w.profile.len != 0) for (nodes) |*n| {
         n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
     };
-    try @import("build_reads.zig").settle(a, c.io, w.dir, nodes, &c.clash);
+    try @import("build_reads.zig").settle(a, c.io, w.dir, c.src_dir, try c.checkoutDirs(a), nodes, &c.clash);
     return nodes;
 }
 
@@ -566,6 +572,9 @@ test "rust.package locked git plans a nested proc macro from the pinned tree" {
     try t.expectEqualStrings("tool-impl", units[0].package.name);
     try t.expectEqual(0, units[1].dependencies[0].unit);
     try t.expectEqualStrings("alias", units[2].dependencies[0].extern_name);
+    // Its sources name files of its own repository and none of ours.
+    const checkout = try tmp.dir.realPathFileAlloc(t.io, root, a);
+    for (units, [_]S{ checkout, checkout, app }) |unit, dir| try t.expectEqualStrings(dir, unit.package.workspace.?);
 }
 
 test "rust.package locked git rejects checkout escapes before probing targets and workspaces" {

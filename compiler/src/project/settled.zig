@@ -124,8 +124,8 @@ pub const Settled = struct {
     pub const Held = union(enum) { no, edited: Compared, yes };
 
     /// Whether the check with this key found nothing, and none of its files changed since, or only sources. `corpus` has the outputs of
-    /// the library's scripts, and `roots` the sources of the package.
-    pub fn holds(s: *Settled, a: A, corpus: S, roots: []const S, team: Team) !Held {
+    /// the library's scripts, and `reader` reads the sources of the package.
+    pub fn holds(s: *Settled, a: A, corpus: S, reader: files.Reader, team: Team) !Held {
         const bytes = Io.Dir.cwd().readFileAlloc(s.io, try s.path(a), a, .limited(256 << 20)) catch |err| return if (err == error.FileNotFound) .no else err;
         if (bytes.len < @sizeOf(Head)) return .no;
         const head = std.mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
@@ -170,13 +170,14 @@ pub const Settled = struct {
         var edited: std.StringHashMapUnmanaged(void) = .empty;
         for (rows, looks) |*row, x| if (x.changed) {
             var witness: files.Witness = .{ .a = a, .io = s.io };
-            const reader: files.Reader = .{ .io = s.io, .roots = roots, .witness = &witness };
+            var again_ = reader;
+            again_.witness = &witness;
             if (row.row.kind == .lines) {
                 try edited.put(a, row.file, {});
                 continue;
             }
             // Whoever checks it reads it again and says why it cannot be read.
-            const text_ = reader.bytes(a, row.file) catch |err| return if (err == error.OutOfMemory) err else .no;
+            const text_ = again_.ofAny(a, row.file) catch |err| return if (err == error.OutOfMemory) err else .no;
             const tokens = try tokensOf(a, text_) orelse return .no;
             if (!std.mem.eql(u8, &tokens, &row.row.tokens)) {
                 try edited.put(a, row.file, {});
@@ -275,8 +276,10 @@ test "rust.check a package is settled until a file that its check read or missed
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.createDirPath(t.io, "dep/src/part");
+    try tmp.dir.createDirPath(t.io, "assets");
     const Write = struct { S, S };
     const all = [_]Write{
+        .{ "Cargo.toml", "[workspace]\nmembers=['app']\n" },
         .{ "app/Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n" },
         .{ "dep/Cargo.toml", "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" },
         .{ "app/src/main.rs", "fn main() { dep::f() }" },
@@ -310,6 +313,14 @@ test "rust.check a package is settled until a file that its check read or missed
         .{ .write = .{ "dep/src/lib.rs", "// its text is read\nmod part; pub fn g() {}" } },
         .{ .write = .{ "app/src/main.rs", macros ++ "fn main() { concat!(include_str!(\"../../dep/src/lib.rs\")); }" } },
         .{ .write = .{ "dep/src/lib.rs", "mod part; pub fn g() {}" } },
+        // Of no package.
+        .{ .write = .{ "assets/a.txt", "one" }, .settled = true },
+        .{ .write = .{ "assets/b.txt", "one" }, .settled = true },
+        .{ .write = .{ "app/src/main.rs", macros ++ "fn main() { include_str!(\"../../assets/a.txt\"); }" } },
+        .{ .write = .{ "assets/b.txt", "two" }, .settled = true },
+        .{ .write = .{ "assets/a.txt", "two" } },
+        .{ .delete = "assets/a.txt" },
+        .{ .write = .{ "app/src/main.rs", "fn main() {}" } },
         .{ .write = .{ "dep/src/part/mod.rs", "" } },
         .{ .write = .{ "dep/src/part/mod.rs", "/*" } },
     }, 0..) |case, i| {
@@ -324,7 +335,7 @@ test "rust.check a package is settled until a file that its check read or missed
         opened.release();
         var record: Settled = .of(t.io, root, @splat(0), @splat(0), &before, dir, null, "");
         // What an older record knows of the files is still true.
-        _ = try record.holds(a, root, before.sources, .{});
+        _ = try record.holds(a, root, before.reader(t.io), .{});
         try record.keep(a, uses, &witness, try opened.made(a), null);
         if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
@@ -333,18 +344,18 @@ test "rust.check a package is settled until a file that its check read or missed
         const corpus = root;
         const after: project.Ready = try .of(a, &cache, null, o);
         var now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null, "");
-        try t.expectEqual(case.settled, try now.holds(a, corpus, after.sources, .{}) == .yes);
+        try t.expectEqual(case.settled, try now.holds(a, corpus, after.reader(t.io), .{}) == .yes);
         if (!case.settled) continue;
         // Every byte counts, and so does every length of a write that stopped early.
         const file = try now.path(a);
         const whole = try Io.Dir.cwd().readFileAlloc(t.io, file, a, .unlimited);
         for (0..whole.len) |n| {
             try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = whole[0..n] });
-            try t.expectEqual(.no, try now.holds(a, corpus, after.sources, .{}));
+            try t.expectEqual(.no, try now.holds(a, corpus, after.reader(t.io), .{}));
             const wrong = try a.dupe(u8, whole);
             wrong[n] ^= 1;
             try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = wrong });
-            try t.expectEqual(.no, try now.holds(a, corpus, after.sources, .{}));
+            try t.expectEqual(.no, try now.holds(a, corpus, after.reader(t.io), .{}));
         }
     }
 }
@@ -382,7 +393,7 @@ test "rust.check a build is settled until a byte of its sources or its program c
         try record.keep(a, .{}, &witness, &.{}, .{ .made = &.{program}, .started = &.{program} });
         if (case.file) |file| if (case.data) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = data }) else try tmp.dir.deleteFile(t.io, file);
         var now: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, case.build);
-        try t.expectEqual(case.settled, try now.holds(a, root, ready.sources, .{}) == .yes);
+        try t.expectEqual(case.settled, try now.holds(a, root, ready.reader(t.io), .{}) == .yes);
         try t.expectEqual(@as(usize, @intFromBool(case.settled)), now.built.made.len);
         if (case.settled) for ([_][]const S{ now.built.made, now.built.started }) |one| try t.expectEqualStrings(program, one[0]);
     }

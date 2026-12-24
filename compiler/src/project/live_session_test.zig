@@ -40,7 +40,7 @@ const Trial = struct {
         // Isolate the pinned library audit from the bodies supplied by each test.
         if (try session.add("") != .ready) return error.UnexpectedCellFault;
         session.abandon();
-        try @import("../rust/flow/drops/audit.zig").expect(.{ .states = 3 });
+        try @import("../rust/flow/drops/audit.zig").expect(.{});
         return .{ .arena = arena, .tmp = tmp, .session = session };
     }
 

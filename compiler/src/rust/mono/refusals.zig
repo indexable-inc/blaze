@@ -175,6 +175,7 @@ pub const Ours = error{
     MissingStackArguments,
     MissingTable,
     MissingVariadicFrame,
+    NoVectorForm,
     NonConcreteInstance,
     NotAllocationBase,
     NotCallable,

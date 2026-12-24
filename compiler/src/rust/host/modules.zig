@@ -100,34 +100,14 @@ pub fn published(package: Package) ?Digest {
     return finish(&h);
 }
 
-/// What the package declares that its script reads (`package/build_reads.zig`), and directories beside the package that the
-/// script's root file reaches with `#[path = "../name/..."]`. They are inputs like the package itself.
-/// A deeper escape stays outside every grant and fails to compile.
-pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
-    if (unit.target.kind != .build) return &.{};
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, unit.root, a, .limited(16 << 20));
-    const here = std.fs.path.dirname(unit.root) orelse return error.OutsideSourceRoot;
-    const parent = std.fs.path.dirname(unit.package.dir) orelse return error.OutsideSourceRoot;
-    var found: std.ArrayList(S) = .empty;
-    try found.appendSlice(a, unit.package.build_reads);
-    var rest: S = text;
-    const start = "#[path = \"";
-    while (std.mem.find(u8, rest, start ++ "../")) |at| {
-        rest = rest[at + start.len ..];
-        const end = std.mem.findAny(u8, rest, "\"\n") orelse break;
-        const file = try std.fs.path.resolve(a, &.{ here, rest[0..end] });
-        if (below(file, unit.package.dir) != null) continue;
-        const inside = below(file, parent) orelse return error.OutsideSourceRoot;
-        const dir = file[0 .. file.len - inside.len + (std.mem.findAny(u8, inside, std.fs.path.sep_str) orelse return error.OutsideSourceRoot)];
-        for (found.items) |old| {
-            if (std.mem.eql(u8, old, dir)) break;
-        } else try found.append(a, dir);
-    }
-    return found.items;
+/// What a script may read while it runs beside its own package: what the package declares (`package/build_reads.zig`).
+pub fn reads(unit: Unit) []const S {
+    return if (unit.target.kind == .build) unit.package.build_reads else &.{};
 }
 
-fn below(file: S, dir: S) ?S {
-    return if (file.len > dir.len + 1 and std.mem.startsWith(u8, file, dir) and std.fs.path.isSep(file[dir.len])) file[dir.len + 1 ..] else null;
+/// What a program that the build runs is compiled from, beside what lies in the unit's own package. All of it is in the key.
+pub fn beside(a: A, io: std.Io, unit: Unit) ![]const S {
+    return std.mem.concat(a, S, &.{ reads(unit), try @import("foreseen.zig").files(a, io, unit) });
 }
 
 pub const Planner = struct {
@@ -148,7 +128,7 @@ pub const Planner = struct {
     pub fn next(self: *Planner, unit: Unit, earlier: []const Digest, script_result: ?Digest) !Digest {
         const path = unit.package.dir;
         if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
-        const extra = try siblings(self.a, self.io, unit);
+        const extra = try beside(self.a, self.io, unit);
         const macros = self.expands(unit);
         const reruns = if (self.cache) |cache| (if (cache.reruns) |r| (if (r.owns(unit, extra.len, macros)) r else null) else null) else null;
         const seed = try module(unit, .{ .sources = @splat(0), .script_result = script_result }, earlier);
@@ -279,13 +259,13 @@ test "rust.host a build script reads what its package declares of the workspace,
         for (try Reads.of(a, tmp.dir, root, "['docs', 'NOTICE']", &why)) |unit| {
             if (unit.target.kind != .build) continue;
             scripts += 1;
-            const reads = try siblings(a, t.io, unit);
+            const given = reads(unit);
             if (!std.mem.eql(u8, unit.package.name, "a")) {
-                try t.expectEqual(0, reads.len);
+                try t.expectEqual(0, given.len);
                 continue;
             }
-            try t.expectEqual(2, reads.len);
-            for (reads, [_]S{ "docs", "NOTICE" }) |path, name| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, name }), path);
+            try t.expectEqual(2, given.len);
+            for (given, [_]S{ "docs", "NOTICE" }) |path, name| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, name }), path);
             var planner: Planner = .{ .a = a, .io = t.io };
             key.* = try planner.next(unit, &.{}, null);
         }

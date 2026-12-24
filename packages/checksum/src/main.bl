@@ -1,0 +1,216 @@
+//! The program `checksum`.
+
+use checksum::{Algorithm, lines};
+use pieces::{Gather, Pieces};
+use std::io::{ErrorKind, Result, StdoutLock};
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 1 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "checksum",
+    about: "Print the checksums of files, or of the standard input, or check them against a list.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "blake3", help: "BLAKE3, which is also the default", .. },
+        cli::FlagSpec { long: "sha256", help: "SHA-256", .. },
+        cli::FlagSpec { long: "check", short: Some('c'), help: "read lists of checksums and check the files they name", .. },
+        cli::FlagSpec { long: "tag", help: "name the algorithm in each line", .. },
+        cli::FlagSpec { long: "binary", short: Some('b'), help: "mark each name with `*`", .. },
+        cli::FlagSpec { long: "zero", short: Some('z'), help: "end each line with a zero byte, and escape no name", .. },
+        cli::FlagSpec { long: "quiet", short: Some('q'), help: "with -c: say nothing of files that are right", .. },
+        cli::FlagSpec { long: "status", help: "with -c: say nothing, the exit status says it", .. },
+        cli::FlagSpec { long: "strict", help: "with -c: a line that is no checksum is a failure", .. },
+        cli::FlagSpec { long: "warn", short: Some('w'), help: "with -c: say which lines are no checksums", .. },
+        cli::FlagSpec { long: "ignore-missing", help: "with -c: pass over files that are not there", .. },
+    ],
+    opts: &[cli::OptSpec {
+        long: "algorithm", short: Some('a'), value_name: "NAME", help: "blake3 or sha256", ..
+    }],
+    positionals: &[cli::PositionalSpec { name: "FILE", multiple: true, help: "a file; `-` is the standard input", .. }],
+    after_help: "A list is what this program, sha256sum or b3sum printed. A line with a tag names its own algorithm.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
+    let algorithm = match algorithm(matches) {
+        Ok(algorithm) => algorithm,
+        Err(wrong) => return Ok(tool.misused(&wrong)),
+    };
+    let check = matches.flag("check");
+    for long in ["quiet", "status", "strict", "warn", "ignore-missing"] {
+        if !check && matches.flag(long) {
+            return Ok(tool.misused(&format!("the --{long} option is meaningful only when verifying checksums")));
+        }
+    }
+    for long in ["tag", "binary", "zero"] {
+        if check && matches.flag(long) {
+            return Ok(tool.misused(&format!("the --{long} option is meaningless when verifying checksums")));
+        }
+    }
+    let names = matches.positionals();
+    let names = if names.is_empty() { &["-"] } else { names };
+    let mut out = Gather::new(std::io::stdout().lock());
+    let mut good = true;
+    if check {
+        let mut checker = Checker {
+            tool,
+            algorithm,
+            quiet: matches.flag("quiet"),
+            silent: matches.flag("status"),
+            strict: matches.flag("strict"),
+            warn: matches.flag("warn"),
+            optional: matches.flag("ignore-missing"),
+        };
+        for name in names {
+            good &= checker.list(name, &mut out)?;
+        }
+    } else {
+        let style = lines::Style { tagged: matches.flag("tag"), binary: matches.flag("binary"), zero: matches.flag("zero") };
+        for name in names {
+            match tool::open(Some(name)).and_then(|file| checksum::sum(algorithm, move file)) {
+                Ok(sum) => out.put(lines::write(algorithm, sum, name, style).as_bytes())?,
+                Err(error) => {
+                    good = false;
+                    out.flush()?;
+                    tool.complain(&format!("{}: {}", tool::quoted(name), tool::why(&error)));
+                }
+            }
+        }
+    }
+    out.finish()?;
+    Ok(if good { 0 } else { 1 })
+}
+
+/// The one that the command line names, by any of three options.
+fn algorithm(matches: &tool::Matches<'_>) -> core::result::Result<Algorithm, String> {
+    let mut chosen = None;
+    if let Some(name) = matches.opt("algorithm") {
+        chosen = Some(Algorithm::named(name).ok_or_else(|| format!("no algorithm is called {}", tool::quoted(name)))?);
+    }
+    for (long, algorithm) in [("blake3", Algorithm::Blake3), ("sha256", Algorithm::Sha256)] {
+        if matches.flag(long) && chosen.replace(algorithm).is_some_and(|other| other != algorithm) {
+            return Err("more than one algorithm is chosen".to_owned());
+        }
+    }
+    Ok(chosen.unwrap_or(.Blake3))
+}
+
+type Checker<'a>(
+    tool: &'a tool::Tool<'a>,
+    algorithm: Algorithm,
+    quiet: bool,
+    silent: bool,
+    strict: bool,
+    warn: bool,
+    optional: bool,
+)
+
+/// What one list came to.
+#[derive(Default)]
+type Tally(lines: u64, improper: u64, unreadable: u64, wrong: u64, right: u64)
+
+impl Checker<'_> {
+    /// Checks the files of one list. True if all is well.
+    fn list(self, name: &str, out: &mut Gather<StdoutLock<'_>>) -> Result<bool> {
+        let shown = tool::quoted(if name == "-" { "standard input" } else { name });
+        let mut tally = Tally::default();
+        if let Err(error) = self.entries(name, &shown, &mut tally, mut out)? {
+            out.flush()?;
+            self.tool.complain(&format!("{shown}: {}", tool::why(&error)));
+            return Ok(false);
+        }
+        out.flush()?;
+        if tally.lines == 0 {
+            self.tool.complain(&format!("{shown}: no properly formatted checksum lines found"));
+            return Ok(false);
+        }
+        if !self.silent {
+            let warnings = [
+                (tally.improper, "line is improperly formatted", "lines are improperly formatted"),
+                (tally.unreadable, "listed file could not be read", "listed files could not be read"),
+                (tally.wrong, "computed checksum did NOT match", "computed checksums did NOT match"),
+            ];
+            for (count, one, many) in warnings {
+                if count > 0 {
+                    self.tool.complain(&format!("WARNING: {count} {}", if count == 1 { one } else { many }));
+                }
+            }
+            if self.optional && tally.right + tally.wrong == 0 {
+                self.tool.complain(&format!("{shown}: no file was verified"));
+            }
+        }
+        Ok(tally.right > 0 && tally.wrong == 0 && tally.unreadable == 0 && !(self.strict && tally.improper > 0))
+    }
+
+    /// The outer error is one of writing, the inner one of reading the list.
+    fn entries(self, name: &str, shown: &str, tally: &mut Tally, out: &mut Gather<StdoutLock<'_>>) -> Result<Result<()>> {
+        let mut pieces = match tool::open(Some(name)) {
+            Ok(file) => Pieces::new(move file),
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut reader = lines::Reader::new(self.algorithm);
+        let mut number = 0u64;
+        loop {
+            let held = match pieces.lines() {
+                Ok(held) => held,
+                Err(error) => return Ok(Err(error)),
+            };
+            if held.is_empty() {
+                return Ok(Ok(()));
+            }
+            for line in held.strip_suffix(b"\n").unwrap_or(held).split(|&byte| byte == b'\n') {
+                number += 1;
+                if line.is_empty() || line.starts_with(b"#") {
+                    continue;
+                }
+                match reader.read(line) {
+                    Some(entry) => self.entry(&entry, mut tally, mut out)?,
+                    None => {
+                        tally.improper += 1;
+                        if self.warn {
+                            out.flush()?;
+                            let tag = self.algorithm.tag();
+                            self.tool.complain(&format!("{shown}: {number}: improperly formatted {tag} checksum line"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn entry(self, entry: &lines::Entry, tally: &mut Tally, out: &mut Gather<StdoutLock<'_>>) -> Result<()> {
+        tally.lines += 1;
+        let path = std::path::Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&entry.name));
+        let opened = if entry.name == b"-" { tool::open(None) } else { std::fs::File::open(path) };
+        let name = path.to_string_lossy();
+        let summed = opened.and_then(|file| checksum::sum(entry.algorithm, move file));
+        let verdict = match summed {
+            Ok(sum) if sum == entry.sum => {
+                tally.right += 1;
+                if self.quiet {
+                    return Ok(());
+                }
+                "OK"
+            }
+            Ok(_) => {
+                tally.wrong += 1;
+                "FAILED"
+            }
+            Err(error) if self.optional && error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                tally.unreadable += 1;
+                out.flush()?;
+                self.tool.complain(&format!("{}: {}", tool::quoted(&name), tool::why(&error)));
+                "FAILED open or read"
+            }
+        };
+        if self.silent {
+            return Ok(());
+        }
+        out.put(format!("{}: {verdict}\n", tool::quoted(&name)).as_bytes())
+    }
+}

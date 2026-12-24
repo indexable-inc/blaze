@@ -22,6 +22,8 @@
 //! | [`cmp`] | `Ord::cmp` | the first differing byte by vector compare, then that element's `cmp`, `T: Ord + PlainKey` (specialized) |
 //! | [`is_sorted`], [`dedup`], [`min`], [`max`] | `is_sorted`, `Vec::dedup`, `iter().min()`, `iter().max()` | branch-free over blocks of 64 images, `T: RadixKey` |
 //!
+//! Records that carry the image of their key, and pieces of a text, are sorted by the package `sort-records`.
+//!
 //! Every digit position on which all keys agree is skipped (ids that fit 20 bits in a `u64`
 //! cost three passes, not eight), and input already in order either way is found in one pass
 //! that stops at the first key out of order both ways.

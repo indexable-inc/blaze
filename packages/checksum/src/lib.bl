@@ -1,0 +1,83 @@
+//! Checksums of streams, and the lines that say which file had which one.
+//!
+//! ```blaze
+//! let sum = checksum::sum(.Sha256, std::fs::File::open("a.txt")?)?;
+//! print!("{}", checksum::lines::write(.Sha256, sum, "a.txt", checksum::lines::Style::default()));
+//! ```
+
+pub mod lines;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Algorithm { Blake3 | Sha256 }
+
+impl Algorithm {
+    pub const ALL: [Algorithm; 2] = [.Blake3, .Sha256];
+
+    /// As a line with the name of its algorithm writes it.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            .Blake3 => "BLAKE3",
+            .Sha256 => "SHA256",
+        }
+    }
+
+    /// The algorithm of this name, in capitals or not.
+    pub fn named(name: &str) -> Option<Algorithm> {
+        Algorithm::ALL.into_iter().find(|algorithm| algorithm.tag().eq_ignore_ascii_case(name))
+    }
+}
+
+/// A checksum. It prints as 64 hexadecimal digits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Sum(pub [u8; 32])
+
+impl std::fmt::Display for Sum {
+    fn fmt(self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(hex::encode_array_str(&self.0, &mut [0; 64]))
+    }
+}
+
+type Running { Blake3(blaze_blake3::Hasher) | Sha256(sha256::Sha256) }
+
+impl Running {
+    fn new(algorithm: Algorithm) -> Running {
+        match algorithm {
+            .Blake3 => .Blake3(blaze_blake3::Hasher::new()),
+            .Sha256 => .Sha256(sha256::Sha256::new()),
+        }
+    }
+
+    fn update(mut self, bytes: &[u8]) {
+        match mut self {
+            .Blake3(hasher) => {
+                hasher.update(bytes);
+            },
+            .Sha256(hasher) => {
+                hasher.update(bytes);
+            },
+        }
+    }
+
+    fn finish(self) -> Sum {
+        match self {
+            .Blake3(hasher) => Sum(hasher.finalize()),
+            .Sha256(hasher) => Sum(hasher.finish()),
+        }
+    }
+}
+
+/// The checksum of everything that `source` still holds. It reads in pieces, so any length will do.
+pub fn sum(algorithm: Algorithm, move source: impl std::io::Read) -> std::io::Result<Sum> {
+    let mut pieces = pieces::Pieces::new(move source);
+    let mut running = Running::new(algorithm);
+    while pieces.more()? {
+        let held = pieces.held();
+        running.update(held);
+        let count = held.len();
+        pieces.take(count);
+    }
+    Ok(running.finish())
+}

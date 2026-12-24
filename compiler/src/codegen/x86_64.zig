@@ -282,24 +282,38 @@ pub fn readsSlot(before: []const u8) bool {
 
 const BitCount = @import("../ir/opt.zig").BitCount;
 /// What an instruction becomes that is not what its operation says.
-const Scan = union(enum) { ordinary, dead, count: BitCount.Count };
+const Scan = union(enum) { ordinary, dead, count: BitCount.Count, swap: struct { wide: bool, src: u32 } };
 
 /// Finds the counts of zeros that BSF and BSR answer. They read `src` in place of the sum of bits, and every
-/// x86-64 has them. POPCNT is not in all, so a count of ones stays as it is written.
+/// x86-64 has them. POPCNT is not in all, so a count of ones stays as it is written. The order of bytes is BSWAP.
 fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Function) ![]Scan {
     const p = BitCount.init(original);
     var scans: []Scan = &.{};
     for (p.ops, 0..) |op, i| {
-        if (op != .lsr) continue;
-        const found = p.count(@intCast(i)) orelse continue;
-        if (found.kind == .ones) continue;
+        const scan: Scan = switch (op) {
+            .lsr => if (p.count(@intCast(i))) |found| if (found.kind == .ones) continue else .{ .count = found } else continue,
+            .bit_or, .bit_and => if (p.reverseBytes(@intCast(i), u64)) |src|
+                .{ .swap = .{ .wide = true, .src = src } }
+            else if (p.reverseBytes(@intCast(i), u32)) |src|
+                .{ .swap = .{ .wide = false, .src = src } }
+            else
+                continue,
+            else => continue,
+        };
+        // A mask of the low word around a swap of it has nothing to add.
+        if (op == .bit_and and scans.len != 0 and (scans[p.l[i]] == .swap or scans[p.r[i]] == .swap)) continue;
         if (scans.len == 0) {
             scans = try a.alloc(Scan, p.ops.len);
             @memset(scans, .ordinary);
             lowered.* = try original.clone(a);
         }
-        scans[i] = .{ .count = found };
-        lowered.*.?.insts.set(i, .{ .op = .copy, .ty = original.insts.items(.ty)[i], .lhs = found.src });
+        scans[i] = scan;
+        const src = switch (scan) {
+            .count => |x| x.src,
+            .swap => |x| x.src,
+            .ordinary, .dead => unreachable,
+        };
+        lowered.*.?.insts.set(i, .{ .op = .copy, .ty = original.insts.items(.ty)[i], .lhs = src });
     }
     return scans;
 }
@@ -339,6 +353,8 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
             .rodata => |at| .{ .data = .{ .word_idx = r.at, .rodata_offset = at, .rd = 0 } },
             .global => |at| .{ .global = .{ .word_idx = r.at, .target = .{ .global = at }, .rd = 0 } },
             .external => |id| .{ .external = .{ .word_idx = r.at, .sym_id = id, .rd = 0 } },
+            // `Machine.fields` has them.
+            .thread => return error.UnsupportedOp,
         });
         return m.frame;
     }
@@ -664,6 +680,12 @@ const Lower = struct {
                         try c.emitMove(c.loc[i], register(.rax));
                         continue;
                     },
+                    .swap => |word| {
+                        try c.read(word.src, .rax);
+                        try b.appendSlice(a, if (word.wide) "\x48\x0f\xc8" else "\x0f\xc8"); // bswap
+                        try c.emitMove(c.loc[i], register(.rax));
+                        continue;
+                    },
                 };
                 if (x.ty.isVector() or (c.strict and (x.ty == .u16 or x.ty.isFloat()))) return error.UnsupportedOp;
                 if (!c.strict and c.use_count[i] == 1 and i + 1 < blk.inst_end and c.f.insts.items(.op)[i + 1] == .branch and c.f.insts.items(.lhs)[i + 1] == i) {
@@ -917,6 +939,47 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
             for ([_]u64{ 0, 1, std.math.maxInt(u64) }) |v| try t.expectEqual((v -% 1) ^ 0x80000000, run(v));
             try t.expectEqual(@as(f64, -6), neg(9));
         }
+    }
+}
+
+test "x86 turns the bytes of a word round with one BSWAP, and not the halves alone" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    const Case = struct { wide: bool, whole: bool };
+    const cases = [_]Case{ .{ .wide = true, .whole = true }, .{ .wide = false, .whole = true }, .{ .wide = true, .whole = false } };
+    for (cases) |case| {
+        const ones: u64 = if (case.wide) std.math.maxInt(u64) else std.math.maxInt(u32);
+        var b = try ssa.SsaBuilder.init(a, "swap", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        var v = try b.param(0);
+        var by: u64 = if (case.whole) 8 else 16;
+        while (by < @as(u64, if (case.wide) 64 else 32)) : (by *= 2) {
+            const mask = try b.constU64(ones & @as(u64, switch (by) {
+                8 => 0x00ff_00ff_00ff_00ff,
+                16 => 0x0000_ffff_0000_ffff,
+                else => 0xffff_ffff,
+            }));
+            const k = try b.constU64(by);
+            v = try b.bitOr(try b.bitAnd(try b.lsr(v, k), mask), try b.shl(try b.bitAnd(v, mask), k));
+        }
+        try b.ret(v);
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var code = try compileModule(a, &m, .native);
+    defer code.deinit(a);
+    for (cases, 0..) |case, i| {
+        try t.expectEqual(@intFromBool(case.whole), std.mem.count(u8, code.functionBytes(@intCast(i)), "\x0f\xc8"));
+        if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) if (case.whole) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, @intCast(i));
+            for ([_]u64{ 0, 1, 1 << 31, 0x12345678_9abcdef0, std.math.maxInt(u64) }) |v| {
+                try t.expectEqual(if (case.wide) @byteSwap(v) else @byteSwap(@as(u32, @truncate(v))), run(v));
+            }
+        };
     }
 }
 
