@@ -85,6 +85,8 @@ pub const table = .{
     // A mask of bits that the shift drops anyway.
     .{ "(lsr (bit_and x A) B)", "(lsr x B)", "B<W,A>>B=ones>>B" },
     .{ "(shl (bit_and x A) B)", "(shl x B)", "B<W,A<<B=ones<<B" },
+    // Bits that a sign was not copied to.
+    .{ "(bit_and (asr (shl x A) A) B)", "(bit_and x B)", "A<W,B<=ones>>A" },
 
     // A test of the top bit is a signed comparison with zero.
     .{ "(cmp_ne (bit_and x sign) 0)", "(cmp_lt x 0)" },
@@ -162,7 +164,7 @@ pub const table = .{
 };
 
 pub const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"~A", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"B<<A", @"A*B+C", @"A+C" };
-pub const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"B<=A", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B" };
+pub const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"B<=A", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B", @"A<W,B<=ones>>A" };
 
 pub const Head = union(enum) {
     op: Op,
@@ -263,6 +265,7 @@ pub fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
         .@"A!=0" => a != 0,
         .@"B<W,A>>B=ones>>B" => b < w and std.math.shr(T, ~a, b) == 0,
         .@"B<W,A<<B=ones<<B" => b < w and std.math.shl(T, ~a, b) == 0,
+        .@"A<W,B<=ones>>A" => a < w and b <= std.math.shr(T, std.math.maxInt(T), a),
         // B and C are half words, so this cannot wrap at twice the width.
         .@"A*B+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) * b + c) >> w / 2 == 0,
         .@"A+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) + c) >> w / 2 == 0,
@@ -694,6 +697,7 @@ test "a wrong right side or guard of a rewrite rule is refused" {
         .{ "(sub x (sub x y))", "x", .always },
         .{ "(low32 x)", "x", .always },
         .{ "(add y (add x A))", "(add (sub x y) A)", .always },
+        .{ "(bit_and (asr (shl x A) A) B)", "(bit_and x B)", .@"A<W" },
         .{ "(bit_and (cmp_ule B x) (cmp_ule x A))", "(cmp_ule (sub x B) A-B)", .always },
         .{ "(bit_and (cmp_ule B x) (cmp_ule x A))", "(cmp_ult (sub x B) A-B)", .@"B<=A" },
         .{ "(bit_or (cmp_ult x B) (cmp_ult A x))", "(cmp_ule A-B (sub x B))", .@"B<=A" },
