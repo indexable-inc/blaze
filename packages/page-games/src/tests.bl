@@ -62,10 +62,10 @@ fn inputs_drive_the_player_and_restart_consumes_the_tap() {
     key(mut games,4,10,true);
     pointer(mut games,4,1,0.5,0.5);
     draw(mut games,&mut image,4,0.0,1.5,false).unwrap();
-    assert_eq!(games.boxes[0].cell[69*220+110],5);
+    assert_eq!(games.boxes[0].world.cells[69][110].material, grain::Material::Stone);
     reset(mut games,4);
     draw(mut games,&mut image,4,0.1,1.5,false).unwrap();
-    assert_eq!(games.boxes[0].cell[69*220+110],0);
+    assert_eq!(games.boxes[0].world.cells[69][110].material, grain::Material::Air);
     key(mut games,5,1,true);
     draw(mut games,&mut image,5,0.0,1.5,false).unwrap();
     draw(mut games,&mut image,5,0.03,1.5,false).unwrap();
@@ -143,10 +143,8 @@ fn a_full_sandbox_with_no_adjacent_identical_shades_fits_one_frame() {
     draw(mut games, &mut image, 4, 0.0, 1.5, false).unwrap();
     for y in 1..137 {
         for x in 1..219 {
-            let i = y*220+x;
-            if i >= 30360 { continue; }
-            games.boxes[0].cell[i] = 5;
-            games.boxes[0].shade[i] = if x%2 == 0 { 0 } else { 30 };
+            games.boxes[0].world.cells[y][x].material = .Stone;
+            games.boxes[0].world.cells[y][x].variation = if x%2 == 0 { 0 } else { 30 };
         }
     }
     image.clear();
