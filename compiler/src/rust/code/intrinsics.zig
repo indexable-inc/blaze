@@ -119,7 +119,7 @@ fn first(c: *C, row: *const convention.Convention, gp: u8, stack: ssa.ValueId) !
 
 pub fn variadicSize(t: Ty) !u8 {
     if (t == Ty.prim(.i32) or t == Ty.prim(.u32)) return 4;
-    if (t == Ty.prim(.f64) or t == Ty.prim(.i64) or t == Ty.prim(.u64) or t == Ty.prim(.usize) or t == Ty.prim(.isize)) return 8;
+    if (t == Ty.prim(.f64) or t == Ty.prim(.i64) or t == Ty.prim(.u64)) return 8;
     return error.GapVariadicType;
 }
 
@@ -200,10 +200,11 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
             const bytes = try b.sub(try c.operand(args[0]), try c.operand(args[1]));
             const signed = dest.t == Ty.prim(.isize);
             // The library asserts that an element has a size before it comes here.
-            try dest.put(c, if (size == 0) try b.constU64(0) else if (std.math.isPowerOfTwo(size)) blk: {
+            const n = if (size == 0) try b.constU64(0) else if (std.math.isPowerOfTwo(size)) blk: {
                 const by = try b.constU64(@ctz(size));
                 break :blk if (signed) try b.asr(bytes, by) else try b.lsr(bytes, by);
-            } else if (signed) try b.sdiv(bytes, try b.constU64(size)) else try b.udiv(bytes, try b.constU64(size)));
+            } else if (signed) try b.sdiv(bytes, try b.constU64(size)) else try b.udiv(bytes, try b.constU64(size));
+            try dest.put(c, try (try @import("lower.zig").Integer.of(c.ts, dest.t)).narrow(b, n));
         },
         .pointer_equal => {
             if (args.len != 2) return error.CallArity;
@@ -301,8 +302,8 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             const y = try f.pointerOperand(args[1]);
             const size = (try f.shape(try counted(f.ts, f.table, dest.t, x.t, y.t))).size;
-            const p = try f.mem.readPointer(x.address, x.by(8));
-            const q = try f.mem.readPointer(y.address, y.by(8));
+            const p = try f.mem.readPointer(x.address, x.by(f.mem.word));
+            const q = try f.mem.readPointer(y.address, y.by(f.mem.word));
             if (p.id != q.id or (p.id == 0 and p.offset != q.offset)) return error.UnrelatedPointers;
             const bytes = @as(i128, p.offset) - q.offset;
             if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
@@ -314,7 +315,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             const y = try f.pointerOperand(args[1]);
             try guaranteed(f.ts, f.table, dest.t, x.t, y.t);
-            const known = f.mem.same(try f.mem.readPointer(x.address, x.by(8)), try f.mem.readPointer(y.address, y.by(8)));
+            const known = f.mem.same(try f.mem.readPointer(x.address, x.by(f.mem.word)), try f.mem.readPointer(y.address, y.by(f.mem.word)));
             try f.write(dest, if (known) |same| @intFromBool(same) else 2);
         },
         .raw_equal => {
@@ -322,8 +323,8 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             const y = try f.pointerOperand(args[1]);
             const info = try f.shape(try compared(f.ts, f.table, dest.t, args.len, x.t, y.t));
-            const p = try f.mem.readPointer(x.address, 8);
-            const q = try f.mem.readPointer(y.address, 8);
+            const p = try f.mem.readPointer(x.address, f.mem.word);
+            const q = try f.mem.readPointer(y.address, f.mem.word);
             try f.charge(info.size);
             var same = true;
             var at: u64 = 0;
@@ -340,7 +341,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             // An assignment checks the type of a stored value.
             const elem = try accessed(f.ts, f.table, op, dest.t, args.len, x.t, if (loads(op)) dest.t else null);
-            const at = try f.mem.readPointer(x.address, x.by(8));
+            const at = try f.mem.readPointer(x.address, x.by(f.mem.word));
             try f.consume(args[0], x);
             const info = try f.shape(elem);
             const alignment = if (op == .volatile_load or op == .volatile_store) info.alignment else 1;

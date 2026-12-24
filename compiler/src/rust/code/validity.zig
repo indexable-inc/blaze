@@ -286,19 +286,19 @@ fn Walk(comptime Cache: type) type {
         /// The address in a pointer's first word, and what it is inside of.
         const Address = struct { target: ?ImageId, offset: u64 };
         fn address(w: *Self, im: Image, at: u64, t: ty.Ty) !Address {
-            if (at + 8 > im.bytes.len) return error.InvalidConstantImage;
-            if (im.missing(at, 8)) return w.wrong(t, .uninitialized);
+            if (at + im.unit > im.bytes.len) return error.InvalidConstantImage;
+            if (im.missing(at, im.unit)) return w.wrong(t, .uninitialized);
             const target = im.link(at);
-            if (target == null and im.pointed(at, 8)) return w.wrong(t, .partial_pointer);
+            if (target == null and im.pointed(at, im.unit)) return w.wrong(t, .partial_pointer);
             return .{ .target = target, .offset = try im.word(@intCast(at)) };
         }
 
         fn metadata(w: *Self, im: Image, at: u64, kind: layouts.Metadata, t: ty.Ty) !Meta {
             switch (kind) {
                 .none, .foreign => return .none,
-                .length => return .{ .len = @intCast(try w.number(im, at + 8, 8, t)) },
+                .length => return .{ .len = @intCast(try w.number(im, at + im.unit, im.unit, t)) },
                 .vtable => {
-                    const to = try w.address(im, at + 8, t);
+                    const to = try w.address(im, at + im.unit, t);
                     const target = to.target orelse return w.wrong(t, .not_a_vtable);
                     const view = w.pool.view(w.pool.image(target)) orelse return w.wrong(t, .not_a_vtable);
                     if (to.offset != 0) return w.wrong(t, .not_a_vtable);
@@ -443,7 +443,7 @@ fn Walk(comptime Cache: type) type {
                 },
                 .niche => |n| {
                     // Only the payload can hold an address.
-                    if (n.width == 8 and im.link(at + n.offset) != null) return n.payload;
+                    if (n.width == im.unit and im.link(at + n.offset) != null) return n.payload;
                     const delta = (try w.number(im, at + n.offset, n.width, t) -% n.value) & layouts.mask(n.width);
                     return if (delta <= n.last - n.first) @intCast(delta + n.first) else n.payload;
                 },

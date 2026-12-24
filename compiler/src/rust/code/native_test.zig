@@ -215,7 +215,7 @@ pub fn runSome(ts: ty.Types, body: *const g.Body, division: bool, count: usize) 
     defer scratch.deinit();
     var prng = std.Random.DefaultPrng.init(923485);
     const rng = prng.random();
-    const width = 8 * @import("../layout/mod.zig").primitive(ts.get(body.locals[1].ty).prim).size;
+    const width = 8 * @import("../layout/mod.zig").primitive(ts.get(body.locals[1].ty).prim, 8).size;
     const mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - width));
     const high = @as(u64, 1) << @intCast(width - 1);
     const edges = [_]u64{ 0, 1, 2, 63, 64, 65, high, high - 1, mask };

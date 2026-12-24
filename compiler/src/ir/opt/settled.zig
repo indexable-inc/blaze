@@ -151,7 +151,7 @@ const Settled = struct {
         const bytes = if (p.global) s.m.globals.items else s.m.rodata.items;
         if (p.global) {
             const list = s.m.data_pointers.items;
-            const i = std.sort.partitionPoint(ssa.DataPointer, list, at, struct {
+            const i = std.sort.partitionPoint(ssa.DataPointer, list, at + 8 - s.m.word, struct {
                 fn ends(place_: u32, x: ssa.DataPointer) bool {
                     return x.at + 8 <= place_;
                 }

@@ -49,6 +49,8 @@ pub const Settings = struct {
     overflow: bool,
     /// `target_os`.
     os: ?Str,
+    /// Bytes of an address on the machine that the crate is made for.
+    word: u8,
     /// The features of the processor that the crate is made for.
     processor: []const Str,
     /// The processor swaps sixteen bytes at once.
@@ -64,6 +66,7 @@ pub const Settings = struct {
             .panic = o.cfg.panic() catch null,
             .overflow = o.cfg.overflow(),
             .os = o.cfg.first("target_os"),
+            .word = @as(u8, if (std.mem.eql(u8, o.cfg.first("target_pointer_width") orelse "64", "32")) 4 else 8),
             .processor = @as([]const Str, processor.items),
             .wide_atomics = for (o.cfg.values) |v| {
                 if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) break true;
@@ -164,6 +167,7 @@ test "rust.names the key of the settings has their content and no address" {
         fn another(x: anytype) @TypeOf(x) {
             return switch (@TypeOf(x)) {
                 bool => !x,
+                u8 => x + 1,
                 Str, ?Str => "another",
                 []const Str => &.{ "one", "another" },
                 ids.Edition => .rust2018,
@@ -180,6 +184,7 @@ test "rust.names the key of the settings has their content and no address" {
     inline for (comptime std.meta.fieldNames(Settings)) |name| if (comptime !Settings.apart(name)) {
         @field(given, name) = switch (@FieldType(Settings, name)) {
             bool => false,
+            u8 => 8,
             Str, ?Str => "text",
             []const Str => &.{ "one", "two" },
             ids.Edition => .rust2024,

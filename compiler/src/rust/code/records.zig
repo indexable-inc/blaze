@@ -16,6 +16,7 @@ const Pair = @import("wide.zig").Pair;
 
 const values = @import("values.zig");
 fn registerWidth(ts: ty.Types, t: ty.Ty) u8 {
+    if (@import("places.zig").pointer(ts, t)) return ts.word();
     const int = lower.Integer.of(ts, t) catch return 8;
     return int.bytes();
 }
@@ -137,7 +138,7 @@ pub const Record = struct {
         if (rec.number()) |int| return values.put(c, dest, .{ .word = try int.narrow(c.b, v) });
         var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
-            const int: lower.Integer = if (field == ty.Ty.prim(.f32)) .{ .bits = 32 } else if (@import("places.zig").pointer(c.ts, field)) .{ .bits = 64 } else try lower.Integer.of(c.ts, field);
+            const int: lower.Integer = if (field == ty.Ty.prim(.f32)) .{ .bits = 32 } else if (@import("places.zig").pointer(c.ts, field)) .{ .bits = c.ts.word() * 8 } else try lower.Integer.of(c.ts, field);
             parts[i] = try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8)));
         }
         try values.put(c, dest, if (rec.fields.len == 1) .{ .word = parts[0] } else .{ .pair = .{ .lo = parts[0], .hi = parts[1] } });
@@ -391,7 +392,7 @@ test "rust.code record field projections preserve both words" {
     for (1..3) |arity| {
         if (arity == 1) {
             const fields = &[_]ty.Ty{.prim(.u64)};
-            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.held(a, try layout.record(a, &.{layout.primitive(.u64)}, .{ .c = true })) });
+            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.held(a, try layout.record(a, &.{layout.primitive(.u64, 8)}, .{ .c = true })) });
         } else _ = try sample(a, ts, &table, @splat(.prim(.u64)));
         var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
         const locals = try a.dupe(g.LocalInfo, body.locals);
@@ -614,7 +615,7 @@ test "rust.code aggregate constructor reads overlapping inputs before filling th
         const def = Def.fromRaw(3);
         const t = try ts.make(.{ .adt = .{ .def = def, .args = .no_args } });
         var table: Table = .{};
-        const info = try layout.record(a, &@as([3]layout.Layout, @splat(layout.primitive(.u64))), .{ .c = true });
+        const info = try layout.record(a, &@as([3]layout.Layout, @splat(layout.primitive(.u64, 8))), .{ .c = true });
         try table.put(a, t, .{ .fields = &.{ field, field, field }, .c = true, .info = try layout.held(a, info) });
         var body = try native.parse(a, "3 u64 u64 u64 u64; 0 copy 1; ret");
         const locals = try a.dupe(g.LocalInfo, body.locals);
@@ -656,7 +657,7 @@ test "rust.code copies of a record keep every bit of its fields through the inte
     const ts: ty.Types = .{ .global = global };
     const t = try ts.make(.{ .adt = .{ .def = Def.fromRaw(3), .args = .no_args } });
     var table: Table = .{};
-    const info = try layout.record(a, &@as([5]layout.Layout, @splat(layout.primitive(.f32))), .{ .c = true });
+    const info = try layout.record(a, &@as([5]layout.Layout, @splat(layout.primitive(.f32, 8))), .{ .c = true });
     try table.put(a, t, .{ .fields = &.{ .prim(.f32), .prim(.i32), .prim(.u32), .prim(.f32), .prim(.u32) }, .c = true, .info = try layout.held(a, info) });
     var body = try native.parse(a, "1 u64 u64; 0 copy 1; ret");
     const locals = try a.dupe(g.LocalInfo, body.locals);

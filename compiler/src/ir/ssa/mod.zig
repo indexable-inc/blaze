@@ -827,6 +827,8 @@ pub const Module = struct {
     /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads
     /// does. Every frame then has an entry in the image's unwind tables.
     personality: ?FnId = null,
+    /// Bytes of an address in memory. A register holds a shorter one without a sign.
+    word: u8 = 8,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,
@@ -971,7 +973,7 @@ pub const Module = struct {
     /// higher, so the list stays sorted for the image's chains.
     pub fn addDataPointer(self: *Module, allocator: Allocator, pointer: DataPointer) !void {
         const list = self.data_pointers.items;
-        if (pointer.at % 8 != 0 or @as(u64, pointer.at) + 8 > self.globals.items.len or self.globals_alignment < 8) return error.InvalidDataPointer;
+        if (pointer.at % self.word != 0 or @as(u64, pointer.at) + self.word > self.globals.items.len or self.globals_alignment < self.word) return error.InvalidDataPointer;
         if (list.len != 0 and list[list.len - 1].at >= pointer.at) return error.InvalidDataPointer;
         switch (pointer.target) {
             .rodata => |offset| if (offset > self.rodata.items.len) return error.InvalidDataPointer,

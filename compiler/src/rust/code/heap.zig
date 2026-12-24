@@ -16,14 +16,14 @@ pub fn evaluate(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand
     if (op == .allocate) {
         const size, const alignment = try layout(f, args);
         try f.charge(size);
-        return f.mem.writePointer(dest.address, dest.by(8), try f.mem.heap(f.a, size, alignment));
+        return f.mem.writePointer(dest.address, dest.by(f.mem.word), try f.mem.heap(f.a, size, alignment));
     }
     const held = try f.pointerOperand(args[0]);
-    const p = try f.mem.readPointer(held.address, held.by(8));
+    const p = try f.mem.readPointer(held.address, held.by(f.mem.word));
     try f.consume(args[0], held);
     if (op == .make_global) {
         try f.mem.publish(p);
-        return f.mem.writePointer(dest.address, dest.by(8), p);
+        return f.mem.writePointer(dest.address, dest.by(f.mem.word), p);
     }
     const size, const alignment = try layout(f, args[1..]);
     _ = try f.mem.offset(p, 0);
