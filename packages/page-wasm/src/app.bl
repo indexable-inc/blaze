@@ -20,15 +20,16 @@ pub extern "C" fn adjust(min: f64, max: f64, step: f64, dial: u32, start: f64, d
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn choice(current: i32, count: u32) -> u32 {
-    if current < 0 || current as u32 + 1 >= count { 0 } else { current as u32 + 1 }
+pub extern "C" fn choice(index: usize, count: u32) -> u32 {
+    browser(|s| s.choices.advance(index, count))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn animated(view: u32, reduced: u32) -> u32 {
+pub extern "C" fn animated(view: u32, reduced: u32, hovered: u32) -> u32 {
     // The hill handles reduced motion by stopping its camera. Its grains
     // still need frames to respond to pouring and changes to the formula.
-    (reduced == 0 || view == 8 || view == 22 || view == 47 ||
+    // A pointer can play a single preview even with automatic motion off.
+    (reduced == 0 || view == 8 || view == 22 || view == 47 || (40..47).contains(&view) && hovered != 0 ||
         view == 6 && browser(|s| s.over || s.motion.active())) as u32
 }
 
@@ -68,6 +69,7 @@ type Browser(
     motion: cloth::Motion, over: bool,
     blades: u32, twist: u32, rotor: page_cad::Motion, diagrams: page_diagrams::State,
     lessons: page_lessons::Lessons, games: page_games::Arcade, play: page::play::Play, mixer: page_mixer::Mixer,
+    choices: page::controls::Choices,
     search: [u8; 512], size: usize,
 )
 static STATE: core::sync::atomic::AtomicPtr<Browser> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -96,6 +98,19 @@ fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
     }
     run(unsafe(ptr) { &mut *p })
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn navigate(id: u32, clicked: u32, marked: u32, still: u32, touch: u32, t: f64) -> usize {
+    let event = page::play::Navigation { id, clicked: clicked != 0, marked: marked != 0, still: still != 0, touch: touch != 0 };
+    browser(|s| {
+        s.frame.len = 0;
+        let result = s.play.navigate(&mut s.frame, mut s.games, event, t);
+        s.frame.finish(result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn playing() -> u32 { browser(|s| s.play.active as u32) }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn control(id: u32, value: f32, t: f64) -> usize {
@@ -179,7 +194,9 @@ pub extern "C" fn search_byte(index: usize, byte: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pointer(view: u32, event: u32, u: f64, v: f64, aspect: f64, t: f64, pin: u32, touch: u32, cancel: u32) {
+pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top: f64, width: f64, height: f64, t: f64, pin: u32, touch: u32, cancel: u32) {
+    if width <= 0.0 || height <= 0.0 { return; }
+    let (u, v, aspect) = ((x-left)/width, (y-top)/height, width/height);
     browser(|s| {
         if view == 1 {
             let kind = if cancel != 0 { 3 } else { event };
@@ -245,8 +262,10 @@ pub extern "C" fn mesh(t: f64, still: u32, coarse: u32) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn block_stage(id: u32, aspect: f64, top: f64, height: f64, window: f64, dark: u32, still: u32, entered: u32) -> usize {
-    browser(|s| page_diagrams::stage(mut s.diagrams, id, aspect, top, height, window, dark != 0, still != 0, entered != 0))
+pub extern "C" fn block_stage(id: u32, width: u32, height: u32, density: f64,
+    top: f64, extent: f64, window: f64, dark: u32, still: u32, entered: u32) -> usize {
+    let canvas = page_cad::canvas(width, height, density);
+    browser(|s| page_diagrams::stage(mut s.diagrams, id, canvas, top, extent, window, dark != 0, still != 0, entered != 0))
 }
 
 #[unsafe(no_mangle)]
@@ -299,7 +318,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
                     s.mobile.say(mut *out, s.crew, s.query)
                 })
             },
-            870..=880 | 882 => page_city::shader(mut *out,id),
+            870..=880 | 882..=883 => page_city::shader(mut *out,id),
             881 => s.town.overlay(mut *out,s.city,t,w),
             4 => s.city.map(mut *out, t).and_then(|_| {
                 let count = s.city.trip();
@@ -331,7 +350,8 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
 pub extern "C" fn length() -> usize { browser(|s| s.frame.len) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sea(t: f32, w: f32, h: f32, night: u32, parallax: f32, mouse: f32, camera: u32) -> usize {
+pub extern "C" fn sea(t: f32, width: u32, height: u32, dark: u32, still: u32, pointer: f64, camera: u32,
+    density: f64, limit: u32, left: f64, top: f64, wide: f64, tall: f64, viewport: f64) -> usize {
     browser(|s| {
         let out = &mut s.frame;
         out.len = 0;
@@ -339,8 +359,10 @@ pub extern "C" fn sea(t: f32, w: f32, h: f32, night: u32, parallax: f32, mouse: 
         let steer = s.voyage.deck.steer;
         let aboard = s.voyage.deck.selected != 0;
         let print = if camera == 0 { None } else { Some(s.mobile.subject()) };
-        let result = page_ocean::frame(mut *out, mut s.voyage, t as f64, s.wind, s.crew, steer, flash,
-            w as f64, h as f64, night, parallax as f64, mouse as f64, aboard, s.mask, print);
+        let surface = page_ocean::Surface { width, height, density, limit, left, top, wide, tall,
+            viewport, pointer, dark: dark != 0, still: still != 0 };
+        let result = surface.draw(mut *out, mut s.voyage, t as f64, s.wind, s.crew,
+            steer, flash, aboard, s.mask, print);
         out.finish(result)
     })
 }

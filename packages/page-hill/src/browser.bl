@@ -1,5 +1,5 @@
 //! One instance per canvas. WebGL reads the buffers only between calls.
-use super::{Labels, Wave, clock, controls, equation, gradient};
+use super::{CELLS, WIDTH, Labels, Wave, clock, controls, coordinates, drawing, equation, gradient};
 use core::fmt::Write;
 mod shaders;
 
@@ -7,8 +7,6 @@ mod shaders;
 fn stop(_: &core::panic::PanicInfo<'_>) -> ! { core::arch::wasm32::unreachable() }
 
 const LIMIT: usize = 400000;
-const WIDTH: usize = 1024;
-const CELLS: usize = 220;
 const PAGE: usize = 65536;
 const RELAXED: core::sync::atomic::Ordering = core::sync::atomic::Ordering::Relaxed;
 static LIVE: core::sync::atomic::AtomicPtr<Hill> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -17,7 +15,7 @@ type Hill(
     a: Wave, b: Wave, yaw: f64, spin: f64, big: f64, down: bool,
     pointer: f64, pouring: bool, x: f64, y: f64,
     few: usize, initialized: usize, seed: u32, grains: [[f32; 4]; LIMIT],
-    uniforms: [f32; 16], labels: Labels, text: Text,
+    frame: [f32; 25], gpu_ready: bool, labels: Labels, text: Text,
 )
 
 fn hill<R>(move run: impl FnOnce(&mut Hill) -> R) -> R {
@@ -65,6 +63,7 @@ pub extern "C" fn label(kind: u32) -> usize {
                 let n = WIDTH * WIDTH;
                 write!(out, "{} {:03} {:03} grains on the GPU.", n / 1000000, n / 1000 % 1000, n % 1000)
             }
+            2 => out.write_str("This demo needs WebGL 2 with floating-point colour buffers."),
             // A zero length tells the host to leave the current text alone.
             _ => Ok(()),
         };
@@ -82,16 +81,25 @@ pub extern "C" fn shader(id: u32) -> usize { shaders::part(id).as_ptr() as usize
 #[unsafe(no_mangle)]
 pub extern "C" fn bytes(id: u32) -> usize { shaders::part(id).len() }
 
+/// A new WebGL context needs fresh grain textures. The CPU buffer, controls
+/// and camera live in this instance and outlast the graphics resources.
 #[unsafe(no_mangle)]
-pub extern "C" fn width() -> usize { WIDTH }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn cells() -> usize { CELLS }
+pub extern "C" fn begin_textures() -> usize {
+    hill(|s| {
+        s.gpu_ready = false;
+        WIDTH
+    })
+}
 
 // The projection at zero height determines where a finger lands.
 #[unsafe(no_mangle)]
-pub extern "C" fn touch(event: u32, x: f64, y: f64) -> u32 {
+pub extern "C" fn touch(event: u32, client_x: f64, client_y: f64, left: f64, top: f64,
+    width: f64, height: f64) -> u32 {
     hill(|s| {
+        let Some((x, y)) = coordinates(client_x, client_y, left, top, width, height) else {
+            if event == 3 { s.down = false; s.pouring = false; }
+            return 0;
+        };
         let u = x / s.big;
         let v = (y / s.big - 0.05) / 0.66;
         let (sin, cos) = math::sin_cos(-s.yaw);
@@ -114,11 +122,13 @@ pub extern "C" fn touch(event: u32, x: f64, y: f64) -> u32 {
     })
 }
 
-// Four vec4s: wave rates and their derivatives, camera, time and point size, pour.
+// Four vec4s for the shaders followed by the drawing geometry.
 #[unsafe(no_mangle)]
 pub extern "C" fn frame(dt: f64, t: f64, a: f64, b: f64, first: u32, second: u32,
-    aspect: f64, density: f64, dark: u32, still: u32, device: u32) -> usize {
+    width: u32, height: u32, density: f64, dark: u32, still: u32, device: u32) -> usize {
     hill(|s| {
+        let canvas = page_cad::canvas(width, height, density);
+        let aspect = canvas.aspect();
         let selected = controls(a, b, first, second, device);
         s.labels.update(selected, t);
         let step = dt.clamp(0.0, 0.034);
@@ -132,14 +142,16 @@ pub extern "C" fn frame(dt: f64, t: f64, a: f64, b: f64, first: u32, second: u32
             s.spin *= math::exp(-step * 3.0);
             s.yaw += s.spin * 0.3 + step * 0.035;
         }
-        let px = density * if selected.cpu { 1.3 } else { 0.8 };
-        s.uniforms = [
+        let px = canvas.density * if selected.cpu { 1.3 } else { 0.8 };
+        s.frame[..16].copy_from_slice(&[
             s.a.rate as f32, s.b.rate as f32, s.a.factor() as f32, s.b.factor() as f32,
             aspect as f32, s.yaw as f32, s.big as f32, dark as f32,
             step.min(0.02) as f32, clock(t), px.max(1.0) as f32, CELLS as f32,
             s.x as f32, s.y as f32, 0.0, if s.pouring { 0.06 } else { 0.0 },
-        ];
-        s.uniforms.as_ptr() as usize
+        ]);
+        let count = if selected.cpu { s.few } else { WIDTH * WIDTH };
+        s.frame[16..].copy_from_slice(&drawing(canvas, count, !s.gpu_ready));
+        s.frame.as_ptr() as usize
     })
 }
 
@@ -159,8 +171,8 @@ fn scatter(seed: &mut u32, extent: f64) -> [f32; 4] {
 #[unsafe(no_mangle)]
 pub extern "C" fn simulate() -> usize {
     hill(|s| {
-        if !s.labels.selected.cpu { return 0; }
-        let dt = s.uniforms[8] as f64;
+        if !s.labels.selected.cpu { s.gpu_ready = true; return 0; }
+        let dt = s.frame[8] as f64;
         let drag = 1.0 - 2.1 * dt;
         for grain in s.grains[..s.few].iter_mut().skip(s.initialized) {
             *grain = scatter(mut s.seed, 1.95);
@@ -187,11 +199,6 @@ pub extern "C" fn simulate() -> usize {
         }
         s.grains.as_ptr() as usize
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn count() -> usize {
-    hill(|s| if s.labels.selected.cpu { s.few } else { WIDTH * WIDTH })
 }
 
 /// Aim for nine milliseconds per step and change the count only by whole texture rows.

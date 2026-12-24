@@ -11,9 +11,10 @@ export async function mountHill(root, url) {
   const decoder = new TextDecoder();
   const text = (p, n) => decoder.decode(new Uint8Array(w.memory.buffer, p, n));
   const choice = el => +(el.dataset.choice ?? 0);
-  function frame(dt, time, aspect, density) {
+  function frame(dt, time) {
     return w.frame(dt, time, +a.getAttribute('aria-valuenow'), +b.getAttribute('aria-valuenow'),
-      choice(first), choice(second), aspect, density, +dark.matches, +still.matches, choice(mode));
+      choice(first), choice(second), canvas.clientWidth, canvas.clientHeight, devicePixelRatio,
+      +dark.matches, +still.matches, choice(mode));
   }
   function label(el, kind) {
     const ptr = w.label(kind);
@@ -25,10 +26,25 @@ export async function mountHill(root, url) {
   }
 
   const gl = canvas.getContext('webgl2', {alpha: true, premultipliedAlpha: true, antialias: true, powerPreference: 'high-performance'});
-  if (!gl || !gl.getExtension('EXT_color_buffer_float')) {
-    says.textContent = 'This demo needs WebGL 2 with floating-point colour buffers.';
-    return (dt, time) => { frame(dt, time, 1, 1); label(slope, 0); };
+  function bind() {
+    if (gl && gl.getExtension('EXT_color_buffer_float')) return renderer(canvas, gl, w, text);
+    label(says, 2);
+    return null;
   }
+  let paint = bind();
+  canvas.addEventListener('webglcontextlost', event => { event.preventDefault(); paint = null; });
+  canvas.addEventListener('webglcontextrestored', () => { paint = bind(); });
+  if (paint) pointers(canvas, w);
+  return (dt, time) => {
+    const p = frame(dt, time);
+    label(slope, 0);
+    if (!paint) return;
+    label(says, 1);
+    paint(p);
+  };
+}
+
+function renderer(canvas, gl, w, text) {
   const part = i => text(w.shader(i), w.bytes(i)), common = part(0);
   function program(id) {
     const p = gl.createProgram();
@@ -51,7 +67,7 @@ export async function mountHill(root, url) {
     };
   }
   const advance = program(1), shadow = program(3), surface = program(5), sides = program(7), points = program(9);
-  const width = w.width(), cells = w.cells();
+  const width = w.begin_textures();
   function target() {
     const texture = gl.createTexture(), buffer = gl.createFramebuffer();
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -63,10 +79,53 @@ export async function mountHill(root, url) {
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error('Cannot allocate the grain texture.');
     return {texture, buffer};
   }
-  let current = target(), next = target(), initial = true;
+  let current = target(), next = target();
+  return p => {
+    const uniforms = new Float32Array(w.memory.buffer, p, 25);
+    const [x,y,step,plane,top,walls,count,rows,initial] = uniforms.subarray(16);
+    if (canvas.width !== x) canvas.width = x;
+    if (canvas.height !== y) canvas.height = y;
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    gl.bindTexture(gl.TEXTURE_2D, current.texture);
+    const start = performance.now(), data = w.simulate();
+    if (data) {
+      w.budget(performance.now() - start);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, gl.RGBA, gl.FLOAT,
+        new Float32Array(w.memory.buffer, data, count * 4));
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.buffer);
+      gl.viewport(0, 0, width, width);
+      advance(uniforms, initial);
+      gl.drawArrays(gl.TRIANGLES, 0, step);
+      [current, next] = [next, current];
+      gl.bindTexture(gl.TEXTURE_2D, current.texture);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, x, y);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    shadow(uniforms);
+    gl.drawArrays(gl.TRIANGLES, 0, plane);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    surface(uniforms);
+    gl.drawArrays(gl.TRIANGLES, 0, top);
+    sides(uniforms);
+    gl.drawArrays(gl.TRIANGLES, 0, walls);
+    gl.enable(gl.BLEND);
+    gl.depthMask(false);
+    points(uniforms);
+    gl.drawArrays(gl.POINTS, 0, count);
+    gl.depthMask(true);
+  };
+}
+
+function pointers(canvas, w) {
   function touch(event, e) {
     const r = canvas.getBoundingClientRect();
-    return w.touch(event, (2 * (e.clientX - r.left) - r.width) / r.height, 1 - 2 * (e.clientY - r.top) / r.height);
+    return w.touch(event, e.clientX, e.clientY, r.left, r.top, r.width, r.height);
   }
   canvas.addEventListener('touchstart', e => {
     if (e.touches.length === 1 && touch(0, e.touches[0])) e.preventDefault();
@@ -82,50 +141,4 @@ export async function mountHill(root, url) {
   for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     canvas.addEventListener(event, e => { if (e.isPrimary) touch(3, e); });
   }
-
-  return (dt, time) => {
-    const d = Math.min(devicePixelRatio || 1, 2);
-    const x = Math.max(2, Math.round(canvas.clientWidth * d)), y = Math.max(2, Math.round(canvas.clientHeight * d));
-    if (canvas.width !== x) canvas.width = x;
-    if (canvas.height !== y) canvas.height = y;
-    const p = frame(dt, time, x / y, d);
-    label(slope, 0);
-    label(says, 1);
-    const uniforms = new Float32Array(w.memory.buffer, p, 16);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.DEPTH_TEST);
-    gl.bindTexture(gl.TEXTURE_2D, current.texture);
-    const count = w.count(), start = performance.now(), data = w.simulate();
-    if (data) {
-      w.budget(performance.now() - start);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, count / width, gl.RGBA, gl.FLOAT,
-        new Float32Array(w.memory.buffer, data, count * 4));
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, next.buffer);
-      gl.viewport(0, 0, width, width);
-      advance(uniforms, initial);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      [current, next] = [next, current];
-      initial = false;
-      gl.bindTexture(gl.TEXTURE_2D, current.texture);
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, x, y);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    shadow(uniforms);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    gl.disable(gl.BLEND);
-    gl.enable(gl.DEPTH_TEST);
-    surface(uniforms);
-    gl.drawArrays(gl.TRIANGLES, 0, cells * cells * 6);
-    sides(uniforms);
-    gl.drawArrays(gl.TRIANGLES, 0, cells * 4 * 6);
-    gl.enable(gl.BLEND);
-    gl.depthMask(false);
-    points(uniforms);
-    gl.drawArrays(gl.POINTS, 0, count);
-    gl.depthMask(true);
-  };
 }
