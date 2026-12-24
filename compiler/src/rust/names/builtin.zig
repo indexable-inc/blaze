@@ -424,8 +424,8 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
             error.EagerRecursionLimit => try c.fault(p, .recursion_limit, name),
             // The script ran for checking only, and that can skip what it makes for the crate.
             error.FileNotFound, error.UndefinedEnvironmentVariable => {
-                if (c.options.without.len == 0) return err;
-                try c.fault(p, .missing_library, try std.mem.join(c.a, ", ", c.options.without));
+                if (c.unkeyed.without.len == 0) return err;
+                try c.fault(p, .missing_library, try std.mem.join(c.a, ", ", c.unkeyed.without));
             },
             else => try c.fault(p, .refused_file, reach.why(err) orelse return err),
         }
@@ -441,7 +441,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var needs: cfg.Needs = .{};
-    var options: Options = .{ .cfg = c.options.cfg, .needs = &needs, .file = loc.file, .read = c.options.read };
+    var options: Options = .{ .cfg = c.unkeyed.cfg, .needs = &needs, .file = loc.file, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
         .line, .column, .file => {

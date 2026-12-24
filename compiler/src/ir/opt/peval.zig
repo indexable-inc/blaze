@@ -8,7 +8,7 @@
 //! 2. Finite-domain call tabulation (Futamura projection): when a direct call's
 //!    arguments depend only on constants, constant-initialized stack tables, and
 //!    a single bounded integer `k in 0..K` (`2 <= K <= 16`), evaluates the callee
-//!    across `0..K-1` and synthesizes a bitmask or `rodata` lookup table.
+//!    across `0..K-1` and synthesizes arithmetic, a bitmask or a `rodata` lookup table.
 //!
 //! Strictly fuel-bounded and side-effect-checked: any trap, division by zero,
 //! out-of-bounds access, external memory write, mutable global access, syscall,
@@ -250,6 +250,14 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: 
         if (v > 1) all_bool = false;
     }
     if (all_same) return plan.emit(Inst.makeConst(ty, vals[0]));
+    // Values on a line are arithmetic. A load costs more, and nothing is known of what it brings.
+    const step = vals[1] -% vals[0];
+    if (ty == .u64) for (vals, 0..) |v, k| {
+        if (v != vals[0] +% step *% k) break;
+    } else {
+        const scaled = if (step == 1) k_id else try plan.emit(.{ .op = .mul, .ty = .u64, .lhs = k_id, .rhs = try plan.emit(Inst.makeConst(.u64, step)) });
+        return if (vals[0] == 0) scaled else plan.emit(.{ .op = .add, .ty = .u64, .lhs = scaled, .rhs = try plan.emit(Inst.makeConst(.u64, vals[0])) });
+    };
     if (all_bool and (ty == .u64 or ty == .u32 or ty == .u8 or ty == .i1)) {
         var mask: u64 = 0;
         for (vals, 0..) |v, idx| {
@@ -471,6 +479,33 @@ test "peval synthesizes a bitmask lookup for a pure loop callee over a constant 
         if (op == .const_u64 and caller.constValueAt(i) == 0b0101) found_mask = true;
     }
     try t.expect(found_mask);
+}
+
+test "peval makes values on a line by arithmetic and no table" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_][2]u64{ .{ 0, 1 }, .{ 7, 1 }, .{ 5, 12 }, .{ 9, std.math.maxInt(u64) } }) |line| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var cb = try ssa.SsaBuilder.init(a, "line", &.{.u64}, .u64);
+        defer cb.deinit();
+        cb.switchToBlock(try cb.createBlock());
+        try cb.ret(try cb.add(try cb.mul(try cb.param(0), try cb.constU64(line[1])), try cb.constU64(line[0])));
+        const callee = try m.addFunction(a, try cb.finish());
+        var b = try ssa.SsaBuilder.init(a, "of a digit", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.call(callee, .u64, &.{try b.urem(try b.param(0), try b.constU64(10))}));
+        const id = try m.addFunction(a, try b.finish());
+        try t.expectEqual(1, try runModule(a, &m, null));
+        try ssa.validateModule(a, &m);
+        const ops = m.functions.items[id].insts.items(.op);
+        for ([_]Op{ .call, .str_ptr, .load64 }) |op| try t.expectEqual(null, std.mem.findScalar(Op, ops, op));
+        for ([_]u64{ 0, 9, 10, 23 }) |x| {
+            var run: Interp = .init(a, &m, .{});
+            try t.expectEqual(line[0] +% line[1] *% (x % 10), (try run.call(@intCast(id), &.{.{ .word = x }})).word);
+        }
+    }
 }
 
 test "peval leaves a call whose table is not what the load reads" {

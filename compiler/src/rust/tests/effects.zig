@@ -278,6 +278,41 @@ test "rust.ext_effects a module limits private functions and may only lifts inhe
     }
 }
 
+test "rust.ext_effects a generic function answers for its walk and not for what its caller gave" {
+    const fixture = @import("unwinding.zig");
+    const far = "unsafe extern \"C\" { fn leaf(n:i32); } fn far(n:i32) {unsafe{leaf(n)}} struct K(i32); impl Dispose for K {fn drop(&mut self) {far(self.0)}} ";
+    const each = "#[blaze::limit(io)] fn each<F:FnMut(i32)>(mut f:F) {for x in walk() {f(x)}} ";
+    const next = "#[blaze::limit(io)] fn each<F:FnMut(i32)>(mut f:F) {let mut w=walk(); if let Option::Some(x)=w.next() {f(x)}} ";
+    const holds = "#[blaze::limit(io)] fn each<F:FnMut(i32)>(mut f:F) {let w=walk(); f(1)} ";
+    // The loop takes the walk in place, so the program has no function for it, and only its source says what it does.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "gen fn walk()->i32 {yield 1; yield 2;} ", each, true },
+        .{ "gen fn walk()->i32 {far(3); yield 1;} ", each, false },
+        .{ "gen fn walk()->i32 {let k=K(3); yield 1;} ", each, false },
+        .{ "gen fn walk()->i32 {yield 1; yield 2;} ", next, true },
+        .{ "gen fn walk()->i32 {far(3); yield 1;} ", next, false },
+        // A walk that ends early ends what it holds.
+        .{ "gen fn walk()->i32 {yield 1; yield 2;} ", holds, true },
+        .{ "gen fn made(k:K)->i32 {yield 1;} fn walk()->impl Iterator<Item=i32> {made(K(3))} ", holds, false },
+        .{ "gen fn thru<I:Iterator<Item=i32>>(i:I)->i32 {for x in i {yield x;}} gen fn one()->i32 {yield 1;} fn walk()->impl Iterator<Item=i32> {thru(one())} ", each, true },
+        .{ "gen fn thru<I:Iterator<Item=i32>>(i:I)->i32 {for x in i {yield x;}} gen fn one()->i32 {far(3); yield 1;} fn walk()->impl Iterator<Item=i32> {thru(one())} ", each, false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const src = try std.mem.concat(a, u8, &.{ fixture.prelude, fixture.walks, far, case[0], case[1], entry, "{each(|x| far(x)); 0}" });
+        errdefer std.debug.print("{s}{s}: {s}\n", .{ case[0], case[1], out.fault orelse "" });
+        const result = rust.compile.single(a, src, null, &out);
+        if (case[2]) {
+            try result;
+        } else {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expect(std.mem.startsWith(u8, out.fault.?, "Forbidden effect io in each -> "));
+        }
+    }
+}
+
 test "rust.ext_effects changing a leaf invalidates its recursive callers only" {
     const graph = @import("../mono/effects/graph.zig");
     const effect = @import("../effect.zig");

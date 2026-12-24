@@ -864,3 +864,63 @@ test "a tag that was compared with a word is not compared with it again where tw
         }
     }
 }
+
+test "the distance from a word says between which ends the word is" {
+    const t = std.testing;
+    // `x - from <= most`, or `x + -from`, then `x < limit`. Around the end of the words nothing follows.
+    const Case = struct { from: u64, most: u64, limit: u64, decided: bool };
+    for ([_]Case{
+        .{ .from = 48, .most = 9, .limit = 58, .decided = true },
+        .{ .from = 48, .most = 9, .limit = 57, .decided = false },
+        .{ .from = std.math.maxInt(u64) - 3, .most = 9, .limit = 58, .decided = false },
+    }) |c| for ([_]bool{ false, true }) |sum| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "near", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const near = try b.createBlock();
+        const small = try b.createBlock();
+        const other = try b.createBlock();
+        const distance = if (sum) try b.add(x, try b.constU64(0 -% c.from)) else try b.sub(x, try b.constU64(c.from));
+        try b.branch(try b.cmp(.cmp_ule, distance, try b.constU64(c.most)), near, other);
+        b.switchToBlock(near);
+        try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(c.limit)), small, other);
+        b.switchToBlock(small);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(other);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        _ = try @import("../flow.zig").run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, if (c.decided) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+    };
+}
+
+test "a sum that is not one of its two values says that the other one is not zero" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Which of the two the sum is compared with, and which one is then compared with zero.
+    for (0..2) |compared| for (0..2) |asked| {
+        var b = try ssa.SsaBuilder.init(a, "other", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const differs = try b.createBlock();
+        const same = try b.createBlock();
+        const parts = [2]ssa.ValueId{ try b.param(0), try b.param(1) };
+        const sum = try b.add(parts[0], parts[1]);
+        try b.branch(try b.cmp(.cmp_ne, sum, parts[compared]), differs, same);
+        b.switchToBlock(differs);
+        try b.ret(try b.cmp(.cmp_ne, parts[asked], try b.constU64(0)));
+        b.switchToBlock(same);
+        try b.ret(try b.constU64(2));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        var compares: usize = 0;
+        for (f.insts.items(.op)) |op| compares += @intFromBool(op.isCompare());
+        try t.expectEqual(@as(usize, if (asked == compared) 2 else 1), compares);
+    };
+}

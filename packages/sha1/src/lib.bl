@@ -1,4 +1,4 @@
-//! SHA-1 (FIPS 180-4) and HMAC-SHA-1 (RFC 2104), portable. **A name, never trust.** SHA-1 is
+//! SHA-1 (FIPS 180-4) and HMAC-SHA-1 (RFC 2104). **A name, never trust.** SHA-1 is
 //! broken for collisions (SHAttered, 2017): it is here because formats blaze speaks name things
 //! by it, and for nothing else:
 //!
@@ -13,14 +13,21 @@
 //! blaze's own records are keyed by BLAKE3 and SHA-256 (blaze-hash's `Blake3`, blaze-sha256).
 //!
 //! The shape is blaze-sha256's: [`digest`] in one shot, [`Sha1`] in parts (at most one block
-//! held inline, never allocating), [`HmacSha1`] and [`hmac`]. The compression is the 16-word
-//! rolling schedule (FIPS 180-4 section 6.1.3), moved from blaze-git-fetch's copy, the fastest
-//! of the four the tree had.
+//! held inline, never allocating), [`HmacSha1`] and [`hmac`]. The compression is ARMv8's SHA-1
+//! instructions where the build enables them for every CPU it runs on (`target_feature = "sha2"`,
+//! which stands for both, with NEON on little-endian aarch64: Apple's targets have it), and the
+//! 16-word rolling schedule (FIPS 180-4 section 6.1.3) elsewhere. Both compute the same function,
+//! checked against each other in the tests.
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![cfg_attr(not(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2")), forbid(unsafe_code))]
 #![blaze::limit(io)]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
+#![blaze::trust(
+    unsafe,
+    reason = "the processor's SHA-1 instructions are `unsafe` where the feature is not known: they run only where the build enables it for every CPU it runs on, over loads and stores of whole arrays"
+)]
 
 // The tests use growable buffers.
 #[cfg(test)]
@@ -97,11 +104,8 @@ impl Sha1 {
             compress(&mut self.state, &self.pending);
             self.pending_len = 0;
         }
-        let blocks = bytes.chunks_exact(BLOCK_LEN);
-        let rest = blocks.remainder();
-        for block in blocks {
-            compress(&mut self.state, block);
-        }
+        let rest = bytes.chunks_exact(BLOCK_LEN).remainder();
+        compress(&mut self.state, bytes);
         for (dst, src) in self.pending.iter_mut().zip(rest) {
             *dst = *src;
         }
@@ -214,9 +218,30 @@ pub fn hmac(key: &[u8], message: &[u8]) -> [u8; DIGEST_LEN] {
     mac.finish()
 }
 
+/// `state` after the whole 64-byte blocks of `blocks`.
+#[cfg_attr(
+    all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
+    expect(unsafe_code, reason = "calls the SHA-1 instructions only when the target guarantees them")
+)]
+fn compress(state: &mut [u32; 5], blocks: &[u8]) {
+    #[cfg(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"))]
+    {
+        // SAFETY: the target enables both NEON and the SHA-1 instructions.
+        unsafe { aarch64::compress(state, blocks) }
+    }
+    #[cfg(not(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2")))]
+    portable(state, blocks);
+}
+
+fn portable(state: &mut [u32; 5], blocks: &[u8]) {
+    for block in blocks.chunks_exact(BLOCK_LEN) {
+        portable_block(state, block);
+    }
+}
+
 /// One 64-byte block into `state`, the message schedule kept as its last 16 words.
 #[inline]
-fn compress(state: &mut [u32; 5], block: &[u8]) {
+fn portable_block(state: &mut [u32; 5], block: &[u8]) {
     let mut w = [0u32; 16];
     for (slot, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
         if let [a, b, c, d] = chunk {
@@ -264,6 +289,115 @@ fn step(working: &mut [u32; 5], f: impl FnOnce(u32, u32, u32) -> u32, k: u32, wo
     let [a, b, c, d, e] = *working;
     let t = a.rotate_left(5).wrapping_add(f(b, c, d)).wrapping_add(e).wrapping_add(k).wrapping_add(word);
     *working = [t, a, b.rotate_left(30), c, d];
+}
+
+#[cfg(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"))]
+#[expect(unsafe_code, reason = "NEON loads and stores use exact array widths on a CPU with the SHA-1 instructions")]
+mod aarch64 {
+    use core::arch::aarch64::{
+        uint8x16_t, uint32x4_t, vaddq_u32, vdupq_n_u32, vgetq_lane_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8,
+        vrev32q_u8, vsha1cq_u32, vsha1h_u32, vsha1mq_u32, vsha1pq_u32, vsha1su0q_u32, vsha1su1q_u32, vst1q_u32,
+    };
+
+    /// The constant of each twenty rounds.
+    const K: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6];
+
+    #[inline(always)]
+    fn words(words: &[u32; 4]) -> uint32x4_t {
+        // SAFETY: the module requires NEON. The array supplies four initialized, aligned u32s.
+        unsafe { vld1q_u32(words.as_ptr()) }
+    }
+
+    #[inline(always)]
+    fn bytes(bytes: &[u8; 16]) -> uint8x16_t {
+        // SAFETY: the module requires NEON. The array supplies 16 readable bytes at any alignment.
+        unsafe { vld1q_u8(bytes.as_ptr()) }
+    }
+
+    #[inline(always)]
+    fn store(out: &mut [u32; 4], value: uint32x4_t) {
+        // SAFETY: the module requires NEON. The array exclusively borrows four writable u32s.
+        unsafe { vst1q_u32(out.as_mut_ptr(), value) }
+    }
+
+    /// Four of the rounds of `STAGE`, with the words `w`.
+    #[inline]
+    #[target_feature(enable = "sha2")]
+    fn round4<const STAGE: usize>(abcd: &mut uint32x4_t, e: &mut u32, w: uint32x4_t) {
+        let mixed = vaddq_u32(w, vdupq_n_u32(const { K[STAGE] }));
+        let next = vsha1h_u32(vgetq_lane_u32::<0>(*abcd));
+        *abcd = match STAGE {
+            0 => vsha1cq_u32(*abcd, *e, mixed),
+            2 => vsha1mq_u32(*abcd, *e, mixed),
+            _ => vsha1pq_u32(*abcd, *e, mixed),
+        };
+        *e = next;
+    }
+
+    /// The next four words, made of `w` and the twelve after it and put in its place, and their rounds.
+    #[inline]
+    #[target_feature(enable = "sha2")]
+    fn step4<const STAGE: usize>(
+        abcd: &mut uint32x4_t,
+        e: &mut u32,
+        w: &mut uint32x4_t,
+        a: uint32x4_t,
+        b: uint32x4_t,
+        c: uint32x4_t,
+    ) {
+        *w = vsha1su1q_u32(vsha1su0q_u32(*w, a, b), c);
+        round4::<STAGE>(abcd, e, *w);
+    }
+
+    /// # Safety
+    ///
+    /// The processor has the SHA-1 instructions.
+    #[target_feature(enable = "sha2")]
+    pub(super) unsafe fn compress(state: &mut [u32; 5], blocks: &[u8]) {
+        let [a, b, c, d, last] = *state;
+        let mut abcd = words(&[a, b, c, d]);
+        let mut e = last;
+        for [a, b, c, d] in blocks.as_chunks::<16>().0.as_chunks::<4>().0 {
+            let (abcd_was, e_was) = (abcd, e);
+            // The schedule reverses the bytes of each little-endian word.
+            let mut w0 = vreinterpretq_u32_u8(vrev32q_u8(bytes(a)));
+            let mut w1 = vreinterpretq_u32_u8(vrev32q_u8(bytes(b)));
+            let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(bytes(c)));
+            let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(bytes(d)));
+
+            // Rounds 0..20
+            round4::<0>(&mut abcd, &mut e, w0);
+            round4::<0>(&mut abcd, &mut e, w1);
+            round4::<0>(&mut abcd, &mut e, w2);
+            round4::<0>(&mut abcd, &mut e, w3);
+            step4::<0>(&mut abcd, &mut e, &mut w0, w1, w2, w3);
+            // Rounds 20..40
+            step4::<1>(&mut abcd, &mut e, &mut w1, w2, w3, w0);
+            step4::<1>(&mut abcd, &mut e, &mut w2, w3, w0, w1);
+            step4::<1>(&mut abcd, &mut e, &mut w3, w0, w1, w2);
+            step4::<1>(&mut abcd, &mut e, &mut w0, w1, w2, w3);
+            step4::<1>(&mut abcd, &mut e, &mut w1, w2, w3, w0);
+            // Rounds 40..60
+            step4::<2>(&mut abcd, &mut e, &mut w2, w3, w0, w1);
+            step4::<2>(&mut abcd, &mut e, &mut w3, w0, w1, w2);
+            step4::<2>(&mut abcd, &mut e, &mut w0, w1, w2, w3);
+            step4::<2>(&mut abcd, &mut e, &mut w1, w2, w3, w0);
+            step4::<2>(&mut abcd, &mut e, &mut w2, w3, w0, w1);
+            // Rounds 60..80
+            step4::<3>(&mut abcd, &mut e, &mut w3, w0, w1, w2);
+            step4::<3>(&mut abcd, &mut e, &mut w0, w1, w2, w3);
+            step4::<3>(&mut abcd, &mut e, &mut w1, w2, w3, w0);
+            step4::<3>(&mut abcd, &mut e, &mut w2, w3, w0, w1);
+            step4::<3>(&mut abcd, &mut e, &mut w3, w0, w1, w2);
+
+            abcd = vaddq_u32(abcd, abcd_was);
+            e = e.wrapping_add(e_was);
+        }
+        let mut out = [0; 4];
+        store(&mut out, abcd);
+        let [a, b, c, d] = out;
+        *state = [a, b, c, d, e];
+    }
 }
 
 #[cfg(test)]

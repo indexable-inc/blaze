@@ -30,5 +30,5 @@ pub fn stops(q: anytype, d: ids.Def) bool {
 /// Whether they do so in this build. A function of the library can take this from the program it is in.
 pub fn overflows(q: anytype, d: ids.Def) bool {
     if (comptime !known(@TypeOf(q))) return false;
-    return stops(q, d) or q.db.crates.inReuseKey()[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
+    return stops(q, d) or q.db.crates.inReuseKey()[d.crate].options.overflow or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
 }

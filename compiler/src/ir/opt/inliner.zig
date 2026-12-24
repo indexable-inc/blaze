@@ -869,8 +869,10 @@ pub const Decision = struct {
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > choices.limits.graph or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
-    const args = c.caller.callArgsOf(c.site);
+    if (f.insts.len > choices.limits.graph or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
+    const args = c.caller.physicalArgs(c.site);
+    // Two words come back in registers. The slot that says so is not there after the call is gone.
+    const result = if (f.ret_type.isPair()) resultSlot(f) else NONE;
     var known: [choices.most]?u64 = undefined;
     @memset(known[0..f.insts.len], null);
     var pending: u64 = 1;
@@ -917,9 +919,22 @@ fn estimate(c: Call, d: *Decision) void {
             for (v.targets()) |target| if (target) |t| {
                 pending |= (@as(u64, 1) << @intCast(t.*)) & ~seen;
             };
+            if (i == result or v.op.isStore() and v.lhs == result) continue;
             if (v.op != .ret and v.op != .jump and v.op != .copy) d.cost += 1;
         }
     }
+}
+
+/// The slot that every return names, if there is one.
+fn resultSlot(f: *const ssa.Function) ValueId {
+    var slot: ValueId = NONE;
+    for (f.blocks.items) |b| {
+        const end = f.insts.get(b.inst_end - 1);
+        if (end.op != .ret) continue;
+        if (slot != NONE and slot != end.lhs) return NONE;
+        slot = end.lhs;
+    }
+    return slot;
 }
 
 /// The speed pass calls this after proving the body can be relocated.
@@ -992,7 +1007,7 @@ fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, 
     if (!f.ret_type.isPair()) return if (ty.isPair()) .signature else null;
     const args = caller.callArgsOf(site);
     if (ty != f.ret_type or args.len != @as(usize, f.param_count) + 1 or !caller.pairSlot(args[0], ty)) return .signature;
-    for (args[1..], 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return .signature;
+    for (args[1..], 0..) |arg, i| if (!caller.insts.items(.ty)[arg].sameRegister(f.param_types[i])) return .signature;
     return null;
 }
 
@@ -1269,10 +1284,23 @@ test "inliner inlines branching pair64 callee preserving aliasing and dissolves 
     try caller_b.ret(try caller_b.add(tag, val));
     const caller_id = try m.addFunction(a, try caller_b.finish());
 
-    try std.testing.expectEqual(@as(u32, 1), try inlineSmallFunctions(a, &m, 64));
+    // A question is a word too, and a `bool` is passed as one. A float in its place is not.
+    for ([_]bool{ true, false }) |question| {
+        var other_b = try ssa.SsaBuilder.init(a, "asks", &.{ .u64, .f64 }, .u64);
+        defer other_b.deinit();
+        other_b.switchToBlock(try other_b.createBlock());
+        const word = try other_b.param(0);
+        const place = try other_b.stackAlloc(16, 16);
+        const given = if (question) try other_b.cmp(.cmp_ne, word, try other_b.constU64(0)) else try other_b.param(1);
+        _ = try other_b.call(callee_id, .pair64, &.{ place, given });
+        try other_b.ret(try other_b.load64(place, 8));
+        _ = try m.addFunction(a, try other_b.finish());
+    }
+
+    try std.testing.expectEqual(@as(u32, 2), try inlineSmallFunctions(a, &m, 64));
     try ssa.validateModule(a, &m);
-    for (m.functions.items[caller_id].insts.items(.op)) |op| {
-        try std.testing.expect(op != .call);
+    for ([_]usize{ 0, 0, 1 }, m.functions.items[caller_id..]) |calls, *f| {
+        try std.testing.expectEqual(calls, std.mem.countScalar(ssa.Op, f.insts.items(.op), .call));
     }
 }
 

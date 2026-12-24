@@ -51,7 +51,15 @@ const rewrites = [_]Rewrite{
     .{ .name = "ldp", .old = &.{ enc.ldr64Imm(0, 2, 6), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
     .{ .name = "stp", .old = &.{ enc.str64Imm(0, 2, 6), enc.str64Imm(1, 2, 7), enc.RET } },
     .{ .name = "ldp across copy", .old = &.{ enc.ldr64Imm(0, 2, 6), enc.movReg(3, 0), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 10 },
-    .{ .name = "stp across copy", .old = &.{ enc.str64Imm(0, 2, 6), enc.movReg(1, 0), enc.str64Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
+    .{ .name = "stp across copy", .old = &.{ enc.str64Imm(0, 2, 6), enc.movReg(0, 1), enc.str64Imm(0, 2, 7), enc.RET } },
+    .{ .name = "ldp of halves, upper first", .old = &.{ enc.ldr32Imm(0, 2, 7), enc.ldr32Imm(1, 2, 6), enc.RET }, .live = returned | 2 },
+    .{ .name = "stp of halves, upper first", .old = &.{ enc.str32Imm(0, 2, 7), enc.str32Imm(1, 2, 6), enc.RET } },
+    .{ .name = "ldp over loads and a sum", .old = &.{ enc.ldr64Imm(3, 2, 6), enc.ldr64Imm(4, 5, 1), enc.addReg(4, 4, 3), enc.ldrbImm(6, 2, 3), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 0x5a },
+    .{ .name = "stp of three neighbours, upper first", .old = &.{ enc.str64Imm(0, 2, 2), enc.str64Imm(1, 2, 1), enc.str64Imm(3, 2, 0), enc.RET } },
+    .{ .name = "stp next to a store that overlaps another", .old = &.{ enc.str64Imm(0, 2, 3), enc.str32Imm(1, 2, 7), enc.str64Imm(3, 2, 1), enc.str64Imm(4, 2, 0), enc.RET } },
+    .{ .name = "ldp of vectors over a sum of them", .old = &.{ enc.ldrQ(1, 2, 7), enc.orr16B(16, 16, 1), enc.ldrQ(0, 2, 8), enc.RET }, .live = returned | 0x1_0003 << 32 },
+    .{ .name = "stp of vectors, upper first", .old = &.{ enc.strQ(1, 2, 8), enc.strQ(0, 2, 7), enc.RET }, .live = returned },
+    .{ .name = "stp over a product", .old = &.{ enc.str32Imm(0, 2, 6), enc.mulReg(1, 3, 4), enc.str32Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
     .{ .name = "forward", .old = &.{ enc.str64Imm(1, SP, 1), enc.ldr64Imm(0, SP, 1), enc.RET } },
     .{ .name = "cbz", .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 3), enc.movReg(0, 1), enc.RET, enc.movReg(0, 2), enc.RET } },
     .{ .name = "csel", .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movReg(0, 1), enc.b(2), enc.movReg(0, 2), enc.RET } },
@@ -77,17 +85,17 @@ const rewrites = [_]Rewrite{
     } },
     // Two uses of one literal, another, and two words, which stay.
     .{ .name = "literals", .live = returned | 7 << 9, .old = &.{
-        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2),      enc.movk(9, 0x2d30, 3), enc.cbz(0, 6), enc.movz(10, 1, 0),
-        enc.movk(10, 2, 2),     enc.movk(10, 3, 3),     enc.movz(11, 5, 0),          enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0),
-        enc.movk(0, 0x3a30, 1), enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3),      enc.RET,
+        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2), enc.movk(9, 0x2d30, 3), enc.cbz(0, 6),          enc.movz(10, 1, 0),
+        enc.movk(10, 2, 2),     enc.movk(10, 3, 3),     enc.movz(11, 5, 0),     enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0), enc.movk(0, 0x3a30, 1),
+        enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3), enc.RET,
     } },
     .{ .name = "entry into a constant", .live = returned | 1 << 9, .old = &.{
         enc.movz(9, 1, 0), enc.movk(9, 2, 1), enc.movk(9, 3, 2), enc.movk(9, 4, 3), enc.subsImm(0, 0, 1), enc.bCond(.ne, -2), enc.movReg(1, 1), enc.RET,
     } },
     // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
     .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
-        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0),   enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
-        enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9),    enc.RET,
+        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0), enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
+        enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2),       enc.addReg(0, 3, 9),    enc.RET,
     } },
 };
 
@@ -132,7 +140,15 @@ test "peephole check refuses each unproved side condition" {
         .{ .name = "second entry", .old = &.{ enc.cbz(3, 2), mul, x, enc.RET }, .new = &.{ enc.cbz(3, 1), enc.maddReg(0, 1, 2, 0), enc.RET }, .cuts = &.{ 0, 1, 1, 2 } },
         .{ .name = "flags read after a register test", .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 2), enc.RET, enc.cset(0, .cs), enc.RET }, .new = &.{ enc.cbz(3, 2), enc.RET, enc.cset(0, .cs), enc.RET }, .cuts = &.{ 0, 0, 1, 2, 3 } },
         .{ .name = "base lost to the first load", .old = &.{ enc.ldr64Imm(2, 2, 0), enc.ldr64Imm(0, 2, 1), enc.RET }, .new = &.{ enc.ldp64(2, 0, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
-        .{ .name = "loads in the other order", .old = &.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldp64(3, 0, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "loads exchanged", .old = &.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldp64(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "stores exchanged", .old = &.{ enc.str32Imm(0, 2, 1), enc.str32Imm(3, 2, 0), enc.RET }, .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "loads in the other order around a store", .old = &.{ enc.ldr64Imm(0, 2, 2), enc.str64Imm(4, 5, 0), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldr64Imm(3, 2, 0), enc.str64Imm(4, 5, 0), enc.ldr64Imm(0, 2, 2), enc.RET }, .cuts = &.{ 0, none, none, 3 } },
+        .{ .name = "stores that are no neighbours in the other order", .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(4, 5, 0), enc.RET }, .new = &.{ enc.str64Imm(4, 5, 0), enc.str64Imm(0, 2, 0), enc.RET }, .cuts = &.{ 0, none, 2 } },
+        .{ .name = "stores that overlap in the other order", .old = &.{ enc.str64Imm(0, 2, 0), enc.str32Imm(4, 2, 1), enc.RET }, .new = &.{ enc.str32Imm(4, 2, 1), enc.str64Imm(0, 2, 0), enc.RET }, .cuts = &.{ 0, none, 2 } },
+        .{ .name = "a word loaded from before the store of its half", .old = &.{ enc.str64Imm(3, 2, 0), enc.str32Imm(4, 2, 1), enc.ldr64Imm(0, 2, 0), enc.RET }, .new = &.{ enc.str64Imm(3, 2, 0), enc.str32Imm(4, 2, 1), enc.movReg(0, 3), enc.RET }, .cuts = &.{ 0, none, none, 3 } },
+        .{ .name = "one of two equal loads dropped", .old = &.{ enc.ldr64Imm(0, 2, 0), enc.ldr64Imm(9, 2, 0), enc.RET }, .new = &.{ enc.ldr64Imm(0, 2, 0), enc.RET }, .cuts = &.{ 0, 1, 1 } },
+        .{ .name = "a word as two halves", .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(3, 2, 1), enc.RET }, .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "base lost to the upper load", .old = &.{ enc.ldr32Imm(2, 2, 1), enc.ldr32Imm(0, 2, 0), enc.RET }, .new = &.{ enc.ldp32(0, 2, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "load dropped", .old = &.{ enc.ldr64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
         .{ .name = "store dropped", .old = &.{ enc.str64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
         .{ .name = "call dropped", .old = &.{ enc.blr(16), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 }, .calls = &.{.{ .pos = 0, .reads = 0, .lost = 0 }} },
@@ -224,6 +240,37 @@ test "a carry that only a branch reads is the condition of the branch" {
     };
 }
 
+test "a sum with nothing is compared with what it was made of" {
+    const a = std.testing.allocator;
+    for (0..2) |k| {
+        const old = [_]u32{ enc.movz(16, 0, 0), enc.addReg(9, 16, 2), enc.cmpReg(9, 2), enc.cset(0, .cc), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        try std.testing.expectEqualSlices(u32, &.{ enc.movz(16, 0, 0), enc.addsReg(9, 16, 2), enc.cset(0, .cs), enc.RET }, words[0..n]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        try proof.prove(a, in);
+        words[2] = enc.cset(0, if (k == 0) .cc else .eq);
+        try std.testing.expect(try refused(in));
+    }
+}
+
+test "a sum is compared with a part that is a sum itself" {
+    const a = std.testing.allocator;
+    for (0..2) |k| {
+        const old = [_]u32{ enc.addImm(2, 11, 5, false), enc.movz(16, 255, 0), enc.addReg(9, 16, 2), enc.cmpReg(9, 2), enc.cset(0, .cc), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        try std.testing.expectEqualSlices(u32, &.{ old[0], old[1], enc.addsReg(9, 16, 2), enc.cset(0, .cs), enc.RET }, words[0..n]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        try proof.prove(a, in);
+        // Asked of another sum, or the other way around, it is wrong.
+        if (k == 0) words[3] = enc.cset(0, .cc) else words[2] = enc.addsReg(9, 16, 11);
+        try std.testing.expect(try refused(in));
+    }
+}
+
 test "peephole integer, shift and explicitly contracted FP words" {
     const cases = [_]struct { name: []const u8, first: u32, second: u32, fused: u32 }{
         .{ .name = "multiply add", .first = enc.mulReg(0, 1, 2), .second = enc.addReg(0, 3, 0), .fused = 0x9b02_0c20 },
@@ -248,6 +295,14 @@ test "peephole load/store pairs, identities and stack forwarding" {
     try expectStream(&.{ enc.str64Imm(0, 2, 0), enc.str64Imm(1, 2, 1), enc.RET }, &.{ 0xa900_0440, enc.RET });
     try expectStream(&.{ enc.ldur(0, 2, -16), enc.ldur(1, 2, -8), enc.RET }, &.{ 0xa97f_0440, enc.RET });
     try expectStream(&.{ enc.stur(0, 2, -16), enc.stur(1, 2, -8), enc.RET }, &.{ 0xa93f_0440, enc.RET });
+    // The upper one first, and halves.
+    try expectStream(&.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(1, 2, 0), enc.RET }, &.{ 0xa940_0041, enc.RET });
+    try expectStream(&.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(2, 2, 0), enc.RET }, &.{ 0xa940_0042, enc.RET });
+    try expectStream(&.{ enc.str64Imm(0, 2, 1), enc.str64Imm(1, 2, 0), enc.RET }, &.{ 0xa900_0041, enc.RET });
+    try expectStream(&.{ enc.ldr32Imm(0, 2, 2), enc.ldr32Imm(1, 2, 3), enc.RET }, &.{ 0x2941_0440, enc.RET });
+    try expectStream(&.{ enc.ldr32Imm(0, 2, 1), enc.ldr32Imm(1, 2, 0), enc.RET }, &.{ 0x2940_0041, enc.RET });
+    try expectStream(&.{ enc.ldurW(0, 2, -4), enc.ldr32Imm(1, 2, 0), enc.RET }, &.{ 0x297f_8440, enc.RET });
+    try expectStream(&.{ enc.str32Imm(0, 2, 1), enc.str32Imm(31, 2, 0), enc.RET }, &.{ 0x2900_005f, enc.RET });
     try expectStream(&.{ enc.movReg(1, 1), enc.addImm(2, 2, 0, false), enc.RET }, &.{enc.RET});
     const store = enc.str64Imm(1, SP, 1);
     try expectStream(&.{ store, enc.ldr64Imm(1, SP, 1), enc.RET }, &.{ store, enc.RET });
@@ -276,6 +331,47 @@ test "peephole rejects live temporaries, second entries, live flags and invalid 
         &.{ enc.ldr64Imm(0, 1, 0), enc.ldr64Imm(0, 1, 1), enc.RET },
         &.{ enc.str64Imm(0, 1, 64), enc.str64Imm(2, 1, 65), enc.RET },
         &.{ enc.str64Imm(0, 1, 0), enc.ldr64Imm(0, 1, 0), enc.RET },
+        &.{ enc.ldr64Imm(1, 1, 1), enc.ldr64Imm(0, 1, 0), enc.RET },
+        &.{ enc.ldr32Imm(0, 1, 1), enc.ldr64Imm(2, 1, 1), enc.RET },
+        &.{ enc.ldurW(0, 1, 2), enc.ldurW(2, 1, 6), enc.RET },
+        &.{ enc.str32Imm(0, SP, 1), enc.ldr32Imm(2, SP, 1), enc.RET },
+    }) |words| try expectStream(words, words);
+}
+
+test "peephole brings neighbours in memory together over arithmetic that does not touch them" {
+    const sum = enc.addReg(4, 5, 6);
+    const load = enc.ldr64Imm(1, 2, 0);
+    const store = enc.str32Imm(1, SP, 5);
+    try expectStream(&.{ load, sum, enc.cmpImm(4, 0), enc.ldr64Imm(3, 2, 1), enc.RET }, &.{ enc.ldp64(1, 3, 2, 0), sum, enc.cmpImm(4, 0), enc.RET });
+    // The stored value is made on the way.
+    try expectStream(&.{ store, enc.mulReg(3, 4, 5), store + 0x400 + 2, enc.RET }, &.{ enc.mulReg(3, 4, 5), enc.stp32(1, 3, SP, 5), enc.RET });
+    // Vectors, one of them with the number of the address.
+    try expectStream(&.{ enc.ldrQ(2, 2, 1), enc.orr16B(16, 2, 17), enc.addReg(3, 5, 6), enc.ldrQ(3, 2, 0), enc.RET }, &.{ enc.ldpQ(3, 2, 2, 0), enc.orr16B(16, 2, 17), enc.addReg(3, 5, 6), enc.RET });
+    // Three in a row are one pair and one more.
+    try expectStream(&.{ store, sum, store + 0x400, sum, store + 0x800, enc.RET }, &.{ sum, enc.stp32(1, 1, SP, 5), sum, store + 0x800, enc.RET });
+    for ([_][]const u32{
+        &.{ load, enc.addReg(2, 5, 6), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.addReg(4, 3, 6), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.addReg(3, 5, 6), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.maddReg(4, 5, 6, 3), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.movk(3, 7, 1), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.str64Imm(5, 6, 0), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, sum, sum, sum, sum, sum, sum, sum, enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.ldr64Imm(4, 3, 0), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.ldr64Imm(2, 5, 0), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.ldar(.double, 4, 5), enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, enc.NOP, enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ enc.ldrQ(1, 2, 0), enc.orr16B(16, 3, 17), enc.ldrQ(3, 2, 1), enc.RET },
+        &.{ enc.ldrQ(1, 2, 0), enc.orr16B(3, 16, 17), enc.ldrQ(3, 2, 1), enc.RET },
+        &.{ enc.ldrQ(1, 2, 0), enc.fmaddD(16, 17, 18, 3), enc.ldrQ(3, 2, 1), enc.RET },
+        &.{ enc.ldrQ(1, 2, 0), enc.fmovDToGpr(2, 16), enc.ldrQ(3, 2, 1), enc.RET },
+        &.{ enc.strQ(1, 2, 0), enc.orr16B(1, 16, 17), enc.strQ(3, 2, 1), enc.RET },
+        &.{ load, enc.ldr64Imm(4, 5, 0), enc.NOP, enc.ldr64Imm(3, 2, 1), enc.RET },
+        &.{ load, sum, enc.ldr64Imm(3, 2, 2), enc.RET },
+        &.{ enc.cbz(5, 2), load, sum, enc.ldr64Imm(3, 2, 1), enc.cbz(5, -2), enc.RET },
+        &.{ store, enc.addReg(1, 5, 6), store + 0x400, enc.RET },
+        &.{ store, enc.addImm(SP, SP, 16, false), store + 0x400, enc.RET },
+        &.{ store, enc.ldr64Imm(5, 6, 0), store + 0x400, enc.RET },
     }) |words| try expectStream(words, words);
 }
 
@@ -290,8 +386,6 @@ test "peephole copy between accesses respects register hazards and alternate ent
         &.{ load, enc.movReg(0, 3), next, enc.RET },
         &.{ load, enc.movReg(3, 0), next, enc.RET },
         &.{ store, enc.movReg(2, 0), last, enc.RET },
-        &.{ store, enc.movReg(31, 0), enc.str64Imm(31, 2, 1), enc.RET },
-        &.{ store, enc.movReg(29, 0), last, enc.RET },
         &.{ enc.cbz(0, 2), load, copy, next, enc.RET },
         &.{ enc.cbz(0, 3), store, copy, last, enc.RET },
         &.{ store, enc.str64Imm(0, 2, 4), last, enc.RET },

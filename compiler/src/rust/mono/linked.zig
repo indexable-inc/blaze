@@ -117,7 +117,7 @@ const win32 = std.StaticStringMap(void).initComptime(.{
 });
 
 fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !void {
-    attributes: for (q.attrs(block)) |place| {
+    for (q.attrs(block)) |place| {
         const home = q.fact(block, .shell);
         const tree = &q.src(block, place).tree;
         if (tree.tag(place.node) != .attr) continue;
@@ -134,11 +134,9 @@ fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Li
         var link: Link = .{ .name = "" };
         var host = false;
         while (i + 1 < end) : (i += 4) {
-            // std names the library of its unwinder so. Where the condition does not hold, the attribute says nothing.
+            // It holds: `names/attrs.zig` leaves out an attribute whose condition does not.
             if (i + 3 < end and v.tokens.tags[i + 1] == .l_paren and std.mem.eql(u8, v.word(i), "cfg")) {
                 const close = v.mate(i + 1);
-                var needs: cfg.Needs = .{};
-                if (!try cfg.eval(v, i + 2, close, q.db.crates.inReuseKey()[block.crate].options.cfg, &needs)) continue :attributes;
                 if (close + 2 < end and v.tokens.tags[close + 1] != .comma) return error.GapLinkedLibrary;
                 // To where a value would have ended.
                 i = close - 2;

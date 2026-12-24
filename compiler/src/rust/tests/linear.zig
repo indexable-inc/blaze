@@ -106,19 +106,33 @@ const instances = [_]Case{
     // What ends the value is a local `Hd`, and the bound of `B` is about one that the caller has.
     .{ null, contexts ++ alike ++ "impl<'a> Long for Hd<'a> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
     .{ "dangling", contexts ++ alike ++ "impl Long for Hd<'static> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
+    // The impl makes the local lifetime the caller's.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a> Long for Two<'a, 'a> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    .{ null, contexts ++ alike ++ pairs ++ "impl<'a, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    // Here the local one would have to outlive the caller's.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a: 'b, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    // A loss: this one is right. The impl has a condition, so only the bound of `B` is asked, and it is about the caller's lifetimes.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a: 'b, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(r, tie(&n)); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
     // The instance knows the value of `impl Walk`, and the signature of `walk` does not say which lifetimes are in it.
     .{ null, contexts ++ walks ++ "fn keys<A>(t: &Table<A>, h: &mut Heap) -> i32 { let mut w = t.walk(); let mut e = Bag(0, w.step()); e.1 = w.step(); e.end(h); 1 }", "let mut h = Heap(0); keys(&Table(2, 3), &mut h)" },
     // The loan behind that value is still there when the argument ends.
     .{ null, contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, 1)" },
-    .{ "GapLoanGuess", contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
     // The function around the closure proved `&'a &'b i32` well formed for it, and the impl of `Show` asks that.
     .{ null, contexts ++ calls ++ "fn go<T: Show>(x: T) -> i32 { text(|| { let _y = x; }) }", "let n = 1; go(&&n)" },
     .{ null, contexts ++ calls ++ "fn item<T: Show>() {} fn go<T: Show>(_x: T) -> i32 { text(item::<T>) }", "let n = 1; go(&&n)" },
+    .{ "unproved_loan", contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
     .{ "linear_drop", "", "drop(open()); 0" },
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
     .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
+    // What a trait names is known only in each instance. The function that ends it says nothing of a linear value.
+    .{ null, race ++ plain ++ "impl Branch for One { type Out = i32; fn poll(self)->i32 { 1 } }", "either(One, One)" },
+    .{ "linear_drop", race ++ plain ++ "impl Branch for One { type Out = Token; fn poll(self)->Token { open() } }", "either(One, One)" },
+    // Its author can take the debt over, and is trusted.
+    .{ null, race ++ "#[blaze::consumes] fn lose<#[blaze::linear] T>(value: T) { let _ = value; } impl Branch for One { type Out = Token; fn poll(self)->Token { open() } }", "either(One, One)" },
 };
+const race = "trait Branch { type Out; fn poll(self)->Self::Out; } struct One; fn either<A: Branch, B: Branch>(a: A, b: B)->i32 { lose(a.poll()); lose(b.poll()); 0 } ";
+const plain = "fn lose<T>(value: T) { let _ = value; } ";
 
 const calls =
     \\#[lang="tuple_trait"] trait Tuple {}
@@ -145,6 +159,14 @@ const alike =
     \\
 ;
 const ends = " fn f<T, B: Long>(b: Both<B>, value: T) -> i32 { let n = 1; let k = Hd(&n); let _v = value; 2 }";
+/// `Tie` keeps its lifetime exact, so none of the two in `Two` can become shorter.
+const pairs =
+    \\struct Tie<'a>(*mut &'a i32);
+    \\fn tie<'a>(_x: &'a i32) -> Tie<'a> { Tie(0 as *mut &'a i32) }
+    \\struct Two<'a, 'b>(Tie<'a>, Tie<'b>);
+    \\
+;
+const mixed = " fn f<'r, T, B: Long>(b: Both<B>, r: Tie<'r>, value: T) -> i32 { let n = 1; ";
 const walks =
     \\trait Walk { type Item; fn step(&mut self) -> Self::Item; }
     \\struct By<'a, A>(&'a A);
@@ -230,7 +252,13 @@ const teardowns = [_]Case{
     .{ "linear_drop", "#[blaze::linear] struct Mem(i32); impl With<&'static Heap> for Mem { fn end(self, _d: &'static Heap) { let Mem(_) = self; } } fn f(d: &Heap) { let _m = Mem(1); }", "0" },
     .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); let r = &h.0; r }", "0" },
     .{ null, "fn f(h: &Heap) -> &i32 { let _s = Slot(1); &h.0 }", "0" },
+    // A value that has moved holds no borrow at the end that it shares with another way out.
+    .{ null, view ++ "fn f(h: &Heap, b: bool) { let mut n = 1; let v = View(&n); if b { return; } see(v, h); n = 2; if b { return; } }", "0" },
+    .{ null, view ++ "fn f(h: &Heap, b: bool) { let mut n = 1; let mut v = View(&n); loop { see(v, h); n = 2; if b { return; } v = View(&n); } }", "0" },
+    .{ "borrowed_assign", view ++ "fn f(h: &Heap, b: bool) { let mut n = 1; let v = View(&n); if b { return; } n = 2; }", "0" },
+    .{ "borrowed_assign", view ++ "fn f(h: &Heap, b: bool) { let mut n = 1; let v = View(&n); if b { see(v, h); } n = 2; }", "0" },
 };
+const view = "#[blaze::linear] struct View<'a>(&'a i32); impl<'a> With<&Heap> for View<'a> { fn end(self, _h: &Heap) { let View(_) = self; } } fn see(v: View<'_>, h: &Heap) { v.end(h) } ";
 
 const grows = "fn push(b: &mut Buf) using h: &mut Heap { b.0 += 1; } fn tick() {} ";
 
@@ -332,7 +360,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
-    try audit.expect(.{ .drop_with = 22 });
+    try audit.expect(.{ .drop_with = 24 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {
@@ -351,7 +379,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
-    try audit.expect(.{ .drop_with = 9 });
+    try audit.expect(.{ .drop_with = 10 });
 }
 
 test "rust.ext_effects drop_with transfers glue on return, residual and unwind" {

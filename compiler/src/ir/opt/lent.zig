@@ -252,8 +252,7 @@ fn rewrite(a: Allocator, scratch: Allocator, l: *Lent, fields: []Field, home: []
         }
     }
     // The slots go to the top, before anything that names them.
-    var top = f.blocks.items[0].inst_start + 1;
-    while (f.insts.items(.op)[top] == .param) top += 1;
+    const top = f.top();
     for (0..n) |i| {
         const at: Id = @intCast(i);
         const start = plan.code.items.len;
@@ -378,6 +377,8 @@ test "what only a rare call reads is stored where that is" {
         const entry = try b.createBlock();
         const grow = try b.createBlock();
         const exit = try b.createBlock();
+        // It has no value on the way past the call, so a constant stands before the parameter.
+        try b.declareVar(0, .u64);
         b.switchToBlock(entry);
         const left = try b.param(0);
         const layout = try b.stackAlloc(24, 8);
@@ -387,12 +388,14 @@ test "what only a rare call reads is stored where that is" {
         try b.branch(left, exit, grow);
         b.switchToBlock(grow);
         _ = try b.call(0, .void, &.{layout});
+        try b.writeVar(0, grow, left);
         try b.jump(exit);
         b.switchToBlock(exit);
         if (often) _ = try b.call(0, .void, &.{layout});
-        try b.ret(left);
+        try b.ret(try b.readVar(0, exit));
         for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
         var f = try b.finish();
+        try t.expectEqual(.const_u64, f.insts.items(.op)[f.blocks.items[entry].inst_start + 1]);
         const facts = [_]ssa.Attributes{.{ .cold = !often, .lent = 1, .unwritten = 1 }};
         try t.expectEqual(!often, try run(a, &f, &facts, a));
         if (often) continue;

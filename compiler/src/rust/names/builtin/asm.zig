@@ -102,7 +102,7 @@ const Parser = struct {
             if (!p.word("cfg")) return error.UnsupportedAsmAttribute;
             const ctx = p.context orelse return error.UnsupportedAsmAttribute;
             var needs: cfg.Needs = .{};
-            stays = (try cfg.expand(p.a, p.v, p.i, close, ctx.c.options.cfg, &needs)) != null and stays;
+            stays = (try cfg.expand(p.a, p.v, p.i, close, ctx.c.unkeyed.cfg, &needs)) != null and stays;
             try ctx.c.gate(ctx.place, &needs);
             p.i = close + 1;
         }

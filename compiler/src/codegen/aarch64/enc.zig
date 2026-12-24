@@ -431,7 +431,7 @@ pub inline fn fcvtzsD(rd: u5, vn: u5) u32 {
     return 0x9E78_0000 | (@as(u32, vn) << 5) | rd;
 }
 
-// Pair displacements count eight-byte elements, including for writeback.
+// Pair displacements count elements, including for writeback.
 fn Pair(comptime opcode: u32) type {
     return struct {
         pub inline fn encode(rt: u5, rt2: u5, rn: u5, offset: i7) u32 {
@@ -442,6 +442,10 @@ fn Pair(comptime opcode: u32) type {
 }
 pub const stp64 = Pair(0xA900_0000).encode;
 pub const ldp64 = Pair(0xA940_0000).encode;
+pub const stp32 = Pair(0x2900_0000).encode;
+pub const ldp32 = Pair(0x2940_0000).encode;
+pub const stpQ = Pair(0xAD00_0000).encode;
+pub const ldpQ = Pair(0xAD40_0000).encode;
 pub const stpPre = Pair(0xA980_0000).encode;
 pub const ldpPost = Pair(0xA8C0_0000).encode;
 

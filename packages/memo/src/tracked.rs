@@ -1,11 +1,12 @@
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
-use blaze_reflect::{CodeDigest, ReflectFn};
+use blaze_reflect::{CodeDigest, code_digest};
 
 /// Implement one function per family of questions. Use an enum to select
-/// the operation. The descriptor covers the whole function and its callees.
+/// the operation. An answer counts only for the code that made it: `compute`
+/// and all that it calls.
 /// The callback row is checked at Store::ask, including nested calls and Eq.
 /// A stored fn pointer loses the row, so keep dispatch statically typed.
-pub trait Question<K, V>: Copy + Eq + ReflectFn {
+pub trait Question<K, V>: Copy + Eq {
     fn compute(self, h: &mut Handle<'_, K, V, Self>, key: K) -> Result<V, AskError<K, Self>>;
 }
 
@@ -201,16 +202,17 @@ fn finish<K: Copy, V: Copy, Q: Copy>(
 fn evaluate<K: Copy + Eq, V: Copy + Eq, Q: Question<K, V>>(
     slots: &mut [Slot<K, V, Q>], count: &mut u64, q: Q, key: K,
 ) -> Result<V, AskError<K, Q>> {
+    let own = code_digest(Q::compute);
     let mut vacant = None;
     let mut i = 0;
     while i < slots.len() {
         let slot = slots.get(i).ok_or(AskError::InvalidSlot)?;
         match *slot {
-            Slot::Active(old, code, k) if old == q && code == Q::INFO.code_digest && k == key => {
+            Slot::Active(old, code, k) if old == q && code == own && k == key => {
                 return Err(AskError::Cycle { question: q, code, key });
             }
             Slot::Answer(old, code, k, value, reads, current)
-                if old == q && code == Q::INFO.code_digest && k == key => {
+                if old == q && code == own && k == key => {
                 if current {
                     return Ok(value);
                 }
@@ -233,7 +235,7 @@ fn evaluate<K: Copy + Eq, V: Copy + Eq, Q: Question<K, V>>(
         i = i.saturating_add(1);
     }
     let i = vacant.ok_or(AskError::Full)?;
-    *slots.get_mut(i).ok_or(AskError::InvalidSlot)? = Slot::Active(q, Q::INFO.code_digest, key);
+    *slots.get_mut(i).ok_or(AskError::InvalidSlot)? = Slot::Active(q, own, key);
     *count = count.saturating_add(1);
     let mut handle = Handle { slots, computations: count, head: None, failure: None };
     let result = q.compute(&mut handle, key);
@@ -243,7 +245,7 @@ fn evaluate<K: Copy + Eq, V: Copy + Eq, Q: Question<K, V>>(
     };
     let reads = finish(handle.slots, handle.head, result.is_ok())?;
     *handle.slots.get_mut(i).ok_or(AskError::InvalidSlot)? = match result {
-        Ok(value) => Slot::Answer(q, Q::INFO.code_digest, key, value, reads, true),
+        Ok(value) => Slot::Answer(q, own, key, value, reads, true),
         Err(_) => Slot::Empty,
     };
     result
@@ -252,20 +254,9 @@ fn evaluate<K: Copy + Eq, V: Copy + Eq, Q: Question<K, V>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_reflect::FnInfo;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Test { Parity, Parent, Cycle, Select }
-
-    impl ReflectFn for Test {
-        const INFO: FnInfo = FnInfo {
-            name: "compute",
-            params: &[],
-            return_ty: "Result<u32, AskError<u32, Test>>",
-            is_pure: true,
-            code_digest: CodeDigest::from_bytes([1; 32]),
-        };
-    }
 
     impl Question<u32, u32> for Test {
         fn compute(self, h: &mut Handle<'_, u32, u32, Self>, k: u32) -> Result<u32, AskError<u32, Self>> {
@@ -315,7 +306,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&scratch);
         let mut store = Store::new(erased.handle(), 2).expect("store");
         assert_eq!(store.ask(Test::Cycle, 7),
-            Err(AskError::Cycle { question: Test::Cycle, code: Test::INFO.code_digest, key: 7 }));
+            Err(AskError::Cycle { question: Test::Cycle, code: code_digest(<Test as Question<u32, u32>>::compute), key: 7 }));
         assert_eq!(store.ask(Test::Parent, 7), Err(AskError::Full));
         assert_eq!(store.ask(Test::Parity, 7), Ok(0));
         assert_eq!(store.set_input(7, 5), Err(AskError::Full));

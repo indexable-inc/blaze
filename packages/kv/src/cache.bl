@@ -16,7 +16,6 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{String, Vec}};
 use crate::{Key, KeyError, Kv, KvError};
 use blaze_runtime::cx::Cx;
 use blaze_file_system::{Dir, Durable, ReadWrite, Rights};
-pub use blaze_reflect::fn_code_hash;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheTtl {
@@ -64,7 +63,7 @@ impl CacheIdentity {
     fn of<K: 'static, V: 'static, F>() -> Self {
         const {
             Self {
-                code_hash: fn_code_hash::<F>(),
+                code_hash: *blaze_reflect::code_digest_of::<F>().as_bytes(),
                 key_schema_hash: blaze_reflect::type_schema_hash::<K>(),
                 val_schema_hash: blaze_reflect::type_schema_hash::<V>(),
             }

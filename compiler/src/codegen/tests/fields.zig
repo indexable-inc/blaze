@@ -19,10 +19,11 @@ const slot_sizes = [_]u32{ 16, 32, 48, 24 };
 
 const vector_ops = [_]ssa.VectorOp{
     .vand128,     .vor128,      .vxor128,     .vadd_u8x16,  .vadd_u16x8,  .vadd_u32x4,  .vadd_u64x2,
-    .vsub_u8x16,  .vsub_u16x8,  .vsub_u32x4,  .vsub_u64x2,  .vmul_u16x8,  .vmul_u64x2,  .veq_u8x16,
-    .veq_u16x8,   .veq_u32x4,   .vgt_i8x16,   .vgt_i16x8,   .vgt_i32x4,   .vqadd_u8x16, .vqadd_u16x8,
-    .vqadd_i8x16, .vqadd_i16x8, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8, .vlow_u8x16,
-    .vlow_u16x8,  .vlow_u32x4,  .vlow_u64x2,  .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2,
+    .vsub_u8x16,  .vsub_u16x8,  .vsub_u32x4,  .vsub_u64x2,  .vmul_u8x16,  .vmul_u16x8,  .vmul_u32x4,
+    .vmul_u64x2,  .veq_u8x16,   .veq_u16x8,   .veq_u32x4,   .vgt_i8x16,   .vgt_i16x8,   .vgt_i32x4,
+    .vqadd_u8x16, .vqadd_u16x8, .vqadd_i8x16, .vqadd_i16x8, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16,
+    .vqsub_i16x8, .vlow_u8x16,  .vlow_u16x8,  .vlow_u32x4,  .vlow_u64x2,  .vhigh_u8x16, .vhigh_u16x8,
+    .vhigh_u32x4, .vhigh_u64x2,
 } ++ if (@import("builtin").cpu.arch == .aarch64) [_]ssa.VectorOp{ .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 } else [_]ssa.VectorOp{};
 /// What makes a mask of a vector, and asks one whether it is.
 const mask_ops = [_]ssa.VectorOp{ .veq_u8x16, .veq_u16x8, .veq_u32x4, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vxor128, .vand128, .vor128 };
@@ -136,7 +137,9 @@ const Generator = struct {
                 const from = g.place(16);
                 try g.setVector(try b.load128(types[g.r.uintLessThan(usize, types.len)], from.base, from.offset));
             },
-            10 => if (@import("builtin").cpu.arch == .aarch64 and g.r.uintLessThan(u32, 4) == 0) try g.setVector(try shift(g)) else if (g.r.boolean()) try g.setVector(try b.v128(vector_ops[g.r.uintLessThan(usize, vector_ops.len)], try g.vector(), try g.vector())) else {
+            10 => if (g.r.uintLessThan(u32, 6) == 0) {
+                try g.setVector(try b.window(try g.vector(), try g.vector(), g.r.intRangeAtMost(u4, 1, 15)));
+            } else if (@import("builtin").cpu.arch == .aarch64 and g.r.uintLessThan(u32, 4) == 0) try g.setVector(try shift(g)) else if (g.r.boolean()) try g.setVector(try b.v128(vector_ops[g.r.uintLessThan(usize, vector_ops.len)], try g.vector(), try g.vector())) else {
                 const known = try b.v128(.vsplat64, try b.constU64(if (g.r.boolean()) 0 else std.math.maxInt(u64)), ssa.NONE);
                 const x = try g.vector();
                 const op = mask_ops[g.r.uintLessThan(usize, mask_ops.len)];

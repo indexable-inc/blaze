@@ -446,7 +446,7 @@ pub const Plan = struct {
     } = null,
     output: ssa.IrType,
     convention: convention.Choice = .system,
-    /// Where a C result travels.
+    /// Where a C result travels, and one of Rust code that lies in memory on both sides.
     registers: Registers = .{ .len = 0 },
     params: [limit]ssa.IrType = @splat(.u64),
 
@@ -461,6 +461,20 @@ pub const Plan = struct {
         } };
         const memory = result != 0 and (try values.inMemory(ts, opts.records, output) or foreign != null and try spread(ts, opts.records, output));
         const target = foreign orelse {
+            if (memory) {
+                const info = try values.layoutOf(ts, opts.records, output);
+                // Its bytes in order, whatever its fields are: no two functions name one type and disagree on them.
+                if (info.size != 0 and info.size <= 16 and info.class != .vector) {
+                    plan.registers = .{ .len = @intCast((info.size + 7) / 8) };
+                    plan.result = @intCast(plan.registers.len);
+                    if (plan.result == 2) {
+                        plan.output = .pair64;
+                        plan.params[0] = .ptr;
+                        plan.count = 1;
+                    }
+                    return plan;
+                }
+            }
             plan.indirect = memory;
             if (memory) plan.output = .void;
             if (memory or result == 2) {

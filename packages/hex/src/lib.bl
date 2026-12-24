@@ -36,6 +36,8 @@
 use core::alloc::Allocator;
 use core::fmt;
 use core::simd::Simd;
+use core::simd::cmp::SimdOrd as _;
+use core::simd::num::SimdUint as _;
 
 use blaze_own::{Ascii, String, Vec};
 
@@ -390,6 +392,40 @@ pub fn is_encoding(text: &str, bytes: &[u8]) -> bool {
         && text.as_bytes().chunks_exact(2).zip(bytes).all(|(pair, &b)| pair == byte(b))
 }
 
+/// Sixteen bytes from 32 digits of either case, or `None` where one is no digit.
+///
+/// Counted down from the top of a byte, `0` to `9` are F6 to FF and nothing else is, so taking six away without
+/// going below zero leaves F0 to F9 for them alone. Letters are counted from A, and ten added without going above FF.
+#[inline(always)]
+fn decode16(text: &[u8; 32]) -> Option<[u8; 16]> {
+    let value = |c: V16| {
+        let digit = (c + V16::splat(255 - b'9')).saturating_sub(V16::splat(6)) - V16::splat(0xF0);
+        let letter = ((c & V16::splat(0xDF)) - V16::splat(b'A')).saturating_add(V16::splat(10));
+        digit.simd_min(letter)
+    };
+    let (halves, _) = text.as_chunks::<16>();
+    let (high, low) = V16::from_array(halves[0]).deinterleave(V16::from_array(halves[1]));
+    let (high, low) = (value(high), value(low));
+    ((high | low).reduce_max() < 16).then(|| ((high << V16::splat(4)) | low).to_array())
+}
+
+/// Decodes blocks of 32 digits to the start of `out`, up to the first that holds something else, and the rest one
+/// pair at a time: that finds the first bad digit.
+fn decode_text(text: &[u8], out: &mut [u8]) -> Result<(), DecodeError> {
+    let (blocks, _) = text.as_chunks::<32>();
+    let (places, _) = out.as_chunks_mut::<16>();
+    let mut done = 0;
+    for (block, place) in blocks.iter().zip(places) {
+        let Some(bytes) = decode16(block) else { break };
+        *place = bytes;
+        done += 16;
+    }
+    decode_with(false, &text[2 * done..], &mut out[done..]).map_err(|error| match error {
+        DecodeError::NotADigit { at, byte } => DecodeError::NotADigit { at: at + 2 * done, byte },
+        other => other,
+    })
+}
+
 /// Decode one byte per pair and report the first bad digit.
 const fn decode_with(lower: bool, mut text: &[u8], mut out: &mut [u8]) -> Result<(), DecodeError> {
     let expected = out.len().saturating_mul(2);
@@ -458,20 +494,17 @@ pub fn decode_into(text: &[u8], out: &mut [u8]) -> Result<usize, DecodeError> {
     let Some(place) = out.get_mut(..need) else {
         return Err(DecodeError::OutputTooSmall(OutputTooSmall { need, have }));
     };
-    decode_with(false, text, place)?;
+    decode_text(text, place)?;
     Ok(need)
 }
 
-/// The bytes `text` (either case) writes, in `alloc`. Invalid input allocates nothing.
+/// The bytes `text` (either case) writes, in `alloc`.
 pub fn decode_in<A: Allocator>(text: &[u8], alloc: A) -> Result<Vec<u8, A>, DecodeError> {
     if text.len() % 2 != 0 {
         return Err(DecodeError::OddLength { len: text.len() });
     }
-    if let Some((at, byte)) = text.iter().copied().enumerate().find(|&(_, b)| nibble(b).is_none()) {
-        return Err(DecodeError::NotADigit { at, byte });
-    }
     let mut out = Vec::new_in(alloc);
     out.resize(text.len() / 2, 0);
-    decode_with(false, text, out.as_mut_slice())?;
+    decode_text(text, out.as_mut_slice())?;
     Ok(out)
 }
