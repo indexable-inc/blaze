@@ -3126,6 +3126,28 @@ test "project.world loops in a function that must not panic" {
 }
 
 test "project.world a function that takes a lock does no io, though the harness of a test can end there" {
+    try testsPass(
+        \\#![feature(register_tool)] #![register_tool(blaze)]
+        \\use std::sync::Mutex;
+        \\#[blaze::limit(io)] fn next(count: &Mutex<u32>) -> u32 { let mut held = count.lock().unwrap(); *held += 1; *held }
+        \\#[test] fn counts() { let count = Mutex::new(1); assert_eq!((next(&count), next(&count)), (2, 3)); }
+        \\
+    );
+}
+
+test "project.world a function that first uses a value of its thread does no io, though the system is told of its end" {
+    try testsPass(
+        \\#![feature(register_tool)] #![register_tool(blaze)]
+        \\use std::cell::RefCell;
+        \\thread_local! { static SEEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) }; }
+        \\#[blaze::limit(io)] fn note(x: u32) -> usize { SEEN.with_borrow_mut(|seen| { seen.push(x); seen.len() }) }
+        \\#[test] fn counts() { assert_eq!((note(1), note(2)), (1, 2)); }
+        \\
+    );
+}
+
+/// The tests of a package that is this one file build and pass.
+fn testsPass(source: S) !void {
     if (comptime Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -3136,13 +3158,7 @@ test "project.world a function that takes a lock does no io, though the harness 
     defer trial.close();
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}\n", .{out.written()});
-    const made = try trial.build(
-        \\#![feature(register_tool)] #![register_tool(blaze)]
-        \\use std::sync::Mutex;
-        \\#[blaze::limit(io)] fn next(count: &Mutex<u32>) -> u32 { let mut held = count.lock().unwrap(); *held += 1; *held }
-        \\#[test] fn counts() { let count = Mutex::new(1); assert_eq!((next(&count), next(&count)), (2, 3)); }
-        \\
-    , &out.writer);
+    const made = try trial.build(source, &out.writer);
     try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
 

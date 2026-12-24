@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc29f86e8096227e1d5166a647cad7208ca34818
+index 0000000000000000000000000000000000000000..1b39c020a2530bbbb2eb68d48f0193317dffd41e
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+3441c43600b3c938274559f553b784fa11e7b2a04f5ef541634697dc167c0509
++2cf787874a3cca7aa13eb3ae59f991e63ea46c249dc21fed330d7faf38c94f69
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -7164,8 +7164,36 @@ index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..953e3d39b416223470fb0c65f68ef88d
      *STACK.get_or_init(|| {
          let mut stack = unsafe { libc::sysconf(libc::_SC_THREAD_STACK_MIN) };
          if stack < 0 {
+diff --git a/std/src/sys/thread_local/destructors/linux_like.rs b/std/src/sys/thread_local/destructors/linux_like.rs
+index 5f2e454b99e9e55042b81cbde5c6b134aeb8b517..010a35934224e911d85795430b0cd539a7feaa7c 100644
+--- a/std/src/sys/thread_local/destructors/linux_like.rs
++++ b/std/src/sys/thread_local/destructors/linux_like.rs
+@@ -12,6 +12,9 @@
+ 
+ use crate::mem::transmute;
+ 
++// It only gives the system a function to call when the thread ends. What that function does counts for whoever named it
++// here. It writes only the reason for which it ends the process.
++#[blaze::limit(io, trusted = "it only notes what to run when the thread ends, or ends the process")]
+ pub unsafe fn register(t: *mut u8, dtor: unsafe extern "C" fn(*mut u8)) {
+     /// This is necessary because the __cxa_thread_atexit_impl implementation
+     /// std links to by default may be a C or C++ implementation that was not
+diff --git a/std/src/sys/thread_local/destructors/list.rs b/std/src/sys/thread_local/destructors/list.rs
+index dc767639797fb4999cbe122717404a837c9a3915..ddd5b2e7ca2b5fa8dec244b22549828b597bd428 100644
+--- a/std/src/sys/thread_local/destructors/list.rs
++++ b/std/src/sys/thread_local/destructors/list.rs
+@@ -6,6 +6,9 @@ use crate::sys::thread_local::guard;
+ static DTORS: RefCell<Vec<(*mut u8, unsafe extern "C" fn(*mut u8)), System>> =
+     RefCell::new(Vec::new_in(System));
+ 
++// It only gives the system a function to call when the thread ends. What that function does counts for whoever named it
++// here. It writes only the reason for which it ends the process.
++#[blaze::limit(io, trusted = "it only notes what to run when the thread ends, or ends the process")]
+ pub unsafe fn register(t: *mut u8, dtor: unsafe extern "C" fn(*mut u8)) {
+     let Ok(mut dtors) = DTORS.try_borrow_mut() else {
+         rtabort!("the System allocator may not use TLS with destructors")
 diff --git a/std/src/sys/thread_local/mod.rs b/std/src/sys/thread_local/mod.rs
-index 5d3c23ce046786df18eb89c4c404fa9909311ce3..0bea5a9c4ba066d6a4226befb40d66acec0f75a8 100644
+index 5d3c23ce046786df18eb89c4c404fa9909311ce3..5b555400e75e8d0e045738074de4b00bfa5b5393 100644
 --- a/std/src/sys/thread_local/mod.rs
 +++ b/std/src/sys/thread_local/mod.rs
 @@ -68,6 +68,7 @@ cfg_select! {
@@ -7184,6 +7212,15 @@ index 5d3c23ce046786df18eb89c4c404fa9909311ce3..0bea5a9c4ba066d6a4226befb40d66ac
  pub(crate) mod guard {
      cfg_select! {
          all(target_thread_local, target_vendor = "apple") => {
+@@ -227,6 +229,8 @@ fn abort_on_dtor_unwind(f: impl FnOnce()) {
+     struct DtorUnwindGuard;
+     impl Drop for DtorUnwindGuard {
+         #[inline]
++        // This runs only when a destructor unwinds, and does not return.
++        #[blaze::limit(io, trusted = "it writes why it ends the process, and ends it")]
+         fn drop(&mut self) {
+             // This is not terribly descriptive, but it doesn't need to be as we'll
+             // already have printed a panic message at this point.
 diff --git a/std/src/sys/time/unix.rs b/std/src/sys/time/unix.rs
 index d84256df0cd53a723d85512b25b7aff64b01e811..a0fd0ce3a7ae0b8ae4dfd8bd28f55d4b86841500 100644
 --- a/std/src/sys/time/unix.rs
