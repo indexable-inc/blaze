@@ -166,7 +166,7 @@ pub const Draft = struct {
     }
 
     fn input(values: Values, plan: *Plan, low: Id, high: Id) !Id {
-        if (low == high) return halves.unary(plan, .vsplat64, try bits(plan, low));
+        if (low == high) return halves.unary(plan, .vsplat64, low);
         return values.get(low).?;
     }
 

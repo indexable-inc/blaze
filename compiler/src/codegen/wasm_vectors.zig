@@ -17,6 +17,7 @@ const op = struct {
     const splat8 = 15;
     const splat32 = 17;
     const splat64 = 18;
+    const splat_double = 20;
     const first8 = 22;
     const lane32 = 27;
     const lane64 = 29;
@@ -202,8 +203,9 @@ fn operation(b: *Body, o: Op, aux: u32, in: Inputs) !void {
             try simd(b, op.splat32);
         },
         .vsplat64 => {
-            try in.word(b, 0, .u64);
-            try simd(b, op.splat64);
+            const double = try b.typeOf(in.ids[0]) == .f64;
+            try in.word(b, 0, if (double) .f64 else .u64);
+            try simd(b, if (double) op.splat_double else op.splat64);
         },
         .viota64 => {
             try in.word(b, 0, .u64);

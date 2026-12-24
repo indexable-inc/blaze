@@ -960,8 +960,9 @@ test "x86 vector slots lower inline on both native ABIs" {
         _ = try b.vector(op, x, y, z);
     }
     _ = try b.vector(.vstore128, z, ptr, ssa.NONE);
-    const bits = try b.reinterpret(try b.vector(.vsum_f64x2, z, ssa.NONE, ssa.NONE), .u64);
-    try b.ret(try b.add(bits, try b.vector(.vsum_u64x2, z, ssa.NONE, ssa.NONE)));
+    const sum = try b.vector(.vsum_f64x2, z, ssa.NONE, ssa.NONE);
+    _ = try b.vector(.vsplat64, sum, ssa.NONE, z);
+    try b.ret(try b.vector(.vsum_u64x2, z, ssa.NONE, ssa.NONE));
     const id = try m.addFunction(a, try b.finish());
     for ([_]CodegenMode{ .native, .native_windows }) |mode| {
         var c = try compileModule(a, &m, mode);

@@ -429,6 +429,11 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
                 continue;
             }
             const size: u7 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
+            if (neon == .vsplat64) if (@import("arithmetic.zig").floatHome(self.locs[addr_v])) |d| {
+                // DUP Vd.2D, Vn.D[0]
+                try self.code.append(self.allocator, 0x4e080400 | (@as(u32, d) << 5) | out_reg);
+                continue;
+            };
             if (neon != .viota64 and self.locs[addr_v].tag == .remat) {
                 if (enc.moviSplat(out_reg, self.func.constValueAt(self.locs[addr_v].val), size)) |word| {
                     try self.code.append(self.allocator, word);

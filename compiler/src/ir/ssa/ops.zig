@@ -418,7 +418,7 @@ pub const VectorOp = enum(u8) {
         } else byte;
     }
 
-    /// Whether operand `i` is a general register. Every other operand is a vector.
+    /// Whether operand `i` is a scalar. Every other operand is a vector.
     pub fn scalarInput(self: VectorOp, i: usize) bool {
         if (self.sources()) |n| return i == n;
         return switch (self) {
@@ -428,6 +428,12 @@ pub const VectorOp = enum(u8) {
             else => false,
         };
     }
+    /// A 64-bit broadcast copies bits, including the sign of zero and NaN payloads.
+    pub fn accepts(self: VectorOp, i: usize, t: IrType) bool {
+        if (self.scalarInput(i)) return t.isIntOrPtr() or (self == .vsplat64 and t == .f64);
+        return t.isVector() and t.byteWidth() == 16;
+    }
+
     /// The destination is an input too.
     pub fn updates(self: VectorOp) bool {
         return self == .vmla_u32x4 or self == .vmla_f64x2 or self == .vpick128 or self == .vonto1 or self == .vonto2;

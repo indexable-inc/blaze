@@ -445,6 +445,7 @@ fn lanes(w: u32) ?Step {
     const onto = Step{ .kind = .op, .rd = d, .a = n, .c = d };
     const accumulate = Step{ .kind = .op, .rd = d, .a = n, .b = m, .c = d };
     if (w & 0xBFE0FC00 == 0x0E000C00) return .{ .kind = .op, .rd = d, .a = gpr(w >> 5) };
+    if (w & 0xFFFFFC00 == 0x4E080400) return one; // DUP Vd.2D, Vn.D[0]
     if (w & 0xBFE0FC00 == 0x0E003C00) return .{ .kind = .op, .rd = gpr(w), .a = n };
     // INS Vd.D[1], Xn: the low word was there before, so the two inputs have an order.
     if (w & 0xFFFFFC00 == 0x4E181C00) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith };
