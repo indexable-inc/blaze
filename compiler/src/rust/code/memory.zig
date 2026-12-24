@@ -213,8 +213,8 @@ pub const Memory = struct {
         if (p.id == 0 and q.id == 0) return p.offset == q.offset;
         if (p.id != 0 and q.id != 0) {
             const x = self.allocations.items[p.id - 1];
-            // A function has no bytes here, and a program may hold it twice.
-            if (p.id == q.id) return if (p.offset != q.offset) false else if (x.size != 0) true else null;
+            // A function and a vtable have no bytes here, and a program may hold each twice, at any distance.
+            if (p.id == q.id) return if (x.size == 0) null else p.offset == q.offset;
             const both: u64 = @min(x.alignment, self.allocations.items[q.id - 1].alignment);
             return if (p.offset % both != q.offset % both) false else null;
         }
@@ -537,6 +537,7 @@ test "rust.code memory says whether two addresses are the same only where every 
         .{ x, x, true },
         .{ x, x.wrapping(4), false },
         .{ empty, empty, null },
+        .{ empty, empty.wrapping(4), null },
         .{ x, y, null },
         .{ x.wrapping(1), y, false },
         .{ x.wrapping(4), y, null },
