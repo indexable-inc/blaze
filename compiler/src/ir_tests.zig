@@ -10,6 +10,7 @@ comptime {
     _ = @import("ir/opt/effects.zig");
     _ = @import("ir/opt/facts.zig");
     _ = @import("ir/opt/fast_math.zig");
+    _ = @import("ir/opt/gather.zig");
     _ = @import("ir/opt/halves.zig");
     _ = @import("ir/opt/honest.zig");
     _ = @import("ir/opt/inliner.zig");

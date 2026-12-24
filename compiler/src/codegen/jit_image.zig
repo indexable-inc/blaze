@@ -93,6 +93,7 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, 
     for (items) |*p| {
         // The writer refuses any other.
         if (@hasField(T, "part")) p.part = .site;
+        if (@hasField(T, "offset")) p.offset = 0;
         // The image is machine code alone, so a call in it has no instruction to be bound again by.
         if (@hasField(T, "site")) p.site = ssa.NONE;
         p.word_idx = try get(r);

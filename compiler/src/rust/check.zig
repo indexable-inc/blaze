@@ -1056,6 +1056,7 @@ fn nameCodes(code: defs.Code) []const u16 {
         .private => &.{ 603, 616, 624, 364, 365 },
         .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 259, 260, 496 },
         .missing_file => &.{583},
+        .refused_file => &.{},
         .feature_gate => &.{658},
     };
 }
