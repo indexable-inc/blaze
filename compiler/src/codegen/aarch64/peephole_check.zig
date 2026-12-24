@@ -544,21 +544,39 @@ const Check = struct {
         if (x.kind == .store) {
             const v = [2]u32{ try c.get(s, x.a), try c.get(s, x.b) };
             s.memory = try c.store(s.memory, at, v[0], x.width);
-            if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, 8), v[1], 8);
+            if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, x.width), v[1], x.width);
             return;
         }
         const first = try c.load(s, at, x.width);
-        const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, 8), 8) else NONE;
+        const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, x.width), x.width) else NONE;
         set(s, x.rd, first);
         set(s, x.rd2, second);
     }
+    /// Two stores to neighbours have one form, the lower one first: they do not overlap, and `stp` has no order.
     fn store(c: *Check, memory_in: u32, at: u32, v: u32, width: u8) Error!u32 {
+        const top = c.terms.items[memory_in];
+        if (top.tag == .store and top.k == width and width <= 8 and top.b == try c.plus(at, width)) {
+            const low = try c.term(.{ .tag = .store, .a = top.a, .b = at, .c = v, .k = width });
+            return c.term(.{ .tag = .store, .a = low, .b = top.b, .c = top.c, .k = width });
+        }
         return c.term(.{ .tag = .store, .a = memory_in, .b = at, .c = v, .k = width });
     }
     fn load(c: *Check, s: *Side, at: u32, width: u8) Error!u32 {
-        const top = c.terms.items[s.memory];
+        var top = c.terms.items[s.memory];
+        // The last store may stand below its upper neighbour.
+        if (top.tag == .store and top.k == 8 and top.b == try c.plus(at, 8)) top = c.terms.items[top.a];
         if (top.tag == .store and top.b == at and top.k == 8 and width == 8) return top.c;
         const v = try c.term(.{ .tag = .load, .a = s.memory, .b = at, .k = width });
+        // Loads of neighbours have one form too, if nothing was written between them.
+        const seen = c.terms.items[s.loads];
+        if (seen.tag == .seen_load) {
+            const upper = c.terms.items[seen.b];
+            if (upper.a == s.memory and upper.k == width and width <= 8 and upper.b == try c.plus(at, width)) {
+                const low = try c.term(.{ .tag = .seen_load, .a = seen.a, .b = v });
+                s.loads = try c.term(.{ .tag = .seen_load, .a = low, .b = seen.b });
+                return v;
+            }
+        }
         s.loads = try c.term(.{ .tag = .seen_load, .a = s.loads, .b = v });
         return v;
     }

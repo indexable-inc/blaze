@@ -128,28 +128,41 @@ fn arithmetic(a: u32, b: u32, tail: []const u32, last_use: bool, rounding: Round
     }
     return null;
 }
+/// Of a word or a half word at a fixed distance from a register.
 const Access = struct {
     load: bool,
     offset: i32,
+    width: u8,
     fn decode(w: u32) ?Access {
-        const offset: i32 = if (w & 0xff800000 == 0xf9000000)
-            @intCast((w >> 10 & 4095) * 8)
-        else if (w & 0xffa00c00 == 0xf8000000)
+        const width: u8 = if (w >> 30 & 1 == 1) 8 else 4;
+        const offset: i32 = if (w & 0xbf800000 == 0xb9000000)
+            @intCast((w >> 10 & 4095) * width)
+        else if (w & 0xbfa00c00 == 0xb8000000)
             @as(i9, @bitCast(@as(u9, @truncate(w >> 12))))
         else
             return null;
-        return .{ .load = w & 0x400000 != 0, .offset = offset };
+        return .{ .load = w & 0x400000 != 0, .offset = offset, .width = width };
     }
 };
+/// Two neighbours in memory at once, whichever comes first in the code: the processor promises no order for the two of a
+/// pair, and nothing that needs one is a plain access.
 fn pair(a: u32, b: u32) ?u32 {
     if (rn(a) != rn(b)) return null;
     const x = Access.decode(a) orelse return null;
     const y = Access.decode(b) orelse return null;
-    if (x.load != y.load or x.offset + 8 != y.offset or x.offset & 7 != 0) return null;
-    const off = std.math.cast(i7, x.offset >> 3) orelse return null;
-    if (!x.load) return enc.stp64(rd(a), rd(b), rn(a), off);
-    if (rd(a) == rd(b) or (rn(a) != 31 and rd(a) == rn(a))) return null;
-    return enc.ldp64(rd(a), rd(b), rn(a), off);
+    if (x.load != y.load or x.width != y.width) return null;
+    // The first load must leave the address to the second one.
+    if (x.load and (rd(a) == rd(b) or (rn(a) != 31 and rd(a) == rn(a)))) return null;
+    const low, const high, const start = if (x.offset + x.width == y.offset)
+        .{ rd(a), rd(b), x.offset }
+    else if (y.offset + y.width == x.offset)
+        .{ rd(b), rd(a), y.offset }
+    else
+        return null;
+    if (@mod(start, x.width) != 0) return null;
+    const off = std.math.cast(i7, @divExact(start, x.width)) orelse return null;
+    if (x.width == 4) return if (x.load) enc.ldp32(low, high, rn(a), off) else enc.stp32(low, high, rn(a), off);
+    return if (x.load) enc.ldp64(low, high, rn(a), off) else enc.stp64(low, high, rn(a), off);
 }
 // Hoist the second access over one scratch-register copy. Stores can
 // consume the original source directly. Loads cannot change the copy.
@@ -502,7 +515,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
             }
             if (rn(a) == 31 and rn(b) == 31) {
                 if (Access.decode(a)) |store| if (Access.decode(b)) |load| {
-                    if (!store.load and load.load and store.offset == load.offset) {
+                    if (store.width == 8 and load.width == 8 and !store.load and load.load and store.offset == load.offset) {
                         words[out] = a;
                         out += 1;
                         map[i + 1] = out;

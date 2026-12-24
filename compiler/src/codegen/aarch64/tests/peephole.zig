@@ -132,7 +132,11 @@ test "peephole check refuses each unproved side condition" {
         .{ .name = "second entry", .old = &.{ enc.cbz(3, 2), mul, x, enc.RET }, .new = &.{ enc.cbz(3, 1), enc.maddReg(0, 1, 2, 0), enc.RET }, .cuts = &.{ 0, 1, 1, 2 } },
         .{ .name = "flags read after a register test", .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 2), enc.RET, enc.cset(0, .cs), enc.RET }, .new = &.{ enc.cbz(3, 2), enc.RET, enc.cset(0, .cs), enc.RET }, .cuts = &.{ 0, 0, 1, 2, 3 } },
         .{ .name = "base lost to the first load", .old = &.{ enc.ldr64Imm(2, 2, 0), enc.ldr64Imm(0, 2, 1), enc.RET }, .new = &.{ enc.ldp64(2, 0, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
-        .{ .name = "loads in the other order", .old = &.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldp64(3, 0, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "loads exchanged", .old = &.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldp64(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "stores exchanged", .old = &.{ enc.str32Imm(0, 2, 1), enc.str32Imm(3, 2, 0), enc.RET }, .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "loads that are no neighbours in the other order", .old = &.{ enc.ldr64Imm(0, 2, 2), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldr64Imm(3, 2, 0), enc.ldr64Imm(0, 2, 2), enc.RET }, .cuts = &.{ 0, none, 2 } },
+        .{ .name = "a word as two halves", .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(3, 2, 1), enc.RET }, .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "base lost to the upper load", .old = &.{ enc.ldr32Imm(2, 2, 1), enc.ldr32Imm(0, 2, 0), enc.RET }, .new = &.{ enc.ldp32(0, 2, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "load dropped", .old = &.{ enc.ldr64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
         .{ .name = "store dropped", .old = &.{ enc.str64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
         .{ .name = "call dropped", .old = &.{ enc.blr(16), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 }, .calls = &.{.{ .pos = 0, .reads = 0, .lost = 0 }} },
@@ -248,6 +252,14 @@ test "peephole load/store pairs, identities and stack forwarding" {
     try expectStream(&.{ enc.str64Imm(0, 2, 0), enc.str64Imm(1, 2, 1), enc.RET }, &.{ 0xa900_0440, enc.RET });
     try expectStream(&.{ enc.ldur(0, 2, -16), enc.ldur(1, 2, -8), enc.RET }, &.{ 0xa97f_0440, enc.RET });
     try expectStream(&.{ enc.stur(0, 2, -16), enc.stur(1, 2, -8), enc.RET }, &.{ 0xa93f_0440, enc.RET });
+    // The upper one first, and halves.
+    try expectStream(&.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(1, 2, 0), enc.RET }, &.{ 0xa940_0041, enc.RET });
+    try expectStream(&.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(2, 2, 0), enc.RET }, &.{ 0xa940_0042, enc.RET });
+    try expectStream(&.{ enc.str64Imm(0, 2, 1), enc.str64Imm(1, 2, 0), enc.RET }, &.{ 0xa900_0041, enc.RET });
+    try expectStream(&.{ enc.ldr32Imm(0, 2, 2), enc.ldr32Imm(1, 2, 3), enc.RET }, &.{ 0x2941_0440, enc.RET });
+    try expectStream(&.{ enc.ldr32Imm(0, 2, 1), enc.ldr32Imm(1, 2, 0), enc.RET }, &.{ 0x2940_0041, enc.RET });
+    try expectStream(&.{ enc.ldurW(0, 2, -4), enc.ldr32Imm(1, 2, 0), enc.RET }, &.{ 0x297f_8440, enc.RET });
+    try expectStream(&.{ enc.str32Imm(0, 2, 1), enc.str32Imm(31, 2, 0), enc.RET }, &.{ 0x2900_005f, enc.RET });
     try expectStream(&.{ enc.movReg(1, 1), enc.addImm(2, 2, 0, false), enc.RET }, &.{enc.RET});
     const store = enc.str64Imm(1, SP, 1);
     try expectStream(&.{ store, enc.ldr64Imm(1, SP, 1), enc.RET }, &.{ store, enc.RET });
@@ -276,6 +288,10 @@ test "peephole rejects live temporaries, second entries, live flags and invalid 
         &.{ enc.ldr64Imm(0, 1, 0), enc.ldr64Imm(0, 1, 1), enc.RET },
         &.{ enc.str64Imm(0, 1, 64), enc.str64Imm(2, 1, 65), enc.RET },
         &.{ enc.str64Imm(0, 1, 0), enc.ldr64Imm(0, 1, 0), enc.RET },
+        &.{ enc.ldr64Imm(1, 1, 1), enc.ldr64Imm(0, 1, 0), enc.RET },
+        &.{ enc.ldr32Imm(0, 1, 1), enc.ldr64Imm(2, 1, 1), enc.RET },
+        &.{ enc.ldurW(0, 1, 2), enc.ldurW(2, 1, 6), enc.RET },
+        &.{ enc.str32Imm(0, SP, 1), enc.ldr32Imm(2, SP, 1), enc.RET },
     }) |words| try expectStream(words, words);
 }
 
