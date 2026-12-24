@@ -1,0 +1,19 @@
+//! The program `awk`: runs a small program on each line of its input.
+//!
+//! The words of a program become a tree in which every name is a number already. A tree is asked for a number, for a
+//! text or for a yes or no, whichever is needed, so `$5 == 500` looks at the bytes of the line and makes no value.
+
+pub mod marks;
+mod number;
+pub mod parse;
+pub mod print;
+pub mod record;
+pub mod run;
+pub mod streams;
+pub mod table;
+pub mod token;
+pub mod tree;
+pub mod value;
+
+#[cfg(test)]
+mod tests;

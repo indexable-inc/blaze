@@ -1,0 +1,513 @@
+//! One file, block by block.
+
+use crate::matcher::{Matcher, Search, Searcher, Substitute, line_end, line_start};
+use file_lines::{Failed, Input};
+use regex::{Match, RegexError};
+use std::io::{self, Read};
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::path::Path;
+
+/// What is written of a file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type What {
+    Lines
+    | /// Only what matched, each match on a line of its own.
+      Parts
+    | /// How many lines.
+      Count
+    | /// How many matches.
+      CountParts
+    | /// The name, if there is a line.
+      With
+    | /// The name, if there is none.
+      Without
+    | /// Nothing: whether there is a line is all that counts.
+      Nothing
+}
+
+pub type Asked(
+    pub what: What,
+    /// Take the lines in which nothing matches.
+    pub others: bool = false,
+    pub names: bool = false,
+    pub numbers: bool = false,
+    pub columns: bool = false,
+    pub offsets: bool = false,
+    /// The name stands above the lines of a file, and not before each.
+    pub heading: bool = false,
+    /// A zero byte behind each name.
+    pub zero: bool = false,
+    /// Print counts of 0 too.
+    pub none_too: bool = false,
+    /// Lines before and after, for company.
+    pub before: usize = 0,
+    pub after: usize = 0,
+    /// No more lines than this of each file.
+    pub most: u64 = u64::MAX,
+    /// Do not care for zero bytes.
+    pub text: bool = false,
+    pub substitute: Option<Substitute> = None,
+)
+
+/// Read at once.
+#[cfg(not(test))]
+const SIZE: usize = 256 << 10;
+/// The tests have small files.
+#[cfg(test)]
+const SIZE: usize = 16;
+
+/// The buffer of one thread. It holds lines that were searched and are kept for company, then whole lines to
+/// search, then the start of a line.
+pub type Buffer(
+    bytes: Vec<u8>,
+    from: usize,
+    to: usize,
+    end: usize,
+    /// How many bytes of the file came before the buffer.
+    offset: u64,
+    ended: bool,
+)
+
+impl Buffer {
+    pub fn new() -> Buffer {
+        Buffer { bytes: vec![0; SIZE], from: 0, to: 0, end: 0, offset: 0, ended: false }
+    }
+
+    fn clear(mut self) {
+        (self.from, self.to, self.end, self.offset, self.ended) = (0, 0, 0, 0, false);
+    }
+
+    /// Reads on until there is a whole line behind the searched ones, and keeps the last `keep` of those. False
+    /// at the end.
+    fn next(mut self, mut file: impl Read, keep: usize) -> io::Result<bool> {
+        let mut kept = self.to;
+        for _ in 0..keep {
+            if kept == 0 {
+                break;
+            }
+            kept = line_start(&self.bytes, kept - 1);
+        }
+        self.bytes.copy_within(kept..self.end, 0);
+        self.offset += kept as u64;
+        self.from = self.to - kept;
+        self.end -= kept;
+        let mut looked = self.from;
+        loop {
+            if let Some(at) = memchr::memrchr(b'\n', &self.bytes[looked..self.end]) {
+                self.to = looked + at + 1;
+                return Ok(true);
+            }
+            looked = self.end;
+            if self.ended {
+                self.to = self.end;
+                return Ok(self.to > self.from);
+            }
+            if self.end == self.bytes.len() {
+                self.bytes.resize(self.bytes.len() * 2, 0);
+            }
+            let read = file.read(&mut self.bytes[self.end..]);
+            match move read {
+                Ok(count) => {
+                    self.end += count;
+                    self.ended = count == 0;
+                },
+                Err(error) if error.kind() == .Interrupted => {},
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// What one thread needs to search files, one after the other.
+pub type Hand<'a>(
+    asked: &'a Asked,
+    searcher: Searcher<'a>,
+    buffer: Buffer,
+    /// What is written so far. The caller takes it away.
+    pub out: Vec<u8>,
+)
+
+impl<'a> Hand<'a> {
+    pub fn new(asked: &'a Asked, matcher: &'a Matcher) -> Hand<'a> {
+        Hand { asked, searcher: matcher.searcher(asked.substitute.is_some()), buffer: Buffer::new(), out: Vec::new() }
+    }
+
+    /// Searches `file` and says if it is one of those that were asked for.
+    ///
+    /// A file that was `named` is searched to the end if it has zero bytes, and its lines are not shown then. Any
+    /// other is searched up to the first one. `full` may empty what is written so far, at the end of a line.
+    pub fn search(
+        mut self,
+        mut file: impl Read,
+        name: &[u8],
+        named: bool,
+        mut full: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let asked = self.asked;
+        let buffer = &mut self.buffer;
+        let searcher = &mut self.searcher;
+        let lists = matches!(asked.what, What::Lines | What::Parts);
+        let mut sink = Sink { asked, name, out: &mut self.out, written: 0, after: 0, any: false, number: 1, counted: 0 };
+        let mut lines = 0;
+        let mut parts = 0;
+        let mut zero = None;
+        // Lines are shown: that may end with the first zero byte.
+        let mut shows = lists;
+        let mut done = asked.most == 0;
+        buffer.clear();
+        while (!done || sink.after > 0) && buffer.next(mut file, if lists { asked.before } else { 0 })? {
+            if !asked.text && zero.is_none() && let Some(at) = memchr::memchr(0, &buffer.bytes[buffer.from..buffer.end]) {
+                let at = buffer.from + at;
+                zero = Some(buffer.offset + at as u64);
+                if named {
+                    shows = false;
+                } else {
+                    buffer.to = line_start(&buffer.bytes, at).max(buffer.from);
+                    buffer.end = buffer.to;
+                    buffer.ended = true;
+                }
+            }
+            let block = Block { bytes: &buffer.bytes[..buffer.to], offset: buffer.offset };
+            let bytes = block.bytes;
+            let mut at = buffer.from;
+            let mut search = searcher.on(bytes, at).map_err(wrong)?;
+            let mut found = if done { None } else { search.find(at).map_err(wrong)? };
+            while at < bytes.len() && !done {
+                let end = found.map_or(bytes.len(), |found| line_end(bytes, found.start));
+                if asked.others {
+                    let until = found.map_or(bytes.len(), |found| line_start(bytes, found.start));
+                    while at < until && !done {
+                        let next = line_end(bytes, at);
+                        lines += 1;
+                        done = lines >= asked.most || !shows && !asked.counts();
+                        if shows {
+                            sink.company(block, at);
+                            sink.line(block, at..next, b':', None);
+                        }
+                        at = next;
+                    }
+                    found = if done { None } else { search.find(end).map_err(wrong)? };
+                } else if let Some(first) = found {
+                    lines += 1;
+                    done = lines >= asked.most || !shows && !asked.counts();
+                    if !shows && asked.what != .CountParts {
+                        found = if done { None } else { search.find(end).map_err(wrong)? };
+                    } else {
+                        let line = line_start(bytes, first.start)..end;
+                        if shows {
+                            sink.company(block, line.start);
+                        }
+                        found = sink.parts(block, move line, first, mut search, mut parts).map_err(wrong)?;
+                    }
+                }
+                at = end;
+                if sink.out.len() >= FULL {
+                    full(mut sink.out)?;
+                }
+            }
+            if shows {
+                // Behind the last line that was asked for another one may be among those for company.
+                while done && sink.after > 0 && at < bytes.len() {
+                    if found.is_none_or(|found| found.start < at) {
+                        found = search.find(at).map_err(wrong)?;
+                    }
+                    let end = line_end(bytes, at);
+                    let matches = found.is_some_and(|found| found.start < end);
+                    sink.line(block, at..end, if matches != asked.others { b':' } else { b'-' }, None);
+                    sink.after -= 1;
+                    at = end;
+                }
+                sink.rest(block, bytes.len());
+                if asked.numbers {
+                    let _ = sink.number_at(block, bytes.len());
+                }
+            }
+        }
+        sink.finish(lines, parts, zero, named);
+        Ok((lines > 0) != (asked.what == .Without))
+    }
+}
+
+/// Counts what `asked` counts in the file at `path`, with many threads. `None` if it asks for more than that, or if
+/// the file is too short for it.
+pub fn count_by_many(asked: &Asked, matcher: &Matcher, path: &Path, threads: NonZeroUsize) -> io::Result<Option<u64>> {
+    if !asked.counts() || asked.most != u64::MAX || threads.get() == 1 {
+        return Ok(None);
+    }
+    let input = Input::open(path)?;
+    if !matches!(input, Input::Parts { len, .. } if len >= LONG) {
+        return Ok(None);
+    }
+    let make = || Tally { searcher: matcher.searcher(false), count: 0 };
+    let counts = file_lines::for_pieces(&input, threads, make, |tally: &mut Tally<'_>, block: &[u8]| {
+        tally.count += count_in(asked, mut tally.searcher, block)?;
+        Ok(())
+    });
+    match move counts {
+        Ok(counts) => Ok(Some(counts.iter().map(|tally| tally.count).sum())),
+        Err(Failed::Read(error)) => Err(error),
+        Err(Failed::Work(error)) => Err(wrong(error)),
+    }
+}
+
+/// What one thread counts.
+type Tally<'a>(searcher: Searcher<'a>, count: u64)
+
+/// A file that is worth more than one thread.
+const LONG: u64 = 4 << 20;
+
+fn count_in(asked: &Asked, mut searcher: Searcher<'_>, block: &[u8]) -> Result<u64, RegexError> {
+    let mut search = searcher.on(block, 0)?;
+    let mut lines = 0;
+    let mut parts = 0;
+    let mut sink = Sink { asked, name: b"", out: &mut Vec::new(), written: 0, after: 0, any: false, number: 1, counted: 0 };
+    let mut found = search.find(0)?;
+    while let Some(first) = found {
+        lines += 1;
+        let end = line_end(block, first.start);
+        found = if asked.what == .CountParts && !asked.others {
+            let line = line_start(block, first.start)..end;
+            sink.parts(Block { bytes: block, offset: 0 }, move line, first, mut search, mut parts)?
+        } else {
+            search.find(end)?
+        };
+    }
+    if asked.others {
+        let all = memchr::simd::count_newlines(block) + usize::from(block.last() != Some(&b'\n'));
+        return Ok(all as u64 - lines);
+    }
+    Ok(if asked.what == .Count { lines } else { parts })
+}
+
+/// What is printed of a file of which only a count is asked for.
+pub fn write_count(asked: &Asked, name: &[u8], count: u64, mut out: Vec<u8>) {
+    if count > 0 || asked.none_too {
+        if asked.names {
+            out.extend_from_slice(name);
+            out.push(if asked.zero { 0 } else { b':' });
+        }
+        out.extend_from_slice(format!("{count}\n").as_bytes());
+    }
+}
+
+impl Asked {
+    fn counts(self) -> bool {
+        matches!(self.what, What::Count | What::CountParts)
+    }
+}
+
+/// So much is written before anyone looks after it.
+pub const FULL: usize = 64 << 10;
+
+/// Whole lines, and how many bytes of the file came before them.
+#[derive(Clone, Copy)]
+type Block<'b>(bytes: &'b [u8], offset: u64)
+
+/// How the lines of one file are written. Places are counted from the start of the file.
+type Sink<'s>(
+    asked: &'s Asked,
+    name: &'s [u8],
+    out: &'s mut Vec<u8>,
+    /// Up to here every line is written, or is none that is asked for.
+    written: u64,
+    /// Lines for company that are still to come.
+    after: usize,
+    any: bool,
+    /// The number of the line at `counted`.
+    number: u64,
+    counted: u64,
+)
+
+impl Sink<'_> {
+    /// The lines for company up to the one at `start`, which was asked for: those still to come, and those before it.
+    fn company(mut self, block: Block<'_>, start: usize) {
+        self.rest(block, start);
+        let written = usize::try_from(self.written.saturating_sub(block.offset)).unwrap_or(0);
+        let mut first = start;
+        for _ in 0..self.asked.before {
+            if first <= written {
+                break;
+            }
+            first = line_start(block.bytes, first - 1);
+        }
+        if self.any && block.offset + first as u64 > self.written && self.asked.before + self.asked.after > 0 {
+            self.out.extend_from_slice(b"--\n");
+        }
+        while first < start {
+            let end = line_end(block.bytes, first);
+            self.line(block, first..end, b'-', None);
+            first = end;
+        }
+        self.after = self.asked.after;
+    }
+
+    /// The lines that are still to come after an earlier one, but none from `until` on.
+    fn rest(mut self, block: Block<'_>, until: usize) {
+        let mut at = usize::try_from(self.written.saturating_sub(block.offset)).unwrap_or(0);
+        while self.after > 0 && at < until {
+            let end = line_end(block.bytes, at);
+            self.line(block, at..end, b'-', None);
+            self.after -= 1;
+            at = end;
+        }
+    }
+
+    /// The matches in one line, from `first` on. Gives the first one after the line.
+    fn parts(
+        mut self,
+        block: Block<'_>,
+        move line: Range<usize>,
+        first: Match,
+        mut search: Search<'_, '_, '_>,
+        mut parts: u64,
+    ) -> Result<Option<Match>, RegexError> {
+        let bytes = block.bytes;
+        let content = line.end - usize::from(bytes[..line.end].last() == Some(&b'\n'));
+        let whole = self.asked.what == .Lines;
+        if whole {
+            self.before(block, line.start, b':', Some(first.start - line.start));
+        }
+        if whole && self.asked.substitute.is_none() {
+            self.put(&bytes[line.clone()]);
+            self.written = block.offset + line.end as u64;
+            return search.find(line.end);
+        }
+        let mut next = Some(first);
+        let mut copied = line.start;
+        let mut last = None;
+        while let Some(found) = next && found.start <= content {
+            // Nothing right behind a match is no match of its own.
+            if found.start < found.end || last != Some(found.end) {
+                parts += 1;
+                if whole {
+                    self.out.extend_from_slice(&bytes[copied..found.start]);
+                    copied = found.end;
+                } else if self.asked.what == .Parts {
+                    self.before(block, line.start, b':', Some(found.start - line.start));
+                }
+                match &self.asked.substitute {
+                    Some(substitute) => substitute.put(&search, mut self.out),
+                    None if self.asked.what == .Parts => self.out.extend_from_slice(&bytes[found.start..found.end]),
+                    None => {},
+                }
+                if self.asked.what == .Parts {
+                    self.out.push(b'\n');
+                }
+            }
+            last = Some(found.end);
+            let from = if found.start < found.end { found.end } else { found.end + width(bytes, found.end) };
+            next = if from > bytes.len() { None } else { search.find(from)? };
+        }
+        if whole {
+            self.put(&bytes[copied..line.end]);
+        }
+        self.written = block.offset + line.end as u64;
+        Ok(next)
+    }
+
+    fn line(mut self, block: Block<'_>, move line: Range<usize>, mark: u8, column: Option<usize>) {
+        self.before(block, line.start, mark, column);
+        self.written = block.offset + line.end as u64;
+        self.put(&block.bytes[line]);
+    }
+
+    /// The end of a line. The last one of a file gets a newline if it has none.
+    fn put(mut self, line: &[u8]) {
+        self.out.extend_from_slice(line);
+        if self.out.last() != Some(&b'\n') || line.is_empty() {
+            self.out.push(b'\n');
+        }
+    }
+
+    /// What stands before a line: the name, the number, the column and the place.
+    fn before(mut self, block: Block<'_>, start: usize, mark: u8, column: Option<usize>) {
+        let asked = self.asked;
+        if asked.names && asked.heading && !self.any {
+            self.out.extend_from_slice(self.name);
+            self.out.push(if asked.zero { 0 } else { b'\n' });
+        }
+        self.any = true;
+        if asked.names && !asked.heading {
+            self.out.extend_from_slice(self.name);
+            self.out.push(if asked.zero { 0 } else { mark });
+        }
+        if asked.numbers {
+            let number = self.number_at(block, start);
+            self.number(number, mark);
+        }
+        if asked.columns && let Some(column) = column {
+            self.number(column as u64 + 1, mark);
+        }
+        if asked.offsets {
+            let part = if asked.what == .Parts { column.unwrap_or(0) } else { 0 };
+            self.number(block.offset + (start + part) as u64, mark);
+        }
+    }
+
+    fn number(mut self, number: u64, mark: u8) {
+        let mut digits = [0; 20];
+        let mut at = digits.len();
+        let mut rest = number;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        self.out.extend_from_slice(&digits[at..]);
+        self.out.push(mark);
+    }
+
+    /// The number of the line at `start`.
+    fn number_at(mut self, block: Block<'_>, start: usize) -> u64 {
+        let counted = usize::try_from(self.counted.saturating_sub(block.offset)).unwrap_or(0);
+        if start < counted {
+            // A line for company, from before.
+            return self.number - memchr::simd::count_newlines(&block.bytes[start..counted]) as u64;
+        }
+        self.number += memchr::simd::count_newlines(&block.bytes[counted..start]) as u64;
+        self.counted = block.offset + start as u64;
+        self.number
+    }
+
+    /// What is said of the whole file.
+    fn finish(mut self, lines: u64, parts: u64, zero: Option<u64>, named: bool) {
+        let asked = self.asked;
+        let skipped = zero.is_some() && !named;
+        match asked.what {
+            .Lines | .Parts => if let Some(zero) = zero && lines > 0 {
+                if asked.names || !named {
+                    self.out.extend_from_slice(self.name);
+                    self.out.extend_from_slice(b": ");
+                }
+                let what = if named { "binary file matches" } else { "WARNING: stopped searching binary file after match" };
+                self.out.extend_from_slice(format!("{what} (found \"\\0\" byte around offset {zero})\n").as_bytes());
+            },
+            .Count | .CountParts => if !skipped {
+                write_count(asked, self.name, if asked.what == .Count || asked.others { lines } else { parts }, mut self.out);
+            },
+            .With | .Without => if (lines > 0) == (asked.what == .With) && (lines > 0 || !skipped) {
+                self.out.extend_from_slice(self.name);
+                self.out.push(if asked.zero { 0 } else { b'\n' });
+            },
+            .Nothing => {},
+        }
+    }
+}
+
+/// How many bytes the character at `at` has.
+fn width(bytes: &[u8], at: usize) -> usize {
+    match bytes.get(at) {
+        Some(0xF0..) => 4,
+        Some(0xE0..) => 3,
+        Some(0xC0..) => 2,
+        Some(_) | None => 1,
+    }
+}
+
+fn wrong(move error: RegexError) -> io::Error {
+    io::Error::other(error.to_string())
+}

@@ -364,7 +364,7 @@ fn symbolRow(known: @import("symbols.zig").Known) row.Row {
 /// The step from a call of a value to its code. No source names it, so a path leaves it out.
 const step = "<call>";
 /// What a message calls the function `d`. A closure goes by the function that has it.
-fn label(queue: anytype, d: Def) ![]const u8 {
+pub fn label(queue: anytype, d: Def) ![]const u8 {
     const q = queue.q;
     if (d.isMade()) return "<bounds>";
     if (q.langOf(d) == .drop_glue) return "<drop>";

@@ -1,0 +1,210 @@
+//! Searching with a pattern.
+
+use crate::{Dialect, plain, translated};
+use regex::{Match, ParseOptions, Regex, RegexLimits, Scanner};
+use std::alloc::Global;
+
+/// How a pattern is meant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub type With(
+    /// a and A are the same.
+    pub fold: bool = false,
+    /// `^` and `$` match at each newline too, and `.` and sets with `^` do not match one.
+    pub many_lines: bool = false,
+    /// The texts are blocks of lines, each of which is a text of its own. No match has a newline.
+    pub in_lines: bool = false,
+)
+
+pub type Pattern(needle: Option<Vec<u8>>, regex: Regex<Global>)
+
+impl Pattern {
+    /// The pattern `text`. With `in_lines` it is an error if it can only match a newline.
+    pub fn new(text: &str, dialect: Dialect, with: With) -> Result<Pattern, String> {
+        let options = ParseOptions {
+            case_insensitive: with.fold,
+            dot_all: !with.in_lines && !with.many_lines,
+            multi_line: with.many_lines || with.in_lines,
+            one_line: with.in_lines,
+            longest: true,
+        };
+        let regex = translated(text, dialect, with)?;
+        let regex = Regex::compile_with_options(&regex, RegexLimits::SHIPPED, options, Global).map_err(|error| error.to_string())?;
+        let needle = if with.fold { None } else { plain(text, dialect).map(String::into_bytes) };
+        Ok(Pattern { needle, regex })
+    }
+
+    /// How many groups there are, with the whole match, which is group 0.
+    pub fn groups(self) -> usize {
+        self.regex.capture_count()
+    }
+
+    /// Whether it is plain text, for which a text need not be UTF-8 to be searched at full speed.
+    pub fn is_plain(self) -> bool {
+        self.needle.is_some()
+    }
+
+    /// What searches for it, for one thread. `groups` says if [`Hunt::group`] will be asked.
+    pub fn finder(self, groups: bool) -> Finder<'_> {
+        let groups = groups && self.needle.is_none();
+        Finder { pattern: &self, groups, scanner: None, mended: String::new(), flaws: Vec::new() }
+    }
+}
+
+/// What one thread keeps from text to text.
+pub type Finder<'a>(
+    pattern: &'a Pattern,
+    groups: bool,
+    scanner: Option<Scanner<'a, Global, Global>>,
+    /// The text with a character in the place of each byte that is none, if there are such bytes.
+    mended: String,
+    /// Where these characters stand in `mended`, and where the bytes stand in the text.
+    flaws: Vec<(usize, usize)>,
+)
+
+impl<'a> Finder<'a> {
+    /// Begins with `text`.
+    pub fn on<'t>(mut self, text: &'t [u8]) -> Hunt<'_, 'a, 't> {
+        let mut valid = None;
+        if !self.pattern.is_plain() {
+            self.flaws.clear();
+            valid = std::str::from_utf8(text).ok();
+            if valid.is_none() {
+                self.mend(text);
+            }
+            if self.scanner.is_none() {
+                // It fails only without memory.
+                self.scanner = self.pattern.regex.scanner(self.groups, Global).ok();
+            }
+            if let Some(scanner) = &mut self.scanner {
+                scanner.begin(valid.unwrap_or(&self.mended));
+            }
+        }
+        Hunt { finder: &mut self, text, valid }
+    }
+
+    /// Goes on with the `text` that the last call of [`Finder::on`] had.
+    pub fn again<'t>(mut self, text: &'t str) -> Hunt<'_, 'a, 't> {
+        Hunt { finder: &mut self, text: text.as_bytes(), valid: Some(text) }
+    }
+
+    fn mend(mut self, text: &[u8]) {
+        self.mended.clear();
+        let mut at = 0;
+        for chunk in text.utf8_chunks() {
+            self.mended.push_str(chunk.valid());
+            at += chunk.valid().len();
+            for _ in chunk.invalid() {
+                self.flaws.push((self.mended.len(), at));
+                self.mended.push(FLAW);
+                at += 1;
+            }
+        }
+    }
+
+    /// The place in the text of a place in `mended`.
+    fn place(self, found: Match) -> Match {
+        if self.flaws.is_empty() {
+            return found;
+        }
+        let of = |at: usize| at - self.flaws.partition_point(|&(flaw, _)| flaw < at) * (FLAW.len_utf8() - 1);
+        Match { start: of(found.start), end: of(found.end) }
+    }
+}
+
+/// The search of one text.
+pub type Hunt<'f, 'a, 't>(finder: &'f mut Finder<'a>, text: &'t [u8], valid: Option<&'t str>)
+
+/// Where a walk over all matches in a text stands.
+#[derive(Clone, Copy, Debug, Default)]
+pub type Walk(at: usize = 0, end: Option<usize> = None, over: bool = false)
+
+impl Walk {
+    /// Goes on behind this match.
+    pub fn behind(found: Match) -> Walk {
+        Walk { at: found.end, end: Some(found.end), over: false }
+    }
+}
+
+impl Hunt<'_, '_, '_> {
+    /// The first match in the text that starts at `from` or later, and there the longest.
+    pub fn find(mut self, from: usize) -> Option<Match> {
+        if let Some(needle) = &self.finder.pattern.needle {
+            let rest = self.text.get(from..)?;
+            let start = from + match needle.as_slice() {
+                [byte] => memchr::memchr(*byte, rest)?,
+                _ => memchr::memmem::find(rest, needle)?,
+            };
+            return Some(Match { start, end: start + needle.len() });
+        }
+        let finder = &mut *self.finder;
+        let scanner = finder.scanner.as_mut()?;
+        let found = match self.valid {
+            Some(text) => scanner.find_from(text, from),
+            None => {
+                let before = finder.flaws.partition_point(|&(_, flaw)| flaw < from);
+                scanner.find_from(&finder.mended, from + before * (FLAW.len_utf8() - 1))
+            },
+        };
+        Some(self.finder.place(found.ok().flatten()?))
+    }
+
+    /// Where a group of the last match is.
+    pub fn group(self, group: usize) -> Option<Match> {
+        Some(self.finder.place(self.finder.scanner.as_ref()?.group(group)?))
+    }
+
+    /// The next of all matches in the text. An empty one does not count right behind the one before.
+    pub fn next(mut self, mut walk: Walk) -> Option<Match> {
+        while !walk.over {
+            let Some(found) = self.find(walk.at) else { break };
+            let touches = found.start == found.end && walk.end == Some(found.start);
+            if !touches {
+                walk.at = found.end;
+                walk.end = Some(found.end);
+                return Some(found);
+            }
+            if found.end >= self.text.len() {
+                break;
+            }
+            walk.at = found.end + width(&self.text[found.end..]);
+        }
+        walk.over = true;
+        None
+    }
+}
+
+/// Stands for a byte that belongs to no character. It is for private use, so no set names it.
+const FLAW: char = '\u{10FFFD}';
+
+/// How many bytes the first character of `text` has.
+pub fn width(text: &[u8]) -> usize {
+    let long = match text.first() {
+        Some(0xC2..=0xDF) => 2,
+        Some(0xE0..=0xEF) => 3,
+        Some(0xF0..=0xF4) => 4,
+        Some(_) | None => return 1,
+    };
+    if text.get(..long).is_some_and(|c| std::str::from_utf8(c).is_ok()) { long } else { 1 }
+}
+
+#[test]
+fn all_matches_in_any_bytes() {
+    let all = |pattern: &str, text: &[u8]| {
+        let pattern = Pattern::new(pattern, .Basic, With::default()).unwrap();
+        let mut finder = pattern.finder(false);
+        let mut hunt = finder.on(text);
+        let mut walk = Walk::default();
+        let mut found = Vec::new();
+        while let Some(Match { start, end }) = hunt.next(mut walk) {
+            found.push((start, end));
+        }
+        found
+    };
+    assert_eq!(all("a*", b"baaac"), [(0, 0), (1, 4), (5, 5)]);
+    assert_eq!(all("ab", b"abcab"), [(0, 2), (3, 5)]);
+    assert_eq!(all(r"a\|ab", b"abcab"), [(0, 2), (3, 5)]);
+    // Two bytes that are no character, and one of two bytes that is.
+    assert_eq!(all(".", b"\xFF\xFEa\xC3\xA9"), [(0, 1), (1, 2), (2, 3), (3, 5)]);
+    assert_eq!(all("[a-z]$", b"\xFFab"), [(2, 3)]);
+    assert_eq!(all("x*", b"\xC3\xA9"), [(0, 0), (2, 2)]);
+}
