@@ -29,7 +29,7 @@ fn digits(bytes: &[u8], mut at: usize, mut digits: u64) -> (usize, u64) {
 
 /// Read long runs a word at a time, including the digits before a delimiter in the last word.
 #[inline]
-fn fraction(bytes: &[u8], mut at: usize, mut value: u64) -> (usize, u64) {
+fn coefficient_digits(bytes: &[u8], mut at: usize, mut value: u64) -> (usize, u64) {
     const ZERO: u64 = 0x3030_3030_3030_3030;
     const POW10: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
     while let Some(chunk) = bytes.get(at..).and_then(|rest| rest.first_chunk::<8>()) {
@@ -62,7 +62,7 @@ impl<'t> Number<'t> {
         let bytes = text.as_bytes();
         let negative = bytes.get(at) == Some(&b'-');
         let start = at + usize::from(negative);
-        let (mut end, mut value) = digits(bytes, start, 0);
+        let (mut end, mut value) = coefficient_digits(bytes, start, 0);
         let mut count = end - start;
         let too_long = |end: usize| end - at > most;
         let wanted = |end: usize| match too_long(end) {
@@ -80,7 +80,7 @@ impl<'t> Number<'t> {
         if bytes.get(end) == Some(&b'.') {
             whole = false;
             let point = end + 1;
-            (end, value) = fraction(bytes, point, value);
+            (end, value) = coefficient_digits(bytes, point, value);
             if end == point {
                 return Err(wanted(end));
             }
@@ -144,7 +144,7 @@ impl<'t> Number<'t> {
 }
 
 #[test]
-fn fraction_stops_at_the_first_other_byte_and_keeps_every_digit() {
+fn coefficient_stops_at_the_first_other_byte_and_keeps_every_digit() {
     // Exercise every position in a word, including addresses near the end of the input.
     for len in 0..=24 {
         let mut bytes = *b"27182818284590452353602874713526";
@@ -152,11 +152,12 @@ fn fraction_stops_at_the_first_other_byte_and_keeps_every_digit() {
         for &byte in &bytes[..len] {
             value = value.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'));
         }
-        assert_eq!(fraction(&bytes[..len], 0, 314), (len, value));
+        assert_eq!(coefficient_digits(&bytes[..len], 0, 314), (len, value));
         for stop in 0..=u8::MAX {
             if !stop.is_ascii_digit() {
                 bytes[len] = stop;
-                assert_eq!(fraction(&bytes, 0, 314), (len, value));
+                assert_eq!(coefficient_digits(&bytes, 0, 314), (len, value));
+                assert_eq!(coefficient_digits(&bytes, 0, 0), digits(&bytes, 0, 0));
             }
         }
     }
