@@ -31,6 +31,11 @@ pub const Limits = struct {
     reach: u32 = 6,
     /// How much of a block a way may copy (`flow.zig`).
     thread: u32 = 8,
+||||||| 6d60aa5724
+    /// How much the second question of `a && b` may compute, besides its comparison, to be asked together with the first.
+    /// Asked together it computes this also where the first answer was enough. Any more than 0 costs as much in some whole
+    /// programs as it saves in others.
+    joined: u8 = 0,
 };
 /// The most that `Limits.graph` can be.
 pub const most = 4096;
