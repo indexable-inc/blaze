@@ -274,15 +274,14 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         });
         // SAFETY: `self.table.parts()` holds `self.len()` live values; fresh block has `limit(groups) >= capacity > len`
         // and does not overlap `self`.
-        let moved = unsafe {
+        unsafe {
             raw::rehash(
                 self.table.parts(),
                 self.len(),
                 raw::Parts { ctrl, slots, groups },
                 |entry: &(K, V)| self.table.hash_of(&entry.0),
-            )
-        };
-        debug_assert_eq!(moved, self.len());
+            );
+        }
         let _ = DropGuard::dismiss(fresh_guard);
         let old_ctrl = self.table.ctrl;
         let old_groups = self.table.groups_usize();

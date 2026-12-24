@@ -14,7 +14,7 @@ use blaze_own::{AllocFailure, Refused};
 
 use crate::{
     Equivalent, KeyHash,
-    hash_map::{self, Map, MapOpts},
+    hash_map::{self, Map, MapOpts, by_key},
 };
 
 /// A set on the hasher `S`, in the allocator `A`, hashed through [`KeyHash`] as [`Map`] is.
@@ -199,24 +199,23 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
     /// growth and the allocator refuses. An occupied slot never needs growth.
     #[inline]
     pub fn try_replace(&mut self, value: T) -> Result<Option<T>, Refused<T>> {
-        let hash = self.0.hasher.hash_for::<T>(&value);
-        match self.0.try_slot_for(hash, &value) {
-            Ok(Ok(index)) => {
-                let slot = self.0.table.get_mut(index);
-                Ok(Some(blaze_own::replace_linear(&mut slot.0, value)))
-            }
-            Ok(Err(at)) => {
-                self.0.table.insert_at(at, hash, (value, ()));
-                Ok(None)
-            }
-            Err(why) => Err(Refused { value, why }),
+        let Map { table, hasher } = &mut self.0;
+        let hash = hasher.hash_for::<T>(&value);
+        match table.find_or_fill(hash, value, |value, (held, ())| *held == *value, |value| (value, ()), by_key(&*hasher))? {
+            (index, Some(value)) => Ok(Some(blaze_own::replace_linear(&mut table.get_mut(index).0, value))),
+            (_, None) => Ok(None),
         }
     }
 
     /// The held element equal to `value`, which is added if none is.
     #[inline]
     pub fn get_or_insert(&mut self, value: T) -> &T {
-        self.0.entry(value).insert(()).into_key_ref()
+        let Map { table, hasher } = &mut self.0;
+        let hash = hasher.hash_for::<T>(&value);
+        match table.find_or_fill(hash, value, |value, (held, ())| *held == *value, |value| (value, ()), by_key(&*hasher)) {
+            Ok((index, _)) => &table.get(index).0,
+            Err(refused) => crate::raw::fail(refused.why),
+        }
     }
 
     #[inline]

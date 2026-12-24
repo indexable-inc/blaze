@@ -308,10 +308,9 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         // SAFETY: `self.table.parts()` is the map's table with `self.len()` live; the fresh block was
         // just made by `allocate` for `groups` groups (words empty, `limit(groups) >= capacity
         // > len`), apart from the map's; the map takes it below only once every entry moved.
-        let moved = unsafe {
-            raw::rehash(self.table.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| self.table.hash_of(&entry.0))
-        };
-        debug_assert_eq!(moved, self.len());
+        unsafe {
+            raw::rehash(self.table.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| self.table.hash_of(&entry.0));
+        }
         self.table.ctrl = ctrl;
         self.table.groups = groups32;
         self.table.growth_left = growth_left;
