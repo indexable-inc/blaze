@@ -216,6 +216,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
                 for (block.inst_start + 1..body) |p| {
                     if (ops[p] == .phi and tys[p].isVector()) try b.vector(.vload128, .void, &.{ incoming[p], @intCast(p) });
                 }
+                try readExit(&b, @intCast(n), incoming, uses);
             }
             if (phis and at == moves) {
                 const targets: [2]u32 = switch (last) {
@@ -301,6 +302,29 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     }
     ssa.remap.values(out, b.map.items);
     return b.out;
+}
+
+/// The backedge already wrote the next values. An exit with just that
+/// predecessor can read them too, ending the live ranges at the copies
+/// instead of carrying both names for the same vector out of the loop.
+fn readExit(b: *Builder, n: ssa.BlockId, incoming: []const Id, uses: []const u32) !void {
+    const f = b.source;
+    const preds = f.predsOf(n);
+    if (preds.len != 1 or preds[0] == n) return;
+    const pred = preds[0];
+    const loop = f.blocks.items[pred];
+    const end = f.insts.get(loop.inst_end - 1);
+    if (end.op != .branch or (end.rhs != pred and end.aux != pred)) return;
+    const ops = f.insts.items(.op);
+    var p = loop.inst_start + 1;
+    while (ops[p] == .phi) : (p += 1) {
+        if (!f.insts.items(.ty)[p].isVector()) continue;
+        for (f.phiArgsOf(p)) |inc| {
+            if (inc.block != pred or uses[inc.value] < 2) continue;
+            if (inc.value <= p or inc.value >= loop.inst_end or ops[inc.value] == .phi) continue;
+            try b.vector(.vload128, .void, &.{ incoming[p], inc.value });
+        }
+    }
 }
 
 /// Whether `p` can get its values through `home`, as those of `before` do that have it.
@@ -1285,11 +1309,17 @@ test "vector values that go round a loop and swap have registers, and none acros
 }
 
 test "who leaves a loop reads what the next turn would read, without a copy in each turn" {
+    try expectSharedExit(true);
+    try expectSharedExit(false);
+}
+
+fn expectSharedExit(can_skip: bool) !void {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // Without a turn the sum is the one from before, so the block behind the loop has a phi of its own.
+    // A loop that can be skipped has another phi on exit. Otherwise the
+    // exit reads the sum itself, keeping it live across the backedge copy.
     var b = try ssa.SsaBuilder.init(a, "leave", &.{ .ptr, .u64 }, .void);
     const entry = try b.createBlock();
     const head = try b.createBlock();
@@ -1299,7 +1329,7 @@ test "who leaves a loop reads what the next turn would read, without a copy in e
     const n = try b.param(1);
     try b.writeVar(0, entry, try b.load128(.u8x16, p, 0));
     try b.writeVar(1, entry, n);
-    try b.branch(n, head, done);
+    if (can_skip) try b.branch(n, head, done) else try b.jump(head);
     b.switchToBlock(head);
     const sum = try b.readVar(0, head);
     const left = try b.sub(try b.readVar(1, head), try b.constU64(1));
@@ -1318,7 +1348,10 @@ test "who leaves a loop reads what the next turn would read, without a copy in e
     for (turn.inst_start..turn.inst_end) |i| if (f.insts.items(.op)[i] == .vector) {
         const args = f.callArgsOf(@intCast(i));
         const op = ssa.VectorOp.decode(f.insts.items(.aux)[i]).?;
-        if (op == .vload128 and f.insts.items(.op)[args[0]] == .stack_alloc) try t.expectEqual(regs[args[0]], regs[args[1]]);
+        if (op == .vload128 and f.insts.items(.op)[args[0]] == .stack_alloc) {
+            try t.expect(regs[args[0]] != 0);
+            try t.expectEqual(regs[args[0]], regs[args[1]]);
+        }
     };
 }
 
