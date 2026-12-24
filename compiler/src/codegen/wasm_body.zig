@@ -70,16 +70,25 @@ pub fn group(t: Type) !u8 {
 const Count = enum(u8) {
     ordinary,
     dead,
+    low_ones,
     clz32 = 0x67,
-    ctz32 = 0x68,
     popcnt32 = 0x69,
     clz64 = 0x79,
-    ctz64 = 0x7a,
     popcnt64 = 0x7b,
 
     fn emit(count: Count, b: *Body, x: Inst) !void {
         std.debug.assert(x.op == .copy);
         std.debug.assert(x.ty == .u64);
+        if (count == .low_ones) {
+            // V8 on arm64 calls a helper for i64.ctz. The mask already
+            // consists of low ones, so its bit length gives the count,
+            // including the all-ones mask for a zero input.
+            try b.w.byte(code.i64_const);
+            try b.w.sleb(64);
+            try b.get(x.lhs, .u64);
+            try b.w.byte(@backingInt(Count.clz64));
+            return b.w.byte(code.i64_sub);
+        }
         const narrow = @backingInt(count) <= @backingInt(Count.popcnt32);
         try b.get(x.lhs, if (narrow) .u32 else .u64);
         try b.w.byte(@backingInt(count));
@@ -110,9 +119,13 @@ fn selectCounts(a: A, f: *const ssa.Function, lowered: *ssa.Function) ![]Count {
         counts[i] = switch (count.kind) {
             .ones => if (count.wide) .popcnt64 else .popcnt32,
             .leading => if (count.wide) .clz64 else .clz32,
-            .trailing => if (count.wide) .ctz64 else .ctz32,
+            .trailing => .low_ones,
         };
-        lowered.insts.set(i, .{ .op = .copy, .ty = .u64, .lhs = count.src });
+        const src = if (count.kind == .trailing)
+            (if (count.wide) pattern.source(@intCast(i), u64) else pattern.source(@intCast(i), u32)).?
+        else
+            count.src;
+        lowered.insts.set(i, .{ .op = .copy, .ty = .u64, .lhs = src });
     }
     return counts;
 }

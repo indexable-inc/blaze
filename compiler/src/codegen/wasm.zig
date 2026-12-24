@@ -555,10 +555,14 @@ test "wasm bit counts keep shared arithmetic and return the word width for zero"
         _ = try m.addFunction(a, try b.finish());
         const bytes = try emit(a, &m, &.{"bits"});
         defer a.free(bytes);
-        const input: u8 = if (case == .zero) 0x42 else 0x20; // i64.const or local.get
-        const op: u8 = if (case == .last) 0x79 else 0x7a; // i64.clz or i64.ctz, both defined at zero
-        try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ input, 0, op }) != null);
-        try std.testing.expectEqual(@intFromBool(case == .shared), std.mem.countScalar(u8, bytes, 0x7d));
+        if (case == .last) {
+            try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x20, 0, 0x79 }) != null);
+        } else {
+            // i64.clz followed by i64.sub. The subtraction forming x-1
+            // remains shared with the other reader of the predecessor.
+            try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x79, 0x7d }) != null);
+            try std.testing.expectEqual(2, std.mem.countScalar(u8, bytes, 0x7d));
+        }
         var multiplier = Writer{ .a = a };
         defer multiplier.deinit();
         try multiplier.sleb(0x0101_0101_0101_0101);
