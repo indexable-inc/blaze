@@ -16,10 +16,10 @@ type Sailor(strength: f32 = 1)
 type Aboard(ship: Entity<Ship>)
 type Does(job: Entity): Many
 
-step haul(Does((mut sail: Sail))) using dt: Time { sail.set += 0.1 * dt }
-step row(s: Sailor, Aboard((mut v: Velocity))) using dt: Time { v.x += s.strength * dt }
+step haul(Does(mut ?sail: Sail)) using dt: Time { sail.set += 0.1 * dt }
+step row(?s: Sailor, Aboard(mut ?v: Velocity)) using dt: Time { v.x += s.strength * dt }
 
-for (Sailor, Does(job), (mate: Entity, Does(job))) in world { .. }
+for (Sailor, Does(?job), (?mate, Does(?job))) in world { .. }
 ```
 
 - An **entity** has any components, one of each type unless the type says [`Many`](#relations). A **component** is a value of an ordinary type. Any package may add one of
@@ -30,36 +30,60 @@ for (Sailor, Does(job), (mate: Entity, Does(job))) in world { .. }
 
 ## Patterns
 
-A question about entities is a pattern, and there is one grammar for `match`, `let`, `is`, `for` and parameters. A pattern in round
-brackets asks a value for its parts: a tuple by place, a record by name, an entity **by type**.
+A question about entities is a pattern. **A name with `?` is new, and every other name means what it means everywhere else.**
 
 | Written | Meaning |
 |---|---|
-| `Sailor` | it has one |
-| `s: Sailor`, `mut s: Sailor` | and lends it, to read or to change |
-| `Sail(area:, mut set:, ..)` | lends these fields. Another system may change `area`'s neighbours at the same time |
-| `fire: Burning?` | the component or `None`, so this one never fails |
-| `me: Entity` | the entity itself |
-| `!Burning`, `!Does(Duty)` | nothing fits |
-| `Does(job)` | what the relation holds, once for each if there are several |
-| `Does(Aloft)`, `Aboard((Ship, at: Position))` | a pattern in the place of an entity follows the relation |
+| `?job` | a hole with a name: any answer, and the body has it as `job` |
+| the same hole twice | the same thing. That is the join |
+| `?` | a hole whose answer nobody needs |
+| `Sailor` | a kind: the entity has one |
+| `?s: Sailor`, `mut ?s: Sailor` | and lends it, to read or to change |
+| `?fire: Burning?` | the component or `None`, so this one never fails |
+| `?me` | the entity itself |
+| `Does(Risky)` | the relation leads to an entity of this kind |
+| `Does(?sail: Sail)`, `Does(mut ?sail: Sail)` | and lends its component |
+| `Aboard(ship)` | leads to exactly this one, a value in scope |
+| `Likes(?who, since: ?day)`, `Sail(area: 40)` | a field, by its name |
+| `!Burning`, `!Does(Risky)` | nothing fits |
 | `(Sailor, ..), (Ship, ..)` | **brackets hold one entity.** A comma means the same entity, brackets beside brackets another one, never the same |
-| the same name twice | equal. That is the join, as in [questions](queries.md) |
 | `In+(Harbor)`, `In*(Harbor)` | the relation one or more times, or also not at all |
 
 ```
-for (me: Entity, Sailor, Aboard(ship), Friend((other: Entity, Aboard(ship)))) in world { cheer(me, other) }
-for (ship: Entity, Ship, !(Aboard(ship))) in world { drift(ship) }
-match world[it] { (Ship, Burning) => .., Sailor => .., _ => .. }
+for (?me, Sailor, Aboard(?ship), Friend(?other), (?other, Aboard(?ship))) in world { cheer(me, other) }
+for (?ship, Ship, !(Aboard(?ship))) in world { drift(ship) }
+world[Sailor, Aboard(ship)].count()
+world[Sailor, Does(?job)].sort(.job)
 ```
 
-Why it is `Does((mut sail: Sail))` and not `Does(mut sail: Sail)`: inside the brackets of a type a name with a colon is a field.
-In `Likes(who: Entity, since: Date)` the pattern `Likes(since: Date)` could otherwise mean two things, and adding a field would change the
-meaning of patterns elsewhere. The short form is an error that offers the long one. For the same reason another entity is
-`(mate: Entity, ..)` and not `mate: Entity(..)`: `Entity` in a pattern is already the entity itself.
+- **A row is one answer for the entity and its named holes.** So `Does(?)` gives a sailor with three jobs once, and `Does(?job)` three times.
+- `world[..]` is a question as a value, and goes on as every [question](queries.md). `for` does something with each answer.
+- `Does(risky)` is an error, "there is no `risky`", which offers `Risky` and `?risky`. It never matches everything.
+- A named hole only inside `!` has no answer: write `?`. In `!(Aboard(?ship))` the hole is named outside as well. Brackets beside brackets that
+  share no hole are an error, unless `cross` says that it is meant.
 
-A name that stands only inside `!` is an error, write `_`. A relation of a pattern that nothing connects to the rest is an error
-unless `cross` says that it is meant.
+**Three operations on a relation, and no more.** *Follow* it: write a pattern in its place. *Turn it around*: `(?who, Does(?job))` with `job` known. As a
+relation always stands with a name at both ends, it reads the same from both, and an operator for it would only be a second way. *Repeat* it: `+`
+and `*`. With comma, `!` and `|` this is what flecs, Datalog and graph query languages offer in one pattern. A path that repeats over **several**
+relations at once is [a function that uses itself](queries.md).
+
+### Why the new name has the mark
+
+- flecs marks variables as well, `$x`, and has `*` for each and `_` for any. Here the name decides between these two.
+- The [Verse calculus](https://doi.org/10.1145/3607845) writes `∃x` before a logical variable is used. `?x` says the same where it is used, with one token.
+- [Datafun](https://www.rntz.net/files/datafun.pdf) marks the other side: `(!b, c)` is equal to the `b` that I have, and a bare name is new. Then a
+  misspelled name is a new one, and matches all. With the mark on the new name, a misspelled one is an error, and a bare name means the same as
+  in all other code.
+
+### What `?` meets in the grammar
+
+At the start of an operand or pattern `?` is a hole, and after an operand it is `e?`, `T?` or `a ?? b`. One token decides. Three cases are left:
+
+1. **An arm that ends in a block needs no comma**, and a `?` goes on with the block: `None => { a } ?x => b` reads as `{ a }?`. An arm therefore ends at a
+   block that a new line follows. `{ a }?` on one line stays. This matters only if `match` has holes.
+2. **In `world[..]` stand expressions.** `Does+(Harbor)` is there an addition, and `Burning?` an `e?`. The tree is read again as a pattern when the type of
+   `world` takes one, as an assignment to `(a, b)` is today. A parameter list and a `for` read a pattern from the start.
+3. `??x` is refused: a hole has one `?`.
 
 ## Systems
 
@@ -92,7 +116,7 @@ be kept or collected.
   from before the system.
 
 ```
-step place(local: Local, PartOf((above: Place)), mut place: Place) { place = above * local }
+step place(?local: Local, PartOf(?above: Place), mut ?place: Place) { place = above * local }
 ```
 
 ### The order
@@ -137,7 +161,8 @@ Both ends are kept in an index, so `Aboard(ship)` is as fast from the ship as fr
 | `Transitive`, `Reflexive` | `In+(..)`, `In*(..)` in the question. `In(..)` stays the direct one |
 | `Traversable`, `up`, `self\|up` | the same, or `From` for the nearest |
 | `cascade`, `ParentDepth` | a system that reads above what it writes below |
-| `(Likes, *)`, `(Likes, _)`, `(*, Alice)` | `Likes(who)`, `Likes(_)`, `world.mentions(alice)` |
+| `$x`, `(Likes, *)`, `(Likes, _)` | `?x`, `Likes(?who)`, `Likes(?)` |
+| `(*, Alice)` | `world.mentions(alice)` |
 | `OnDeleteTarget`: remove, delete, panic | the normal case, `Owned`, ask first |
 | `IsA`, `Inherit`, `Override` | `Kind(brig)` with `From<Kind>`. An own component wins |
 | `OneOf`, `Target`, `Relationship`, `TargetKind` | the type of the field: `Entity<Food>` |
@@ -222,10 +247,10 @@ Questions both ways, against the query language of flecs, which is text:
 
 | | here | tokens | flecs | tokens |
 |---|---|---:|---|---:|
-| up: a sailor pulls the ship | `s: Sailor, Aboard((mut v: Velocity))` | 13 | `[in] Sailor, (Aboard, $ship), [inout] Velocity($ship)` | 20 |
-| down: who is aboard | `Sailor, Aboard(ship)` | 6 | `Sailor, (Aboard, $ship)` | 8 |
-| friends on one ship | `me: Entity, Sailor, Aboard(ship), Friend((other: Entity, Aboard(ship)))` | 24 | `Sailor, (Aboard, $ship), (Friend, $other), Aboard($other, $ship)` | 24 |
-| nobody aboard | `ship: Entity, Ship, !(Aboard(ship))` | 13 | `Ship, !Aboard($sailor, $this)` | 11 |
+| up: a sailor pulls the ship | `?s: Sailor, Aboard(mut ?v: Velocity)` | 13 | `[in] Sailor, (Aboard, $ship), [inout] Velocity($ship)` | 20 |
+| down: who is aboard | `Sailor, Aboard(?ship)` | 7 | `Sailor, (Aboard, $ship)` | 8 |
+| friends on one ship | `?me, Sailor, Aboard(?ship), Friend(?other), (?other, Aboard(?ship))` | 27 | `Sailor, (Aboard, $ship), (Friend, $other), Aboard($other, $ship)` | 24 |
+| nobody aboard | `?ship, Ship, !(Aboard(?ship))` | 13 | `Ship, !Aboard($sailor, $this)` | 11 |
 
 ## What the checker knows
 
@@ -349,8 +374,8 @@ So a user can write a table of another kind, or another format to save in, that 
 
 ## What it asks of the language
 
-The compiler learns no word of this page. Each point is a general form with other users. All are decided. `Each` and `Table` need only the
-last one.
+The compiler learns no word of this page. Each point is a general form with other users. All but the last are decided. `Each` and `Table` need only the
+seventh.
 
 1. **Patterns ask by type.** A trait `Has<T>` says that a value can be asked for its part `T`. Also for an error with its causes, a request with its
    headers, a syntax node with its facts. With it `!P`, `R+(P)` and the same name twice.
@@ -365,6 +390,12 @@ last one.
 6. **`Entity<(Ship, Hull)>` is accepted where `Entity<Ship>` is expected**: `spawn` knows all that it put in. It is the rule for unions, read the other way.
 7. **The fields of a mapped type as own fields**: `type Table<T, K>(..Each<T, Columns>, keys: K::Store)`. Without it two systems cannot borrow two
    columns of one table.
+8. **Holes in `match` too**, open. The rule would be one for the language: *where a pattern can fail, a bare name is looked up, and `?x` is new. Where it cannot
+   fail, each name is new*, since there is nothing to compare: `let (a, b) = pair`, parameters, `|x|`, `for x in list`. So `Some(?x) => x`, `v is Some(?x)`, and
+   `let Some(?x) = v else { .. }`. **Recommended.** A new value: `Some(limit) => ..` compares, where a guard is needed today. No mistake stays silent: 1,039 arms in
+   our packages are a bare name that takes all, and a reader cannot tell which of them was meant to be a constant. The price is one token for each such name, about
+   88,000, or 0.6 % of our code. The counts are from a rough scan of the text. The old spelling becomes an error that rewrites itself, unless
+   the name is in scope: then both readings make sense, and it asks. Do it after the signature work, in `blaze-2027` alone.
 
 ## What goes
 

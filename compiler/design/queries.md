@@ -27,7 +27,9 @@ It reads in the order in which it happens, and each step can be looked at alone.
 - `!tests(of: from)` and `size > 10k` are what they always are.
 - **A function with a value** has it in the column `value`: `rows(depth).sort(.value)`. With an `Option` the rows are those that have one.
 - In a program the tables that a function reads stand behind `using`, so that a call to itself does not repeat them.
-- About the entities of a [world](tables.md#patterns) the question is a pattern, and the function is for what no pattern can say.
+- About the entities of a [world](tables.md#patterns) the question is a pattern: `world[Sailor, Does(?job)]`. A pattern has no parameter list that says which
+  names are new, so there `?job` marks them, and the same hole twice is the join. `?` alone is a hole whose answer nobody needs, and adds no rows. The answers have the
+  named holes as fields. The function is for what no pattern can say.
 - Order does not matter to the answer. The planner chooses it from the number of rows.
 
 ### What the language needs for it
