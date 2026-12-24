@@ -641,10 +641,6 @@ pub const Function = struct {
         return self.argumentSlice(i, self.call_args.items);
     }
 
-    pub fn mutableCallArgs(self: *Function, i: usize) []ValueId {
-        return self.argumentSlice(i, self.call_args.items);
-    }
-
     pub inline fn constValueAt(self: *const Function, inst_idx: usize) u64 {
         const lhss = self.insts.items(.lhs);
         const rhss = self.insts.items(.rhs);

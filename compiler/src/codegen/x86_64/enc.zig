@@ -135,9 +135,6 @@ pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
 pub fn andImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 4, dst, v);
 }
-pub fn orImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
-    try alu(b, a, 1, dst, v);
-}
 pub fn xorImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 6, dst, v);
 }
@@ -240,15 +237,8 @@ pub fn loadRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {
 pub fn sfiLoad64(b: Buf, a: Allocator, r: Reg, idx: Reg) !void {
     try indexed(b, a, true, 0x8b, r, idx);
 }
-pub fn sfiLoad64Disp(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-    std.debug.assert(gp(r) and d >= 0 and d <= 32760);
-    try mem(b, a, 64, 0x8b, r, .r15, d);
-}
 pub fn loadBase32(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 32, 0x8b, r, base, d);
-}
-pub fn loadRsp32(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-    try mem(b, a, 32, 0x8b, r, .rsp, d);
 }
 pub fn loadBase16(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 32, 0xb7, r, base, d);
@@ -288,21 +278,11 @@ fn rspXmm(b: Buf, a: Allocator, index: u4, op: u8, d: i32) !void {
 pub fn sfiStore64(b: Buf, a: Allocator, idx: Reg, r: Reg) !void {
     try indexed(b, a, true, 0x89, r, idx);
 }
-pub fn sfiStore64Disp(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-    std.debug.assert(gp(r) and d >= 0 and d <= 32760);
-    try mem(b, a, 64, 0x89, r, .r15, d);
-}
 pub fn storeBase32(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 32, 0x89, r, base, d);
 }
-pub fn storeRsp32(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-    try mem(b, a, 32, 0x89, r, .rsp, d);
-}
 pub fn storeBase8(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 8, 0x88, r, base, d);
-}
-pub fn storeRsp8(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-    try mem(b, a, 8, 0x88, r, .rsp, d);
 }
 pub fn sfiStore8(b: Buf, a: Allocator, idx: Reg, r: Reg) !void {
     try indexed(b, a, false, 0x88, r, idx);
