@@ -204,7 +204,7 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
         if (record.refused != null) return proof;
         break :blk record.info;
     };
-    proof.alignment = @intCast(@min(info.alignment, 128));
+    proof.alignment = @intCast(@min(info.alignment, 64));
     proof.frozen = ref.mutability == .not and (frozen or c.ts.tag(elem) == .prim);
     // Nothing says so of a length on the stack.
     if (elem != ref.ty and c.ts.tag(ref.ty) != .array and info.size != 0 and info.size <= 255) {
@@ -236,7 +236,7 @@ fn takePlaces(c: *Context, plan: *const Plan, args: []const V) !void {
     const first: u32 = @intFromBool(plan.output.isPair());
     if (plan.indirect) {
         try places.given(c, 0, args[0]);
-        alone(c, args[0], first, try values.layoutOf(c.ts, c.records, c.body.locals[0].ty));
+        alone(c, args[0], first, try values.layoutOf(c.ts, c.records, c.body.locals[0].ty), true);
     }
     var index: u32 = @intFromBool(plan.hidden());
     for (c.body.locals[1..][0..plan.fixed], 1..) |local, i| {
@@ -244,15 +244,15 @@ fn takePlaces(c: *Context, plan: *const Plan, args: []const V) !void {
         defer index += words(c.ts, as, false, c.records) catch unreachable;
         if (as != local.ty or !try values.inMemory(c.ts, c.records, as)) continue;
         const at = try wordAt(c.b, plan, args, index);
-        if (plan.offset(index) == null) alone(c, at, index - first, try values.layoutOf(c.ts, c.records, as));
+        if (plan.offset(index) == null) alone(c, at, index - first, try values.layoutOf(c.ts, c.records, as), false);
         try places.given(c, i, at);
     }
 }
 
 /// Nobody but this function uses the bytes behind an input while it runs.
-fn alone(c: *Context, v: V, input: u32, info: @import("../layout/mod.zig").Extent) void {
+fn alone(c: *Context, v: V, input: u32, info: @import("../layout/mod.zig").Extent, made: bool) void {
     if (input >= ssa.MAX_PARAMS) return;
-    c.b.insts.items(.rhs)[v] = @bitCast(ssa.Borrow{ .input = @intCast(input), .exclusive = true, .alignment = @intCast(@min(info.alignment, 128)), .bytes = @intCast(@min(info.size, 255)) });
+    c.b.insts.items(.rhs)[v] = @bitCast(ssa.Borrow{ .input = @intCast(input), .exclusive = true, .made = made, .alignment = @intCast(@min(info.alignment, 64)), .bytes = @intCast(@min(info.size, 255)) });
 }
 
 pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {

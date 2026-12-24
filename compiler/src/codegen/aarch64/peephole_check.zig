@@ -344,6 +344,20 @@ const Check = struct {
         return (decode.Decoder{ .words = prog.words }).decode(pos) orelse c.fail(.undecodable);
     }
 
+    /// What the new word at `pos` loads from among the new words, which nobody writes and no patch changes.
+    fn literal(c: *Check, pos: u32) Error!?u64 {
+        const words = c.in.new.words;
+        if (pos >= words.len or words[pos] >> 24 != 0x58) return null;
+        c.fault.new = pos;
+        const w = words[pos];
+        const distance: i19 = @bitCast(@as(u19, @truncate(w >> 5)));
+        const at = @as(i64, pos) + distance;
+        if (w & 31 == 31 or at < 0 or at + 2 > words.len) return c.fail(.undecodable);
+        const k: usize = @intCast(at);
+        if (c.notes[1][k] != null or c.notes[1][k + 1] != null) return c.fail(.undecodable);
+        return @as(u64, words[k + 1]) << 32 | words[k];
+    }
+
     fn get(c: *Check, s: *const Side, r: u8) Error!u32 {
         return switch (r) {
             check.ZERO => c.constant(0),
@@ -368,6 +382,11 @@ const Check = struct {
 
     fn step(c: *Check, comptime new: bool, p: *Path, s: *Side, used: *u32) Error!Outcome {
         const pos = s.pos;
+        if (new) if (try c.literal(pos)) |v| {
+            set(s, @intCast(c.in.new.words[pos] & 31), try c.constant(v));
+            s.pos = pos + 1;
+            return .next;
+        };
         const x = try c.fetch(new, pos);
         const w = (if (new) c.in.new else c.in.old).words[pos];
         s.pos = pos + 1;
@@ -396,7 +415,10 @@ const Check = struct {
         switch (x.kind) {
             .nop => {},
             .imm => set(s, x.rd, try c.constant(x.imm)),
-            .insert => set(s, x.rd, try c.term(.{ .tag = .word, .a = try c.get(s, x.rd), .k = w })),
+            .insert => {
+                const from = try c.get(s, x.rd);
+                set(s, x.rd, if (c.valueOf(from)) |v| try c.constant(v & x.keep | x.imm) else try c.term(.{ .tag = .word, .a = from, .k = w }));
+            },
             .move => set(s, x.rd, if (x.a < check.FP and x.rd < check.FP or x.a == check.ZERO)
                 try c.get(s, x.a)
             else

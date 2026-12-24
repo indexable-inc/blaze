@@ -175,11 +175,11 @@ const Code = struct {
 const runs_here = builtin.cpu.arch == .aarch64 and builtin.os.tag != .windows and @import("../executable_memory.zig").live;
 
 /// One page of memory between two that are not there.
-const Island = struct {
+pub const Island = struct {
     all: []align(std.heap.page_size_min) u8,
     page: []u8,
 
-    fn init() !Island {
+    pub fn init() !Island {
         const size = std.heap.pageSize();
         const all = try os.mmap(null, 3 * size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         for ([_]usize{ 0, 2 }) |k| {
@@ -188,7 +188,7 @@ const Island = struct {
         return .{ .all = all, .page = all[size..][0..size] };
     }
 
-    fn deinit(i: Island) void {
+    pub fn deinit(i: Island) void {
         os.unmapPages(i.all);
     }
 };

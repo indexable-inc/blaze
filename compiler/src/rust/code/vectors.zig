@@ -377,6 +377,35 @@ fn interleave(op: Op, len: u32, idx: lanes.Indices) ?struct { op: VectorOp, x: b
         Op.sized(op.lane, .{ .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2 })) orelse return null };
 }
 
+/// The instruction that takes every second lane of both inputs.
+fn halved(op: Op, idx: lanes.Indices) ?VectorOp {
+    const from = idx.at(0);
+    if (from > 1) return null;
+    for (0..op.size / op.lane) |i| if (idx.at(i) != 2 * i + from) return null;
+    return if (from == 0)
+        Op.sized(op.lane, .{ .veven_u8x16, .veven_u16x8, .veven_u32x4, null })
+    else
+        Op.sized(op.lane, .{ .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, null });
+}
+
+/// Each byte by its place in an input. What comes from the other input is behind the end of this one, and so zero.
+fn table(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !void {
+    const b = c.b;
+    var out: V = ssa.NONE;
+    for ([2]V{ x, y }, [2]u32{ 0, len }) |from, start| {
+        var places_: [16]u8 = @splat(255);
+        for (&places_, 0..) |*to, i| {
+            const lane = idx.at(i / op.lane);
+            if (lane >= start and lane < start + len) to.* = @intCast((lane - start) * op.lane + i % op.lane);
+        }
+        const words: [2]u64 = @bitCast(places_);
+        if (words[0] & words[1] == std.math.maxInt(u64)) continue;
+        const found = try b.v128(.tbl, try b.load128(.u8x16, from, 0), try b.v128(.vwords, try b.constU64(words[0]), try b.constU64(words[1])));
+        out = if (out == ssa.NONE) found else try b.v128(.vor128, out, found);
+    }
+    return b.store128(dest, out, 0);
+}
+
 /// Lanes that stay neighbours move as one word. Every load comes before the
 /// first store, because the result may be an input.
 fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !void {
@@ -387,6 +416,12 @@ fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !vo
         try b.store128(dest, try b.v128(z.op, first, try b.load128(t, if (z.y) x else y, 0)), 0);
         return;
     }
+    // SSE2 has no table.
+    const packed_ = op.size == 16 and len * op.lane == 16 and (c.target == .apple_arm64 or c.target == .aapcs64);
+    if (packed_) if (halved(op, idx)) |every| {
+        const first = try b.load128(every.valueType(), x, 0);
+        return b.store128(dest, try b.v128(every, first, try b.load128(every.valueType(), y, 0)), 0);
+    };
     const count = op.size / op.lane;
     const Move = struct { home: places.Home, value: V };
     var moves: std.ArrayList(Move) = .empty;
@@ -398,6 +433,7 @@ fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !vo
         // A run may not cross from the first input into the second.
         while (i + n < count and idx.at(i + n) == from + n and (from + n) % len != 0 and n * op.lane < 8) n += 1;
         while (!std.math.isPowerOfTwo(n)) n -= 1;
+        if (packed_ and moves.items.len == 2) return table(c, op, len, dest, x, y, idx);
         const unit: u8 = std.math.cast(u8, n * op.lane) orelse return error.GapVectorLane;
         if (unit > 8) return error.GapVectorLane;
         const src: places.Home = .{ .base = if (from < len) x else y, .offset = from % len * op.lane, .size = unit };

@@ -688,6 +688,23 @@ fn borrows(f: *const ssa.Function) bool {
     return false;
 }
 
+/// Puts `body` in the place of the calls at `sites`, which go up, and whose arguments are those of `body`. None has a pad.
+pub fn splice(allocator: Allocator, scratch: Allocator, f: *ssa.Function, body: ssa.Function, sites: []const u16) !void {
+    var both = [_]ssa.Function{ f.*, body };
+    var pair: Module = .{};
+    pair.functions.items = &both;
+    for (sites) |i| {
+        std.debug.assert(!f.unwinds(i));
+        f.insts.items(.op)[i] = .call;
+        f.insts.items(.aux)[i] = 1;
+    }
+    const none = try Bitset.init(scratch, both.len);
+    const graphs = try scratch.alloc(Graph, both.len);
+    @memset(graphs, .{});
+    try rewrite(allocator, scratch, &pair, 0, body.insts.len * sites.len, none, graphs, sites, .owned);
+    f.* = both[0];
+}
+
 fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: Bitset, graphs: []const Graph, selected: ?[]const u16, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
     var plan = Plan{ .a = scratch, .base = caller.insts.len };
@@ -1315,11 +1332,6 @@ test "inliner separates exclusive inputs only within the same call" {
     const caller = try m.addFunction(a, try b.finish());
     try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     const f = &m.functions.items[caller];
-    // Its last round takes the names of the borrows away.
-    var scratch: ssa.jobs.Scratch = undefined;
-    scratch.init(a);
-    defer scratch.deinit();
-    _ = try pipeline.optimize(.release, a, f, &scratch, &.{}, .{ .last = false }, null);
     try ssa.validateModule(a, &m);
     var copies: [4]ValueId = undefined;
     var count: usize = 0;

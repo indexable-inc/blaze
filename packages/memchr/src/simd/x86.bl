@@ -167,6 +167,12 @@ pub mod sse2 {
             u32::from_ne_bytes(raw.to_ne_bytes())
         }
 
+        /// The bytes of the block that match, bit `i` for `block[i]`.
+        #[inline]
+        pub fn positions(block: &[u8; 64], matches: impl Fn(Self) -> Self) -> u64 {
+            crate::simd::joined_masks(block, Self::WIDTH, |part| Some(matches(Self::load_unaligned(part)?).compact_mask()))
+        }
+
         /// Check whether any lane has its top bit set.
         #[inline]
         pub fn any_non_ascii(self) -> bool {
@@ -411,6 +417,13 @@ pub mod avx2 {
 
             // SAFETY: The chunk was constructed with an AVX2 proof.
             unsafe { run(self.0) }
+        }
+
+        /// The bytes of the block that match, bit `i` for `block[i]`.
+        #[cfg(target_feature = "avx2")]
+        #[inline]
+        pub fn positions(block: &[u8; 64], matches: impl Fn(Self) -> Self) -> u64 {
+            crate::simd::joined_masks(block, Self::WIDTH, |part| Some(matches(Self::load_unaligned(part)?).compact_mask()))
         }
 
         /// Check whether any lane has its top bit set.

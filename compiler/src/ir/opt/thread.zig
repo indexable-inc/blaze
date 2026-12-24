@@ -13,9 +13,11 @@ const NONE = ssa.NONE;
 /// Whoever comes from `from` through `over` always leaves to `to`. Without it, the copy asks where to go.
 pub const Way = struct { from: Block, over: Block, to: Block };
 
-/// Whether `over` may be copied for one way in. No loop gets a second entry, and nothing that writes is copied. Whoever
-/// knows the way asks as well what it leaves of the block (`cost.threaded_insts`).
-pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
+/// Whether `over` may be copied for one way in. No loop gets a second entry, and nothing is copied that calls. A store
+/// may be: each way runs one of the two. Whoever knows the way asks as well what it leaves of the block
+/// (`cost.threaded_insts`). A block that names a borrow is copied only `late`: the copy does not name it (`ssa.repeats`), so
+/// what is reached through it is not known to be apart from anything any more.
+pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block, late: bool) bool {
     const info = f.blocks.items[over];
     const end = f.terminator(over);
     if (over == 0 or end.op != .branch or end.rhs == end.aux or end.rhs == over or end.aux == over) return false;
@@ -23,8 +25,8 @@ pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
     var body: usize = 0;
     for (info.inst_start + 1..info.inst_end - 1) |i| {
         const op = f.insts.items(.op)[i];
-        if (ssa.repeats(f.insts.get(i))) continue;
-        if (!op.isPureValue() and !op.isLoad()) return false;
+        if (ssa.repeats(f.insts.get(i)) or late and op == .copy) continue;
+        if (!op.isPureValue() and !op.isLoad() and !op.isStore()) return false;
         body += 1;
     }
     return body <= cost.threaded_most;
@@ -44,7 +46,7 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, all: []Way, late: bool, scratc
     // The way back to the top of a loop stays until then. When the other ways are gone from its block, the branch there is
     // decided. From outside its loop a way to the top would be one more entry.
     var len: usize = 0;
-    for (all) |way| if (!header(f, tree, way.to) or late and tree.dominates(way.to, way.over)) {
+    for (all) |way| if (way.to == NONE or !header(f, tree, way.to) or late and tree.dominates(way.to, way.over)) {
         all[len] = way;
         len += 1;
     };
@@ -75,8 +77,9 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, all: []Way, late: bool, scratc
         const info = f.blocks.items[over];
         const size = info.inst_end - info.inst_start;
         if (roles[over] != .none or size * 2 > budget) continue;
-        const free = for (group) |way| {
-            if (roles[way.from] == .over or roles[way.to] == .over) break false;
+        const free = free: for (group) |way| {
+            if (roles[way.from] == .over) break false;
+            for (ends(f, way)) |to| if (to != NONE and roles[to] == .over) break :free false;
         } else true;
         if (!free) continue;
         roles[over] = .over;
@@ -84,8 +87,11 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, all: []Way, late: bool, scratc
         var start: usize = 0;
         for (group, 0..) |way, i| {
             roles[way.from] = .end;
-            roles[way.to] = .end;
-            if (i + 1 != group.len and group[i + 1].to == way.to) continue;
+            for (ends(f, way)) |to| if (to != NONE) {
+                roles[to] = .end;
+            };
+            // One copy that still asks would have no answer for the block behind it either.
+            if (way.to != NONE and i + 1 != group.len and group[i + 1].to == way.to) continue;
             try copy(a, f, s, group[start .. i + 1], &copies);
             start = i + 1;
         }
@@ -94,6 +100,12 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, all: []Way, late: bool, scratc
     if (f.blocks.items.len == before) return false;
     try settle(a, f, &copies, scratch);
     return true;
+}
+
+/// The blocks that the copy for `way` goes to.
+fn ends(f: *const F, way: Way) [2]Block {
+    const end = f.terminator(way.over);
+    return if (way.to == NONE) .{ end.rhs, end.aux } else .{ way.to, NONE };
 }
 
 /// Copies `over` for `from` alone, with the branch at its end. No way touches a block of another.
@@ -140,6 +152,7 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *std.ArrayList(repair.Copy
                 if (input.value > info.inst_start and input.value < info.inst_end) input.setDirect(&x, map[input.value - info.inst_start]);
             }
         }
+        if (x.op == .copy and !ssa.repeats(x)) x.rhs = NONE;
         const id: Id = @intCast(f.insts.len);
         map[i - info.inst_start] = id;
         try f.insts.append(a, x);
@@ -297,10 +310,10 @@ test "a known way back to the top of a loop skips the block between only when th
     }
 }
 
-test "a block that names a borrow is not copied" {
+test "a block that names a borrow is copied late and without the name" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_]bool{ false, true }) |named| {
+    for ([_]bool{ false, true }) |late| for ([_]bool{ false, true }) |named| {
         var b = try ssa.SsaBuilder.init(a, "scope", &.{ .ptr, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -322,7 +335,7 @@ test "a block that names a borrow is not copied" {
         const claim: ssa.Borrow = .{ .input = 0, .exclusive = true };
         if (named) {
             b.insts.items(.rhs)[q] = @bitCast(claim);
-            b.insts.items(.aux)[q] = 0;
+            b.insts.items(.aux)[q] = 1;
         }
         const word = try b.load64(q, 0);
         try b.branch(tag, yes, no);
@@ -334,8 +347,14 @@ test "a block that names a borrow is not copied" {
         defer f.deinit(a);
         var tree = try ssa.computeDominators(a, &f);
         defer tree.deinit(a);
-        try t.expectEqual(!named, fits(&f, &tree, join));
-    }
+        try t.expectEqual(late or !named, fits(&f, &tree, join, late));
+        // The copy has the word, and nothing is said of it.
+        try t.expectEqual(late or !named, try @import("flow.zig").run(a, &f, a, late));
+        try ssa.validateFunc(a, &f, null);
+        var claims: usize = 0;
+        for (0..f.insts.len) |i| claims += @intFromBool(ssa.Borrow.decode(f.insts.get(i)) != null);
+        try t.expectEqual(@intFromBool(named), claims);
+    };
 }
 
 test "a search that says found or not to the block behind it asks once a turn" {
@@ -429,4 +448,46 @@ test "a loop with two entries loses both while a block is copied whose value it 
     for (f.blocks.items, tree.rpo_num) |info, live| if (live != NONE) {
         try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op)[info.inst_start..info.inst_end], .call));
     };
+}
+
+test "a store on the way to a decided branch goes with it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "write", &.{ .u64, .ptr }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const some = try b.createBlock();
+    const none = try b.createBlock();
+    const join = try b.createBlock();
+    const yes = try b.createBlock();
+    const no = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const place = try b.param(1);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(9)), some, none);
+    b.switchToBlock(some);
+    try b.writeVar(0, some, try b.constU64(1));
+    try b.writeVar(1, some, try b.call(0, .u64, &.{x}));
+    try b.jump(join);
+    b.switchToBlock(none);
+    try b.writeVar(0, none, try b.constU64(0));
+    try b.writeVar(1, none, try b.call(1, .u64, &.{x}));
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.store64(place, try b.readVar(1, join), 8);
+    try b.branch(try b.readVar(0, join), yes, no);
+    b.switchToBlock(yes);
+    try b.ret(try b.call(2, .u64, &.{}));
+    b.switchToBlock(no);
+    try b.ret(x);
+    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try @import("flow.zig").run(a, &f, a, false));
+    try ssa.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .branch));
+    try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .store64));
 }

@@ -30,6 +30,17 @@ use crate::{
     spec::{CloneSlice, Find},
 };
 
+/// Copies `count` values to `dst`, where `room` have room. The room behind them holds no value
+/// afterwards, even if it did before, so a short copy may be one wide one: 32 bytes with zeros
+/// behind the values.
+///
+/// # Safety
+///
+/// As [`ptr::copy_nonoverlapping`], with all `room` slots at `dst` valid for writes and apart
+/// from the source, and `count <= room`.
+#[rustc_intrinsic]
+const unsafe fn copy_into_room<T>(src: *const T, dst: *mut T, count: usize, room: usize);
+
 /// A growable array of `T` in `A`: one block; index and push O(1), a push past capacity copies every value once into a block twice the size.
 ///
 /// # Invariants
@@ -508,6 +519,15 @@ impl<T, A: Allocator> Vec<T, A> {
     {
         debug_assert!(self.buf.capacity() - self.len >= values.len());
         let base = self.buf.ptr();
+        if <T as CloneSlice>::trivial() {
+            let room = self.buf.capacity() - self.len;
+            // SAFETY: a clone is a copy of the bytes (`trivial`). All of the buffer past the length is
+            // room, for `values` too, which was reserved. No value is there, and `values` (a shared
+            // borrow) is not in the buffer.
+            unsafe { copy_into_room(values.as_ptr(), base.add(self.len), values.len(), room) };
+            self.len += values.len();
+            return;
+        }
         // SAFETY: room was reserved for every value past the length, in the vector's buffer,
         // which `values` (a shared borrow) is not.
         unsafe { <T as CloneSlice>::clone_to(values, base, &mut self.len) };

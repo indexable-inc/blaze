@@ -191,6 +191,11 @@ test "rust.code vector shuffles, casts and lane access" {
         "let v:S<u8,8> =simd_shuffle(A,A,const{I([8,9,10,11,12,13,14,15])}); (v.0[0]+v.0[7]) as i32+14",
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20])}); (v.0[10]+v.0[11]) as i32+v.0[0] as i32+1",
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0])}); (v.0[0]+v.0[1]) as i32+v.0[15] as i32+8",
+        // Every second lane of both, bytes that a table finds in one input and in both, and with wider lanes.
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30])}); let w:S<u8,16> =simd_shuffle(A,B,const{I([1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31])}); v.0[1] as i32+v.0[15] as i32+w.0[0] as i32+w.0[15] as i32-27",
+        "let v:S<u8,16> =simd_shuffle(B,A,const{I([1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31])}); let w:S<u8,16> =simd_shuffle(v,v,const{I([0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30])}); v.0[0] as i32+v.0[15] as i32+w.0[7] as i32+w.0[8] as i32-25",
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([31,0,30,1,29,2,28,3,27,4,26,5,25,6,24,7])}); v.0[0] as i32+v.0[1] as i32+v.0[14] as i32+v.0[15] as i32-25",
+        "let v:S<i32,4> =simd_shuffle(F,F,const{I([3,2,1,0])}); let w:S<i32,4> =simd_shuffle(F,v,const{I([0,2,4,6])}); let u:S<i32,4> =simd_shuffle(F,v,const{I([7,1,4,2])}); v.0[0]+w.0[0]+w.0[1]+w.0[2]+w.0[3]+u.0[0]+u.0[1]+u.0[2]+u.0[3]-1159",
         "let v:S<u8,32> =simd_shuffle(A,B,const{I([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31])}); v.0[31] as i32+v.0[6] as i32",
         // A constant with a name holds the lane numbers, also one that an impl's own argument gives.
         "const N:I<4> =I([4,1,7,2]); let v:S<i32,4> =simd_shuffle(F,F,N); v.0[0]+v.0[1]+v.0[3]+39",

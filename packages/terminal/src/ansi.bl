@@ -14,8 +14,8 @@
 
 use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
-use core::simd::{Simd, cmp::SimdPartialOrd as _};
 
+use blaze_memchr::memchr_iter;
 use blaze_own::{AllocFailure, String, Vec};
 
 pub use crate::table::{wrap_ansi_in, wrap_ansi_into};
@@ -79,18 +79,6 @@ fn skip_while(bytes: &[u8], at: usize, passes: impl Fn(u8) -> bool) -> usize {
     at
 }
 
-/// The first place at or after `at` that is no parameter of a CSI sequence, `0x30..=0x3f`. Most end in 16 bytes.
-#[inline]
-fn skip_parameters(bytes: &[u8], at: usize) -> usize {
-    if let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<16>) {
-        let above = Simd::from_array(*chunk) - Simd::splat(0x30);
-        if let Some(lane) = above.simd_ge(Simd::splat(16)).first_set() {
-            return at + lane;
-        }
-    }
-    skip_while(bytes, at, |b| matches!(b, 0x30..=0x3f))
-}
-
 /// [`scan_escape_len`] for [`EscapeMode::Segments`]. `bytes` start with ESC.
 fn escape_len(bytes: &[u8]) -> usize {
     let Some(&second) = bytes.get(1) else {
@@ -99,7 +87,7 @@ fn escape_len(bytes: &[u8]) -> usize {
     match second {
         // CSI: ESC [ <param 0x30..=0x3f>* <intermediate 0x20..=0x2f>* <final 0x40..=0x7e>
         b'[' => {
-            let at = skip_parameters(bytes, 2);
+            let at = skip_while(bytes, 2, |b| matches!(b, 0x30..=0x3f));
             let at = skip_while(bytes, at, |b| matches!(b, 0x20..=0x2f));
             skip_one(bytes, at, |b| matches!(b, 0x40..=0x7e))
         }
@@ -249,14 +237,14 @@ fn strip_into_planted<W: fmt::Write>(
 /// Write `input` without its ANSI escape sequences into `out`. For what need not be text: every
 /// other byte is kept, also where it is not UTF-8. Of text this makes what [`strip_into`] makes.
 pub fn strip_bytes_into<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result<(), AllocFailure> {
-    let mut rest = input;
-    loop {
-        rest = rest.split_at(out.try_extend_until(rest, 0x1b)?).1;
-        if rest.is_empty() {
-            return Ok(());
-        }
-        rest = rest.split_at(escape_len(rest)).1;
+    let mut done = 0;
+    for at in memchr_iter(0x1b, input) {
+        // An escape may hold others: the end of an OSC is one.
+        let Some(text) = input.get(done..at) else { continue };
+        out.try_extend_from_slice(text)?;
+        done = at + escape_len(input.split_at(at).1);
     }
+    out.try_extend_from_slice(input.split_at(done).1)
 }
 
 /// Return a copy of `input` with all ANSI escape sequences stripped, allocated in `alloc`.
