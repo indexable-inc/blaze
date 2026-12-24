@@ -13,6 +13,7 @@ comptime {
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/forward.zig");
+    _ = @import("codegen/frozen.zig");
     _ = @import("codegen/glibc.zig");
     _ = @import("codegen/gpu/msl.zig");
     _ = @import("codegen/inline_asm.zig");
@@ -20,7 +21,6 @@ comptime {
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
     _ = @import("codegen/native.zig");
-    _ = @import("codegen/frozen.zig");
     _ = @import("codegen/pack.zig");
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("codegen/regalloc.zig");
