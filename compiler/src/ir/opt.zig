@@ -58,7 +58,6 @@ pub const explainOrder = @import("opt/effects.zig").explain;
 /// Single passes, for tests of what a code generator makes of their output.
 pub const testing = if (@import("builtin").is_test) struct {
     pub const autovec = @import("opt/autovec.zig");
-    pub const distributeDispatch = @import("opt/cfg.zig").distributeDispatch;
     pub const forwardStores = @import("opt/dse.zig").run;
     pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions;
     pub const periodic = @import("opt/periodic.zig").run;

@@ -501,8 +501,6 @@ pub const Function = struct {
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
     machine: ?*const Machine = null,
     attrs: Attributes = .{},
-    /// Set by closed-program resolution. Missing metadata forbids elision.
-    heap: enum { ordinary, allocate, release } = .ordinary,
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,

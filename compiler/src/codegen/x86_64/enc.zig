@@ -135,6 +135,9 @@ pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
 pub fn andImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 4, dst, v);
 }
+pub fn orImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+    try alu(b, a, 1, dst, v);
+}
 pub fn xorImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 6, dst, v);
 }

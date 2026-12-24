@@ -70,8 +70,6 @@ pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
     resolved: IdMap(T, T) = .empty,
-    default_alloc: ?T = null,
-    default_free: ?T = null,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: IdMap(Def, ?intrinsics.Rule) = .empty,
@@ -264,14 +262,6 @@ pub const Dispatch = struct {
             // A symbol joins the two sides by registers alone.
             try self.forwards.put(queue.a, key, result);
             return key;
-        }
-        // A program-supplied allocator can observe each call. Only the
-        // runtime fallback with an unchanged ABI permits elision.
-        if (direct == null and wanted.kind == .internal and queue.out.loads == null and !queue.open) {
-            if (q.lang(.start)) |start| if (start.crate == d.crate) {
-                if (has(q, f.def, .rustc_allocator)) self.default_alloc = result;
-                if (has(q, f.def, .rustc_deallocator)) self.default_free = result;
-            };
         }
         try self.resolved.put(queue.a, key, result);
         return result;
