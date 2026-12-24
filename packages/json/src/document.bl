@@ -3,6 +3,7 @@
 //! insertion order even when a duplicate replaces a whole subtree.
 
 use core::alloc::Allocator;
+use core::hash::BuildHasher;
 
 use blaze_data::{Sink, pointer};
 use blaze_own::{BTreeMap, String, Vec};
@@ -34,15 +35,23 @@ pub enum Node<'t> {
     Map(usize),
 }
 
+/// Input bytes the reader already checked for quotes, escapes and control bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct Plain<'t>(&'t str);
+
+impl<'t> Plain<'t> {
+    pub(crate) fn text(self) -> &'t str { self.0 }
+}
+
 #[derive(Clone, Copy)]
 enum Text<'t> {
-    Plain(&'t str),
+    Plain(Plain<'t>),
     Decoded(usize, usize),
 }
 
 impl<'t> Text<'t> {
     fn store<A: Allocator>(s: Str<'t>, decoded: &mut String<A>) -> Self {
-        if let Some(text) = s.as_plain() { return Self::Plain(text); }
+        if let Some(text) = s.as_plain() { return Self::Plain(Plain(text)); }
         let start = decoded.len();
         s.decode_into(decoded);
         Self::Decoded(start, decoded.len())
@@ -50,7 +59,7 @@ impl<'t> Text<'t> {
 
     fn read<'a>(self, decoded: &'a str) -> Option<&'a str> where 't: 'a {
         match self {
-            Self::Plain(text) => Some(text),
+            Self::Plain(text) => Some(text.text()),
             Self::Decoded(start, end) => decoded.get(start..end),
         }
     }
@@ -119,19 +128,35 @@ impl Slot<'_> {
     }
 }
 
+// Keep at most one key per four filter bits on average. Even when every
+// key collides, the ordered index bounds the length of a sibling scan.
+pub(super) const INDEX_AT: usize = 64;
+
 struct Open<A: Allocator> {
     slot: usize,
     first: usize,
     last: usize,
     len: usize,
+    seen: [u64; 4],
     keys: Option<BTreeMap<String<A>, usize, A>>,
 }
 
 impl<A: Allocator + Clone> Open<A> {
-    /// Small objects need no separate index. For wide objects, bound the cost
-    /// of duplicate detection by switching to an ordered index once.
-    fn position(&self, key: &str, doc: &Document<'_, A>) -> Option<usize> {
+    /// Only a clear bit rules out a duplicate. Checking the length and ends of
+    /// the decoded UTF-8 text costs the same for short and long keys. Compare
+    /// the whole name on a possible hit, including keys written with escapes.
+    fn position(&mut self, key: &str, doc: &Document<'_, A>) -> Option<usize> {
         if let Some(keys) = &self.keys { return keys.get(key).copied(); }
+        let bytes = key.as_bytes();
+        let first = bytes.first().copied().unwrap_or(0);
+        let last = bytes.last().copied().unwrap_or(0);
+        let tag = blaze_hash::FixedState.hash_one((bytes.len(), first, last)) as u8;
+        let word = &mut self.seen[usize::from(tag / 64)];
+        let bit = 1u64 << (tag % 64);
+        if *word & bit == 0 {
+            *word |= bit;
+            return None;
+        }
         let mut i = self.first;
         while i != 0 {
             let child = doc.slots.get(i)?;
@@ -142,7 +167,7 @@ impl<A: Allocator + Clone> Open<A> {
         None
     }
 
-    fn append(&mut self, doc: &mut Document<'_, A>, i: usize) -> Option<()> {
+    fn append(&mut self, doc: &mut Document<'_, A>, i: usize, named: bool) -> Option<()> {
         if self.last == 0 {
             self.first = i;
         } else {
@@ -150,7 +175,7 @@ impl<A: Allocator + Clone> Open<A> {
         }
         self.last = i;
         self.len += 1;
-        if self.len >= 16 && doc.slots.get(i)?.key.is_some() {
+        if named && self.len >= INDEX_AT {
             let mut child = if self.keys.is_none() { self.first } else { i };
             let alloc = doc.slots.pages.allocator();
             let keys = self.keys.get_or_insert_with(|| BTreeMap::new_in(alloc.clone()));
@@ -166,8 +191,8 @@ impl<A: Allocator + Clone> Open<A> {
     }
 }
 
-enum Step<'a> {
-    Value(Option<&'a str>, Node<'a>),
+enum Step<'a, 't> {
+    Value(&'a Slot<'t>),
     End,
 }
 
@@ -196,7 +221,7 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
                     Event::Key(s) => {
                         let text = Text::store(s, &mut doc.decoded);
                         let name = text.read(doc.decoded.as_str()).ok_or(unfinished)?;
-                        replace = open.last().ok_or(unfinished)?.position(name, &doc);
+                        replace = open.last_mut().ok_or(unfinished)?.position(name, &doc);
                         if replace.is_some() && limits.duplicates == Duplicates::Refuse {
                             return Err(Error { at: item.at, what: What::DuplicateKey });
                         }
@@ -223,15 +248,16 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
                     i
                 }
                 None => {
+                    let named = key.is_some();
                     let i = doc.slots.push(Slot { key: key.take(), kind, first: 0, next: 0 }).ok_or(unfinished)?;
                     if let Some(parent) = open.last_mut() {
-                        parent.append(&mut doc, i).ok_or(unfinished)?;
+                        parent.append(&mut doc, i, named).ok_or(unfinished)?;
                     }
                     i
                 }
             };
             if matches!(kind, Kind::List(_) | Kind::Map(_)) {
-                open.push(Open { slot: i, first: 0, last: 0, len: 0, keys: None });
+                open.push(Open { slot: i, first: 0, last: 0, len: 0, seen: [0; 4], keys: None });
             }
         }
         Ok(doc)
@@ -258,7 +284,7 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
         Ok(current.and_then(|slot| slot.node(self.decoded.as_str())))
     }
 
-    fn walk_in<'a, S: Allocator + 'a>(&'a self, scratch: S) -> impl Iterator<Item = Step<'a>> + 'a {
+    fn walk_in<'a, S: Allocator + 'a>(&'a self, scratch: S) -> impl Iterator<Item = Step<'a, 't>> + 'a {
         let mut resume = Vec::new_in(scratch);
         let mut next = Some(0);
         core::iter::from_fn(move || {
@@ -268,16 +294,14 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
                 return Some(Step::End);
             };
             let slot = self.slots.get(i)?;
-            let key = slot.key.and_then(|k| k.read(self.decoded.as_str()));
-            let node = slot.node(self.decoded.as_str())?;
-            let following = if matches!(node, Node::Map(_) | Node::List(_)) {
+            let following = if matches!(slot.kind, Kind::Map(_) | Kind::List(_)) {
                 resume.push(slot.next);
                 slot.first
             } else {
                 slot.next
             };
             next = (following != 0).then_some(following);
-            Some(Step::Value(key, node))
+            Some(Step::Value(slot))
         })
     }
 
@@ -286,8 +310,11 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
     pub fn nodes_in<'a, S: Allocator + 'a>(
         &'a self, scratch: S,
     ) -> impl Iterator<Item = (Option<&'a str>, Node<'a>)> + 'a {
-        self.walk_in(scratch).filter_map(|step| match step {
-            Step::Value(key, node) => Some((key, node)),
+        self.walk_in(scratch).filter_map(move |step| match step {
+            Step::Value(slot) => {
+                let key = slot.key.and_then(|k| k.read(self.decoded.as_str()));
+                Some((key, slot.node(self.decoded.as_str())?))
+            }
             Step::End => None,
         })
     }
@@ -297,15 +324,23 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
         let mut out = String::new_in(alloc.clone());
         let mut writer = Writer::with_options_in(&mut out, options, alloc.clone());
         for step in self.walk_in(alloc) {
-            let Step::Value(key, node) = step else { writer.end()?; continue; };
-            if let Some(key) = key { writer.key(key)?; }
-            match node {
-                Node::Null => writer.null()?,
-                Node::Bool(b) => writer.bool(b)?,
-                Node::Number(n) => writer.number(Spelling(n))?,
-                Node::Text(text) => writer.text(text)?,
-                Node::List(n) => writer.start_list(n)?,
-                Node::Map(n) => writer.start_map(n)?,
+            let Step::Value(slot) = step else { writer.end()?; continue; };
+            // Decoded ranges were taken at both ends of a single append to
+            // the string. Only borrowed input is already safe between quotes.
+            if let Some(key) = slot.key {
+                match key {
+                    Text::Plain(s) => writer.plain_key(s)?,
+                    Text::Decoded(start, end) => writer.key(&self.decoded.as_str()[start..end])?,
+                }
+            }
+            match slot.kind {
+                Kind::Null => writer.null()?,
+                Kind::Bool(b) => writer.bool(b)?,
+                Kind::Number(n) => writer.number(n)?,
+                Kind::Text(Text::Plain(s)) => writer.plain_text(s)?,
+                Kind::Text(Text::Decoded(start, end)) => writer.text(&self.decoded.as_str()[start..end])?,
+                Kind::List(n) => writer.start_list(n)?,
+                Kind::Map(n) => writer.start_map(n)?,
             }
         }
         writer.finish()?;

@@ -306,23 +306,49 @@ impl<'t, S: Allocator> Reader<'t, S> {
             State::FirstInMap => true,
             State::FirstInList | State::Value => false,
         };
-        if !want_key {
-            let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
-            return self.value(expected, take, keep).map(Some);
-        }
         let at = self.at;
-        if self.peek() != Some(b'"') {
+        let byte = self.peek();
+        if want_key && byte != Some(b'"') {
             let expected = if self.state == State::FirstInMap { Expected::KeyOrEndMap } else { Expected::Key };
             return Err(self.unexpected(at, expected));
         }
-        let key = self.string()?;
-        self.spaces();
-        if self.peek() != Some(b':') {
-            return Err(self.unexpected(self.at, Expected::Colon));
-        }
-        self.at += 1;
-        self.state = State::Value;
-        Ok(Some(take(Item { at, event: Event::Key(key) })))
+        let event = match byte {
+            Some(b'{') => {
+                self.open(true)?;
+                return Ok(Some(take(Item { at, event: Event::StartMap })));
+            }
+            Some(b'[') => {
+                self.open(false)?;
+                return Ok(Some(take(Item { at, event: Event::StartList })));
+            }
+            Some(b'"') => {
+                let text = self.string()?;
+                if want_key {
+                    self.spaces();
+                    if self.peek() != Some(b':') {
+                        return Err(self.unexpected(self.at, Expected::Colon));
+                    }
+                    self.at += 1;
+                    self.state = State::Value;
+                    return Ok(Some(take(Item { at, event: Event::Key(text) })));
+                }
+                Event::Text(text)
+            }
+            Some(b't') => self.literal("true", Event::Bool(true))?,
+            Some(b'f') => self.literal("false", Event::Bool(false))?,
+            Some(b'n') => self.literal("null", Event::Null)?,
+            Some(b'-' | b'0'..=b'9') => {
+                let token = Number::read(self.text, &mut self.at, self.most_number_len, keep)?;
+                self.state = State::AfterValue;
+                return token.map(Some);
+            }
+            None | Some(_) => {
+                let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
+                return Err(self.unexpected(at, expected));
+            }
+        };
+        self.state = State::AfterValue;
+        Ok(Some(take(Item { at, event })))
     }
 
     /// The `]` or `}` at the cursor.
@@ -348,37 +374,6 @@ impl<'t, S: Allocator> Reader<'t, S> {
             false => State::FirstInList,
         };
         Ok(())
-    }
-
-    fn value<T>(
-        &mut self,
-        expected: Expected,
-        take: impl FnOnce(Item<'t>) -> T,
-        keep: impl FnOnce(Number<'t>) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let at = self.at;
-        let event = match self.peek() {
-            Some(b'{') => {
-                self.open(true)?;
-                return Ok(take(Item { at, event: Event::StartMap }));
-            }
-            Some(b'[') => {
-                self.open(false)?;
-                return Ok(take(Item { at, event: Event::StartList }));
-            }
-            Some(b'"') => Event::Text(self.string()?),
-            Some(b't') => self.literal("true", Event::Bool(true))?,
-            Some(b'f') => self.literal("false", Event::Bool(false))?,
-            Some(b'n') => self.literal("null", Event::Null)?,
-            Some(b'-' | b'0'..=b'9') => {
-                let token = Number::read(self.text, &mut self.at, self.most_number_len, keep)?;
-                self.state = State::AfterValue;
-                return token;
-            }
-            None | Some(_) => return Err(self.unexpected(at, expected)),
-        };
-        self.state = State::AfterValue;
-        Ok(take(Item { at, event }))
     }
 
     fn literal(&mut self, word: &'static str, event: Event<'t>) -> Result<Event<'t>, Error> {
