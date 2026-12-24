@@ -116,6 +116,17 @@ pub fn headers(a: A, io: Io, lib: Library) ![]const S {
     return dirs.items;
 }
 
+/// Those of `dirs` that are there. Debian has a directory of headers for each processor, and Fedora has none; a compiler
+/// that is granted a directory that is not there does not start.
+pub fn present(a: A, io: Io, dirs: []const S) ![]const S {
+    var there: std.ArrayList(S) = .empty;
+    for (dirs) |dir| {
+        Io.Dir.cwd().access(io, dir, .{}) catch continue;
+        try there.append(a, dir);
+    }
+    return there.items;
+}
+
 fn load(a: A, io: Io, dirs: []const S, name: S, h: *std.crypto.hash.Blake3, depth: u8) !?Library {
     if (depth > 16) return null;
     const text = for (if (isFileName(name)) dirs else &.{}) |dir| {
@@ -413,6 +424,8 @@ test "rust.host pkg-config lets the C compiler read only directories of the syst
     try tmp.dir.writeFile(t.io, .{ .sub_path = "open.pc", .data = "Version: 1\nCflags: -I${sysroot}/ -I/ -I/usr -I/usr/ -I/usr/../etc -I/opt -I/etc -I/home -I. -I -I/usr/lib/ -I/usr/lib/../lib -I/usr/none-of-it -I/usr/lib\n" });
     const lib = (try machine(a, t.io, &.{root}, "open")).library.?;
     try t.expectEqualDeep(&[_]S{"/usr/lib"}, try headers(a, t.io, lib));
+    const absent = try std.fs.path.join(a, &.{ root, "absent" });
+    try t.expectEqualDeep(&[_]S{root}, try present(a, t.io, &.{ absent, root }));
     const mine = try std.fmt.allocPrint(a, "-I{s}", .{root});
     if (!std.mem.startsWith(u8, root, "/usr/") and !std.mem.startsWith(u8, root, "/opt/"))
         try t.expectEqual(0, (try headers(a, t.io, .{ .name = "x", .version = "1", .cflags = mine })).len);

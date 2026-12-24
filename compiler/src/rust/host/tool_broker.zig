@@ -219,12 +219,15 @@ pub const Broker = struct {
         const sdk = try b.apple(a, request.cwd, command, why);
         const ran = if (sdk) |one|
             try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
-        else if (b.headers and (std.mem.eql(u8, command[0], "cc") or std.mem.eql(u8, command[0], "c++")))
+        else if (b.headers and (std.mem.eql(u8, command[0], "cc") or std.mem.eql(u8, command[0], "c++"))) ran: {
             // After a library of this machine, a compiler reads its headers, and those of the system after Zig's, as
             // with the SDK. `ar` would take `-idirafter` for its letters.
-            try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &.{ "-idirafter", libraries.include[0], "-idirafter", libraries.include[1] } }), try std.mem.concat(a, S, &.{ &libraries.include, b.includes.items }))
-        else
-            try b.run(a, request.cwd, command, &.{});
+            const system = try libraries.present(a, b.io, &libraries.include);
+            var words: std.ArrayList(S) = .empty;
+            try words.appendSlice(a, command);
+            for (system) |dir| try words.appendSlice(a, &.{ "-idirafter", dir });
+            break :ran try b.run(a, request.cwd, words.items, try std.mem.concat(a, S, &.{ system, b.includes.items }));
+        } else try b.run(a, request.cwd, command, &.{});
         try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, std.json.fmt(request.args, .{}), ran.stderr });
         host.Runner.ended(ran.term) catch |err| {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
