@@ -890,8 +890,15 @@ const One = struct {
         }
 
         /// What the failed assertion calls. A signature says only that it panics.
-        pub fn asserted(c: Calls, message: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !void {
+        pub fn asserted(c: Calls, _: usize, message: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !void {
             if (c.one.e.question == .contract) try c.one.edge(try dispatch.failed(c.one.e.q, message), T.no_args);
+        }
+        /// To evaluate a constant asks for signatures, so a signature takes every way.
+        pub fn holds(_: Calls, _: *const g.Body, _: usize, _: @FieldType(g.Terminator, "assert")) !bool {
+            return false;
+        }
+        pub fn taken(_: Calls, _: *const g.Body, _: usize, _: @FieldType(g.Terminator, "switch_int")) !?g.Block {
+            return null;
         }
 
         pub fn ts(c: Calls) ty.Types {
@@ -905,6 +912,10 @@ const One = struct {
         }
         pub fn isNonNull(c: Calls, d: Def) bool {
             return c.one.e.q.langOf(d) == .non_null;
+        }
+        pub fn isWrapper(c: Calls, d: Def) bool {
+            const lang = c.one.e.q.langOf(d);
+            return lang == .maybe_uninit or lang == .manually_drop;
         }
         /// A type of the body with what the caller put into it. Null where nobody can say.
         pub fn whole(c: Calls, t: T) error{OutOfMemory}!?T {

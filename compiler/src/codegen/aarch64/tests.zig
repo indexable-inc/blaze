@@ -70,8 +70,8 @@ test "native frameless leaves extract across two registers in either shift order
     defer out.deinit(a);
     for (out.fn_byte_offsets.items, out.fn_frame_sizes.items) |offset, frame| {
         try std.testing.expectEqual(@as(u32, 0), frame);
-        // Two entry moves, then EXTR Xd, X9, X10, #51.
-        try std.testing.expectEqual(@as(u32, 0x93ca_cd20), out.words.items[offset / 4 + 2] & 0xffff_ffe0);
+        // The parameters are still where the caller left them: EXTR X0, X0, X1, #51. Then RET.
+        try std.testing.expectEqualSlices(u32, &.{ 0x93c1_cc00, 0xd65f_03c0 }, out.words.items[offset / 4 ..][0..2]);
     }
 }
 
@@ -261,15 +261,15 @@ test "native complements and same-source shifted operands take one instruction" 
     var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     const expected = [_]u32{
-        0xaa29_03e0,
-        enc.subRegShift(0, 9, 9, true, 7),
-        enc.subRegShift(0, 9, 9, false, 7),
-        enc.orrRegShift(0, 9, 9, true, 8),
-        enc.orrRegShift(0, 9, 9, false, 8),
+        0xaa20_03e0,
+        enc.subRegShift(0, 0, 0, true, 7),
+        enc.subRegShift(0, 0, 0, false, 7),
+        enc.orrRegShift(0, 0, 0, true, 8),
+        enc.orrRegShift(0, 0, 0, false, 8),
     };
     for (out.fn_byte_offsets.items, expected) |offset, word| {
-        // Entry copies X0 to X9. Only the destination depends on allocation.
-        try std.testing.expectEqual(word, out.words.items[offset / 4 + 1] & 0xffff_ffe0);
+        // The parameter arrives and the result leaves in X0, so nothing moves.
+        try std.testing.expectEqualSlices(u32, &.{ word, 0xd65f_03c0 }, out.words.items[offset / 4 ..][0..2]);
     }
 }
 
@@ -441,7 +441,7 @@ test "DSE split overwrite emits the same words as writing fresh storage" {
         try b.ret(x);
         const id = try module.addFunction(a, try b.finish());
         const f = &module.functions.items[id];
-        const changed = @import("../../ir/opt/dse.zig").run(f, .{ .words = &.{}, .bit_len = 0 }, &.{});
+        const changed = @import("../../ir/opt.zig").testing.forwardStores(f, .{ .words = &.{}, .bit_len = 0 }, &.{});
         try std.testing.expectEqual(fill, changed);
         var out = try compileModule(a, &module, .native, .native());
         defer out.deinit(a);

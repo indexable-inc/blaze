@@ -115,6 +115,16 @@ pub const Enum = struct {
         for (e.values) |v| if (v < 0) return true;
         return false;
     }
+    /// What every tag is less than, where that says more than the width of the tag and fits `Known`.
+    fn limit(e: *const Enum) ?@FieldType(ssa.Known, "below") {
+        var most: u128 = e.count - 1;
+        if (e.values.len != 0) {
+            most = 0;
+            for (e.values) |v| most = @max(most, @as(u128, @intCast(v)));
+        }
+        if (most >= layout.mask(e.tagWidth())) return null;
+        return std.math.cast(@FieldType(ssa.Known, "below"), most + 1);
+    }
     /// The tag's bytes. An enum with one possible variant has none.
     pub fn tagBytes(e: *const Enum) ?struct { offset: u32, size: u8 } {
         return switch (e.info.tag) {
@@ -224,6 +234,11 @@ pub fn assign(c: *C, dest: places.Slot, e: *const Enum, r: g.Rvalue) !void {
                 if (payload == ssa.NONE) payload = try c.b.constU64(0);
                 return values.put(c, dest, .{ .pair = .{ .lo = try c.b.constU64(@intCast(tag.?)), .hi = payload } });
             }
+            // Zero as the tag of another variant is no value of this one.
+            if (tag == null and payload != ssa.NONE and e.info.tag == .niche) {
+                const n = e.info.tag.niche;
+                if ((0 -% n.value) & layout.mask(n.width) <= n.last - n.first) payload = try c.b.know(payload, .{ .nonzero = true });
+            }
             const word = if (tag) |n| try c.b.constU64(@intCast(n)) else if (payload != ssa.NONE) payload else try c.b.constU64(0);
             try values.put(c, dest, .{ .word = word });
         },
@@ -258,7 +273,8 @@ pub fn discriminant(c: *C, p: g.Place) !wide.Pair {
     switch (e.info.tag) {
         .none, .single => unreachable,
         .direct => |w| {
-            if (!e.signed()) return .{ .lo = raw, .hi = zero };
+            // The tag is that of a variant, whose number may index a table or be all that a match asks for.
+            if (!e.signed()) return .{ .lo = if (e.limit()) |n| try b.know(raw, .{ .below = n }) else raw, .hi = zero };
             const lo = try (lower.Integer{ .bits = @intCast(@as(u16, w) * 8), .signed = true }).extend(b, raw);
             return .{ .lo = lo, .hi = try b.asr(lo, try b.constU64(63)) };
         },
@@ -336,6 +352,7 @@ const Database = struct {
 
 test "rust.code implicit discriminants and niche variants round trip through projections" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -378,7 +395,7 @@ test "rust.code implicit discriminants and niche variants round trip through pro
             } else stmts[2].assign.value = .{ .discriminant = .of(@fromBackingInt(3)) };
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
-            var code = try native.publish(a, &module);
+            var code = try calling.publish(a, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64) callconv(.c) u64, id);
             for (0..2048) |_| {

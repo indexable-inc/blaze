@@ -454,7 +454,7 @@ test "codegen.x86_64.vendor makes code for what the library declares" {
                 i += 1;
             };
             for (call.out, out.items, 0..) |name, s, n| try operands.append(a, .{ .reg = .{ .name = name, .explicit = true, .written = true, .late = true, .out = .{ .offset = @intCast(n * 64), .size = bytes(s) } } });
-            for ([_]@import("../../ir/ssa/convention.zig").Target{ .sysv, .win64 }) |target| {
+            for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .win64 }) |target| {
                 var o: @import("../assembler.zig").Output = .{ .a = a };
                 _ = inline_asm.make(&o, target, .{ .template = &.{.{ .text = call.text }}, .operands = operands.items }) catch |err| {
                     std.debug.print("{t}: {s}: {s}\n", .{ err, line, call.text });

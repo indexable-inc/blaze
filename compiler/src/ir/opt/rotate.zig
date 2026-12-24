@@ -1,0 +1,147 @@
+//! Loop rotation. A loop that asks at its top whether to go on takes a branch and a jump each turn. Here the way back
+//! gets a copy of the question, so a turn takes one branch, and the top asks once, before the first turn.
+//!
+//! The copy is all that stands between the end of a turn and the next one, as the top was, so the same questions are
+//! asked in the same order. Passes that look for counted loops want the question at the top: this comes after them.
+const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
+const cfg = @import("cfg.zig");
+const cost = @import("cost.zig");
+const thread = @import("thread.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
+const A = std.mem.Allocator;
+const F = ssa.Function;
+const Block = ssa.BlockId;
+const NONE = ssa.NONE;
+
+/// Loops inside each other need one round each, from the inside.
+const rounds = 4;
+
+/// Whether a look at the graph may pay. A loop without a phi is of no interest.
+pub fn candidate(f: F) bool {
+    if (f.blocks.items.len < 3 or f.insts.len > cost.flow_insts) return false;
+    return std.mem.findScalar(ssa.Op, f.insts.items(.op), .jump) != null and std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi) != null;
+}
+
+pub fn run(a: A, f: *F, scratch: A) !bool {
+    if (!candidate(f.*)) return false;
+    var changed = false;
+    for (0..rounds) |_| {
+        var arena = std.heap.ArenaAllocator.init(scratch);
+        defer arena.deinit();
+        if (!try round(a, f, arena.allocator())) break;
+        _ = try cfg.simplify(a, f, arena.allocator(), null);
+        changed = true;
+    }
+    return changed;
+}
+
+fn round(a: A, f: *F, s: A) !bool {
+    const tree = try ssa.computeDominators(s, f);
+    var ways: std.ArrayList(thread.Way) = .empty;
+    const inside = try Bitset.init(s, f.blocks.items.len);
+    var i = tree.rpo_order.len;
+    while (i > 1) {
+        i -= 1;
+        const top = tree.rpo_order[i];
+        const back = wayBack(f, &tree, top) orelse continue;
+        if (!movable(f, top) or fills(f, top) or !try leaves(f, s, inside, top, back)) continue;
+        // Two copies in one round must not touch: each changes the edges of its neighbours.
+        const end = f.terminator(top);
+        for (ways.items) |w| {
+            const other = f.terminator(w.over);
+            const near = [_]Block{ w.over, w.from, other.rhs, other.aux };
+            if (std.mem.findAny(Block, &near, &.{ top, back, end.rhs, end.aux }) != null) break;
+        } else try ways.append(s, .{ .from = back, .over = top, .to = NONE });
+        if (ways.items.len == cost.rotated_loops) break;
+    }
+    if (ways.items.len == 0) return false;
+    try thread.whole(a, f, ways.items, s);
+    return true;
+}
+
+/// The one block that goes back to `top`, if it does nothing else at its end.
+fn wayBack(f: *const F, tree: *const ssa.DomInfo, top: Block) ?Block {
+    var back: ?Block = null;
+    for (f.predsOf(top)) |from| {
+        if (tree.idom[from] == NONE or !tree.dominates(top, from)) continue;
+        if (back != null) return null;
+        back = from;
+    }
+    const from = back orelse return null;
+    return if (from != top and f.terminator(from).op == .jump) from else null;
+}
+
+/// Whether the top is a short question.
+fn movable(f: *const F, top: Block) bool {
+    const info = f.blocks.items[top];
+    const end = f.terminator(top);
+    if (end.op != .branch or end.rhs == end.aux) return false;
+    var body: usize = 0;
+    for (f.insts.items(.op)[info.inst_start + 1 .. info.inst_end - 1]) |op| {
+        if (op == .phi or op == .const_u64) continue;
+        if (!op.isPureValue() and !op.isLoad()) return false;
+        body += 1;
+    }
+    return body <= cost.rotated_insts;
+}
+
+/// The code generator writes eight bytes at a time for a loop that fills with a byte, which it knows by its shape.
+fn fills(f: *const F, top: Block) bool {
+    const body = f.blocks.items[f.terminator(top).rhs];
+    return body.inst_end - body.inst_start == 5 and f.insts.items(.op)[body.inst_start + 3] == .store8;
+}
+
+/// Whether one way out of `top` stays in the loop and the other leaves it. Else the copy would save no jump.
+fn leaves(f: *const F, s: A, inside: Bitset, top: Block, back: Block) !bool {
+    inside.clearAll();
+    inside.set(top);
+    var todo: std.ArrayList(Block) = .empty;
+    defer todo.deinit(s);
+    if (!inside.get(back)) try todo.append(s, back);
+    inside.set(back);
+    // Each block goes in once.
+    while (todo.pop()) |b| for (f.predsOf(b)) |from| {
+        if (inside.get(from)) continue;
+        inside.set(from);
+        try todo.append(s, from);
+    };
+    const end = f.terminator(top);
+    return inside.get(end.rhs) != inside.get(end.aux);
+}
+
+test "a turn of a loop that asks at its top takes one branch" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const top = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const n = try b.param(1);
+    const zero = try b.constU64(0);
+    for (0..2) |v| try b.writeVar(@intCast(v), entry, zero);
+    try b.jump(top);
+    b.switchToBlock(top);
+    const i = try b.readVar(0, top);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+    b.switchToBlock(body);
+    try b.writeVar(1, body, try b.add(try b.readVar(1, body), try b.load8(try b.gep(p, i, 1), 0)));
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(top);
+    b.switchToBlock(exit);
+    try b.ret(try b.readVar(1, exit));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try run(a, &f, a));
+    try ssa.validateFunc(a, &f, null);
+    // The question before the first turn, the turns, and the end.
+    try t.expectEqual(3, f.blocks.items.len);
+    try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .jump));
+    const turn = f.terminator(1);
+    try t.expect(turn.op == .branch and turn.rhs == 1 and turn.aux == 2);
+    try t.expect(!try run(a, &f, a));
+}

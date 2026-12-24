@@ -283,8 +283,40 @@ const Writer = struct {
         try w.body(selected.name, try w.shape(selected.data));
     }
 
+    fn bare(w: Writer, n: tree.Index) !bool {
+        for ((try w.shape(w.t.as(.variant, n).data)).fields) |field| if (w.c.active(w.place(field))) return false;
+        return true;
+    }
+
+    /// One call writes the name of every variant without fields, so that a long list of them is a table and not as many
+    /// calls.
+    fn debugVariants(w: Writer, variants: []const tree.Index) !void {
+        try w.put("let __name=match self {");
+        for (variants) |n| {
+            if (!w.c.active(w.place(n))) continue;
+            const variant = w.t.as(.variant, n);
+            const data = try w.shape(variant.data);
+            try w.pattern(variant.name, data, "a");
+            try w.put("=>");
+            if (try w.bare(n)) {
+                try w.mark(variant.name);
+                try w.out.print(w.c.work, "\"{s}\"", .{w.v.word(@backingInt(variant.name))});
+            } else {
+                try w.put("return ");
+                try w.debug(variant.name, data);
+            }
+            try w.put(",");
+        }
+        try w.put("};__fmt.");
+        try w.put(w.tuple);
+        try w.put("(__name,&[])");
+    }
+
     fn enumeration(w: Writer, variants: []const tree.Index) !void {
         if (w.kind == .default) return w.defaultVariant(variants);
+        if (w.kind == .debug) for (variants) |n| {
+            if (w.c.active(w.place(n)) and try w.bare(n)) return w.debugVariants(variants);
+        };
         const compare = w.kind == .equal or w.kind == .order;
         if (compare or w.kind == .hash or w.kind == .check) {
             var active: usize = 0;
@@ -374,6 +406,8 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
         .{ "S", .hash, true, "{__Trait::call(&({self.0}),__state);__Trait::call(&({self.1}),__state);}" },
         .{ "S", .debug, true, "__fmt.positional(\"S\",&[&&({self.0}),&&({self.1}),])" },
         .{ "Config", .debug, false, "__fmt.named(\"Config\",&[\"a\",\"b\",],&[&&self.a,&&self.b,])" },
+        .{ "Code", .debug, false, "let __name=match self {Self::A=>\"A\",Self::B=>\"B\",Self::C=>\"C\",};__fmt.positional(__name,&[])" },
+        .{ "E", .debug, false, "let __name=match self {Self::A=>\"A\",Self::B(__a_0,)=>return __fmt.positional(\"B\",&[&__a_0,]),};__fmt.positional(__name,&[])" },
         .{ "Code", .equal, false, "__Disc(self)==__Disc(other)" },
         .{ "Code", .order, false, "__Trait::call(&__Disc(self),&__Disc(other))" },
         .{ "Code", .hash, false, "__Trait::call(&__Disc(self),__state);" },

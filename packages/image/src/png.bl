@@ -199,7 +199,7 @@ fn data<'a>(bytes: &'a [u8], from: usize, h: &Header) -> Result<Data<'a>, ImageE
     Ok(Data { idats, palette, transparency })
 }
 
-#[blaze::limit(block, io, suspend, positions, state, trusted = "blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row")]
+#[blaze::limit(block, io, suspend, positions, trusted = "blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row")]
 pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba: Option<u64>) -> Result<Image<A>, ImageError> {
     if bytes.get(..8) != Some(SIGNATURE.as_slice()) {
         return Err(ImageError::NotPng);
@@ -268,6 +268,9 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba:
             }
             let row = &block[start..start + stride];
             let y = int::idx(pass.y) + r * int::idx(pass.dy);
+            if pass.dx == 1 && size == 4 && h.whole_row(&data, row, &mut dest[y * int::idx(width) * 4..][..int::idx(width) * 4]) {
+                continue;
+            }
             for (i, x) in (int::idx(pass.x)..int::idx(width)).step_by(int::idx(pass.dx)).enumerate() {
                 let offset = (y * int::idx(width) + x) * size;
                 h.pixel(&data, row, i, depth, &mut dest[offset..offset + size])?;
@@ -311,7 +314,31 @@ impl Pass {
     }
 }
 
+/// Each `N` bytes of `row` as the four of one pixel.
+fn spread<const N: usize>(row: &[u8], out: &mut [u8], pixel: impl Fn([u8; N]) -> [u8; 4]) {
+    let (from, to) = (row.as_chunks::<N>().0, out.as_chunks_mut::<4>().0);
+    let count = from.len().min(to.len());
+    let (from, to) = (&from[..count], &mut to[..count]);
+    for at in 0..count {
+        to[at] = pixel(from[at]);
+    }
+}
+
 impl Header {
+    /// A row of whole bytes as RGBA. `false` for a row that needs [`Header::pixel`] at each place.
+    fn whole_row(&self, data: &Data<'_>, row: &[u8], out: &mut [u8]) -> bool {
+        if self.bits != 8 || self.indexed || !data.transparency.is_empty() {
+            return false;
+        }
+        match self.color {
+            Color::Grey => spread(row, out, |[a]: [u8; 1]| [a, a, a, 255]),
+            Color::GreyAlpha => spread(row, out, |[a, alpha]: [u8; 2]| [a, a, a, alpha]),
+            Color::Rgb => spread(row, out, |[r, g, b]: [u8; 3]| [r, g, b, 255]),
+            Color::Rgba => out.copy_from_slice(row),
+        }
+        true
+    }
+
     fn pixel(&self, data: &Data<'_>, row: &[u8], i: usize, depth: Depth, out: &mut [u8]) -> Result<(), ImageError> {
         let bits = usize::from(self.bits);
         let mut samples = [0u16; 4];
@@ -402,6 +429,26 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// Undo the filter `kind` of a row, whose pixels have `N` bytes, below the row `up`.
+fn unfilter_row<const N: usize>(kind: u8, cur: &mut [u8], up: &[u8]) {
+    let (cur, up) = (cur.as_chunks_mut::<N>().0, up.as_chunks::<N>().0);
+    let count = cur.len().min(up.len());
+    let (cur, up) = (&mut cur[..count], &up[..count]);
+    let (mut left, mut corner) = ([0u8; N], [0u8; N]);
+    for at in 0..count {
+        let (mut pixel, above) = (cur[at], up[at]);
+        for c in 0..N {
+            pixel[c] = pixel[c].wrapping_add(match kind {
+                1 => left[c],
+                3 => Cast::<u16, u8>::truncate((u16::from(left[c]) + u16::from(above[c])) / 2),
+                _ => paeth(left[c], above[c], corner[c]),
+            });
+        }
+        cur[at] = pixel;
+        (left, corner) = (pixel, above);
+    }
+}
+
 /// Undo each row's filter in place; each row is its filter byte, then `stride` bytes.
 fn unfilter(buf: &mut [u8], height: u32, stride: usize, bpp: usize) -> Result<(), ImageError> {
     for r in 0..int::idx(height) {
@@ -411,6 +458,17 @@ fn unfilter(buf: &mut [u8], height: u32, stride: usize, bpp: usize) -> Result<()
         let cur = &mut rest[..stride];
         // The row above, already unfiltered; none above the first.
         let up: Option<&[u8]> = if r == 0 { None } else { Some(&before[start - stride..start]) };
+        if let (1 | 3 | 4, Some(up)) = (kind, up) {
+            match bpp {
+                1 => unfilter_row::<1>(kind, cur, up),
+                2 => unfilter_row::<2>(kind, cur, up),
+                3 => unfilter_row::<3>(kind, cur, up),
+                4 => unfilter_row::<4>(kind, cur, up),
+                6 => unfilter_row::<6>(kind, cur, up),
+                _ => unfilter_row::<8>(kind, cur, up),
+            }
+            continue;
+        }
         match kind {
             0 => {}
             1 => {
@@ -503,7 +561,7 @@ pub(super) fn chunk<A: Allocator>(out: &mut Vec<u8, A>, name: ChunkName, data: &
     out.extend_from_slice(&sum.finish().to_be_bytes());
 }
 
-#[blaze::limit(block, io, suspend, positions, state, trusted = "Allocator::clone copies an allocator handle without side effects")]
+#[blaze::limit(block, io, suspend, positions, trusted = "Allocator::clone copies an allocator handle without side effects")]
 #[blaze::limit(block, trusted = "Allocator::clone copies an allocator handle without blocking")]
 pub(crate) fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc: A) -> Result<Vec<u8, A>, ImageError> {
     let (width, height) = (image.width(), image.height());

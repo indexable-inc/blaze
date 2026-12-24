@@ -105,7 +105,7 @@ const FnCompiled = struct {
     }
 };
 
-const opt = @import("../../ir/opt/driver.zig");
+const opt = @import("../../ir/opt.zig");
 const CompileBatch = struct {
     module: *const Module,
     mode: CodegenMode,
@@ -116,14 +116,14 @@ const CompileBatch = struct {
     arenas: []std.heap.ArenaAllocator,
     results: []FnCompiled,
     pending: ?[]bool,
-    output: opt.OutputAllocator,
+    output: ssa.jobs.Output,
     failures: []?anyerror,
 
     fn leaf(f: *const ssa.Function) bool {
         for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return false;
         return true;
     }
-    fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *opt.chase.CoreScratch) void {
+    fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *ssa.jobs.Scratch) void {
         if (batch.failures[id] != null) return;
         const f = &batch.module.functions.items[idx];
         const trace = @import("../../ir/explain.zig").Trace.get(batch.module, idx);
@@ -140,6 +140,10 @@ const CompileBatch = struct {
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
         result.* = .{};
+        if (f.absent()) {
+            result.frame = 0;
+            return;
+        }
         if (batch.store) |store| {
             const found = store.take(arena, idx, f, batch.ipra.callee_clobbers, result) catch |err| {
                 result.frame = err;
@@ -225,19 +229,7 @@ const CompileBatch = struct {
     }
 
     fn dispatch(batch: *CompileBatch, team: ?*work_pool.WorkPool, order: []usize) CodegenError!void {
-        if (order.len == 0) return;
-        if (team) |pool| {
-            opt.dispatch(pool, batch.module, order, batch, compile) catch return error.OutOfMemory;
-        } else {
-            var core: opt.chase.CoreScratch = undefined;
-            core.init(batch.output.child);
-            defer core.deinit();
-            for (order, 0..) |i, k| {
-                if (k + 1 < order.len) opt.prefetch(&batch.module.functions.items[order[k + 1]]);
-                batch.compile(i, 0, &core);
-                core.reset();
-            }
-        }
+        if (order.len != 0) try ssa.jobs.each(team, batch.module, order, batch, compile);
     }
 };
 
@@ -377,14 +369,14 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         if (team) |pool| pool.parallelFor(lanes, &merge, Merge.run) else try merge.copy(0);
         for (failures) |failure| if (failure) |err| return @errorCast(err);
         if (module.personality != null and !mode.isSfi()) {
-            const list = try scratch.alloc(unwind_tables.Function, count);
-            for (list, results, out.fn_byte_offsets.items) |*f, *r, start| f.* = .{
+            var list: std.ArrayList(unwind_tables.Function) = try .initCapacity(scratch, count);
+            for (results, out.fn_byte_offsets.items) |*r, start| if (r.words.items.len != 0) list.appendAssumeCapacity(.{
                 .start = start,
                 .end = start + @as(u32, @intCast(r.words.items.len * 4)),
                 .frame = if (r.unwind.frame) |*frame| frame else null,
                 .landings = try scratch.dupe(types.Landing, r.unwind.landings.items),
-            };
-            functions = list;
+            });
+            functions = list.items;
         }
         for (results) |*result| {
             try out.global_patches.appendSlice(allocator, result.globals.items);
@@ -531,7 +523,10 @@ test "rust.mono native parallel callers track register kills, tier and unwind fr
         var leaf = try ssa.SsaBuilder.init(a, "dep", &.{ .u64, .u64 }, .u64);
         defer leaf.deinit();
         leaf.switchToBlock(try leaf.createBlock());
-        try leaf.ret(if (case.sum) try leaf.add(try leaf.param(0), try leaf.param(1)) else try leaf.constU64(42));
+        const x = try leaf.param(0);
+        const y = try leaf.param(1);
+        // The sum needs a register of its own, because both parameters are read again. The constant needs only x0.
+        try leaf.ret(if (case.sum) try leaf.sub(try leaf.add(x, y), try leaf.mul(x, y)) else try leaf.constU64(42));
         _ = try m.addFunction(a, try leaf.finish());
         var cache = try saved.Store.open(a, t.io, try dir.dir.realPathFileAlloc(t.io, ".", a), .{ .name = "parallel", .goal = case.tier }, .aarch64_macos, .{}, &m);
         const expected = try compileModule(a, &m, .native, .{});

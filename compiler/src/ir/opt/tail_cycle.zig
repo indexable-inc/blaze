@@ -154,7 +154,7 @@ const Plan = struct {
             }
         }
         try cfg.rebuildPreds(a, &out);
-        _ = try cfg.simplifyCfg(a, &out);
+        _ = try cfg.simplify(a, &out, a, null);
         _ = try @import("dce_layout.zig").orderBlocks(a, &out, &.{}, true);
         return out;
     }

@@ -260,7 +260,11 @@ pub const Sections = struct {
                 try failed(queue, coverage, d, err);
                 continue;
             };
-            queue.placed(1) catch |err| try failed(queue, coverage, d, err);
+            queue.placed(1) catch |err| {
+                try failed(queue, coverage, d, err);
+                continue;
+            };
+            if (data.linkerKeeps(queue.q, d)) try queue.pool.keep(d);
         }
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
     }

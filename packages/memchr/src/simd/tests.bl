@@ -131,6 +131,14 @@ fn scan_parity(
         native::count_newlines(bytes),
         swar::count_newlines(bytes),
     )?;
+    for after_space in [false, true] {
+        same(
+            "count_ascii_words",
+            native::count_ascii_words(bytes, after_space),
+            oracle::count_ascii_words(bytes, after_space),
+        )?;
+    }
+    same("count_utf8_starts", native::count_utf8_starts(bytes), oracle::count_utf8_starts(bytes))?;
     parity(
         "find_string_or_escape",
         oracle::find_string_or_escape(bytes, a),

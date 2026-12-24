@@ -78,7 +78,7 @@ pub const Instance = struct {
     }
 };
 pub const Instances = IdMap(ty.Ty, Instance);
-pub const convention = @import("../../ir/ssa/convention.zig");
+pub const convention = ssa.convention;
 pub const Target = convention.Target;
 pub const Checks = struct {
     ub: bool,
@@ -143,7 +143,10 @@ pub const Foreign = struct {
         return (std.mem.findScalar(Symbol, &f.names, abi) orelse return false) % 2 == 0;
     }
 };
+/// What the body of a callee proves of the number that it returns. See `flow/contracts.zig`.
+pub const Returns = struct { callee: ty.Ty, bounds: []const @import("../body/contracts.zig").Bound };
 pub const Options = struct {
+    returns: []const Returns = &.{},
     /// Indexed by source argument, before splitting into ABI words.
     frozen_inputs: u32 = 0,
     /// For a cell, the host slot of each graph local. Argument zero points to the table of addresses.

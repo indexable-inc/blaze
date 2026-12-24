@@ -263,7 +263,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     var folded = false;
     var scale: ?Scale = null;
     {
-        var d = try @import("dom.zig").computeDominators(scratch, f);
+        var d = try ssa.computeDominators(scratch, f);
         defer d.deinit(scratch);
         const tree = try @import("loop_tree.zig").build(scratch, f, &d);
         defer scratch.free(tree);
@@ -305,7 +305,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
         }
     }
     if (scale) |plan| try materialize(a, f, scratch, plan);
-    if (folded) _ = try @import("cfg.zig").simplifyCfgWithScratch(a, f, scratch);
+    if (folded) _ = try @import("cfg.zig").simplify(a, f, scratch, null);
     return folded or scale != null;
 }
 
@@ -364,8 +364,8 @@ test "SCEV eliminates only implied checks and recurs a scaled offset" {
         var after: [64]u64 = @splat(0);
         try std.testing.expectEqual(expected, try execute(&f, 0, 0, &after));
         try std.testing.expectEqualSlices(u64, &before, &after);
-        try @import("validate.zig").validateFunc(a, &f, null);
-        try std.testing.expectEqual(@as(usize, if (safe) 5 else 6), f.blocks.items.len);
+        try ssa.validateFunc(a, &f, null);
+        try std.testing.expectEqual(@as(usize, if (safe) 4 else 6), f.blocks.items.len);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(!safe, std.mem.findScalar(ssa.Op, ops, .mul) != null);
     }
@@ -407,11 +407,11 @@ test "SCEV checked increment can wrap for an inclusive bound or a larger step" {
             var f = try b.finish();
             defer f.deinit(a);
             const safe = guard == .cmp_ult and stride == 1;
-            const validate = @import("validate.zig").validateFunc;
-            try cfg.joinAdjacent(a, &f);
+            const validate = ssa.validateFunc;
+            _ = try cfg.simplify(a, &f, a, null);
             try validate(a, &f, null);
             try std.testing.expectEqual(safe, try run(a, &f, a));
-            try cfg.joinAdjacent(a, &f);
+            _ = try cfg.simplify(a, &f, a, null);
             try validate(a, &f, null);
             var data: [64]u64 = @splat(0);
             try std.testing.expectEqual(@as(u64, if (safe) std.math.maxInt(u64) else 0), try @import("autovec.zig").executeLoop(&f, 0, 0, &data));
@@ -462,11 +462,11 @@ test "SCEV masked prefix removes only implied array checks" {
         try b.ret(try b.constU64(std.math.maxInt(u64)));
         var before = try b.finish();
         defer before.deinit(a);
-        var after = try @import("../verify_packet.zig").cloneFunction(a, &before);
+        var after = try before.clone(a);
         defer after.deinit(a);
         const safe = case == .dynamic or case == .reversed or case == .fixed;
         try std.testing.expectEqual(safe, try run(a, &after, a));
-        try @import("validate.zig").validateFunc(a, &after, null);
+        try ssa.validateFunc(a, &after, null);
         try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, before.insts.items(.op), .branch));
         try std.testing.expectEqual(@as(usize, if (safe) 1 else 2), std.mem.countScalar(ssa.Op, after.insts.items(.op), .branch));
         const execute = @import("autovec.zig").executeLoop;
@@ -542,7 +542,7 @@ test "SCEV nested loop eliminates the check after a diamond and recurs a non-lat
         var f = try b.finish();
         defer f.deinit(a);
         {
-            var d = try @import("dom.zig").computeDominators(a, &f);
+            var d = try ssa.computeDominators(a, &f);
             defer d.deinit(a);
             const tree = try @import("loop_tree.zig").build(a, &f, &d);
             defer a.free(tree);
@@ -555,7 +555,7 @@ test "SCEV nested loop eliminates the check after a diamond and recurs a non-lat
         var after = before;
         const result = try execute(&f, 0, 0, &before);
         try std.testing.expectEqual(len == 5, try run(a, &f, a));
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         try std.testing.expectEqual(result, try execute(&f, 0, 0, &after));
         try std.testing.expectEqualSlices(u64, &before, &after);
         try std.testing.expectEqual(@as(u64, if (len == 5) 76 else 57), after[0]);
@@ -606,10 +606,10 @@ test "SCEV masked lane respects both stride and starting residue" {
         try b.ret(try b.constU64(std.math.maxInt(u64)));
         var before = try b.finish();
         defer before.deinit(a);
-        var after = try @import("../verify_packet.zig").cloneFunction(a, &before);
+        var after = try before.clone(a);
         defer after.deinit(a);
         try std.testing.expectEqual(case.safe, try run(a, &after, a));
-        try @import("validate.zig").validateFunc(a, &after, null);
+        try ssa.validateFunc(a, &after, null);
         const execute = @import("autovec.zig").executeLoop;
         for (0..66) |size| {
             var old: [64]u64 = @splat(0);

@@ -1,16 +1,16 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..69fa7c45f2cab05843cbb19adcce26789762480a
+index 0000000000000000000000000000000000000000..9efeba8f93f851967fe2ef2eb3593638fa0064e2
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+a37c9b930d938350a1137acbe6baa375d2a81ce1a1da8288f50018212b5fa099
++b39c3ce7972fabca9edacbd72776b8130e3346f685ebe1ab49a92a13a1e8ce5f
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
-index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
+index 0000000000000000000000000000000000000000..13a1cb4b9444d356735c98a827212b3a77b4df80
 --- /dev/null
 +++ b/UPSTREAM
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,53 @@
 +# blaze's standard library (library/) is the Rust project's at this commit, as the
 +# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
 +# std's third-party crates in vendor/ and .cargo/config.toml. Written by
@@ -56,6 +56,14 @@ index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591
 +#   and test/src/lib.rs brackets the test body. Thread spawn inherits the world.
 +# - std/src/sys/world/schedule.rs orders threads and advances timed waits in fixed tests.
 +# - core/src/error_union.rs supplies the storage and conversions for Blaze error sets.
++# - backtrace/src/symbolize/names.rs (new), chosen by backtrace/src/symbolize/mod.rs on macOS and
++#   64-bit Linux in place of gimli: names from dladdr and the program's own symbol table. blaze
++#   writes no line tables, so no trace loses anything. There demangle.rs (new) reads the one form
++#   that blaze writes in place of rustc-demangle. std/src/sys/backtrace.rs then has no file names to shorten.
++# - std/src/sys/world.rs INSTALLED: false until a harness gives some thread a world. Where a
++#   test can start the program, the entry that blaze makes calls the lang item `blaze_test_start`
++#   (std/src/rt.rs) in place of `start`. In any other program the flag is a constant and the compiler leaves the test world out.
++# - std/src/sys/pal/unix/stack_overflow/thread_info.rs keeps its rows in a sorted Vec.
 diff --git a/alloc/src/rcs/arc.rs b/alloc/src/rcs/arc.rs
 index 227a8d935f7171fa91c9233518ff869aebfb17f4..a58b652e3feb4b8e790dfcf6a0b22676583704fd 100644
 --- a/alloc/src/rcs/arc.rs
@@ -120,6 +128,333 @@ index 03702b19f92c76eb222d1d4056941ffbfcc9958b..b2915643d67c39d7cceec547837b976c
      /// Constructs a new, empty `Vec<T>`.
      ///
      /// The vector will not allocate until elements are pushed onto it.
+diff --git a/backtrace/src/symbolize/demangle.rs b/backtrace/src/symbolize/demangle.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e563d5ce206a1f3a7e8d4e390a4a11ec1a998a7c
+--- /dev/null
++++ b/backtrace/src/symbolize/demangle.rs
+@@ -0,0 +1,115 @@
++//! Reads the names that blaze gives its functions, which are rustc's older form: `_ZN`, each part of the path after
++//! its length, `17h` with sixteen hex digits, and `E`. The crate for both forms is as large as a small program.
++
++use core::fmt;
++use core::str;
++
++pub struct Demangle<'a> {
++    whole: &'a str,
++    parts: &'a [u8],
++}
++
++/// The first part and what comes after it. None at the end, or where no length stands.
++fn next(parts: &[u8]) -> Option<(&[u8], &[u8])> {
++    let digits = parts.iter().position(|b| !b.is_ascii_digit())?;
++    if digits == 0 {
++        return None;
++    }
++    let mut len = 0usize;
++    for b in &parts[..digits] {
++        len = len.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
++    }
++    parts[digits..].split_at_checked(len)
++}
++
++pub fn try_demangle(whole: &str) -> Result<Demangle<'_>, ()> {
++    let parts = whole.as_bytes().strip_prefix(b"_ZN").ok_or(())?;
++    if !parts.is_ascii() {
++        return Err(());
++    }
++    let mut rest = parts;
++    while let Some((_, after)) = next(rest) {
++        rest = after;
++    }
++    if rest == b"E" { Ok(Demangle { whole, parts }) } else { Err(()) }
++}
++
++/// What stands between two dollar signs.
++fn escaped(code: &[u8]) -> Option<char> {
++    Some(match code {
++        b"SP" => '@',
++        b"BP" => '*',
++        b"RF" => '&',
++        b"LT" => '<',
++        b"GT" => '>',
++        b"LP" => '(',
++        b"RP" => ')',
++        b"C" => ',',
++        [b'u', hex @ ..] if !hex.is_empty() && hex.len() <= 6 => {
++            let mut c = 0u32;
++            for &b in hex {
++                c = c * 16
++                    + match b {
++                        b'0'..=b'9' => u32::from(b - b'0'),
++                        b'a'..=b'f' => u32::from(b - b'a') + 10,
++                        _ => return None,
++                    };
++            }
++            char::from_u32(c).filter(|&c| c >= ' ' && c != '\u{7f}')?
++        }
++        _ => return None,
++    })
++}
++
++fn write(f: &mut fmt::Formatter<'_>, text: &[u8]) -> fmt::Result {
++    f.write_str(str::from_utf8(text).unwrap_or_default())
++}
++
++fn write_part(f: &mut fmt::Formatter<'_>, part: &[u8]) -> fmt::Result {
++    // The underscore is there because a part cannot start with a dollar sign.
++    let mut rest = if part.starts_with(b"_$") { &part[1..] } else { part };
++    while let Some(i) = rest.iter().position(|b| matches!(b, b'$' | b'.')) {
++        write(f, &rest[..i])?;
++        rest = &rest[i..];
++        if let Some(after) = rest.strip_prefix(b"..") {
++            f.write_str("::")?;
++            rest = after;
++        } else if let Some(after) = rest.strip_prefix(b".") {
++            f.write_str(".")?;
++            rest = after;
++        } else {
++            let Some(len) = rest[1..].iter().position(|&b| b == b'$') else { break };
++            let Some(c) = escaped(&rest[1..=len]) else { break };
++            write(f, c.encode_utf8(&mut [0; 4]).as_bytes())?;
++            rest = &rest[len + 2..];
++        }
++    }
++    write(f, rest)
++}
++
++impl<'a> Demangle<'a> {
++    pub fn as_str(&self) -> &'a str {
++        self.whole
++    }
++}
++
++impl fmt::Display for Demangle<'_> {
++    /// The other form leaves out the hash.
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let mut rest = self.parts;
++        let mut first = true;
++        while let Some((part, after)) = next(rest) {
++            let hash = part.first() == Some(&b'h') && part[1..].iter().all(u8::is_ascii_hexdigit);
++            if f.alternate() && hash && after == b"E" {
++                break;
++            }
++            if !first {
++                f.write_str("::")?;
++            }
++            first = false;
++            write_part(f, part)?;
++            rest = after;
++        }
++        Ok(())
++    }
++}
+diff --git a/backtrace/src/symbolize/mod.rs b/backtrace/src/symbolize/mod.rs
+index d221ce800c25cb039d86e21c4884026328b1188e..2967b887f5796bcc217e0763b049a74290270349 100644
+--- a/backtrace/src/symbolize/mod.rs
++++ b/backtrace/src/symbolize/mod.rs
+@@ -10,6 +10,11 @@ cfg_if::cfg_if! {
+ use super::backtrace::Frame;
+ use super::types::BytesOrWideString;
+ use core::ffi::c_void;
++#[cfg(any(target_os = "macos", all(target_os = "linux", target_pointer_width = "64")))]
++mod demangle;
++#[cfg(any(target_os = "macos", all(target_os = "linux", target_pointer_width = "64")))]
++use demangle::{Demangle, try_demangle};
++#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_pointer_width = "64"))))]
+ use rustc_demangle::{Demangle, try_demangle};
+ 
+ /// Resolve an address to a symbol, passing the symbol to the specified
+@@ -437,6 +442,9 @@ cfg_if::cfg_if! {
+     } else if #[cfg(all(windows, target_env = "msvc", not(target_vendor = "uwp")))] {
+         mod dbghelp;
+         use dbghelp as imp;
++    } else if #[cfg(any(target_os = "macos", all(target_os = "linux", target_pointer_width = "64")))] {
++        mod names;
++        use names as imp;
+     } else if #[cfg(all(
+         any(unix, all(windows, target_env = "gnu")),
+         not(target_vendor = "uwp"),
+diff --git a/backtrace/src/symbolize/names.rs b/backtrace/src/symbolize/names.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b9860b4afdd6720fbceff3abc0991265c6f5efc
+--- /dev/null
++++ b/backtrace/src/symbolize/names.rs
+@@ -0,0 +1,174 @@
++//! Names from the symbol tables alone. blaze writes no line tables, so a reader of DWARF would find nothing in its
++//! programs, and that reader is larger than most of them.
++
++use super::{BytesOrWideString, ResolveWhat, SymbolName};
++use core::ffi::{CStr, c_void};
++
++pub struct Symbol<'a> {
++    name: &'a [u8],
++    addr: *mut c_void,
++}
++
++impl Symbol<'_> {
++    pub fn name(&self) -> Option<SymbolName<'_>> {
++        Some(SymbolName::new(self.name))
++    }
++
++    pub fn addr(&self) -> Option<*mut c_void> {
++        Some(self.addr)
++    }
++
++    pub fn filename_raw(&self) -> Option<BytesOrWideString<'_>> {
++        None
++    }
++
++    #[cfg(feature = "std")]
++    pub fn filename(&self) -> Option<&::std::path::Path> {
++        None
++    }
++
++    pub fn lineno(&self) -> Option<u32> {
++        None
++    }
++
++    pub fn colno(&self) -> Option<u32> {
++        None
++    }
++}
++
++pub unsafe fn clear_symbol_cache() {}
++
++pub unsafe fn resolve(what: ResolveWhat<'_>, cb: &mut dyn FnMut(&super::Symbol)) {
++    let addr = what.address_or_ip();
++    #[cfg(target_os = "linux")]
++    if program::resolve(addr as usize, cb) {
++        return;
++    }
++    // On Linux this knows only what a file exports. On a Mac it also reads the names of private functions.
++    let mut info = core::mem::MaybeUninit::<libc::Dl_info>::zeroed();
++    // SAFETY: all zeros is a value of this structure, and the loader accepts any address.
++    let info = unsafe {
++        if libc::dladdr(addr, info.as_mut_ptr()) == 0 {
++            return;
++        }
++        info.assume_init()
++    };
++    if info.dli_sname.is_null() {
++        return;
++    }
++    // SAFETY: the name lies in a loaded image. `cb` borrows the symbol only while this image runs.
++    let name = unsafe { CStr::from_ptr(info.dli_sname) }.to_bytes();
++    cb(&super::Symbol { inner: Symbol { name, addr: info.dli_saddr } });
++}
++
++/// The table of the program's own file, which no loader maps.
++#[cfg(target_os = "linux")]
++mod program {
++    use super::Symbol;
++    use core::ffi::{c_int, c_void};
++    use core::{mem, ptr, slice};
++
++    const SYMTAB: u32 = 2;
++    const FUNC: u8 = 2;
++
++    /// Where the program was put, and whether the address belongs to it.
++    struct Place {
++        addr: usize,
++        bias: usize,
++        inside: bool,
++    }
++
++    unsafe extern "C" fn first(info: *mut libc::dl_phdr_info, _size: libc::size_t, data: *mut c_void) -> c_int {
++        // SAFETY: the loader hands over one image, and `data` is the `Place` that `resolve` gave it.
++        let (info, place) = unsafe { (&*info, &mut *data.cast::<Place>()) };
++        place.bias = info.dlpi_addr as usize;
++        if !info.dlpi_phdr.is_null() {
++            // SAFETY: that many headers follow each other.
++            let parts = unsafe { slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) };
++            place.inside = parts.iter().any(|p| {
++                let start = place.bias.wrapping_add(p.p_vaddr as usize);
++                p.p_type == libc::PT_LOAD && place.addr.wrapping_sub(start) < p.p_memsz as usize
++            });
++        }
++        // The program itself comes first.
++        1
++    }
++
++    struct Map(&'static [u8]);
++
++    impl Map {
++        fn own() -> Option<Map> {
++            // SAFETY: a private map that only this reads. Its length is that of the file, which cannot change while it runs.
++            unsafe {
++                let file = libc::open(c"/proc/self/exe".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
++                if file < 0 {
++                    return None;
++                }
++                let end = libc::lseek(file, 0, libc::SEEK_END);
++                let len = usize::try_from(end).unwrap_or(0);
++                let at = if len == 0 {
++                    libc::MAP_FAILED
++                } else {
++                    libc::mmap(ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file, 0)
++                };
++                libc::close(file);
++                if at == libc::MAP_FAILED { None } else { Some(Map(slice::from_raw_parts(at.cast(), len))) }
++            }
++        }
++    }
++
++    impl Drop for Map {
++        fn drop(&mut self) {
++            // SAFETY: `own` made it, and nothing borrows from it any more.
++            unsafe { libc::munmap(self.0.as_ptr().cast_mut().cast(), self.0.len()) };
++        }
++    }
++
++    fn part(file: &[u8], at: u64, len: u64) -> Option<&[u8]> {
++        let at = usize::try_from(at).ok()?;
++        file.get(at..at.checked_add(usize::try_from(len).ok()?)?)
++    }
++
++    /// `T` is one of the plain structures of the format.
++    fn read<T: Copy>(file: &[u8], at: u64) -> Option<T> {
++        let bytes = part(file, at, mem::size_of::<T>() as u64)?;
++        // SAFETY: that many bytes are there, and any bytes are a `T`.
++        Some(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
++    }
++
++    fn section(file: &[u8], head: &libc::Elf64_Ehdr, i: u32) -> Option<libc::Elf64_Shdr> {
++        read(file, head.e_shoff.checked_add(u64::from(i) * mem::size_of::<libc::Elf64_Shdr>() as u64)?)
++    }
++
++    /// The name and the start of the function that `at`, an address before the program was moved, lies in.
++    fn find(file: &[u8], at: u64) -> Option<(&[u8], u64)> {
++        let head: libc::Elf64_Ehdr = read(file, 0)?;
++        let table = (0..u32::from(head.e_shnum)).filter_map(|i| section(file, &head, i)).find(|s| s.sh_type == SYMTAB)?;
++        let text = section(file, &head, table.sh_link)?;
++        let text = part(file, text.sh_offset, text.sh_size)?;
++        let rows = part(file, table.sh_offset, table.sh_size)?;
++        rows.chunks_exact(mem::size_of::<libc::Elf64_Sym>()).find_map(|row| {
++            let row: libc::Elf64_Sym = read(row, 0)?;
++            if row.st_info & 0xf != FUNC || at.wrapping_sub(row.st_value) >= row.st_size {
++                return None;
++            }
++            let name = text.get(row.st_name as usize..)?;
++            Some((&name[..name.iter().position(|&b| b == 0)?], row.st_value))
++        })
++    }
++
++    pub(super) fn resolve(addr: usize, cb: &mut dyn FnMut(&super::super::Symbol)) -> bool {
++        let mut place = Place { addr, bias: 0, inside: false };
++        // SAFETY: `first` gets this place and nothing else has it.
++        unsafe { libc::dl_iterate_phdr(Some(first), ptr::from_mut(&mut place).cast()) };
++        if !place.inside {
++            return false;
++        }
++        let Some(map) = Map::own() else { return false };
++        let Some((name, start)) = find(map.0, addr.wrapping_sub(place.bias) as u64) else { return false };
++        // SAFETY: only the lifetime grows. `cb` cannot keep the symbol, which is borrowed for the call.
++        let name: &'static [u8] = unsafe { mem::transmute(name) };
++        cb(&super::super::Symbol { inner: Symbol { name, addr: place.bias.wrapping_add(start as usize) as *mut c_void } });
++        true
++    }
++}
 diff --git a/core/src/blaze.rs b/core/src/blaze.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c3988104132583b033
@@ -3618,18 +3953,10 @@ index feed6e1ad55a07c720b0cb3f76bb9d0ac7d7c315..4f48b59a45be919d5562208cc2d84306
      imp::getpid()
  }
 diff --git a/std/src/rt.rs b/std/src/rt.rs
-index 35d17d56ddd493c06676ca69f22e410a195a05f4..bfa1965ca14d28ba711cef75daa8abc53299f9a3 100644
+index 35d17d56ddd493c06676ca69f22e410a195a05f4..89bfa0becb0cd76e28d6039f282e46dbbf9780dd 100644
 --- a/std/src/rt.rs
 +++ b/std/src/rt.rs
-@@ -109,6 +109,7 @@ fn handle_rt_panic<T>(e: Box<dyn Any + Send>) -> T {
- // `compiler/rustc_session/src/config/sigpipe.rs`.
- #[cfg_attr(test, allow(dead_code))]
- unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
-+    crate::sys::world::child::begin();
-     // Remember the main thread ID to give it the correct name.
-     // SAFETY: this is the only time and place where we call this function.
-     unsafe { main_thread::set(thread::current_id()) };
-@@ -137,6 +138,8 @@ pub(crate) fn thread_cleanup() {
+@@ -137,6 +137,8 @@ pub(crate) fn thread_cleanup() {
  // Runs after `main` or at program exit.
  // NOTE: this is not guaranteed to run, for example when the program aborts.
  pub(crate) fn cleanup() {
@@ -3638,6 +3965,23 @@ index 35d17d56ddd493c06676ca69f22e410a195a05f4..bfa1965ca14d28ba711cef75daa8abc5
      static CLEANUP: Once = Once::new();
      CLEANUP.call_once(|| unsafe {
          // Flush stdout and disable buffering.
+@@ -209,3 +211,16 @@ fn lang_start<T: crate::process::Termination + 'static>(
+         sigpipe,
+     )
+ }
++
++/// The start of a program that a test harness may have started. blaze takes this one only for such a program.
++#[cfg(not(any(test, doctest)))]
++#[lang = "blaze_test_start"]
++fn blaze_test_start<T: crate::process::Termination + 'static>(
++    main: fn() -> T,
++    argc: isize,
++    argv: *const *const u8,
++    sigpipe: u8,
++) -> isize {
++    crate::sys::world::child::begin();
++    lang_start(main, argc, argv, sigpipe)
++}
 diff --git a/std/src/sync/mpmc/mod.rs b/std/src/sync/mpmc/mod.rs
 index a34eabbccb1fc39b82393c62720b6d923c3a1fd0..4c03d6a7234c017a3312f449541f89dd2fc7b79c 100644
 --- a/std/src/sync/mpmc/mod.rs
@@ -3717,6 +4061,45 @@ index 197931d8cc8d214c482cc23e1bd0123ac34d983e..b130d1d69b95fd8106f696b00d01131b
  pub fn args() -> Args {
      let (argc, argv) = imp::argc_argv();
  
+diff --git a/std/src/sys/backtrace.rs b/std/src/sys/backtrace.rs
+index 858a95882b39f5ded076135e54f7731a34b428e8..f7ff6403bab008b2b4da339f0ce5946ff84c18c8 100644
+--- a/std/src/sys/backtrace.rs
++++ b/std/src/sys/backtrace.rs
+@@ -52,12 +52,14 @@ impl BacktraceLock<'_> {
+ ///
+ /// This function is not Sync. The caller must hold a mutex lock, or there must be only one thread in the program.
+ unsafe fn _print_fmt(fmt: &mut fmt::Formatter<'_>, print_fmt: PrintFmt) -> fmt::Result {
++    // Where names come from symbol tables alone, no symbol has a file.
++    const FILES: bool = !cfg!(any(target_os = "macos", all(target_os = "linux", target_pointer_width = "64")));
+     // Always 'fail' to get the cwd when running under Miri -
+     // this allows Miri to display backtraces in isolation mode
+-    let cwd = if !cfg!(miri) { env::current_dir().ok() } else { None };
++    let cwd = if FILES && !cfg!(miri) { env::current_dir().ok() } else { None };
+ 
+     let mut print_path = move |fmt: &mut fmt::Formatter<'_>, bows: BytesOrWideString<'_>| {
+-        output_filename(fmt, bows, print_fmt, cwd.as_ref())
++        if FILES { output_filename(fmt, bows, print_fmt, cwd.as_ref()) } else { Ok(()) }
+     };
+     writeln!(fmt, "stack backtrace:")?;
+     let mut bt_fmt = BacktraceFmt::new(fmt, print_fmt, &mut print_path);
+@@ -88,12 +90,14 @@ unsafe fn _print_fmt(fmt: &mut fmt::Formatter<'_>, print_fmt: PrintFmt) -> fmt::
+                     // `__rust_end_short_backtrace` means we are done hiding symbols
+                     // for now. Print until we see `__rust_begin_short_backtrace`.
+                     if print_fmt == PrintFmt::Short {
+-                        if let Some(sym) = symbol.name().and_then(|s| s.as_str()) {
+-                            if sym.contains("__rust_end_short_backtrace") {
++                        if let Some(sym) = symbol.name() {
++                            // Not `str::contains`: its search is longer than all of this module.
++                            let named = |part: &[u8]| sym.as_bytes().windows(part.len()).any(|w| w == part);
++                            if named(b"__rust_end_short_backtrace") {
+                                 print = true;
+                                 return;
+                             }
+-                            if print && sym.contains("__rust_begin_short_backtrace") {
++                            if print && named(b"__rust_begin_short_backtrace") {
+                                 print = false;
+                                 return;
+                             }
 diff --git a/std/src/sys/env/unix.rs b/std/src/sys/env/unix.rs
 index f9ecec0c7304f362606e1accbc73b4c1278bcedf..e7f8849629e351ef47d1e413c66d5fb6ee0c8c30 100644
 --- a/std/src/sys/env/unix.rs
@@ -4722,10 +5105,50 @@ index dfd9e006353d2702271c2eb7517167ae3f661d38..88a25b8152cc473ba89276e51fee349f
          // synchronization logic that should be disabled under miri.
          if cfg!(miri) {
 diff --git a/std/src/sys/pal/unix/stack_overflow/thread_info.rs b/std/src/sys/pal/unix/stack_overflow/thread_info.rs
-index 45e2f09f303cd66a2772625301322998f8997802..cff29580e0b3ba3342d00888e7d16ec5f52f8f48 100644
+index 45e2f09f303cd66a2772625301322998f8997802..8e6f4e866814d78608f573e093e5f96e5e75f7af 100644
 --- a/std/src/sys/pal/unix/stack_overflow/thread_info.rs
 +++ b/std/src/sys/pal/unix/stack_overflow/thread_info.rs
-@@ -114,6 +114,7 @@ pub fn set_current_info(guard_page_range: Range<usize>) {
+@@ -8,7 +8,7 @@
+ //! handlers: the value of `pthread_self()` and the address of `errno`. As
+ //! `pthread_t` is an opaque platform-specific type, we use the address of
+ //! `errno` here. As it is thread-specific and does not change over the
+-//! lifetime of a thread, we can use `&errno` as a key for a `BTreeMap`
++//! lifetime of a thread, we can use `&errno` as a key for a sorted `Vec`
+ //! that stores thread-specific data.
+ //!
+ //! Concurrent access to this map is synchronized by two locks – an outer
+@@ -24,7 +24,7 @@
+ //!   lock, we can detect cases where a SIGSEGV occurred while the thread
+ //!   info is being modified.
+ 
+-use crate::collections::BTreeMap;
++// Not a `BTreeMap`: see `THREAD_INFO`.
+ use crate::hint::spin_loop;
+ use crate::ops::Range;
+ use crate::sync::Mutex;
+@@ -39,10 +39,8 @@ pub struct ThreadInfo {
+ 
+ static LOCK: Mutex<()> = Mutex::new(());
+ static SPIN_LOCK: AtomicUsize = AtomicUsize::new(0);
+-// This uses a `BTreeMap` instead of a hashmap since it supports constant
+-// initialization and automatically reduces the amount of memory used when
+-// items are removed.
+-static mut THREAD_INFO: BTreeMap<usize, ThreadInfo> = BTreeMap::new();
++// Sorted by the key. Every program has one of these with one row, so a map would be the largest part of its start.
++static mut THREAD_INFO: Vec<(usize, ThreadInfo)> = Vec::new();
+ 
+ struct UnlockOnDrop;
+ 
+@@ -88,7 +86,7 @@ pub fn with_current_info<R>(f: impl FnOnce(Option<&ThreadInfo>) -> R) -> R {
+ 
+     // SAFETY: we own the spin lock, so `THREAD_INFO` cannot not be aliased.
+     let thread_info = unsafe { &*(&raw const THREAD_INFO) };
+-    f(thread_info.get(&this))
++    f(thread_info.binary_search_by_key(&this, |row| row.0).ok().map(|i| &thread_info[i].1))
+ }
+ 
+ fn spin_lock_in_setup(this: usize) -> UnlockOnDrop {
+@@ -114,20 +112,31 @@ pub fn set_current_info(guard_page_range: Range<usize>) {
      let name = crate::thread::with_current_name(|name| name.map(Box::from));
  
      let this = errno_location().addr();
@@ -4733,7 +5156,15 @@ index 45e2f09f303cd66a2772625301322998f8997802..cff29580e0b3ba3342d00888e7d16ec5
      let _lock_guard = LOCK.lock();
      let _spin_guard = spin_lock_in_setup(this);
  
-@@ -124,6 +125,7 @@ pub fn set_current_info(guard_page_range: Range<usize>) {
+     // SAFETY: we own the spin lock, so `THREAD_INFO` cannot be aliased.
+     let thread_info = unsafe { &mut *(&raw mut THREAD_INFO) };
+-    thread_info.insert(this, ThreadInfo { tid, name, guard_page_range });
++    let row = (this, ThreadInfo { tid, name, guard_page_range });
++    match thread_info.binary_search_by_key(&this, |row| row.0) {
++        Ok(i) => thread_info[i] = row,
++        Err(i) => thread_info.insert(i, row),
++    }
+ }
  
  pub fn delete_current_info() {
      let this = errno_location().addr();
@@ -4741,6 +5172,16 @@ index 45e2f09f303cd66a2772625301322998f8997802..cff29580e0b3ba3342d00888e7d16ec5
      let _lock_guard = LOCK.lock();
      let _spin_guard = spin_lock_in_setup(this);
  
+     // SAFETY: we own the spin lock, so `THREAD_INFO` cannot not be aliased.
+     let thread_info = unsafe { &mut *(&raw mut THREAD_INFO) };
+-    thread_info.remove(&this);
++    if let Ok(i) = thread_info.binary_search_by_key(&this, |row| row.0) {
++        thread_info.remove(i);
++    }
++    if thread_info.is_empty() {
++        *thread_info = Vec::new();
++    }
+ }
 diff --git a/std/src/sys/pal/unix/sync/condvar.rs b/std/src/sys/pal/unix/sync/condvar.rs
 index 7c9dcdc8b73752f62081e6894b3995ff9c02041c..3211587d5d6fb232fc7ec442df5756823d7abc82 100644
 --- a/std/src/sys/pal/unix/sync/condvar.rs
@@ -4804,10 +5245,25 @@ index 7c9dcdc8b73752f62081e6894b3995ff9c02041c..3211587d5d6fb232fc7ec442df575682
  
          // The macOS implementation of `pthread_cond_timedwait` internally
 diff --git a/std/src/sys/pal/unix/sync/mutex.rs b/std/src/sys/pal/unix/sync/mutex.rs
-index 13bf3096bb04c6b114080482f25d5a48d0dae136..afa94b7df793a92f1a84ea4550ae23772915109b 100644
+index 13bf3096bb04c6b114080482f25d5a48d0dae136..0286a108810187367e1ead23a31302a222cf295e 100644
 --- a/std/src/sys/pal/unix/sync/mutex.rs
 +++ b/std/src/sys/pal/unix/sync/mutex.rs
-@@ -61,6 +61,10 @@ impl Mutex {
+@@ -48,11 +48,10 @@ impl Mutex {
+             let attr = pin!(COpaque::<libc::pthread_mutexattr_t>::uninit());
+             // FIXME(pin-ergonomics): remove the next line.
+             let attr = attr.into_ref();
+-            cvt_nz(libc::pthread_mutexattr_init(attr.get())).unwrap();
++            made(libc::pthread_mutexattr_init(attr.get()));
+             let attr = AttrGuard(attr);
+-            cvt_nz(libc::pthread_mutexattr_settype(attr.0.get(), libc::PTHREAD_MUTEX_NORMAL))
+-                .unwrap();
+-            cvt_nz(libc::pthread_mutex_init(self.as_ref().raw(), attr.0.get())).unwrap();
++            made(libc::pthread_mutexattr_settype(attr.0.get(), libc::PTHREAD_MUTEX_NORMAL));
++            made(libc::pthread_mutex_init(self.as_ref().raw(), attr.0.get()));
+         }
+     }
+ 
+@@ -61,6 +60,10 @@ impl Mutex {
      ///   undefined behaviour.
      /// * Destroying a locked mutex causes undefined behaviour.
      pub unsafe fn lock(self: Pin<&Self>) {
@@ -4818,7 +5274,7 @@ index 13bf3096bb04c6b114080482f25d5a48d0dae136..afa94b7df793a92f1a84ea4550ae2377
          #[cold]
          #[inline(never)]
          fn fail(r: i32) -> ! {
-@@ -86,6 +90,9 @@ impl Mutex {
+@@ -86,6 +89,9 @@ impl Mutex {
      ///   undefined behaviour.
      /// * Destroying a locked mutex causes undefined behaviour.
      pub unsafe fn try_lock(self: Pin<&Self>) -> bool {
@@ -4828,7 +5284,7 @@ index 13bf3096bb04c6b114080482f25d5a48d0dae136..afa94b7df793a92f1a84ea4550ae2377
          unsafe { libc::pthread_mutex_trylock(self.raw()) == 0 }
      }
  
-@@ -93,6 +100,7 @@ impl Mutex {
+@@ -93,10 +99,24 @@ impl Mutex {
      /// The mutex must be locked by the current thread.
      pub unsafe fn unlock(self: Pin<&Self>) {
          let r = unsafe { libc::pthread_mutex_unlock(self.raw()) };
@@ -4836,6 +5292,23 @@ index 13bf3096bb04c6b114080482f25d5a48d0dae136..afa94b7df793a92f1a84ea4550ae2377
          debug_assert_eq!(r, 0);
      }
  }
+ 
++// Every program that locks has this, so it does not reach the `Debug` of every kind of error, as `unwrap` would.
++fn made(r: i32) {
++    #[cold]
++    #[inline(never)]
++    fn fail(error: Error) -> ! {
++        panic!("failed to make a mutex: {error}");
++    }
++
++    if let Err(error) = cvt_nz(r) {
++        fail(error)
++    }
++}
++
+ impl !Unpin for Mutex {}
+ 
+ unsafe impl Send for Mutex {}
 diff --git a/std/src/sys/paths/unix.rs b/std/src/sys/paths/unix.rs
 index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..f9c3e82a08e97c70e04302fc11f69f75afe65831 100644
 --- a/std/src/sys/paths/unix.rs
@@ -5911,15 +6384,16 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..a0fd0ce3a7ae0b8ae4dfd8bd28f55d4b
      }
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1afac5d160
+index 0000000000000000000000000000000000000000..94ad895b621801e0c4cb44f876b917d8604e6d56
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,249 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
 +use crate::ffi::{OsStr, OsString};
 +use crate::hash::{DefaultHasher, Hash, Hasher};
++use crate::sync::atomic::{AtomicBool, Ordering};
 +use crate::sync::{Arc, Mutex};
 +use crate::time::{Duration, Instant};
 +use crate::io;
@@ -5938,24 +6412,38 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +    env: Mutex<Environment>,
 +}
 +
++/// Whether some thread has ever had a world. Only a test harness and a program that a test starts set this. In any
++/// other program nothing can, so the compiler takes it for false and leaves the whole module out.
++static INSTALLED: AtomicBool = AtomicBool::new(false);
++
++#[inline]
++fn installed() -> bool {
++    // Not `INSTALLED.load`: the compiler has to see that nothing but this read takes the address.
++    // SAFETY: the flag lives as long as the program, and every write is atomic.
++    unsafe { crate::intrinsics::atomic_load::<u8, { crate::intrinsics::AtomicOrdering::Relaxed }, false>((&raw const INSTALLED).cast()) != 0 }
++}
++
 +thread_local! {
 +    static CURRENT: RefCell<Option<Arc<World>>> = const { RefCell::new(None) };
 +}
 +
 +#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
 +pub(crate) fn current() -> Option<Arc<World>> {
++    if !installed() { return None; }
 +    // std can also be called by a TLS destructor after this slot is gone.
 +    CURRENT.try_with(|slot| slot.borrow().clone()).ok().flatten()
 +}
 +
 +#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
 +pub(crate) fn enter(world: Option<Arc<World>>) {
++    if !installed() { return; }
 +    CURRENT.with(|slot| slot.replace(world));
 +}
 +
 +#[doc(hidden)]
 +#[unstable(feature = "blaze_test_world", issue = "none")]
 +pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)], PathBuf)>) -> Option<Vec<u8>> {
++    INSTALLED.store(true, Ordering::Relaxed);
 +    let previous = current();
 +    let test_is_fixed = test.is_some();
 +    enter(test.map(|(name, env, folder)| {
@@ -6151,10 +6639,10 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +}
 diff --git a/std/src/sys/world/child.rs b/std/src/sys/world/child.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c36930809bf1
+index 0000000000000000000000000000000000000000..dcfd7c971aa7aa1e645aa9ae9f6b843f5a0622c0
 --- /dev/null
 +++ b/std/src/sys/world/child.rs
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,135 @@
 +//! Only the parent folds completed child logs into its own, in start order.
 +use super::*;
 +use crate::{env, fs};
@@ -6240,6 +6728,7 @@ index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c369
 +        let Some(temp) = fields.next() else { return };
 +        let programs: Vec<_> = fields.map(|p| PathBuf::from(OsStr::from_bytes(p))).collect();
 +        if !env::current_exe().and_then(fs::canonicalize).is_ok_and(|p| programs.contains(&p)) { return; }
++        INSTALLED.store(true, Ordering::Relaxed);
 +        // SAFETY: runtime startup, before user threads.
 +        unsafe { env::remove_var(KEY) };
 +        let folder = request.parent().unwrap().to_owned();
@@ -6291,10 +6780,10 @@ index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c369
 +}
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903ad7cf2c3
+index 0000000000000000000000000000000000000000..4bd706cff19186420e61c238f438eeeef0781ad9
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,644 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -6314,17 +6803,27 @@ index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903
 +    static EXIT: Exit = const { Exit };
 +}
 +
++fn slot() -> usize {
++    if super::installed() { SLOT.get() } else { OFF }
++}
++fn inside() -> usize {
++    if super::installed() { SLOT.replace(INSIDE) } else { OFF }
++}
++fn restore(slot: usize) {
++    if super::installed() { SLOT.set(slot) }
++}
++
 +pub(crate) fn active() -> bool {
-+    SLOT.get() <= SINGLE
++    slot() <= SINGLE
 +}
 +pub(crate) struct Restore(usize);
 +
 +pub(crate) fn native() -> Restore {
-+    Restore(SLOT.replace(INSIDE))
++    Restore(inside())
 +}
 +impl Drop for Restore {
 +    fn drop(&mut self) {
-+        SLOT.set(self.0);
++        restore(self.0);
 +    }
 +}
 +
@@ -6598,7 +7097,7 @@ index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903
 +}
 +
 +pub(super) fn root(fixed: bool) {
-+    SLOT.set(if fixed { SINGLE } else { OFF });
++    restore(if fixed { SINGLE } else { OFF });
 +}
 +
 +pub(crate) fn start() {
@@ -6671,7 +7170,7 @@ index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903
 +}
 +
 +pub(crate) fn spawn(native: usize, name: Option<String>) {
-+    if SLOT.get() == SINGLE {
++    if slot() == SINGLE {
 +        SLOT.set(0);
 +    }
 +    step(
@@ -6702,7 +7201,7 @@ index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903
 +}
 +
 +pub(crate) fn point() -> bool {
-+    let slot = SLOT.get();
++    let slot = slot();
 +    if slot < SINGLE {
 +        step(|_| Wait::Ready, None);
 +    }
@@ -6722,7 +7221,7 @@ index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903
 +}
 +
 +pub(crate) fn wake(key: usize, all: bool) -> Option<bool> {
-+    let slot = SLOT.get();
++    let slot = slot();
 +    if slot > SINGLE {
 +        return None;
 +    }
@@ -6779,12 +7278,13 @@ index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903
 +// pin to the raw acquisition and remove it only after native unlock.
 +pub(crate) struct Process;
 +pub(crate) fn process() -> Process {
-+    PROCESS.set(PROCESS.get() + 1);
++    if super::installed() { PROCESS.set(PROCESS.get() + 1); }
 +    Process
 +}
 +impl Drop for Process {
 +    fn drop(&mut self) {
-+        PROCESS.set(PROCESS.get() - 1);
++        // The first world can come while one of these is held.
++        if super::installed() { PROCESS.set(PROCESS.get().saturating_sub(1)); }
 +    }
 +}
 +
@@ -6863,7 +7363,7 @@ index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903
 +pub(crate) struct Child(usize);
 +
 +pub(crate) fn child(writing: bool) -> Option<Child> {
-+    if SLOT.get() >= SINGLE {
++    if slot() >= SINGLE {
 +        return None;
 +    }
 +    let concurrent = with(|s, mut state, me| {
@@ -6898,11 +7398,11 @@ index 0000000000000000000000000000000000000000..50411ff13afdc756bf05a7fabc1c4903
 +pub(crate) struct Outside(usize);
 +pub(crate) fn outside() -> Outside {
 +    with(|_, mut state, _| state.outside = true);
-+    Outside(SLOT.replace(INSIDE))
++    Outside(inside())
 +}
 +impl Drop for Outside {
 +    fn drop(&mut self) {
-+        SLOT.set(self.0);
++        restore(self.0);
 +        with(|_, mut state, _| {
 +            state.outside = false;
 +            state.epoch = state.epoch.wrapping_add(1);
@@ -6998,10 +7498,32 @@ index d8e018bde7471326c44ce8481d524f42500e377c..cc75e1ed41d67b9c7992045a0703cb64
          }
      }
 diff --git a/std/src/thread/thread.rs b/std/src/thread/thread.rs
-index bfcf0fa4953d2f422bdca16c3e7009d0e16cf978..db90a7b22cd775189fa37bfa8c58953a9db67ca6 100644
+index bfcf0fa4953d2f422bdca16c3e7009d0e16cf978..3f26b243bea4e66b94dad9fec89601a76cfb1496 100644
 --- a/std/src/thread/thread.rs
 +++ b/std/src/thread/thread.rs
-@@ -266,6 +266,7 @@ impl Thread {
+@@ -93,8 +93,11 @@ pub struct Thread {
+ 
+ impl Thread {
+     pub(crate) fn new(id: ThreadId, name: Option<String>) -> Thread {
+-        let name = name.map(ThreadNameString::from);
++        Thread::with_name(id, name.map(ThreadNameString::from))
++    }
+ 
++    // Apart from `new`, so that a handle without a name does not reach the check of one.
++    fn with_name(id: ThreadId, name: Option<ThreadNameString>) -> Thread {
+         // We have to use `unsafe` here to construct the `Parker` in-place,
+         // which is required for the UNIX implementation.
+         //
+@@ -120,7 +123,7 @@ impl Thread {
+     /// Takes no name because passing one into `Thread::new` allocates with the
+     /// global allocator, which `thread::current` is documented never to use.
+     pub(crate) fn new_current(id: ThreadId) -> Thread {
+-        let thread = Thread::new(id, None);
++        let thread = Thread::with_name(id, None);
+         thread.set_os_id_to_current();
+         thread
+     }
+@@ -266,6 +269,7 @@ impl Thread {
      /// ```
      #[unstable(feature = "thread_os_id", issue = "160215")]
      #[must_use]

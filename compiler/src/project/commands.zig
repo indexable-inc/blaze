@@ -884,7 +884,8 @@ pub fn done(l: *Library, w: *Io.Writer, stays: bool) void {
     if (active != null) l.leave() else if (stays) l.close();
 }
 
-const samples = @import("../ir/opt/profile.zig");
+const samples = @import("../ir/opt.zig").profile;
+const passes = @import("../ir/opt.zig").passes;
 pub const Inventory = native.Inventory;
 
 pub const Artifact = struct {
@@ -973,6 +974,8 @@ pub const BuildOptions = struct {
     explain_only: ?S = null,
     sample_run: bool = false,
     goal: native.Goal = .build,
+    /// Passes of the optimizer that the build goes without.
+    without: passes.Set = .empty,
     limits: []const caps.Limit = &.{},
     caps_default: ?u16 = null,
     rows: ?*Rows = null,
@@ -1005,7 +1008,7 @@ pub const BuildOptions = struct {
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
-        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--bin", @"--module", @"-o" };
+        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--without", @"--bin", @"--module", @"-o" };
         while (words.next()) |arg| {
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
@@ -1033,6 +1036,10 @@ pub const BuildOptions = struct {
                     if (slot.* != null or word.len == 0 or word[0] == '-') return null;
                     slot.* = word;
                 },
+                .@"--without" => {
+                    if (o.without.count() != 0) return null;
+                    o.without = passes.parse(word) orelse return null;
+                },
                 .@"--bin" => o.bin = if (o.bin == null) word else return null,
                 .@"--module" => o.module = if (o.module == null) word else return null,
                 .@"-o" => o.output = if (o.output == null) word else return null,
@@ -1044,13 +1051,17 @@ pub const BuildOptions = struct {
         return if (o.bin != null and o.module != null) null else o;
     }
 
+    fn withoutKey(o: BuildOptions, a: A) !S {
+        return if (o.without.count() == 0) "" else std.fmt.allocPrint(a, "without {x} ", .{o.without.bits.mask});
+    }
+
     // Only the executable depends on the goal. Retain the existing key for ordinary builds.
     fn identity(o: BuildOptions, a: A, target: Target) !S {
         const prefix: S = switch (o.goal) {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return std.fmt.allocPrint(a, "{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
+        return std.fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ try o.withoutKey(a), if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
     }
 };
 
@@ -1238,6 +1249,7 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     } else o.rows = requested orelse &local;
     const isolated = try fetched(a, io, &o, w);
     const others = isolated or given.restricted;
+    passes.left_out = o.without;
     o.sample_run = launch != null and !others and o.goal != .size and Target.host == .aarch64_macos;
     const lease = try acquire(io);
     // `keep` uses it too.
@@ -1959,6 +1971,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
     };
     var hits: usize = 0;
+    product.module.entries = try a.dupe(@FieldType(mono.Product, "entry"), if (product.loads) |*x| &x.functions else &.{product.entry});
     if (optimization.map) |out| out.* = measured.template(a) catch |err| if (optimization.opportunistic) "" else return err;
     const input = if (optimization.counts) |counts| (if (optimization.project_samples) measured.reuse(a, counts) else measured.apply(a, counts)) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -2081,6 +2094,8 @@ test "native samples belong to a single speed build and key the whole executable
     const args = &.{ "--opt", "speed", "--profile", "counts" };
     try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?.counts);
     try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile.?.map);
+    try t.expect(BuildOptions.parse(&.{ "--without", "facts,loads" }).?.without.contains(.loads));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--without", "nothing" }));
     try t.expectEqual(null, BuildOptions.parse(&.{ "--explain-only", "f" }));
     try t.expectEqual(null, BuildOptions.parse(&.{ "--explain", "x", "--explain", "y" }));
     try t.expectEqualStrings("f", BuildOptions.parse(&.{ "--explain", "x", "--explain-only", "f" }).?.explain_only.?);

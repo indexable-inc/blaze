@@ -1,0 +1,19 @@
+/// A file of deterministic CBOR read into a value, every rule checked, and written again.
+namespace cbor_job;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let options: cbor.Options = cbor.Options.deterministic()
+            options.max_bytes = 1_073_741_824u64
+            options.max_items = 1_073_741_824u64
+            let value: cbor.Value = cbor.decode_with(input.view_of(), options)?
+            let out: Vec<u8> = cbor.encode_deterministic(value)?
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

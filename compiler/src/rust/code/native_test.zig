@@ -1,12 +1,11 @@
 //! Scalar graph text. Header is argument count, return type, arguments and
 //! temporaries. Terminators delimit blocks, numbered from zero.
 const std = @import("std");
-const host = @import("builtin");
 const g = @import("../flow/graph.zig");
 const Origin = @import("../body/hir.zig").Origin;
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
-const jit = @import("../../codegen/jit.zig");
+const native = @import("../../codegen/tests/calling.zig");
 const lower = @import("lower.zig").lower;
 const eval = @import("eval.zig").eval;
 const A = std.mem.Allocator;
@@ -186,64 +185,6 @@ pub fn dump(w: *std.Io.Writer, ts: ty.Types, body: *const g.Body) !void {
     }
 }
 
-pub fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
-    return publishAbi(a, module, host_abi);
-}
-
-/// The targets whose code a test on this host can run and call. Zig has Apple's convention only on Apple systems.
-pub const callable: []const Target = switch (host.cpu.arch) {
-    .aarch64 => if (host.os.tag.isDarwin()) &.{ .apple_arm64, .aapcs64 } else &.{.aapcs64},
-    .x86_64 => &.{ .sysv, .win64 },
-    else => &.{},
-};
-
-/// Zig on ARM Darwin passes an f128 as two integers. LLVM, and so rustc, uses a vector register there too.
-/// Zig's own x86-64 generator does not pass an f16 as C does. An f32 takes the same register, and its low bits are the f16.
-pub fn Passed(comptime T: type) type {
-    if (T == f16 and host.zig_backend == .stage2_x86_64) return f32;
-    return if (T == f128 and jit.arm_host and host.os.tag.isDarwin()) @Vector(2, u64) else T;
-}
-/// Zig returns an f128 in xmm0 on Win64. LLVM, and so rustc, writes it where a hidden first argument points,
-/// as both do for a record of its size.
-pub fn Returned(comptime T: type, comptime target: Target) type {
-    return if (T == f128 and target == .win64) extern struct { value: f128 } else Passed(T);
-}
-pub fn pass(x: anytype) Passed(@TypeOf(x)) {
-    return as(Passed(@TypeOf(x)), x);
-}
-pub fn as(comptime T: type, x: anytype) T {
-    const X = @TypeOf(x);
-    comptime std.debug.assert(@sizeOf(T) == @sizeOf(X) or T == Passed(X) or X == Passed(T));
-    var bytes: [@max(@sizeOf(T), @sizeOf(X))]u8 = @splat(0);
-    bytes[0..@sizeOf(X)].* = std.mem.toBytes(x);
-    return std.mem.bytesToValue(T, bytes[0..@sizeOf(T)]);
-}
-
-// `.c` is the host's convention, so it calls code built for any other target wrongly.
-pub fn callerConvention(comptime target: Target) std.lang.CallingConvention {
-    return switch (target) {
-        .sysv => .{ .x86_64_sysv = .{} },
-        .win64 => .{ .x86_64_win = .{} },
-        .apple_arm64 => .{ .aarch64_aapcs_darwin = .{} },
-        // Zig has no AAPCS call on Darwin. The two agree while every stack argument is 8 bytes wide.
-        .aapcs64 => if (host.os.tag.isDarwin()) .c else .{ .aarch64_aapcs = .{} },
-    };
-}
-
-pub fn publishAbi(a: A, module: *const ssa.Module, comptime abi: Target) !jit.JitArena {
-    if (comptime jit.arm_host) {
-        var image = try @import("../../codegen/aarch64.zig").compileForTest(a, module);
-        defer image.deinit(a);
-        return jit.JitArena.load(a, &image);
-    }
-    if (comptime host.cpu.arch == .x86_64) {
-        var image = try @import("../../codegen/x86_64.zig").compileModule(a, module, if (abi == .win64) .native_windows else .native);
-        defer image.deinit(a);
-        return jit.JitArena.load(a, &image);
-    }
-    return error.SkipZigTest;
-}
-
 fn compare(ts: ty.Types, source: []const u8, division: bool) !void {
     errdefer std.debug.print("graph {s}\n", .{source});
     var storage = std.heap.ArenaAllocator.init(t.allocator);
@@ -265,7 +206,7 @@ pub fn runSome(ts: ty.Types, body: *const g.Body, division: bool, count: usize) 
     defer module.deinit(t.allocator);
     try module.functions.ensureUnusedCapacity(t.allocator, 1);
     const id = try module.addFunction(t.allocator, try lower(t.allocator, ts, body));
-    var code = try publish(t.allocator, &module);
+    var code = try native.publish(t.allocator, &module);
     defer code.deinit();
     var guard = code.installCrashBacktrace();
     defer guard.deinit();
@@ -451,8 +392,8 @@ test "rust.code direct calls pass word tails and return both limbs" {
             try @import("dispatch.zig").throughTemporary(a, ts, &native_caller, item, sig);
         }
         const entry = try module.addFunction(a, try api.lowerWith(a, ts, &native_caller, .{ .instances = &map }));
-        for (module.functions.items) |*f| try @import("../../ir/opt/validate.zig").validateFunc(a, f, &module);
-        var code = try publish(a, &module);
+        for (module.functions.items) |*f| try ssa.validateFunc(a, f, &module);
+        var code = try native.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64) callconv(.c) u128, entry);
         var bodies: api.evaluator.Bodies = .{};
@@ -486,8 +427,8 @@ test "rust.code direct calls pass word tails and return both limbs" {
     }
 }
 
-const Target = @import("lower.zig").calls.Target;
-const host_abi: Target = @import("abi.zig").convention.host orelse .sysv;
+const Target = ssa.convention.Target;
+const host_abi = native.host_abi;
 
 // The external oracle links zig cc callees into a separate test root.
 // Keep the generated C, symbol table and object out of the normal build.
@@ -535,9 +476,9 @@ pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: [
     try t.expectError(error.GapAbi, lower(a, ts, &caller));
     var module: ssa.Module = .{};
     const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi, "C"), .target = convention }));
-    var code = try publishAbi(a, &module, convention);
+    var code = try native.publishAbi(a, &module, convention);
     defer code.deinit();
-    const run = try code.getFn(*const fn (usize, u64, u64) callconv(callerConvention(convention)) u64, id);
+    const run = try code.getFn(*const fn (usize, u64, u64) callconv(native.callerConvention(convention)) u64, id);
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     for (0..2048) |_| {
@@ -582,7 +523,7 @@ test "rust.code indirect C word calls cross the register boundary" {
     try t.expectError(error.GapCTarget, api.lowerWith(a, ts, &body, .{ .export_c = .sysv }));
     var module: ssa.Module = .{};
     const id = try module.addFunction(a, try api.lowerWith(a, ts, &body, .{ .export_c = host_abi, .target = host_abi }));
-    var image = try publish(a, &module);
+    var image = try native.publish(a, &module);
     defer image.deinit();
     const run = try image.getFn(*const fn (u64, u64, u64, u64, u64, u64, u64, u64, i8, u8, i16, i32) callconv(.c) i16, id);
     var prng = std.Random.DefaultPrng.init(32);

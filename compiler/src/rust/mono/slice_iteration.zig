@@ -1,7 +1,7 @@
 //! Lower an exclusive slice traversal to the same counted loop as indexing.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
-const byte_map = @import("../../ir/ssa/byte_map.zig");
+const byte_map = ssa.byte_map;
 const F = ssa.Function;
 
 pub fn counted(a: std.mem.Allocator, f: *const F, op: ssa.Op) !F {
@@ -67,6 +67,11 @@ const Cursor = struct {
         return id;
     }
 
+    // What the front end proved of a value stands on a copy of it, and holds for the counted loop too.
+    fn stated(c: *Cursor, value: u32) u32 {
+        return c.take(.copy, value, null, null) catch value;
+    }
+
     // The discriminant of an optional reference is its test against null.
     fn some(c: *Cursor, ptr: u32) Miss!u32 {
         _ = try c.literal(0);
@@ -87,8 +92,9 @@ pub fn match(f: *const F) Miss!Map {
     const tmp = try c.take(.stack_alloc, 16, 8, null);
     const iter = try c.take(.stack_alloc, 16, 8, null);
     const mask = try c.take(.bit_and, byte, try c.literal(255), null);
+    const from = c.stated(base);
     const out = try c.take(.reinterpret, tmp, null, null);
-    const init = try c.call(&.{ out, base, len });
+    const init = try c.call(&.{ out, from, len });
     try c.jump(1);
     try c.block(1);
     for ([_]u32{ 0, 8 }) |offset| {
@@ -97,7 +103,7 @@ pub fn match(f: *const F) Miss!Map {
     }
     try c.jump(2);
     try c.block(2);
-    const receiver = try c.take(.reinterpret, iter, null, null);
+    const receiver = c.stated(try c.take(.reinterpret, c.stated(iter), null, null));
     const step = try c.call(&.{receiver});
     try c.jump(3);
     try c.block(3);

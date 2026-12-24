@@ -1,0 +1,580 @@
+//! Blaze against the other languages, with whole programs: what each side is given, how it is measured, who wins.
+//! Which programs run is in versus_rows.zig, and compiler/tools/dev/bench/README.md says what the numbers mean.
+const std = @import("std");
+const builtin = @import("builtin");
+const r = @import("run.zig");
+const table = @import("versus_rows.zig");
+const Dev = r.Dev;
+const S = []const u8;
+
+pub const usage =
+    \\dev versus [SUITE...] [--blood DIR] [--blaze EXE] [--runs N] [--tsv FILE]
+    \\  Builds Blaze's and each rival's program of every workload, requires the same output, measures both and
+    \\  prints one table, the worst loss first. Without SUITE all of them. Apple Silicon only.
+    \\  For a new compiler: dev versus --blaze EXE --runs 1 >TABLE
+    \\  --blood DIR   holds x/ (the unpacked release) and src/ (the source at its tag). Default: ~/.blaze/versus/blood,
+    \\                fetched once. Either way the checksums in versus.zig must match.
+    \\  --blaze EXE   default compiler/zig-out/bin/blaze
+    \\  --runs N      timed runs for each side, alternating. Default 5. With fewer nothing counts as won.
+    \\  --tsv FILE    every number behind the table
+    \\  Exit 0: every workload was measured and Blaze won each. Otherwise 1.
+    \\
+;
+
+/// The release that the table names. A newer one is a new row in the README, not a silent change.
+const pin = .{
+    .version = "0.0.20",
+    .archive = "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-macos-arm64.tar.gz",
+    .archive_sha256 = "37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92",
+    .compiler_sha256 = "40abda3d5caecf111f5f0d1917ef623d84f7a951be7afb3427709fbb148144b1",
+    .source = "https://github.com/anomalyco/blood",
+    .commit = "aca318dd3399d2e5fd63f1c4ac201eb34419c615",
+};
+
+/// A median of fewer says too little to call a win.
+const enough_runs = 5;
+/// The work must be this many times what starting the program costs.
+const least_work = 20;
+/// Twice the input must give at least this many times the instructions.
+const least_growth = 1.8;
+/// More than this is said beside the row: the program does more for each byte of a longer input.
+const most_growth = 2.5;
+
+const Metric = enum { cycles, instructions, memory, size, wall, start };
+const Numbers = std.enums.EnumArray(Metric, f64);
+
+const Sample = struct { cycles: u64, instructions: u64, memory: u64, wall: u64, code: u8 };
+
+/// What one program did with one workload.
+const Side = struct { numbers: Numbers, start: Sample, once: Sample, twice: Sample };
+
+const Fault = enum {
+    missing,
+    build,
+    crash,
+    output,
+    exit,
+    short,
+    flat,
+
+    fn text(fault: Fault) S {
+        return switch (fault) {
+            .missing => "missing",
+            .build => "does not build",
+            .crash => "does not run",
+            .output => "wrong output",
+            .exit => "wrong exit code",
+            .short => "too little work to measure",
+            .flat => "twice the input is not twice the work",
+        };
+    }
+};
+
+const Outcome = union(enum) { fault: Fault, sides: [2]Side };
+
+const Result = struct {
+    row: table.Row,
+    outcome: Outcome,
+    note: S = "",
+
+    /// Blaze's number divided by the rival's. More than 1 is a loss.
+    fn ratio(result: Result, metric: Metric) ?f64 {
+        const sides = switch (result.outcome) {
+            .sides => |sides| sides,
+            .fault => return null,
+        };
+        return sides[0].numbers.get(metric) / sides[1].numbers.get(metric);
+    }
+
+    /// Wall time is not asked: on a machine with other work it says who waited.
+    fn wins(result: Result) bool {
+        for ([_]Metric{ .cycles, .instructions, .memory, .size }) |metric| {
+            if ((result.ratio(metric) orelse return false) >= 1) return false;
+        }
+        return true;
+    }
+
+    fn worse(_: void, a: Result, b: Result) bool {
+        // What gives a wrong answer or cannot be measured comes first, what nobody has written yet last.
+        const order = [_]f64{ rank(a), rank(b) };
+        if (order[0] != order[1]) return order[0] > order[1];
+        return std.mem.lessThan(u8, a.row.name, b.row.name);
+    }
+
+    fn rank(result: Result) f64 {
+        if (result.ratio(.cycles)) |x| return x;
+        return if (result.outcome.fault == .missing) -1 else std.math.inf(f64);
+    }
+};
+
+const Options = struct { suites: []const S, blood: ?S = null, blaze: ?S = null, runs: usize = 5, tsv: ?S = null };
+
+fn options(d: *Dev, argv: []const S) !Options {
+    var found: Options = .{ .suites = &.{} };
+    var suites: std.ArrayList(S) = .empty;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (!r.starts(arg, "--")) {
+            for (table.rows) |row| {
+                if (r.eql(row.suite, arg)) break;
+            } else {
+                try d.note("no suite is called {s}\n", .{arg});
+                return error.Refused;
+            }
+            try suites.append(d.a, arg);
+            continue;
+        }
+        i += 1;
+        if (i == argv.len) return error.Usage;
+        if (r.eql(arg, "--blood")) {
+            found.blood = argv[i];
+        } else if (r.eql(arg, "--blaze")) {
+            found.blaze = argv[i];
+        } else if (r.eql(arg, "--tsv")) {
+            found.tsv = argv[i];
+        } else if (r.eql(arg, "--runs")) {
+            found.runs = std.fmt.parseUnsigned(usize, argv[i], 10) catch return error.Usage;
+            if (found.runs == 0) return error.Usage;
+        } else return error.Usage;
+    }
+    found.suites = suites.items;
+    return found;
+}
+
+pub fn run(d: *Dev, argv: []const S) !r.Exit {
+    const asked = try options(d, argv);
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.RequiresAppleSilicon;
+    const home = try d.makeDir(try d.path(&.{ d.home, ".blaze", "versus" }));
+    var bench: Bench = .{
+        .d = d,
+        .runs = asked.runs,
+        .fixtures = try d.path(&.{ d.compiler, "tools", "dev", "bench" }),
+        .blaze = try d.real(asked.blaze orelse try d.path(&.{ d.compiler, "zig-out", "bin", "blaze" })),
+        .blood = try blood(d, home, asked.blood),
+        .home = home,
+        .work = try d.scratch(),
+        .built = .empty,
+    };
+    defer d.discard(bench.work);
+    try bench.prepare();
+
+    var results: std.ArrayList(Result) = .empty;
+    for (table.rows) |row| {
+        for (asked.suites) |suite| {
+            if (r.eql(suite, row.suite)) break;
+        } else if (asked.suites.len != 0) continue;
+        try d.note("{s} {s}\n", .{ row.suite, row.name });
+        try results.append(d.a, try bench.compare(row));
+    }
+    std.mem.sort(Result, results.items, {}, Result.worse);
+    const compiler = try digest(d, &.{try d.read(bench.blaze)});
+    try print(d, results.items, asked.runs, compiler[0..12]);
+    if (asked.tsv) |name| try d.write(name, try numbers(d, results.items));
+    if (asked.runs < enough_runs) return .fail;
+    for (results.items) |result| if (!result.wins()) return .fail;
+    return .ok;
+}
+
+/// The directory with x/ and src/, whose compiler and commit are the pinned ones.
+fn blood(d: *Dev, home: S, given: ?S) !S {
+    const dir = given orelse dir: {
+        const own = try d.path(&.{ home, "blood-" ++ pin.version });
+        if (!try d.exists(own)) try fetch(d, own);
+        break :dir own;
+    };
+    const compiler = try d.path(&.{ dir, "x", "blood" });
+    try checksum(d, compiler, pin.compiler_sha256);
+    const commit = try d.text(.{ .argv = &.{ "git", "-C", try d.path(&.{ dir, "src" }), "rev-parse", "HEAD" } });
+    if (!r.eql(commit, pin.commit)) {
+        try d.note("{s}/src is at {s}, not at {s}\n", .{ dir, commit, pin.commit });
+        return error.Refused;
+    }
+    return d.real(dir);
+}
+
+fn fetch(d: *Dev, dir: S) !void {
+    const part = try d.fmt("{s}.part", .{dir});
+    try d.remove(part);
+    const x = try d.makeDir(try d.path(&.{ part, "x" }));
+    const archive = try d.path(&.{ part, "blood.tar.gz" });
+    try d.run(.{ .argv = &.{ "curl", "-fsSL", "-o", archive, pin.archive } });
+    try checksum(d, archive, pin.archive_sha256);
+    try d.run(.{ .argv = &.{ "tar", "-xzf", archive, "-C", x } });
+    try d.run(.{ .argv = &.{ "git", "clone", "-q", "--depth", "1", "--branch", "v" ++ pin.version, pin.source, try d.path(&.{ part, "src" }) } });
+    try std.Io.Dir.cwd().rename(part, std.Io.Dir.cwd(), dir, d.io);
+}
+
+fn checksum(d: *Dev, file: S, expected: S) !void {
+    const got = try digest(d, &.{try d.read(file)});
+    if (r.eql(&got, expected)) return;
+    try d.note("{s} has the SHA-256 {s}, not {s}\n", .{ file, got, expected });
+    return error.Refused;
+}
+
+fn digest(_: *Dev, parts: []const S) ![64]u8 {
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    for (parts) |part| hash.update(part);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+/// Reads anything and writes only what it is told to. A rival's code is somebody else's, and ours is under test.
+const profile = "(version 1)(deny default)(allow file-read* process* sysctl-read mach-lookup)(allow file-write* (subpath (param \"MAY\")) (literal \"/dev/null\"))";
+
+const Bench = struct {
+    d: *Dev,
+    runs: usize,
+    fixtures: S,
+    blaze: S,
+    blood: S,
+    home: S,
+    work: S,
+    inputs: S = "",
+    /// By the text that `key` gives a program. Null: it did not build, and has said why.
+    built: std.StringHashMapUnmanaged(?S),
+
+    fn prepare(b: *Bench) !void {
+        const d = b.d;
+        const maker = try d.path(&.{ b.work, "bench-inputs" });
+        try d.run(.{ .argv = &.{ b.blaze, "build", try d.path(&.{ b.fixtures, "bench-inputs" }), "--opt", "speed", "-o", maker }, .log = try d.path(&.{ b.work, "inputs.log" }), .tail = 60 });
+        // Blood's packages, each app that a row names, and our drivers for the packages, in a workspace of their own.
+        const space = try d.makeDir(try d.path(&.{ b.home, "space-" ++ pin.version }));
+        for ([_]S{ "std", "pkg", "apps", "bench" }) |part| {
+            const to = try d.path(&.{ space, part });
+            if (!try d.exists(to)) try d.run(.{ .argv = &.{ "/bin/cp", "-c", "-R", try d.path(&.{ b.blood, "src", part }), to } });
+        }
+        try d.write(try d.path(&.{ space, "workspace.blood" }), "Workspace { members: [\"std\", \"pkg/**\", \"apps/*\", \"bench/1brc\", \"jobs/*\"] }\n");
+    }
+
+    /// One directory for each scale, with the same names in it: both sides get the same arguments at every scale.
+    fn input(b: *Bench, scale: u64, names: []const S) !S {
+        const d = b.d;
+        const dir = try d.makeDir(try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) }));
+        for (names) |name| {
+            const file = try d.path(&.{ dir, name });
+            if (!try d.exists(file)) try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
+        }
+        return dir;
+    }
+
+    fn compare(b: *Bench, row: table.Row) !Result {
+        const programs = [2]?S{
+            if (row.ours) |ours| try b.program(ours) else null,
+            if (row.rival) |rival| try b.program(rival) else null,
+        };
+        const ours = programs[0] orelse return .{ .row = row, .outcome = .{ .fault = if (row.ours != null and try b.has(row.ours.?)) .build else .missing }, .note = row.note };
+        const theirs = programs[1] orelse return .{ .row = row, .outcome = .{ .fault = if (row.rival == null) .missing else .build }, .note = row.note };
+        const sides = b.measure(row, .{ ours, theirs }) catch |err| {
+            const fault: Fault = switch (err) {
+                error.StepFailed => .crash,
+                error.WrongOutput => .output,
+                error.WrongExit => .exit,
+                else => return err,
+            };
+            return .{ .row = row, .outcome = .{ .fault = fault }, .note = row.note };
+        };
+        for (sides, [_]S{ "Blaze", row.who }) |side, who| if (judge(side)) |fault| {
+            const growth = grown(side);
+            const work = @as(f64, @floatFromInt(side.once.cycles -| side.start.cycles)) / @as(f64, @floatFromInt(side.start.cycles));
+            return .{ .row = row, .outcome = .{ .fault = fault }, .note = try b.d.fmt("{s}: {d:.1} times its start, {d:.2} times the instructions for twice the input", .{ who, work, growth }) };
+        };
+        const growth = grown(sides[0]);
+        const note = if (growth > most_growth) try b.d.fmt("twice the input costs Blaze {d:.1} times the instructions. {s}", .{ growth, row.note }) else row.note;
+        return .{ .row = row, .outcome = .{ .sides = sides }, .note = note };
+    }
+
+    fn has(b: *Bench, program_: table.Program) !bool {
+        return switch (program_) {
+            .package => |name| b.d.exists(try b.d.path(&.{ b.d.root, "packages", name, "src", "main.bl" })),
+            else => true,
+        };
+    }
+
+    fn program(b: *Bench, which: table.Program) !?S {
+        const d = b.d;
+        const key = try which.key(d.a);
+        if (b.built.get(key)) |exe| return exe;
+        const exe: ?S = if (!try b.has(which)) null else b.build(which, key) catch |err| switch (err) {
+            error.StepFailed => null,
+            else => return err,
+        };
+        try b.built.put(d.a, key, exe);
+        return exe;
+    }
+
+    fn build(b: *Bench, which: table.Program, key: S) !S {
+        const d = b.d;
+        const log = try d.path(&.{ b.work, try d.fmt("{s}.log", .{key}) });
+        switch (which) {
+            .package, .job => |name| {
+                const dir = if (which == .job) try d.path(&.{ b.fixtures, try d.fmt("{s}-job", .{name}) }) else try d.path(&.{ d.root, "packages", name });
+                const exe = try d.path(&.{ b.work, key });
+                try d.run(.{ .argv = &.{ b.blaze, "build", dir, "--opt", "speed", "-o", exe }, .log = log, .tail = 40 });
+                return exe;
+            },
+            .blood_app => |entry| return b.buildBlood(entry, key, log),
+            .blood_job => |name| {
+                const from = try d.path(&.{ b.fixtures, try d.fmt("{s}-job", .{name}) });
+                const to = try d.makeDir(try d.path(&.{ b.home, "space-" ++ pin.version, "jobs", name }));
+                const source = try d.read(try d.path(&.{ from, "main.blood" }));
+                const manifest = try d.read(try d.path(&.{ from, "package.blood" }));
+                try d.write(try d.path(&.{ to, "main.blood" }), source);
+                try d.write(try d.path(&.{ to, "package.blood" }), manifest);
+                const hash = try digest(d, &.{ source, manifest });
+                return b.buildBlood(try d.fmt("{s}_job.main", .{name}), try d.fmt("{s}-{s}", .{ key, hash[0..12] }), log);
+            },
+        }
+    }
+
+    /// The release and the source do not change, so a program that was built once stays.
+    fn buildBlood(b: *Bench, entry: S, key: S, log: S) !S {
+        const d = b.d;
+        const space = try d.path(&.{ b.home, "space-" ++ pin.version });
+        const exe = try d.path(&.{ space, "out", key });
+        if (try d.exists(exe)) return exe;
+        _ = try d.makeDir(try d.path(&.{ space, "out" }));
+        const part = try d.fmt("{s}.part", .{exe});
+        try d.run(.{
+            .cwd = space,
+            .env = &.{.{ "TMPDIR", space }},
+            .argv = &.{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{space}), "-p", profile, try d.path(&.{ b.blood, "x", "blood" }), "--db", try d.path(&.{ space, "db" }), "build", entry, "--release", "--opt", "3", "--lto", "full", "-o", part },
+            .log = log,
+            .tail = 40,
+        });
+        try std.Io.Dir.cwd().rename(part, std.Io.Dir.cwd(), exe, d.io);
+        return exe;
+    }
+
+    fn measure(b: *Bench, row: table.Row, programs: [2]S) ![2]Side {
+        const d = b.d;
+        const scales = [3]u64{ 0, row.scale, 2 * row.scale };
+        const args = [2][]const S{ row.our_args orelse row.args, row.args };
+        // The answers first. No time counts before both sides give the same one.
+        for (scales) |scale| {
+            const dir = try b.input(scale, row.inputs);
+            var outputs: [2]S = undefined;
+            var codes: [2]u8 = undefined;
+            for (programs, args, &outputs, &codes, 0..) |exe, list, *output, *code, side| {
+                const file = try d.path(&.{ b.work, try d.fmt("out{d}", .{side}) });
+                code.* = (try b.sample(exe, list, dir, file)).code;
+                output.* = file;
+            }
+            if (codes[0] != codes[1] or (scale == row.scale and codes[0] != row.exit)) {
+                try d.note("{s} at {d}: exit {d}, the rival {d}\n", .{ row.name, scale, codes[0], codes[1] });
+                return error.WrongExit;
+            }
+            if (!try b.same(outputs, row.any_order)) {
+                try d.note("{s} at {d}: another output than the rival\n", .{ row.name, scale });
+                return error.WrongOutput;
+            }
+        }
+        var sides: [2]Side = undefined;
+        var samples: [2][3][]Sample = undefined;
+        for (&samples) |*of| for (of) |*list| {
+            list.* = try d.a.alloc(Sample, b.runs);
+        };
+        for (0..b.runs) |round| for (scales, 0..) |scale, at| {
+            const dir = try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) });
+            for (0..2) |slot| {
+                const side = slot ^ (round % 2);
+                samples[side][at][round] = try b.sample(programs[side], args[side], dir, "/dev/null");
+            }
+        };
+        for (&sides, samples, programs) |*side, of, exe| {
+            side.* = .{ .numbers = .initFill(0), .start = median(of[0]), .once = median(of[1]), .twice = median(of[2]) };
+            const stat = try std.Io.Dir.cwd().statFile(d.io, exe, .{});
+            for ([_]struct { Metric, u64 }{
+                .{ .cycles, side.once.cycles }, .{ .instructions, side.once.instructions }, .{ .memory, side.once.memory },
+                .{ .wall, side.once.wall },     .{ .size, stat.size },                      .{ .start, side.start.cycles },
+            }) |pair| side.numbers.set(pair[0], @floatFromInt(@max(pair[1], 1)));
+        }
+        return sides;
+    }
+
+    /// The counters are read inside the sandbox, so its own start is not in them.
+    fn sample(b: *Bench, exe: S, args: []const S, dir: S, output: S) !Sample {
+        const d = b.d;
+        const log = try d.path(&.{ b.work, "may", "time" });
+        const may = try d.makeDir(try d.path(&.{ b.work, "may" }));
+        const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{may}), "-p", profile, "/usr/bin/time", "-l", "-o", log, exe };
+        const step: r.Step = .{ .cwd = dir, .env = &.{ .{ "LC_ALL", "C" }, .{ "TMPDIR", may } }, .argv = try std.mem.concat(d.a, S, &.{ &head, args }), .log = output, .quiet = true };
+        // 0 and 1 are answers of grep and diff, as they are of the others.
+        const code = d.runFor(step, &.{ 0, 1 }) catch |err| {
+            try d.note("{s} {s}: exit {d}: {s}\n", .{ exe, try std.mem.join(d.a, " ", args), d.code, if (r.eql(output, "/dev/null")) "" else r.tail(try d.read(output), 4) });
+            return err;
+        };
+        const counters = try d.read(log);
+        return .{
+            .cycles = try counter(counters, "cycles elapsed"),
+            .instructions = try counter(counters, "instructions retired"),
+            .memory = try counter(counters, "peak memory footprint"),
+            .wall = try hundredths(counters),
+            .code = code,
+        };
+    }
+
+    fn same(b: *Bench, files: [2]S, any_order: bool) !bool {
+        const d = b.d;
+        const texts = [2]S{ try d.read(files[0]), try d.read(files[1]) };
+        defer for (texts) |text| d.a.free(text);
+        if (!any_order) return r.eql(texts[0], texts[1]);
+        var sorted: [2][]S = undefined;
+        for (texts, &sorted) |text, *list| {
+            var all: std.ArrayList(S) = .empty;
+            var it = r.lines(text);
+            while (it.next()) |line| try all.append(d.a, line);
+            std.mem.sort(S, all.items, {}, struct {
+                fn less(_: void, x: S, y: S) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.less);
+            list.* = all.items;
+        }
+        if (sorted[0].len != sorted[1].len) return false;
+        for (sorted[0], sorted[1]) |x, y| if (!r.eql(x, y)) return false;
+        return true;
+    }
+};
+
+/// Null: the run measured its work. A program whose loop was computed while it was built, or that only starts, does not.
+fn judge(side: Side) ?Fault {
+    if (side.once.cycles -| side.start.cycles < least_work * side.start.cycles) return .short;
+    if (grown(side) < least_growth) return .flat;
+    return null;
+}
+
+fn grown(side: Side) f64 {
+    const base: f64 = @floatFromInt(side.start.instructions);
+    const once = @as(f64, @floatFromInt(side.once.instructions)) - base;
+    const twice = @as(f64, @floatFromInt(side.twice.instructions)) - base;
+    return if (once <= 0) 0 else twice / once;
+}
+
+/// Of each counter by itself. Alternating sides share what else the machine does.
+fn median(samples: []const Sample) Sample {
+    var middle = samples[0];
+    inline for (.{ "cycles", "instructions", "memory", "wall" }) |field| {
+        var values: [64]u64 = undefined;
+        const n = @min(samples.len, values.len);
+        for (samples[0..n], values[0..n]) |one, *value| value.* = @field(one, field);
+        std.mem.sort(u64, values[0..n], {}, std.sort.asc(u64));
+        @field(middle, field) = values[n / 2];
+    }
+    return middle;
+}
+
+pub fn counter(log: S, label: S) !u64 {
+    var lines = r.lines(log);
+    var found: ?u64 = null;
+    while (lines.next()) |line| {
+        const text = std.mem.trim(u8, line, " \t\r");
+        if (!std.mem.endsWith(u8, text, label)) continue;
+        const prefix = text[0 .. text.len - label.len];
+        const digits = std.mem.trimEnd(u8, prefix, " \t");
+        if (digits.len == prefix.len or found != null) return error.InvalidCounter;
+        const value = std.fmt.parseInt(u64, digits, 10) catch return error.InvalidCounter;
+        if (value == 0) return error.InvalidCounter;
+        found = value;
+    }
+    return found orelse error.MissingCounter;
+}
+
+/// `        1.25 real         1.20 user         0.05 sys`: 125.
+fn hundredths(log: S) !u64 {
+    const at = std.mem.find(u8, log, " real") orelse return error.MissingCounter;
+    const line = log[if (std.mem.findScalarLast(u8, log[0..at], '\n')) |start| start + 1 else 0..at];
+    var it = std.mem.splitScalar(u8, std.mem.trim(u8, line, " \t"), '.');
+    const whole = std.fmt.parseInt(u64, it.first(), 10) catch return error.InvalidCounter;
+    const part = std.fmt.parseInt(u64, it.next() orelse return error.InvalidCounter, 10) catch return error.InvalidCounter;
+    return whole * 100 + part;
+}
+
+fn print(d: *Dev, results: []const Result, runs: usize, compiler: S) !void {
+    var won: usize = 0;
+    var fewer: usize = 0;
+    var measured: usize = 0;
+    var missing: usize = 0;
+    for (results) |result| {
+        won += @intFromBool(result.wins());
+        if (result.ratio(.cycles)) |cycles| fewer += @intFromBool(cycles < 1);
+        measured += @intFromBool(result.outcome == .sides);
+        missing += @intFromBool(result.outcome == .fault and result.outcome.fault == .missing);
+    }
+    try d.say("{d} of {d} workloads are measured with equal output, {d} have no program of ours yet, {d} failed.\n", .{ measured, results.len, missing, results.len - measured - missing });
+    try d.say("Blaze needs fewer cycles in {d} of them. ", .{fewer});
+    if (runs < enough_runs) {
+        try d.say("Nothing counts as won: {d} is too few runs.\n", .{runs});
+    } else try d.say("It wins {d}, with less of cycles, instructions, memory and program size.\n", .{won});
+    try d.say("The median of {d} runs for each side, alternating. The compiler's SHA-256 starts with {s}. Ratios above 1 are losses.\n\n", .{ runs, compiler });
+    try d.say("| suite | program | cycles, M: Blaze | rival | behind (cycles) | instructions | memory, MB | program, MB | start | wall | |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n", .{});
+    for (results) |result| {
+        const row = result.row;
+        try d.say("| {s} | {s} |", .{ row.suite, row.name });
+        switch (result.outcome) {
+            .fault => |fault| try d.say(" | | | | | | | | **{s}** {s} |\n", .{ fault.text(), result.note }),
+            .sides => |sides| {
+                const million = 1e6;
+                try d.say(" {d:.0} | {s} {d:.0} | **{d:.2}x** | {d:.2}x |", .{ sides[0].numbers.get(.cycles) / million, row.who, sides[1].numbers.get(.cycles) / million, result.ratio(.cycles).?, result.ratio(.instructions).? });
+                for ([_]Metric{ .memory, .size }) |metric| try d.say(" {d:.1} / {d:.1} |", .{ sides[0].numbers.get(metric) / million, sides[1].numbers.get(metric) / million });
+                try d.say(" {d:.2}x | {d:.2}x | {s}{s} |\n", .{ result.ratio(.start).?, result.ratio(.wall).?, if (runs >= enough_runs and result.wins()) "win. " else "", result.note });
+            },
+        }
+    }
+}
+
+fn numbers(d: *Dev, results: []const Result) !S {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(d.a, "suite\tworkload\tside\tcycles\tinstructions\tpeak_bytes\tprogram_bytes\twall_hundredths\tstart_cycles\tstart_instructions\tinstructions_for_twice\n");
+    for (results) |result| if (result.outcome == .sides) for (result.outcome.sides, [_]S{ "Blaze", result.row.who }) |side, who| {
+        try text.appendSlice(d.a, try d.fmt("{s}\t{s}\t{s}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
+            result.row.suite,        result.row.name,         who,            side.once.cycles,  side.once.instructions,
+            side.once.memory,        side.numbers.get(.size), side.once.wall, side.start.cycles, side.start.instructions,
+            side.twice.instructions,
+        }));
+    };
+    return text.items;
+}
+
+fn example(start: u64, once: u64, twice: u64) Side {
+    const of = struct {
+        fn of(n: u64) Sample {
+            return .{ .cycles = n, .instructions = n, .memory = n, .wall = 1, .code = 0 };
+        }
+    }.of;
+    return .{ .numbers = .initFill(@floatFromInt(once)), .start = of(start), .once = of(once), .twice = of(twice) };
+}
+
+test "versus refuses a run that measures the start of a program or a constant" {
+    try std.testing.expectEqual(null, judge(example(10, 210, 410)));
+    try std.testing.expectEqual(.short, judge(example(10, 209, 410)));
+    try std.testing.expectEqual(.flat, judge(example(10, 210, 210)));
+    try std.testing.expectEqual(.short, judge(example(10, 9, 9)));
+}
+
+test "versus wins only with less of everything and never with a missing side" {
+    const row: table.Row = table.rows[0];
+    const less: Result = .{ .row = row, .outcome = .{ .sides = .{ example(1, 99, 200), example(1, 100, 200) } } };
+    const equal: Result = .{ .row = row, .outcome = .{ .sides = .{ example(1, 100, 200), example(1, 100, 200) } } };
+    var larger = less;
+    larger.outcome.sides[0].numbers.set(.size, 101);
+    const absent: Result = .{ .row = row, .outcome = .{ .fault = .missing } };
+    const wrong: Result = .{ .row = row, .outcome = .{ .fault = .output } };
+    try std.testing.expect(less.wins());
+    for ([_]Result{ equal, larger, absent, wrong }) |result| try std.testing.expect(!result.wins());
+    var order = [_]Result{ absent, less, equal, wrong };
+    std.mem.sort(Result, &order, {}, Result.worse);
+    try std.testing.expectEqual(.output, order[0].outcome.fault);
+    try std.testing.expectEqual(1, order[1].ratio(.cycles).?);
+    try std.testing.expectEqual(.missing, order[3].outcome.fault);
+}
+
+test "versus reads the counters and the time" {
+    try std.testing.expectEqual(20, try counter("  20  cycles elapsed\n", "cycles elapsed"));
+    try std.testing.expectError(error.MissingCounter, counter("12 cycles elapsed other", "cycles elapsed"));
+    try std.testing.expectError(error.InvalidCounter, counter("0 cycles elapsed", "cycles elapsed"));
+    try std.testing.expectError(error.InvalidCounter, counter("4 cycles elapsed\n2 cycles elapsed", "cycles elapsed"));
+    try std.testing.expectEqual(125, try hundredths("        1.25 real         1.20 user         0.05 sys\n"));
+    var samples: [5]Sample = @splat(.{ .cycles = 1, .instructions = 1, .memory = 1, .wall = 1, .code = 0 });
+    for (&samples, [_]u64{ 9, 1, 5, 7, 3 }) |*one, cycles| one.cycles = cycles;
+    try std.testing.expectEqual(5, median(&samples).cycles);
+}

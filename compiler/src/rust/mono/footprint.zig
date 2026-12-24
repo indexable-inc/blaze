@@ -9,7 +9,7 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
-const digest = @import("../../ir/ssa/digest.zig");
+const digest = ssa.digest;
 const names = @import("../names/crate.zig");
 const show = @import("../types/show.zig");
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
@@ -425,6 +425,8 @@ const Graph = struct {
                 },
                 .vector,
                 .v128,
+                .load128,
+                .store128,
                 .const_u64,
                 .param,
                 .add,

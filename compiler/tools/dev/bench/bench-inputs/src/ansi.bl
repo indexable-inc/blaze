@@ -1,0 +1,24 @@
+//! The coloured log of a build: 16, 256 and direct colours, links, a title, a bar that redraws its line, plain text.
+fn make(scale: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(3);
+    let mut out = String::new();
+    let words = ["checking", "the", "module", "graph", "für", "größere", "warning:", "unused", "import", "→", "値", "of", "a", "value"];
+    for i in 0..scale * 900_000 {
+        match rng.below(8) {
+            0 => out.push_str(&format!("\x1b[1m\x1b[32m   Compiling\x1b[0m crate-{i} v{}.{}.0 (/src/crates/crate-{i})\n", rng.below(9), rng.below(40))),
+            1 => out.push_str(&format!("\x1b[38;5;{}mINFO\x1b[39m \x1b[2m2026-03-0{}T10:{:02}:00Z\x1b[22m ", rng.below(256), rng.below(9) + 1, rng.below(60))),
+            2 => out.push_str(&format!("\x1b[38;2;{};{};{}m{:016x}\x1b[0m\n", rng.below(256), rng.below(256), rng.below(256), rng.next_u64())),
+            3 => out.push_str(&format!("\x1b]8;;https://example.org/log/{i}\x1b\\see line {i}\x1b]8;;\x1b\\\n")),
+            4 => out.push_str(&format!("\r\x1b[K\x1b[36m    Building\x1b[0m [{}>{}] {i}/900000", "=".repeat(rng.index(30)), " ".repeat(rng.index(30)))),
+            5 => out.push_str(&format!("\x1b]0;build {i}\x07\x1b[4;31merror[E{:04}]\x1b[0m\x1b[1m: mismatched types\x1b[0m\n", rng.below(800))),
+            _ => {}
+        }
+        for _ in 0..rng.below(10) {
+            let word = rng.pick(&words).unwrap_or(&"");
+            if rng.one_in(3) { out.push_str(&format!("\x1b[{}m{word}\x1b[0m ", 31 + rng.below(7))) } else { out.push_str(&format!("{word} ")) }
+        }
+        out.push('\n');
+    }
+    if scale == 0 { out.push_str("\x1b[1ma\x1b[0m\n"); }
+    out.into_bytes()
+}

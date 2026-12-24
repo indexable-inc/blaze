@@ -163,7 +163,11 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
             try rewrite.call(queue, i, rule);
             continue;
         };
-        if (row) |r| if (machine == .vector and machine.vector.rootsHalves()) soft.rooted(r, &routines);
+        if (row) |r| switch (machine) {
+            .vector => |x| if (x.rootsHalves()) soft.rooted(r, &routines),
+            .transfer => |x| if (x.routine()) |name| routines.insert(name),
+            else => {},
+        };
     }
     rewrite.finish();
     if (row) |r| {
@@ -324,6 +328,7 @@ fn unsize(queue: *Queue, to: T, from: T, args: T, depth: u32) !bool {
 
 /// Code calls these routines without naming them. That is no edge for effects: arithmetic has none.
 fn routine(queue: *Queue, row: *const ssa.convention.Convention, g: *const Body, stmt: cfg.Statement, set: *soft.Set) !void {
+    if (stmt == .copy_nonoverlapping) return set.insert(.memcpy);
     if (stmt != .assign) return;
     const operand = switch (stmt.assign.value) {
         .binary => |x| x.lhs,

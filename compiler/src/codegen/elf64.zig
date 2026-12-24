@@ -886,13 +886,15 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
             const bytes = c.asBytes();
             const starts = c.fn_byte_offsets.items;
             if (c.names.len != 0 and c.names.len != starts.len) return error.InvalidSymbol;
-            const functions = try scratch.alloc(Function, c.names.len);
-            for (functions, c.names, 0..) |*f, name, i| {
+            var functions: std.ArrayList(Function) = try .initCapacity(scratch, c.names.len);
+            for (c.names, 0..) |name, i| {
                 const end = if (i + 1 < starts.len) starts[i + 1] else code_len;
-                f.* = .{ .name = name, .at = starts[i], .len = std.math.cast(u32, end -| starts[i]) orelse return error.ImageTooLarge };
+                // A function that nothing calls keeps its number, but not its code.
+                if (end <= starts[i]) continue;
+                functions.appendAssumeCapacity(.{ .name = name, .at = starts[i], .len = std.math.cast(u32, end - starts[i]) orelse return error.ImageTooLarge });
             }
             return emitLinkedElf(a, machine, .{
-                .functions = functions,
+                .functions = functions.items,
                 .fields = if (machine == .x86_64) c.fields.items else &.{},
                 .failed_field = if (machine == .x86_64) c.failed_field else null,
                 .unwind = c.unwind,

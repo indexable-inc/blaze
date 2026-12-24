@@ -160,7 +160,7 @@ fn a_test_arena_resets_and_frees() {
         // The first chunk, of the size asked for; then one for what it cannot hold.
         arena.put(1u64);
         assert_eq!(test.held(), 1 << 10);
-        with alloc = arena.alloc() {
+        with arena = arena.alloc() {
             let mut big = cap::Vec::new();
             big.extend_from_iter((0..=u8::MAX).cycle().take(5000));
             assert!(test.held() > 1 << 10, "a second chunk for what the first could not hold");
@@ -174,7 +174,7 @@ fn a_test_arena_resets_and_frees() {
     let small = arena.put_slice(&[1u32, 2, 3]);
     assert_eq!(small, [1, 2, 3]);
     let total = testing::with_arena(|arena| {
-        with alloc = arena.alloc() {
+        with arena = arena.alloc() {
             let mut v = cap::Vec::new();
             v.extend_from_iter(1u64..=100);
             let total = v.iter().sum::<u64>();
@@ -193,7 +193,7 @@ fn arena_string_matches_std() {
     const PIECES: [&str; 6] = ["", "a", "é", "日本", "🦀", "xyz"];
     blaze_sim::check(cases(300), |tape: &Tape| -> Result<(), Broke> {
         testing::with_arena(|arena| {
-            with alloc = arena.alloc() {
+            with arena = arena.alloc() {
                 let mut ours = cap::String::new();
                 let mut model = StdString::new();
                 for _ in 0..tape.index(40, "steps") {

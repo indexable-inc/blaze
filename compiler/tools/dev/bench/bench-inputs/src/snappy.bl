@@ -1,0 +1,5 @@
+//! One framed Snappy stream of text: chunks of 64 KiB, each with its CRC-32C.
+fn make(scale: u64) -> Vec<u8> {
+    let text = crate::corpus::text(3, usize::try_from(scale).unwrap_or(0) * (96 << 20));
+    snappy::compress_framed_in(&text, own::Heap::process().shared()).map_or(Vec::new(), |stream| stream.as_slice().to_vec())
+}
