@@ -1379,6 +1379,10 @@ fn anchor_matches(kind: AnchorKind, text: &str, pos: usize) -> bool {
             let next = bytes.get(pos).copied().is_some_and(is_word_byte);
             prev == next
         }
+        AnchorKind::WordStartHalf => {
+            !pos.checked_sub(1).and_then(|i| bytes.get(i)).copied().is_some_and(is_word_byte)
+        }
+        AnchorKind::WordEndHalf => !bytes.get(pos).copied().is_some_and(is_word_byte),
     }
 }
 

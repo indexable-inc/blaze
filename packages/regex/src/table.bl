@@ -110,6 +110,8 @@ fn holds(kind: AnchorKind, before: Edge, after: Edge) -> bool {
         AnchorKind::EndLine => after == Edge::Text || after == Edge::Line,
         AnchorKind::WordBoundary => (before == Edge::Word) != (after == Edge::Word),
         AnchorKind::NonWordBoundary => (before == Edge::Word) == (after == Edge::Word),
+        AnchorKind::WordStartHalf => before != Edge::Word,
+        AnchorKind::WordEndHalf => after != Edge::Word,
     }
 }
 
@@ -955,6 +957,13 @@ impl<S: Allocator + Copy> Tables<S> {
         }
         self.read(end.saturating_sub(at));
         Ok(start)
+    }
+
+    /// Gives the tables the same again for a text of `length` bytes. What they hold stays.
+    pub(super) fn renew(&mut self, length: usize) {
+        self.reads_left = length.saturating_mul(READS);
+        self.makes_left = (length / 8).saturating_add(FIRST_MAKES);
+        self.steps_left = usize::MAX;
     }
 
     fn read(&mut self, bytes: usize) {

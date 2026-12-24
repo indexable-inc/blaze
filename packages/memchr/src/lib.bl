@@ -141,25 +141,37 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     // failed comparisons to one chunk of candidates plus the current block.
     let mut budget = ByteChunk::WIDTH;
     let mut at = 0;
-    for (a, b) in firsts.chunks_exact(ByteChunk::WIDTH).zip(lasts.chunks_exact(ByteChunk::WIDTH)) {
-        let a = ByteChunk::load_unaligned(a)?;
-        let b = ByteChunk::load_unaligned(b)?;
-        let mask = a.eq(first_byte).and(b.eq(last_byte)).to_mask();
-        let mut found = None;
-        mask.for_each_set(at, |start| {
-            if found.is_none() && haystack.get(start + 1..start + last) == Some(inner) {
-                found = Some(start);
-            }
-        });
-        if found.is_some() {
-            return found;
+    loop {
+        if matches!(ByteChunk::WIDTH, 16 | 32) {
+            at += simd::skip_apart(firsts.get(at..)?, lasts.get(at..)?, first, *needle.last()?);
         }
-        at += ByteChunk::WIDTH;
-        if needle.len() > ByteChunk::WIDTH {
-            budget = budget.saturating_sub(mask.count_ones());
-            if budget == 0 {
-                return Some(at + find_two_way(haystack.get(at..)?, needle)?);
+        // The block that has a candidate, or what is too short for one.
+        let mut more = false;
+        let chunks = firsts.get(at..)?.chunks_exact(ByteChunk::WIDTH).zip(lasts.get(at..)?.chunks_exact(ByteChunk::WIDTH));
+        for (a, b) in chunks.take(64 / ByteChunk::WIDTH) {
+            more = true;
+            let a = ByteChunk::load_unaligned(a)?;
+            let b = ByteChunk::load_unaligned(b)?;
+            let mask = a.eq(first_byte).and(b.eq(last_byte)).to_mask();
+            let mut found = None;
+            mask.for_each_set(at, |start| {
+                if found.is_none() && haystack.get(start + 1..start + last) == Some(inner) {
+                    found = Some(start);
+                }
+            });
+            if found.is_some() {
+                return found;
             }
+            at += ByteChunk::WIDTH;
+            if needle.len() > ByteChunk::WIDTH {
+                budget = budget.saturating_sub(mask.count_ones());
+                if budget == 0 {
+                    return Some(at + find_two_way(haystack.get(at..)?, needle)?);
+                }
+            }
+        }
+        if !more {
+            break;
         }
     }
     (at..firsts.len()).find(|&start| haystack.get(start..start + needle.len()) == Some(needle))

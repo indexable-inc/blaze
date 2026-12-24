@@ -138,6 +138,8 @@ pub enum RegexErrorKind {
     InvalidCaptureName,
     /// Duplicate named capture group name within the same pattern.
     DuplicateCaptureName,
+    /// The pattern names a newline, and [`ParseOptions::one_line`] says that no match has one.
+    NewlineInLine,
     /// Quantifier had nothing repeatable before it or malformed `{m,n}` syntax.
     InvalidQuantifier,
     /// Unrecognized or malformed inline flag group `(?...)`.
@@ -221,6 +223,9 @@ impl fmt::Display for RegexError {
                     "regex: byte {}: duplicate capture group name",
                     self.offset
                 )
+            }
+            RegexErrorKind::NewlineInLine => {
+                write!(f, "regex: byte {}: a match lies in one line, so it has no newline", self.offset)
             }
             RegexErrorKind::InvalidQuantifier => {
                 write!(f, "regex: byte {}: invalid quantifier", self.offset)
@@ -464,6 +469,18 @@ impl<A: Allocator> Regex<A> {
         None
     }
 
+    /// A [`Scanner`] for this expression. With `groups` it can say where each group matched, which takes longer.
+    pub fn scanner<S: Allocator + Copy>(&self, groups: bool, storage: S) -> Result<Scanner<'_, A, S>, RegexError> {
+        let slots = if groups { self.nfa.num_slots() } else { 2 };
+        Ok(Scanner {
+            regex: self,
+            vm: PikeVmScratch::for_scan(self.nfa.state_count(), slots, storage)?,
+            tables: self.nfa.tables_for("", usize::MAX, storage)?,
+            spent: false,
+            slots,
+        })
+    }
+
     /// Return `true` if `self` matches anywhere in `text` within `max_steps` PikeVM steps.
     pub fn is_match<S: Allocator + Copy>(
         &self,
@@ -684,6 +701,62 @@ impl<A: Allocator> Regex<A> {
         let tail = text.get(last_end..).unwrap_or("");
         out.try_push(tail).map_err(|r| RegexError::alloc(r.why))?;
         Ok(LinearGuard::dismiss(out))
+    }
+}
+
+/// Searches of many texts, one after the other, with one storage and with tables that stay.
+///
+/// A search with [`Regex::find`] makes its tables anew each time. For the lines of a file, or for its blocks,
+/// make one scanner and give it one text after the other:
+///
+/// ```ignore
+/// let mut scanner = regex.scanner(false, Global)?;
+/// for line in lines {
+///     scanner.begin(line);
+///     if let Some(found) = scanner.find_from(line, 0)? { … }
+/// }
+/// ```
+///
+/// The time stays linear in each text, as with every other search, so there is no limit to give.
+pub struct Scanner<'r, A: Allocator, S: Allocator> {
+    regex: &'r Regex<A>,
+    vm: PikeVmScratch<S>,
+    /// `None` when the characters have too many sorts.
+    tables: Option<Tables<S>>,
+    /// The tables gave up on the present text.
+    spent: bool,
+    slots: usize,
+}
+
+impl<'r, A: Allocator, S: Allocator + Copy> Scanner<'r, A, S> {
+    /// Says that `text` comes next.
+    #[inline]
+    pub fn begin(&mut self, text: &str) {
+        self.spent = false;
+        if let Some(tables) = &mut self.tables {
+            tables.renew(text.len());
+        }
+    }
+
+    /// The leftmost-first match of the present text at or after byte `start`, which must be a character boundary.
+    /// Anchors see what is before it.
+    pub fn find_from(&mut self, text: &str, start: usize) -> Result<Option<Match>, RegexError> {
+        let tables = if self.spent { None } else { self.tables.as_mut() };
+        let had = tables.is_some();
+        let mut search = Search::new(&self.regex.nfa, &mut self.vm, tables, self.slots, usize::MAX);
+        let found = search.next(text, start)?;
+        self.spent |= had && search.tables.is_none();
+        Ok(if found { self.vm.match_zero() } else { None })
+    }
+
+    /// The span of a group in the match that was found last, if the scanner keeps groups and this one took part.
+    #[inline]
+    pub fn group(&self, group: usize) -> Option<Match> {
+        let slots = self.vm.best_slots();
+        let first = group.checked_mul(2)?;
+        let start = slots.get(first).copied().flatten()?;
+        let end = slots.get(first.checked_add(1)?).copied().flatten()?;
+        Some(Match { start, end })
     }
 }
 

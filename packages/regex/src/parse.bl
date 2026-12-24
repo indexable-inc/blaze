@@ -18,16 +18,19 @@ pub struct ParseOptions {
     pub case_insensitive: bool,
     /// Whether `^` and `$` match line boundaries by default.
     pub multi_line: bool,
+    /// Nothing matches a newline: no class has one, `(?s)` changes nothing, and to name one is an error.
+    /// So no match goes over the end of a line, whatever text of many lines is searched.
+    pub one_line: bool,
 }
 
 impl ParseOptions {
     /// Standard search regex defaults (`dot_all = false`, `case_insensitive = false`,
     /// `multi_line = false`).
-    pub const DEFAULT: Self = Self { dot_all: false, case_insensitive: false, multi_line: false };
+    pub const DEFAULT: Self = Self { dot_all: false, case_insensitive: false, multi_line: false, one_line: false };
 
     /// Full-string pattern matching defaults (`dot_all = true` so `re".*"` covers all UTF-8
     /// strings including newlines).
-    pub const DOT_ALL: Self = Self { dot_all: true, case_insensitive: false, multi_line: false };
+    pub const DOT_ALL: Self = Self { dot_all: true, case_insensitive: false, multi_line: false, one_line: false };
 }
 
 /// Active inline regex flags.
@@ -36,6 +39,7 @@ struct Flags {
     case_insensitive: bool,
     dot_all: bool,
     multi_line: bool,
+    one_line: bool,
 }
 
 impl Flags {
@@ -44,6 +48,7 @@ impl Flags {
             case_insensitive: opts.case_insensitive,
             dot_all: opts.dot_all,
             multi_line: opts.multi_line,
+            one_line: opts.one_line,
         }
     }
 }
@@ -68,6 +73,10 @@ pub enum AnchorKind {
     EndLine,
     WordBoundary,
     NonWordBoundary,
+    /// No word character stands before the position.
+    WordStartHalf,
+    /// No word character stands after the position.
+    WordEndHalf,
 }
 
 /// A named capture group declared via `(?<name>...)` or `(?P<name>...)`.
@@ -222,6 +231,17 @@ impl<'a> Cursor<'a> {
         } else {
             false
         }
+    }
+}
+
+impl Cursor<'_> {
+    /// Takes `expected` if it stands here.
+    fn eat_all(&mut self, expected: &str) -> bool {
+        let here = self.rest().starts_with(expected);
+        if here {
+            self.pos = self.pos.saturating_add(expected.len());
+        }
+        here
     }
 }
 
@@ -469,7 +489,7 @@ fn parse_with_stacks<A: Allocator + Copy>(
                 frame.can_quantify = false;
             }
             '.' => {
-                let id = push_node(&mut nodes, Node::AnyChar { dot_all: flags.dot_all }, offset)?;
+                let id = push_node(&mut nodes, Node::AnyChar { dot_all: flags.dot_all && !flags.one_line }, offset)?;
                 push_atom(&mut frames, &mut seq_stack, id)?;
             }
             '^' => {
@@ -525,6 +545,7 @@ fn parse_with_stacks<A: Allocator + Copy>(
                 let (min, max, greedy) = parse_counted_repeat(&mut cursor, offset, limits)?;
                 apply_quantifier(&mut frames, &mut seq_stack, &mut nodes, offset, min, max, greedy)?;
             }
+            '\n' if flags.one_line => return Err(RegexError::new(offset, RegexErrorKind::NewlineInLine)),
             other => {
                 let ci = flags.case_insensitive && plant != RegexPlant::IgnoreCaseFlag;
                 let id = push_node(
@@ -897,16 +918,28 @@ fn parse_escape_outside<A: Allocator>(
         '1'..='9' => Err(RegexError::new(esc_offset, RegexErrorKind::BackreferenceNotRegular)),
         'A' => push_node(nodes, Node::Anchor(AnchorKind::StartText), esc_offset),
         'z' => push_node(nodes, Node::Anchor(AnchorKind::EndText), esc_offset),
-        'b' => push_node(nodes, Node::Anchor(AnchorKind::WordBoundary), esc_offset),
+        'b' => {
+            let kind = if cursor.eat_all("{start-half}") {
+                AnchorKind::WordStartHalf
+            } else if cursor.eat_all("{end-half}") {
+                AnchorKind::WordEndHalf
+            } else {
+                AnchorKind::WordBoundary
+            };
+            push_node(nodes, Node::Anchor(kind), esc_offset)
+        }
         'B' => push_node(nodes, Node::Anchor(AnchorKind::NonWordBoundary), esc_offset),
-        'd' => make_shorthand_node(Shorthand::Digit, esc_offset, nodes, ranges),
-        'D' => make_shorthand_node(Shorthand::NotDigit, esc_offset, nodes, ranges),
-        'w' => make_shorthand_node(Shorthand::Word, esc_offset, nodes, ranges),
-        'W' => make_shorthand_node(Shorthand::NotWord, esc_offset, nodes, ranges),
-        's' => make_shorthand_node(Shorthand::Space, esc_offset, nodes, ranges),
-        'S' => make_shorthand_node(Shorthand::NotSpace, esc_offset, nodes, ranges),
+        'd' => make_shorthand_node(flags, Shorthand::Digit, esc_offset, nodes, ranges),
+        'D' => make_shorthand_node(flags, Shorthand::NotDigit, esc_offset, nodes, ranges),
+        'w' => make_shorthand_node(flags, Shorthand::Word, esc_offset, nodes, ranges),
+        'W' => make_shorthand_node(flags, Shorthand::NotWord, esc_offset, nodes, ranges),
+        's' => make_shorthand_node(flags, Shorthand::Space, esc_offset, nodes, ranges),
+        'S' => make_shorthand_node(flags, Shorthand::NotSpace, esc_offset, nodes, ranges),
         _ => {
             let lit = parse_char_escape_body(cursor, esc_offset, ch)?;
+            if lit == '\n' && flags.one_line {
+                return Err(RegexError::new(esc_offset, RegexErrorKind::NewlineInLine));
+            }
             let ci = flags.case_insensitive && plant != RegexPlant::IgnoreCaseFlag;
             push_node(nodes, Node::Literal { ch: lit, case_insensitive: ci }, esc_offset)
         }
@@ -914,6 +947,7 @@ fn parse_escape_outside<A: Allocator>(
 }
 
 fn make_shorthand_node<A: Allocator>(
+    flags: Flags,
     kind: Shorthand,
     offset: usize,
     nodes: &mut Vec<Node, A>,
@@ -921,8 +955,11 @@ fn make_shorthand_node<A: Allocator>(
 ) -> Result<NodeId, RegexError> {
     let start_idx = ranges.len();
     push_shorthand_ranges(kind, ranges)?;
+    if flags.one_line {
+        take_newline_out(ranges, start_idx)?;
+    }
     let range_start = ast_index(start_idx, offset)?;
-    let range_len = ast_index(ranges.len().saturating_sub(start_idx), offset)?;
+    let range_len = normalize_ranges(ranges, start_idx);
     push_node(nodes, Node::Class { range_start, range_len, negated: false }, offset)
 }
 
@@ -1008,8 +1045,14 @@ fn parse_char_class<A: Allocator>(
             let _ = cursor.next_char();
             break;
         }
-        let (atom_offset, first_atom) = parse_class_atom(cursor)?;
         item_count = item_count.saturating_add(1);
+        if parse_named_set(cursor, fold_case, ranges)? {
+            continue;
+        }
+        let (atom_offset, first_atom) = parse_class_atom(cursor)?;
+        if flags.one_line && matches!(first_atom, ClassAtom::Char('\n')) {
+            return Err(RegexError::new(atom_offset, RegexErrorKind::NewlineInLine));
+        }
 
         if cursor.peek() == Some('-') && cursor.peek_second().is_some_and(|c| c != ']') {
             let _ = cursor.next_char(); // consume '-'
@@ -1037,9 +1080,85 @@ fn parse_char_class<A: Allocator>(
         }
     }
 
+    if flags.one_line {
+        if negated {
+            push_char_range(ranges, '\n', '\n', false)?;
+        } else {
+            take_newline_out(ranges, range_start_idx)?;
+        }
+    }
     let range_len = normalize_ranges(ranges, range_start_idx);
     let range_start = ast_index(range_start_idx, open_offset)?;
     push_node(nodes, Node::Class { range_start, range_len, negated }, open_offset)
+}
+
+/// Takes the newline out of the ranges from `start` on.
+fn take_newline_out<A: Allocator>(ranges: &mut Vec<CharRange, A>, start: usize) -> Result<(), RegexError> {
+    let mut at = start;
+    while let Some(range) = ranges.get_mut(at) {
+        let CharRange { start, end } = *range;
+        if (start..=end).contains(&'\n') {
+            // Either half may have nothing in it, and such a range matches nothing.
+            range.end = '\t';
+            if start > '\t' {
+                range.start = '\x0B';
+                range.end = end;
+            } else if end > '\n' {
+                ranges.try_push(CharRange { start: '\x0B', end }).map_err(|r| RegexError::alloc(r.why))?;
+            }
+        }
+        at = at.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Parse `[:name:]` or `[:^name:]`, a set of POSIX inside a class. False, and nothing is taken, where there is none.
+fn parse_named_set<A: Allocator>(
+    cursor: &mut Cursor<'_>,
+    fold_case: bool,
+    ranges: &mut Vec<CharRange, A>,
+) -> Result<bool, RegexError> {
+    let Some(inner) = cursor.rest().strip_prefix("[:") else { return Ok(false) };
+    let Some(end) = inner.find(":]") else { return Ok(false) };
+    let Some(name) = inner.get(..end) else { return Ok(false) };
+    let (negated, name) = match name.strip_prefix('^') {
+        Some(name) => (true, name),
+        None => (false, name),
+    };
+    let set: &[(char, char)] = match name {
+        "alnum" => &[('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => &[('A', 'Z'), ('a', 'z')],
+        "ascii" => &[('\0', '\x7F')],
+        "blank" => &[('\t', '\t'), (' ', ' ')],
+        "cntrl" => &[('\0', '\x1F'), ('\x7F', '\x7F')],
+        "digit" => &[('0', '9')],
+        "graph" => &[('!', '~')],
+        "lower" => &[('a', 'z')],
+        "print" => &[(' ', '~')],
+        "punct" => &[('!', '/'), (':', '@'), ('[', '`'), ('{', '~')],
+        "space" => &[('\t', '\r'), (' ', ' ')],
+        "upper" => &[('A', 'Z')],
+        "word" => &[('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')],
+        "xdigit" => &[('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => return Ok(false),
+    };
+    cursor.pos = cursor.pos.saturating_add(end).saturating_add(4);
+    if !negated {
+        for &(first, last) in set {
+            push_char_range(ranges, first, last, fold_case)?;
+        }
+        return Ok(true);
+    }
+    // The sets are in order, and none ends with the last character.
+    let mut next = '\0';
+    for &(first, last) in set {
+        if let (true, Some(before)) = (next < first, char::from_u32(u32::from(first).saturating_sub(1))) {
+            push_char_range(ranges, next, before, fold_case)?;
+        }
+        next = char::from_u32(u32::from(last).saturating_add(1)).unwrap_or(char::MAX);
+    }
+    push_char_range(ranges, next, char::MAX, fold_case)?;
+    Ok(true)
 }
 
 fn parse_class_atom(cursor: &mut Cursor<'_>) -> Result<(usize, ClassAtom), RegexError> {

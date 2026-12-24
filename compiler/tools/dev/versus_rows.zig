@@ -114,8 +114,8 @@ const nums = "nums500k.txt";
 
 pub const rows = [_]Row{
     // Blood's own command line suites, with its files and its arguments (bench/README.md there, "Workloads").
-    cli("cli-bgrep", "count lines", "grep", "bgrep", &.{ "-c", "ERROR", log }, &.{log}, 8),
-    cli("cli-bgrep", "count in a tree", "grep", "bgrep", &.{ "-c", "--sort", "path", "NEEDLE_A", "tree" }, &.{"tree"}, 1),
+    cli("cli-bgrep", "count lines", "line-search", "bgrep", &.{ "-c", "ERROR", log }, &.{log}, 8),
+    cli("cli-bgrep", "count in a tree", "line-search", "bgrep", &.{ "-c", "--sort", "path", "NEEDLE_A", "tree" }, &.{"tree"}, 1),
     with(cli("cli-bfd", "by extension", "find-files", "bfd", &.{ "-t", "f", "-e", "log", ".", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
     with(cli("cli-bfd", "by name", "find-files", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 1), .{ .any_order = true }),
     cli("cli-bjq", "one field", "jq", "bjq", &.{ "-r", ".level", "events.ndjson" }, &.{"events.ndjson"}, 4),
