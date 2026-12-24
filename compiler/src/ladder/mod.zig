@@ -107,7 +107,7 @@ const Batch = struct {
 fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const a = lane.scratch.allocator();
     var file = try pool.readFileMmap(input.path);
-    defer file.deinit(a);
+    defer file.deinit();
     const src = file.data;
     if (src.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
     var out: Result = .{ .bytes = @intCast(src.len), .lines = @intCast(1 + std.mem.countScalar(u8, src, '\n')) };

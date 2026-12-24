@@ -291,6 +291,33 @@ test "a sum with nothing is compared with what it was made of" {
     }
 }
 
+test "a sum is compared with its last constant, after another one was added" {
+    // What the check says of a word below a constant, for all bytes.
+    for (0..256) |x| for (1..256) |k| {
+        const rest = @as(u8, @intCast(x)) -% @as(u8, @intCast(k));
+        try std.testing.expectEqual(x < k, @addWithOverflow(rest, @as(u8, @intCast(k)))[1] == 1);
+    };
+    const a = std.testing.allocator;
+    for ([_]u12{ 2, 8, 300 }) |first| for (0..4) |fault| {
+        const old = [_]u32{ enc.addImm(9, 11, first, false), enc.addImm(10, 9, 8, false), enc.cmpImm(10, 8), enc.csel(0, 3, 10, .cc), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        try std.testing.expectEqualSlices(u32, &.{ old[0], enc.addsImm(10, 9, 8, false), enc.csel(0, 3, 10, .cs), enc.RET }, words[0..n]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        try proof.prove(a, in);
+        // The other way around, another condition, and the carry of another sum with the same result.
+        switch (fault) {
+            0 => words[2] = enc.csel(0, 3, 10, .cc),
+            1 => words[2] = enc.csel(0, 3, 10, .eq),
+            2 => words[1] = enc.addsImm(10, 11, first + 8, false),
+            3 => words[1] = enc.addsImm(10, 9, 9, false),
+            else => unreachable,
+        }
+        try std.testing.expect(try refused(in));
+    };
+}
+
 test "a sum is compared with a part that is a sum itself" {
     const a = std.testing.allocator;
     for (0..2) |k| {
