@@ -22,8 +22,7 @@ impl Lcg {
     fn number(mut self) -> u64 { rng::mix(self.next()) }
 }
 
-/// One frame of it at the default level.
-fn make() -> Vec<u8> {
+fn text() -> Vec<u8> {
     let mut rng = Lcg(0x243f_6a88_85a3_08d3);
     let words: Vec<&str> = WORDS.split(' ').filter(|word| !word.is_empty()).collect();
     let len = 4 << 20;
@@ -47,8 +46,14 @@ fn make() -> Vec<u8> {
             _ => "}\n".to_owned(),
         });
     }
+    out.truncate(len);
+    out.into_bytes()
+}
+
+/// One frame of it at the default level.
+fn frame() -> Vec<u8> {
     let heap = own::Heap::process().shared();
-    zstd::compress_in(&out.as_bytes()[..len], zstd::CompressOpts::DEFAULT, heap).map_or(Vec::new(), |frame| frame.as_slice().to_vec())
+    zstd::compress_in(&text(), zstd::CompressOpts::DEFAULT, heap).map_or(Vec::new(), |frame| frame.as_slice().to_vec())
 }
 
 fn code(mut rng: Lcg) -> String {

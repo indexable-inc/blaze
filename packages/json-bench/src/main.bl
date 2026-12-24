@@ -16,7 +16,7 @@ mod types;
 use std::{alloc::Global, hint::black_box, io::Write, process::ExitCode, time::Instant};
 
 use blaze_data::{Tell, Value};
-use blaze_json::{BytesAs, KeyOrder, Limits, Style, StreamError, WriteOptions, Writer, read_in, take, to_string_in};
+use blaze_json::{BytesAs, KeyOrder, Limits, Style, StreamError, WriteOptions, Writer, from_slice, read_in, to_string_in};
 use blaze_typed::Take;
 
 use crate::types::{Canada, CitmCatalog, Twitter};
@@ -32,7 +32,7 @@ fn dom(bytes: [u8]) -> Result<Value<Global>, String> {
 }
 
 fn typed<T: Take>(bytes: [u8]) -> Result<T, String> {
-    take(bytes, LIMITS).map_err(|error| error.to_string())
+    from_slice(bytes).map_err(|error| error.to_string())
 }
 
 fn fail(error: StreamError) -> String {

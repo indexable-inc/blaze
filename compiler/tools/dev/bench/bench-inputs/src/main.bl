@@ -7,6 +7,7 @@ mod arrow;
 mod bvr;
 mod cbor;
 mod color;
+mod compress;
 mod corpus;
 mod git;
 mod image;
@@ -43,6 +44,11 @@ fn main() -> Result<(), Failure> {
         "ansi" => ansi::make(scale),
         "arrow" => arrow::make(scale),
         "cbor" => cbor::make(scale),
+        "compress-binary" => compress::binary(),
+        "compress-random" => compress::random(),
+        "compress-text" => compress::text(),
+        "compress-text.gz" => compress::text_gz(),
+        "compress-source" => bvr::text(),
         "color" => color::make(scale),
         "git" => git::make(scale),
         "image" => image::make(scale),
@@ -61,7 +67,7 @@ fn main() -> Result<(), Failure> {
         "words-build" => words::build(scale),
         "words-scan" => words::scan(scale),
         "zstd" => zstd::make(scale),
-        "zstd-frame" => bvr::make(),
+        "zstd-frame" => bvr::frame(),
         _ => return Err(format!("no input is called {name}").into()),
     };
     std::fs::write(move file, move bytes)?;

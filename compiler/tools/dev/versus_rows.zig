@@ -29,7 +29,18 @@ pub const Member = struct {
 
 pub const members = [_]Member{
     .{ .dir = "bench/1brc" },
+    .{ .dir = "bench/jsonbench" },
     .{ .dir = "bench/bvr", .manifest = "Package { name: \"bvr_rows\", src: \".\", deps: [Dep { name: \"tls\", caps: [.Fs] }], caps: [.Fs, .Env, .Stdio, .Process] }\n" },
+};
+
+/// An input that is somebody's file and not made by bench-inputs.
+pub const Fetched = struct { name: S, url: S, sha256: S };
+
+const json_benchmark = "https://raw.githubusercontent.com/serde-rs/json-benchmark/17b13dd2d7a5e5fdd5594e847077932f955b5e2b/data/";
+pub const fetched = [_]Fetched{
+    .{ .name = "canada.json", .url = json_benchmark ++ "canada.json", .sha256 = "f83b3b354030d5dd58740c68ac4fecef64cb730a0d12a90362a7f23077f50d78" },
+    .{ .name = "citm_catalog.json", .url = json_benchmark ++ "citm_catalog.json", .sha256 = "a73e7a883f6ea8de113dff59702975e60119b4b58d451d518a929f31c92e2059" },
+    .{ .name = "twitter.json", .url = json_benchmark ++ "twitter.json", .sha256 = "a08b769f32b95f426cbc3abafcec65c1a19d3eb544d4ddf320eae142c99efc5d" },
 };
 
 pub const Row = struct {
@@ -38,7 +49,7 @@ pub const Row = struct {
     ours: ?Program = null,
     rival: ?Program = null,
     who: S = "Blood",
-    /// Relative to the directory of the inputs. `{scale}` stands for the scale of the run: 0 for the one that only starts.
+    /// Relative to the directory of the inputs. `{scale}` stands for the scale of the run, 0 for the one that only starts, and `{scale+1}` for one more.
     args: []const S = &.{"input"},
     /// Ours, where the two programs spell an option differently.
     our_args: ?[]const S = null,
@@ -78,6 +89,15 @@ fn substrate(comptime name: S, comptime job: S, comptime args: []const S, compti
 /// A workload that Blood's suite makes the data for: `NAME TURNS`, and no turns is the start.
 fn turning(comptime of: S, comptime name: S, comptime turns: u64) Row {
     return .{ .suite = of, .name = name, .ours = .{ .job = of }, .rival = .{ .blood_job = of }, .args = &.{ name, "{scale}" }, .scale = turns };
+}
+
+fn packing(comptime name: S, comptime job: S, comptime file: S, comptime turns: u64) Row {
+    return .{ .suite = "compress", .name = name, .ours = .{ .job = "compress" }, .rival = .{ .blood_job = "compress" }, .args = &.{ job, "{scale}", file }, .inputs = &.{file}, .scale = turns };
+}
+
+/// Its program answers "failed" to no turns at all, so one is the start.
+fn json(comptime name: S, comptime mode: S, comptime file: S, comptime turns: u64) Row {
+    return cli("jsonbench", name, "json-bench", "jsonbench", &.{ "loop", mode, file, "{scale+1}" }, &.{file}, turns);
 }
 
 /// One row for each workload that a suite of Blood's names, while we have no program for it.
@@ -191,12 +211,31 @@ pub const rows = [_]Row{
     turning("bvr", "wire_varint_codec", 20),
     with(turning("bvr", "zstd_decompress", 20), .{ .args = &.{ "zstd_decompress", "{scale}", "zstd-frame" }, .inputs = &.{"zstd-frame"} }),
     turning("bvr", "sha256_16mb", 60),
+    // Coded once and decoded once is the start. The codes differ, so what counts is that the plain bytes come back.
+    packing("zstd.decode.bvr", "zstd-decode", "zstd-frame", 20),
+    packing("zstd.encode.bvr", "zstd-encode", "compress-source", 20),
+    packing("gzip.decode.text", "gzip-decode", "compress-text.gz", 100),
+    packing("gzip.encode.text", "gzip-encode", "compress-text", 30),
+    packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
+    packing("gzip.encode.random", "gzip-encode", "compress-random", 60),
+    // Reading one file into a value or into the types of that file, and there and back.
+    with(json("canada DOM", "dom", "canada.json", 60), .{ .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
+    with(json("canada DOM and back", "dom-rt", "canada.json", 40), .{ .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
+    json("canada STRUCT", "struct", "canada.json", 60),
+    json("canada STRUCT and back", "struct-rt", "canada.json", 40),
+    json("citm_catalog DOM", "dom", "citm_catalog.json", 60),
+    json("citm_catalog DOM and back", "dom-rt", "citm_catalog.json", 40),
+    json("citm_catalog STRUCT", "struct", "citm_catalog.json", 60),
+    json("citm_catalog STRUCT and back", "struct-rt", "citm_catalog.json", 40),
+    json("twitter DOM", "dom", "twitter.json", 60),
+    json("twitter DOM and back", "dom-rt", "twitter.json", 40),
+    json("twitter STRUCT", "struct", "twitter.json", 60),
+    json("twitter STRUCT and back", "struct-rt", "twitter.json", 40),
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
-    ++ missing("compress", &.{ "zstd.decode.bvr", "zstd.encode.bvr", "gzip.decode.text", "gzip.encode.text", "gzip.encode.binary", "gzip.encode.random", "brotli.decode.text" }, "nearest: packages zstd and deflate; brotli is missing") //
+    ++ missing("compress", &.{"brotli.decode.text"}, "we have no brotli package") //
     ++ missing("ui", &.{ "short", "typical", "typical_memo", "long", "adversarial", "noop_warm_frame", "steady_hover" }, "nearest: packages/ui with graphics") //
     ++ missing("zoekt", &.{ "scan", "index" }, "nearest: packages/ripgrep and automaton; the trigram index is missing") //
-    ++ missing("jsonbench", &.{ "canada DOM", "canada STRUCT", "citm_catalog DOM", "citm_catalog STRUCT", "twitter DOM", "twitter STRUCT" }, "nearest: packages/json. The three files are not in either repository") //
     ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
     ++ missing("ingress", &.{ "steady", "overload", "storm", "recovery" }, "nearest: packages/net, live and rate") //
     ++ missing("wasm", &.{ "csv_parse", "csv_count", "regex_teddy", "json_ndjson", "blake3_4mb", "sha256_4mb" }, "Blaze has a wasm target; the driver is missing") //

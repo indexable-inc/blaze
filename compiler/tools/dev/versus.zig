@@ -264,7 +264,12 @@ const Bench = struct {
         const dir = try d.makeDir(try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) }));
         for (names) |name| {
             const file = try d.path(&.{ dir, name });
-            if (!try d.exists(file)) try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
+            if (try d.exists(file)) continue;
+            for (table.fetched) |one| if (r.eql(one.name, name)) {
+                try d.run(.{ .argv = &.{ "curl", "-fsSL", "-o", file, one.url } });
+                try checksum(d, file, one.sha256);
+                break;
+            } else try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
         }
         return dir;
     }
@@ -406,9 +411,10 @@ const Bench = struct {
 
     fn given(b: *Bench, args: []const S, scale: u64) ![]const S {
         const out = try b.d.a.dupe(S, args);
-        for (out) |*arg| if (r.eql(arg.*, "{scale}")) {
-            arg.* = try b.d.fmt("{d}", .{scale});
-        };
+        for (out) |*arg| {
+            if (r.eql(arg.*, "{scale}")) arg.* = try b.d.fmt("{d}", .{scale});
+            if (r.eql(arg.*, "{scale+1}")) arg.* = try b.d.fmt("{d}", .{scale + 1});
+        }
         return out;
     }
 
