@@ -92,7 +92,8 @@ pub fn constructor(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.
 }
 
 /// What an async closure itself does: it moves the arguments into the future, and then lends or gives
-/// what `taken` says. Nothing else is in this body, so check/constrain.zig relates the lifetimes at each call.
+/// what `taken` says. Nothing else is in this body, so `future` in check/constrain.zig relates the lifetimes where the
+/// closure is made and at each call.
 pub fn call(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.Closure, at: T, o: hir.Origin, facts: *const Facts) !g.Body {
     const task = &record.task[0];
     const output = ts.items(ts.get(record.signature.sig).sig.tys);
