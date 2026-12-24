@@ -34,6 +34,20 @@ fn word_decode_matches_scalar_at_every_byte_in_every_lane() {
 }
 
 #[test]
+fn vector_decode_matches_scalar_at_every_byte_in_every_lane() {
+    for lane in 0..32 {
+        for byte in 0..=u8::MAX {
+            let mut digits = *b"0123456789abcdefFEDCBA9876543210";
+            digits[lane] = byte;
+            let expected = decode_array::<16>(&digits);
+            assert_eq!(decode16(&digits), expected.ok());
+            let mut out = [0; 16];
+            assert_eq!(decode_into(&digits, &mut out).map(|_| out), expected);
+        }
+    }
+}
+
+#[test]
 fn word_encode_is_the_scalar_one_and_the_way_back_of_decode() {
     for lane in 0..4 {
         for byte in 0..=u8::MAX {
