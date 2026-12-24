@@ -1,0 +1,59 @@
+//! Thin little-endian Mach-O metadata. Each record is a 32-byte header and 64 bytes
+//! of load commands. The UUID is first, middle, last or absent.
+fn make(scale: u64) -> Result<Vec<u8>, super::Failure> {
+    let count = usize::try_from(scale)?.checked_mul(4_000_000).ok_or("too many Mach-O records")?.max(1);
+    let mut rng = rng::SplitMix64::new(27);
+    let mut out = Vec::with_capacity(count.checked_mul(96).ok_or("Mach-O input too large")?);
+    for _ in 0..count {
+        let place = rng.below(4);
+        record(mut out, place, rng.next_u64(), rng.next_u64());
+    }
+    Ok(out)
+}
+
+fn record(mut out: Vec<u8>, place: u64, high: u64, low: u64) {
+    let (cpu, subtype) = if high & 1 == 0 { (0x0100_000c, 0) } else { (0x0100_0007, 3) };
+    let ncmds = if place < 3 { 3 } else { 2 };
+    for word in [0xfeed_facfu32, cpu, subtype, 0xa, ncmds, 64, 0, 0] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    for at in 0..3 {
+        if place == at {
+            out.extend_from_slice(&0x1bu32.to_le_bytes()); // LC_UUID
+            out.extend_from_slice(&24u32.to_le_bytes());
+            out.extend_from_slice(&high.to_le_bytes());
+            out.extend_from_slice(&low.to_le_bytes());
+        }
+        if at == 0 {
+            // LC_BUILD_VERSION. Without a UUID, include three build tool versions instead.
+            let tools = if place == 3 { 3 } else { 0 };
+            for word in [0x32u32, 24 + 8 * tools, 1, 0x000b_0000, 0x000f_0000, tools] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            for tool in 1..=tools {
+                out.extend_from_slice(&tool.to_le_bytes());
+                out.extend_from_slice(&0x000e_0000u32.to_le_bytes());
+            }
+        } else if at == 1 {
+            out.extend_from_slice(&0x2au32.to_le_bytes()); // LC_SOURCE_VERSION
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&low.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn every_position_and_absence() {
+    for place in 0..4 {
+        let mut image = Vec::new();
+        record(mut image, place, 91, 23);
+        assert_eq!(image.len(), 96);
+        let id = build_id::build_id_in(&image);
+        if place == 3 {
+            assert!(id.is_none());
+        } else {
+            let expected = [91u64.to_le_bytes(), 23u64.to_le_bytes()].concat();
+            assert_eq!(id.unwrap().as_bytes(), expected.as_slice());
+        }
+    }
+}

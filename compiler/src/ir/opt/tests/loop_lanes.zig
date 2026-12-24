@@ -8,6 +8,71 @@ const A = std.mem.Allocator;
 const Id = ssa.ValueId;
 const Op = ssa.Op;
 
+test "loop lanes pair independent double fields without reordering a horizontal sum" {
+    try pairedFields(false);
+    try pairedFields(true);
+}
+
+fn pairedFields(broadcast: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "steps", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const n = try b.param(3);
+    const one = try b.constU64(1);
+    const step = try b.reinterpret(try b.constU64(@bitCast(@as(f64, 0.125))), .f64);
+    try b.writeVar(0, entry, try b.constU64(0));
+    for (0..2) |k| try b.writeVar(@intCast(k + 1), entry, try b.reinterpret(try b.load64(p, @intCast(8 * k)), .f64));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const x = try b.readVar(1, head);
+    const y = try b.readVar(2, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+    try b.sealBlock(body);
+    b.switchToBlock(body);
+    for ([_]Id{ x, y }, 1..) |v, k| {
+        const shifted = try b.fsub(v, if (broadcast) x else step);
+        try b.writeVar(@intCast(k), body, try b.fadd(v, try b.fmul(shifted, shifted)));
+    }
+    try b.writeVar(0, body, try b.add(i, one));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try b.sealBlock(done);
+    b.switchToBlock(done);
+    try b.store64(p, try b.reinterpret(x, .u64), 0);
+    try b.store64(p, try b.reinterpret(y, .u64), 8);
+    try b.ret(try b.reinterpret(try b.fadd(x, y), .u64));
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[0];
+    const trials = [_]u64{ 0, 1, 3, 7 };
+    var expected: [trials.len]Outcome = undefined;
+    for (trials, &expected) |turns, *want| want.* = (try outcome(a, &m, .{ .n = turns, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+    try std.testing.expect(try loop_lanes.run(a, f, a));
+    try ssa.validateModule(a, &m);
+    try std.testing.expectEqual(1, std.mem.countScalar(Op, f.insts.items(.op), .fadd));
+    try std.testing.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .fmul));
+    const header = f.blocks.items[head];
+    var unpacked = false;
+    for (header.inst_start..header.inst_end) |index| {
+        const inst = f.insts.get(index);
+        if (inst.op == .v128 and inst.aux == ssa.VectorOp.vword0.encode()) unpacked = true;
+    }
+    try std.testing.expectEqual(broadcast, unpacked);
+    for (trials, &expected) |turns, want| {
+        const got = (try outcome(a, &m, .{ .n = turns, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+        try std.testing.expectEqualDeep(want, got);
+    }
+}
+
 /// All memory of a loop. Its two stretches start somewhere in the middle.
 pub const bytes = 1024;
 const longest = 90;

@@ -4,6 +4,7 @@ type Failure = Box<dyn std::error::Error>;
 
 mod ansi;
 mod arrow;
+mod binfmt;
 mod bitmap;
 mod bvr;
 mod cbor;
@@ -46,6 +47,7 @@ fn main() -> Result<(), Failure> {
         "measurements.txt" => suites::measurements(scale),
         "ansi" => ansi::make(scale),
         "arrow" => arrow::make(scale),
+        "binfmt" => binfmt::make(scale)?,
         "bitmap" => bitmap::make(scale),
         "cbor" => cbor::make(scale),
         "compress-binary" => compress::binary(),

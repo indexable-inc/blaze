@@ -332,7 +332,7 @@ pub const Reader = struct {
         return r;
     }
 
-    /// Whether the loop reads or writes, and has nothing at first sight that `form` refuses. An innermost one without calls
+    /// Whether the loop touches memory or carries doubles, and has nothing at first sight that `form` refuses. An innermost one without calls
     /// and vectors.
     pub fn plain(r: *const Reader, head: Block) bool {
         const ops = r.f.insts.items(.op);
@@ -349,7 +349,7 @@ pub const Reader = struct {
                 .vector, .v128, .peek128, .encoded, .call_indirect => return false,
                 else => {
                     if (op.isSideEffecting() and !op.isStore() and op.terminator() == null) return false;
-                    touches = touches or op.accessWidth() != 0;
+                    touches = touches or op.accessWidth() != 0 or (op == .phi and r.f.insts.items(.ty)[i] == .f64);
                 },
             };
         }
