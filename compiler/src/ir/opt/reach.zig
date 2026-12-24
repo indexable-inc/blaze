@@ -294,6 +294,11 @@ const Reach = struct {
                     try r.around(ref.kind == .global, at);
                     r.fixed = true;
                 },
+                // Its number and its distance stand in the bytes of the code.
+                .thread => |t| {
+                    try r.thread(t.number);
+                    r.fixed = true;
+                },
             };
             for (x.fields) |field| {
                 r.fixed = true;
@@ -690,6 +695,28 @@ test "reach: data that stays closes up, keeps its alignment and is named by its 
     try testing.expectEqual(1, m.threads.offsets.len);
     try testing.expectEqual(0, testPlace(&m, 0, .thread_addr));
     try testing.expectEqualSlices(u8, &@as([8]u8, @splat(5)), m.globals.items[m.threads.at..]);
+}
+
+test "reach: a thread-local that only C names stays with its number and its first addresses" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    const zeros: [8]u8 = @splat(0);
+    try m.placeThreads(a, &.{ .{ .bytes = &zeros, .alignment = 8, .linked = true }, .{ .bytes = &zeros, .alignment = 8, .linked = true } });
+    for ([_]u32{ 3, 2 }, m.threads.offsets) |id, offset| try m.addDataPointer(a, .{ .at = m.threads.at + offset, .target = .{ .function = id } });
+    try testFunction(a, &m, 0, &.{.{ .call = 1 }});
+    var refs = [_]ssa.Machine.Ref{.{ .at = 0, .kind = .{ .thread = .{ .number = 1, .offset = 0 } } }};
+    const code: ssa.Machine = .{ .code = &@as([4]u8, @splat(0)), .refs = &refs, .frame = 0 };
+    _ = try m.addFunction(a, .{ .name = "assembly", .machine = &code });
+    for (2..4) |i| try testFunction(a, &m, @intCast(i), &.{});
+    m.entries = &.{0};
+    try run(a, &m, .all);
+    try testing.expectEqual(2, m.threads.offsets.len);
+    try testing.expectEqual(1, refs[0].kind.thread.number);
+    try testing.expectEqual(1, m.data_pointers.items.len);
+    try testing.expectEqual(2, m.data_pointers.items[0].target.function);
+    try testing.expect(!m.functions.items[2].absent() and m.functions.items[3].absent());
 }
 
 test "reach: used data, C and named sections keep every place" {

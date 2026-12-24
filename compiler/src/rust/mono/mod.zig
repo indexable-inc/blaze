@@ -2176,6 +2176,7 @@ pub const Queue = struct {
             } else false;
         };
         try self.out.module.mergeDataPointers(self.a, held);
+        try self.out.module.mergeDataPointers(self.a, try self.pool.nativePointers(self.a));
         timer.lap("mono data");
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);

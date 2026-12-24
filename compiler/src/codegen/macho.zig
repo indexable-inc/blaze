@@ -362,7 +362,13 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         const page_off: u12 = @intCast(target_vm & 0xFFF);
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
-        if (gp.part != .site and gp.target == .thread) return error.UnsupportedThreadLocal;
+        // A descriptor is of a whole thread-local, and its address is all that code can ask for.
+        switch (gp.part) {
+            .site => {},
+            .page, .low => if (gp.offset != 0) return error.UnsupportedThreadLocal,
+            .near => if (gp.offset != 0 or gp.target == .thread) return error.UnsupportedThreadLocal,
+            .high, .upper, .lower => return error.UnsupportedThreadLocal,
+        }
         if (gp.part.words() == 1) {
             try patchHalf(img[file_off..][0..4], gp.part, pc_vm, target_vm);
             continue;

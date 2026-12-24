@@ -338,6 +338,8 @@ pub const Machine = struct {
             rodata: u32,
             global: u32,
             external: u32,
+            /// A thread-local by its number, and how many bytes after its start.
+            thread: struct { number: u32, offset: u32 },
         },
         register: u5 = 0,
         part: Part = .site,
@@ -346,18 +348,23 @@ pub const Machine = struct {
         /// its own: `page` is the `adrp`, and `low` is the addition, load or store that adds the last twelve bits.
         /// `near` is a site of two instructions, the two halves together: our own code in an executable, where no address
         /// is further away than those reach.
+        /// Of the distance of a thread-local on Linux: `high` is an addition with bits 12 to 23, `upper` a `movz` with
+        /// bits 16 to 31, and `lower` the `movk` with bits 0 to 15.
         pub const Part = enum {
             site,
             page,
             low,
             near,
+            high,
+            upper,
+            lower,
 
             /// How many instructions on aarch64.
             pub fn words(p: Part) usize {
                 return switch (p) {
                     .site => 4,
                     .near => 2,
-                    .page, .low => 1,
+                    .page, .low, .high, .upper, .lower => 1,
                 };
             }
         };
@@ -365,7 +372,7 @@ pub const Machine = struct {
         pub fn target(r: *Ref) ?*FnId {
             return switch (r.kind) {
                 .call, .function => |*id| id,
-                .rodata, .global, .external => null,
+                .rodata, .global, .external, .thread => null,
             };
         }
     };
@@ -597,11 +604,13 @@ pub const Import = struct {
         return .{ .library = if (at == 0) null else text[0..at], .name = text[at + 1 ..], .weak = weak };
     }
 
-    /// A bare name stands for a library that nobody found. Code can call it, and no macOS image can load it.
+    /// A bare name stands for a library that nobody found. Code can call it, and no image can load it.
     pub fn found(i: Import) bool {
         const path = i.library orelse return true;
         // Windows looks for a file by its name alone.
-        return std.mem.findScalar(u8, path, '/') != null or std.ascii.endsWithIgnoreCase(path, ".dll") or std.ascii.endsWithIgnoreCase(path, ".drv");
+        if (std.mem.findScalar(u8, path, '/') != null or std.ascii.endsWithIgnoreCase(path, ".dll") or std.ascii.endsWithIgnoreCase(path, ".drv")) return true;
+        // So does Linux, where only these have the same name everywhere.
+        return @import("../../fast/system_libraries.zig").ofFile(path) != null;
     }
 };
 
