@@ -21,6 +21,9 @@ Test with the optimization goal you plan to ship. For example, pair
 `blaze test --opt speed` with `blaze build --opt speed -o app`.
 Each goal keeps its own test results.
 
+To measure how long a one-function edit takes to reach the terminal, follow the
+[edit-to-output benchmark](benchmarks.md). It checks that the edited program prints the new answer.
+
 ## Find code that no test checks
 
 `blaze test --weak` changes the package's own code in one place at a time, such as `<` to `<=` or
