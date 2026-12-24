@@ -151,6 +151,41 @@ test "flow needs the guarded edge to reach a masked induction increment" {
     }
 }
 
+test "flow bounds a sum whose bounds do not fit in any integer" {
+    // As many turns as a word can count, and each adds two words: the product is at the end of its type before the
+    // start of the sum is added.
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{ .u64, .u64, .ptr }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const start = try b.param(1);
+    const p = try b.param(2);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.writeVar(1, entry, start);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const sum = try b.readVar(1, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+    b.switchToBlock(body);
+    try b.writeVar(1, body, try b.add(try b.add(sum, try b.load64(p, 0)), try b.load64(p, 8)));
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    b.switchToBlock(exit);
+    try b.ret(sum);
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try flow.run(a, &f, a, false);
+    try ssa.validateFunc(a, &f, null);
+    // Nothing is known of the sum, so both additions stay, and the one of the counter.
+    try std.testing.expectEqual(3, std.mem.countScalar(ssa.Op, f.insts.items(.op), .add));
+}
+
 test "flow canonicalizes Range::next loop and proves bounded accumulator overflow dead" {
     const t = std.testing;
     const a = t.allocator;
