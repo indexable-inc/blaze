@@ -582,23 +582,23 @@ const One = struct {
         for (q.children(tr)) |m| {
             const kind = q.kind(m);
             if (kind == .assoc_fn) {
-                const everyargs, const open = try o.anyOf(m, args);
-                if (try o.impossible(m, everyargs)) continue;
+                const all_args, const open = try o.anyOf(m, args);
+                if (try o.impossible(m, all_args)) continue;
                 var env = o.env;
                 if (open) {
                     var known_here: std.ArrayList(ty.Arg) = .empty;
                     try known_here.appendSlice(o.a, ts.items(o.env));
-                    for (try q.predicates(m)) |p| try known_here.append(o.a, .of(.ty, try types.fold.substErase(ts, p, everyargs)));
+                    for (try q.predicates(m)) |p| try known_here.append(o.a, .of(.ty, try types.fold.substErase(ts, p, all_args)));
                     env = try ts.list(known_here.items);
                 }
-                const item = try ts.make(.{ .fn_def = .{ .def = m, .args = everyargs } });
+                const item = try ts.make(.{ .fn_def = .{ .def = m, .args = all_args } });
                 try o.e.edges.append(o.e.a, @backingInt(try o.e.node(item, env)));
             } else if (kind == .assoc_type) {
-                const everyargs, const open = try o.anyOf(m, args);
+                const all_args, const open = try o.anyOf(m, args);
                 if (open) return o.lose();
-                const value = try o.instance(try ts.make(.{ .alias = .{ .kind = .projection, .def = m, .args = everyargs } }), T.no_args);
+                const value = try o.instance(try ts.make(.{ .alias = .{ .kind = .projection, .def = m, .args = all_args } }), T.no_args);
                 try o.ended(value, .whole);
-                try o.promised(try q.itemBounds(m), everyargs, seen);
+                try o.promised(try q.itemBounds(m), all_args, seen);
             }
         }
     }
@@ -856,15 +856,15 @@ const One = struct {
         /// Nobody can name what a pointer calls, but the type of a pure one says that it does nothing.
         pub fn invoke(c: Calls, body: *const g.Body, invocation: anytype) !void {
             const op = invocation.callee;
-            const everytypes = c.ts();
-            const t = try g.operandType(everytypes, body.locals, body.projections, op);
+            const all_types = c.ts();
+            const t = try g.operandType(all_types, body.locals, body.projections, op);
             if (comptime @hasField(@TypeOf(invocation), "dest")) {
-                if (c.one.e.describe == body.owner and @backingInt(invocation.dest.local) >= body.owing and everytypes.tag(t) == .fn_def)
+                if (c.one.e.describe == body.owner and @backingInt(invocation.dest.local) >= body.owing and all_types.tag(t) == .fn_def)
                     try c.describeExit(body, invocation.args, t);
             }
-            if (everytypes.tag(t) == .fn_ptr and everytypes.field(everytypes.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
+            if (all_types.tag(t) == .fn_ptr and all_types.field(all_types.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
             // The type alone says which function runs, so the value may come from anywhere.
-            if (c.one.e.question != .world and everytypes.tag(t) == .fn_def and !(op == .constant and op.constant.value == .assembly))
+            if (c.one.e.question != .world and all_types.tag(t) == .fn_def and !(op == .constant and op.constant.value == .assembly))
                 return c.call(.{ .constant = .{ .ty = t, .value = .zero_sized } });
             try c.call(op);
         }
@@ -941,13 +941,13 @@ const One = struct {
         /// To make a pointer or an object counts as all that a call through it can do.
         pub fn cast(c: Calls, body: *const g.Body, x: @FieldType(g.Rvalue, "cast")) !void {
             const o = c.one;
-            const everytypes = c.ts();
-            const from = try c.whole(try g.operandType(everytypes, body.locals, body.projections, x.value)) orelse return o.unknown();
+            const all_types = c.ts();
+            const from = try c.whole(try g.operandType(all_types, body.locals, body.projections, x.value)) orelse return o.unknown();
             const to = try c.whole(x.ty) orelse return o.unknown();
             switch (x.kind) {
                 .reify_fn, .closure_fn => try o.callableEdge(from),
                 .unsize => try o.object(from, to),
-                .transmute => if (flow.conjures(everytypes, from, to)) o.unknown(),
+                .transmute => if (flow.conjures(all_types, from, to)) o.unknown(),
                 else => {},
             }
         }
