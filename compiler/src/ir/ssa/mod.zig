@@ -14,6 +14,7 @@ pub const byte_map = @import("byte_map.zig");
 pub const jobs = @import("jobs.zig");
 pub const remap = @import("remap.zig");
 pub const meaning = @import("meaning.zig");
+pub const frequency = @import("frequency.zig");
 pub const Interp = @import("interp.zig");
 
 const dom = @import("dom.zig");

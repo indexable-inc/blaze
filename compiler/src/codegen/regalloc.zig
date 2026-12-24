@@ -13,7 +13,7 @@ const alignUp = common.alignUp;
 const alive_ = @import("alive.zig");
 const Alive = alive_.Alive;
 const webs_ = @import("webs.zig");
-const frequency = @import("../ir/ssa/frequency.zig");
+const frequency = ssa.frequency;
 
 const mir = @import("mfunc.zig");
 const fp_base = @import("regalloc_check.zig").FP;
