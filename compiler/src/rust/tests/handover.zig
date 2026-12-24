@@ -120,6 +120,8 @@ test "rust.code locals share a place only while one of them matters" {
         .{ "fn run(p:*mut i32){let x=[1;20]; let mut y=x; y[0]=2; log(p,x[0]); log(p,y[0]); let z=y; y[0]=3; log(p,z[0]); log(p,y[0]);}", 1223 },
         // Arguments and the result come with a place each, and an argument is there before the first statement.
         .{ "fn over(a:Flat,mut b:Flat,p:*mut i32)->Flat{log(p,b.1); b=a; log(p,b.1); b} fn run(p:*mut i32){log(p,over(flat(1),flat(2),p).1);}", 211 },
+        // A table of one long row ends where that row does.
+        .{ "struct Two([[i64;40];1],i64); fn rows(n:i64)->[[i64;40];1]{[[n;40];1]} fn run(p:*mut i32){let mut x=Two(rows(3),8); x.0=rows(4); log(p,x.0[0][39] as i32); log(p,x.1 as i32);}", 48 },
         // The old value is needed on the way of a panic.
         .{ "fn next(p:*mut i32)->Big{let r=big(p,7); if r.2==7 {let c=r; raise()} r} fn run(p:*mut i32){let mut x=big(p,1); let y=x; x=next(p);}", 1000071 },
         .{ "fn both(a:Flat,b:Flat)->Flat{let mut a=a; let mut b=b; a.1=a.1+b.1; b.1=0; a} fn run(p:*mut i32){let a=flat(1); let b=flat(2); let c=both(a,b); let d=both(c,flat(4)); log(p,d.1);}", 7 },
