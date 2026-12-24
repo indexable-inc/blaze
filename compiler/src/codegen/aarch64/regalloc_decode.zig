@@ -434,6 +434,8 @@ fn lanes(w: u32) ?Step {
     if (w & 0xFFFFFC00 == 0x4E181C00) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith };
     if (w & 0xFFE0FC00 == 0x4E001C00) return .{ .kind = .op, .rd = d, .a = gpr(w >> 5), .c = d };
     if (w & 0xFFE08400 == 0x6E000400) return onto;
+    // EXT.
+    if (w & 0xBFE08400 == 0x2E000000) return joined;
     if (w & 0x9F200400 == 0x0E200400) return switch (w & 0xFFE0FC00) {
         0x4EA09400, 0x4E60CC00 => accumulate,
         // BSL, BIT and BIF.
