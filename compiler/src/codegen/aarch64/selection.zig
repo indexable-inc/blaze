@@ -7,6 +7,50 @@ const ValueId = ssa.ValueId;
 const regalloc = @import("regalloc.zig");
 const joined = @import("joined.zig");
 
+/// Two loads separated by the arithmetic on the first often get the same
+/// register. Put them together before allocation so the existing pair rule
+/// can see two distinct destinations. Preserve the order of memory and faults.
+pub fn gatherLoads(a: std.mem.Allocator, original: *const Function, lowered: *?Function) !void {
+    const opt = @import("../../ir/opt.zig");
+    if (!opt.passes.runs(.paired_loads)) return;
+    const f = if (lowered.*) |*x| x else original;
+    var plan: opt.Rewrite = .{ .a = a, .base = f.insts.len };
+    defer plan.deinit();
+    const ops = f.insts.items(.op);
+    var i: u32 = 0;
+    while (i < ops.len) : (i += 1) {
+        if (ops[i] != .load64 and ops[i] != .load32) continue;
+        const first = f.insts.get(i);
+        var j = i + 1;
+        // Limit the extra live range to a short chain of word arithmetic.
+        while (j < ops.len and j - i <= 12) : (j += 1) {
+            switch (ops[j]) {
+                .add, .sub, .mul, .umulh, .smulh, .bit_xor, .bit_and, .bit_or, .shl, .lsr, .asr, .ror, .ror32, .const_u64 => continue,
+                else => break,
+            }
+        }
+        if (j >= ops.len or j - i > 12 or ops[j] != first.op) continue;
+        const second = f.insts.get(j);
+        if (first.lhs != second.lhs) continue;
+        const width = first.op.accessWidth();
+        const low = @min(first.rhs, second.rhs);
+        if (@max(first.rhs, second.rhs) - low != width or low % width != 0 or low / width > 63) continue;
+        if (j != i + 1) {
+            const loaded = try plan.emit(second);
+            try plan.stage(i + 1, .insert);
+            try plan.replace(j, loaded);
+        }
+        i = j;
+    }
+    if (plan.edits.items.len == 0) return;
+    if (lowered.* == null) lowered.* = try original.clone(a);
+    _ = plan.commit(a, &lowered.*.?) catch |err| switch (err) {
+        error.OutOfMemory => |full| return full,
+        // Every replacement names a fresh instruction using the earlier base.
+        error.InvalidRewrite => unreachable,
+    };
+}
+
 fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
     const ops = func.insts.items(.op);
     const lhs = func.insts.items(.lhs);
