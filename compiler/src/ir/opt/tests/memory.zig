@@ -435,12 +435,9 @@ test "byte search and sum reject loop-carried stores" {
             var f = try b.finish();
             defer f.deinit(a);
             try ssa.validateFunc(a, &f, null);
-            _ = try opt.optimizeFunc(a, &f);
-            var lowered = try opt.lowerLoops(a, &f);
-            defer if (lowered) |*g| g.deinit(a);
-            const made = if (lowered) |*g| g else &f;
-            try ssa.validateFunc(a, made, null);
-            const ops = made.insts.items(.op);
+            _ = try opt.optimizeFuncFor(a, &f, true);
+            try ssa.validateFunc(a, &f, null);
+            const ops = f.insts.items(.op);
             try std.testing.expectEqual(write, std.mem.findScalar(Op, ops, .store8) != null);
             const vectors = std.mem.findScalar(Op, ops, .v128) != null or std.mem.findScalar(Op, ops, .vector) != null;
             try std.testing.expectEqual(!write, vectors);

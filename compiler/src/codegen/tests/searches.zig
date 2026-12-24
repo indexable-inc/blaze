@@ -77,6 +77,7 @@ fn program(a: std.mem.Allocator, case: Case, refused: ?Refused) !ssa.Function {
     const n = try b.param(2);
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
+    const two = try b.constU64(2);
     const from = if (case.sought() != null) zero else x;
     const sought = if (case == .needle_read) try b.load8(try b.reinterpret(x, .ptr), 0) else x;
     const end = try b.gep(p, n, 1);
@@ -141,7 +142,6 @@ fn program(a: std.mem.Allocator, case: Case, refused: ?Refused) !ssa.Function {
         b.switchToBlock(again);
         try b.jump(head);
     } else try b.jump(head);
-    const two = try b.constU64(2);
     b.switchToBlock(hit);
     const place = if (case == .pointers) try b.sub(i, p) else i;
     // The other counter is three times this one, so this is twice the place.
@@ -215,11 +215,9 @@ test "a search in vectors gives what the loop gives, for every length, place and
         errdefer std.debug.print("search {t}\n", .{case});
         var f = try program(a, case, null);
         defer f.deinit(a);
-        _ = try opt.optimizeFunc(a, &f);
-        var made = try opt.lowerLoops(a, &f);
-        defer made.?.deinit(a);
-        try ssa.validateFunc(a, &made.?, null);
-        try std.testing.expect(vectors(&made.?));
+        _ = try opt.optimizeFuncFor(a, &f, true);
+        try ssa.validateFunc(a, &f, null);
+        try std.testing.expect(vectors(&f));
         if (!runs_here) continue;
         const code = try Code.init(a, &f);
         defer code.deinit();
@@ -256,7 +254,7 @@ test "a search whose bound lies behind the end of memory reads nothing that is n
         errdefer std.debug.print("search {t}\n", .{case});
         var f = try program(a, case, null);
         defer f.deinit(a);
-        _ = try opt.optimizeFunc(a, &f);
+        _ = try opt.optimizeFuncFor(a, &f, true);
         const code = try Code.init(a, &f);
         defer code.deinit();
         const land = try Island.init();
@@ -284,7 +282,7 @@ test "a value that is more than a byte is found nowhere, though its low byte is 
     const a = std.testing.allocator;
     var f = try program(a, .needle, null);
     defer f.deinit(a);
-    _ = try opt.optimizeFunc(a, &f);
+    _ = try opt.optimizeFuncFor(a, &f, true);
     const code = try Code.init(a, &f);
     defer code.deinit();
     var bytes: [300]u8 = @splat('b');
@@ -332,11 +330,9 @@ test "a search inside a loop over lines leaves the outer loop its values" {
     try b.ret(try b.readVar(1, done));
     var f = try b.finish();
     defer f.deinit(a);
-    _ = try opt.optimizeFunc(a, &f);
-    var made = try opt.lowerLoops(a, &f);
-    defer made.?.deinit(a);
-    try ssa.validateFunc(a, &made.?, null);
-    try std.testing.expect(vectors(&made.?));
+    _ = try opt.optimizeFuncFor(a, &f, true);
+    try ssa.validateFunc(a, &f, null);
+    try std.testing.expect(vectors(&f));
     if (!runs_here) return;
     const code = try Code.init(a, &f);
     defer code.deinit();
@@ -363,10 +359,12 @@ test "a loop that writes, calls, or leaves for another reason than its byte stay
         errdefer std.debug.print("refused {t}\n", .{why});
         var f = try program(a, .newline, why);
         defer f.deinit(a);
-        // The way back that is there twice would be joined before the search saw it.
-        if (why != .second_way_back) _ = try opt.optimizeFunc(a, &f);
-        var out = try opt.lowerLoops(a, &f) orelse continue;
-        defer out.deinit(a);
-        try std.testing.expect(!vectors(&out));
+        if (why != .second_way_back) _ = try opt.optimizeFuncFor(a, &f, true) else {
+            // The way back that is there twice would be joined before the search saw it.
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            _ = try @import("../../ir/opt/loop_lanes.zig").run(a, &f, arena.allocator());
+        }
+        try std.testing.expect(!vectors(&f));
     }
 }

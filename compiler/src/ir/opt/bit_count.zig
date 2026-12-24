@@ -93,7 +93,17 @@ fn countOf(p: Pattern, i: u32, comptime Word: type) ?Count {
 /// How many zeros are below the lowest one of a word, 64 if there is none, in the words that `count` knows. `e` has
 /// `binary` and `immediate` of `rewrite.zig`.
 pub fn trailing(e: anytype, x: u32) !u32 {
-    const below = try e.binary(.bit_and, try e.immediate(.bit_xor, x, std.math.maxInt(u64)), try e.immediate(.sub, x, 1));
+    return population(e, try e.binary(.bit_and, try e.immediate(.bit_xor, x, std.math.maxInt(u64)), try e.immediate(.sub, x, 1)));
+}
+
+/// The zeros above the highest one.
+pub fn highest(e: anytype, x: u32) !u32 {
+    var v = x;
+    for (0..6) |k| v = try e.binary(.bit_or, v, try e.immediate(.lsr, v, @as(u64, 1) << @intCast(k)));
+    return population(e, try e.immediate(.bit_xor, v, std.math.maxInt(u64)));
+}
+
+fn population(e: anytype, below: u32) !u32 {
     const pairs = try e.binary(.sub, below, try e.immediate(.bit_and, try e.immediate(.lsr, below, 1), 0x5555_5555_5555_5555));
     const fours = 0x3333_3333_3333_3333;
     const nibbles = try e.binary(.add, try e.immediate(.bit_and, pairs, fours), try e.immediate(.bit_and, try e.immediate(.lsr, pairs, 2), fours));

@@ -30,6 +30,7 @@ const F = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const runs = @import("../passes.zig").runs;
 const full = std.math.maxInt(u64);
 const sign = @as(u64, 1) << 63;
 /// Below it a sum and all that a group adds stay a word, with or without a sign.
@@ -43,7 +44,7 @@ fn plant(comptime which: Plant) bool {
     return @import("builtin").is_test and planted == which;
 }
 
-const Error = A.Error || error{
+pub const Error = A.Error || error{
     /// This loop stays as it is.
     No,
 };
@@ -76,7 +77,7 @@ pub const Why = enum {
 /// The reason of the last `error.No`, for `lab --loops`.
 threadlocal var refused: Why = .shape;
 
-fn keep(why: Why) error{No} {
+pub fn keep(why: Why) error{No} {
     refused = why;
     return error.No;
 }
@@ -99,7 +100,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     for (try r.heads()) |head| {
         const form = try s.create(Form);
         form.* = try r.form(head);
-        const d = Draft.write(s, r, form) catch |err| switch (err) {
+        const d = draft(s, r, form) catch |err| switch (err) {
             error.No => continue,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -112,9 +113,17 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     return true;
 }
 
+/// Lanes for all that the turns do, or a search for the turn that leaves.
+fn draft(a: A, r: *Reader, form: *const Form) Error!*Draft {
+    if (runs(.loop_lanes)) if (Draft.write(a, r, form)) |d| return d else |err| if (err != error.No) return err;
+    if (!runs(.loop_search)) return error.No;
+    for (form.exits) |e| if (e.asks.data) return @import("loop_search.zig").write(a, r, form);
+    return error.No;
+}
+
 /// Null if the loop gets lanes.
 pub fn refusal(a: A, r: *Reader, form: *const Form) !?Why {
-    _ = Draft.write(a, r, form) catch |err| switch (err) {
+    _ = draft(a, r, form) catch |err| switch (err) {
         error.No => return refused,
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -133,14 +142,14 @@ const Growth = struct {
 };
 
 /// The new blocks, before they are a part of the function. An id from `base` on is an instruction of the draft.
-const Draft = struct {
+pub const Draft = struct {
     a: A,
     r: *Reader,
     f: *const F,
     form: *const Form,
     base: Id,
     /// The number of the first new block.
-    first: Block,
+    start_block: Block,
     insts: std.ArrayList(struct { block: u32, x: ssa.Inst }) = .empty,
     blocks: u32 = 0,
     /// The block that instructions go to.
@@ -148,8 +157,8 @@ const Draft = struct {
     phis: std.ArrayList(struct { id: Id, from: std.ArrayList(ssa.PhiIncoming) }) = .empty,
 
     growths: []const Growth = &.{},
-    /// Of each phi of the head, what it is before the first turn and when the groups are done, in the order of the block.
-    starts: std.ArrayList(struct { phi: Id, value: Id, after: Id = NONE }) = .empty,
+    /// Of each phi of the head, what it is before the first turn, in the order of the block.
+    starts: std.ArrayList(struct { phi: Id, value: Id }) = .empty,
     /// Its instructions are the same in each group. A loop of a few turns never gets there.
     ready: u32 = 0,
     /// The least width of a lane, in bits: so many lanes of it fill a register that all wider ones fill several.
@@ -158,15 +167,21 @@ const Draft = struct {
     most: u32 = 0,
     /// All accesses go down by their width in each turn, so the last turn of a group is in the first lane.
     down: bool = false,
+    /// From where the old loop is entered, and with what for each of `starts`.
+    ways: std.ArrayList(struct { from: u32, values: []const Id }) = .empty,
     /// Vectors that are the same in every group.
     still: std.AutoHashMapUnmanaged(struct { u64, u64 }, Id) = .empty,
 
+    pub fn init(a: A, r: *Reader, form: *const Form) !*Draft {
+        const d = try a.create(Draft);
+        d.* = .{ .a = a, .r = r, .f = r.f, .form = form, .base = @intCast(r.f.insts.len), .start_block = @intCast(r.f.blocks.items.len) };
+        return d;
+    }
+
     fn write(a: A, r: *Reader, form: *const Form) Error!*Draft {
-        const f = r.f;
         if (form.refused != null or form.vectors or form.forks != 0 or form.steady != 0) return keep(.shape);
         if (form.exits.len == 0 or form.accesses.len == 0) return keep(.no_memory_or_exit);
-        const d = try a.create(Draft);
-        d.* = .{ .a = a, .r = r, .f = f, .form = form, .base = @intCast(f.insts.len), .first = @intCast(f.blocks.items.len) };
+        const d = try init(a, r, form);
         try d.gather();
         const enter = d.block();
         d.now = enter;
@@ -236,7 +251,7 @@ const Draft = struct {
     }
 
     /// The one block that goes back to the head.
-    fn latch(d: *const Draft) ?Block {
+    pub fn latch(d: *const Draft) ?Block {
         var found: ?Block = null;
         for (d.f.predsOf(d.form.head)) |p| if (d.form.has(p)) {
             if (found != null) return null;
@@ -314,35 +329,35 @@ const Draft = struct {
 
     // Writing
 
-    fn block(d: *Draft) u32 {
+    pub fn block(d: *Draft) u32 {
         d.blocks += 1;
         return d.blocks - 1;
     }
 
-    fn number(d: *const Draft, b: u32) Block {
-        return d.first + b;
+    pub fn number(d: *const Draft, b: u32) Block {
+        return d.start_block + b;
     }
 
-    fn put(d: *Draft, x: ssa.Inst) Error!Id {
+    pub fn put(d: *Draft, x: ssa.Inst) Error!Id {
         try d.insts.append(d.a, .{ .block = d.now, .x = x });
         return d.base + @as(Id, @intCast(d.insts.items.len - 1));
     }
 
-    fn inst(d: *const Draft, v: Id) ssa.Inst {
+    pub fn inst(d: *const Draft, v: Id) ssa.Inst {
         return if (v >= d.base) d.insts.items[v - d.base].x else d.f.insts.get(v);
     }
 
-    fn constant(d: *const Draft, v: Id) ?u64 {
+    pub fn constant(d: *const Draft, v: Id) ?u64 {
         const x = d.inst(v);
         if (x.op == .const_u64) return x.constVal();
         return if (v < d.base) d.r.store.settled[v].single() else null;
     }
 
-    fn word(d: *Draft, c: u64) Error!Id {
+    pub fn word(d: *Draft, c: u64) Error!Id {
         return d.put(ssa.Inst.makeConst(.u64, c));
     }
 
-    fn binary(d: *Draft, op: ssa.Op, x: Id, y: Id) Error!Id {
+    pub fn binary(d: *Draft, op: ssa.Op, x: Id, y: Id) Error!Id {
         // An address and a distance make an address.
         const addresses = [2]bool{ d.inst(x).ty == .ptr, d.inst(y).ty == .ptr };
         const ty: ssa.IrType = if (op.isCompare()) .i1 else if (op == .add and addresses[0] != addresses[1] or op == .sub and addresses[0] and !addresses[1]) .ptr else .u64;
@@ -356,35 +371,39 @@ const Draft = struct {
         return d.put(.{ .op = op, .ty = ty, .lhs = x, .rhs = y });
     }
 
-    fn select(d: *Draft, cond: Id, yes: Id, no: Id) Error!Id {
+    pub fn immediate(d: *Draft, op: ssa.Op, x: Id, c: u64) Error!Id {
+        return d.binary(op, x, try d.word(c));
+    }
+
+    pub fn select(d: *Draft, cond: Id, yes: Id, no: Id) Error!Id {
         if (d.constant(cond)) |c| return if (c != 0) yes else no;
         return d.put(.{ .op = .select, .ty = .u64, .lhs = cond, .rhs = yes, .aux = no });
     }
 
-    fn v128(d: *Draft, op: V, x: Id, y: Id) Error!Id {
+    pub fn v128(d: *Draft, op: V, x: Id, y: Id) Error!Id {
         return d.put(.{ .op = .v128, .ty = op.valueType(), .lhs = x, .rhs = y, .aux = op.encode() });
     }
 
-    fn turned(d: *Draft, op: V, x: Id, width: u32, by: u32) Error!Id {
+    pub fn turned(d: *Draft, op: V, x: Id, width: u32, by: u32) Error!Id {
         const t: V.Turn = .{ .width = @intCast(width), .by = @intCast(by) };
         return d.put(.{ .op = .v128, .ty = op.valueType(), .lhs = x, .rhs = x, .aux = t.encode(op) });
     }
 
-    fn jump(d: *Draft, to: Block) Error!void {
+    pub fn jump(d: *Draft, to: Block) Error!void {
         _ = try d.put(.{ .op = .jump, .ty = .void, .aux = to });
     }
 
-    fn branch(d: *Draft, on: Id, yes: Block, no: Block) Error!void {
+    pub fn branch(d: *Draft, on: Id, yes: Block, no: Block) Error!void {
         _ = try d.put(.{ .op = .branch, .ty = .void, .lhs = on, .rhs = yes, .aux = no });
     }
 
-    fn phi(d: *Draft, ty: ssa.IrType) Error!Id {
+    pub fn phi(d: *Draft, ty: ssa.IrType) Error!Id {
         const id = try d.put(.{ .op = .phi, .ty = ty, .lhs = 0, .rhs = 0, .aux = d.number(d.now) });
         try d.phis.append(d.a, .{ .id = id, .from = .empty });
         return id;
     }
 
-    fn give(d: *Draft, id: Id, from: Block, value: Id) Error!void {
+    pub fn give(d: *Draft, id: Id, from: Block, value: Id) Error!void {
         for (d.phis.items) |*p| if (p.id == id) return p.from.append(d.a, .{ .block = from, .value = value });
         unreachable;
     }
@@ -392,7 +411,7 @@ const Draft = struct {
     // Before the first turn
 
     /// The values that the loop starts with. Where several ways lead to it they meet here.
-    fn begin(d: *Draft) Error!void {
+    pub fn begin(d: *Draft) Error!void {
         const info = d.f.blocks.items[d.form.head];
         var i = info.inst_start + 1;
         while (d.f.insts.items(.op)[i] == .phi) : (i += 1) {
@@ -417,7 +436,7 @@ const Draft = struct {
     }
 
     /// The sum in the first turn.
-    fn sumAt(d: *Draft, s: Sum) Error!Id {
+    pub fn sumAt(d: *Draft, s: Sum) Error!Id {
         var all: Id = NONE;
         // An address first, so that the rest is added to it.
         for ([_]bool{ true, false }) |addresses| for (s.list()) |p| {
@@ -441,7 +460,7 @@ const Draft = struct {
     }
 
     /// How many turns go on for certain, as far as counters decide it. Never too many.
-    fn limit(d: *Draft) Error!Id {
+    pub fn limit(d: *Draft) Error!Id {
         var least: Id = NONE;
         for (d.form.exits) |e| {
             if (!e.asks.onlyCount()) continue;
@@ -583,7 +602,7 @@ const Draft = struct {
             d.now = top;
             const here: State = .{ .turn = try d.phi(.u64), .sums = try d.a.alloc(Id, d.growths.len) };
             for (here.sums) |*s| s.* = try d.phi(.u64);
-            try d.enters(here, d.number(from), state);
+            try d.joins(here, d.number(from), state);
             if (checks) {
                 try ends.append(d.a, .{ .from = d.number(top), .state = here });
                 var any: Id = NONE;
@@ -595,7 +614,7 @@ const Draft = struct {
                 d.now = work;
             }
             const next = try d.group(n, here);
-            try d.enters(here, d.number(work), next);
+            try d.joins(here, d.number(work), next);
             const more = try d.binary(.cmp_ne, next.turn, end);
             if (last) {
                 try ends.append(d.a, .{ .from = d.number(work), .state = next });
@@ -607,8 +626,8 @@ const Draft = struct {
             d.now = after;
             const joined: State = .{ .turn = try d.phi(.u64), .sums = try d.a.alloc(Id, d.growths.len) };
             for (joined.sums) |*s| s.* = try d.phi(.u64);
-            try d.enters(joined, d.number(from), state);
-            try d.enters(joined, d.number(work), next);
+            try d.joins(joined, d.number(from), state);
+            try d.joins(joined, d.number(work), next);
             state = joined;
             from = after;
         }
@@ -621,9 +640,10 @@ const Draft = struct {
         d.now = back;
         const done: State = .{ .turn = try d.phi(.u64), .sums = try d.a.alloc(Id, d.growths.len) };
         for (done.sums) |*s| s.* = try d.phi(.u64);
-        for (ends.items) |e| try d.enters(done, e.from, e.state);
-        for (d.starts.items) |*s| {
-            s.after = for (d.growths, done.sums) |g, sum| {
+        for (ends.items) |e| try d.joins(done, e.from, e.state);
+        const values = try d.a.alloc(Id, d.starts.items.len);
+        for (d.starts.items, values) |*s, *value| {
+            value.* = for (d.growths, done.sums) |g, sum| {
                 if (g.phi == s.phi) break sum;
             } else for (d.form.counters) |c| {
                 if (c.phi != s.phi) continue;
@@ -631,10 +651,47 @@ const Draft = struct {
                 break try d.binary(.add, s.value, try d.binary(.mul, done.turn, try d.word(c.step.at)));
             } else return keep(.counter);
         }
+        // Without a group it is entered from the first block.
+        try d.enters(0, try d.before());
+        try d.enters(back, values);
         try d.jump(d.form.head);
     }
 
-    fn enters(d: *Draft, to: State, from: Block, state: State) Error!void {
+    /// The old loop is entered from the new block `from`.
+    pub fn enters(d: *Draft, from: u32, values: []const Id) !void {
+        try d.ways.append(d.a, .{ .from = from, .values = values });
+    }
+
+    /// What it was entered with before.
+    pub fn before(d: *const Draft) ![]const Id {
+        const values = try d.a.alloc(Id, d.starts.items.len);
+        for (values, d.starts.items) |*v, s| v.* = s.value;
+        return values;
+    }
+
+    /// Whether the phi is the same word in every turn, which `start` is too: an answer that keeps the loop going.
+    pub fn settled(d: *const Draft, phi_: Id, start_: Id) bool {
+        const f = d.f;
+        for (f.phiArgsOf(phi_)) |arg| {
+            if (!d.form.has(arg.block)) continue;
+            const v = arg.value;
+            if (v == start_ or v == phi_) continue;
+            const c = d.r.store.settled[v].single() orelse for (d.form.exits) |e| {
+                if (e.cond == v and e.always) break @as(u64, @intFromBool(e.stays));
+            } else return false;
+            if (start_ < d.base and d.r.store.settled[start_].single() == c) continue;
+            // The branch in front of the loop has asked the same.
+            for (f.predsOf(d.form.head)) |p| {
+                if (d.form.has(p)) continue;
+                const end = f.terminator(p);
+                if (end.op != .branch or end.lhs != start_ or end.rhs == end.aux or !f.insts.items(.op)[start_].isCompare()) return false;
+                if (@intFromBool(end.rhs == d.form.head) != c) return false;
+            }
+        }
+        return true;
+    }
+
+    fn joins(d: *Draft, to: State, from: Block, state: State) Error!void {
         try d.give(to.turn, from, state.turn);
         for (to.sums, state.sums) |s, v| try d.give(s, from, v);
     }
@@ -676,7 +733,7 @@ const Draft = struct {
 
     // Vectors that do not change
 
-    fn packet(d: *Draft, words: [2]u64) Error!Id {
+    pub fn packet(d: *Draft, words: [2]u64) Error!Id {
         const entry = try d.still.getOrPut(d.a, .{ words[0], words[1] });
         if (entry.found_existing) return entry.value_ptr.*;
         const now = d.now;
@@ -698,11 +755,11 @@ const Draft = struct {
         };
     }
 
-    fn every(d: *Draft, c: u64, width: u32) Error!Id {
+    pub fn every(d: *Draft, c: u64, width: u32) Error!Id {
         return d.packet(@splat(repeated(c, width)));
     }
 
-    fn splat(d: *Draft, v: Id, width: u32) Error!Id {
+    pub fn splat(d: *Draft, v: Id, width: u32) Error!Id {
         if (d.constant(v)) |c| return d.every(c, width);
         return switch (width) {
             8 => d.v128(.splat, v, v),
@@ -720,7 +777,7 @@ const Draft = struct {
     fn commit(d: *const Draft, a: A, f: *F) !void {
         const last: Block = @intCast(f.blocks.items.len);
         // Others may have come before, so their numbers move.
-        const moved = last - d.first;
+        const moved = last - d.start_block;
         const ids = try d.a.alloc(Id, d.insts.items.len);
         for (0..d.blocks) |b| {
             const first: u32 = @intCast(f.insts.len);
@@ -734,15 +791,15 @@ const Draft = struct {
             try f.blocks.append(a, .{ .inst_start = first, .inst_end = @intCast(f.insts.len) });
         }
         const there = struct {
-            fn of(draft: *const Draft, all: []const Id, v: Id) Id {
-                return if (v != NONE and v >= draft.base) all[v - draft.base] else v;
+            fn of(from: *const Draft, all: []const Id, v: Id) Id {
+                return if (v != NONE and v >= from.base) all[v - from.base] else v;
             }
         }.of;
         for (d.insts.items, ids) |i, id| {
             var x = i.x;
             var inputs = i.x.directOperands();
             while (inputs.next()) |input| input.setDirect(&x, there(d, ids, input.value));
-            for (x.targets()) |to| if (to) |t| if (t.* >= d.first) {
+            for (x.targets()) |to| if (to) |t| if (t.* >= d.start_block) {
                 t.* += moved;
             };
             if (x.op == .phi) x.aux += moved;
@@ -752,18 +809,16 @@ const Draft = struct {
             const id = ids[p.id - d.base];
             f.insts.items(.lhs)[id] = @intCast(f.phi_incomings.items.len);
             f.insts.items(.rhs)[id] = @intCast(p.from.items.len);
-            for (p.from.items) |arg| try f.phi_incomings.append(a, .{ .block = if (arg.block >= d.first) arg.block + moved else arg.block, .value = there(d, ids, arg.value) });
+            for (p.from.items) |arg| try f.phi_incomings.append(a, .{ .block = if (arg.block >= d.start_block) arg.block + moved else arg.block, .value = there(d, ids, arg.value) });
         }
-        // The old loop is entered from the last new block, and from the first one if there are only a few turns.
-        for (d.starts.items) |s| {
+        for (d.starts.items, 0..) |s, n| {
             const x = f.insts.get(s.phi);
             const first: u32 = @intCast(f.phi_incomings.items.len);
             for (x.lhs..x.lhs + x.rhs) |k| {
                 const arg = f.phi_incomings.items[k];
                 if (d.form.has(arg.block)) try f.phi_incomings.append(a, arg);
             }
-            try f.phi_incomings.append(a, .{ .block = last, .value = there(d, ids, s.value) });
-            try f.phi_incomings.append(a, .{ .block = last + d.blocks - 1, .value = there(d, ids, s.after) });
+            for (d.ways.items) |w| try f.phi_incomings.append(a, .{ .block = last + w.from, .value = there(d, ids, w.values[n]) });
             f.insts.items(.lhs)[s.phi] = first;
             f.insts.items(.rhs)[s.phi] = @as(u32, @intCast(f.phi_incomings.items.len)) - first;
         }

@@ -329,7 +329,7 @@ const Passes = struct {
         try p.done("private_layout", laid);
         if (!last) return laid;
         p.begin();
-        const wide = p.vectors and runs(.loop_lanes) and try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
+        const wide = p.vectors and try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("loop_lanes", wide);
         if (wide) try p.scalar();
         if (p.func.blocks.items.len < 4) return laid or wide;

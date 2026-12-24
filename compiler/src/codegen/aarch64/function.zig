@@ -694,6 +694,10 @@ pub fn compileFunction(
     const looped = if (loops) |*f| f else source;
     var homes = try @import("../vector_homes.zig").lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
+    if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.late_constants)) if (try @import("../vector_homes.zig").constants(scratch, scratch, h, callee_clobbers orelse &.{})) |moved| {
+        h.deinit(scratch);
+        h.* = moved;
+    };
     if (homes) |*h| if (mode == .native and @import("../../ir/opt.zig").passes.runs(.vector_splits)) if (try @import("../vector_homes.zig").split(scratch, scratch, h, callee_clobbers orelse &.{})) |parted| {
         h.deinit(scratch);
         h.* = parted;

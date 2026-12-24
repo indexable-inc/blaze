@@ -3,7 +3,8 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../../ssa/mod.zig");
-const search = @import("../byte_search.zig");
+const search = @import("../loop_search.zig");
+const lanes = @import("../loop_lanes.zig");
 const Interp = ssa.Interp;
 const Id = ssa.ValueId;
 
@@ -31,12 +32,19 @@ const Shape = struct {
     equal: bool,
     /// The address walks, and not the place.
     pointer: bool,
+    /// It goes from the last byte to the first.
+    down: bool,
+    /// Each turn asks the counter before it reads.
+    top: bool,
+    /// What it asked last goes with it.
+    answer: bool,
     step: u64,
     needle: u8,
 
     fn init(r: std.Random) Shape {
-        var s: Shape = .{ .terms = undefined, .len = if (r.boolean()) r.intRangeAtMost(usize, 1, 5) else r.intRangeAtMost(usize, 6, most_terms), .apart = false, .asks_first = r.boolean(), .equal = false, .pointer = r.boolean(), .step = r.int(u8), .needle = r.int(u8) };
+        var s: Shape = .{ .terms = undefined, .len = if (r.boolean()) r.intRangeAtMost(usize, 1, 5) else r.intRangeAtMost(usize, 6, most_terms), .apart = false, .asks_first = r.boolean(), .equal = false, .pointer = r.boolean(), .down = r.boolean(), .top = r.uintLessThan(u8, 4) == 0, .answer = r.uintLessThan(u8, 4) == 0, .step = r.int(u8), .needle = r.int(u8) };
         s.equal = s.asks_first and r.boolean();
+        s.answer = s.answer and s.asks_first and !s.top;
         s.apart = s.len <= 3 and r.boolean();
         // At most three of these fit into the blocks of a turn beside three others.
         var ways: usize = 3;
@@ -91,13 +99,23 @@ const Shape = struct {
         const needle = try b.param(3);
         try b.writeVar(0, entry, from);
         try b.writeVar(1, entry, n);
-        try b.writeVar(2, entry, try b.gep(p, from, 1));
-        if (s.asks_first) try b.branch(try b.cmp(.cmp_ult, from, n), head, done) else try b.jump(head);
+        try b.writeVar(2, entry, try b.gep(p, if (s.down) try b.sub(n, from) else from, 1));
+        if (s.asks_first) {
+            const some = try b.cmp(.cmp_ult, from, n);
+            try b.writeVar(3, entry, some);
+            try b.branch(some, head, done);
+        } else try b.jump(head);
         b.switchToBlock(head);
         const i = try b.readVar(0, head);
         const other = try b.readVar(1, head);
         const place = try b.readVar(2, head);
-        const byte = try b.load8(if (s.pointer) place else try b.gep(p, i, 1), 0);
+        const answer = if (s.answer) try b.readVar(3, head) else ssa.NONE;
+        if (s.top) {
+            const body = try b.createBlock();
+            try b.branch(try b.cmp(if (s.equal) .cmp_ne else .cmp_ult, i, n), body, done);
+            b.switchToBlock(body);
+        }
+        const byte = try b.load8(if (s.pointer) place else try b.gep(p, if (s.down) try b.sub(n, i) else i, 1), 0);
         var any: Id = ssa.NONE;
         for (s.terms[0..s.len], 0..) |t, k| {
             const within = switch (t) {
@@ -135,12 +153,17 @@ const Shape = struct {
         const i_next = try b.add(i, try b.constU64(1));
         try b.writeVar(0, on, i_next);
         try b.writeVar(1, on, try b.add(other, try b.constU64(s.step)));
-        try b.writeVar(2, on, try b.gep(place, try b.constU64(1), 1));
-        try b.branch(try b.cmp(if (s.equal) .cmp_ne else .cmp_ult, i_next, n), head, done);
+        try b.writeVar(2, on, try b.gep(place, try b.constU64(if (s.down) std.math.maxInt(u64) else 1), 1));
+        if (s.top) try b.jump(head) else {
+            const more = try b.cmp(if (s.equal) .cmp_ne else .cmp_ult, i_next, n);
+            try b.writeVar(3, on, more);
+            try b.branch(more, head, done);
+        }
         for ([_]ssa.BlockId{ hit, done }, 0..) |to, k| {
             b.switchToBlock(to);
             const count = try b.mul(try b.readVar(0, to), try b.constU64(1000));
-            const both = try b.add(count, try b.readVar(1, to));
+            var both = try b.add(count, try b.readVar(1, to));
+            if (s.answer and k == 0) both = try b.select(.u64, answer, both, count);
             const walked = try b.sub(try b.readVar(2, to), p);
             try b.ret(try b.add(try b.mul(try b.add(both, walked), try b.constU64(2)), try b.constU64(k)));
         }
@@ -165,7 +188,7 @@ fn compare(a: A, seed: u64, loud: bool) !bool {
     const after = try m.addFunction(a, try shape.function(a, &branches));
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
-    if (!try search.run(a, &m.functions.items[after], arena.allocator())) return false;
+    if (!try lanes.run(a, &m.functions.items[after], arena.allocator())) return false;
     try ssa.validateModule(a, &m);
     joined += @intFromBool(branches);
     const lookup: ssa.VectorOp = .tbl;

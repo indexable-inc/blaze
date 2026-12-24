@@ -64,23 +64,31 @@ pub fn single(a: std.mem.Allocator, target: Target, called: Call) !?ssa.Machine.
     if (count == 0 or count > ssa.Encoded.most or called.out.len != 1) return null;
     const file = called.out[0][0];
     for (called.in) |name| if (name[0] != file) return null;
-    const zeros = try assembled(a, called.text, @splat(0)) orelse return null;
+    var widest: [ssa.Encoded.most]u8 = @splat(0);
+    const zeros = try assembled(a, called.text, @splat(0), &widest) orelse return null;
     // The instruction names the register of the first argument once: as the result, or beside it.
     for ([_]bool{ false, true }) |onto| {
         const code: ssa.Encoded = @bitCast(zeros | @intFromBool(onto));
         if (zeros & 1 != 0 or !code.takes(count)) continue;
         // Numbers that no two fields share. Not 31, which has another meaning.
         const names: [ssa.Encoded.most]u5 = .{ if (onto) 0 else 9, 18, 21 };
-        const word = try assembled(a, called.text, names) orelse continue;
+        const word = try assembled(a, called.text, names, &widest) orelse continue;
         if (word != code.with(0, names[@intFromBool(onto)..count])) continue;
-        return .{ .code = code, .words = file == 'x', .in = undefined, .count = @intCast(count), .out = undefined };
+        var known = code;
+        for (widest[0..count], 0..) |bytes, j| known = known.reading(j, switch (bytes) {
+            4 => .low4,
+            8 => .low8,
+            else => .whole,
+        });
+        return .{ .code = known, .words = file == 'x', .in = undefined, .count = @intCast(count), .out = undefined };
     }
     return null;
 }
 
 /// The word that the text means with these registers in the place of 0, 1 and 2. The first register stays: it is the
-/// result. Null if it is not one word, or no text for the assembler.
-fn assembled(a: std.mem.Allocator, text: []const u8, names: [ssa.Encoded.most]u5) !?u32 {
+/// result. Null if it is not one word, or no text for the assembler. `widest`: how many bytes each register has under the
+/// widest of its names. An instruction reads no more of it than its name says.
+fn assembled(a: std.mem.Allocator, text: []const u8, names: [ssa.Encoded.most]u5, widest: *[ssa.Encoded.most]u8) !?u32 {
     var out: std.ArrayList(u8) = .empty;
     var results: usize = 1;
     var i = (std.mem.findScalar(u8, text, ' ') orelse return null) + 1;
@@ -92,6 +100,12 @@ fn assembled(a: std.mem.Allocator, text: []const u8, names: [ssa.Encoded.most]u5
         if (token.len == 2 and std.mem.findScalar(u8, "vbhsdqwx", token[0]) != null and token[1] < '0' + ssa.Encoded.most and token[1] >= '0' and
             (start == 0 or std.mem.findScalar(u8, ".#", text[start - 1]) == null))
         {
+            const bytes = &widest[token[1] - '0'];
+            bytes.* = @max(bytes.*, @as(u8, switch (token[0]) {
+                'b', 'h', 's', 'w' => 4,
+                'd', 'x' => 8,
+                else => 16,
+            }));
             try out.print(a, "{c}{d}", .{ token[0], if (results != 0) 0 else names[token[1] - '0'] });
             results -|= 1;
         } else try out.appendSlice(a, token);
@@ -162,7 +176,9 @@ test "codegen.vendor what is one instruction on registers, and what stays a call
         if (want) |x| {
             const word, const onto, const count = x;
             const got = found orelse return error.StaysACall;
-            try t.expectEqual(word, got.code.with(0, &.{}));
+            try t.expectEqual(word, got.code.with(0, (&[_]u5{ 0, 0, 0 })[0 .. count - @intFromBool(onto)]));
+            const parts: [3]?u32 = if (std.mem.eql(u8, name, "crypto.sha1c")) .{ null, 4, null } else if (std.mem.eql(u8, name, "crypto.sha1h")) .{ 4, null, null } else if (std.mem.eql(u8, name, "crc32cx")) .{ 4, 8, null } else if (std.mem.eql(u8, name, "crc32b")) .{ 4, 4, null } else @splat(null);
+            for (parts[0..count], 0..) |part, j| try t.expectEqual(part, got.code.reads(j));
             try t.expectEqual(onto, got.code.onto);
             try t.expectEqual(count, got.count);
             try t.expectEqual(std.mem.startsWith(u8, name, "crc32"), got.words);

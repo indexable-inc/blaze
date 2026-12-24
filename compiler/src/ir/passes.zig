@@ -68,7 +68,7 @@ pub const Pass = enum {
     rotations,
     /// A mask as part of the operation that makes the word.
     low_parts,
-    byte_search,
+    loop_search,
     /// One of many small constants is a bit of a mask.
     sets,
     rotation,
@@ -80,6 +80,8 @@ pub const Pass = enum {
     register_wishes,
     /// `vector_homes`: a choice by a mask as one instruction.
     picks,
+    /// `vector_homes`: a vector of a constant is made where it is read.
+    late_constants,
     /// `vector_homes`: a vector that lives across a call has a register where no call is.
     vector_splits,
 };

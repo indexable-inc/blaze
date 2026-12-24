@@ -5,7 +5,6 @@ const Allocator = std.mem.Allocator;
 const ssa = @import("../ssa/mod.zig");
 const Function = ssa.Function;
 const autovec = @import("autovec.zig");
-const byte_search = @import("byte_search.zig");
 const rotate = @import("rotate.zig");
 const sets = @import("sets.zig");
 const pipeline = @import("pipeline.zig");
@@ -20,15 +19,12 @@ pub fn lower(a: Allocator, f: *const Function) !?Function {
         _ = try sets.run(a, &made.?, a);
     }
     const f_now = if (made) |*g| g else f;
-    const search = runs(.byte_search) and byte_search.candidate(f_now);
     const bounds = runs(.sets) and sets.bounded(f_now);
-    if (!search and !bounds and (!runs(.rotation) or !rotate.candidate(f_now.*))) return made;
+    if (!bounds and (!runs(.rotation) or !rotate.candidate(f_now.*))) return made;
     if (made == null) made = try f.clone(a);
     const g = &made.?;
     // The top asks once now, so its phis are copies. Each would be a move of its own in front of the loop.
     if (runs(.rotation) and try rotate.run(a, g, a)) try pipeline.unname(g, a);
-    if (search) _ = try byte_search.run(a, g, a);
-    // The search reads a set of bytes from its bounds, so they stay as they are written until here.
     if (bounds) _ = try sets.ranges(a, g, a);
     return made;
 }

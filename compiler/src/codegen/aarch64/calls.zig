@@ -384,6 +384,14 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         return emitStoreToLoc(self.allocator, self.code, dst, rd);
     }
     const scalar = neon == .splat or neon == .vsplat64 or neon == .vsplat32 or neon == .viota64;
+    const byte = if (scalar and self.func.insts.items(.op)[args[0]] == .const_u64) neon.repeated(self.func.constValueAt(args[0])) else null;
+    if (byte) |b| {
+        // MOVI
+        try self.code.append(self.allocator, 0x4f00e400 | @as(u32, b >> 5) << 16 | @as(u32, b & 31) << 5 | out_reg);
+        if (out_reg != 0) return;
+        const out = try self.home(args[1], 0);
+        return self.code.append(self.allocator, enc.strQ(0, out.base, out.at));
+    }
     for (inputs[0..if (neon.binary() and neon != .vstore128) @as(usize, 2) else 1], 0..) |*reg, j| {
         const v = args[j];
         const slot = if (j == 0) plan.lhs else plan.rhs;
@@ -422,7 +430,11 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         try self.code.append(self.allocator, enc.ldrQ(0, from.base, from.at));
     }
     const inst: ?u32 = switch (neon) {
-        .load, .vload128 => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
+        .load, .vload128 => move: {
+            if (out_reg != 0 or n == 0) break :move if (n == out_reg) null else enc.orr16B(out_reg, n, n);
+            const out = try self.home(args[1], 0);
+            return self.code.append(self.allocator, enc.strQ(n, out.base, out.at));
+        },
         .vstore128 => {
             if (plan.rhs != 0) {
                 if (plan.rhs != n) try self.code.append(self.allocator, enc.orr16B(plan.rhs, n, n));
