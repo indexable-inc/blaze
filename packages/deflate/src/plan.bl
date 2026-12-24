@@ -427,8 +427,8 @@ impl Planner {
             let here = place.wrapping_add(at.truncate_to::<u16>());
             let near = head.wrapping_sub(here);
             *head = here;
-            let there = (from + at + usize::from(near)).wrapping_sub(1 << 16);
-            let Some(there) = data.get(there..).and_then(|rest| rest.first_chunk::<KEY>()) else { return NONE };
+            let there = (from + at).wrapping_sub(1 << 16).wrapping_add(usize::from(near));
+            let Some(there) = data.array_windows::<KEY>().nth(there) else { return NONE };
             let there = u128::from_le_bytes(*there);
             let (low, high) = (low ^ there.truncate_to::<u64>(), high ^ (there >> 64).truncate_to::<u64>());
             let agree = select_unpredictable(low == 0, 64 + high.trailing_zeros(), low.trailing_zeros()) / 8;
@@ -438,7 +438,7 @@ impl Planner {
         };
         let rest = data.get(from..).unwrap_or_default();
         // The bytes at a position, with zeros after the input's end. A match ends with its part, so it has none of them.
-        let key = |at: usize| match rest.get(at..).and_then(|rest| rest.first_chunk::<KEY>()) {
+        let key = |at: usize| match rest.array_windows::<KEY>().nth(at) {
             Some(key) => *key,
             None => {
                 let mut key = [0; KEY];
@@ -463,9 +463,10 @@ impl Planner {
         }
         let Some((before, links)) = self.links.get_mut(..to - from).and_then(|links| links.split_at_mut_checked(at)) else { return false };
         before.fill(NONE);
-        for (at, link) in (at..).zip(links) {
-            *link = if found != NONE { found } else { look(at, &key(at)) };
-            found = NONE;
+        let Some((first, links)) = links.split_first_mut() else { return false };
+        *first = found;
+        for (at, link) in (at + 1..to - from).zip(links) {
+            *link = look(at, &key(at));
         }
         true
     }
@@ -494,24 +495,31 @@ impl Planner {
             best = best.max(link);
             // A way to go on, after its cost: the least is the cheapest.
             let way = |cost: u32, step: Step| u64::from(cost) << 32 | u64::from(step);
-            let after = |step: Step| {
-                let length = length(step);
+            let after = |length: usize, like: Step| {
                 // What is too short to send need not wait for the costs that were written last.
                 let after = costs.get(at.wrapping_add(length.max(MIN_MATCH))).copied().unwrap_or_default();
-                way(after.wrapping_add(prices.lengths.get(length).copied().unwrap_or(NEVER)), step)
+                way(after.wrapping_add(prices.lengths.get(length).copied().unwrap_or(NEVER)), matched(length, like))
             };
             let distance = |step: Step| {
                 u64::from(prices.distances.get(distance_slot(less_one(step))).copied().unwrap_or_default()) << 32
             };
-            let whole = matched(length(best).min(MAX_MATCH), best);
             let literal = u32::from(prices.literals.get(usize::from(byte)).copied().unwrap_or_default());
-            let least = way(rest.wrapping_add(literal), run.wrapping_add(1))
-                .min(after(whole).min(after(whole.saturating_sub(BYTE))).wrapping_add(distance(whole)))
-                .min(after(link).wrapping_add(distance(link)));
-            let cheapest = least.truncate_to::<u32>();
-            *step = cheapest;
-            rest = (least >> 32).truncate_to::<u32>();
-            run = select_unpredictable(cheapest < BYTE, cheapest, 0);
+            rest = rest.wrapping_add(literal);
+            run = run.wrapping_add(1);
+            // If the longest candidate is too short, only a literal is possible.
+            // Retain `best` for the preceding byte, which may extend it.
+            if length(best) < MIN_MATCH {
+                *step = run;
+            } else {
+                let whole = length(best).min(MAX_MATCH);
+                let least = way(rest, run)
+                    .min(after(whole, best).min(after(whole - 1, best)).wrapping_add(distance(best)))
+                    .min(after(length(link), link).wrapping_add(distance(link)));
+                let cheapest = least.truncate_to::<u32>();
+                *step = cheapest;
+                rest = (least >> 32).truncate_to::<u32>();
+                run = select_unpredictable(cheapest < BYTE, cheapest, 0);
+            }
             if let Some(cost) = costs.get_mut(at) {
                 *cost = rest;
             }
