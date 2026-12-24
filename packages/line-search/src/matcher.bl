@@ -1,0 +1,262 @@
+//! Where a pattern matches in lines of bytes.
+
+use regex::{Match, ParseOptions, Regex, RegexError, RegexLimits, Scanner};
+use std::alloc::Global;
+
+/// How patterns are read.
+#[derive(Clone, Copy, Debug, Default)]
+pub type How(
+    /// A pattern is the text itself and no expression.
+    pub plain: bool = false,
+    /// a and A are the same.
+    pub fold: bool = false,
+    /// No letter, digit or `_` stands beside a match.
+    pub words: bool = false,
+    /// A match is a whole line.
+    pub lines: bool = false,
+)
+
+/// Some patterns as one. A match lies in one line, and never has a byte that is no UTF-8.
+pub type Matcher(needle: Option<Vec<u8>>, words: bool, lines: bool, regex: Regex<Global>, lone: Regex<Global>)
+
+impl Matcher {
+    pub fn new(patterns: &[String], how: How) -> Result<Matcher, String> {
+        let read = |pattern: &String| if how.plain { escaped(pattern) } else { pattern.clone() };
+        let mut text = match patterns {
+            [pattern] => read(pattern),
+            _ => patterns.iter().map(|pattern| format!("(?:{})", read(pattern))).collect::<Vec<String>>().join("|"),
+        };
+        if how.words {
+            text = format!(r"\b{{start-half}}(?:{text})\b{{end-half}}");
+        }
+        if how.lines {
+            text = format!("^(?:{text})$");
+        }
+        let needle = match patterns {
+            [pattern] if !how.fold && !pattern.is_empty() && !pattern.contains('\n') && (how.plain || !pattern.contains(SPECIAL)) => {
+                Some(pattern.as_bytes().to_vec())
+            },
+            _ => None,
+        };
+        let compile = |multi_line: bool| {
+            let options = ParseOptions { case_insensitive: how.fold, multi_line, one_line: true, ..ParseOptions::DEFAULT };
+            Regex::compile_with_options(&text, RegexLimits::SHIPPED, options, Global).map_err(|error| error.to_string())
+        };
+        // Each pattern has to be right by itself: `a(` and `b)` are no pattern together.
+        for pattern in patterns {
+            Regex::compile(&read(pattern), RegexLimits::SHIPPED, Global).map_err(|error| error.to_string())?;
+        }
+        Ok(Matcher { needle, words: how.words, lines: how.lines, regex: compile(true)?, lone: compile(false)? })
+    }
+
+    /// One thread searches with this. `groups` says if it has to know where the groups are.
+    pub fn searcher(self, groups: bool) -> Searcher<'_> {
+        let with = if groups { None } else { self.needle.as_deref() };
+        Searcher { matcher: &self, needle: with, groups, whole: None, lone: None, mended: String::new() }
+    }
+
+    /// The number of a group with a name.
+    pub fn group(self, name: &str) -> Option<usize> {
+        self.regex.capture_index(name)
+    }
+}
+
+const SPECIAL: [char; 15] = ['\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '\n'];
+
+/// An expression that matches this text.
+fn escaped(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if SPECIAL.contains(&c) && c != '\n' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What one thread keeps from block to block.
+pub type Searcher<'a>(
+    matcher: &'a Matcher,
+    needle: Option<&'a [u8]>,
+    groups: bool,
+    whole: Option<Scanner<'a, Global, Global>>,
+    lone: Option<Scanner<'a, Global, Global>>,
+    /// A line that is no UTF-8, with a newline for each byte that is wrong. Nothing matches a newline.
+    mended: String,
+)
+
+/// The search of one block of whole lines.
+pub type Search<'s, 'a, 'b>(
+    searcher: &'s mut Searcher<'a>,
+    block: &'b [u8],
+    /// The part of the block that is searched now: lines that are all UTF-8, or one that is not.
+    start: usize,
+    end: usize,
+    /// These lines, or `None` for the one that is mended.
+    text: Option<&'b str>,
+)
+
+impl<'a> Searcher<'a> {
+    /// Searches `block` from byte `from` on, where a line begins.
+    pub fn on<'b>(mut self, block: &'b [u8], from: usize) -> Result<Search<'_, 'a, 'b>, RegexError> {
+        let mut search = Search { searcher: &mut self, block, start: from, end: from, text: Some("") };
+        if search.searcher.needle.is_none() {
+            search.enter(from)?;
+        }
+        Ok(search)
+    }
+}
+
+impl<'b> Search<'_, '_, 'b> {
+    /// Goes to the part that begins at `from`.
+    fn enter(mut self, from: usize) -> Result<(), RegexError> {
+        let block = self.block;
+        self.start = from;
+        self.end = block.len();
+        self.text = match std::str::from_utf8(&block[from..]) {
+            Ok(text) => Some(text),
+            Err(error) => {
+                let flaw = from + error.valid_up_to();
+                let first = line_start(block, flaw).max(from);
+                self.end = if first > from { first } else { line_end(block, flaw) };
+                std::str::from_utf8(&block[from..self.end]).ok()
+            },
+        };
+        let searcher = &mut *self.searcher;
+        if let Some(text) = self.text {
+            if searcher.whole.is_none() {
+                searcher.whole = Some(searcher.matcher.regex.scanner(searcher.groups, Global)?);
+            }
+            if let Some(scanner) = &mut searcher.whole {
+                scanner.begin(text);
+            }
+            return Ok(());
+        }
+        let line = &block[from..self.end];
+        searcher.mended.clear();
+        for chunk in line.strip_suffix(b"\n").unwrap_or(line).utf8_chunks() {
+            searcher.mended.push_str(chunk.valid());
+            for _ in chunk.invalid() {
+                searcher.mended.push('\n');
+            }
+        }
+        if searcher.lone.is_none() {
+            searcher.lone = Some(searcher.matcher.lone.scanner(searcher.groups, Global)?);
+        }
+        if let Some(scanner) = &mut searcher.lone {
+            scanner.begin(&searcher.mended);
+        }
+        Ok(())
+    }
+
+    /// The first match at or after `from`.
+    pub fn find(mut self, from: usize) -> Result<Option<Match>, RegexError> {
+        if let Some(needle) = self.searcher.needle {
+            return Ok(self.searcher.find_needle(self.block, from, needle));
+        }
+        // Behind the last newline there is no line.
+        let open = self.block.last() != Some(&b'\n');
+        loop {
+            let last = self.end == self.block.len();
+            if from < self.end || last && open && from == self.end {
+                let at = from.max(self.start) - self.start;
+                let searcher = &mut *self.searcher;
+                let found = match (self.text, &mut searcher.whole, &mut searcher.lone) {
+                    (Some(text), Some(scanner), _) => scanner.find_from(text, at)?,
+                    (None, _, Some(scanner)) if at <= searcher.mended.len() => scanner.find_from(&searcher.mended, at)?,
+                    _ => None,
+                };
+                if let Some(found) = found && (self.start + found.start < self.end || last && open) {
+                    return Ok(Some(Match { start: self.start + found.start, end: self.start + found.end }));
+                }
+            }
+            if last {
+                return Ok(None);
+            }
+            self.enter(self.end)?;
+        }
+    }
+
+    /// A group of the match that was found last, if the searcher keeps groups.
+    pub fn group(self, group: usize) -> Option<Match> {
+        let scanner = if self.text.is_some() { &self.searcher.whole } else { &self.searcher.lone };
+        let found = scanner.as_ref()?.group(group)?;
+        Some(Match { start: self.start + found.start, end: self.start + found.end })
+    }
+}
+
+impl Searcher<'_> {
+    fn find_needle(self, block: &[u8], from: usize, needle: &[u8]) -> Option<Match> {
+        let mut at = from;
+        loop {
+            let start = at + memchr::memmem::find(block.get(at..)?, needle)?;
+            let end = start + needle.len();
+            if !self.matcher.words && !self.matcher.lines {
+                return Some(Match { start, end });
+            }
+            let before = start.checked_sub(1).and_then(|at| block.get(at)).copied();
+            let after = block.get(end).copied();
+            let word = |byte: Option<u8>| byte.is_some_and(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
+            let edge = |byte: Option<u8>| byte.is_none_or(|byte| byte == b'\n');
+            if (!self.matcher.words || !word(before) && !word(after)) && (!self.matcher.lines || edge(before) && edge(after)) {
+                return Some(Match { start, end });
+            }
+            at = start + 1;
+        }
+    }
+}
+
+/// Where the line at `at` ends, with its newline.
+pub fn line_end(block: &[u8], at: usize) -> usize {
+    memchr::memchr(b'\n', &block[at..]).map_or(block.len(), |ahead| at + ahead + 1)
+}
+
+/// Where the line at `at` begins.
+pub fn line_start(block: &[u8], at: usize) -> usize {
+    memchr::memrchr(b'\n', &block[..at]).map_or(0, |before| before + 1)
+}
+
+/// What to put in the place of a match: text with `$1`, `$name`, `${name}` and `$$`.
+pub type Substitute(parts: Vec<Piece>)
+
+type Piece { Text(String) | Group(usize) }
+
+impl Substitute {
+    /// A group that the pattern does not have is empty.
+    pub fn new(text: &str, matcher: &Matcher) -> Substitute {
+        let mut parts = Vec::new();
+        let mut rest = text;
+        while let Some((before, after)) = rest.split_once('$') {
+            let word = |text: &str| text.find(|c: char| c != '_' && !c.is_ascii_alphanumeric()).unwrap_or(text.len());
+            let (name, next) = if let Some(inner) = after.strip_prefix('{') && let Some((name, next)) = inner.split_once('}') {
+                (name, next)
+            } else {
+                after.split_at(word(after))
+            };
+            parts.push(Piece::Text(before.to_owned()));
+            if name.is_empty() {
+                parts.push(Piece::Text("$".to_owned()));
+                rest = after.strip_prefix('$').unwrap_or(after);
+                continue;
+            }
+            if let Some(group) = name.parse().ok().or_else(|| matcher.group(name)) {
+                parts.push(Piece::Group(group));
+            }
+            rest = next;
+        }
+        parts.push(Piece::Text(rest.to_owned()));
+        Substitute { parts }
+    }
+
+    pub fn put(self, search: &Search<'_, '_, '_>, mut out: Vec<u8>) {
+        for part in &self.parts {
+            match part {
+                .Text(text) => out.extend_from_slice(text.as_bytes()),
+                .Group(group) => if let Some(found) = search.group(group) {
+                    out.extend_from_slice(&search.block[found.start..found.end]);
+                },
+            }
+        }
+    }
+}

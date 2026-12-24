@@ -1,0 +1,873 @@
+//! From words to a tree.
+
+use crate::token::{Builtin, Token, Word, tokens};
+use crate::tree::{Array, Expr, From, Function, How, Named, Op, Order, Pattern, Place, Program, Rule, SPECIALS, Stmt, To, When};
+use std::rc::Rc;
+
+/// Reads a program.
+pub fn program(text: &str) -> Result<Program, String> {
+    let program = Program { begin: Vec::new(), rules: Vec::new(), finish: Vec::new(), functions: Vec::new(), names: Vec::new(), patterns: Vec::new() };
+    let mut parser = Parser { tokens: tokens(text)?, at: 0, program, function: None, plain: Plain { greater: false, within: false }, passed: Vec::new(), loops: 0 };
+    // The program itself fills these two.
+    for name in ["ENVIRON", "ARGV"] {
+        parser.array(name);
+    }
+    parser.global("ARGC");
+    match parser.all() {
+        Ok(()) => {},
+        Err(error) => {
+            let line = parser.tokens.get(parser.at).map_or(0, |(_, line)| *line);
+            return Err(format!("line {line}: {error}"));
+        },
+    }
+    parser.finish()
+}
+
+type Parser(
+    tokens: Vec<(Token, usize)>,
+    at: usize,
+    program: Program,
+    /// The function whose body is read.
+    function: Option<usize>,
+    plain: Plain,
+    /// Variables that calls pass on, of which nobody may know yet that they are arrays: which function has the name
+    /// and which number, and the function and place that it goes to.
+    passed: Vec<Passed>,
+    loops: usize,
+)
+
+type Passed(owner: Option<usize>, name: usize, function: usize, place: usize)
+
+/// Marks that mean something else here than in an expression.
+#[derive(Clone, Copy)]
+type Plain(
+    /// `>` begins the name of a file.
+    greater: bool,
+    /// `in` belongs to `for`.
+    within: bool,
+)
+
+const END: Token = Token::End;
+
+impl Parser {
+    fn finish(move self) -> Result<Program, String> {
+        let mut program = self.program;
+        for function in &program.functions {
+            if !function.known {
+                return Err(format!("there is no function {}", function.name));
+            }
+        }
+        // What is an array in one place is one wherever it is passed.
+        let mut more = true;
+        while more {
+            more = false;
+            for passed in &self.passed {
+                let inner = program.functions[passed.function].owned.get(passed.place).is_some_and(|named| named.array);
+                let outer = match passed.owner {
+                    None => &mut program.names[passed.name],
+                    Some(owner) => &mut program.functions[owner].owned[passed.name],
+                };
+                let known = outer.array;
+                if inner && !known {
+                    outer.array = true;
+                    more = true;
+                }
+                if known && !inner && let Some(named) = program.functions[passed.function].owned.get_mut(passed.place) {
+                    named.array = true;
+                    more = true;
+                }
+            }
+        }
+        let both = |all: &[Named]| all.iter().find(|named| named.array && named.value).map(|named| named.name.clone());
+        let inside = program.functions.iter().find_map(|function| both(&function.owned));
+        if let Some(name) = both(&program.names).or(move inside) {
+            return Err(format!("{name} is an array and also a variable"));
+        }
+        Ok(program)
+    }
+
+    fn peek(self) -> &Token {
+        self.tokens.get(self.at).map_or(&END, |(token, _)| token)
+    }
+
+    fn is(self, mark: &str) -> bool {
+        matches!(self.peek(), Token::Mark(own) if *own == mark)
+    }
+
+    fn eat(mut self, mark: &str) -> bool {
+        let is = self.is(mark);
+        self.at += usize::from(is);
+        is
+    }
+
+    fn eat_word(mut self, word: Word) -> bool {
+        let is = matches!(self.peek(), Token::Word(own) if *own == word);
+        self.at += usize::from(is);
+        is
+    }
+
+    fn need(mut self, mark: &str) -> Result<(), String> {
+        if self.eat(mark) { Ok(()) } else { Err(format!("{mark} is missing before {}", self.shown())) }
+    }
+
+    /// The next word, for a message.
+    fn shown(self) -> String {
+        match self.peek() {
+            Token::Number(number) => number.to_string(),
+            Token::Text(text) => format!("\"{}\"", String::from_utf8_lossy(text)),
+            Token::Regex(text) => format!("/{text}/"),
+            Token::Name(name) | Token::Called(name) => name.clone(),
+            Token::Word(word) => format!("{word:?}").to_lowercase(),
+            Token::Builtin(name) => format!("{name:?}").to_lowercase(),
+            Token::Mark(mark) => (*mark).to_owned(),
+            Token::Newline => "the end of the line".to_owned(),
+            Token::End => "the end".to_owned(),
+        }
+    }
+
+    fn newlines(mut self) {
+        while matches!(self.peek(), Token::Newline) {
+            self.at += 1;
+        }
+    }
+
+    /// Over all ends of statements.
+    fn ends(mut self) {
+        while matches!(self.peek(), Token::Newline | Token::Mark(";")) {
+            self.at += 1;
+        }
+    }
+
+    fn all(mut self) -> Result<(), String> {
+        loop {
+            self.ends();
+            if matches!(self.peek(), Token::End) {
+                return Ok(());
+            }
+            if self.eat_word(.Function) {
+                self.function()?;
+            } else if self.eat_word(.Begin) {
+                self.newlines();
+                let body = self.block()?;
+                self.program.begin.push(move body);
+            } else if self.eat_word(.Finish) {
+                self.newlines();
+                let body = self.block()?;
+                self.program.finish.push(move body);
+            } else {
+                let mut when = When::Always;
+                if !self.is("{") {
+                    let first = self.expr()?;
+                    when = if self.eat(",") {
+                        self.newlines();
+                        When::Between(first, self.expr()?)
+                    } else {
+                        When::If(first)
+                    };
+                }
+                let body = if self.is("{") { Some(self.block()?) } else { None };
+                self.program.rules.push(Rule { when, body });
+            }
+        }
+    }
+
+    fn function(mut self) -> Result<(), String> {
+        let (Token::Name(name) | Token::Called(name)) = self.peek() else { return Err("a function has no name".to_owned()) };
+        let name = name.clone();
+        self.at += 1;
+        let number = self.called(&name);
+        if self.program.functions[number].known {
+            return Err(format!("there are two functions {name}"));
+        }
+        self.need("(")?;
+        let mut owned = Vec::new();
+        self.newlines();
+        while !self.eat(")") {
+            let Token::Name(name) = self.peek() else { return Err(format!("{} is no name", self.shown())) };
+            if self.program.functions[number].name == *name || owned.iter().any(|named: &Named| named.name == *name) {
+                return Err(format!("{name} names two things"));
+            }
+            owned.push(Named { name: name.clone(), .. });
+            self.at += 1;
+            if !self.is(")") {
+                self.need(",")?;
+            }
+            self.newlines();
+        }
+        self.program.functions[number].owned = owned;
+        self.program.functions[number].known = true;
+        self.newlines();
+        self.function = Some(number);
+        let body = self.block()?;
+        self.program.functions[number].body = body;
+        self.function = None;
+        Ok(())
+    }
+
+    /// The number of the function with this name, which may come later.
+    fn called(mut self, name: &str) -> usize {
+        if let Some(at) = self.program.functions.iter().position(|function| function.name == name) {
+            return at;
+        }
+        self.program.functions.push(Function { name: name.to_owned(), owned: Vec::new(), body: Vec::new(), known: false });
+        self.program.functions.len() - 1
+    }
+
+    fn global(mut self, name: &str) -> usize {
+        if let Some(at) = self.program.names.iter().position(|named| named.name == name) {
+            return at;
+        }
+        self.program.names.push(Named { name: name.to_owned(), .. });
+        self.program.names.len() - 1
+    }
+
+    /// The number of a name that the function owns.
+    fn own(self, name: &str) -> Option<usize> {
+        self.program.functions.get(self.function?)?.owned.iter().position(|named| named.name == name)
+    }
+
+    fn array(mut self, name: &str) -> Array {
+        if let (Some(at), Some(function)) = (self.own(name), self.function) {
+            self.program.functions[function].owned[at].array = true;
+            return Array::Own(at);
+        }
+        let at = self.global(name);
+        self.program.names[at].array = true;
+        Array::Global(at)
+    }
+
+    fn variable(mut self, name: &str) -> Place {
+        let place = self.named(name);
+        if let Place::Global(at) = place {
+            self.program.names[at].value = true;
+        } else if let Place::Own(at) = place && let Some(function) = self.function {
+            self.program.functions[function].owned[at].value = true;
+        }
+        place
+    }
+
+    fn named(mut self, name: &str) -> Place {
+        if let Some(at) = self.own(name) {
+            return Place::Own(at);
+        }
+        match SPECIALS.iter().find(|(known, _)| *known == name) {
+            Some((_, special)) => Place::Special(*special),
+            None => Place::Global(self.global(name)),
+        }
+    }
+
+    /// A name that is all of a value of a call. It may be an array.
+    fn bare(mut self) -> Option<Expr> {
+        let [(Token::Name(name), _), (Token::Mark("," | ")"), _), ..] = &self.tokens[self.at..] else { return None };
+        let name = name.clone();
+        self.at += 1;
+        Some(Expr::Get(self.named(&name)))
+    }
+
+    fn block(mut self) -> Result<Vec<Stmt>, String> {
+        self.need("{")?;
+        let mut all = Vec::new();
+        loop {
+            self.ends();
+            if self.eat("}") {
+                return Ok(all);
+            }
+            self.statement(mut all)?;
+        }
+    }
+
+    /// One statement, or a block, that belongs to an `if` or a loop.
+    fn body(mut self) -> Result<Vec<Stmt>, String> {
+        self.newlines();
+        let mut all = Vec::new();
+        if !self.eat(";") {
+            self.statement(mut all)?;
+        }
+        Ok(all)
+    }
+
+    fn statement(mut self, mut all: Vec<Stmt>) -> Result<(), String> {
+        if self.is("{") {
+            all.append(&mut self.block()?);
+            return Ok(());
+        }
+        let word = if let Token::Word(word) = self.peek() { Some(*word) } else { None };
+        match word {
+            Some(Word::If) => {
+                self.at += 1;
+                self.need("(")?;
+                let when = self.inner()?;
+                self.need(")")?;
+                let yes = self.body()?;
+                let back = self.at;
+                self.ends();
+                let mut no = Vec::new();
+                if self.eat_word(.Else) {
+                    no = self.body()?;
+                } else {
+                    self.at = back;
+                }
+                all.push(Stmt::If(when, yes, no));
+                return Ok(());
+            },
+            Some(Word::While) => {
+                self.at += 1;
+                self.need("(")?;
+                let when = self.inner()?;
+                self.need(")")?;
+                all.push(Stmt::While(when, self.turns()?));
+                return Ok(());
+            },
+            Some(Word::Do) => {
+                self.at += 1;
+                let body = self.turns()?;
+                self.ends();
+                if !self.eat_word(.While) {
+                    return Err("do has no while".to_owned());
+                }
+                self.need("(")?;
+                let when = self.inner()?;
+                self.need(")")?;
+                all.push(Stmt::Until(body, when));
+            },
+            Some(Word::For) => {
+                self.at += 1;
+                all.push(self.each()?);
+                return Ok(());
+            },
+            Some(_) | None => {
+                let simple = self.simple()?;
+                all.push(move simple);
+            },
+        }
+        // The end of a block ends its last statement too.
+        if !self.is("}") && !matches!(self.peek(), Token::End) {
+            if !matches!(self.peek(), Token::Newline | Token::Mark(";")) {
+                return Err(format!("{} stands behind a statement", self.shown()));
+            }
+            self.at += 1;
+        }
+        Ok(())
+    }
+
+    /// The body of a loop.
+    fn turns(mut self) -> Result<Vec<Stmt>, String> {
+        self.loops += 1;
+        let body = self.body();
+        self.loops -= 1;
+        body
+    }
+
+    /// What follows `for`.
+    fn each(mut self) -> Result<Stmt, String> {
+        self.need("(")?;
+        if let [(Token::Name(name), _), (Token::Word(Word::In), _), (Token::Name(array), _), (Token::Mark(")"), _), ..] = &self.tokens[self.at..] {
+            let (name, array) = (name.clone(), array.clone());
+            self.at += 4;
+            let place = self.variable(&name);
+            let array = self.array(&array);
+            return Ok(Stmt::ForIn(place, array, self.turns()?));
+        }
+        let mut first = Vec::new();
+        if !self.is(";") {
+            first.push(self.simple()?);
+        }
+        self.need(";")?;
+        self.newlines();
+        let when = if self.is(";") { None } else { Some(self.inner()?) };
+        self.need(";")?;
+        self.newlines();
+        let mut then = Vec::new();
+        if !self.is(")") {
+            then.push(self.simple()?);
+        }
+        self.need(")")?;
+        Ok(Stmt::For(first, when, then, self.turns()?))
+    }
+
+    fn ended(self) -> bool {
+        matches!(self.peek(), Token::Newline | Token::End | Token::Mark(";" | "}"))
+    }
+
+    fn simple(mut self) -> Result<Stmt, String> {
+        let word = if let Token::Word(word) = self.peek() { Some(*word) } else { None };
+        let Some(word) = word.filter(|word| *word != .Getline) else { return Ok(Stmt::Expr(self.expr()?)) };
+        self.at += 1;
+        Ok(match word {
+            Word::Print | Word::Printf => {
+                let old = self.plain;
+                self.plain.greater = true;
+                let mut parts = Vec::new();
+                while !self.ended() && !self.is(">") && !self.is(">>") && !self.is("|") {
+                    parts.push(self.expr()?);
+                    if !self.eat(",") {
+                        break;
+                    }
+                    self.newlines();
+                }
+                if let [Expr::List(_)] = parts.as_slice() && let Some(Expr::List(inner)) = parts.pop() {
+                    parts = inner;
+                }
+                let how = if self.eat(">") {
+                    Some(How::File)
+                } else if self.eat(">>") {
+                    Some(How::More)
+                } else if self.eat("|") {
+                    Some(How::Command)
+                } else {
+                    None
+                };
+                let to = match how {
+                    Some(how) => Some(To { how, name: self.join()? }),
+                    None => None,
+                };
+                self.plain = old;
+                if word == .Print {
+                    Stmt::Print(parts, to)
+                } else if parts.is_empty() {
+                    return Err("printf needs a format".to_owned());
+                } else {
+                    Stmt::Printf(parts, to)
+                }
+            },
+            Word::Break if self.loops > 0 => Stmt::Break,
+            Word::Continue if self.loops > 0 => Stmt::Continue,
+            Word::Next => Stmt::Next,
+            Word::NextFile => Stmt::NextFile,
+            Word::Exit => Stmt::Exit(if self.ended() { None } else { Some(self.expr()?) }),
+            Word::Return if self.function.is_some() => Stmt::Return(if self.ended() { None } else { Some(self.expr()?) }),
+            Word::Delete => {
+                let Token::Name(name) = self.peek() else { return Err("delete needs an array".to_owned()) };
+                let name = name.clone();
+                self.at += 1;
+                let array = self.array(&name);
+                let subscripts = if self.eat("[") { self.subscripts()? } else { Vec::new() };
+                Stmt::Delete(array, subscripts)
+            },
+            Word::Begin | Word::Finish | Word::Function | Word::If | Word::Else | Word::While | Word::For | Word::Do | Word::Break
+            | Word::Continue | Word::Return | Word::In | Word::Getline => {
+                self.at -= 1;
+                return Err(format!("{} does not belong here", self.shown()));
+            },
+        })
+    }
+
+    /// An expression in parentheses, where all marks have their own meaning.
+    fn inner(mut self) -> Result<Expr, String> {
+        let old = std::mem::replace(&mut self.plain, Plain { greater: false, within: false });
+        self.newlines();
+        let expr = self.expr();
+        self.newlines();
+        self.plain = old;
+        expr
+    }
+
+    /// What stands between `[` and `]`.
+    fn subscripts(mut self) -> Result<Vec<Expr>, String> {
+        let mut all = vec![self.inner()?];
+        while self.eat(",") {
+            all.push(self.inner()?);
+        }
+        self.need("]")?;
+        Ok(all)
+    }
+
+    fn expr(mut self) -> Result<Expr, String> {
+        let when = self.or()?;
+        if !self.eat("?") {
+            return Ok(when);
+        }
+        self.newlines();
+        let yes = self.expr()?;
+        self.newlines();
+        self.need(":")?;
+        self.newlines();
+        let no = self.expr()?;
+        Ok(Expr::If(Box::new(move when), Box::new(move yes), Box::new(move no)))
+    }
+
+    fn or(mut self) -> Result<Expr, String> {
+        let mut left = self.and()?;
+        while self.eat("||") {
+            self.newlines();
+            left = Expr::Or(Box::new(move left), Box::new(self.and()?));
+        }
+        Ok(left)
+    }
+
+    fn and(mut self) -> Result<Expr, String> {
+        let mut left = self.within()?;
+        while self.eat("&&") {
+            self.newlines();
+            left = Expr::And(Box::new(move left), Box::new(self.within()?));
+        }
+        Ok(left)
+    }
+
+    fn within(mut self) -> Result<Expr, String> {
+        let mut left = self.matching()?;
+        while !self.plain.within && self.eat_word(.In) {
+            let subscripts = listed(move left);
+            left = Expr::In(subscripts, self.array_name()?);
+        }
+        Ok(left)
+    }
+
+    fn array_name(mut self) -> Result<Array, String> {
+        let Token::Name(name) = self.peek() else { return Err(format!("{} is no array", self.shown())) };
+        let name = name.clone();
+        self.at += 1;
+        Ok(self.array(&name))
+    }
+
+    fn matching(mut self) -> Result<Expr, String> {
+        let mut left = self.comparison()?;
+        loop {
+            let not = self.is("!~");
+            if !not && !self.is("~") {
+                return Ok(left);
+            }
+            self.at += 1;
+            let right = self.comparison()?;
+            left = Expr::Match(Box::new(move left), self.pattern(move right), not);
+        }
+    }
+
+    /// An expression as a pattern.
+    fn pattern(self, move expr: Expr) -> Pattern {
+        if let Expr::Match(on, Pattern::Known(number), false) = &expr && matches!(on.as_ref(), Expr::Get(Place::Field(0))) {
+            return Pattern::Known(*number);
+        }
+        Pattern::Made(Box::new(move expr))
+    }
+
+    fn comparison(mut self) -> Result<Expr, String> {
+        let left = self.join()?;
+        let mark = if let Token::Mark(mark) = self.peek() { *mark } else { "" };
+        let order = match mark {
+            "<" => Order::Less,
+            "<=" => Order::AtMost,
+            "==" => Order::Equal,
+            "!=" => Order::Other,
+            ">=" => Order::AtLeast,
+            ">" if !self.plain.greater => Order::More,
+            _ => return Ok(left),
+        };
+        self.at += 1;
+        Ok(Expr::Compare(order, Box::new(move left), Box::new(self.join()?)))
+    }
+
+    /// Texts one behind the other, and `command | getline`.
+    fn join(mut self) -> Result<Expr, String> {
+        let first = self.sum()?;
+        let mut parts = vec![first];
+        loop {
+            if self.is("|") && matches!(self.tokens.get(self.at + 1), Some((Token::Word(Word::Getline), _))) {
+                self.at += 2;
+                let command = joined(std::mem::take(&mut parts));
+                parts.push(Expr::GetLine(From::Command(Box::new(move command)), self.target()?));
+                continue;
+            }
+            let more = match self.peek() {
+                Token::Number(_) | Token::Text(_) | Token::Regex(_) | Token::Name(_) | Token::Called(_) | Token::Builtin(_) => true,
+                Token::Mark(mark) => matches!(*mark, "$" | "!" | "(" | "-" | "+" | "++" | "--"),
+                Token::Word(_) | Token::Newline | Token::End => false,
+            };
+            if !more {
+                return Ok(joined(move parts));
+            }
+            parts.push(self.sum()?);
+        }
+    }
+
+    fn sum(mut self) -> Result<Expr, String> {
+        let mut left = self.product()?;
+        loop {
+            let op = if self.eat("+") {
+                Op::Add
+            } else if self.eat("-") {
+                Op::Subtract
+            } else {
+                return Ok(left);
+            };
+            left = Expr::Binary(op, Box::new(move left), Box::new(self.product()?));
+        }
+    }
+
+    fn product(mut self) -> Result<Expr, String> {
+        let mut left = self.signed()?;
+        loop {
+            let op = if self.eat("*") {
+                Op::Multiply
+            } else if self.eat("/") {
+                Op::Divide
+            } else if self.eat("%") {
+                Op::Rest
+            } else {
+                return Ok(left);
+            };
+            left = Expr::Binary(op, Box::new(move left), Box::new(self.signed()?));
+        }
+    }
+
+    fn signed(mut self) -> Result<Expr, String> {
+        if self.eat("!") {
+            return Ok(Expr::Not(Box::new(self.signed()?)));
+        }
+        if self.eat("-") {
+            let value = self.signed()?;
+            return Ok(if let Expr::Number(number) = value { Expr::Number(-number) } else { Expr::Minus(Box::new(move value)) });
+        }
+        if self.eat("+") {
+            return Ok(Expr::Plus(Box::new(self.signed()?)));
+        }
+        self.power()
+    }
+
+    fn power(mut self) -> Result<Expr, String> {
+        let base = self.stepped()?;
+        if !self.eat("^") {
+            return Ok(base);
+        }
+        // `2^-3^2` is `2^(-(3^2))`.
+        let by = if self.is("-") || self.is("+") || self.is("!") { self.signed()? } else { self.power()? };
+        Ok(Expr::Binary(.Power, Box::new(move base), Box::new(move by)))
+    }
+
+    /// A value, with `++` and `--` around it, or with a new value for it behind it.
+    fn stepped(mut self) -> Result<Expr, String> {
+        let before = if self.eat("++") {
+            Some(1.0)
+        } else if self.eat("--") {
+            Some(-1.0)
+        } else {
+            None
+        };
+        if let Some(by) = before {
+            let Expr::Get(place) = self.primary()? else { return Err("++ and -- need a variable".to_owned()) };
+            return Ok(Expr::Step(place, by, false));
+        }
+        let place = match place_of(self.primary()?) {
+            Ok(place) => place,
+            Err(value) => return Ok(value),
+        };
+        if self.eat("++") {
+            return Ok(Expr::Step(place, 1.0, true));
+        }
+        if self.eat("--") {
+            return Ok(Expr::Step(place, -1.0, true));
+        }
+        let mark = if let Token::Mark(mark) = self.peek() { *mark } else { "" };
+        let op = match mark {
+            "=" => None,
+            "+=" => Some(Op::Add),
+            "-=" => Some(Op::Subtract),
+            "*=" => Some(Op::Multiply),
+            "/=" => Some(Op::Divide),
+            "%=" => Some(Op::Rest),
+            "^=" => Some(Op::Power),
+            _ => return Ok(Expr::Get(place)),
+        };
+        self.at += 1;
+        self.newlines();
+        let value = Box::new(self.expr()?);
+        Ok(match op {
+            None => Expr::Set(place, value),
+            Some(op) => Expr::Change(place, op, value),
+        })
+    }
+
+    /// The variable that a `getline` fills, if one follows.
+    fn target(mut self) -> Result<Option<Place>, String> {
+        if !matches!(self.peek(), Token::Name(_) | Token::Mark("$")) {
+            return Ok(None);
+        }
+        let Expr::Get(place) = self.primary()? else { return Err("getline needs a variable".to_owned()) };
+        Ok(Some(place))
+    }
+
+    fn primary(mut self) -> Result<Expr, String> {
+        let token = self.peek().clone();
+        self.at += 1;
+        match token {
+            Token::Number(number) => Ok(Expr::Number(number)),
+            Token::Text(text) => Ok(Expr::Text(Rc::new(text.clone()))),
+            Token::Regex(text) => {
+                let at = match self.program.patterns.iter().position(|known| *known == text) {
+                    Some(at) => at,
+                    None => {
+                        self.program.patterns.push(text.clone());
+                        self.program.patterns.len() - 1
+                    },
+                };
+                Ok(Expr::Match(Box::new(Expr::Get(Place::Field(0))), Pattern::Known(at), false))
+            },
+            Token::Mark("$") => {
+                let which = if self.is("++") || self.is("--") {
+                    self.stepped()?
+                } else if self.is("-") || self.is("+") || self.is("!") {
+                    self.signed()?
+                } else {
+                    self.primary()?
+                };
+                if let Expr::Number(number) = which && number >= 0.0 && number < 1e9 {
+                    return Ok(Expr::Get(Place::Field(number as usize)));
+                }
+                Ok(Expr::Get(Place::FieldAt(Box::new(move which))))
+            },
+            Token::Mark("(") => {
+                let first = self.inner()?;
+                if self.eat(",") {
+                    let mut all = vec![first];
+                    loop {
+                        all.push(self.inner()?);
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    self.need(")")?;
+                    return Ok(Expr::List(all));
+                }
+                self.need(")")?;
+                // A variable in parentheses is no place for a new value, but `$(x)` and `(x)++` are used.
+                Ok(first)
+            },
+            Token::Name(name) => {
+                if self.eat("[") {
+                    let array = self.array(&name);
+                    return Ok(Expr::Get(Place::Item(array, self.subscripts()?)));
+                }
+                Ok(Expr::Get(self.variable(&name)))
+            },
+            Token::Called(name) => {
+                self.need("(")?;
+                let function = self.called(&name);
+                let mut values = Vec::new();
+                self.newlines();
+                while !self.eat(")") {
+                    let value = match self.bare() {
+                        Some(name) => name,
+                        None => self.inner()?,
+                    };
+                    let named = if let Expr::Get(Place::Global(name)) = &value {
+                        Some((None, *name))
+                    } else if let Expr::Get(Place::Own(name)) = &value {
+                        Some((self.function, *name))
+                    } else {
+                        None
+                    };
+                    if let Some((owner, name)) = named {
+                        self.passed.push(Passed { owner, name, function, place: values.len() });
+                    }
+                    values.push(move value);
+                    if !self.is(")") {
+                        self.need(",")?;
+                    }
+                }
+                Ok(Expr::Call(function, values))
+            },
+            Token::Word(Word::Getline) => {
+                let to = self.target()?;
+                if self.eat("<") {
+                    let name = self.primary()?;
+                    return Ok(Expr::GetLine(From::File(Box::new(move name)), to));
+                }
+                Ok(Expr::GetLine(From::Main, to))
+            },
+            Token::Builtin(builtin) => self.builtin(builtin),
+            Token::Mark(_) | Token::Word(_) | Token::Newline | Token::End => {
+                self.at -= 1;
+                Err(format!("{} does not belong here", self.shown()))
+            },
+        }
+    }
+
+    fn builtin(mut self, builtin: Builtin) -> Result<Expr, String> {
+        if !self.eat("(") {
+            if builtin != .Length {
+                self.need("(")?;
+            }
+            return Ok(Expr::Builtin(builtin, Vec::new()));
+        }
+        let mut values = Vec::new();
+        self.newlines();
+        while !self.eat(")") {
+            if builtin == .Split && values.len() == 1 {
+                let array = self.array_name()?;
+                self.newlines();
+                let by = if self.eat(",") {
+                    let by = self.inner()?;
+                    Some(self.pattern(move by))
+                } else {
+                    None
+                };
+                self.need(")")?;
+                let Some(text) = values.pop() else { return Err("split needs a text".to_owned()) };
+                return Ok(Expr::Split(Box::new(move text), array, by));
+            }
+            if builtin == .Length && let Some(name) = self.bare() {
+                values.push(move name);
+            } else {
+                values.push(self.inner()?);
+            }
+            if !self.is(")") {
+                self.need(",")?;
+            }
+        }
+        let (least, most) = match builtin {
+            Builtin::Length | Builtin::Srand | Builtin::Flush => (0, 1),
+            Builtin::Rand => (0, 0),
+            Builtin::Substr => (2, 3),
+            Builtin::Index | Builtin::Atan2 | Builtin::Match | Builtin::Split => (2, 2),
+            Builtin::Sub | Builtin::Gsub => (2, 3),
+            Builtin::Sprintf => (1, usize::MAX),
+            Builtin::Sin | Builtin::Cos | Builtin::Exp | Builtin::Log | Builtin::Sqrt | Builtin::Int | Builtin::Lower
+            | Builtin::Upper | Builtin::System | Builtin::Close => (1, 1),
+        };
+        if values.len() < least || values.len() > most {
+            return Err(format!("{} takes another number of values", format!("{builtin:?}").to_lowercase()));
+        }
+        if builtin == .Match {
+            let (Some(by), Some(text)) = (values.pop(), values.pop()) else { return Err("match needs two values".to_owned()) };
+            return Ok(Expr::Find(Box::new(move text), self.pattern(move by)));
+        }
+        if matches!(builtin, Builtin::Sub | Builtin::Gsub) {
+            let place = match if values.len() == 3 { values.pop() } else { None } {
+                None => Place::Field(0),
+                Some(value) => place_of(move value).map_err(|_| "sub and gsub need a variable to change".to_owned())?,
+            };
+            let (Some(new), Some(by)) = (values.pop(), values.pop()) else { return Err("sub needs two values".to_owned()) };
+            return Ok(Expr::Replace(self.pattern(move by), Box::new(move new), place, builtin == .Gsub));
+        }
+        Ok(Expr::Builtin(builtin, values))
+    }
+}
+
+/// The parts of a list, or a single expression.
+fn listed(move expr: Expr) -> Vec<Expr> {
+    match move expr {
+        Expr::List(all) => all,
+        other @ (Expr::Number(_) | Expr::Text(_) | Expr::Get(_) | Expr::Set(..) | Expr::Change(..) | Expr::Step(..) | Expr::Binary(..) | Expr::Compare(..)
+        | Expr::Match(..) | Expr::Join(_) | Expr::And(..) | Expr::Or(..) | Expr::If(..) | Expr::Not(_) | Expr::Minus(_) | Expr::Plus(_) | Expr::In(..)
+        | Expr::Call(..) | Expr::Builtin(..) | Expr::Split(..) | Expr::Replace(..) | Expr::Find(..) | Expr::GetLine(..)) => vec![other],
+    }
+}
+
+/// The place whose value an expression is, or the expression if it is no such.
+fn place_of(move expr: Expr) -> Result<Place, Expr> {
+    match move expr {
+        Expr::Get(place) => Ok(place),
+        other @ (Expr::Number(_) | Expr::Text(_) | Expr::Set(..) | Expr::Change(..) | Expr::Step(..) | Expr::Binary(..) | Expr::Compare(..) | Expr::Match(..)
+        | Expr::Join(_) | Expr::And(..) | Expr::Or(..) | Expr::If(..) | Expr::Not(_) | Expr::Minus(_) | Expr::Plus(_) | Expr::In(..) | Expr::Call(..)
+        | Expr::Builtin(..) | Expr::Split(..) | Expr::Replace(..) | Expr::Find(..) | Expr::GetLine(..) | Expr::List(_)) => Err(other),
+    }
+}
+
+/// The parts as one expression.
+fn joined(move parts: Vec<Expr>) -> Expr {
+    let mut parts = parts;
+    if parts.len() == 1 && let Some(only) = parts.pop() {
+        return only;
+    }
+    Expr::Join(parts)
+}

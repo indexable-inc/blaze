@@ -1,0 +1,118 @@
+//! Where a byte stands in a text that is walked from its start to its end.
+
+use memchr::simd::positions;
+
+/// The places of `byte`, 64 bytes of the text at a time. One belongs to one text until it is cleared.
+#[derive(Clone, Debug)]
+pub type Marks(
+    byte: u8,
+    /// Which 64 bytes `bits` is about.
+    block: usize = usize::MAX,
+    bits: u64 = 0,
+)
+
+impl Marks {
+    pub const fn new(byte: u8) -> Marks {
+        Marks { byte, .. }
+    }
+
+    pub fn byte(self) -> u8 {
+        self.byte
+    }
+
+    /// The text is another one.
+    pub fn clear(mut self) {
+        self.block = usize::MAX;
+    }
+
+    /// The first place at `from` or behind it.
+    #[inline]
+    pub fn next(mut self, text: &[u8], from: usize) -> Option<usize> {
+        let block = from / 64;
+        if block == self.block {
+            let bits = self.bits >> (from % 64);
+            if bits != 0 {
+                return Some(from + bits.trailing_zeros() as usize);
+            }
+        }
+        self.search(text, from)
+    }
+
+    /// Calls `each` with the places from `from` on that are before `to`, until it says to stop. Says whether it did.
+    #[inline]
+    pub fn each(mut self, text: &[u8], from: usize, to: usize, move each: impl FnMut(usize) -> bool) -> bool {
+        let mut each = each;
+        let mut block = from / 64;
+        let mut before = from % 64;
+        while block * 64 < to {
+            if block != self.block {
+                self.block = block;
+                self.bits = marks(text, block * 64, self.byte);
+            }
+            let mut bits = self.bits >> before << before;
+            while bits != 0 {
+                let place = block * 64 + bits.trailing_zeros() as usize;
+                if place >= to {
+                    return false;
+                }
+                if !each(place) {
+                    return true;
+                }
+                bits &= bits - 1;
+            }
+            block += 1;
+            before = 0;
+        }
+        false
+    }
+
+    fn search(mut self, text: &[u8], from: usize) -> Option<usize> {
+        let mut block = from / 64;
+        let mut before = from % 64;
+        while block * 64 < text.len() {
+            if block != self.block {
+                self.block = block;
+                self.bits = marks(text, block * 64, self.byte);
+            }
+            let bits = self.bits >> before << before;
+            if bits != 0 {
+                return Some(block * 64 + bits.trailing_zeros() as usize);
+            }
+            block += 1;
+            before = 0;
+        }
+        None
+    }
+}
+
+/// Where in the 64 bytes from `at` on `byte` is.
+fn marks(text: &[u8], at: usize, byte: u8) -> u64 {
+    if let Some(block) = text.get(at..at + 64).and_then(|block| block.first_chunk::<64>()) {
+        return positions(block, byte);
+    }
+    // The last ones are fewer.
+    let mut block = [!byte; 64];
+    let rest = &text[at..];
+    block[..rest.len()].copy_from_slice(rest);
+    positions(&block, byte)
+}
+
+#[test]
+fn every_place_is_found_once() {
+    let text: Vec<u8> = (0..300usize).map(|at| if at % 7 == 3 || at > 250 && at < 260 { b',' } else { b'a' }).collect();
+    for length in [0, 1, 63, 64, 65, 128, 300] {
+        let text = &text[..length];
+        let mut marks = Marks::new(b',');
+        for from in 0..=length {
+            let want = text[from..].iter().position(|byte| *byte == b',').map(|ahead| from + ahead);
+            assert_eq!(marks.next(text, from), want, "{from} of {length}");
+            let mut all = Vec::new();
+            marks.each(text, from, length, |place| {
+                all.push(place);
+                true
+            });
+            let want: Vec<usize> = (from..length).filter(|place| text.get(*place) == Some(&b',')).collect();
+            assert_eq!(all, want, "{from} of {length}");
+        }
+    }
+}

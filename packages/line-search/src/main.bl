@@ -1,0 +1,435 @@
+//! The program `grep`.
+
+use file_walk::{Entry, Found, Next, Rules, place};
+use line_search::matcher::{How, Matcher, Substitute};
+use line_search::search::{Asked, FULL, Hand, What, count_by_many, write_count};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Write};
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "grep",
+    about: "Print the lines in which a pattern matches, in files and in all files below directories.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "fixed-strings", short: Some('F'), help: "PATTERN is plain text", .. },
+        cli::FlagSpec { long: "ignore-case", short: Some('i'), help: "a and A are the same", .. },
+        cli::FlagSpec { long: "case-sensitive", short: Some('s'), help: "a and A are not the same, as without any of these", .. },
+        cli::FlagSpec { long: "smart-case", short: Some('S'), help: "a and A are the same if PATTERN has no capital", .. },
+        cli::FlagSpec { long: "invert-match", short: Some('v'), help: "the lines in which nothing matches", .. },
+        cli::FlagSpec { long: "word-regexp", short: Some('w'), help: "a match has no letter, digit or _ beside it", .. },
+        cli::FlagSpec { long: "line-regexp", short: Some('x'), help: "a match is a whole line", .. },
+        cli::FlagSpec { long: "text", short: Some('a'), help: "search files with zero bytes as any other", .. },
+        cli::FlagSpec { long: "hidden", short: Some('.'), help: "files that start with a dot too", .. },
+        cli::FlagSpec { long: "no-ignore", help: "what .gitignore and .ignore leave out too", .. },
+        cli::FlagSpec { long: "unrestricted", short: Some('u'), help: "as --no-ignore; twice as --hidden too, three times as --text too", .. },
+        cli::FlagSpec { long: "no-require-git", help: "heed .gitignore outside of a repository too", .. },
+        cli::FlagSpec { long: "count", short: Some('c'), help: "print how many lines", .. },
+        cli::FlagSpec { long: "count-matches", help: "print how many matches", .. },
+        cli::FlagSpec { long: "include-zero", help: "print counts of 0 too", .. },
+        cli::FlagSpec { long: "files-with-matches", short: Some('l'), help: "print the names of files with such a line", .. },
+        cli::FlagSpec { long: "files-without-match", help: "print the names of files without one", .. },
+        cli::FlagSpec { long: "files", help: "print the names of all files that would be searched; there is no PATTERN", .. },
+        cli::FlagSpec { long: "only-matching", short: Some('o'), help: "print each match on a line of its own", .. },
+        cli::FlagSpec { long: "quiet", short: Some('q'), help: "print nothing, and stop at the first line", .. },
+        cli::FlagSpec { long: "heading", help: "the name above the lines of a file", .. },
+        cli::FlagSpec { long: "with-filename", short: Some('H'), help: "the name before each line, for one file too", .. },
+        cli::FlagSpec { long: "no-filename", short: Some('I'), help: "no names", .. },
+        cli::FlagSpec { long: "line-number", short: Some('n'), help: "the number of each line", .. },
+        cli::FlagSpec { long: "column", help: "the number and the column of the first match", .. },
+        cli::FlagSpec { long: "byte-offset", short: Some('b'), help: "how many bytes come before the line or match", .. },
+        cli::FlagSpec { long: "null", short: Some('0'), help: "a zero byte behind each name", .. },
+    ],
+    opts: &[
+        cli::OptSpec { long: "regexp", short: Some('e'), value_name: "PATTERN", multiple: true, help: "a pattern; all that come so count", .. },
+        cli::OptSpec { long: "file", short: Some('f'), value_name: "FILE", multiple: true, help: "a pattern in each line of FILE", .. },
+        cli::OptSpec { long: "max-count", short: Some('m'), value_name: "N", help: "no more than N lines of each file", .. },
+        cli::OptSpec { long: "after-context", short: Some('A'), value_name: "N", help: "N lines after each too", .. },
+        cli::OptSpec { long: "before-context", short: Some('B'), value_name: "N", help: "N lines before each too", .. },
+        cli::OptSpec { long: "context", short: Some('C'), value_name: "N", help: "N lines before and after each too", .. },
+        cli::OptSpec { long: "replace", short: Some('r'), value_name: "TEXT", help: "TEXT in the place of each match; $1, ${name} and $$ are a group, a group and a $", .. },
+        cli::OptSpec { long: "glob", short: Some('g'), value_name: "GLOB", multiple: true, help: "only files that match GLOB, or none that do if it begins with !", .. },
+        cli::OptSpec { long: "max-depth", short: Some('d'), value_name: "N", help: "go down N directories at most", .. },
+        cli::OptSpec { long: "sort", value_name: "ORDER", help: "path, or none for the order in which files are done", .. },
+        cli::OptSpec { long: "threads", short: Some('j'), value_name: "N", help: "how many threads search", .. },
+    ],
+    positionals: &[
+        cli::PositionalSpec { name: "PATTERN", help: "a regular expression; it knows letters, digits and case in ASCII", .. },
+        cli::PositionalSpec { name: "PATH", multiple: true, help: "where to search, - for standard input; without one here, or what is piped in", .. },
+    ],
+    after_help: "In directories what is hidden, what .gitignore and .ignore leave out, and files with zero bytes are not searched.\n\
+        The status is 0 if a line was found, 1 if none was, and 2 if something went wrong.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+/// What one thread has besides.
+type State<'a>(hand: Hand<'a>, found: bool, failed: bool, fault: Option<io::Error>)
+
+/// The way out for all threads.
+type Printer(
+    /// What stands before the lines of each file but the first.
+    between: &'static [u8],
+    ways: Mutex<Way>,
+    /// Only one thread writes, so a file may be written in parts.
+    alone: bool,
+)
+
+/// Whether anything is written yet, and what waits until all before it is written.
+type Way(any: bool, next: usize, waiting: BTreeMap<usize, Vec<u8>>)
+
+impl Printer {
+    /// Writes and empties `out`.
+    fn print(self, mut out: Vec<u8>) -> io::Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let mut way = self.ways.lock().unwrap_or_else(PoisonError::into_inner);
+        self.write(mut way.any, out)?;
+        out.clear();
+        Ok(())
+    }
+
+    /// Writes the part `at`, and those behind it that wait, once all before it are written.
+    fn print_in_order(self, at: usize, move part: Vec<u8>) -> io::Result<()> {
+        let mut way = self.ways.lock().unwrap_or_else(PoisonError::into_inner);
+        way.waiting.insert(at, move part);
+        loop {
+            let next = way.next;
+            let Some(part) = way.waiting.remove(&next) else { return Ok(()) };
+            way.next += 1;
+            self.write(mut way.any, &part)?;
+        }
+    }
+
+    fn write(self, mut any: bool, part: &[u8]) -> io::Result<()> {
+        if part.is_empty() {
+            return Ok(());
+        }
+        let part = if any { part } else { part.strip_prefix(self.between).unwrap_or(part) };
+        any = true;
+        io::stdout().lock().write_all(part)
+    }
+}
+
+type Plan(asked: Asked, matcher: Matcher, rules: Rules, sorted: bool, names_only: bool)
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
+    let texts = matches.positionals();
+    let listed = matches.flag("files");
+    let given = listed || matches.opt("regexp").is_some() || matches.opt("file").is_some();
+    if !given && texts.is_empty() {
+        return Ok(tool.misused("a PATTERN is missing"));
+    }
+    let mut starts = if given { texts.to_vec() } else { texts[1..].to_vec() };
+    // Without a path the names have no `./` before them.
+    let here = starts.is_empty();
+    if here {
+        starts.push(if !listed && piped() { "-" } else { "." });
+    }
+    let one = starts.len() == 1 && !Path::new(starts[0]).is_dir();
+    let plan = match plan(matches, if given { None } else { matches.positional(0) }, listed, !one) {
+        Ok(plan) => plan,
+        Err(wrong) => return Ok(tool.misused(&wrong)),
+    };
+    let asked = &plan.asked;
+    let shows = matches!(asked.what, What::Lines | What::Parts);
+    let between: &'static [u8] = match () {
+        () if !shows => b"",
+        () if asked.heading && asked.names => b"\n",
+        () if asked.before + asked.after > 0 => b"--\n",
+        () => b"",
+    };
+    let cut = if here { 2 } else { 0 };
+    let make = || State { hand: Hand::new(asked, &plan.matcher), found: false, failed: false, fault: None };
+    let complain = |path: &[u8], error: &io::Error| {
+        tool.complain(&format!("{}: {}", String::from_utf8_lossy(path), tool::why(error)));
+    };
+    if one && let Ok(Some(count)) = count_by_many(asked, &plan.matcher, Path::new(starts[0]), plan.rules.threads) {
+        let mut out = Vec::new();
+        write_count(asked, starts[0].as_bytes(), count, mut out);
+        io::stdout().lock().write_all(&out)?;
+        return Ok(u8::from(count == 0));
+    }
+    let printer = Printer {
+        between,
+        ways: Mutex::new(Way { any: false, next: 0, waiting: BTreeMap::new() }),
+        alone: one || plan.rules.threads.get() == 1,
+    };
+    // Searches one file, and says if that is enough.
+    let look = |state: &mut State<'_>, path: &[u8], named: bool| -> bool {
+        let shown = &path[cut.min(if path.starts_with(b"./") { 2 } else { 0 })..];
+        if plan.names_only {
+            state.found = true;
+            state.hand.out.extend_from_slice(shown);
+            state.hand.out.push(if asked.zero { 0 } else { b'\n' });
+        } else {
+            state.hand.out.extend_from_slice(between);
+            let mut mark = state.hand.out.len();
+            let mut full = mut |mut out: &mut Vec<u8>| {
+                if printer.alone {
+                    printer.print(mut out)?;
+                    mark = 0;
+                }
+                Ok(())
+            };
+            let searched = if path == b"-" {
+                state.hand.search(mut io::stdin().lock(), b"<stdin>", true, mut full)
+            } else {
+                File::open(place(path)).and_then(|mut file| state.hand.search(mut file, shown, named, mut full))
+            };
+            // There is nothing between files where one has no lines.
+            if state.hand.out.len() == mark && mark > 0 {
+                state.hand.out.truncate(mark - between.len());
+            }
+            match move searched {
+                Ok(found) => state.found |= found,
+                Err(error) if error.kind() == .BrokenPipe => {
+                    state.fault = Some(error);
+                    return true;
+                },
+                Err(error) => {
+                    complain(path, &error);
+                    state.failed = true;
+                },
+            }
+            if state.found && asked.what == .Nothing {
+                return true;
+            }
+        }
+        false
+    };
+    // Standard input is no name that the walk can read.
+    let mut states = Vec::new();
+    let mut rest = &starts[..];
+    while !rest.is_empty() {
+        let walked = rest.iter().position(|&start| start == "-").unwrap_or(rest.len());
+        if walked == 0 {
+            let mut state = make();
+            look(mut state, b"-", true);
+            states.push(move state);
+            rest = &rest[1..];
+            continue;
+        }
+        for state in search_all(&rest[..walked], &plan, &printer, &make, &look, &complain) {
+            states.push(move state);
+        }
+        rest = &rest[walked..];
+    }
+    let mut found = false;
+    let mut failed = false;
+    for mut state in move states {
+        if let Some(error) = state.fault.take() {
+            return Err(error);
+        }
+        printer.print(mut state.hand.out)?;
+        found |= state.found;
+        failed |= state.failed;
+    }
+    Ok(match () {
+        () if failed && !(found && asked.what == .Nothing) => 2,
+        () if found => 0,
+        () => 1,
+    })
+}
+
+/// Gives every file below `starts` to `look`, and gives back what the threads have.
+fn search_all<'a>(
+    starts: &[&str],
+    plan: &'a Plan,
+    printer: &Printer,
+    make: &(impl Fn() -> State<'a> + Sync),
+    look: &(impl Fn(&mut State<'_>, &[u8], bool) -> bool + Sync),
+    complain: &(impl Fn(&[u8], &io::Error) + Sync),
+) -> Vec<State<'a>> {
+    let wanted = |entry: &Entry<'_>| entry.kind == .File || entry.depth == 0 && entry.kind != .Directory;
+    if !plan.sorted {
+        return file_walk::walk(starts, &plan.rules, make, |state: &mut State<'a>, found: Found<'_>| {
+            match found {
+                .Entry(entry) => if wanted(&entry) {
+                    if look(mut state, entry.path, entry.depth == 0) {
+                        return .Stop;
+                    }
+                    if state.hand.out.len() >= FULL && let Err(error) = printer.print(mut state.hand.out) {
+                        state.fault = Some(error);
+                        return .Stop;
+                    }
+                },
+                .Unread(path, error) => {
+                    complain(path, &error);
+                    state.failed = true;
+                },
+            }
+            Next::On
+        });
+    }
+    let names = Rules { threads: file_walk::threads_for_names().min(plan.rules.threads), ..plan.rules.clone() };
+    let mut files = Vec::new();
+    let mut unread = false;
+    for &start in starts {
+        let lists = file_walk::walk(&[start], &names, || Listed { files: Vec::new(), failed: false }, |list: &mut Listed, found: Found<'_>| {
+            match found {
+                .Entry(entry) => if wanted(&entry) {
+                    list.files.push(Listing { path: entry.path.to_vec(), named: entry.depth == 0 });
+                },
+                .Unread(path, error) => {
+                    complain(path, &error);
+                    list.failed = true;
+                },
+            }
+            Next::On
+        });
+        let from = files.len();
+        for mut list in move lists {
+            unread |= list.failed;
+            files.append(mut list.files);
+        }
+        // A directory comes before a file whose name goes on where the name of the directory ends.
+        files[from..].sort_unstable_by(|a: &Listing, b: &Listing| {
+            let key = |path: &[u8], at: usize| path.get(at).map(|&byte| if byte == b'/' { 0 } else { u16::from(byte) + 1 });
+            let same = a.path.iter().zip(&b.path).take_while(|(a, b)| a == b).count();
+            key(&a.path, same).cmp(&key(&b.path, same))
+        });
+    }
+    let base = printer.ways.lock().unwrap_or_else(PoisonError::into_inner).next;
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let work = || {
+        let mut state = make();
+        while !stop.load(Ordering::Relaxed) {
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            let Some(files) = files.chunks(PART).nth(part) else { break };
+            let enough = files.iter().any(|file| look(mut state, &file.path, file.named));
+            let written = printer.print_in_order(base + part, std::mem::take(&mut state.hand.out));
+            if let Err(error) = move written {
+                state.fault = Some(error);
+            }
+            if enough || state.fault.is_some() {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        state
+    };
+    let threads = plan.rules.threads.get().min(files.len().div_ceil(ENOUGH)).max(1);
+    let mut states = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map_while(|_| std::thread::Builder::new().spawn_scoped(scope, &work).ok()).collect();
+        let mut states = vec![work()];
+        for other in move others {
+            states.push(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(move panic)));
+        }
+        states
+    });
+    states[0].failed |= unread;
+    states
+}
+
+/// So many files are written together.
+const PART: usize = 16;
+
+/// So many files are worth a thread.
+const ENOUGH: usize = 64;
+
+type Listing(path: Vec<u8>, named: bool)
+
+type Listed(files: Vec<Listing>, failed: bool)
+
+/// Whether something else than a terminal or a device stands at standard input.
+#[cfg(unix)]
+fn piped() -> bool {
+    use std::os::fd::AsFd;
+    let Ok(own) = io::stdin().as_fd().try_clone_to_owned() else { return false };
+    File::from(move own).metadata().is_ok_and(|about| {
+        use std::os::unix::fs::FileTypeExt;
+        about.is_file() || about.file_type().is_fifo() || about.file_type().is_socket()
+    })
+}
+
+fn plan(matches: &tool::Matches<'_>, first: Option<&str>, listed: bool, many: bool) -> Result<Plan, String> {
+    let number = |name: &str| match matches.opt(name).map(|text| text.parse::<usize>()) {
+        None => Ok(None),
+        Some(Ok(number)) => Ok(Some(number)),
+        Some(Err(_)) => Err(format!("--{name} is no number")),
+    };
+    let all = |name: &str| {
+        matches.opt_all(name, own::Alloc::global()).map(|all| all.to_vec()).map_err(|_| "there is no memory left".to_owned())
+    };
+    let flag = |name: &str| matches.flag(name);
+    let mut patterns: Vec<String> = first.into_iter().chain(all("regexp")?).map(|text| text.to_owned()).collect();
+    for name in all("file")? {
+        match std::fs::read_to_string(name) {
+            Ok(text) => patterns.extend(text.lines().map(|line| line.to_owned())),
+            Err(error) => return Err(format!("{name}: {}", tool::why(&error))),
+        }
+    }
+    if listed {
+        patterns.push(String::new());
+    }
+    let small = !patterns.iter().any(|text| text.chars().any(|c| c.is_uppercase()));
+    let how = How {
+        plain: flag("fixed-strings"),
+        fold: !flag("case-sensitive") && (flag("ignore-case") || flag("smart-case") && small),
+        words: flag("word-regexp"),
+        lines: flag("line-regexp"),
+    };
+    let matcher = Matcher::new(&patterns, how)?;
+    let what = match () {
+        () if flag("quiet") => What::Nothing,
+        () if flag("files-with-matches") => What::With,
+        () if flag("files-without-match") => What::Without,
+        () if flag("count-matches") || flag("count") && flag("only-matching") => What::CountParts,
+        () if flag("count") => What::Count,
+        () if flag("only-matching") => What::Parts,
+        () => What::Lines,
+    };
+    let both = number("context")?.unwrap_or(0);
+    let asked = Asked {
+        what,
+        others: flag("invert-match"),
+        names: flag("with-filename") || many && !flag("no-filename"),
+        numbers: flag("line-number") || flag("column"),
+        columns: flag("column"),
+        offsets: flag("byte-offset"),
+        heading: flag("heading"),
+        zero: flag("null"),
+        none_too: flag("include-zero"),
+        before: number("before-context")?.unwrap_or(both),
+        after: number("after-context")?.unwrap_or(both),
+        most: number("max-count")?.map_or(u64::MAX, |most| most as u64),
+        text: flag("text") || matches.flag_count("unrestricted") > 2,
+        substitute: matches.opt("replace").map(|text| Substitute::new(text, &matcher)),
+    };
+    let sorted = match matches.opt("sort") {
+        None | Some("none") => false,
+        Some("path") => true,
+        Some(order) => return Err(format!("'{order}' is no order: path or none")),
+    };
+    let globs = all("glob")?;
+    let free = matches.flag_count("unrestricted");
+    let threads = number("threads")?.and_then(NonZeroUsize::new);
+    let rules = Rules {
+        hidden: free > 1 || flag("hidden"),
+        ignored: free > 0 || flag("no-ignore"),
+        own_file: Some(".rgignore"),
+        anywhere: flag("no-require-git"),
+        // What is left out in a file with rules is what is asked for here.
+        excluded: globs.iter().map(|glob| glob.strip_prefix('!').map_or_else(|| format!("!{glob}"), |glob| glob.to_owned())).collect(),
+        only_named: globs.iter().any(|glob| !glob.starts_with('!')),
+        depth: number("max-depth")?.unwrap_or(usize::MAX),
+        threads: threads.unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN).min(MOST_THREADS)),
+        ..
+    };
+    Ok(Plan { asked, matcher, rules, sorted, names_only: listed })
+}
+
+/// More threads open small files no faster: they wait for each other in the system.
+const MOST_THREADS: NonZeroUsize = NonZeroUsize::new(4).unwrap();

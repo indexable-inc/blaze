@@ -1,0 +1,81 @@
+//! What a variable holds.
+
+use crate::number;
+use crate::print::push_number;
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+#[derive(Clone, Debug)]
+pub type Value {
+    Unset
+    | Number(f64)
+    | Text(Rc<Vec<u8>>)
+    | /// A text from outside, which is a number too if it looks like one.
+      Input(Rc<Vec<u8>>)
+}
+
+impl Value {
+    pub fn text(bytes: &[u8]) -> Value {
+        Value::Text(Rc::new(bytes.to_vec()))
+    }
+
+    pub fn input(bytes: &[u8]) -> Value {
+        Value::Input(Rc::new(bytes.to_vec()))
+    }
+
+    pub fn number(self) -> f64 {
+        match self {
+            Value::Unset => 0.0,
+            Value::Number(number) => number,
+            Value::Text(text) | Value::Input(text) => number::leading(text),
+        }
+    }
+
+    pub fn truth(self) -> bool {
+        match self {
+            Value::Unset => false,
+            Value::Number(number) => number != 0.0,
+            Value::Text(text) => !text.is_empty(),
+            Value::Input(text) => true_input(text),
+        }
+    }
+
+    /// Appends the text. `format` is for numbers that are not whole.
+    pub fn push(self, format: &[u8], mut out: Vec<u8>) {
+        match self {
+            Value::Unset => {},
+            Value::Number(number) => push_number(number, format, mut out),
+            Value::Text(text) | Value::Input(text) => out.extend_from_slice(text),
+        }
+    }
+
+    /// The number, if it counts as one where values are compared.
+    fn compared(self) -> Option<f64> {
+        match self {
+            Value::Unset => Some(0.0),
+            Value::Number(number) => Some(number),
+            Value::Text(_) => None,
+            Value::Input(text) => number::whole(text),
+        }
+    }
+
+    /// Compares two values as numbers if both are, and as texts otherwise. There is no order with a NaN.
+    pub fn compare(self, other: &Value, format: &[u8]) -> Option<Ordering> {
+        if let (Some(a), Some(b)) = (self.compared(), other.compared()) {
+            return a.partial_cmp(&b);
+        }
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        self.push(format, mut a);
+        other.push(format, mut b);
+        Some(a.cmp(&b))
+    }
+}
+
+/// Whether a text from outside counts as true: one that is a number does unless it is 0, and any other unless it is empty.
+pub fn true_input(text: &[u8]) -> bool {
+    match number::whole(text) {
+        Some(number) => number != 0.0,
+        None => !text.is_empty(),
+    }
+}
