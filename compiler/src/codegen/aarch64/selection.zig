@@ -114,6 +114,15 @@ fn constant(f: *const Function, v: u32) ?u64 {
     return if (f.insts.items(.op)[v] == .const_u64) f.constValueAt(v) else null;
 }
 
+/// A logical instruction can take a shifted register or an immediate.
+/// When selection can use the shift, budget a register for the other input.
+pub fn logicalShift(f: *const Function, v: u32) bool {
+    return switch (f.insts.items(.op)[v]) {
+        .shl, .lsr, .ror => turn(f, v) != null,
+        else => false,
+    };
+}
+
 /// By how many bits the shift `v` of a whole word moves it, if that is known and not nothing.
 fn turn(f: *const Function, v: u32) ?u6 {
     const x = f.insts.get(v);

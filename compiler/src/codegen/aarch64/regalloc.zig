@@ -47,6 +47,15 @@ const Arm = @import("../regalloc.zig").For(struct {
         };
     }
 
+    /// A shifted-register form can save the shift only if a register is free.
+    pub fn prefersRegister(f: *const ssa.Function, i: u32, counts: []const u32) bool {
+        const x = f.insts.get(i);
+        return switch (x.op) {
+            .bit_and, .bit_or, .bit_xor => counts[x.lhs] == 1 and @import("selection.zig").logicalShift(f, x.lhs),
+            else => false,
+        };
+    }
+
     /// Whether the constant is in the instruction that fills a vector with it.
     pub fn canRepeat(op: ssa.VectorOp, val: u64) bool {
         return op.repeated(val) != null;

@@ -2350,9 +2350,9 @@ fn delim_run_can_close(
 }
 
 fn create_lut(options: &Options) -> LookupTable {
-    {
-        special_bytes(options)
-    }
+    let bytes = special_bytes(options);
+    let vector = blaze_memchr::simd::AsciiSet::new(|b| bytes[usize::from(b)]);
+    LookupTable { bytes, vector }
 }
 
 fn special_bytes(options: &Options) -> [bool; 256] {
@@ -2396,7 +2396,10 @@ enum LoopInstruction<T> {
     BreakAtWith(usize, T),
 }
 
-type LookupTable = [bool; 256];
+struct LookupTable {
+    bytes: [bool; 256],
+    vector: blaze_memchr::simd::AsciiSet,
+}
 
 /// This function walks the byte slices from the given index and
 /// calls the callback function on all bytes (and their indices) that are in the following set:
@@ -2411,29 +2414,34 @@ type LookupTable = [bool; 256];
 fn iterate_special_bytes<F, T>(
     lut: &LookupTable,
     bytes: &[u8],
-    ix: usize,
-    callback: F,
-) -> (usize, Option<T>)
-where
-    F: FnMut(usize, u8) -> LoopInstruction<Option<T>>,
-{
-    {
-        scalar_iterate_special_bytes(lut, bytes, ix, callback)
-    }
-}
-
-fn scalar_iterate_special_bytes<F, T>(
-    lut: &[bool; 256],
-    bytes: &[u8],
     mut ix: usize,
     mut callback: F,
 ) -> (usize, Option<T>)
 where
     F: FnMut(usize, u8) -> LoopInstruction<Option<T>>,
 {
+    // Read each group once. An escape or a complete inline token can
+    // consume later hits, even past the end of this group.
+    while let Some(chunk) = bytes.get(ix..).and_then(|rest| rest.first_chunk::<16>()) {
+        let base = ix;
+        let mut hits = lut.vector.positions(chunk);
+        while hits != 0 {
+            let lane = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            let at = base + lane;
+            if at < ix {
+                continue;
+            }
+            match callback(at, chunk[lane]) {
+                LoopInstruction::ContinueAndSkip(skip) => ix = at + skip + 1,
+                LoopInstruction::BreakAtWith(end, value) => return (end, value),
+            }
+        }
+        ix = ix.max(base + chunk.len());
+    }
     while ix < bytes.len() {
         let b = bytes[ix];
-        if lut[b as usize] {
+        if lut.bytes[b as usize] {
             match callback(ix, b) {
                 LoopInstruction::ContinueAndSkip(skip) => {
                     ix += skip;
@@ -2447,6 +2455,37 @@ where
     }
 
     (ix, None)
+}
+
+#[test]
+fn inline_scan_keeps_skips_and_stops_across_chunks() {
+    let table = create_lut(&Options::empty());
+    let text = b"*abc*_!__a\\*yz!___a!___a!___a!___a!___a!___a!___a!___a!";
+    for start in 0..=text.len() {
+        for skip in [0, 1, 14, 15, 16, 29] {
+            let mut expected = start;
+            let mut seen = 0;
+            let result = iterate_special_bytes(&table, text, start, |i, b| {
+                while !b"*_!\\".contains(&text[expected]) {
+                    expected += 1;
+                }
+                assert_eq!((i, b), (expected, text[expected]));
+                seen += 1;
+                if seen == 4 {
+                    LoopInstruction::BreakAtWith(i, Some(b))
+                } else {
+                    expected += skip + 1;
+                    LoopInstruction::ContinueAndSkip(skip)
+                }
+            });
+            if seen == 4 {
+                assert_eq!(result, (expected, Some(text[expected])));
+            } else {
+                assert!(expected >= text.len());
+                assert_eq!(result, (expected, None));
+            }
+        }
+    }
 }
 
 /// Split the usual heading content range and the content inside the trailing attribute block.
