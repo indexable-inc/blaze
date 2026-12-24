@@ -49,7 +49,7 @@ use blaze_own::{
 use crate::{
     byte_count,
     error::{Error, Format, Tree, Why},
-    huffman::{Distances, END, LITERAL, Literals, MATCH, Precode, RESERVED, VALUE, base, code_len, field, step, written},
+    huffman::{Distances, END, LITERAL, Literals, MATCH, Precode, RESERVED, VALUE, base, code_len, extra_bits, field, step, written},
     plant::DeflatePlant,
     tables::{FIXED_DIST_LENS, FIXED_LIT_LENS, MAX_MATCH, PRECODE_ORDER, WINDOW},
 };
@@ -58,7 +58,7 @@ use crate::{
 const LONG_BLOCK: usize = 1024;
 
 /// The bytes that a common step copies at once: most matches are no longer.
-const LANE: usize = 32;
+const LANE: usize = 16;
 
 /// Output a stream may have before its ratio is held to [`Limits::most_ratio`]: its first
 /// symbols say more than any steady ratio does.
@@ -549,35 +549,28 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 break Ok(Pause::Long);
             }
             if nbits >= 56 {
-                // The common steps, literals and matches alike, so that the CPU has no branch between them to foresee:
-                // a lane is copied from the match's history, or from anywhere for literals, whose own bytes then go
-                // over it. A step takes 24 bits at most, so the next look need not wait for the next word.
+                // With eight bytes still ahead, the last refill loaded a full word.
+                // Only 56 to 63 bits count as taken, but all 64 are available to look at.
+                // Two joined steps use at most 2 * (11 + 13) bits, leaving at least
+                // 16 for the next 11-bit prefix before the next refill.
                 let open = out.get_mut(..allowed).unwrap_or_default();
                 let mut entry = literals.look(bits);
-                while entry & (LITERAL | MATCH) != 0 {
-                    let literal = entry & LITERAL != 0;
-                    let distance = select_unpredictable(literal, LANE, base(entry) + extra_bits(bits, entry));
-                    let (len, count) = (step(entry), written(entry));
-                    if len > nbits || count > LANE || distance < LANE || distance > window {
-                        break;
-                    }
-                    let Some(word) = near.get(pos..).and_then(|rest| rest.first_chunk::<8>()) else { break };
-                    let Some((history, free)) = open.split_at_mut_checked(w) else { break };
-                    let Some(to) = free.first_chunk_mut::<LANE>() else { break };
-                    let Some(from) = w.checked_sub(distance).and_then(|at| history.get(at..)).and_then(|from| from.first_chunk::<LANE>()) else {
+                while let Some(word) = near.get(pos..).and_then(|rest| rest.first_chunk::<8>()) {
+                    let rest = bits >> step(entry);
+                    let second = literals.look(rest);
+                    let Some(next) = common_step(open, w, window, bits, entry) else { break };
+                    w = next;
+                    nbits -= step(entry);
+                    bits = rest;
+                    let rest = bits >> step(second);
+                    entry = literals.look(rest);
+                    let Some(next) = common_step(open, w, window, bits, second) else {
+                        (bits, pos, nbits) = filled(bits, pos, nbits, word);
                         break;
                     };
-                    *to = *from;
-                    let [_, _, _, _, one, two, ..] = entry.to_le_bytes();
-                    let [first, second, ..] = *from;
-                    let both = select_unpredictable(literal, u16::from_le_bytes([one, two]), u16::from_le_bytes([first, second]));
-                    if let Some(start) = to.first_chunk_mut::<2>() {
-                        *start = both.to_le_bytes();
-                    }
-                    w += count;
-                    bits >>= len;
-                    entry = literals.look(bits);
-                    (bits, pos, nbits) = filled(bits, pos, nbits - len, word);
+                    w = next;
+                    nbits -= step(second);
+                    (bits, pos, nbits) = filled(rest, pos, nbits, word);
                 }
             }
             // Any step.
@@ -679,18 +672,34 @@ impl<P: Planted<DeflatePlant>> Core<P> {
     }
 }
 
+/// Write a literal, a pair or a short match wholly in the allowed output.
+#[inline(always)]
+fn common_step(open: &mut [u8], w: usize, window: usize, bits: u64, entry: u64) -> Option<usize> {
+    if entry & (LITERAL | MATCH) == 0 {
+        return None;
+    }
+    let literal = entry & LITERAL != 0;
+    let count = written(entry);
+    let distance = select_unpredictable(literal, LANE, base(entry) + extra_bits(bits, entry));
+    if count > LANE || distance < LANE || distance > window {
+        return None;
+    }
+    let (history, free) = open.split_at_mut_checked(w)?;
+    let to = free.first_chunk_mut::<LANE>()?;
+    let from = history.get(w.checked_sub(distance)?..)?.first_chunk::<LANE>()?;
+    let first = u16::from_le_bytes(*from.first_chunk::<2>()?);
+    let both = select_unpredictable(literal, base(entry).truncate_to::<u16>(), first);
+    *to = *from;
+    *to.first_chunk_mut::<2>()? = both.to_le_bytes();
+    Some(w + count)
+}
+
 /// The bit buffer, the input's place and the count of bits after `word`, the input's next eight bytes, is put behind
 /// the `nbits` there are: 56 to 63 whole bits of whole bytes.
 #[inline(always)]
 fn filled(bits: u64, pos: usize, nbits: u32, word: &[u8; 8]) -> (u64, usize, u32) {
     let bytes = ((nbits & 63) ^ 63) >> 3;
     (bits | (u64::from_le_bytes(*word) << (nbits & 63)), pos + bytes.widen_to::<usize>(), nbits | 56)
-}
-
-/// The extra bits of the value whose code is at the bottom of `bits`.
-#[inline(always)]
-fn extra_bits(bits: u64, entry: u64) -> usize {
-    field(bits, step(entry)) >> code_len(entry)
 }
 
 /// What an entry says that is neither literal, end nor value.
