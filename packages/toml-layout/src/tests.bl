@@ -1,0 +1,50 @@
+use super::{Options, laid_out};
+
+fn check(text: &str, wanted: &str) {
+    let once = laid_out(text, Options { .. }).unwrap();
+    assert_eq!(once, wanted);
+    assert_eq!(laid_out(&once, Options { .. }).unwrap(), once, "twice is not as once");
+}
+
+#[test]
+fn pairs_and_headers() {
+    check("a=1\n[ b . c ]#x \nd  =  'e' # f\t\n", "a = 1\n\n[b.c] #x\nd = 'e' # f\n");
+    check("\"q k\" . z=0x1F\r\n[[ t ]]\r\n", "\"q k\".z = 0x1F\n\n[[t]]\n");
+    check("d = 2026-01-02 03:04:05   # when", "d = 2026-01-02 03:04:05 # when\n");
+    check("", "");
+}
+
+#[test]
+fn blank_lines_and_the_comments_of_a_header() {
+    check("\n\n# top\n\n\na=1\n\n\n\nb=2\n# of c\n[c]\n\n# in c\nd=3\n\n\n# end\n\n", "# top\n\na = 1\n\nb = 2\n\n# of c\n[c]\n# in c\nd = 3\n\n# end\n");
+    check("a=1\n# not of b\n\n# of b\n[b]\n[c]\n", "a = 1\n# not of b\n\n# of b\n[b]\n\n[c]\n");
+}
+
+#[test]
+fn arrays_and_inline_tables() {
+    check("a=[1,2 , 3,]\nb=[ ]\nc={ }\nd={x=1,y={z=2}}\n", "a = [1, 2, 3]\nb = []\nc = {}\nd = { x = 1, y = { z = 2 } }\n");
+    check("a=[1,\n[2,3]]\n", "a = [\n  1,\n  [2, 3],\n]\n");
+    check("a=[[1,\n2]]\n", "a = [\n  [\n    1,\n    2,\n  ],\n]\n");
+    check("a=[\n\n]\n", "a = []\n");
+    check("a={x=1,\n# y\n\ny=2 # z\n}\n", "a = {\n  x = 1,\n  # y\n\n  y = 2, # z\n}\n");
+}
+
+#[test]
+fn comments_around_a_comma() {
+    check("a=[ # open\n1 # one\n, # two\n2\n# below\n, # behind\n\n\n3 ]\n",
+        "a = [\n  # open\n  1, # one\n  # two\n  2, # behind\n  # below\n\n  3,\n]\n");
+    check("a=[\n# only\n\n]\n", "a = [\n  # only\n]\n");
+}
+
+#[test]
+fn strings_are_kept() {
+    check("a=\"x # ] \\\" \\\\\"\nb='''\n]''' #c\n", "a = \"x # ] \\\" \\\\\"\nb = '''\n]''' #c\n");
+    check("a=[\"\"\"q\"\"\"\"\"]\n", "a = [\"\"\"q\"\"\"\"\"]\n");
+    check("a=[\"\"\"\r\nq\"\"\"]\n", "a = [\n  \"\"\"\nq\"\"\",\n]\n");
+}
+
+#[test]
+fn what_is_not_toml_is_refused() {
+    assert!(laid_out("a = [1", Options { .. }).is_err());
+    assert!(laid_out("a = 1\na = 2\n", Options { .. }).is_err());
+}

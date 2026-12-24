@@ -657,6 +657,8 @@ test "ladder.tests every named cause of a failed build is a row" {
         \\not built: `x` cannot be built yet. Of the functions found so far, 1 compile and these 2 do not
         \\2 GapAsm
         \\    x::f  library/core/src/lib.rs:9
+        \\        as x::f<u8>
+        \\            called by main  src/lib.rs:8
         \\not built: `x`: `y` links z, which is not on this machine
         \\
     , &root);

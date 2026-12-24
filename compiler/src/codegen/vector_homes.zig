@@ -496,7 +496,8 @@ fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out:
     const until = try scratch.alloc(u32, homes.len);
     @memset(until, NONE);
     for (blocks, 0..) |block, n| {
-        const weight = @as(u64, 1) << @intCast(3 * @min(depth[n], 12));
+        // `@min` with 12 has the type u4, too small for three times it.
+        const weight = @as(u64, 1) << (@as(u6, 3) * @min(depth[n], 12));
         if (across) for (homes, bit, until) |h, k, *u| {
             if (k != NONE and index[h.slot] != NONE and live_out[n].get(k)) u.* = 2 * block.inst_end - 1;
         };
@@ -1392,6 +1393,44 @@ test "instructions of the processor keep their operands in registers round a loo
     // Three loads and two stores, some of them as pairs, all of them outside of the loop.
     try t.expectEqual(2, rounds);
     try t.expectEqual(5, memory);
+}
+
+test "a vector that goes round loops within loops keeps its register, however deep they are" {
+    const t = std.testing;
+    inline for (.{ 1, 5, 6, 14 }) |deep| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "deep", &.{ .ptr, .u64 }, .void);
+        b.switchToBlock(try b.createBlock());
+        var heads: [deep]ssa.BlockId = undefined;
+        var ends: [deep]ssa.BlockId = undefined;
+        for (&heads) |*x| x.* = try b.createBlock();
+        for (&ends) |*x| x.* = try b.createBlock();
+        const p = try b.param(0);
+        const n = try b.param(1);
+        try b.writeVar(0, b.current_block, try b.load128(.u8x16, p, 0));
+        for (heads) |head| {
+            try b.jump(head);
+            b.switchToBlock(head);
+        }
+        const x = try b.readVar(0, b.current_block);
+        try b.writeVar(0, b.current_block, try b.v128(.vadd_u8x16, x, x));
+        // The innermost one is left first.
+        for (0..deep) |k| {
+            try b.branch(n, heads[deep - 1 - k], ends[k]);
+            b.switchToBlock(ends[k]);
+        }
+        try b.store128(p, try b.readVar(0, b.current_block), 0);
+        try b.ret(NONE);
+        for (heads ++ ends) |k| try b.sealBlock(k);
+        const f = try b.finish();
+        const homes = (try lower(a, &f)).?;
+        const given = try registers(a, &homes, try useCounts(a, &homes));
+        var held: usize = 0;
+        for (given) |r| held += @intFromBool(r != 0);
+        try t.expect(held != 0);
+    }
 }
 
 /// Blocks in any order with sums of vectors, words from memory and calls, some of which have a pad.

@@ -289,6 +289,17 @@ pub fn count_newlines_with_stats(bytes: &[u8]) -> crate::simd::CountedNewlines {
     }
 }
 
+/// Whether a byte is anywhere in 64 bytes. It costs less than [`positions`].
+#[inline]
+pub fn holds(block: &[u8; 64], needle: u8) -> bool {
+    let needle = ByteChunk::splat(needle);
+    let mut any = ByteChunk::splat(0);
+    for chunk in block.chunks_exact(ByteChunk::WIDTH).filter_map(ByteChunk::load_unaligned) {
+        any = any.or(chunk.eq(needle));
+    }
+    any.to_mask().any()
+}
+
 /// Where in 64 bytes a byte is: bit `i` for `block[i]`.
 #[inline]
 pub fn positions(block: &[u8; 64], needle: u8) -> u64 {

@@ -14,7 +14,10 @@
 //! # Algorithms & bounds
 //!
 //! - [`Algorithm::Myers`]: iterative linear-space divide-and-conquer Myers O(ND) (Myers 1986, §4b)
-//!   using `O(N + M)` scratch space, common prefix/suffix stripping, and zero recursion.
+//!   using `O(N + M)` scratch space, common prefix/suffix stripping, and zero recursion. Elements that
+//!   the other side lacks are taken out first. The script is a shortest one, except where both sides are
+//!   so different (256 changes from each end of a range, or more in a long one) that the range is cut at
+//!   unique elements instead. [`slices`], [`ops_myers`] and [`edit_distance`] never cut.
 //! - [`Algorithm::Patience`]: iterative unique-element LIS anchoring (Patience diff) with Myers on
 //!   gaps — cleaner human-readable diffs for source code and structured formats.
 //! - Every diff call takes an explicit step budget (`DiffOpts::budget`) and allocator (`alloc`),
@@ -33,8 +36,8 @@ use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec,
 
 mod merge;
 mod myers;
+mod numbered;
 mod patch;
-mod patience;
 #[cfg(test)]
 mod tests;
 mod tokenize;
@@ -49,7 +52,7 @@ pub use value::{ValuePatchError, ValuePatchOp, apply_value_patch, diff_values};
 /// Which diff algorithm to run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Algorithm {
-    /// Linear-space Myers O(ND) shortest edit script.
+    /// Linear-space Myers O(ND). The shortest edit script, unless the inputs are very different.
     Myers,
     /// Patience unique-element LIS anchoring with Myers on gaps.
     Patience,
@@ -293,15 +296,7 @@ pub fn ops<T: Eq + Hash, A: Allocator + Copy>(
     new: &[T],
     opts: DiffOpts<A>,
 ) -> Result<Vec<Op, A>, DiffError> {
-    match opts.algorithm {
-        Algorithm::Myers => myers::diff_myers(old, new, opts.budget, opts.alloc),
-        Algorithm::Patience => {
-            let scratch = blaze_own::Erased::new(opts.alloc);
-            with alloc = scratch.handle() {
-                patience::diff_patience(old, new, opts.budget, opts.alloc)
-            }
-        }
-    }
+    numbered::diff(old, new, opts.algorithm, opts.budget, opts.alloc)
 }
 
 /// Diff two arbitrary slices (`&[T]` where `T: Eq`) using Myers O(ND), returning coalesced

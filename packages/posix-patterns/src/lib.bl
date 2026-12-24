@@ -1,0 +1,406 @@
+//! The regular expressions of POSIX, as `sed` and `awk` have them, written as [`regex`] reads them.
+//!
+//! ```blaze
+//! let text = posix_patterns::translated(r"\(a*\)b\{2\}", .Basic, With::default())?;
+//! assert_eq!(text, "(a*)b{2}");
+//! ```
+//!
+//! Compile the result with `longest: true`: of the matches that begin first POSIX takes the longest. The extras of GNU
+//! are known too: `\+`, `\?` and `\|` in the basic kind, `\w`, `\s`, `\b`, `\<`, `\>`, `` \` ``, `\'`, and escapes such
+//! as `\n`, `\t` and `\x41`. A reference to a group, as in `\(a\)\1`, is not regular and an error.
+//!
+//! [`Pattern`] and its [`Finder`] do both, and search in bytes that need not be UTF-8: there each byte that belongs to
+//! no character is one of its own, which only `.` and sets with `^` match.
+
+mod find;
+
+pub use find::{Finder, Hunt, Pattern, Walk, With, width};
+
+use std::iter::Peekable;
+use std::str::Chars;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Dialect {
+    /// `\(`, `\{` and `\|` are special, and `(`, `{` and `|` are not.
+    Basic
+    | /// The other way round.
+      Extended
+    | /// The extended kind, with escapes in brackets.
+      Awk
+}
+
+/// `pattern` as [`regex`] reads it. Where each line stands for a text of its own `` \` `` and `\'` are the ends of a
+/// line.
+pub fn translated(pattern: &str, dialect: Dialect, with: With) -> Result<String, String> {
+    let mut reader = Reader { rest: pattern.chars().peekable(), dialect, with, out: String::new(), fresh: true, open: 0 };
+    while let Some(c) = reader.rest.next() {
+        reader.one(c)?;
+    }
+    if reader.open > 0 {
+        return Err(format!("a group in '{pattern}' has no end"));
+    }
+    Ok(reader.out)
+}
+
+/// Whether `pattern` is plain text in this dialect, and which.
+pub fn plain(pattern: &str, dialect: Dialect) -> Option<String> {
+    let special = |c: char| match c {
+        '\\' | '.' | '*' | '[' | '^' | '$' | '\n' => true,
+        '(' | ')' | '{' | '}' | '|' | '+' | '?' => dialect != .Basic,
+        _ => false,
+    };
+    (!pattern.is_empty() && !pattern.contains(special)).then(|| pattern.to_owned())
+}
+
+type Reader<'a>(
+    rest: Peekable<Chars<'a>>,
+    dialect: Dialect,
+    with: With,
+    out: String,
+    /// Nothing stands before this place in the pattern or group, so `*` is a star.
+    fresh: bool,
+    open: usize,
+)
+
+impl Reader<'_> {
+    fn one(mut self, c: char) -> Result<(), String> {
+        let in_lines = self.with.in_lines;
+        let basic = self.dialect == .Basic;
+        match c {
+            '\\' => {
+                let Some(next) = self.rest.next() else { return Err("a backslash ends the pattern".to_owned()) };
+                match next {
+                    '(' | ')' | '{' | '|' | '+' | '?' if basic => self.special(next)?,
+                    '1'..='9' if self.dialect != .Awk => {
+                        return Err(format!("\\{next} in a pattern refers to what a group matched, and that is not supported"));
+                    },
+                    'w' | 'W' | 's' | 'S' | 'B' => self.put_all(&['\\', next]),
+                    'b' if self.dialect != .Awk => self.put_all(&['\\', 'b']),
+                    'y' if self.dialect == .Awk => self.put_all(&['\\', 'b']),
+                    '<' => self.text(r"\b\b{start-half}"),
+                    '>' => self.text(r"\b\b{end-half}"),
+                    '`' => self.text(if in_lines { "^" } else { r"\A" }),
+                    '\'' => self.text(if in_lines { "$" } else { r"\z" }),
+                    _ => {
+                        let c = self.escaped(next)?.unwrap_or(next);
+                        self.literal(c);
+                    },
+                }
+            },
+            '[' => self.set()?,
+            '.' => self.put_all(&['.']),
+            '*' => self.repeat("*"),
+            '^' if !basic || self.fresh => {
+                self.out.push('^');
+                self.fresh = true;
+            },
+            '$' if !basic || self.at_end() => {
+                self.out.push('$');
+                self.fresh = false;
+            },
+            '(' | ')' | '{' | '|' | '+' | '?' if !basic => self.special(c)?,
+            _ => self.literal(c),
+        }
+        Ok(())
+    }
+
+    /// Whether the pattern, a group or a choice ends here, in the basic kind.
+    fn at_end(self) -> bool {
+        let mut ahead = self.rest.clone();
+        match ahead.next() {
+            None => true,
+            Some('\\') => ahead.next().is_some_and(|c| c == ')' || c == '|'),
+            Some(_) => false,
+        }
+    }
+
+    fn special(mut self, c: char) -> Result<(), String> {
+        match c {
+            '(' => {
+                self.out.push('(');
+                self.open += 1;
+                self.fresh = true;
+            },
+            ')' => {
+                if self.open == 0 {
+                    return Err("a group ends that did not begin".to_owned());
+                }
+                self.open -= 1;
+                self.out.push(')');
+                self.fresh = false;
+            },
+            '|' => {
+                self.out.push('|');
+                self.fresh = true;
+            },
+            '{' => self.count()?,
+            '+' => self.repeat("+"),
+            _ => self.repeat("?"),
+        }
+        Ok(())
+    }
+
+    /// How often the thing before may come. A second one changes nothing that the first one did not allow, or it
+    /// applies to all before it, so that becomes a group.
+    fn repeat(mut self, how: &str) {
+        if self.fresh {
+            for c in how.chars() {
+                self.literal(c);
+            }
+            return;
+        }
+        if self.out.ends_with(['*', '+', '?', '}']) && !self.ends_escaped() {
+            if self.out.ends_with(how) && how != "?" {
+                return;
+            }
+            // `a+*` and `a?*` and `a*?` are all `a*`.
+            let same = self.out.ends_with(['*', '+', '?']);
+            if same {
+                self.out.pop();
+                self.out.push('*');
+                return;
+            }
+            let from = self.last_thing();
+            self.out.insert_str(from, "(?:");
+            self.out.push(')');
+        }
+        self.out.push_str(how);
+    }
+
+    /// Whether the last character stands for itself.
+    fn ends_escaped(self) -> bool {
+        let before = self.out.get(..self.out.len() - 1).unwrap_or("");
+        before.len() % 2 != before.trim_end_matches('\\').len() % 2
+    }
+
+    /// Where the thing begins that `{…}` at the end of `out` is for.
+    fn last_thing(self) -> usize {
+        let end = self.out.rfind('{').unwrap_or(0);
+        let head = self.out.get(..end).unwrap_or("");
+        if head.ends_with(')') {
+            let mut depth = 0;
+            for (at, c) in head.char_indices().rev() {
+                match c {
+                    ')' => depth += 1,
+                    '(' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return at;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if head.ends_with(']') {
+            return head.rfind('[').unwrap_or(0);
+        }
+        let last = head.char_indices().next_back().map_or(0, |(at, _)| at);
+        if head.get(..last).is_some_and(|before| before.ends_with('\\')) { last - 1 } else { last }
+    }
+
+    /// What follows `{`: one or two numbers. If it is nothing of that kind the brace stands for itself.
+    fn count(mut self) -> Result<(), String> {
+        let mut ahead = self.rest.clone();
+        let mut text = String::new();
+        let mut closed = false;
+        while let Some(c) = ahead.next() {
+            match c {
+                '0'..='9' | ',' => text.push(c),
+                '\\' if self.dialect == .Basic && ahead.next() == Some('}') => {
+                    closed = true;
+                    break;
+                },
+                '}' if self.dialect != .Basic => {
+                    closed = true;
+                    break;
+                },
+                _ => break,
+            }
+        }
+        let (least, most) = match text.split_once(',') {
+            Some((least, most)) => (least, Some(most)),
+            None => (text.as_str(), None),
+        };
+        let right = closed && !text.is_empty() && !most.is_some_and(|most| most.contains(','));
+        if !right || self.fresh {
+            if self.dialect == .Basic {
+                return Err(r"\{ needs one or two numbers and \}".to_owned());
+            }
+            self.literal('{');
+            return Ok(());
+        }
+        self.rest = ahead;
+        let least = if least.is_empty() { "0" } else { least };
+        let how = match most {
+            None => format!("{{{least}}}"),
+            Some(most) => format!("{{{least},{most}}}"),
+        };
+        self.repeat(&how);
+        Ok(())
+    }
+
+    /// The character that an escape stands for, if it is one of those that name a character.
+    fn escaped(mut self, name: char) -> Result<Option<char>, String> {
+        let (digits, base) = match name {
+            'n' => return Ok(Some('\n')),
+            't' => return Ok(Some('\t')),
+            'r' => return Ok(Some('\r')),
+            'f' => return Ok(Some('\x0C')),
+            'v' => return Ok(Some('\x0B')),
+            'a' => return Ok(Some('\x07')),
+            'b' if self.dialect == .Awk => return Ok(Some('\x08')),
+            'x' => (2, 16),
+            'd' if self.dialect != .Awk => (3, 10),
+            'o' if self.dialect != .Awk => (3, 8),
+            '0'..='7' if self.dialect == .Awk => {
+                let mut value = name.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    let Some(digit) = self.rest.peek().and_then(|c| c.to_digit(8)) else { break };
+                    value = value * 8 + digit;
+                    self.rest.next();
+                }
+                return Ok(char::from_u32(value));
+            },
+            _ => return Ok(None),
+        };
+        let mut value = 0;
+        let mut any = false;
+        for _ in 0..digits {
+            let Some(digit) = self.rest.peek().and_then(|c| c.to_digit(base)) else { break };
+            value = value * base + digit;
+            any = true;
+            self.rest.next();
+        }
+        Ok(if any { char::from_u32(value) } else { None })
+    }
+
+    /// A set in brackets, from behind the first one.
+    fn set(mut self) -> Result<(), String> {
+        let missing = || "[ has no ]".to_owned();
+        self.out.push('[');
+        if self.rest.peek() == Some(&'^') {
+            self.rest.next();
+            self.out.push('^');
+            // No line has a newline.
+            if self.with.many_lines {
+                self.out.push('\n');
+            }
+        }
+        let mut first = true;
+        loop {
+            let c = self.rest.next().ok_or_else(missing)?;
+            if c == ']' && !first {
+                break;
+            }
+            first = false;
+            if c == '[' && self.rest.peek() == Some(&':') {
+                self.rest.next();
+                let mut name = String::new();
+                loop {
+                    let c = self.rest.next().ok_or_else(missing)?;
+                    if c == ':' && self.rest.peek() == Some(&']') {
+                        self.rest.next();
+                        break;
+                    }
+                    name.push(c);
+                }
+                if !SETS.contains(&name.as_str()) {
+                    return Err(format!("[:{name}:] is no set"));
+                }
+                self.out.push_str(&format!("[:{name}:]"));
+                continue;
+            }
+            let low = self.member(c)?;
+            let mut ahead = self.rest.clone();
+            if ahead.next() == Some('-') && ahead.next().is_some_and(|c| c != ']') {
+                self.rest.next();
+                let c = self.rest.next().ok_or_else(missing)?;
+                let high = self.member(c)?;
+                if low > high {
+                    return Err(format!("the range {low}-{high} ends before it begins"));
+                }
+                self.in_set(low);
+                self.out.push('-');
+                self.in_set(high);
+            } else {
+                self.in_set(low);
+            }
+        }
+        self.out.push(']');
+        self.fresh = false;
+        Ok(())
+    }
+
+    /// One character of a set. `[.x.]` and `[=x=]` are x.
+    fn member(mut self, c: char) -> Result<char, String> {
+        if c == '[' && let Some(&mark) = self.rest.peek() && (mark == '.' || mark == '=') {
+            self.rest.next();
+            let inner = (self.rest.next(), self.rest.next(), self.rest.next());
+            return match inner {
+                (Some(own), Some(end), Some(']')) if end == mark => Ok(own),
+                _ => Err(format!("[{mark} needs one character and {mark}]")),
+            };
+        }
+        if c != '\\' {
+            return Ok(c);
+        }
+        let Some(&next) = self.rest.peek() else { return Ok(c) };
+        // Elsewhere than in awk a backslash is one, unless it names a character that is hard to write.
+        if self.dialect != .Awk && !matches!(next, 'n' | 't' | 'r' | 'f' | 'v' | 'a') {
+            return Ok(c);
+        }
+        self.rest.next();
+        Ok(self.escaped(next)?.unwrap_or(next))
+    }
+
+    fn in_set(mut self, c: char) {
+        if matches!(c, '[' | ']' | '\\' | '^' | '-') {
+            self.out.push('\\');
+        }
+        self.out.push(c);
+    }
+
+    fn literal(mut self, c: char) {
+        if matches!(c, '\\' | '.' | '*' | '[' | ']' | '^' | '$' | '(' | ')' | '{' | '}' | '|' | '+' | '?') {
+            self.out.push('\\');
+        }
+        self.out.push(c);
+        self.fresh = false;
+    }
+
+    fn text(mut self, text: &str) {
+        self.out.push_str(text);
+        self.fresh = false;
+    }
+
+    fn put_all(mut self, all: &[char]) {
+        self.out.extend(all);
+        self.fresh = false;
+    }
+}
+
+const SETS: [&str; 12] =
+    ["alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit"];
+
+#[test]
+fn patterns_of_both_kinds() {
+    let basic = |text: &str| translated(text, .Basic, With::default());
+    let extended = |text: &str| translated(text, .Extended, With::default());
+    let same = |got: Result<String, String>, expected: &str| assert_eq!(got.as_deref(), Ok(expected));
+    same(basic(r"\(a*\)b\{2\}c+"), r"(a*)b{2}c\+");
+    same(basic(r"*a\|*b^c$d$"), r"\*a|\*b\^c\$d$");
+    same(basic(r"^\(^a$\)$"), r"^(^a$)$");
+    same(basic(r"[]a[:digit:]\n-]x\."), "[\\]a[:digit:]\n\\-]x\\.");
+    same(basic(r"[\.]"), r"[\\.]");
+    same(basic(r"a\+\?b**"), r"a*b*");
+    same(basic(r"\<w\>"), r"\b\b{start-half}w\b\b{end-half}");
+    assert!(basic(r"\(a\)\1").is_err() && basic(r"\(a").is_err() && basic("[a").is_err() && basic(r"a\{x\}").is_err());
+    same(extended(r"(a|b)+{x}\(\{"), r"(a|b)+\{x\}\(\{");
+    same(extended(r"a{,3}b{2}*"), r"a{0,3}(?:b{2})*");
+    same(extended(r"(a|b){2}{3}"), r"(?:(a|b){2}){3}");
+    same(extended(r"\+*"), r"\+*");
+    same(translated(r"[\/\]]\/", .Awk, With::default()), r"[/\]]/");
+    assert_eq!(plain("a+b", .Basic).as_deref(), Some("a+b"));
+    assert_eq!(plain("a+b", .Extended), None);
+}
