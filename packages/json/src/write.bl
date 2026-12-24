@@ -369,7 +369,8 @@ impl core::error::Error for StreamError {}
 /// allocator, so any depth is written without recursion.
 ///
 /// Under [`KeyOrder::Sorted`] a map whose keys came in another order is put in order when it ends:
-/// its entries are whole then, and their texts change places. A key said twice is written once, with
+/// its entries are whole then, and their texts change places. So text is moved once for each map
+/// around it that was said out of order. A key said twice is written once, with
 /// its last value; the others must be writable too. Under [`KeyOrder::Insertion`] every key said is written.
 pub struct Writer<'o, O: Buffer, S: Allocator + Clone> {
     out: &'o mut O,
