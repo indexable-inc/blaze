@@ -31,6 +31,7 @@ const Meter = @import("../../fast/meter.zig").Meter;
 const DB = items.CrateDatabase;
 const A = std.mem.Allocator;
 const S = []const u8;
+const way = @import("way.zig");
 const Def = ids.Def;
 const T = tys.Term;
 const fold = types.fold;
@@ -2128,7 +2129,7 @@ pub const Queue = struct {
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spend(self.a, d, prices[count]);
-                    try coverage.failed(self, d, err);
+                    try coverage.instance(self, i, d, err);
                     continue;
                 };
                 if (self.workOf(i).linked != null) {
@@ -2158,7 +2159,7 @@ pub const Queue = struct {
                 if (self.workOf(idx).failure) |err| {
                     const d = self.ts.get(self.jobs.items[self.howOf(job).bounds orelse idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(idx, arena.allocator()) else null;
-                    try coverage.failed(self, d, err);
+                    try coverage.instance(self, idx, d, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
         }
@@ -2309,10 +2310,13 @@ pub const Coverage = struct {
         }
     };
 
-    /// `why`: the fault of the item that is the cause.
-    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
+    /// `why`: the fault of the item that is the cause. `way`: which instance it is and who called it, if `ways` asks.
+    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null, way: Way = .{} };
     const Fault = @import("../types/cache.zig").Fault;
+    const Way = way.Way;
     root: ids.Crate,
+    /// Whether each failure of an instance says how the program gets there.
+    ways: bool = false,
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
     /// one fails only the crate that reaches it from outside.
     offered: usize = 0,
@@ -2353,6 +2357,15 @@ pub const Coverage = struct {
         const slot = try c.texts.getOrPut(a, s);
         if (!slot.found_existing) slot.value_ptr.* = s;
         return slot.value_ptr.*;
+    }
+
+    /// Job `i` failed with `err`, in the function `d`.
+    fn instance(c: *Coverage, q: *Queue, i: usize, d: Def, err: anyerror) !void {
+        const n = c.failures.items.len;
+        try c.failed(q, d, err);
+        if (c.ways) for (c.failures.items[n..]) |*f| {
+            f.way = try way.of(q, i);
+        };
     }
 
     pub fn failed(c: *Coverage, q: *Queue, d: Def, err: anyerror) !void {

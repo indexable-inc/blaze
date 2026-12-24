@@ -2075,19 +2075,20 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
 /// One line for each cause, the one that stops most functions first.
 fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
     var product: mono.Product = .{ .target = target.convention() };
-    var coverage: mono.Coverage = .{ .root = root.options.id };
+    var coverage: mono.Coverage = .{ .root = root.options.id, .ways = true };
     mono.fromDatabase(a, db, root, workers, &product, .{ .backing = general, .coverage = &coverage, .from = .entry }) catch |err| {
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
-    const Cause = struct { reason: S, locations: std.AutoArrayHashMapUnmanaged(mono.Coverage.Location, void) = .empty, n: usize = 0 };
+    const Cause = struct { reason: S, locations: std.AutoArrayHashMapUnmanaged(mono.Coverage.Location, []const Way) = .empty, n: usize = 0 };
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
     for (coverage.failures.items) |f| {
         const reason = try coverage.text(a, f);
         const slot = try causes.getOrPut(a, reason);
         if (!slot.found_existing) slot.value_ptr.* = .{ .reason = reason };
         slot.value_ptr.n += 1;
-        try slot.value_ptr.locations.put(a, .{ .def = f.def, .site = f.flow_site }, {});
+        const ways = try slot.value_ptr.locations.getOrPutValue(a, .{ .def = f.def, .site = f.flow_site }, &.{});
+        if (f.way.instance.len != 0) ways.value_ptr.* = try std.mem.concat(a, Way, &.{ ways.value_ptr.*, &.{f.way} });
     }
     std.mem.sortUnstable(Cause, causes.values(), {}, struct {
         fn before(_: void, x: Cause, y: Cause) bool {
@@ -2099,18 +2100,39 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
-        for (c.locations.keys()) |location| {
+        for (c.locations.keys(), c.locations.values()) |location, ways| {
             const d = location.def;
             try w.writeAll("    ");
             if (d.isMade()) try w.writeAll("in a function that the compiler makes") else try path(w, &q, d);
             if (try location.find(db.crates.unkept)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
-                const inside = std.mem.startsWith(u8, at.file, library);
-                try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
+                try w.print("  {s}:{d}", .{ relative(at.file, library), at.line() });
             }
             try w.writeByte('\n');
+            for (ways[0..@min(ways.len, shown)], 0..) |way, i| {
+                try w.print("        as {s}\n", .{way.instance});
+                if (i == 0) for (way.callers, 0..) |caller, n| {
+                    if (n == nearest) {
+                        try w.print("            and {d} more up to {s}\n", .{ way.callers.len - n, way.callers[way.callers.len - 1].name });
+                        break;
+                    }
+                    try w.print("            {s} {s}", .{ if (n == 0) "called by" else "       by", caller.name });
+                    if (try (mono.Coverage.Location{ .def = caller.def, .site = null }).find(db.crates.unkept)) |at| try w.print("  {s}:{d}", .{ relative(at.file, library), at.line() });
+                    try w.writeByte('\n');
+                };
+            }
+            if (ways.len > shown) try w.print("        and as {d} more\n", .{ways.len - shown});
         }
     }
+}
+const Way = @FieldType(mono.Coverage.Failure, "way");
+/// How many instances of one function a message names, and how many of the calls to the first.
+const shown = 3;
+const nearest = 12;
+
+/// A file of the library without the place where the library is.
+fn relative(file: S, library: S) S {
+    return if (std.mem.startsWith(u8, file, library)) file[library.len - "library".len ..] else file;
 }
 
 fn path(w: *Io.Writer, q: *session.Database.Worker, d: ids.Def) !void {
