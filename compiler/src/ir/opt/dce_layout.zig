@@ -41,7 +41,33 @@ const BlockOrder = struct {
     }
 };
 
-fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, rpo: []const BlockId, queue: []BlockId, sink_returns: bool) !Bitset {
+/// A call guarded by a loop value reaching a particular index usually runs
+/// less often than the code both paths share. Leave that code in line.
+fn guardedCall(f: *const Function, b: BlockId) bool {
+    const preds = f.predsOf(b);
+    if (preds.len != 1) return false;
+    const branch = f.terminator(preds[0]);
+    // During compaction an operand may still name a pending instruction.
+    if (branch.op != .branch or branch.lhs >= f.insts.len) return false;
+    const cmp = f.insts.get(branch.lhs);
+    const join = switch (cmp.op) {
+        .cmp_eq => if (branch.rhs == b) branch.aux else return false,
+        .cmp_ne => if (branch.aux == b) branch.rhs else return false,
+        else => return false,
+    };
+    const ops = f.insts.items(.op);
+    if ((cmp.lhs >= ops.len or ops[cmp.lhs] != .phi) and (cmp.rhs >= ops.len or ops[cmp.rhs] != .phi)) return false;
+    const end = f.terminator(b);
+    if (end.op == .unwind and f.terminator(end.aux).op == .jump)
+        return f.terminator(end.aux).aux == join;
+    if (end.op != .jump or end.aux != join) return false;
+    for (ops[f.bodyOf(b)..f.blocks.items[b].inst_end]) |op| {
+        if (op == .call or op == .call_indirect) return true;
+    }
+    return false;
+}
+
+fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, rpo: []const BlockId, queue: []BlockId, sink_returns: bool, depth: []const u32) !Bitset {
     const blocks = func.blocks.items;
     const cold = try Bitset.init(scratch, blocks.len);
     var seeded = false;
@@ -52,7 +78,7 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
             cold.set(term.rhs);
             seeded = true;
         }
-        if (b != 0 and (term.op == .trap or (sink_returns and term.op == .ret) or func.isColdBlock(b, callees))) {
+        if (b != 0 and (term.op == .trap or (sink_returns and term.op == .ret) or func.isColdBlock(b, callees) or (depth[b] != 0 and guardedCall(func, b)))) {
             cold.set(b);
             seeded = true;
         }
@@ -163,9 +189,9 @@ fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, callees: 
         const len = try computeRpo(scratch, func, ids, nums);
         break :blk ids[0..len];
     };
-    const cold = try coldBlocks(scratch, func, callees, rpo, order, sink_returns);
     const loop_depth = try scratch.alloc(u32, n);
     try ssa.loopDepths(scratch, func, order, loop_depth);
+    const cold = try coldBlocks(scratch, func, callees, rpo, order, sink_returns, loop_depth);
     var has_loop = false;
     for (loop_depth) |d| {
         if (d > 0) {
@@ -603,6 +629,55 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, added:
 
     if (trace) |t| try t.compact(func, remap, layout.inverse);
     return removed;
+}
+
+test "layout puts a call made on reaching an index after the normal loop" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "guarded_call", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const slow = try b.createBlock();
+    const step = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const at = try b.param(0);
+    const end = try b.param(1);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_eq, i, at), slow, step);
+    b.switchToBlock(slow);
+    _ = try b.call(0, .u64, &.{ i, end });
+    try b.jump(step);
+    b.switchToBlock(step);
+    const next = try b.add(i, try b.constU64(1));
+    try b.writeVar(0, step, next);
+    try b.branch(try b.cmp(.cmp_ult, next, end), head, exit);
+    b.switchToBlock(exit);
+    try b.ret(next);
+    var f = try b.finish();
+    defer f.deinit(a);
+    // DCE can see a pending branch condition or operand before compaction.
+    const lhs = f.insts.items(.lhs);
+    const branch = f.blocks.items[head].inst_end - 1;
+    const cmp = lhs[branch];
+    const old = lhs[cmp];
+    try t.expect(guardedCall(&f, slow));
+    lhs[branch] = @intCast(f.insts.len);
+    try t.expect(!guardedCall(&f, slow));
+    lhs[branch] = cmp;
+    lhs[cmp] = @intCast(f.insts.len);
+    try t.expect(!guardedCall(&f, slow));
+    lhs[cmp] = old;
+    _ = try orderHotColdBlocks(a, &f, &.{});
+    try ssa.validateFunc(a, &f, null);
+    try t.expectEqual(@as(BlockId, 2), f.terminator(1).aux);
+    try t.expectEqual(@as(BlockId, 1), f.terminator(2).rhs);
+    try t.expectEqual(ssa.Op.call, f.insts.items(.op)[f.bodyOf(f.terminator(1).rhs)]);
+    try t.expect(!try orderHotColdBlocks(a, &f, &.{}));
 }
 
 test "a load that nobody reads goes where another one fails for it" {
