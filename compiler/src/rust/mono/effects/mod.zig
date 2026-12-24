@@ -296,9 +296,11 @@ const Sink = struct {
 };
 
 /// Keep the wrapper when markers make the field carrying the bytes ambiguous.
+/// A SIMD vector exposes one array. Its padding adds no address or interior mutability.
+/// The read still needs the usual checks on size and alignment.
 pub fn singleView(q: anytype, d: Def) error{OutOfMemory}!bool {
     const info = q.adt(d) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
-    return info.kind == .struct_ and (info.repr.transparent or info.repr.pack != null) and
+    return info.kind == .struct_ and (info.repr.transparent or info.repr.pack != null or info.repr.simd) and
         info.variants.len == 1 and info.variants[0].fields.len == 1;
 }
 
