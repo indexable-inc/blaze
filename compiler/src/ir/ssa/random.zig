@@ -239,7 +239,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
-        switch (g.below(39)) {
+        switch (g.below(40)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -263,6 +263,7 @@ const Generator = struct {
             33 => if (g.loops == 0) try g.machine(),
             34, 35 => try g.guarded(),
             36, 37, 38 => try g.shared(),
+            39 => try g.choice(),
             else => unreachable,
         }
     }
@@ -481,6 +482,15 @@ const Generator = struct {
         try b.jump(both);
         g.enter(both);
         if (g.below(2) == 0) try g.write(tag);
+    }
+
+    /// One of two constants, and the question which one it was. The condition is a comparison or any word.
+    fn choice(g: *Generator) !void {
+        const b = g.b;
+        const c = if (g.below(2) == 0) try g.condition() else try b.bitAnd(try g.read(g.operand()), try b.constU64(3));
+        const arms = [_]u64{ g.below(4), g.below(4) };
+        const one = try b.select(.u64, c, try b.constU64(arms[0]), try b.constU64(arms[1]));
+        try g.write(try b.cmp(compares[g.below(compares.len)], one, try b.constU64(arms[g.below(2)])));
     }
 
     /// A word of which something is known only behind its test, as of a reference made from a tested pointer.

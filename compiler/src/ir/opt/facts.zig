@@ -215,17 +215,30 @@ fn settledOf(s: *const Store, id: Id) Range {
     return if (id < s.settled.len) s.settled[id] else .top;
 }
 
-/// The range of a value whose definition the walk may not have reached, from what it is made of.
-pub fn estimate(s: *const Store, id: Id, left: u8) Range {
-    const known = s.of(id);
-    if (left == 0 or !s.word(id)) return known;
+/// The one word that `id` is here. What was learned since a comparison ran may decide it now.
+pub fn known(s: *const Store, id: Id) ?u64 {
+    if (s.of(id).single()) |c| return c;
+    if (id >= s.f.insts.len) return null;
     const x = s.f.insts.get(id);
-    if (x.op.isCompare()) return known.meet(.upTo(1));
+    if (!x.op.isCompare()) return null;
+    return @intFromBool(s.decide(x.op, x.lhs, x.rhs) orelse return null);
+}
+
+/// The range of a value whose definition the walk may not have reached, or did before it learned more, from what it is
+/// made of.
+pub fn estimate(s: *const Store, id: Id, left: u8) Range {
+    const now = s.of(id);
+    if (left == 0 or !s.word(id)) return now;
+    const x = s.f.insts.get(id);
+    if (x.op.isCompare()) return if (s.known(id)) |c| .exact(c) else now.meet(.upTo(1));
     if (x.op.operands() == .pair and x.op.isPureValue() and !s.wide(x))
-        return known.meet(arithmetic(x.op, s.estimate(x.lhs, left - 1), s.estimate(x.rhs, left - 1)));
-    if (x.op == .select and s.of(x.lhs).single() == null) return known.meet(s.estimate(x.rhs, left - 1).join(s.estimate(x.aux, left - 1)));
-    if (x.op == .phi) return known;
-    return known.meet(s.transfer(id));
+        return now.meet(arithmetic(x.op, s.estimate(x.lhs, left - 1), s.estimate(x.rhs, left - 1)));
+    if (x.op == .select) {
+        if (s.known(x.lhs)) |c| return now.meet(s.estimate(if (c != 0) x.rhs else x.aux, left - 1));
+        return now.meet(s.estimate(x.rhs, left - 1).join(s.estimate(x.aux, left - 1)));
+    }
+    if (x.op == .phi) return now;
+    return now.meet(s.transfer(id));
 }
 
 /// Whether the whole register is the value. Narrower types may leave anything above it.

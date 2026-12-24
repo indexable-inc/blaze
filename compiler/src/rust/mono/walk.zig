@@ -333,18 +333,41 @@ const Walks = struct {
 
     /// Whether at no time two of `members` hold a walk, so that one set of locals is enough for all of them. From where
     /// one gets its walk until it gives it away or it ends, control must not come to another.
+    ///
+    /// A walk that stands inside one that is in place already seems to be made again in every turn, as the test of the
+    /// outer state leads to its first statement too. A copy of the graph without these tests runs the same way, so what
+    /// holds in it holds. The graph itself keeps them until all walks are in place: without them a small body stands
+    /// there several times, and a walk in it would be asked in several places.
     fn apart(w: *Walks, members: Set) !bool {
         if (members.count() == 1) return true;
         const b = w.h.view();
-        for (w.h.blocks.items, 0..) |block, i| for (w.h.list(block.statements), 0..) |st, n| {
+        if (try w.apartIn(&b, members)) return true;
+        if (w.turns.items.len == 0) return false;
+        var copy: Host = try .of(w.a, w.ts, b);
+        const turns = try w.a.dupe(thread.Turn, w.turns.items);
+        // The size of a body does not matter here, and this says that there is one.
+        for (turns) |*turn| turn.yields = 1;
+        try thread.run(&copy, turns, w.answers.items);
+        const threaded = copy.view();
+        var same = try members.clone(w.a);
+        try same.resize(w.a, threaded.locals.len, false);
+        return w.apartIn(&threaded, same);
+    }
+
+    fn apartIn(w: *Walks, b: *const g.Body, members: Set) !bool {
+        for (b.blocks, 0..) |block, i| for (statements(b, block), 0..) |st, n| {
             if (st != .assign or st.assign.place.path.len != 0) continue;
             const l = st.assign.place.local;
             if (!members.isSet(@backingInt(l))) continue;
             var others = try members.clone(w.a);
             others.unset(@backingInt(l));
-            if (!try w.alone(&b, l, &others, .{ .block = @intCast(i), .statement = @intCast(n + 1) })) return false;
+            if (!try w.alone(b, l, &others, .{ .block = @intCast(i), .statement = @intCast(n + 1) })) return false;
         };
         return true;
+    }
+
+    fn statements(b: *const g.Body, block: g.BlockInfo) []const g.Statement {
+        return b.statements[block.statements.start..][0..block.statements.len];
     }
 
     fn alone(w: *Walks, b: *const g.Body, l: g.Local, others: *const Set, start: Site) !bool {
@@ -362,7 +385,7 @@ const Walks = struct {
         var at: ?Site = start;
         while (at) |site| : (at = if (work.list.pop()) |x| .{ .block = x, .statement = 0 } else null) {
             const block = b.blocks[site.block];
-            const gone = for (w.h.list(block.statements)[site.statement..]) |st| {
+            const gone = for (statements(b, block)[site.statement..]) |st| {
                 if (moved(st)) |m| if (m.from == l) break true;
                 if (st == .storage_live or st == .storage_dead) continue;
                 if (try touches(b, st, others)) return false;

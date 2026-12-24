@@ -16,14 +16,14 @@ fn times(comptime n: usize, comptime text: []const u8) *const [n * text.len]u8 {
     }
 }
 
-const prelude = @import("coroutine.zig").prelude ++
+const prelude = @import("coroutine.zig").generators ++
     \\ impl Copy for usize{}
     \\ #[lang="panic_const_add_overflow"] fn over()->!{loop{}} #[lang="panic_const_sub_overflow"] fn under()->!{loop{}} #[lang="panic_const_mul_overflow"] fn large()->!{loop{}}
     \\ #[lang="panic_const_rem_by_zero"] fn zero()->!{loop{}} #[lang="panic_const_rem_overflow"] fn rem()->!{loop{}}
     \\ trait IntoIterator{type Item; type IntoIter:Iterator<Item=Self::Item>; #[lang="into_iter"] fn into_iter(self)->Self::IntoIter;}
     \\ impl<I:Iterator> IntoIterator for I{type Item=I::Item; type IntoIter=I; fn into_iter(self)->I{self}}
     \\ #[lang="walk"] trait Walk:Iterator{#[lang="walk_run"] fn run(self) yields Self::Item;}
-    \\ fn log(p:*mut i32,n:i32){unsafe{*p=*p*10+n;}}
+    \\ struct Loud(*mut i32,i32); impl Drop for Loud{fn drop(&mut self){log(self.0,self.1)}} fn log(p:*mut i32,n:i32){unsafe(ptr){*p=*p*10+n;}}
     \\ fn up(n:i32) yields i32 {let mut i=1; while i<n {yield i; i=i+1;}}
     \\ fn odd(a:impl Iterator<Item=i32>) yields i32 {for x in a {if x%2==1 {yield x}}}
     \\ fn three(n:i32) yields i32 {yield n; for x in up(3) {yield x} yield 9;}
@@ -76,7 +76,7 @@ test "rust.code a loop over a walk runs its body where the walk yields" {
         .{ "impl Walk for Down{fn run(self) yields i32 {let mut i=self.0-1; while i>=0 {yield i+1; i=i-1;}}} fn sum(mut w:Down)->i32{let mut s=0; loop {match w.next() {Some(x)=>s=s*10+x,None=>break}} s} fn f()->i32{sum(Down(4))}", 4321 },
         // A type with an alignment promises it for the address of its fields, so it stays whole. Both buffers are small, so
         // two that stood alone could not both be at such an address.
-        .{ "#[repr(align(64))] struct Wide<I>([i32;3],I); fn f()->i32{let mut a=Wide([1,2,3],up(4)); let mut b=Wide([4,5,6],up(3)); let mut s=0; loop {match a.1.next() {Some(x)=>s=s*10+x,None=>break}} loop {match b.1.next() {Some(x)=>s=s*10+x,None=>break}} if (&raw const a.0) as usize%64!=0 {return 1;} if (&raw const b.0) as usize%64!=0 {return 2;} s}", 12312 },
+        .{ "#[repr(C,align(64))] struct Wide<I>([i32;3],I); fn f()->i32{let mut a=Wide([1,2,3],up(4)); let mut b=Wide([4,5,6],up(3)); let mut s=0; loop {match a.1.next() {Some(x)=>s=s*10+x,None=>break}} loop {match b.1.next() {Some(x)=>s=s*10+x,None=>break}} if (&raw const a.0) as usize%64!=0 {return 1;} if (&raw const b.0) as usize%64!=0 {return 2;} s}", 12312 },
     };
     var all: programs.Rows = .{};
     for (rows) |row| all.check(programs.expectProgramIn(.blaze, prelude, row[0], row[1]));
@@ -98,6 +98,9 @@ test "rust.code what a walk owns ends where its loop is left" {
         .{ start ++ "for x in thru(loud(p),Loud(p,8)) {if x==6 {break;} log(p,x);} l}", 5218 },
         .{ start ++ "for x in thru(loud(p),Loud(p,8)) {} l}", 128 },
         .{ start ++ "'a: for y in up(3) {for x in loud(p) {if x==6 {continue 'a;} log(p,x+y-1);}} l}", 521621 },
+        // The inner walks are made anew in each turn of the outer one, and it is left in the second.
+        .{ "fn rounds(p:*mut i32) yields i32 {for k in up(3) {for x in thru(loud(p),Loud(p,8)) {yield x+k}}} " ++ start ++ "for x in rounds(p) {if x==9 {break;}} l}", 128128 },
+        .{ start ++ "for k in up(3) {for x in thru(loud(p),Loud(p,8)) {if x+k==8 {break;}}} l}", 128218 },
         // A walk between two owned fields: they end in the order of declaration.
         .{ "fn g(p:*mut i32){let mut h=Held(Loud(p,8),loud(p),Loud(p,9)); loop {match h.1.next() {Some(x)=>{if x==6 {break;} log(p,x);},None=>break}}} " ++ start ++ "g(p); l}", 58219 },
         // A type with a destructor of its own is ended by it first, and is not taken apart.
@@ -137,10 +140,13 @@ test "rust.code nothing asks for the next value in a loop over a walk" {
         for (product.module.functions.items) |*f| {
             if (f.attrs.inlining != .never) continue;
             found += 1;
+            // The front end leaves the empty hulls of the walks, which this takes away without looking at a call.
+            _ = try @import("../../../ir/opt.zig").optimizeFunc(a, f);
             for (f.insts.items(.op), f.insts.items(.aux)) |op, target| switch (op) {
                 .stack_alloc => return error.StillInMemory,
-                .call => if (!product.module.functions.items[target].attrs.noreturn_) {
-                    std.debug.print("still calls {s}\n", .{product.module.functions.items[target].name});
+                // What reports an overflow never comes back.
+                .call => if (std.mem.findScalar(ssa.Op, product.module.functions.items[target].insts.items(.op), .ret) != null) {
+                    std.debug.print("still calls function {d}\n", .{target});
                     return error.CallLeft;
                 },
                 else => {},

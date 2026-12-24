@@ -2,23 +2,26 @@
 const std = @import("std");
 const programs = @import("../programs.zig");
 
-pub const prelude = programs.items ++
+/// What generators need. What only an older edition reads, such as `unsafe` without its hazard, stands apart.
+pub const generators = programs.items ++
     \\ #[lang="copy"] trait Copy {} impl Copy for i32{} impl Copy for bool{} impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for &T{}
     \\ #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_:&mut T){}
-    \\ #[lang="pin"] struct Pin<P>(P); #[lang="Context"] struct Cx<'a>(&'a i32); enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
     \\ enum Option<T>{#[lang="None"] None,#[lang="Some"] Some(T)} use Option::*;
-    \\ #[lang="future_trait"] trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(self:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
-    \\ trait Into{type Output; type IntoFuture:Future<Output=Self::Output>; #[lang="into_future"] fn into_future(self)->Self::IntoFuture;}
-    \\ impl<F:Future> Into for F{type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self}}
     \\ #[lang="iterator"] trait Iterator{type Item; #[lang="next"] fn next(&mut self)->Option<Self::Item>;}
     \\ #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang="panic_const_async_fn_resumed"] fn again()->!{loop{}} #[lang="panic_const_async_fn_resumed_panic"] fn after()->!{loop{}}
     \\ #[lang="panic_const_gen_fn_none_panic"] fn none_after()->!{loop{}}
-    \\ struct Tick(i32); impl Future for Tick{type Output=i32; fn poll(self:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<i32>{let me=self.0; if me.0==0 {Poll::Ready(7)} else {me.0=0; Poll::Pending}}}
+    \\ fn end<T>(x:T){}
+;
+pub const prelude = generators ++
     \\ struct Loud(*mut i32,i32); impl Drop for Loud{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}}
+    \\ #[lang="pin"] struct Pin<P>(P); #[lang="Context"] struct Cx<'a>(&'a i32); enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
+    \\ #[lang="future_trait"] trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(self:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
+    \\ trait Into{type Output; type IntoFuture:Future<Output=Self::Output>; #[lang="into_future"] fn into_future(self)->Self::IntoFuture;}
+    \\ impl<F:Future> Into for F{type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self}}
+    \\ struct Tick(i32); impl Future for Tick{type Output=i32; fn poll(self:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<i32>{let me=self.0; if me.0==0 {Poll::Ready(7)} else {me.0=0; Poll::Pending}}}
     \\ fn poll<F:Future>(f:&mut F)->Poll<F::Output>{let n=0; F::poll(Pin(f),&mut Cx(&n))}
     \\ fn run<F:Future>(f:F)->F::Output{let mut f=f; loop{match poll(&mut f){Poll::Ready(v)=>break v,Poll::Pending=>{}}}}
     \\ fn polls<F:Future>(f:F)->i32{let mut f=f; let mut n=1; loop{match poll(&mut f){Poll::Ready(_)=>break n,Poll::Pending=>n=n+1}}}
-    \\ fn end<T>(x:T){}
 ;
 
 test "rust.code coroutines run, wait and end as rustc's do" {

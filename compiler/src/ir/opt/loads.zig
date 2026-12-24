@@ -285,16 +285,16 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
             else => continue,
         };
         const x = f.insts.get(i);
-        var base = x.lhs;
-        while (base < f.insts.len and (f.insts.items(.op)[base] == .copy or f.insts.items(.op)[base] == .reinterpret)) base = f.insts.items(.lhs)[base];
-        if (base >= f.insts.len) continue;
-        const data = module.constant(f.insts.get(base));
-        if (@as(u64, x.rhs) + width > data.bytes.len) continue;
-        const at = data.at + x.rhs;
+        const from: Place = .of(f, x.lhs, true);
+        if (!from.known) continue;
+        const data = module.constant(f.insts.get(from.from));
+        const offset = from.at +% x.rhs;
+        if (offset > data.bytes.len or width > data.bytes.len - offset) continue;
+        const at = data.at + @as(u32, @intCast(offset));
         const address = for (data.pointers) |p| {
             if (p.at + 8 > at and p.at < at + width) break p;
         } else {
-            _ = try plan.emit(ssa.Inst.makeConst(x.ty, std.mem.readVarInt(u64, data.bytes[x.rhs..][0..width], .little)));
+            _ = try plan.emit(ssa.Inst.makeConst(x.ty, std.mem.readVarInt(u64, data.bytes[@intCast(offset)..][0..width], .little)));
             try plan.stage(@intCast(i), .replace);
             continue;
         };
@@ -340,6 +340,9 @@ test "a load of a constant is the constant, but not where the linker writes" {
     b.switchToBlock(try b.createBlock());
     const table = try b.strPtr(at, 12);
     var sum = try b.add(try b.load64(table, 0), try b.load32(table, 8));
+    // The third byte, by its address and by its number.
+    sum = try b.add(sum, try b.load8(try b.add(try b.reinterpret(table, .u64), try b.constU64(2)), 0));
+    sum = try b.add(sum, try b.load8(try b.gep(table, try b.constU64(1), 2), 0));
     // A pointer to ";" in a place that is fixed, and a word beside it that is not.
     const global = try b.globalAddr(slot);
     sum = try b.add(sum, try b.load8(try b.load64(global, 8), 1));
@@ -355,7 +358,10 @@ test "a load of a constant is the constant, but not where the linker writes" {
         const x = f.insts.get(i);
         try t.expect(x.op != .load8 and (x.op != .load64 or x.rhs == 16));
         if (x.op == .load32) seen += 1;
-        if (x.op == .const_u64) try t.expect(x.constVal() == ';' or x.constVal() == std.mem.readInt(u64, "headword", .little));
+        if (x.op == .const_u64) switch (x.constVal()) {
+            1, 2, 'a', ';', std.mem.readInt(u64, "headword", .little) => {},
+            else => return error.WrongConstant,
+        };
     }
     try t.expectEqual(@as(usize, 1), seen);
 }
@@ -390,6 +396,57 @@ test "a load is reused below it, and not where one way in writes" {
         try t.expectEqual(!written, try run(a, &f, &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(@as(usize, if (written) 2 else 1), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+    }
+}
+
+test "a load is reused under another name of its address, and not at another address" {
+    const t = std.testing;
+    // `while i < v.len() { v[i] }`: each use of the vector borrows it anew, and each borrow names a field anew.
+    for ([_]enum { borrowed, field, element, beside, unknown }{ .borrowed, .field, .element, .beside, .unknown }, [_]usize{ 1, 1, 1, 2, 2 }) |kind, left| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "names", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const first = try b.load64(try b.know(p, .{ .nonzero = true }), 16);
+        const other = try b.know(p, .{ .nonzero = true });
+        const again = switch (kind) {
+            .borrowed => try b.load64(other, 16),
+            .field => try b.load64(try b.reinterpret(try b.add(other, try b.constU64(16)), .ptr), 0),
+            .element => try b.load64(try b.gep(try b.reinterpret(other, .ptr), try b.constU64(1), 8), 8),
+            .beside => try b.load64(try b.add(other, try b.constU64(16)), 8),
+            .unknown => try b.load64(try b.add(other, try b.param(1)), 16),
+        };
+        try b.ret(try b.sub(first, again));
+        var f = try b.finish();
+        try t.expectEqual(left == 1, try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(left, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+    }
+}
+
+test "what a shared argument covers is the same after a write elsewhere" {
+    const t = std.testing;
+    for ([_]enum { shared, exclusive, past, slice, inlined }{ .shared, .exclusive, .past, .slice, .inlined }, [_]usize{ 1, 2, 2, 2, 2 }) |kind, left| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "shared", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const out = try b.param(1);
+        const name = if (kind == .inlined) try b.know(p, .{}) else p;
+        const first = try b.load64(name, 16);
+        try b.store64(out, first, 0);
+        try b.ret(try b.mul(first, try b.load64(name, 16)));
+        var f = try b.finish();
+        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), if (kind == .inlined) .copy else .param).?;
+        f.insts.items(.rhs)[at] = @bitCast(ssa.Borrow{ .input = 0, .frozen = kind != .exclusive, .exclusive = kind == .exclusive, .alignment = 8, .bytes = if (kind == .past) 23 else 24, .counted = kind == .slice });
+        if (kind == .inlined) f.insts.items(.aux)[at] = 1;
+        try t.expectEqual(left == 1, try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(left, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
 }
 

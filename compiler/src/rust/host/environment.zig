@@ -75,6 +75,10 @@ pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, 
     try vars.put("DEBUG", if (r.debug_info) "true" else "false");
     try vars.put("OPT_LEVEL", @tagName(r.opt_level));
     try vars.put("PROFILE", @tagName(r.profile));
+    // The crate `pkg-config` asks nothing for another system without it. Ours answers for the target, never the machine.
+    if (vars.table.get("HOST")) |host| if (vars.table.get("TARGET")) |target| {
+        if (!std.mem.eql(u8, host, target)) try vars.put("PKG_CONFIG_ALLOW_CROSS", "1");
+    };
     for (r.rustflags) |flag| if (std.mem.findScalar(u8, flag, 0x1f) != null) return error.InvalidEncodedRustflag;
     try vars.put("CARGO_ENCODED_RUSTFLAGS", try std.mem.join(a, "\x1f", r.rustflags));
     for (sources) |src| {
@@ -164,6 +168,14 @@ test "rust.host script environment carries direct links across a target edge" {
                 break;
             }
         } else return error.MissingScriptVariable;
+    }
+    // The crate `pkg-config` refuses to ask for another system unless this is set.
+    for ([_]S{ "aarch64-apple-darwin", "x86_64-unknown-linux-gnu" }, [_]bool{ false, true }) |target, crosses| {
+        const env = try complete(a, &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = target } }, runtime, &.{}, &.{});
+        const set = for (env) |v| {
+            if (std.mem.eql(u8, v.name, "PKG_CONFIG_ALLOW_CROSS")) break true;
+        } else false;
+        try std.testing.expectEqual(crosses, set);
     }
     try std.testing.expectError(error.InvalidScriptValue, ofScript(a, script, runtime, &.{&.{.{ .name = "data", .value = "bad\x00" }}}));
 }

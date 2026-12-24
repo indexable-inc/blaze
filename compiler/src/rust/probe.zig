@@ -11,6 +11,7 @@ const flow = @import("flow/mod.zig");
 const check = @import("check.zig");
 const data = @import("items/data.zig");
 const tree = @import("syntax/tree.zig");
+const system_libraries = @import("../fast/system_libraries.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const release = @import("names/cfg.zig").release ++ "-nightly";
@@ -110,6 +111,10 @@ const Options = struct {
     /// Something that is written has machine code, so rustc assembles the text of each `asm!` that it reaches.
     assembles: bool = true,
     flags: std.ArrayList(S) = .empty,
+    /// The rows of the libraries that a program is linked with.
+    linked: std.ArrayList(*const system_libraries.Library) = .empty,
+    /// One that this target does not have.
+    absent: ?S = null,
 };
 
 fn allowedOutput(base: S, path: S) bool {
@@ -144,6 +149,15 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             if (i == args.len) return error.MissingProbeOptionValue;
             // Nothing is written, to standard output neither: the caller reads only the status.
             if (!eql(args[i], "-") and !eql(args[i], if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null") and !allowedOutput(ctx.out_dir, args[i])) return error.UndeclaredProbeOutput;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-l")) {
+            if (arg.len == 2) i += 1;
+            if (i == args.len) return error.MissingProbeOptionValue;
+            const value = if (arg.len == 2) args[i] else arg[2..];
+            const l = system_libraries.linked(std.mem.cutPrefix(u8, value, "dylib=") orelse value) orelse return error.UnansweredProbeLibrary;
+            // The rows are of Linux, and no confined script sees what somebody installed on another system.
+            if (std.mem.endsWith(u8, ctx.target, "-linux-gnu")) try opts.linked.append(a, l) else opts.absent = l.link;
             continue;
         }
         if (!std.mem.startsWith(u8, arg, "--")) return error.UnsupportedProbeArgument;
@@ -313,6 +327,19 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             error.OutOfMemory => return err,
             // The query recorded why. Every other error names a construct.
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
+        };
+    }
+    // rustc links a library only with the program that uses it.
+    if (!opts.library) {
+        if (opts.absent) |name| try verdict.note(true, try std.fmt.allocPrint(mem, "no library {s} for this target", .{name}), top, null, null);
+        if (opts.linked.items.len != 0) for (root.rows.items(.kind), 0..) |kind, i| {
+            const d = try ids.Def.init(root.options.id, @intCast(i));
+            if (kind != .fn_ and kind != .static or q.kind(q.parent(d) orelse continue) != .foreign_mod) continue;
+            const name = q.text(q.fact(d, .shell).metadata.items[d.index].link_name orelse q.name(d));
+            const known = for (opts.linked.items) |l| {
+                if (l.has(name)) |is| break is;
+            } else null;
+            if (known != true) try verdict.note(known != null, try std.fmt.allocPrint(mem, "{s} {s}", .{ if (known == null) "GapProbeLibrary: nothing says where to find" else "no library has", name }), d, null, null);
         };
     }
     @import("items/entry.zig").check(&q, top) catch |err| if (err != error.Reported) return err;
@@ -647,6 +674,37 @@ test "rust.host a compiler probe with a gap anywhere is never rejected" {
     ctx.read = Library.unknown;
     try t.expect(std.mem.startsWith(u8, (try run(a, args, ctx)).gap, "unknown feature absent"));
     try t.expect(coded("E0119") and !coded("incomplete impl index") and !coded("E01") and !coded("Error"));
+}
+
+test "rust.host a compiler probe finds a function in a library of the system" {
+    const t = std.testing;
+    const Input = struct {
+        fn present(_: A, _: S) !S {
+            return "extern \"C\" { fn udev_hwdb_new(); } fn main() { unsafe { udev_hwdb_new(); } }";
+        }
+        fn never(_: A, _: S) !S {
+            return "extern \"C\" { #[link_name = \"udev_never\"] fn udev_new(); } fn main() { unsafe { udev_new(); } }";
+        }
+        fn elsewhere(_: A, _: S) !S {
+            return "extern \"C\" { fn unheard_of(); } fn main() { unsafe { unheard_of(); } }";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args: []const S = &.{ "-", "--out-dir", "/out", "-l", "udev" };
+    var ctx = Context{ .host = "host", .target = "aarch64-unknown-linux-gnu", .out_dir = "/out", .read = Input.present };
+    try t.expect((try run(a, args, ctx)) == .stdout);
+    try t.expect((try run(a, &.{ "-", "-ldylib=udev" }, ctx)) == .stdout);
+    try t.expectError(error.UnansweredProbeLibrary, run(a, &.{ "-", "-lz" }, ctx));
+    ctx.read = Input.never;
+    try t.expect(std.mem.startsWith(u8, (try run(a, args, ctx)).rejected, "no library has udev_never"));
+    ctx.read = Input.elsewhere;
+    try t.expect(std.mem.startsWith(u8, (try run(a, args, ctx)).gap, "GapProbeLibrary: nothing says where to find unheard_of"));
+    // A script that runs on a Mac for Linux asks about the Mac, unless it says a target.
+    ctx.read = Input.present;
+    ctx.target = "aarch64-apple-darwin";
+    try t.expect(std.mem.startsWith(u8, (try run(a, args, ctx)).rejected, "no library udev for this target"));
 }
 
 test "rust.host 3361 status probes select declared files and cfg branches" {
