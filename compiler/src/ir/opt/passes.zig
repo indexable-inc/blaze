@@ -52,6 +52,8 @@ pub const Pass = enum {
     reductions,
     rotations,
     byte_search,
+    /// One of many small constants is a bit of a mask.
+    sets,
     rotation,
     /// The exchange of bytes that a target has one instruction for.
     byte_order,
