@@ -13,6 +13,7 @@ import {graphics} from './cloth.js';
 import {ocean} from './gl.js';
 import {cadGraphics} from './cad.js';
 import {blockGraphics} from './blocks.js';
+import {cityGraphics} from './city.js';
 import {mountHill} from './hill.js';
 
 const pick = s => document.querySelector(s);
@@ -73,7 +74,7 @@ async function start() {
       view.dirty = true;
     }
   });
-  const adapters = {1:ocean,6:graphics,8:cadGraphics,30:blockGraphics,31:blockGraphics,32:blockGraphics,33:blockGraphics};
+  const adapters = {1:ocean,4:cityGraphics,6:graphics,8:cadGraphics,30:blockGraphics,31:blockGraphics,32:blockGraphics,33:blockGraphics};
   for (const el of document.querySelectorAll('[data-surface]')) {
     const id = +el.dataset.surface;
     let last;

@@ -953,6 +953,9 @@ const One = struct {
             const lang = c.one.e.q.langOf(d);
             return lang == .maybe_uninit or lang == .manually_drop;
         }
+        pub fn showsField(c: Calls, d: Def) error{OutOfMemory}!bool {
+            return mono.singleView(c.one.e.q, d);
+        }
         pub fn isCell(c: Calls, d: Def) bool {
             return c.one.e.q.langOf(d) == .unsafe_cell;
         }
