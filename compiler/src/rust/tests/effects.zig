@@ -209,6 +209,15 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         .{ turn ++ "struct Held { at: *const u8 } fn f(b:&u8)->i32{ let c: Held = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
         .{ turn ++ "union U { a: usize, b: *const u8 } fn f(b:usize)->i32{ let c: U = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(1) }", state },
         .{ turn ++ "union U { a: usize, b: u8 } fn f(b:usize)->i32{ let c: U = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(1) }", null },
+        // A static is state only where a program may write to it.
+        .{ "static T:[u8;4]=[1,2,3,4]; fn f(n:usize)->i32{ T[n & 3] as i32 } " ++ entry ++ "/ {panic} { f(1) }", null },
+        .{ "struct Row { name: &'static str, next: Option<&'static Row> } enum Option<T>{None,Some(T)} static R:Row=Row{name:\"a\",next:Option::None}; static S:Row=Row{name:\"b\",next:Option::Some(&R)}; fn f()->i32{ let s = &S; let n = s.name; 3 } " ++ entry ++ "/ {} { f() }", null },
+        .{ "#[lang=\"unsafe_cell\"] struct UnsafeCell<T>{value:T} #[lang=\"freeze\"] unsafe auto trait Freeze{} impl<T> !Freeze for UnsafeCell<T>{} struct Held(UnsafeCell<u8>); static C:Held=Held(UnsafeCell{value:1}); fn f()->i32{ let c = &C; 3 } " ++ entry ++ "/ {} { f() }", state },
+        .{ "#[lang=\"unsafe_cell\"] struct UnsafeCell<T>{value:T} #[lang=\"freeze\"] unsafe auto trait Freeze{} impl<T> !Freeze for UnsafeCell<T>{} struct Two<T>(u8,T); static C:Two<UnsafeCell<u8>>=Two(1,UnsafeCell{value:1}); fn f()->i32{ let c = &C; 3 } " ++ entry ++ "/ {} { f() }", state },
+        .{ "#[lang=\"unsafe_cell\"] struct UnsafeCell<T>{value:T} #[lang=\"freeze\"] unsafe auto trait Freeze{} impl<T> !Freeze for UnsafeCell<T>{} struct Held(UnsafeCell<u8>); static C:Held=Held(UnsafeCell{value:1}); static R:[&'static Held;1]=[&C]; fn f()->i32{ let c = &R; 3 } " ++ entry ++ "/ {} { f() }", state },
+        .{ "static mut M:u8=1; fn f()->i32{ let p = &raw const M; 3 } " ++ entry ++ "/ {} { f() }", state },
+        .{ "struct Held(*mut u8); static mut M:u8=1; static P:Held=Held(&raw mut M); fn f()->i32{ let p = &P; 3 } " ++ entry ++ "/ {} { f() }", state },
+        .{ "unsafe extern \"C\" { static X:u8; } fn f()->i32{ let p = &raw const X; 3 } " ++ entry ++ "/ {} { f() }", state },
         // As `core` has `AtomicBool::new` and `AtomicPtr::new`.
         .{ turn ++ atomic ++ "fn f(b:bool)->i32{ let c: Atomic<bool> = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { f(true) }", null },
         .{ turn ++ atomic ++ "fn f(b:*mut u8)->i32{ let c: Atomic<*mut u8> = unsafe(transmute) { transmute(b) }; 3 } " ++ entry ++ "/ {} { let mut x = 1u8; f(&mut x) }", state },

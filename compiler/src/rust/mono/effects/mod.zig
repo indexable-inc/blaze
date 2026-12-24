@@ -69,6 +69,12 @@ const Sink = struct {
     pub fn isWrapper(self: *const Sink, d: Def) bool {
         return self.wrappers[0] == d or self.wrappers[1] == d;
     }
+    pub fn isCell(self: *const Sink, d: Def) bool {
+        return self.q.langOf(d) == .unsafe_cell;
+    }
+    pub fn unwritten(self: *const Sink, d: Def) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
+        return unwrittenStatic(self.q, d);
+    }
     pub fn scratch(self: *const Sink) std.mem.Allocator {
         return self.a;
     }
@@ -240,6 +246,14 @@ const Sink = struct {
         try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
 };
+
+/// The type of a static whose value is known here and that is not `mut`. What is in it may still have a cell.
+pub fn unwrittenStatic(q: anytype, d: Def) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
+    const node = q.node(d);
+    const has = @import("../../items/data.zig").hasAttribute;
+    if (node != .item_static or node.item_static.flags.is_mut or node.item_static.value == .none or has(q, d, .linkage)) return null;
+    return q.typeOf(d) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
+}
 
 pub fn allocator(q: anytype, d: Def) bool {
     const attrs = q.asked(d);

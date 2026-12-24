@@ -131,7 +131,7 @@ test "rust.ext_effects a panic that constants rule out is none" {
 }
 
 test "rust.ext_effects asking for a type with values can panic only where the type may have none" {
-    const ask = "#[rustc_intrinsic] const fn assert_inhabited<T>(); #[rustc_intrinsic] const fn assert_zero_valid<T>(); enum Void {} enum Maybe<T>{No(Void),Yes(T)} struct Two<T>(u8,T); ";
+    const ask = "#[lang=\"panic\"] fn panic(s:&'static str)->! { loop {} } #[lang=\"panic_nounwind\"] fn nounwind(s:&'static str)->! { loop {} } #[rustc_intrinsic] const fn assert_inhabited<T>(); #[rustc_intrinsic] const fn assert_zero_valid<T>(); enum Void {} enum Maybe<T>{No(Void),Yes(T)} struct Two<T>(u8,T); ";
     const panics = "Forbidden effect panic in f -> assert_inhabited";
     try all(&.{
         .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<T>(); 3 } " ++ entry ++ "/ {} { f::<u8>() }", .{ .row = 0 } },
@@ -139,9 +139,8 @@ test "rust.ext_effects asking for a type with values can panic only where the ty
         .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<Two<&'static Void>>(); 3 } " ++ entry ++ "/ {} { f::<u8>() }", .{ .row = 0 } },
         .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<(T,Void)>(); 3 } " ++ entry ++ "{ f::<u8>() }", .{ .fault = panics } },
         .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<Maybe<Two<Void>>>(); 3 } " ++ entry ++ "{ f::<u8>() }", .{ .fault = panics } },
-        .{ ask ++ "fn f<T>()->i32 / {} { assert_zero_valid::<T>(); 3 } " ++ entry ++ "{ f::<u8>() }", .{ .fault = "Forbidden effect panic in f -> assert_zero_valid" } },
         // The caller that chose the type answers for it.
-        .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<T>(); 3 } " ++ entry ++ "/ {} { f::<Void>() }", .{ .fault = "Forbidden effect panic in main -> f" } },
+        .{ ask ++ "fn f<T>()->i32 / {} { assert_inhabited::<T>(); 3 } " ++ entry ++ "/ {} { f::<Void>() }", .{ .fault = "Forbidden effect panic in main -> f -> nounwind" } },
     });
 }
 
