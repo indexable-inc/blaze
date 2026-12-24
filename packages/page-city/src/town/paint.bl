@@ -4,9 +4,9 @@ fn shader(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
     out.write_str(HEADER)?;
     let parts: &[&str] = match id {
         870 => &[QUAD],
-        871 => &[LAND],
+        871 => &[RIVER,LAND],
         872 => &[STRIPS],
-        873 => &[ROAD],
+        873 => &[RIVER,ROAD],
         874 => &[ROUTE],
         875 => &[SOFT],
         876 => &[MESH],
@@ -14,6 +14,7 @@ fn shader(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
         878 => &[HASH, AIR, GATHER],
         879 => &[HASH, HOUSE, AIR, SKIN],
         880 => &[FILM, OVER],
+        882 => &[FILM, MOVING],
         _ => return Err(core::fmt::Error),
     };
     for part in parts { out.write_str(part)?; }
@@ -38,6 +39,7 @@ layout(location=1)in vec4 extent;
 layout(location=2)in vec4 wall;
 layout(location=3)in vec4 cap;
 uniform float A,above;
+uniform vec2 jit;
 out vec3 w,n,k,albedo;
 out vec2 u,l;
 flat out vec2 m;
@@ -47,7 +49,11 @@ void main(){
   int f=gl_VertexID/6;
   vec2 t=corners[gl_VertexID%6];
   vec3 a,normal;
-  if(extent.w==8.){
+  if(extent.w==22.){
+    vec2 uv=(vec2(f%24,f/24)+.5*(t+1.))*vec2(.26179939,.26179939);
+    normal=vec3(cos(uv.x)*sin(uv.y),sin(uv.x)*sin(uv.y),cos(uv.y));
+    a=normal-vec3(.09,.43,0.)*normal.z;
+  }else if(extent.w==8.){
     // Eight faces of each foliage lobe with continuously varying normals.
     int j=gl_VertexID/3;
     float angle=float(j&3)*1.57079633;
@@ -80,6 +86,33 @@ void main(){
   l=w.xy;
   float z=1.-w.z/D;
   gl_Position=above>.5?vec4(w.x/A,w.y/H,-w.z,1.):vec4((EX*z+w.x-EX)/A,(-EY*z+w.y+EY)/H,8.*z-7.2,z);
+  gl_Position.xy+=jit*gl_Position.w;
+}
+"#;
+
+const MOVING: &str = r#"uniform sampler2D light,more;
+uniform float night,A;
+in vec3 w,n,k;
+flat in vec2 m;
+out vec4 o;
+void main(){
+  vec3 N=normalize(n),V=normalize(vec3(EX,-EY,D)-w),R=reflect(-V,N);
+  vec3 S=normalize(normalize(vec3(-.86,-.44,.20))+vec3(0,0,.5));
+  float hid=1.,z=texelFetch(more,ivec2(gl_FragCoord.xy),0).y;
+  if(m.x<20.){
+    if(z>w.z+.006)discard;
+    vec3 E=texture(light,.5+.5*w.xy/vec2(A,H)).rgb;
+    vec3 c=k*E*(.6+.4*N.z)+E*.12*pow(1.-max(dot(N,V),0.),2.)+.03*E;
+    c*=mix(1.1,.86,night);
+    c+=m.y*997.>1.5?vec3(.9,.92,.95):m.y*997.>.5?vec3(.30,.02,.02):vec3(0);
+    o=vec4(film(c*2.1,1.16),1.);
+    return;
+  }
+  if(z>w.z+.004&&m.x<21.5)hid=.30;
+  float d=max(dot(N,S),0.),g=pow(max(dot(R,S),0.),40.),f=pow(1.-max(dot(N,V),0.),3.);
+  vec3 c=m.x>21.5?k*(.72+.42*d)+vec3(1.)*(g*.35+f*.05):k*(.22+.35*d)+g*.2;
+  c=1.-exp(-c*1.28);
+  o=vec4(pow(c,vec3(.4545)),1.)*hid;
 }
 "#;
 
@@ -102,6 +135,7 @@ void main(){
 "#;
 
 const GATHER: &str = r#"in vec2 v;
+uniform float turn;
 out vec4 o;
 void main(){
   vec2 p=(v*2.-1.)*vec2(A,H);
@@ -109,7 +143,7 @@ void main(){
   // Cosine-weighted sky rays against the same depth field used by the
   // reflections. Opposite azimuths keep the shadow stable when the map moves.
   vec3 E=vec3(0.);
-  float j=rnd(gl_FragCoord.xy);
+  float j=fract(rnd(gl_FragCoord.xy)+turn*.61803399);
   for(int i=0;i<10;i++){
     float z=sqrt((float(i)+.5)*.1),t=2.39996*float(i)+j*6.28318;
     vec3 d=vec3(sqrt(1.-z*z)*vec2(cos(t),sin(t)),z);
@@ -119,22 +153,24 @@ void main(){
 }
 "#;
 
-const LAND: &str = r#"uniform float A;
+const RIVER: &str = r#"uniform float A;
+float river(float x){x=-x/H;return H*(-.18+.34*sin(x*1.05+.4)+.07*sin(x*3.1));}
+float away(vec2 p){
+  float slope=(river(p.x+.002)-river(p.x-.002))/.004;
+  return abs(p.y-river(p.x))/length(vec2(1.,slope));
+}
+"#;
+
+const LAND: &str = r#"
 in vec2 v;
 layout(location=0)out vec4 skin;
 layout(location=1)out vec4 data;
-float river(float x){x=-x/H;return H*(-.18+.34*sin(x*1.05+.4)+.07*sin(x*3.1));}
 void main(){
   vec2 p=(v*2.-1.)*vec2(A,H);
-  float slope=(river(p.x+.002)-river(p.x-.002))/.004;
-  float d=abs(p.y-river(p.x))/length(vec2(1.,slope));
-  vec2 park=p-vec2(.03,-.265);
+  float d=away(p);
   float wet=1.-smoothstep(.049,.051,d);
-  bool green=d<.096||(abs(park.x)<.177&&abs(park.y)<.083);
+  bool green=d<.096;
   vec3 k=green?vec3(.345,.388,.23):vec3(.48,.475,.46);
-  float track=min(abs(length(park*vec2(1.,2.))-.125),min(abs(park.y-.03*sin((park.x+.17)*20.58)),abs(park.x-.04*sin((park.y+.13)*19.23))));
-  if(green&&abs(park.x)<.17&&track<.003)k=vec3(.66,.63,.54);
-  if(length((park-vec2(.05,-.026))*vec2(1.,2.))<.034)wet=1.;
   if(d<.066)k=vec3(.55,.55,.54);
   if(d<.055)k=vec3(.66,.64,.59);
   skin=vec4(mix(k,vec3(.17,.29,.32),wet),1.);
@@ -150,6 +186,15 @@ flat in vec2 r;
 layout(location=0)out vec4 skin;
 layout(location=1)out vec4 data;
 void main(){
+  if(k.w<0.) {
+    if(pavement<.5||away(q)<.096)discard;
+    vec2 p=q-vec2(A>.7?.03:.10,-.265);
+    float track=min(abs(length(p*vec2(1.,2.))-.125),min(abs(p.y-.03*sin((p.x+.17)*20.58)),abs(p.x-.04*sin((p.y+.13)*19.23))));
+    float pond=1.-smoothstep(.033,.035,length((p-vec2(.05,-.026))*vec2(1.,2.)));
+    skin=vec4(track<.003?vec3(.66,.63,.54):vec3(.349,.396,.227),1.);
+    data=vec4(pond,1.-pond,0.,1.);
+    return;
+  }
   float border=length(vec2(max(abs(q.x)-l,0.),q.y))-r.x;
   if(border>.006||pavement<.5&&border>0.)discard;
   bool main_=r.x>.014;
@@ -255,10 +300,19 @@ const HASH: &str = r#"float rnd(vec2 p){p=fract(p*vec2(.1031,.1030));p+=dot(p,p.
 const HOUSE: &str = r#"float office(float k){return step(2.5,k)*step(k,5.5);}float busy(float k,float s){float r=rnd(vec2(s*71.3,3.1));return mix(.06+.12*r,.06+.26*r*r,office(k));}
 "#;
 
-const SOFT: &str = r#"uniform sampler2D a;uniform vec2 d;uniform float cut;in vec2 v;out vec4 o;void main(){o=vec4(0);float s=0.;for(int i=-7;i<=7;i++){float w=exp(-float(i*i)/17.);vec4 k=texture(a,v+d*float(i));if(cut>0.){float l=max(k.r,max(k.g,k.b));k=vec4(min(k.rgb*max(l-cut,0.)/max(l,1e-4),vec3(6.)),1.);}o+=k*w;s+=w;}o/=s;}
+const SOFT: &str = r#"uniform sampler2D a;uniform vec2 d;uniform float cut;in vec2 v;out vec4 o;void main(){
+  if(d==vec2(0.)){o=texture(a,v);return;}
+  o=vec4(0);float s=0.;for(int i=-7;i<=7;i++){float w=exp(-float(i*i)/17.);vec4 k=texture(a,v+d*float(i));if(cut>0.){float l=max(k.r,max(k.g,k.b));k=vec4(min(k.rgb*max(l-cut,0.)/max(l,1e-4),vec3(6.)),1.);}o+=k*w;s+=w;}o/=s;}
 "#;
 
-const STRIPS: &str = r#"layout(location=0)in vec4 a;layout(location=1)in vec4 b;layout(location=2)in vec4 c;uniform float A;out vec2 q;flat out vec4 k;flat out float l;flat out vec2 r;void main(){vec2 e=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;l=a.z;r=vec2(b.x,b.y);k=c;q=e*vec2(l+r.x*1.2+.002,r.x*1.2+.002);float C=cos(a.w),S=sin(a.w);gl_Position=vec4((a.x+C*q.x-S*q.y)/A,(a.y+S*q.x+C*q.y)/H,0,1);}
+const STRIPS: &str = r#"layout(location=0)in vec4 a;layout(location=1)in vec4 b;layout(location=2)in vec4 c;uniform float A;out vec2 q;flat out vec4 k;flat out float l;flat out vec2 r;void main(){vec2 e=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;l=a.z;r=vec2(b.x,b.y);k=c;
+  if(k.w<0.) {
+    vec4 edge=gl_VertexID<2?a:b;
+    q=(gl_VertexID&1)==0?edge.xy:edge.zw;
+    gl_Position=vec4(q/vec2(A,H),0.,1.);
+    return;
+  }
+  q=e*vec2(l+r.x*1.2+.002,r.x*1.2+.002);float C=cos(a.w),S=sin(a.w);gl_Position=vec4((a.x+C*q.x-S*q.y)/A,(a.y+S*q.x+C*q.y)/H,0,1);}
 "#;
 
 const ROUTE: &str = r#"in vec2 q;flat in vec4 k;flat in float l;flat in vec2 r;out vec4 o;void main(){float d=length(vec2(max(abs(q.x)-l,0.),q.y)),f=fwidth(d);o=r.y>0.?k*smoothstep(1.,.0,length(vec2(q.x/(l+r.x),q.y/r.x)))*(q.x/(l+r.x)*-.5+.5):k*clamp(.5-(d-r.x)/f,0.,1.)*(k.r>0.?mix(1.,.45,smoothstep(.10,.95,d/r.x)):1.);}

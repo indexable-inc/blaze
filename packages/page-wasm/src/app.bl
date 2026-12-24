@@ -207,6 +207,11 @@ pub extern "C" fn block_stage(id: u32, aspect: f64, top: f64, height: f64, windo
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn city_resize(aspect: f64) {
+    browser(|s| s.city.resize(aspect))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn city_search() -> u32 {
     browser(|s| s.town.search(s.city) as u32)
 }
@@ -233,7 +238,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
                     out.write_str("</template>")
                 })
             },
-            870..=880 => page_city::shader(mut *out,id),
+            870..=880 | 882 => page_city::shader(mut *out,id),
             881 => s.town.overlay(mut *out,s.city,t,w),
             4 => s.city.map(mut *out, t).and_then(|_| {
                 let count = s.city.trip();

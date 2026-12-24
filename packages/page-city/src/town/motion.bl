@@ -1,0 +1,139 @@
+//! Moving traffic and pins consume a short tail of the instance buffer.
+//! They share the camera and light map with the static town.
+use super::{Scene, Town, Color, PX, N};
+use super::super::district::sample;
+
+#[derive(Clone,Copy)]
+type Car(id: usize, to: usize, distance: f64, speed: f64, turn: f64, size: f64, paint: Color)
+
+const EMPTY: Car = Car {id:0,to:0,distance:0.0,speed:0.0,turn:0.0,size:0.0,paint:[0.0;3]};
+type Traffic(a:f64, seed:u32, time:f64, cars:[Car;72], len:usize, pins:[[f64;3];2])
+const NEW: Traffic = Traffic {a:0.0,seed:0,time:0.0,cars:[EMPTY;72],len:0,pins:[[0.0;3];2]};
+
+fn heading(scene: Scene, id: usize, to: usize) -> (f64,f64) {
+    let Some(road)=scene.plan.links.get(id) else {return (0.0,1.0);};
+    let Some(&(x,y))=scene.plan.points.get(if road.a==to {road.b} else {road.a}) else {return (0.0,1.0);};
+    let Some(&(u,v))=scene.plan.points.get(to) else {return (0.0,1.0);};
+    let (dx,dy)=((u-x) as f64,(v-y) as f64);
+    (math::atan2(dy,dx),math::sqrt(dx*dx+dy*dy))
+}
+
+impl Traffic {
+    fn new_map(mut self,scene: Scene) {
+        self.a=scene.plan.a;
+        self.seed=scene.plan.seed;
+        let mut streets=[0usize;128];
+        let mut n=0;
+        for id in 1..128 {
+            if scene.plan.links[id].width==0 {continue;}
+            if n<128 { streets[n]=id; n+=1; }
+        }
+        self.len=(n*55+50)/100;
+        for i in 0..self.len {
+            let index=(sample(mut self.seed)*n as f64) as usize;
+            if index>=128 || i>=72 { break; }
+            let id=streets[index];
+            let Some(road)=scene.plan.links.get(id) else {continue;};
+            let to=if sample(mut self.seed)<0.5 {road.a} else {road.b};
+            let (turn,length)=heading(scene,id,to);
+            let distance=sample(mut self.seed)*length;
+            let speed=(0.016+sample(mut self.seed)*0.012)*PX;
+            let paint=match (sample(mut self.seed)*6.0) as u32 {
+                0=>[0.33,0.054,0.04],1=>[0.095,0.12,0.21],2=>[0.46,0.45,0.43],
+                3=>[0.11,0.11,0.12],_=>[0.26,0.28,0.30],
+            };
+            self.cars[i]=Car(id:id,to:to,distance:distance,speed:speed,turn:turn,size:1.0,paint:paint);
+        }
+    }
+
+    // Reservoir sampling gives every open exit the same probability. Keep
+    // the current street as a last resort for a U-turn at a dead end.
+    fn exit(mut self,scene: Scene,car: Car) -> usize {
+        let mut id=car.id;
+        let mut n=0;
+        for k in 1..128 {
+            let s=scene.plan.links[k];
+            if k==car.id || s.width==0 || scene.closed[k] || (s.a!=car.to && s.b!=car.to) {continue;}
+            n+=1;
+            if sample(mut self.seed)*(n as f64)<1.0 { id=k; }
+        }
+        id
+    }
+}
+
+impl Town {
+    fn drive(mut self,scene: Scene,i: usize,dt: f64,still: bool) -> core::fmt::Result {
+        if i>=72 {return Err(core::fmt::Error);}
+        let mut car=self.traffic.cars[i];
+        let Some(road)=scene.plan.links.get(car.id) else {return Err(core::fmt::Error);};
+        let (mut angle,mut length)=heading(scene,car.id,car.to);
+        car.distance+=car.speed*dt*if road.width>13 {1.5} else {1.0};
+        if car.distance>=length {
+            car.distance-=length;
+            car.id=self.traffic.exit(scene,car);
+            let Some(next)=scene.plan.links.get(car.id) else {return Err(core::fmt::Error);};
+            car.to=if next.a==car.to {next.b} else {next.a};
+            (angle,length)=heading(scene,car.id,car.to);
+        }
+        let id=car.id;
+        if id>=128 || length<=0.0 {return Err(core::fmt::Error);}
+        let street=scene.plan.links[id];
+        let from=if street.a==car.to {street.b} else {street.a};
+        if from>=N {return Err(core::fmt::Error);}
+        let hot=&self.search.way[..self.search.len];
+        let hide=self.search.lit[id] || (hot.contains(&car.to) && length-car.distance<0.04*PX)
+            || (hot.contains(&from) && car.distance<0.03*PX);
+        let target=if hide {0.0} else {1.0};
+        car.size+=(target-car.size)*if still {1.0} else {1.0-math::exp(-dt*9.0)};
+        let delta=angle-car.turn;
+        car.turn+=math::atan2(math::sin(delta),math::cos(delta))*(1.0-math::exp(-dt*7.0));
+        self.traffic.cars[i]=car;
+        if car.size<0.03 {return Ok(());}
+        let (x,y)=scene.plan.points[from];
+        let lane=PX*match street.width {27=>0.0085,20=>0.006,_=>0.0034};
+        let (c,s)=(math::cos(car.turn),math::sin(car.turn));
+        let x=x as f64+car.distance*math::cos(angle)-s*lane;
+        let y=y as f64+car.distance*math::sin(angle)+c*lane;
+        let a=car.size;
+        let k=car.paint;
+        self.solid([x,y,0.1],[4.95*a,2.3*a,1.16*a],car.turn,13,k,k,13,0)?;
+        let glass=[0.08,0.104,0.13];
+        self.solid([x-0.22*c,y-0.22*s,1.16*a],[2.9*a,1.99*a,0.74*a],car.turn,13,glass,k,13,0)?;
+        for end in [-1.0,1.0] {
+            let light=if end>0.0 {[0.63,0.65,0.70]} else {[0.36,0.03,0.02]};
+            for side in [-0.73,0.73] {
+                let u=x+(c*end*2.47-s*side)*a;
+                let v=y+(s*end*2.47+c*side)*a;
+                self.solid([u,v,0.5*a],[0.42*a,0.42*a,0.47*a],car.turn,13,light,light,13,if end>0.0 {2} else {1})?;
+            }
+        }
+        Ok(())
+    }
+
+    fn moving(mut self,scene: Scene,t: f64,still: bool) -> core::fmt::Result {
+        let first=self.traffic.a!=scene.plan.a;
+        if first { self.traffic.new_map(scene); }
+        let dt=if still || first {0.0} else {(t-self.traffic.time).clamp(0.0,0.1)};
+        self.traffic.time=t;
+        for i in 0..self.traffic.len { self.drive(scene,i,dt,still || first)?; }
+        let k=if first || still {1.0} else {1.0-math::exp(-dt*22.0)};
+        for i in 0..2 {
+            let id=if i==0 { scene.from } else { scene.to };
+            let held=scene.held==i as u32+1;
+            let Some(&base)=scene.plan.points.get(id as usize) else {return Err(core::fmt::Error);};
+            let (x,y)=if held {scene.tip} else {base};
+            let target=[x as f64,y as f64,if held {15.0} else {0.0}];
+            let mut p=self.traffic.pins[i];
+            for j in 0..3 { p[j]+=(target[j]-p[j])*k; }
+            self.traffic.pins[i]=p;
+            let steel=[0.55,0.57,0.60];
+            self.solid(p,[2.0,2.0,50.0],0.0,21,steel,steel,21,0)?;
+        }
+        let hot=[1.0,0.165,0.008];
+        for i in 0..2 {
+            let [x,y,z]=self.traffic.pins[i];
+            self.solid([x,y,z+40.0],[20.0,20.0,20.0],0.0,22,hot,hot,22,0)?;
+        }
+        Ok(())
+    }
+}
