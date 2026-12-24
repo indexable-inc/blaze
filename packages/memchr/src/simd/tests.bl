@@ -6,6 +6,22 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{ByteMask, StructuralMask, scalar_oracle as oracle, swar};
 use crate::simd as native;
 
+#[test]
+fn ascii_masks_match_each_byte_and_ignore_high_bytes() {
+    for needle in 0..128u8 {
+        let set = native::AsciiSet::new(|b| b == needle);
+        for base in (0..=255u8).step_by(16) {
+            let bytes = core::array::from_fn(|i| base + i as u8);
+            let want = if needle >> 4 == base >> 4 { 1u64 << (needle & 15) } else { 0 };
+            assert_eq!(set.positions(&bytes), want);
+        }
+    }
+    let digits = native::AsciiSet::new(|b| b.is_ascii_digit());
+    assert_eq!(digits.positions(b"0123456789abcdef"), 1023);
+    assert_eq!(digits.positions(&[255; 16]), 0);
+    assert_eq!(digits.positions(&[b'5'; 16]), 0xffff);
+}
+
 fn same<T: Copy + PartialEq>(operation: &str, got: T, expected: T) -> Result<(), Broke> {
     if got == expected {
         Ok(())

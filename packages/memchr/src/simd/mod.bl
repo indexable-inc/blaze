@@ -5,6 +5,40 @@
 
 use blaze_int::{Cast, Int};
 
+/// An ASCII byte class, for delimiters in text, escapes and token boundaries.
+/// Non-ASCII bytes never match, even when the predicate accepts every byte.
+#[derive(Clone, Copy, Debug)]
+pub struct AsciiSet {
+    columns: [u8; 16],
+}
+
+impl AsciiSet {
+    /// Ask about each ASCII byte once, in order.
+    pub fn new(mut includes: impl FnMut(u8) -> bool) -> Self {
+        let mut columns = [0u8; 16];
+        for byte in 0..128u8 {
+            if includes(byte) {
+                columns[usize::from(byte & 15)] |= 1 << (byte >> 4);
+            }
+        }
+        Self { columns }
+    }
+
+    /// One bit for each matching lane. Bit zero is the first byte.
+    #[inline]
+    pub fn positions(&self, bytes: &[u8; 16]) -> u64 {
+        use core::simd::{Simd, cmp::SimdPartialEq};
+        type Bytes = Simd<u8, 16>;
+        // The low nibble selects a column. The high nibble selects a
+        // bit in it, or no bit at all for the upper half of the alphabet.
+        let rows = Bytes::from_array([1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let input = Bytes::from_array(*bytes);
+        let columns = Bytes::from_array(self.columns).swizzle_dyn(input & Bytes::splat(15));
+        let selected = rows.swizzle_dyn(input >> Bytes::splat(4));
+        (columns & selected).simd_ne(Bytes::splat(0)).to_bitmask()
+    }
+}
+
 /// Keep the full-width load proof in the reference passed to each backend.
 #[inline]
 fn load_prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
