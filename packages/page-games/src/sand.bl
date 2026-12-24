@@ -1,0 +1,179 @@
+//! Falling materials. A tick visits each moving grain once, from bottom to top.
+use super::*;
+
+const W: usize = 220;
+const N: usize = 30360;
+const COLORS: [&str;7] = [INK, PEACH, "#36869c", "#78b06e", ORANGE, "#626068", PLUM];
+const NAMES: [&str;7] = ["","Sand","Water","Seed","Fire","Stone","Oil"];
+
+type Box(
+    cell: [u8; N], life: [u8; N], done: [bool; N],
+    spare: f64, brush: u8, taken: bool, drawing: bool, x: f64, y: f64,
+)
+
+#[cfg(test)]
+impl Default for Box {
+    fn default() -> Self {
+        Self { cell: [0; N], life: [0; N], done: [false; N], spare: 0.0,
+            brush: 1, taken: false, drawing: false, x: 0.0, y: 0.0 }
+    }
+}
+
+impl Box {
+    fn pour(mut self, mut s: Turn, x: f64, y: f64, r: i32, kind: u8) {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let a = x as i32 + dx;
+                let b = y as i32 + dy;
+                if a < 1 || a >= 219 || b < 1 || b >= 137 || dx*dx+dy*dy > r*r { continue; }
+                let i = b as usize*W + a as usize;
+                if kind == 5 || (self.cell[i] == 0 && s.random() < 0.4) {
+                    self.cell[i] = kind;
+                    self.life[i] = 20+(s.random()*35.0) as u8;
+                }
+            }
+        }
+    }
+
+    fn step(mut self, mut s: Turn) {
+        self.done.fill(false);
+        for n in W..N-W {
+            let i = N-1-n;
+            if i >= self.cell.len() { continue; }
+            let c = self.cell[i];
+            if c == 0 || c == 5 || self.done[i] { continue; }
+            let a = if s.random() < 0.5 { i-1 } else { i+1 };
+            let b = 2*i-a;
+            if b >= self.cell.len() { continue; }
+            if c == 4 {
+                for j in [i-W,i+W,a,b] {
+                    if j >= self.cell.len() { continue; }
+                    if self.cell[j] == 2 { self.life[i] = 0; }
+                    if self.cell[j] == 3 || self.cell[j] == 6 {
+                        self.cell[j] = 4;
+                        self.life[j] = 40;
+                        self.done[j] = true;
+                    }
+                }
+                if self.life[i] == 0 { self.cell[i] = 0; continue; }
+                self.life[i] -= 1;
+            }
+            if c == 3 && self.life[i] > 0 && self.cell[i+W] != 0 {
+                if self.cell[a] == 2 || self.cell[b] == 2 || self.cell[i+W] == 2 || self.life[i] < 17 {
+                    self.life[i] = 0;
+                    if a >= W && self.cell[a-W] == 0 {
+                        self.cell[a-W] = 3;
+                        self.life[a-W] = 15;
+                        self.done[a-W] = true;
+                    }
+                    continue;
+                }
+            }
+            let base = if c == 4 { i-W } else { i+W };
+            for j in [base,base+a-i,base+b-i,a,b] {
+                if j < W || j >= N-W || j%W == 0 || j%W == W-1 { continue; }
+                if (j == a || j == b) && c != 2 && c != 6 { break; }
+                let other = self.cell[j];
+                if other == 0 || (c == 1 && other == 2) || ((c == 1 || c == 2) && other == 6) {
+                    self.cell.swap(i,j);
+                    self.life.swap(i,j);
+                    self.done[j] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        if f.first && f.demo { s.t = 9.5; }
+        let t = s.t%46.0;
+        if f.first || (f.demo && t < f.dt) {
+            self.cell.fill(0);
+            self.drawing = false;
+            self.taken = false;
+            self.spare = 0.0;
+            self.brush = 1;
+            for j in 0..60 {
+                let k = j as f64;
+                if j < 46 { self.pour(mut s,26.0+k,52.0+0.31*k,1,5); }
+                if j < 42 { self.pour(mut s,192.0-k,44.0+0.35*k,1,5); }
+                if j < 26 {
+                    self.pour(mut s,142.0,122.0-k,1,5);
+                    self.pour(mut s,58.0,122.0-k*0.6,1,5);
+                }
+                self.pour(mut s,74.0+k,92.0-k*0.04,1,5);
+            }
+            if f.demo {
+                for j in 0..48 {
+                    let y = j as f64;
+                    self.pour(mut s,40.0+math::sin(y*0.12)*2.0,y+4.0,2,1);
+                    self.pour(mut s,176.0,y+4.0,2,2);
+                }
+                for j in 0..20 {
+                    let t = j as f64;
+                    self.pour(mut s,42.0+t*0.8,47.0+t*0.3,6,1);
+                    self.pour(mut s,62.0+t,126.0+t*0.2,5,1);
+                    self.pour(mut s,138.0-t*2.4,132.0,4,2);
+                }
+                self.pour(mut s,108.0,85.0,3,3);
+                self.pour(mut s,116.0,84.0,4,6);
+            }
+        }
+        let w = 16.0_f64.min(f.w/6.0-1.0);
+        let y = f.h*0.5-8.0;
+        if f.demo {
+            if t < 15.0 { self.pour(mut s,40.0+math::sin(t*0.9)*8.0,4.0,2,1); }
+            if t > 2.0 && t < 24.0 { self.pour(mut s,176.0+math::sin(t)*10.0,4.0,2,2); }
+            if t > 5.0 && t < 20.0 && s.random() < 0.05 { let x = 60.0+s.random()*90.0; self.pour(mut s,x,40.0,1,3); }
+            if t > 9.0 && t < 15.0 { self.pour(mut s,112.0,4.0,1,6); }
+            if t > 27.0 && t < 40.0 && s.random() < 0.04 { let x = 30.0+s.random()*160.0; self.pour(mut s,x,30.0,2,4); }
+        } else {
+            if s.brush > 0 { self.brush = s.brush; }
+            if s.hit && (y-f.y).abs() < 4.0 {
+                for k in 1..7 {
+                    if (f.x-(k as f64-3.5)*(w+1.0)).abs() < w*0.5 { self.brush = k; self.taken = true; }
+                }
+            }
+            if (s.down() || s.hit) && !self.taken {
+                let x0 = if self.drawing { self.x } else { f.x };
+                let y0 = if self.drawing { self.y } else { f.y };
+                let n = 1+(norm(x0-f.x,y0-f.y)*0.5) as usize;
+                let brush = self.brush;
+                let r = if brush == 5 { 2 } else { 4 };
+                for j in 1..=n {
+                    let a = j as f64/n as f64;
+                    self.pour(mut s,110.0+x0+(f.x-x0)*a,69.0+y0+(f.y-y0)*a,r,brush);
+                }
+                self.x = f.x;
+                self.y = f.y;
+                self.drawing = true;
+            }
+            if !s.down() { self.drawing = false; self.taken = false; }
+        }
+        self.spare = (self.spare+80.0*f.dt).min(4.0);
+        while self.spare > 1.0 { self.step(mut s); self.spare -= 1.0; }
+        out.write_str(r#"<g transform="translate(-110 -69)" stroke-width="1.03" shape-rendering="crispEdges">"#)?;
+        for k in 1..7 {
+            write!(out,r#"<path stroke="{}" d=""#,COLORS[k])?;
+            let mut i = 0;
+            while i < N {
+                if self.cell[i] != k as u8 { i += 1; continue; }
+                let start = i;
+                while i < N && self.cell[i] == k as u8 { i += 1; }
+                write!(out,"M{} {}h{}",start%W,start/W,i-start)?;
+            }
+            out.write_str("\"/>")?;
+        }
+        out.write_str("</g>")?;
+        if !f.demo {
+            for k in 1..7 {
+                let x = (k as f64-3.5)*(w+1.0);
+                let selected = self.brush == k as u8;
+                let fill = if selected { COLORS[k] } else { "#ffffff14" };
+                let fg = if selected && (k == 1 || k == 3 || k == 4) { INK } else { "white" };
+                write!(out,r#"<rect x="{:.1}" y="{:.1}" width="{w:.1}" height="8" rx="1.6" fill="{fill}"/><text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="{fg}" font-size="{:.1}">{}</text>"#,x-w*0.5,y-4.0,y+1.1,(w*0.3).min(3.1),NAMES[k])?;
+            }
+        }
+        Ok(())
+    }
+}

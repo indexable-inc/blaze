@@ -1,0 +1,25 @@
+use super::*;
+
+#[test]
+fn each_tile_plays_and_its_own_game_survives_a_change_of_tile() {
+    let mut games = Arcade::default();
+    let mut image = std::string::String::new();
+    for id in 0..7 {
+        for demo in [true, false] {
+            for frame in 0..8 {
+                image.clear();
+                let t = frame as f64 * 0.031;
+                pointer(mut games, id, frame % 3, t, 0.5);
+                draw(mut games, &mut image, id, t, 1.5, demo).unwrap();
+                assert!(image.starts_with("<rect"));
+                assert!(image.ends_with("</g>"));
+                assert!(!image.contains("NaN"));
+                assert!(image.len() < 262144);
+            }
+        }
+        reset(mut games, id);
+        assert!(!lost(games, id));
+        assert_eq!(score(games, id), 0);
+        assert!(games.games[1][id as usize].ready);
+    }
+}

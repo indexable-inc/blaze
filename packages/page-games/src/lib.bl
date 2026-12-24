@@ -1,0 +1,153 @@
+//! The seven games in the gallery. The same simulation plays a tile and its full-screen game.
+//! A new Arcade consists entirely of zeroes. Neither a frame nor a restart allocates.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod drop;
+mod rope;
+mod sand;
+mod swarm;
+mod drift;
+mod long;
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;
+
+#[cfg_attr(test, derive(Default))]
+type Arcade(
+    games: [[Turn; 7]; 2],
+    balls: [drop::Balls; 2],
+    piles: [drop::Pile; 2],
+    ropes: [rope::Rope; 2],
+    boxes: [sand::Box; 2],
+    crowds: [swarm::Crowd; 2],
+    tracks: [drift::Track; 2],
+    snakes: [long::Pit; 2],
+)
+
+#[derive(Default, Clone, Copy)]
+type Turn(
+    ready: bool, last: f64, t: f64, over: f64, points: u32, best: u32, seed: u64,
+    u: f64, v: f64, moved: bool, hit: bool, held: bool, up: bool, keys: u32, brush: u8,
+)
+
+impl Turn {
+    fn horizontal(self) -> f64 { ((self.keys >> 2) & 1) as f64 - ((self.keys >> 1) & 1) as f64 }
+    fn vertical(self) -> f64 { ((self.keys >> 4) & 1) as f64 - ((self.keys >> 3) & 1) as f64 }
+    fn down(self) -> bool { self.held || self.keys & 32 != 0 }
+    fn random(mut self) -> f64 {
+        self.seed = self.seed.wrapping_add(1);
+        random(self.seed)
+    }
+}
+
+const ORANGE: &str = "#ff6a00";
+const INK: &str = "#151515";
+const BONE: &str = "#efebe2";
+const SKY: &str = "#8ed3e0";
+const PETROL: &str = "#0f4a5a";
+const PLUM: &str = "#5b2a86";
+const LILAC: &str = "#c9aef0";
+const PEACH: &str = "#ffb98a";
+const TAU: f64 = core::f64::consts::TAU;
+const BACK: [&str; 7] = [LILAC, BONE, PETROL, PLUM, INK, SKY, INK];
+const SIZES: [(f64, f64); 7] = [(13.0,16.0),(32.0,22.0),(26.0,17.0),(11.0,13.0),(220.0,138.0),(30.0,20.0),(34.0,24.0)];
+
+fn random(seed: u64) -> f64 { (rng::mix(seed) >> 32) as f64 / 4294967296.0 }
+fn norm(x: f64, y: f64) -> f64 { math::sqrt(x*x + y*y) }
+fn direction(a: f64, b: f64) -> f64 { math::atan2(math::sin(b-a), math::cos(b-a)) }
+
+fn back(id: u32) -> &'static str { BACK.get(id as usize).copied().unwrap_or(INK) }
+fn score(g: Arcade, id: u32) -> u32 { if id < 7 { g.games[0][id as usize].points } else { 0 } }
+fn lost(g: Arcade, id: u32) -> bool { id < 7 && g.games[0][id as usize].over > 0.5 }
+fn reset(mut g: Arcade, id: u32) {
+    if id >= 7 { return; }
+    let s = &mut g.games[0][id as usize];
+    s.ready = false;
+    s.keys = 0;
+    s.moved = false;
+    s.held = false;
+    s.up = false;
+    s.hit = false;
+    s.points = 0;
+    s.over = 0.0;
+}
+
+fn pointer(mut g: Arcade, id: u32, event: u32, u: f64, v: f64) {
+    if id >= 7 { return; }
+    let s = &mut g.games[0][id as usize];
+    s.u = u.clamp(0.0, 1.0);
+    s.v = v.clamp(0.0, 1.0);
+    s.moved = true;
+    if event == 1 { s.hit = true; s.held = true; }
+    if event == 2 { s.up = s.held; s.held = false; }
+}
+
+fn key(mut g: Arcade, id: u32, code: u32, down: bool) {
+    if id >= 7 || code > 11 { return; }
+    let s = &mut g.games[0][id as usize];
+    if down {
+        if code == 5 && s.keys & 32 == 0 { s.hit = true; }
+        if code >= 6 { s.brush = (code - 5) as u8; }
+        s.keys |= 1 << code;
+        s.moved = false;
+    } else {
+        if code == 5 { s.up = true; }
+        s.keys &= !(1 << code);
+    }
+}
+
+#[derive(Clone, Copy)]
+type Frame(dt: f64, first: bool, demo: bool, w: f64, h: f64, x: f64, y: f64)
+
+fn draw(mut g: Arcade, out: &mut impl core::fmt::Write, id: u32, t: f64, aspect: f64, demo: bool) -> core::fmt::Result {
+    if id >= 7 || !aspect.is_finite() || !t.is_finite() { return Err(core::fmt::Error); }
+    let (w,h) = SIZES[id as usize];
+    let ratio = aspect.clamp(0.2, 6.0);
+    let wide = if id == 4 { w.min(h * ratio) } else { w.max(h * ratio) };
+    let high = wide / ratio;
+    let side = demo as usize;
+    let s = &mut g.games[side][id as usize];
+    let restart = s.over > 0.8 && s.hit;
+    let first = !s.ready || (demo && s.over > 1.4) || restart;
+    if restart { s.hit = false; s.up = false; s.held = false; s.keys = 0; s.moved = false; }
+    if first {
+        s.seed = s.seed.wrapping_add(317 + id as u64);
+        s.ready = true;
+        s.points = 0;
+        s.over = 0.0;
+        s.t = 0.0;
+        s.last = t - 0.016;
+        if s.brush == 0 { s.brush = 1; }
+    }
+    let dt = (t - s.last).clamp(0.0, 0.034);
+    s.last = t;
+    s.t += dt;
+    if s.over > 0.0 { s.over += dt; }
+    let f = Frame(dt: dt, first: first, demo: demo, w: wide, h: high, x: (s.u - 0.5)*wide, y: (s.v - 0.5)*high);
+    write!(out, r#"<rect width="1000" height="1000" fill="{}"/><g transform="translate(500 500) scale({:.4} {:.4})">"#, back(id), 1000.0/wide, 1000.0/high)?;
+    match id {
+        0 => g.balls[side].run(mut s, f, mut out)?,
+        1 => g.crowds[side].run(mut s, f, mut out)?,
+        2 => g.ropes[side].run(mut s, f, mut out)?,
+        3 => g.piles[side].run(mut s, f, mut out)?,
+        4 => g.boxes[side].run(mut s, f, mut out)?,
+        5 => g.tracks[side].run(mut s, f, mut out)?,
+        _ => g.snakes[side].run(mut s, f, mut out)?,
+    }
+    s.up = false;
+    s.hit = false;
+    s.brush = 0;
+    out.write_str("</g>")?;
+    if !demo && s.over > 0.5 {
+        s.best = s.best.max(s.points);
+        write!(out, r##"<rect width="1000" height="1000" fill="#0009"/><g fill="white" text-anchor="middle" transform="translate(500 500) scale(1 {ratio})"><text y="-20" font-size="92">{}</text><text y="21" font-size="26">Best · {}</text><text y="62" font-size="22">Tap to play again</text></g>"##, s.points, s.best)?;
+    }
+    Ok(())
+}
+
+fn dot(out: &mut impl core::fmt::Write, x: f64, y: f64, r: f64, fill: &str) -> core::fmt::Result {
+    write!(out, r#"<circle cx="{x:.2}" cy="{y:.2}" r="{r:.2}" fill="{fill}"/>"#)
+}
