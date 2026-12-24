@@ -878,6 +878,26 @@ fn exact_numbers_keep_the_grammar_and_limits() {
 }
 
 #[test]
+fn document_nodes_visit_each_live_child_once_with_its_decoded_key() {
+    use crate::Node::*;
+    let limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+    let input = br#"{"a/b":[-0,{"~":[0]}],"second":false,"a\u002fb":[{"~":"\u263A"},[],1.00]}"#;
+    let doc = ok(crate::Document::read_in(input, limits, heap()));
+    assert_eq!(ok(doc.get("/a~1b/0/~0")), Some(Text("☺")));
+    assert_eq!(ok(doc.get("/a~1b/00")), None);
+    assert!(doc.get("/missing/~2").is_err());
+    assert!(doc.nodes_in(heap()).eq([
+        (None, Map(2)),
+        (Some("a/b"), List(3)),
+        (None, Map(1)),
+        (Some("~"), Text("☺")),
+        (None, List(0)),
+        (None, Number("1.00")),
+        (Some("second"), Bool(false)),
+    ]));
+}
+
+#[test]
 fn an_overwritten_subtree_does_not_move_number_spellings() {
     let limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
     let doc = ok(crate::Document::read_in(br#"{"z":[1,2],"a":3,"\u007a":-0.00E-4}"#, limits, heap()));

@@ -56,7 +56,11 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
     /// Look up a node by RFC 6901 JSON Pointer. The empty pointer addresses the root.
     pub fn get(&self, path: &str) -> Result<Option<Node<'_>>, pointer::PointerError> {
         let Some(value) = pointer::get(&self.root, path)? else { return Ok(None); };
-        Ok(match value {
+        Ok(self.node(value))
+    }
+
+    fn node<'a>(&'a self, value: &'a Value<A>) -> Option<Node<'a>> {
+        match value {
             Value::Null => Some(Node::Null),
             Value::Bool(b) => Some(Node::Bool(*b)),
             Value::Text(s) => Some(Node::Text(s.as_str())),
@@ -65,6 +69,24 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
             Value::List(v) => Some(Node::List(v.len())),
             // No JSON token produces bytes. All numbers in this tree are offsets.
             Value::Bytes(_) | Value::Float(_) => None,
+        }
+    }
+
+    /// Visit the root, then each child in insertion order, before its descendants.
+    /// A map entry carries its decoded key. The root and list items have no key.
+    pub fn nodes_in<'a, S: Allocator + Clone + 'a>(
+        &'a self, scratch: S,
+    ) -> impl Iterator<Item = (Option<&'a str>, Node<'a>)> + 'a {
+        let mut key = None;
+        Walk::new_in(&self.root, Order::Insertion, scratch).filter_map(move |visit| {
+            let node = match visit {
+                Visit::Key(_, name) => { key = Some(name); return None; }
+                Visit::StartMap(map) => Node::Map(map.len()),
+                Visit::StartList(items) => Node::List(items.len()),
+                Visit::Leaf(value) => self.node(value)?,
+                Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => return None,
+            };
+            Some((key.take(), node))
         })
     }
 
