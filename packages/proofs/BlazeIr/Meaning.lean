@@ -148,7 +148,7 @@ def Term.eval (e : Env w) : Term → Option (BitVec w)
 
 inductive Guard where
   | always | «pow2(A)» | «A+1<W» | «A+B<W» | «A,B<W<=A+B» | «A+B=W» | «A=W-1» | «A<W» | «A<=B<W»
-  | «A<B» | «A<=B» | «A!=0» | «A*B+C<2^(W/2)» | «A+C<2^(W/2)» | «A%W=0» | «A%W!=0» | «A&B=A»
+  | «A<B» | «A<=B» | «B<=A» | «A!=0» | «A*B+C<2^(W/2)» | «A+C<2^(W/2)» | «A%W=0» | «A%W!=0» | «A&B=A»
   | «B<W,A>>B=ones>>B» | «B<W,A<<B=ones<<B»
   /-- The term of constants is not 0: only rules from a file of trials have it. -/
   | nonzero (t : Term)
@@ -171,6 +171,7 @@ def Guard.holds (e : Env w) (guard : Guard) : Prop :=
   | .«A<=B<W» => a ≤ b ∧ b.toNat < w
   | .«A<B» => a < b
   | .«A<=B» => a ≤ b
+  | .«B<=A» => b ≤ a
   | .«A!=0» => a ≠ 0#w
   | .«A*B+C<2^(W/2)» => (wide a * wide b + wide c) >>> (w / 2) = 0#(2 * w)
   | .«A+C<2^(W/2)» => (wide a + wide c) >>> (w / 2) = 0#(2 * w)

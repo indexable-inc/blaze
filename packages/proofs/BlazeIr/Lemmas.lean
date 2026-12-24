@@ -500,6 +500,7 @@ def Guard.says (e : Env w) : Guard → Prop
   | .«A<=B<W» => e.A.toNat ≤ e.B.toNat ∧ e.B.toNat < w
   | .«A<B» => e.A.toNat < e.B.toNat
   | .«A<=B» => e.A.toNat ≤ e.B.toNat
+  | .«B<=A» => e.B.toNat ≤ e.A.toNat
   | .«A!=0» => e.A ≠ 0#w
   | .«A*B+C<2^(W/2)» => e.A.toNat * e.B.toNat + e.C.toNat < 2 ^ (w / 2)
   | .«A+C<2^(W/2)» => e.A.toNat + e.C.toNat < 2 ^ (w / 2)
