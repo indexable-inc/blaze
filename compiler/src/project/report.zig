@@ -541,6 +541,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .private => return w.print("`{s}` is private", .{f.reason}),
             .duplicate => return w.print("`{s}` is defined more than once", .{f.reason}),
             .missing_file => return w.print("there is no file for this module ({s})", .{f.reason}),
+            .refused_file => return w.print("this file is not read: {s}", .{f.reason}),
             .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
             .malformed_attribute => return w.print("`{s}` takes other arguments than these", .{f.reason}),
             .attribute_arguments => return w.print("`{s}` does not take this argument", .{f.reason}),

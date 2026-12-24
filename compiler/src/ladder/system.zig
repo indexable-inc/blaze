@@ -81,7 +81,7 @@ fn against(root: *const ledger.Root) enum { other, script, system } {
         const own = if (std.mem.startsWith(u8, row.reason, blocked)) row.reason[blocked.len..] else row.reason;
         const code = std.meta.stringToEnum(Code, own[0 .. std.mem.findScalar(u8, own, ':') orelse continue]) orelse continue;
         switch (code) {
-            .compile_error, .unresolved_import, .unresolved_path, .unresolved_macro, .missing_file => return .system,
+            .compile_error, .unresolved_import, .unresolved_path, .unresolved_macro, .missing_file, .refused_file => return .system,
             .gap => script = script or std.mem.eql(u8, own, @import("names.zig").no_outputs),
             .syntax, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .feature_gate, .missing_library, .missing_env => {},
         }
