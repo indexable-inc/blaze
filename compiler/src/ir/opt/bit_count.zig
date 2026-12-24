@@ -192,6 +192,10 @@ pub fn reversed(p: Pattern, i: u32, comptime Word: type, half: u6, last: u6) ?u3
 pub fn prune(scratch: std.mem.Allocator, f: *const Function, kinds: anytype, uses: []const u32) !void {
     if (kinds.len == 0) return;
     const counts = try scratch.dupe(u32, uses);
+    markDead(f, kinds, counts);
+}
+
+pub fn markDead(f: *const Function, kinds: anytype, counts: []u32) void {
     var i = counts.len;
     while (i > 0) {
         i -= 1;

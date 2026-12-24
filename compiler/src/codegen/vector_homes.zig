@@ -892,7 +892,7 @@ pub fn split(a: Allocator, scratch: Allocator, f: *const Function, masks: []cons
     return null;
 }
 
-fn useCounts(scratch: Allocator, f: *const Function) ![]u32 {
+pub fn useCounts(scratch: Allocator, f: *const Function) ![]u32 {
     const counts = try scratch.alloc(u32, f.insts.len);
     @memset(counts, 0);
     for (0..f.insts.len) |i| {
