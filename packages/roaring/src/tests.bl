@@ -1,0 +1,153 @@
+use super::{Bitmap, Fault, What};
+use std::collections::BTreeSet;
+
+/// Numbers that look random and are the same in every run.
+type Dice(state: u64)
+
+impl Dice {
+    fn below(mut self, most: u32) -> u32 {
+        self.state = self.state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        ((self.state >> 32) * u64::from(most) >> 32) as u32
+    }
+}
+
+/// Parts of every form: lists, bits and runs, and lists at the limit.
+fn some(mut dice: Dice) -> Vec<u32> {
+    let mut numbers = Vec::new();
+    for high in 0..4 {
+        let base = high << 16;
+        match dice.below(6) {
+            0 => {},
+            1 => numbers.extend((0..dice.below(300)).map(|_| base + dice.below(1 << 16))),
+            2 => numbers.extend((0..9000).map(|_| base + dice.below(1 << 16))),
+            3 => {
+                for _ in 0..dice.below(9) {
+                    let from = dice.below(1 << 16);
+                    numbers.extend((from..(from + dice.below(9000)).min(1 << 16)).map(|low| base + low));
+                }
+            },
+            4 => numbers.extend((0..4090 + dice.below(12)).map(|low| base + 3 * low)),
+            _ => numbers.extend(base..base + (1 << 16)),
+        }
+    }
+    numbers
+}
+
+fn written(set: &Bitmap) -> Vec<u8> {
+    let mut out = Vec::new();
+    set.write(mut out);
+    out
+}
+
+fn numbers(set: &Bitmap) -> Vec<u32> {
+    set.iter().collect()
+}
+
+#[test]
+fn combines_as_plain_sets_do() {
+    let mut dice = Dice { state: 7 };
+    for turn in 0..18 {
+        let (a, b) = (some(mut dice), some(mut dice));
+        let (mut x, mut y): (Bitmap, Bitmap) = (a.iter().copied().collect(), b.iter().copied().collect());
+        let (a, b): (BTreeSet<u32>, BTreeSet<u32>) = (a.into_iter().collect(), b.into_iter().collect());
+        if turn % 2 == 1 { x.shrink(); }
+        if turn % 3 == 1 { y.shrink(); }
+        assert_eq!(x.len(), a.len() as u64);
+        for (set, plain) in [
+            (&x & &y, a.intersection(&b).copied().collect::<Vec<_>>()),
+            (&x | &y, a.union(&b).copied().collect()),
+            (&x ^ &y, a.symmetric_difference(&b).copied().collect()),
+            (&x - &y, a.difference(&b).copied().collect()),
+        ] {
+            assert!(numbers(&set) == plain, "turn {turn}");
+            assert_eq!(set.len(), plain.len() as u64);
+            let mut small = set.clone();
+            small.shrink();
+            assert!(small == set);
+            assert!(written(&small).len() <= written(&set).len());
+            for set in [&set, &small] {
+                assert!(Bitmap::read(&written(set)).unwrap() == *set);
+            }
+        }
+        for _ in 0..50 {
+            let number = dice.below(5 << 16);
+            assert_eq!(x.contains(number), a.contains(&number));
+            assert_eq!(x.rank(number), a.range(..=number).count() as u64);
+        }
+    }
+}
+
+#[test]
+fn puts_in_and_takes_out() {
+    let mut dice = Dice { state: 3 };
+    for shrink in [false, true] {
+        let mut plain: BTreeSet<u32> = (100..70_000).collect();
+        let mut set = Bitmap::from(100..=69_999);
+        if !shrink { set = plain.iter().copied().collect(); }
+        for _ in 0..3000 {
+            let number = dice.below(140_000);
+            if dice.below(2) == 0 {
+                assert_eq!(set.insert(number), plain.insert(number));
+            } else {
+                assert_eq!(set.remove(number), plain.remove(&number));
+            }
+        }
+        assert!(set.iter().eq(plain.iter().copied()));
+    }
+    let mut one = Bitmap::from(5..=5);
+    assert!(one.remove(5) && one.is_empty() && !one.remove(5));
+    let all = Bitmap::from(0..=u32::MAX);
+    assert_eq!(all.len(), 1 << 32);
+    assert!((&all - &all).is_empty() && (&all & &all) == all);
+}
+
+#[test]
+fn writes_the_portable_format() {
+    let few: Bitmap = [1, 2, 0x2_0003].into_iter().collect();
+    assert_eq!(written(&few), [
+        0x3a, 0x30, 0, 0, 2, 0, 0, 0, // without runs, two parts
+        0, 0, 1, 0, 2, 0, 0, 0, // their upper halves, and counts less one
+        24, 0, 0, 0, 28, 0, 0, 0, // where they begin
+        1, 0, 2, 0, 3, 0,
+    ]);
+    assert_eq!(written(&Bitmap::from(7..=9)), [0x3b, 0x30, 0, 0, 1, 0, 0, 2, 0, 1, 0, 7, 0, 2, 0]);
+    assert_eq!(written(&Bitmap::new()), [0x3a, 0x30, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn refuses_what_is_no_set() {
+    let run = written(&Bitmap::from(7..=9));
+    let refused = |at: usize, byte: u8| {
+        let mut bytes = run.clone();
+        bytes[at] = byte;
+        Bitmap::read(&bytes).unwrap_err().what
+    };
+    assert_eq!(refused(0, 1), What::Cookie);
+    assert_eq!(refused(7, 3), What::Count);
+    assert_eq!(refused(9, 2), What::Short);
+    // A run past the last number of its part, and a list that goes down.
+    let mut far = run.clone();
+    far[11..].fill(0xff);
+    assert_eq!(Bitmap::read(&far), Err(Fault { at: 9, what: .Order }));
+    let mut list = written(&[1, 2].into_iter().collect());
+    list[16] = 3;
+    assert_eq!(Bitmap::read(&list), Err(Fault { at: 16, what: .Order }));
+    let mut longer = run.clone();
+    longer.push(0);
+    assert_eq!(Bitmap::read(&longer), Err(Fault { at: 15, what: .Behind }));
+    // Bytes that are cut or changed in any place never do harm: a set, or a fault.
+    let mut dice = Dice { state: 11 };
+    let whole = written(&(&some(mut dice).into_iter().collect::<Bitmap>() | &Bitmap::from(9..=99_999)));
+    for end in (0..whole.len()).step_by(whole.len() / 97 + 1) {
+        assert!(Bitmap::read(&whole[..end]).is_err());
+    }
+    for _ in 0..300 {
+        let mut bytes = whole.clone();
+        let most = if dice.below(2) == 0 { 40 } else { bytes.len() as u32 };
+        let at = dice.below(most) as usize;
+        bytes[at] = dice.below(256) as u8;
+        if let Ok(set) = Bitmap::read(&bytes) {
+            assert!(Bitmap::read(&written(&set)).unwrap() == set);
+        }
+    }
+}

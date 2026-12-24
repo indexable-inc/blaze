@@ -1,20 +1,19 @@
 //! Iterative linear-space Myers O(ND) diff algorithm (Myers 1986, Section 4b) with common
 //! prefix/suffix stripping and an explicit step budget (`bounded-progress`).
 //!
-//! Scratch space (`vf`, `vb`) is allocated once up front (`O(N + M)`) and reused across every
-//! divide step via an explicit worklist stack (zero recursion, zero stack overflow risk, zero
-//! panicking indexes).
+//! Scratch space is reused across every divide step via an explicit worklist stack (zero recursion,
+//! zero stack overflow risk, zero panicking indexes).
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Vec, cap};
+use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, Vec, cap};
 
 use super::{DiffError, Op};
 
 /// Maximum number of steps before [`DiffError::BudgetExceeded`] is returned by default.
 pub const DEFAULT_BUDGET: usize = 4_000_000;
 
-/// Compute a canonical, coalesced Myers edit script transforming `old` into `new`.
+/// Compute a canonical, coalesced Myers edit script transforming `old` into `new`. It is a shortest one.
 pub(crate) fn diff_myers<T: Eq, A: Allocator + Copy>(
     old: &[T],
     new: &[T],
@@ -22,67 +21,52 @@ pub(crate) fn diff_myers<T: Eq, A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<Op, A>, DiffError> {
     let mut ops = Vec::new_in(alloc);
-    let mut remaining = budget;
-
-    let prefix = common_prefix_len(old, new);
-    if prefix > 0 {
-        push_op(&mut ops, Op::Equal { old_start: 0, new_start: 0, len: prefix })?;
-    }
-    let old_mid = old.get(prefix..).unwrap_or(&[]);
-    let new_mid = new.get(prefix..).unwrap_or(&[]);
-    let suffix = common_suffix_len(old_mid, new_mid);
-    let old_inner_len = old_mid.len().saturating_sub(suffix);
-    let new_inner_len = new_mid.len().saturating_sub(suffix);
-
-    if old_inner_len > 0 || new_inner_len > 0 {
-        if old_inner_len == 0 {
-            push_op(&mut ops, Op::Insert { new_start: prefix, len: new_inner_len })?;
-        } else if new_inner_len == 0 {
-            push_op(&mut ops, Op::Delete { old_start: prefix, len: old_inner_len })?;
-        } else {
-            let max_d = blaze_core::chunks_for(old_inner_len.saturating_add(new_inner_len), 2);
-            let scratch_len = max_d
-                .checked_mul(2)
-                .and_then(|v| v.checked_add(3))
-                .ok_or(DiffError::BudgetExceeded { steps: budget })?;
-            let scratch = Erased::new(alloc);
-            let grant = scratch.handle();
-            let mut vf = LinearGuard::new(
-                with alloc = grant { cap::Vec::try_from_elem(0isize, scratch_len) }.map_err(DiffError::Alloc)?,
-                move |v| v.drop_with(grant),
-            );
-            let mut vb = LinearGuard::new(
-                with alloc = grant { cap::Vec::try_from_elem(0isize, scratch_len) }.map_err(DiffError::Alloc)?,
-                move |v| v.drop_with(grant),
-            );
-
-            let mut ctx = MyersCtx {
-                old,
-                new,
-                vf: vf.as_mut_slice(),
-                vb: vb.as_mut_slice(),
-                remaining: &mut remaining,
-                budget,
-                ops: &mut ops,
-            };
-            with alloc = grant {
-                ctx.conquer_iter(prefix, prefix + old_inner_len, prefix, prefix + new_inner_len)
-            }?;
-        }
-    }
-
-    if suffix > 0 {
-        push_op(
-            &mut ops,
-            Op::Equal {
-                old_start: old.len().saturating_sub(suffix),
-                new_start: new.len().saturating_sub(suffix),
-                len: suffix,
-            },
-        )?;
-    }
-
+    let mut steps = Steps::of(budget);
+    let whole = Range { old_start: 0, old_end: old.len(), new_start: 0, new_end: new.len() };
+    search(old, new, whole, Effort { most: usize::MAX, anchors: Anchors::Never }, &mut steps, alloc, |_, _, _| Ok(()), |op| push_op(&mut ops, op))?;
     Ok(ops)
+}
+
+/// What a diff may still spend.
+pub(crate) struct Steps {
+    left: usize,
+    budget: usize,
+}
+
+impl Steps {
+    pub(crate) fn of(budget: usize) -> Steps { Steps { left: budget, budget } }
+
+    pub(crate) fn spend(&mut self, n: usize) -> Result<(), DiffError> {
+        self.left = self.left.checked_sub(n).ok_or(self.over())?;
+        Ok(())
+    }
+
+    fn over(&self) -> DiffError { DiffError::BudgetExceeded { steps: self.budget } }
+}
+
+/// When a range is cut at the elements that both sides have once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Anchors {
+    Never,
+    WhenHard,
+    First,
+}
+
+/// How long to look for the shortest script of one range.
+#[derive(Clone, Copy)]
+pub(crate) struct Effort {
+    /// So many changes from each end. A range that needs more is cut at its anchors, and without any at the
+    /// furthest point that was reached. Then the script is right, and may be longer than the shortest.
+    pub most: usize,
+    pub anchors: Anchors,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Range {
+    pub old_start: usize,
+    pub old_end: usize,
+    pub new_start: usize,
+    pub new_end: usize,
 }
 
 /// Compute the exact Myers edit distance (number of insertions + deletions) between `old` and `new`.
@@ -231,6 +215,123 @@ pub(crate) fn push_op<A: Allocator>(ops: &mut Vec<Op, A>, op: Op) -> Result<(), 
     ops.try_push(op).map_err(|r| DiffError::Alloc(r.why))
 }
 
+/// Give the edits of `whole` in order. `anchors` adds the pairs at which two slices may be cut, both sides rising.
+pub(crate) fn search<T: Eq, A: Allocator + Copy>(
+    old: &[T],
+    new: &[T],
+    whole: Range,
+    effort: Effort,
+    steps: &mut Steps,
+    alloc: A,
+    mut anchors: impl FnMut(&[T], &[T], &mut Vec<(usize, usize), A>) -> Result<(), DiffError>,
+    mut emit: impl FnMut(Op) -> Result<(), DiffError>,
+) -> Result<(), DiffError> {
+    let mut stack = Vec::new_in(alloc);
+    let mut pairs = Vec::new_in(alloc);
+    let mut frontier = Frontier { forward: Vec::new_in(alloc), backward: Vec::new_in(alloc) };
+    push(&mut stack, WorkItem::Range(whole))?;
+
+    while let Some(item) = stack.pop() {
+        let Range { mut old_start, mut old_end, mut new_start, mut new_end } = match item {
+            WorkItem::Emit(op) => {
+                emit(op)?;
+                continue;
+            }
+            WorkItem::Range(range) => range,
+        };
+        let a = old.get(old_start..old_end).unwrap_or(&[]);
+        let b = new.get(new_start..new_end).unwrap_or(&[]);
+        let prefix = common_prefix_len(a, b);
+        if prefix > 0 {
+            emit(Op::Equal { old_start, new_start, len: prefix })?;
+            old_start += prefix;
+            new_start += prefix;
+        }
+        let a = a.get(prefix..).unwrap_or(&[]);
+        let b = b.get(prefix..).unwrap_or(&[]);
+        let suffix = common_suffix_len(a, b);
+        if suffix > 0 {
+            old_end -= suffix;
+            new_end -= suffix;
+            push(&mut stack, WorkItem::Emit(Op::Equal { old_start: old_end, new_start: new_end, len: suffix }))?;
+        }
+        let a = a.get(..a.len() - suffix).unwrap_or(&[]);
+        let b = b.get(..b.len() - suffix).unwrap_or(&[]);
+        if a.is_empty() || b.is_empty() {
+            if !a.is_empty() {
+                emit(Op::Delete { old_start, len: a.len() })?;
+            }
+            if !b.is_empty() {
+                emit(Op::Insert { new_start, len: b.len() })?;
+            }
+            continue;
+        }
+
+        let mut cut = false;
+        if effort.anchors == Anchors::First {
+            cut = cut_at_anchors(a, b, Range { old_start, old_end, new_start, new_end }, steps, &mut anchors, &mut pairs, &mut stack)?;
+        }
+        if cut {
+            continue;
+        }
+        let snake = match frontier.middle(a, b, effort.most, steps)? {
+            Middle::Found(snake) => snake,
+            Middle::Furthest(snake) => {
+                if effort.anchors == Anchors::WhenHard
+                    && cut_at_anchors(a, b, Range { old_start, old_end, new_start, new_end }, steps, &mut anchors, &mut pairs, &mut stack)?
+                {
+                    continue;
+                }
+                snake
+            }
+        };
+        // The last one in is the first one out.
+        push(&mut stack, WorkItem::Range(Range {
+            old_start: old_start + snake.x1, old_end, new_start: new_start + snake.y1, new_end,
+        }))?;
+        if snake.x1 > snake.x0 {
+            push(&mut stack, WorkItem::Emit(Op::Equal {
+                old_start: old_start + snake.x0, new_start: new_start + snake.y0, len: snake.x1 - snake.x0,
+            }))?;
+        }
+        push(&mut stack, WorkItem::Range(Range {
+            old_start, old_end: old_start + snake.x0, new_start, new_end: new_start + snake.y0,
+        }))?;
+    }
+    Ok(())
+}
+
+/// Replace a range by what is between its anchors. Without any it stays whole.
+fn cut_at_anchors<T: Eq, A: Allocator + Copy>(
+    a: &[T],
+    b: &[T],
+    range: Range,
+    steps: &mut Steps,
+    mut anchors: impl FnMut(&[T], &[T], &mut Vec<(usize, usize), A>) -> Result<(), DiffError>,
+    pairs: &mut Vec<(usize, usize), A>,
+    stack: &mut Vec<WorkItem, A>,
+) -> Result<bool, DiffError> {
+    steps.spend(a.len().saturating_add(b.len()))?;
+    pairs.clear();
+    anchors(a, b, pairs)?;
+    if pairs.is_empty() {
+        return Ok(false);
+    }
+    let (mut old_end, mut new_end) = (range.old_end, range.new_end);
+    for &(x, y) in pairs.as_slice().iter().rev() {
+        let (old_start, new_start) = (range.old_start + x, range.new_start + y);
+        push(stack, WorkItem::Range(Range { old_start: old_start + 1, old_end, new_start: new_start + 1, new_end }))?;
+        push(stack, WorkItem::Emit(Op::Equal { old_start, new_start, len: 1 }))?;
+        (old_end, new_end) = (old_start, new_start);
+    }
+    push(stack, WorkItem::Range(Range { old_end, new_end, ..range }))?;
+    Ok(true)
+}
+
+fn push<T, A: Allocator>(to: &mut Vec<T, A>, item: T) -> Result<(), DiffError> {
+    to.try_push(item).map_err(|r| DiffError::Alloc(r.why))
+}
+
 struct MiddleSnake {
     x0: usize,
     y0: usize,
@@ -238,137 +339,51 @@ struct MiddleSnake {
     y1: usize,
 }
 
+enum Middle {
+    /// On a shortest script.
+    Found(MiddleSnake),
+    /// The search was given up. No other point is as far from the start.
+    Furthest(MiddleSnake),
+}
+
 enum WorkItem {
-    Range { old_start: usize, old_end: usize, new_start: usize, new_end: usize },
+    Range(Range),
     Emit(Op),
 }
 
-struct MyersCtx<'a, T, A: Allocator> {
-    old: &'a [T],
-    new: &'a [T],
-    vf: &'a mut [isize],
-    vb: &'a mut [isize],
-    remaining: &'a mut usize,
-    budget: usize,
-    ops: &'a mut Vec<Op, A>,
+/// How far each diagonal reaches, from the start and from the end. The space serves all ranges.
+struct Frontier<A: Allocator> {
+    forward: Vec<isize, A>,
+    backward: Vec<isize, A>,
 }
 
-impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
-    fn conquer_iter(
-        &mut self,
-        old_start: usize,
-        old_end: usize,
-        new_start: usize,
-        new_end: usize,
-    ) -> Result<(), DiffError> using alloc: Alloc<'_> {
-        let mut stack = LinearGuard::new(cap::Vec::<WorkItem>::new(), move |v| v.drop_with(alloc));
-        stack
-            .try_push(WorkItem::Range { old_start, old_end, new_start, new_end })
-            .map_err(|r| DiffError::Alloc(r.why))?;
-
-        while let Some(item) = stack.pop() {
-            match item {
-                WorkItem::Emit(op) => push_op(self.ops, op)?,
-                WorkItem::Range { mut old_start, mut old_end, mut new_start, mut new_end } => {
-                    let old_slice = self.old.get(old_start..old_end).unwrap_or(&[]);
-                    let new_slice = self.new.get(new_start..new_end).unwrap_or(&[]);
-                    let prefix = common_prefix_len(old_slice, new_slice);
-                    if prefix > 0 {
-                        push_op(self.ops, Op::Equal { old_start, new_start, len: prefix })?;
-                        old_start += prefix;
-                        new_start += prefix;
-                    }
-                    let old_slice = self.old.get(old_start..old_end).unwrap_or(&[]);
-                    let new_slice = self.new.get(new_start..new_end).unwrap_or(&[]);
-                    let suffix = common_suffix_len(old_slice, new_slice);
-                    let suffix_old_start = old_end.saturating_sub(suffix);
-                    let suffix_new_start = new_end.saturating_sub(suffix);
-                    old_end = suffix_old_start;
-                    new_end = suffix_new_start;
-
-                    if suffix > 0 {
-                        stack
-                            .try_push(WorkItem::Emit(Op::Equal {
-                                old_start: suffix_old_start,
-                                new_start: suffix_new_start,
-                                len: suffix,
-                            }))
-                            .map_err(|r| DiffError::Alloc(r.why))?;
-                    }
-
-                    let n = old_end.saturating_sub(old_start);
-                    let m = new_end.saturating_sub(new_start);
-
-                    if n == 0 {
-                        if m > 0 {
-                            push_op(self.ops, Op::Insert { new_start, len: m })?;
-                        }
-                    } else if m == 0 {
-                        push_op(self.ops, Op::Delete { old_start, len: n })?;
-                    } else {
-                        let snake =
-                            self.find_middle_snake(old_start, old_end, new_start, new_end)?;
-                        let mid_old_0 = old_start + snake.x0;
-                        let mid_new_0 = new_start + snake.y0;
-                        let mid_old_1 = old_start + snake.x1;
-                        let mid_new_1 = new_start + snake.y1;
-
-                        // LIFO push order: right half, middle snake, left half (so left runs first).
-                        stack
-                            .try_push(WorkItem::Range {
-                                old_start: mid_old_1,
-                                old_end,
-                                new_start: mid_new_1,
-                                new_end,
-                            })
-                            .map_err(|r| DiffError::Alloc(r.why))?;
-                        if snake.x1 > snake.x0 {
-                            stack
-                                .try_push(WorkItem::Emit(Op::Equal {
-                                    old_start: mid_old_0,
-                                    new_start: mid_new_0,
-                                    len: snake.x1 - snake.x0,
-                                }))
-                                .map_err(|r| DiffError::Alloc(r.why))?;
-                        }
-                        stack
-                            .try_push(WorkItem::Range {
-                                old_start,
-                                old_end: mid_old_0,
-                                new_start,
-                                new_end: mid_new_0,
-                            })
-                            .map_err(|r| DiffError::Alloc(r.why))?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn find_middle_snake(
-        &mut self,
-        old_start: usize,
-        old_end: usize,
-        new_start: usize,
-        new_end: usize,
-    ) -> Result<MiddleSnake, DiffError> {
-        let old = self.old.get(old_start..old_end).unwrap_or(&[]);
-        let new = self.new.get(new_start..new_end).unwrap_or(&[]);
+impl<A: Allocator + Copy> Frontier<A> {
+    fn middle<T: Eq>(&mut self, old: &[T], new: &[T], most: usize, steps: &mut Steps) -> Result<Middle, DiffError> {
         let n = isize::try_from(old.len())
             .map_err(|_| DiffError::Alloc(AllocFailure::CapacityOverflow { what: "myers", len: old.len(), additional: 0 }))?;
         let m = isize::try_from(new.len())
             .map_err(|_| DiffError::Alloc(AllocFailure::CapacityOverflow { what: "myers", len: new.len(), additional: 0 }))?;
         let delta = n - m;
         let odd = (delta & 1) != 0;
-        let max_d = (n + m + 1) / 2;
+        let max_d = ((n + m + 1) / 2).min(isize::try_from(most).unwrap_or(isize::MAX));
         let offset = max_d + 1;
+        // Diagonals from -offset to offset. A row reads only what the rows before it wrote.
+        let room = usize::try_from(2 * offset + 1).map_err(|_| steps.over())?;
+        for side in [&mut self.forward, &mut self.backward] {
+            if side.len() < room {
+                side.try_reserve(room - side.len()).map_err(DiffError::Alloc)?;
+                while side.len() < room {
+                    push(side, 0)?;
+                }
+            }
+        }
+        let (vf, vb) = (self.forward.as_mut_slice(), self.backward.as_mut_slice());
 
         if let Ok(init_idx) = usize::try_from(offset + 1) {
-            if let Some(slot) = self.vf.get_mut(init_idx) {
+            if let Some(slot) = vf.get_mut(init_idx) {
                 *slot = 0;
             }
-            if let Some(slot) = self.vb.get_mut(init_idx) {
+            if let Some(slot) = vb.get_mut(init_idx) {
                 *slot = 0;
             }
         }
@@ -377,15 +392,12 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
             // Forward search: k in [-d, d] step 2.
             let mut k = -d;
             while k <= d {
-                if *self.remaining == 0 {
-                    return Err(DiffError::BudgetExceeded { steps: self.budget });
-                }
-                *self.remaining -= 1;
+                steps.spend(1)?;
 
                 let ki = usize::try_from(k + offset)
-                    .map_err(|_| DiffError::BudgetExceeded { steps: self.budget })?;
-                let prev_f = self.vf.get(ki.saturating_sub(1)).copied().unwrap_or(0);
-                let next_f = self.vf.get(ki.saturating_add(1)).copied().unwrap_or(0);
+                    .map_err(|_| steps.over())?;
+                let prev_f = vf.get(ki.saturating_sub(1)).copied().unwrap_or(0);
+                let next_f = vf.get(ki.saturating_add(1)).copied().unwrap_or(0);
                 let mut x =
                     if k == -d || (k != d && prev_f < next_f) { next_f } else { prev_f + 1 };
                 let mut y = x - k;
@@ -401,7 +413,7 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
                         break;
                     }
                 }
-                if let Some(slot) = self.vf.get_mut(ki) {
+                if let Some(slot) = vf.get_mut(ki) {
                     *slot = x;
                 }
 
@@ -409,14 +421,14 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
                     let rk = delta - k;
                     if rk >= -(d - 1) && rk <= d - 1 {
                         if let Ok(rki) = usize::try_from(rk + offset) {
-                            let rx = self.vb.get(rki).copied().unwrap_or(0);
+                            let rx = vb.get(rki).copied().unwrap_or(0);
                             if x + rx >= n {
-                                return Ok(MiddleSnake {
+                                return Ok(Middle::Found(MiddleSnake {
                                     x0: usize::try_from(x0).unwrap_or(0),
                                     y0: usize::try_from(y0).unwrap_or(0),
                                     x1: usize::try_from(x).unwrap_or(0),
                                     y1: usize::try_from(y).unwrap_or(0),
-                                });
+                                }));
                             }
                         }
                     }
@@ -427,15 +439,12 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
             // Backward search: rk in [-d, d] step 2.
             let mut rk = -d;
             while rk <= d {
-                if *self.remaining == 0 {
-                    return Err(DiffError::BudgetExceeded { steps: self.budget });
-                }
-                *self.remaining -= 1;
+                steps.spend(1)?;
 
                 let rki = usize::try_from(rk + offset)
-                    .map_err(|_| DiffError::BudgetExceeded { steps: self.budget })?;
-                let prev_b = self.vb.get(rki.saturating_sub(1)).copied().unwrap_or(0);
-                let next_b = self.vb.get(rki.saturating_add(1)).copied().unwrap_or(0);
+                    .map_err(|_| steps.over())?;
+                let prev_b = vb.get(rki.saturating_sub(1)).copied().unwrap_or(0);
+                let next_b = vb.get(rki.saturating_add(1)).copied().unwrap_or(0);
                 let mut rx =
                     if rk == -d || (rk != d && prev_b < next_b) { next_b } else { prev_b + 1 };
                 let mut ry = rx - rk;
@@ -451,7 +460,7 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
                         break;
                     }
                 }
-                if let Some(slot) = self.vb.get_mut(rki) {
+                if let Some(slot) = vb.get_mut(rki) {
                     *slot = rx;
                 }
 
@@ -459,14 +468,14 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
                     let k = delta - rk;
                     if k >= -d && k <= d {
                         if let Ok(ki) = usize::try_from(k + offset) {
-                            let fx = self.vf.get(ki).copied().unwrap_or(0);
+                            let fx = vf.get(ki).copied().unwrap_or(0);
                             if fx + rx >= n {
-                                return Ok(MiddleSnake {
+                                return Ok(Middle::Found(MiddleSnake {
                                     x0: usize::try_from(n - rx).unwrap_or(0),
                                     y0: usize::try_from(m - ry).unwrap_or(0),
                                     x1: usize::try_from(n - rx0).unwrap_or(0),
                                     y1: usize::try_from(m - ry0).unwrap_or(0),
-                                });
+                                }));
                             }
                         }
                     }
@@ -475,6 +484,18 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
             }
         }
 
-        Ok(MiddleSnake { x0: old.len(), y0: 0, x1: old.len(), y1: 0 })
+        // Given up: the rows of `max_d` are complete. The furthest point from the start has at least one change before it.
+        let mut best = (0, 0);
+        let mut k = -max_d;
+        while k <= max_d {
+            let x = usize::try_from(k + offset).ok().and_then(|at| vf.get(at)).copied().unwrap_or(0).clamp(0, n);
+            let y = (x - k).clamp(0, m);
+            if x - y == k && x + y > best.0 + best.1 {
+                best = (x, y);
+            }
+            k += 2;
+        }
+        let (x, y) = (usize::try_from(best.0).unwrap_or(0), usize::try_from(best.1).unwrap_or(0));
+        Ok(Middle::Furthest(MiddleSnake { x0: x, y0: y, x1: x, y1: y }))
     }
 }
