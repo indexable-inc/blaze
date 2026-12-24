@@ -1,7 +1,8 @@
 //! Which first path segments of a crate's source can be packages. A name that the crate declares itself is its own.
 //! Conditions on items are evaluated. What a macro makes is not seen, nor what only a glob of another crate brings in.
 const std = @import("std");
-const below = @import("../paths.zig").below;
+const Reach = @import("reach.zig").Reach;
+const refused = @import("reach.zig").why;
 const modules = @import("../names/modules.zig");
 const lexer = @import("../syntax/lexer.zig");
 const cfg = @import("cfg.zig");
@@ -37,10 +38,10 @@ pub const Result = struct {
     proc_macro: bool = false,
 };
 
-/// Reads only what lies in the package, whatever a `#[path]` says.
+/// Reads only what the compiler would read for the package, whatever a `#[path]` says.
 const Reader = struct {
     io: Io,
-    root: S,
+    reach: Reach,
 
     fn read(a: A, file: []const u8) anyerror![]const u8 {
         const self = current orelse return error.NoSourceRoot;
@@ -48,7 +49,7 @@ const Reader = struct {
     }
     fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
         const real = try Io.Dir.cwd().realPathFileAlloc(self.io, file, a);
-        if (below(self.root, real) == null) return error.OutsideSourceRoot;
+        _ = try self.reach.check(real);
         return real;
     }
 };
@@ -60,8 +61,8 @@ fn enter(reader: ?Reader) ?Reader {
 }
 
 /// The names in `files`, each the root of a crate of the package in `dir`, as compiled under `flags`.
-pub fn of(a: A, io: Io, dir: S, files: []const S, flags: []const S) !Result {
-    const reader: Reader = .{ .io = io, .root = try Io.Dir.cwd().realPathFileAlloc(io, dir, a) };
+pub fn of(a: A, io: Io, reach: Reach, dir: S, files: []const S, flags: []const S) !Result {
+    const reader: Reader = .{ .io = io, .reach = reach };
     const previous = enter(reader);
     defer _ = enter(previous);
     var out: Result = .{};
@@ -398,8 +399,8 @@ const Source = struct {
                     defer explicit = null;
                     i += 3;
                     const child = here.dir.child(a, a, name, explicit, inline_, Reader.read) catch |err| {
-                        // Name collection reports missing modules.
-                        if (err != error.FileNotFound) return err;
+                        // Name collection reports missing and refused modules.
+                        if (err != error.FileNotFound and refused(err) == null) return err;
                         continue;
                     };
                     if (inline_) {
@@ -434,7 +435,7 @@ const Source = struct {
             }
             if (tag.isIdentLike() and tags[i + 1] == .bang and s.is(i, "include") and tags[i + 2] == .l_paren) if (try s.string(i + 3)) |name| {
                 const file = try path.join(a, &.{ path.dirname(s.name) orelse ".", name });
-                if (Reader.read(a, file)) |bytes| try w.file(file, bytes, here.dir, here.scope, depth + 1) else |err| if (err != error.FileNotFound and err != error.OutsideSourceRoot) return err;
+                if (Reader.read(a, file)) |bytes| try w.file(file, bytes, here.dir, here.scope, depth + 1) else |err| if (err != error.FileNotFound and refused(err) == null) return err;
             };
             i += 1;
         }
@@ -442,7 +443,7 @@ const Source = struct {
 };
 
 fn expectNames(a: A, io: Io, dir: S, flags: []const S, want: []const S) !void {
-    const got = (try of(a, io, dir, &.{"lib.rs"}, flags)).names.keys();
+    const got = (try of(a, io, .{ .dirs = &.{try Io.Dir.cwd().realPathFileAlloc(io, dir, a)} }, dir, &.{"lib.rs"}, flags)).names.keys();
     for (want) |name| {
         for (got) |x| {
             if (eq(x, name)) break;
@@ -511,6 +512,6 @@ test "rust.package references know a crate of macros by its exports" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "macros.rs", .data = "#[proc_macro_derive(Row, attributes(row))] pub fn row(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "plain.rs", .data = "fn f(x: proc_macro::TokenStream) {}" });
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expect((try of(a, t.io, root, &.{"macros.rs"}, &.{})).proc_macro);
-    try t.expect(!(try of(a, t.io, root, &.{"plain.rs"}, &.{})).proc_macro);
+    try t.expect((try of(a, t.io, .{ .dirs = &.{root} }, root, &.{"macros.rs"}, &.{})).proc_macro);
+    try t.expect(!(try of(a, t.io, .{ .dirs = &.{root} }, root, &.{"plain.rs"}, &.{})).proc_macro);
 }

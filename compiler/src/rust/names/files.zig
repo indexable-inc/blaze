@@ -121,6 +121,8 @@ pub const Files = struct {
     read: modules.Read,
     /// Null when no other thread helps.
     queue: ?*Queue = null,
+    /// The crate's place in the plan, for who reads its files.
+    unit: u32 = 0,
     ahead: std.StringHashMapUnmanaged(*File) = .empty,
     /// The crate is built. Files still waiting were guesses.
     over: std.atomic.Value(bool) = .init(false),
