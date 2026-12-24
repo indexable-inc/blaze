@@ -1,14 +1,12 @@
-//! Typed shortcuts: JSON bytes straight to a [`FromValue`] type, and a [`ToValue`] type straight
-//! to JSON text, through a [`Value`] in between (`serde_json::from_slice` and `to_string`'s
-//! places). Reading is strict twice over: the JSON reader's rules, then the type's (unknown
-//! fields refused, no kind read as another).
+//! JSON bytes to a tree and from it to a [`FromValue`] type, for one whose errors say the path or
+//! that keeps parts of the tree. Reading is strict twice over: the JSON reader's rules, then the type's
+//! (unknown fields refused, no kind read as another).
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
-use blaze_own::{Alloc, String, cap, planted::NoPlant};
+use blaze_data::{Cursor, FromValue, ShapeError};
 
-use crate::{Error, Limits, WriteError, WriteOptions, read_in, to_string_in, to_string_planted};
+use crate::{Error, Limits, read_in};
 
 /// Why [`from_slice_in`] made no value: the bytes are no JSON, or the JSON does not fit the type.
 pub enum FromJsonError<A: Allocator> {
@@ -58,33 +56,4 @@ pub fn from_slice_in<T: FromValue<A>, A: Allocator + Clone>(
 ) -> Result<T, FromJsonError<A>> {
     let value = read_in(bytes, limits, alloc.clone())?;
     Ok(Cursor::root(&value, alloc).get::<T>()?)
-}
-
-/// `bytes` as JSON under [`Limits::SHIPPED`], read as a `T` in `A`'s default allocator
-/// (`from_slice::<Settings, Global>(bytes)`).
-pub fn from_slice<T: FromValue<A>, A: Allocator + Clone + Default>(bytes: &[u8]) -> Result<T, FromJsonError<A>> {
-    from_slice_in(bytes, Limits::SHIPPED, A::default())
-}
-
-/// `value` as JSON text written as `options` says, in `alloc`.
-pub fn to_string_of_in<T: ToValue<B> + ?Sized, B: Allocator + Clone>(
-    value: &T,
-    options: WriteOptions,
-    alloc: B,
-) -> Result<String<B>, WriteError<B>> {
-    to_string_in(&value.to_value(alloc.clone()), options, alloc)
-}
-
-/// Compact JSON with sorted keys. Release the result with the same capability.
-pub fn to_string<'a, T: ToValue<Alloc<'a>> + ?Sized>(
-    value: &T,
-) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
-    to_string_planted(&value.to_value(alloc), WriteOptions::COMPACT, NoPlant)
-}
-
-/// Sorted keys and a two-space indent. Release the result with the same capability.
-pub fn to_string_pretty<'a, T: ToValue<Alloc<'a>> + ?Sized>(
-    value: &T,
-) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
-    to_string_planted(&value.to_value(alloc), WriteOptions::PRETTY, NoPlant)
 }

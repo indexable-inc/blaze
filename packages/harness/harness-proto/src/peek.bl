@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
-use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell, Value};
 use blaze_own::{DefaultIn, String};
 use crate::OwnedVec;
 
@@ -33,9 +33,9 @@ impl GhKind {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for GhKind {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.name().to_value(alloc)
+impl Tell for GhKind {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.name().tell(to)
     }
 }
 
@@ -112,9 +112,9 @@ impl GhState {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for GhState {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.name().to_value(alloc)
+impl Tell for GhState {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.name().tell(to)
     }
 }
 
@@ -145,9 +145,9 @@ impl GhCi {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for GhCi {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.name().to_value(alloc)
+impl Tell for GhCi {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.name().tell(to)
     }
 }
 
@@ -240,9 +240,9 @@ impl GhCheckState {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for GhCheckState {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.name().to_value(alloc)
+impl Tell for GhCheckState {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.name().tell(to)
     }
 }
 
@@ -353,9 +353,9 @@ impl<A: Allocator + Clone> DefaultIn<A> for PageMeta<A> {
 
 // ---------------------------------------------------------------- writing and reading
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for GhRef<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for GhRef<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("kind", &self.kind).field("repo", &self.repo).field("n", &self.n);
         o.done()
     }
@@ -367,9 +367,9 @@ impl<A: Allocator + Clone> FromValue<A> for GhRef<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for GhItem<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for GhItem<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("kind", &self.kind)
             .field("repo", &self.repo)
             .field("n", &self.n)
@@ -409,9 +409,9 @@ impl<A: Allocator + Clone> FromValue<A> for GhItem<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for GhCheck<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for GhCheck<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("name", &self.name)
             .field("state", &self.state)
             .text_unless_empty("workflow", &self.workflow)
@@ -441,9 +441,9 @@ impl<A: Allocator + Clone> FromValue<A> for GhCheck<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for GhChecks<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for GhChecks<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("repo", &self.repo)
             .field("n", &self.n)
             .field("checks", &self.checks)
@@ -469,9 +469,9 @@ impl<A: Allocator + Clone> FromValue<A> for GhChecks<A> {
     }
 }
 
-impl<A: Allocator, B: Allocator + Clone> ToValue<B> for PageMeta<A> {
-    fn to_value(&self, alloc: B) -> Value<B> {
-        let mut o = Out::new(alloc);
+impl<A: Allocator> Tell for PageMeta<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut o = Out::new(to);
         o.field("url", &self.url)
             .field("title", &self.title)
             .field("description", &self.description)

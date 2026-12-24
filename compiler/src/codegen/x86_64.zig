@@ -413,6 +413,8 @@ fn ArchConfig(comptime win: bool) type {
             return false;
         }
         pub const REMAT_CONSTANTS = false;
+        /// The code around a call does not do it yet.
+        pub const SAVES = false;
         pub const NATIVE_CALLER_REGS = CALLER_REGS;
         pub const MAX_FRAME = std.math.maxInt(u24);
         pub fn guardedFrame(_: @This().CodegenMode) bool {

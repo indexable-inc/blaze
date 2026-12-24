@@ -138,9 +138,11 @@ fn turnHalves(scratch: std.mem.Allocator, f: *F) !bool {
             if (inner != input.value and ops[inner] == .ror32) input.set(f, i, inner);
         }
     }
-    var none: opt.wanted.Inputs = .empty;
-    _ = try opt.wanted.reread(f, &.{}, order, &none, scratch);
-    std.debug.assert(none.items.len == 0);
+    // Two shifts stay two here: one would need a new constant.
+    var later: opt.wanted.Later = .{};
+    defer later.deinit(scratch);
+    _ = try opt.wanted.reread(f, &.{}, order, &later, scratch);
+    std.debug.assert(later.zeroed.items.len == 0);
     return true;
 }
 

@@ -398,10 +398,10 @@ fn cbor_is_deterministic_and_in_key_order() {
 }
 
 fn check_cbor(report: Report) {
-    use blaze_data::{Order, ToValue, Visit, Walk};
+    use blaze_data::{Order, Value, Visit, Walk};
 
     let alloc = blaze_own::testing::heap().alloc();
-    let value = report.to_value(alloc);
+    let value = Value::from_in(&report, alloc);
     // Every struct declares its fields in deterministic CBOR's key order (the shorter key first,
     // then bytewise) and its value inserts them so: the writer has nothing to put in order.
     let keys = |order: Order| {
@@ -412,7 +412,7 @@ fn check_cbor(report: Report) {
     assert!(keys(Order::Insertion).eq(keys(Order::LengthFirst)));
     let bytes = blaze_cbor::to_vec_in(&value, alloc);
     // The same report gives the same bytes.
-    assert_eq!(bytes.as_slice(), blaze_cbor::to_vec_in(&report.to_value(alloc), alloc).as_slice());
+    assert_eq!(bytes.as_slice(), blaze_cbor::to_vec_in(&Value::from_in(&report, alloc), alloc).as_slice());
     // The reader refuses any encoding that is not the deterministic one.
     let Ok(read) = blaze_cbor::read_in(bytes.as_slice(), blaze_cbor::Limits::SHIPPED, alloc) else {
         panic!("invalid deterministic CBOR");

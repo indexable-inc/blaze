@@ -579,6 +579,26 @@ fn copy_back_repeats_like_a_byte_loop() {
 }
 
 #[test]
+fn extend_until_takes_what_stands_before_the_stop() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    for len in 0..50 {
+        for stop in 0..=len {
+            let mut bytes = [b'.'; 50];
+            bytes[len] = b'!';
+            bytes[stop] = b'!';
+            let mut v = Vec::new_in(&alloc);
+            v.extend_from_slice(b"ab");
+            // The stop past the end is not seen.
+            assert_eq!(v.try_extend_until(&bytes[..len], b'!').expect("room"), stop);
+            assert_eq!(v.len(), 2 + stop);
+            assert_eq!(&v[..2], b"ab");
+            assert!(v[2..].iter().all(|&byte| byte == b'.'));
+        }
+    }
+    alloc.check()
+}
+
+#[test]
 fn vec_zeroed_holds_zeros() -> Result<(), Broke> {
     let alloc = Counting::new();
     for len in [0, 1, 4096, 100_000] {

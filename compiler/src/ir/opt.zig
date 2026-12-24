@@ -11,7 +11,7 @@ pub const optimizeFuncDev = pipeline.optimizeFuncDev;
 pub const optimizeScalar = pipeline.optimizeScalar;
 
 /// By name, so that a build can go without some.
-pub const passes = @import("opt/passes.zig");
+pub const passes = @import("passes.zig");
 
 /// Limits and single decisions, for a search that tries others.
 pub const choices = @import("opt/choices.zig");

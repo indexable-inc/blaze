@@ -73,6 +73,7 @@ const table = .{
     .{ "(lsr (shl x A) A)", "(bit_and x ones>>A)", "A<W" },
     .{ "(shl (lsr x A) A)", "(bit_and x ones<<A)", "A<W" },
     .{ "(bit_or (bit_and x A) (bit_and x B))", "(bit_and x A|B)" },
+    .{ "(sub x (bit_and x A))", "(bit_and x ~A)" },
     // A mask of bits that the shift drops anyway.
     .{ "(lsr (bit_and x A) B)", "(lsr x B)", "B<W,A>>B=ones>>B" },
     .{ "(shl (bit_and x A) B)", "(shl x B)", "B<W,A<<B=ones<<B" },
@@ -142,7 +143,7 @@ const table = .{
     .{ "(low64 x)", "x" },
 };
 
-const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"A*B+C", @"A+C" };
+const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"~A", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"A*B+C", @"A+C" };
 const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B" };
 
 pub const Head = union(enum) {
@@ -233,6 +234,7 @@ fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
         .@"A+1" => a + 1,
         .@"A+B" => a +% b,
         .@"A-B" => a -% b,
+        .@"~A" => ~a,
         .@"A&B" => a & b,
         .@"A|B" => a | b,
         .@"ones>>A" => std.math.shr(T, std.math.maxInt(T), a),
@@ -471,7 +473,7 @@ pub fn isBool(facts: *const Facts, op: Op, b: Id, c: Id) bool {
     };
 }
 
-fn atMostOne(facts: *const Facts, id: Id) bool {
+pub fn atMostOne(facts: *const Facts, id: Id) bool {
     return facts.is_bool.get(id) or (facts.is_const.get(id) and facts.values[id] <= 1);
 }
 

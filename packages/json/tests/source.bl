@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use blaze_typed::{Source, Take};
 
-use blaze_json::{Error, Expected, Limits, Text, What, take};
+use blaze_json::{Error, Expected, Limits, Text, What, from_slice};
 
 fn from<T: Take>(text: &str) -> Result<T, Error> {
-    take(text.as_bytes(), Limits::SHIPPED)
+    from_slice(text.as_bytes())
 }
 
 /// Where taking a `T` stops, and why.
@@ -62,7 +62,7 @@ fn texts() {
     assert_eq!(stop::<String>("\"a\nb\""), (2, What::Control { byte: b'\n' }));
     assert_eq!(stop::<String>(r#""\ud83d""#), (1, What::LoneSurrogate));
     assert_eq!(stop::<String>("7"), (0, What::Unexpected { found: '7', expected: Expected::Text }));
-    assert_eq!(take::<String>(b"\"\xff\"", Limits::SHIPPED).map_err(|error| error.what), Err(What::Utf8));
+    assert_eq!(from_slice::<String>(b"\"\xff\"").map_err(|error| error.what), Err(What::Utf8));
 }
 
 #[test]
@@ -91,11 +91,15 @@ impl Take for Deep {
     }
 }
 
+/// Three lists deep at most.
+fn deep(text: &[u8]) -> Result<Deep, Error> {
+    Text::new(text, Limits { most_depth: 3, ..Limits::SHIPPED })?.all()
+}
+
 #[test]
 fn depth_has_a_limit() {
-    let limits = Limits { most_depth: 3, ..Limits::SHIPPED };
-    assert_eq!(take::<Deep>(b"[[[],[]]]", limits).map(|deep| deep.0.len()), Ok(1));
-    let error = take::<Deep>(b"[[[[]]]]", limits).map(|_| ());
+    assert_eq!(deep(b"[[[],[]]]").map(|deep| deep.0.len()), Ok(1));
+    let error = deep(b"[[[[]]]]").map(|_| ());
     assert_eq!(error, Err(Error { at: 3, what: What::TooDeep { most: 3 } }));
 }
 

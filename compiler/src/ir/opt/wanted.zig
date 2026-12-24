@@ -93,26 +93,38 @@ fn constant(f: *const F, id: Id) ?u64 {
 /// bits of `a | b` already wanted those bits of `a`. So a fact may show that an input is not needed, and never that the
 /// one that stays has other bits clear.
 pub fn run(a: A, f: *F, settled: []const facts.Range, order: []const ssa.BlockId, scratch: A) !bool {
-    var zeroed: Inputs = .empty;
-    defer zeroed.deinit(scratch);
-    const changed = try reread(f, settled, order, &zeroed, scratch);
-    if (zeroed.items.len == 0) return changed;
+    var later: Later = .{};
+    defer later.deinit(scratch);
+    const changed = try reread(f, settled, order, &later, scratch);
+    if (later.zeroed.items.len == 0 and later.shifts.items.len == 0) return changed;
     var plan: Plan = .{ .a = scratch, .base = f.insts.len };
     defer plan.deinit();
     const zero = try plan.emit(ssa.Inst.makeConst(.u64, 0));
+    for (later.shifts.items) |*s| s.x.rhs = try plan.emit(ssa.Inst.makeConst(.u64, s.x.rhs));
     try plan.stage(f.blocks.items[0].inst_start + 1, .insert);
     const ready = try plan.prepare(a, f);
     defer ready.deinit();
-    for (zeroed.items) |z| z.input.set(f, z.user, zero);
+    for (later.zeroed.items) |z| z.input.set(f, z.user, zero);
+    for (later.shifts.items) |s| f.insts.set(s.at, s.x);
     _ = ready.apply();
     return true;
 }
 
-pub const Inputs = std.ArrayList(struct { user: usize, input: ssa.Operand });
+/// What needs a new constant, for the caller.
+pub const Later = struct {
+    /// Inputs that are zero where they are read. With nothing settled there is none.
+    zeroed: std.ArrayList(struct { user: usize, input: ssa.Operand }) = .empty,
+    /// Two shifts as one. `rhs` is still the distance and not a value.
+    shifts: std.ArrayList(struct { at: usize, x: ssa.Inst }) = .empty,
 
-/// Takes inputs from further back, in place. Those that are zero where they are read are for the caller: with nothing
-/// settled there is none.
-pub fn reread(f: *F, settled: []const facts.Range, order: []const ssa.BlockId, zeroed: *Inputs, scratch: A) A.Error!bool {
+    pub fn deinit(l: *Later, a: A) void {
+        l.zeroed.deinit(a);
+        l.shifts.deinit(a);
+    }
+};
+
+/// Takes inputs from further back, in place.
+pub fn reread(f: *F, settled: []const facts.Range, order: []const ssa.BlockId, later: *Later, scratch: A) A.Error!bool {
     const wanted = try Wanted.of(f, order, scratch);
     defer scratch.free(wanted.bits);
     var changed = false;
@@ -126,7 +138,7 @@ pub fn reread(f: *F, settled: []const facts.Range, order: []const ssa.BlockId, z
                 if (!word(f, input.value) or f.insts.items(.op)[input.value] == .const_u64) continue;
                 const bits = Wanted.reads(f, x, input.value, wanted.bits[i]);
                 if (x.op == .phi and clear(settled, input.value, bits)) {
-                    try zeroed.append(scratch, .{ .user = i, .input = input });
+                    try later.zeroed.append(scratch, .{ .user = i, .input = input });
                     continue;
                 }
                 const v = back(f, settled, input.value, bits);
@@ -134,9 +146,31 @@ pub fn reread(f: *F, settled: []const facts.Range, order: []const ssa.BlockId, z
                 input.set(f, i, v);
                 changed = true;
             }
+            if (oneShift(f, f.insts.get(i), wanted.bits[i])) |one| try later.shifts.append(scratch, .{ .at = i, .x = one });
         }
     }
     return changed;
+}
+
+/// A shift out and one of another distance back are one, for a reader of `bits` that the way out did not lose. So a field
+/// of a word that was just packed comes from the field itself.
+fn oneShift(f: *const F, x: ssa.Inst, bits: u64) ?ssa.Inst {
+    if (x.op != .shl and x.op != .lsr) return null;
+    const by: u6 = @truncate(constant(f, x.rhs) orelse return null);
+    var from = x.lhs;
+    while (from < f.insts.len and f.insts.items(.op)[from] == .copy) from = f.insts.items(.lhs)[from];
+    if (from >= f.insts.len) return null;
+    const inner = f.insts.get(from);
+    if (inner.op != @as(Op, if (x.op == .lsr) .shl else .lsr) or inner.ty != .u64 or !word(f, inner.lhs)) return null;
+    const out: u6 = @truncate(constant(f, inner.rhs) orelse return null);
+    const kept = if (x.op == .lsr) @as(u64, full) >> by else @as(u64, full) << by;
+    // One distance for both is no shift at all: `before`.
+    if (out == by or bits & ~kept != 0) return null;
+    var one = x;
+    one.op = if (by > out) x.op else inner.op;
+    one.lhs = inner.lhs;
+    one.rhs = if (by > out) by - out else out - by;
+    return one;
 }
 
 /// Whether every bit in `bits` is zero wherever `id` is used.
@@ -282,4 +316,40 @@ test "the payload that comes with a tag goes when only the tag is read" {
     try t.expect(try run(a, &f, s.settled, tree.rpo_order, a));
     const mask = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
     try t.expect(mask.op == .bit_and and f.insts.items(.op)[mask.lhs] == .param);
+}
+
+test "a field of a word that was just packed is the field itself" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][3]u6{ .{ 8, 16, 0 }, .{ 24, 8, 0 }, .{ 40, 48, 8 }, .{ 8, 56, 48 }, .{ 8, 60, 0 } }) |shifts| {
+        var b = try ssa.SsaBuilder.init(a, "field", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const byte = try b.constU64(0xff);
+        // Four bytes of the parameter in another order, moved as a whole, and one of them read.
+        const x = try b.param(0);
+        var word_ = try b.bitAnd(x, byte);
+        for ([_]u64{ 32, 8, 16 }, 1..) |from, to| {
+            const part = try b.bitAnd(try b.lsr(x, try b.constU64(from)), byte);
+            word_ = try b.bitOr(word_, try b.shl(part, try b.constU64(8 * to)));
+        }
+        const moved = try b.shl(word_, try b.constU64(shifts[0]));
+        try b.ret(try b.bitAnd(try b.lsr(moved, try b.constU64(shifts[1])), byte));
+        var f = try b.finish();
+        const module: ssa.Module = .{};
+        const inputs = [_]u64{ 0, full, 0x0123456789abcdef, 0xf0e1d2c3b4a59687 };
+        var want: [inputs.len]u64 = undefined;
+        for (inputs, &want) |input, *w| {
+            var m = ssa.Interp.init(a, &module, .{});
+            w.* = try (try m.run(&f, &.{.{ .word = input }})).bits();
+        }
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        for (inputs, want) |input, w| {
+            var m = ssa.Interp.init(a, &module, .{});
+            try t.expectEqual(w, try (try m.run(&f, &.{.{ .word = input }})).bits());
+        }
+        for (f.insts.items(.op)) |op| try t.expect(op != .bit_or);
+    }
 }

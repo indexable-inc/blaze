@@ -169,6 +169,7 @@ comptime {
     _ = @import("rust/code/float_calls.zig");
     _ = @import("rust/code/floats.zig");
     _ = @import("rust/code/frame.zig");
+    _ = @import("rust/code/handover_test.zig");
     _ = @import("rust/code/intrinsics_test.zig");
     _ = @import("rust/code/large_oracle.zig");
     _ = @import("rust/code/location_test.zig");
@@ -364,6 +365,7 @@ comptime {
     _ = @import("rust/tests/flow/unions.zig");
     _ = @import("rust/tests/fusion.zig");
     _ = @import("rust/tests/given.zig");
+    _ = @import("rust/tests/handover.zig");
     _ = @import("rust/tests/host/package.zig");
     _ = @import("rust/tests/host/source.zig");
     _ = @import("rust/tests/host/without.zig");

@@ -19,7 +19,7 @@
 //! write (a token compared as text): [`decode_array`], [`decode_lower_array`] (both `const`),
 //! [`decode_into`], [`decode_in`], [`decode_u64`]; one digit: [`nibble`], [`nibble_lower`]. A
 //! refusal is a [`DecodeError`] naming the offset and the byte. [`decode_word`] checks eight
-//! digits together when the caller only needs success or failure. [`is_encoding`] compares a text
+//! digits together when the caller only needs success or failure, and [`encode_word`] writes them. [`is_encoding`] compares a text
 //! with the encoding of bytes without writing it.
 //!
 //! Sixteen bytes encode at a time by vector arithmetic. The tests compare
@@ -111,6 +111,20 @@ const fn digit_value(byte: u8, lower: bool) -> u8 {
     let number = byte.wrapping_sub(b'0');
     let letter = (byte | if lower { 0 } else { 32 }).wrapping_sub(b'a');
     if number < 10 { number } else if letter < 6 { letter + 10 } else { 16 }
+}
+
+/// Four bytes as eight lowercase digits, high nibble first: the way back of [`decode_word`].
+#[inline(always)]
+#[must_use]
+pub const fn encode_word(bytes: [u8; 4]) -> [u8; 8] {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let [a, b, c, d] = bytes;
+    // Each byte in the first of two lanes.
+    let spread = u64::from_le_bytes([a, 0, b, 0, c, 0, d, 0]);
+    let nibbles = ((spread >> 4) | (spread << 8)) & (ONES * 15);
+    // Adding six crosses 16 exactly for a through f. No lane carries: the most is 15 + 48 + 39.
+    let letters = ((nibbles + ONES * 6) >> 4) & ONES;
+    (nibbles + ONES * 48 + letters * 39).to_le_bytes()
 }
 
 /// Decode eight hexadecimal digits of either case, most significant nibble first.
@@ -214,6 +228,10 @@ fn encode_text<'o>(mut bytes: &[u8], out: &'o mut [u8], upper: bool) -> &'o str 
     if !upper {
         while let Some((&block, rest)) = bytes.split_first_chunk::<16>() {
             encode16(block, &mut out);
+            bytes = rest;
+        }
+        while let Some((&word, rest)) = bytes.split_first_chunk::<4>() {
+            out.word(encode_word(word));
             bytes = rest;
         }
     }

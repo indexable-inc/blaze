@@ -19,7 +19,7 @@
 
 use std::alloc::Global;
 
-pub use blaze_data::{Int, Kind, ToValue};
+pub use blaze_data::{Int, Kind, Tell};
 use blaze_json::{BytesAs, KeyOrder, Limits, Style, WriteOptions};
 
 /// A JSON value: maps keep their keys' order.
@@ -96,8 +96,8 @@ pub fn key(s: &str) -> Text {
 
 /// `x` as a value: a number, a `bool`, a `&str` or `String`, an `Option` (`None` is null), a
 /// slice or `Vec` of those, a [`Value`] or [`Map`] (copied).
-pub fn of<T: ToValue<Global> + ?Sized>(x: &T) -> Value {
-    x.to_value(Global)
+pub fn of<T: Tell + ?Sized>(x: &T) -> Value {
+    Value::from_in(x, Global)
 }
 
 /// An empty object.

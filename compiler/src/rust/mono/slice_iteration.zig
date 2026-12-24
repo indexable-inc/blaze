@@ -81,7 +81,7 @@ const Cursor = struct {
 
 const Map = struct { init: u32, step: u32, op: ssa.Op };
 
-// Consume every instruction. In particular neither iterator slot escapes,
+// Consume every instruction. In particular the iterator's slot does not escape,
 // the pointer is used only for this byte, and neither arm has extra effects.
 pub fn match(f: *const F) Miss!Map {
     var c = Cursor{ .f = f };
@@ -89,18 +89,14 @@ pub fn match(f: *const F) Miss!Map {
     const base = try c.take(.param, null, null, 0);
     const len = try c.take(.param, null, null, 1);
     const byte = try c.take(.param, null, null, 2);
-    const tmp = try c.take(.stack_alloc, 16, 8, null);
+    // The binding has the place of the call's result.
     const iter = try c.take(.stack_alloc, 16, 8, null);
     const mask = try c.take(.bit_and, byte, try c.literal(255), null);
     const from = c.stated(base);
-    const out = try c.take(.reinterpret, tmp, null, null);
+    const out = try c.take(.reinterpret, iter, null, null);
     const init = try c.call(&.{ out, from, len });
     try c.jump(1);
     try c.block(1);
-    for ([_]u32{ 0, 8 }) |offset| {
-        const word = try c.take(.load64, tmp, offset, null);
-        _ = try c.take(.store64, iter, word, offset);
-    }
     try c.jump(2);
     try c.block(2);
     const receiver = c.stated(try c.take(.reinterpret, c.stated(iter), null, null));

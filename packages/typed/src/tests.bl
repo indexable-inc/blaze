@@ -12,6 +12,7 @@ type Piece {
     Int(i64) |
     Float(f64) |
     Text(String) |
+    Bytes(Vec<u8>) |
     Key(String) |
     /// A key in a spelling that `is_key` does not see through.
     OddKey(String) |
@@ -33,6 +34,7 @@ impl Sink for Told {
     fn key_shown<T: Show + ?Sized>(mut self, key: &T) -> Result<(), String> { self.add(Piece::Key(to_string(key))) }
     fn float(mut self, value: f64) -> Result<(), String> { self.add(Piece::Float(value)) }
     fn text(mut self, value: &str) -> Result<(), String> { self.add(Piece::Text(value.to_string())) }
+    fn bytes(mut self, value: &[u8]) -> Result<(), String> { self.add(Piece::Bytes(value.to_vec())) }
     fn start_list(mut self, _len: usize) -> Result<(), String> { self.add(Piece::List) }
     fn start_map(mut self, _len: usize) -> Result<(), String> { self.add(Piece::Map) }
     fn key(mut self, key: &str) -> Result<(), String> { self.add(Piece::Key(key.to_string())) }
@@ -280,4 +282,20 @@ fn to_string<T: Show + ?Sized>(value: &T) -> String {
     let mut text = blaze_own::String::new_in(std::alloc::Global);
     value.show(mut text);
     text.as_str().to_string()
+}
+
+#[test]
+fn fields_one_after_the_other() {
+    let mut told = Told(pieces: Vec::new());
+    told.start_map(0).unwrap();
+    told.field("id", &7u64).unwrap();
+    told.opt_field("name", &Some("x")).unwrap();
+    told.opt_field("size", &None::<u32>).unwrap();
+    told.field("path", std::path::Path::new("a/b")).unwrap();
+    told.end().unwrap();
+    let key = |name: &str| Piece::Key(name.to_string());
+    let text = |text: &str| Piece::Text(text.to_string());
+    assert_eq!(told.pieces, [
+        Piece::Map, key("id"), Piece::Int(7), key("name"), text("x"), key("path"), text("a/b"), Piece::End,
+    ]);
 }

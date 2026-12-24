@@ -2,13 +2,28 @@
 //! check of the bytes.
 //!
 //! The invariant: every byte of `bytes[..len]` is below 0x80. It holds whatever a writer is
-//! given: [`Ascii::byte`] refuses any other byte, [`Ascii::digits`] makes its bytes itself and
-//! [`Ascii::lanes`] clears bit 7 of each. ASCII is UTF-8, so a package that writes digits needs
+//! given: [`Ascii::byte`] refuses any other byte, [`Ascii::digits`] makes its bytes itself, and
+//! [`Ascii::lanes`] and [`Ascii::word`] clear bit 7 of each. ASCII is UTF-8, so a package that writes digits needs
 //! neither `unsafe` nor a second look at them.
 
 use core::simd::Simd;
 
 use crate::blaze_int::Cast;
+
+/// The last eight decimal digits of `n`, with leading zeroes, by three multiplications.
+#[inline]
+#[must_use]
+pub const fn eight_digits(n: u32) -> [u8; 8] {
+    let [a, b, c, d] = (n / 10_000 % 10_000).to_le_bytes();
+    let [e, f, g, h] = (n % 10_000).to_le_bytes();
+    let fours = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    // Below 10,000 the first is a hundredth, and below 100 the second a tenth. No lane carries.
+    let hundreds = ((fours * 10_486) >> 20) & 0x0000_007f_0000_007f;
+    let pairs = hundreds | (fours - hundreds * 100) << 16;
+    let tens = ((pairs * 103) >> 10) & 0x000f_000f_000f_000f;
+    let digits = tens | (pairs - tens * 10) << 8;
+    (digits | 0x3030_3030_3030_3030).to_le_bytes()
+}
 
 /// ASCII from the start of a buffer.
 pub struct Ascii<'b> {
@@ -77,13 +92,39 @@ impl<'b> Ascii<'b> {
         self.len = end;
     }
 
+    /// As [`Ascii::lanes`], for eight bytes made in one word.
+    ///
+    /// # Panics
+    ///
+    /// When fewer than eight bytes are free: a fault of the writer that sized the buffer.
+    #[inline]
+    pub fn word(&mut self, word: [u8; 8]) {
+        let ascii = (u64::from_le_bytes(word) & 0x7f7f_7f7f_7f7f_7f7f).to_le_bytes();
+        debug_assert!(ascii == word, "blaze_own::Ascii: {word:02x?} is not ASCII");
+        let end = self.len + 8;
+        self.bytes[self.len..end].copy_from_slice(&ascii);
+        self.len = end;
+    }
+
+    /// As [`Ascii::word`], without the `0`s that `word` ends in.
+    ///
+    /// # Panics
+    ///
+    /// As [`Ascii::word`]: eight bytes have to be free whatever stays.
+    #[inline]
+    pub fn word_until_zeroes(&mut self, word: [u8; 8]) {
+        self.word(word);
+        let [zeroes, ..] = ((u64::from_le_bytes(word) ^ 0x3030_3030_3030_3030).leading_zeros() / 8).to_le_bytes();
+        self.len -= usize::from(zeroes);
+    }
+
     /// The text, for as long as the buffer was lent.
     #[inline]
     #[must_use]
     pub fn finish(self) -> &'b str {
         let Ascii { bytes, len } = self;
         let text: &'b [u8] = &bytes[..len];
-        // SAFETY: `byte`, `digits` and `lanes` are the only writers of `bytes[..len]` and store only bytes
+        // SAFETY: `byte`, `digits`, `lanes` and `word` are the only writers of `bytes[..len]` and store only bytes
         // below 0x80 (the module's invariant). They have the buffer to themselves until now.
         unsafe { core::str::from_utf8_unchecked(text) }
     }
@@ -121,6 +162,24 @@ mod tests {
         }
     }
 
+    /// Every pair of four digits is one of these, in either half.
+    #[test]
+    fn eight_digits_are_what_display_writes() {
+        for four in 0..10_000 {
+            for n in [four, four * 10_000 + 1_234, 98_760_000 + four, 4_200_000_000 + four] {
+                let mut want = crate::FixedString::<8>::new();
+                write!(want, "{:08}", n % 100_000_000).unwrap();
+                assert_eq!(&eight_digits(n), want.as_bytes());
+
+                let mut buffer = [0xff; 9];
+                let mut text = Ascii::new(&mut buffer);
+                text.byte(b'.');
+                text.word_until_zeroes(eight_digits(n));
+                assert_eq!(text.finish()[1..], *want.as_str().trim_end_matches('0'));
+            }
+        }
+    }
+
     #[test]
     fn what_it_stores_is_ascii_for_every_byte() {
         for byte in 0..=u8::MAX {
@@ -141,6 +200,14 @@ mod tests {
                 assert_eq!(text.finish().as_bytes(), [b'-', b'0', byte]);
             });
             assert_eq!(kept, byte < 0x80, "{byte:#04x}");
+            let mut buffer = [0xff; 9];
+            let kept = !panics(|| {
+                let mut text = Ascii::new(&mut buffer);
+                text.word([b'0', b'1', b'2', byte, b'4', b'5', b'6', b'7']);
+                assert_eq!(text.finish().as_bytes(), [b'0', b'1', b'2', byte, b'4', b'5', b'6', b'7']);
+            });
+            assert_eq!(kept, byte < 0x80, "{byte:#04x}");
+            assert_eq!(buffer[8], 0xff);
             // Without the check of a test build the lane would hold this.
             assert!((byte & 0x7f).is_ascii());
         }
@@ -151,6 +218,7 @@ mod tests {
         assert_eq!(Ascii::new(&mut []).finish(), "");
         assert!(panics(|| Ascii::new(&mut []).byte(b'a')));
         assert!(panics(|| Ascii::new(&mut [0; 3]).lanes(Simd::from_array(*b"abcd"))));
+        assert!(panics(|| Ascii::new(&mut [0; 7]).word(*b"01234567")));
         assert!(panics(|| Ascii::new(&mut [0; 3]).digits(7, 4)));
     }
 }

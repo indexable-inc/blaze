@@ -302,10 +302,13 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         .vector => return null,
         // On words, for one processor: CRC32CX. The test below has it, and the other processor refuses it.
         .encoded => return null,
-        .v128, .load128, .peek128, .store128 => blk: {
+        .peek128 => blk: {
             const v = try b.load128(.u8x16, try in.p(0), 32);
-            // Only the optimizer makes one, from an address and a distance as a load has them.
-            if (op == .peek128) b.insts.items(.op)[v] = .peek128;
+            b.insts.items(.op)[v] = .peek128;
+            break :blk try b.v128(.vword1, v, ssa.NONE);
+        },
+        .v128, .load128, .store128 => blk: {
+            const v = try b.load128(.u8x16, try in.p(0), 32);
             try b.store128(try in.p(1), try b.v128(.vadd_u8x16, v, v), 16);
             break :blk try b.v128(.vword1, v, ssa.NONE);
         },
