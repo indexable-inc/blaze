@@ -284,8 +284,10 @@ pub fn emitFloat(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Fun
     // A held operand is already in v0, including in the right-hand position
     // of subtraction and division. The other input then goes to v1.
     const temp: u5 = @intFromBool(held != .zero and inst.lhs != held);
-    const left = if (inst.lhs == held) 0 else try floatOperand(a, code, f, mode, locs[inst.lhs.id()], single, SCR0, temp);
-    const right = if (inst.rhs == .zero or inst.rhs == held) 0 else try floatOperand(a, code, f, mode, locs[inst.rhs.id()], single, SCR1, 1 - temp);
+    const x = inst.fp.left;
+    const y = inst.fp.right;
+    const left = if (inst.lhs == held) 0 else if (x.ready) x.reg else try floatOperand(a, code, f, mode, locs[inst.lhs.id()], single, SCR0, if (x.reg != 0) x.reg else temp);
+    const right = if (inst.rhs == .zero or inst.rhs == held) 0 else if (y.ready) y.reg else try floatOperand(a, code, f, mode, locs[inst.rhs.id()], single, SCR1, if (y.reg != 0) y.reg else 1 - temp);
     const dst = locs[i];
     const target = floatHome(dst) orelse 0;
     const word = switch (inst.fp.op) {

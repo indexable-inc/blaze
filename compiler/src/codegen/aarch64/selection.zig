@@ -767,6 +767,44 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
     }
 }
 
+test "native MFunc brings repeated floating inputs into the bank once" {
+    const t = std.testing;
+    const enc = @import("enc.zig");
+    const a = t.allocator;
+    var module: ssa.Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "reuse", &.{ .f64, .f64 }, .f64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const product = try b.fmul(x, y);
+    const sum = try b.fadd(y, x);
+    const diff = try b.fsub(x, y);
+    try b.ret(try b.fadd(try b.fmul(product, sum), diff));
+    _ = try module.addFunction(a, try b.finish());
+    var image = try @import("../aarch64.zig").compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    const words = image.words.items[0..image.code_words];
+    var moves: usize = 0;
+    // The separate return transfer to d0 is not an input.
+    var last = words.len;
+    while (last != 0 and words[last - 1] & 0xffe0_fc00 != enc.faddD(0, 0, 0)) last -= 1;
+    try t.expect(last != 0);
+    for (words[0..last]) |w| {
+        if (w & 0xffff_fc00 == enc.fmovGprToD(0, 0)) moves += 1;
+    }
+    try t.expectEqual(2, moves);
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+        var arena = try @import("../jit.zig").JitArena.load(a, &image);
+        defer arena.deinit();
+        const run = try arena.getFn(*const fn (f64, f64) callconv(.c) f64, 0);
+        try t.expectEqual(@as(f64, 83), run(3, 4));
+        try t.expectEqual(@as(f64, -22), run(-2, 4));
+    }
+}
+
 test "native MFunc keeps v0 over independent integer arithmetic without reordering" {
     const t = std.testing;
     const builtin = @import("builtin");

@@ -55,11 +55,20 @@ pub const Shift = packed struct(u8) {
     pub const Kind = enum(u2) { lsl, lsr, asr, ror };
 };
 
-pub const Float = packed struct(u8) {
+pub const Float = packed struct(u20) {
+    pub const Input = packed struct(u6) {
+        /// Zero uses the regular scratch register. Otherwise the first read fills
+        /// this register and subsequent reads use the copy already there.
+        reg: u5 = 0,
+        ready: bool = false,
+    };
+
     op: enum(u3) { add, sub, mul, div, neg, sqrt },
     bank: enum(u1) { s, d },
     forward: bool = false,
     distance: u3 = 0, // possible same-bank consumer in this block
+    left: Input = .{},
+    right: Input = .{},
 };
 
 // Registers of promoted stack slots. Zero asks the emitter for a
