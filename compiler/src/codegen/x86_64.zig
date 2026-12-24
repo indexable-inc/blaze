@@ -817,7 +817,7 @@ const Lower = struct {
                                 continue;
                             }
                             if (ssa.Neon.decode(x.aux)) |op| {
-                                try floats.vector(c, op, args);
+                                try floats.vector(c, op, x.aux, args);
                                 if (x.ty != .void) try c.emitMove(c.loc[i], register(.rax));
                                 continue;
                             }

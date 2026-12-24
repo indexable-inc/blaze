@@ -360,7 +360,7 @@ fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrTyp
         const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
         const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
         const out = if (lanes.immediate()) turned: {
-            try b.turnedAt(lanes, try in.p(0), .{ .width = 32, .by = 5 }, to);
+            if (lanes == .vwindow) try b.windowAt(try in.p(0), second, 5, to) else try b.turnedAt(lanes, try in.p(0), .{ .width = 32, .by = 5 }, to);
             break :turned to;
         } else if (lanes.sources()) |n| coded: {
             // CNT, UZP1, EOR3, AESE and SHA256H.
@@ -391,7 +391,7 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 fn neonOnly(op: ssa.VectorOp) bool {
     return switch (op) {
         .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 => true,
-        else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null or op.sources() != null,
+        else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() and op != .vwindow or op.shifts() != null or op.sources() != null,
     };
 }
 
@@ -626,7 +626,9 @@ test "the allocation check reads every instruction and the order of every lane o
                 std.debug.print("{t}: {t}\n", .{ op, err });
                 continue;
             };
-            if (planter.unread == 0 and (!op.ordered() or planter.refused != 0 and planter.missed == 0)) continue;
+            // On x86-64 a shift of each input makes a window, and what joins them has no order.
+            const ordered = op.ordered() and !(op == .vwindow and isa == 1);
+            if (planter.unread == 0 and (!ordered or planter.refused != 0 and planter.missed == 0)) continue;
             bad += 1;
             std.debug.print("{t}: {d} instructions unread, {d} exchanged inputs pass\n", .{ op, planter.unread, planter.missed });
         }

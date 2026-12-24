@@ -114,6 +114,11 @@ fn encode(x: anytype) u128 {
     return @as(@Int(.unsigned, @bitSizeOf(@TypeOf(x))), @bitCast(x));
 }
 
+/// The machines differ in the sign of the NaN that two numbers give, and a constant may not depend on where it was built.
+fn made(x: anytype, y: @TypeOf(x), result: @TypeOf(x)) @TypeOf(x) {
+    return if (std.math.isNan(result) and !std.math.isNan(x) and !std.math.isNan(y)) std.math.nan(@TypeOf(x)) else result;
+}
+
 fn compute(comptime float: Float, op: graph.BinaryOp, a: u128, b: u128, dest: ty.Ty) !u128 {
     const F = float.Of();
     const x = decode(F, a);
@@ -125,10 +130,10 @@ fn compute(comptime float: Float, op: graph.BinaryOp, a: u128, b: u128, dest: ty
         .bit_and, .bit_or, .bit_xor, .shl, .shr, .offset => return error.InvalidFloatOperation,
     }
     return switch (op) {
-        .add => encode(x + y),
-        .sub => encode(x - y),
-        .mul => encode(x * y),
-        .div => encode(x / y),
+        .add => encode(made(x, y, x + y)),
+        .sub => encode(made(x, y, x - y)),
+        .mul => encode(made(x, y, x * y)),
+        .div => encode(made(x, y, x / y)),
         .rem => encode(if (y == 0 or std.math.isInf(x)) std.math.nan(F) else @rem(x, @abs(y))),
         .eq => @intFromBool(x == y),
         .ne => @intFromBool(x != y),
@@ -158,6 +163,9 @@ test "rust.code.eval floats preserve signs and saturate integer casts" {
         try t.expectEqual(0, try float.binary(.le, nan, zero, .bool));
         try t.expectEqual(float.negate(inf), try float.binary(.div, negative, zero, term));
         try t.expectEqual(encode(@as(F, -1.75)), try float.binary(.rem, negative, encode(@as(F, -2)), term));
+        for ([_]graph.BinaryOp{ .div, .rem }) |op| try t.expectEqual(nan, try float.binary(op, zero, zero, term));
+        try t.expectEqual(nan, try float.binary(.sub, inf, inf, term));
+        try t.expectEqual(nan, try float.binary(.mul, inf, zero, term));
         try t.expect(std.math.isNan(decode(F, try float.binary(.rem, negative, zero, term))));
         try t.expectEqual(encode(@as(F, -1)), float.fromInt(std.math.maxInt(u128), true));
     }

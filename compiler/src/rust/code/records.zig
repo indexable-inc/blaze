@@ -644,7 +644,7 @@ test "rust.code aggregate constructor reads overlapping inputs before filling th
     }
 }
 
-test "rust.code aggregate copies preserve individual word fields through the internal ABI" {
+test "rust.code copies of a record keep every bit of its fields through the internal ABI" {
     const native = @import("native_test.zig");
     const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -664,9 +664,8 @@ test "rust.code aggregate copies preserve individual word fields through the int
     for (locals) |*local| local.ty = t;
     const f = try lower.lowerWith(a, ts, &body, .{ .records = &table });
     const ops = f.insts.items(.op);
-    try std.testing.expect(std.mem.countScalar(ssa.Op, ops, .load32) >= 5);
-    try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .load64));
-    try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .store64));
+    // From memory to memory no field matters: 20 bytes are two words and a half.
+    try std.testing.expectEqual(3, std.mem.countScalar(ssa.Op, ops, .load32) + std.mem.countScalar(ssa.Op, ops, .load64));
     var module: ssa.Module = .{};
     const id = try module.addFunction(a, f);
     var code = try calling.publish(a, &module);

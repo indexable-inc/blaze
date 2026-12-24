@@ -424,7 +424,7 @@ pub fn rewrite(f: *const Facts, aux: u32, x: Id, y: Id) ?Found {
         return first(f, as.head.numbered(), as.width, x, .{ .count = VectorOp.turn(found.turned.aux).?.by }) orelse found;
     }
     if (op.immediate()) {
-        const as = shape(aux).?;
+        const as = shape(aux) orelse return null;
         if (as.head == .roli) return null;
         return first(f, as.head, as.width, x, .{ .count = VectorOp.turn(aux).?.by });
     }
