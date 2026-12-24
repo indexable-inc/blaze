@@ -905,7 +905,8 @@ const Check = struct {
 
     const Block = struct { first: u32, gen: Mask = 0, kill: Mask = 0, next: [2]u32 = .{ NONE, NONE }, in: Mask = 0 };
 
-    fn shape(c: *Check) Error!void {
+    /// The words at which a path of the old words starts, and one more for their end.
+    fn leaders(c: *Check) Error![]bool {
         const n: u32 = @intCast(c.in.old.words.len);
         const leader = try c.a.alloc(bool, n + 1);
         @memset(leader, false);
@@ -920,12 +921,18 @@ const Check = struct {
             }
         }
         for (c.in.old.landings) |l| leader[l.pad] = true;
+        return leader;
+    }
+
+    fn shape(c: *Check) Error!void {
+        const n: u32 = @intCast(c.in.old.words.len);
+        const leader = try c.leaders();
         c.cut = leader[0..n];
         c.live = try c.a.alloc(Mask, n);
         var blocks: std.ArrayListUnmanaged(Block) = .empty;
         const block_at = try c.a.alloc(u32, n + 1);
         @memset(block_at, NONE);
-        pos = 0;
+        var pos: u32 = 0;
         while (pos < n) {
             block_at[pos] = @intCast(blocks.items.len);
             var b = Block{ .first = pos };
