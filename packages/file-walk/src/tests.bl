@@ -1,0 +1,86 @@
+use super::*;
+use std::path::{Path, PathBuf};
+
+/// A directory for one test, gone when it ends.
+type Room(PathBuf)
+
+impl Drop for Room {
+    fn drop(mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn room(name: &str, files: &[(&str, &str)]) -> Room {
+    let folder = std::env::temp_dir().join(format!("blaze-file-walk-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    for (path, text) in files {
+        let path = folder.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+    Room(move folder)
+}
+
+fn paths(start: &Path, rules: &Rules) -> Vec<String> {
+    let start = start.to_str().unwrap();
+    let all = walk(&[start], rules, Vec::new, |all: &mut Vec<String>, found: Found<'_>| {
+        let Found::Entry(entry) = move found else { panic!("something cannot be read") };
+        let path = String::from_utf8_lossy(&entry.path[start.len()..]).into_owned();
+        assert!(path.ends_with(str::from_utf8(entry.name()).unwrap()) || entry.depth == 0);
+        assert_eq!(path.matches('/').count(), entry.depth);
+        all.push(move path);
+        .On
+    });
+    let mut all: Vec<String> = all.into_iter().flatten().filter(|path| !path.is_empty()).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn many_threads_find_what_one_finds() {
+    let mut files = Vec::new();
+    for a in 0..12 {
+        for b in 0..12 {
+            files.push(format!("d{a}/e{b}/f"));
+        }
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|path| (path.as_str(), "")).collect();
+    let room = room("threads", &files);
+    let one = paths(&room.0, &Rules { .. });
+    assert_eq!(one.len(), 12 + 2 * 144);
+    for threads in [2, 7] {
+        assert_eq!(paths(&room.0, &Rules { threads: NonZeroUsize::new(threads).unwrap(), .. }), one);
+    }
+    assert_eq!(paths(&room.0, &Rules { depth: 2, .. }).len(), 12 + 144);
+    let stopped = walk(&[room.0.to_str().unwrap()], &Rules { .. }, || 0, |count: &mut i32, _: Found<'_>| {
+        *count += 1;
+        if *count == 5 { .Stop } else { .On }
+    });
+    assert_eq!(stopped, [5]);
+}
+
+#[test]
+fn rules_count_as_git_has_them() {
+    let room = room("rules", &[
+        ("up/.gitignore", "*.log\n!keep.log\nbuild/\n/only-top\nmid/*.tmp\n**/deep.txt\n#not\n\\#yes\n"),
+        ("up/.git/info/exclude", "excluded\n!a.log\n"),
+        ("up/a.log", ""), ("up/keep.log", ""), ("up/build/x", ""), ("up/sub/build", ""), ("up/only-top", ""),
+        ("up/sub/only-top", ""), ("up/mid/a.tmp", ""), ("up/sub/mid/a.tmp", ""), ("up/sub/deep.txt", ""),
+        ("up/excluded", ""), ("up/#not", ""), ("up/#yes", ""),
+        ("up/sub/.gitignore", "!a.log\nkeep.log\n"), ("up/sub/a.log", ""), ("up/sub/keep.log", ""),
+        ("up/sub/.ignore", "plain\n"), ("up/sub/plain", ""), ("up/sub/more/plain", ""),
+        ("up/inner/.git/HEAD", ""), ("up/inner/b.log", ""), ("up/.hidden", ""),
+    ]);
+    let up = room.0.join("up");
+    let wanted = [
+        "/#not", "/inner", "/inner/b.log", "/keep.log", "/mid", "/sub", "/sub/a.log", "/sub/build", "/sub/mid",
+        "/sub/mid/a.tmp", "/sub/more", "/sub/only-top",
+    ];
+    assert_eq!(paths(&up, &Rules { .. }), wanted);
+    // The rules above a start count for what is below it.
+    assert_eq!(paths(&up.join("mid"), &Rules { .. }), Vec::<String>::new());
+    assert_eq!(paths(&up.join("sub"), &Rules { .. }), ["/a.log", "/build", "/mid", "/mid/a.tmp", "/more", "/only-top"]);
+    let excluded = Rules { ignored: true, excluded: vec!["*.log".to_owned(), "/sub".to_owned()], .. };
+    assert_eq!(paths(&up, &excluded).len(), 9);
+    assert!(paths(&up, &Rules { hidden: true, .. }).contains(&"/.hidden".to_owned()));
+}

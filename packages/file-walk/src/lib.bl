@@ -1,0 +1,265 @@
+//! Every file and directory below some starts, given to many threads at once, without what a project says to ignore.
+//!
+//! ```blaze
+//! let rules = file_walk::Rules { .. };
+//! let names = file_walk::walk(&["src"], &rules, || Vec::new(), |mut names, found| {
+//!     if let .Entry(entry) = found { names.push(entry.path.to_vec()); }
+//!     .On
+//! });
+//! ```
+//!
+//! Each thread has a value of its own, here a list, and the caller gets them all. The order is that in which
+//! the threads come by. One thread does small trees alone. Links are given and never followed.
+
+use disk_usage::{Clock, Folder, Kind};
+use ignored::{Files, Levels};
+use std::io::Error;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub mod ignored;
+
+#[cfg(test)]
+mod tests;
+
+/// What is left out, and how many threads look.
+#[derive(Clone, Debug)]
+pub type Rules(
+    /// Give what starts with a dot too.
+    pub hidden: bool = false,
+    /// Give what `.gitignore` and `.ignore` leave out too.
+    pub ignored: bool = false,
+    /// The name of a file with such rules that this program alone reads, before all others.
+    pub own_file: Option<&'static str> = None,
+    /// Heed `.gitignore` outside of a repository too.
+    pub anywhere: bool = false,
+    /// Patterns of `.gitignore` for what is left out in any case.
+    pub excluded: Vec<String> = Vec::new(),
+    /// How many directories down. What stands in a start itself is at 1.
+    pub depth: usize = usize::MAX,
+    pub threads: NonZeroUsize = NonZeroUsize::MIN,
+)
+
+/// Something below a start, or a start itself.
+#[derive(Clone, Copy)]
+pub type Entry<'a>(
+    /// The start as it was given, and the way from there.
+    pub path: &'a [u8],
+    /// Where the name begins in the path.
+    pub name: usize,
+    pub kind: Kind,
+    pub len: u64,
+    /// How many directories below the start. The start is at 0.
+    pub depth: usize,
+)
+
+impl<'a> Entry<'a> {
+    pub fn name(self) -> &'a [u8] {
+        &self.path[self.name..]
+    }
+}
+
+pub type Found<'a> {
+    Entry(Entry<'a>)
+    | /// The path cannot be read.
+      Unread(&'a [u8], Error)
+}
+
+/// What comes next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Next {
+    On
+    | /// Leave out what is in this directory.
+      Past
+    | /// No thread gets anything more, but for what it has already.
+      Stop
+}
+
+/// A directory that nobody looked into yet.
+type Task(path: Vec<u8>, depth: usize, levels: Arc<Levels>)
+
+/// The directories that wait, and how many are not done with.
+type Queue(tasks: Vec<Task>, open: usize)
+
+type Shared<'a>(rules: &'a Rules, queue: Mutex<Queue>, more: Condvar, stop: AtomicBool)
+
+/// So many directories wait before another thread starts: starting one takes as long as a few of them.
+const ENOUGH: usize = 16;
+
+/// Gives all below `starts` to `each`. A start that is no directory is given itself, also if a rule would leave
+/// it out: it was named.
+pub fn walk<S: Send>(
+    starts: &[&str],
+    rules: &Rules,
+    make: impl Fn() -> S + Sync,
+    each: impl Fn(&mut S, Found<'_>) -> Next + Sync,
+) -> Vec<S> {
+    let shared = Shared {
+        rules,
+        queue: Mutex::new(Queue { tasks: Vec::new(), open: 0 }),
+        more: Condvar::new(),
+        stop: AtomicBool::new(false),
+    };
+    let mut state = make();
+    let mut tasks = Vec::new();
+    for start in starts {
+        let path = start.as_bytes();
+        let entry = |kind: Kind, len: u64| Found::Entry(Entry { path, name: name_of(path), kind, len, depth: 0 });
+        let next = match disk_usage::facts(None, path, true, .Written) {
+            Ok(facts) => {
+                let next = each(&mut state, entry(facts.kind, facts.len));
+                if facts.kind == .Directory && next == .On && rules.depth > 0 {
+                    tasks.push(Task { path: path.to_vec(), depth: 0, levels: Arc::new(Levels::above(start, rules)) });
+                }
+                next
+            },
+            Err(error) => each(&mut state, Found::Unread(path, move error)),
+        };
+        if next == .Stop {
+            return vec![state];
+        }
+    }
+    // The last one is taken first.
+    tasks.reverse();
+    let mut waiting = tasks.len();
+    let mut room = vec![0; disk_usage::ROOM];
+    while waiting < ENOUGH || rules.threads.get() == 1 {
+        let Some(task) = tasks.pop() else { return vec![state] };
+        if look(&task, &shared, mut state, mut tasks, &each, mut room) {
+            return vec![state];
+        }
+        waiting = tasks.len();
+    }
+    *shared.queue.lock().unwrap_or_else(PoisonError::into_inner) = Queue { tasks, open: waiting };
+    std::thread::scope(|scope| {
+        let mut others = Vec::new();
+        for _ in 1..rules.threads.get() {
+            let started = std::thread::Builder::new().spawn_scoped(scope, || {
+                let mut state = make();
+                work(&shared, mut state, &each);
+                state
+            });
+            // The threads that did start do all the work.
+            let Ok(other) = move started else { break };
+            others.push(move other);
+        }
+        work(&shared, mut state, &each);
+        let mut all = vec![state];
+        for other in move others {
+            all.push(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(move panic)));
+        }
+        all
+    })
+}
+
+/// Takes directories until all are done.
+fn work<S>(shared: &Shared<'_>, mut state: S, each: &impl Fn(&mut S, Found<'_>) -> Next) {
+    let mut room = vec![0; disk_usage::ROOM];
+    let mut found = Vec::new();
+    let mut held = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let Some(task) = held.tasks.pop() else {
+            if held.open == 0 || shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            held = shared.more.wait(move held).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        drop(move held);
+        if look(&task, shared, mut state, mut found, each, mut room) {
+            shared.stop.store(true, Ordering::Relaxed);
+            found.clear();
+        }
+        held = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let new = found.len();
+        held.open += new;
+        held.open -= 1;
+        held.tasks.append(mut found);
+        if shared.stop.load(Ordering::Relaxed) {
+            held.tasks.clear();
+            held.open = 0;
+        }
+        if held.open == 0 {
+            shared.more.notify_all();
+            return;
+        }
+        // This thread takes one of the new ones itself.
+        for _ in 1..new {
+            shared.more.notify_one();
+        }
+    }
+}
+
+/// What a directory holds: where the name begins among the names, and the facts.
+type Listed(start: usize, facts: std::io::Result<disk_usage::Facts>)
+
+/// Gives what is in one directory, and puts its directories in `below`. True if that is all.
+fn look<S>(
+    task: &Task,
+    shared: &Shared<'_>,
+    mut state: S,
+    mut below: Vec<Task>,
+    each: &impl Fn(&mut S, Found<'_>) -> Next,
+    mut room: Vec<u8>,
+) -> bool {
+    let rules = shared.rules;
+    let folder = match Folder::open(None, &task.path, task.depth == 0) {
+        Ok(folder) => folder,
+        Err(error) => return each(&mut state, Found::Unread(&task.path, move error)) == .Stop,
+    };
+    // All names first: the rules for them may be in one of these files.
+    let mut names = Vec::new();
+    let mut entries = Vec::new();
+    let mut files = Files::default();
+    let read = folder.each(.Written, &mut room, mut |entry: &[u8], facts| {
+        files.note(entry, rules);
+        if rules.hidden || entry.first() != Some(&b'.') {
+            entries.push(Listed { start: names.len(), facts });
+            names.extend_from_slice(entry);
+        }
+        Ok(())
+    });
+    if let Err(error) = move read && each(&mut state, Found::Unread(&task.path, move error)) == .Stop {
+        return true;
+    }
+    let levels = Levels::with(&task.levels, &task.path, files, rules);
+    let mut path = task.path.clone();
+    if path.last() != Some(&b'/') {
+        path.push(b'/');
+    }
+    let name = path.len();
+    let depth = task.depth + 1;
+    let mut end = names.len();
+    // From the last one on, so that each name ends where the one before it began.
+    while let Some(Listed { start, facts }) = entries.pop() {
+        path.truncate(name);
+        path.extend_from_slice(&names[start..end]);
+        end = start;
+        let next = match move facts {
+            Ok(facts) => {
+                let folder = facts.kind == .Directory;
+                if levels.verdict(&path, name, folder) == .Out {
+                    continue;
+                }
+                let next = each(&mut state, Found::Entry(Entry { path: &path, name, kind: facts.kind, len: facts.len, depth }));
+                if folder && next == .On && depth < rules.depth {
+                    below.push(Task { path: path.clone(), depth, levels: levels.clone() });
+                }
+                next
+            },
+            Err(error) => each(&mut state, Found::Unread(&path, move error)),
+        };
+        // Another thread may have said so.
+        if next == .Stop || shared.stop.load(Ordering::Relaxed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where the last part of a path begins.
+fn name_of(path: &[u8]) -> usize {
+    let end = path.iter().rposition(|&byte| byte != b'/').map_or(0, |last| last + 1);
+    memchr::memrchr(b'/', &path[..end]).map_or(0, |at| at + 1)
+}
