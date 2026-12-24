@@ -24,7 +24,7 @@ pub fn integer(bits: u8, signed: bool) error{InvalidIntegerWidth}!layout.Layout 
 /// The layout of a primitive or an integer of any width.
 pub fn scalar(ts: ty.Types, t: ty.Ty) !layout.Layout {
     return switch (ts.get(ts.bare(t))) {
-        .prim => |p| layout.primitive(p),
+        .prim => |p| layout.primitive(p, ts.word()),
         .arbitrary_int => |v| integer(v.value.bits, v.value.signed),
         else => error.GapNonScalar,
     };

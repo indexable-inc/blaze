@@ -5,11 +5,12 @@ const Queue = @import("mod.zig").Queue;
 const Term = @import("../types/ty.zig").Term;
 const Home = @import("../code/places.zig").Home;
 
-fn width(t: Term) ?u8 {
+fn width(t: Term, word: u8) ?u8 {
     if (t == Term.prim(.u8)) return 1;
     if (t == Term.prim(.u16)) return 2;
     if (t == Term.prim(.u32)) return 4;
-    if (t == Term.prim(.u64) or t == Term.prim(.usize)) return 8;
+    if (t == Term.prim(.u64)) return 8;
+    if (t == Term.prim(.usize)) return word;
     return null;
 }
 
@@ -33,7 +34,7 @@ pub fn lower(queue: *Queue, index: u32, f: *ssa.Function) !void {
     const args = queue.ts.items(range.adt.args);
     if (args.len != 1) return;
     const elem = args[0].term();
-    const size = width(elem) orelse return;
+    const size = width(elem, queue.ts.word()) orelse return;
 
     // A cached body can arrive without either layout in this queue.
     for ([_]Term{ receiver, result }) |t| {
@@ -77,9 +78,9 @@ fn build(a: std.mem.Allocator, f: *const ssa.Function, size: u8) !ssa.Function {
 
 test "rust.mono unsigned range next preserves exhausted state at integer limits" {
     const t = std.testing;
-    try t.expect(width(Term.prim(.char)) == null);
-    try t.expect(width(Term.prim(.i32)) == null);
-    try t.expect(width(Term.prim(.u128)) == null);
+    try t.expect(width(Term.prim(.char), 8) == null);
+    try t.expect(width(Term.prim(.i32), 8) == null);
+    try t.expect(width(Term.prim(.u128), 8) == null);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

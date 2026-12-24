@@ -27,7 +27,7 @@ const Arm = @import("../regalloc.zig").For(struct {
         return switch (ops[user]) {
             .add, .sub => is_rhs and val <= 4095,
             // With the constant first, the comparison is made the other way round.
-            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => val <= 4095,
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => @import("arithmetic.zig").Field.init(func, user, val, false) != null,
             .shl, .lsr, .asr, .ror, .ror32 => is_rhs,
             .bit_and, .bit_or => is_rhs and enc.encodeLogicalImm64(val) != null,
             .bit_xor => is_rhs and (val == std.math.maxInt(u64) or enc.encodeLogicalImm64(val) != null),
@@ -37,8 +37,11 @@ const Arm = @import("../regalloc.zig").For(struct {
                 const r = func.insts.items(.rhs)[user];
                 const a = func.insts.items(.aux)[user];
                 if (c != r and c != a) break :blk false;
+                if (val != 1 and val != std.math.maxInt(u64)) break :blk false;
+                // One more than zero, or its inverse. Without flags to ask it takes two more instructions and no register.
+                if (ops[func.insts.items(.lhs)[user]].isCompare() and !func.insts.items(.ty)[user].isFloat()) break :blk true;
                 const other = if (c == r) a else r;
-                break :blk (val == 1 or val == std.math.maxInt(u64)) and ops[other] == .const_u64 and func.constValueAt(other) == 0;
+                break :blk ops[other] == .const_u64 and func.constValueAt(other) == 0;
             },
             else => false,
         };

@@ -39,7 +39,7 @@ pub fn enumeration(a: A, variants: []const Variant, r: Repr) !Layout {
         if (present != null) several = true else present = i;
     }
     const first = present orelse {
-        var out = layout.primitive(.never);
+        var out = layout.known(.never, 8).*;
         out.variants = try a.dupe(Layout, try placed(a, variants, r));
         return out;
     };
@@ -151,7 +151,7 @@ fn tagged(a: A, variants: []const Variant, r: Repr) !Layout {
         if (v.discriminant > 0) most = @max(most, @as(u128, @intCast(v.discriminant)));
     }
     const needed = bytes(least, most);
-    const min: u8 = if (r.int) |p| @intCast(layout.primitive(p).size) else @max(needed, if (r.c) @as(u8, 4) else 1);
+    const min: u8 = if (r.int) |p| @intCast(layout.primitive(p, 8).size) else @max(needed, if (r.c) @as(u8, 4) else 1);
     var prefix: u32 = min;
     if (r.c) for (variants) |v| for (v.fields) |f| {
         prefix = @max(prefix, f.alignment);
@@ -226,12 +226,16 @@ test "rust.layout enums match rustc" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const p = layout.primitive;
+    const p = struct {
+        fn p(x: @import("../types/ty.zig").Prim) Layout {
+            return layout.primitive(x, 8);
+        }
+    }.p;
     const b = p(.u8);
     const h = p(.u16);
     const w = p(.u32);
     const d = p(.u64);
-    const ref = layout.pointer(true, .none);
+    const ref = layout.pointer(true, .none, 8);
     const nonzero: Layout = .{ .size = 4, .alignment = 4, .class = .scalar, .niche = .{ .width = 4, .start = 1, .end = 0xffffffff } };
     const never = p(.never);
     const Case = struct { variants: []const []const Layout, repr: Repr = .{}, size: u64, alignment: u32, offsets: []const []const u64, option: u64 };

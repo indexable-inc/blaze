@@ -1650,7 +1650,7 @@ fn restore_paths_inner<'a>(
             for (p, &(mode, oid)) in src {
                 if path_matches_filters(p, &filters) {
                     with alloc = alloc {
-                        write_blob_to_worktree(store, &worktree_target(repo_root, p)?, mode, oid, &mut buf)?;
+                        write_blob_to_worktree(store, repo_root, p, mode, oid, &mut buf)?;
                     }
                     restored_any = true;
                 }
@@ -1659,7 +1659,7 @@ fn restore_paths_inner<'a>(
             for (p, entry) in &index {
                 if path_matches_filters(p, &filters) {
                     with alloc = alloc {
-                        write_blob_to_worktree(store, &worktree_target(repo_root, p)?, entry.mode, entry.oid, &mut buf)?;
+                        write_blob_to_worktree(store, repo_root, p, entry.mode, entry.oid, &mut buf)?;
                     }
                     restored_any = true;
                 }

@@ -39,6 +39,8 @@ pub const Step = struct {
     base: u8 = NO,
     index: u8 = NO,
     width: u8 = 8,
+    /// A load that fills what is above the value with its sign.
+    signed: bool = false,
     /// `a` and `b` cannot be exchanged.
     order: Order = .none,
     /// The low words of `a` and `b` become the two words of vector register `rd`.
@@ -736,6 +738,11 @@ pub fn For(comptime Isa: type) type {
             return (c.deferred[v] or (v >= c.first and v < c.last)) and (c.ops[v] == .shl or c.ops[v] == .lsr or c.ops[v] == .ror);
         }
 
+        /// The inverse or the negative of a value that its user makes: one of the two registers of that, and not any one.
+        fn changedOperand(c: *const Self, v: u32) bool {
+            return c.deferred[v] and (c.ops[v] == .bit_xor or c.ops[v] == .sub);
+        }
+
         fn member(c: *Self, i: u32) Error!void {
             const op = c.ops[i];
             c.group_deps[i] = 0;
@@ -785,11 +792,12 @@ pub fn For(comptime Isa: type) type {
                 .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
                 // The instruction changes its second register, so a value that it computes itself comes last.
                 .select => if (c.deferred[c.rhs[i]]) try c.pair(.choose, x, r) else try c.pair(.choose, r, x),
-                .gep => if (c.aux[i] != 1) try c.pair(.arith, l, r),
+                .gep => if (c.aux[i] != 1 or c.changedOperand(c.rhs[i])) try c.pair(.arith, l, r),
                 .add, .bit_and, .bit_or, .bit_xor => {
                     const ls = c.shiftOperand(c.lhs[i]);
                     const rs = c.shiftOperand(c.rhs[i]);
                     if (ls and (!rs or c.ops[c.rhs[i]] == .shl)) try c.pair(.arith, r, l) else if (rs) try c.pair(.arith, l, r);
+                    if (c.changedOperand(c.lhs[i])) try c.pair(.arith, r, l) else if (c.changedOperand(c.rhs[i])) try c.pair(.arith, l, r);
                 },
                 .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => try c.addStore(l, r),
                 .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => try c.addStore(l, l | r | x),
@@ -955,6 +963,8 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn load(c: *Self, s: Step) Error!void {
+            // Only the peephole makes these, and it comes later.
+            if (s.signed) return c.fail(.unsupported, NONE, NONE, .junk);
             const old = try c.read(s.c);
             defer if (s.flags_out) {
                 c.s.regs[FLAGS] = c.temp(c.seen, 1);

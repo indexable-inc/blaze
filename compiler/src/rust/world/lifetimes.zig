@@ -197,9 +197,13 @@ const Walk = struct {
             },
             .lifetime => try w.name(w.t.token(n), what),
             .bound_outlives => |x| try w.name(x.lifetime, what),
-            inline .ty_ptr, .ty_paren, .ty_unsafe_binder, .ty_pattern => |x| try w.node(x.ty, what),
+            inline .ty_ptr, .ty_paren, .ty_maybe, .ty_unsafe_binder, .ty_pattern => |x| try w.node(x.ty, what),
             inline .ty_slice, .ty_array => |x| try w.node(x.elem, what),
             inline .ty_record, .ty_tuple, .ty_union => |x| try w.list(x.elems, what),
+            .ty_fails => |x| {
+                try w.node(x.ok, what);
+                try w.node(x.err, what);
+            },
             inline .ty_impl, .ty_dyn => |x| try w.list(x.bounds, what),
             .ty_fn => |x| {
                 try w.list(x.params, inner);

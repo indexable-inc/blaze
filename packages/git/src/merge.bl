@@ -810,7 +810,6 @@ fn read_tree_entries<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
     tree_oid: Option<Oid>,
     prefix: &str,
-    depth: u16,
     remaining: &mut usize,
 ) -> Result<Scratch<'a, OwnedTreeEntry<'a>>, GitError> using alloc: Alloc<'a> {
     let mut out = Scratch::new();
@@ -828,12 +827,6 @@ fn read_tree_entries<'a, S: ObjectStore<'a> + ?Sized>(
         *remaining = remaining.checked_sub(path_len + core::mem::size_of::<OwnedTreeEntry<'a>>()).ok_or(GitError {
             file: GitFile::TreeObject(oid), at: crate::offset(out.len()), kind: ErrorKind::BudgetExceeded,
         })?;
-        if e.mode == 0o120000 {
-            let target = read_blob(store, e.oid)?;
-            if !crate::valid_symlink_target(&target, usize::from(depth)) {
-                return Err(GitError { file: GitFile::LooseObject(e.oid), at: 0, kind: ErrorKind::Malformed });
-            }
-        }
         let name = copy_bytes(e.name);
         out.push(OwnedTreeEntry { mode: e.mode, name, oid: e.oid });
     }
@@ -946,9 +939,9 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
     }
 
     stats.subtrees_merged = stats.subtrees_merged.saturating_add(1);
-    let b_entries = read_tree_entries(store, base, prefix, depth, remaining)?;
-    let o_entries = read_tree_entries(store, ours, prefix, depth, remaining)?;
-    let t_entries = read_tree_entries(store, theirs, prefix, depth, remaining)?;
+    let b_entries = read_tree_entries(store, base, prefix, remaining)?;
+    let o_entries = read_tree_entries(store, ours, prefix, remaining)?;
+    let t_entries = read_tree_entries(store, theirs, prefix, remaining)?;
 
     // Optional exact-OID rename map within this directory:
     // If ours deleted `(oid -> name)` and added `(oid -> new_name)` while theirs modified `name`,

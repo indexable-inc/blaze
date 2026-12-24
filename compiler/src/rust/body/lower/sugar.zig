@@ -49,6 +49,70 @@ pub fn isPattern(b: anytype, i: I, value: E, pat: P, look: h.Look) Error!h.Node 
 pub fn question(b: anytype, i: I, value: I, other: I) Error!h.Node {
     return branch(b, i, try b.expr(value), other);
 }
+/// What an exit of a function that returns `T ! E` gives: the value `v`, or `()` where nothing is written.
+///
+/// It is the variant itself and not `Try::from_output`: the type is that enum by its definition, and a variant also works in a
+/// `const fn` and for a type parameter.
+pub fn succeed(b: anytype, i: I, v: ?E) Error!E {
+    return call(b, i, .Ok, v orelse try b.push(i, .{ .tuple = .{} }));
+}
+/// `fail e`. The set of the function takes the error as it takes that of `return Err(e)`.
+pub fn fail(b: anytype, i: I, value: I) Error!h.Node {
+    return .{ .return_ = .of(try call(b, i, .Err, try b.expr(value))) };
+}
+/// `value else { Missing => 0 }?` is `match value { Ok(v) => v, Err(e) => match e { Missing => 0, rest => Err(rest)? } }`.
+/// Without the `?` there is no last arm, so the others have to take every error.
+pub fn handle(b: anytype, i: I, x: @FieldType(t.Node, "expr_handle")) Error!h.Node {
+    const value = try b.expr(x.value);
+    const success = try temp(b, i, false);
+    const failure = try temp(b, i, false);
+    const enabled = try b.active(x.arms);
+    const count: u32 = @intCast(enabled.len + @backingInt(x.rest));
+    const start = try reserve(h.Arm, b.a, &b.arms, count);
+    for (enabled, start..) |n, j| {
+        const arm = b.tree().as(.arm, n);
+        const v: h.Arm = .{ .pat = try b.pat(arm.pat, .{ .look = .moves }), .guard = if (arm.guard == .none) .none else .of(try b.expression(arm.guard, true)), .body = try b.expr(arm.body) };
+        b.arms.items[j] = v;
+    }
+    if (x.rest == .yes) {
+        const rest = try temp(b, i, false);
+        const body = try b.push(i, try branch(b, i, try call(b, i, .Err, rest.value), .none));
+        b.arms.items[start + count - 1] = .{ .pat = rest.pat_id, .guard = .none, .body = body };
+    }
+    const failed = try b.push(i, .{ .match = .{ .value = failure.value, .arms = .{ .start = start, .len = count }, .source = .match } });
+    const arms = try twoArms(b, try variant(b, i, .Ok, success.pat_id), success.value, try variant(b, i, .Err, failure.pat_id), failed);
+    return .{ .match = .{ .value = value, .arms = arms, .source = .match } };
+}
+/// `before(e)`: `e` runs when the function starts, in its own scope, and the condition reads what it gave.
+pub fn before(b: anytype, i: I, value: I) Error!h.Node {
+    const saved = b.enter(b.root);
+    defer b.scope = saved;
+    const v = try b.expr(value);
+    const local = try b.addLocal(i, .empty, .temp);
+    try b.befores.append(b.a, .{ .value = v, .local = local, .clause = b.clause });
+    return .{ .local = local };
+}
+/// `start <= x && x < end`. An open end asks nothing.
+pub fn within(b: anytype, i: I, binding: I, pat: I) Error!h.Node {
+    const x = b.tree().as(.pat_range, pat);
+    const local = if (binding == .none) b.answer.? else b.bindings.get(b.placeOf(binding)) orelse return error.PatternSyntax;
+    const low = try b.endpoint(x.start);
+    const high = try b.endpoint(x.end);
+    const above: ?h.Node = if (low.unwrap()) |start| .{ .binary = .{ .op = .ge, .lhs = try b.push(i, try b.localUse(i, local)), .rhs = start } } else null;
+    const below: ?h.Node = if (high.unwrap()) |end| .{ .binary = .{ .op = if (x.kind == .half_open) .lt else .le, .lhs = try b.push(i, try b.localUse(i, local)), .rhs = end } } else null;
+    const first = above orelse return below orelse .{ .lit = .{ .bool = true } };
+    const second = below orelse return first;
+    return .{ .binary = .{ .op = .and_, .lhs = try b.push(i, first), .rhs = try b.push(i, second) } };
+}
+/// The condition of an `ensures` where the function returns `T ! E`: `match *out { Ok(result) => condition, _ => true }`.
+fn aboutValue(b: anytype, i: I, out: h.Local, result: h.Local, condition: I) Error!E {
+    const place = try b.push(i, .{ .unary = .{ .op = .deref, .value = try b.push(i, .{ .local = out }) } });
+    const name = try b.pushPat(i, .{ .bind = .{ .local = result, .mode = .{ .by_ref = true }, .sub = .none } });
+    const yes = try b.push(i, .{ .lit = .{ .bool = true } });
+    const arms = try twoArms(b, try variant(b, i, .Ok, name), try b.expr(condition), try b.pushPat(i, .wild), yes);
+    return b.push(i, .{ .match = .{ .value = place, .arms = arms, .source = .match } });
+}
+
 /// Try::from_output(value?). Even inside a try block the residual leaves the function.
 pub fn widenReturn(b: anytype, i: I, value: E) Error!E {
     const outer = b.scope.residual;
@@ -169,6 +233,7 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
         params[0] = .{ .pat = try b.pushPat(i, .{ .bind = .{ .local = row, .mode = .{}, .sub = .none } }), .ty = .none };
         return store(b, .{ .def = def, .params = params, .ret = .none, .body = try b.expr(x.body), .by_move = false, .kind = .closure });
     }
+    if (x.flags.result) return ensured(b, i, def, x.body);
     const nodes = try b.active(x.params);
     const params = try b.a.alloc(std.meta.Child(@FieldType(h.Closure, "params")), nodes.len);
     const pats = try b.a.alloc(P, nodes.len);
@@ -180,9 +245,24 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const deferred: h.Range(h.Stmt) = if (x.flags.is_async) try deferredParameters(b, pats, null, true) else .{};
     for (params, pats) |*out, pat| out.pat = pat;
     const ret = try b.optType(x.ret);
+    b.scope.fails = b.tree().fails(x.ret) != null;
     const inner = try b.expr(x.body);
-    const body = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const whole = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const body = if (b.scope.fails) try succeed(b, x.body, whole) else whole;
     return store(b, .{ .def = def, .moved = moved, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
+}
+/// The closure of `ensures e`: `|result| e`, where the name stands for the value that the reference leads to.
+fn ensured(b: anytype, i: I, def: ids.Def, condition: I) Error!h.Node {
+    const name = @import("../../symbols.zig").known("result");
+    const result = try b.addLocal(i, name, .param);
+    b.locals.items[@backingInt(result)].through = true;
+    try b.bindings.put(b.a, b.placeOf(i), result);
+    b.answer = result;
+    const out = if (b.success) try b.addLocal(i, .empty, .param) else result;
+    const params = try b.a.alloc(h.Param, 1);
+    params[0] = .{ .pat = try b.pushPat(i, .{ .bind = .{ .local = out, .mode = .{}, .sub = .none } }), .ty = .none };
+    const body = if (b.success) try aboutValue(b, i, out, result, condition) else try b.expr(condition);
+    return store(b, .{ .def = def, .params = params, .ret = .none, .body = body, .by_move = false, .kind = .closure });
 }
 pub fn store(b: anytype, data: h.Closure) Error!h.Node {
     if (b.closures.len == 0) b.closures = try b.a.alloc(h.Closure, 8);

@@ -291,7 +291,7 @@ pub const Numbers = struct {
         errdefer a.free(of);
         for (of, body.locals, 0..) |*r, local, i| {
             const own = i > body.args;
-            r.* = if (!own and entry == .outermost) none else if (local.ty == ty.Ty.unit) nothing else if (number(local.ty) != null or (own and pair(ts, local.ty) != null)) 0 else none;
+            r.* = if (!own and entry == .outermost) none else if (local.ty == ty.Ty.unit) nothing else if (number(ts, local.ty) != null or (own and pair(ts, local.ty) != null)) 0 else none;
         }
         var d: Decoder = .{ .ts = ts, .pool = pool, .body = body, .of = of };
         for (body.statements, steps, 0..) |stmt, *step, i| step.* = if (d.statement(stmt)) |c| .{ .compute = c } else .{ .other = @intCast(i) };
@@ -348,7 +348,7 @@ pub const Numbers = struct {
         };
         for (body.blocks, ends) |block, *end| end.* = switch (block.terminator) {
             .switch_int => |s| pick: {
-                const int = number(s.ty) orelse break :pick .other;
+                const int = number(d.ts, s.ty) orelse break :pick .other;
                 const r = s.targets;
                 if (s.names != .values or r.start > targets.len or r.len > targets.len - r.start) break :pick .other;
                 const all = targets[r.start..][0..r.len];
@@ -427,13 +427,13 @@ pub const Numbers = struct {
     }
 };
 
-pub fn number(t: ty.Ty) ?Int {
-    return if (ty.primOf(t)) |p| Int.integer(p) else null;
+pub fn number(ts: ty.Types, t: ty.Ty) ?Int {
+    return if (ty.primOf(t)) |p| Int.integer(ts, p) else null;
 }
 fn pair(ts: ty.Types, t: ty.Ty) ?ty.Ty {
     if (ts.tag(t) != .tuple) return null;
     const fields = ts.items(ts.get(t).tuple.elems);
-    if (fields.len != 2 or fields[1].term() != ty.Ty.bool or number(fields[0].term()) == null) return null;
+    if (fields.len != 2 or fields[1].term() != ty.Ty.bool or number(ts, fields[0].term()) == null) return null;
     return fields[0].term();
 }
 
@@ -447,7 +447,7 @@ const Decoder = struct {
     fn into(d: *Decoder, p: graph.Place) void {
         const i = @backingInt(p.local);
         // `Frame.put` takes a whole number, and only a step decoded here makes a pair.
-        if (p.path.len != 0 or (i < d.of.len and d.of[i] == 0 and number(d.body.locals[i].ty) == null)) d.touch(p);
+        if (p.path.len != 0 or (i < d.of.len and d.of[i] == 0 and number(d.ts, d.body.locals[i].ty) == null)) d.touch(p);
     }
     /// Something needs the local to have an address.
     fn touch(d: *Decoder, p: graph.Place) void {
@@ -477,7 +477,7 @@ const Decoder = struct {
             return;
         }
         const t = d.body.locals[i].ty;
-        if (p.path.len == 0 and number(t) != null) return;
+        if (p.path.len == 0 and number(d.ts, t) != null) return;
         if (p.path.len == 1 and p.path.start < d.body.projections.len) switch (d.body.projections[p.path.start]) {
             .field => |f| if (pair(d.ts, t)) |first| {
                 if (f.index == 0 and f.ty == first) return;
@@ -499,7 +499,7 @@ const Decoder = struct {
     fn arg(d: *Decoder, op: graph.Operand) Arg {
         // A constant without a value yet fails where it is used.
         if (op == .constant) if (constants.bits(d.ts, d.pool, op.constant)) |bits| {
-            const int = number(op.constant.ty).?;
+            const int = number(d.ts, op.constant.ty).?;
             const word = int.word(bits);
             if (valid(op.constant.ty, word)) return .{ .number = word };
         } else |_| {};
@@ -511,16 +511,16 @@ const Decoder = struct {
         var out: Compute = .{ .to = .{ .place = to }, .t = t, .holds = undefined, .checks = false, .does = .use, .a = undefined };
         switch (value) {
             .use => |op| {
-                if (number(t) == null or d.typeOf(op) != t) return null;
+                if (number(d.ts, t) == null or d.typeOf(op) != t) return null;
                 out.a = d.arg(op);
             },
             .cast => |c| {
-                if (c.kind != .int_to_int or number(t) == null or c.ty != t) return null;
-                out.does = .{ .cast = number(d.typeOf(c.value) orelse return null) orelse return null };
+                if (c.kind != .int_to_int or number(d.ts, t) == null or c.ty != t) return null;
+                out.does = .{ .cast = number(d.ts, d.typeOf(c.value) orelse return null) orelse return null };
                 out.a = d.arg(c.value);
             },
             .unary => |u| {
-                if (number(t) == null or d.typeOf(u.value) != t) return null;
+                if (number(d.ts, t) == null or d.typeOf(u.value) != t) return null;
                 out.does = switch (u.op) {
                     .not => .not,
                     .neg => .neg,
@@ -531,12 +531,12 @@ const Decoder = struct {
             inline .binary, .unchecked, .checked => |b, kind| {
                 if (b.op == .offset or b.op == .cmp) return null;
                 const left = d.typeOf(b.lhs) orelse return null;
-                const int = number(left) orelse return null;
-                if (number(d.typeOf(b.rhs) orelse return null) == null) return null;
+                const int = number(d.ts, left) orelse return null;
+                if (number(d.ts, d.typeOf(b.rhs) orelse return null) == null) return null;
                 if (kind == .checked) {
                     if (to.path.len != 0 or pair(d.ts, t) != left) return null;
                     out.t = left;
-                } else if (number(t) == null) return null;
+                } else if (number(d.ts, t) == null) return null;
                 out.does = .{ .binary = .{ .op = b.op, .int = int, .kind = switch (kind) {
                     .binary => .wraps,
                     .unchecked => .unchecked,
@@ -548,7 +548,7 @@ const Decoder = struct {
             },
             .repeat, .ref, .raw_ref, .thread_local, .discriminant, .aggregate, .size_of, .align_of, .runtime_check => return null,
         }
-        out.holds = number(out.t).?;
+        out.holds = number(d.ts, out.t).?;
         out.checks = out.t == ty.Ty.bool or out.t == ty.Ty.prim(.char);
         return out;
     }
@@ -670,9 +670,14 @@ pub fn run(frame: anytype, c: *const Compute) !void {
 
 test "rust.code.eval a quick step computes what the full one does" {
     const t = std.testing;
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
     var known: usize = 0;
     for (std.enums.values(ty.Prim)) |p| {
-        const int = Int.integer(p) orelse continue;
+        const int = Int.integer(ts, p) orelse continue;
         if (int.bytes > 8 or p == .bool or p == .char) continue;
         const top = @as(u128, 1) << @intCast(int.bytes * 8 - 1);
         const values = [_]u128{ 0, 1, 2, 7, top - 1, top, top + 1, int.mask() - 1, int.mask() };
@@ -683,7 +688,7 @@ test "rust.code.eval a quick step computes what the full one does" {
             };
             const to: ty.Ty = if (compares) .bool else .prim(p);
             for (values) |x| for (values) |y| {
-                const q = Quick.of(.{ .to = .{ .register = 0 }, .t = to, .holds = number(to).?, .checks = false, .does = .{ .binary = .{ .op = op, .int = int, .kind = kind } }, .a = .{ .number = x }, .b = .{ .number = y } }) orelse continue;
+                const q = Quick.of(.{ .to = .{ .register = 0 }, .t = to, .holds = number(ts, to).?, .checks = false, .does = .{ .binary = .{ .op = op, .int = int, .kind = kind } }, .a = .{ .number = x }, .b = .{ .number = y } }) orelse continue;
                 known += 1;
                 var r = [_]Register{.{ .state = .uninitialized }};
                 const got = q.run(&r);
@@ -696,12 +701,12 @@ test "rust.code.eval a quick step computes what the full one does" {
                     continue;
                 }
                 try got;
-                try t.expectEqual(number(to).?.word(full.bits), r[0].bits);
+                try t.expectEqual(number(ts, to).?.word(full.bits), r[0].bits);
                 if (kind == .checked) try t.expectEqual(full.overflow, r[0].overflow == .yes);
             };
         };
         for (std.enums.values(ty.Prim)) |to| {
-            const holds = Int.integer(to) orelse continue;
+            const holds = Int.integer(ts, to) orelse continue;
             if (to == .bool or to == .char) continue;
             for (values) |x| {
                 const q = Quick.of(.{ .to = .{ .register = 0 }, .t = .prim(to), .holds = holds, .checks = false, .does = .{ .cast = int }, .a = .{ .number = x } }) orelse continue;

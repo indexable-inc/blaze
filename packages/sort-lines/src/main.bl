@@ -96,8 +96,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
     let mut writing = false;
     let mut give = |line: &[u8]| {
         writing = true;
-        out.put(line)?;
-        out.put(&[sorter.last])?;
+        out.put_ended(line, sorter.last)?;
         writing = false;
         Ok(())
     };

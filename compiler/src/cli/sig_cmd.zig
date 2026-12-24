@@ -277,6 +277,20 @@ test "rust.sig shows the errors that a body says in place of the hole" {
     });
 }
 
+test "rust.sig 2027 shows what a function promises after its types" {
+    // The fixture has no function for the panic of a condition that is not proved, so the effects are unknown,
+    // as those of a method without a body are.
+    try packageGoldens("blaze-2027", ownership_traits ++ "mod parser;",
+        \\type Outcome<T,E> { #[lang="Ok"] Yes(T) | #[lang="Err"] No(E) }
+        \\type High()
+        \\fn low(x: u8) -> u8 ! _ never alloc, block requires x > 1 ensures result < 9 { if x == 3 { fail High() } x & 7 }
+        \\trait Get { fn get(self) ! High may panic; }
+    , &.{
+        .{ .path = "low", .source_only = true, .expected = "blaze  fn low(x: u8) -> u8 ! High / {?} never alloc, block requires x > 1 ensures result < 9" },
+        .{ .path = "Get::get", .source_only = true, .expected = "blaze  fn get(self) ! High / {?} may panic" },
+    });
+}
+
 test "rust.sig 2027 stops at each type and keeps defaults and tags" {
     try packageGoldens("blaze-2027", ownership_traits ++ "mod parser;",
         \\type Token()

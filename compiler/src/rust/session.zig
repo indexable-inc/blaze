@@ -34,7 +34,11 @@ fn ask(s: *Session, lanes: u32) !Database {
     }
     if (s.global == null) {
         const g = try s.a.create(Global);
-        if (s.base) |b| try g.initAbove(s.a, b.types.global, b.offsets.len) else try g.init(s.a);
+        if (s.base) |b| try g.initAbove(s.a, b.types.global, b.offsets.len) else {
+            try g.init(s.a);
+            if (s.crates.items.len != 0) g.word = s.crates.items[0].options.word;
+        }
+        for (s.crates.items) |c| if (c.options.word != g.word) return error.MixedTargets;
         if (s.common) |c| {
             g.insert(&c.of.words, &c.own);
         }

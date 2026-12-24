@@ -33,7 +33,12 @@ pub const Op = enum(u8) {
     and_,
     orr,
     eor,
-    ubfx,
+    ubfx, // of one operand, as the next one is
+    sbfx,
+    bic, // these three take the inverse of the second operand
+    orn,
+    eon,
+    minus, // a sum with the negative of a value
     extr,
     fp,
     neon,
@@ -80,7 +85,7 @@ pub const Inst = struct {
     shift: Shift = .{},
     fp: Float = .{ .op = .add, .bank = .d },
     vector: Vector = .{ .op = .load },
-    field_end: u6 = 0, // inclusive high bit of UBFX
+    field_end: u6 = 0, // inclusive high bit of UBFX and SBFX
 };
 
 const Rows = std.MultiArrayList(Inst);

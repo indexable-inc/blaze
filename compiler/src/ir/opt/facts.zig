@@ -936,6 +936,13 @@ pub fn transfer(s: *const Store, id: Id) Range {
         .load8 => return .upTo(0xff),
         .load16 => return .upTo(0xffff),
         .load32 => return .upTo(0xffffffff),
+        // Numbers that are made from 16 bytes.
+        .v128, .vector => return switch (ssa.VectorOp.decode(x.aux) orelse return .top) {
+            .max, .min => .upTo(0xff),
+            .vmask_u8x16 => .upTo(0xffff),
+            .vpopcnt128 => .upTo(128),
+            else => .top,
+        },
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .adds_c, .subs_b => {
             if (s.decide(x.op, x.lhs, x.rhs)) |v| return .exact(@intFromBool(v));
             if (s.overflow(x)) |test_| if (s.overflows(test_.of)) |v| return .exact(@intFromBool(v == test_.truth));

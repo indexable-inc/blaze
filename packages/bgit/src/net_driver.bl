@@ -611,14 +611,13 @@ pub(crate) fn remote_clone<'a>(
                 .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: tip, at, why }))?;
             let flat = crate::index_io::flatten_tree(&store, c.tree, alloc)?;
             for (path, &(mode, oid)) in &flat {
-                let dst = worktree_target(dest_dir, path)?;
                 if mode == 0o160000 {
                     // A gitlink names a commit in a separate repository.
-                    crate::disk::ensure_directory(&dst)?;
+                    crate::disk::ensure_directory(&worktree_target(dest_dir, path)?)?;
                     continue;
                 }
                 with alloc = alloc {
-                    crate::index_io::write_blob_to_worktree(&store, &dst, mode, oid, &mut buf)
+                    crate::index_io::write_blob_to_worktree(&store, dest_dir, path, mode, oid, &mut buf)
                 }?;
                 checked_out = checked_out.checked_add(1)
                     .ok_or_else(|| io::Error::other("checkout count overflow"))?;

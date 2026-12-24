@@ -68,6 +68,8 @@ pub const Pass = enum {
     rotations,
     /// A mask as part of the operation that makes the word.
     low_parts,
+    /// Whether a running sum wraps, asked of the operand that ends there.
+    carries,
     byte_search,
     /// One of many small constants is a bit of a mask.
     sets,

@@ -86,7 +86,7 @@ pub const BoundFlags = packed struct(u32) {
 };
 pub const BindingFlags = packed struct(u32) { by_ref: bool = false, is_mut: bool = false, ref_mut: bool = false, _: u29 = 0 };
 pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, gen, gen_move, async_gen, async_gen_move, try_ };
-pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, row: bool = false, _: u26 = 0 };
+pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, row: bool = false, result: bool = false, _: u25 = 0 };
 pub const UseKind = enum(u32) { simple, glob, nested };
 pub const VisKind = enum(u32) { public, crate, self, super, in_path };
 pub const Seal = enum(u32) { no, yes };
@@ -106,6 +106,12 @@ pub const Node = union(enum(u8)) {
     /// The comment's text token.
     doc: struct { inner: enum(u32) { outer, inner } },
     visibility: struct { kind: VisKind, path: Index },
+    /// `never a, b` and `may a, b` after a signature. They end the function's `attrs`, where `#[blaze::limit(..)]` and
+    /// `#[blaze::may(..)]` say the same. `words` has the effects and the commas between them.
+    clause: struct { kind: enum(u32) { never, may }, words: Range },
+    /// `requires e` and `ensures e`, in `attrs` too. The value of `ensures` is a closure over `result`.
+    /// `end` is the token behind it.
+    condition: struct { kind: enum(u32) { requires, ensures }, value: Index, end: Token },
 
     // Items. `vis` is none when nothing was written.
     item_use: struct { attrs: List, vis: Index, tree: Index },
@@ -201,6 +207,10 @@ pub const Node = union(enum(u8)) {
     ty_record: struct { elems: List },
     ty_tuple: struct { elems: List },
     ty_union: struct { elems: List },
+    /// `T ! E`. `ok` is none where nothing stands before the `!`: the unit type.
+    ty_fails: struct { ok: Index, err: Index },
+    /// `T?`, a value that may be missing.
+    ty_maybe: struct { ty: Index },
     ty_paren: struct { ty: Index },
     ty_never: struct {},
     ty_infer: struct {},
@@ -216,7 +226,9 @@ pub const Node = union(enum(u8)) {
     ty_unsafe_binder: struct { binder: List, ty: Index },
     /// `!null` is a pointer validity constraint, not the never pattern.
     // An omitted base is a count range with the target's addressable domain.
-    ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
+    // A `bound` one, which has the token behind it, is a parameter or an answer. Its value travels as the base, and a
+    // condition in `attrs` has the range.
+    ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none, bound: OptToken = .none },
     ty_self_implicit: struct {},
 
     // Patterns
@@ -290,6 +302,8 @@ pub const Node = union(enum(u8)) {
     expr_if: struct { cond: Index, then: Index, else_: Index },
     expr_let: struct { pat: Index, value: Index },
     expr_match: struct { value: Index, arms: List },
+    /// `value else { arms }`, where each arm takes errors. With a `?` behind it the function returns the `rest`.
+    expr_handle: struct { value: Index, arms: List, rest: enum(u32) { no, yes } },
     arm: struct { attrs: List, pat: Index, guard: Index, body: Index },
     expr_while: struct { label: OptToken, cond: Index, body: Index },
     expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, kind: enum(u32) { plain, await, @"inline" } },
@@ -300,6 +314,12 @@ pub const Node = union(enum(u8)) {
     expr_yield: struct { value: Index },
     expr_become: struct { value: Index },
     expr_yeet: struct { value: Index },
+    /// `fail e`.
+    expr_fail: struct { value: Index },
+    /// `before(value)` in an `ensures`: what `value` is when the function starts.
+    expr_before: struct { value: Index },
+    /// Whether the parameter that `binding` names, or `result` where it is none, is in the range `pat` of its type.
+    expr_within: struct { binding: Index, pat: Index },
     /// Each entry is a `stmt_let` for `name = value`.
     expr_with: struct { entries: List, body: Index },
     expr_closure: struct { binder: List, flags: ClosureFlags, params: List, ret: Index, body: Index },
@@ -474,6 +494,26 @@ pub const Tree = struct {
         if (x.ty != .none or self.tag(x.pat) != .pat_range) return null;
         const end = self.as(.pat_range, x.pat).end;
         return if (end != .none and self.tag(end) == .expr_method) end else null;
+    }
+
+    /// `T` of `T ! E`, and any other type itself.
+    pub fn value(self: *const Tree, n: Index) Index {
+        return if (self.fails(n)) |x| x.ok else n;
+    }
+
+    /// The range that a parameter or an answer of type `n` promises, also as the value of `T ! E`.
+    pub fn promised(self: *const Tree, n: Index) Index {
+        const at = self.value(n);
+        if (at == .none or self.tag(at) != .ty_pattern) return .none;
+        const x = self.as(.ty_pattern, at);
+        return if (x.bound != .none) x.pat else .none;
+    }
+
+    /// The type `T ! E` as it is written, perhaps in parentheses. An alias of one is a name.
+    pub fn fails(self: *const Tree, n: Index) ?@FieldType(Node, "ty_fails") {
+        var at = n;
+        while (at != .none and self.tag(at) == .ty_paren) at = self.as(.ty_paren, at).ty;
+        return if (at != .none and self.tag(at) == .ty_fails) self.as(.ty_fails, at) else null;
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {

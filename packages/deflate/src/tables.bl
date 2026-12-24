@@ -78,7 +78,7 @@ const fn len_codes() -> [u8; 256] {
 }
 
 /// The distance code of `distance` (1..=32768).
-pub(crate) fn dist_code(distance: usize) -> usize {
+pub(crate) const fn dist_code(distance: usize) -> usize {
     let v = distance.saturating_sub(1);
     if v < 4 {
         return v;

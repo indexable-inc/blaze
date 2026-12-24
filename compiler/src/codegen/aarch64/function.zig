@@ -186,7 +186,7 @@ const Emitter = struct {
                 try @import("indexed.zig").indexed(e.allocator, e.code, e.func, e.mode, locs, inst, i);
                 return .{ .done = i };
             },
-            .add, .sub, .and_, .orr, .eor, .ubfx => {
+            .add, .sub, .and_, .orr, .eor, .ubfx, .sbfx, .bic, .orn, .eon, .minus => {
                 try arithmetic.shifted(e.allocator, e.code, e.func, e.mode, locs, inst, i);
                 if (e.mode == .native and (inst.op == .add or inst.op == .sub) and dst.tag == .reg and e.allocation.use_count[i] == 1 and
                     i + 1 < blk_end and e.allocation.single_user[i] == i + 1 and
@@ -307,7 +307,7 @@ const Emitter = struct {
                     const is_madd = op == .mul and (next_op == .add or next_op == .sub);
                     const is_narrow32 = (op == .add or op == .sub or op == .mul) and
                         next_op == .bit_and and ops[rhss[i + 1]] == .const_u64 and e.func.constValueAt(rhss[i + 1]) == 0xffff_ffff;
-                    if (is_madd or is_narrow32) try e.last_use.append(e.scratch, @intCast(e.code.items.len - 1));
+                    if (is_madd or is_narrow32 or decidesBranch(e.func, e.allocation, i)) try e.last_use.append(e.scratch, @intCast(e.code.items.len - 1));
                 }
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
@@ -680,6 +680,17 @@ const Emitter = struct {
     }
 };
 
+/// Whether all that `v`, one bit of a word, is for is the branch behind it: by itself or compared with 0.
+fn decidesBranch(f: *const Function, a: regalloc.Allocation, v: u32) bool {
+    const ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    if (ops[v] != .bit_and or ops[rhs[v]] != .const_u64 or @popCount(f.constValueAt(rhs[v])) != 1) return false;
+    if (ops[v + 1] == .branch) return lhs[v + 1] == v;
+    if (ops[v + 1] != .cmp_eq and ops[v + 1] != .cmp_ne) return false;
+    return v + 2 < f.insts.len and a.use_count[v + 1] == 1 and ops[v + 2] == .branch and lhs[v + 2] == v + 1;
+}
+
 pub fn compileFunction(
     allocator: Allocator,
     scratch: Allocator,
@@ -724,6 +735,7 @@ pub fn compileFunction(
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
+    if (mode == .native) try @import("../carries.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
     var scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const whole = if (lowered) |*f| f else original;

@@ -125,8 +125,8 @@ const Sequence = struct {
     }
     fn finish(list: Sequence, frame: *Frame, slice: Slot) !void {
         try frame.mem.freeze(list.data);
-        try frame.mem.writePointer(slice.address, slice.by(8), list.data);
-        try frame.mem.write(try frame.mem.offset(slice.address, 8), 8, slice.by(8), list.len);
+        try frame.mem.writePointer(slice.address, slice.by(frame.mem.word), list.data);
+        try frame.mem.write(try frame.mem.offset(slice.address, frame.mem.word), frame.mem.word, slice.by(frame.mem.word), list.len);
     }
 };
 
@@ -156,8 +156,8 @@ fn string(frame: *Frame, dst: Slot, text: []const u8) !void {
     if (k != .ref or k.ref.mutability != .not or k.ref.ty != ty.Term.prim(.str)) return error.InvalidIntrinsic;
     try frame.charge(text.len);
     const data = try frame.mem.immutable(frame.a, text, 1);
-    try frame.mem.writePointer(dst.address, dst.by(8), data);
-    try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, dst.by(8), text.len);
+    try frame.mem.writePointer(dst.address, dst.by(frame.mem.word), data);
+    try frame.mem.write(try frame.mem.offset(dst.address, frame.mem.word), frame.mem.word, dst.by(frame.mem.word), text.len);
 }
 
 pub fn diagnosticName(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {

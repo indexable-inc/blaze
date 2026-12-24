@@ -179,6 +179,8 @@ pub const Fault = struct {
     implied_by: Def = .none,
     output: ty.Term = .err,
     closure: bool = false,
+    /// What stands at an exit of a function that returns `T ! E`, whose exits give `T`.
+    exit: enum { no, value, failure, other } = .no,
 };
 
 /// The text exists only at instantiation. Keep its byte offset and the call site together in the instance refusal.

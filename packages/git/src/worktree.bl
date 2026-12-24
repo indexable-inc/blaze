@@ -631,7 +631,7 @@ where
             plan,
         );
     }
-    let t_bytes = read_target(store, &path, t)?;
+    let t_bytes = read_blob(store, t.oid)?;
     plan.charge(t_bytes.len())?;
     if let Some(disk) = read_disk(path.as_str()) {
         if normalize_mode(disk.mode) == normalize_mode(t.mode) && disk.bytes.as_slice() == t_bytes.as_slice() {
@@ -644,7 +644,7 @@ where
         });
         return Ok(());
     }
-    plan.output.actions.push(write_action(path, t.mode, t_bytes));
+    plan.output.actions.push(write_action(path, t.mode, t_bytes)?);
     Ok(())
 }
 
@@ -660,7 +660,7 @@ fn reconcile_modified_file<'a, F>(
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
-    let t_bytes = read_target(store, &path, t)?;
+    let t_bytes = read_blob(store, t.oid)?;
     plan.charge(t_bytes.len())?;
 
     let Some(disk) = read_disk(path.as_str()) else {
@@ -679,7 +679,7 @@ where
     }
     // Untouched on disk relative to `base_tree` -> fast-path direct write!
     if disk_oid == b.oid && normalize_mode(disk.mode) == normalize_mode(b.mode) {
-        plan.output.actions.push(write_action(path, t.mode, t_bytes));
+        plan.output.actions.push(write_action(path, t.mode, t_bytes)?);
         return Ok(());
     }
 
@@ -725,24 +725,15 @@ where
     Ok(())
 }
 
-fn read_target<'a>(
-    store: &impl ObjectStore<'a>,
-    path: &str,
-    entry: TreeEntry<'_>,
-) -> Result<Scratch<'a, u8>, GitError> using alloc: Alloc<'a> {
-    let bytes = read_blob(store, entry.oid)?;
-    if entry.mode == 0o120000 && !crate::valid_symlink_target(&bytes, path.matches('/').count()) {
+/// Objects may have any link target. Only a link that is written has to stay in the worktree.
+fn write_action<'a>(path: Text<'a>, mode: u32, bytes: Scratch<'a, u8>) -> Result<FsAction<'a>, GitError> {
+    if (mode & 0o170000) != 0o120000 {
+        return Ok(FsAction::WriteFile { path, mode, bytes });
+    }
+    if !crate::valid_symlink_target(&bytes, path.as_str().matches('/').count()) {
         return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::Malformed });
     }
-    Ok(bytes)
-}
-
-fn write_action<'a>(path: Text<'a>, mode: u32, bytes: Scratch<'a, u8>) -> FsAction<'a> {
-    if (mode & 0o170000) == 0o120000 {
-        FsAction::WriteSymlink { path, target: bytes }
-    } else {
-        FsAction::WriteFile { path, mode, bytes }
-    }
+    Ok(FsAction::WriteSymlink { path, target: bytes })
 }
 
 fn normalize_mode(mode: u32) -> u32 {
