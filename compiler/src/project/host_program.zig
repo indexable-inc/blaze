@@ -58,16 +58,16 @@ pub const Compiler = struct {
         plan.* = try .init(a, units, &.{index});
         plan.scripts = scripts;
         plan.macros = macros;
-        var roots: std.ArrayList(S) = .empty;
-        try roots.appendSlice(a, c.stored);
-        for (plan.units, plan.needed) |unit, needed| if (needed) {
-            try roots.append(a, try Dir.cwd().realPathFileAlloc(c.io, unit.package.dir, a));
-            try roots.appendSlice(a, try host.modules.siblings(a, c.io, unit));
+        const reaches = try a.alloc(files.Reach, plan.units.len);
+        for (plan.units, plan.needed, reaches) |unit, needed, *to| to.* = if (!needed) .{} else .{
+            .dirs = try std.mem.concat(a, S, &.{ &.{try Dir.cwd().realPathFileAlloc(c.io, unit.package.dir, a)}, try host.modules.beside(a, c.io, unit) }),
+            .workspace = unit.package.workspace,
+            .foreseen = true,
         };
         const front = try a.create(session.Session);
         front.* = try c.library.program(a, std.heap.smp_allocator);
         errdefer front.lane.deinit();
-        _ = try files.build(plan, front, .{ .io = c.io, .roots = roots.items, .seen = seen }, c.workers);
+        _ = try files.build(plan, front, .{ .io = c.io, .roots = c.stored, .units = reaches, .seen = seen }, c.workers);
         // Never link or remember a refusal for a host program built from partial inputs.
         if (macros.given) |given| try given.requireComplete();
         return .{ .plan = plan, .front = front };

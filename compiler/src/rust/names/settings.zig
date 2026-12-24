@@ -107,6 +107,8 @@ pub const Unkeyed = struct {
 
     source: Given("source"),
     queue: Given("queue") = null,
+    /// The place in the plan of this run. A file that is refused there is a fault.
+    unit: u32,
     cfg: cfg.Set,
     env: Given("env"),
     outputs: Given("outputs"),

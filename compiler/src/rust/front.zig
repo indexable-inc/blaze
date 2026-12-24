@@ -473,6 +473,8 @@ pub const Plan = struct {
             };
             for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| put.text(&h, s);
             put.number(&h, u.package.limit.bits);
+            // What a crate may name decides whether it has a fault.
+            put.text(&h, u.package.workspace orelse "");
             for ([_][]const Str{ u.features, u.cfgs }) |list| {
                 put.number(&h, list.len);
                 for (list) |s| put.text(&h, s);
@@ -561,12 +563,14 @@ pub const Plan = struct {
             errors: []?anyerror,
 
             fn work(x: *@This(), _: usize, _: *@import("../fast/work_pool.zig").WorkerCtx) void {
-                x.source.enter();
                 defer x.source.leave();
                 var lane: Lane = .init(x.session.lane.scratch.child);
                 defer lane.deinit();
                 while (x.queue.next()) |job| switch (job) {
-                    .file => |f| f.run(&lane.scratch),
+                    .file => |f| {
+                        x.source.enter(f.files.unit);
+                        f.run(&lane.scratch);
+                    },
                     .crate => |unit| x.build(unit, &lane) catch |err| {
                         x.errors[unit] = err;
                         x.queue.finish(null) catch unreachable;
@@ -577,9 +581,11 @@ pub const Plan = struct {
             fn build(x: *@This(), unit: u32, lane: *Lane) !void {
                 const start = now();
                 const id = x.base + x.rank[unit];
+                x.source.enter(unit);
                 var o = try x.plan.options(x.session, unit, id, x.read);
                 o.lane = lane;
                 o.queue = &x.queue;
+                o.unit = unit;
                 const c = try x.session.a.create(Crate);
                 c.* = try checked(x.session.a, o, x.plan.units[unit].triple);
                 x.plan.built[unit] = c;

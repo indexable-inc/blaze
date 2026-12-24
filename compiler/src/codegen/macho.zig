@@ -353,7 +353,8 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         const page_off: u12 = @intCast(target_vm & 0xFFF);
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
         if (gp.part != .site) {
-            if (gp.target == .thread) return error.UnsupportedThreadLocal;
+            // A descriptor is of a whole thread-local, and its address is all that code can ask for.
+            if (gp.offset != 0 or (gp.part != .page and gp.part != .low)) return error.UnsupportedThreadLocal;
             try patchHalf(img[file_off..][0..4], gp.part, pc_vm, target_vm);
             continue;
         }
