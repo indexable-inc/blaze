@@ -1,5 +1,53 @@
 use super::*;
 
+fn click(panel: &mut Mixer, id: u32) -> std::string::String {
+    let mut html = std::string::String::new();
+    panel.update(mut html, id, 0.0, 1.0).unwrap();
+    html
+}
+
+#[test]
+fn the_scope_starts_with_the_same_buttons_pressed_as_the_document() {
+    let buttons = page::html().split(r#"<button class="pad""#).skip(1);
+    let mut n = 0;
+    for (row, bits) in PRESSED.iter().enumerate() {
+        for col in 0..16 {
+            let down = *bits & (1 << col) != 0;
+            let id = 240 + n;
+            let data = std::format!(r#"aria-pressed="{down}" data-row="{row}" data-col="{col}" data-control="{id}" data-default="{down}""#);
+            assert!(page::html().contains(&data));
+            n += 1;
+        }
+    }
+    assert_eq!(buttons.count(), n);
+}
+
+#[test]
+fn the_idle_scope_counts_unmuted_pads_across_both_banks() {
+    let mut panel = Mixer::default();
+    let initial = click(mut panel, 399);
+    assert!(initial.contains("#audio .scope"));
+    assert_eq!(initial.matches("<rect ").count(), 16);
+    assert!(initial.contains("M0 42.5H400"));
+    assert!(initial.contains(r#"x="4" y="31.5" width="17" height="21""#));
+    assert!(click(mut panel, 399).is_empty());
+
+    let off = click(mut panel, 240);
+    assert!(off.contains(r#"aria-pressed">false"#));
+    assert!(off.contains(r#"x="4" y="36.0" width="17" height="12""#));
+    let on = click(mut panel, 240);
+    assert!(on.contains(r#"aria-pressed">true"#));
+    assert!(on.ends_with(&initial));
+    assert!(click(mut panel, 230).contains(r#"x="4" y="36.0" width="17" height="12""#));
+    assert!(click(mut panel, 230).ends_with(&initial));
+    assert_eq!(click(mut panel, 206).matches("#39413f").count(), 16);
+    click(mut panel, 209);
+    assert!(click(mut panel, 335).contains(r#"x="379" y="36.0" width="17" height="12""#));
+    assert!(click(mut panel, 207).ends_with(&initial));
+    click(mut panel, 200);
+    assert!(click(mut panel, 200).ends_with(&initial));
+}
+
 #[test]
 fn changing_speed_updates_the_right_deck() {
     let mut panel = Mixer::default();

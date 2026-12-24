@@ -764,6 +764,47 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
     if (has_fp) {
         forward(m, a, scalars, first, end);
         @import("../regalloc.zig").floatSlots(m, f, a, vectors, first, end);
+        if (vectors.words != 0) multiplyLanes(m, f, a, first, end);
+    }
+}
+
+/// A broadcast into a private home is redundant when every read can take
+/// lane zero of the original scalar. Never extend a scalar's live range
+/// or exchange operands (the order matters for NaNs).
+fn multiplyLanes(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, first: u32, end: u32) void {
+    const plans = m.rows.items(.vector);
+    const ops = f.insts.items(.op);
+    // Bound the cost even for interleaved broadcasts with escaping addresses.
+    var budget: usize = 32 * @as(usize, end - first);
+    var i = first;
+    while (i < end) : (i += 1) {
+        if (m.op(i) != .neon or plans[i].op != .vsplat64 or plans[i].dst == 0) continue;
+        const args = f.callArgsOf(i);
+        if (args.len != 2) continue;
+        const scalar = args[0];
+        const home = args[1];
+        if (scalar < first or scalar >= i or home != i - 1 or ops[home] != .stack_alloc) continue;
+        const d = @import("arithmetic.zig").floatHome(a.locs[scalar]) orelse continue;
+        const last = a.alive.last[home];
+        if (last <= i or last >= end or last >= a.alive.last[scalar]) continue;
+        if (last - i > budget) return;
+        budget -= last - i;
+        var accounted: u32 = 1; // The broadcast itself writes the home.
+        var j = i + 1;
+        while (j <= last) : (j += 1) {
+            if (m.op(j) != .neon or plans[j].op != .vmul_f64x2) continue;
+            if (plans[j].rhs == plans[i].dst and f.callArgsOf(j)[1] == home) accounted += 1;
+        }
+        if (accounted != a.use_count[home]) continue;
+        std.debug.assert(accounted >= 2);
+        m.rows.items(.op)[i] = .folded;
+        j = i + 1;
+        while (j <= last) : (j += 1) {
+            if (m.op(j) != .neon or plans[j].op != .vmul_f64x2 or f.callArgsOf(j)[1] != home) continue;
+            std.debug.assert(plans[j].rhs == plans[i].dst);
+            plans[j].rhs = d;
+            plans[j].rhs_lane_zero = true;
+        }
     }
 }
 
