@@ -202,7 +202,7 @@ struct FrameState {
     ll_predef: bool,
     of_predef: bool,
     ml_predef: bool,
-    rep: [usize; 3],
+    rep: [u32; 3],
 }
 
 impl FrameState {
@@ -643,59 +643,6 @@ fn load_seq_table(
     }
 }
 
-#[cold]
-#[inline(never)]
-fn resolve_offset(
-    rep: &mut [usize; 3],
-    offset_value: u32,
-    lit_len: usize,
-    available: usize,
-) -> Result<usize, ZstdError> {
-    let [r0, r1, r2] = *rep;
-    if offset_value > 3 {
-        let off = (offset_value - 3).widen_to::<usize>();
-        *rep = [off, r0, r1];
-        return Ok(off);
-    }
-
-    if lit_len > 0 {
-        match offset_value {
-            1 => Ok(r0),
-            2 => {
-                *rep = [r1, r0, r2];
-                Ok(r1)
-            }
-            3 => {
-                *rep = [r2, r0, r1];
-                Ok(r2)
-            }
-            _ => Err(ZstdError::CorruptSequences),
-        }
-    } else {
-        match offset_value {
-            1 => {
-                *rep = [r1, r0, r2];
-                Ok(r1)
-            }
-            2 => {
-                *rep = [r2, r0, r1];
-                Ok(r2)
-            }
-            3 => {
-                let Some(off) = r0.checked_sub(1) else {
-                    return Err(ZstdError::BadOffset { offset: 0, available });
-                };
-                if off == 0 {
-                    return Err(ZstdError::BadOffset { offset: 0, available });
-                }
-                *rep = [off, r0, r1];
-                Ok(off)
-            }
-            _ => Err(ZstdError::CorruptSequences),
-        }
-    }
-}
-
 /// Shared output bounds for a single block. The frame starts after any dictionary prefix.
 struct BlockBudget {
     start: usize,
@@ -753,23 +700,47 @@ impl BlockBudget {
     }
 }
 
-struct FastSeqOut<'a> {
-    br: RevBitCursor<'a>,
-    ll_state: usize,
-    of_state: usize,
-    ml_state: usize,
-    rep: [usize; 3],
-    lit_pos: usize,
-    seq_idx: usize,
-}
-
 #[inline(always)]
 fn extract_top_u64(w: u64, nbits_in_low6: u64) -> u64 {
-    // Low 6 bits of `nbits_in_low6` hold `nb in 0..=63`; upper bits are ignored by `wrapping_shr`.
-    // `(!nbits_in_low6) & 63 == 63 - nb`, so `(w >> 1).wrapping_shr(!nbits)` extracts the top `nb`
-    // bits of `w` (returning `0` when `nb == 0`) in `mvn` + `lsr` with zero `& 0xFF` masks and
-    // never panics in debug builds.
-    (w >> 1).wrapping_shr((!nbits_in_low6).truncate_to::<u32>())
+    // XOR with 63 subtracts the low six bits from 63. The first one-bit
+    // shift makes a zero-width field yield zero without shifting by 64.
+    (w >> 1).wrapping_shr((nbits_in_low6 ^ 63).truncate_to::<u32>())
+}
+
+/// The first offset is the distance for this match. An empty literal run
+/// shifts repeat codes by one, making the last code reuse the previous
+/// distance minus one. The caller rejects zero distances before copying.
+#[inline(always)]
+fn next_offsets(rep: [u32; 3], value: u32, empty: bool) -> [u32; 3] {
+    let [r0, r1, r2] = rep;
+    if value > 3 {
+        return [value - 3, r0, r1];
+    }
+    match value + u32::from(empty) {
+        1 => rep,
+        2 => [r1, r0, r2],
+        3 => [r2, r0, r1],
+        _ => [r0.saturating_sub(1), r0, r1],
+    }
+}
+
+#[cold]
+fn resolve_offset(
+    rep: &mut [u32; 3],
+    value: u32,
+    lit_len: usize,
+    available: usize,
+) -> Result<usize, ZstdError> {
+    if value == 0 {
+        return Err(ZstdError::CorruptSequences);
+    }
+    let next = next_offsets(*rep, value, lit_len == 0);
+    let [offset, _, _] = next;
+    if offset == 0 {
+        return Err(ZstdError::BadOffset { offset: 0, available });
+    }
+    *rep = next;
+    Ok(offset.widen_to::<usize>())
 }
 
 struct FusedState<'a> {
@@ -788,213 +759,67 @@ enum LeafStop {
     Wide,
 }
 
-/// Zero-spill, zero-call, single-reload fused sequence decoder + unconditional 32-byte NEON
-/// wildcopy executor for the 99.9% hot path (`tables.max_seq_bits() <= 56`).
+/// Decode and execute complete sequences. Tables needing at most 56 bits per
+/// sequence can always finish from a single refill. Wider tables need room
+/// for a second refill if a sequence exceeds 56 bits.
 ///
-/// - Uses 3-word [`RevBitSlack8`] (no cached `container` live across the copy body, no aggregate
-///   struct copy) and pointer-based [`blaze_own::SeqExecCtx`] specialized on `WINDOW_FULL`,
-///   keeping 16 loop-carried GPRs across the loop.
-/// - Handles all valid offsets (`offset >= 1`, including `1 <= offset < 8`) inline inside
-///   [`blaze_own::SeqExecCtx::exec_leaf_fast`] with zero calls, keeping this function a true
-///   call-free leaf with all 26 AArch64 GPRs available (instead of 10 callee-saved GPRs) and
-///   zero stack spills/reloads.
-/// - Computes the total sequence bit width upfront via a packed SWAR sum of the top 16 bits of
-///   `e_of`, `e_ml`, and `e_ll`, reusing the low 6 bits of `b_of`, `b_ml`, `b_ll`, `b_of_ml`, and
-///   `b_sum` directly in Chain A (`wrapping_shl` + `extract_top_u64`) with zero `& 0xFF` masks,
-///   then running the branchless repeat-offset update immediately after Chain A so `actual_offset`
-///   starts early in parallel with Chain B's FSE next-state updates.
-/// - Updates `[r0, r1, r2]` before execution using adjacent same-condition selects (reusing NZCV
-///   flags with zero `cset`) and retiring old `r0` early so `actual_offset` co-colors directly
-///   into `r0`'s GPR with zero loop-backedge `mov`.
-/// - Returns `None` when `rem == 0` or `< 8` unread bitstream bytes remain, or `Some(seq)` when a
-///   sequence requires out-of-line validation/execution (committing `writer`, `st.lit_pos`, and
-///   `st.seq_idx` BEFORE `seq`, and `st.br`/FSE states/`st.rep` AFTER decoding `seq`).
+/// A rejected copy leaves the reader and offsets after the decoded sequence
+/// and the output before it, so the checked path can execute it exactly.
 #[inline(never)]
-fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
+fn decode_exec_leaf<const WINDOW_FULL: bool, const WIDE: bool, A: Allocator>(
     tables: &SeqTables,
     literals: &[u8],
     writer: &mut ByteCursor<'_, A>,
     st: &mut FusedState<'_>,
     last_idx: usize,
-    history_start: usize,
-    win_usize: usize,
-    block_out_limit: usize,
-) -> Option<SeqOp> {
-    let mut rem = last_idx.saturating_sub(st.seq_idx);
-    if rem == 0 || !st.br.has_slack8() {
-        return None;
-    }
-    let mut bf: RevBitSlack8<'_> = st.br.open_slack8();
-    let mut ll_state = st.ll_state;
-    let mut of_state = st.of_state;
-    let mut ml_state = st.ml_state;
-    let [mut r0, mut r1, mut r2] = st.rep;
-    let mut ctx = writer.seq_exec_ctx::<WINDOW_FULL>(
-        literals,
-        st.lit_pos,
-        block_out_limit,
-        history_start,
-        win_usize,
-    );
-
-    let bail: Option<SeqOp> = loop {
-        if rem == 0 {
-            break None;
-        }
-        let Some(bits) = bf.reload_window_slack8() else {
-            break None;
-        };
-        let e_ll = tables.entry_flat(ll_state);
-        let e_of = tables.entry_flat(of_state);
-        let e_ml = tables.entry_flat(ml_state);
-
-        // Sum all 6 bit widths via packed SWAR on the top 16 bits (`extra_bits | (num_bits << 8)`):
-        // `of_eb <= 31`, `ml_eb <= 16`, `ll_eb <= 16`, so `of_eb + ml_eb <= 47 < 64` and
-        // `total_extra_bits <= 56 < 64` (no carry into bit 6 or bit 8). The low 6 bits of `b_of`,
-        // `b_ml`, `b_ll`, `b_of_ml`, and `b_sum` directly carry the exact extra-bit shifts.
-        let b_of = e_of.0 >> 48;
-        let b_ml = e_ml.0 >> 48;
-        let b_ll = e_ll.0 >> 48;
-        let b_of_ml = b_of + b_ml;
-        let b_sum = b_of_ml + b_ll;
-        bf.advance((b_sum & 0xFF) + (b_sum >> 8));
-
-        // Chain A: extra-bit extraction directly off `bits` using low 6 bits of `b_*` (zero
-        // `& 0xFF` masks, zero debug-mode shift panics via `wrapping_shl`/`wrapping_shr`).
-        // Fork `win_fse` before `lit_len_u32` so `bits` and `b_sum` die before repeat-offset
-        // and `lit_len_u32` (`adds`) sits immediately adjacent to `rep_code` (`cinc`).
-        let offset_value =
-            e_of.base().wrapping_add(extract_top_u64(bits, b_of).truncate_to::<u32>());
-        let win_ml = bits.wrapping_shl(b_of.truncate_to::<u32>());
-        let win_ll = bits.wrapping_shl(b_of_ml.truncate_to::<u32>());
-        let match_len_u32 =
-            e_ml.base().wrapping_add(extract_top_u64(win_ml, b_ml).truncate_to::<u32>());
-        let win_fse = bits.wrapping_shl(b_sum.truncate_to::<u32>());
-        let lit_len_u32 =
-            e_ll.base().wrapping_add(extract_top_u64(win_ll, b_ll).truncate_to::<u32>());
-
-        // Branchless repeat-offset update right after Chain A so `actual_offset` (critical path
-        // into `exec_leaf_fast`) starts ~20 instructions earlier and overlaps with Chain B; uses
-        // adjacent same-condition selects (reusing NZCV flags with zero `cset`) and retires old
-        // `r0` early so `actual_offset` co-colors into `r0`'s GPR with zero loop-backedge `mov`.
-        let rep_code = offset_value.wrapping_sub(1).wrapping_add(u32::from(lit_len_u32 == 0));
-        let r0_m1 = r0.wrapping_sub(1);
-        let is_rep0 = rep_code == 0;
-        let rep_lo = if is_rep0 { r0 } else { r1 };
-        let next_r1 = if is_rep0 { r1 } else { r0 };
-        let rep_hi = if rep_code == 2 { r2 } else { r0_m1 };
-        let is_lt2 = rep_code < 2;
-        let rep_off = if is_lt2 { rep_lo } else { rep_hi };
-        let next_r2 = if is_lt2 { r2 } else { r1 };
-        let new_off = offset_value.wrapping_sub(3);
-        let actual_offset = if offset_value > 3 { new_off } else { rep_off };
-        r2 = next_r2;
-        r1 = next_r1;
-        r0 = actual_offset;
-
-        // Chain B: FSE next-state updates (`ll_nb + ml_nb <= 18 < 64`), retiring `e_ll`, `e_ml`,
-        // `e_of`, and `win_fse` in parallel with the repeat-offset chain above.
-        let ll_nb = e_ll.num_bits_u64() & 15;
-        ll_state =
-            e_ll.baseline().wrapping_add(extract_top_u64(win_fse, ll_nb).truncate_to::<usize>());
-        let ml_nb = e_ml.num_bits_u64() & 15;
-        let ll_ml_nb = ll_nb + ml_nb;
-        let win_fse_ml = win_fse << ll_nb;
-        let win_fse_of = win_fse << ll_ml_nb;
-        ml_state = e_ml
-            .baseline()
-            .wrapping_add(extract_top_u64(win_fse_ml, ml_nb).truncate_to::<usize>());
-        let of_nb = e_of.num_bits_u64();
-        of_state = e_of
-            .baseline()
-            .wrapping_add(extract_top_u64(win_fse_of, of_nb).truncate_to::<usize>());
-
-        // `exec_leaf_fast` is a true zero-call leaf handling all `offset >= 1` inline.
-        if !ctx.exec_leaf_fast(lit_len_u32, actual_offset, match_len_u32) {
-            break Some(SeqOp {
-                lit_len: lit_len_u32,
-                match_len: match_len_u32,
-                offset: actual_offset,
-            });
-        }
-        rem -= 1;
-    };
-
-    st.lit_pos = ctx.lit_pos();
-    ctx.commit();
-    bf.commit_to(&mut st.br);
-    st.ll_state = ll_state;
-    st.of_state = of_state;
-    st.ml_state = ml_state;
-    st.rep = [r0, r1, r2];
-    st.seq_idx = last_idx.saturating_sub(rem);
-    bail
-}
-
-/// Separate zero-spill, zero-call wide-bitstream leaf decoder for blocks whose FSE tables allow
-/// `> 56` bits in a single sequence (`!single_reload`, common on `zstd -3` streams with wide
-/// offsets or literal lengths). Kept separate from [`decode_exec_leaf_single`] so the hot
-/// single-reload loop has zero `avail >= 16` / `total > 56` branches, while using the same
-/// 3-word [`RevBitSlack8`] (`reload_window_slack16`), packed-SWAR bit-width sum, parallel 2-chain
-/// bit extraction, and adjacent-condition repeat-offset update with zero stack spills.
-#[inline(never)]
-fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
-    tables: &SeqTables,
-    literals: &[u8],
-    writer: &mut ByteCursor<'_, A>,
-    st: &mut FusedState<'_>,
-    last_idx: usize,
-    history_start: usize,
-    win_usize: usize,
+    budget: &BlockBudget,
     block_out_limit: usize,
 ) -> LeafStop {
     let mut rem = last_idx.saturating_sub(st.seq_idx);
-    if rem == 0 || !st.br.has_slack16() {
+    let ready = if WIDE { st.br.has_slack16() } else { st.br.has_slack8() };
+    if rem == 0 || !ready {
         return LeafStop::Done;
     }
     let mut bf: RevBitSlack8<'_> = st.br.open_slack8();
     let mut ll_state = st.ll_state;
     let mut of_state = st.of_state;
     let mut ml_state = st.ml_state;
-    let [mut r0, mut r1, mut r2] = st.rep;
+    let mut rep = st.rep;
     let mut ctx = writer.seq_exec_ctx::<WINDOW_FULL>(
         literals,
         st.lit_pos,
         block_out_limit,
-        history_start,
-        win_usize,
+        budget.history_start,
+        budget.win_usize,
     );
 
     let stop = loop {
         if rem == 0 {
             break LeafStop::Done;
         }
-        let Some(bits) = bf.reload_window_slack16() else {
+        let window = if WIDE { bf.reload_window_slack16() } else { bf.reload_window_slack8() };
+        let Some(bits) = window else {
             break LeafStop::Done;
         };
         let e_ll = tables.entry_flat(ll_state);
         let e_of = tables.entry_flat(of_state);
         let e_ml = tables.entry_flat(ml_state);
 
-        // Sum all 6 bit widths via packed SWAR on the top 16 bits (`extra_bits | (num_bits << 8)`):
-        // `of_eb <= 31`, `ml_eb <= 16`, `ll_eb <= 16`, so `of_eb + ml_eb <= 47 < 64` and low byte
-        // sum `<= 63 < 64` (no carry into bit 6 or bit 8). Guard `total <= 56` ensures
-        // `total_extra_bits <= 56 < 64` and the low 6 bits of `b_*` directly carry every shift.
+        // Sum the extra and state widths in separate bytes. At most
+        // 31 + 16 + 16 extra bits ensures no carry into the state widths.
         let b_of = e_of.0 >> 48;
         let b_ml = e_ml.0 >> 48;
         let b_ll = e_ll.0 >> 48;
         let b_of_ml = b_of + b_ml;
         let b_sum = b_of_ml + b_ll;
         let total = (b_sum & 0xFF) + (b_sum >> 8);
-        if total > 56 {
+        if WIDE && total > 56 {
             break LeafStop::Wide;
         }
         bf.advance(total);
 
-        // Chain A: extra-bit extraction directly off `bits` using low 6 bits of `b_*` (zero
-        // `& 0xFF` masks, zero debug-mode shift panics via `wrapping_shl`/`wrapping_shr`).
-        // Fork `win_fse` before `lit_len_u32` so `bits` and `b_sum` die before repeat-offset
-        // and `lit_len_u32` (`adds`) sits immediately adjacent to `rep_code` (`cinc`).
+        // Both the extra fields and the following state transitions come
+        // from the same word. Each wrapping shift uses only the low six bits.
         let offset_value =
             e_of.base().wrapping_add(extract_top_u64(bits, b_of).truncate_to::<u32>());
         let win_ml = bits.wrapping_shl(b_of.truncate_to::<u32>());
@@ -1005,34 +830,17 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
         let lit_len_u32 =
             e_ll.base().wrapping_add(extract_top_u64(win_ll, b_ll).truncate_to::<u32>());
 
-        // Branchless repeat-offset update right after Chain A so `actual_offset` (critical path
-        // into `exec_leaf_fast`) starts ~20 instructions earlier and overlaps with Chain B; uses
-        // adjacent same-condition selects (reusing NZCV flags with zero `cset`) and retires old
-        // `r0` early so `actual_offset` co-colors into `r0`'s GPR with zero loop-backedge `mov`.
-        let rep_code = offset_value.wrapping_sub(1).wrapping_add(u32::from(lit_len_u32 == 0));
-        let r0_m1 = r0.wrapping_sub(1);
-        let is_rep0 = rep_code == 0;
-        let rep_lo = if is_rep0 { r0 } else { r1 };
-        let next_r1 = if is_rep0 { r1 } else { r0 };
-        let rep_hi = if rep_code == 2 { r2 } else { r0_m1 };
-        let is_lt2 = rep_code < 2;
-        let rep_off = if is_lt2 { rep_lo } else { rep_hi };
-        let next_r2 = if is_lt2 { r2 } else { r1 };
-        let new_off = offset_value.wrapping_sub(3);
-        let actual_offset = if offset_value > 3 { new_off } else { rep_off };
-        r2 = next_r2;
-        r1 = next_r1;
-        r0 = actual_offset;
+        rep = next_offsets(rep, offset_value, lit_len_u32 == 0);
+        let [actual_offset, _, _] = rep;
 
-        // Chain B: FSE next-state updates (`ll_nb + ml_nb <= 18 < 64`), retiring `e_ll`, `e_ml`,
-        // `e_of`, and `win_fse` in parallel with the repeat-offset chain above.
-        let ll_nb = e_ll.num_bits_u64() & 15;
+        // The literal and match transitions each use at most nine bits.
+        let ll_nb = e_ll.num_bits_u64();
         ll_state =
             e_ll.baseline().wrapping_add(extract_top_u64(win_fse, ll_nb).truncate_to::<usize>());
-        let ml_nb = e_ml.num_bits_u64() & 15;
+        let ml_nb = e_ml.num_bits_u64();
         let ll_ml_nb = ll_nb + ml_nb;
-        let win_fse_ml = win_fse << ll_nb;
-        let win_fse_of = win_fse << ll_ml_nb;
+        let win_fse_ml = win_fse.wrapping_shl(ll_nb.truncate_to::<u32>());
+        let win_fse_of = win_fse.wrapping_shl(ll_ml_nb.truncate_to::<u32>());
         ml_state = e_ml
             .baseline()
             .wrapping_add(extract_top_u64(win_fse_ml, ml_nb).truncate_to::<usize>());
@@ -1057,7 +865,7 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
     st.ll_state = ll_state;
     st.of_state = of_state;
     st.ml_state = ml_state;
-    st.rep = [r0, r1, r2];
+    st.rep = rep;
     st.seq_idx = last_idx.saturating_sub(rem);
     stop
 }
@@ -1128,8 +936,6 @@ fn decode_one_wide_seq<A: Allocator>(
     let match_len = ml_base.wrapping_add(ml_extra).widen_to::<usize>();
     let lit_len = ll_base.wrapping_add(ll_extra).widen_to::<usize>();
 
-    let [r0, r1, r2] = st.rep;
-    let mut rep_usize = [r0.widen_to::<usize>(), r1.widen_to::<usize>(), r2.widen_to::<usize>()];
     let Some(lit_end) = st.lit_pos.checked_add(lit_len) else {
         return Err(ZstdError::CorruptSequences);
     };
@@ -1144,12 +950,10 @@ fn decode_one_wide_seq<A: Allocator>(
     };
     budget.check(budget.block_size(next_out)?)?;
     let (available, max_off) = budget.offset_bounds(after_lit);
-    let actual_offset = resolve_offset(&mut rep_usize, offset_value, lit_len, available)?;
+    let actual_offset = resolve_offset(&mut st.rep, offset_value, lit_len, available)?;
     if actual_offset == 0 || actual_offset > max_off {
         return Err(ZstdError::BadOffset { offset: actual_offset, available });
     }
-    let [nr0, nr1, nr2] = rep_usize;
-    st.rep = [nr0.saturate::<u32>(), nr1.saturate::<u32>(), nr2.saturate::<u32>()];
     if !writer.exec_seq_within_cap(literals, st.lit_pos, lit_len, actual_offset, match_len) {
         return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     }
@@ -1157,7 +961,7 @@ fn decode_one_wide_seq<A: Allocator>(
     Ok(())
 }
 
-/// Fused zero-call-leaf sequence decoder driver for the hot 99.9% of Zstandard sequences.
+/// Keep decoding runs of complete sequences until the exact tail remains.
 #[inline(never)]
 fn decode_sequences_fast<'a, A: Allocator>(
     tables: &SeqTables,
@@ -1167,21 +971,20 @@ fn decode_sequences_fast<'a, A: Allocator>(
     ll_state: usize,
     of_state: usize,
     ml_state: usize,
-    rep_in: [usize; 3],
+    rep_in: [u32; 3],
     last_idx: usize,
     budget: &BlockBudget,
-) -> Result<FastSeqOut<'a>, ZstdError> {
-    let [r0_in, r1_in, r2_in] = rep_in;
+) -> Result<FusedState<'a>, ZstdError> {
     let mut st = FusedState {
         br: *br_in,
         ll_state,
         of_state,
         ml_state,
-        rep: [r0_in.saturate::<u32>(), r1_in.saturate::<u32>(), r2_in.saturate::<u32>()],
+        rep: rep_in,
         lit_pos: 0,
         seq_idx: 0,
     };
-    let single_reload = tables.max_seq_bits() <= 56;
+    let wide = tables.max_seq_bits() > 56;
     let block_out_limit = budget.end();
     let win_full_at = budget.frame_start.saturating_add(budget.win_usize);
 
@@ -1200,56 +1003,19 @@ fn decode_sequences_fast<'a, A: Allocator>(
             block_out_limit.min(win_full_at)
         };
 
-        let stop = if single_reload {
-            let bail = if window_full {
-                decode_exec_leaf_single::<true, A>(
-                    tables,
-                    literals,
-                    writer,
-                    &mut st,
-                    last_idx,
-                    budget.history_start,
-                    budget.win_usize,
-                    leaf_out_limit,
-                )
-            } else {
-                decode_exec_leaf_single::<false, A>(
-                    tables,
-                    literals,
-                    writer,
-                    &mut st,
-                    last_idx,
-                    budget.history_start,
-                    budget.win_usize,
-                    leaf_out_limit,
-                )
-            };
-            match bail {
-                None => LeafStop::Done,
-                Some(seq) => LeafStop::Bail(seq),
-            }
-        } else if window_full {
-            decode_exec_leaf_wide::<true, A>(
-                tables,
-                literals,
-                writer,
-                &mut st,
-                last_idx,
-                budget.history_start,
-                budget.win_usize,
-                leaf_out_limit,
-            )
-        } else {
-            decode_exec_leaf_wide::<false, A>(
-                tables,
-                literals,
-                writer,
-                &mut st,
-                last_idx,
-                budget.history_start,
-                budget.win_usize,
-                leaf_out_limit,
-            )
+        let stop = match (window_full, wide) {
+            (true, false) => decode_exec_leaf::<true, false, A>(
+                tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit,
+            ),
+            (false, false) => decode_exec_leaf::<false, false, A>(
+                tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit,
+            ),
+            (true, true) => decode_exec_leaf::<true, true, A>(
+                tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit,
+            ),
+            (false, true) => decode_exec_leaf::<false, true, A>(
+                tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit,
+            ),
         };
 
         match stop {
@@ -1276,16 +1042,7 @@ fn decode_sequences_fast<'a, A: Allocator>(
         st.seq_idx = st.seq_idx.checked_add(1).ok_or(ZstdError::CorruptSequences)?;
     }
 
-    let [r0_out, r1_out, r2_out] = st.rep;
-    Ok(FastSeqOut {
-        br: st.br,
-        ll_state: st.ll_state,
-        of_state: st.of_state,
-        ml_state: st.ml_state,
-        rep: [r0_out.widen_to::<usize>(), r1_out.widen_to::<usize>(), r2_out.widen_to::<usize>()],
-        lit_pos: st.lit_pos,
-        seq_idx: st.seq_idx,
-    })
+    Ok(st)
 }
 
 #[inline(never)]
@@ -1424,7 +1181,7 @@ fn decode_compressed_block<O: Allocator>(
     let lit_total = literals.len();
     let last_idx = num_seq - 1;
 
-    let FastSeqOut {
+    let FusedState {
         mut br,
         mut ll_state,
         mut of_state,
@@ -1540,4 +1297,31 @@ pub(crate) fn decompress_in_inner<A: Allocator + Copy>(
     let mut out = Vec::new_in(alloc);
     dec.decompress_into_inner(input, limits, &mut out, skip_checksum)?;
     Ok(out)
+}
+
+#[test]
+fn repeat_offsets_shift_when_the_literal_run_is_empty() {
+    let rep = [5, 7, 9];
+    assert_eq!(next_offsets(rep, 1, false), rep);
+    assert_eq!(next_offsets(rep, 2, false), [7, 5, 9]);
+    assert_eq!(next_offsets(rep, 3, false), [9, 5, 7]);
+    assert_eq!(next_offsets(rep, 1, true), [7, 5, 9]);
+    assert_eq!(next_offsets(rep, 2, true), [9, 5, 7]);
+    assert_eq!(next_offsets(rep, 3, true), [4, 5, 7]);
+    for empty in [false, true] {
+        assert_eq!(next_offsets(rep, 4, empty), [1, 5, 7]);
+        assert_eq!(next_offsets(rep, u32::MAX, empty), [u32::MAX - 3, 5, 7]);
+    }
+    let mut initial = [1, 4, 8];
+    assert_eq!(resolve_offset(&mut initial, 3, 0, 12), Err(ZstdError::BadOffset { offset: 0, available: 12 }));
+    assert_eq!(initial, [1, 4, 8]);
+}
+
+#[test]
+fn field_width_ignores_the_packed_state_width() {
+    let word = 0xfedc_ba98_7654_3210u64;
+    for width in 0..=63 {
+        let expected = if width == 0 { 0 } else { word >> (64 - width) };
+        assert_eq!(extract_top_u64(word, (9 << 8) | width), expected);
+    }
 }
