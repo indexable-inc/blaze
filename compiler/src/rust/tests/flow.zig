@@ -1846,6 +1846,18 @@ test "rust.flow an auto trait rests on an impl of another trait that no lifetime
     });
 }
 
+test "rust.flow an auto trait that an item declares still pays what the impl of the item asks" {
+    const items = " fn need<T:Sy>(_t:T){} auto trait Sy{} trait Param{type State:Sy;} struct Q<D>(D); struct St<D>(D); impl<D:Sy+'static> Param for Q<D>{type State=St<D>;} struct Sys<P:Param>{s:P::State,n:u8} struct Shared{s:Sys<Q<&'static u8>>}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:Shared) {need(x)}" ++ items, 0 },
+        .{ "fn f(x:Shared) {need(move ||{&x;})}" ++ items, 0 },
+        .{ "fn f(x:Sys<Q<&'static u8>>,y:&u8) {need((x,y))}" ++ items, 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a>(x:Sys<Q<&'a u8>>) {need(x)}" ++ items, 1 },
+    });
+}
+
 test "rust.flow a closure's call lifetime is owed to the body around it through what outlives it" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<W:Fn(i32)>(w:W) {sc(|s|sp(s,||w(1)))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 0 },
