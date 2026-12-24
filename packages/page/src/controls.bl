@@ -1,0 +1,35 @@
+//! Drag distances are CSS pixels. Keyboard steps are independent of screen density.
+type Slider(min: f64, max: f64, step: f64, dial: bool)
+
+impl Slider {
+    fn adjust(self, start: f64, dx: f64, dy: f64, key: i32) -> f64 {
+        if self.step <= 0.0 || self.min > self.max { return start; }
+        let moved = if self.dial {
+            match key {
+                -2 => self.min,
+                2 => self.max,
+                3 => 0.0,
+                _ => start + dx - dy + key as f64 * 5.0,
+            }
+        } else {
+            if key < -1 || key > 1 { return start; }
+            start + dx / 170.0 * (self.max - self.min) + key as f64 * self.step
+        };
+        let steps = math::floor(moved / self.step + 0.5);
+        (steps * self.step).max(self.min).min(self.max)
+    }
+}
+
+#[test]
+fn dial_and_code_use_different_travel_and_reset() {
+    let dial = Slider { min: -100.0, max: 100.0, step: 1.0, dial: true };
+    assert_eq!(dial.adjust(0.0, 11.0, -20.0, 0), 31.0);
+    assert_eq!(dial.adjust(-10.0, 0.0, 0.0, -1), -15.0);
+    assert_eq!(dial.adjust(-10.0, 0.0, 0.0, 3), 0.0);
+    assert_eq!(dial.adjust(50.0, 0.0, 0.0, -2), -100.0);
+    let code = Slider { min: 0.5, max: 1.1, step: 0.05, dial: false };
+    assert_eq!(code.adjust(0.95, 0.0, 0.0, 3), 0.95);
+    assert_eq!(code.adjust(0.95, 0.0, 0.0, 1), 1.0);
+    assert_eq!(code.adjust(0.5, 85.0, -90.0, 0), 0.8);
+    assert_eq!(code.adjust(0.95, 170.0, 0.0, 0), 1.1);
+}

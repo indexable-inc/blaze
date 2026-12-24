@@ -9,6 +9,17 @@ const SCALE: f64 = 0.9;
 pub extern "C" fn scale() -> f64 { SCALE }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn adjust(min: f64, max: f64, step: f64, dial: u32, start: f64, dx: f64, dy: f64, key: i32) -> f64 {
+    let slider = page::controls::Slider { min, max, step, dial: dial != 0 };
+    slider.adjust(start, dx, dy, key)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn choice(current: i32, count: u32) -> u32 {
+    if current < 0 || current as u32 + 1 >= count { 0 } else { current as u32 + 1 }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn animated(view: u32, reduced: u32) -> u32 {
     (reduced == 0 || view == 8 || view == 47) as u32
 }
