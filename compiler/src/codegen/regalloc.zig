@@ -586,15 +586,21 @@ pub fn For(comptime Config: type) type {
             const worth = try scratch.alloc(u64, n);
             @memset(worth, 0);
             const constants = Config.REMAT_CONSTANTS and mode == .native;
+            @memset(loose, false);
             for (func.blocks.items, 0..) |block, b| for (block.inst_start..block.inst_end) |i| {
                 var inputs = func.operands(i);
                 var k: usize = 0;
                 while (inputs.next()) |x| : (k += 1) if (x.value < n) {
-                    if (constants and ops[x.value] == .const_u64 and foldable(func, x.value, @intCast(i))) continue;
+                    if (constants and ops[x.value] == .const_u64 and foldable(func, x.value, @intCast(i))) {
+                        if (often[b] > often[alive.home[x.value]] and Config.prefersRegister(func, @intCast(i), alive.count))
+                            loose[x.value] = true;
+                        continue;
+                    }
                     worth[x.value] += often[x.block orelse b];
                 };
             };
             for (ops, 0..) |op, i| {
+                const optional = loose[i];
                 loose[i] = false;
                 if (alive.of(i).len == 0) continue;
                 const here = often[if (op == .param) 0 else alive.home[i]];
@@ -604,6 +610,8 @@ pub fn For(comptime Config: type) type {
                 }
                 const value = func.constValueAt(@intCast(i));
                 worth[i] = if (value == 0) 0 else (worth[i] -| here) * Config.constMaterializeCost(value);
+                // An optional fold should not pay for a save or spill.
+                if (optional and value != 0 and worth[i] == 0) worth[i] = 1;
                 loose[i] = worth[i] == 0;
             }
             return worth;
