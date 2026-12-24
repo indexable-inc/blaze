@@ -85,7 +85,7 @@ test "phis that are always equal are one and keep what random programs do" {
         }
     };
     try check(std.testing.allocator, 400, each(Twins.pass));
-    try std.testing.expect(Twins.joined != 0);
+    try std.testing.expect(Twins.joined > 20);
 }
 
 test "a local that calls borrow keeps what random programs do" {
@@ -106,6 +106,37 @@ test "a local that calls borrow keeps what random programs do" {
     try std.testing.expect(Lent.moved != 0);
 }
 
+test "a field that a loop changes keeps what random programs do" {
+    const Fields = struct {
+        var moved: usize = 0;
+        fn change(a: Allocator, m: *ssa.Module) !void {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer scratch.deinit();
+            const facts = try @import("../effects.zig").infer(scratch.allocator(), m);
+            for (m.functions.items) |*f| {
+                if (try @import("../loop_fields.zig").run(a, f, facts, m, scratch.allocator())) moved += 1;
+                if (try @import("../loop_fields.zig").run(a, f, facts, m, scratch.allocator())) return error.Different;
+            }
+        }
+    };
+    try check(std.testing.allocator, 400, Fields.change);
+    try std.testing.expect(Fields.moved > 20);
+}
+
+test "one test in place of several keeps what random programs do" {
+    const Tests = struct {
+        var joined: usize = 0;
+        fn change(a: Allocator, m: *ssa.Module) !void {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer scratch.deinit();
+            for (m.functions.items) |*f| {
+                if (try @import("../one_test.zig").run(a, f, &.{}, scratch.allocator())) joined += 1;
+            }
+        }
+    };
+    try check(std.testing.allocator, 400, Tests.change);
+    try std.testing.expect(Tests.joined > 0);
+}
 test "loops written out keep what random programs do" {
     const Pass = struct {
         var written: usize = 0;

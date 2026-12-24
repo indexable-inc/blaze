@@ -79,6 +79,8 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (try passes.short()) try passes.narrow(5);
     if (try passes.select()) try passes.narrow(5);
     const loops = try passes.loops();
+    // Nothing makes more of these after this, and nobody has to look at the copies again.
+    if (to.last and try passes.once()) try passes.narrow(2);
     const cheaper = to.last and try passes.divisions();
     passes.begin();
     const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
@@ -150,13 +152,16 @@ const Passes = struct {
         const lent = runs(.lent) and try @import("lent.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
         try p.done("lent", lent);
         p.begin();
+        const kept = runs(.loop_fields) and try @import("loop_fields.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
+        try p.done("loop_fields", kept);
+        p.begin();
         const changed = try sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
         try p.done("sroa", changed);
         // A slot of this round, or a body that was just inlined, may hold what a value of an earlier one does.
         p.begin();
         const joined = runs(.twins) and try @import("twins.zig").run(p.func, p.scratch.allocator());
         try p.done("twins", joined);
-        return lent or changed or joined;
+        return lent or kept or changed or joined;
     }
 
     fn hasSlots(p: *const Passes) bool {
@@ -208,6 +213,16 @@ const Passes = struct {
             }
         }
         return any;
+    }
+
+    fn once(p: *Passes) !bool {
+        p.begin();
+        const joined = runs(.one_test) and try @import("one_test.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
+        try p.done("one_test", joined);
+        if (!joined) return false;
+        try p.scalar();
+        if (try p.blocks()) try p.scalar();
+        return true;
     }
 
     /// Before anything is asked of a loop.
