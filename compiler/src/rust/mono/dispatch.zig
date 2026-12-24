@@ -70,8 +70,6 @@ pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
     resolved: IdMap(T, T) = .empty,
-    default_alloc: ?T = null,
-    default_free: ?T = null,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: IdMap(Def, ?intrinsics.Rule) = .empty,
@@ -265,14 +263,6 @@ pub const Dispatch = struct {
             try self.forwards.put(queue.a, key, result);
             return key;
         }
-        // A program-supplied allocator can observe each call. Only the
-        // runtime fallback with an unchanged ABI permits elision.
-        if (direct == null and wanted.kind == .internal and queue.out.loads == null and !queue.open) {
-            if (q.lang(.start)) |start| if (start.crate == d.crate) {
-                if (has(q, f.def, .rustc_allocator)) self.default_alloc = result;
-                if (has(q, f.def, .rustc_deallocator)) self.default_free = result;
-            };
-        }
         try self.resolved.put(queue.a, key, result);
         return result;
     }
@@ -284,7 +274,12 @@ pub const Dispatch = struct {
         // Bounds and promotion items use a crate number past the session's.
         if (d.isMade()) return null;
         const found = try self.ruled(queue, d) orelse return null;
-        return if ((found == .heap or found == .float) and queue.program == null) null else found;
+        if ((found == .heap or found == .float) and queue.program == null) return null;
+        if (found == .square_root) {
+            const float = queue.ts.items(queue.ts.get(callee.constant.ty).fn_def.args)[0].term();
+            if (float != T.prim(.f32) and float != T.prim(.f64)) return null;
+        }
+        return found;
     }
 
     fn ruled(self: *Dispatch, queue: anytype, d: Def) !?intrinsics.Rule {

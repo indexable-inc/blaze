@@ -55,7 +55,7 @@ pub const Certain = struct {
                 const t = try c.known(k) orelse return null;
                 const int = c.ts.get(t).ct_int;
                 if (!isSigned(int.ty)) return bitsOf(int);
-                return signed(int) catch return null;
+                return signed(c.ts, int) catch return null;
             },
             .copy, .move => |y| y,
         };
@@ -197,7 +197,7 @@ pub const Certain = struct {
         };
         const t = try c.known(k) orelse return null;
         // The words of one below zero are filled up or not.
-        return signed(c.ts.get(t).ct_int) catch null;
+        return signed(c.ts, c.ts.get(t).ct_int) catch null;
     }
 
     /// The number that a constant is.
@@ -246,13 +246,13 @@ fn isSigned(t: T) bool {
 }
 
 /// A constant as a number with its sign.
-pub fn signed(n: anytype) !i128 {
+pub fn signed(ts: ty.Types, n: anytype) !i128 {
     const value = bitsOf(n);
-    const bits: u7 = switch (n.ty) {
+    const bits: u7 = switch (if (ty.primOf(n.ty)) |p| ty.Ty.prim(ts.fixed(p)) else n.ty) {
         ty.Ty.prim(.i8) => 8,
         ty.Ty.prim(.i16) => 16,
         ty.Ty.prim(.i32) => 32,
-        ty.Ty.prim(.i64), ty.Ty.prim(.isize) => 64,
+        ty.Ty.prim(.i64) => 64,
         ty.Ty.prim(.i128) => return @bitCast(value),
         else => return std.math.cast(i128, value) orelse error.GapWideConstant,
     };

@@ -259,6 +259,14 @@ pub const Tokens = struct {
         return offsets.at(pos + 1) -% offsets.at(pos) == 1;
     }
 
+    /// Whether one blank separates the token from the next one, in a file. A macro's output keeps no spacing.
+    pub fn blankAfter(self: *const Tokens, pos: u32) bool {
+        if (self.origin != .file) return false;
+        const offsets = self.starts orelse return false;
+        const symbols = self.symbols orelse return false;
+        return offsets.at(pos + 1) -% offsets.at(pos) == symbols.get(self.text.at(pos)).len + 1;
+    }
+
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {
         return switch (self.origin) {
             .file => self.edition,

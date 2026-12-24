@@ -1,7 +1,6 @@
 //! Shared arm64 Mach-O wire layout. Callers choose text alignment and UUID input.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
-const parallel_macho = @import("../fast/parallel_macho.zig");
 // Mach-O 64-bit ARM64 constants
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
@@ -55,9 +54,9 @@ const CS_ADHOC: u32 = 0x0000_0002;
 const CS_LINKER_SIGNED: u32 = 0x0002_0000;
 const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
 const CS_HASHTYPE_SHA256: u8 = 2;
-pub const CS_HASH_SIZE = parallel_macho.CS_HASH_SIZE;
+pub const CS_HASH_SIZE: usize = 32;
 const CS_PAGE_SHIFT: u8 = 12;
-pub const CS_PAGE_SIZE = parallel_macho.CS_PAGE_SIZE; // 4 KiB
+pub const CS_PAGE_SIZE: usize = 1 << CS_PAGE_SHIFT; // 4 KiB
 pub const CS_SUPERBLOB_HDR: usize = 12 + 8; // magic+len+count + 1 BlobIndex
 const CS_CODEDIR_HDR: usize = 88; // through execSegFlags
 pub const CS_ALIGN: usize = 16;
@@ -65,10 +64,71 @@ pub const CS_ALIGN: usize = 16;
 const DYLD_PATH = "/usr/lib/dyld";
 pub const LIBSYSTEM_PATH = "/usr/lib/libSystem.B.dylib";
 
-pub const Writer = parallel_macho.Writer;
-pub const alignUp32 = parallel_macho.alignUp32;
-pub const alignUp64Checked = parallel_macho.alignUp64Checked;
-pub const alignUp64 = parallel_macho.alignUp64;
+/// The image is pre-zeroed, including name padding and C string terminators.
+pub const Writer = struct {
+    buf: []u8,
+    pos: usize = 0,
+
+    pub inline fn u8Byte(self: *Writer, v: u8) void {
+        self.buf[self.pos] = v;
+        self.pos += 1;
+    }
+
+    pub inline fn u16Le(self: *Writer, v: u16) void {
+        std.mem.writeInt(u16, self.buf[self.pos..][0..2], v, .little);
+        self.pos += 2;
+    }
+
+    pub inline fn u32Le(self: *Writer, v: u32) void {
+        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .little);
+        self.pos += 4;
+    }
+
+    pub inline fn u64Le(self: *Writer, v: u64) void {
+        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .little);
+        self.pos += 8;
+    }
+
+    pub inline fn u32Be(self: *Writer, v: u32) void {
+        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .big);
+        self.pos += 4;
+    }
+
+    pub inline fn u64Be(self: *Writer, v: u64) void {
+        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .big);
+        self.pos += 8;
+    }
+
+    pub inline fn bytes(self: *Writer, data: []const u8) void {
+        @memcpy(self.buf[self.pos .. self.pos + data.len], data);
+        self.pos += data.len;
+    }
+
+    pub inline fn fixedName(self: *Writer, name: []const u8) void {
+        std.debug.assert(name.len <= 16);
+        @memcpy(self.buf[self.pos .. self.pos + name.len], name);
+        self.pos += 16;
+    }
+
+    pub inline fn paddedCString(self: *Writer, s: []const u8, total_len: usize) void {
+        std.debug.assert(s.len + 1 <= total_len);
+        @memcpy(self.buf[self.pos .. self.pos + s.len], s);
+        self.pos += total_len;
+    }
+};
+
+pub inline fn alignUp32(v: u32, a: u32) u32 {
+    return (v + (a - 1)) & ~(a - 1);
+}
+
+pub inline fn alignUp64Checked(v: u64, a: u64) ?u64 {
+    const padded = std.math.add(u64, v, a - 1) catch return null;
+    return padded & ~(a - 1);
+}
+
+pub inline fn alignUp64(v: u64, a: u64) u64 {
+    return (v + (a - 1)) & ~(a - 1);
+}
 
 // Calculate load command sizes deterministically (all 8-byte aligned).
 const seg_cmd_size: u32 = 72;
@@ -253,7 +313,6 @@ pub const Imports = struct {
 };
 
 pub const Signature = struct {
-    pub const minimum_header = CS_SUPERBLOB_HDR + CS_CODEDIR_HDR + 1;
     identifier: []const u8,
     offset: u32,
     size: u32,

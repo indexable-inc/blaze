@@ -277,7 +277,7 @@ const Sink = struct {
         if (self.vtables.methods.contains(op.constant.ty)) return self.seed(.given);
         if (self.intrinsics.native(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
-                .rotate_left, .rotate_right, .caller_location, .pointer_distance, .pointer_equal, .raw_equal, .value_size, .value_alignment, .vtable_size, .vtable_alignment => {},
+                .rotate_left, .rotate_right, .caller_location, .pointer_distance, .pointer_equal, .raw_equal, .square_root, .value_size, .value_alignment, .vtable_size, .vtable_alignment => {},
                 .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => self.seed(.state),
                 .catch_panic => self.seed(.given),
                 .va_arg => {},

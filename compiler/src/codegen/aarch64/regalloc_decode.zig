@@ -254,6 +254,7 @@ fn word(w: u32, pos: u32) ?Step {
     if (w & 0xFC000000 == 0x14000000) return .{ .kind = .jump, .target = at + signed(26, w) };
     if (w & 0xFF000000 == 0x54000000) return .{ .kind = .cond, .flags_in = true, .target = at + signed(19, n) };
     if (w & 0x7E000000 == 0x34000000) return .{ .kind = .cond, .a = gpr(d), .target = at + signed(19, n) };
+    if (w & 0x7E000000 == 0x36000000) return .{ .kind = .cond, .a = gpr(d), .target = at + signed(14, n) };
 
     if (w & 0x9F800000 == 0x92800000) {
         const shift: u6 = @intCast((w >> 21 & 3) * 16);
@@ -288,7 +289,8 @@ fn word(w: u32, pos: u32) ?Step {
 
     if (w & 0x1F000000 == 0x0A000000) {
         if (w & 0xFFE0FFE0 == 0xAA0003E0) return .{ .kind = .move, .rd = gpr(d), .a = gpr(m) };
-        return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 10 & 63 != 0) .arith else .none, .flags_out = w >> 29 & 3 == 3 };
+        // Bit 21 inverts the second register.
+        return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 10 & 63 != 0 or w >> 21 & 1 == 1) .arith else .none, .flags_out = w >> 29 & 3 == 3 };
     }
     if (w & 0x1F200000 == 0x0B000000) {
         const sub = w >> 30 & 1 == 1;
@@ -304,7 +306,7 @@ fn word(w: u32, pos: u32) ?Step {
     }
     if (w & 0x1FE0FC00 == 0x1A000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 30 & 1 == 1) .arith else .none, .flags_in = true, .flags_out = w >> 29 & 1 == 1 };
     // Conditional compare of a register with five bits, then of two registers.
-    if (w & 0x7FE00C10 == 0x7A400800) return .{ .kind = .op, .a = gpr(n), .flags_in = true, .flags_out = true };
+    if (w & 0x3FE00C10 == 0x3A400800) return .{ .kind = .op, .a = gpr(n), .flags_in = true, .flags_out = true };
     if (w & 0x7FE00C10 == 0x7A400000) return .{ .kind = .op, .a = gpr(n), .b = gpr(m), .order = .compare, .flags_in = true, .flags_out = true };
     if (w & 0x3FE00800 == 0x1A800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
     if (w & 0x7FE00000 == 0x1AC00000) return switch (w >> 10 & 63) {
@@ -350,6 +352,9 @@ fn memory(w: u32) ?Step {
     }
     const vector = w >> 26 & 1 == 1;
     const opc = w >> 22 & 3;
+    // Into a whole register. The two fields together have no such load of 8 bytes, but a prefetch.
+    const sign = opc == 2 and !vector and size < 3;
+    const reads = load or sign;
     if (w & 0x3B000000 == 0x39000000) {
         const imm: i64 = w >> 10 & 0xfff;
         if (vector) {
@@ -357,21 +362,21 @@ fn memory(w: u32) ?Step {
             if (opc == 3) return .{ .kind = .load, .rd = vec(w), .base = rn, .disp = imm * 16, .width = 16 };
             return .{ .kind = .store, .a = vec(w), .base = rn, .disp = imm * 16, .width = 16 };
         }
-        if (opc > 1) return null;
-        if (load) return .{ .kind = .load, .rd = gpr(w), .base = rn, .disp = imm * width, .width = width };
+        if (opc > 1 and !sign) return null;
+        if (reads) return .{ .kind = .load, .rd = gpr(w), .base = rn, .disp = imm * width, .width = width, .signed = sign };
         return .{ .kind = .store, .a = gpr(w), .base = rn, .disp = imm * width, .width = width };
     }
-    if (vector or opc > 1) return null;
+    if (vector or (opc > 1 and !sign)) return null;
     if (w & 0x3B200C00 == 0x38000000) {
         const disp = signed(9, w >> 12);
-        if (load) return .{ .kind = .load, .rd = gpr(w), .base = rn, .disp = disp, .width = width };
+        if (reads) return .{ .kind = .load, .rd = gpr(w), .base = rn, .disp = disp, .width = width, .signed = sign };
         return .{ .kind = .store, .a = gpr(w), .base = rn, .disp = disp, .width = width };
     }
     if (w & 0x3B200C00 == 0x38200800) {
         const option = w >> 13 & 7;
         if (option != 2 and option != 3) return null;
         const order: check.Order = if (w >> 12 & 1 == 1) .arith else .none;
-        if (load) return .{ .kind = .load, .rd = gpr(w), .base = rn, .index = gpr(w >> 16), .width = width, .order = order };
+        if (reads) return .{ .kind = .load, .rd = gpr(w), .base = rn, .index = gpr(w >> 16), .width = width, .order = order, .signed = sign };
         return .{ .kind = .store, .a = gpr(w), .base = rn, .index = gpr(w >> 16), .width = width, .order = order };
     }
     return null;

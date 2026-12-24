@@ -66,15 +66,15 @@ fn answered(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!T {
 fn numbers(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!void {
     const def = try q.adt(d);
     const repr = def.repr.int orelse .isize;
-    const highest: i128 = switch (repr) {
+    const highest: i128 = switch (q.types.fixed(repr)) {
         .i8 => std.math.maxInt(i8),
         .u8 => std.math.maxInt(u8),
         .i16 => std.math.maxInt(i16),
         .u16 => std.math.maxInt(u16),
         .i32 => std.math.maxInt(i32),
         .u32 => std.math.maxInt(u32),
-        .i64, .isize => std.math.maxInt(i64),
-        .u64, .usize => std.math.maxInt(u64),
+        .i64 => std.math.maxInt(i64),
+        .u64 => std.math.maxInt(u64),
         else => std.math.maxInt(i128) - 1,
     };
     const seen = try q.a.alloc(i128, def.variants.len);
@@ -84,7 +84,7 @@ fn numbers(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!void {
         if (variant.discriminant == .explicit) {
             const value = try answered(q, queue, variant.discriminant.explicit);
             if (q.types.tag(value) != .ct_int) return q.gap(variant.discriminant.explicit, "GapExplicitDiscriminant");
-            next = @import("../layout/query.zig").signedInteger(q.types.get(value).ct_int) catch |err| return q.failed(variant.discriminant.explicit, err);
+            next = @import("../layout/query.zig").signedInteger(q.types, q.types.get(value).ct_int) catch |err| return q.failed(variant.discriminant.explicit, err);
         } else if (next > highest) return q.fail(variant.def, "E0370");
         out.* = next;
         next += 1;

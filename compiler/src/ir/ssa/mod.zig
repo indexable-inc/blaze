@@ -500,8 +500,6 @@ pub const Function = struct {
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
     machine: ?*const Machine = null,
     attrs: Attributes = .{},
-    /// Set by closed-program resolution. Missing metadata forbids elision.
-    heap: enum { ordinary, allocate, release } = .ordinary,
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
@@ -637,10 +635,6 @@ pub const Function = struct {
     }
 
     pub fn callArgsOf(self: *const Function, i: usize) []const ValueId {
-        return self.argumentSlice(i, self.call_args.items);
-    }
-
-    pub fn mutableCallArgs(self: *Function, i: usize) []ValueId {
         return self.argumentSlice(i, self.call_args.items);
     }
 
@@ -826,6 +820,8 @@ pub const Module = struct {
     /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads
     /// does. Every frame then has an entry in the image's unwind tables.
     personality: ?FnId = null,
+    /// Bytes of an address in memory. A register holds a shorter one without a sign.
+    word: u8 = 8,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,
@@ -970,7 +966,7 @@ pub const Module = struct {
     /// higher, so the list stays sorted for the image's chains.
     pub fn addDataPointer(self: *Module, allocator: Allocator, pointer: DataPointer) !void {
         const list = self.data_pointers.items;
-        if (pointer.at % 8 != 0 or @as(u64, pointer.at) + 8 > self.globals.items.len or self.globals_alignment < 8) return error.InvalidDataPointer;
+        if (pointer.at % self.word != 0 or @as(u64, pointer.at) + self.word > self.globals.items.len or self.globals_alignment < self.word) return error.InvalidDataPointer;
         if (list.len != 0 and list[list.len - 1].at >= pointer.at) return error.InvalidDataPointer;
         switch (pointer.target) {
             .rodata => |offset| if (offset > self.rodata.items.len) return error.InvalidDataPointer,

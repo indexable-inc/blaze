@@ -660,7 +660,37 @@ test "rust.names disabled nodes stay local to their buffer across word growth" {
     };
 }
 
-pub const Prim = enum(u32) { bool, char, str, never, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f16, f32, f64, f128 };
+pub const Prim = enum(u32) {
+    bool,
+    char,
+    str,
+    never,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    f16,
+    f32,
+    f64,
+    f128,
+
+    /// The type of fixed width with the values of this one, where an address has `word` bytes.
+    pub inline fn fixed(p: Prim, word: u8) Prim {
+        return switch (p) {
+            .usize => if (word == 4) .u32 else .u64,
+            .isize => if (word == 4) .i32 else .i64,
+            else => p,
+        };
+    }
+};
 
 /// The width that ends an integer literal, as in `5u7`.
 pub fn suffix(raw: []const u8, end: *usize) ?@FieldType(Res, "arbitrary_int") {

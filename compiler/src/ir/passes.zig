@@ -35,7 +35,6 @@ pub const Pass = enum {
     joins,
     sinking,
     wanted_bits,
-    private_layout,
     /// A loop of a few turns, whose number is known, is written out.
     short_loops,
     /// The turns of a loop that do not touch each other are done several at once.
@@ -55,9 +54,6 @@ pub const Pass = enum {
     inlining,
     transfers,
     tail_cycles,
-    dispatch,
-    local_slots,
-    heap_layout,
     gather,
     /// A copy of a few bytes to where there is room for 32 writes all 32.
     short_copies,
@@ -67,6 +63,8 @@ pub const Pass = enum {
     rotations,
     /// A mask as part of the operation that makes the word.
     low_parts,
+    /// Whether a running sum wraps, asked of the operand that ends there.
+    carries,
     loop_search,
     /// One of many small constants is a bit of a mask.
     sets,

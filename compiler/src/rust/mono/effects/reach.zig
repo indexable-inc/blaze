@@ -1147,7 +1147,7 @@ const One = struct {
                 if (ts.tag(words) != .tuple) return o.callableEdge(words);
                 for (ts.items(ts.get(words).tuple.elems)) |word| try o.callableEdge(word.term());
             },
-            .bits, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .use, .skip, .reflection, .type_name, .code_of, .code_digest, .module_type, .float_to_int, .int_to_int, .discriminant, .element, .swap, .assume, .unreachable_, .caller_location, .distance, .pointer_equal, .raw_equal, .va_arg => {},
+            .bits, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .use, .skip, .reflection, .type_name, .code_of, .code_digest, .module_type, .float_to_int, .int_to_int, .discriminant, .element, .swap, .assume, .unreachable_, .caller_location, .distance, .pointer_equal, .raw_equal, .square_root, .va_arg => {},
             // The code of a program has a cast or a copy in place of each, and `flow.zig` counts those.
             .vector, .vendor, .box_write, .mask, .type_id, .metadata, .copy, .three_way => if (o.e.question == .contract) {
                 o.own.bits |= row.bit(.state);

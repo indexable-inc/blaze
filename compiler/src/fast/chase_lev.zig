@@ -278,7 +278,7 @@ pub fn WorkStealingScheduler(comptime Job: type) type {
 /// Only use worker.spawn and worker.scratch during the callback.
 pub fn runDynamicDag(comptime Job: type, allocator: A, num_workers: usize, initial_jobs: []const Job, ctx: anytype, comptime worker_fn: anytype) !void {
     if (initial_jobs.len == 0) return;
-    const team = try pool.WorkPool.initWithArena(allocator, std.Io.Threaded.global_single_threaded.io(), num_workers, 0);
+    const team = try pool.WorkPool.init(allocator, std.Io.Threaded.global_single_threaded.io(), num_workers);
     defer team.deinit();
     try WorkStealingScheduler(Job).run(team, allocator, initial_jobs, ctx, worker_fn);
 }

@@ -10,7 +10,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const parallel_macho = @import("../fast/parallel_macho.zig");
 const work_pool = @import("../fast/work_pool.zig");
 const aarch64 = @import("aarch64.zig");
 const ssa = @import("../ir/ssa/mod.zig");
@@ -88,11 +87,7 @@ const SigningPages = struct {
         else
             self.image[start..@min(start + wire.CS_PAGE_SIZE, self.image.len)];
         const digest = self.hashes[index * wire.CS_HASH_SIZE ..][0..wire.CS_HASH_SIZE];
-        if (bytes.len == wire.CS_PAGE_SIZE) {
-            parallel_macho.sha256HashPage(bytes[0..wire.CS_PAGE_SIZE], digest);
-        } else {
-            Sha256.hash(bytes, digest, .{});
-        }
+        Sha256.hash(bytes, digest, .{});
     }
 };
 
@@ -595,7 +590,7 @@ pub fn patchDeltaExecutable(allocator: Allocator, io: std.Io, base_path: []const
                 var page: [wire.CS_PAGE_SIZE]u8 = undefined;
                 if (try file.readPositionalAll(io, &page, next_page * wire.CS_PAGE_SIZE) != page.len) return error.BaseMismatch;
                 var digest: [wire.CS_HASH_SIZE]u8 = undefined;
-                parallel_macho.sha256HashPage(&page, &digest);
+                Sha256.hash(&page, &digest, .{});
                 try file.writePositionalAll(io, &digest, layout.hash_offset + next_page * wire.CS_HASH_SIZE);
                 dirty += 1;
             }

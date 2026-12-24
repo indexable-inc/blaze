@@ -309,6 +309,10 @@ fn expanded(c: *const Crate, at: Place) bool {
     return name == known("cfg") or name == known("derive") or name == known("derive_const");
 }
 
+fn clause(t: *const tree.Tree, n: tree.Index) bool {
+    return t.tag(n) == .clause or t.tag(n) == .condition;
+}
+
 /// The path of an attribute, if that is one word.
 fn word(c: *const Crate, at: Place) ?Symbol {
     const t = c.ast(at.buffer);
@@ -379,12 +383,16 @@ const Writer = struct {
     /// The written attributes, which stand together before what they mark.
     fn region(w: *const Writer, list: tree.List) !?Bounds {
         if (list.len == 0) return null;
-        const nodes = w.t.list(list);
+        var nodes = w.t.list(list);
+        // The clauses of a signature follow it, and a macro sees them there.
+        while (nodes.len != 0 and clause(w.t, nodes[nodes.len - 1])) nodes.len -= 1;
+        if (nodes.len == 0) return null;
         return .{ .first = (try w.spanOf(nodes[0])).first, .last = (try w.spanOf(nodes[nodes.len - 1])).last };
     }
 
     /// `cfg_attr` made some of these, and they have no brackets of their own.
     fn attribute(w: *Writer, n: tree.Index) !void {
+        if (clause(w.t, n)) return;
         const first = @backingInt(w.t.token(n));
         if (w.t.tag(n) == .doc or w.v.tokens.tags[first] == .pound) {
             const s = try w.spanOf(n);

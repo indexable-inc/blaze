@@ -531,11 +531,17 @@ const stopping = @import("programs.zig").items ++
 
 /// What a program ends with after the release passes, in a process of its own. A check that failed ends it with 101.
 fn ends(a: std.mem.Allocator, source: []const u8) !u8 {
+    return endsHolding(a, source, "");
+}
+
+/// `words` are in the data of the program.
+fn endsHolding(a: std.mem.Allocator, source: []const u8, words: []const u8) !u8 {
     const fork = @import("../../codegen/executable_memory.zig").fork;
     var out: rust.mono.Product = .{};
     errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
     try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
+    if (std.mem.indexOf(u8, out.module.rodata.items, words) == null) return error.NoSuchWords;
     for (out.module.functions.items) |*f| _ = try @import("../../ir/opt.zig").optimizeFunc(a, f);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
     defer code.deinit();
@@ -565,6 +571,64 @@ test "rust.ext_safe an optimized program counts, and stops where a result does n
         defer arena.deinit();
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try ends(arena.allocator(), case[0]));
+    }
+}
+
+test "rust.contracts a condition compares what a mutable loan holds with what it held on entry" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const list = "#[lang=\"panic\"] fn broken(_: &'static str) -> ! { stop() } type List(n: i32) impl List { fn len(self) -> i32 { self.n } } ";
+    const run = " fn run() -> i32 { let mut v = List(n: 3); grow(mut v, 2); v.n }";
+    for ([_]struct { []const u8, u8 }{
+        .{ "fn grow(mut v: List, x: i32) ensures v.len() == before(v.len()) + x { v.n += x; }", 5 },
+        .{ "fn grow(mut v: List, x: i32) ensures v.len() == before(v.len()) + 1 { v.n += x; }", 101 },
+        // Without `before` the condition reads what there is at the end.
+        .{ "fn grow(mut v: List, x: i32) ensures v.len() == v.len() + 1 { v.n += x; }", 101 },
+        // An early exit, and two values.
+        .{ "fn grow(mut v: List, x: i32) ensures v.n - before(v.n) == before(x) { if x == 2 { v.n = 5; return } v.n = 0; }", 5 },
+        // What it reads on entry comes after the requirements.
+        .{ "fn grow(mut v: List, x: i32) requires x < 2 ensures v.n > before(v.n + 2147483647) { v.n += x; }", 101 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try ends(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ list, case[0], run })));
+    }
+}
+
+test "rust.contracts every exit checks a condition that is not proved" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const given = "#[lang=\"panic\"] fn broken(_: &'static str) -> ! { stop() } type Outcome<T, E> { #[lang=\"Ok\"] Ok(T) | #[lang=\"Err\"] Err(E) } type Bad() " ++
+        "type Flow<B, C> { #[lang=\"Continue\"] Go(C) | #[lang=\"Break\"] Stop(B) } #[lang=\"Try\"] trait Try { type Output; type Residual; #[lang=\"branch\"] fn branch(move self) -> Flow<Self::Residual, Self::Output>; } " ++
+        "#[lang=\"FromResidual\"] trait FromResidual<R> { #[lang=\"from_residual\"] fn from_residual(move r: R) -> Self; } type Failed<E>(E) " ++
+        "impl<T, E> Try for Outcome<T, E> { type Output = T; type Residual = Failed<E>; fn branch(move self) -> Flow<Failed<E>, T> { match move self { Outcome::Ok(x) => Flow::Go(move x), Outcome::Err(e) => Flow::Stop(Failed(move e)) } } } " ++
+        "impl<T, E> FromResidual<Failed<E>> for Outcome<T, E> { fn from_residual(move r: Failed<E>) -> Self { let Failed(e) = move r; Outcome::Err(move e) } } ";
+    // The answer is outside the promise at one exit only: the tail, an early `return`, and the value of `T ! E`.
+    const plain = "fn f(x: u32) -> u32 ensures result ^ 77 != 0 { if x == 4000001 { return 77 } if x == 4000002 { 77 } else { 5 } } ";
+    const old = "#[blaze::ensures(|out| *out ^ 77 != 0)] fn f(x: u32) -> u32 { if x == 4000001 { return 77 } if x == 4000002 { 77 } else { 5 } } ";
+    const fails = "fn f(x: u32) -> u32 ! Bad ensures result ^ 77 != 0 { if x == 4000001 { return 77 } if x == 4000003 { fail Bad() } if x == 4000002 { 77 } else { 5 } } " ++
+        "fn g(x: u32) -> u32 ! Bad ensures result ^ 78 != 0 { f(x)? + 1 } fn h(x: u32) -> i32 { match g(x) { Outcome::Ok(n) => n as i32, Outcome::Err(_) => 9 } } ";
+    const plain_run = "fn run() -> i32 { f(XX) as i32 }";
+    const fails_run = "fn run() -> i32 { h(XX) }";
+    for ([_]struct { []const u8, []const u8, []const u8, u8 }{
+        .{ plain, plain_run, "1", 5 },
+        .{ plain, plain_run, "4000001", 101 },
+        .{ plain, plain_run, "4000002", 101 },
+        .{ old, plain_run, "1", 5 },
+        .{ old, plain_run, "4000001", 101 },
+        .{ old, plain_run, "4000002", 101 },
+        .{ fails, fails_run, "1", 6 },
+        .{ fails, fails_run, "4000001", 101 },
+        .{ fails, fails_run, "4000002", 101 },
+        // Neither `fail` nor `?` has a value to speak of.
+        .{ fails, fails_run, "4000003", 9 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[2] });
+        const run = try std.mem.replaceOwned(u8, a, case[1], "XX", case[2]);
+        const words = if (case[0].ptr == old.ptr) "contract failed in f: ensures |out| *out ^ 77 != 0" else "contract failed in f: ensures result ^ 77 != 0";
+        try t.expectEqual(case[3], try endsHolding(a, try std.mem.concat(a, u8, &.{ given, case[0], run }), words));
     }
 }
 
@@ -847,6 +911,34 @@ test "rust.contracts the proof of subscripts proves a condition, and its caller 
         // The implementation at the call may be another.
         .{ "#[blaze::nopanic] fn caller<L: Low>(t: &[u8; 16], x: u64) -> u8 { t[L::low(x)] } trait Low { #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize } }" ++ panicking, outside },
         .{ "struct Mask; impl Mask { #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize } } #[blaze::nopanic] fn caller(t: &[u8; 16], x: u64) -> u8 { t[Mask::low(x)] }" ++ panicking, null },
+    });
+}
+
+test "rust.contracts a value is proved at the exits that give one" {
+    // What a caller has to see is that the check is gone, so the function must not panic.
+    const types = panicking ++ "type Outcome<T, E> { #[lang=\"Ok\"] Good(T) | #[lang=\"Err\"] Bad(E) } ";
+    try each(.blaze2027, &.{
+        .{ types ++ "fn half(x: u32) -> u32 ! u8 never panic ensures result < 50 { if x == 0 { fail 1 } if x >= 100 { fail 2 } if x == 7 { return 49 } x / 2 }", null },
+        .{ types ++ "fn half(x: u32) -> u32 ! u8 never panic ensures result < before(x) { if x < 2 { fail 1 } x / 2 }", null },
+    });
+}
+
+test "rust.contracts a range in a signature is proved where it can be" {
+    const pct = panicking ++ "fn pct(x: 0..100) -> 0..100 never panic { x } fn low(x: -5..5) -> i32 { x } type Outcome<T, E> { #[lang=\"Ok\"] Good(T) | #[lang=\"Err\"] Bad(E) } ";
+    try each(.blaze2027, &.{
+        // The caller knows the answer, and the function its parameter.
+        .{ pct ++ "fn f(x: usize) -> usize never panic { if x < 100 { pct(x) + 1 } else { 0 } }", null },
+        .{ pct ++ "fn f(x: 0..99) -> 0..100 never panic { x + 1 }", null },
+        .{ pct ++ "fn f(xs: &[u8]) -> 0..100 ! u8 never panic { if xs.len() > 99 { fail 1 } xs.len() }", null },
+    });
+}
+
+test "rust.contracts a value on entry takes part in a proof" {
+    const caller = "fn caller(t: &[u8; 16], x: u64) -> u8 never panic { t[low(x)] }" ++ panicking;
+    try each(.blaze2027, &.{
+        .{ caller ++ "fn low(x: u64) -> usize ensures result < 16 && before(x) == x { (x & 15) as usize }", null },
+        // What runs on entry may stop the program, so the condition keeps its check and says nothing to a caller.
+        .{ caller ++ "fn low(x: u64) -> usize ensures result < 16 && before(x + 1) > 0 { (x & 15) as usize }", "index_may_be_outside" },
     });
 }
 

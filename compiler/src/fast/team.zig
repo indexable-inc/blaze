@@ -38,7 +38,7 @@ pub const Team = struct {
 
 test "rust.session a team visits each item once" {
     const t = std.testing;
-    const pool = try WorkPool.initWithArena(t.allocator, t.io, 4, 0);
+    const pool = try WorkPool.init(t.allocator, t.io, 4);
     defer pool.deinit();
     var seen: [1000]std.atomic.Value(u8) = @splat(.init(0));
     const visit = struct {

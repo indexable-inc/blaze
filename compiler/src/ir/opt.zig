@@ -60,7 +60,6 @@ pub const explainOrder = @import("opt/effects.zig").explain;
 
 /// Single passes, for tests of what a code generator makes of their output.
 pub const testing = if (@import("builtin").is_test) struct {
-    pub const distributeDispatch = @import("opt/cfg.zig").distributeDispatch;
     pub const forwardStores = @import("opt/dse.zig").run;
     pub const loop_lanes = @import("opt/loop_lanes.zig");
     pub const random_loops = @import("opt/tests/loop_lanes.zig");

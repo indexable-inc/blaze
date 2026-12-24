@@ -1,4 +1,4 @@
-//! Canonical PE32+ image with fixed or grouped imports.
+//! Canonical PE32+ image with imports grouped by library.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 pub const IMAGE_DOS_SIGNATURE = 0x5a4d;
@@ -22,32 +22,8 @@ pub const MEM_READ = 0x40000000;
 pub const MEM_WRITE = 0x80000000;
 pub const MEM_EXECUTE = 0x20000000;
 
-pub const Kernel32Sym = enum(u8) {
-    ExitProcess,
-    GetStdHandle,
-    WriteFile,
-    VirtualAlloc,
-    VirtualFree,
-    GetProcessHeap,
-    HeapAlloc,
-    HeapFree,
-    pub fn name(self: Kernel32Sym) []const u8 {
-        return @tagName(self);
-    }
-};
-const symbols = std.enums.values(Kernel32Sym);
-const table_size: u32 = (symbols.len + 1) * 8;
-const dll = "kernel32.dll";
-const dll_offset = 40 + 2 * table_size;
-const import_bytes = blk: {
-    var end: u32 = dll_offset + dll.len + 1;
-    for (symbols) |sym| end = std.mem.alignForward(u32, end, 2) + 3 + sym.name().len;
-    break :blk end;
-};
-
 pub const PeError = error{ InvalidEntry, ImageTooLarge, OutOfMemory };
 pub const Layout = struct {
-    linked: bool = false,
     headers_size: u32 = FILE_ALIGNMENT,
     text_offset: u32 = FILE_ALIGNMENT,
     text_raw_size: u32,
@@ -58,24 +34,25 @@ pub const Layout = struct {
     rdata_rva: u32,
     rdata_vsize: u32,
     idata_offset: u32,
-    idata_raw_size: u32 = FILE_ALIGNMENT,
+    idata_raw_size: u32 = 0,
     idata_rva: u32,
-    idata_vsize: u32 = import_bytes,
-    import_dir_rva: u32,
-    import_dir_size: u32 = 40,
-    ilt_rva: u32,
-    iat_rva: u32,
-    iat_size: u32 = table_size,
+    idata_vsize: u32 = 0,
+    import_dir_rva: u32 = 0,
+    import_dir_size: u32 = 0,
+    ilt_rva: u32 = 0,
+    iat_rva: u32 = 0,
+    iat_size: u32 = 0,
     /// In the data, before the bytes that each thread's block starts from.
     tls_dir_rva: u32 = 0,
     /// `.reloc`, in an image whose data holds addresses. The loader may move the image.
     reloc_offset: u32 = 0,
     reloc_rva: u32 = 0,
     reloc_vsize: u32 = 0,
-    size_of_image: u32,
-    total_file_size: u32,
+    size_of_image: u32 = 0,
+    total_file_size: u32 = 0,
 
-    pub fn init(text_len: usize, rdata_len: usize) PeError!Layout {
+    /// The code and the constants. `linkedLayout` places what follows them.
+    fn init(text_len: usize, rdata_len: usize) PeError!Layout {
         if (text_len == 0) return error.InvalidEntry;
         // Bound both inputs before narrowing. After page rounding,
         // the combined extent is checked in u64 before computing file offsets.
@@ -88,10 +65,7 @@ pub const Layout = struct {
         const iv = @as(u64, rv) + std.mem.alignForward(u32, r, SECTION_ALIGNMENT);
         if (iv + SECTION_ALIGNMENT > 0x80000000) return error.ImageTooLarge;
         const id: u32 = @intCast(iv);
-        return .{ .text_raw_size = tr, .text_vsize = t, .rdata_offset = FILE_ALIGNMENT + tr, .rdata_raw_size = rr, .rdata_rva = rv, .rdata_vsize = r, .idata_offset = FILE_ALIGNMENT + tr + rr, .idata_rva = id, .import_dir_rva = id, .ilt_rva = id + 40, .iat_rva = id + 40 + table_size, .size_of_image = id + SECTION_ALIGNMENT, .total_file_size = 2 * FILE_ALIGNMENT + tr + rr };
-    }
-    pub fn iatRva(self: Layout, sym: Kernel32Sym) u32 {
-        return self.iat_rva + 8 * @as(u32, @backingInt(sym));
+        return .{ .text_raw_size = tr, .text_vsize = t, .rdata_offset = FILE_ALIGNMENT + tr, .rdata_raw_size = rr, .rdata_rva = rv, .rdata_vsize = r, .idata_offset = FILE_ALIGNMENT + tr + rr, .idata_rva = id };
     }
     pub fn textRva(self: Layout, offset: u32) u32 {
         return self.text_rva + offset;
@@ -145,7 +119,7 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     put(u16, o, 68, IMAGE_SUBSYSTEM_WINDOWS_CUI);
     put(u16, o, 70, HIGH_ENTROPY_VA | NX_COMPAT | DYNAMIC_BASE);
     // Code without optimization has larger frames than the 1 MiB of other linkers is for.
-    put(u64, o, 72, if (l.linked) 8 << 20 else 1 << 20);
+    put(u64, o, 72, 8 << 20);
     put(u64, o, 80, 4096);
     put(u64, o, 88, 0x100000);
     put(u64, o, 96, 4096);
@@ -160,37 +134,10 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     put(u32, o, 212, l.iat_size);
     section(b[sections..], ".text", l.text_vsize, l.text_rva, l.text_raw_size, l.text_offset, CNT_CODE | MEM_READ | MEM_EXECUTE);
     section(b[sections + 40 ..], ".rdata", l.rdata_vsize, l.rdata_rva, l.rdata_raw_size, l.rdata_offset, CNT_INITIALIZED_DATA | MEM_READ);
-    if (l.idata_vsize != 0) section(b[sections + 80 ..], if (l.linked) ".data" else ".idata", l.idata_vsize, l.idata_rva, l.idata_raw_size, l.idata_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE);
+    if (l.idata_vsize != 0) section(b[sections + 80 ..], ".data", l.idata_vsize, l.idata_rva, l.idata_raw_size, l.idata_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE);
     if (l.reloc_vsize != 0) section(b[sections + 40 * count ..], ".reloc", l.reloc_vsize, l.reloc_rva, reloc_raw, l.reloc_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_DISCARDABLE);
 }
 
-fn imports(b: []u8, l: Layout) void {
-    put(u32, b, 0, l.ilt_rva);
-    put(u32, b, 12, l.idata_rva + dll_offset);
-    put(u32, b, 16, l.iat_rva);
-    @memcpy(b[dll_offset..][0..dll.len], dll);
-    var off: u32 = dll_offset + dll.len + 1;
-    for (symbols, 0..) |sym, i| {
-        off = std.mem.alignForward(u32, off, 2);
-        const addr = l.idata_rva + off;
-        put(u64, b, 40 + i * 8, addr);
-        put(u64, b, 40 + table_size + i * 8, addr);
-        const name = sym.name();
-        @memcpy(b[off + 2 ..][0..name.len], name);
-        off += @intCast(3 + name.len);
-    }
-}
-pub fn emitPe32Plus(allocator: Allocator, text: []const u8, rdata: []const u8, entry_offset: u32) PeError![]u8 {
-    const l = try Layout.init(text.len, rdata.len);
-    if (entry_offset >= text.len) return error.InvalidEntry;
-    const b = try allocator.alloc(u8, l.total_file_size);
-    @memset(b, 0);
-    headers(b, l, l.textRva(entry_offset));
-    @memcpy(b[l.text_offset..][0..text.len], text);
-    @memcpy(b[l.rdata_offset..][0..rdata.len], rdata);
-    imports(b[l.idata_offset..], l);
-    return b;
-}
 pub const VerifiedPeInfo = struct {
     data_rva: u32 = 0,
     data_vsize: u32 = 0,
@@ -209,31 +156,13 @@ pub const VerifiedPeInfo = struct {
     wx_clean: bool,
 };
 pub const PeVerifyError = error{ InvalidLayout, InvalidEntry, InvalidHeaders, InvalidImports, InvalidRelocations, InvalidThreadLocals };
-/// Accept only the emitter's canonical profile. Read the three independent
-/// inputs at fixed offsets and compare every derived byte without ever
-/// dereferencing an untrusted section offset, directory RVA or thunk.
-pub fn verifyPe32Plus(bytes: []const u8) PeVerifyError!VerifiedPeInfo {
-    if (bytes.len < FILE_ALIGNMENT) return error.InvalidLayout;
-    if (!std.mem.eql(u8, bytes[sections + 80 ..][0..6], ".idata")) return verifyLinked(bytes);
-    const l = Layout.init(get(bytes, sections + 8), get(bytes, sections + 48)) catch return error.InvalidLayout;
-    if (bytes.len != l.total_file_size) return error.InvalidLayout;
-    const entry = get(bytes, optional + 16);
-    if (entry < l.text_rva or entry >= l.text_rva + l.text_vsize) return error.InvalidEntry;
-    var expected: [FILE_ALIGNMENT]u8 = @splat(0);
-    headers(&expected, l, entry);
-    if (!std.mem.eql(u8, &expected, bytes[0..FILE_ALIGNMENT])) return error.InvalidHeaders;
-    @memset(&expected, 0);
-    imports(&expected, l);
-    if (!std.mem.eql(u8, &expected, bytes[l.idata_offset..])) return error.InvalidImports;
-    return .{ .image_base = DEFAULT_IMAGE_BASE, .entry_rva = entry, .text_rva = l.text_rva, .text_vsize = l.text_vsize, .rdata_rva = l.rdata_rva, .rdata_vsize = l.rdata_vsize, .idata_rva = l.idata_rva, .idata_vsize = l.idata_vsize, .import_dir_rva = l.import_dir_rva, .iat_rva = l.iat_rva, .iat_size = l.iat_size, .import_count = symbols.len, .wx_clean = true };
-}
 
 const ssa = @import("../ir/ssa/mod.zig");
 pub const Patch = @import("elf64.zig").Patch;
 pub const LinkInput = @import("elf64.zig").LinkInput;
 const DataPointer = @import("elf64.zig").DataPointer;
 /// Where a name without a library is: one of Win32 starts with a capital, any other is the C library's.
-pub const libraries = [_][]const u8{ dll, "ucrtbase.dll" };
+pub const libraries = [_][]const u8{ "kernel32.dll", "ucrtbase.dll" };
 /// What a C program calls by a name that only the static part of the C library has.
 const own = std.StaticStringMap([]const u8).initComptime(.{
     .{ "atexit", "_crt_atexit" },
@@ -302,12 +231,11 @@ fn threadSite(site: *[thread_site]u8, index: u32, offset: u32) void {
 }
 const thread_site = @import("x86_64/module.zig").thread_site;
 
-// In linked images the third section holds globals. Imports live in .rdata.
+// The third section holds globals. Imports live in .rdata.
 // The file holds `raw` bytes of the data, rounded up. The loader clears the rest.
 fn linkedLayout(text: usize, rdata: usize, data: usize, raw: usize, directory: usize, groups: usize, thunks: usize, relocs: usize) PeError!Layout {
     var l = try Layout.init(text, rdata);
     if (data > 0x80000000 - l.idata_rva) return error.ImageTooLarge;
-    l.linked = true;
     l.idata_vsize = @intCast(data);
     l.idata_raw_size = std.mem.alignForward(u32, @intCast(@min(raw, data)), FILE_ALIGNMENT);
     l.size_of_image = l.idata_rva + std.mem.alignForward(u32, l.idata_vsize, SECTION_ALIGNMENT);
@@ -599,7 +527,10 @@ pub fn emitExecutable(a: Allocator, c: *const x86_64.CompiledModule, entry: ssa.
     });
 }
 
-fn verifyLinked(b: []const u8) PeVerifyError!VerifiedPeInfo {
+/// Accept only the emitter's canonical profile. Compare every derived byte without ever
+/// dereferencing an untrusted section offset, directory RVA or thunk.
+pub fn verifyPe32Plus(b: []const u8) PeVerifyError!VerifiedPeInfo {
+    if (b.len < FILE_ALIGNMENT) return error.InvalidLayout;
     const rsize = get(b, sections + 48);
     const dir = get(b, optional + 120) -% get(b, sections + 52);
     const directories = get(b, optional + 124);

@@ -175,6 +175,16 @@ const Shape = struct {
 var tables: usize = 0;
 var joined: usize = 0;
 
+/// How many sums and differences are with 0.
+fn idle(f: *const ssa.Function) usize {
+    var n: usize = 0;
+    for (0..f.insts.len) |i| {
+        const x = f.insts.get(i);
+        if (x.op == .add or x.op == .sub) n += @intFromBool(f.insts.items(.op)[x.rhs] == .const_u64 and f.constValueAt(x.rhs) == 0);
+    }
+    return n;
+}
+
 /// Whether the search took the loop.
 fn compare(a: A, seed: u64, loud: bool) !bool {
     errdefer if (loud) std.debug.print("search of seed {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ seed, seed });
@@ -190,6 +200,7 @@ fn compare(a: A, seed: u64, loud: bool) !bool {
     defer arena.deinit();
     if (!try lanes.run(a, &m.functions.items[after], arena.allocator())) return false;
     try ssa.validateModule(a, &m);
+    if (idle(&m.functions.items[after]) > idle(&m.functions.items[before])) return error.AddsNothing;
     joined += @intFromBool(branches);
     const lookup: ssa.VectorOp = .tbl;
     const insts = m.functions.items[after].insts;

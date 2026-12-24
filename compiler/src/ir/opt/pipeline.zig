@@ -97,9 +97,6 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
         try passes.wide();
         return passes.stats;
     }
-    passes.begin();
-    const laid = runs(.private_layout) and try @import("private_layout.zig").run(allocator, func, scratch.allocator());
-    try passes.done("private_layout", laid);
     // Nothing makes more of these after this, and nobody has to look at the copies again.
     if (to.last and try passes.once()) try passes.narrow(2);
     const cheaper = to.last and try passes.divisions();
@@ -115,7 +112,7 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     passes.begin();
     const told = to.last and forget(func, .everything);
     try passes.before.check(func, "forget", told);
-    if (moved or laid or cheaper or told) try passes.scalar();
+    if (moved or cheaper or told) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
     if (told) try passes.narrow(3);
     if (to.last) try passes.wide();

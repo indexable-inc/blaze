@@ -380,6 +380,11 @@ fn recordHint(q: *Worker, ts: ty.Types, f: typed.Fault, left: Str, right: Str) A
         if (f.code == .duplicate_field) return print(q.a, "field `{s}` of `{s}` is given twice", .{ field, owner });
         if (f.code == .mismatched_types) return print(q.a, "field `{s}` of `{s}` expects `{s}`, found `{s}`", .{ field, owner, right, left });
     }
+    switch (f.exit) {
+        .failure => return "an exit gives the value here: write `fail e` to return an error, not `Err(e)`",
+        .value => return "an exit gives the value here: write `x`, not `Ok(x)`",
+        .no, .other => {},
+    }
     if (f.code != .mismatched_types or ts.tag(f.a) != .tuple or ts.tag(f.b) != .tuple) return "";
     const actual = ts.get(f.a).tuple.names;
     const wanted = ts.get(f.b).tuple.names;
@@ -589,6 +594,8 @@ pub const Wrapper = enum {
 
     fn forFault(q: *Worker, ts: ty.Types, d: Def, f: typed.Fault) Wrapper {
         const mismatch = f.code == .mismatched_types;
+        // `Err(e)?` would have the type and not the meaning.
+        if (f.exit == .failure or f.exit == .value) return .none;
         if (!mismatch and f.code != .no_method and f.code != .no_field and f.code != .not_dereferencable) return .none;
         if (mismatch) {
             const relation = of(q, ts, f.a, f.b);

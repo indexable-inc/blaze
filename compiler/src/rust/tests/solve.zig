@@ -3150,6 +3150,8 @@ test "rust.contracts a sampled scalar bound keeps the guard and exports no calle
 }
 
 test "rust.contracts search respects requirements and distinguishes a sample from a proof" {
+    // The proof of the subscripts does not run in an edition of Rust, which says nothing for a condition.
+    _ = try told(run(.body, .{ .edition = .rust2024, .expected_failure = "f(5)" }, "#[blaze::ensures(|out| *out != 5)] pub fn f(x: u64) -> u64 { x }"));
     _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "f(42)" },
         \\#[blaze::requires(x > 41)]
         \\#[blaze::ensures(|out| *out < 42)]
@@ -3159,6 +3161,55 @@ test "rust.contracts search respects requirements and distinguishes a sample fro
         \\#[blaze::ensures(|out| *out != 1000000 || x == 1000000)]
         \\fn f(x: u32) -> u32 { x }
     ));
+}
+
+test "rust.contracts a condition after the signature is searched as the attribute is" {
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "fn f(x: u32) -> u32 requires x > 41 ensures result < 42 { x }", "f(42)" },
+        .{ "fn f(x: u8) -> u8 ensures result < 9 { if x == 7 { return 9 } 1 }", "f(7)" },
+        // Of a function that can fail, a condition judges the value and not the error.
+        .{ "fn f(x: u8) -> u8 ! u8 ensures result != 7 { if x == 3 { fail 7 } if x > 200 { return 1 } x }", "f(7)" },
+        .{ "fn f(x: u8) -> u8 ! u8 ensures result != 3 { if x == 3 { fail 3 } x }", "" },
+        .{ "fn f(x: u8) -> u8 ensures result == before(x) { if x == 7 { return 0 } x }", "f(7)" },
+        .{ "fn f(x: u32) -> u32 ensures result == before(x & 3) { x & 3 }", "" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = case[1] }, try std.mem.concat(std.heap.page_allocator, u8, &.{ case[0], " type Outcome<T, E> { #[lang=\"Ok\"] Good(T) | #[lang=\"Err\"] Bad(E) } #[lang=\"sized\"] trait Sized {}" })));
+    }
+}
+
+test "rust.contracts a claim over a slice is tried on small slices" {
+    const slices =
+        \\pub mod pre { pub mod rust_2024 { pub use crate::Iterator; } } #[prelude_import] use crate::pre::rust_2024::*;
+        \\#[lang="sized"] pub trait Sized {} #[lang="copy"] pub trait Copy {} impl Copy for u8 {} impl Copy for i32 {} impl Copy for usize {} impl Copy for bool {} impl<T> Copy for &T {}
+        \\impl<T> [T] { #[lang="slice_len_fn"] pub fn len(&self) -> usize { 0 } }
+        \\pub enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) }
+        \\#[lang="iterator"] pub trait Iterator { type Item; #[lang="next"] fn next(&mut self) -> Option<Self::Item>; }
+        \\pub trait IntoIterator { type Item; type IntoIter: Iterator<Item = Self::Item>; #[lang="into_iter"] fn into_iter(self) -> Self::IntoIter; }
+        \\impl<I: Iterator> IntoIterator for I { type Item = I::Item; type IntoIter = I; fn into_iter(self) -> I { self } }
+        \\#[lang="Range"] pub struct Range<T> { pub start: T, pub end: T } impl Iterator for Range<usize> { type Item = usize; fn next(&mut self) -> Option<usize> { Option::None } }
+        \\pub struct Iter<'a, T>(&'a [T]); impl<'a, T> Iterator for Iter<'a, T> { type Item = &'a T; fn next(&mut self) -> Option<&'a T> { Option::None } }
+        \\impl<'a, T> IntoIterator for &'a [T] { type Item = &'a T; type IntoIter = Iter<'a, T>; fn into_iter(self) -> Iter<'a, T> { Iter(self) } }
+    ;
+    const search = " { let mut lo = 0; let mut hi = xs.len(); while lo < hi { let mid = lo + (hi - lo) / 2; if xs[mid] < x { lo = mid + 1; } else { hi = mid; } } lo }";
+    for ([_]struct { []const u8, []const u8 }{
+        // The place may be behind the last element, which the empty slice shows first.
+        .{ "fn find(xs: [u8], x: u8) -> usize ensures result < xs.len()" ++ search, "find([], 0)" },
+        .{ "fn find(xs: [u8], x: u8) -> usize requires xs.len() > 0 ensures result < xs.len()" ++ search, "find([0], 1)" },
+        .{ "fn find(xs: &[u8], x: u8) -> usize requires xs.len() > 1 ensures result < 2" ++ search, "find(&[0, 0], 1)" },
+        .{ "fn find(xs: [u8], x: u8) -> usize ensures result <= xs.len()" ++ search, "" },
+        // Loops over a range and over the elements, `break`, `continue`, an early `return` and a cast.
+        .{ "fn last(xs: [i32]) -> i32 ensures result != 0 || xs.len() == 0 { let mut y = 0; for i in 0..xs.len() { y = xs[i]; } y }", "last([0])" },
+        .{ "fn at(xs: [u8], x: u8) -> usize ensures result < xs.len() { for i in 0..xs.len() { if xs[i] == x { return i } } xs.len() }", "at([], 0)" },
+        .{ "fn count(xs: [bool]) -> u8 ensures result < 2 { let mut n = 0; for x in xs { if !*x { continue } n += 1; } n }", "count([true, true])" },
+        .{ "fn first(xs: [u8]) -> usize ensures result != 1 { let mut i = 0; loop { if i == xs.len() { break } if xs[i] > 200 { break } i += 1; } i }", "first([0])" },
+        .{ "fn low(xs: [i32]) -> u8 requires xs.len() == 1 ensures result != 255 { xs[0] as u8 }", "low([-1])" },
+        // A value that changes is not what it was on entry.
+        .{ "fn down(move mut x: u8) -> u8 ensures result == before(x) { if x > 3 { x -= 1; } x }", "down(4)" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        _ = try told(run(.body, .{ .edition = .blaze2027, .library = true, .standard = true, .dep = slices, .expected_failure = case[1] }, case[0]));
+    }
 }
 
 test "rust.contracts reflect the fields of a user record" {

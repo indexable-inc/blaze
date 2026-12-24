@@ -59,25 +59,66 @@ impl<'a> Number<'a> {
     fn is_zero(self) -> bool {
         self.whole.is_empty() && self.part.is_empty()
     }
+}
 
-    /// A number that is not larger than that of a larger number: the count of the whole digits and the first
-    /// `DIGITS` digits. It is below `2^(BITS + 1)`.
-    fn image<const DIGITS: usize, const BITS: u32>(self) -> u64 {
-        const { assert!(DIGITS < POWERS.len() && (LONGEST as u64 + 1) * POWERS[DIGITS] <= 1 << BITS) };
-        let count = self.whole.len().min(LONGEST);
-        let mut size = count as u64;
-        let mut used = 0;
-        // Longer numbers are equal here.
-        if count < LONGEST {
-            for digit in self.whole.iter().chain(self.part).take(DIGITS) {
-                size = size * 10 + u64::from(digit.wrapping_sub(b'0'));
-                used += 1;
-            }
-        }
-        size = size.wrapping_mul(POWERS.get(DIGITS - used).copied().unwrap_or(1));
-        let middle = 1 << BITS;
-        if self.negative { middle - 1 - size } else { middle + size }
+/// What the number that a text begins with is ordered by, found without looking at its digits twice.
+pub(crate) type Image(
+    /// Not larger than that of a larger number: the count of the whole digits and the first ones of all digits.
+    pub key: u64,
+    /// Numbers with the same key are equal.
+    pub exact: bool,
+)
+
+/// Of the number that `bytes` begins with, by its first `DIGITS` digits. The key is below `2^(BITS + 1)`.
+#[inline]
+fn image<const DIGITS: usize, const BITS: u32>(bytes: &[u8]) -> Image {
+    const { assert!(DIGITS < POWERS.len() && (LONGEST as u64 + 1) * POWERS[DIGITS] <= 1 << BITS) };
+    let bytes = unblank(bytes);
+    let (negative, bytes) = match bytes.strip_prefix(b"-") {
+        Some(rest) => (true, rest),
+        None => (false, bytes),
+    };
+    let zeros = bytes.iter().take_while(|&&byte| byte == b'0').count();
+    let bytes = &bytes[zeros..];
+    let (mut size, mut whole) = value(bytes, 0, DIGITS);
+    let (mut used, mut exact) = (whole, true);
+    let mut rest = &bytes[whole..];
+    if whole == DIGITS {
+        let (more, after) = digits(rest);
+        whole += more.len();
+        exact = more.iter().all(|&digit| digit == b'0');
+        rest = after;
     }
+    if let Some(part) = rest.strip_prefix(b".") {
+        let (longer, count) = value(part, size, DIGITS - used);
+        (size, used) = (longer, used + count);
+        exact &= digits(&part[count..]).0.iter().all(|&digit| digit == b'0');
+    }
+    if whole >= LONGEST {
+        // Longer numbers are equal here.
+        (size, used, whole, exact) = (0, 0, LONGEST, false);
+    }
+    let size = whole as u64 * const { POWERS[DIGITS] } + size * POWERS.get(DIGITS - used).copied().unwrap_or(1);
+    let middle = 1 << BITS;
+    // Zero is never below zero.
+    let below = negative && (size > 0 || !exact);
+    Image { key: if below { middle - 1 - size } else { middle + size }, exact }
+}
+
+/// `before` with the digits that `bytes` begins with written behind it, at most `most` of them, and their count.
+/// All digits together are fewer than 20.
+#[inline(always)]
+fn value(bytes: &[u8], before: u64, most: usize) -> (u64, usize) {
+    let (mut value, mut count) = (before, 0);
+    for &byte in bytes.iter().take(most) {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        value = value.wrapping_mul(10).wrapping_add(u64::from(digit));
+        count += 1;
+    }
+    (value, count)
 }
 
 const LONGEST: usize = 63;
@@ -91,13 +132,13 @@ const POWERS: [u64; 18] = {
     powers
 };
 
-/// Of [`Number::compare`]. Numbers of up to 17 digits have the same one only if they are equal.
-pub(crate) fn numeric_image(bytes: &[u8]) -> u64 {
-    Number::read(bytes).0.image::<17, 63>()
+/// Of [`Number::compare`]. It is exact for numbers of up to 17 digits.
+pub(crate) fn numeric_image(bytes: &[u8]) -> Image {
+    image::<17, 63>(bytes)
 }
 
 /// `2K` and `1G`: the letter counts for more than the number.
-pub(crate) type Human<'a>(unit: i8, number: Number<'a>)
+pub(crate) type Human<'a>(unit: i8, number: Number<'a>, text: &'a [u8])
 
 impl<'a> Human<'a> {
     pub(crate) fn read(bytes: &'a [u8]) -> Human<'a> {
@@ -111,7 +152,7 @@ impl<'a> Human<'a> {
             Some(at) if !number.is_zero() => at as i8 + 1,
             Some(_) | None => 0,
         };
-        Human { unit: if number.negative { -unit } else { unit }, number }
+        Human { unit: if number.negative { -unit } else { unit }, number, text: bytes }
     }
 
     pub(crate) fn compare(self, other: &Human<'_>) -> Ordering {
@@ -119,7 +160,7 @@ impl<'a> Human<'a> {
     }
 
     pub(crate) fn image(self) -> u64 {
-        ((self.unit + 16) as u64) << 55 | self.number.image::<14, 54>()
+        ((self.unit + 16) as u64) << 55 | image::<14, 54>(self.text).key
     }
 }
 

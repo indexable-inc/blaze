@@ -20,12 +20,12 @@ const Range = struct {
             .i8 => .{ 8, true },
             .i16 => .{ 16, true },
             .i32 => .{ 32, true },
-            .i64, .isize => .{ 64, true },
+            .i64 => .{ 64, true },
             .i128 => .{ 0, true },
             .u8 => .{ 8, false },
             .u16 => .{ 16, false },
             .u32 => .{ 32, false },
-            .u64, .usize => .{ 64, false },
+            .u64 => .{ 64, false },
             .u128 => .{ 0, false },
             else => return null,
         };
@@ -41,7 +41,7 @@ pub fn check(q: anytype, d: Def, adt: *const query.Adt) Error!void {
     // Counting from zero repeats nothing, and needs a named type to end.
     if (!declared and adt.repr.int == null) return;
     const int = adt.repr.int orelse .isize;
-    const range = Range.of(int) orelse return q.gap(d, "representation of an enum");
+    const range = Range.of(q.types.fixed(int)) orelse return q.gap(d, "representation of an enum");
     const a = q.types.allocator();
     const seen = try a.alloc(u128, adt.variants.len);
     defer a.free(seen);

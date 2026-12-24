@@ -439,6 +439,35 @@ fn merge_base_shared_frontier_spends_one_visit_per_commit() {
     assert_eq!(bases.as_slice(), &[c, b, a]);
 }
 
+/// Git takes any bytes as the target of a link. None of these may be written into a worktree.
+pub(crate) const ONLY_OBJECTS: [&[u8]; 7] = [b"", b"/etc/passwd", b"../out", b"a/../../out", b"ends in a space ", b"a\\b", b"\xff\0"];
+
+#[test]
+fn a_merge_keeps_any_link_target_and_only_a_worktree_refuses_it() {
+    let alloc = test_alloc();
+    let long = [b'x'; crate::MAX_PATH_BYTES + 1];
+    for target in ONLY_OBJECTS.into_iter().chain([long.as_slice()]) {
+        let mut store = MemStore::new(alloc);
+        let link = mk_blob(&mut store, target);
+        let other = mk_blob(&mut store, b"other");
+        let mut commit = |link: Option<Oid>, file: Option<Oid>, parents: &[Oid], at| {
+            let mut entries = Scratch::new_in(alloc);
+            if let Some(oid) = file { entries.push_in(TreeBuildEntry { mode: 0o100644, name: b"file", oid }); }
+            if let Some(oid) = link { entries.push_in(TreeBuildEntry { mode: 0o120000, name: b"link", oid }); }
+            let tree = mk_tree(&mut store, &entries, alloc);
+            (tree, mk_commit(&mut store, tree, parents, at, "m\n", alloc))
+        };
+        let (_, base) = commit(Some(other), None, &[], 100);
+        let (_, ours) = commit(Some(link), None, &[base], 200);
+        let (_, theirs) = commit(Some(other), Some(other), &[base], 300);
+        let (from, _) = commit(None, Some(other), &[], 350);
+        let (both, _) = commit(Some(link), Some(other), &[], 400);
+        let merged = merge_commits(&mut store, None, ours, theirs, MergeOpts::DEFAULT, alloc).unwrap();
+        assert_eq!((merged.status, merged.tree), (MergeStatus::MergedClean, both));
+        assert!(crate::worktree::plan_worktree_fs_update(&store, from, both, |_| None, MergeOpts::DEFAULT, alloc).is_err());
+    }
+}
+
 #[test]
 fn merge_blobs_ort_trees_lca_renames_and_crisscross() {
     run_blob_merge_oracle(NoPlant);
@@ -1548,6 +1577,9 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
         alloc,
     );
     assert!(plan_worktree_fs_update(&store, t0, unsafe_tree, |_| None, MergeOpts::DEFAULT, alloc).is_err());
+    let nested = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o040000, name: b"d", oid: unsafe_tree }], alloc);
+    let plan = plan_worktree_fs_update(&store, t0, nested, |_| None, MergeOpts::DEFAULT, alloc).unwrap();
+    assert!(plan.actions.iter().any(|a| matches!(a, FsAction::WriteSymlink { target, .. } if target.as_slice() == b"../outside")));
 
     // 5. `feat` makes its own commit c2, then `main` merges `feat` in c3 -> MergedIntoTracked (auto-delete)!
     let b_feat = mk_blob(&mut store, b"feat work\n");

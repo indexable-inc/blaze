@@ -162,6 +162,20 @@ test "rust.code a table's method and the C convention leave the caller's value a
     }
 }
 
+// A copy past the end of a row changes what lies behind it in the frame, so the numbers are wrong or the program crashes.
+test "rust.code a table of one long row ends where that row does" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |optimized| {
+        var product: @import("../mono/mod.zig").Product = .{};
+        try native(arena.allocator(),
+            \\#[inline(never)] fn see(t:&mut [[i64;40];1])->i64{t[0][0]+t[0][39]}
+            \\#[inline(never)] fn all(n:i64)->i64{let mut c=[[n+2;40];1]; let mut b=[[n+1;40];1]; let mut a=[[n;40];1]; c=[[n+5;40];1]; see(&mut a)*10000+see(&mut b)*100+see(&mut c)}
+            \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{if all(1)==20412 {0} else {1}}
+        , &product, optimized);
+    }
+}
+
 test "rust.code a constant argument is a copy, and passing on a large value takes no frame" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

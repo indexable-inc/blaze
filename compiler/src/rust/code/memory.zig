@@ -78,6 +78,8 @@ pub const Memory = struct {
     temporaries: std.ArrayList(Pointer) = .empty,
     /// Where a number is built whose own local has no place.
     desk: Pointer = .{},
+    /// Bytes of a pointer on the machine that the program is for.
+    word: u8 = 8,
 
     pub fn deinit(self: *Memory, a: A) void {
         self.allocations.deinit(a);
@@ -299,26 +301,35 @@ pub const Memory = struct {
         return self.bytes.items[pos..][0..@intCast(size)];
     }
 
+    /// `distance`: it counts from an allocation, and may be before it.
+    pub fn readWord(bytes: []const u8, distance: bool) u64 {
+        if (bytes.len == 8) return std.mem.readInt(u64, bytes[0..8], .little);
+        const n = std.mem.readInt(u32, bytes[0..4], .little);
+        return if (distance) @bitCast(@as(i64, @as(i32, @bitCast(n)))) else n;
+    }
+
     pub fn writePointer(self: *Memory, p: Pointer, alignment: u32, value: Pointer) Error!void {
-        const pos = try self.access(p, 8, alignment, true);
+        const pos = try self.access(p, self.word, alignment, true);
         // A raw pointer can be dangling. Only dereferencing checks liveness.
         if (value.id > self.allocations.items.len) return error.UnknownAllocation;
-        std.mem.writeInt(u64, self.bytes.items[pos..][0..8], value.offset, .little);
-        for (self.tags.items[pos..][0..8], 0..) |*tag, i| tag.* = pointerTag(value, i);
+        var encoded: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded, value.offset, .little);
+        @memcpy(self.bytes.items[pos..][0..self.word], encoded[0..self.word]);
+        for (self.tags.items[pos..][0..self.word], 0..) |*tag, i| tag.* = pointerTag(value, i);
     }
 
     pub fn readPointer(self: *const Memory, p: Pointer, alignment: u32) Error!Pointer {
-        const pos = try self.access(p, 8, alignment, false);
+        const pos = try self.access(p, self.word, alignment, false);
         const first = self.tags.items[pos];
         const made: Pointer = .{ .id = first >> 4, .shared = first & 8 != 0 };
-        for (self.tags.items[pos..][0..8], 0..) |tag, i| {
+        for (self.tags.items[pos..][0..self.word], 0..) |tag, i| {
             if (tag == uninitialized) return error.Uninitialized;
             if (tag != pointerTag(made, i)) return error.PartialPointer;
         }
         return .{
             .id = made.id,
             .shared = made.shared,
-            .offset = std.mem.readInt(u64, self.bytes.items[pos..][0..8], .little),
+            .offset = readWord(self.bytes.items[pos..][0..self.word], made.id != 0),
         };
     }
 
@@ -356,10 +367,10 @@ pub const Memory = struct {
                 try undef.append(a, .{ .start = @intCast(start), .len = @intCast(i - start) });
                 continue;
             }
-            if (tags.len - i < 8) return error.PartialPointer;
+            if (tags.len - i < self.word) return error.PartialPointer;
             const p = try self.readPointer(.{ .id = id, .offset = i }, 1);
             try pointers.append(a, .{ .offset = @intCast(i), .target = p.id });
-            i += 8;
+            i += self.word;
         }
         const spans = try undef.toOwnedSlice(a);
         errdefer a.free(spans);

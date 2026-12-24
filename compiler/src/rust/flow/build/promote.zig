@@ -386,7 +386,7 @@ fn Search(comptime S: type) type {
                     const by = try w.known(b.rhs) orelse return false;
                     if (by == 0) return false;
                     if (signed and by == -1) {
-                        const least = -(@as(i130, 1) << @intCast(layout.primitive(k.prim).size * 8 - 1));
+                        const least = -(@as(i130, 1) << @intCast(layout.primitive(k.prim, ts.word()).size * 8 - 1));
                         if ((try w.known(b.lhs) orelse return false) == least) return false;
                     }
                 },

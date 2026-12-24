@@ -44,7 +44,7 @@ use crate::{
         valid_ref_name, worktree_target, write_file_atomic, write_file_atomic_mode,
     },
     error::{BgitError, FsOp, fs_err, remove_file_if_present},
-    index_io::{write_blob_to_worktree, write_symlink_atomic},
+    index_io::{link_depth, write_blob_to_worktree, write_symlink_atomic},
     print_help, resolve_bgit_binary, resolve_path,
     vfs_driver::{cmd_unmount_path, spawn_background_mount},
 };
@@ -962,7 +962,7 @@ fn apply_fs_actions(wt_dir: &Path, actions: &[FsAction<'_>]) -> io::Result<()> {
             }
             FsAction::WriteSymlink { path, target } => {
                 let full = worktree_target(wt_dir, path.as_str())?;
-                write_symlink_atomic(&full, target.as_slice())?;
+                write_symlink_atomic(&full, link_depth(path.as_str()), target.as_slice())?;
             }
             FsAction::DeleteFile { path } => {
                 let full = worktree_target(wt_dir, path.as_str())?;
@@ -1033,7 +1033,7 @@ fn checkout_tree_to_dir<'a>(
             }
             return Ok(());
         }
-        with alloc = alloc { write_blob_to_worktree(store, &target, mode, oid, &mut blob) }?;
+        with alloc = alloc { write_blob_to_worktree(store, dir, &rel, mode, oid, &mut blob) }?;
         count += 1;
         Ok(())
     })?;

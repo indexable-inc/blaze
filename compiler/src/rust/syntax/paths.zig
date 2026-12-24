@@ -121,7 +121,7 @@ fn parens(p: *P) E!t.Index {
     }
     _ = try p.expect(.r_paren);
     const inputs = try p.finish(mark);
-    const output = if (p.eat(.arrow)) try types.noPlus(p) else t.Index.none;
+    const output = if (p.eat(.arrow)) try types.answer(p) else t.Index.none;
     return p.add(at, .{ .paren_args = .{ .inputs = inputs, .output = output } });
 }
 
@@ -322,12 +322,28 @@ pub fn atUsing(p: *P) bool {
     return p.tokens.extensions and p.word("using") and (p.peek(1) == .kw_mut or p.peek(2) == .colon);
 }
 
+pub const Clause = enum { never, may, requires, ensures };
+
+/// The clause of a signature that starts at the token. The words stay names wherever a name can stand.
+pub fn clauseAt(p: *const P, offset: u32) ?Clause {
+    if (!@import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos))) return null;
+    const next = p.peek(offset + 1);
+    inline for (comptime @import("std").enums.values(Clause)) |clause| if (p.wordAt(offset, @tagName(clause))) return switch (clause) {
+        .never, .may => if (p.identAt(offset + 1) or next == .l_brace or next == .semi) clause else null,
+        .requires, .ensures => switch (next) {
+            .colon, .colon_colon, .lt, .plus, .eq, .comma => null,
+            else => clause,
+        },
+    };
+    return null;
+}
+
 pub fn whereClause(p: *P, trailing: bool) E!t.List {
     if (!p.eat(.kw_where)) return .{};
     const mark = p.mark();
     while (true) {
         const tag = p.tag();
-        if (tag == .eq or tag == .l_brace or tag == .semi or tag == .eof or tag == .slash or atUsing(p) or productFields(p)) break;
+        if (tag == .eq or tag == .l_brace or tag == .semi or tag == .eof or tag == .slash or atUsing(p) or clauseAt(p, 0) != null or productFields(p)) break;
         // A tuple product can end with a trailing comma on its last bound.
         if (trailing and p.mark() != mark and
             (tag == .r_brace or tag == .doc_outer or tag == .pound or

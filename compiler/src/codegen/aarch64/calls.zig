@@ -430,10 +430,16 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
                 try self.code.append(self.allocator, enc.ldrQ(reg.*, from.base, from.at));
                 continue;
             }
+            const size: u7 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
+            if (neon != .viota64 and self.locs[addr_v].tag == .remat) {
+                if (enc.moviSplat(out_reg, self.func.constValueAt(self.locs[addr_v].val), size)) |word| {
+                    try self.code.append(self.allocator, word);
+                    continue;
+                }
+            }
             const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[addr_v], SCR0);
             const dup = enc.dup16B(out_reg, base);
-            const size: u32 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
-            try self.code.append(self.allocator, dup + ((size - 1) << 16));
+            try self.code.append(self.allocator, dup + (@as(u32, size - 1) << 16));
             if (neon == .viota64) {
                 try self.code.append(self.allocator, enc.addImm(SCR1, base, 1, false));
                 try self.code.append(self.allocator, 0x4e181c00 | (@as(u32, SCR1) << 5) | out_reg);
