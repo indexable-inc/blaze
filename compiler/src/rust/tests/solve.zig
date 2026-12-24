@@ -57,6 +57,53 @@ fn told(out: anytype) @TypeOf(out) {
 pub fn check(source: []const u8) !?typed.Code {
     return (try told(run(.body, .{}, source))).code;
 }
+
+test "rust.body signature privacy follows the user of a function value" {
+    const source =
+        \\#[lang="sized"] trait Sized {}
+        \\fn takes<T>(_: T) {}
+        \\mod outer {
+        \\    pub struct Shell<T>(T);
+        \\    mod inner {
+        \\        pub(super) struct Hidden;
+        \\        pub(crate) fn accept(_: super::Shell<Hidden>) {}
+        \\        pub(crate) fn give() -> (u8, Hidden) { (0, Hidden) }
+        \\        pub(crate) fn pointer(_: fn(&Hidden)) {}
+        \\        pub(crate) fn visible(_: u8) {}
+        \\    }
+        \\    pub(crate) use inner::{accept, give, pointer, visible};
+        \\}
+    ;
+    var table: Table = .{ .before = "fn caller() { ", .after = " } " ++ source };
+    table.row("takes(outer::accept);", typed.Code.private_type);
+    table.row("let _ = outer::give;", typed.Code.private_type);
+    table.row("outer::give();", typed.Code.private_type);
+    table.row("takes(outer::pointer);", typed.Code.private_type);
+    table.row("takes(outer::visible);", null);
+    table.row("", null);
+    try table.end();
+}
+
+test "rust.body signature privacy checks methods and aliases without revealing fields" {
+    const dep =
+        \\struct Hidden;
+        \\pub type Alias = Hidden;
+        \\pub struct Visible(Hidden);
+        \\pub struct Construct(pub Hidden);
+        \\pub fn make() -> Visible { Visible(Hidden) }
+        \\pub fn reveal() -> Alias { Hidden }
+        \\impl Visible { pub fn secret(&self) -> Hidden { Hidden } }
+    ;
+    var table: Table = .{ .in = .{ .dep = dep }, .before = "fn caller() { ", .after = " }" };
+    table.row("let _ = dep::Visible::secret;", typed.Code.private_type);
+    table.row("dep::make().secret();", typed.Code.private_type);
+    table.row("let _ = dep::reveal;", typed.Code.private_type);
+    table.row("let _ = dep::Construct;", typed.Code.private_type);
+    table.row("let _ = dep::make;", null);
+    table.row("dep::make();", null);
+    try table.end();
+    try std.testing.expectEqual(null, try check("fn inside(){ let _ = child::f; } mod child { pub(super) struct Hidden; pub fn f(_: Hidden) {} }"));
+}
 /// Checks the first item of a crate that uses the crate `dep`.
 pub fn across(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep }, source))).code;
