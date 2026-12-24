@@ -7,6 +7,30 @@ const enc = aarch64.enc;
 const jit = @import("../../tier0_aarch64.zig");
 const builtin = @import("builtin");
 
+test "native NEON broadcasts a scalar double without a trip through an integer" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "broadcast", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const flipped = try b.fneg(try b.reinterpret(try b.param(0), .f64));
+    const both = try b.v128(.vsplat64, flipped, ssa.NONE);
+    try b.ret(try b.v128(.vword1, both, ssa.NONE));
+    _ = try module.addFunction(a, try b.finish());
+    try ssa.validateModule(a, &module);
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+    for (image.words.items) |w| {
+        if (w & 0xfffffc00 == 0x4e080400) break;
+    } else return error.MissingLaneBroadcast;
+    for ([_]u64{ 0, 1, 0x8000000000000000, 0x7ff8000000000007 }) |bits| {
+        const result = try jit.runJitRaw(image.words.items, bits, 0, 0);
+        try std.testing.expectEqual(bits ^ (1 << 63), result);
+    }
+}
+
 test "native NEON horizontal double sum keeps scalar rounding and signed zero" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const a = std.testing.allocator;

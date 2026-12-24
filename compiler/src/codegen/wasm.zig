@@ -629,7 +629,8 @@ test "wasm horizontal double sum adds the low lane to the high lane" {
     b.switchToBlock(try b.createBlock());
     const x = try b.load128(.f64x2, try b.param(0), 0);
     const sum = try b.v128(.vsum_f64x2, x, ssa.NONE);
-    try b.ret(try b.reinterpret(sum, .u64));
+    const both = try b.v128(.vsplat64, sum, ssa.NONE);
+    try b.ret(try b.v128(.vword1, both, ssa.NONE));
     var m: ssa.Module = .{};
     defer m.deinit(a);
     _ = try m.addFunction(a, try b.finish());
@@ -637,6 +638,7 @@ test "wasm horizontal double sum adds the low lane to the high lane" {
     defer a.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x1d\x00\xbf") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x1d\x01\xbf\xa0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x14") != null);
 }
 
 test "wasm a store reads the bits of a float that already left the operand stack" {

@@ -414,9 +414,8 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     for ([2]ValueId{ lhss[i], rhss[i] }, 0..) |v, j| {
                         const unary = !vector.binary() and vector != .shrn;
                         if (unary and v != lhss[i]) return error.TypeMismatch;
-                        const word = vector.scalarInput(if (unary) 0 else j);
                         if (v >= tys.len) return error.OperandOutOfBounds;
-                        if (word != tys[v].isIntOrPtr() or (!word and !isPacket(tys[v]))) return error.TypeMismatch;
+                        if (!vector.accepts(if (unary) 0 else j, tys[v])) return error.TypeMismatch;
                     }
                 },
                 .encoded => {

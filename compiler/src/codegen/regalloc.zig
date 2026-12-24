@@ -56,7 +56,8 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
         const op = ops[i];
         const mop = m.op(i);
         const mapped = op == .vector and homes.words != 0;
-        if (mapped and !types[i].isFloat()) continue;
+        const splat = mapped and ssa.VectorOp.decode(f.insts.items(.aux)[i]) == .vsplat64;
+        if (mapped and !splat and !types[i].isFloat()) continue;
         if ((!mapped and (mop == .neon or op == .vector)) or
             op == .call or op == .call_indirect or op == .syscall or op == .memchr or op == .thread_addr or
             (op == .ret and f.ret_type.isPair()))
@@ -70,7 +71,10 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
         var expected_ty: ?ssa.IrType = null;
         var ssa_user: u32 = i;
         var multi_only = false;
-        if (mop == .fp) {
+        if (splat) {
+            read_ids[0] = f.callArgsOf(i)[0];
+            expected_ty = .f64;
+        } else if (mop == .fp) {
             const l = m.rows.items(.lhs)[i];
             const r = m.rows.items(.rhs)[i];
             if (l != .zero) read_ids[0] = l.id();

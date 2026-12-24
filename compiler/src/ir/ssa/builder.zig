@@ -740,8 +740,7 @@ pub const SsaBuilder = struct {
         const b = if (rhs == NONE) a else self.resolve(rhs);
         for ([2]ValueId{ a, b }, 0..) |v, i| {
             const t = self.insts.items(.ty)[v];
-            const word = op.scalarInput(if (rhs == NONE) 0 else i);
-            if (word != t.isIntOrPtr() or (!word and (!t.isVector() or t.byteWidth() != 16))) return error.InvalidNeonOperands;
+            if (!op.accepts(if (rhs == NONE) 0 else i, t)) return error.InvalidNeonOperands;
         }
         return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = b, .aux = op.encode() });
     }
