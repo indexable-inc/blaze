@@ -748,7 +748,7 @@ test "native MFunc retains both blocks and refuses shared or interrupted FP chai
         const mul: u32 = @intCast(std.mem.findScalar(Op, ops, .fmul).?);
         try t.expect(m.op(first) == .fp and m.op(mul) == .fp);
         try t.expectEqual(@as(u3, if (shared) 2 else 0), m.get(mul).fp.distance);
-        const allocation = try regalloc.allocate(a, &f, .native, null);
+        const allocation = try regalloc.allocate(a, &f, .native, null, &.{});
         for (f.blocks.items) |body|
             block(&m, &f, allocation, &.{}, &.{}, body.inst_start + 1, body.inst_end);
         try t.expect(m.get(first).fp.op == .sub and !m.get(mul).fp.forward);

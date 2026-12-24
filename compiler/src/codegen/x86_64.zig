@@ -513,7 +513,7 @@ const Lower = struct {
     fn allocate(c: *Lower, comptime Arch: type) !void {
         const ra = @import("regalloc.zig").For(Arch);
         const allocation = try c.tmp.create(ra.Allocation);
-        allocation.* = try ra.allocate(c.tmp, c.f, if (c.strict) .sfi_x86_64_v1_strict else .native, &.{});
+        allocation.* = try ra.allocate(c.tmp, c.f, if (c.strict) .sfi_x86_64_v1_strict else .native, &.{}, &.{});
         // Home space precedes outgoing stack arguments. A SysV call or a syscall may change
         // registers that a Win64 function keeps for its caller.
         var home: u32 = 0;

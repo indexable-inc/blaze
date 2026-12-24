@@ -84,6 +84,8 @@ pub const Pass = enum {
     picks,
     /// `vector_homes`: a vector that lives across a call has a register where no call is.
     vector_splits,
+    /// `codegen/splits.zig`: a word that has no register for its whole life has one where it is read often.
+    splits,
 };
 
 pub const Set = std.EnumSet(Pass);

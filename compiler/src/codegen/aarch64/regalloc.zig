@@ -86,3 +86,4 @@ pub const thread_lost: u32 = 1 << 16 | 1 << 17 | 1 << 30;
 pub const allocate = Arm.allocate;
 pub const Allocation = Arm.Allocation;
 pub const Clobbers = Arm.Clobbers;
+pub const Splits = @import("../splits.zig").For(Arm);

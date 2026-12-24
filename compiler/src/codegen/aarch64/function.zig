@@ -691,6 +691,12 @@ pub fn compileFunction(
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
+    var given: []const @import("../webs.zig").Given = &.{};
+    if (mode == .native) if (try regalloc.Splits.run(scratch, scratch, if (lowered) |*f| f else original, mode, callee_clobbers)) |parted| {
+        if (lowered) |*f| f.deinit(scratch);
+        lowered = parted.func;
+        given = parted.given;
+    };
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;
@@ -699,7 +705,7 @@ pub fn compileFunction(
     var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
     defer machine.deinit(scratch);
     if (mode == .native) selection.prepare(&machine, func);
-    var allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
+    var allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers, given);
     try @import("../../ir/opt.zig").BitCount.prune(scratch, func, scalars, allocation.use_count);
     const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
     if (vectors.len != 0) try allocation.leaveOut(func, vectors);

@@ -217,6 +217,19 @@ pub fn reportTime() void {
 fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
     std.debug.print("register allocation check: {f}\n", .{fault});
     if (fault.inst >= f.insts.len) return;
+    if (std.c.getenv("SPLITS") != null and fault.want < f.insts.len) {
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            var hit = i == fault.want or (in.locs[i].tag == in.locs[fault.want].tag and in.locs[i].val == in.locs[fault.want].val);
+            var uses = f.operands(i);
+            while (uses.next()) |u| hit = hit or u.value == fault.want;
+            if (hit) {
+                const b = for (f.blocks.items, 0..) |bl, k| { if (i >= bl.inst_start and i < bl.inst_end) break k; } else 0;
+                std.debug.print("WANT  b{d} %{d} {t} {t} {d} {d} {d} home {t} {d} preds {any}\n", .{ b, i, x.op, x.ty, @as(i64, @as(i32, @bitCast(x.lhs))), @as(i64, @as(i32, @bitCast(x.rhs))), @as(i64, @as(i32, @bitCast(x.aux))), in.locs[i].tag, in.locs[i].val, f.predsOf(@intCast(b)) });
+                if (x.op == .phi) std.debug.print("     {any}\n", .{f.phiArgsOf(i)});
+            }
+        }
+    }
     const from = fault.inst -| 12;
     for (from..@min(from + 24, f.insts.len)) |i| {
         const x = f.insts.get(i);
