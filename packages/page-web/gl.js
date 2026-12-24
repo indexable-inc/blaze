@@ -7,6 +7,7 @@ export function ocean(canvas, wasm) {
   const anisotropy = gl.getExtension('EXT_texture_filter_anisotropic');
   const decoder = new TextDecoder('utf-8', {fatal:true});
   const night = matchMedia('(prefers-color-scheme: dark)');
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
   let mouse = 0;
   canvas.addEventListener('pointermove', e => {
     const rect = canvas.getBoundingClientRect();
@@ -15,7 +16,8 @@ export function ocean(canvas, wasm) {
   const packet = t => {
     const rect = canvas.getBoundingClientRect();
     const scroll = (2*rect.top + rect.height - innerHeight) / innerHeight;
-    const ptr = wasm.sea(t,canvas.width,canvas.height,+night.matches,scroll,mouse);
+    const flags = +night.matches | (+still.matches << 1);
+    const ptr = wasm.sea(t,canvas.width,canvas.height,flags,scroll,mouse);
     if (!ptr) throw Error('Render packet does not fit in the frame.');
     return JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer,ptr,wasm.length())));
   };
@@ -140,6 +142,42 @@ export function ocean(canvas, wasm) {
   gl.bindVertexArray(null);
   gl.depthFunc(gl.LEQUAL);
 
+  // Queue tiny float targets. If all three buffers are in flight, skip a
+  // sample rather than forcing the graphics driver to finish the previous frame.
+  const pending = [], idle = [];
+  function read(name,callback,length) {
+    if (pending.length === 3) return;
+    const {w,h} = targets[name];
+    const slot = idle.pop() ?? {buffer:gl.createBuffer()};
+    bind(name);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER,slot.buffer);
+    if (slot.data?.length !== w*h*4) {
+      slot.data = new Float32Array(w*h*4);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER,slot.data.byteLength,gl.STREAM_COPY);
+    }
+    gl.readPixels(0,0,w,h,gl.RGBA,gl.FLOAT,0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER,null);
+    slot.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+    slot.send = wasm[callback];
+    slot.length = length;
+    pending.push(slot);
+  }
+  function collect() {
+    while (pending.length) {
+      const slot = pending[0];
+      const status = gl.clientWaitSync(slot.fence,0,0);
+      if (status === gl.TIMEOUT_EXPIRED) return;
+      gl.deleteSync(slot.fence);
+      if (status !== gl.WAIT_FAILED) {
+        gl.bindBuffer(gl.COPY_READ_BUFFER,slot.buffer);
+        gl.getBufferSubData(gl.COPY_READ_BUFFER,0,slot.data);
+        gl.bindBuffer(gl.COPY_READ_BUFFER,null);
+        slot.send(...slot.data.subarray(0,slot.length));
+      }
+      idle.push(pending.shift());
+    }
+  }
+
   function run(steps,frame,count) {
     for (const step of steps) {
       const [op,a,b,c={},kind,layer] = step;
@@ -176,6 +214,7 @@ export function ocean(canvas, wasm) {
           else gl.drawArrays(gl.TRIANGLES,0,3);
           break;
         }
+        case 'read': read(a,b,c); break;
         case 'clear': bind(a); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); break;
         case 'swap': [targets[a],targets[b]] = [targets[b],targets[a]]; break;
         case 'depth':
@@ -214,10 +253,11 @@ export function ocean(canvas, wasm) {
     if (canvas.height!==h) canvas.height=h;
     graph.targets.forEach(allocate);
     if (first) { run(graph.once,{},0); first = false; }
+    collect();
     const frame = packet(t);
     const count = wasm.limb_count(frame.pose);
     gl.bindBuffer(gl.ARRAY_BUFFER,instances);
     gl.bufferData(gl.ARRAY_BUFFER,bytes(wasm.limbs(frame.pose),count*16),gl.DYNAMIC_DRAW);
-    run(graph.passes,frame,Math.min(count,frame.instances));
+    run(graph.passes,frame,count);
   };
 }

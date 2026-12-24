@@ -3,6 +3,7 @@
 //! The deep-water spectrum, inverse transform and wake follow the original prototype in site-prototype.
 const GRAPH: &str = r###"{
 "sources":{
+  "probe":"uniform mat3 body;\nout vec4 heights;\nconst vec2 sites[11]=vec2[11](\n  vec2(15,0),vec2(9,0),vec2(-15,0),vec2(-9,0),\n  vec2(0,6),vec2(7,5),vec2(-7,5),vec2(0,-6),vec2(7,-5),vec2(-7,-5),\n  vec2(17,0));\nfloat height(int i) {\n  if(i>=11) return 0.;\n  vec2 axis=normalize(body[0].xy);\n  vec2 p=mat2(axis,vec2(-axis.y,axis.x))*sites[i],q=p;\n  vec3 lod=vec3(0,2,8);\n  // Invert the horizontal chop before reading the surface at a fixed point.\n  for(int j=0;j<4;j++) q=p-moved(q,lod).xy;\n  return moved(q,lod).z;\n}\nvoid main(){\n  int i=4*int(gl_FragCoord.x);\n  heights=vec4(height(i),height(i+1),height(i+2),height(i+3));\n}",
   "cam":"uniform vec3 eye,F,Q,U,S;uniform float A,T,flash,gale,time,wind;",
   "see":"const float NE=4.0,FA=3000.0;float far(float f){return .5*((FA+NE)/(FA-NE)-2.*FA*NE/((FA-NE)*f))+.5;}",
   "noise":"float rnd(vec2 p){p=fract(p*vec2(.1031,.1030));p+=dot(p,p.yx+33.33);return fract((p.x+p.y)*p.x*7.13+p.y*3.7);}\nfloat val(vec2 p){vec2 i=floor(p),f=p-i;f=f*f*(3.-2.*f);return mix(mix(rnd(i),rnd(i+vec2(1,0)),f.x),mix(rnd(i+vec2(0,1)),rnd(i+1.),f.x),f.y);}\nfloat fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*val(p);p=mat2(1.6,1.2,-1.2,1.6)*p+3.7;a*=.5;}return s;}",
@@ -41,6 +42,7 @@ const GRAPH: &str = r###"{
   "gaussian":"out vec4 sample_;\nfloat randomAt(uint i) {\n    uint seed=20261223u+i*0x6D2B79F5u;\n    uint t=(seed^(seed>>15u))*(1u|seed);\n    t=(t+(t^(t>>7u))*(61u|t))^t;\n    return float(t^(t>>14u))/4294967296.;\n}\nvec2 gaussian(uint i) {\n    float r=sqrt(-2.*log(max(1.-randomAt(i),1e-9)));\n    float a=6.28318530718*randomAt(i+1u);\n    return r*vec2(cos(a),sin(a));\n}\nvoid main() {\n    uint i=4u*(uint(gl_FragCoord.y)*768u+uint(gl_FragCoord.x))+1u;\n    sample_=vec4(gaussian(i),gaussian(i+2u));\n}"
 },
 "programs":{
+  "probe":["full","read probe"],
   "gaussian":["full","gaussian"],
   "spectrum":["full","two spec"],
   "fft":["full","two fft"],
@@ -60,6 +62,7 @@ const GRAPH: &str = r###"{
   "shademan":["shadow man dark","empty"]
 },
 "targets":[
+  ["under",3,1,"RGBA32F"],
   ["noise",768,256,"RGBA32F"],
   ["a",768,256,"RGBA32F","b"],
   ["c",768,256,"RGBA32F","d"],
@@ -102,6 +105,8 @@ const GRAPH: &str = r###"{
   ["draw","keep","disp",{"a":"a","b":"b","was":"past","layer":1,"chop":1.12},"screen",1],
   ["draw","keep","disp",{"a":"a","b":"b","was":"past","layer":2,"chop":1.12},"screen",2],
   ["mips","disp","slope"],
+  ["draw","probe","under",{"disp":"disp"}],
+  ["read","under","soundings",11],
   ["draw","churn","wake",{"was":"trail"}],
   ["clear","ghost"],
   ["draw","veil","ghost",{},"solid"],
