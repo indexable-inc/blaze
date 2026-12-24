@@ -79,7 +79,6 @@ impl Model {
             .map(|(i, r)| LineRow {
                 text: raw(&r.cells),
                 wrap: r.wrap,
-                cont: r.cont,
                 cursor: (i == cursor_row).then_some(self.x),
             })
             .collect()
@@ -434,7 +433,8 @@ impl Model {
         (self.x, self.y, self.pending_wrap) = saved;
     }
 
-    /// T:2470: the rows swapped lose their wrap flags; rows only cleared keep theirs.
+    /// T:2470: the rows swapped lose their wrap flags, and so do the rows only cleared, which
+    /// ghostty lets keep theirs: an inserted line is part of no other.
     fn insert_lines(&mut self, n: usize) {
         if n == 0 || self.y < self.top || self.y > self.bottom {
             return;
@@ -449,9 +449,7 @@ impl Model {
                 self.grid[off].unwrap_flags();
                 self.grid.swap(cur, off);
             } else {
-                for c in &mut self.grid[cur].cells {
-                    *c = MCell::default();
-                }
+                self.grid[cur] = MRow::blank(self.cols);
             }
         }
         self.x = 0;
@@ -473,9 +471,7 @@ impl Model {
                 self.grid[off].unwrap_flags();
                 self.grid.swap(cur, off);
             } else {
-                for c in &mut self.grid[cur].cells {
-                    *c = MCell::default();
-                }
+                self.grid[cur] = MRow::blank(self.cols);
             }
         }
         self.x = 0;
@@ -551,16 +547,14 @@ pub(crate) struct LineRow {
     /// The row's cells as text, empty cells as `\0`, untrimmed.
     pub text: String,
     pub wrap: bool,
-    pub cont: bool,
     /// The cursor's column, on the cursor's row.
     pub cursor: Option<usize>,
 }
 
 /// The lines a reflowing resize must keep, read as ghostty's `reflowRow` reads rows
 /// (PageList.zig:1530): a soft-wrapped row is all its cells, another row up to its last
-/// non-empty cell, or the cursor's column; a row with nothing to write is a blank line, or
-/// nothing at all when it continues a wrap (the next row then joins the wrapped line: a quirk
-/// kept). Lines trimmed of trailing spaces, trailing empty lines dropped.
+/// non-empty cell, or the cursor's column; a row with nothing to write ends its
+/// line, also when it continues a wrap (ghostty joins the next row to the wrapped line). Lines trimmed of trailing spaces, trailing empty lines dropped.
 pub(crate) fn logical_lines(rows: impl Iterator<Item = LineRow>) -> StdVec<String> {
     let mut out = String::new();
     let mut new_rows = 0usize;
@@ -575,9 +569,7 @@ pub(crate) fn logical_lines(rows: impl Iterator<Item = LineRow>) -> StdVec<Strin
             len = len.max(x + 1);
         }
         if len == 0 {
-            if !row.cont {
-                new_rows += 1;
-            }
+            new_rows += 1;
             continue;
         }
         for _ in 0..new_rows {
