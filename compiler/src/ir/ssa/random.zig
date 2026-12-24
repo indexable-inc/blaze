@@ -160,6 +160,8 @@ const Generator = struct {
     callees: u32,
     array: Id = undefined,
     own: Id = undefined,
+    /// A slot whose address nothing else uses, so that its words can be values.
+    pair: Id = undefined,
     borrowed: Id = undefined,
     behind: Id = undefined,
     alone: bool = false,
@@ -202,6 +204,8 @@ const Generator = struct {
         for (words..state + 1) |v| try b.writeVar(@intCast(v), g.block, try b.constU64(v));
         g.own = try b.stackAlloc(array_bytes, 8);
         for (0..array_bytes / 8) |k| try b.store64(g.own, try b.constU64(k * 11), @intCast(8 * k));
+        g.pair = try b.stackAlloc(16, 8);
+        for (0..2) |k| try b.store64(g.pair, try g.read(g.operand()), @intCast(8 * k));
         for (0..8 + g.below(32)) |_| try g.statement();
         while (g.depth != 0) try g.close();
         // A wrong value of any variable changes the result.
@@ -239,7 +243,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
-        switch (g.below(40)) {
+        switch (g.below(43)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -264,6 +268,8 @@ const Generator = struct {
             34, 35 => try g.guarded(),
             36, 37, 38 => try g.shared(),
             39 => try g.choice(),
+            40, 41 => try g.part(),
+            42 => try g.either(),
             else => unreachable,
         }
     }
@@ -482,6 +488,59 @@ const Generator = struct {
         try b.jump(both);
         g.enter(both);
         if (g.below(2) == 0) try g.write(tag);
+    }
+
+    /// Some bytes of a slot, which others take by the word.
+    fn part(g: *Generator) !void {
+        const b = g.b;
+        const word: u32 = @intCast(8 * g.below(2));
+        const v = if (g.below(2) == 0) try g.read(g.operand()) else null;
+        switch (g.below(5)) {
+            0, 1 => {
+                const at = word + @as(u32, @intCast(g.below(8)));
+                if (v) |x| try b.store8(g.pair, x, at) else try g.write(try b.load8(g.pair, at));
+            },
+            2 => {
+                const at = word + 4 * @as(u32, @intCast(g.below(2)));
+                if (v) |x| try b.store32(g.pair, x, at) else try g.write(try b.load32(g.pair, at));
+            },
+            else => if (v) |x| try b.store64(g.pair, x, word) else try g.write(try b.load64(g.pair, word)),
+        }
+    }
+
+    /// A value of a sum type with a tag of one byte. One arm writes the tag and one byte, the other a word that has the
+    /// tag inside. It moves to another slot, and a match takes it apart. The bytes that no arm wrote decide nothing.
+    fn either(g: *Generator) !void {
+        const b = g.b;
+        const tag = try b.constU64(0xff);
+        const made = try b.stackAlloc(16, 8);
+        const some = try b.createBlock();
+        const other = try b.createBlock();
+        const both = try b.createBlock();
+        try b.branch(try g.condition(), some, other);
+        g.enter(some);
+        try b.store8(made, try g.read(g.operand()), 1);
+        try b.store8(made, tag, 0);
+        try b.jump(both);
+        g.enter(other);
+        try b.store64(made, try b.shl(try g.read(g.operand()), try b.constU64(g.below(2) * 8)), 0);
+        if (g.below(2) == 0) try b.store8(made, try b.constU64(g.below(3)), 0);
+        try b.jump(both);
+        g.enter(both);
+        const moved = if (g.below(2) == 0) made else try b.stackAlloc(8, 8);
+        if (moved != made) try b.store64(moved, try b.load64(made, 0), 0);
+        const has = if (g.below(2) == 0) try b.load8(moved, 0) else try b.bitAnd(try b.load64(moved, 0), tag);
+        const one = try b.createBlock();
+        const all = try b.createBlock();
+        const end = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, has, tag), one, all);
+        g.enter(one);
+        try g.write(try b.load8(moved, 1));
+        try b.jump(end);
+        g.enter(all);
+        try g.write(has);
+        try b.jump(end);
+        g.enter(end);
     }
 
     /// One of two constants, and the question which one it was. The condition is a comparison or any word.

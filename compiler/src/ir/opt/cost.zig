@@ -9,6 +9,9 @@ pub fn immediate(c: u64) bool {
     return c <= 0xffff;
 }
 
+/// How many blocks the search for the words of stack slots may visit, for each instruction and edge.
+pub const slot_words = 32;
+
 /// How many branches down a value may go in one run.
 pub const sink_steps = 8;
 

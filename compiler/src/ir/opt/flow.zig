@@ -237,7 +237,7 @@ const Walk = struct {
                 };
                 break :signless plain;
             },
-            .asr => .{ .op = .copy, .ty = x.ty, .lhs = w.extended(x) orelse return },
+            .asr, .lsr => .{ .op = .copy, .ty = x.ty, .lhs = w.returned(x) orelse return },
             else => return,
         };
         w.set(id, new);
@@ -280,8 +280,9 @@ const Walk = struct {
         if (try divide.rewrite(&w.plan, w.f, &w.s, id, w.last)) w.changed = true;
     }
 
-    /// What `x` copies the sign bit of a narrower word into, if all bits there are that sign already.
-    fn extended(w: *const Walk, x: ssa.Inst) ?Id {
+    /// What `x` shifts back down after a shift up by as much, if the bits that fell out were all what comes in again: the
+    /// sign for `asr`, and zero for `lsr`.
+    fn returned(w: *const Walk, x: ssa.Inst) ?Id {
         const f = w.f;
         const by = w.s.of(x.rhs).single() orelse return null;
         if (by > 63 or x.lhs >= f.insts.len) return null;
@@ -289,6 +290,7 @@ const Walk = struct {
         if (up.op != .shl or up.ty != .u64 or w.s.of(up.rhs).single() != by) return null;
         if (up.lhs >= f.insts.len or f.insts.items(.ty)[up.lhs] != x.ty) return null;
         const r = w.s.of(up.lhs);
+        if (x.op == .lsr) return if (r.zeros | @as(u64, full) >> @intCast(by) == full) up.lhs else null;
         const most = @as(i64, std.math.maxInt(i64)) >> @intCast(by);
         return if (r.smin >= -most - 1 and r.smax <= most) up.lhs else null;
     }
