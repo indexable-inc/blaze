@@ -177,16 +177,44 @@ impl Parser {
         while let Some((&byte, tail)) = rest.split_first() {
             match self.state {
                 State::Ground => {
-                    if !self.utf8.pending() {
-                        let run = ascii_run(rest);
-                        if run > 0 {
-                            let (payload, remaining) = rest.split_at(run);
-                            sink.print_ascii(payload);
+                    if byte.is_ascii() && !self.utf8.pending() {
+                        if (0x20..=0x7E).contains(&byte) {
+                            let (run, remaining) = rest.split_at(1 + ascii_run(tail));
+                            sink.print_ascii(run);
                             rest = remaining;
                             continue;
                         }
+                        // Both ESC and CSI entry clear the parameter buffers. A lone ESC
+                        // uses ground_char so that the next feed can continue it.
+                        if byte == 0x1B && let Some(remaining) = tail.strip_prefix(b"[") {
+                            self.clear();
+                            self.state = State::CsiEntry;
+                            rest = remaining;
+                            continue;
+                        }
+                        self.ground_char(char::from(byte), sink);
+                    } else {
+                        self.ground_byte(byte, sink);
                     }
-                    self.ground_byte(byte, sink);
+                }
+                State::CsiEntry | State::CsiParam => {
+                    // A colon at entry ignores the sequence. After the first parameter
+                    // byte, digits and separators all stay in CsiParam.
+                    if (0x30..=0x3B).contains(&byte) && (byte != b':' || self.state == State::CsiParam) {
+                        self.state = State::CsiParam;
+                        while let Some((&b, remaining)) = rest.split_first() {
+                            if !(0x30..=0x3B).contains(&b) { break; }
+                            self.param(b);
+                            rest = remaining;
+                        }
+                        continue;
+                    }
+                    if (0x40..=0x7E).contains(&byte) {
+                        self.csi(byte, sink);
+                        self.state = State::Ground;
+                    } else {
+                        self.sequence_byte(byte, sink);
+                    }
                 }
                 State::SosPmApcString => {
                     let run = apc_run(rest);
@@ -200,9 +228,7 @@ impl Parser {
                 }
                 State::Escape
                 | State::EscapeIntermediate
-                | State::CsiEntry
                 | State::CsiIntermediate
-                | State::CsiParam
                 | State::CsiIgnore
                 | State::DcsEntry
                 | State::DcsParam
@@ -341,21 +367,7 @@ impl Parser {
                 intermediates: self.intermediate_bytes(),
                 final_byte: b,
             }),
-            Act::CsiDispatch => {
-                if usize::from(self.n_params) >= MAX_PARAMS {
-                    return;
-                }
-                self.finish_param();
-                if b != b'm' && self.colons != 0 {
-                    return;
-                }
-                sink.csi(&Csi {
-                    intermediates: self.intermediate_bytes(),
-                    params: self.param_values(),
-                    colons: self.colons,
-                    final_byte: b,
-                });
-            }
+            Act::CsiDispatch => self.csi(b, sink),
             Act::Put => {
                 if self.dcs_hooked {
                     sink.dcs_put(b);
@@ -364,6 +376,22 @@ impl Parser {
             Act::OscPut => sink.osc_put(b),
             Act::ApcPut => sink.apc_put(&[b]),
         }
+    }
+
+    fn csi(&mut self, b: u8, sink: &mut impl Sink) {
+        if usize::from(self.n_params) >= MAX_PARAMS {
+            return;
+        }
+        self.finish_param();
+        if b != b'm' && self.colons != 0 {
+            return;
+        }
+        sink.csi(&Csi {
+            intermediates: self.intermediate_bytes(),
+            params: self.param_values(),
+            colons: self.colons,
+            final_byte: b,
+        });
     }
 
     fn param(&mut self, b: u8) {

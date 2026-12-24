@@ -1,0 +1,158 @@
+//! A closed Catmull–Rom circuit. Ghosts are sampled against elapsed lap time.
+use super::*;
+
+#[derive(Clone, Copy, Default)]
+type Pose(x: f64, y: f64, angle: f64)
+
+#[derive(Default)]
+type Track(
+    road: [[Pose;16];14], car: Pose, vx: f64, vy: f64, spin: f64, near: usize,
+    cam_x: f64, cam_y: f64, half: bool, elapsed: f64, best: f64, last: f64,
+    take: [[Pose;32];32], ghost: [[Pose;32];32], marks: [Pose;32], mark: usize,
+    trees: [[Pose;30];3],
+)
+
+fn curve(a: f64,b: f64,c: f64,d: f64,t: f64) -> f64 {
+    b+0.5*t*(c-a+t*(2.0*a-5.0*b+4.0*c-d+t*(3.0*b-a-3.0*c+d)))
+}
+
+fn body(out: &mut impl core::fmt::Write, p: Pose, ghost: bool) -> core::fmt::Result {
+    let c = if ghost { "#ffffff44" } else { ORANGE };
+    write!(out,r#"<g transform="translate({:.3} {:.3}) rotate({:.2})"><rect x="-1.15" y="-.6" width="2.3" height="1.2" rx=".36" fill="{c}"/>"#,p.x,p.y,p.angle*360.0/TAU)?;
+    if !ghost {
+        out.write_str(r##"<path stroke="#151515" stroke-width=".24" d="M-.94 -.58h.48m.84 0h.48M-.94 .58h.48m.84 0h.48"/><rect x="-.5" y="-.45" width=".95" height=".9" rx=".2" fill="#1c2a33"/><path stroke="white" stroke-width=".12" d="M1.06 -.48v.24m0 .48v.24"/>"##)?;
+    }
+    out.write_str("</g>")
+}
+
+impl Track {
+    fn at(self, i: usize) -> Pose { self.road[i/16%14][i%16] }
+
+    fn open(mut self, mut s: Turn) {
+        self = Self::default();
+        let seed = s.random()*99.0;
+        let mut nodes = [Pose::default();14];
+        for j in 0..14 {
+            let a = TAU*j as f64/14.0;
+            let r = 25.0+math::sin(2.0*a+seed)*6.0+math::sin(3.0*a+seed*2.0)*6.0+math::sin(5.0*a+seed*3.0)*2.5;
+            nodes[j].x = math::cos(a)*r*1.25;
+            nodes[j].y = math::sin(a)*r;
+        }
+        for j in 0..14 {
+            let a = nodes[(j+13)%14];
+            let b = nodes[j];
+            let c = nodes[(j+1)%14];
+            let d = nodes[(j+2)%14];
+            for k in 0..16 {
+                let t = k as f64/16.0;
+                self.road[j][k].x = curve(a.x,b.x,c.x,d.x,t);
+                self.road[j][k].y = curve(a.y,b.y,c.y,d.y,t);
+            }
+        }
+        self.car = self.at(0);
+        self.car.angle = math::atan2(self.at(2).y-self.car.y,self.at(2).x-self.car.x);
+        self.cam_x = self.car.x;
+        self.cam_y = self.car.y;
+        for j in 0..90 {
+            for _ in 0..12 {
+                let x = s.random()*104.0-52.0;
+                let y = s.random()*88.0-44.0;
+                let mut free = true;
+                for k in 0..224 {
+                    let p = self.at(k);
+                    if (x-p.x)*(x-p.x)+(y-p.y)*(y-p.y) < 25.0 { free = false; break; }
+                }
+                if free {
+                    self.trees[j/30][j%30] = Pose(x:x,y:y,angle:0.7+s.random()*0.8);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        if f.first { self.open(mut s); }
+        let dt = f.dt;
+        self.elapsed += dt;
+        if self.best == 0.0 { s.points = (self.elapsed*100.0) as u32; }
+        let car = self.car;
+        let mut near = 1.0e9;
+        let mut k = self.near;
+        for j in 0..224 {
+            let i = (self.near+218+j)%224;
+            if j == 20 && near <= 14.0 { break; }
+            let p = self.at(i);
+            let d = norm(p.x-car.x,p.y-car.y);
+            if d < near { near = d; k = i; }
+        }
+        if k > 89 && k < 135 { self.half = true; }
+        if self.half && self.near > 201 && k < 22 {
+            self.half = false;
+            self.last = self.elapsed;
+            if self.best == 0.0 || self.elapsed < self.best {
+                self.best = self.elapsed;
+                self.ghost = self.take;
+                s.points = (self.best*100.0+0.5) as u32;
+            }
+            self.elapsed = 0.0;
+        }
+        self.near = k;
+        let frame = (self.elapsed*20.0) as usize;
+        if frame < 1024 { self.take[frame/32][frame%32] = car; }
+        let mut steer = s.horizontal();
+        if steer == 0.0 && s.down() { steer = (f.x/5.0).clamp(-1.0,1.0); }
+        if f.demo {
+            let p = self.at((k+11)%224);
+            steer = (direction(car.angle,math::atan2(p.y-car.y,p.x-car.x))*2.6).clamp(-1.0,1.0);
+        }
+        let c = math::cos(car.angle);
+        let sn = math::sin(car.angle);
+        let forward = self.vx*c+self.vy*sn;
+        let side = -self.vx*sn+self.vy*c;
+        let grass = near > 3.7;
+        let gas = if s.vertical() > 0.0 { -16.0 } else { 15.0 };
+        let drag = if grass { 2.4 } else { 0.72 };
+        let nf = forward+(gas-forward*drag-steer.abs()*forward*0.16)*dt;
+        let nl = side*math::exp(-dt*if grass { 4.0 } else { 2.5 });
+        self.vx = nf*c-nl*sn;
+        self.vy = nf*sn+nl*c;
+        self.spin += (steer*(forward/7.0).clamp(-1.0,1.0)*2.75-self.spin)*(1.0-math::exp(-dt*9.0));
+        self.car.angle += self.spin*dt;
+        self.car.x += self.vx*dt;
+        self.car.y += self.vy*dt;
+        if side.abs() > 3.2 && !grass {
+            self.marks[self.mark%32] = car;
+            self.mark += 1;
+        }
+        self.cam_x += (self.car.x+self.vx*0.32-self.cam_x)*(1.0-math::exp(-dt*4.0));
+        self.cam_y += (self.car.y+self.vy*0.32-self.cam_y)*(1.0-math::exp(-dt*4.0));
+        let id = if f.demo { "preview-road" } else { "road" };
+        write!(out,r#"<g transform="translate({:.3} {:.3})"><defs><path id="{id}" d="M"#,-self.cam_x,-self.cam_y)?;
+        for j in 0..224 {
+            let p = self.at(j);
+            write!(out,"{:.2} {:.2} ",p.x,p.y)?;
+        }
+        write!(out,r##"Z"/></defs><g fill="none" stroke-linejoin="round"><use href="#{id}" stroke="#6fc0cf" stroke-width="9.4"/><use href="#{id}" stroke="{BONE}" stroke-width="7.5"/><use href="#{id}" stroke="{ORANGE}" stroke-width="7.5" stroke-dasharray="1.6 1.6"/><use href="#{id}" stroke="#2b2b30" stroke-width="6.8"/><use href="#{id}" stroke="#ffffff30" stroke-width=".16" stroke-dasharray="1.4 1.8"/></g>"##)?;
+        let start = self.at(0);
+        let a = math::atan2(self.at(1).y-start.y,self.at(1).x-start.x);
+        write!(out,r#"<g transform="translate({:.2} {:.2}) rotate({:.1})"><rect y="-3.4" width="1.6" height="6.8" fill="{INK}"/><path stroke="white" stroke-width=".8" stroke-dasharray=".85 .85" d="M1.2 -3.4v6.8M.4 -2.55v5.95"/></g>"#,start.x,start.y,a*360.0/TAU)?;
+        for j in 0..self.mark.min(32) {
+            let p = self.marks[j%32];
+            write!(out,r##"<path transform="translate({:.2} {:.2}) rotate({:.1})" stroke="#0006" stroke-width=".24" d="M-1 -.5h.44M-1 .5h.44"/>"##,p.x,p.y,p.angle*360.0/TAU)?;
+        }
+        if self.elapsed < self.best && frame < 1024 { body(mut out,self.ghost[frame/32][frame%32],true)?; }
+        body(mut out,self.car,false)?;
+        for j in 0..90 {
+            let p = self.trees[j/30][j%30];
+            if (p.x-self.cam_x).abs() < f.w*0.5+2.0 && (p.y-self.cam_y).abs() < f.h*0.5+2.0 {
+                dot(mut out,p.x+p.angle*0.3,p.y+p.angle*0.35,p.angle,"#0f4a5a30")?;
+                dot(mut out,p.x,p.y,p.angle,["#1b6072","#2a7587",SKY][j%3])?;
+            }
+        }
+        out.write_str("</g>")?;
+        if self.last > 0.0 && self.elapsed < 2.4 {
+            write!(out,r#"<text font-size="1.6" y="-5.6" text-anchor="middle">{:.2} s</text>"#,self.last)?;
+        }
+        Ok(())
+    }
+}

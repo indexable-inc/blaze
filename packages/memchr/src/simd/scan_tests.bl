@@ -142,3 +142,45 @@ fn newline_count_enters_the_target_backend_through_bstd() {
         assert_eq!(counted.stats.tail_bytes, bytes.len());
     }
 }
+
+#[test]
+fn a_separator_carries_across_masks_and_into_the_tail() {
+    for extra in [b' ', b',', 0xa0] {
+        for start in [false, true] {
+            let mut bytes = [b'x'; 196];
+            for i in [0, 15, 31, 62, 63, 126, 128, 191, 193, 195] {
+                bytes[i] = extra;
+            }
+            bytes[33] = b'\t';
+            bytes[64] = b'\n';
+            for end in 0..=bytes.len() {
+                let text = &bytes[..end];
+                let normalized: Vec<_> = text.iter().map(|&b| if b == extra { b' ' } else { b }).collect();
+                assert_eq!(
+                    crate::simd::count_byte_words(text, start, extra),
+                    scalar_oracle::count_ascii_words(&normalized, start),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lane_counts_do_not_wrap_at_full_density() {
+    for n in [255, 256, 4095, 4096, 8191, 8192, 16384, 32769, 65537] {
+        assert_eq!(crate::simd::count_newlines(&vec![b'\n'; n]), n);
+        assert_eq!(crate::simd::count_utf8_starts(&vec![0x80; n]), 0);
+        assert_eq!(crate::simd::count_utf8_starts(&vec![0xc0; n]), n);
+    }
+}
+
+#[test]
+fn ascii_checks_each_lane_of_both_groups_and_the_tail() {
+    let mut bytes = vec![b'x'; 32 * simd_width() + 5];
+    assert!(is_all_ascii(&bytes[1..]));
+    for at in 1..bytes.len() {
+        bytes[at] = 0x80;
+        assert!(!is_all_ascii(&bytes[1..]));
+        bytes[at] = b'x';
+    }
+}

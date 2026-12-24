@@ -1,0 +1,127 @@
+//! Interactive examples. One Lessons per page, including the editable example project.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod project;
+mod packages;
+mod upgrade;
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+type Lessons(
+    project: project::Project, age: usize, sign: u32, n: u32, finish: u32, missing: bool,
+    velocity: u32, time: u32, units: u32,
+)
+
+fn say(out: &mut impl core::fmt::Write, id: &str, ok: bool, text: core::fmt::Arguments) -> core::fmt::Result {
+    let color = if ok { "yes" } else { "no" };
+    write!(out, "<template data-target=\"#{id} .says\" data-attr=\"class\">says {color}</template><template data-target=\"#{id} .says\">{text}</template>")
+}
+
+fn toggle(out: &mut impl core::fmt::Write, selector: &str, gone: bool) -> core::fmt::Result {
+    let class = if gone { "gone" } else { "" };
+    write!(out, r#"<template data-target="{selector}" data-attr="class">{class}</template><template data-target="{selector}" data-attr="aria-pressed">{}</template>"#, !gone)
+}
+
+const CLAUSES: [&str; 4] = [
+    "If there are no logs, archive returns NoLogs. The caller must handle it or pass it on.",
+    "The caller supplies network access and a log directory. The function can read the logs but can’t write to them.",
+    "Neither archive nor any function it calls may panic or block.",
+    "On success, the date on the report must match the date the caller requested.",
+];
+
+impl Lessons {
+    fn ask(mut self, out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
+        self.project.ask(mut *out, query.trim())
+    }
+
+    fn update(mut self, out: &mut impl core::fmt::Write, id: u32, value: f32) -> core::fmt::Result {
+        let v = value as u32;
+        match id {
+            100..=115 | 131 => self.project.event(mut *out, id, v),
+            116 => {
+                self.age = (self.age + 1) % 3;
+                upgrade::show(mut *out, self.age)
+            }
+            117 | 118 => {
+                // Encode the initial +1 as zero so the whole page can start in zeroed memory.
+                if id == 117 { self.sign = v % 4; } else { self.n = v.min(5) ^ 1; }
+                let n = self.n ^ 1;
+                if self.sign == 0 && n > 0 {
+                    say(mut *out, "promise", true, format_args!("For every allowed x, the result is larger than x."))
+                } else if self.sign == 3 && n == 0 {
+                    say(mut *out, "promise", false, format_args!("error: not checked: not proved, 0 inputs tried"))
+                } else {
+                    // Recorded compiler witnesses. The solver can pick any failing input.
+                    let x = if self.sign == 1 { if n == 3 { 4 } else { n } } else { 0 };
+                    say(mut *out, "promise", false, format_args!("error: postcondition fails for next({x})"))
+                }
+            }
+            119..=121 => {
+                let i = id - 119;
+                self.finish ^= 1 << i;
+                let selector = match i { 0 => "#finish s:nth-of-type(1)", 1 => "#finish s:nth-of-type(2)", _ => "#finish s:nth-of-type(3)" };
+                toggle(mut *out, selector, self.finish & (1 << i) != 0)?;
+                let message = match self.finish {
+                    0 | 3 => "Every path finishes the transfer exactly once.",
+                    2 => "error: this value was moved before.",
+                    _ => "error: this value must be used up and is dropped instead.",
+                };
+                say(mut *out, "finish", matches!(self.finish, 0 | 3), format_args!("{message}"))
+            }
+            122..=125 => {
+                for i in 122..=125 {
+                    let class = if i == id { "on" } else { "" };
+                    write!(out, "<template data-target=\"#signature pre > span:nth-of-type({})\" data-attr=\"class\">{class}</template>", i - 120)?;
+                }
+                say(mut *out, "signature", true, format_args!("{}", CLAUSES.get((id - 122) as usize).ok_or(core::fmt::Error)?))
+            }
+            126 => {
+                self.missing = !self.missing;
+                toggle(mut *out, "#errors s", self.missing)?;
+                let (more, text) = if self.missing {
+                    ("Missing | ", "The caller must now handle Missing as well as BadConfig.")
+                } else {
+                    ("", "The caller only needs to handle BadConfig.")
+                };
+                write!(out, "<template data-target=\"#errors u\">{more}</template>")?;
+                say(mut *out, "errors", true, format_args!("{text}"))
+            }
+            127..=129 => {
+                if id == 127 { self.velocity = v.clamp(1, 40); }
+                if id == 128 { self.time = v.clamp(1, 60); }
+                if id == 129 { self.units = v % 3; }
+                let speed = if self.velocity == 0 { 18 } else { self.velocity };
+                let time = if self.time == 0 { 4 } else { self.time };
+                match self.units {
+                    0 => say(mut *out, "units", true, format_args!("{} m", speed * time)),
+                    1 => {
+                        let a = (speed * 100 + time / 2) / time;
+                        if a % 100 == 0 {
+                            say(mut *out, "units", false, format_args!("{} m/s² measures acceleration. Multiply to get a length.", a / 100))
+                        } else {
+                            let fraction = if a % 10 == 0 { a % 100 / 10 } else { a % 100 };
+                            let pad = if a % 100 < 10 { "0" } else { "" };
+                            say(mut *out, "units", false, format_args!("{}.{pad}{fraction} m/s² measures acceleration. Multiply to get a length.", a / 100))
+                        }
+                    }
+                    _ => say(mut *out, "units", false, format_args!("You can’t add seconds to a speed. Multiply to get a length.")),
+                }
+            }
+            130 => {
+                out.write_str("<template data-target=\"#early .says\">[")?;
+                for p in 2..v.clamp(3, 60) {
+                    if (2..p).all(|d| p % d != 0) {
+                        if p != 2 { out.write_str(", ")?; }
+                        write!(out, "{p}")?;
+                    }
+                }
+                out.write_str("]</template>")
+            }
+            _ => Ok(()),
+        }
+    }
+}

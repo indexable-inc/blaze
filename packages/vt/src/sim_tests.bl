@@ -107,7 +107,7 @@ fn rows_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> StdVec<MRow> {
 fn plain_rows_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> StdVec<LineRow> {
     rows_of(t)
         .into_iter()
-        .map(|r| LineRow { text: r.padded(), wrap: r.wrap, cont: false, cursor: None })
+        .map(|r| LineRow { text: r.padded(), wrap: r.wrap, cursor: None })
         .collect()
 }
 
@@ -160,6 +160,9 @@ fn compare<P: Planted<VtPlant>>(
             return Err(Broken::Oracle(VtBroken::Wrap { op, row, want: (want.wrap, want.cont) }));
         }
     }
+    if !t.screen().pages.used_is_true() {
+        return Err(Broken::Harness(alloc::format!("after op {op}, a row is written past what it says")));
+    }
     let c = t.screen().cursor;
     let (want, got) = ((m.x, m.y, m.pending_wrap), (c.x, c.y, c.pending_wrap));
     if want != got {
@@ -193,7 +196,6 @@ fn against_the_model(tape: &Tape, plant: impl Planted<VtPlant>) -> Result<(), Br
         let plain = m.all_rows().map(|r| LineRow {
             text: r.padded(),
             wrap: r.wrap,
-            cont: false,
             cursor: None,
         });
         logical_lines(plain)
@@ -220,21 +222,104 @@ fn against_the_model(tape: &Tape, plant: impl Planted<VtPlant>) -> Result<(), Br
     style_refs(&t)
 }
 
-/// Found by the model check. A blank row that continues a wrap writes nothing when it reflows
-/// (PageList.zig:1593, `if (!src_row.wrap_continuation) self.new_rows += 1`), so the row after it
-/// joins the wrapped line. SD keeps the wrap flag on the cleared rows, so they stay blank
-/// continuations. A quirk, kept.
+/// A row that continued a wrap and was cleared ends its line when it reflows, so what is printed below stays a line of
+/// its own.
 #[test]
-fn reflow_joins_across_a_blank_wrap_continuation() {
+fn an_erased_continuation_ends_its_line() {
     let mut t = crate::test_support::fed(2, 2, b"aaaaaa\x1b[2T\x08\x1b[1Sa");
     t.resize(1, 1);
     let lines = logical_lines(plain_rows_of(&t).into_iter());
-    assert_eq!(lines.first().map(String::as_str), Some("aa  a"), "{lines:?}");
+    assert_eq!(lines, ["aa", "", "a"]);
 }
 
 #[test]
 fn the_terminal_agrees_with_the_model() {
     check(Config::cases(5000), |tape| against_the_model(tape, NoPlant));
+}
+
+#[test]
+fn direct_row_edits_are_cleared_even_beyond_the_terminals_column_limit() {
+    use crate::page::{Cell, PageList, Wide};
+    let cols = 65538;
+    let mut pages = PageList::new(cols, 2, 2, 0, heap(), NoPlant).unwrap();
+    let ink = Cell::new(97, 1, Wide::Narrow);
+    pages.cells_mut(0).fill(ink);
+    pages.row_and_cells_mut(1).1[cols-1] = ink;
+    let mut count = 0;
+    for i in 0..2 {
+        pages.fill(i, 0..cols, Cell::BLANK, |_, n| count += n);
+        assert!(pages.cells(i).iter().all(|c| *c == Cell::BLANK));
+    }
+    assert_eq!(count, 65539);
+}
+
+/// What a session is drawn from beside runs of ASCII and numbered sequences: wide characters, marks and joined ones, and
+/// what the state of the terminal makes of the runs between them.
+const FRAGMENTS: [&str; 47] = [
+    "橋", "界x", "e\u{301}", "\u{1F469}\u{200D}\u{1F680}", "─", "\u{301}", "\u{FE0F}", "\u{10EEEE}", "\r", "\r\n", "\n", "\x08", "\t", "\x1bM",
+    "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[J", "\x1b[1J", "\x1b[2J", "\x1b[3J", "\x1b[?K", "\x1b[0m", "\x1b[1m", "\x1b[31m", "\x1b[41m",
+    "\x1b[44m", "\x1b[49m", "\x1b[4h", "\x1b[4l", "\x1b[?7h", "\x1b[?7l", "\x1b[?6h", "\x1b[?6l", "\x1b[?2027h", "\x1b(0", "\x1b(B", "\x1b*0", "\x1bN",
+    "\x1b[1\"q", "\x1b[0\"q", "\x1b]8;id=a;http://a/\x07", "\x1b]8;;http://b/\x07", "\x1b]8;;\x07", "\x1b]133;A\x07", "\x1b]133;C\x07", "\x1b#8",
+];
+
+/// A run of ASCII written at once leaves the state that its characters leave one by one.
+#[test]
+fn a_run_is_its_characters() {
+    check(Config::cases(1000), |tape| {
+        let (cols, rows) = (tape.int_in(2..=20u16, "cols"), tape.int_in(2..=6u16, "rows"));
+        let mut options = opts(cols, rows);
+        options.page_rows = tape.int_in(1..=5usize, "page rows");
+        options.scrollback_bytes = tape.int_in(0..=2000usize, "scrollback");
+        let new = || Terminal::new_in(options, heap()).map_err(|e| Broken::Harness(alloc::format!("{e:?}")));
+        let (mut whole, mut single) = (new()?, new()?);
+        for op in 0..tape.int_in(0..=30usize, "ops") {
+            let text: String = match tape.int_in(0..=7u8, "op") {
+                0..=2 => {
+                    let run: StdVec<u8> = (0..tape.int_in(1..=30u8, "length")).map(|_| tape.int_in(0x20..=0x7Eu8, "char")).collect();
+                    whole.feed(&run);
+                    for &byte in &run {
+                        crate::Sink::print(&mut single, char::from(byte));
+                    }
+                    String::new()
+                }
+                3..=5 => (*tape.pick(&FRAGMENTS, "fragment").unwrap()).into(),
+                6 => {
+                    let letter = *tape.pick(&['@', 'P', 'X', 'L', 'M', 'S', 'T', 'b', 'G', 'd'], "letter").unwrap();
+                    alloc::format!("\x1b[{}{letter}", tape.int_in(1..=6u8, "count"))
+                }
+                _ if tape.coin("resize") => {
+                    let to = (tape.int_in(2..=20u16, "to cols"), tape.int_in(2..=6u16, "to rows"));
+                    whole.resize(to.0, to.1);
+                    single.resize(to.0, to.1);
+                    String::new()
+                }
+                _ => {
+                    let (from, to) = (tape.int_in(1..=6u8, "from"), tape.int_in(2..=9u8, "to"));
+                    alloc::format!("\x1b[?69h\x1b[{from};{to}s\x1b[{from};{to}r")
+                }
+            };
+            whole.feed(text.as_bytes());
+            single.feed(text.as_bytes());
+            if !whole.screen().pages.used_is_true() {
+                return Err(Broken::Harness(alloc::format!("after op {op}, a row is written past what it says")));
+            }
+            style_refs(&whole)?;
+            let (a, b) = (whole.screen(), single.screen());
+            assert_eq!(a.cursor, b.cursor, "after op {op}");
+            assert_eq!(a.pages.total(), b.pages.total());
+            assert_eq!(a.ext.live(), b.ext.live());
+            assert_eq!(a.links.live(), b.links.live());
+            for r in 0..a.pages.total() {
+                assert_eq!(a.pages.row(r), b.pages.row(r), "op {op}, row {r}");
+                for (&x, &y) in a.pages.cells(r).iter().zip(b.pages.cells(r)) {
+                    assert_eq!(x.bits(), y.bits(), "op {op}, row {r}");
+                    assert_eq!(a.cell_link(x), b.cell_link(y));
+                    assert_eq!(a.graphemes(x), b.graphemes(y));
+                }
+            }
+        }
+        Ok::<(), Broken<VtBroken>>(())
+    });
 }
 
 blaze_sim::plants! {

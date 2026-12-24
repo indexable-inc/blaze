@@ -49,7 +49,7 @@ impl Linen {
 
 /// From point `a` to point `b`. It gives way by `stiff`, from 0 to 1. `tired` counts the pictures in which it was pulled too far.
 #[derive(Clone, Copy)]
-type Thread(a: usize, b: usize, long: f64, stiff: f64, tired: u32)
+type Thread(a: usize, b: usize, long: f64, stiff: f64, tired: u32, order: usize)
 
 /// Where the sheet hangs: the thread from the left that it holds, and its place.
 #[derive(Clone, Copy, Debug)]
@@ -155,4 +155,8 @@ fn hang<'a>(linen: Linen, pins: usize, alloc: own::Alloc<'a>) -> Sheet<'a> ! own
 }
 
 /// A number from 0 to 1 that belongs to a thread: no two are equally strong.
-fn dice(a: usize, b: usize) -> f64 { (rng::mix((a as u64) << 32 | b as u64) >> 11) as f64 / 9_007_199_254_740_992.0 }
+fn dice(a: usize, b: usize) -> f64 {
+    let n = a as f64 * 1.31 + b as f64 * 0.77;
+    let value = math::sin(n * 127.1 + 11.7) * 43758.5453;
+    value - math::floor(value)
+}

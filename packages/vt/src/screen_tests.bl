@@ -8,6 +8,34 @@ use crate::page::Wide;
 use crate::screen::{PromptRedraw, Resize, SemanticSet};
 use crate::test_support::{all_text, cell, cursor, fed, term, text, wide_at};
 
+#[test]
+fn writing_a_glyph_matches_writing_its_cells() {
+    use crate::page::Text;
+    // Replace two cells holding a link, a combining mark and a non-default style.
+    let initial = "\x1b[31m\x1b]8;;https://example.org\x07e\u{301}f\x1b]8;;\x07\r\x1b[34m";
+    for (cp, wide) in [(0x754C, true), (0x00E9, false), (0x10EEEE, false)] {
+        let mut whole = fed(5, 2, initial.as_bytes());
+        let mut parts = fed(5, 2, initial.as_bytes());
+        let a = whole.screen_mut();
+        let b = parts.screen_mut();
+        assert!(a.print_plain(Text::Glyph(cp, wide)));
+        b.mark_cursor_dirty();
+        if wide {
+            b.print_cell(cp, Wide::Wide);
+            b.cursor.x += 1;
+            b.print_cell(0, Wide::SpacerTail);
+        } else {
+            b.print_cell(cp, Wide::Narrow);
+        }
+        assert_eq!(a.cursor_row(), b.cursor_row());
+        assert!(a.pages.cells(0) == b.pages.cells(0));
+        assert_eq!(a.ext.live(), b.ext.live());
+        assert_eq!(a.links.live(), b.links.live());
+        assert_eq!(a.styles.live(), b.styles.live());
+        assert_eq!(a.styles.refs(a.cursor.style_id), b.styles.refs(b.cursor.style_id));
+    }
+}
+
 struct ResizeCase {
     name: &'static str,
     at: &'static str,

@@ -105,6 +105,80 @@ type Ahead { Unknown | At(Match) | Never }
 
 type Later { Text(Vec<u8>) | File(String) }
 
+/// A literal selection or substitution with no state between lines. Copy
+/// whole spans between matches without building a pattern space.
+type Batch<'a>(needle: &'a [u8], edit: Edit<'a>)
+type Edit<'a> { Select(bool) | Replace(text: &'a [u8], all: bool) }
+
+impl<'a> Batch<'a> {
+    fn of(script: &'a Script, options: &Options) -> Option<Batch<'a>> {
+        if options.now || options.end != b'\n' { return None; }
+        let [command] = script.commands.as_slice() else { return None };
+        match (&command.when, &command.what) {
+            (When::At(Place::Match(Some(which))), what) => {
+                let selects = if options.quiet {
+                    matches!(what, What::Print | What::PrintFirst)
+                } else {
+                    matches!(what, What::Delete | What::DeleteFirst)
+                };
+                if !selects { return None; }
+                let needle = script.patterns.get(*which)?.lines.as_ref()?.literal()?;
+                Some(Batch { needle, edit: Edit::Select(options.quiet != command.others) })
+            },
+            (When::Always, What::Substitute(how)) if !command.others && !options.quiet
+                && how.first == 1 && !how.print && how.write.is_none() => {
+                // A literal always consumes bytes, and never crosses a line.
+                let needle = script.patterns.get(how.which?)?.lines.as_ref()?.literal()?;
+                let text = match how.parts.as_slice() {
+                    [] => b"".as_slice(),
+                    [Part::Text(bytes)] => bytes.as_slice(),
+                    _ => return None,
+                };
+                Some(Batch { needle, edit: Edit::Replace { text, all: how.all } })
+            },
+            _ => None,
+        }
+    }
+
+    fn apply(self, block: &mut [u8], mut out: Out) -> io::Result<()> {
+        let mut at = 0;
+        match &self.edit {
+            Edit::Select(keep) => {
+                while let Some(offset) = memchr::memmem::find(&block[at..], self.needle) {
+                    let start = line_start(block, at, at + offset);
+                    let end = line_end(block, at + offset + self.needle.len());
+                    out.lines(if *keep { &block[start..end] } else { &block[at..start] })?;
+                    at = end;
+                }
+                if !*keep { out.lines(&block[at..])?; }
+            },
+            Edit::Replace { text, all } => {
+                let mut copied = 0;
+                let open = !block.ends_with(b"\n");
+                while let Some(offset) = memchr::memmem::find(&block[at..], self.needle) {
+                    let start = at + offset;
+                    let end = start + self.needle.len();
+                    // Keeping the width leaves all following offsets intact.
+                    if text.len() == self.needle.len() {
+                        block[start..end].copy_from_slice(text);
+                    } else {
+                        out.text(&block[copied..start])?;
+                        out.text(text)?;
+                        copied = end;
+                    }
+                    at = if *all { end } else { line_end(block, end) };
+                }
+                out.piece(&block[copied..], open)?;
+            },
+        }
+        Ok(())
+    }
+}
+
+fn line_end(block: &[u8], at: usize) -> usize {
+    memchr::memchr(b'\n', &block[at..]).map_or(block.len(), |offset| at + offset + 1)
+}
+
 /// On which lines something can happen. All others are written, or not, as they are.
 type Skip(patterns: Vec<usize>, lines: Vec<(u64, u64)>, last: bool)
 
@@ -241,6 +315,14 @@ impl<'a> Machine<'a> {
     }
 
     fn run(mut self) -> io::Result<u8> {
+        if let Some(batch) = Batch::of(self.script, self.options) {
+            loop {
+                if !self.fill()? { return Ok(0); }
+                let Block::Bytes(block) = &mut self.source.block else { break };
+                batch.apply(&mut *block, mut self.outs[0])?;
+                self.at = block.len();
+            }
+        }
         let mut again = false;
         loop {
             if !again && !self.advance()? {
@@ -876,4 +958,20 @@ fn listed(text: &[u8], wide: usize) -> Vec<u8> {
     }
     out.extend_from_slice(b"$\n");
     out
+}
+
+#[test]
+fn batch_only_independent_edits() {
+    for (text, quiet, yes) in [
+        ("s/o/xx/g", false, true),
+        ("/a/!d", false, true),
+        ("/b/p", true, true),
+        ("s/o/xx/gp", false, false),
+        ("s/o/xx/;d", false, false),
+        ("2d", false, false),
+    ] {
+        let script = Script::new(text, crate::script::How { dialect: .Extended, .. }).unwrap();
+        assert_eq!(Batch::of(&script, &Options { quiet, .. }).is_some(), yes);
+        assert!(Batch::of(&script, &Options { quiet, now: true, .. }).is_none());
+    }
 }

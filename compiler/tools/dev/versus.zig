@@ -457,10 +457,20 @@ const Bench = struct {
         const log = try d.path(&.{ b.work, "may", "time" });
         const may = try d.makeDir(try d.path(&.{ b.work, "may" }));
         const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{may}), "-p", profile, "/usr/bin/time", "-l", "-o", log, exe };
-        const step: r.Step = .{ .cwd = dir, .env = &.{ .{ "LC_ALL", locale }, .{ "TMPDIR", may } }, .argv = try std.mem.concat(d.a, S, &.{ &head, args }), .log = output, .quiet = true };
+        // Compare the whole answer. Diagnostics such as compressed size belong to each program's log.
+        const timed = r.eql(output, "/dev/null");
+        const diagnostics = if (timed) output else try d.fmt("{s}.stderr", .{output});
+        const step: r.Step = .{
+            .cwd = dir,
+            .env = &.{ .{ "LC_ALL", locale }, .{ "TMPDIR", may } },
+            .argv = try std.mem.concat(d.a, S, &.{ &head, args }),
+            .log = diagnostics,
+            .answer = if (timed) null else output,
+            .quiet = true,
+        };
         // 0 and 1 are answers of grep and diff, as they are of the others.
         const code = d.runFor(step, &.{ 0, 1 }) catch |err| {
-            try d.note("{s} {s}: exit {d}: {s}\n", .{ exe, try std.mem.join(d.a, " ", args), d.code, if (r.eql(output, "/dev/null")) "" else r.tail(try d.read(output), 4) });
+            try d.note("{s} {s}: exit {d}: {s}\n", .{ exe, try std.mem.join(d.a, " ", args), d.code, if (timed) "" else r.tail(try d.read(diagnostics), 4) });
             return err;
         };
         const counters = try d.read(log);

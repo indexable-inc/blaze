@@ -42,6 +42,15 @@ fn shake(mut sheet: Sheet) {
 }
 
 #[test]
+fn threads_and_folds_follow_the_triangles_in_order() {
+    let heap = own::HeapArena::new();
+    let sheet = hang(Linen(wide: 2, tall: 2), 1, heap.alloc()).unwrap();
+    let ends = |t: &Thread| (t.a, t.b);
+    assert!(sheet.threads.iter().map(ends).eq([(0, 2), (2, 3), (0, 3), (1, 3), (0, 1)]));
+    assert!(sheet.folds.iter().map(ends).eq([(2, 1)]));
+}
+
+#[test]
 fn it_comes_to_rest_and_is_silent_after_it_was_shaken() {
     let heap = own::HeapArena::new();
     let mut sheet = hung(heap.alloc(), 4);

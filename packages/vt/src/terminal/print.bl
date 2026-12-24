@@ -3,7 +3,7 @@
 use blaze_own::planted::Planted;
 
 use super::{Mode, StatusDisplay, Terminal};
-use crate::page::Wide;
+use crate::page::{Text, Wide};
 use crate::plant::VtPlant;
 
 /// What a codepoint joined to a grapheme does to its width (ghostty's `graphemeWidthEffect`).
@@ -60,6 +60,51 @@ fn continues(cps: &[u32], c: u32) -> bool {
 }
 
 impl<P: Planted<VtPlant>> Terminal<'_, P> {
+    /// Prints a run of printable ASCII, as [`print`](Self::print) would each of its characters: up to the margin at
+    /// once where the cells just take them, else one by one.
+    pub(super) fn print_ascii(&mut self, run: &[u8]) {
+        let mut rest = run;
+        while let Some((&first, tail)) = rest.split_first() {
+            let done = self.print_plain(rest);
+            if done == 0 {
+                self.print(u32::from(first));
+                rest = tail;
+            } else {
+                rest = rest.get(done..).unwrap_or(&[]);
+            }
+        }
+    }
+
+    /// Writes the front of `run` up to the margin into the cursor's row and moves the cursor. Gives how much that was, 0
+    /// if the next character needs [`print`](Self::print): a wrap is pending, cells are to be inserted, or the screen
+    /// refuses.
+    fn print_plain(&mut self, run: &[u8]) -> usize {
+        if self.status_display != StatusDisplay::Main || self.modes.get(Mode::Insert) {
+            return 0;
+        }
+        let (cols, right) = (self.cols, self.region.right);
+        let s = self.scr();
+        let x = s.cursor.x;
+        let limit = if x > right { cols } else { right + 1 };
+        let Some(run) = run.get(..run.len().min(limit.saturating_sub(x))) else { return 0 };
+        let Some(&last) = run.last() else { return 0 };
+        if s.cursor.pending_wrap {
+            return 0;
+        }
+        if !s.print_plain(Text::Ascii(run)) {
+            // A wide character at the far end would otherwise make us look through
+            // every suffix of this row before reaching it.
+            for &byte in run {
+                self.print(u32::from(byte));
+            }
+            return run.len();
+        }
+        s.cursor.pending_wrap = x + run.len() == limit;
+        s.cursor.x = (x + run.len()).min(limit - 1);
+        self.previous_char = Some(u32::from(last));
+        run.len()
+    }
+
     /// Prints `c` at the cursor.
     pub(super) fn print(&mut self, c: u32) {
         if self.status_display != StatusDisplay::Main {
@@ -143,13 +188,18 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             self.insert_blanks(width);
         }
         let s = self.scr();
-        s.mark_cursor_dirty();
-        if wide {
-            s.print_cell(c, Wide::Wide);
-            s.cursor.x += 1;
-            s.print_cell(0, Wide::SpacerTail);
+        let cp = if wide || width == 1 { c } else { 0 };
+        if s.print_plain(Text::Glyph(cp, wide)) {
+            s.cursor.x += usize::from(wide);
         } else {
-            s.print_cell(if width == 1 { c } else { 0 }, Wide::Narrow);
+            s.mark_cursor_dirty();
+            if wide {
+                s.print_cell(c, Wide::Wide);
+                s.cursor.x += 1;
+                s.print_cell(0, Wide::SpacerTail);
+            } else {
+                s.print_cell(cp, Wide::Narrow);
+            }
         }
         s.cursor.pending_wrap = s.cursor.x == right_limit - 1;
         if !s.cursor.pending_wrap {
