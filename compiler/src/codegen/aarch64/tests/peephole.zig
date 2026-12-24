@@ -44,6 +44,8 @@ pub fn harmless(word: u32, bit: u5) bool {
 
 const Rewrite = struct { name: []const u8, old: []const u32, live: u64 = returned, same: u32 = 0 };
 const rewrites = [_]Rewrite{
+    .{ .name = "double load", .old = &.{ enc.ldr64Imm(9, 1, 4), enc.fmovGprToD(3, 9), enc.RET }, .live = returned | 1 << 35 },
+    .{ .name = "double store", .old = &.{ enc.fmovDToGpr(9, 3), enc.str64Imm(9, 1, 4), enc.RET } },
     .{ .name = "madd", .old = &.{ enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9), enc.RET } },
     .{ .name = "msub", .old = &.{ enc.mulReg(9, 1, 2), enc.subReg(0, 3, 9), enc.RET } },
     .{ .name = "add shifted", .old = &.{ enc.lslImm(9, 2, 5), enc.addReg(0, 1, 9), enc.RET } },
@@ -546,6 +548,37 @@ test "peephole Apple Silicon executes both arms and a compacted back edge bit id
         for (0..count) |_| expected = x -% ((expected +% (@as(u64, x) *% y)) << 3);
         try std.testing.expectEqual(expected, try jit.runJitRaw(&before, count, x, y));
         try std.testing.expectEqual(expected, try jit.runJitRaw(after[0..n], count, x, y));
+    }
+}
+
+test "peephole transfers double bits directly only when the integer temporary dies" {
+    const load = enc.ldr64Imm(9, 0, 1);
+    const into = enc.fmovGprToD(3, 9);
+    const out = enc.fmovDToGpr(9, 3);
+    const store = enc.str64Imm(9, 0, 2);
+    const before = [_]u32{ load, into, out, store, enc.RET };
+    const after = [_]u32{ enc.ldrD(3, 0, 1), enc.strD(3, 0, 2), enc.RET };
+    try expectStream(&before, &after);
+    const square = enc.fmulD(4, 3, 3);
+    const overwrite = enc.ldr64Imm(9, 1, 2);
+    try expectStream(&.{ load, into, square, overwrite, enc.RET }, &.{ after[0], square, overwrite, enc.RET });
+    for ([_][]const u32{
+        &.{ load, into, enc.movReg(0, 9), enc.RET },
+        &.{ load, into, square, enc.fmovGprToD(5, 9), overwrite, enc.RET },
+        &.{ enc.ldr64Imm(1, 0, 1), enc.fmovGprToD(3, 1), enc.RET },
+        &.{ out, store, enc.movReg(0, 9), enc.RET },
+        &.{ out, enc.str64Imm(9, 9, 2), enc.RET },
+        &.{ load, enc.precision(into, true), enc.RET },
+        &.{ enc.cbz(0, 2), load, into, enc.RET },
+        &.{ enc.cbz(0, 2), out, store, enc.RET },
+        &.{ enc.ldr64Imm(31, 0, 1), enc.fmovGprToD(3, 31), enc.RET },
+    }) |words| try expectStream(words, words);
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+        for ([_]u64{ 0, 1, 1 << 63, 0x7ff8_0000_0000_0042, 0xffff_ffff_ffff_ffff }) |bits| {
+            var data = [_]u64{ 0, bits, ~bits };
+            _ = try jit.runJitRaw(&after, @intFromPtr(&data), 0, 0);
+            try std.testing.expectEqual(bits, data[2]);
+        }
     }
 }
 
