@@ -179,3 +179,22 @@ fn every_length_to_nineteen_chunks() {
         assert_eq!(ours.finalize(), expected, "{len} B in one update");
     }
 }
+
+/// 16 MiB and one byte either side: trees fourteen levels deep whose batches are all full, or end in a short one.
+#[test]
+fn sixteen_mebibytes_in_every_mode() {
+    if cfg!(miri) {
+        return;
+    }
+    let most = 16 * KIB * KIB + 1;
+    let input: Vec<u8> = (0..most).map(|at| (at % 251).to_le_bytes()[0]).collect();
+    let key = [0x5a; 32];
+    for mode in [Mode::Plain, Mode::Keyed(&key), Mode::DeriveKey("sixteen mebibytes")] {
+        for len in [most - 2, most - 1, most] {
+            let input = &input[..len];
+            let mut theirs = mode.theirs();
+            theirs.update(input);
+            assert_eq!(mode.ours_once(input), *theirs.finalize().as_bytes(), "{mode:?}, {len} B");
+        }
+    }
+}

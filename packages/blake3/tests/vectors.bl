@@ -104,7 +104,7 @@ fn every_official_vector() {
     let key: [u8; 32] = key.as_bytes().try_into().expect("a 32-byte key");
     assert_eq!(cases.len(), 35, "the file's cases");
     let lens: Vec<usize> = cases.iter().map(|case| case.input_len).collect();
-    for expected in [0, 1, 1023, 1024, 1025, 2048, 2049, 8192, 16384, 31744, 102400] {
+    for expected in [0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 2049, 3072, 3073, 8192, 16384, 31744, 102400] {
         assert!(lens.contains(&expected), "a case of {expected} bytes");
     }
     for case in cases.iter().filter(sized) {

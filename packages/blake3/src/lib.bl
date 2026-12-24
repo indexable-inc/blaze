@@ -10,8 +10,8 @@
 //! How it is fast without assembly of its own:
 //!
 //! - Large inputs are split into power-of-two subtrees. Each level is reduced to two
-//!   children so the final compression can carry ROOT. On AArch64 the batches use the
-//!   scalar kernel, avoiding vector wrappers that survive bootstrap inlining.
+//!   children so the final compression can carry ROOT. Chunks and parents go side by side,
+//!   one vector for each word of the state: four at once on NEON.
 //! - Independent short inputs share a batch in [`hash_many`], [`keyed_hash_many`] and
 //!   [`derive_key_many`]. Each lane takes a new input when its last block finishes.
 //! - A lone block (an input of at most a chunk, a partial last chunk, a lone parent, the root)
@@ -59,43 +59,36 @@
     forbid(unsafe_code)
 )]
 
-// Select the next message once per round, without table lookups.
-#[inline(always)]
-fn permute<W>(words: [W; 16]) -> [W; 16] {
-    let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = words;
-    [m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8]
-}
-
 // A word is a scalar, an interleaved pair, or a SIMD vector. Each half-round
 // mixes four independent groups, first columns and then diagonals.
 #[inline(always)]
-fn word_rounds<W: Copy>(
-    state: [W; 16],
-    mut message: [W; 16],
-    mix: impl Fn([W; 4], W, W) -> [W; 4],
-) -> [W; 16] {
-    let [
-        mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7,
-        mut s8, mut s9, mut s10, mut s11, mut s12, mut s13, mut s14, mut s15,
-    ] = state;
-    let mut remaining = 7u32;
-    loop {
-        let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = message;
-        [s0, s4, s8, s12] = mix([s0, s4, s8, s12], m0, m1);
-        [s1, s5, s9, s13] = mix([s1, s5, s9, s13], m2, m3);
-        [s2, s6, s10, s14] = mix([s2, s6, s10, s14], m4, m5);
-        [s3, s7, s11, s15] = mix([s3, s7, s11, s15], m6, m7);
-        [s0, s5, s10, s15] = mix([s0, s5, s10, s15], m8, m9);
-        [s1, s6, s11, s12] = mix([s1, s6, s11, s12], m10, m11);
-        [s2, s7, s8, s13] = mix([s2, s7, s8, s13], m12, m13);
-        [s3, s4, s9, s14] = mix([s3, s4, s9, s14], m14, m15);
+fn round<W: Copy>(s: [W; 16], columns: [W; 8], diagonals: [W; 8], mix: impl Fn([W; 4], W, W) -> [W; 4]) -> [W; 16] {
+    let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] = s;
+    let [m0, m1, m2, m3, m4, m5, m6, m7] = columns;
+    let [m8, m9, m10, m11, m12, m13, m14, m15] = diagonals;
+    let [s0, s4, s8, s12] = mix([s0, s4, s8, s12], m0, m1);
+    let [s1, s5, s9, s13] = mix([s1, s5, s9, s13], m2, m3);
+    let [s2, s6, s10, s14] = mix([s2, s6, s10, s14], m4, m5);
+    let [s3, s7, s11, s15] = mix([s3, s7, s11, s15], m6, m7);
+    let [s0, s5, s10, s15] = mix([s0, s5, s10, s15], m8, m9);
+    let [s1, s6, s11, s12] = mix([s1, s6, s11, s12], m10, m11);
+    let [s2, s7, s8, s13] = mix([s2, s7, s8, s13], m12, m13);
+    let [s3, s4, s9, s14] = mix([s3, s4, s9, s14], m14, m15);
+    [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15]
+}
 
-        remaining = remaining.wrapping_sub(1);
-        if remaining == 0 {
-            return [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15];
-        }
-        message = permute(message);
-    }
+// The seven rounds one after the other and not in a loop, which would move the whole message
+// to its new places between two rounds: here each round reads a word from where it is.
+#[inline(always)]
+fn word_rounds<W: Copy>(s: [W; 16], message: &[W; 16], mix: impl Fn([W; 4], W, W) -> [W; 4]) -> [W; 16] {
+    let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = *message;
+    let s = round(s, [m0, m1, m2, m3, m4, m5, m6, m7], [m8, m9, m10, m11, m12, m13, m14, m15], &mix);
+    let s = round(s, [m2, m6, m3, m10, m7, m0, m4, m13], [m1, m11, m12, m5, m9, m14, m15, m8], &mix);
+    let s = round(s, [m3, m4, m10, m12, m13, m2, m7, m14], [m6, m5, m9, m0, m11, m15, m8, m1], &mix);
+    let s = round(s, [m10, m7, m12, m9, m14, m3, m13, m15], [m4, m0, m11, m2, m5, m8, m1, m6], &mix);
+    let s = round(s, [m12, m13, m9, m11, m15, m10, m14, m8], [m7, m2, m5, m3, m0, m1, m6, m4], &mix);
+    let s = round(s, [m9, m14, m11, m5, m8, m12, m15, m1], [m13, m3, m0, m10, m2, m6, m4, m7], &mix);
+    round(s, [m11, m15, m5, m0, m1, m9, m8, m6], [m14, m10, m2, m12, m3, m4, m7, m13], &mix)
 }
 
 #[inline(always)]
@@ -355,7 +348,7 @@ pub fn compress(
     let [c0, c1, c2, c3, c4, c5, c6, c7] = *cv;
     let state = initial_state(cv, counter, block_len, flags);
     let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] =
-        word_rounds(state, *block, scalar_g);
+        word_rounds(state, block, scalar_g);
     [
         s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15,
         s8 ^ c0, s9 ^ c1, s10 ^ c2, s11 ^ c3, s12 ^ c4, s13 ^ c5, s14 ^ c6, s15 ^ c7,
@@ -455,7 +448,7 @@ fn parent_output(left: &[u32; 8], right: &[u32; 8], key: &[u32; 8], flags: u32, 
     Output {
         engine,
         input_cv: *key,
-        block: tree::parent_block(&[*left, *right]),
+        block: lanes::parent_block(&[*left, *right]),
         counter: 0,
         block_len: const { Cast::<usize, u32>::truncate(BLOCK_LEN) },
         flags: PARENT | flags,
@@ -1509,10 +1502,24 @@ mod tests {
         assert_eq!(h.finalize(), super::keyed_hash(&key, &chunk));
     }
 
+    /// The words that each round reads, written out in `word_rounds`, are those of the round before in the order of `SCHEDULE`.
     #[test]
-    fn permutation_matches_schedule() {
-        let words = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        assert_eq!(crate::permute(words), crate::SCHEDULE);
+    fn every_round_reads_by_the_schedule() {
+        let read = core::cell::RefCell::new(([0; 7 * 16], 0));
+        crate::word_rounds([0; 16], &core::array::from_fn(|at| at), |state, x, y| {
+            let mut read = read.borrow_mut();
+            let at = read.1;
+            read.0[at..at + 2].copy_from_slice(&[x, y]);
+            read.1 = at + 2;
+            state
+        });
+        let (read, count) = read.into_inner();
+        assert_eq!(count, read.len());
+        let mut words: [usize; 16] = core::array::from_fn(|at| at);
+        for round in read.chunks(16) {
+            assert_eq!(round, words);
+            words = crate::SCHEDULE.map(|from| words[from]);
+        }
     }
 
     /// Deterministic byte value at stream offset `pos`, avoiding any heap buffer for multi-MB tests.
