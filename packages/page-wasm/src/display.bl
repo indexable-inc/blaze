@@ -2,6 +2,8 @@
 //! see the same mesh. Only the projection and shading differ.
 #![forbid(unsafe_code)]
 
+mod layout;
+
 type Vertex = [f32; 12];
 type Picture = own::Vec<Vertex, own::Alloc<'static>>;
 
@@ -11,9 +13,14 @@ fn reserve(triangles: usize, alloc: own::Alloc<'static>) -> Picture ! own::Alloc
 }
 
 #[derive(Default)]
-type Margin(wide: bool, calm: f64, gone: f64)
+type Margin(wide: bool, calm: f64, gone: f64, projection: layout::Layout)
 
 impl Margin {
+    fn layout(mut self, width: f64, height: f64, density: f64, extra: f64, scale: f64) -> usize {
+        self.projection = layout::plan(width, height, density, extra, scale);
+        self.projection.as_ptr() as usize
+    }
+
     /// Let a moving sheet and its shadow reach outside the stage without
     /// paying for a large canvas when the sheet hangs close to the wall.
     fn update(mut self, mut sheet: cloth::Sheet, dt: f64, aspect: f64, scale: f64) -> f64 {

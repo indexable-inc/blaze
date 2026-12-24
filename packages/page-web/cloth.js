@@ -60,26 +60,24 @@ export function graphics(canvas, w, text) {
   return t => {
     const width = box.clientWidth, height = box.clientHeight;
     if (!width || !height) return;
-    const h = w.mesh(t, +still.matches, +(Math.min(innerWidth, screen.width) < 700));
+    const h = w.mesh(t, +still.matches, w.coarse(innerWidth,screen.width));
     if (!h) throw Error('The drawing could not allocate memory.');
-    const m = Math.round(w.room(h,t-last,width/height)*height);
+    const ptr = w.cloth_layout(h,t-last,width,height,devicePixelRatio);
+    if (!ptr) throw Error('Invalid cloth viewport.');
+    const [m,x,y,pixelX,pixelY,a,b,u,v,atX,atY,sharpX,sharpY,softX,softY] =
+      new Float32Array(w.memory.buffer,ptr,15);
     last = t;
-    const x = width + m*2, y = height + m*2;
-    const d = Math.min(devicePixelRatio, 2, Math.sqrt(5500000 / (x*y)));
-    const pixelX = Math.round(x*d), pixelY = Math.round(y*d);
     if (!buffers.length || canvas.width !== pixelX || canvas.height !== pixelY ||
         canvas.clientWidth !== x || canvas.clientHeight !== y) {
       canvas.style.cssText = `position:absolute;pointer-events:none;max-width:none;left:${-m}px;top:${-m}px;width:${x}px;height:${y}px`;
       canvas.width = pixelX;
       canvas.height = pixelY;
       for (const {texture,fb} of buffers) { gl.deleteTexture(texture); gl.deleteFramebuffer(fb); }
-      const k = Math.min(1, 1500 / Math.max(x,y));
-      const a = Math.max(2,Math.round(x*k)), b = Math.max(2,Math.round(y*k));
-      buffers = [target(a,b),target(a>>1,b>>1),target(a>>1,b>>1),target(a>>1,b>>1)];
+      buffers = [target(a,b),target(u,v),target(u,v),target(u,v)];
     }
     const start = w.draw(h), n = w.vertex_count(h);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(w.memory.buffer,start,n*12), gl.STREAM_DRAW);
-    gl.uniform2f(at, w.scale()*height/x, w.scale()*height/y);
+    gl.uniform2f(at,atX,atY);
     gl.uniform1f(night,+dark.matches);
     const [up,tmp,sharp,soft] = buffers;
     gl.disable(gl.DEPTH_TEST);
@@ -88,9 +86,8 @@ export function graphics(canvas, w, text) {
     pass(0,up,tmp,w.triangle_count(h)*3);
     gl.blendEquation(gl.FUNC_ADD);
     gl.disable(gl.BLEND);
-    const k = height/592 * (tmp.width/(x/2));
-    for (const [id,src,dst,dx,dy] of [[1,up,tmp,.55,0],[2,tmp,sharp,0,.55],[3,sharp,tmp,2,0],[4,tmp,soft,0,2]]) {
-      gl.uniform2f(by,dx*k/dst.width,dy*k/dst.height);
+    for (const [id,src,dst,dx,dy] of [[1,up,tmp,sharpX,0],[2,tmp,sharp,0,sharpY],[3,sharp,tmp,softX,0],[4,tmp,soft,0,softY]]) {
+      gl.uniform2f(by,dx,dy);
       pass(id,dst,src,3);
     }
     pass(5,null,sharp,3,soft);

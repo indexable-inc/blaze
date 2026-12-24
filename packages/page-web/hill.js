@@ -3,27 +3,31 @@ export async function mountHill(root, url) {
   const find = selector => root.querySelector(selector);
   const canvas = find('canvas'), slope = find('.slope'), says = find('.says');
   const a = find('[data-of="hill.a"]'), b = find('[data-of="hill.b"]');
-  const first = find('[data-set="sin cos"]'), second = find('[data-set="cos sin"]');
-  const mode = find('[data-set="gpu cpu"]');
+  const [first, second, mode] = root.querySelectorAll('[data-set]');
   const dark = matchMedia('(prefers-color-scheme: dark)'), still = matchMedia('(prefers-reduced-motion: reduce)');
   const response = await fetch(url);
   if (!response.ok) throw Error('Cannot load the hillside (' + response.status + ')');
   const {instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
   const decoder = new TextDecoder();
   const text = (p, n) => decoder.decode(new Uint8Array(w.memory.buffer, p, n));
-  const controls = () => [+a.textContent, +b.textContent, +(first.textContent === 'cos'), +(second.textContent === 'cos')];
-  function label(el, kind, args) {
-    const ptr = w.label(kind, ...args);
+  const choice = el => +(el.dataset.choice ?? 0);
+  function frame(dt, time, aspect, density) {
+    return w.frame(dt, time, +a.getAttribute('aria-valuenow'), +b.getAttribute('aria-valuenow'),
+      choice(first), choice(second), aspect, density, +dark.matches, +still.matches, choice(mode));
+  }
+  function label(el, kind) {
+    const ptr = w.label(kind);
     if (!ptr) throw Error('The hillside label did not fit.');
-    const value = text(ptr, w.length());
+    const length = w.length();
+    if (!length) return;
+    const value = text(ptr, length);
     if (el.textContent !== value) el.textContent = value;
   }
-  label(slope, 0, controls());
 
   const gl = canvas.getContext('webgl2', {alpha: true, premultipliedAlpha: true, antialias: true, powerPreference: 'high-performance'});
   if (!gl || !gl.getExtension('EXT_color_buffer_float')) {
     says.textContent = 'This demo needs WebGL 2 with floating-point colour buffers.';
-    return () => label(slope, 0, controls());
+    return (dt, time) => { frame(dt, time, 1, 1); label(slope, 0); };
   }
   const part = i => text(w.shader(i), w.bytes(i)), common = part(0);
   function program(id) {
@@ -79,27 +83,20 @@ export async function mountHill(root, url) {
     canvas.addEventListener(event, e => { if (e.isPrimary) touch(3, e); });
   }
 
-  let last = '', lastCount = -1;
   return (dt, time) => {
     const d = Math.min(devicePixelRatio || 1, 2);
     const x = Math.max(2, Math.round(canvas.clientWidth * d)), y = Math.max(2, Math.round(canvas.clientHeight * d));
     if (canvas.width !== x) canvas.width = x;
     if (canvas.height !== y) canvas.height = y;
-    const args = controls(), cpu = mode.textContent === 'cpu', key = args.join() + cpu;
-    if (key !== last) label(slope, 0, args);
-    if (key !== last || (cpu && time - lastCount >= .5)) {
-      label(says, cpu ? 2 : 1, args);
-      lastCount = time;
-      last = key;
-    }
-    const p = w.frame(dt, time % 97, ...args, x / y, d, +dark.matches, +still.matches, +cpu);
+    const p = frame(dt, time, x / y, d);
+    label(slope, 0);
+    label(says, 1);
     const uniforms = new Float32Array(w.memory.buffer, p, 16);
     gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
     gl.bindTexture(gl.TEXTURE_2D, current.texture);
-    const count = cpu ? w.count() : width * width;
-    if (cpu) {
-      const start = performance.now(), data = w.simulate();
+    const count = w.count(), start = performance.now(), data = w.simulate();
+    if (data) {
       w.budget(performance.now() - start);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, count / width, gl.RGBA, gl.FLOAT,
         new Float32Array(w.memory.buffer, data, count * 4));

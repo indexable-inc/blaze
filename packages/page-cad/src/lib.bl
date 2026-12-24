@@ -182,15 +182,85 @@ fn a_horizontal_swipe_turns_the_wheel_and_the_frame_settles() {
     assert_eq!(out, next);
 }
 
+#[test]
+fn wheel_gestures_keep_the_first_axis_and_leave_pinch_zoom_alone() {
+    let mut state = Motion::default();
+    let mut wheel = |ms, dx, dy, mode, ctrl| state.scroll(ms, dx, dy, mode, ctrl, 75.0, 100.0);
+    assert!(!wheel(0.0, 1.0, 1.0, 0, false));
+    assert!(!wheel(180.0, 8.0, 0.0, 0, false));
+    assert!(!wheel(360.0, 8.0, 0.0, 0, true));
+    assert!(wheel(361.0, -1.0, 0.0, 1, false));
+    assert!(wheel(541.0, -4.0, 9.0, 0, false));
+    assert!(!wheel(722.0, -4.0, 9.0, 0, false));
+    assert!((state.wheel - 0.52).abs() < 1e-8);
+}
+
+#[test]
+fn the_last_sample_sleeps_until_the_scene_or_surface_changes() {
+    let mut rotor = Motion::default();
+    let mut target = Surface { width: 201, height: 50, density: 1.5, dark: false, still: true, fresh: false };
+    let mut draw = |surface, blades, twist| {
+        let mut out = std::string::String::new();
+        rotor.render(&mut out, blades, twist, 0.0, surface).unwrap();
+        out
+    };
+    let first = draw(target, 7, 58);
+    assert!(first.contains(r#""size":[302,75]"#));
+    assert!(first.contains(r#""model":[7,"#));
+    assert_eq!(draw(target, 7, 58), r#"{"pass":2,"weight":0.5}"#);
+    for _ in 3..=24 { assert!(!draw(target, 7, 58).is_empty()); }
+    assert!(draw(target, 7, 58).is_empty());
+    target.dark = true;
+    assert!(draw(target, 7, 58).contains(r#""night":1"#));
+    assert!(draw(target, 8, 58).contains(r#""model":[8,"#));
+    assert!(draw(target, 8, 90).contains(r#""pass":1,"#));
+    target.density = 3.0;
+    assert!(draw(target, 8, 90).contains(r#""size":[402,100]"#));
+    target.fresh = true;
+    assert!(draw(target, 8, 90).contains(r#""size":[402,100]"#));
+}
+
+/// CSS dimensions, screen density, and browser preferences for this paint.
+/// A fresh WebGL context has no texture, even if the dimensions are unchanged.
+#[derive(Clone, Copy)]
+type Surface(width: u32, height: u32, density: f64, dark: bool, still: bool, fresh: bool)
+
+impl Surface {
+    fn pixels(self, length: u32) -> u32 {
+        let scale = if self.density > 0.0 { self.density.min(2.0) } else { 1.0 };
+        ((length as f64 * scale + 0.5) as u32).max(2)
+    }
+}
+
+#[derive(Default, PartialEq)]
+type Scene(width: u32, height: u32, dark: bool, blades: u32, sweep: u32, angle: f64, twist: f64)
+
 /// The pointer moves in units of the viewport height, so the angular velocity
 /// stays the same when the canvas changes shape. All-zero storage starts idle.
 #[derive(Default)]
 type Motion(
     ready: bool, down: bool, x: f64, angle: f64, speed: f64,
     twist: f64, time: f64, wheel: f64, coast: f64,
+    scrolling: bool, horizontal: bool, last_ms: f64,
+    scene: Scene, samples: u32,
 )
 
 impl Motion {
+    /// The first delta after a gap chooses the axis for the whole gesture.
+    /// Return true only if the canvas consumed it. Leave pinch zoom to the page.
+    fn scroll(mut self, ms: f64, dx: f64, dy: f64, mode: u32, ctrl: bool, y: f64, height: f64) -> bool {
+        if ctrl || height <= 0.0 { return false; }
+        if !self.scrolling || ms - self.last_ms > 180.0 {
+            self.horizontal = dx.abs() > dy.abs();
+            self.scrolling = true;
+        }
+        self.last_ms = ms;
+        if !self.horizontal { return false; }
+        let unit = if mode == 0 { 1.0 } else { 16.0 };
+        self.pointer(3, -dx * unit * 2.0 / height, y / height, 1.0);
+        true
+    }
+
     fn pointer(mut self, event: u32, u: f64, v: f64, aspect: f64) {
         if !u.is_finite() || !v.is_finite() || !aspect.is_finite() { return; }
         let sign = if v < 0.44 { -1.0 } else { 1.0 };
@@ -218,6 +288,33 @@ impl Motion {
     }
 
     fn frame(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, still: bool) -> core::fmt::Result {
+        let rotor = self.advance(blades, twist, t, still)?;
+        self.model(mut *out, rotor)
+    }
+
+    /// Blend 24 samples for a still image. Only send the changed uniforms,
+    /// and send nothing once the image settles. Keep the motion clock current.
+    fn render(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, surface: Surface) -> core::fmt::Result {
+        let rotor = self.advance(blades, twist, t, surface.still)?;
+        let width = surface.pixels(surface.width);
+        let height = surface.pixels(surface.height);
+        let scene = Scene { width, height, dark: surface.dark, blades, sweep: twist, angle: self.angle, twist: self.twist };
+        let resize = surface.fresh || width != self.scene.width || height != self.scene.height;
+        let pass = if resize || scene != self.scene { 1 } else { self.samples + 1 };
+        if pass > 24 { return Ok(()); }
+        write!(out, r#"{{"pass":{pass},"weight":{}"#, 1.0 / pass as f64)?;
+        if resize { write!(out, r#","size":[{width},{height}]"#)?; }
+        if pass == 1 {
+            write!(out, r#","night":{},"model":"#, surface.dark as u32)?;
+            self.model(mut *out, rotor)?;
+        }
+        out.write_str("}")?;
+        self.scene = scene;
+        self.samples = pass;
+        Ok(())
+    }
+
+    fn advance(mut self, blades: u32, twist: u32, t: f64, still: bool) -> Result<cad_impeller::Impeller, core::fmt::Error> {
         let rotor = cad_impeller::impeller(blades, twist).ok_or(core::fmt::Error)?;
         if !t.is_finite() { return Err(core::fmt::Error); }
         let elapsed = t - self.time;
@@ -248,7 +345,10 @@ impl Motion {
             if still || (target - self.twist).abs() < 0.05 { self.twist = target; }
         }
         self.angle %= core::f64::consts::TAU;
+        Ok(rotor)
+    }
 
+    fn model(self, out: &mut impl core::fmt::Write, rotor: cad_impeller::Impeller) -> core::fmt::Result {
         // The same centre sections that make the mesh determine the field's
         // inlet, splitter, outlet and gauge. The shader rounds their junctions.
         let inlet = rotor.blade(0, 0.0).ok_or(core::fmt::Error)?;

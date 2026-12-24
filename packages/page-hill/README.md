@@ -14,8 +14,17 @@ blaze build packages/page-hill --target wasm32-unknown-unknown --opt size -o hil
 [The WebGL adapter](/packages/page-web/hill.js) exports `mountHill(root, url)`.
 Pass the hill section and the URL of the module. Await the result and call it
 with the elapsed frame time and clock time in seconds while the section is
-visible. The page owns the two numeric controls and three choice buttons.
-The adapter forwards pointer events, reads the controls and issues WebGL calls.
+visible. The page supplies rates through `aria-valuenow` and the three
+zero-based option indices through `data-choice`. Each index starts at zero.
+The adapter forwards pointer events, binds labels and issues WebGL calls.
+
+`frame` takes the unwrapped clock in seconds. Blaze selects the waves and
+device, wraps the shader clock every 97 seconds and updates the CPU label
+every half second on the original clock. Control changes refresh the label
+immediately. After `frame`, read `label(0)` for the equation and `label(1)`
+for the count. A zero length leaves the current text in place. Read `count()`
+before sending timings to `budget`. A nonzero `simulate()` result points to
+the CPU grains to upload. Zero selects the WebGL update pass.
 
 With reduced motion enabled the camera stays put until dragged. Hold the
 pointer over the slope to check that sand still pours, drag outside the

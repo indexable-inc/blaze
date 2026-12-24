@@ -40,6 +40,11 @@ The last line removed by sed is the unit result printed by the REPL.
 - [shim.js](/packages/page-web/shim.js) forwards browser input and applies returned
   markup and attribute changes. Its WebGL adapters bind the browser's GPU
   APIs. Keep shader sources, geometry, search and application state in Blaze.
+  The document declares labels, delays, reset behavior and transition parameters.
+  Pass raw key names, bounds, wheel deltas and display limits to Blaze. A binding
+  must never infer application state by reading a rendered label. Verify a change
+  against the same sequence of inputs at both phone and desktop widths, including
+  the frame after a resize and the first frame after restoring the graphics context.
   Declare the graphics adapter, pointer capture area, leave events and idle
   preparation in [the page](/packages/page/src/document.bl) with `data-render`,
   `data-pointer`, `data-leave` and `data-prepare`. The bridge passes surface

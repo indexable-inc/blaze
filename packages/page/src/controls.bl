@@ -33,3 +33,76 @@ fn dial_and_code_use_different_travel_and_reset() {
     assert_eq!(code.adjust(0.5, 85.0, -90.0, 0), 0.8);
     assert_eq!(code.adjust(0.95, 170.0, 0.0, 0), 1.1);
 }
+
+#[test]
+fn browser_controls_use_the_same_actions_with_touch_and_keys() {
+    assert_eq!(game_button("A"), game_button("ArrowLeft"));
+    assert_eq!(game_button("s"), 4);
+    assert_eq!(game_button("6"), 11);
+    assert_eq!(game_button("0"), 0);
+    assert_eq!(game_button("z"), 0);
+    assert_eq!(slider_button("ArrowDown", false), -1);
+    assert_eq!(slider_button("Enter", true), 3);
+    assert_eq!(slider_button("Enter", false), 0);
+    assert_eq!(digits(0.05), 2);
+    assert_eq!(digits(0.2), 1);
+    assert_eq!(digits(1.0), 0);
+    assert_eq!(hint_left(4.0, 250.0, 390.0), 12.0);
+    assert_eq!(hint_left(380.0, 250.0, 390.0), 128.0);
+    assert_eq!(hint_top(24.0, 50.0, 100.0, 800.0), 62.0);
+    assert_eq!(hint_top(360.0, 380.0, 100.0, 800.0), 248.0);
+    assert!(hint_on_click(true, false));
+    assert!(!hint_on_click(true, true));
+    assert!(!hint_on_click(false, false));
+}
+
+fn game_button(key: &str) -> u32 {
+    match key {
+        "ArrowLeft" | "a" | "A" => 1,
+        "ArrowRight" | "d" | "D" => 2,
+        "ArrowUp" | "w" | "W" => 3,
+        "ArrowDown" | "s" | "S" => 4,
+        " " => 5,
+        "1" => 6,
+        "2" => 7,
+        "3" => 8,
+        "4" => 9,
+        "5" => 10,
+        "6" => 11,
+        _ => 0,
+    }
+}
+
+fn slider_button(key: &str, dial: bool) -> i32 {
+    match key {
+        "ArrowRight" | "ArrowUp" => 1,
+        "ArrowLeft" | "ArrowDown" => -1,
+        "Home" if dial => -2,
+        "End" if dial => 2,
+        "Enter" if dial => 3,
+        _ => 0,
+    }
+}
+
+/// Decimal places needed to show one step, bounded for a malformed step.
+fn digits(step: f64) -> u32 {
+    let mut v = step;
+    for n in 0..6 {
+        if (v - math::floor(v + 0.5)).abs() < 0.00000001 { return n; }
+        v *= 10.0;
+    }
+    6
+}
+
+fn hint_left(left: f64, width: f64, viewport: f64) -> f64 {
+    (left - 18.0).min(viewport - width - 12.0).max(12.0)
+}
+
+fn hint_top(top: f64, bottom: f64, height: f64, viewport: f64) -> f64 {
+    let above = top - height - 12.0;
+    let y = if above > 8.0 { above } else { bottom + 12.0 };
+    y.min(viewport - height - 8.0).max(8.0)
+}
+
+/// On touch the first tap explains the term. The next follows its link.
+fn hint_on_click(touch: bool, open: bool) -> bool { touch && !open }
