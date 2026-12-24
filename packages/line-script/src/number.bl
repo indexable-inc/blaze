@@ -1,0 +1,164 @@
+//! Numbers from bytes and back.
+
+/// The number that `text` begins with, or 0.
+pub fn leading(text: &[u8]) -> f64 {
+    let text = after_blanks(text);
+    let (number, _) = read(text);
+    number
+}
+
+/// The number that `text` is, with nothing but blanks around it.
+pub fn whole(text: &[u8]) -> Option<f64> {
+    let text = after_blanks(text);
+    let (number, length) = read(text);
+    (length > 0 && after_blanks(&text[length..]).is_empty()).then_some(number)
+}
+
+fn after_blanks(text: &[u8]) -> &[u8] {
+    let blanks = text.iter().take_while(|byte| matches!(**byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)).count();
+    &text[blanks..]
+}
+
+const POWERS: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// The number at the start of `text` and how long it is.
+fn read(text: &[u8]) -> (f64, usize) {
+    let (minus, signed) = match text.first() {
+        Some(b'-') => (true, 1),
+        Some(b'+') => (false, 1),
+        Some(_) | None => (false, 0),
+    };
+    // Most are whole and short.
+    let mut short = 0u64;
+    let mut at = signed;
+    while let Some(&byte) = text.get(at) {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        short = short.wrapping_mul(10).wrapping_add(u64::from(digit));
+        at += 1;
+    }
+    if at > signed && at - signed < 16 && !matches!(text.get(at), Some(b'.' | b'e' | b'E')) {
+        let number = short as f64;
+        return (if minus { -number } else { number }, at);
+    }
+    let mut digits = 0u64;
+    // How many digits are in it, and how many places it has to be moved.
+    let mut count = 0;
+    let mut places = 0i64;
+    let mut any = false;
+    at = signed;
+    let mut point = false;
+    while let Some(&byte) = text.get(at) {
+        let digit = byte.wrapping_sub(b'0');
+        if digit < 10 {
+            any = true;
+            if count < 19 {
+                digits = digits.wrapping_mul(10).wrapping_add(u64::from(digit));
+                count += i64::from(digits != 0);
+            } else {
+                // Too many digits for this way.
+                count += 1;
+            }
+            places -= i64::from(point);
+        } else if byte == b'.' && !point {
+            point = true;
+        } else {
+            break;
+        }
+        at += 1;
+    }
+    if !any {
+        return named(text, signed, minus);
+    }
+    let mut end = at;
+    if let Some(b'e' | b'E') = text.get(at) {
+        let mut from = at + 1;
+        let down = text.get(from) == Some(&b'-');
+        from += usize::from(matches!(text.get(from), Some(b'-' | b'+')));
+        let mut value = 0i64;
+        let mut last = from;
+        while let Some(&byte) = text.get(last) && byte.is_ascii_digit() {
+            value = (value * 10 + i64::from(byte - b'0')).min(100_000);
+            last += 1;
+        }
+        if last > from {
+            end = last;
+            places += if down { -value } else { value };
+        }
+    }
+    // Both parts are exact, so the one operation rounds as it should.
+    let number = if count <= 19 && digits < 1 << 53 && let Ok(power) = usize::try_from(places.abs()) && power < POWERS.len() {
+        if places < 0 { digits as f64 / POWERS[power] } else { digits as f64 * POWERS[power] }
+    } else {
+        text.get(signed..end).and_then(|text| std::str::from_utf8(text).ok()?.parse().ok()).unwrap_or(0.0)
+    };
+    (if minus { -number } else { number }, end)
+}
+
+/// `+inf` and `-nan` are numbers with their sign, and words without.
+fn named(text: &[u8], signed: usize, minus: bool) -> (f64, usize) {
+    let known = signed == 1 && text.len() == 4;
+    let number = match text.get(1..4) {
+        Some(name) if known && name.eq_ignore_ascii_case(b"inf") => f64::INFINITY,
+        Some(name) if known && name.eq_ignore_ascii_case(b"nan") => f64::NAN,
+        Some(_) | None => return (0.0, 0),
+    };
+    (if minus { -number } else { number }, 4)
+}
+
+/// The number as a whole one, if it is.
+#[inline]
+pub fn as_whole(number: f64) -> Option<i64> {
+    let whole = number as i64;
+    (whole as f64 == number && whole != i64::MAX).then_some(whole)
+}
+
+/// Appends a whole number.
+pub fn push_whole(whole: i64, mut out: Vec<u8>) {
+    let mut room = [0u8; 20];
+    let mut at = room.len();
+    let mut left = whole.unsigned_abs();
+    loop {
+        at -= 1;
+        room[at] = b'0' + u8::try_from(left % 10).unwrap_or(0);
+        left /= 10;
+        if left == 0 || at == 1 {
+            break;
+        }
+    }
+    if left > 0 {
+        at -= 1;
+        room[at] = b'0' + u8::try_from(left % 10).unwrap_or(0);
+    }
+    if whole < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&room[at..]);
+}
+
+#[test]
+fn numbers_are_read_as_far_as_they_go() {
+    let cases = [
+        ("12", 12.0, true), (" 12 ", 12.0, true), ("1.5e3", 1500.0, true), ("-.5", -0.5, true), ("3abc", 3.0, false), ("1e", 1.0, false),
+        ("", 0.0, false), (".", 0.0, false), ("0x1f", 0.0, false), ("+5", 5.0, true), ("123456789012345678901234", 1.234_567_890_123_456_8e23, true),
+        ("0.1", 0.1, true), ("1e-7", 1e-7, true), ("9007199254740993", 9_007_199_254_740_992.0, true), ("1e400", f64::INFINITY, true),
+        ("000000000000000000000000012", 12.0, true), ("inf", 0.0, false),
+    ];
+    for (text, number, all) in cases {
+        assert_eq!(leading(text.as_bytes()), *number, "{text}");
+        assert_eq!(whole(text.as_bytes()).is_some(), *all, "{text}");
+    }
+}
+
+#[test]
+fn whole_numbers_are_written() {
+    for number in [0, 7, -7, 1234567890123456789, i64::MIN] {
+        let mut out = Vec::new();
+        push_whole(number, mut out);
+        assert_eq!(out, number.to_string().as_bytes());
+    }
+}

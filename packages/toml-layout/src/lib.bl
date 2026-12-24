@@ -1,0 +1,337 @@
+//! TOML laid out in one way: `key = value`, one blank line at most, two spaces a level. Nothing else changes:
+//! the keys, the values as they are written, their order and every comment stay.
+//!
+//! ```blaze
+//! assert_eq!(toml_layout::laid_out("a=1\n[ b . c ]#x\n", Options { .. })?, "a = 1\n\n[b.c] #x\n");
+//! ```
+//!
+//! An array or an inline table that has a line break outside of its elements gets a line for each element, and
+//! one without stays on its line. The text is read by the package `toml` first, so what is written here only has
+//! to find where things end.
+
+mod text;
+#[cfg(test)]
+mod tests;
+
+use text::Text;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Options(
+    /// Spaces for each level inside arrays and inline tables of several lines.
+    pub indent: usize = 2,
+)
+
+/// `text` laid out. The error is that it is not TOML.
+pub fn laid_out(text: &str, options: Options) -> Result<String, toml::Error> {
+    toml::Document::with_parsed(text, toml::Limits { most_bytes: u32::MAX as usize, most_nodes: u32::MAX as usize, ..toml::Limits::SHIPPED }, std::alloc::Global, |_| ())?;
+    let mut layout = Layout { text: Text::new(text), options, out: String::with_capacity(text.len() + text.len() / 8), broken: Vec::new(), next: 0 };
+    layout.document();
+    Ok(layout.out)
+}
+
+type Layout<'t>(
+    text: Text<'t>,
+    options: Options,
+    out: String,
+    /// For the arrays and inline tables of the value at hand, in the order in which they begin: whether each
+    /// element gets a line. A line break far inside decides it, so this is found out before anything is written.
+    broken: Vec<bool>,
+    next: usize,
+)
+
+/// What was seen since the last thing written.
+#[derive(Default)]
+type Between<'t>(
+    /// Comments with no blank line after them. If a header follows, they belong to its table.
+    comments: Vec<&'t str>,
+    /// There was a blank line before them.
+    blank: bool,
+)
+
+impl<'t> Layout<'t> {
+    fn document(mut self) {
+        let mut between = Between::default();
+        // Whether the table at hand has something in it, and whether there is anything at all yet.
+        let (mut filled, mut begun) = (false, false);
+        loop {
+            self.text.spaces();
+            match self.text.peek() {
+                None => break,
+                Some(b'\n' | b'\r') => {
+                    self.text.line_end();
+                    if !between.comments.is_empty() {
+                        self.comments(mut between, filled);
+                        filled = true;
+                    }
+                    between.blank = true;
+                },
+                Some(b'#') => {
+                    between.comments.push(self.text.comment());
+                    self.text.line_end();
+                },
+                Some(b'[') => {
+                    begun |= filled;
+                    if begun {
+                        self.out.push('\n');
+                    }
+                    between.blank = false;
+                    self.comments(mut between, false);
+                    self.header();
+                    (filled, begun) = (false, true);
+                },
+                Some(_) => {
+                    if !between.comments.is_empty() {
+                        self.comments(mut between, filled);
+                        filled = true;
+                    }
+                    if std::mem::take(&mut between.blank) && filled {
+                        self.out.push('\n');
+                    }
+                    self.pair(0, false);
+                    self.rest_of_line();
+                    filled = true;
+                },
+            }
+        }
+        self.comments(mut between, filled);
+    }
+
+    /// Write the comments that wait, with the blank line before them if there is something to part them from.
+    fn comments(mut self, mut between: Between<'t>, part: bool) {
+        if between.comments.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut between.blank) && part {
+            self.out.push('\n');
+        }
+        for comment in between.comments.drain(..) {
+            self.out.push_str(comment);
+            self.out.push('\n');
+        }
+    }
+
+    fn header(mut self) {
+        let double = self.text.stands("[[");
+        let (open, close) = if double { ("[[", "]]") } else { ("[", "]") };
+        self.text.skip(open.len());
+        self.out.push_str(open);
+        self.key();
+        self.text.skip(close.len());
+        self.out.push_str(close);
+        self.rest_of_line();
+    }
+
+    /// The comment behind a header or a pair, and the end of the line.
+    fn rest_of_line(mut self) {
+        _ = self.comment_behind();
+        self.text.line_end();
+        self.out.push('\n');
+    }
+
+    fn comment_behind(mut self) -> bool {
+        self.text.spaces();
+        let here = self.text.peek() == Some(b'#');
+        if here {
+            self.out.push(' ');
+            self.out.push_str(self.text.comment());
+        }
+        here
+    }
+
+    /// A key with its dots, and the spaces behind it.
+    fn key(mut self) {
+        loop {
+            self.text.spaces();
+            self.out.push_str(self.text.key());
+            self.text.spaces();
+            if self.text.peek() != Some(b'.') {
+                return;
+            }
+            self.text.skip(1);
+            self.out.push('.');
+        }
+    }
+
+    /// `inside`: in an inline table, whose shape is known already.
+    fn pair(mut self, level: usize, inside: bool) {
+        self.key();
+        self.text.skip(1);
+        self.text.spaces();
+        self.out.push_str(" = ");
+        if !inside && let Some(b'[' | b'{') = self.text.peek() {
+            self.broken.clear();
+            self.next = 0;
+            let mut ahead = self.text;
+            shape(mut ahead, mut self.broken);
+        }
+        self.value(level);
+    }
+
+    fn value(mut self, level: usize) {
+        match self.text.peek() {
+            Some(b'[') => self.elements(level, ']', false),
+            Some(b'{') => self.elements(level, '}', true),
+            Some(_) | None => {
+                let scalar = self.text.scalar();
+                if scalar.contains('\r') {
+                    self.out.push_str(&scalar.replace("\r\n", "\n"));
+                } else {
+                    self.out.push_str(scalar);
+                }
+            },
+        }
+    }
+
+    /// An array, or an inline table with its pairs.
+    fn elements(mut self, level: usize, close: char, pairs: bool) {
+        let broken = self.broken.get(self.next).copied().unwrap_or(false);
+        self.next += 1;
+        self.out.push(if pairs { '{' } else { '[' });
+        self.text.skip(1);
+        if !broken {
+            let mut first = true;
+            loop {
+                self.text.skip_between();
+                if self.text.peek().is_none_or(|byte| byte == close as u8) {
+                    break;
+                }
+                self.out.push_str(match () { () if !first => ", ", () if pairs => " ", () => "" });
+                first = false;
+                if pairs { self.pair(level, true) } else { self.value(level) }
+                self.text.skip_between();
+                if self.text.peek() == Some(b',') {
+                    self.text.skip(1);
+                }
+            }
+            if pairs && !first {
+                self.out.push(' ');
+            }
+        } else {
+            self.out.push('\n');
+            let (mut any, mut at_start) = (false, false);
+            loop {
+                self.between(level + 1, at_start, any, .Kept);
+                if self.text.peek().is_none_or(|byte| byte == close as u8) {
+                    // A blank line before the end is dropped.
+                    if self.out.ends_with("\n\n") {
+                        self.out.pop();
+                    }
+                    break;
+                }
+                any = true;
+                self.spaces(level + 1);
+                if pairs { self.pair(level + 1, true) } else { self.value(level + 1) }
+                self.out.push(',');
+                at_start = self.behind_element(level + 1);
+            }
+            self.spaces(level);
+        }
+        self.text.skip(1);
+        self.out.push(close);
+    }
+
+    /// The comma in the text and the comments around it. True if a line begins here.
+    fn behind_element(mut self, level: usize) -> bool {
+        let commented = self.comment_behind();
+        let at_start = self.text.line_end();
+        let mut ahead = self.text;
+        ahead.skip_between();
+        if ahead.peek() != Some(b',') {
+            self.out.push('\n');
+            return at_start;
+        }
+        ahead.skip(1);
+        ahead.spaces();
+        let mut behind_comma = (ahead.peek() == Some(b'#')).then(|| ahead.comment());
+        // It goes to the line of the element, if none is there.
+        if !commented && let Some(comment) = behind_comma.take() {
+            self.out.push(' ');
+            self.out.push_str(comment);
+        }
+        self.out.push('\n');
+        self.between(level, at_start, false, .Dropped);
+        if let Some(comment) = behind_comma {
+            self.spaces(level);
+            self.out.push_str(comment);
+            self.out.push('\n');
+        }
+        self.text = ahead;
+        self.text.line_end()
+    }
+
+    /// Comments and blank lines between two elements. `part`: a blank line may come first.
+    fn between(mut self, level: usize, at_start: bool, part: bool, last: Blank) {
+        let (mut blank, mut at_start, mut part) = (false, at_start, part);
+        loop {
+            self.text.spaces();
+            match self.text.peek() {
+                Some(b'#') => {
+                    if std::mem::take(&mut blank) {
+                        self.out.push('\n');
+                    }
+                    self.spaces(level);
+                    self.out.push_str(self.text.comment());
+                    self.out.push('\n');
+                    self.text.line_end();
+                    (part, at_start) = (true, true);
+                },
+                Some(b'\n' | b'\r') => {
+                    self.text.line_end();
+                    blank |= at_start && part;
+                    at_start = true;
+                },
+                Some(_) | None => break,
+            }
+        }
+        if blank && last == .Kept {
+            self.out.push('\n');
+        }
+    }
+
+    fn spaces(mut self, level: usize) {
+        self.out.extend(std::iter::repeat_n(' ', level * self.options.indent));
+    }
+}
+
+/// What becomes of a blank line after the last comment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+type Blank { Kept | Dropped }
+
+/// Note for the array or inline table at `text`, and for those in it, whether each element gets a line. True if
+/// the value then has a line break.
+fn shape(mut text: Text<'_>, mut broken: Vec<bool>) -> bool {
+    let close = match text.peek() {
+        Some(b'[') => b']',
+        Some(b'{') => b'}',
+        Some(_) | None => return text.scalar().contains('\n'),
+    };
+    let at = broken.len();
+    broken.push(false);
+    text.skip(1);
+    let (mut any, mut lines, mut inside) = (false, false, false);
+    let mut comments = false;
+    loop {
+        let seen = text.skip_between();
+        lines |= seen.line;
+        comments |= seen.comment;
+        match text.peek() {
+            None => break,
+            Some(b',') => text.skip(1),
+            Some(byte) if byte == close => {
+                text.skip(1);
+                break;
+            },
+            Some(_) => {
+                any = true;
+                if close == b'}' {
+                    text.whole_key();
+                }
+                inside |= shape(mut text, mut broken);
+            },
+        }
+    }
+    // The pairs of an inline table stay on one line even if a value among them has several.
+    let each = if any { lines || inside && close == b']' } else { comments };
+    broken[at] = each;
+    each || inside
+}

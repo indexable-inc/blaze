@@ -711,11 +711,14 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     /// `using alloc: Alloc<'_>` capability.
     #[inline]
     pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
-        let mut vec = Self::new();
-        match vec.try_reserve_exact(capacity) {
-            Ok(()) => Ok(vec),
+        // The vector begins once it has its memory, so a failure ends no vector and no element.
+        let mut raw = RawParts::new();
+        // SAFETY: `raw` is empty (no prior block).
+        match unsafe { raw.try_grow_in(&alloc, capacity, true) } {
+            Ok(()) => Ok(Self { raw }),
             Err(failure) => {
-                vec.free();
+                // SAFETY: a growth that failed leaves `raw` as it was, without a block.
+                unsafe { raw.free_block_in(&alloc) };
                 Err(failure)
             }
         }
@@ -725,12 +728,10 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     #[inline]
     #[track_caller]
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
-        let mut vec = Self::new();
-        if let Err(failure) = vec.try_reserve_exact(capacity) {
-            vec.free();
-            fail_in(failure, &alloc);
+        match Self::try_with_capacity(capacity) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, &alloc),
         }
-        vec
     }
 
     /// Creates a vector containing clones of `slice` in the active `using alloc: Alloc<'_>`.
@@ -1308,7 +1309,50 @@ impl<T, I: LenIdx> VecIdx<MaybeUninit<T>, I> {
     }
 }
 
-impl_container_drop!([T, I: LenIdx] VecIdx<T, I>);
+/// How a vector ends its elements in the context that it is ended in.
+trait EndElems<C>: Sized {
+    #[blaze::consumes]
+    fn end_elems<I: LenIdx>(all: VecIdx<Self, I>, cx: C);
+}
+
+impl<'a, T> EndElems<Alloc<'a>> for T {
+    #[inline]
+    default fn end_elems<I: LenIdx>(all: VecIdx<T, I>, cx: Alloc<'a>) {
+        with alloc = cx { all.free() }
+    }
+}
+
+// An element that needs the allocator itself may be one that must be used up, which `free` cannot end.
+impl<'a, T: DropWith<Alloc<'a>>> EndElems<Alloc<'a>> for T {
+    #[inline]
+    fn end_elems<I: LenIdx>(all: VecIdx<T, I>, cx: Alloc<'a>) {
+        all.drop_with_alloc_elems(cx);
+    }
+}
+
+impl<'a, T, I: LenIdx> DropWith<Alloc<'a>> for VecIdx<T, I> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        T::end_elems(self, cx);
+    }
+}
+
+impl<'a, T, I: LenIdx> DropWith<Bump<'a>> for VecIdx<T, I> {
+    #[inline(always)]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        self.drop_in_bump();
+    }
+}
+
+impl<'a, T, I: LenIdx> DropWith<Arena<'a>> for VecIdx<T, I> {
+    #[inline(always)]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        self.drop_in_bump();
+    }
+}
 
 impl_vec_slice_traits!(LenIdx, VecIdx<T, I>, VecIdx<U, J>);
 
@@ -6281,6 +6325,25 @@ pub(crate) mod tests {
             }
             values.drop_with_alloc_elems(cx);
         }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn a_scope_that_panics_ends_the_strings_of_a_vector() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let cx = erased.handle();
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let alloc = cx;
+            let mut names = Vec::<String>::new();
+            with alloc = cx {
+                names.push(String::from_str("one"));
+                names.push(String::from_str("two"));
+            }
+            assert!(names.len() == 3, "stops here");
+            names.drop_with_alloc_elems(alloc);
+        }));
+        assert!(ended.is_err());
         counting.assert_empty();
     }
 

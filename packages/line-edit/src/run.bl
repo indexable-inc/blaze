@@ -1,0 +1,879 @@
+//! What a script does with a text.
+
+use crate::out::Out;
+use crate::script::{Case, Command, Part, Place, Script, Substitute, Translate, Until, What, When, Which};
+use crate::source::{Block, Source};
+use posix_patterns::{Finder, Walk};
+use regex::Match;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub type Options(
+    /// Write only what a command writes.
+    pub quiet: bool = false,
+    /// Each file is a text of its own.
+    pub apart: bool = false,
+    /// Write each file anew in its own place, and keep the old one under a name made with this, if it is not empty.
+    pub in_place: Option<String> = None,
+    /// How long the lines of `l` are.
+    pub wide: usize = 70,
+    /// Without what GNU adds.
+    pub posix: bool = false,
+    /// Write each line at once.
+    pub now: bool = false,
+    /// The byte that ends a line.
+    pub end: u8 = b'\n',
+)
+
+pub type Done(pub status: u8, pub faults: Vec<String>)
+
+/// Runs `script` over these files; `-` is the standard input. All goes to `to`, unless the files are written anew.
+pub fn run(script: &Script, move names: Vec<String>, options: &Options, move to: Box<dyn Write>) -> io::Result<Done> {
+    let mut machine = Machine::new(script, move names, options, move to)?;
+    let status = machine.run()?;
+    machine.finish_file()?;
+    for out in &mut machine.outs {
+        out.flush()?;
+    }
+    let mut faults = std::mem::take(&mut machine.source.faults);
+    faults.append(&mut machine.faults);
+    Ok(Done { status: if status == 0 && !faults.is_empty() { 2 } else { status }, faults: faults })
+}
+
+type Machine<'a>(
+    script: &'a Script,
+    options: &'a Options,
+    source: Source,
+    /// Where the next line of the block begins.
+    at: usize,
+    number: u64,
+    /// How each pattern is searched for in one text and in blocks, and where in the block it matches next.
+    ones: Vec<Finder<'a>>,
+    lines: Vec<Option<Finder<'a>>>,
+    ahead: Vec<Ahead>,
+    /// The pattern that was used last.
+    last: Option<usize>,
+    skip: Option<Skip>,
+    /// How often in a row it did not go over any line, and for how many lines it will not try.
+    vain: u32,
+    wait: u32,
+    space: Space,
+    hold: Vec<u8>,
+    hold_whole: bool,
+    spare: Vec<u8>,
+    /// Up to which line the range of each command goes, if it is in one.
+    ranges: Vec<Option<u64>>,
+    in_ranges: usize,
+    /// Something was replaced since the last line was read.
+    done: bool,
+    /// What goes out behind this line.
+    later: Vec<Later>,
+    outs: Vec<Out>,
+    readers: Vec<(String, Option<BufReader<File>>)>,
+    /// The new form of the file in hand, and the file.
+    writing: Option<(PathBuf, String)>,
+    /// Which file that is.
+    file: Option<usize>,
+    faults: Vec<String>,
+)
+
+const VAIN: u32 = 16;
+
+/// The line that is worked on.
+type Space(
+    /// The line, if it has changed.
+    own: Vec<u8> = Vec::new(),
+    /// Where it stands in the block, if it has not.
+    line: Option<(usize, usize)> = None,
+    /// Its end was there.
+    whole: bool = true,
+)
+
+/// The text of the line, which stands in this block if it has not changed.
+fn text_of<'t>(space: &'t Space, block: &'t Block) -> &'t [u8] {
+    match space.line {
+        Some((from, to)) => &block.bytes()[from..to],
+        None => &space.own,
+    }
+}
+
+/// Where a pattern matches next in the block.
+#[derive(Clone, Copy)]
+type Ahead { Unknown | At(Match) | Never }
+
+type Later { Text(Vec<u8>) | File(String) }
+
+/// On which lines something can happen. All others are written, or not, as they are.
+type Skip(patterns: Vec<usize>, lines: Vec<(u64, u64)>, last: bool)
+
+impl Skip {
+    fn of(script: &Script) -> Option<Skip> {
+        let mut skip = Skip { patterns: Vec::new(), lines: Vec::new(), last: false };
+        let mut at = 0;
+        while let Some(command) = script.commands.get(at) {
+            at += 1;
+            let fixed = command.when.fixed();
+            if let What::Substitute(substitute) = &command.what {
+                if let Some(which) = substitute.which && (fixed.is_some() || !matches!(command.when, When::Between(..))) {
+                    skip.patterns.push(which);
+                    continue;
+                }
+            }
+            if matches!(command.what, What::JumpIfDone(_)) && fixed.is_none() && !matches!(command.when, When::Between(..)) {
+                continue;
+            }
+            if command.others {
+                return None;
+            }
+            match (&command.when, fixed) {
+                (_, Some(lines)) => skip.lines.push(lines),
+                (When::At(place) | When::Between(place, _), None) => match place {
+                    Place::Match(Some(which)) => skip.patterns.push(which),
+                    Place::Line(line) => skip.lines.push((line, line)),
+                    Place::Last => skip.last = true,
+                    Place::Start => {},
+                    Place::Match(None) | Place::Step { .. } => return None,
+                },
+                (When::Always, None) => return None,
+            }
+            // What is in a block happens only where the block does.
+            if let What::Open(end) = &command.what {
+                at = *end;
+            }
+        }
+        skip.patterns.sort_unstable();
+        skip.patterns.dedup();
+        skip.patterns.iter().all(|which| script.patterns.get(*which).is_some_and(|known| known.lines.is_some())).then_some(move skip)
+    }
+}
+
+impl When {
+    /// The first and the last line, if numbers alone say so.
+    fn fixed(self) -> Option<(u64, u64)> {
+        match self {
+            When::At(Place::Line(line)) => Some((line, line)),
+            When::Between(Place::Line(from), until) => {
+                let to = match until {
+                    Until::Line(line) => line,
+                    Until::More(more) => from.saturating_add(more),
+                    Until::Multiple(0) => from,
+                    Until::Multiple(of) => (from / of + 1).saturating_mul(of),
+                    Until::Last | Until::Match(_) => return None,
+                };
+                Some((from, to.max(from)))
+            },
+            When::At(_) | When::Between(..) | When::Always => None,
+        }
+    }
+}
+
+/// How the work on a line ends.
+type Flow {
+    /// The line is written.
+    End
+    | /// It is not.
+      Gone
+    | /// The script begins again with what is left of it.
+      Again
+    | /// There are no more lines.
+      Over
+    | /// The program ends, after the line is written, or without it.
+      Quit(print: bool, status: u8)
+}
+
+impl<'a> Machine<'a> {
+    fn new(script: &'a Script, move names: Vec<String>, options: &'a Options, move to: Box<dyn Write>) -> io::Result<Machine<'a>> {
+        let groups = |which: usize| {
+            script.commands.iter().any(|command| {
+                matches!(&command.what, What::Substitute(how) if how.groups && how.which.is_none_or(|own| own == which))
+            })
+        };
+        let mut outs = vec![Out::new(move to, options.end)];
+        for name in script.files.iter().skip(1) {
+            let to: Box<dyn Write> = if name == "/dev/stderr" { Box::new(io::stderr()) } else { Box::new(File::create(name)?) };
+            outs.push(Out::new(move to, options.end));
+        }
+        for out in &mut outs {
+            out.now = options.now;
+        }
+        let known = script.patterns.iter().enumerate();
+        let text = script.patterns.iter().any(|known| known.lines.as_ref().is_some_and(|lines| !lines.is_plain()));
+        let apart = options.apart || options.in_place.is_some();
+        let mut machine = Machine {
+            script,
+            options,
+            source: Source::new(move names, options.end, text, apart),
+            at: 0,
+            number: 0,
+            ones: known.clone().map(|(which, known)| known.one.finder(groups(which))).collect(),
+            lines: known.map(|(which, known)| known.lines.as_ref().map(|lines| lines.finder(groups(which)))).collect(),
+            ahead: vec![Ahead::Unknown; script.patterns.len()],
+            last: None,
+            skip: if options.end == b'\n' { Skip::of(script) } else { None },
+            vain: 0,
+            wait: 0,
+            space: Space { .. },
+            hold: Vec::new(),
+            hold_whole: true,
+            spare: Vec::new(),
+            ranges: Vec::new(),
+            in_ranges: 0,
+            done: false,
+            later: Vec::new(),
+            outs: outs,
+            readers: Vec::new(),
+            writing: None,
+            file: None,
+            faults: Vec::new(),
+        };
+        machine.begin();
+        Ok(machine)
+    }
+
+    /// Before the first line of a text.
+    fn begin(mut self) {
+        self.number = 0;
+        let start = |command: &Command| matches!(command.when, When::Between(Place::Start, _)).then_some(u64::MAX);
+        self.ranges = self.script.commands.iter().map(start).collect();
+        self.in_ranges = self.ranges.iter().flatten().count();
+    }
+
+    fn run(mut self) -> io::Result<u8> {
+        let mut again = false;
+        loop {
+            if !again && !self.advance()? {
+                return Ok(0);
+            }
+            again = false;
+            match self.line()? {
+                Flow::End => self.print_line()?,
+                Flow::Gone => {},
+                Flow::Again => again = true,
+                Flow::Over => {
+                    self.print_line()?;
+                    self.print_later()?;
+                    return Ok(0);
+                },
+                Flow::Quit { print, status } => {
+                    if print {
+                        self.print_line()?;
+                        self.print_later()?;
+                    }
+                    return Ok(status);
+                },
+            }
+            if !self.later.is_empty() {
+                self.print_later()?;
+            }
+        }
+    }
+
+    fn print_line(mut self) -> io::Result<()> {
+        if self.options.quiet { Ok(()) } else { self.print(0) }
+    }
+
+    fn print(mut self, to: usize) -> io::Result<()> {
+        let out = &mut self.outs[to];
+        match self.space.line {
+            Some((from, to)) => out.lines(&self.source.block.bytes()[from..to + usize::from(self.space.whole)]),
+            None => out.line(&self.space.own, self.space.whole),
+        }
+    }
+
+    fn print_later(mut self) -> io::Result<()> {
+        for later in std::mem::take(&mut self.later) {
+            match later {
+                Later::Text(text) => self.outs[0].text(&text)?,
+                // It is no fault if there is no such file.
+                Later::File(name) => if let Ok(text) = std::fs::read(Path::new(&name)) && !text.is_empty() {
+                    self.outs[0].text(&text)?;
+                },
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the next block when all lines of the last one are done.
+    fn fill(mut self) -> io::Result<bool> {
+        if self.at < self.source.block.bytes().len() {
+            return Ok(true);
+        }
+        self.at = 0;
+        if !self.source.take() {
+            return Ok(false);
+        }
+        self.ahead.fill(Ahead::Unknown);
+        if self.file != Some(self.source.from) {
+            self.finish_file()?;
+            self.file = Some(self.source.from);
+            if self.options.apart || self.options.in_place.is_some() {
+                self.begin();
+            }
+            if self.options.in_place.is_some() {
+                self.start_file()?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn start_file(mut self) -> io::Result<()> {
+        let name = self.source.name().to_owned();
+        let old = std::fs::metadata(Path::new(&name))?;
+        let place = Path::new(&name).with_file_name(format!(".sed{}", std::process::id()));
+        let new = File::create_new(&place)?;
+        new.set_permissions(old.permissions())?;
+        self.outs[0] = Out::new(Box::new(move new), self.options.end);
+        self.writing = Some((place, name));
+        Ok(())
+    }
+
+    /// Puts what was written in the place of the file it is made from.
+    fn finish_file(mut self) -> io::Result<()> {
+        let Some((new, name)) = self.writing.take() else { return Ok(()) };
+        self.outs[0].flush()?;
+        if let Some(suffix) = &self.options.in_place && !suffix.is_empty() {
+            let path = Path::new(&name);
+            let own = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let kept = if suffix.contains('*') { suffix.replace('*', &own) } else { format!("{own}{suffix}") };
+            let kept = if kept.contains('/') { PathBuf::from(move kept) } else { path.with_file_name(move kept) };
+            std::fs::rename(path, &kept)?;
+        }
+        std::fs::rename(&new, Path::new(&name))
+    }
+
+    /// Goes to the next line on which something can happen, and writes all before it.
+    fn advance(mut self) -> io::Result<bool> {
+        self.done = false;
+        loop {
+            if !self.fill()? {
+                return Ok(false);
+            }
+            if self.wait > 0 {
+                self.wait -= 1;
+            } else if self.in_ranges == 0 && self.skip.is_some() {
+                let from = self.at;
+                self.pass()?;
+                // Where something happens on every line there is no use in looking for others.
+                self.vain = if self.at == from { self.vain + 1 } else { 0 };
+                if self.vain == VAIN {
+                    self.vain = 0;
+                    self.wait = 8 * VAIN;
+                }
+                if self.at == self.source.block.bytes().len() {
+                    continue;
+                }
+            }
+            self.enter();
+            return Ok(true);
+        }
+    }
+
+    /// The next line of the block is the one that is worked on now.
+    fn enter(mut self) {
+        let block = self.source.block.bytes();
+        let from = self.at;
+        let end = memchr::memchr(self.options.end, &block[from..]);
+        let to = end.map_or(block.len(), |ahead| from + ahead);
+        self.space.line = Some((from, to));
+        self.space.whole = end.is_some();
+        self.at = to + usize::from(end.is_some());
+        self.number += 1;
+    }
+
+    /// Goes over the lines of the block on which nothing can happen.
+    fn pass(mut self) -> io::Result<()> {
+        let from = self.at;
+        let mut to = self.source.block.bytes().len();
+        let count = self.skip.as_ref().map_or(0, |skip| skip.patterns.len());
+        for at in 0..count {
+            let Some(which) = self.skip.as_ref().and_then(|skip| skip.patterns.get(at)).copied() else { break };
+            if !self.in_block(which) {
+                return Ok(());
+            }
+            if let Some(found) = self.next(which, from) && found.start <= to {
+                to = line_start(self.source.block.bytes(), from, found.start);
+            }
+        }
+        let Some(skip) = &self.skip else { return Ok(()) };
+        if skip.last && to == self.source.block.bytes().len() && !self.source.more() {
+            let block = self.source.block.bytes();
+            to = line_start(block, from, block.len() - usize::from(block.last() == Some(&b'\n')));
+        }
+        let block = self.source.block.bytes();
+        if self.script.numbers {
+            let passed = memchr::simd::count_newlines(&block[from..to]) as u64;
+            // The first line that some number names.
+            let after = self.number + 1;
+            let named = skip.lines.iter().filter(|(_, last)| *last >= after).map(|(first, _)| after.max(*first)).min();
+            if let Some(named) = named && named <= self.number + passed {
+                to = from;
+                for _ in after..named {
+                    to += memchr::memchr(b'\n', &block[to..]).map_or(0, |ahead| ahead + 1);
+                }
+                self.number = named - 1;
+            } else {
+                self.number += passed + u64::from(!block[from..to].is_empty() && !block[from..to].ends_with(b"\n"));
+            }
+        }
+        if !self.options.quiet {
+            self.outs[0].lines(&block[from..to])?;
+        }
+        self.at = to;
+        Ok(())
+    }
+
+    /// Whether this pattern can be searched for in the block, and not in each line alone.
+    fn in_block(self, which: usize) -> bool {
+        match (&self.lines[which], &self.source.block) {
+            (Some(_), Block::Text(_)) => true,
+            (Some(_), Block::Bytes(_)) => self.script.patterns[which].lines.as_ref().is_some_and(|lines| lines.is_plain()),
+            (None, _) => false,
+        }
+    }
+
+    /// The first match in the block that begins at `from` or later.
+    fn next(mut self, which: usize, from: usize) -> Option<Match> {
+        let finder = self.lines[which].as_mut()?;
+        let mut hunt = match (self.ahead[which], &self.source.block) {
+            (Ahead::At(found), _) if found.start >= from => return Some(found),
+            (Ahead::Never, _) => return None,
+            (Ahead::At(_), Block::Text(text)) => finder.again(text),
+            (_, block) => finder.on(block.bytes()),
+        };
+        let found = hunt.find(from);
+        self.ahead[which] = ahead(self.source.block.bytes(), found);
+        match self.ahead[which] {
+            Ahead::At(found) => Some(found),
+            Ahead::Never | Ahead::Unknown => None,
+        }
+    }
+
+    fn used(mut self, which: Which) -> io::Result<usize> {
+        self.last = which.or(self.last);
+        self.last.ok_or_else(|| io::Error::other("an empty pattern stands before every other"))
+    }
+
+    fn matches(mut self, which: Which) -> io::Result<bool> {
+        let which = self.used(which)?;
+        let place = self.space.line.filter(|_| self.in_block(which));
+        if let Some((from, to)) = place {
+            let found = self.next(which, from);
+            return Ok(found.is_some_and(|found| found.start <= to));
+        }
+        Ok(self.ones[which].on(text_of(&self.space, &self.source.block)).find(0).is_some())
+    }
+
+    /// Whether this is the last line.
+    fn is_last(mut self) -> bool {
+        self.at == self.source.block.bytes().len() && !self.source.more()
+    }
+
+    fn is_at(mut self, place: &Place) -> io::Result<bool> {
+        Ok(match place {
+            Place::Line(line) => self.number == line,
+            Place::Step { first, step } => self.number >= first && (self.number - first) % step == 0,
+            Place::Last => self.is_last(),
+            Place::Match(which) => self.matches(which)?,
+            Place::Start => false,
+        })
+    }
+
+    /// Whether the command with the number `at` is for this line.
+    fn is_meant(mut self, at: usize, command: &Command) -> io::Result<bool> {
+        let meant = match &command.when {
+            When::Always => true,
+            When::At(place) => self.is_at(place)?,
+            When::Between(from, until) => match command.when.fixed() {
+                Some((first, last)) => self.number >= first && self.number <= last,
+                None => self.is_between(at, from, until)?,
+            },
+        };
+        Ok(meant != command.others)
+    }
+
+    fn is_between(mut self, at: usize, from: &Place, until: &Until) -> io::Result<bool> {
+        let (over, meant) = match self.ranges[at] {
+            Some(end) => match until {
+                Until::Match(which) => (self.matches(which)?, true),
+                Until::Last => (self.is_last(), true),
+                Until::Line(_) | Until::More(_) | Until::Multiple(_) => (self.number >= end, self.number <= end),
+            },
+            None => {
+                if !self.is_at(from)? {
+                    return Ok(false);
+                }
+                let end = match until {
+                    Until::Line(line) => line,
+                    Until::More(more) => self.number.saturating_add(more),
+                    Until::Multiple(0) => self.number,
+                    Until::Multiple(of) => (self.number / of + 1).saturating_mul(of),
+                    Until::Last if self.is_last() => self.number,
+                    Until::Last | Until::Match(_) => u64::MAX,
+                };
+                if end > self.number {
+                    self.ranges[at] = Some(end);
+                    self.in_ranges += 1;
+                }
+                return Ok(true);
+            },
+        };
+        if over {
+            self.ranges[at] = None;
+            self.in_ranges -= 1;
+        }
+        Ok(meant)
+    }
+
+    /// Whether the range of this command goes on behind this line.
+    fn goes_on(self, at: usize, command: &Command) -> bool {
+        match command.when.fixed() {
+            Some((_, last)) => !command.others && self.number < last,
+            None => self.ranges[at].is_some(),
+        }
+    }
+
+    /// Makes the line one that can change.
+    fn own(mut self) -> &mut Vec<u8> {
+        if let Some((from, to)) = self.space.line.take() {
+            self.space.own.clear();
+            self.space.own.extend_from_slice(&self.source.block.bytes()[from..to]);
+        }
+        &mut self.space.own
+    }
+
+    /// Does the script with one line.
+    fn line(mut self) -> io::Result<Flow> {
+        let script = self.script;
+        let end = self.options.end;
+        let mut at = 0;
+        while let Some(command) = script.commands.get(at) {
+            let own = at;
+            at += 1;
+            if !matches!(command.when, When::Always) || command.others {
+                if !self.is_meant(own, command)? {
+                    if let What::Open(end) = &command.what {
+                        at = *end;
+                    }
+                    continue;
+                }
+            }
+            match &command.what {
+                What::Open(_) => {},
+                What::Substitute(substitute) => {
+                    if self.substitute(substitute)? {
+                        self.done = true;
+                        if substitute.print {
+                            self.print(0)?;
+                        }
+                        if let Some(to) = substitute.write {
+                            self.print(to)?;
+                        }
+                    }
+                },
+                What::Append(text) => self.later.push(Later::Text(text.clone())),
+                What::Insert(text) => self.outs[0].text(text)?,
+                What::Change(text) => {
+                    if !self.goes_on(own, command) {
+                        self.outs[0].text(text)?;
+                    }
+                    return Ok(Flow::Gone);
+                },
+                What::Jump(to) => at = *to,
+                What::JumpIfDone(to) => if std::mem::replace(&mut self.done, false) {
+                    at = *to;
+                },
+                What::JumpIfNot(to) => if !std::mem::replace(&mut self.done, false) {
+                    at = *to;
+                },
+                What::Delete => return Ok(Flow::Gone),
+                What::DeleteFirst => {
+                    let own = self.own();
+                    let Some(first) = memchr::memchr(end, own) else { return Ok(Flow::Gone) };
+                    own.drain(..=first);
+                    return Ok(Flow::Again);
+                },
+                What::Print => self.print(0)?,
+                What::PrintFirst => self.print_first(0)?,
+                What::Next => {
+                    if self.is_last() {
+                        return Ok(Flow::Over);
+                    }
+                    self.print_line()?;
+                    self.print_later()?;
+                    self.fill()?;
+                    self.enter();
+                },
+                What::Join => {
+                    if self.is_last() {
+                        return Ok(if self.options.posix { Flow::Gone } else { Flow::Over });
+                    }
+                    self.print_later()?;
+                    self.own();
+                    self.fill()?;
+                    let mut space = std::mem::take(&mut self.space.own);
+                    self.enter();
+                    space.push(end);
+                    space.extend_from_slice(text_of(&self.space, &self.source.block));
+                    self.space.own = space;
+                    self.space.line = None;
+                },
+                What::Keep => {
+                    self.hold.clear();
+                    self.hold.extend_from_slice(text_of(&self.space, &self.source.block));
+                    self.hold_whole = self.space.whole;
+                },
+                What::KeepToo => {
+                    self.hold.push(end);
+                    self.hold.extend_from_slice(text_of(&self.space, &self.source.block));
+                    self.hold_whole = self.space.whole;
+                },
+                What::Take => {
+                    self.space.line = None;
+                    self.space.own.clear();
+                    self.space.own.extend_from_slice(&self.hold);
+                    self.space.whole = self.hold_whole;
+                },
+                What::TakeToo => {
+                    self.own();
+                    self.space.own.push(end);
+                    self.space.own.extend_from_slice(&self.hold);
+                    self.space.whole = self.hold_whole;
+                },
+                What::Swap => {
+                    self.own();
+                    std::mem::swap(&mut self.space.own, &mut self.hold);
+                    std::mem::swap(&mut self.space.whole, &mut self.hold_whole);
+                },
+                What::List(wide) => {
+                    let text = listed(text_of(&self.space, &self.source.block), wide.unwrap_or(self.options.wide));
+                    self.outs[0].text(&text)?;
+                },
+                What::Number => {
+                    let text = format!("{}\n", self.number);
+                    self.outs[0].text(text.as_bytes())?;
+                },
+                What::Name => {
+                    let text = format!("{}\n", self.source.name());
+                    self.outs[0].text(text.as_bytes())?;
+                },
+                What::Clear => {
+                    self.space.line = None;
+                    self.space.own.clear();
+                },
+                What::Quit { print, status } => return Ok(Flow::Quit { print: *print, status: *status }),
+                What::ReadFile(name) => self.later.push(Later::File(name.clone())),
+                What::ReadLine(name) => {
+                    let line = self.read_line(name)?;
+                    self.later.extend(line.map(Later::Text));
+                },
+                What::Write(to) => self.print(*to)?,
+                What::WriteFirst(to) => self.print_first(*to)?,
+                What::Translate(translate) => {
+                    let own = self.own();
+                    match translate {
+                        Translate::Bytes(table) => for byte in own.iter_mut() {
+                            *byte = table[usize::from(*byte)];
+                        },
+                        Translate::Chars(pairs) => {
+                            let new = exchanged(own, pairs);
+                            *own = new;
+                        },
+                    }
+                },
+            }
+        }
+        Ok(Flow::End)
+    }
+
+    /// Prints the line up to the first end in it.
+    fn print_first(mut self, to: usize) -> io::Result<()> {
+        let text = text_of(&self.space, &self.source.block);
+        match memchr::memchr(self.options.end, text) {
+            Some(end) => self.outs[to].line(&text[..end], true),
+            None => self.print(to),
+        }
+    }
+
+    fn read_line(mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let at = match self.readers.iter().position(|(known, _)| known == name) {
+            Some(at) => at,
+            None => {
+                self.readers.push((name.to_owned(), File::open(Path::new(name)).ok().map(BufReader::new)));
+                self.readers.len() - 1
+            },
+        };
+        let Some(reader) = &mut self.readers[at].1 else { return Ok(None) };
+        let mut line = Vec::new();
+        if reader.read_until(self.options.end, &mut line)? == 0 {
+            return Ok(None);
+        }
+        if line.last() != Some(&self.options.end) {
+            line.push(self.options.end);
+        }
+        Ok(Some(line))
+    }
+
+    /// Replaces what matches in the line, and says if anything did.
+    fn substitute(mut self, how: &Substitute) -> io::Result<bool> {
+        let which = self.used(how.which)?;
+        let place = self.space.line.filter(|_| self.in_block(which));
+        let first = match place {
+            Some((from, to)) => match self.next(which, from) {
+                Some(found) if found.start <= to => Some(found),
+                Some(_) | None => return Ok(false),
+            },
+            None => None,
+        };
+        let block = &self.source.block;
+        // In a block the search goes on behind the line, and stands ready for the next one then.
+        let (text, start, end) = match place {
+            Some((from, to)) => (block.bytes(), from, to),
+            None => {
+                let text = text_of(&self.space, block);
+                (text, 0, text.len())
+            },
+        };
+        let mut hunt = match (place, block) {
+            (Some(_), Block::Text(text)) => self.lines[which].as_mut().map(|finder| finder.again(text)),
+            (Some(_), Block::Bytes(_)) => self.lines[which].as_mut().map(|finder| finder.on(text)),
+            (None, _) => Some(self.ones[which].on(text)),
+        };
+        let Some(hunt) = &mut hunt else { return Ok(false) };
+        let mut walk = first.map_or(Walk::default(), |found| Walk::behind(found));
+        let mut next = match first {
+            Some(found) => Some(found),
+            None => hunt.next(mut walk),
+        };
+        let new = &mut self.spare;
+        new.clear();
+        let mut count = 0;
+        let mut copied = start;
+        let mut any = false;
+        while let Some(found) = next && found.start <= end {
+            count += 1;
+            if count >= how.first {
+                any = true;
+                new.extend_from_slice(&text[copied..found.start]);
+                copied = found.end;
+                match how.parts.as_slice() {
+                    [] => {},
+                    [Part::Text(text)] => new.extend_from_slice(text),
+                    parts => {
+                        let group = |group: usize| {
+                            let place = if group == 0 { Some(found) } else { hunt.group(group) };
+                            place.map_or(b"".as_slice(), |place| &text[place.start..place.end])
+                        };
+                        replace(parts, group, mut new);
+                    },
+                }
+                if !how.all {
+                    break;
+                }
+            }
+            next = hunt.next(mut walk);
+        }
+        if place.is_some() {
+            self.ahead[which] = ahead(text, next);
+        }
+        if any {
+            new.extend_from_slice(&text[copied..end]);
+            std::mem::swap(&mut self.space.own, &mut self.spare);
+            self.space.line = None;
+        }
+        Ok(any)
+    }
+}
+
+/// Behind the last newline of a block there is no line in which anything could match.
+fn ahead(block: &[u8], found: Option<Match>) -> Ahead {
+    match found {
+        Some(found) if found.start < block.len() || block.last() != Some(&b'\n') => Ahead::At(found),
+        Some(_) | None => Ahead::Never,
+    }
+}
+
+/// Where the line at `at` begins, which is not before `from`.
+fn line_start(block: &[u8], from: usize, at: usize) -> usize {
+    memchr::memrchr(b'\n', &block[from..at]).map_or(from, |before| from + before + 1)
+}
+
+/// Writes a replacement, with the groups in it.
+fn replace<'t>(parts: &[Part], group: impl Fn(usize) -> &'t [u8], mut out: Vec<u8>) {
+    let mut all = Case::End;
+    let mut first = Case::End;
+    for part in parts {
+        let text = match part {
+            Part::Text(text) => text.as_slice(),
+            Part::Group(number) => group(number),
+            Part::Case(case) => {
+                match case {
+                    Case::FirstUpper | Case::FirstLower => first = case,
+                    Case::Upper | Case::Lower | Case::End => {
+                        all = case;
+                        first = Case::End;
+                    },
+                }
+                continue;
+            },
+        };
+        let from = out.len();
+        out.extend_from_slice(text);
+        let Some(new) = out.get_mut(from..) else { continue };
+        match all {
+            Case::Upper => new.make_ascii_uppercase(),
+            Case::Lower => new.make_ascii_lowercase(),
+            Case::FirstUpper | Case::FirstLower | Case::End => {},
+        }
+        if let Some(byte) = new.first_mut() {
+            match first {
+                Case::FirstUpper => byte.make_ascii_uppercase(),
+                Case::FirstLower => byte.make_ascii_lowercase(),
+                Case::Upper | Case::Lower | Case::End => {},
+            }
+            first = Case::End;
+        }
+    }
+}
+
+/// The text with other characters in the places of some.
+fn exchanged(text: &[u8], pairs: &[(char, char)]) -> Vec<u8> {
+    let mut new = Vec::with_capacity(text.len());
+    for chunk in text.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let c = pairs.iter().find(|(from, _)| *from == c).map_or(c, |(_, to)| *to);
+            new.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        new.extend_from_slice(chunk.invalid());
+    }
+    new
+}
+
+/// The text as `l` shows it, in lines of `wide` places at most. 0 is for no limit.
+fn listed(text: &[u8], wide: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut place = 0;
+    for byte in text {
+        let shown = match byte {
+            b'\\' => "\\\\".to_owned(),
+            0x07 => "\\a".to_owned(),
+            0x08 => "\\b".to_owned(),
+            0x0C => "\\f".to_owned(),
+            b'\n' => "\\n".to_owned(),
+            b'\r' => "\\r".to_owned(),
+            b'\t' => "\\t".to_owned(),
+            0x0B => "\\v".to_owned(),
+            b' '..=b'~' => char::from(*byte).to_string(),
+            _ => format!("\\{byte:03o}"),
+        };
+        if wide > 0 && place + shown.len() > wide - 1 {
+            out.extend_from_slice(b"\\\n");
+            place = 0;
+        }
+        place += shown.len();
+        out.extend_from_slice(shown.as_bytes());
+    }
+    out.extend_from_slice(b"$\n");
+    out
+}
