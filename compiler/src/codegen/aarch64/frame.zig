@@ -20,6 +20,12 @@ const emitParallelMoves = emit.emitParallelMoves;
 const enc = @import("enc.zig");
 const tables = @import("../unwind_tables.zig");
 
+/// Pair transfers address 64 nonnegative eight-byte offsets. The last save ends where locals begin.
+/// If it falls outside that range, reserve the outgoing arguments after the saves and release them first.
+fn splitBytes(allocation: *const regalloc.Allocation) u32 {
+    return if (allocation.locals_base > 64 * 8) allocation.outgoing_bytes else 0;
+}
+
 pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {
     const n_insts = func.insts.len;
     const ops = func.insts.items(.op);
@@ -28,8 +34,7 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
-    // Large argument areas exceed the signed pair-transfer displacement.
-    const split: u32 = if (allocation.outgoing_bytes > 400) allocation.outgoing_bytes else 0;
+    const split = splitBytes(allocation);
     const outgoing_bytes = allocation.outgoing_bytes - split;
     const frame_size = allocation.frame_size;
     const lr_save_bytes = allocation.lr_save_bytes;
@@ -173,8 +178,7 @@ pub fn undo(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: Code
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
-    // Large argument areas exceed the signed pair-transfer displacement.
-    const split: u32 = if (allocation.outgoing_bytes > 400) allocation.outgoing_bytes else 0;
+    const split = splitBytes(allocation);
     const outgoing_bytes = allocation.outgoing_bytes - split;
     const frame_size = allocation.frame_size;
     const lr_save_bytes = allocation.lr_save_bytes;

@@ -179,6 +179,43 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
     try testing.expect(tried > 400);
 }
 
+test "arm64 saves and restores the last vector pair within reach of the stack pointer" {
+    const frame = @import("aarch64/frame.zig");
+    const allocation = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "frame", &.{}, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(ssa.NONE);
+    const func = try b.finish();
+    var alloc = try allocation.allocate(a, &func, .native, null);
+    alloc.has_calls = true;
+    alloc.lr_save_bytes = 16;
+    alloc.saved_callee_len = 10;
+    for (alloc.saved_callee[0..10], 19..) |*r, i| r.* = @intCast(i);
+    alloc.saved_vectors = 0xff;
+    // The frame record, ten words and eight halves take 160 bytes. At 512 bytes the last pair still fits.
+    for ([_]u32{ 352, 368 }, [_]i64{ 496, 144 }) |outgoing, offset| {
+        alloc.outgoing_bytes = outgoing;
+        alloc.locals_base = outgoing + 160;
+        alloc.frame_size = alloc.locals_base;
+        var words: std.ArrayListUnmanaged(u32) = .empty;
+        try frame.prologue(a, a, &words, &func, .native, &alloc);
+        try frame.undo(a, &words, .native, &alloc);
+        const decoder = arm_decode.Decoder{ .words = words.items };
+        var seen_pair: u8 = 0;
+        for (0..words.items.len) |pos| {
+            const step = decoder.decode(@intCast(pos)).?;
+            if (step.kind == .store and step.b == FP + 15) seen_pair |= 1 else if (step.kind == .load and step.rd2 == FP + 15) seen_pair |= 2 else continue;
+            try testing.expectEqual(SP, step.base);
+            try testing.expectEqual(offset, step.disp);
+        }
+        try testing.expectEqual(3, seen_pair);
+    }
+}
+
 /// What one operand of the operation is instead of a parameter.
 const Operand = union(enum) { param, constant: u64, result: ssa.Op };
 const Inputs = struct {
