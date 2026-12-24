@@ -761,6 +761,8 @@ pub fn Constraints(comptime Q: type) type {
             if (elem[0] != null and elem[1] != null) return s.relate(elem[0].?, elem[1].?, w, depth);
             if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.defines(s.q, s.b.owner, k.alias.def))
                 return s.define(x, k.alias.def, k.alias.args);
+            if (p == .alias and p.alias.kind == .opaque_ and k != .alias)
+                if (try s.instanceValue(p.alias, y)) |revealed| return s.relate(revealed, y, .exact, depth);
             if (std.meta.activeTag(p) != std.meta.activeTag(k)) return s.differ(x, y);
             switch (p) {
                 .ref => |r| {
@@ -806,6 +808,25 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 else => {},
             }
+        }
+        /// An instance sees the concrete result of a call. The erased regions
+        /// of its definition can name any of its captured lifetimes. Relate
+        /// those before substitution: a lifetime inside T belongs to T alone.
+        fn instanceValue(s: *S, alias: @FieldType(ty.Kind, "alias"), concrete: T) !?T {
+            if (s.args == T.no_args) return null;
+            const owner = query.definer(s.q, alias.def) orelse return null;
+            if (s.q.kind(owner) != .fn_ and s.q.kind(owner) != .assoc_fn) return null;
+            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return null;
+            const args = try query.front(s.q, s.ts, alias.def, alias.args);
+            const template = try s.q.revealed(alias.def);
+            if (s.ts.flags(template).has_alias) return null;
+            const given = try fold.subst(s.ts, template, args);
+            if (try s.erase(given) != try s.erase(concrete)) return null;
+            const revealed = try s.land(template, .fresh);
+            const mixed = try s.node();
+            for (s.ts.items(args)) |arg| if (arg.sort == .region) try s.tie(arg.term(), mixed);
+            try s.tie(revealed, mixed);
+            return try fold.subst(s.ts, revealed, args);
         }
         /// `t` is the value of an opaque type that the body's own result declares.
         fn define(s: *S, t: T, def: Def, args: ty.List) !void {
