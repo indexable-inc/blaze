@@ -930,6 +930,9 @@ fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, 
     // `dropPads` takes the pad from a callee that cannot unwind before this looks again.
     if (caller.unwinds(site) and leaves.get(target)) return .unwinds;
     const f = &funcs[target];
+    // Wait for the provider to expose its primitive before losing its contract.
+    if (f.system_heap != .unknown and std.mem.findScalar(ssa.Op, f.insts.items(.op), .extern_addr) == null and
+        std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) return .calls;
     if (!leaves.get(target)) {
         const graph = graphs[target];
         if (graph.refused) |why| return why;

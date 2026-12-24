@@ -60,6 +60,7 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// Operand conventions:
 /// - `const_u64`: `lhs` = low 32 bits, `rhs` = high 32 bits (inline, zero pool indirection)
 /// - `param`: `aux` = parameter index (`0..MAX_PARAMS - 1`)
+/// - `extern_addr`: `lhs` = symbol index, `rhs` = SystemHeap origin or NONE
 /// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
 /// - `global_addr`: `lhs` = byte offset in the globals. Both name the object that holds that byte or starts there, never
 ///   one that ends there: `gep` or `add` makes the end of an object from its start. A pass that finds an address and
