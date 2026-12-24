@@ -38,6 +38,7 @@ mod error;
 mod gzip;
 mod huffman;
 mod inflate;
+mod plan;
 mod plant;
 mod tables;
 mod zlib;

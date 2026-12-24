@@ -1068,6 +1068,52 @@ fn vector_helpers_bound_extreme_arguments() {
     }
 }
 
+/// `len` bytes of one kind: random ones, few different ones without repeats, words, zeros, or a short period.
+fn push_kind(kind: u32, len: usize, state: &mut u32, out: &mut Buffer<u8>) {
+    let words: [&[u8]; 8] = [b"the ", b"window ", b"of ", b"a ", b"stream, ", b"block\n", b"symbol ", b"tree "];
+    let end = out.len() + len;
+    while out.len() < end {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let random = (*state >> 24).to_le_bytes()[0];
+        match kind {
+            0 => out.push(random),
+            1 => out.push(random & 15),
+            2 => out.try_extend_from_slice(words[usize::from(random & 7)]).expect("words"),
+            3 => out.push(0),
+            _ => out.push([1, 9, 200, 7, 7, 31, 5][out.len() % 7]),
+        }
+    }
+    out.truncate(end);
+}
+
+#[test]
+fn every_kind_of_input_may_follow_every_other() {
+    // Lengths around those of a part, a group, a stored block and a chunk.
+    for len in [1usize, 300, 4_095, 4_096, 9_000, 66_000] {
+        let (mut data, mut state) = (empty(), 1);
+        for pair in 0..25 {
+            push_kind(pair / 5, len, &mut state, &mut data);
+            push_kind(pair % 5, len + 1, &mut state, &mut data);
+        }
+        for level in [Level::Store, Level::Fast, Level::Default] {
+            let coded = compress(&data, level, &[], NoPlant);
+            let back = decompress(&coded, LOOSE, &[], NoPlant).expect("inflate");
+            assert!(back[..] == data[..], "{level:?}, runs of {len}: other bytes");
+            let split = compress(&data, level, &[1, 4_000, 65_535, 70_000, 200_001], NoPlant);
+            assert!(split[..] == coded[..], "{level:?}, runs of {len}: bytes differ by split");
+        }
+    }
+}
+
+#[test]
+fn random_bytes_cost_the_stored_blocks_heads_alone() {
+    let (mut data, mut state) = (empty(), 1);
+    push_kind(0, 40 * 4_096, &mut state, &mut data);
+    for level in [Level::Fast, Level::Default] {
+        assert_eq!(compress(&data, level, &[], NoPlant).len(), data.len() + 5 * data.len().div_ceil(65_535));
+    }
+}
+
 #[test]
 fn deflate_is_deterministic_across_runs() {
     // Equal input and level, equal bytes: the record keys of compressed records rest on it.
