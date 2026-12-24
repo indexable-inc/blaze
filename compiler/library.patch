@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..e365e8266b4cf05bd49381453d3c6406167cb7ec
+index 0000000000000000000000000000000000000000..d4a060fe4bdb0c745455c9fdeed1ad23eb03bf46
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+10dc3267027337c2b219b6969b05b640a7c5da832b60ddaf5b5f431be5d957dd
++12cd18632446671ce1ae5235df0f8862aae4fab86a045d86a983b7da7abc1fad
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -775,6 +775,28 @@ index 0000000000000000000000000000000000000000..3b9ec1fdc4ef56766f578daa17822b56
 +        M11: T11, P11 @ ((((((((((((),),),),),),),),),),),);
 +    }
 +}
+diff --git a/core/src/fmt/float.rs b/core/src/fmt/float.rs
+index bb70e59f960ede226def487fd4b4c8c7da8cacf0..0f26f7294bc794e950e2e36d828f6dbfaf66d819 100644
+--- a/core/src/fmt/float.rs
++++ b/core/src/fmt/float.rs
+@@ -215,6 +215,17 @@ macro_rules! floating {
+             #[stable(feature = "rust1", since = "1.0.0")]
+             impl Display for $ty {
+                 fn fmt(&self, fmt: &mut Formatter<'_>) -> Result {
++                    // Below 2^p, adjacent integers are distinct. An exact
++                    // integer has no shorter decimal that rounds back to it.
++                    // Keep zero on the float path to preserve its sign.
++                    if fmt.options.get_precision().is_none()
++                        && self.abs() < (1u64 << <$ty>::MANTISSA_DIGITS) as $ty
++                    {
++                        let integer = *self as i64;
++                        if integer != 0 && integer as $ty == *self {
++                            return Display::fmt(&integer, fmt);
++                        }
++                    }
+                     float_to_decimal_display(fmt, self)
+                 }
+             }
 diff --git a/core/src/fmt/mod.rs b/core/src/fmt/mod.rs
 index a9af7e00b1d5ff47c59220bab2039c573779c7a4..1cbc659b943bdfb5df22f550c3f75b095020f964 100644
 --- a/core/src/fmt/mod.rs
@@ -3892,6 +3914,31 @@ index f25781ea8ce5aef2c332b19246c1b5c7e041b2c6..459e193a9aad2601f00d86a47acc8314
              #[track_caller]
              const fn precondition_check($($name:$ty),*) {
                  if !$e {
+diff --git a/coretests/tests/fmt/float.rs b/coretests/tests/fmt/float.rs
+index 4f7357761744bc53e594b02e7a9a92a52da0ab72..bb375656673052adaf4d7b61b1f7a0cf1fdbc12c 100644
+--- a/coretests/tests/fmt/float.rs
++++ b/coretests/tests/fmt/float.rs
+@@ -1,5 +1,20 @@
+ use core::fmt::{self, Write};
+ 
++#[test]
++fn display_whole_floats() {
++    assert_eq!(format!("{:+08}", 42.0f32), "+0000042");
++    assert_eq!(format!("{:*^9}", -120.0f64), "**-120***");
++    assert_eq!(format!("{:.2}", 100.0f64), "100.00");
++    assert_eq!((-0.0f64).to_string(), "-0");
++    assert_eq!(0.5f64.to_string(), "0.5");
++    assert_eq!(16_777_215f32.to_string(), "16777215");
++    assert_eq!(9_007_199_254_740_991f64.to_string(), "9007199254740991");
++    // Where adjacent integers stop being distinguishable, the shortest
++    // decimal can differ from the exact value of the binary float.
++    assert_eq!(100_000_008f32.to_string(), "100000010");
++    assert_eq!(1_000_000_000_000_000_128f64.to_string(), "1000000000000000100");
++}
++
+ #[test]
+ fn test_format_f64() {
+     assert_eq!("1", format!("{:.0}", 1.0f64));
 diff --git a/coretests/tests/fmt/num.rs b/coretests/tests/fmt/num.rs
 index 052b16db52147aca532fd54389bcda8f182789b3..fe62aae6d5f912ccb5c3e96855a5c9f3ac065bbc 100644
 --- a/coretests/tests/fmt/num.rs
