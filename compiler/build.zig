@@ -127,10 +127,17 @@ fn buildBlaze(b: *std.Build) void {
     const talk = b.createModule(.{ .root_source_file = b.path("tools/mcp/main.zig"), .target = b.graph.host });
     const talker = b.addExecutable(.{ .name = "mcp", .root_module = talk });
     const talking = b.addRunArtifact(talker);
-    if (b.option([]const u8, "blaze", "The program that test-mcp talks to, in place of building one")) |path| talking.addArg(path) else talking.addArtifactArg(exe);
+    const given = b.option([]const u8, "blaze", "The program that test-mcp and test-first-cell talk to, in place of building one");
+    if (given) |path| talking.addArg(path) else talking.addArtifactArg(exe);
     _ = talking.addOutputDirectoryArg("asked");
     talking.has_side_effects = true;
     b.step("test-mcp", "Talk to blaze mcp as an agent does").dependOn(&talking.step);
+    const starting = b.addRunArtifact(talker);
+    if (given) |path| starting.addArg(path) else starting.addArtifactArg(exe);
+    _ = starting.addOutputDirectoryArg("started");
+    starting.addArg("first");
+    starting.has_side_effects = true;
+    b.step("test-first-cell", "Give a published blaze a cell as its first command, in an empty home folder").dependOn(&starting.step);
     const greeting = b.addRunArtifact(talker);
     greeting.addArtifactArg(exe);
     _ = greeting.addOutputDirectoryArg("greeted");

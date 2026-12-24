@@ -1,9 +1,11 @@
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::String, testing::heap};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::{String, Vec}, testing::heap};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::{Match, Regex, RegexError, RegexErrorKind, RegexLimits, RegexPlant};
+use super::nfa::PikeVmScratch;
+use super::table::Room;
+use super::{Match, Regex, RegexError, RegexErrorKind, RegexLimits, RegexPlant, Search, next_char_boundary};
 
 #[cfg(test)]
 #[track_caller]
@@ -921,14 +923,10 @@ fn repeated_search_reuses_failed_suffixes_without_losing_winners() {
     let text = repeat_char('a', 2048, a);
     let re = must_ok(Regex::compile("a*b|(a)", RegexLimits::USUAL, a), "compile");
     let steps = 100_000;
-    assert_eq!(
-        must_ok(with alloc = a { scan_output(re.find_all(text.as_str(), steps)) }, "all").len(),
-        2048,
-    );
-    assert_eq!(
-        must_ok(with alloc = a { scan_output(re.split(text.as_str(), steps)) }, "split").len(),
-        2049,
-    );
+    let all = must_ok(with alloc = a { scan_output(re.find_all(text.as_str(), steps)) }, "all");
+    assert_eq!(all.len(), 2048);
+    let parts = must_ok(with alloc = a { scan_output(re.split(text.as_str(), steps)) }, "split");
+    assert_eq!(parts.len(), 2049);
     let out = must_ok(
         with alloc = a { scan_output(re.replace_all(text.as_str(), "$1", steps)) },
         "replace",
@@ -940,10 +938,8 @@ fn repeated_search_reuses_failed_suffixes_without_losing_winners() {
     );
     assert_eq!(out.as_str(), "<><><a><a><a>");
     let re = must_ok(Regex::compile("(?:ab)*z|.", RegexLimits::USUAL, a), "periodic");
-    assert_eq!(
-        must_ok(with alloc = a { scan_output(re.find_all("ababababab", steps)) }, "all").len(),
-        10,
-    );
+    let all = must_ok(with alloc = a { scan_output(re.find_all("ababababab", steps)) }, "all");
+    assert_eq!(all.len(), 10);
 }
 
 #[test]
@@ -959,14 +955,10 @@ fn irregular_failed_suffixes_report_effective_scan_limit() {
     let text = text.as_str();
     let limit = 32 * (text.len() + 1) * re.state_count();
     let expected = RegexErrorKind::StepLimitExceeded { steps: limit, limit };
-    assert_eq!(
-        must_err(with alloc = a { scan_output(re.find_all(text, usize::MAX)) }, "scan ceiling").kind,
-        expected,
-    );
-    assert_eq!(
-        must_err(with alloc = a { scan_output(re.split(text, usize::MAX)) }, "scan ceiling").kind,
-        expected,
-    );
+    let err = must_err(with alloc = a { scan_output(re.find_all(text, usize::MAX)) }, "scan ceiling");
+    assert_eq!(err.kind, expected);
+    let err = must_err(with alloc = a { scan_output(re.split(text, usize::MAX)) }, "scan ceiling");
+    assert_eq!(err.kind, expected);
     let err = must_err(
         with alloc = a { scan_output(re.replace_all(text, "x", usize::MAX)) },
         "scan ceiling",
@@ -974,4 +966,150 @@ fn irregular_failed_suffixes_report_effective_scan_limit() {
     assert_eq!(err.kind, expected);
     let err = must_err(with alloc = a { scan_output(re.find_all(text, 7)) }, "caller budget");
     assert_eq!(err.kind, RegexErrorKind::StepLimitExceeded { steps: 7, limit: 7 });
+}
+
+/// An expression of at most `depth` nested groups over a few characters that behave differently.
+fn draw_expression(tape: &Tape, depth: u32, out: &mut String) using alloc: Alloc<'_> {
+    const ATOMS: &[&str] = &[
+        "a", "b", "ab", "aab", ".", "(?s:.)", "[ab]", "[^a]", "[^é]", "[a-z]", "\\w", "\\W", "\\d", "\\s", "é", "☕", "éa", "aé",
+        "(?i:a)", "(?i:[a-b])", "\\b", "\\B", "^", "$", "(?m:^)", "(?m:$)", "\\A", "\\z", "\\n", "[é-☕]", "[^\\s\\S]", "",
+    ];
+    const REPEATS: &[&str] = &["*", "+", "?", "*?", "+?", "??", "{2}", "{1,3}", "{2,}", "{0,2}?", "{0}"];
+    let branches = tape.int_in(1u32..=if depth == 0 { 1 } else { 3 }, "branches");
+    for branch in 0..branches {
+        if branch != 0 {
+            out.push('|');
+        }
+        for _ in 0..tape.int_in(1u32..=4, "items") {
+            let nested = depth != 0 && tape.chance(0.3, "nested");
+            let atom = if nested { None } else { Some(pick(tape, ATOMS)) };
+            let repeated = tape.chance(0.4, "repeated");
+            match atom {
+                Some(atom) if !repeated => {
+                    out.push_str(atom);
+                    continue;
+                }
+                Some(atom) => {
+                    out.push_str("(?:");
+                    out.push_str(atom);
+                }
+                None => {
+                    out.push_str(if tape.chance(0.5, "captures") { "(" } else { "(?:" });
+                    draw_expression(tape, depth - 1, out);
+                }
+            }
+            out.push(')');
+            if repeated {
+                out.push_str(pick(tape, REPEATS));
+            }
+        }
+    }
+}
+
+fn pick<'p>(tape: &Tape, pool: &[&'p str]) -> &'p str {
+    let at = tape.int_in(0..=pool.len() - 1, "pick");
+    pool[at]
+}
+
+/// Every match of `re` with `slots` slots each, one after the other. `tables` says how the tables
+/// are limited, or that the threads do it all.
+fn all_slots(
+    re: &Regex<Alloc<'_>>,
+    text: &str,
+    slots: usize,
+    tables: Option<(Room, usize)>,
+) -> Result<Vec<Option<usize>>, RegexError> using alloc: Alloc<'_> {
+    let mut vm = PikeVmScratch::for_scan(re.nfa.state_count(), slots, alloc)?;
+    let mut made = match tables {
+        Some((room, reads)) => {
+            let made = re.nfa.tables_with(room, reads, text.len(), usize::MAX, alloc)?;
+            assert!(made.is_some(), "few sorts of characters");
+            made
+        }
+        None => None,
+    };
+    let mut search = Search::new(&re.nfa, &mut vm, made.as_mut(), slots, usize::MAX);
+    let mut out = LinearGuard::new(Vec::new(), move |v: Vec<Option<usize>>| v.drop_with(alloc));
+    let mut at = 0usize;
+    while at <= text.len() && search.next(text, at)? {
+        if slots == 0 {
+            out.push(Some(at));
+            break;
+        }
+        out.extend_from_slice(search.vm.best_slots());
+        let Some(found) = search.vm.match_zero() else { break };
+        match if found.is_empty() { next_char_boundary(text, found.end) } else { Some(found.end) } {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    Ok(LinearGuard::dismiss(out))
+}
+
+/// Compares the tables of `tabled`, limited in ways of their own, with the threads of `threaded`.
+fn tables_agree(
+    tape: &Tape,
+    threaded: &Regex<Alloc<'_>>,
+    tabled: &Regex<Alloc<'_>>,
+    text: &str,
+    a: Alloc<'_>,
+) -> Result<(), Broke> {
+    // Two rows are too few for almost everything, so the table is emptied again and again.
+    let room = match tape.below(3, "room") {
+        0 => Room::USUAL,
+        1 => Room { rows: 2, ..Room::USUAL },
+        _ => Room { rows: 5, steps: 64, members: 9 },
+    };
+    let reads = if tape.chance(0.2, "tires") {
+        tape.int_in(0..=2 * text.len(), "reads")
+    } else {
+        usize::MAX
+    };
+    for slots in [0, 2, threaded.nfa.num_slots()] {
+        let want = must_ok(with alloc = a { scan_output(all_slots(threaded, text, slots, None)) }, "threads");
+        let got = must_ok(with alloc = a { scan_output(all_slots(tabled, text, slots, Some((room, reads)))) }, "tables");
+        if want.as_slice() != got.as_slice() {
+            return Err(Broke::Oracle(
+                blaze_own::text::format(
+                    a,
+                    core::format_args!("{slots} slots in {text:?}: threads {:?}, tables {:?}", want.as_slice(), got.as_slice()),
+                )
+                .as_str()
+                .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn draw_text<'a>(tape: &Tape, a: Alloc<'a>) -> LinearGuard<String, impl FnOnce(String) + 'a> {
+    const PIECES: &[&str] = &["a", "b", "ab", "aab", "A", "é", "☕", "\n", " ", "_", "0", "ÿ", "\u{10FFFF}", "aaaa", "éa", "aé"];
+    draw_from_pool(tape, PIECES, 24, a)
+}
+
+/// Draws an expression and a text, and compares tables that follow `plant` with right threads.
+fn tables_against_threads(tape: &Tape, plant: RegexPlant, a: Alloc<'_>) -> Result<(), Broke> {
+    let mut expression = test_text(a);
+    with alloc = a { draw_expression(tape, 2, &mut expression) };
+    let text = draw_text(tape, a);
+    let limits = RegexLimits::USUAL;
+    let threaded = must_ok(Regex::compile(expression.as_str(), limits, a), expression.as_str());
+    let tabled = must_ok(Regex::compile_planted(expression.as_str(), limits, a, plant), "planted");
+    tables_agree(tape, &threaded, &tabled, text.as_str(), a)
+}
+
+/// The invariant: the tables find the matches and the groups that the threads find.
+#[test]
+fn property_tables_agree_with_threads() {
+    let h = heap();
+    check(Config::cases(6000), |tape| tables_against_threads(tape, RegexPlant::None, h.alloc()));
+}
+
+/// The comparison sees tables that follow the wrong thread first.
+#[test]
+fn the_oracle_catches_tables_with_another_priority() {
+    let h = heap();
+    control(Config::cases(1000), RegexPlant::None, RegexPlant::InvertGreediness, "", |tape, plant| {
+        tables_against_threads(tape, plant, h.alloc())
+    });
 }
