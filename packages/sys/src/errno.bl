@@ -17,7 +17,7 @@ const fn pick(_linux: u16, macos: u16) -> u16 {
 
 /// A system call's error. A number the table does not list is [`Errno::Unlisted`]
 /// with the number, so no error is lost or renamed.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Errno {
     /// `EPERM` — the operation is not permitted.
     Perm,
@@ -157,78 +157,35 @@ pub enum Errno {
     Unlisted(u16),
 }
 
-impl Errno {
-    /// Every listed error with its C name and its number on this target.
-    pub const LISTED: &[(Errno, &str, u16)] = &[
-        Self::Perm.listed(),
-        Self::NoEnt.listed(),
-        Self::Srch.listed(),
-        Self::Intr.listed(),
-        Self::Io.listed(),
-        Self::Nxio.listed(),
-        Self::TooBig.listed(),
-        Self::NoExec.listed(),
-        Self::BadF.listed(),
-        Self::Child.listed(),
-        Self::Again.listed(),
-        Self::NoMem.listed(),
-        Self::Acces.listed(),
-        Self::Fault.listed(),
-        Self::Busy.listed(),
-        Self::Exist.listed(),
-        Self::XDev.listed(),
-        Self::NoDev.listed(),
-        Self::NotDir.listed(),
-        Self::IsDir.listed(),
-        Self::Inval.listed(),
-        Self::NFile.listed(),
-        Self::MFile.listed(),
-        Self::NoTty.listed(),
-        Self::TxtBsy.listed(),
-        Self::FBig.listed(),
-        Self::NoSpc.listed(),
-        Self::SPipe.listed(),
-        Self::RoFs.listed(),
-        Self::MLink.listed(),
-        Self::Pipe.listed(),
-        Self::Range.listed(),
-        Self::Deadlk.listed(),
-        Self::NameTooLong.listed(),
-        Self::NoLck.listed(),
-        Self::NoSys.listed(),
-        Self::NotEmpty.listed(),
-        Self::Loop.listed(),
-        Self::Overflow.listed(),
-        Self::NotSock.listed(),
-        Self::MsgSize.listed(),
-        Self::ProtoNoSupport.listed(),
-        Self::OpNotSupp.listed(),
-        Self::AfNoSupport.listed(),
-        Self::AddrInUse.listed(),
-        Self::AddrNotAvail.listed(),
-        Self::NetDown.listed(),
-        Self::NetUnreach.listed(),
-        Self::ConnAborted.listed(),
-        Self::ConnReset.listed(),
-        Self::NoBufs.listed(),
-        Self::IsConn.listed(),
-        Self::NotConn.listed(),
-        Self::TimedOut.listed(),
-        Self::ConnRefused.listed(),
-        Self::HostUnreach.listed(),
-        Self::Already.listed(),
-        Self::InProgress.listed(),
-        Self::Stale.listed(),
-        Self::DQuot.listed(),
-        Self::Canceled.listed(),
-        Self::NoData.listed(),
-        Self::Proto.listed(),
-        Self::NoProtoOpt.listed(),
-        Self::HostDown.listed(),
-        Self::NoNet.listed(),
-        Self::NotSup.listed(),
-    ];
+// One list supplies both the decoding table and the spelling of the variants.
+macro_rules! listed_errors {
+    ($($variant:ident,)+) => {
+        impl Errno {
+            /// Every listed error with its C name and its number on this target.
+            pub const LISTED: &[(Errno, &str, u16)] = &[$(Self::$variant.listed(),)+];
+        }
 
+        impl core::fmt::Debug for Errno {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    $(Self::$variant => f.write_str(stringify!($variant)),)+
+                    Self::Unlisted(code) => unlisted(*code, f),
+                }
+            }
+        }
+    };
+}
+
+listed_errors! {
+    Perm, NoEnt, Srch, Intr, Io, Nxio, TooBig, NoExec, BadF, Child, Again, NoMem, Acces, Fault, Busy,
+    Exist, XDev, NoDev, NotDir, IsDir, Inval, NFile, MFile, NoTty, TxtBsy, FBig, NoSpc, SPipe, RoFs, MLink,
+    Pipe, Range, Deadlk, NameTooLong, NoLck, NoSys, NotEmpty, Loop, Overflow, NotSock, MsgSize,
+    ProtoNoSupport, OpNotSupp, AfNoSupport, AddrInUse, AddrNotAvail, NetDown, NetUnreach, ConnAborted,
+    ConnReset, NoBufs, IsConn, NotConn, TimedOut, ConnRefused, HostUnreach, Already, InProgress, Stale,
+    DQuot, Canceled, NoData, Proto, NoProtoOpt, HostDown, NoNet, NotSup,
+}
+
+impl Errno {
     #[blaze::may(panic, alloc)]
     const fn listed(self) -> (Self, &'static str, u16) {
         let (number, name, _) = self.details();
@@ -340,6 +297,64 @@ impl Errno {
         }
         Self::Unlisted(code)
     }
+}
+
+// The generic integer and tuple formatters can reach a panic. Keep the
+// checked module contract even for an unknown number and a failing writer.
+fn unlisted(mut code: u16, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    use core::fmt::{Alignment, DebugAsHex, Error, Write};
+    let (base, digits): (u16, &[u8]) = match f.options().get_debug_as_hex() {
+        Some(DebugAsHex::Lower) => (16, b"0123456789abcdef"),
+        Some(DebugAsHex::Upper) => (16, b"0123456789ABCDEF"),
+        None => (10, b"0123456789"),
+    };
+    // Five decimal digits or four hex digits fit every u16, including zero.
+    let mut buf = [0u8; 5];
+    let mut free = &mut buf[..];
+    loop {
+        let (slot, rest) = free.split_last_mut().ok_or(Error)?;
+        let digit = code.checked_rem(base).ok_or(Error)?;
+        *slot = *digits.get(usize::from(digit)).ok_or(Error)?;
+        free = rest;
+        code = code.checked_div(base).ok_or(Error)?;
+        if code == 0 {
+            break;
+        }
+    }
+    let start = free.len();
+    let used = buf.get(start..).ok_or(Error)?;
+    let sign = if f.sign_plus() { "+" } else { "" };
+    let prefix = if base == 16 && f.alternate() { "0x" } else { "" };
+    let width = used.len().saturating_add(sign.len()).saturating_add(prefix.len());
+    let pad = f.width().unwrap_or(0).saturating_sub(width);
+    let (left, zeros) = if f.sign_aware_zero_pad() {
+        (0, pad)
+    } else {
+        (match f.align() {
+            Some(Alignment::Left) => 0,
+            Some(Alignment::Center) => pad / 2,
+            Some(Alignment::Right) | None => pad,
+        }, 0)
+    };
+    f.write_str(if f.alternate() { "Unlisted(\n    " } else { "Unlisted(" })?;
+    let padding = f.fill();
+    fill(f, padding, left)?;
+    f.write_str(sign)?;
+    f.write_str(prefix)?;
+    fill(f, '0', zeros)?;
+    for &byte in used {
+        f.write_char(char::from(byte))?;
+    }
+    fill(f, padding, pad.saturating_sub(left).saturating_sub(zeros))?;
+    f.write_str(if f.alternate() { ",\n)" } else { ")" })
+}
+
+fn fill(f: &mut core::fmt::Formatter<'_>, c: char, count: usize) -> core::fmt::Result {
+    use core::fmt::Write;
+    for _ in 0..count {
+        f.write_char(c)?;
+    }
+    Ok(())
 }
 
 impl core::fmt::Display for Errno {
