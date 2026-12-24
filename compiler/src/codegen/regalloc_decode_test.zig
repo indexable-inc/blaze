@@ -106,7 +106,7 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
             if (comptime starts(name, .{ "mulReg", "imulWide" })) extra = .{ .reads = 1, .writes = 5, .sp = false };
             if (comptime starts(name, .{ "div", "idiv" })) extra = .{ .reads = 5, .writes = 5, .sp = false };
             if (comptime named(name, .{"cqo"})) extra = .{ .reads = 1, .writes = 4, .sp = false };
-            if (comptime std.mem.endsWith(u8, name, "Cl64")) extra.reads = 2;
+            if (comptime std.mem.endsWith(u8, name, "Cl64") or std.mem.endsWith(u8, name, "Cl32")) extra.reads = 2;
             if (comptime named(name, .{"storeRspXmm"})) extra.reads = @as(u64, 1) << (FP + @as(u6, vector));
             if (comptime named(name, .{"loadRspXmm"})) extra.writes = @as(u64, 1) << (FP + @as(u6, vector));
             const isa = x86_decode.Decoder{ .code = buf.items };
@@ -164,6 +164,7 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
                 arm.Cond => args[k] = .cc,
                 ssa.IrType.AtomicWidth => args[k] = width,
                 arm_enc.Precision => args[k] = if (flag) .double else .half,
+                arm_enc.ShiftKind => args[k] = if (flag) .ror else .lsl,
                 arm_enc.BitRange => args[k] = arm_enc.BitRange.init(3, 9).?,
                 arm_enc.LogicalImm64 => args[k] = arm_enc.LogicalImm64.lowMask(255).?,
                 else => args[k] = 1,
@@ -260,7 +261,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         .extern_addr => try b.externAddr(try m.internExternSym(a, "symbol")),
         .thread_addr => try b.threadAddr(0),
         .global_addr => try b.globalAddr(try m.addGlobal(a, "global", 8)),
-        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .smulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, if (op.isCompare()) .i1 else ty, try in.x(), try in.y()),
+        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .umulh, .smulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, if (op.isCompare()) .i1 else ty, try in.x(), try in.y()),
         .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, try in.x(), try in.y()),
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (!ty.isFloat()) return null else try b.cmp(op, try in.x(), try in.y()),
         .fneg => if (!ty.isFloat()) return null else try b.fneg(try in.x()),
@@ -333,13 +334,21 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
 
 /// One function around one operation, on memory and values that nothing folds.
 /// Null when the operation has no form for `ty`; `used` tells which operands it has.
-fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, at: usize, operand: Operand, used: *u8) !?ssa.Module {
+fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, at: usize, operand: Operand, scratch: bool, used: *u8) !?ssa.Module {
     var m = ssa.Module{};
     var b = try ssa.SsaBuilder.init(a, "one", &.{ .u64, .u64, .u64, ty, ty }, .u64);
     b.switchToBlock(try b.createBlock());
     try b.sealBlock(0);
     var in = Inputs{ .a = a, .b = &b, .m = &m, .ty = ty, .at = at, .operand = operand };
     for (&in.params, 0..) |*v, k| v.* = try b.param(@intCast(k));
+    if (scratch) {
+        const next = try b.createBlock();
+        try b.jump(next);
+        b.switchToBlock(next);
+        try b.sealBlock(next);
+        // x86-64 reads the second operand through a scratch register. That was its last use, so its home is free.
+        in.params[0] = try b.select(.u64, in.params[1], in.params[0], in.params[2]);
+    }
     const v = if (vector) |lanes| blk: {
         const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
         const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
@@ -371,12 +380,14 @@ const Sweep = struct {
     arena: std.heap.ArenaAllocator,
     bad: usize = 0,
     tried: usize = 0,
+    /// Whether a scratch register still holds a value from before the block, whose home is free again.
+    scratch: bool = false,
 
     fn run(s: *Sweep, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, at: usize, operand: Operand) !u8 {
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
         var used: u8 = 0;
-        const m = (around(a, op, vector, ty, at, operand, &used) catch |err| return if (err == error.NoSuchOperation or err == error.VariableChangesType) 0 else err) orelse return 0;
+        const m = (around(a, op, vector, ty, at, operand, s.scratch, &used) catch |err| return if (err == error.NoSuchOperation or err == error.VariableChangesType) 0 else err) orelse return 0;
         inline for (.{ arm.CodegenMode, x86.CodegenMode }) |Mode| for (std.enums.values(Mode)) |mode| {
             // Confined memory has no meaning outside SFI.
             if (!mode.isSfi() and (confined(op) or operand == .result and confined(operand.result))) continue;
@@ -422,6 +433,16 @@ test "every operation passes the allocation check with every kind of constant" {
     var others: [constants.len]Operand = undefined;
     for (&others, constants) |*x, v| x.* = .{ .constant = v };
     try s.all(&types, &others);
+}
+
+test "every operation passes the allocation check while a scratch register holds a value from before the block" {
+    var s = Sweep{ .arena = .init(testing.allocator), .scratch = true };
+    defer s.arena.deinit();
+    const ops = std.enums.values(ssa.Op);
+    var others: [ops.len + 1]Operand = undefined;
+    for (others[0..ops.len], ops) |*x, op| x.* = .{ .result = op };
+    others[ops.len] = .{ .constant = 127 };
+    try s.all(&.{ .u64, .f32, .f64 }, &others);
 }
 
 test "every operation passes the allocation check on the result of every other" {
@@ -500,7 +521,7 @@ test "the allocation check reads every instruction and the order of every lane o
     inline for (.{ arm_decode, x86_decode }, 0..) |decode, isa| {
         for (std.enums.values(ssa.Op)) |op| for (types) |ty| {
             if (Sweep.confined(op)) continue;
-            const m = try around(a, op, null, ty, 0, .param, &used) orelse continue;
+            const m = try around(a, op, null, ty, 0, .param, false, &used) orelse continue;
             var planter = Planter(decode){ .a = a };
             decode.witness = &planter.witness;
             defer decode.witness = null;
@@ -511,7 +532,7 @@ test "the allocation check reads every instruction and the order of every lane o
             std.debug.print("{t} of {t}: {d} instructions unread\n", .{ op, ty, planter.unread });
         };
         for (std.enums.values(ssa.VectorOp)) |op| {
-            const m = (try around(a, .syscall, op, .u64, 0, .param, &used)).?;
+            const m = (try around(a, .syscall, op, .u64, 0, .param, false, &used)).?;
             var planter = Planter(decode){ .a = a, .words = op == .vwords };
             decode.witness = &planter.witness;
             defer decode.witness = null;

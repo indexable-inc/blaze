@@ -101,7 +101,7 @@ fn arithmetic(a: u32, b: u32, tail: []const u32, last_use: bool, rounding: Round
     if (a & 0xffe0fc00 == 0x9b007c00) return if (sub) enc.msubReg(d, rn(a), rm(a), c) else enc.maddReg(d, rn(a), rm(a), c);
     if (a & 0xffc00000 == 0xd3400000) {
         const k: u6 = 0 -% @as(u6, @truncate(a >> 16));
-        if (a == enc.lslImm(t, rn(a), k)) return if (sub) enc.subRegShift(d, c, rn(a), false, k) else enc.addRegShift(d, c, rn(a), false, k);
+        if (a == enc.lslImm(t, rn(a), k)) return if (sub) enc.subRegShift(d, c, rn(a), .lsl, k) else enc.addRegShift(d, c, rn(a), .lsl, k);
     }
     return null;
 }

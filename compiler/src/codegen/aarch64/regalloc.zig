@@ -23,7 +23,7 @@ const Arm = @import("../regalloc.zig").For(struct {
         const ops = func.insts.items(.op);
         return switch (ops[user]) {
             .add, .sub, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => is_rhs and val <= 4095,
-            .shl, .lsr, .asr => is_rhs,
+            .shl, .lsr, .asr, .ror, .ror32 => is_rhs,
             .bit_and, .bit_or => is_rhs and enc.encodeLogicalImm64(val) != null,
             .bit_xor => is_rhs and (val == std.math.maxInt(u64) or enc.encodeLogicalImm64(val) != null),
             .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => enc.encodeFpImm8(val, func.insts.items(.ty)[user] == .f32) != null,

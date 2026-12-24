@@ -1,0 +1,21 @@
+//! What a `.git/index` says of every file: mode, size, time, object and path, folded into one number.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: git FILE")?;
+    let bytes = std::fs::read(move name)?;
+    let heap = own::Erased::new(own::Heap::process().shared());
+    let index = git::index::parse_index(&bytes, git::Limits::SHIPPED, heap.handle(), own::planted::NoPlant)
+        .map_err(|error| format!("{error:?}"))?;
+    let mut sum = 0u64;
+    for entry in index.entries.iter() {
+        let object = entry.oid.0.first_chunk::<8>().map_or(0, |start| u64::from_le_bytes(*start));
+        let path = index.path_bytes(entry);
+        let last = path.last().copied().unwrap_or(0);
+        for part in [entry.mode as u64, entry.size as u64, entry.mtime_sec as u64, object, path.len() as u64, last as u64] {
+            sum = (sum.rotate_left(5) ^ part).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    println!("{} {sum}", index.entries.len());
+    Ok(())
+}

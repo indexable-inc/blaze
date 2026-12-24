@@ -1,6 +1,9 @@
 //! Bytes that lie side by side in memory and are put side by side into a word are one load. `[r, rr, g, gg, ..]` in a
-//! slice pattern and `u32::from_le_bytes([a, b, c, d])` are written byte by byte. The other order is one load whose
-//! bytes change places.
+//! slice pattern and `u32::from_le_bytes([a, b, c, d])` are written byte by byte, and so is `word << 8 | next` of a
+//! parser. The other order is one load whose bytes change places.
+//!
+//! Bytes that share no bit are the same word whether `|`, `^` or `+` puts them together. What else is in the word stays
+//! joined by the operation that joined it, and each of the three may be regrouped.
 //!
 //! Why nothing else changes: every byte of the wide load was read by a load that always ran, in one block, and nothing
 //! between the first and the last of them writes or orders memory, leaves the block or stops the program. So the wide
@@ -39,9 +42,14 @@ const Gather = struct {
     blocks: []const u32,
     parts: [8]Part = undefined,
     len: usize = 0,
-    /// What else is in the word.
+    /// What else is in the word, below the shifts of its own.
     rest: [8]Id = undefined,
     others: usize = 0,
+    /// The joins below a shift that the word went through. They are words too, but not once this one has their bytes.
+    below: [8]Id = undefined,
+    passed: usize = 0,
+    /// The narrowest store to each slot of the stack.
+    written: []const u8,
 
     fn uncopy(g: *const Gather, value: Id) Id {
         var v = value;
@@ -57,24 +65,56 @@ const Gather = struct {
         return if (v < g.f.insts.len and g.f.insts.items(.op)[v] == .const_u64) g.f.constValueAt(v) else null;
     }
 
-    /// The operands of all the ORs below `id` that only this word reads. False when there are too many.
-    fn split(g: *Gather, id: Id, ty: ssa.IrType, whole: bool) bool {
-        const x = g.f.insts.get(id);
-        if (x.op == .bit_or and x.ty == ty and (whole or g.uses[id] == 1)) return g.split(x.lhs, ty, false) and g.split(x.rhs, ty, false);
-        if (g.len + g.others == g.parts.len) return false;
-        if (g.part(id, ty)) |p| {
-            g.parts[g.len] = p;
-            g.len += 1;
-        } else {
-            g.rest[g.others] = id;
-            g.others += 1;
+    /// The operands of all the joins below `word` that only this word reads. With `deep` also those below a shift by
+    /// whole bytes. False when there are too many, or when such a shift would be needed once for each of them.
+    fn split(g: *Gather, word: Id, deep: bool) bool {
+        const f = g.f;
+        const root = f.insts.get(word);
+        g.len = 0;
+        g.others = 0;
+        g.passed = 0;
+        var open: [8]struct { id: Id, lane: u8 } = undefined;
+        open[0] = .{ .id = word, .lane = 0 };
+        var count: usize = 1;
+        while (count != 0) {
+            count -= 1;
+            const at = open[count];
+            var lane = at.lane;
+            var x = f.insts.get(at.id);
+            var alone = at.id == word or g.uses[at.id] == 1;
+            if (deep and alone and x.op == .shl and x.ty == root.ty) if (g.constant(x.rhs)) |by| {
+                const below = f.insts.get(x.lhs);
+                if (by % 8 == 0 and by / 8 + lane < root.ty.byteWidth() and below.op == root.op) {
+                    lane += @intCast(by / 8);
+                    alone = g.uses[x.lhs] == 1;
+                    x = below;
+                }
+            };
+            if (alone and x.op == root.op and x.ty == root.ty) {
+                if (g.len + g.others + count + 2 > open.len) return false;
+                if (lane != at.lane) {
+                    // Each of them adds an operand, of which there are eight.
+                    g.below[g.passed] = f.insts.items(.lhs)[at.id];
+                    g.passed += 1;
+                }
+                open[count] = .{ .id = x.lhs, .lane = lane };
+                open[count + 1] = .{ .id = x.rhs, .lane = lane };
+                count += 2;
+            } else if (g.part(at.id, root.ty, at.lane)) |p| {
+                g.parts[g.len] = p;
+                g.len += 1;
+            } else {
+                if (at.lane != 0) return false;
+                g.rest[g.others] = at.id;
+                g.others += 1;
+            }
         }
         return true;
     }
 
-    fn part(g: *const Gather, id: Id, ty: ssa.IrType) ?Part {
+    fn part(g: *const Gather, id: Id, ty: ssa.IrType, above: u8) ?Part {
         const f = g.f;
-        var lane: u64 = 0;
+        var lane: u64 = above;
         var v = id;
         const x = f.insts.get(id);
         if (x.op == .shl) {
@@ -82,7 +122,7 @@ const Gather = struct {
             if (x.ty != ty or g.uses[id] != 1) return null;
             const by = g.constant(x.rhs) orelse return null;
             if (by % 8 != 0) return null;
-            lane = by / 8;
+            lane += by / 8;
             v = x.lhs;
         }
         const direct = v;
@@ -91,9 +131,15 @@ const Gather = struct {
         const load = f.insts.get(v);
         const width = load.op.accessWidth();
         if (!load.op.isLoad() or width > 4 or load.ty != ty) return null;
-        if (lane + width > ty.byteWidth()) return null;
-        var root = load.lhs;
-        var at: u64 = load.rhs;
+        if (lane > ty.byteWidth() or lane + width > ty.byteWidth()) return null;
+        const place = g.placeOf(load.lhs, load.rhs) orelse return null;
+        return .{ .lane = @intCast(lane), .width = width, .root = place.root, .at = place.at, .load = v, .own = v == direct and g.uses[v] == 1, .block = g.blocks[v] };
+    }
+
+    fn placeOf(g: *const Gather, base: Id, offset: u32) ?struct { root: Id, at: u64 } {
+        const f = g.f;
+        var root = base;
+        var at: u64 = offset;
         for (0..16) |_| {
             if (root >= f.insts.len) return null;
             const step = f.insts.get(root);
@@ -116,12 +162,10 @@ const Gather = struct {
                     at +%= (g.constant(step.rhs) orelse break) *% step.aux;
                     root = step.lhs;
                 },
-                // A byte that this function stored comes sooner from the store than a word that spans two stores.
-                .stack_alloc => return null,
                 else => break,
             }
         }
-        return .{ .lane = @intCast(lane), .width = width, .root = root, .at = at, .load = v, .own = v == direct and g.uses[v] == 1, .block = g.blocks[v] };
+        return .{ .root = root, .at = at };
     }
 
     /// The parts that fill `size` bytes from that of `first` on, in the order of the lanes. Empty when they do not.
@@ -140,7 +184,8 @@ const Gather = struct {
             out[n] = @intCast(i);
             n += 1;
             filled += p.width;
-            if (filled == size) return if (n > 1 and g.quiet(out[0..n]) != null) out[0..n] else &.{};
+            // A part that this function stored comes sooner from its store than a word that spans two stores.
+            if (filled == size) return if (n > 1 and g.written[head.root] >= size and g.quiet(out[0..n]) != null) out[0..n] else &.{};
             if (filled > size) return &.{};
         }
         return &.{};
@@ -168,30 +213,47 @@ const Gather = struct {
 
 pub fn run(gpa: A, f: *F, scratch: A) !bool {
     const ops = f.insts.items(.op);
-    if (std.mem.findScalar(ssa.Op, ops, .bit_or) == null or std.mem.findScalar(ssa.Op, ops, .shl) == null) return false;
+    if (std.mem.findScalar(ssa.Op, ops, .shl) == null) return false;
+    var narrow: usize = 0;
+    for (ops) |op| narrow += @intFromBool(op.isLoad() and op.accessWidth() <= 4);
+    if (narrow < 2) return false;
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const a = arena.allocator();
     const uses = try a.alloc(u32, ops.len);
     @memset(uses, 0);
-    // An OR below another is no word of its own.
+    // A join below another is no word of its own.
     const inner = try a.alloc(bool, ops.len);
     @memset(inner, false);
+    const taken = try a.alloc(bool, ops.len);
+    @memset(taken, false);
     for (ops, 0..) |op, i| {
         var inputs = f.operands(i);
         while (inputs.next()) |input| if (input.value < ops.len) {
             uses[input.value] += 1;
-            if (op == .bit_or and ops[input.value] == .bit_or and f.insts.items(.ty)[i] == f.insts.items(.ty)[input.value]) inner[input.value] = true;
+            if (joins(op) and ops[input.value] == op and f.insts.items(.ty)[i] == f.insts.items(.ty)[input.value]) inner[input.value] = true;
         };
     }
     const blocks = try a.alloc(u32, ops.len);
     for (f.blocks.items, 0..) |b, k| @memset(blocks[b.inst_start..b.inst_end], @intCast(k));
+    const written = try a.alloc(u8, ops.len);
+    @memset(written, 16);
+    const whole: Gather = .{ .f = f, .uses = uses, .blocks = blocks, .written = written };
+    for (ops, 0..) |op, i| if (op.isStore()) {
+        const x = f.insts.get(i);
+        const place = whole.placeOf(x.lhs, x.aux) orelse continue;
+        if (place.root < ops.len and ops[place.root] == .stack_alloc) written[place.root] = @min(written[place.root], op.accessWidth());
+    };
     var plan: Plan = .{ .a = a, .base = ops.len };
-    for (ops, 0..) |op, i| {
+    // From the end, so that a word comes before what it is made of.
+    var i = ops.len;
+    while (i != 0) {
+        i -= 1;
+        const op = ops[i];
         const ty = f.insts.items(.ty)[i];
-        if (op != .bit_or or ty != .u64 and ty != .u32 or inner[i] and uses[i] == 1) continue;
-        var g: Gather = .{ .f = f, .uses = uses, .blocks = blocks };
-        if (!g.split(@intCast(i), ty, true) or g.len < 2) continue;
+        if (!joins(op) or ty != .u64 and ty != .u32 or inner[i] and uses[i] == 1 or taken[i]) continue;
+        var g = whole;
+        if (!g.split(@intCast(i), true) and !g.split(@intCast(i), false) or g.len < 2) continue;
         std.mem.sort(Part, g.parts[0..g.len], {}, Part.before);
         var words: [4]struct { lane: u8, value: Id } = undefined;
         var n: usize = 0;
@@ -220,22 +282,23 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
             n += 1;
         };
         if (n == 0) continue;
+        for (g.below[0..g.passed]) |id| taken[id] = true;
         var word: Id = NONE;
-        for (words[0..n]) |w| word = try join(&plan, word, if (w.lane == 0) w.value else try plan.emit(.{
+        for (words[0..n]) |w| word = try join(&plan, op, word, if (w.lane == 0) w.value else try plan.emit(.{
             .op = .shl,
             .ty = ty,
             .lhs = w.value,
             .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, w.lane) * 8)),
         }), ty);
         for (g.parts[0..g.len]) |p| if (!p.taken) {
-            word = try join(&plan, word, if (p.lane == 0) p.load else try plan.emit(.{
+            word = try join(&plan, op, word, if (p.lane == 0) p.load else try plan.emit(.{
                 .op = .shl,
                 .ty = ty,
                 .lhs = p.load,
                 .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, p.lane) * 8)),
             }), ty);
         };
-        for (g.rest[0..g.others]) |id| word = try join(&plan, word, id, ty);
+        for (g.rest[0..g.others]) |id| word = try join(&plan, op, word, id, ty);
         // Where the wide load is the whole word, nothing is written here.
         if (plan.edits.getLast().end == plan.base + plan.code.items.len) {
             try plan.replace(@intCast(i), word);
@@ -246,8 +309,12 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
     return true;
 }
 
-fn join(plan: *Plan, word: Id, more: Id, ty: ssa.IrType) !Id {
-    return if (word == NONE) more else plan.emit(.{ .op = .bit_or, .ty = ty, .lhs = word, .rhs = more });
+fn joins(op: ssa.Op) bool {
+    return op == .bit_or or op == .bit_xor or op == .add;
+}
+
+fn join(plan: *Plan, op: ssa.Op, word: Id, more: Id, ty: ssa.IrType) !Id {
+    return if (word == NONE) more else plan.emit(.{ .op = op, .ty = ty, .lhs = word, .rhs = more });
 }
 
 /// The exchange of halves that a back end has one instruction for.
@@ -278,6 +345,11 @@ test "bytes side by side are one load, in either order, and not across a write o
         written: usize = 99,
         /// The byte of this lane is wanted by itself too.
         kept: usize = 99,
+        join: ssa.Op = .bit_or,
+        /// As a parser reads: what was read so far goes one byte up, and the next one joins it below.
+        climbs: bool = false,
+        /// Each half is a word before the two are joined.
+        halves: bool = false,
         /// Each byte is read through a borrow of its own.
         borrowed: ?ssa.Borrow = null,
         /// How many loads of 1, 2, 4 and 8 bytes are left.
@@ -293,6 +365,16 @@ test "bytes side by side are one load, in either order, and not across a write o
         .{ .at = &.{ 1, 2, 3, 4 }, .kept = 2, .left = .{ 1, 0, 1, 0 } },
         .{ .at = &.{ 1, 2, 3, 4 }, .borrowed = .{ .input = 0, .frozen = true }, .left = .{ 0, 0, 1, 0 } },
         .{ .at = &.{ 1, 2, 3, 4 }, .borrowed = .{ .input = 0, .exclusive = true }, .left = .{ 4, 0, 0, 0 } },
+        .{ .at = &.{ 1, 2, 3, 4 }, .join = .add, .left = .{ 0, 0, 1, 0 } },
+        .{ .at = &.{ null, 3, 4, null }, .join = .add, .left = .{ 0, 1, 0, 0 } },
+        .{ .at = &.{ 1, 2, 3, 4 }, .join = .bit_xor, .left = .{ 0, 0, 1, 0 } },
+        .{ .at = &.{ 1, 1 }, .join = .bit_xor, .left = .{ 1, 0, 0, 0 } },
+        .{ .at = &.{ 4, 3, 2, 1 }, .climbs = true, .left = .{ 0, 0, 1, 0 } },
+        .{ .at = &.{ 1, 2, 3, 4 }, .climbs = true, .left = .{ 0, 0, 1, 0 } },
+        .{ .at = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .climbs = true, .left = .{ 0, 0, 0, 1 } },
+        .{ .at = &.{ 1, 2, 3, 4 }, .halves = true, .left = .{ 0, 0, 1, 0 } },
+        .{ .at = &.{ 1, 2, 3, 4 }, .halves = true, .written = 3, .left = .{ 2, 1, 0, 0 } },
+        .{ .at = &.{ 1, 2, null, 4 }, .halves = true, .left = .{ 1, 1, 0, 0 } },
         // A gap, the same byte twice, two bytes the other way round, and a write in the middle.
         .{ .at = &.{ 1, 3, 5, 7 }, .left = .{ 4, 0, 0, 0 } },
         .{ .at = &.{ 1, 1 }, .left = .{ 1, 0, 0, 0 } },
@@ -309,7 +391,10 @@ test "bytes side by side are one load, in either order, and not across a write o
         const other = try b.param(1);
         var word: Id = NONE;
         var sum = try b.constU64(0);
-        for (case.at, 0..) |from, lane| {
+        var half: Id = NONE;
+        for (0..case.at.len) |step| {
+            const lane = if (case.climbs) case.at.len - 1 - step else step;
+            const from = case.at[lane];
             if (lane == case.written) try b.store8(p, other, 3);
             // As a slice pattern has it: a reference to the byte, and then what is behind it.
             const byte = if (from) |at| byte: {
@@ -318,9 +403,20 @@ test "bytes side by side are one load, in either order, and not across a write o
                 break :byte try b.load8(if (case.borrowed != null) try b.know(here, .{ .nonzero = true }) else here, 0);
             } else other;
             if (lane == case.kept) sum = try b.add(sum, byte);
-            const part = if (lane == 0) byte else try b.shl(byte, try b.constU64(lane * 8));
-            word = if (word == NONE) part else try b.bitOr(word, part);
+            if (case.climbs) {
+                word = if (word == NONE) byte else try b.binop(case.join, .u64, try b.shl(word, try b.constU64(8)), byte);
+                continue;
+            }
+            const middle = case.at.len / 2;
+            const up = if (case.halves and lane >= middle) lane - middle else lane;
+            const part = if (up == 0) byte else try b.shl(byte, try b.constU64(up * 8));
+            if (case.halves and lane == middle) {
+                half = word;
+                word = NONE;
+            }
+            word = if (word == NONE) part else try b.binop(case.join, .u64, word, part);
         }
+        if (case.halves) word = try b.binop(case.join, .u64, half, try b.shl(word, try b.constU64(case.at.len * 4)));
         // Two answers in one: a change of either shows.
         try b.ret(try b.add(try b.mul(sum, try b.constU64(0x1_0000_0001)), word));
         var f = try b.finish();
@@ -369,6 +465,7 @@ fn answer(f: *const F) !u64 {
             .lsr => values[i] = l >> @intCast(r),
             .bit_and => values[i] = l & r,
             .bit_or => values[i] = l | r,
+            .bit_xor => values[i] = l ^ r,
             .store8 => bytes[l + x.aux] = @truncate(r),
             .load8, .load16, .load32, .load64 => values[i] = std.mem.readVarInt(u64, bytes[l + x.rhs ..][0..x.op.accessWidth()], .little),
             .ret => return l,
@@ -376,4 +473,26 @@ fn answer(f: *const F) !u64 {
         }
     }
     return error.MissingReturn;
+}
+
+test "words read by bytes at p + k need no address but p" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "f", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    var words: [2]Id = undefined;
+    for (&words, 0..) |*word, k| for (0..4) |at| {
+        const byte = try b.load8(try b.add(p, try b.constU64(4 * k + at)), 0);
+        word.* = if (at == 0) byte else try b.bitOr(word.*, try b.shl(byte, try b.constU64(8 * at)));
+    };
+    try b.ret(try b.mul(words[0], words[1]));
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = try m.addFunction(a, try b.finish());
+    _ = try @import("driver.zig").optimizeModule(a, &m);
+    const ops = m.functions.items[id].insts.items(.op);
+    try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .load32));
+    for ([_]ssa.Op{ .load8, .add, .shl, .bit_or }) |op| try t.expectEqual(null, std.mem.findScalar(ssa.Op, ops, op));
 }

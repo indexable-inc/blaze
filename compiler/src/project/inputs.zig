@@ -18,12 +18,28 @@ pub const zig: ?pins.Input = for (pins.zigs) |one| {
 
 /// Makes `to`, unless it is there. A command that stops half way leaves nothing at `to`.
 pub fn need(a: A, io: Io, comptime input: pins.Input, to: S, w: *Io.Writer) !void {
-    if (Io.Dir.cwd().access(io, to, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
-    try begin(w, input);
-    try w.flush();
+    if (try there(io, to)) return;
     var client = fetch.Client.init(a, io);
     defer client.deinit();
-    const uri = pins.origin ++ comptime input.file();
+    try once(a, io, input, pins.origin ++ comptime input.file(), to, w, &client);
+}
+
+fn there(io: Io, to: S) !bool {
+    Io.Dir.cwd().access(io, to, .{}) catch |err| return if (err == error.FileNotFound) false else err;
+    return true;
+}
+
+/// Of the commands that miss `to` at the same time one fetches it, and the others wait for that. The lock file stays:
+/// without it two commands could hold two files of one name.
+fn once(a: A, io: Io, input: pins.Input, uri: S, to: S, w: *Io.Writer, client: anytype) !void {
+    try Io.Dir.cwd().createDirPath(io, path.dirname(to) orelse return error.InvalidInputPlace);
+    const name = try std.mem.concat(a, u8, &.{ to, ".lock" });
+    defer a.free(name);
+    const guard = try Io.Dir.cwd().createFile(io, name, .{ .truncate = false, .lock = .exclusive });
+    defer guard.close(io);
+    if (try there(io, to)) return;
+    try begin(w, input);
+    try w.flush();
     const bytes = client.get(a, uri) catch |err| {
         try w.print("not fetched: {s}: {t}\n", .{ uri, err });
         return err;
@@ -94,12 +110,8 @@ test "inputs: an archive with another checksum changes nothing" {
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "one", .{}));
 }
 
-test "inputs: a placed library refuses an edit, and placing it again leaves no staging directory" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+/// A library of one file, and what pins it.
+fn small(a: A) !struct { bytes: S, input: pins.Input } {
     var packed_: Io.Writer.Allocating = try .initCapacity(a, 1 << 16);
     var gzip: std.compress.flate.Compress = try .init(&packed_.writer, try a.alloc(u8, std.compress.flate.max_window_len), .gzip, .fastest);
     var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
@@ -107,13 +119,91 @@ test "inputs: a placed library refuses an edit, and placing it again leaves no s
     try gzip.finish();
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(packed_.written(), &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
+    const hex = try a.create([64]u8);
+    hex.* = std.fmt.bytesToHex(digest, .lower);
     var input = pins.library;
-    input.sha256 = &hex;
+    input.sha256 = hex;
+    return .{ .bytes = packed_.written(), .input = input };
+}
+
+test "inputs: without a network the message names what is missing, and the next command fetches it" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const to = try path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "digest", "library" });
+    const packed_ = try small(a);
+    var net: struct {
+        bytes: ?S,
+        fn get(n: *@This(), allocator: A, _: S) !S {
+            return allocator.dupe(u8, n.bytes orelse return error.NetworkUnreachable);
+        }
+    } = .{ .bytes = null };
+    var said: Io.Writer.Allocating = .init(a);
+    for (0..2) |_| {
+        said.clearRetainingCapacity();
+        try t.expectError(error.NetworkUnreachable, once(a, t.io, packed_.input, "https://host/library", to, &said.writer, &net));
+        try t.expectEqualStrings("  fetching the source of the standard library\nnot fetched: https://host/library: NetworkUnreachable\n", said.written());
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "digest/library", .{}));
+    }
+    net.bytes = "not it";
+    try t.expectError(error.InputChecksumMismatch, once(a, t.io, packed_.input, "https://host/library", to, &said.writer, &net));
+    net.bytes = packed_.bytes;
+    try once(a, t.io, packed_.input, "https://host/library", to, &said.writer, &net);
+    try t.expectEqualStrings("one", try tmp.dir.readFileAlloc(t.io, "digest/library/core/lib.rs", a, .limited(8)));
+}
+
+test "inputs: commands that start at once fetch once" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const packed_ = try small(a);
+    const Command = struct {
+        input: pins.Input,
+        bytes: S,
+        to: S,
+        gets: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(u32) = .init(0),
+
+        pub fn get(c: *@This(), allocator: A, _: S) !S {
+            _ = c.gets.fetchAdd(1, .monotonic);
+            // Long enough for the others to come.
+            try Io.sleep(t.io, .fromMilliseconds(100), .awake);
+            return allocator.dupe(u8, c.bytes);
+        }
+        fn run(c: *@This()) void {
+            var ignored: Io.Writer.Discarding = .init(&.{});
+            once(std.heap.page_allocator, t.io, c.input, "https://host/library", c.to, &ignored.writer, c) catch |err| {
+                std.debug.print("fetch: {t}\n", .{err});
+                _ = c.failed.fetchAdd(1, .monotonic);
+            };
+        }
+    };
+    var command: Command = .{ .input = packed_.input, .bytes = packed_.bytes, .to = try path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "digest", "library" }) };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try .spawn(.{}, Command.run, .{&command});
+    for (threads) |thread| thread.join();
+    try t.expectEqual(0, command.failed.raw);
+    try t.expectEqual(1, command.gets.raw);
+    try tmp.dir.access(t.io, "digest/library/core/lib.rs", .{});
+}
+
+test "inputs: a placed library refuses an edit, and placing it again leaves no staging directory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packed_ = try small(a);
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const to = try path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "library" });
-    for (0..2) |_| try place(a, t.io, packed_.written(), input, to);
+    for (0..2) |_| try place(a, t.io, packed_.bytes, packed_.input, to);
     try t.expectError(error.AccessDenied, tmp.dir.openFile(t.io, "library/core/lib.rs", .{ .mode = .write_only }));
     var it = tmp.dir.iterate();
     try t.expectEqualStrings("library", (try it.next(t.io)).?.name);

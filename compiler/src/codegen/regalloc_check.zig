@@ -687,7 +687,7 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn shiftOperand(c: *const Self, v: u32) bool {
-            return (c.deferred[v] or (v >= c.first and v < c.last)) and (c.ops[v] == .shl or c.ops[v] == .lsr);
+            return (c.deferred[v] or (v >= c.first and v < c.last)) and (c.ops[v] == .shl or c.ops[v] == .lsr or c.ops[v] == .ror);
         }
 
         fn member(c: *Self, i: u32) Error!void {
@@ -726,7 +726,7 @@ pub fn For(comptime Isa: type) type {
         /// Records which operands may not trade places.
         fn describe(c: *Self, i: u32, l: u28, r: u28, x: u28) Error!void {
             switch (c.ops[i]) {
-                .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fsub, .fdiv => try c.pair(.arith, l, r),
+                .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .ror, .ror32, .fsub, .fdiv => try c.pair(.arith, l, r),
                 .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try c.pair(.compare, l, r),
                 // x86 compares the other way round so that NaN fails.
                 .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
@@ -1125,6 +1125,13 @@ pub fn For(comptime Isa: type) type {
             c.s.guard = guard;
         }
 
+        /// Whether the home of `v` can hold it where the block begins. A home that is free again there
+        /// goes to a value of the block, and a copy of what it held before is not that value.
+        fn entered(c: *const Self, v: u32) bool {
+            const blk = c.in.f.blocks.items[c.block];
+            return v < blk.inst_start or v >= blk.inst_end or c.ops[v] == .param or c.ops[v] == .phi;
+        }
+
         /// Dependencies when any path may supply the value, null when unusable.
         fn known(c: *Self, cell: Cell) Error!?u28 {
             return switch (cell.tag) {
@@ -1135,14 +1142,14 @@ pub fn For(comptime Isa: type) type {
                 .constant => if (cell.val < c.const_begin) null else 0,
                 .addr => 0,
                 .in => blk: {
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val) {
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val and c.entered(v)) {
                         try c.need(c.block, cell.val, id(v));
                         break :blk @as(u28, 1) << @intCast(k);
                     };
-                    if (c.twin(cell.val)) |t| {
+                    if (c.twin(cell.val)) |t| if (c.entered(t.v)) {
                         try c.need(c.block, cell.val, id(t.v));
                         break :blk t.bit;
-                    }
+                    };
                     break :blk null;
                 },
                 .junk, .joined, .entry, .arg, .undef => null,
@@ -1557,7 +1564,7 @@ pub fn For(comptime Isa: type) type {
                 // Untouched since the pad began, which only the unwinder enters.
                 .caught => return cell.tag == .in and cell.val == c.in.abi.result[0],
                 .copy, .reinterpret => if (try c.isCopy(cell, c.lhs[i])) return true,
-                .shl, .lsr, .asr => if (c.ops[c.rhs[i]] == .const_u64 and c.in.f.constValueAt(c.rhs[i]) & (if (c.in.f.insts.items(.ty)[i] == .u16) @as(u64, 15) else 63) == 0) {
+                .shl, .lsr, .asr, .ror => if (c.ops[c.rhs[i]] == .const_u64 and c.in.f.constValueAt(c.rhs[i]) & (if (c.in.f.insts.items(.ty)[i] == .u16) @as(u64, 15) else 63) == 0) {
                     if (try c.isCopy(cell, c.lhs[i])) return true;
                 },
                 .select => if (c.leaf(c.rhs[i]) == c.leaf(c.aux[i]) and try c.isCopy(cell, c.rhs[i])) return true,

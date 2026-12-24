@@ -53,7 +53,10 @@ impl ByteMask {
 
     #[inline]
     fn first(self, bits: u64) -> Option<usize> {
-        (bits != 0).then(|| bits.trailing_zeros().widen_to::<usize>() / usize::from(self.stride))
+        if bits == 0 {
+            return None;
+        }
+        Some(bits.trailing_zeros().widen_to::<usize>() / usize::from(self.stride))
     }
 
     #[inline]

@@ -1,0 +1,40 @@
+/// What a `.git/index` says of every file: mode, size, time, object and path, folded into one number.
+namespace git_job;
+
+@inline
+fn fold(sum: u64, part: u64) -> u64 { (sum.rotate_left(5u64) ^ part).wrapping_mul(0x9e37_79b9_7f4a_7c15u64) }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let index: git.index.Index = git.index.parse_with(input.view_of(), git.index.Options.with_oids())?
+            let sum: u64 = 0u64
+            for at in 0u64..index.len() {
+                match (index.entry(at), index.entry_oid(at)) {
+                    (.Some(entry), .Some(oid)) => {
+                        let object: u64 = 0u64
+                        for i in 0u64..8u64 { object = object | (oid.byte(i).to_u64() << (8u64 * i)) }
+                        let path: [u8] = entry.path(index)
+                        sum = fold(sum, entry.mode.to_u64())
+                        sum = fold(sum, entry.size.to_u64())
+                        sum = fold(sum, entry.mtime_s.to_u64())
+                        sum = fold(sum, object)
+                        sum = fold(sum, path.len)
+                        sum = fold(sum, if path.len == 0u64 { 0u64 } else { path[path.len - 1u64].to_u64() })
+                    },
+                    _ => return 1u8,
+                }
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_u64(index.len())
+            out.push_byte(' ')
+            out.push_u64(sum)
+            out.push_byte('\n')
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

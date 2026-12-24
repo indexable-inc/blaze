@@ -28,7 +28,6 @@ pub const Pass = enum {
     joined_checks,
     scalar_evolution,
     divisions,
-    gather,
     hoisting,
     /// `vector_rules`: what is known of vectors, above all of masks.
     masks,
@@ -42,10 +41,12 @@ pub const Pass = enum {
     dispatch,
     local_slots,
     heap_layout,
+    gather,
     /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
     proofs,
     // A function that is about to be emitted.
     reductions,
+    rotations,
     byte_search,
     rotation,
     /// The exchange of bytes that a target has one instruction for.

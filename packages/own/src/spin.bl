@@ -167,7 +167,8 @@ unsafe impl<T: Send, Y: Yield + Sync> Sync for SpinMutex<T, Y> {}
 
 impl<T, Y: Yield> SpinMutex<T, Y> {
     /// Unlocked, over `value`. Const: a `static` of these is made as the program loads.
-    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions)]
+    #[blaze::limit(state, trusted = "the pointer cast reads the caller's own value, which nobody else has")]
     pub const fn new(opts: SpinMutexOpts<T, Y>) -> SpinMutex<T, Y> {
         // A const fn may not run a generic destructor, and the const checker counts a
         // destructured parameter as one that may still drop (E0493). Suppress drop *before*

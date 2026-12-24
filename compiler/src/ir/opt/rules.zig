@@ -127,14 +127,15 @@ const table = .{
     .{ "(select (cmp_le 0 x) (cmp_lt x 0) 0)", "0" },
     .{ "(gep x 0 A)", "x" },
     .{ "(address (gep x A B) C)", "(address x A*B+C)", "A*B+C<2^(W/2)" },
+    .{ "(address (add x A) C)", "(address x A+C)", "A+C<2^(W/2)" },
     .{ "(low8 x)", "(bit_and x 0xff)" },
     .{ "(low16 x)", "(bit_and x 0xffff)" },
     .{ "(low32 x)", "(bit_and x 0xffffffff)" },
     .{ "(low64 x)", "x" },
 };
 
-const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A*B+C" };
-const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)" };
+const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A*B+C", @"A+C" };
+const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)" };
 
 pub const Head = union(enum) {
     op: Op,
@@ -226,6 +227,7 @@ fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
         .@"A-B" => a -% b,
         .@"A&B" => a & b,
         .@"A*B+C" => a * b + c,
+        .@"A+C" => a + c,
         .x, .y, .z, .f => comptime unreachable,
     };
 }
@@ -247,6 +249,7 @@ fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
         .@"A!=0" => a != 0,
         // B and C are half words, so this cannot wrap at twice the width.
         .@"A*B+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) * b + c) >> w / 2 == 0,
+        .@"A+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) + c) >> w / 2 == 0,
     };
 }
 

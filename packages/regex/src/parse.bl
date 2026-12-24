@@ -571,10 +571,11 @@ fn parse_with_stacks<A: Allocator + Copy>(
         children,
         ranges,
         named_captures,
-        capture_names: LinearGuard::dismiss(capture_names),
         storage,
         root,
         num_groups: explicit_captures.saturating_add(1),
+        // Last: no call comes between taking the names from their guard and owning them.
+        capture_names: LinearGuard::dismiss(capture_names),
     })
 }
 
