@@ -177,7 +177,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { select: ?passed.Filter = null, script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null, profile: @FieldType(graph.Options, "profile") = .dev };
+const How = struct { select: ?passed.Filter = null, script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null, profile: @FieldType(graph.Options, "profile") = .dev, rust_version: ?[3]u16 = null };
 
 fn matchesTarget(bin: ?S, name: S) bool {
     return std.mem.eql(u8, bin orelse return true, name);
@@ -370,7 +370,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     var lib: ?*Library = null;
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| done(l, w, false);
-    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers, .rust_version = how.rust_version };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
     const planned = project.Ready.of(a, &cache, from, o);
     if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
@@ -558,7 +558,6 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
     try w.print("not {s}: {s}: ", .{ what, dir });
     switch (err) {
         error.MissingLibrarySource => try w.print("the source of the standard library is not on this machine. It belongs in {s}\n", .{try session.pinned(a)}),
-        error.ManifestRustVersion => try w.writeAll("write rust-version as a Rust release such as \"1.82\" or \"1.82.1\"\n"),
         error.MissingScriptCompiler => try w.print("the build scripts of the standard library run first and get Zig {s} as their C compiler, which is not on this machine. It belongs in {s}\n", .{ builtin.zig_version_string, try @import("../rust/host/mod.zig").images.Parts.compiler(a, try userHome()) }),
         else => try w.print("{t}\n", .{err}),
     }
@@ -573,7 +572,7 @@ fn loadFailure(a: A, w: *Io.Writer, rows: ?*Rows, action: S, dir: S, err: anyerr
 
 pub const Command = union(enum) {
     commands: struct { filter: S, collect: *const fn (A, Io, *Io.Writer, *Rows, S) anyerror!u8 },
-    check: struct { dir: S, from: From, stays: bool },
+    check: CheckOptions,
     build: BuildOptions,
     tests: struct { options: TestOptions, args: []const S },
 
@@ -583,7 +582,7 @@ pub const Command = union(enum) {
         var rows = initial;
         const status = switch (command) {
             .commands => |o| try o.collect(rows.a, io, w, &rows, o.filter),
-            .check => |o| try checkRows(io, o.dir, o.from, w, &rows, o.stays),
+            .check => |o| try checkWith(io, checked, o, w, &rows),
             .build => |o| try buildRows(io, o, w, &rows),
             .tests => |o| try runTestsRows(io, o.options, o.args, w, &rows),
         };
@@ -602,6 +601,12 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
 }
 
 pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
+    return checkWith(io, target, .{ .dir = dir, .from = from, .stays = stays }, w, requested);
+}
+
+fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
+    const dir = o.dir;
+    const stays = o.stays;
     var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
@@ -609,7 +614,7 @@ pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, re
     const rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = o.from, .depth = .flow, .rust_version = o.rust_version }) catch |err| {
         if (err == error.Unchanged) return 0;
         return loadFailure(a, w, rows, "checked", dir, err);
     };
@@ -957,19 +962,38 @@ fn expectsValue(args: []const S, i: usize) bool {
     return i != 0 and std.mem.eql(u8, args[i - 1], "--opt");
 }
 
-pub fn checkOptions(args: []const S) ?struct { of: S, from: From } {
+pub const CheckOptions = struct { dir: S, from: From, stays: bool = false, rust_version: ?[3]u16 = null };
+
+pub fn checkOptions(args: []const S) ?CheckOptions {
     var fresh = false;
     var selected: ?S = null;
-    for (args) |arg| {
+    var release: ?[3]u16 = null;
+    var words: Words = .{ .args = args };
+    while (words.next()) |arg| {
         if (std.mem.eql(u8, arg, "--fresh")) {
             if (fresh) return null;
             fresh = true;
+        } else if (std.mem.eql(u8, arg, "--rust-version")) {
+            if (release != null) return null;
+            release = @import("../rust/names/cfg.zig").version(words.next() orelse return null) orelse return null;
         } else {
             if (selected != null or std.mem.startsWith(u8, arg, "-")) return null;
             selected = arg;
         }
     }
-    return .{ .of = selected orelse ".", .from = if (fresh) .fresh else .kept };
+    return .{ .dir = selected orelse ".", .from = if (fresh) .fresh else .kept, .rust_version = release };
+}
+
+test "rust.check rust-version accepts a single explicit release" {
+    const t = std.testing;
+    const selected = checkOptions(&.{ "pkg", "--rust-version", "1.81", "--fresh" }).?;
+    try t.expectEqualStrings("pkg", selected.dir);
+    try t.expect(selected.from == .fresh);
+    try t.expectEqual([3]u16{ 1, 81, 0 }, selected.rust_version.?);
+    try t.expectEqual(null, checkOptions(&.{}).?.rust_version);
+    for ([_][]const S{ &.{"--rust-version"}, &.{ "--rust-version", "old" }, &.{ "--rust-version", "1.81", "--rust-version", "1.82" } }) |args| {
+        try t.expect(checkOptions(args) == null);
+    }
 }
 
 pub const BuildOptions = struct {
@@ -2487,22 +2511,22 @@ test "rust.check rust-version changes library method availability even with a wa
     });
     const lease = try pool.acquirePool(t.io, 2);
     defer lease.release();
-    const old = "rust-version.workspace=true\n[workspace.package]\nrust-version='1.81'";
-    const equal = "rust-version='1.81.1'";
-    // Manifest, whether the caller's success is cached, whether to expect a refusal.
-    for ([_]struct { S, bool, bool }{
+    const manifest = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nrust-version='1.80'\n[dependencies]\ndep={path='dep'}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = manifest });
+    const old = [3]u16{ 1, 81, 0 };
+    const equal = [3]u16{ 1, 81, 1 };
+    // Only the requested release varies. The manifest sets no API ceiling.
+    for ([_]struct { ?[3]u16, bool, bool }{
         .{ old, false, true },
         .{ equal, false, false },
         .{ equal, true, false },
         .{ old, false, true },
-        .{ "", false, false },
+        .{ null, false, false },
         .{ equal, true, false },
-    }) |case| {
-        errdefer std.debug.print("manifest {s}\n", .{case[0]});
-        const manifest = try std.fmt.allocPrint(a, "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n{s}\n[dependencies]\ndep={{path='dep'}}\n", .{case[0]});
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = manifest });
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
         var cache = try project.registry(a, t.io, null);
-        var p = try project.Package.open(a, null, &cache, null, .{ .dir = root, .backing = t.allocator, .goal = .targets, .pool = lease.pool });
+        var p = try project.Package.open(a, null, &cache, null, .{ .dir = root, .backing = t.allocator, .goal = .targets, .pool = lease.pool, .rust_version = case[0] });
         defer p.release();
         var db = try p.front.queries(@intCast(lease.pool.threadCount()));
         const at: verdicts.At = .{ .home = root, .base = @splat(0) };
@@ -2510,6 +2534,8 @@ test "rust.check rust-version changes library method availability even with a wa
         const stored = try verdicts.Verdicts.open(t.io, root);
         defer stored.close();
         const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
+        try t.expectEqual(null, p.plan.built[0].?.options.rust_version);
+        try t.expectEqual(i != 0, try stored.has(verdicts.checkedKey(keys[0])));
         try t.expectEqual(case[1], try stored.has(verdicts.checkedKey(keys[keys.len - 1])));
         const result = try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null, null);
         var out = Io.Writer.Allocating.init(a);

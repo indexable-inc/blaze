@@ -13,19 +13,19 @@ pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
 pub const NewerMethod = struct {
     origin: defs.Origin,
     since: [3]u16,
-    declared: [3]u16,
+    requested: [3]u16,
 };
 
 /// Check only methods the package wrote. In `foreign!(x.m())` the method
 /// belongs to the caller, in `foreign!(x)` the macro can supply its own.
 pub fn newerMethod(c: *const Crate, item: Def, at: defs.Place) ?NewerMethod {
-    const declared = c.options.rust_version orelse return null;
+    const requested = c.options.rust_version orelse return null;
     if (item.owner() == c.options.id) return null;
     const since = switch (c.stability(item)) {
         .stable => |v| v orelse return null,
         else => return null,
     };
-    if (std.mem.order(u16, &since, &declared) != .gt) return null;
+    if (std.mem.order(u16, &since, &requested) != .gt) return null;
     const token = switch (c.ast(at.buffer).get(at.node)) {
         .expr_method => |method| method.name,
         else => return null,
@@ -37,7 +37,7 @@ pub fn newerMethod(c: *const Crate, item: Def, at: defs.Place) ?NewerMethod {
             if (c.contexts.items[context - 1].macro.owner() != c.options.id) return null;
         } else if (!passed(c, source, token)) return null;
     }
-    return .{ .origin = .{ .place = at, .token = token }, .since = since, .declared = declared };
+    return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
 }
 
 /// Every path of `c`, imports last. Methods and associated items are named

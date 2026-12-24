@@ -323,6 +323,8 @@ pub const Names = Front(struct {
 
 pub const Plan = struct {
     units: []const Unit,
+    /// The library method check applies only to the requested packages.
+    rust_version: ?[3]u16 = null,
     needed: []bool,
     built: []?*const Crate,
     /// How long each crate took one thread, where `all` built it.
@@ -475,7 +477,10 @@ pub const Plan = struct {
             put.number(&h, u.package.limit.bits);
             // What a crate may name decides whether it has a fault.
             put.text(&h, u.package.workspace orelse "");
-            put.text(&h, u.package.rust_version orelse "");
+            if (u.primary) if (p.rust_version) |v| {
+                put.text(&h, "--rust-version");
+                for (v) |number| put.number(&h, number);
+            };
             for ([_][]const Str{ u.features, u.cfgs }) |list| {
                 put.number(&h, list.len);
                 for (list) |s| put.text(&h, s);
@@ -714,7 +719,7 @@ pub const Plan = struct {
             .edition = u.edition,
             .limit = u.package.limit,
             .program = u.target.kind != .lib and u.target.kind != .proc_macro and !u.harness,
-            .rust_version = if (u.package.rust_version) |v| cfg.version(v) orelse return error.ManifestRustVersion else null,
+            .rust_version = if (u.primary) p.rust_version else null,
             .cfg = try cfg.Set.fromFlags(a, u.cfgs, u.features),
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},

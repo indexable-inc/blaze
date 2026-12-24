@@ -63,7 +63,7 @@ pub const Options = struct {
     /// The text of `file`, when nobody shall read it.
     source: ?Str = null,
     edition: ids.Edition,
-    /// The package's declared minimum Rust release. Does not change cfg(version).
+    /// Requested by blaze check --rust-version. Does not change cfg(version).
     rust_version: ?[3]u16 = null,
     limit: @import("../effect.zig").PackageLimit = .{},
     /// It is to run, so it needs a `main`.
