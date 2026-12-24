@@ -55,7 +55,31 @@ impl Head {
         }
     }
 
-    fn integer(n: Int) -> Self {
+    pub(crate) fn null() -> Self {
+        Self { bytes: HeadBytes::Inline([NULL]) }
+    }
+
+    pub(crate) fn boolean(b: bool) -> Self {
+        Self { bytes: HeadBytes::Inline([if b { TRUE } else { FALSE }]) }
+    }
+
+    pub(crate) fn bytes(len: usize) -> Self {
+        Self::new(major::BYTES, wide(len))
+    }
+
+    pub(crate) fn text(len: usize) -> Self {
+        Self::new(major::TEXT, wide(len))
+    }
+
+    pub(crate) fn list(len: usize) -> Self {
+        Self::new(major::ARRAY, wide(len))
+    }
+
+    pub(crate) fn map(len: usize) -> Self {
+        Self::new(major::MAP, wide(len))
+    }
+
+    pub(crate) fn integer(n: Int) -> Self {
         // Int spans i64::MIN through u64::MAX. For negatives, !v = -1 - v.
         let v = n.as_i128();
         if v < 0 {
@@ -65,7 +89,7 @@ impl Head {
         }
     }
 
-    fn float(x: f64) -> Self {
+    pub(crate) fn float(x: f64) -> Self {
         let half = if x.is_nan() { Some(NAN_HALF) } else { to_half(x) };
         let bytes = if let Some(half) = half {
             let [a, b] = half.to_be_bytes();
@@ -98,14 +122,14 @@ impl<'a> Event<'a> {
     /// Definite-length containers need no closing bytes.
     pub(crate) fn parts(self) -> Option<(Head, &'a [u8])> {
         let head = match self {
-            Self::Null => Head { bytes: HeadBytes::Inline([NULL]) },
-            Self::Bool(b) => Head { bytes: HeadBytes::Inline([if b { TRUE } else { FALSE }]) },
+            Self::Null => Head::null(),
+            Self::Bool(b) => Head::boolean(b),
             Self::Int(n) => Head::integer(n),
             Self::Float(x) => Head::float(x),
-            Self::Bytes(bytes) => return Some((Head::new(major::BYTES, wide(bytes.len())), bytes)),
-            Self::Text(t) | Self::Key(t) => return Some((Head::new(major::TEXT, wide(t.len())), t.as_bytes())),
-            Self::StartList { len } => Head::new(major::ARRAY, wide(len)),
-            Self::StartMap { len } => Head::new(major::MAP, wide(len)),
+            Self::Bytes(bytes) => return Some((Head::bytes(bytes.len()), bytes)),
+            Self::Text(t) | Self::Key(t) => return Some((Head::text(t.len()), t.as_bytes())),
+            Self::StartList { len } => Head::list(len),
+            Self::StartMap { len } => Head::map(len),
             Self::EndList | Self::EndMap => return None,
         };
         Some((head, &[]))
@@ -138,18 +162,16 @@ pub fn int<A: Allocator>(out: &mut Vec<u8, A>, n: Int) {
 }
 
 pub fn bytes<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
-    out.extend_from_slice(Head::new(major::BYTES, wide(bytes.len())).as_bytes());
-    out.extend_from_slice(bytes);
+    Head::bytes(bytes.len()).append(out, bytes);
 }
 
 /// The head of a byte string of `len` bytes, which the caller appends (from parts).
 pub fn bytes_head<A: Allocator>(out: &mut Vec<u8, A>, len: usize) {
-    out.extend_from_slice(Head::new(major::BYTES, wide(len)).as_bytes());
+    out.extend_from_slice(Head::bytes(len).as_bytes());
 }
 
 pub fn text<A: Allocator>(out: &mut Vec<u8, A>, text: &str) {
-    out.extend_from_slice(Head::new(major::TEXT, wide(text.len())).as_bytes());
-    out.extend_from_slice(text.as_bytes());
+    Head::text(text.len()).append(out, text.as_bytes());
 }
 
 pub fn boolean<A: Allocator>(out: &mut Vec<u8, A>, value: bool) {

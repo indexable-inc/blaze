@@ -508,6 +508,31 @@ fn rejected_values_do_not_advance_the_stream() {
 }
 
 #[test]
+fn field_stream_and_value_writers_agree_at_head_boundaries() {
+    for len in [0, 1, 23, 24, 255, 256] {
+        let storage = blaze_own::Inline::<16_384>::new();
+        let alloc = &storage;
+        let data = [b'x'; 256];
+        let text = must_ok(core::str::from_utf8(&data[..len]), "ASCII text");
+        let mut bytes = Vec::new_in(alloc);
+        crate::array(&mut bytes, 3);
+        crate::uint(&mut bytes, crate::wide(len));
+        crate::text(&mut bytes, text);
+        crate::bytes(&mut bytes, text.as_bytes());
+        let value = must_ok(read_in(&bytes, Limits::DEFAULT, alloc), "read fields");
+        assert_eq!(to_vec_in(&value, alloc).as_slice(), bytes.as_slice());
+        let mut streamed = Vec::new_in(alloc);
+        let mut encoder = Encoder::new_in(&mut streamed, alloc);
+        let mut decoder = must_ok(Decoder::new_in(&bytes, Limits::DEFAULT, alloc), "decode fields");
+        while let Some(item) = must_ok(decoder.next(), "read field") {
+            must_ok(encoder.event(&item.event), "write field");
+        }
+        must_ok(encoder.finish(), "finish fields");
+        assert_eq!(streamed.as_slice(), bytes.as_slice());
+    }
+}
+
+#[test]
 fn writers_append_after_existing_bytes() {
     let storage = blaze_own::Inline::<64>::new();
     let stack = blaze_own::Inline::<1024>::new();
