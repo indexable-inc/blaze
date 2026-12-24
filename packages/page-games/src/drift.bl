@@ -14,7 +14,7 @@ type Smoke(x: f64, y: f64, life: f64, radius: f64)
 type Track(
     road: [[Pose;16];14], car: Pose, vx: f64, vy: f64, spin: f64, near: usize,
     cam_x: f64, cam_y: f64, half: bool, elapsed: f64, best: f64, last: f64,
-    take: [[Pose;32];32], ghost: [[Pose;32];32], marks: [[Tread;30];15], mark: usize,
+    take: replay::Track<Pose, 1024>, ghost: replay::Track<Pose, 1024>, marks: [[Tread;30];15], mark: usize,
     smoke: [Smoke;32], plume: usize,
     trees: [[Pose;30];3],
 )
@@ -109,10 +109,12 @@ impl Track {
                 s.points = (self.best*100.0+0.5) as u32;
             }
             self.elapsed = 0.0;
+            self.take.clear();
         }
         self.near = k;
         let frame = (self.elapsed*20.0) as usize;
-        if frame < 1024 { self.take[frame/32][frame%32] = car; }
+        // The clock advances by at most 34 ms. Keep the first 51.2 seconds.
+        if frame < 1024 { self.take.record(frame, car); }
         let mut steer = s.horizontal();
         if steer == 0.0 && s.down() { steer = (f.x/5.0).clamp(-1.0,1.0); }
         if f.demo {
@@ -166,7 +168,9 @@ impl Track {
             if (p.x-self.cam_x).abs() > f.w*0.5+2.0 || (p.y-self.cam_y).abs() > f.h*0.5+2.0 { continue; }
             write!(out,r##"<path transform="translate({:.2} {:.2}) rotate({:.1})" stroke="black" opacity="{:.2}" stroke-width=".24" d="M-1.02 -.5h.44M-1.02 .5h.44"/>"##,p.x,p.y,p.angle*360.0/TAU,mark.density)?;
         }
-        if self.elapsed < self.best && frame < 1024 { body(mut out,self.ghost[frame/32][frame%32],true,0.0)?; }
+        if self.elapsed < self.best {
+            if let Some(pose) = self.ghost.at(frame) { body(mut out,pose,true,0.0)?; }
+        }
         body(mut out,self.car,false,self.spin)?;
         for q in &self.smoke {
             if q.life <= 0.0 { continue; }

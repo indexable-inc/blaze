@@ -1,0 +1,77 @@
+//! Record a bounded sequence of samples at integer ticks and seek in constant time.
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// Samples occupy consecutive ticks starting at zero. A copy preserves the
+/// recording even when the original begins another run.
+#[derive(Clone, Copy)]
+type Track<T, const N: usize>(frames: [T; N], len: usize)
+
+impl<T: Copy + Default, const N: usize> Default for Track<T, N> {
+    fn default() -> Self {
+        Self { frames: [T::default(); N], len: 0 }
+    }
+}
+
+impl<T: Copy, const N: usize> Track<T, N> {
+    /// Record a complete run in tick order.
+    fn generate(move sample: impl FnMut(usize) -> T) -> Self {
+        Self { frames: core::array::from_fn(move sample), len: N }
+    }
+
+    /// Append the next tick or replace a recorded sample. A gap or a tick
+    /// beyond capacity returns false and leaves the recording unchanged.
+    fn record(mut self, tick: usize, value: T) -> bool {
+        if tick > self.len { return false; }
+        let Some(slot) = self.frames.get_mut(tick) else { return false; };
+        *slot = value;
+        self.len = self.len.max(tick + 1);
+        true
+    }
+
+    fn at(self, tick: usize) -> Option<T> {
+        if tick >= self.len { return None; }
+        self.frames.get(tick).copied()
+    }
+
+    /// Forget the visible prefix without clearing the underlying storage.
+    fn clear(mut self) { self.len = 0; }
+}
+
+#[test]
+fn seek_revise_and_restart() {
+    let mut run = Track::<i32, 3>::default();
+    assert_eq!(run.at(0), None);
+    assert!(run.record(0, 10));
+    assert!(run.record(0, 11));
+    assert!(!run.record(2, 22));
+    assert_eq!(run.at(1), None);
+    assert!(run.record(1, 12));
+    assert!(run.record(2, 14));
+    assert!(!run.record(3, 16));
+    assert_eq!(run.at(3), None);
+    assert_eq!(run.at(0), Some(11));
+    let saved = run;
+    run.clear();
+    assert_eq!(run.at(2), None);
+    assert_eq!(saved.at(2), Some(14));
+    assert!(run.record(0, 19));
+    assert_eq!(run.at(0), Some(19));
+    assert_eq!(run.at(1), None);
+}
+
+#[test]
+fn generate_visits_ticks_once_in_order() {
+    let mut total = 0;
+    let run = Track::<usize, 4>::generate(|tick| { total += tick; total });
+    assert_eq!(run.at(3), Some(6));
+    assert_eq!(run.at(2), Some(3));
+    assert_eq!(run.at(4), None);
+}
+
+#[test]
+fn empty_storage_has_no_ticks() {
+    let mut run = Track::<u8, 0>::default();
+    assert!(!run.record(0, 1));
+    assert_eq!(run.at(usize::MAX), None);
+}

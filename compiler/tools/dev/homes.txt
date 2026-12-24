@@ -35,12 +35,14 @@ column buffers, dictionaries and random access encodings	packages/columns	blaze_
 compile-time reflection	packages/reflect	blaze_reflect
 cpu LIR optimization and verified rewrites	packages/lir	blaze_lir::simplify
 cpu instruction set capabilities	packages/cpu	blaze_cpu
+damped springs and motion integration	packages/physics	blaze_physics::Motion
 deep-water waves and wind	packages/ocean	blaze_ocean::Sea
 deflate, gzip, crc32, adler32	packages/deflate	blaze_deflate
 diff and patch	packages/diff	blaze_diff
 digests and checksums	packages/digest	blaze_digest
 entity component system and relations	packages/ecs	blaze_ecs::Id
 error context and reporting	packages/error	blaze_error
+falling grains and material simulation	packages/grain	blaze_grain::Grid
 fixture range markers	packages/fixture-range	blaze_fixture_range
 fnv-1a	packages/hash	blaze_hash::fnv
 fuzzy search and ranking	packages/fuzzy	blaze_fuzzy::Matcher
@@ -71,6 +73,7 @@ memoization and incremental dependency graphs	packages/memo	blaze_memo
 module lifetimes and stable backing	packages/module_region	blaze_module_region
 nested byte budgets	packages/budget	blaze_budget
 newtypes and affine offsets	packages/newtype	blaze_newtype
+npc actions and priority selection	packages/npc	blaze_npc::Decision
 one-time passwords, base32 and pem	packages/otp	blaze_otp
 ownership and capability reachability	packages/reach	blaze_reach
 phf	packages/phf	blaze_phf::Phf
@@ -83,6 +86,7 @@ radix sort	packages/radix	blaze_radix::Radix
 ragged rows (CSR)	packages/own	blaze_own::cap::Lists
 repeating earlier output (an LZ77 match)	packages/own	blaze_own::copy_back
 row queries	packages/rows	blaze_rows
+sampled motion recording and playback	packages/replay	blaze_replay::Track
 secrets and constant-time equality	packages/secret	blaze_secret
 semver	packages/semver	blaze_semver::Version
 sha-1	packages/sha1	blaze_sha1

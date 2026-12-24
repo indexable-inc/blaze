@@ -1,0 +1,167 @@
+//! Falling sand, fluids, plant growth and combustion on a finite grid.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+type Material { Air | Sand | Water | Seed | Fire | Stone | Oil }
+
+/// Life is fuel for fire or a seed's remaining growth. Variation follows the
+/// particle and its low bit determines the preferred direction of liquid flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+type Cell(material: Material, life: u8, variation: u8, moved: bool)
+
+const EMPTY: Cell = Cell(material: .Air, life: 0, variation: 0, moved: false);
+
+/// Rows grow downwards. The outermost row and column on each side are walls.
+/// A grid narrower or shorter than three cells has no interior.
+type Grid<const W: usize, const H: usize>(cells: [[Cell; W]; H], right: bool)
+
+impl<const W: usize, const H: usize> Default for Grid<W,H> {
+    fn default() -> Self { Self { cells: [[EMPTY; W]; H], right: false } }
+}
+
+impl<const W: usize, const H: usize> Grid<W,H> {
+    fn clear(mut self) {
+        self.cells.as_flattened_mut().fill(EMPTY);
+        self.right = false;
+    }
+
+    /// Fill a disk, clipped to the interior. Stone replaces all materials and
+    /// air erases. Other materials fill empty cells with the given probability.
+    /// Supply uniform random draws in the half-open interval from zero to one.
+    fn pour(mut self, x: i32, y: i32, radius: u8, material: Material, density: f64,
+            move mut random: impl FnMut() -> f64) {
+        let r = i32::from(radius);
+        for dy in -r..=r {
+            let row = y.saturating_add(dy) as usize;
+            if row == 0 || row >= H || row+1 >= H { continue; }
+            for dx in -r..=r {
+                let col = x.saturating_add(dx) as usize;
+                if col == 0 || col >= W || col+1 >= W || dx*dx+dy*dy > r*r { continue; }
+                let target = &mut self.cells[row][col];
+                if material == .Air { *target = EMPTY; continue; }
+                if material != .Stone && (target.material != .Air || random() >= density) { continue; }
+                let variation = (random()*34.0) as u8;
+                let life = match material {
+                    .Seed => (14.0+random()*26.0) as u8,
+                    .Fire => (30.0+random()*30.0) as u8,
+                    .Air | .Sand | .Stone | .Water | .Oil => 0,
+                };
+                *target = Cell(material:material,life:life,variation:variation,moved:false);
+            }
+        }
+    }
+
+    /// Advance one tick from bottom to top. Alternating the horizontal order
+    /// prevents a persistent bias. A displaced particle cannot move again.
+    fn step(mut self, move mut random: impl FnMut() -> f64) {
+        if W < 3 || H < 3 { return; }
+        self.right = !self.right;
+        let cells = self.cells.as_flattened_mut();
+        for p in cells.iter_mut() { p.moved = false; }
+        for row in 1..H-1 {
+            let base = (H-1-row)*W;
+            for col in 1..W-1 {
+                let x = if self.right { col } else { W-1-col };
+                let i = base+x;
+                if i < W || i >= cells.len()-W || i >= cells.len() { continue; }
+                let mut current = cells[i];
+                let c = current.material;
+                if c == .Air || c == .Stone || current.moved { continue; }
+                let a = if random() < 0.5 { i-1 } else { i+1 };
+                let down = i+W;
+                let up = i-W;
+                let Some(below) = cells.get(down).copied() else { continue; };
+                let Some(diagonal) = cells.get(a+W).copied() else { continue; };
+                if c == .Sand {
+                    if loose(below.material) { swap(mut cells,W,i,down); }
+                    else if loose(diagonal.material) && cells.get(a).is_some_and(|p| loose(p.material)) { swap(mut cells,W,i,a+W); }
+                } else if c == .Water || c == .Oil {
+                    if below.material == .Air || (c == .Water && below.material == .Oil) { swap(mut cells,W,i,down); }
+                    else if diagonal.material == .Air || (c == .Water && diagonal.material == .Oil) { swap(mut cells,W,i,a+W); }
+                    else {
+                        let mut target = i;
+                        for _ in 0..if c == .Water { 5 } else { 2 } {
+                            let j = if current.variation&1 == 1 { target+1 } else { target-1 };
+                            if j <= base || j >= base+W-1 || j >= cells.len() || cells[j].material != .Air { break; }
+                            target = j;
+                        }
+                        if target != i { swap(mut cells,W,i,target); }
+                        else if i < cells.len() { cells[i].variation ^= 1; }
+                    }
+                } else if c == .Seed {
+                    let Some(above) = cells.get(up).copied() else { continue; };
+                    if current.life > 0 && below.material == .Air && above.life == 0 && above.material != .Seed
+                        && cells.get(i-1).is_some_and(|p| p.material != .Seed)
+                        && cells.get(i+1).is_some_and(|p| p.material != .Seed) {
+                        swap(mut cells,W,i,down);
+                        continue;
+                    }
+                    // Drinking water lets a seed branch out and grow above the waterline.
+                    for j in [i-1,i+1,down,up] {
+                        let Some(water) = cells.get_mut(j) else { continue; };
+                        if water.material != .Water || random() >= 0.1 { continue; }
+                        water.material = .Air;
+                        if current.life < 90 { current.life += 8; }
+                        let u = if random() < 0.55 { up } else { a-W };
+                        if let Some(bud) = sprout(mut cells,W,u,current.life,true) {
+                            bud.variation = (random()*34.0) as u8;
+                        }
+                    }
+                    if current.life > 2 && random() < 0.02 {
+                        let u = if random() < 0.5 { up } else { a-W };
+                        if let Some(bud) = sprout(mut cells,W,u,current.life,false) {
+                            bud.variation = (random()*34.0) as u8;
+                            current.life = 1;
+                        }
+                    }
+                    if i < cells.len() { cells[i] = current; }
+                } else {
+                    for j in [i-1,i+1,down,up,down+1,down-1] {
+                        if j >= cells.len() { continue; }
+                        let neighbor = &mut cells[j];
+                        let kind = neighbor.material;
+                        if kind == .Water {
+                            current.material = .Air;
+                            if random() < 0.5 { neighbor.material = .Air; }
+                        } else if (kind == .Seed && random() < 0.09) || (kind == .Oil && random() < 0.22) {
+                            neighbor.material = .Fire;
+                            neighbor.life = if kind == .Oil { (50.0+random()*40.0) as u8 } else { (30.0+random()*30.0) as u8 };
+                            neighbor.moved = true;
+                        }
+                    }
+                    if i >= cells.len() { continue; }
+                    let fire = &mut cells[i];
+                    if fire.life < 2 || current.material != .Fire { fire.material = .Air; continue; }
+                    fire.life -= 1;
+                    let u = if random() < 1.0/3.0 { up } else { a-W };
+                    if u < cells.len() && cells[u].material == .Air && random() < 0.55 { swap(mut cells,W,i,u); }
+                }
+            }
+        }
+    }
+}
+
+fn sprout(cells: &mut [Cell], width: usize, i: usize, life: u8, wet: bool) -> Option<&mut Cell> {
+    if width == 0 || i <= width || i%width == 0 || i%width == width-1 { return None; }
+    let bud = cells.get_mut(i)?;
+    if bud.material != .Air && !(wet && bud.material == .Water) { return None; }
+    bud.material = .Seed;
+    bud.life = life.saturating_sub(2);
+    Some(bud)
+}
+
+fn loose(kind: Material) -> bool { kind == .Air || kind == .Water || kind == .Oil }
+
+fn swap(cells: &mut [Cell], width: usize, i: usize, j: usize) {
+    if width == 0 || width > cells.len() || j < width || j >= cells.len()-width || j%width == 0 || j%width == width-1 { return; }
+    if i < cells.len() && j < cells.len() {
+        cells[i].moved = true;
+        cells[j].moved = true;
+        cells.swap(i,j);
+    }
+}

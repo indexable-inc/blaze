@@ -7,6 +7,11 @@ uniforms. A resumed tab advances at most 100 ms. The display flags select night
 with bit 0 and reduced motion with bit 1. The module mask disables the sea,
 physics and crew motion with bits 0, 1 and 2 respectively.
 
+[physics](/packages/physics/src/lib.bl) advances the three damped springs and
+eases the camera toward its target. [npc](/packages/npc/src/lib.bl) ranks
+available jobs for each sailor. The ship supplies the work to do, the cost
+of reaching a station, and the number of places left at each station.
+
 The GPU evaluates a wind-driven wave spectrum, runs a two-dimensional inverse
 FFT and writes displacement, slope and breaking-wave textures. Before drawing
 the surface it samples the displaced water at eleven positions under the hull.

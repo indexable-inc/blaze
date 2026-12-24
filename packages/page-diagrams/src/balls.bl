@@ -1,5 +1,5 @@
-//! The live example edits its rules in place. The recorded one reconstructs the same
-//! 240 Hz trajectory on every seek, including its exact contact ticks.
+//! The live example edits its rules in place. The recording stores all 240 Hz
+//! samples once so each seek reads the exact contact ticks.
 type Live(
     x: f64, y: f64, u: f64, v: f64, gravity: u32, bounce: u32,
     off: u32, age: f64, last: f64, edits: u32,
@@ -69,23 +69,30 @@ fn live(out: &mut impl core::fmt::Write, b: &mut Live, t: f64) -> core::fmt::Res
     Ok(())
 }
 
-fn replay(out: &mut impl core::fmt::Write, time: u32) -> core::fmt::Result {
+type Recording = replay::Track<(f64, f64), 1921>;
+
+fn record() -> Recording {
     let h = 1.0 / 240.0;
     let (mut x, mut y, mut u, mut v) = (0.06, 0.9, 0.31, 0.0);
-    let tick = (time * 240 + 50) / 100;
-    let mut point = (x, y);
-    out.write_str(r#"<path fill="none" d=""#)?;
-    for i in 0..=1920 {
-        if i == tick { point = (x, y); }
-        if i % 6 == 0 {
-            let cmd = if i == 0 { "M" } else { "L" };
-            write!(out, "{cmd}{:.1} {:.1}", x * 400.0, (1.0 - y) * 110.0)?;
-        }
+    Recording::generate(|_| {
+        let point = (x, y);
         v -= 2.6 * h;
         x += u * h;
         y += v * h;
         if y < 0.07 { y = 0.07; v *= -0.80; }
         if x > 0.97 || x < 0.03 { u = -u; }
+        point
+    })
+}
+
+fn seek(out: &mut impl core::fmt::Write, run: Recording, time: u32) -> core::fmt::Result {
+    let tick = (time * 240 + 50) / 100;
+    let point = run.at(tick as usize).ok_or(core::fmt::Error)?;
+    out.write_str(r#"<path fill="none" d=""#)?;
+    for i in (0..=1920).step_by(6) {
+        let (x, y) = run.at(i).ok_or(core::fmt::Error)?;
+        let cmd = if i == 0 { "M" } else { "L" };
+        write!(out, "{cmd}{:.1} {:.1}", x * 400.0, (1.0 - y) * 110.0)?;
     }
     out.write_str("\"/>")?;
     let (x, y) = point;
