@@ -57,33 +57,35 @@ fn explain(out: &mut impl core::fmt::Write, grants: u32) -> core::fmt::Result {
 }
 
 fn draw(out: &mut impl core::fmt::Write, s: &mut super::State, t: f64) -> core::fmt::Result {
-    let ease = 1.0 - math::exp(-20.0 * (t - s.switch_time).max(0.0));
+    let b = &mut s.scene;
+    let ease = if b.still { 1.0 } else { 1.0 - math::exp(-20.0 * (t - s.switch_time).max(0.0)) };
     s.switch_time = t;
-    out.write_str(r##"<defs>
-<linearGradient id="porcelain" x1=".4" x2=".62" y2="1"><stop stop-color="#fff" stop-opacity=".38"/><stop offset=".13" stop-color="#fff" stop-opacity=".12"/><stop offset=".86" stop-color="#64503a" stop-opacity=".04"/><stop offset="1" stop-color="#201609" stop-opacity=".25"/></linearGradient>
-<linearGradient id="inset" x2=".2" y2="1"><stop stop-color="#130f09" stop-opacity=".58"/><stop offset=".33" stop-color="#000" stop-opacity=".06"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>
-<g id="rim" style="filter:drop-shadow(8px 9px 6px #0003)">
-<rect x="-81" y="-48" width="162" height="100" rx="8" fill="light-dark(#b6b3aa,#242423)"/>
-<rect x="-81" y="-52" width="162" height="99" rx="8" fill="light-dark(#e7e4dc,#474746)" stroke="#fff4" stroke-width="2"/>
-<rect x="-81" y="-52" width="162" height="99" rx="8" fill="url(#porcelain)"/></g>
-<g id="slider" style="filter:drop-shadow(4px 5px 4px #0006)">
-<rect x="-36" y="-36" width="72" height="72" rx="13" fill="light-dark(#ada99e,#535352)"/>
-<rect x="-36" y="-39" width="72" height="71" rx="13" fill="light-dark(#f7f5ef,#b9b9b8)" stroke="#fff7" stroke-width="2"/>
-<rect x="-36" y="-39" width="72" height="71" rx="13" fill="url(#porcelain)"/>
-<path d="M-8 -20v35M0 -20v35M8 -20v35" stroke="#fff8" stroke-width="4" stroke-linecap="round"/>
-<path d="M-9 -21v35M-1 -21v35M7 -21v35" stroke="light-dark(#cbc8be,#888)" stroke-width="3.6" stroke-linecap="round"/></g>
-</defs>"##)?;
+    b.start(11.0, 0.5, 0.5, b.over);
+    let scale = (b.aspect / 3.0).min(1.0);
+    let body = if b.dark { [0.20, 0.20, 0.205] } else { [0.84, 0.83, 0.80] };
+    let frame = if b.dark { [0.27, 0.27, 0.275] } else { super::scene::CREAM };
+    let slider = if b.dark { [0.72, 0.72, 0.71] } else { [0.96, 0.95, 0.93] };
+    let grip = if b.dark { [0.50; 3] } else { [0.78, 0.77, 0.74] };
+    let w = 0.66 * scale;
+    let h = 0.40 * scale;
+    let edge = 0.075 * scale;
     for (i, at) in s.switches.iter_mut().enumerate() {
         let active = s.grants & (1 << i) != 0;
-        *at += ((active as u32) as f64 - *at) * ease;
-        let x = 150 + i * 300;
-        let color = if i == 0 { "#196678" } else { "#ff6505" };
-        let slide = (*at * 2.0 - 1.0) * 33.0;
-        write!(out, r##"<g transform="translate({x} 120)" style="cursor:pointer">
-<use href="#rim"/><rect x="-66" y="-35" width="132" height="65" rx="4" fill="light-dark(#9d9b94,#20201f)"/>
-<rect x="-66" y="-35" width="132" height="65" rx="4" fill="{color}" opacity="{:.3}"/>
-<rect x="-66" y="-35" width="132" height="65" rx="4" fill="url(#inset)"/>
-<use href="#slider" x="{slide:.2}"/></g>"##, *at)?;
+        *at += (active as u32 as f64 - *at) * ease;
+        let x = (i as f64 - 1.5) * b.aspect * 0.5;
+        let fill = if i != 0 && *at > 0.5 { super::scene::HOT } else { super::scene::TEAL };
+        let mix = |a: f64, b: f64| a * 0.72 * (1.0 - *at) + b * *at;
+        let inset = [mix(body[0], fill[0]), mix(body[1], fill[1]), mix(body[2], fill[2])];
+        for d in [-1.0, 1.0] {
+            b.add([x, d * (h - edge), 0.12 * scale], [w, edge, 0.12 * scale], 0.05 * scale, frame, 0.0)?;
+            b.add([x + d * (w - edge), 0.0, 0.12 * scale], [edge, h, 0.12 * scale], 0.05 * scale, frame, 0.0)?;
+        }
+        b.add([x, 0.0, 0.02 * scale], [w - edge, h - edge, 0.02 * scale], 0.01, inset, 0.0)?;
+        let dx = x + (*at * 2.0 - 1.0) * 0.27 * scale;
+        b.add([dx, 0.0, 0.15 * scale], [0.29 * scale, 0.29 * scale, 0.12 * scale], 0.10 * scale, slider, 0.0)?;
+        for d in [-1.0, 0.0, 1.0] {
+            b.add([dx + d * 0.07 * scale, 0.0, 0.268 * scale], [0.014 * scale, 0.15 * scale, 0.012 * scale], 0.01 * scale, grip, 0.0)?;
+        }
     }
     explain(mut *out, s.grants)
 }

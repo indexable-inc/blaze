@@ -1,81 +1,96 @@
-//! Rounded tile faces, side walls and contact shadows for the three block views.
-//! The race, mask and memory scan advance only when their view is drawn.
-
-fn marble(out: &mut impl core::fmt::Write, id: &str, grey: bool) -> core::fmt::Result {
-    let (hi, mid, lo) = if grey { ("#e1e1df", "#7c7c7b", "#343434") } else { ("#ffb070", "#ff6a00", "#a83a00") };
-    write!(out, r#"<radialGradient id="{id}" cx=".33" cy=".27" r=".74"><stop stop-color="{hi}"/><stop offset=".48" stop-color="{mid}"/><stop offset="1" stop-color="{lo}"/></radialGradient>"#)
-}
+//! Motion in stage coordinates. Positive y points up. Height is always two
+//! and width follows the current canvas, including on narrow screens.
+use super::scene::{CREAM, HOT, TEAL};
 
 fn race(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> core::fmt::Result {
-    if state.race < 0.0 { state.race = t; }
-    let time = (t - state.race).max(0.0) / 1.5;
-    out.write_str("<defs>")?;
-    marble(mut *out, "run-fast", false)?;
-    marble(mut *out, "run-slow", true)?;
-    out.write_str(r##"<linearGradient id="lane-shadow" x2="0" y2="1"><stop stop-color="#0006"/><stop offset=".43" stop-color="#0001"/><stop offset="1" stop-color="#fff3"/></linearGradient>
-<g id="track" style="filter:drop-shadow(3px 4px 4px #0002)">
-<rect x="7" y="-27" width="1186" height="55" rx="5" fill="light-dark(#e7e4dc,#3d3d3e)" stroke="#fff4" stroke-width="2"/>
-<rect x="18" y="-6" width="1164" height="13" rx="2" fill="light-dark(#b4b2aa,#222)"/>
-<rect x="18" y="-6" width="1164" height="13" rx="2" fill="url(#lane-shadow)"/></g></defs>"##)?;
+    let b = &mut state.scene;
+    if state.race < 0.0 && b.close { state.race = t; }
+    let time = if b.still { 99.0 } else if state.race < 0.0 { 0.0 } else { (t - state.race).max(0.0) / 1.5 };
+    b.start(14.0, 0.5, 0.5, false);
+    let x0 = -b.aspect + 0.30;
+    let x1 = b.aspect - 0.30;
+    let board = if b.dark { [0.24, 0.24, 0.245] } else { CREAM };
+    let line = if b.dark { [0.13, 0.13, 0.135] } else { [0.70, 0.69, 0.66] };
+    let grey = if b.dark { [0.60; 3] } else { [0.42; 3] };
     for (index, build) in [(1, 0.1f64), (2, 1.0)] {
-        let (y, paint, gate) = if index == 1 { (77, "run-fast", "#19667c") } else { (194, "run-slow", "#717171") };
+        let (y, paint, gate) = if index == 1 { (0.36, HOT, TEAL) } else { (-0.62, grey, [0.45; 3]) };
         let going = (time - build).clamp(0.0, 1.0);
-        let x = 36.0 + 1128.0 * going;
         let rise = (going * 9.0).min(1.0);
-        write!(out, r##"<g transform="translate(0 {y})"><use href="#track"/>
-<g fill="{gate}" stroke="#0002" style="filter:drop-shadow(3px 4px 3px #0003)">
-<rect x="1182" y="-24" width="5" height="48" rx="2"/><rect x="62" y="-24" width="5" height="48" rx="2" opacity="{:.2}"/>"##, 1.0 - rise)?;
-        if time < build + 0.12 {
-            for i in 0..8 {
-                if time / build > i as f64 / 8.0 {
-                    write!(out, r#"<rect x="16" y="{}" width="11" height="3" rx="1"/>"#, 13 - i * 4)?;
-                }
+        b.add([0.0, y, 0.03], [b.aspect - 0.06, 0.23, 0.03], 0.03, board, 0.0)?;
+        b.add([0.0, y, 0.062], [b.aspect - 0.16, 0.055, 0.004], 0.004, line, 0.0)?;
+        b.add([x0 + 0.24, y, 0.15 - rise * 0.16], [0.022, 0.20, 0.13], 0.02, gate, 0.0)?;
+        for i in 0..8 {
+            if time / build > i as f64 / 8.0 && time < build + 0.12 {
+                b.add([x0 - 0.12, y, 0.08 + i as f64 * 0.03], [0.05, 0.10, 0.013], 0.01, gate, 0.0)?;
             }
         }
-        write!(out, r##"</g><circle cx="{x:.2}" r="16" fill="url(#{paint})" style="filter:drop-shadow(7px 8px 4px #0005)"/></g>"##)?;
-    }
-    for (index, build) in [(1, 0.1f64), (2, 1.0)] {
-        let status = if time < build { "building" } else if time < build + 1.0 { "running" }
+        b.add([x0 + (x1 - x0) * going, y, 0.19], [0.13; 3], 0.13, paint, 0.0)?;
+        b.add([x1 + 0.17, y, 0.13], [0.02, 0.20, 0.13], 0.02, gate, 0.0)?;
+        let status = if time < build { "building" } else if going < 1.0 { "running" }
             else if index == 1 { "1.1 s" } else { "2.0 s" };
         write!(out, r##"<template data-target="#speed .lane:nth-of-type({index}) span">{status}</template>"##)?;
     }
     Ok(())
 }
 
-fn proof(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> core::fmt::Result {
-    let mask = state.mask;
+fn spacing(aspect: f64) -> f64 { (2.0 * aspect * 0.97 / 24.0).min(0.62) }
+
+fn go(s: &mut super::State, index: u32, t: f64) {
+    if s.mask >= 16 || t - s.jump < 0.30 { return; }
+    s.from = s.to;
+    s.to = index & s.mask;
+    s.jump = t;
+}
+
+fn proof(out: &mut impl core::fmt::Write, s: &mut super::State, t: f64) -> core::fmt::Result {
+    let mask = s.mask;
     let ok = mask < 16;
-    if ok && t - state.jump >= 0.58 {
-        state.sequence = state.sequence.wrapping_mul(1664525).wrapping_add(1013904223);
-        state.from = state.to;
-        state.to = ((state.sequence >> 8) % 24) & mask;
-        state.jump = t;
+    let dt = (t - s.keys_time).clamp(0.0, 0.10);
+    s.keys_time = t;
+    if ok && (s.to & mask) != s.to { go(mut *s, s.to, t); }
+    if ok && t - s.jump >= 0.58 && !s.scene.still {
+        s.sequence = s.sequence.wrapping_mul(1664525).wrapping_add(1013904223);
+        go(mut *s, (s.sequence >> 8) % 24, t);
     }
-    let phase = ((t - state.jump) / 0.30).clamp(0.0, 1.0);
+    let b = &mut s.scene;
+    b.start(11.0, 1.7, 0.4, true);
+    let step = spacing(b.aspect);
+    let phase = if b.still { 1.0 } else { ((t - s.jump) / 0.30).clamp(0.0, 1.0) };
     let ease = phase * phase * (3.0 - 2.0 * phase);
-    let distance = state.to as f64 - state.from as f64;
-    let x = 42.25 + 48.5 * if ok { state.from as f64 + ease * distance } else { 15.0 };
-    let lift = if ok { math::sin(phase * core::f64::consts::PI) * (12.8 + 1.6 * distance.abs()).min(44.0) } else { 0.0 };
-    out.write_str("<defs>")?;
-    marble(mut *out, "key-ball", false)?;
-    out.write_str(r##"<linearGradient id="key-light" x2=".24" y2="1"><stop stop-color="#fff6"/><stop offset=".10" stop-color="#fff2"/><stop offset=".80" stop-color="#0000"/><stop offset="1" stop-color="#0003"/></linearGradient>
-<g id="key"><rect x="-21" y="-29" width="42" height="58" rx="5" fill="currentColor" stroke="#0002"/><rect x="-21" y="-29" width="42" height="58" rx="5" fill="url(#key-light)"/></g></defs><g style="cursor:pointer">"##)?;
+    let distance = s.to as f64 - s.from as f64;
+    let width = step * 0.44;
+    let h = step * 0.26;
+    let r = step * 0.30;
+    let low = if b.still { 1.0 } else { 1.0 - math::exp(-dt * 26.0) };
+    let decay = math::exp(-dt * 5.0);
+    let plain = if b.dark { [0.33, 0.33, 0.34] } else { CREAM };
     for i in 0..24 {
         let reachable = (i & mask) == i;
-        let px = 42.25 + i as f64 * 48.5;
-        let tag = if reachable { " data-reachable=\"true\"" } else { "" };
+        let here = ok && i == s.to && phase > 0.96;
+        let press = &mut s.press[i as usize];
+        *press += (here as u32 as f64 - *press) * low;
+        let glow = &mut s.glow[i as usize];
+        *glow *= decay;
+        let x = (i as f64 - 11.5) * step;
         if i < 16 {
-            let color = if !reachable { "light-dark(#e7e4dc,#555556)" }
-                else if ok && i == state.to && phase > 0.96 { "#4593a7" } else { "light-dark(#1c697e,#337f92)" };
-            let sunken = ok && i == state.to && phase > 0.96;
-            let shadow = if sunken { "2px 2px 2px" } else { "7px 8px 5px" };
-            let y = if sunken { 82 } else { 78 };
-            write!(out, r##"<use href="#key"{tag} x="{px}" y="{y}" style="color:{color};filter:drop-shadow({shadow} #0004)"/>"##)?;
+            let color = if reachable {
+                let boost = if b.dark { 0.06 } else { 0.0 };
+                TEAL.map(|v| v + boost + *glow * 0.25)
+            } else { plain };
+            b.add([x, 0.0, h - *press * h * 0.7], [width, step * 0.60, h], step * 0.09, color, *glow * 0.5)?;
         } else if reachable {
-            write!(out, r##"<use href="#key"{tag} x="{px}" y="80" color="#ff6505"/>"##)?;
+            b.add([x, 0.0, 0.012], [width, step * 0.60, 0.012], 0.012, HOT, 0.25)?;
         }
     }
-    write!(out, r##"<circle cx="{x:.2}" cy="{:.2}" r="14.5" fill="url(#key-ball)" style="filter:drop-shadow(7px 9px 4px #0006)"/></g>"##, 78.0 - lift)?;
+    let x = if ok { s.from as f64 + ease * distance } else { 15.0 };
+    let press = s.press.get(s.to as usize).ok_or(core::fmt::Error)?;
+    let glow = s.glow.get_mut(s.to as usize).ok_or(core::fmt::Error)?;
+    let sink = if ok && phase > 0.9 { *press * h * 1.4 } else { 0.0 };
+    let lift = if ok { math::sin(phase * core::f64::consts::PI) * (0.16 + 0.02 * distance.abs()).min(0.55) } else { 0.0 };
+    b.add([(x - 11.5) * step, 0.0, 2.0 * h + r - sink + lift], [r; 3], r, HOT, 0.0)?;
+    if ok && phase == 1.0 && t - s.jump < 0.38 && *glow < 0.02 {
+        *glow = 1.0;
+    }
     let class = if ok { "yes" } else { "no" };
     out.write_str(r##"<template data-target="#proof .says">"##)?;
     if ok {
@@ -86,8 +101,7 @@ fn proof(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> c
     write!(out, r##"</template><template data-target="#proof .says" data-attr="class">says {class}</template>"##)
 }
 
-/// Each word is eight bytes. A sailor occupies two position words, two velocity
-/// words and three name words. The scan never crosses into the names in column order.
+/// Each sailor takes two position words, two velocity words and three name words.
 fn column(i: usize) -> usize {
     let sailor = i / 7;
     match i % 7 {
@@ -98,39 +112,46 @@ fn column(i: usize) -> usize {
 }
 
 fn crew(out: &mut impl core::fmt::Write, state: &mut super::State, t: f64) -> core::fmt::Result {
-    let dt = if state.columns_time < 0.0 { 0.0 } else { (t - state.columns_time).clamp(0.0, 0.1) };
+    let first = state.columns_time < 0.0;
+    let dt = if first { 0.0 } else { (t - state.columns_time).clamp(0.0, 0.1) };
     state.columns_time = t;
-    state.scan += dt * 62.0;
+    let b = &mut state.scene;
+    b.start(14.0, 0.5, 0.45, false);
+    let step = (b.aspect / 7.8).min(1.0 / 7.0);
     let end = if state.rows { 168.0 } else { 96.0 };
-    if state.scan > end + 4.0 + 0.9 * 62.0 { state.scan = -4.0; }
-    out.write_str(r##"<defs><linearGradient id="word-light" x2=".25" y2="1"><stop stop-color="#fff6"/><stop offset=".11" stop-color="#fff2"/><stop offset=".83" stop-color="#0000"/><stop offset="1" stop-color="#0003"/></linearGradient>
-<g id="word"><rect x="-19" y="-18" width="39" height="40" rx="4" fill="#0003"/>
-<rect x="-19" y="-20" width="39" height="39" rx="4" fill="currentColor" stroke="#0001"/>
-<rect x="-19" y="-20" width="39" height="39" rx="4" fill="url(#word-light)"/></g></defs>
-<g style="filter:drop-shadow(4px 5px 4px #0003)">"##)?;
+    if state.rest > 0.0 {
+        state.rest -= dt;
+        if state.rest <= 0.0 { state.scan = -4.0; }
+    } else {
+        state.scan += dt * 62.0;
+        if state.scan > end + 4.0 { state.rest = 0.9; }
+    }
     let mut blend = [0.0; 11];
     for (i, k) in blend.iter_mut().enumerate() {
         *k = 1.0 - math::exp(-dt * (5.0 + i as f64 * 0.35));
     }
-    for (i, mix) in state.progress.iter_mut().enumerate() {
-        let col = column(i);
-        let target = if state.rows { 1.0 } else { 0.0 };
-        *mix += (target - *mix) * blend[(i * 37) % 11];
-        let slot = if state.rows { i } else { col };
-        let near = if state.scan <= end + 4.0 { (1.0 - (slot as f64 - state.scan).abs() / 5.0).max(0.0) } else { 0.0 };
-        let dx = (i % 14) as f64 - (col % 14) as f64;
-        let dy = (i / 14) as f64 - (col / 14) as f64;
-        let raised = ((target - *mix).abs() * (dx.abs() + dy.abs()) * 0.5).min(2.0) + near * near;
-        let x = 57.5 + ((col % 14) as f64 + dx * *mix) * 45.0 - raised * 2.0;
-        let y = 102.5 + ((col / 14) as f64 + dy * *mix) * 45.0 - raised * 3.5;
-        let color = if i % 7 < 2 {
-            if near > 0.0 { "#2e98b4" } else { "#195c6e" }
-        } else if i % 7 < 4 {
-            if near > 0.0 { "#83d7e9" } else { "#529eaf" }
-        } else { "light-dark(#e7e3d9,#5b5b5d)" };
-        write!(out, r##"<use href="#word" x="{x:.1}" y="{y:.1}" style="color:{color}"/>"##)?;
+    let rise = 1.0 - math::exp(-dt * 14.0);
+    let paper = if b.dark { [0.36, 0.36, 0.365] } else { [0.90, 0.885, 0.85] };
+    for (i, [x, y, up]) in state.words.iter_mut().enumerate() {
+        let slot = if state.rows { i } else { column(i) };
+        let target_x = ((slot % 14) as f64 - 6.5) * step;
+        let target_y = (5.5 - (slot / 14) as f64) * step;
+        let near = if state.rest > 0.0 { 0.0 } else { (1.0 - (slot as f64 - state.scan).abs() / 5.0).max(0.0) };
+        let k = blend[(i * 37) % 11];
+        if first || b.still { *x = target_x; *y = target_y; *up = 0.0; }
+        let far = math::hypot(target_x - *x, target_y - *y);
+        *x += (target_x - *x) * k;
+        *y += (target_y - *y) * k;
+        *up += ((far * 0.5).min(0.35) + near * near * 0.10 - *up) * rise;
+        let v = 1.0 + near * if i % 7 < 4 { 0.90 } else { 0.25 };
+        let base = match i % 7 {
+            0 | 1 => [0.09, 0.34, 0.41],
+            2 | 3 => [0.30, 0.62, 0.70],
+            _ => paper,
+        };
+        let h = step * 0.20;
+        b.add([*x, *y, h + 0.01 + *up], [step * 0.43, step * 0.43, h], step * 0.07, base.map(|q| q * v), 0.0)?;
     }
-    out.write_str("</g>")?;
     super::say(mut *out, "#columns", !state.rows, if state.rows {
         "56 bytes per sailor, including 24 bytes for a name the loop never uses."
     } else {

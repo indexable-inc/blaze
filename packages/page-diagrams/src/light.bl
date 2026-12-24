@@ -1,0 +1,113 @@
+//! Perspective and contact shadows for upright pieces resting on a page.
+//! The light uses the same geometry as the eye. The shadow map is sampled
+//! over two discs to separate the contact and penumbra of a floating piece.
+const HEADER: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+uniform vec4 camera; // aspect ratio, eye y, eye z, shadow depth range
+#define A camera.x
+#define eye vec3(0., camera.y, camera.z)
+#define highZ camera.w
+"#;
+
+const PLACE: &str = r#"
+layout(location=0) in vec3 n;
+layout(location=1) in vec3 sign_;
+layout(location=2) in vec3 at;
+layout(location=3) in vec3 half_;
+layout(location=4) in vec2 more;
+layout(location=5) in vec4 col;
+vec3 spot() { return at + sign_ * (half_ - more.x) + n * more.x; }
+"#;
+
+const BODY: &str = r#"
+out vec3 P,Q;
+out vec4 K;
+void main() {
+  P=spot(); Q=n; K=col;
+  float w=(eye.z-P.z)/eye.z;
+  gl_Position=vec4((eye.xy*(w-1.)+P.xy)/vec2(A,1.),-P.z/(highZ*1.1)*w,w);
+}
+"#;
+
+const CAST: &str = r#"
+void main() {
+  vec3 p=spot();
+  gl_Position=vec4((p.xy+p.z*vec2(.55,-.48))/vec2(A+.6,1.6),-p.z/highZ,1);
+}
+"#;
+
+const PAPER: &str = r#"
+out vec2 v;
+void main() {
+  v=vec2(gl_VertexID<<1&2,gl_VertexID&2);
+  gl_Position=vec4(v*2.-1.,0,1);
+}
+"#;
+
+const LIGHT: &str = r#"
+uniform highp sampler2DShadow map;
+uniform vec2 paint;
+#define gloss paint.x
+#define night paint.y
+const vec3 sun=normalize(vec3(-.55,.48,1.));
+float noise(vec2 p) {
+  return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715))));
+}
+float lit(vec3 p,float wide,float count) {
+  vec2 q=(p.xy+p.z*vec2(.55,-.48))/vec2(A+.6,1.6)*.5+.5;
+  float s=0., z=(1.-(p.z+.006)/highZ)*.5, a=noise(gl_FragCoord.xy)*6.283;
+  for(float i=.5;i<count;i++) {
+    float r=sqrt(i/count)*wide, t=i*2.39996+a;
+    s+=texture(map,vec3(q+vec2(cos(t),sin(t))*r/vec2(A+.6,1.6)*.5,z));
+  }
+  return s/count;
+}
+"#;
+
+const SURFACE: &str = r#"
+in vec3 P,Q;
+in vec4 K;
+out vec4 o;
+void main() {
+  vec3 n=normalize(Q), d=normalize(P-eye);
+  float k=max(dot(n,sun),0.), s=k>0.?lit(P+n*.004,.022,14.):0.;
+  float low=mix(.45,1.,smoothstep(.02,.18,P.z+n.z*.05))*(.72+.28*n.z);
+  vec3 a=K.rgb, r=reflect(d,n);
+  float win=smoothstep(.70,.80,dot(r,normalize(vec3(-.45,.45,1.))))*smoothstep(-.2,.1,n.z);
+  float fr=.04+.5*pow(1.-max(dot(-d,n),0.),5.);
+  vec3 c=a*(vec3(.40,.43,.49)*low+vec3(1.02,.97,.88)*k*s*.78);
+  c+=gloss*(win*(.16+fr)*(.35+.65*s)+fr*.25*low+pow(max(dot(r,sun),0.),120.)*s*.5);
+  c*=mix(1.,.86,night);
+  c=mix(c,a*1.12+.10,K.a);
+  o=vec4(pow(c,vec3(.90)),1.);
+}
+"#;
+
+const SHADOW: &str = r#"
+in vec2 v;
+out vec4 o;
+void main() {
+  vec3 p=vec3((v*2.-1.)*vec2(A,1.),0.);
+  float s=lit(p,.035,18.), w=lit(p,.22,18.);
+  float f=(1.-s)*.24+(1.-w)*.20;
+  vec2 b=(1.-abs(v*2.-1.))*vec2(A,1.);
+  f*=smoothstep(0.,.13,min(b.x,b.y));
+  o=vec4(0,0,0,f*mix(1.,1.7,night));
+}
+"#;
+
+fn shader(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
+    let (prefix, code) = match id {
+        850 => (PLACE, CAST),
+        851 => ("", "void main() {}"),
+        852 => ("", PAPER),
+        853 => (LIGHT, SHADOW),
+        854 => (PLACE, BODY),
+        855 => (LIGHT, SURFACE),
+        _ => return Err(core::fmt::Error),
+    };
+    out.write_str(HEADER)?;
+    out.write_str(prefix)?;
+    out.write_str(code)
+}
