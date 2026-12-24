@@ -1,0 +1,52 @@
+//! [`copy_back`]: repeats what a buffer holds already, the copy that every LZ77 format asks for.
+
+/// Writes `length` values at `at`: those that start `distance` before it. Where the source runs into the copy, the
+/// copied values are read again, so `distance` 1 repeats one value. False, with nothing written, when `distance`
+/// is 0 or more than `at`, or `out` has no room.
+#[inline]
+pub fn copy_back<T: Copy>(out: &mut [T], at: usize, distance: usize, length: usize) -> bool {
+    if distance == 0 || distance > at || at > out.len() || length > out.len() - at {
+        return false;
+    }
+    let (before, after) = out.split_at_mut(at);
+    let (from, to) = (&before[at - distance..], &mut after[..length]);
+    if length <= distance {
+        copy_run(&from[..length], to);
+    } else if let [value] = from {
+        to.fill(*value);
+    } else {
+        copy_run(from, &mut to[..distance]);
+        // Each copy is as long as all that is there, a whole number of repeats, so the next one continues them.
+        let mut done = distance;
+        while done < length {
+            let (made, rest) = to.split_at_mut(done);
+            let more = rest.len().min(done);
+            copy_run(&made[..more], &mut rest[..more]);
+            done += more;
+        }
+    }
+    true
+}
+
+/// `to.copy_from_slice(from)`. Most matches are short, and those copy their two ends, which meet or overlap, without a
+/// call or a loop.
+#[inline]
+fn copy_run<T: Copy>(from: &[T], to: &mut [T]) {
+    match from.len() {
+        4..8 => copy_ends::<T, 4>(from, to),
+        8..16 => copy_ends::<T, 8>(from, to),
+        16..=32 => copy_ends::<T, 16>(from, to),
+        _ => to.copy_from_slice(from),
+    }
+}
+
+/// Copies the first `N` values and the last `N`, which are all when there are `N` to `2 * N`.
+#[inline]
+fn copy_ends<T: Copy, const N: usize>(from: &[T], to: &mut [T]) {
+    if let (Some(from), Some(to)) = (from.first_chunk::<N>(), to.first_chunk_mut::<N>()) {
+        *to = *from;
+    }
+    if let (Some(from), Some(to)) = (from.last_chunk::<N>(), to.last_chunk_mut::<N>()) {
+        *to = *from;
+    }
+}

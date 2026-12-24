@@ -214,7 +214,7 @@ pub fn hmac(key: &[u8], message: &[u8]) -> [u8; DIGEST_LEN] {
     mac.finish()
 }
 
-/// One 64-byte block into `state`, the message schedule kept as 16 words rolled in place.
+/// One 64-byte block into `state`, the message schedule kept as its last 16 words.
 #[inline]
 fn compress(state: &mut [u32; 5], block: &[u8]) {
     let mut w = [0u32; 16];
@@ -232,17 +232,17 @@ fn compress(state: &mut [u32; 5], block: &[u8]) {
     for &word in &w {
         step(&mut working, choose, 0x5a82_7999, word);
     }
-    for _ in 16..20 {
-        step(&mut working, choose, 0x5a82_7999, expand(&mut w));
+    for round in 16..20 {
+        step(&mut working, choose, 0x5a82_7999, expand(&mut w, round));
     }
-    for _ in 20..40 {
-        step(&mut working, parity, 0x6ed9_eba1, expand(&mut w));
+    for round in 20..40 {
+        step(&mut working, parity, 0x6ed9_eba1, expand(&mut w, round));
     }
-    for _ in 40..60 {
-        step(&mut working, majority, 0x8f1b_bcdc, expand(&mut w));
+    for round in 40..60 {
+        step(&mut working, majority, 0x8f1b_bcdc, expand(&mut w, round));
     }
-    for _ in 60..80 {
-        step(&mut working, parity, 0xca62_c1d6, expand(&mut w));
+    for round in 60..80 {
+        step(&mut working, parity, 0xca62_c1d6, expand(&mut w, round));
     }
 
     for (word, add) in state.iter_mut().zip(working) {
@@ -251,12 +251,11 @@ fn compress(state: &mut [u32; 5], block: &[u8]) {
     wipe(&mut w);
 }
 
-// Oldest word first. Each round consumes the word at distance 16.
+/// The word of `round`, made of those 3, 8, 14 and 16 rounds back and put in the place of the oldest.
 #[inline(always)]
-fn expand(w: &mut [u32; 16]) -> u32 {
-    let v = (w[13] ^ w[8] ^ w[2] ^ w[0]).rotate_left(1);
-    w.rotate_left(1);
-    w[15] = v;
+fn expand(w: &mut [u32; 16], round: usize) -> u32 {
+    let v = (w[(round + 13) % 16] ^ w[(round + 8) % 16] ^ w[(round + 2) % 16] ^ w[round % 16]).rotate_left(1);
+    w[round % 16] = v;
     v
 }
 

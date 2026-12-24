@@ -1125,6 +1125,13 @@ pub fn For(comptime Isa: type) type {
             c.s.guard = guard;
         }
 
+        /// Whether the home of `v` can hold it where the block begins. A home that is free again there
+        /// goes to a value of the block, and a copy of what it held before is not that value.
+        fn entered(c: *const Self, v: u32) bool {
+            const blk = c.in.f.blocks.items[c.block];
+            return v < blk.inst_start or v >= blk.inst_end or c.ops[v] == .param or c.ops[v] == .phi;
+        }
+
         /// Dependencies when any path may supply the value, null when unusable.
         fn known(c: *Self, cell: Cell) Error!?u28 {
             return switch (cell.tag) {
@@ -1135,14 +1142,14 @@ pub fn For(comptime Isa: type) type {
                 .constant => if (cell.val < c.const_begin) null else 0,
                 .addr => 0,
                 .in => blk: {
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val) {
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val and c.entered(v)) {
                         try c.need(c.block, cell.val, id(v));
                         break :blk @as(u28, 1) << @intCast(k);
                     };
-                    if (c.twin(cell.val)) |t| {
+                    if (c.twin(cell.val)) |t| if (c.entered(t.v)) {
                         try c.need(c.block, cell.val, id(t.v));
                         break :blk t.bit;
-                    }
+                    };
                     break :blk null;
                 },
                 .junk, .joined, .entry, .arg, .undef => null,
