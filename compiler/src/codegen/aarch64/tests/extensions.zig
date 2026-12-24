@@ -452,10 +452,10 @@ test "native MFunc FP bank keeps a single use on the right of subtraction" {
         var image = try compileModule(t.allocator, &module, .native, .native());
         defer image.deinit(t.allocator);
         const words = image.words.items;
-        const start = std.mem.findScalar(u32, words, enc.precision(enc.fmulD(0, 0, 1), T == f32)) orelse return error.MissingProduct;
-        // One new operand transfer between two separately rounded operations.
-        try t.expect(start + 2 < words.len);
-        try t.expectEqual(enc.precision(enc.fsubD(0, 1, 0), T == f32), words[start + 2]);
+        const start = std.mem.findScalar(u32, words, enc.precision(enc.fmulD(0, 2, 1), T == f32)) orelse return error.MissingProduct;
+        // Keep x in v2 across the two separately rounded operations.
+        try t.expect(start + 1 < words.len);
+        try t.expectEqual(enc.precision(enc.fsubD(0, 2, 0), T == f32), words[start + 1]);
         if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
             var arena = try @import("../../jit.zig").JitArena.load(t.allocator, &image);
             defer arena.deinit();

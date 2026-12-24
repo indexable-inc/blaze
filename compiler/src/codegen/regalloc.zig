@@ -127,6 +127,85 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
             break;
         }
     }
+    keepInputs(m, a, homes, first, end);
+}
+
+/// Inputs retain their ordinary homes. A read can also put the value in a spare
+/// floating register for the rest of a run of consecutive arithmetic instructions.
+fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u32) void {
+    if (end - first < 2) return;
+    var used: u32 = 0;
+    for (a.locs[first..end]) |loc| {
+        if (loc.tag == .reg and loc.val >= fp_base) used |= @as(u32, 1) << @intCast(loc.val - fp_base);
+    }
+    var free: u32 = 0;
+    for (fp_pool) |reg| {
+        const bit = @as(u32, 1) << reg;
+        if (homes.free(reg, 2 * first, 2 * end - 1)) free |= bit;
+    }
+    if (free == 0) return;
+    const available = free;
+    var held: [32]ValueId = undefined;
+    var taken: u32 = 0;
+    var i = first;
+    while (i < end) : (i += 1) {
+        // Only this block's definitions receive floating registers. A copy may
+        // borrow one until then. The new value displaces it before either read.
+        const dst = a.locs[i];
+        if (dst.tag == .reg and dst.val >= fp_base) {
+            free &= ~(@as(u32, 1) << @intCast(dst.val - fp_base));
+            taken &= free;
+        }
+        if (m.op(i) != .fp) {
+            taken = 0;
+            continue;
+        }
+        var released: u32 = 0;
+        var slots: [2]mir.Float.Input = @splat(.{});
+        for ([_]mir.VReg{ m.rows.items(.lhs)[i], m.rows.items(.rhs)[i] }, &slots) |input, *slot| {
+            if (input == .zero) continue;
+            const id = input.id();
+            const loc = a.locs[id];
+            if (loc.tag == .reg and loc.val >= fp_base) {
+                // Only an arithmetic read here is known to occur at this exact position.
+                if (a.alive.last[id] == i) released |= @as(u32, 1) << @intCast(loc.val - fp_base);
+                continue;
+            }
+            if (a.use_count[id] < 2 or (taken == 0 and (i + 1 == end or m.op(i + 1) != .fp))) continue;
+            var rest = taken;
+            var cheapest = a.use_count[id];
+            var reg: u5 = 0;
+            while (rest != 0) : (rest &= rest - 1) {
+                const r: u5 = @intCast(@ctz(rest));
+                if (held[r] == id) {
+                    slot.* = .{ .reg = r, .ready = true };
+                    break;
+                }
+                // The left input must survive until the arithmetic instruction.
+                if (r != slots[0].reg and used & (@as(u32, 1) << r) == 0 and a.use_count[held[r]] < cheapest) {
+                    cheapest = a.use_count[held[r]];
+                    reg = r;
+                }
+            } else {
+                const empty = free & ~taken;
+                // Give the most frequent inputs registers that last the whole run.
+                // The result allocator fills from the low end, so borrow from the high end.
+                if (empty & ~used != 0) {
+                    reg = @intCast(@ctz(empty & ~used));
+                } else if (reg == 0 and empty != 0) {
+                    reg = @intCast(31 - @clz(empty));
+                }
+                if (reg == 0) continue;
+                slot.reg = reg;
+                held[reg] = id;
+                taken |= @as(u32, 1) << reg;
+            }
+        }
+        std.debug.assert(slots[0].reg == 0 or slots[0].reg != slots[1].reg or m.rows.items(.lhs)[i] == m.rows.items(.rhs)[i]);
+        m.rows.items(.fp)[i].left = slots[0];
+        m.rows.items(.fp)[i].right = slots[1];
+        free |= released & available;
+    }
 }
 
 /// Caller registers and argument registers fit the IPRA low-half mask.
@@ -1053,6 +1132,55 @@ test "regalloc spills a cold parameter before a longer live loop condition" {
     const cond = func.insts.items(.lhs)[func.blocks.items[loop].inst_end - 1];
     try std.testing.expect(scan.locs[cond].tag == .reg);
     try std.testing.expect(scan.frame_size > scan.spills_base);
+}
+
+test "a spare floating register belongs to its result from definition through last read" {
+    const t = std.testing;
+    var m = try mir.MFunc.init(t.allocator, &.{.{ .inst_end = 10 }});
+    defer m.deinit(t.allocator);
+    m.begin(3, 10);
+    for (3..10) |i| m.set(@intCast(i), .{ .op = .fp, .lhs = .of(1), .rhs = .of(if (i == 6 or i == 7) 5 else 2) });
+    var locs: [10]Loc = @splat(.{ .tag = .spill, .val = 8 });
+    locs[5] = .{ .tag = .reg, .val = fp_base + 2 };
+    const counts = [_]u32{ 0, 7, 5, 0, 0, 2 };
+    const last = [_]u32{ 0, 9, 9, 0, 0, 7 };
+    var lines: [32]usize = @splat(std.math.maxInt(usize));
+    lines[2] = 0;
+    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &last } }, &.{ .lines = &lines, .words = 1 }, 3, 10);
+    try t.expectEqual(2, m.get(3).fp.left.reg);
+    try t.expect(m.get(4).fp.left.ready);
+    for (5..8) |i| {
+        const fp = m.get(@intCast(i)).fp;
+        try t.expectEqual(0, fp.left.reg);
+        try t.expectEqual(0, fp.right.reg);
+    }
+    try t.expect(!m.get(8).fp.left.ready);
+    try t.expectEqual(2, m.get(8).fp.left.reg);
+    try t.expect(m.get(9).fp.left.ready);
+}
+
+test "two spare floating registers retain the left input through eviction and forget both at a barrier" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m = try mir.MFunc.init(a, &.{.{ .inst_end = 10 }});
+    defer m.deinit(a);
+    m.begin(4, 10);
+    const pair = [_][2]u32{ .{ 0, 1 }, .{ 0, 2 }, .{ 2, 0 }, .{ 0, 0 }, .{ 0, 2 }, .{ 0, 0 } };
+    for (pair, 4..) |ids, i| m.set(@intCast(i), .{ .op = .fp, .lhs = .of(ids[0]), .rhs = .of(ids[1]) });
+    m.set(7, .{ .op = .expand });
+    var locs: [10]Loc = @splat(.{ .tag = .spill, .val = 8 });
+    locs[4] = .{ .tag = .reg, .val = fp_base + 4 };
+    const counts = [_]u32{ 4, 5, 6 };
+    var lines: [32]usize = @splat(std.math.maxInt(usize));
+    @memset(lines[2..5], 0);
+    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &counts } }, &.{ .lines = &lines, .words = 1 }, 4, 10);
+    try t.expectEqual(2, m.get(4).fp.left.reg);
+    try t.expectEqual(3, m.get(4).fp.right.reg);
+    try t.expect(m.get(5).fp.left.ready and !m.get(5).fp.right.ready);
+    try t.expectEqual(3, m.get(5).fp.right.reg);
+    try t.expect(m.get(6).fp.left.ready and m.get(6).fp.right.ready);
+    try t.expect(!m.get(8).fp.left.ready and !m.get(8).fp.right.ready);
+    try t.expect(m.get(9).fp.left.ready and m.get(9).fp.right.ready);
 }
 
 test "regalloc FP bank keeps simultaneous values distinct and leaves excess homes intact" {
