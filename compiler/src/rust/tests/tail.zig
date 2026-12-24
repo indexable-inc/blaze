@@ -55,7 +55,8 @@ test "rust.code become passes what the caller's locals hold before they are gone
 test "rust.code become undoes a frame of several pages, a million times" {
     // The two words lie far apart in 24 KiB, at places that the numbers choose, so the frame stays. Far fewer calls
     // would overflow the stack if one frame were left.
-    const items = "#[lang = \"copy\"] trait Copy {} #[rustc_intrinsic] const unsafe fn offset<P, D>(p: P, by: D) -> P; union Room { none: (), words: [u64; 3072] }\n";
+    const items = "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } #[lang = \"drop_glue\"] fn drop_glue<T>(_: &mut T) {}\n" ++
+        "#[rustc_intrinsic] const unsafe fn offset<P, D>(p: P, by: D) -> P; union Room { none: (), words: [u64; 3072] }\n";
     const room =
         \\let mut r = Room { none: () }; let p = &raw mut r as *mut u64;
         \\let next = unsafe { *offset(p, (n & 1023) as usize) = k; *offset(p, wrapping_add((k & 1023) as usize, 2048)) = n; wrapping_add(*offset(p, (n & 1023) as usize), 1) };
