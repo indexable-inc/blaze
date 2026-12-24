@@ -287,7 +287,8 @@ test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs
     try std.testing.expectEqual(0, try run(a, &f, arena.allocator()));
 }
 
-fn isSafeToSpeculate(op: Op) bool {
+/// Whether it only computes: no trap, no memory, and no harm where nobody asked for it.
+pub fn isSafeToSpeculate(op: Op) bool {
     return switch (op) {
         .const_u64, .copy, .select, .nop, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .reinterpret, .fadd, .fsub, .fmul, .fneg, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .u64_to_f64, .i64_to_f64, .float_resize => true,
         else => false,

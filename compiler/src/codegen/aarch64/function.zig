@@ -671,6 +671,7 @@ pub fn compileFunction(
     var lowered: ?Function = null;
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
+    if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;

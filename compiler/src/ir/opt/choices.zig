@@ -24,6 +24,10 @@ pub const Limits = struct {
     /// text are shorter than that where many of its bytes stop the loop, as in one over digits or white space. So this
     /// is how many of the 95 that can be seen may do so. Of the others any number may: bytes from 128 on stop few runs.
     searched: u8 = 32,
+    /// How much the second question of `a && b` may compute, besides its comparison, to be asked together with the first.
+    /// Asked together it computes this where the first answer was enough, and saves one branch elsewhere. Already 1 made
+    /// more instructions run in four of six whole programs, and 0 fewer in three.
+    joined: u8 = 0,
 };
 /// The most that `Limits.graph` can be.
 pub const most = 4096;
