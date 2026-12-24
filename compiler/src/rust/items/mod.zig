@@ -692,12 +692,23 @@ pub fn Database(comptime Names: type) type {
                 return try q.anonParams(user) or try q.enables(user, "blaze_implied_bounds");
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
+                q.readStability(from, item);
+                return q.db.crates.inReuseKey()[from.crate].gated(item);
+            }
+            pub fn newerAssociated(q: *Q, from: Def, item: Def, at: defs.Place) A.Error!?@import("../names/stability.zig").Newer {
+                if (comptime !@hasField(Names, "options")) return null;
+                const user = q.db.crates.inReuseKey()[from.crate];
+                if (user.options.rust_version == null or from.crate == item.crate or item.isMade()) return null;
+                q.readStability(from, item);
+                const newer = @import("../names/stability.zig").associated(user, item, at) orelse return null;
+                return if (try q.enables(item, "staged_api")) newer else null;
+            }
+            fn readStability(q: *Q, from: Def, item: Def) void {
                 // Stability is inherited up to the first explicit attribute.
                 if (q.reads != null and from.crate != item.crate) {
                     var at: ?Def = item;
                     while (at) |d| : (at = q.parent(d)) q.read(d, .shell);
                 }
-                return q.db.crates.inReuseKey()[from.crate].gated(item);
             }
             pub fn marks(q: *Q, d: Def) !std.EnumSet(@import("../effect.zig").Mark) {
                 return @import("effects.zig").attributes(q, d);
