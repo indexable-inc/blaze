@@ -482,7 +482,10 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
         if (!s.word(p[0])) continue;
         const v = s.f.insts.get(p[0]);
-        if ((v.op == .add or v.op == .gep) and !s.wide(v) and v.lhs == p[1]) try s.learn(v.rhs, .{ .umin = 1 }, because);
+        if (v.op != .add and v.op != .gep or s.wide(v)) continue;
+        if (v.lhs == p[1]) try s.learn(v.rhs, .{ .umin = 1 }, because);
+        // Either of two values may be the one that was added.
+        if (v.op == .add and v.rhs == p[1]) try s.learn(v.lhs, .{ .umin = 1 }, because);
     }
     // Different and in order is strictly in order.
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (s.bounded(p[0], p[1], 0)) try s.less(p[0], p[1], true, because);
