@@ -116,9 +116,13 @@ jobs:
           try {
             const pr = snapshot();
             const result = classify(pr);
-            if (!pr.head || !require('node:util').isDeepStrictEqual(pr, snapshot()))
-              throw Error('PR changed during classification');
-            wanted = result;
+            const live = snapshot();
+            // A merge during pagination needs the same cleanup as a PR already closed.
+            if (live.state !== 'closed') {
+              if (!pr.head || !require('node:util').isDeepStrictEqual(pr, live))
+                throw Error('PR changed during classification');
+              wanted = result;
+            }
           } finally {
             const have = pages(labels, 'map(.name)');
             for (const name of [maintainer, only]) {
