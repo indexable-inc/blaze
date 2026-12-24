@@ -422,6 +422,18 @@ theorem lsr_and_shl (x b : BitVec w) (n : Nat) : (x <<< n &&& b) >>> n = x &&& b
   · simp [top, show ¬ n + i < n by omega, BitVec.getLsbD_eq_getElem hi]
   · simp [BitVec.getLsbD_of_ge b (n + i) (by omega)]
 
+theorem field_from (x b : BitVec w) {a c : BitVec w} (h : a < c ∧ c.toNat < w) :
+    x >>> ((c - a).toNat % w) &&& b >>> (c.toNat % w) = (x <<< (a.toNat % w) &&& b) >>> (c.toNat % w) := by
+  obtain ⟨less, fits⟩ := h
+  rw [BitVec.lt_def] at less
+  rw [BitVec.toNat_sub_of_le (BitVec.le_def.2 (by omega)), Nat.mod_eq_of_lt (by omega : c.toNat - a.toNat < w), Nat.mod_eq_of_lt fits,
+    Nat.mod_eq_of_lt (by omega : a.toNat < w)]
+  ext i hi
+  simp only [BitVec.getElem_ushiftRight, BitVec.getElem_and, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft]
+  by_cases top : c.toNat + i < w
+  · simp [top, show ¬ c.toNat + i < a.toNat by omega, show c.toNat + i - a.toNat = c.toNat - a.toNat + i by omega]
+  · simp [BitVec.getLsbD_of_ge b (c.toNat + i) (by omega)]
+
 theorem asr_shl_and (x : BitVec w) {b : BitVec w} {n : Nat} (h : b ≤ BitVec.allOnes w >>> n) :
     (x <<< n).sshiftRight n &&& b = x &&& b := by
   ext i hi
@@ -612,6 +624,8 @@ macro "rule" : tactic => `(tactic| (
   try simp only [umulh_eq_zero, half_said W _ h.1, BitVec.toNat_mul, product_said] at g
   -- `f` is 0 or 1, and `m` is 0 or all ones.
   try rcases needs with rfl | rfl
+  -- A field that starts at A, taken from C.
+  all_goals try simp only [field_from _ _ g]
   -- A question about both ends of a range.
   all_goals try (simp only [within (a := A) (b := B) _ g, beyond (a := A) (b := B) _ g, flag_and, flag_or]; done)
   all_goals try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
