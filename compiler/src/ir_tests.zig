@@ -15,6 +15,7 @@ comptime {
     _ = @import("ir/opt/halves.zig");
     _ = @import("ir/opt/honest.zig");
     _ = @import("ir/opt/inliner.zig");
+    _ = @import("ir/opt/joined_branches.zig");
     _ = @import("ir/opt/landing.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loads.zig");
@@ -32,7 +33,6 @@ comptime {
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/sets.zig");
-    _ = @import("ir/opt/joined_branches.zig");
     _ = @import("ir/opt/settled.zig");
     _ = @import("ir/opt/short_loops.zig");
     _ = @import("ir/opt/sink.zig");
