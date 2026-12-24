@@ -111,12 +111,22 @@ const instances = [_]Case{
     // The loan behind that value is still there when the argument ends.
     .{ null, contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, 1)" },
     .{ "GapLoanGuess", contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
+    // The function around the closure proved `&'a &'b i32` well formed for it, and the impl of `Show` asks that.
+    .{ null, contexts ++ calls ++ "fn go<T: Show>(x: T) -> i32 { text(|| { let _y = x; }) }", "let n = 1; go(&&n)" },
+    .{ null, contexts ++ calls ++ "fn item<T: Show>() {} fn go<T: Show>(_x: T) -> i32 { text(item::<T>) }", "let n = 1; go(&&n)" },
     .{ "linear_drop", "", "drop(open()); 0" },
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
     .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
 };
 
+const calls =
+    \\#[lang="tuple_trait"] trait Tuple {}
+    \\#[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A: Tuple> { #[lang="fn_once_output"] type Output; extern "rust-call" fn call_once(self, a: A) -> Self::Output; }
+    \\trait Show {} impl Show for i32 {} impl<X: Show> Show for &X {}
+    \\fn text<F: FnOnce()>(write: F) -> i32 { let mut h = Heap(0); let b = Buf(1); write(); b.end(&mut h); h.0 }
+    \\
+;
 const alike =
     \\trait Al { fn give(&self) -> i32; }
     \\struct Hd<'a>(&'a i32);
@@ -326,7 +336,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
-    try audit.expect(.{ .drop_with = 5 });
+    try audit.expect(.{ .drop_with = 9 });
 }
 
 test "rust.ext_effects drop_with transfers glue on return, residual and unwind" {

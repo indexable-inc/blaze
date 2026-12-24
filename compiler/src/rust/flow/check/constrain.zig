@@ -2677,6 +2677,8 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 inline .ptr, .pattern => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
+                // Whoever named the function around the closure, or the function itself, chose these for it.
+                inline .closure, .coroutine, .coroutine_closure, .fn_def => |v| try s.implied(v.args, depth),
                 .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
                     if (s.ts.tag(t) == .dynamic and !bound) for (try s.kept(t)) |r|
                         try s.known.append(s.a, .{ .at = s.at, .from = try s.free(s.ts.get(t).dynamic.region), .to = try s.free(r) });
