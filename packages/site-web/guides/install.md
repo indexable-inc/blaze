@@ -4,11 +4,25 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This downloads and runs a shell script. It checks the archive checksum, installs under
-`~/.blaze` and updates your shell's `PATH`. To inspect the script first or check who
-published the archive, see [verification](#verify-a-release). On [Windows](#windows), use PowerShell.
+On macOS or Linux, this command runs the downloaded script immediately. To read it first
+or check who published the archive, follow [Verify a release](#verify-a-release).
+On [Windows](#windows), use PowerShell.
 
-Run `blaze run` in a project, then follow the [usage guide](usage.md).
+## What the command does
+
+- `curl` downloads the installer from the release site.
+- `-fsSL` combines four options. `-f` fails on HTTP errors, `-s` hides the progress meter, `-S` keeps error messages visible and `-L` follows redirects.
+- The pipe (`|`) sends the downloaded text to `sh`, which runs it with your account's permissions.
+
+The installer checks the archive checksum, puts Blaze in `~/.blaze/bin` and adds that
+folder to your shell's `PATH`. Open a new terminal so the change takes effect, then check
+which version is installed.
+
+```sh
+blaze --version
+```
+
+Follow the [usage guide](usage.md) to check, run and test your first project.
 
 ## What you need
 
@@ -84,15 +98,18 @@ Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 
 ## Verify a release
 
-Use a copy of the installer you trust. A checksum checks the bytes. To authenticate
-the checksum list as well, install [GitHub CLI](https://cli.github.com/), sign in and set
+The macOS and Linux installer published with 0.20261222.2 checks a checksum
+but ignores `BLAZE_VERIFY` and the offline options below. For those options,
+use `packages/site-web/install.sh` from a trusted checkout that supports them.
+Run these commands from the checkout root.
+
+To authenticate the checksum list, install [GitHub CLI](https://cli.github.com/), sign in and set
 `BLAZE_VERIFY=1`. The installer requires an attestation from the Blaze release workflow
 on `main` on a GitHub-hosted runner. If verification fails, installation stops.
 
 ```sh
-curl -fsSLo install.sh https://blaze-releases.ix.dev/install.sh
-less install.sh
-BLAZE_VERIFY=1 sh install.sh --minimal
+less packages/site-web/install.sh
+BLAZE_VERIFY=1 sh packages/site-web/install.sh --minimal
 ```
 
 On Windows, set `$env:BLAZE_VERIFY = '1'` before running your saved `install.ps1`.
@@ -113,7 +130,8 @@ mv sha256*.jsonl bundle.jsonl
 gh attestation trusted-root > trusted_root.jsonl
 ```
 
-Transfer the files and a trusted installer. Protect the trusted root separately from
+Transfer the files and the trusted checkout's `packages/site-web/install.sh` as `install.sh`.
+Protect the trusted root separately from
 untrusted downloads and [refresh it for each transfer](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline).
 On the offline machine, with GitHub CLI installed, run the saved installer from that folder.
 

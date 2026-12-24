@@ -1,8 +1,8 @@
 #!/bin/sh
 # Installs blaze:
 #
-#   curl -fsSL https://ix.dev/blaze | sh
-#   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261222.0
+#   curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
+#   curl -fsSL https://blaze-releases.ix.dev/install.sh | sh -s -- --version 0.20261222.2
 #
 #   --version V    this release and not the latest (or BLAZE_VERSION)
 #   --minimal      leave PATH alone (or BLAZE_MINIMAL=1)
