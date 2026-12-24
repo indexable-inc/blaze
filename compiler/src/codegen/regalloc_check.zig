@@ -47,6 +47,8 @@ pub const Step = struct {
     joins: bool = false,
     /// The high word of vector register `a` moves to the low word of `rd`.
     upper: bool = false,
+    /// A vector product reads just the low double of b.
+    rhs_lane_zero: bool = false,
     /// An access of the shared address of an operation that also has a private one.
     shared: bool = false,
     flags_in: bool = false,
@@ -355,6 +357,7 @@ pub fn For(comptime Isa: type) type {
         shared: u28 = 0,
         /// The low and the high word of a pair, and where a target without vector registers puts them.
         words: ?struct { data: [2]u28, to: u32 } = null,
+        lane_scalar: ?u32 = null,
         stored: usize = 0,
         halves: u4 = 0,
         own_consts: bool = false,
@@ -750,9 +753,18 @@ pub fn For(comptime Isa: type) type {
                 .none, .indirect => return,
                 .arguments => {
                     if (op == .call or !c.inlineCall(i)) return;
-                    for (c.in.f.callArgsOf(i)) |v| c.group_deps[i] |= try c.operand(v);
-                    c.must |= c.group_deps[i];
                     const args = c.in.f.callArgsOf(i);
+                    if (op == .vector and c.vectorOp(i) == .vmul_f64x2 and args.len == 3 and c.deferred[args[1]] and c.ops[args[1]] == .stack_alloc) {
+                        const scalar = c.in.f.callArgsOf(args[1] + 1)[0];
+                        const l = try c.operand(args[0]);
+                        const r = try c.operand(scalar);
+                        c.lane_scalar = scalar;
+                        c.group_deps[i] = l | r | try c.operand(args[2]);
+                        c.must |= c.group_deps[i];
+                        return c.pair(.arith, l, r);
+                    }
+                    for (args) |v| c.group_deps[i] |= try c.operand(v);
+                    c.must |= c.group_deps[i];
                     if (op == .encoded and args.len > 1) try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
                     if (c.vectorOp(i)) |v| if (v.ordered()) {
                         const l = try c.operand(args[0]);
@@ -906,6 +918,11 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn step(c: *Self, s: Step) Error!void {
+            if (s.rhs_lane_zero) {
+                const scalar = c.lane_scalar orelse return c.fail(.wrong_value, s.b, NONE, .junk);
+                try c.expect(s.b, id(scalar), .wrong_value);
+                c.lane_scalar = null;
+            }
             switch (s.kind) {
                 .nop, .jump, .jump_reg, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
                 .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.settled(s.a) else try c.settled(s.a)),
@@ -1541,6 +1558,17 @@ pub fn For(comptime Isa: type) type {
                 .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler }))) c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
                 else => {
+                    // A private broadcast may fold into the product. Defer the
+                    // freshly allocated slot so any ordinary use still fails.
+                    if (op == .vector and last == first + 1 and c.vectorOp(first) == .vsplat64) {
+                        const args = c.in.f.callArgsOf(first);
+                        if (args.len == 2 and first != 0 and args[1] == first - 1 and c.ops[args[1]] == .stack_alloc and
+                            args[1] < c.in.vectors.len and c.in.vectors[args[1]] != 0 and c.in.f.insts.items(.ty)[args[0]] == .f64)
+                        {
+                            c.deferred[args[1]] = true;
+                            return;
+                        }
+                    }
                     // A copy between two slots of one register: the register is the other slot from now on.
                     if (last == first + 1) if (c.copied()) |slots| {
                         try c.expect(FP + @as(u32, c.in.vectors[slots[0]]), .{ .tag = .object, .val = slots[0] }, .wrong_value);
@@ -1641,6 +1669,7 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn commit(c: *Self, pair_call: bool) Error!void {
+            if (c.lane_scalar) |v| return c.fail(.operand_not_read, NONE, v, .junk);
             const end = c.last - 1;
             const missing = c.must & ~c.const_leaves & ~c.seen;
             switch (c.ops[end]) {
