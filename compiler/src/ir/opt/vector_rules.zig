@@ -34,6 +34,8 @@ pub const table = .{
     .{ "(shli (shli x A) B)", "0", "A,B<W<=A+B" },
     .{ "(shri (shri x A) B)", "0", "A,B<W<=A+B" },
     .{ "(sari (sari x A) B)", "(sari x W-1)", "A,B<W<=A+B" },
+    // A library makes a mask of the signs before it reads one, and this was a mask already.
+    .{ "(sari m A)", "m" },
 
     .{ "(xor x 0)", "x" },
     .{ "(xor (not x) ones)", "x" },
@@ -186,6 +188,8 @@ pub fn spelled(found: Found) VectorOp {
 const full = std.math.maxInt(u64);
 /// Expressions share their parts, so a walk without a limit could take long.
 const reach = 4;
+/// Far enough for a few sets of bytes, each asked at its own place, that are joined.
+const mask_reach = 8;
 
 fn operation(f: *const Facts, id: Id) ?VectorOp {
     return if (id < f.ops.len and f.ops[id] == .v128) VectorOp.decode(f.aux[id]) else null;
@@ -236,6 +240,8 @@ fn mask(f: *const Facts, id: Id, depth: u8) u8 {
     if (width(op)) |w| return w;
     return switch (op) {
         .vand128, .vor128, .vxor128 => if (depth == 0) 0 else @min(mask(f, f.lhs[id], depth - 1), mask(f, f.rhs[id], depth - 1)),
+        // Nothing but copies of the sign.
+        .vsari => if (VectorOp.turn(f.aux[id])) |t| (if (t.by == t.width - 1) t.width / 8 else 0) else 0,
         else => 0,
     };
 }
@@ -282,7 +288,7 @@ const Match = struct {
             .leaf => |leaf| switch (leaf) {
                 .x => return bind(&m.x, id),
                 .y => return bind(&m.y, id),
-                .m => return 8 * mask(m.f, id, reach) >= m.width and bind(&m.x, id),
+                .m => return 8 * mask(m.f, id, mask_reach) >= m.width and bind(&m.x, id),
                 .@"0" => return constant(m.f, id, reach) == 0,
                 .ones => return constant(m.f, id, reach) == full,
                 .A, .B => {
@@ -382,12 +388,17 @@ fn first(f: *const Facts, head: Head, bits: u8, x: Id, y: union(enum) { id: Id, 
     return null;
 }
 
+/// Whether each byte is zero or all ones.
+pub fn isMask(f: *const Facts, id: Id) bool {
+    return mask(f, id, mask_reach) != 0;
+}
+
 /// The operands of `id = ~mask | other`, for a mask of bytes.
 pub fn outside(f: *const Facts, id: Id) ?struct { mask: Id, other: Id } {
     if (operation(f, id) != .vor128) return null;
     for ([2][2]Id{ .{ f.lhs[id], f.rhs[id] }, .{ f.rhs[id], f.lhs[id] } }) |pair| {
         const m = inverted(f, pair[0]) orelse continue;
-        if (mask(f, m, reach) != 0) return .{ .mask = m, .other = pair[1] };
+        if (isMask(f, m)) return .{ .mask = m, .other = pair[1] };
     }
     return null;
 }
@@ -409,6 +420,11 @@ pub fn rewrite(f: *const Facts, aux: u32, x: Id, y: Id) ?Found {
         const found = first(f, as.head, as.width, x, .{ .count = countOf(f, y, as.width) orelse return null }) orelse return null;
         if (found != .turned) return found;
         return first(f, as.head.numbered(), as.width, x, .{ .count = VectorOp.turn(found.turned.aux).?.by }) orelse found;
+    }
+    if (op.immediate()) {
+        const as = shape(aux).?;
+        if (as.head == .roli) return null;
+        return first(f, as.head, as.width, x, .{ .count = VectorOp.turn(aux).?.by });
     }
     switch (op) {
         .vxor128, .veq_u8x16, .veq_u16x8, .veq_u32x4 => if (x == y) return null, // That is how zeros and ones are spelled.
@@ -512,6 +528,8 @@ test "a wrong rewrite rule of vectors is refused" {
         .{ "(gt 0 x)", "x" },
         .{ "(gt m 0)", "m" },
         .{ "(eq x 0)", "(not x)" },
+        .{ "(sari x A)", "x" },
+        .{ "(shri m A)", "m" },
     };
     inline for (comptime parsed(planted), planted) |rule, line| {
         errdefer std.debug.print("accepted {s}\n", .{line[0]});
