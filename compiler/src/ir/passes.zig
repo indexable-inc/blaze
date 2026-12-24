@@ -16,7 +16,11 @@ pub const Pass = enum {
     vector_maps,
     diamonds,
     aligned_slots,
+    /// A local that calls borrow now and then is values between them.
+    lent,
     slots,
+    /// Two phis that are equal because each other pair of them is become one.
+    twins,
     halves,
     /// A word of a slot that some take by parts is one value.
     slot_words,
@@ -25,6 +29,8 @@ pub const Pass = enum {
     disjoint,
     facts,
     threading,
+    /// Ways that meet twice in a row meet once.
+    joins,
     sinking,
     wanted_bits,
     private_layout,
@@ -40,6 +46,8 @@ pub const Pass = enum {
     hoisting,
     /// `vector_rules`: what is known of vectors, above all of masks.
     masks,
+    /// `first_lane`: the number of the first lane that a mask has, by the bits of a word.
+    first_lanes,
     // A module.
     reach,
     settled,
@@ -57,7 +65,11 @@ pub const Pass = enum {
     reductions,
     rotations,
     byte_search,
+    /// One of many small constants is a bit of a mask.
+    sets,
     rotation,
+    /// One branch asks two questions, where a target compares under a condition.
+    joined_branches,
     /// The exchange of bytes that a target has one instruction for.
     byte_order,
     renames,

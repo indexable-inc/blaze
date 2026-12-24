@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..b59acbc5e1e156f98ac5e7ec55b0a32152d4027a
+index 0000000000000000000000000000000000000000..570e17dbe1cc7cab8f9c66c3d168f510d14f15fe
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+1d30bb7e74b34201bc6b968f65fa3854ce03de7ea6d21a61f1fd20585a70fe6b
++16d57cded0b69deaf1d541442b975891770e577d42ca0214131dfee195647e15
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..8b88406f106d45a2ab5d624075aa5608a3fea268
@@ -2774,6 +2774,31 @@ index 43fbda2adf4760f2a5b2f881187359f759087539..cf08c812f3d023d0746a99aad4618dca
      fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
          write!(formatter, "{}:{}:{}", self.file(), self.line, self.col)
      }
+diff --git a/core/src/ptr/const_ptr.rs b/core/src/ptr/const_ptr.rs
+index b5c4636cbb3843048d8f8c275ad360b4656a0013..7eaed46cceda813601535ca7e7e4d6c28c2d18ec 100644
+--- a/core/src/ptr/const_ptr.rs
++++ b/core/src/ptr/const_ptr.rs
+@@ -616,8 +616,8 @@ impl<T: PointeeSized> *const T {
+     where
+         T: Sized,
+     {
+-        let pointee_size = size_of::<T>();
+-        assert!(0 < pointee_size && pointee_size <= isize::MAX as usize);
++        // blaze: a constant, so that a function that must not panic may call this.
++        assert!(const { 0 < size_of::<T>() && size_of::<T>() <= isize::MAX as usize });
+         // SAFETY: the caller must uphold the safety contract for `ptr_offset_from`.
+         unsafe { intrinsics::ptr_offset_from(self, origin) }
+     }
+@@ -726,8 +726,7 @@ impl<T: PointeeSized> *const T {
+             ) => runtime_ptr_ge(this, origin)
+         );
+ 
+-        let pointee_size = size_of::<T>();
+-        assert!(0 < pointee_size && pointee_size <= isize::MAX as usize);
++        assert!(const { 0 < size_of::<T>() && size_of::<T>() <= isize::MAX as usize });
+         // SAFETY: the caller must uphold the safety contract for `ptr_offset_from_unsigned`.
+         unsafe { intrinsics::ptr_offset_from_unsigned(self, origin) }
+     }
 diff --git a/core/src/reflect.rs b/core/src/reflect.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4ba4148946
@@ -4288,7 +4313,7 @@ index edd7d8dfb092d708fed63feced9c5beb89800053..4f7eca9d79b70ceb5c79b7b1ceb15e2f
      where
          F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 diff --git a/std/src/panicking.rs b/std/src/panicking.rs
-index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54acf333c5a4 100644
+index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..7e2c7bf0a5efd8de0755900a389c125a38f1436d 100644
 --- a/std/src/panicking.rs
 +++ b/std/src/panicking.rs
 @@ -137,6 +137,7 @@ static HOOK: RwLock<Hook> = RwLock::new(Hook::Default);
@@ -4402,15 +4427,18 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54ac
      match *HOOK.read() {
          // Some platforms (like wasm) know that printing to stderr won't ever actually
          // print anything, and if that's the case we can skip the default
-@@ -839,6 +854,7 @@ fn panic_with_hook(
+@@ -839,6 +854,10 @@ fn panic_with_hook(
  /// This is the entry point for `resume_unwind`.
  /// It just forwards the payload to the panic runtime.
  #[cfg_attr(panic = "immediate-abort", inline)]
++// To count a panic and to unwind print nothing. A panic inside the panic hook or inside `always_abort`,
++// and an unwinder that cannot start, print one line and abort.
++#[blaze::limit(io, trusted = "it prints only where the process ends at once, so no caller can see it")]
 +#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
  pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
      if let Some(must_abort) = panic_count::increase(false) {
          match must_abort {
-@@ -879,6 +895,7 @@ pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+@@ -879,6 +898,7 @@ pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
  #[inline(never)]
  #[cfg_attr(not(test), rustc_std_internal_symbol)]
  #[cfg(not(panic = "immediate-abort"))]
@@ -4418,7 +4446,7 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54ac
  fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
      let code = __rust_start_panic(msg);
      rtabort!("failed to initiate panic, error {code}")
-@@ -886,6 +903,7 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
+@@ -886,6 +906,7 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
  
  #[cfg_attr(not(test), rustc_std_internal_symbol)]
  #[cfg(panic = "immediate-abort")]

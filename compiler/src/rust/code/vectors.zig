@@ -28,6 +28,8 @@ pub const Op = struct {
         recipe: struct { op: lanes.Op, from: ty.Term, to: ty.Term },
         /// Integers as wider ones.
         widen: struct { from: ty.Term, to: ty.Term },
+        /// Integers as shorter ones.
+        narrow: struct { from: ty.Term, to: ty.Term },
         /// `size` is that of the operand.
         fold: struct { op: lanes.Op.Fold, of: ty.Term, by: Test },
         /// The sign of each byte as a bit.
@@ -65,6 +67,12 @@ pub const Op = struct {
                 if (to.kind != .signed and to.kind != .unsigned) return error.NoVectorForm;
                 var x = try m.of(0, k.from);
                 while (x.lane.width < to.width) x = (try m.widen(x))[0];
+            },
+            .narrow => |k| {
+                const to = (try m.of(0, k.to)).lane;
+                if (to.kind != .signed and to.kind != .unsigned) return error.NoVectorForm;
+                var x = try m.of(0, k.from);
+                while (x.lane.width > to.width) x = try m.narrow(x, x);
             },
             .fold => |k| {
                 const x = try m.of(0, k.of);
@@ -161,19 +169,51 @@ fn widen(c: *C, op: Op, k: @FieldType(Op.Kind, "widen"), base: V, from: V) !void
         all.deinit(c.b.allocator);
         all = next;
     }
-    for (all.items, 0..) |x, j| {
+    try spread(c, op.size, base, all.items);
+}
+
+/// Stores the first `size` bytes of vectors one behind the other.
+fn spread(c: *C, size: u32, base: V, all: []const registers.Machine.V) !void {
+    const m: registers.Machine = .{ .ts = c.ts, .b = c.b, .shifts = true };
+    for (all, 0..) |x, j| {
         const start = @as(u32, @intCast(j)) * registers.bytes;
-        if (start >= op.size) break;
+        if (start >= size) break;
         var offset = start;
         var v = x;
         // A short end goes in words.
-        while (offset < @min(op.size, start + registers.bytes)) {
-            const n = piece(@min(op.size, start + registers.bytes) - offset);
+        while (offset < @min(size, start + registers.bytes)) {
+            const n = piece(@min(size, start + registers.bytes) - offset);
             try give(c, base, offset, n, v.id);
             offset += n;
             if (n == 8) v = try m.upper(v, 8) else if (n < 8) v = try m.upper(v, n);
         }
     }
+}
+
+/// Reads all of the operand first, as `widen` does.
+fn narrow(c: *C, op: Op, k: @FieldType(Op.Kind, "narrow"), base: V, from: V) !void {
+    const m: registers.Machine = .{ .ts = c.ts, .b = c.b, .shifts = true };
+    var all: std.ArrayList(registers.Machine.V) = .empty;
+    defer all.deinit(c.b.allocator);
+    var width = (try m.of(ssa.NONE, k.from)).lane.width;
+    const length = op.size / op.lane * width;
+    var i: u32 = 0;
+    while (i < length) {
+        const n = @min(registers.bytes, length - i);
+        try all.append(c.b.allocator, try m.of(try gather(c, from, i, n), k.from));
+        i += n;
+    }
+    while (width > op.lane) : (width /= 2) {
+        var len: usize = 0;
+        while (2 * len < all.items.len) : (len += 1) {
+            // The last one may have no other beside it.
+            const y = all.items[@min(2 * len + 1, all.items.len - 1)];
+            const narrowed = try m.narrow(all.items[2 * len], y);
+            all.items[len] = narrowed;
+        }
+        all.items.len = len;
+    }
+    try spread(c, op.size, base, all.items);
 }
 
 fn fold(c: *C, op: Op, k: @FieldType(Op.Kind, "fold"), dest: places.Slot, from: V) !void {
@@ -198,7 +238,11 @@ fn fold(c: *C, op: Op, k: @FieldType(Op.Kind, "fold"), dest: places.Slot, from: 
         const every = k.op == .all and k.by == .signs;
         return dest.put(c, try b.cmp(if (every) .cmp_eq else .cmp_ne, found, try b.constU64(if (every) 0xffff else 0)));
     }
-    const across: ?VectorOp = if (k.op == .add and n == registers.bytes) Op.sized(op.lane, .{ .vsum_u8x16, null, .vsum_u32x4, null }) else null;
+    const across: ?VectorOp = if (n != registers.bytes) null else switch (k.op) {
+        .add => Op.sized(op.lane, .{ .vsum_u8x16, null, .vsum_u32x4, null }),
+        .min, .max => if (k.by == .extremes and all.lane.kind == .unsigned and op.lane == 1) (if (k.op == .min) .min else .max) else null,
+        else => null,
+    };
     const word = if (across) |x| try b.v128(x, all.id, ssa.NONE) else word: {
         var half = n / 2;
         while (half >= op.lane) : (half /= 2) all = try r.join(k.op, all.lane, all, try m.upper(all, half));
@@ -238,7 +282,7 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     const b = c.b;
     const arity: usize = switch (op.kind) {
         .recipe => |k| k.op.arity(),
-        .widen, .fold, .signs, .splat, .sqrt => 1,
+        .widen, .narrow, .fold, .signs, .splat, .sqrt => 1,
         .shuffle, .fused => 3,
     };
     if (args.len != arity) return error.CallArity;
@@ -253,6 +297,7 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     switch (op.kind) {
         .fold => |k| return fold(c, op, k, dest, x),
         .widen => |k| return widen(c, op, k, try dest.address(c), x),
+        .narrow => |k| return narrow(c, op, k, try dest.address(c), x),
         .recipe => |k| {
             var in: [3]V = .{ x, ssa.NONE, ssa.NONE };
             for (in[1..args.len], args[1..]) |*v, arg| v.* = try address(c, arg);
@@ -289,7 +334,7 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     const y = try address(c, args[1]);
     const base = try dest.address(c);
     switch (op.kind) {
-        .splat, .sqrt, .recipe, .widen, .fold, .signs => unreachable,
+        .splat, .sqrt, .recipe, .widen, .narrow, .fold, .signs => unreachable,
         .fused => {
             const z = try address(c, args[2]);
             // The instruction adds to its destination, which may be a factor.

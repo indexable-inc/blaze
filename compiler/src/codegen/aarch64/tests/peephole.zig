@@ -77,7 +77,7 @@ const rewrites = [_]Rewrite{
     } },
     // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
     .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
-        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpEq(7, 3),    enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
+        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpReg(7, 3, .eq, 0),   enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
         enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9),    enc.RET,
     } },
 };
@@ -191,6 +191,28 @@ test "peephole check sees a wrong last use and a relocation left behind" {
         bad.new.patches = patches;
         try std.testing.expect(try refused(bad));
     }
+}
+
+test "a carry that only a branch reads is the condition of the branch" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |sum| for ([_]bool{ false, true }) |once| for ([_]bool{ false, true }) |nonzero| {
+        const skip = if (nonzero) enc.cbnz(9, 3) else enc.cbz(9, 3);
+        const old = [_]u32{ if (sum) enc.addsReg(1, 1, 2) else enc.addsImm(1, 1, 7, false), enc.adcReg(9, 31, 31), skip, enc.addImm(1, 1, 1, false), if (once) enc.NOP else enc.addReg(1, 1, 9), enc.movReg(0, 1), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{1}, .cuts = &cuts });
+        try std.testing.expectEqual(old.len - 1, n);
+        try std.testing.expectEqual(enc.bCond(if (nonzero) .cs else .cc, 3), words[1]);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        // Another reader makes the claim about the last use false, and the check sees it.
+        if (!once) {
+            try std.testing.expect(try refused(in));
+            continue;
+        }
+        try proof.prove(a, in);
+        words[1] ^= 1;
+        try std.testing.expect(try refused(in));
+    };
 }
 
 test "peephole integer, shift and explicitly contracted FP words" {
@@ -518,4 +540,37 @@ test "native SSA compiles unsigned add overflow to ADDS+B.CS and 32-bit arithmet
         try t.expectEqual(@as(usize, 0), csets);
         try t.expectEqual(@as(usize, 2), csels);
     }
+}
+
+test "a sum and a difference that saturate take the flags of their own instruction" {
+    const t = std.testing;
+    const a = t.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    inline for (.{ .add, .sub }) |op| {
+        var b = try ssa.SsaBuilder.init(a, "saturate", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const v = if (op == .add) try b.add(x, y) else try b.sub(x, y);
+        const wrapped = if (op == .add) try b.cmp(.cmp_ult, v, x) else try b.cmp(.cmp_ult, x, y);
+        // As the front end writes them.
+        try b.ret(if (op == .add) try b.bitOr(v, try b.sub(try b.constU64(0), wrapped)) else try b.bitAnd(v, try b.sub(wrapped, try b.constU64(1))));
+        _ = try module.addFunction(a, try b.finish());
+    }
+    _ = try @import("../../../ir/opt.zig").optimizeModule(a, &module);
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var csets: usize = 0;
+    var inverses: usize = 0;
+    var selects: usize = 0;
+    var sums: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        if (w & 0xffff_0fe0 == 0x9a9f_07e0) csets += 1;
+        if (w & 0xffff_0c00 == 0xda9f_0000) inverses += 1;
+        if (w & 0xffe0_0c00 == 0x9a80_0000) selects += 1;
+        if (w & 0xffe0_fc00 == enc.addsReg(0, 0, 0)) sums += 1;
+    }
+    try t.expectEqual([4]usize{ 0, 1, 1, 1 }, .{ csets, inverses, selects, sums });
 }

@@ -23,7 +23,16 @@ fn Faulty(comptime Isa: type) type {
         from: u32 = 0,
 
         pub fn decode(self: Self, pos: u32) ?Step {
-            var s = self.isa.decode(pos) orelse return null;
+            return self.changed(pos, self.isa.decode(pos) orelse return null);
+        }
+
+        pub fn given(self: Self, pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
+            if (!@hasDecl(Isa, "given")) return null;
+            return self.changed(pos, self.isa.given(pos, code, sources, words) orelse return null);
+        }
+
+        fn changed(self: Self, pos: u32, step: Step) Step {
+            var s = step;
             if (std.mem.findScalar(u32, self.dropped, pos) != null) return .{ .kind = .nop, .next = s.next };
             if (self.exchanged == pos) std.mem.swap(u8, &s.a, &s.b);
             if (self.crossed) |pair| if (pos == pair[0] or pos == pair[1]) {
@@ -390,8 +399,6 @@ fn Caller(comptime decode: type) type {
         a: std.mem.Allocator,
         code: []const u8 = &.{},
         landings: usize = 0,
-        /// Registers that something live into the landing pad is in.
-        kept: u64 = 0,
         lost: u64 = 0,
         volatiles: u64 = 0,
 
@@ -403,17 +410,11 @@ fn Caller(comptime decode: type) type {
             self.landings = in.landings.len;
             self.lost = in.lost(call);
             self.volatiles = in.abi.volatiles;
-            for (in.f.insts.items(.op), in.f.insts.items(.lhs), in.f.insts.items(.rhs), 0..) |op, l, r, i| {
-                if (op != .sub or i < call) continue;
-                for ([_]u32{ l, r }) |v| if (v < call and in.locs[v].tag == .reg) {
-                    self.kept |= @as(u64, 1) << @intCast(in.locs[v].val);
-                };
-            }
         }
     };
 }
 
-test "a landing pad costs a returning call nothing, and its values outlive every volatile register" {
+test "a landing pad costs a returning call nothing, and the proof takes every volatile register for lost there" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     // Only a leaf has a summary of the registers it writes, which a call with a pad may not use.
@@ -471,7 +472,6 @@ fn callForms(a: std.mem.Allocator, callee: ssa.FnId) !void {
             if (isa == 0 and callee == 1) try testing.expect(seen[0].lost & 0xffff != seen[0].volatiles & 0xffff);
             try testing.expect(seen[0].code.len != 0);
             if (callee == 0) try testing.expect(std.mem.startsWith(u8, seen[1].code, seen[0].code));
-            try testing.expectEqual(0, seen[2].kept & seen[2].volatiles);
         }
     }
 }

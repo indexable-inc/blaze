@@ -44,6 +44,22 @@ test "bytes read at once keep what random programs do" {
     }.pass));
 }
 
+test "ways that skip a block keep what random programs do" {
+    const Joins = struct {
+        var changed: usize = 0;
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            for (0..3) |_| {
+                const joined = try @import("../joins.zig").run(a, f, scratch);
+                _ = try @import("../cfg.zig").simplify(a, f, scratch, null);
+                if (!joined) break;
+                changed += 1;
+            }
+        }
+    };
+    try check(std.testing.allocator, 400, each(Joins.pass));
+    try std.testing.expect(Joins.changed != 0);
+}
+
 test "rotated loops keep what random programs do" {
     try check(std.testing.allocator, 400, each(struct {
         fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
@@ -76,6 +92,36 @@ test "walks that count keep what random programs do" {
     }.pass));
 }
 
+test "phis that are always equal are one and keep what random programs do" {
+    const Twins = struct {
+        var joined: usize = 0;
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            _ = try @import("../sroa.zig").runSroa(a, f);
+            if (try @import("../twins.zig").run(f, scratch)) joined += 1;
+        }
+    };
+    try check(std.testing.allocator, 400, each(Twins.pass));
+    try std.testing.expect(Twins.joined != 0);
+}
+
+test "a local that calls borrow keeps what random programs do" {
+    const Lent = struct {
+        var moved: usize = 0;
+        fn change(a: Allocator, m: *ssa.Module) !void {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer scratch.deinit();
+            const facts = try @import("../effects.zig").infer(scratch.allocator(), m);
+            for (m.functions.items) |*f| {
+                if (try @import("../lent.zig").run(a, f, facts, scratch.allocator())) moved += 1;
+                // The copies are no reason for more of them.
+                if (try @import("../lent.zig").run(a, f, facts, scratch.allocator())) return error.Different;
+            }
+        }
+    };
+    try check(std.testing.allocator, 400, Lent.change);
+    try std.testing.expect(Lent.moved != 0);
+}
+
 test "loops written out keep what random programs do" {
     const Pass = struct {
         var written: usize = 0;
@@ -90,4 +136,23 @@ test "loops written out keep what random programs do" {
     };
     try check(std.testing.allocator, 400, each(Pass.pass));
     try std.testing.expect(Pass.written > 40);
+}
+
+test "questions asked together keep what random programs do" {
+    const Pass = struct {
+        var joined: usize = 0;
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            // As they are written and as a target gets them, and with more of the second question than a build allows.
+            const limits = &@import("../choices.zig").limits;
+            const usual = limits.joined;
+            defer limits.joined = usual;
+            limits.joined = 8;
+            joined += @intFromBool(try @import("../joined_branches.zig").run(a, f, scratch));
+            _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+            joined += @intFromBool(try @import("../joined_branches.zig").run(a, f, scratch));
+        }
+    };
+    // Few of them ask two such questions.
+    try check(std.testing.allocator, 1000, each(Pass.pass));
+    try std.testing.expect(Pass.joined > 10);
 }

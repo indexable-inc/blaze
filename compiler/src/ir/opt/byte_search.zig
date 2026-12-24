@@ -25,7 +25,8 @@
 //! the loop takes by itself, and no hit is missed for them, since the lowest one counts.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const meaning = @import("../ssa/meaning.zig");
+const meaning = ssa.meaning;
+const bit_count = @import("bit_count.zig");
 const cost = @import("cost.zig");
 const choices = @import("choices.zig");
 const A = std.mem.Allocator;
@@ -509,12 +510,12 @@ const Emit = struct {
         return e.put(ssa.Inst.makeConst(.u64, c));
     }
 
-    fn pair(e: *Emit, op: ssa.Op, x: Id, y: Id) !Id {
+    pub fn binary(e: *Emit, op: ssa.Op, x: Id, y: Id) !Id {
         return e.put(.{ .op = op, .ty = if (op.isCompare()) .i1 else .u64, .lhs = x, .rhs = y });
     }
 
-    fn with(e: *Emit, op: ssa.Op, x: Id, c: u64) !Id {
-        return e.pair(op, x, try e.word(c));
+    pub fn immediate(e: *Emit, op: ssa.Op, x: Id, c: u64) !Id {
+        return e.binary(op, x, try e.word(c));
     }
 
     fn v128(e: *Emit, op: ssa.VectorOp, x: Id, y: Id) !Id {
@@ -574,16 +575,6 @@ const Emit = struct {
         return e.v128(.shrn, found, try e.word(4));
     }
 
-    /// How many zeros are below the lowest one, as the code generators know it.
-    fn trailing(e: *Emit, x: Id) !Id {
-        const below = try e.pair(.bit_and, try e.with(.bit_xor, x, std.math.maxInt(u64)), try e.with(.sub, x, 1));
-        const pairs = try e.pair(.sub, below, try e.with(.bit_and, try e.with(.lsr, below, 1), 0x5555_5555_5555_5555));
-        const fours = 0x3333_3333_3333_3333;
-        const nibbles = try e.pair(.add, try e.with(.bit_and, pairs, fours), try e.with(.bit_and, try e.with(.lsr, pairs, 2), fours));
-        const bytes = try e.with(.bit_and, try e.pair(.add, nibbles, try e.with(.lsr, nibbles, 4)), 0x0f0f_0f0f_0f0f_0f0f);
-        return e.with(.lsr, try e.with(.mul, bytes, eight_ones), 56);
-    }
-
     /// Ends a block that goes back to the loop, for the turn that comes `passed` turns after the one with `now`.
     fn turn(e: *Emit, l: *const Loop, phis: []const Id, now: []const Id, passed: Id, from: New) !void {
         for (phis, now) |x, v| {
@@ -592,7 +583,7 @@ const Emit = struct {
                 try grow(e.a, e.f, x, e.block(from), v);
                 continue;
             };
-            const far = if (by == 1) passed else try e.with(.mul, passed, by);
+            const far = if (by == 1) passed else try e.immediate(.mul, passed, by);
             try grow(e.a, e.f, x, e.block(from), try e.put(.{ .op = .add, .ty = e.f.insts.items(.ty)[x], .lhs = v, .rhs = far }));
         }
         try e.jump(l.header);
@@ -627,20 +618,20 @@ fn rewrite(a: A, f: *F, l: *const Loop, s: A) !void {
     try f.block_preds.append(a, l.entry);
     f.blocks.items[e.block(.start)].preds_len = 1;
     const at = try e.ahead(l, load.lhs, phis.items, now);
-    const address = if (load.rhs == 0) at else try e.with(.add, at, load.rhs);
+    const address = if (load.rhs == 0) at else try e.immediate(.add, at, load.rhs);
     // How many turns the last one comes after the first.
-    var most = try e.with(.sub, try e.pair(.sub, n, start), 1);
+    var most = try e.immediate(.sub, try e.binary(.sub, n, start), 1);
     if (l.below and !guarded(f, l, start)) {
         // The first turn does not ask, and there may be only that one.
-        most = try e.put(.{ .op = .select, .ty = .u64, .lhs = try e.pair(.cmp_ult, start, n), .rhs = most, .aux = try e.word(0) });
+        most = try e.put(.{ .op = .select, .ty = .u64, .lhs = try e.binary(.cmp_ult, start, n), .rhs = most, .aux = try e.word(0) });
     }
     try e.prepare(&l.stops);
-    const crosses = try e.pair(.cmp_ult, try e.word(ssa.smallest_page - narrow), try e.with(.bit_and, address, ssa.smallest_page - 1));
+    const crosses = try e.binary(.cmp_ult, try e.word(ssa.smallest_page - narrow), try e.immediate(.bit_and, address, ssa.smallest_page - 1));
     try e.branch(if (plant(.page)) try e.word(0) else crosses, e.block(.edge), e.block(.first));
 
     try e.open(.edge, &.{.start});
-    const whole = try e.mask(try e.stopping(try e.with(.bit_and, address, ~@as(u64, narrow - 1)), 0));
-    const mask_edge = if (plant(.before)) whole else try e.pair(.lsr, whole, try e.with(.shl, try e.with(.bit_and, address, narrow - 1), 2));
+    const whole = try e.mask(try e.stopping(try e.immediate(.bit_and, address, ~@as(u64, narrow - 1)), 0));
+    const mask_edge = if (plant(.before)) whole else try e.binary(.lsr, whole, try e.immediate(.shl, try e.immediate(.bit_and, address, narrow - 1), 2));
     try e.branch(mask_edge, e.block(.short), e.block(.on));
 
     try e.open(.first, &.{.start});
@@ -649,31 +640,31 @@ fn rewrite(a: A, f: *F, l: *const Loop, s: A) !void {
 
     try e.open(.short, &.{ .edge, .first });
     const seen = try e.phi(.u64, .short, &.{ .edge, .first }, &.{ mask_edge, mask_first });
-    const turns = try e.with(.lsr, try e.trailing(seen), 2);
-    const least = try e.put(.{ .op = .select, .ty = .u64, .lhs = try e.pair(.cmp_ult, turns, most), .rhs = turns, .aux = if (plant(.behind)) turns else most });
+    const turns = try e.immediate(.lsr, try bit_count.trailing(&e, seen), 2);
+    const least = try e.put(.{ .op = .select, .ty = .u64, .lhs = try e.binary(.cmp_ult, turns, most), .rhs = turns, .aux = if (plant(.behind)) turns else most });
     try e.turn(l, phis.items, now, least, .short);
 
     try e.open(.on, &.{ .edge, .first });
-    const up = try e.with(.add, try e.with(.bit_and, address, ~@as(u64, narrow - 1)), narrow);
+    const up = try e.immediate(.add, try e.immediate(.bit_and, address, ~@as(u64, narrow - 1)), narrow);
     // A bound such as the largest number of all lies behind the last address. The blocks end before it then, and the
     // loop, which keeps its bound, goes on from there.
-    const sum = try e.pair(.add, address, most);
-    const wraps = try e.pair(.cmp_ult, sum, address);
+    const sum = try e.binary(.add, address, most);
+    const wraps = try e.binary(.cmp_ult, sum, address);
     const final = try e.put(.{ .op = .select, .ty = .u64, .lhs = wraps, .rhs = try e.word(0 -% @as(u64, wide)), .aux = sum });
-    const end = try e.with(.add, final, 1);
+    const end = try e.immediate(.add, final, 1);
     try e.jump(e.block(.choose));
 
     try e.open(.choose, &.{ .on, .passed64, .passed16 });
     const next = try e.phi(.u64, .choose, &.{ .on, .passed64, .passed16 }, &.{ up, up, up });
-    try e.branch(try e.pair(.cmp_ule, next, final), e.block(.aligned), e.block(.back));
+    try e.branch(try e.binary(.cmp_ule, next, final), e.block(.aligned), e.block(.back));
 
     try e.open(.aligned, &.{.choose});
-    const odd = try e.with(.bit_and, next, wide - 1);
-    try e.branch(try e.with(.cmp_eq, odd, 0), e.block(.enough), e.block(.turn16));
+    const odd = try e.immediate(.bit_and, next, wide - 1);
+    try e.branch(try e.immediate(.cmp_eq, odd, 0), e.block(.enough), e.block(.turn16));
 
     try e.open(.enough, &.{.aligned});
-    const rest = try e.pair(.sub, end, next);
-    try e.branch(try e.pair(.cmp_ule, try e.word(wide), rest), e.block(.turn64), e.block(.turn16));
+    const rest = try e.binary(.sub, end, next);
+    try e.branch(try e.binary(.cmp_ule, try e.word(wide), rest), e.block(.turn64), e.block(.turn16));
 
     try e.open(.turn64, &.{ .enough, .passed64 });
     const block64 = try e.phi(.u64, .turn64, &.{ .enough, .passed64 }, &.{ next, next });
@@ -686,9 +677,9 @@ fn rewrite(a: A, f: *F, l: *const Loop, s: A) !void {
     try e.branch(try e.mask(any), e.block(.turn16), e.block(.passed64));
 
     try e.open(.passed64, &.{.turn64});
-    const on64 = try e.with(.add, block64, wide);
-    const rest64 = try e.pair(.sub, end, on64);
-    try e.branch(try e.pair(.cmp_ule, try e.word(wide), rest64), e.block(.turn64), e.block(.choose));
+    const on64 = try e.immediate(.add, block64, wide);
+    const rest64 = try e.binary(.sub, end, on64);
+    try e.branch(try e.binary(.cmp_ule, try e.word(wide), rest64), e.block(.turn64), e.block(.choose));
     e.give(block64, 1, on64);
     e.give(next, 1, on64);
 
@@ -698,19 +689,19 @@ fn rewrite(a: A, f: *F, l: *const Loop, s: A) !void {
     try e.branch(mask16, e.block(.hit), e.block(.passed16));
 
     try e.open(.passed16, &.{.turn16});
-    const on16 = try e.with(.add, block16, narrow);
+    const on16 = try e.immediate(.add, block16, narrow);
     try e.jump(e.block(.choose));
     e.give(next, 2, on16);
 
     try e.open(.hit, &.{.turn16});
-    const found = try e.pair(.add, block16, try e.with(.lsr, try e.trailing(mask16), 2));
-    const before = try e.put(.{ .op = .select, .ty = .u64, .lhs = try e.pair(.cmp_ult, found, final), .rhs = found, .aux = final });
+    const found = try e.binary(.add, block16, try e.immediate(.lsr, try bit_count.trailing(&e, mask16), 2));
+    const before = try e.put(.{ .op = .select, .ty = .u64, .lhs = try e.binary(.cmp_ult, found, final), .rhs = found, .aux = final });
     try e.jump(e.block(.back));
 
     // The loop takes the turn that may stop, or the last one of all.
     try e.open(.back, &.{ .choose, .hit });
     const to = try e.phi(.u64, .back, &.{ .choose, .hit }, &.{ final, before });
-    try e.turn(l, phis.items, now, try e.pair(.sub, to, address), .back);
+    try e.turn(l, phis.items, now, try e.binary(.sub, to, address), .back);
     std.debug.assert(f.blocks.items.len == e.base + std.enums.values(New).len);
 
     // The loop is entered from here only.

@@ -2546,6 +2546,7 @@ pub fn process_usage() -> Result<(Rusage, RusageInfoV4), crate::Errno> {
 /// `sched_yield`: the CPU given to another runnable thread, if one waits; back at once
 /// otherwise. A spin's back-off before it parks (blaze-core's locks, blaze-spin).
 #[blaze::limit(panic, alloc)]
+#[blaze::limit(io, trusted = "it only lets another thread run")]
 pub fn sched_yield() -> Result<(), crate::Errno> {
     // SAFETY: `int sched_yield(void)`: no arguments, no memory.
     let said = unsafe { cold::sched_yield() };

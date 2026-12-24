@@ -413,6 +413,8 @@ fn ArchConfig(comptime win: bool) type {
             return false;
         }
         pub const REMAT_CONSTANTS = false;
+        /// The code around a call does not do it yet.
+        pub const SAVES = false;
         pub const NATIVE_CALLER_REGS = CALLER_REGS;
         pub const MAX_FRAME = std.math.maxInt(u24);
         pub fn guardedFrame(_: @This().CodegenMode) bool {
@@ -799,7 +801,7 @@ const Lower = struct {
                         try b.appendNTimes(a, 0x90, image.thread_site); // NOP
                         try c.refs.append(a, .{ .global = .{ .word_idx = at, .target = .{ .thread = x.lhs }, .rd = 0 } });
                     },
-                    .v128, .load128, .peek128, .store128 => return error.UnsupportedOp,
+                    .v128, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
                     .call, .call_indirect, .syscall, .vector => {
                         const all = c.f.callArgsOf(i);
                         const pair = x.ty.isPair();

@@ -51,13 +51,22 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             const mask = slots.len - 1;
             const existing = gvnLookup(slots, mask, key);
             if (existing != NONE) {
-                if (key.op == @backingInt(Op.call) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
+                if ((key.op == @backingInt(Op.call) or key.op == @backingInt(Op.encoded)) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
                 self.canonical[i] = existing;
                 self.stats.cse_hits += 1;
                 return false;
             }
             try gvnInsert(slots, mask, self.gvn.undo, self.scratch, key, i);
             return true;
+        }
+
+        /// `intern` for an instruction with a list of arguments.
+        pub fn interned(self: *const Self, i: ValueId) !bool {
+            const x = self.func.insts.get(i);
+            // The hash only selects a candidate. Compare every argument in intern.
+            var hash: u32 = 0;
+            for (self.func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
+            return self.intern(i, .{ .op = @backingInt(x.op), .ty = @backingInt(x.ty), .lhs = hash, .rhs = x.rhs, .aux = x.aux });
         }
 
         pub fn identity(a: Allocator, n: usize) ![]ValueId {
@@ -118,6 +127,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         /// A phi is its only incoming value, if it has only one besides itself.
+        /// `f` and `phi(f, 0)` are the same question, so no second test makes a boolean of it.
         pub fn phi(self: *const Self, i: ValueId) void {
             const start = self.func.insts.items(.lhs)[i];
             const count = self.func.insts.items(.rhs)[i];
@@ -130,7 +140,12 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 if (inc.value == i or inc.value == same) continue;
                 if (same == NONE) same = inc.value else trivial = false;
             }
-            if (!trivial or same == NONE) return;
+            if (!trivial or same == NONE) {
+                if (!release) return;
+                const known = self.facts();
+                for (self.func.phi_incomings.items[start .. start + count]) |inc| if (inc.value != i and !rules.atMostOne(&known, inc.value)) return;
+                return self.gvn.is_bool.set(i);
+            }
             self.alias(i, same);
             self.stats.folded += 1;
         }
@@ -182,7 +197,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         /// Select and gep: three operands, of which gep's last is its scale.
-        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) !void {
+        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) std.mem.Allocator.Error!void {
             const insts = &self.func.insts;
             var a = if (op == .gep) self.plain(insts.items(.lhs)[i]) else self.canonical[insts.items(.lhs)[i]];
             if (op == .gep) {
@@ -198,7 +213,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             insts.items(.aux)[i] = c;
             const known = self.facts();
             var proof: explain.Rule = undefined;
-            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| {
+            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| replaced: {
                 switch (found) {
                     .value => |v| {
                         if (tracing) try self.log.rule(i, insts.get(i), proof, v);
@@ -213,13 +228,14 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     // One instruction takes the place of one, so an address stays as it is.
                     .address => unreachable,
                     .op => |to| {
-                        if (try self.materialize(to.r)) |r| {
-                            if (tracing) try self.log.rule(i, insts.get(i), proof, null);
-                            self.stats.folded += 1;
-                            const result: ssa.IrType = if (to.op.isCompare()) .i1 else ty;
-                            insts.set(i, .{ .op = to.op, .ty = result, .lhs = to.l.value, .rhs = r });
-                            return self.binary(i, to.op, result);
-                        }
+                        const l = try self.materialize(to.l) orelse break :replaced;
+                        const r = try self.materialize(to.r) orelse break :replaced;
+                        const third = if (to.third) |operand| try self.materialize(operand) orelse break :replaced else NONE;
+                        if (tracing) try self.log.rule(i, insts.get(i), proof, null);
+                        self.stats.folded += 1;
+                        const result: ssa.IrType = if (to.op.isCompare()) .i1 else ty;
+                        insts.set(i, .{ .op = to.op, .ty = result, .lhs = l, .rhs = r, .aux = third });
+                        return if (to.third == null) self.binary(i, to.op, result) else self.ternary(i, .select, result);
                     },
                 }
             }
@@ -327,6 +343,15 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 self.stats.folded += 1;
                 return;
             }
+            const from = insts.items(.ty)[v];
+            if (from != ty and (from.isFloat() or ty.isFloat())) {
+                // The same bits in the other file of registers. A mask is for words alone.
+                insts.items(.op)[i] = .reinterpret;
+                insts.items(.lhs)[i] = v;
+                insts.items(.rhs)[i] = NONE;
+                self.stats.folded += 1;
+                return self.unary(i, .reinterpret, ty);
+            }
             const known = self.facts();
             const found = switch (width) {
                 inline 1, 2, 4, 8 => |bytes| rules.rewrite(&known, comptime switch (bytes) {
@@ -409,6 +434,19 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             if (release) _ = try self.intern(i, .{ .op = @backingInt(inst.op), .ty = @backingInt(ty), .lhs = inst.lhs, .rhs = inst.rhs, .aux = NONE });
         }
 
+        /// Whether `id` is the sum of the bytes of a word, which is how a count of its bits ends.
+        fn total(self: *const Self, id: ValueId) bool {
+            const insts = &self.func.insts;
+            if (id >= insts.len or insts.items(.op)[id] != .lsr) return false;
+            const by = self.canonical[insts.items(.rhs)[id]];
+            const sum = self.canonical[insts.items(.lhs)[id]];
+            if (!self.is_const.get(by) or self.const_val[by] != 56 or sum >= insts.len or insts.items(.op)[sum] != .mul) return false;
+            for ([_]ValueId{ self.canonical[insts.items(.lhs)[sum]], self.canonical[insts.items(.rhs)[sum]] }) |side| {
+                if (self.is_const.get(side) and self.const_val[side] == 0x0101_0101_0101_0101) return true;
+            }
+            return false;
+        }
+
         pub fn binary(self: *const Self, i: ValueId, op: Op, ty: IrType) !void {
             const func = self.func;
             const orig_n = func.insts.len;
@@ -476,7 +514,8 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 stats.folded += 1;
                 return;
             }
-            while (rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
+            // The target has one instruction for a count of bits, whose last step is a shift. It stays apart from the next one.
+            while (if (cur_op == .lsr and self.total(a)) null else rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
                 .value => |id| {
                     if (tracing) try self.log.rule(i, func.insts.get(i), proof, id);
                     canonical[i] = id;
@@ -490,6 +529,13 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 .op => |to| {
                     const l = try self.materialize(to.l) orelse break;
                     const r = try self.materialize(to.r) orelse break;
+                    if (to.third) |operand| {
+                        const third = try self.materialize(operand) orelse break;
+                        if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
+                        func.insts.set(i, .{ .op = .select, .ty = ty, .lhs = l, .rhs = r, .aux = third });
+                        stats.strength_reduced += 1;
+                        return self.ternary(i, .select, ty);
+                    }
                     if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
                     cur_op = to.op;
                     a = l;
@@ -587,6 +633,54 @@ test "inliner recovers field addresses and exact float bits after word argument 
         try std.testing.expectEqual(Op.param, f.insts.get(f.insts.get(store).lhs).op);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(mask == 0xffffffff, result.op == .param);
+    }
+}
+
+test "a shift of lanes by a number, and one by the whole width, have the type of what they become" {
+    const a = std.testing.allocator;
+    const Shift = struct { op: ssa.VectorOp, by: u64, twice: bool };
+    for ([_]Shift{ .{ .op = .vshl_u32x4, .by = 5, .twice = false }, .{ .op = .vshr_u16x8, .by = 9, .twice = true }, .{ .op = .vshr_i64x2, .by = 40, .twice = true } }) |x| {
+        var b = try ssa.SsaBuilder.init(a, "shift", &.{ .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ty = x.op.valueType();
+        var v = try b.load128(ty, try b.param(0), 0);
+        const lane: u64 = switch (x.op.shifts().?) {
+            2 => 0x0001_0001_0001_0001,
+            4 => 0x0000_0001_0000_0001,
+            else => 1,
+        };
+        const by = try b.v128(.vsplat64, try b.constU64(lane * x.by), NONE);
+        for (0..if (x.twice) 2 else 1) |_| v = try b.v128(x.op, v, by);
+        try b.store128(try b.param(1), v, 0);
+        try b.ret(null);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| if (op == .v128) try std.testing.expect(ssa.VectorOp.decode(aux) != x.op);
+    }
+}
+
+test "a float that a store left is read as a word through its bits" {
+    const a = std.testing.allocator;
+    for ([_]IrType{ .f32, .f64 }) |ty| {
+        var b = try ssa.SsaBuilder.init(a, "word", &.{ty}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const at = try b.stackAlloc(8, 8);
+        const x = try b.param(0);
+        if (ty == .f32) try b.store32(at, x, 0) else try b.store64(at, x, 0);
+        const word = if (ty == .f32) try b.load32(at, 0) else try b.load64(at, 0);
+        try b.ret(try b.add(word, try b.constU64(1)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        for (ops) |op| try std.testing.expect(!op.isLoad());
+        const bits = f.insts.get(std.mem.findScalar(Op, ops, .reinterpret).?);
+        try std.testing.expectEqual(ty, f.insts.items(.ty)[bits.lhs]);
     }
 }
 

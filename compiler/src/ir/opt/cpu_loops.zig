@@ -7,6 +7,7 @@ const Function = ssa.Function;
 const autovec = @import("autovec.zig");
 const byte_search = @import("byte_search.zig");
 const rotate = @import("rotate.zig");
+const sets = @import("sets.zig");
 const pipeline = @import("pipeline.zig");
 const runs = @import("../passes.zig").runs;
 
@@ -25,12 +26,17 @@ pub fn lower(a: Allocator, f: *const Function) !Lowered {
         if (made.function == null) made.function = try f.clone(a);
         made.page_safe = autovec.runPageSafe(&made.function.?);
     }
+    if (runs(.sets) and sets.candidate(if (made.function) |*g| g else f)) {
+        if (made.function == null) made.function = try f.clone(a);
+        _ = try sets.run(a, &made.function.?, a);
+    }
     const f_now = if (made.function) |*g| g else f;
     const search = runs(.byte_search) and byte_search.candidate(f_now);
     if (!search and (!runs(.rotation) or !rotate.candidate(f_now.*))) return made;
     if (made.function == null) made.function = try f.clone(a);
     const g = &made.function.?;
-    if (runs(.rotation)) _ = try rotate.run(a, g, a);
+    // The top asks once now, so its phis are copies. Each would be a move of its own in front of the loop.
+    if (runs(.rotation) and try rotate.run(a, g, a)) try pipeline.unname(g, a);
     if (search) _ = try byte_search.run(a, g, a);
     return made;
 }

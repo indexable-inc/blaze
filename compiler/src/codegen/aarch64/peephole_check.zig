@@ -264,6 +264,11 @@ const Check = struct {
         const is = code & 1 == 0;
         if (code >> 1 == 7) return .{ .term = try c.constant(1), .is = true };
         const f = c.terms.items[flags];
+        // The rewrite may ask for the carry of a sum where the old words compared the sum, and a sum of constants no
+        // longer says of what it is made.
+        if (f.tag == .flags_add or f.tag == .flags_sub) if (c.valueOf(f.a)) |x| if (c.valueOf(f.b)) |y| {
+            return .{ .term = try c.constant(1), .is = holds(f.tag == .flags_sub, x, y, code >> 1) == is };
+        };
         if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0))) {
             const z = try c.isZero(f.a, true);
             return .{ .term = z.term, .is = z.is == is };
@@ -289,6 +294,24 @@ const Check = struct {
             }
         }
         return .{ .term = try c.term(.{ .tag = .holds, .a = flags, .k = code >> 1 }), .is = is };
+    }
+    /// The even condition of pair `pair`, after ADDS or SUBS of two words.
+    fn holds(sub: bool, x: u64, y: u64, pair: u32) bool {
+        const v = if (sub) x -% y else x +% y;
+        const n = v >> 63 != 0;
+        const z = v == 0;
+        const carry = if (sub) x >= y else v < x;
+        const over = ((x ^ v) & (if (sub) x ^ y else y ^ v)) >> 63 != 0;
+        return switch (pair) {
+            0 => z,
+            1 => carry,
+            2 => n,
+            3 => over,
+            4 => carry and !z,
+            5 => n == over,
+            6 => n == over and !z,
+            else => unreachable,
+        };
     }
     fn decided(c: *const Check, p: *const Path, w: Condition) ?bool {
         const t = c.terms.items[w.term];
@@ -393,7 +416,7 @@ const Check = struct {
             .cond => {
                 const when = if (x.flags_in) try c.condition(s.r[FLAGS], w & 15) else blk: {
                     var z = try c.isZero(try c.get(s, x.a), wide);
-                    z.is = w >> 24 & 1 == 0;
+                    z.is = z.is == (w >> 24 & 1 == 0);
                     break :blk z;
                 };
                 return .{ .branch = .{ .when = when, .target = try c.target(new, x) } };
@@ -442,6 +465,12 @@ const Check = struct {
             s.r[FLAGS] = try c.term(.{ .tag = .flags_sub, .a = l, .b = try c.constant(k) });
             return set(s, x.rd, try c.plus(l, 0 -% k));
         }
+        // The carry as a number.
+        if (w & 0xFFFFFFE0 == 0x9A1F03E0) {
+            const when = try c.condition(s.r[FLAGS], 2);
+            const arms = [2]u32{ try c.constant(@intFromBool(when.is)), try c.constant(@intFromBool(!when.is)) };
+            return set(s, x.rd, try c.term(.{ .tag = .choose, .a = when.term, .b = arms[0], .c = arms[1] }));
+        }
         // Logical immediates: AND and ANDS.
         if (w & 0x9F800000 == 0x92000000 and (w >> 29 & 3 == 0 or w >> 29 & 3 == 3)) {
             const v = try c.term(.{ .tag = .band, .a = l, .k = w >> 10 & 0x1fff });
@@ -461,9 +490,11 @@ const Check = struct {
             const last = w >> 10 & 63;
             if (last != 63 and turn == last + 1) return set(s, x.rd, try c.shifted(l, @intCast(63 - last)));
         }
-        if (w & 0xFFE00C00 == 0x9A800000 or w & 0xFFE00C00 == 0x9A800400) {
+        // CSEL, CSINC, CSINV and CSNEG.
+        if (w & 0xBFE00800 == 0x9A800000) {
             const when = try c.condition(s.r[FLAGS], w >> 12 & 15);
-            const other = if (w >> 10 & 1 == 1) try c.plus(r, 1) else r;
+            const turned = if (w >> 30 & 1 == 1) try c.minus(try c.constant(std.math.maxInt(u64)), r) else r;
+            const other = if (w >> 10 & 1 == 1) try c.plus(turned, 1) else turned;
             if (c.decided(c.path, when)) |yes| return set(s, x.rd, if (yes) l else other);
             const arms = if (when.is) [2]u32{ l, other } else [2]u32{ other, l };
             return set(s, x.rd, try c.term(.{ .tag = .choose, .a = when.term, .b = arms[0], .c = arms[1] }));
@@ -747,4 +778,17 @@ const Check = struct {
 fn gpr(n: u32) u8 {
     const r: u8 = @intCast(n & 31);
     return if (r == 31) check.ZERO else r;
+}
+
+test "conditions after a sum and a difference are those of the numbers" {
+    const t = std.testing;
+    const words = [_]u64{ 0, 1, 5, 13, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) };
+    for (words) |x| for (words) |y| {
+        const a: i64 = @bitCast(x);
+        const b: i64 = @bitCast(y);
+        const less = [_]bool{ x == y, x >= y, x -% y >> 63 != 0, @subWithOverflow(a, b)[1] != 0, x > y, a >= b, a > b };
+        for (less, 0..) |want, pair| try t.expectEqual(want, Check.holds(true, x, y, @intCast(pair)));
+        try t.expectEqual(@addWithOverflow(x, y)[1] != 0, Check.holds(false, x, y, 1));
+        try t.expectEqual(@addWithOverflow(a, b)[1] != 0, Check.holds(false, x, y, 3));
+    };
 }

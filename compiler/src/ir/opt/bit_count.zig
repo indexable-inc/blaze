@@ -90,6 +90,17 @@ fn countOf(p: Pattern, i: u32, comptime Word: type) ?Count {
     }
     return .{ .kind = .ones, .wide = Word == u64, .src = p.with(x, .bit_and, ones) orelse x };
 }
+/// How many zeros are below the lowest one of a word, 64 if there is none, in the words that `count` knows. `e` has
+/// `binary` and `immediate` of `rewrite.zig`.
+pub fn trailing(e: anytype, x: u32) !u32 {
+    const below = try e.binary(.bit_and, try e.immediate(.bit_xor, x, std.math.maxInt(u64)), try e.immediate(.sub, x, 1));
+    const pairs = try e.binary(.sub, below, try e.immediate(.bit_and, try e.immediate(.lsr, below, 1), 0x5555_5555_5555_5555));
+    const fours = 0x3333_3333_3333_3333;
+    const nibbles = try e.binary(.add, try e.immediate(.bit_and, pairs, fours), try e.immediate(.bit_and, try e.immediate(.lsr, pairs, 2), fours));
+    const bytes = try e.immediate(.bit_and, try e.binary(.add, nibbles, try e.immediate(.lsr, nibbles, 4)), 0x0f0f_0f0f_0f0f_0f0f);
+    return e.immediate(.lsr, try e.immediate(.mul, bytes, 0x0101_0101_0101_0101), 56);
+}
+
 pub fn init(f: *const Function) Pattern {
     return .{ .f = f, .ops = f.insts.items(.op), .l = f.insts.items(.lhs), .r = f.insts.items(.rhs) };
 }

@@ -23,10 +23,6 @@ fn earlier(nums: []const u32, a: u32, b: u32) bool {
     return nums[a] < nums[b];
 }
 
-fn frozen(f: *const ssa.Function, load: ssa.Inst) bool {
-    return @import("memory_ssa.zig").Access.init(f, load.lhs, load.rhs, load.op.accessWidth()).frozen(f);
-}
-
 /// Scratch is reset by the caller between passes.
 pub fn runLicmWithScratch(a: Allocator, func: *ssa.Function, scratch: Allocator) !bool {
     return runLicmWithFacts(a, func, scratch, &.{});
@@ -106,9 +102,15 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                 const inst = func.insts.get(i);
                 const invariant = switch (inst.op) {
                     .udiv, .sdiv, .urem => read_only and b == mandatory and invariantOperands(inst, owner, inside),
+                    // Only where every iteration has it: a test of the processor may stand before it.
+                    .encoded => b == mandatory and for (func.callArgsOf(i)) |arg| {
+                        if (inside.get(owner[arg])) break false;
+                    } else true,
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         if (inside.get(owner[inst.lhs])) break :blk false;
-                        if (!frozen(func, inst) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
+                        const access = @import("memory_ssa.zig").Access.init(func, inst.lhs, inst.rhs, inst.op.accessWidth());
+                        if (access.literal(func)) break :blk true;
+                        if (!access.frozen(func) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
                         if (b == mandatory) break :blk true;
                         // In-bounds loads from a function-local stack_alloc cannot trap on a zero-trip loop.
                         const ptr = inst.lhs;

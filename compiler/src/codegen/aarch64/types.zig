@@ -42,6 +42,16 @@ pub const CodegenError = error{
     OutOfMemory,
 };
 
+/// Where a branch or a select finds what it asks.
+pub const Asked = union(enum) {
+    /// The truth value is in the place of its value.
+    value,
+    /// The comparison, or the tree of comparisons, is made here.
+    comparison: u32,
+    /// An earlier instruction left the flags.
+    flags: Cond,
+};
+
 // AArch64 condition codes
 pub const Cond = enum(u4) {
     eq = 0x0,
@@ -74,6 +84,16 @@ pub const Cond = enum(u4) {
             .gt => .lt,
             .le => .ge,
             .mi, .pl => unreachable,
+        };
+    }
+
+    /// Flags under which it holds: N is 8, Z is 4, C is 2 and V is 1.
+    pub fn example(self: Cond) u4 {
+        return switch (self) {
+            .mi, .lt => 8,
+            .eq, .le => 4,
+            .cs, .hi => 2,
+            .ne, .cc, .pl, .ls, .ge, .gt => 0,
         };
     }
 };

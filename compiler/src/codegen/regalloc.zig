@@ -10,7 +10,10 @@ const common = @import("common.zig");
 const Loc = common.Loc;
 const alignUp = common.alignUp;
 
-const live = @import("live_intervals.zig");
+const alive_ = @import("alive.zig");
+const Alive = alive_.Alive;
+const webs_ = @import("webs.zig");
+const frequency = @import("../ir/ssa/mod.zig").frequency;
 
 const mir = @import("mfunc.zig");
 const fp_base = @import("regalloc_check.zig").FP;
@@ -110,7 +113,7 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, allow_high: boo
                     break;
                 }
                 if (free == null and r.id == NONE) free = r;
-            } else if (a.iv_end[id] == ssa_user) {
+            } else if (a.alive.last[id] == ssa_user) {
                 if (free) |r| r.* = .{ .id = id, .reads = 1 };
             }
         }
@@ -125,6 +128,9 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, allow_high: boo
 }
 
 /// Caller registers and argument registers fit the IPRA low-half mask.
+/// Registers that no value gets, by bit. Tests take some away, so that small programs have too few.
+pub threadlocal var withheld: u32 = 0;
+
 pub fn For(comptime Config: type) type {
     return struct {
         const CodegenMode = Config.CodegenMode;
@@ -138,25 +144,26 @@ pub fn For(comptime Config: type) type {
             break :blk masks;
         };
 
-        fn freePartner(loc: Loc, start: u32, free_at: *const [Config.MAX_REGS]u32, caller: []const u5, callee: []const u5) ?u5 {
-            if (loc.tag != .reg) return null;
-            const r: u5 = @intCast(loc.val);
-            if (free_at[r] > start) return null;
-            if (std.mem.findScalar(u5, caller, r) != null or std.mem.findScalar(u5, callee, r) != null) return r;
-            return null;
-        }
+        /// Around instruction `at`: what `register` holds goes to `place` before it, and comes back behind it.
+        pub const Save = struct {
+            at: u32,
+            register: u5,
+            place: Loc,
+            store: bool = true,
+            load: bool,
 
-        /// The phis of a block get their values at once, on the edge into it, but each interval starts at its own phi. That of
-        /// one that nothing reads ends there too, so the next phi could get its register and lose its value to it. It gets none.
-        fn unread(op: ssa.Op, count: u32) bool {
-            return op == .phi and count == 0;
-        }
+            fn before(_: void, x: Save, y: Save) bool {
+                return if (x.at != y.at) x.at < y.at else x.register < y.register;
+            }
+        };
 
         pub const Allocation = struct {
             locs: []Loc,
             use_count: []u32,
             single_user: []u32,
-            iv_end: []u32,
+            alive: *const Alive,
+            /// In the order of the instructions, and each has its registers together.
+            saves: []Save = &.{},
             saved_callee: [12]u5,
             saved_callee_len: usize,
             has_calls: bool,
@@ -165,6 +172,21 @@ pub fn For(comptime Config: type) type {
             spills_base: u32,
             frame_size: u32,
             lr_save_bytes: u32,
+
+            /// Whether the place of `v` still holds it when `at` reads.
+            pub fn holds(a: *const @This(), v: ValueId, at: u32) bool {
+                return alive_.holds(a.alive.of(v), alive_.reads(at));
+            }
+
+            pub fn savesAt(a: *const @This(), at: u32) []const Save {
+                if (a.saves.len == 0) return &.{};
+                const range = std.sort.equalRange(Save, a.saves, at, struct {
+                    fn order(want: u32, s: Save) std.math.Order {
+                        return std.math.order(want, s.at);
+                    }
+                }.order);
+                return a.saves[range[0]..range[1]];
+            }
 
             /// Closes the frame over the stack objects that `register` puts in a register, which nothing reads or
             /// writes in memory. A function whose vectors all fit then needs no frame for them.
@@ -187,6 +209,10 @@ pub fn For(comptime Config: type) type {
                     loc.val -= less;
                     end = @max(end, loc.val + 8);
                 };
+                for (a.saves) |*save| if (save.place.tag == .spill) {
+                    save.place.val -= less;
+                    end = @max(end, save.place.val + 8);
+                };
                 a.spills_base = spills;
                 a.frame_size = alignUp(end, 16);
                 for (ops, func.insts.items(.aux), a.locs) |op, aux, *loc| {
@@ -198,72 +224,463 @@ pub fn For(comptime Config: type) type {
             callee_clobbers: ?[]const u32 = null,
         };
 
+        /// Gives every value that is alive somewhere a register, a slot, or nothing if it is a constant that is made
+        /// where it is read.
+        ///
+        /// What costs most in memory for the moments it takes chooses first. It takes the cheapest register that is
+        /// free at all of them. A register that a call loses is not forbidden: the value is saved before the call and
+        /// loaded behind it, which costs little where the call is rare.
         pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32) CodegenError!Allocation {
-            if (mode == .native) {
-                if (try tryForward(scratch, func, callee_clobbers)) |result| return result;
+            const locs = try scratch.alloc(Loc, func.insts.len);
+            @memset(locs, .{});
+            const frame = try Frame.init(func, mode, locs);
+            const often = try frequency.run(scratch, func, u32, callee_clobbers orelse &.{}, frequency.marked);
+            const alive = try scratch.create(Alive);
+            alive.* = try Alive.init(scratch, func);
+            const loose = try scratch.alloc(bool, func.insts.len);
+            const worth = try worths(scratch, func, mode, alive, often, loose);
+            const alone = try scratch.alloc(bool, func.insts.len);
+            for (alone, func.insts.items(.op)) |*x, op| x.* = Config.REMAT_CONSTANTS and mode == .native and op == .const_u64;
+            var wishes: std.ArrayListUnmanaged(webs_.Wish) = .empty;
+            const webs = try webs_.build(scratch, func, alive, often, alone, &wishes);
+            for (worth, loose, 0..) |w, l, v| {
+                if (!l) webs.web[webs.find(@intCast(v))].worth += w;
             }
-            return referenceAllocate(scratch, func, mode, callee_clobbers);
+            if (mode == .native) try fixedPlaces(scratch, func, alive, often, &wishes);
+
+            var p = try Placing.init(scratch, func, mode, alive, often, webs, wishes.items, callee_clobbers);
+            const order = try p.byWorth(loose);
+            for (order) |w| try p.place(w);
+            for (locs, loose, 0..) |*loc, l, i| {
+                if (alive.of(i).len == 0) continue;
+                loc.* = if (l) .{ .tag = .remat, .val = @intCast(i) } else p.where[webs.find(@intCast(i))];
+            }
+            const saves = try p.saves(order);
+            var result = try finish(mode, p.kept, p.used, frame.has_calls, frame.outgoing, frame.locals, @intCast(p.slots.items.len), locs, saves, alive);
+            if (frame.has_area) for (func.insts.items(.op), 0..) |op, i| {
+                if (op != .argument_area) continue;
+                const incoming = func.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming);
+                locs[i] = .{ .tag = .stack_obj, .val = if (incoming) result.frame_size else 0 };
+            };
+            result.locs = locs;
+            return result;
         }
 
-        // Bit positions encode allocation preference, independent of ISA numbering.
-        const native_order = Config.NATIVE_CALLER_REGS ++ Config.CALLEE_REGS_NATIVE;
-        const preference = blk: {
-            var bits: [Config.MAX_REGS]u32 = @splat(0);
-            for (native_order, 0..) |r, i| bits[r] = 1 << i;
-            break :blk bits;
+        /// What the frame holds whatever the values do.
+        const Frame = struct {
+            outgoing: u32 = 0,
+            locals: u32 = 0,
+            has_calls: bool = false,
+            has_area: bool = false,
+
+            fn init(func: *const Function, mode: CodegenMode, locs: []Loc) CodegenError!Frame {
+                var self: Frame = .{};
+                if (func.param_count > max_params or (mode.isSfi() and func.param_count > arg_regs.len)) return error.TooManyCallArgs;
+                const lhs = func.insts.items(.lhs);
+                for (func.insts.items(.op), 0..) |op, i| switch (op) {
+                    .argument_area => {
+                        const area = func.insts.items(.aux)[i];
+                        if (mode.isSfi() or area > 1) return error.UnsupportedOp;
+                        if (lhs[i] > std.math.maxInt(u24)) return error.FrameTooLarge;
+                        self.has_area = true;
+                        if (area == @backingInt(ssa.Area.outgoing)) self.outgoing = @max(self.outgoing, alignUp(lhs[i], 16));
+                    },
+                    // The link register, and the vectors from 16 up, are as lost as in a call.
+                    .thread_addr => self.has_calls = self.has_calls or Config.THREAD_LOST != null,
+                    .call, .call_indirect => {
+                        self.has_calls = true;
+                        const argc = func.callArgsOf(i).len;
+                        if (argc > max_params or (mode.isSfi() and argc > arg_regs.len)) return error.TooManyCallArgs;
+                        self.outgoing = @max(self.outgoing, alignUp(@intCast((argc -| arg_regs.len) * 8), 16));
+                    },
+                    .stack_alloc => locs[i] = try stackObject(&self.locals, lhs[i], func.insts.items(.rhs)[i]),
+                    else => {},
+                };
+                return self;
+            }
         };
+
+        /// What each value costs in memory: a store where it is made, a load for each read. A constant costs what it
+        /// takes to make it at each read that cannot have it in the instruction, less what it takes to make it once.
+        /// Where that is nothing it is loose, and needs no place.
+        fn worths(scratch: Allocator, func: *const Function, mode: CodegenMode, alive: *const Alive, often: []const u32, loose: []bool) ![]u64 {
+            const n = func.insts.len;
+            const ops = func.insts.items(.op);
+            const worth = try scratch.alloc(u64, n);
+            @memset(worth, 0);
+            const constants = Config.REMAT_CONSTANTS and mode == .native;
+            for (func.blocks.items, 0..) |block, b| for (block.inst_start..block.inst_end) |i| {
+                var inputs = func.operands(i);
+                var k: usize = 0;
+                while (inputs.next()) |x| : (k += 1) if (x.value < n) {
+                    if (constants and ops[x.value] == .const_u64 and foldable(func, x.value, @intCast(i))) continue;
+                    worth[x.value] += often[x.block orelse b];
+                };
+            };
+            for (ops, 0..) |op, i| {
+                loose[i] = false;
+                if (alive.of(i).len == 0) continue;
+                const here = often[if (op == .param) 0 else alive.home[i]];
+                if (!constants or op != .const_u64) {
+                    worth[i] += here;
+                    continue;
+                }
+                const value = func.constValueAt(@intCast(i));
+                worth[i] = if (value == 0) 0 else (worth[i] -| here) * Config.constMaterializeCost(value);
+                loose[i] = worth[i] == 0;
+            }
+            return worth;
+        }
+
+        /// Whether every read of constant `c` by instruction `i` has it in the instruction.
+        fn foldable(func: *const Function, c: ValueId, i: u32) bool {
+            const x = func.insts.get(i);
+            return switch (x.op.operands()) {
+                .arguments => held: {
+                    // An instruction on vectors names itself by the constant before its result.
+                    const args = func.callArgsOf(i);
+                    const own = x.op == .vector and if (ssa.VectorOp.decode(x.aux)) |v| v.sources() != null else false;
+                    break :held own and for (args, 0..) |arg, k| {
+                        if (arg == c and k + 2 != args.len) break false;
+                    } else true;
+                },
+                .none, .indirect => false,
+                .lhs => Config.canFoldConst(func, c, i, false),
+                .pair => (x.lhs != c or Config.canFoldConst(func, c, i, false)) and (x.rhs != c or Config.canFoldConst(func, c, i, true)),
+                .triple => (x.lhs != c or Config.canFoldConst(func, c, i, false)) and (x.rhs != c and x.aux != c or Config.canFoldConst(func, c, i, true)),
+            };
+        }
 
         /// The register in which the machine gives a value or wants it: parameters and results arrive in one of the
         /// calling convention, arguments and returned values leave in one. A value that lives there needs no move.
-        /// These are wishes, so nothing depends on them and a float or a wide argument has none.
-        const Wishes = struct {
-            of: []u8,
-
-            const nothing = 0xff;
-            /// x0, and rax.
-            const result = 0;
-
-            fn init(scratch: Allocator, func: *const Function) !Wishes {
-                const w: Wishes = .{ .of = try scratch.alloc(u8, func.insts.len) };
-                @memset(w.of, nothing);
-                if (!@import("../ir/opt.zig").passes.runs(.register_wishes)) return w;
-                const tys = func.insts.items(.ty);
-                for (func.insts.items(.op), 0..) |op, i| switch (op) {
-                    .thread_addr => w.of[i] = result,
-                    .ret => w.set(func.insts.items(.lhs)[i], tys, result),
+        /// Nothing depends on these, so a float or a wide argument has none.
+        fn fixedPlaces(scratch: Allocator, func: *const Function, alive: *const Alive, often: []const u32, wishes: *std.ArrayListUnmanaged(webs_.Wish)) !void {
+            if (!@import("../ir/opt.zig").passes.runs(.register_wishes)) return;
+            const tys = func.insts.items(.ty);
+            const result = webs_.Wish.fixed;
+            var next: usize = 0;
+            var wide = false;
+            for (func.insts.items(.op), 0..) |op, i| {
+                const v: u32 = @intCast(i);
+                const here = often[alive.home[i]];
+                switch (op) {
+                    .thread_addr => try wishes.append(scratch, .{ .value = v, .other = result, .often = here }),
+                    .ret => {
+                        const x = func.insts.items(.lhs)[i];
+                        if (x < tys.len and tys[x].isIntOrPtr()) try wishes.append(scratch, .{ .value = x, .other = result, .often = here });
+                    },
                     .call, .call_indirect => {
                         for (func.callArgsOf(i)[@intFromBool(tys[i].isPair())..], 0..) |arg, k| {
-                            if (k == arg_regs.len or !whole(tys[arg])) break;
-                            w.set(arg, tys, arg_regs[k]);
+                            if (k == arg_regs.len or !tys[arg].isIntOrPtr()) break;
+                            try wishes.append(scratch, .{ .value = arg, .other = result + arg_regs[k], .often = here });
                         }
-                        if (whole(tys[i])) w.of[i] = result;
+                        if (tys[i].isIntOrPtr()) try wishes.append(scratch, .{ .value = v, .other = result, .often = here });
+                    },
+                    .param => {
+                        if (wide or func.insts.items(.aux)[i] != next) continue;
+                        wide = next == arg_regs.len or !tys[i].isIntOrPtr();
+                        if (wide) continue;
+                        try wishes.append(scratch, .{ .value = v, .other = result + arg_regs[next], .often = often[0] });
+                        next += 1;
                     },
                     else => {},
-                };
-                // Last, since a parameter that is an argument as well may already be where it has to go.
-                var next: usize = 0;
-                for (func.insts.items(.op), 0..) |op, i| {
-                    if (op != .param or func.insts.items(.aux)[i] != next) continue;
-                    if (next == arg_regs.len or !whole(tys[i])) break;
-                    w.of[i] = arg_regs[next];
-                    next += 1;
                 }
-                return w;
+            }
+        }
+
+        const Call = struct { at: u32, often: u32, lost: u16, pad: u32 };
+
+        const Placing = struct {
+            a: Allocator,
+            func: *const Function,
+            alive: *const Alive,
+            often: []const u32,
+            webs: webs_.Webs,
+            /// Sorted by web, both ways for two values.
+            wishes: []const webs_.Wish,
+            first_wish: []const u32,
+            calls: []const Call,
+            /// The first call of each chunk.
+            first_call: []const u32,
+            chunks: usize,
+            /// For each register the moments at which something is in it.
+            taken: []u64,
+            slots: std.ArrayListUnmanaged([]u64) = .empty,
+            where: []Loc,
+            slot_of: []u32,
+            pool: []const u5,
+            kept: []const u5,
+            used: u32 = 0,
+            native: bool,
+
+            fn init(a: Allocator, func: *const Function, mode: CodegenMode, alive: *const Alive, often: []const u32, webs: webs_.Webs, moves: []const webs_.Wish, masks: ?[]const u32) !Placing {
+                const n = func.insts.len;
+                const chunks = alive_.chunksOf(func);
+                // Guard exits bypass the normal epilogue and cannot use callee saves.
+                const kept: []const u5 = if (Config.guardedFrame(mode)) &.{} else if (mode.isSfi()) Config.CALLEE_REGS_SFI else Config.CALLEE_REGS_NATIVE;
+                var self: Placing = .{
+                    .a = a,
+                    .func = func,
+                    .alive = alive,
+                    .often = often,
+                    .webs = webs,
+                    .wishes = &.{},
+                    .first_wish = &.{},
+                    .calls = &.{},
+                    .first_call = &.{},
+                    .chunks = chunks,
+                    .taken = try a.alloc(u64, chunks * Config.MAX_REGS),
+                    .where = try a.alloc(Loc, n),
+                    .slot_of = try a.alloc(u32, n),
+                    .pool = if (mode == .native) Config.NATIVE_CALLER_REGS else Config.CALLER_REGS,
+                    .kept = kept,
+                    .native = mode == .native,
+                };
+                @memset(self.taken, 0);
+                @memset(self.where, .{});
+                @memset(self.slot_of, NONE);
+                try self.readCalls(masks);
+                try self.readWishes(moves);
+                return self;
             }
 
-            fn whole(ty: ssa.IrType) bool {
-                return ty.isIntOrPtr();
+            fn readCalls(self: *Placing, masks: ?[]const u32) !void {
+                const ops = self.func.insts.items(.op);
+                var calls: std.ArrayListUnmanaged(Call) = .empty;
+                const first = try self.a.alloc(u32, self.chunks + 1);
+                for (ops, 0..) |op, i| {
+                    if (i % 32 == 0) first[i / 32] = @intCast(calls.items.len);
+                    if (op != .call and op != .call_indirect and op != .thread_addr and !losesRegisters(op)) continue;
+                    const lost = callMask(self.func, i, if (op == .call) self.func.callArgsOf(i).len else 0, masks);
+                    if (lost == 0) continue;
+                    try calls.append(self.a, .{ .at = @intCast(i), .often = self.often[self.alive.home[i]], .lost = lost, .pad = if (self.func.unwinds(i)) self.func.insts.items(.rhs)[i + 1] else NONE });
+                }
+                @memset(first[(ops.len + 31) / 32 ..], @intCast(calls.items.len));
+                self.calls = calls.items;
+                self.first_call = first;
             }
 
-            fn set(w: Wishes, v: ValueId, tys: []const ssa.IrType, r: u8) void {
-                if (v < w.of.len and whole(tys[v])) w.of[v] = r;
+            fn readWishes(self: *Placing, moves: []const webs_.Wish) !void {
+                const n = self.func.insts.len;
+                const first = try self.a.alloc(u32, n + 2);
+                @memset(first, 0);
+                for (moves) |m| {
+                    first[self.webs.find(m.value) + 2] += 1;
+                    if (m.other < webs_.Wish.fixed) first[self.webs.find(m.other) + 2] += 1;
+                }
+                for (1..first.len) |i| first[i] += first[i - 1];
+                const wishes = try self.a.alloc(webs_.Wish, first[n + 1]);
+                for (moves) |m| {
+                    const x = self.webs.find(m.value);
+                    wishes[first[x + 1]] = m;
+                    first[x + 1] += 1;
+                    if (m.other >= webs_.Wish.fixed) continue;
+                    const y = self.webs.find(m.other);
+                    wishes[first[y + 1]] = .{ .value = m.other, .other = m.value, .often = m.often };
+                    first[y + 1] += 1;
+                }
+                self.wishes = wishes;
+                self.first_wish = first;
             }
 
-            /// The bit in `native_order`, or 0.
-            fn bit(w: Wishes, v: usize) u32 {
-                return if (w.of[v] == nothing) 0 else preference[w.of[v]];
+            const Next = struct {
+                web: u32,
+                /// Worth for the room it takes.
+                rate: u64,
+
+                fn before(_: void, x: Next, y: Next) bool {
+                    return if (x.rate != y.rate) x.rate > y.rate else x.web < y.web;
+                }
+            };
+
+            /// The moments, each as often as it passes: a register that is taken where nothing runs is no loss.
+            fn room(self: *const Placing, spans: []const alive_.Span) u64 {
+                const home = self.alive.home;
+                var sum: u64 = 0;
+                for (spans) |s| {
+                    const first = 32 * @as(usize, s.chunk);
+                    const last = @min(first + 31, home.len - 1);
+                    if (home[@min(first, last)] == home[last]) {
+                        sum += @as(u64, @popCount(s.bits)) * self.often[home[last]];
+                        continue;
+                    }
+                    var bits = s.bits;
+                    while (bits != 0) : (bits &= bits - 1) sum += self.often[home[@min(first + @ctz(bits) / 2, last)]];
+                }
+                return sum;
+            }
+
+            fn byWorth(self: *Placing, loose: []const bool) ![]const u32 {
+                var next: std.ArrayListUnmanaged(Next) = .empty;
+                for (loose, 0..) |l, v| {
+                    const web = self.webs.web[v];
+                    if (l or self.webs.of[v] != v or web.spans.len == 0) continue;
+                    // A block that no way leads to never runs, so what lives only there takes no room.
+                    try next.append(self.a, .{ .web = @intCast(v), .rate = web.worth *| 1024 / @max(1, self.room(web.spans)) });
+                }
+                std.mem.sort(Next, next.items, {}, Next.before);
+                const order = try self.a.alloc(u32, next.items.len);
+                for (order, next.items) |*w, x| w.* = x.web;
+                return order;
+            }
+
+            /// The calls that `web` is alive before and behind. The result of such a call is not in it, or it would be
+            /// an argument that ends there and what follows it.
+            const Crossed = struct {
+                p: *const Placing,
+                web: u32,
+                spans: []const alive_.Span,
+                k: usize = 0,
+                call: u32 = 0,
+
+                fn next(self: *Crossed) ?*const Call {
+                    while (self.k < self.spans.len) : (self.k += 1) {
+                        const s = self.spans[self.k];
+                        self.call = @max(self.call, self.p.first_call[s.chunk]);
+                        while (self.call < self.p.first_call[s.chunk + 1]) {
+                            const c = &self.p.calls[self.call];
+                            self.call += 1;
+                            const before = alive_.reads(c.at) % 64;
+                            if (s.bits >> @intCast(before) & 1 == 0) continue;
+                            const behind = if (before + 2 < 64)
+                                s.bits >> @intCast(before + 2) & 1 != 0
+                            else
+                                self.k + 1 < self.spans.len and self.spans[self.k + 1].chunk == s.chunk + 1 and self.spans[self.k + 1].bits & 1 != 0;
+                            if (behind and self.p.webs.find(c.at) != self.web) return c;
+                        }
+                    }
+                    return null;
+                }
+            };
+
+            fn crossed(self: *const Placing, web: u32) Crossed {
+                return .{ .p = self, .web = web, .spans = self.webs.web[web].spans };
+            }
+
+            const never = std.math.maxInt(i64) / 2;
+
+            fn place(self: *Placing, web: u32) !void {
+                const w = self.webs.web[web];
+                var cost: [Config.MAX_REGS]i64 = @splat(0);
+                var calls = self.crossed(web);
+                while (calls.next()) |c| {
+                    const price: i64 = if (self.saveable(c)) 2 * @as(i64, c.often) else never;
+                    for (self.pool) |r| {
+                        if (c.lost >> @intCast(r) & 1 != 0) cost[r] = @min(never, cost[r] + price);
+                    }
+                }
+                // Once for all that will be there, and a little less than around a call, as two are saved together.
+                for (self.kept) |r| {
+                    if (self.used >> r & 1 == 0) cost[r] = 2 * frequency.once - 1;
+                }
+                for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
+                    const r = if (x.other >= webs_.Wish.fixed) x.other - webs_.Wish.fixed else r: {
+                        const loc = self.where[self.webs.find(x.other)];
+                        break :r if (loc.tag == .reg) loc.val else continue;
+                    };
+                    cost[r] -= x.often;
+                }
+                var best: ?u5 = null;
+                var least: i64 = @intCast(@min(w.worth, never - 1));
+                for ([_][]const u5{ self.pool, self.kept }) |pool| for (pool) |r| {
+                    if (cost[r] >= least or !self.free(r, w.spans)) continue;
+                    best = r;
+                    least = cost[r];
+                };
+                if (best) |r| {
+                    self.where[web] = .{ .tag = .reg, .val = r };
+                    self.used |= @as(u32, 1) << r;
+                    for (w.spans) |s| self.taken[@as(usize, r) * self.chunks + s.chunk] |= s.bits;
+                } else self.where[web] = try self.memory(web);
+            }
+
+            /// Where a value is while no register has it. A constant is made again.
+            fn memory(self: *Placing, web: u32) !Loc {
+                const constant = Config.REMAT_CONSTANTS and self.native and self.func.insts.items(.op)[web] == .const_u64;
+                return if (constant) .{ .tag = .remat, .val = web } else .{ .tag = .spill, .val = 8 * try self.slot(web) };
+            }
+
+            fn free(self: *const Placing, r: u5, spans: []const alive_.Span) bool {
+                if (@import("builtin").is_test and withheld >> r & 1 != 0) return false;
+                const row = self.taken[@as(usize, r) * self.chunks ..][0..self.chunks];
+                for (spans) |s| if (row[s.chunk] & s.bits != 0) return false;
+                return true;
+            }
+
+            /// Behind a call with a landing pad the value is loaded in the pad too, after what the unwinder left in the
+            /// register of a result is read.
+            fn saveable(self: *const Placing, c: *const Call) bool {
+                return Config.SAVES and self.native and (c.pad == NONE or self.func.insts.items(.op)[self.func.blocks.items[c.pad].inst_start + 1] == .caught);
+            }
+
+            fn slot(self: *Placing, web: u32) !u32 {
+                if (self.slot_of[web] != NONE) return self.slot_of[web];
+                const spans = self.webs.web[web].spans;
+                const k = for (self.slots.items, 0..) |row, k| {
+                    for (spans) |s| {
+                        if (row[s.chunk] & s.bits != 0) break;
+                    } else break k;
+                } else k: {
+                    const row = try self.a.alloc(u64, self.chunks);
+                    @memset(row, 0);
+                    try self.slots.append(self.a, row);
+                    break :k self.slots.items.len - 1;
+                };
+                for (spans) |s| self.slots.items[k][s.chunk] |= s.bits;
+                self.slot_of[web] = @intCast(k);
+                return @intCast(k);
+            }
+
+            /// Whether the way on from a call that returns, and has a landing pad, reads `web`: behind the edge or on it.
+            fn returns(self: *const Placing, web: u32, call: u32) bool {
+                const from = self.alive.home[call];
+                const to = self.func.terminator(from).aux;
+                const block = self.func.blocks.items[to];
+                if (alive_.holds(self.webs.web[web].spans, alive_.reads(block.inst_start))) return true;
+                for (block.inst_start + 1..block.inst_end) |i| {
+                    if (self.func.insts.items(.op)[i] != .phi) return false;
+                    for (self.func.phiArgsOf(i)) |inc| {
+                        if (inc.block == from and self.webs.find(inc.value) == web) return true;
+                    }
+                }
+                return false;
+            }
+
+            fn saves(self: *Placing, order: []const u32) ![]Save {
+                var all: std.ArrayListUnmanaged(Save) = .empty;
+                for (order) |web| {
+                    const loc = self.where[web];
+                    if (loc.tag != .reg or std.mem.findScalar(u5, self.kept, @intCast(loc.val)) != null) continue;
+                    const r: u5 = @intCast(loc.val);
+                    var calls = self.crossed(web);
+                    while (calls.next()) |c| {
+                        if (c.lost >> @intCast(r) & 1 == 0) continue;
+                        const spans = self.webs.web[web].spans;
+                        const away = try self.memory(web);
+                        try all.append(self.a, .{
+                            .at = c.at,
+                            .register = r,
+                            .place = away,
+                            .load = c.pad == NONE or self.returns(web, c.at),
+                        });
+                        if (c.pad == NONE) continue;
+                        const start = self.func.blocks.items[c.pad].inst_start;
+                        if (!alive_.holds(spans, alive_.reads(start))) continue;
+                        try all.append(self.a, .{ .at = start + 1, .register = r, .place = away, .store = false, .load = true });
+                    }
+                }
+                std.mem.sort(Save, all.items, {}, Save.before);
+                return all.items;
             }
         };
+
+        /// Operations beside calls that work in registers of their own.
+        fn losesRegisters(op: Op) bool {
+            return switch (op) {
+                .vector, .syscall, .memchr, .atomic_cas, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => true,
+                else => false,
+            };
+        }
 
         fn callMask(func: *const Function, pos: usize, argc: usize, callee_clobbers: ?[]const u32) u16 {
             if (func.insts.items(.op)[pos] == .thread_addr) return Config.THREAD_LOST orelse 0;
@@ -288,602 +705,7 @@ pub fn For(comptime Config: type) type {
             return .{ .tag = .stack_obj, .val = offset };
         }
 
-        const ForwardUses = struct {
-            counts: []u32,
-            users: []u32,
-            ends: []u32,
-
-            inline fn record(self: ForwardUses, v: u32, pos: u32) bool {
-                if (v == NONE) return true;
-                if (v >= pos) return false;
-                self.counts[v] += 1;
-                self.users[v] = pos;
-                self.ends[v] = @max(self.ends[v], pos);
-                return true;
-            }
-        };
-
-        /// In forward block order, every intervening predecessor exit lies
-        /// between definition and use. No live-in propagation can extend an
-        /// interval. Phi inputs are consumed at predecessor exits.
-        pub fn tryForward(scratch: Allocator, func: *const Function, callee_clobbers: ?[]const u32) !?Allocation {
-            const n = func.insts.len;
-            if (n == 0 or n > 256 or func.param_count > max_params) return null;
-            var next: usize = 0;
-            for (func.blocks.items, 0..) |block, b| {
-                if (block.inst_start != next) return null;
-                next = block.inst_end;
-                for (func.predsOf(@intCast(b))) |pred| if (pred >= b) return null;
-            }
-            if (next != n) return null;
-            const ops = func.insts.items(.op);
-            const lhs = func.insts.items(.lhs);
-            const rhs = func.insts.items(.rhs);
-            const aux = func.insts.items(.aux);
-            const words = try scratch.alloc(u32, 4 * n);
-            const expire = words[0..n];
-            const uses = ForwardUses{ .counts = words[n .. 2 * n], .users = words[2 * n .. 3 * n], .ends = words[3 * n ..] };
-            @memset(words[0 .. 2 * n], 0);
-            @memset(uses.users, NONE);
-            const locs = try scratch.alloc(Loc, n);
-            var local_bytes: u32 = 0;
-            var calls: [8]struct { pos: u32, killed: u32 } = undefined;
-            var count: usize = 0;
-            var last_param: u32 = 0;
-            for (ops, 0..) |op, idx| {
-                const i: u32 = @intCast(idx);
-                uses.ends[i] = if (op.producesValue() and op != .stack_alloc) i else 0;
-
-                if (op == .argument_area or op == .thread_addr or live.slowClobber(op)) return null;
-                switch (op.operands()) {
-                    .none => if (op == .stack_alloc) {
-                        locs[i] = try stackObject(&local_bytes, lhs[i], rhs[i]);
-                    } else if (op == .phi) {
-                        for (func.phiArgsOf(i)) |inc| {
-                            const end = func.blocks.items[inc.block].inst_end - 1;
-                            if (end >= i or inc.value >= end or !uses.record(inc.value, end)) return null;
-                            uses.users[inc.value] = i;
-                        }
-                    } else if (op == .param) {
-                        if (i != last_param + 1) return null;
-                        last_param = i;
-                    },
-
-                    .lhs => if (!uses.record(lhs[i], i)) return null,
-                    .pair => if (!uses.record(lhs[i], i) or !uses.record(rhs[i], i)) return null,
-                    .triple => if (!uses.record(lhs[i], i) or !uses.record(rhs[i], i) or !uses.record(aux[i], i)) return null,
-                    .arguments, .indirect => {
-                        const args = func.callArgsOf(i);
-                        if (count == calls.len or args.len > arg_regs.len) return null;
-                        if (op == .call_indirect and !uses.record(aux[i], i)) return null;
-                        for (args) |arg| if (!uses.record(arg, i)) return null;
-                        const mask = callMask(func, i, args.len, callee_clobbers);
-                        var killed: u32 = 0;
-                        inline for (Config.NATIVE_CALLER_REGS) |r| {
-                            if (mask & (@as(u16, 1) << @intCast(r)) != 0) killed |= preference[r];
-                        }
-                        calls[count] = .{ .pos = i, .killed = killed };
-                        count += 1;
-                    },
-                }
-            }
-
-            const wishes = try Wishes.init(scratch, func);
-            var free: u32 = (1 << native_order.len) - 1;
-            var saved: u32 = 0;
-            var cursor: usize = 0;
-
-            for (ops, 0..) |op, i| {
-                if (cursor < count and calls[cursor].pos == i) cursor += 1;
-                if (op == .stack_alloc) continue;
-                if (Config.REMAT_CONSTANTS and op == .const_u64) {
-                    locs[i] = .{ .tag = .remat, .val = @intCast(i) };
-                } else if (unread(op, uses.counts[i])) {
-                    locs[i] = .{};
-                } else if (op.producesValue()) {
-                    var allowed: u32 = std.math.maxInt(u32);
-                    for (calls[cursor..count]) |call| {
-                        if (call.pos >= uses.ends[i]) break;
-                        allowed &= ~call.killed;
-                    }
-                    const available = free & allowed;
-                    var best: u32 = 0;
-                    if (op == .copy and lhs[i] < i and uses.ends[lhs[i]] == i and locs[lhs[i]].tag == .reg) {
-                        best = allowed & preference[locs[lhs[i]].val];
-                    } else if (available == 0) return null;
-                    // All loop depths are zero, so prefer the first free incoming.
-                    if (op == .phi) for (func.phiArgsOf(i)) |inc| {
-                        const loc = locs[inc.value];
-                        if (loc.tag != .reg) continue;
-                        best = available & preference[loc.val];
-                        if (best != 0) break;
-                    };
-                    if (best == 0) {
-                        const wish = allowed & wishes.bit(i);
-                        if (free & wish != 0 or (readsFirst(op) and expire[i] & wish != 0)) best = wish;
-                    }
-                    if (best == 0) best = available;
-                    if (best == 0) return null;
-                    // It reads before it writes. Transfer ownership of the
-                    // dying register, cancelling the old pending expiration.
-                    if (free & best == 0) {
-                        free |= best;
-                        expire[i] &= ~best;
-                    }
-                    const chosen_bit = best & (0 -% best);
-                    free ^= chosen_bit;
-                    const r = native_order[@ctz(chosen_bit)];
-                    saved |= @as(u32, 1) << r;
-                    locs[i] = .{ .tag = .reg, .val = r };
-                    // Prologue parameters are simultaneous. Otherwise a register
-                    // becomes free only after its final reader gets a destination.
-                    expire[@max(last_param, uses.ends[i])] |= chosen_bit;
-                } else locs[i] = .{};
-                free |= expire[i];
-            }
-            return try finish(.native, Config.CALLEE_REGS_NATIVE, saved, count != 0, 0, local_bytes, 0, locs, uses.counts, uses.users, uses.ends);
-        }
-
-        fn computeHoistConsts(scratch: Allocator, func: *const Function, loop_depth: []const u32, use_count: []const u32, use_weight: []const u32) ![]const u32 {
-            var has_loop = false;
-            for (loop_depth) |d| {
-                if (d > 0) {
-                    has_loop = true;
-                    break;
-                }
-            }
-            if (!has_loop) return &.{};
-            const ops = func.insts.items(.op);
-            const lhss = func.insts.items(.lhs);
-            const rhss = func.insts.items(.rhs);
-            const auxs = func.insts.items(.aux);
-            const n_insts = ops.len;
-
-            const non_imm = try scratch.alloc(u32, n_insts);
-            @memset(non_imm, 0);
-            const def_cost = try scratch.alloc(u32, n_insts);
-            @memset(def_cost, 0);
-
-            for (func.blocks.items, 0..) |blk, b_idx| {
-                const depth = loop_depth[b_idx];
-                const cost = live.useCost(depth);
-                var u: u32 = blk.inst_start;
-                while (u < blk.inst_end) : (u += 1) {
-                    const op = ops[u];
-                    if (op == .const_u64) def_cost[u] = cost;
-                    if (op == .phi) {
-                        for (func.phiArgsOf(u)) |inc| {
-                            if (inc.value < n_insts and ops[inc.value] == .const_u64 and loop_depth[inc.block] > 0) {
-                                non_imm[inc.value] +|= live.useCost(loop_depth[inc.block]);
-                            }
-                        }
-                        continue;
-                    }
-                    if (depth == 0) continue;
-                    switch (op.operands()) {
-                        .none => {},
-                        .lhs => {
-                            const v = lhss[u];
-                            if (v < n_insts and ops[v] == .const_u64 and !Config.canFoldConst(func, v, u, false))
-                                non_imm[v] +|= cost;
-                        },
-                        .pair => {
-                            const l = lhss[u];
-                            if (l < n_insts and ops[l] == .const_u64 and !Config.canFoldConst(func, l, u, false))
-                                non_imm[l] +|= cost;
-                            const r = rhss[u];
-                            if (r < n_insts and ops[r] == .const_u64 and !Config.canFoldConst(func, r, u, true))
-                                non_imm[r] +|= cost;
-                        },
-                        .triple => {
-                            for ([_]ValueId{ lhss[u], rhss[u], auxs[u] }, 0..) |v, k| {
-                                if (v < n_insts and ops[v] == .const_u64 and !Config.canFoldConst(func, v, u, k != 0))
-                                    non_imm[v] +|= cost;
-                            }
-                        },
-                        .arguments, .indirect => {
-                            if (op == .call_indirect) {
-                                const t = auxs[u];
-                                if (t < n_insts and ops[t] == .const_u64) non_imm[t] +|= cost;
-                            }
-                            for (func.callArgsOf(u)) |arg| {
-                                if (arg < n_insts and ops[arg] == .const_u64) non_imm[arg] +|= cost;
-                            }
-                        },
-                    }
-                }
-            }
-
-            const hoist = try scratch.alloc(u32, n_insts);
-            @memset(hoist, 0);
-            for (ops, 0..) |op, idx| {
-                if (op != .const_u64) continue;
-                if (use_count[idx] == 0 or use_weight[idx] < 10 or non_imm[idx] < 10) continue;
-                const val = func.constValueAt(@intCast(idx));
-                if (val == 0) continue;
-                // Keep a constant defined in the same loop as remat if it has only one non-foldable use there.
-                if (non_imm[idx] == def_cost[idx]) continue;
-                hoist[idx] = non_imm[idx] *| Config.constMaterializeCost(val);
-            }
-            return hoist;
-        }
-
-        fn canReuseDeadOperand(op: Op) bool {
-            return switch (op) {
-                .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .copy => true,
-                else => false,
-            };
-        }
-
-        /// Whether the result may go where an operand dies. A call has moved its arguments away before it makes its result.
-        fn readsFirst(op: Op) bool {
-            return op == .call or op == .call_indirect or canReuseDeadOperand(op);
-        }
-
-        fn instUsesValue(func: *const Function, idx: u32, v: ValueId) bool {
-            const op = func.insts.items(.op)[idx];
-            return switch (op.operands()) {
-                .none => false,
-                .lhs => func.insts.items(.lhs)[idx] == v,
-                .pair => func.insts.items(.lhs)[idx] == v or func.insts.items(.rhs)[idx] == v,
-                .triple => func.insts.items(.lhs)[idx] == v or func.insts.items(.rhs)[idx] == v or func.insts.items(.aux)[idx] == v,
-                .arguments, .indirect => blk: {
-                    if (op == .call_indirect and func.insts.items(.aux)[idx] == v) break :blk true;
-                    for (func.callArgsOf(idx)) |arg| if (arg == v) break :blk true;
-                    break :blk false;
-                },
-            };
-        }
-
-        /// The register of `phi` for the value `i` that a turn hands to it, although the interval of `phi` goes on: it
-        /// is read where the loop is left, and that code stands behind `i`.
-        ///
-        /// Two values of an SSA function are in each other's way only if one is alive where the other is made. So both
-        /// are asked, along the edges, and not by where the blocks stand.
-        fn coalesceBackedge(
-            func: *const Function,
-            locs: []const Loc,
-            active_vreg: []const ValueId,
-            eligible: []const u5,
-            callee_pool: []const u5,
-            i: u32,
-            phi: ValueId,
-        ) ?u5 {
-            const ops = func.insts.items(.op);
-            if (phi >= ops.len or ops[phi] != .phi) return null;
-            const loc = locs[phi];
-            if (loc.tag != .reg) return null;
-            const r: u5 = @intCast(loc.val);
-            if (active_vreg[r] != phi) return null;
-            if (std.mem.findScalar(u5, eligible, r) == null and std.mem.findScalar(u5, callee_pool, r) == null) return null;
-            if (instUsesValue(func, i, phi) and !canReuseDeadOperand(ops[i])) return null;
-            const header = func.insts.items(.aux)[phi];
-            const home = blockOf(func, i, phi) orelse return null;
-            if (aliveBehind(func, phi, home, i + 1, header)) return null;
-            var first = func.blocks.items[header].inst_start + 1;
-            while (ops[first] == .phi) first += 1;
-            if (aliveBehind(func, i, header, first, home)) return null;
-            return r;
-        }
-
-        /// The block that makes `i`, most often the one that hands it to `phi`.
-        fn blockOf(func: *const Function, i: u32, phi: ValueId) ?u32 {
-            for (func.phiArgsOf(phi)) |inc| if (inc.value == i and holds(func.blocks.items[inc.block], i)) return inc.block;
-            for (func.blocks.items, 0..) |block, b| if (holds(block, i)) return @intCast(b);
-            return null;
-        }
-
-        fn holds(block: ssa.BlockInfo, i: u32) bool {
-            return block.inst_start <= i and i < block.inst_end;
-        }
-
-        /// Where control goes behind a block, null if this does not know.
-        fn targets(x: ssa.Inst) ?[2]u32 {
-            return switch (x.op) {
-                .jump => .{ x.aux, NONE },
-                .branch, .unwind => .{ x.rhs, x.aux },
-                .ret, .trap => .{ NONE, NONE },
-                else => null,
-            };
-        }
-
-        /// Whether something may read `v` after control was at instruction `at` of `from`. Block `makes` makes `v` anew,
-        /// so nobody reads the old one there. True also where that takes too long to say.
-        fn aliveBehind(func: *const Function, v: ValueId, from: u32, at: u32, makes: u32) bool {
-            const blocks = func.blocks.items;
-            var room: [24]u32 = undefined;
-            var count: usize = 0;
-            var next: usize = 0;
-            var block = from;
-            var start = at;
-            var left: u32 = 512;
-            while (true) {
-                const end = blocks[block].inst_end;
-                if (end - start > left) return true;
-                left -= end - start;
-                for (start..end) |k| {
-                    if (k == v) break;
-                    if (instUsesValue(func, @intCast(k), v)) return true;
-                } else for (targets(func.terminator(block)) orelse return true) |to| {
-                    if (to == NONE) continue;
-                    var k = blocks[to].inst_start + 1;
-                    while (func.insts.items(.op)[k] == .phi) : (k += 1) {
-                        for (func.phiArgsOf(k)) |inc| if (inc.block == block and inc.value == v) return true;
-                    }
-                    if (to == makes or std.mem.findScalar(u32, room[0..count], to) != null) continue;
-                    if (count == room.len) return true;
-                    room[count] = to;
-                    count += 1;
-                }
-                if (next == count) return false;
-                block = room[next];
-                start = blocks[block].inst_start;
-                next += 1;
-            }
-        }
-
-        pub fn referenceAllocate(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32) CodegenError!Allocation {
-            const n_insts = func.insts.len;
-            const ops = func.insts.items(.op);
-            const lhss = func.insts.items(.lhs);
-            const rhss = func.insts.items(.rhs);
-
-            const intervals = try live.analyze(scratch, func, mode == .native, callee_clobbers, callMask);
-            const iv_start = intervals.iv_start;
-            const iv_end = intervals.iv_end;
-            const killed = intervals.killed;
-            const use_count = intervals.use_count;
-            const use_weight = intervals.use_weight;
-            const single_user = intervals.single_user;
-            const loop_depth = intervals.loop_depth;
-            const hints = intervals.hints;
-            const alloc_order = intervals.alloc_order;
-            const locs = try scratch.alloc(Loc, n_insts);
-            @memset(locs, .{});
-
-            // Guard exits bypass the normal epilogue and cannot use callee saves.
-            const guarded = Config.guardedFrame(mode);
-            const callee_pool: []const u5 = if (guarded) &.{} else if (mode.isSfi()) Config.CALLEE_REGS_SFI else Config.CALLEE_REGS_NATIVE;
-
-            if (func.param_count > max_params or (mode.isSfi() and func.param_count > arg_regs.len)) return error.TooManyCallArgs;
-            var outgoing_bytes: u32 = 0;
-            var has_calls = false;
-            var has_area = false;
-            for (0..n_insts) |i| {
-                if (ops[i] == .argument_area) {
-                    if (mode.isSfi() or func.insts.items(.aux)[i] > 1) return error.UnsupportedOp;
-                    if (lhss[i] > std.math.maxInt(u24)) return error.FrameTooLarge;
-                    has_area = true;
-                    if (func.insts.items(.aux)[i] == @backingInt(ssa.Area.outgoing)) outgoing_bytes = @max(outgoing_bytes, alignUp(lhss[i], 16));
-                }
-                // The link register, and the vectors from 16 up, are as lost as in a call.
-                if (ops[i] == .thread_addr and Config.THREAD_LOST != null) has_calls = true;
-                if (ops[i] == .call or ops[i] == .call_indirect) {
-                    has_calls = true;
-                    const argc = func.callArgsOf(i).len;
-                    if (argc > max_params or (mode.isSfi() and argc > arg_regs.len)) return error.TooManyCallArgs;
-                    outgoing_bytes = @max(outgoing_bytes, alignUp(@intCast((argc -| arg_regs.len) * 8), 16));
-                }
-            }
-
-            // Reserve local stack_alloc regions first (offsets finalized after callee-saved count is known).
-            var local_bytes: u32 = 0;
-            for (ops, 0..) |op, i| {
-                if (op == .stack_alloc) locs[i] = try stackObject(&local_bytes, lhss[i], rhss[i]);
-            }
-
-            var reg_free_at: [Config.MAX_REGS]u32 = @splat(0);
-            var used_callee_mask: u32 = 0;
-            var spill_count: u32 = 0;
-
-            const native_regs: []const u5 = Config.NATIVE_CALLER_REGS;
-            const caller_pool: []const u5 = if (mode == .native) native_regs else Config.CALLER_REGS;
-
-            const wishes: ?Wishes = if (mode == .native) try .init(scratch, func) else null;
-            var active_vreg: [Config.MAX_REGS]ValueId = @splat(NONE);
-            var pinned_coalesced: u32 = 0;
-            const hoist_cost: []const u32 = if (comptime Config.REMAT_CONSTANTS)
-                (if (mode == .native) try computeHoistConsts(scratch, func, loop_depth, use_count, use_weight) else &.{})
-            else
-                &.{};
-
-            // Parameters are simultaneously live at entry. Apply the same
-            // pressure policy even when parameters alone exhaust the pool.
-            for ([_]bool{ true, false }) |params| {
-                const order = if (params) null else alloc_order;
-                for (0..(if (order) |ord| ord.len else n_insts)) |ord_idx| {
-                    const i: u32 = if (order) |ord| ord[ord_idx] else @intCast(ord_idx);
-                    if ((ops[i] == .param) != params or iv_start[i] == NONE or unread(ops[i], use_count[i])) continue;
-                    const is_remat_const = Config.REMAT_CONSTANTS and mode == .native and ops[i] == .const_u64;
-                    if (is_remat_const and (hoist_cost.len == 0 or hoist_cost[i] == 0)) {
-                        locs[i] = .{ .tag = .remat, .val = i };
-                        continue;
-                    }
-                    if (!ops[i].producesValue() or ops[i] == .argument_area or ops[i] == .stack_alloc) continue;
-                    const cur_start = if (params) 0 else iv_start[i];
-
-                    var allowed: [native_regs.len]u5 = undefined;
-                    const eligible: []const u5 = if (killed[i] == 0) caller_pool else if (killed[i] == 0xffff) &.{} else blk: {
-                        var len: usize = 0;
-                        for (caller_pool) |r| {
-                            if (killed[i] & (@as(u16, 1) << @intCast(r)) != 0) continue;
-                            allowed[len] = r;
-                            len += 1;
-                        }
-                        break :blk allowed[0..len];
-                    };
-                    var chosen: ?u5 = null;
-                    var coalesced_backedge = false;
-                    if (mode == .native) {
-                        // Only reuse a partner whose interval has ended. Check both
-                        // directions since scan order can differ from definition order.
-                        const hint = hints[i];
-                        if (hint.phi != NONE) {
-                            const reuse_at: u32 = if (cur_start == i and iv_end[hint.phi] == i and canReuseDeadOperand(ops[i])) i + 1 else cur_start;
-                            chosen = freePartner(locs[hint.phi], reuse_at, &reg_free_at, eligible, callee_pool);
-                            // One that a turn hands over by another way may be alive here.
-                            if (chosen == null and cur_start == i and locs[hint.phi].tag == .reg and pinned_coalesced >> @intCast(locs[hint.phi].val) & 1 == 0) {
-                                if (coalesceBackedge(func, locs, &active_vreg, eligible, callee_pool, i, hint.phi)) |r| {
-                                    chosen = r;
-                                    coalesced_backedge = true;
-                                    // What reads an operand late asks here whether its register still holds it.
-                                    iv_end[hint.phi] = i;
-                                }
-                            }
-                        }
-                        if (ops[i] == .copy and lhss[i] < n_insts and cur_start == i and iv_end[lhss[i]] == i) {
-                            chosen = freePartner(locs[lhss[i]], i + 1, &reg_free_at, eligible, callee_pool) orelse chosen;
-                        }
-                        if (ops[i] == .phi) {
-                            // Several mutually exclusive arms can end in the
-                            // same register. Count every move saved there.
-                            var scores: [Config.MAX_REGS]u32 = @splat(0);
-                            if (chosen) |r| scores[r] = live.useCost(hint.depth);
-                            for (func.phiArgsOf(i)) |inc| {
-                                if (inc.value >= n_insts) continue;
-                                const r = freePartner(locs[inc.value], cur_start, &reg_free_at, eligible, callee_pool) orelse continue;
-                                scores[r] +|= live.useCost(loop_depth[inc.block]);
-                                if (chosen == null or scores[r] > scores[chosen.?]) chosen = r;
-                            }
-                        }
-                    }
-                    if (chosen == null) if (wishes) |w| {
-                        const start = if (cur_start == i and readsFirst(ops[i])) i + 1 else cur_start;
-                        if (w.bit(i) != 0) chosen = freePartner(.{ .tag = .reg, .val = w.of[i] }, start, &reg_free_at, eligible, &.{});
-                    };
-                    for ([_][]const u5{ eligible, callee_pool }) |pool| {
-                        if (chosen != null) break;
-                        for (pool) |r| {
-                            if (reg_free_at[r] <= cur_start) {
-                                chosen = r;
-                                break;
-                            }
-                        }
-                    }
-                    if (chosen) |r| {
-                        if (std.mem.findScalar(u5, callee_pool, r) != null) used_callee_mask |= @as(u32, 1) << r;
-                    }
-
-                    if (mode == .native and chosen == null) {
-                        if (is_remat_const) {
-                            var victim = i;
-                            var victim_cost = hoist_cost[i];
-                            for ([_][]const u5{ eligible, callee_pool }) |pool| {
-                                for (pool) |r| {
-                                    if (pinned_coalesced & (@as(u32, 1) << r) != 0) continue;
-                                    const v = active_vreg[r];
-                                    std.debug.assert(v != NONE);
-                                    // Prefer evicting cheaper constants, or cold non-loop values
-                                    // whose spill outside the loop is cheaper than rematerializing
-                                    // a multi-word constant every iteration.
-                                    const v_cost: u32 = if (ops[v] == .const_u64)
-                                        hoist_cost[v]
-                                    else if (use_weight[v] < 10)
-                                        4 *| use_weight[v]
-                                    else
-                                        continue;
-                                    if (v_cost < victim_cost or
-                                        (v_cost == victim_cost and iv_end[v] > iv_end[victim]))
-                                    {
-                                        victim = v;
-                                        victim_cost = v_cost;
-                                        chosen = r;
-                                    }
-                                }
-                            }
-                            if (chosen != null) locs[victim] = if (ops[victim] == .const_u64) .{ .tag = .remat, .val = victim } else .{ .tag = .spill, .val = 0 };
-                        } else {
-                            // Prefer evicting a rematerializable constant over spilling a loop
-                            // value, ordered by materialization-weighted loop cost. Cold values
-                            // (use_weight < 10) still yield to expensive loop constants.
-                            if (Config.REMAT_CONSTANTS) {
-                                var victim: ValueId = NONE;
-                                for ([_][]const u5{ eligible, callee_pool }) |pool| {
-                                    for (pool) |r| {
-                                        if (pinned_coalesced & (@as(u32, 1) << r) != 0) continue;
-                                        const v = active_vreg[r];
-                                        std.debug.assert(v != NONE);
-                                        if (ops[v] != .const_u64) continue;
-                                        if (victim == NONE or hoist_cost[v] < hoist_cost[victim] or
-                                            (hoist_cost[v] == hoist_cost[victim] and iv_end[v] > iv_end[victim]))
-                                        {
-                                            victim = v;
-                                            chosen = r;
-                                        }
-                                    }
-                                }
-                                if (chosen != null and use_weight[i] < 10 and hoist_cost[victim] > 4 *| use_weight[i]) {
-                                    chosen = null;
-                                }
-                                if (chosen != null) locs[victim] = .{ .tag = .remat, .val = victim };
-                            }
-                            if (chosen == null) {
-                                var victim = i;
-                                for ([_][]const u5{ eligible, callee_pool }) |pool| {
-                                    for (pool) |r| {
-                                        if (pinned_coalesced & (@as(u32, 1) << r) != 0) continue;
-                                        const v = active_vreg[r];
-                                        std.debug.assert(v != NONE);
-                                        if (Config.REMAT_CONSTANTS and ops[v] == .const_u64) continue;
-                                        if (use_weight[v] < use_weight[victim] or
-                                            (use_weight[v] == use_weight[victim] and iv_end[v] > iv_end[victim]))
-                                        {
-                                            victim = v;
-                                            chosen = r;
-                                        }
-                                    }
-                                }
-                                if (chosen != null) locs[victim] = .{ .tag = .spill, .val = 0 };
-                            }
-                        }
-                    }
-                    if (chosen) |r| {
-                        if (coalesced_backedge) {
-                            pinned_coalesced |= @as(u32, 1) << r;
-                            reg_free_at[r] = @max(reg_free_at[r], iv_end[i] + 1);
-                        } else {
-                            pinned_coalesced &= ~(@as(u32, 1) << r);
-                            active_vreg[r] = i;
-                            reg_free_at[r] = iv_end[i] + 1;
-                        }
-                        locs[i] = .{ .tag = .reg, .val = r };
-                    } else if (is_remat_const) {
-                        locs[i] = .{ .tag = .remat, .val = i };
-                    } else {
-                        locs[i] = .{ .tag = .spill, .val = spill_count * 8 };
-                        spill_count += 1;
-                    }
-                }
-            }
-
-            // Assign slots after eviction to cover the entire original interval.
-            if (mode == .native) {
-                const spill_free_at = try scratch.alloc(u32, n_insts);
-                spill_count = 0;
-                for ([_]bool{ true, false }) |params| {
-                    for (0..(if (alloc_order) |ord| ord.len else n_insts)) |ord_idx| {
-                        const i: u32 = if (alloc_order) |ord| ord[ord_idx] else @intCast(ord_idx);
-                        if ((ops[i] == .param) != params or locs[i].tag != .spill) continue;
-                        const start = if (params) 0 else iv_start[i];
-                        var slot: u32 = 0;
-                        while (slot < spill_count and spill_free_at[slot] > start) slot += 1;
-                        if (slot == spill_count) spill_count += 1;
-                        spill_free_at[slot] = iv_end[i] + 1;
-                        locs[i].val = slot * 8;
-                    }
-                }
-            }
-
-            const result = try finish(mode, callee_pool, used_callee_mask, has_calls, outgoing_bytes, local_bytes, spill_count, locs, use_count, single_user, iv_end);
-            if (has_area) for (ops, 0..) |op, i| {
-                if (op != .argument_area) continue;
-                const incoming = func.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming);
-                locs[i] = .{ .tag = .stack_obj, .val = if (incoming) result.frame_size else 0 };
-            };
-            return result;
-        }
-
-        fn finish(mode: CodegenMode, callee_pool: []const u5, used_callee_mask: u32, has_calls: bool, outgoing_bytes: u32, local_bytes: u32, spill_count: u32, locs: []Loc, use_count: []u32, single_user: []u32, iv_end: []u32) CodegenError!Allocation {
+        fn finish(mode: CodegenMode, callee_pool: []const u5, used_callee_mask: u32, has_calls: bool, outgoing_bytes: u32, local_bytes: u32, spill_count: u32, locs: []Loc, saves: []Save, alive: *const Alive) CodegenError!Allocation {
             const guarded = Config.guardedFrame(mode);
             var saved_callee: [12]u5 = undefined;
             var saved_callee_len: usize = 0;
@@ -913,11 +735,15 @@ pub fn For(comptime Config: type) type {
                 if (loc.tag == .stack_obj) loc.val += locals_base;
                 if (loc.tag == .spill) loc.val += spills_base;
             };
+            for (saves) |*save| if (save.place.tag == .spill) {
+                save.place.val += spills_base;
+            };
             return .{
                 .locs = locs,
-                .use_count = use_count,
-                .single_user = single_user,
-                .iv_end = iv_end,
+                .use_count = alive.count,
+                .single_user = alive.user,
+                .alive = alive,
+                .saves = saves,
                 .saved_callee = saved_callee,
                 .saved_callee_len = saved_callee_len,
                 .has_calls = has_calls,
@@ -931,37 +757,6 @@ pub fn For(comptime Config: type) type {
     };
 }
 
-test "regalloc natural loop depth counts shared latches once and nested loops twice" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var b = try ssa.SsaBuilder.init(a, "nested", &.{.u64}, .u64);
-    defer b.deinit();
-    const entry = try b.createBlock();
-    const outer = try b.createBlock();
-    const inner = try b.createBlock();
-    const latch = try b.createBlock();
-    const exit = try b.createBlock();
-    b.switchToBlock(entry);
-    const x = try b.param(0);
-    try b.jump(outer);
-    b.switchToBlock(outer);
-    try b.branch(x, outer, inner);
-    b.switchToBlock(inner);
-    try b.branch(x, inner, latch);
-    b.switchToBlock(latch);
-    try b.branch(x, outer, exit);
-    b.switchToBlock(exit);
-    try b.ret(x);
-    const func = try b.finish();
-    var work: [5]BlockId = undefined;
-    var depth: [5]u32 = undefined;
-    try live.loopDepths(a, &func, &work, &depth);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 1, 0 }, &depth);
-    for ([_]u32{ 1, 10, 100, 1000, 10000, 10000 }, 0..) |expected, d|
-        try std.testing.expectEqual(expected, live.useCost(@intCast(d)));
-}
-
 test "regalloc copy transfers a dying source and retains ownership until last use" {
     const arm = @import("aarch64/regalloc.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -972,7 +767,7 @@ test "regalloc copy transfers a dying source and retains ownership until last us
     b.switchToBlock(try b.createBlock());
     const x = try b.param(0);
     // SsaBuilder strips trivial copies at finish. Restore one in the
-    // finished stream so both register scans must process it.
+    // finished stream.
     const y = try b.add(x, x);
     const z = try b.sub(y, y);
     try b.ret(try b.add(y, z));
@@ -982,9 +777,7 @@ test "regalloc copy transfers a dying source and retains ownership until last us
     const source = func.insts.items(.lhs)[dest];
     ops[dest] = .copy;
     func.insts.items(.rhs)[dest] = NONE;
-    const scan = try arm.referenceAllocate(a, &func, .native, &.{});
-    const fast = (try arm.tryForward(a, &func, &.{})).?;
-    try std.testing.expectEqualDeep(scan.locs, fast.locs);
+    const scan = try arm.allocate(a, &func, .native, &.{});
     try std.testing.expectEqualDeep(scan.locs[source], scan.locs[dest]);
     try std.testing.expect(scan.locs[dest].val != scan.locs[dest + 1].val);
 }
@@ -1004,9 +797,7 @@ test "regalloc leaves a value where the calling convention has it or wants it" {
     const answer = try b.call(0, .u64, &.{ first, second });
     try b.ret(try b.add(answer, answer));
     const func = try b.finish();
-    const scan = try arm.referenceAllocate(a, &func, .native, &.{});
-    const fast = (try arm.tryForward(a, &func, &.{})).?;
-    try std.testing.expectEqualDeep(scan.locs, fast.locs);
+    const scan = try arm.allocate(a, &func, .native, &.{});
     const ops = func.insts.items(.op);
     const at = struct {
         fn at(locs: anytype, list: []const Op, op: Op) u32 {
@@ -1015,10 +806,29 @@ test "regalloc leaves a value where the calling convention has it or wants it" {
     }.at;
     const param = std.mem.findScalar(Op, ops, .param).?;
     try std.testing.expectEqual(0, scan.locs[param].val);
-    try std.testing.expectEqual(1, scan.locs[param + 1].val);
-    // `y` still is where the second argument goes, and `x` dies in the subtraction.
-    try std.testing.expect(at(scan.locs, ops, .load64) > 1);
+    // Both `y` and the second argument want x1, and they are alive together.
+    const wanted = [_]u32{ scan.locs[param + 1].val, at(scan.locs, ops, .load64) };
+    try std.testing.expect((wanted[0] == 1) != (wanted[1] == 1));
     for ([_]Op{ .sub, .call, .add }) |op| try std.testing.expectEqual(0, at(scan.locs, ops, op));
+}
+
+test "regalloc places a value in a block that no way leads to" {
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "unreached", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    try b.ret(try b.load64(x, 0));
+    b.switchToBlock(try b.createBlock());
+    const y = try b.load64(try b.constTyped(.ptr, 64), 0);
+    try b.ret(try b.sub(y, y));
+    const func = try b.finish();
+    const scan = try arm.allocate(a, &func, .native, &.{});
+    const made = std.mem.findScalarLast(Op, func.insts.items(.op), .load64).?;
+    try std.testing.expect(func.blocks.items.len == 2 and (scan.locs[made].tag == .reg or scan.locs[made].tag == .spill));
 }
 
 test "regalloc spills a cold parameter before a longer live loop condition" {

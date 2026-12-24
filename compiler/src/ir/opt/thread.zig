@@ -30,19 +30,21 @@ pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
     return body <= cost.threaded_most;
 }
 
-fn header(f: *const F, tree: *const ssa.DomInfo, b: Block) bool {
+pub fn header(f: *const F, tree: *const ssa.DomInfo, b: Block) bool {
     for (f.predsOf(b)) |from| {
-        // A copy that this run made is no way back: none is made of a header, and none goes to one.
+        // A copy that this run made is a way back only to a header that had one before: `run` takes no other.
         if (from < tree.tin.len and tree.dominates(b, from)) return true;
     }
     return false;
 }
 
-/// `all` are in no order. Takes those that do not touch each other, as far as the function may grow.
-pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, all: []Way, scratch: A) !bool {
-    // The way back to the top of a loop stays. When the other ways are gone from its block, the branch there is decided.
+/// `all` are in no order. Takes those that do not touch each other, as far as the function may grow. With `late` nothing
+/// asks for the shape of a loop any more, so one may get another way back.
+pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, all: []Way, late: bool, scratch: A) !bool {
+    // The way back to the top of a loop stays until then. When the other ways are gone from its block, the branch there is
+    // decided. From outside its loop a way to the top would be one more entry.
     var len: usize = 0;
-    for (all) |way| if (!header(f, tree, way.to)) {
+    for (all) |way| if (!header(f, tree, way.to) or late and tree.dominates(way.to, way.over)) {
         all[len] = way;
         len += 1;
     };
@@ -160,7 +162,7 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *std.ArrayList(repair.Copy
     try arrive(a, f, end.aux, over, new, map, info.inst_start);
 }
 
-fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
+pub fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
     for (f.phi_incomings.items[phi.lhs..][0..phi.rhs]) |inc| if (inc.block == from) return inc.value;
     unreachable;
 }
@@ -179,7 +181,7 @@ pub fn retarget(f: *F, from: Block, old: Block, new: Block) void {
 }
 
 /// `b` has no edge from `from` any more.
-fn leave(f: *F, b: Block, from: Block) void {
+pub fn leave(f: *F, b: Block, from: Block) void {
     const info = &f.blocks.items[b];
     const preds = f.block_preds.items[info.preds_start..][0..info.preds_len];
     preds[std.mem.findScalar(Block, preds, from).?] = preds[preds.len - 1];
@@ -256,6 +258,43 @@ test "a tag that two arms make and a third block tests costs no branch" {
     try ssa.validateFunc(a, &f, null);
     try t.expectEqual(3, f.blocks.items.len);
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi));
+}
+
+test "a known way back to the top of a loop skips the block between only when the loops are done" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |late| {
+        var b = try ssa.SsaBuilder.init(a, "again", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const known = try b.createBlock();
+        const asked = try b.createBlock();
+        const join = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.jump(head);
+        b.switchToBlock(head);
+        try b.branch(try b.cmp(.cmp_ult, try b.call(0, .u64, &.{x}), x), known, asked);
+        b.switchToBlock(known);
+        try b.writeVar(0, known, try b.constU64(1));
+        try b.jump(join);
+        b.switchToBlock(asked);
+        try b.writeVar(0, asked, try b.call(0, .u64, &.{x}));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.branch(try b.cmp(.cmp_ne, try b.readVar(0, join), try b.constU64(0)), head, exit);
+        b.switchToBlock(exit);
+        try b.ret(x);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expectEqual(late, try @import("flow.zig").run(a, &f, a, late));
+        try ssa.validateFunc(a, &f, null);
+        // From the entry, from `join`, and then from `known` as well.
+        try t.expectEqual(@as(usize, 2) + @intFromBool(late), f.predsOf(head).len);
+    }
 }
 
 test "a block that names a borrow is not copied" {

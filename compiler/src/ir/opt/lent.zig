@@ -1,0 +1,410 @@
+//! A local that is lent to a call now and then stays in registers everywhere else.
+//!
+//! A parser that writes `read_length(&mut at)` on a rare path has `at` in memory in every turn of its loop, because that
+//! one callee needs an address. Here each field of such a local gets a slot of its own. What is lent is still the old
+//! slot: the field goes there before the call and comes back behind it. Nobody has the address of the new slot, so
+//! `mem2reg` makes values of it.
+//!
+//! Why the program does the same: all that knows the old slot is this function and callees that keep no address of it
+//! (`Attributes.lent`), so between the calls nobody else can read or write it. In front of a call its bytes are what they
+//! were, and behind it, on both ways out, the new slot has what the callee left.
+//!
+//! What an exclusive input points to is the same with one difference: the caller has it when the function ends. A cursor
+//! that is moved on in every turn would be read and written there each time. Here its fields are read once at the top and
+//! again behind each call that may write them, and a store goes to both places, so the old place always has what the
+//! program wrote and every way out finds it there. Nobody else can write there while the function runs, because the
+//! input is exclusive, no address of it is kept, and each call that gets one is looked at. To read a field where the
+//! program did not is no fault: the type of the input says that so many bytes are there.
+//!
+//! It is worth it when the reads and writes outside the calls run more often than the copies. The copies are such reads
+//! and writes themselves and just as many, so a second run finds nothing. Stores to an input stay, so they do not count.
+const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
+const Place = @import("memory_ssa.zig").Place;
+const Plan = @import("rewrite.zig");
+const mem2reg = @import("mem2reg.zig");
+const frequency = @import("../ssa/mod.zig").frequency;
+const Allocator = std.mem.Allocator;
+const Id = ssa.ValueId;
+const NONE = ssa.NONE;
+
+const Use = struct {
+    slot: Id,
+    offset: u32,
+    width: u8,
+    at: Id,
+
+    fn before(_: void, a: Use, b: Use) bool {
+        if (a.slot != b.slot) return a.slot < b.slot;
+        if (a.offset != b.offset) return a.offset < b.offset;
+        if (a.width != b.width) return a.width < b.width;
+        return a.at < b.at;
+    }
+    fn same(a: Use, b: Use) bool {
+        return a.slot == b.slot and a.offset == b.offset and a.width == b.width;
+    }
+};
+/// `writes`: the callee may write there.
+const Loan = struct { slot: Id, call: Id, writes: bool };
+/// A field that gets a slot of its own. `read` is one of its loads. `slot` is the local or the input that it is in.
+const Field = struct { slot: Id, offset: u32, width: u8, read: Id, own: Id = NONE };
+
+const Lent = struct {
+    f: *ssa.Function,
+    callees: ssa.CalleeFacts,
+    a: Allocator,
+    uses: std.ArrayListUnmanaged(Use) = .empty,
+    loans: std.ArrayListUnmanaged(Loan) = .empty,
+    /// Slots of which somebody may keep the address, or that are used in a way that is not looked at here.
+    kept: std.DynamicBitSetUnmanaged,
+
+    fn slotOf(l: *const Lent, v: Id) ?Place {
+        const ops = l.f.insts.items(.op);
+        switch (ops[v]) {
+            .stack_alloc, .param, .add, .gep, .copy, .reinterpret => {},
+            else => return null,
+        }
+        const place = Place.of(l.f, v, true);
+        return if (l.room(place.from) != null) place else null;
+    }
+
+    /// The bytes that are there for this function alone, if `v` is the address of such.
+    fn room(l: *const Lent, v: Id) ?u64 {
+        const x = l.f.insts.get(v);
+        if (x.op == .stack_alloc) return x.lhs;
+        if (x.op != .param) return null;
+        const borrow = l.f.borrow(v) orelse return null;
+        return if (borrow.exclusive and borrow.whole() != 0) borrow.whole() else null;
+    }
+
+    /// The program reads it after this function.
+    fn outlives(l: *const Lent, slot: Id) bool {
+        return l.f.insts.items(.op)[slot] == .param;
+    }
+
+    /// Every use of every slot, in one walk.
+    fn find(l: *Lent) !void {
+        const f = l.f;
+        const ops = f.insts.items(.op);
+        for (ops, 0..) |op, i| {
+            const at: Id = @intCast(i);
+            const width = op.accessWidth();
+            const base = f.insts.items(.lhs)[i];
+            if (width != 0) if (l.slotOf(base)) |place| {
+                const offset = place.at +% if (op.isStore()) f.insts.items(.aux)[i] else f.insts.items(.rhs)[i];
+                const size = l.room(place.from).?;
+                if (place.known and offset <= size and width <= size - offset) {
+                    try l.uses.append(l.a, .{ .slot = place.from, .offset = @intCast(offset), .width = width, .at = at });
+                } else l.kept.set(place.from);
+            };
+            var inputs = f.operands(i);
+            var k: usize = 0;
+            while (inputs.next()) |input| : (k += 1) {
+                const place = l.slotOf(input.value) orelse continue;
+                if (width != 0 and k == 0) continue;
+                if (place.known and derived: {
+                    const onward = if (op == .add or op == .gep or op == .copy or op == .reinterpret) l.slotOf(at) else null;
+                    break :derived onward != null and onward.?.known and onward.?.from == place.from;
+                }) continue;
+                if (op == .call and l.borrows(at, k)) {
+                    try l.lend(.{ .slot = place.from, .call = at, .writes = !ssa.Attributes.takes(l.callees, .unwritten, f, at, k) });
+                    continue;
+                }
+                l.kept.set(place.from);
+            }
+        }
+    }
+
+    /// One loan for each slot that a call gets, in the order of the calls.
+    fn lend(l: *Lent, loan: Loan) !void {
+        var k = l.loans.items.len;
+        while (k != 0 and l.loans.items[k - 1].call == loan.call) {
+            k -= 1;
+            if (l.loans.items[k].slot != loan.slot) continue;
+            l.loans.items[k].writes = l.loans.items[k].writes or loan.writes;
+            return;
+        }
+        try l.loans.append(l.a, loan);
+    }
+
+    /// Whether the callee keeps no address that it gets as argument `k` of the call, and the copies have a place.
+    fn borrows(l: *const Lent, call: Id, k: usize) bool {
+        const f = l.f;
+        const target = f.insts.items(.aux)[call];
+        if (target >= l.callees.len) return false;
+        if (f.unwinds(call)) for (f.insts.get(call + 1).edges()) |to| {
+            if (f.predsOf(to).len != 1) return false;
+        };
+        return ssa.Attributes.takes(l.callees, .lent, f, call, k);
+    }
+
+    /// The first instruction behind a call, on the way that `to` names.
+    fn behind(l: *const Lent, to: ssa.BlockId) Id {
+        const ops = l.f.insts.items(.op);
+        var at = l.f.blocks.items[to].inst_start + 1;
+        while (ops[at] == .phi or ops[at] == .caught) at += 1;
+        return at;
+    }
+};
+
+/// Bits of one kind that `mem2reg` takes as one value: all loads alike, and stores of what they give back.
+fn alike(f: *const ssa.Function, uses: []const Use) ?Id {
+    var read: Id = NONE;
+    for (uses) |use| {
+        const x = f.insts.get(use.at);
+        const ty = if (x.op.isStore()) f.insts.items(.ty)[x.rhs] else x.ty;
+        if (ty == .i1 or ty.isFloat() or ty.isVector() or ty.isPair() or ty.byteWidth() != 8) return null;
+        if (!x.op.isStore() and read == NONE) read = use.at;
+    }
+    return if (read == NONE) null else read;
+}
+
+pub fn run(a: Allocator, f: *ssa.Function, callees: ssa.CalleeFacts, scratch: Allocator) !bool {
+    const ops = f.insts.items(.op);
+    const locals = callees.len != 0 and std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null and std.mem.findScalar(ssa.Op, ops, .call) != null;
+    if (f.param_noalias_mask == 0 and !locals) return false;
+    var lent: Lent = .{ .f = f, .callees = callees, .a = scratch, .kept = try .initEmpty(scratch, ops.len) };
+    try lent.find();
+    if (lent.uses.items.len == 0) return false;
+    const often = try frequency.run(scratch, f, ssa.Attributes, callees, ssa.Attributes.rare);
+    const home = try scratch.alloc(ssa.BlockId, ops.len);
+    for (f.blocks.items, 0..) |block, b| @memset(home[block.inst_start..block.inst_end], @intCast(b));
+    const fields = try choose(scratch, &lent, often, home);
+    if (fields.len == 0) return false;
+    try rewrite(a, scratch, &lent, fields);
+    return true;
+}
+
+fn choose(a: Allocator, l: *Lent, often: []const u32, home: []const ssa.BlockId) ![]Field {
+    const f = l.f;
+    var cost: std.array_hash_map.Auto(Id, u64) = .empty;
+    for (l.loans.items) |loan| {
+        const entry = try cost.getOrPutValue(a, loan.slot, 0);
+        const b = home[loan.call];
+        if (!l.outlives(loan.slot)) entry.value_ptr.* += often[b];
+        if (!loan.writes) continue;
+        if (f.unwinds(loan.call)) {
+            for (f.insts.get(loan.call + 1).edges()) |to| entry.value_ptr.* += often[to];
+        } else entry.value_ptr.* += often[b];
+    }
+    std.mem.sortUnstable(Use, l.uses.items, {}, Use.before);
+    var fields: std.ArrayListUnmanaged(Field) = .empty;
+    const uses = l.uses.items;
+    var first: usize = 0;
+    // The end of all that came before in the same slot. A field that another one overlaps is left alone, and so is that.
+    var reach: struct { slot: Id = NONE, end: u32 = 0 } = .{};
+    while (first < uses.len) {
+        const x = uses[first];
+        var end = first + 1;
+        const outlives = l.outlives(x.slot);
+        while (end < uses.len and uses[end].same(x)) end += 1;
+        var gain: u64 = 0;
+        for (uses[first..end]) |use| {
+            if (!outlives or !f.insts.items(.op)[use.at].isStore()) gain += often[home[use.at]];
+        }
+        defer first = end;
+        const overlaps = (reach.slot == x.slot and x.offset < reach.end) or
+            (end < uses.len and uses[end].slot == x.slot and uses[end].offset < x.offset + x.width);
+        // The slot is written before the end is computed if both are in one literal.
+        const before = if (reach.slot == x.slot) reach.end else 0;
+        reach = .{ .slot = x.slot, .end = @max(x.offset + x.width, before) };
+        if (overlaps or l.kept.isSet(x.slot)) continue;
+        // A local that no call borrows is for `sroa` alone.
+        const copies = cost.get(x.slot) orelse if (outlives) 0 else continue;
+        if (gain <= copies + if (outlives) often[0] else 0) continue;
+        const read = alike(f, uses[first..end]) orelse continue;
+        try fields.append(a, .{ .slot = x.slot, .offset = x.offset, .width = x.width, .read = read });
+    }
+    return fields.items;
+}
+
+fn rewrite(a: Allocator, scratch: Allocator, l: *Lent, fields: []Field) !void {
+    const f = l.f;
+    const n = f.insts.len;
+    var plan: Plan = .{ .a = scratch, .base = n };
+    // By instruction: the call whose results have to be read there, and the field that it reads or writes.
+    const returned = try scratch.alloc(Id, n);
+    @memset(returned, NONE);
+    for (l.loans.items) |loan| {
+        if (!loan.writes) continue;
+        if (f.unwinds(loan.call)) {
+            for (f.insts.get(loan.call + 1).edges()) |to| returned[l.behind(to)] = loan.call;
+        } else returned[loan.call + 1] = loan.call;
+    }
+    const field_of = try scratch.alloc(u32, n);
+    @memset(field_of, NONE);
+    for (l.uses.items) |use| {
+        for (fields, 0..) |field, k| {
+            if (field.slot == use.slot and field.offset == use.offset and field.width == use.width) field_of[use.at] = @intCast(k);
+        }
+    }
+    // The slots go to the top, before anything that names them.
+    var top = f.blocks.items[0].inst_start + 1;
+    while (f.insts.items(.op)[top] == .param) top += 1;
+    for (0..n) |i| {
+        const at: Id = @intCast(i);
+        const start = plan.code.items.len;
+        if (at == top) for (fields) |*field| {
+            field.own = try plan.emit(.{ .op = .stack_alloc, .ty = .ptr, .lhs = @max(8, field.width), .rhs = 8 });
+        };
+        // An input may stand behind the top once other passes have been here.
+        for (fields) |field| {
+            if (l.outlives(field.slot) and at == @max(top, field.slot + 1)) try fetch(&plan, l, field);
+        }
+        if (returned[i] != NONE) try copy(&plan, l, fields, returned[i], .back);
+        if (f.insts.items(.op)[i] == .call) try copy(&plan, l, fields, at, .out);
+        if (plan.code.items.len != start) try plan.stage(at, .insert);
+        if (field_of[i] == NONE) continue;
+        var inst = f.insts.get(i);
+        if (inst.op.isStore() and l.outlives(fields[field_of[i]].slot)) _ = try plan.emit(inst);
+        inst.lhs = fields[field_of[i]].own;
+        if (inst.op.isStore()) inst.aux = 0 else inst.rhs = 0;
+        _ = try plan.emit(inst);
+        try plan.stage(at, .replace);
+    }
+    _ = try plan.commit(a, f);
+}
+
+/// The fields of what a call borrows, `out` to where it looks for them or `back` from there.
+fn copy(plan: *Plan, l: *const Lent, fields: []const Field, call: Id, way: enum { out, back }) !void {
+    const from = std.sort.lowerBound(Loan, l.loans.items, call, struct {
+        fn order(at: Id, loan: Loan) std.math.Order {
+            return std.math.order(at, loan.call);
+        }
+    }.order);
+    for (l.loans.items[from..]) |loan| {
+        if (loan.call != call) break;
+        // What an input points to always has the fields.
+        if (if (way == .out) l.outlives(loan.slot) else !loan.writes) continue;
+        for (fields) |field| {
+            if (field.slot != loan.slot) continue;
+            if (way == .out) try move(plan, l, field, field.own, 0, field.slot, field.offset) else try fetch(plan, l, field);
+        }
+    }
+}
+
+fn fetch(plan: *Plan, l: *const Lent, field: Field) !void {
+    try move(plan, l, field, field.slot, field.offset, field.own, 0);
+}
+
+fn move(plan: *Plan, l: *const Lent, field: Field, from: Id, at: u32, to: Id, there: u32) !void {
+    var read = l.f.insts.get(field.read);
+    read.lhs = from;
+    read.rhs = at;
+    const word = try plan.emit(read);
+    _ = try plan.emit(.{ .op = mem2reg.storeOp(field.width), .ty = .void, .lhs = to, .rhs = word, .aux = there });
+}
+
+test "a position that a rare call moves on is a value in the loop, whichever way the call ends" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |lands| {
+        var b = try ssa.SsaBuilder.init(a, "parse", &.{ .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const rare = try b.createBlock();
+        const back = if (lands) try b.createBlock() else rare;
+        const pad = if (lands) try b.createBlock() else undefined;
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const bytes = try b.param(0);
+        const end = try b.param(1);
+        const at = try b.stackAlloc(8, 8);
+        try b.store64(at, try b.constU64(0), 0);
+        try b.jump(head);
+        b.switchToBlock(head);
+        try b.branch(try b.cmp(.cmp_ult, try b.load64(at, 0), end), body, exit);
+        b.switchToBlock(body);
+        const now = try b.load64(at, 0);
+        const byte = try b.load8(try b.add(bytes, now), 0);
+        try b.store64(at, try b.add(now, try b.constU64(1)), 0);
+        try b.branch(byte, head, rare);
+        b.switchToBlock(rare);
+        _ = try b.call(0, .void, &.{at});
+        if (lands) {
+            try b.unwind(back, pad);
+            b.switchToBlock(pad);
+            _ = try b.caught(.cleanup);
+            try b.ret(try b.load64(at, 0));
+            b.switchToBlock(back);
+        }
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(at, 0));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        // Without the promise of the callee nothing moves.
+        try t.expect(!try run(a, &f, &.{.{ .cold = true }}, a));
+        const facts = [_]ssa.Attributes{.{ .cold = true, .lent = 1 }};
+        try t.expect(try run(a, &f, &facts, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expect(!try run(a, &f, &facts, a));
+        try t.expect(try @import("sroa.zig").runSroa(a, &f));
+        try ssa.validateFunc(a, &f, null);
+        // One store before the call and one load on each way out of it.
+        const ops = f.insts.items(.op);
+        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .store64));
+        try t.expectEqual(@as(usize, 1) + @intFromBool(lands), std.mem.countScalar(ssa.Op, ops, .load64));
+    }
+}
+
+test "a field behind an exclusive input is read once and again where a call may have written it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = enum { writes, reads, elsewhere, shared, short, kept, once };
+    for (std.enums.values(Case)) |case| {
+        // A loop moves the cursor behind the input on, and a rare call gets it as well.
+        var b = try ssa.SsaBuilder.init(a, "parse", &.{ .ptr, .ptr, .u64 }, .void);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const rare = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        // Its end is no end of the fields behind it.
+        const other = try b.stackAlloc(64, 8);
+        try b.store64(other, try b.constU64(0), 56);
+        const cursor = try b.param(0);
+        b.insts.items(.rhs)[cursor] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8, .bytes = if (case == .short) 16 else 24 });
+        const bytes = try b.param(1);
+        const end = try b.param(2);
+        try b.jump(if (case == .once) rare else head);
+        b.switchToBlock(head);
+        const now = try b.load64(cursor, 16);
+        try b.branch(try b.cmp(.cmp_ult, now, end), body, exit);
+        b.switchToBlock(body);
+        const byte = try b.load8(try b.add(bytes, now), 0);
+        const step = try b.load64(cursor, 8);
+        try b.store64(cursor, try b.add(try b.load64(cursor, 16), step), 16);
+        try b.branch(byte, head, rare);
+        b.switchToBlock(rare);
+        _ = try b.call(0, .void, &.{if (case == .elsewhere) bytes else cursor});
+        try b.jump(if (case == .once) exit else head);
+        b.switchToBlock(exit);
+        try b.ret(null);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        f.param_noalias_mask = @intFromBool(case != .shared);
+        const facts = [_]ssa.Attributes{.{ .cold = true, .lent = @intFromBool(case != .kept), .unwritten = @intFromBool(case == .reads) }};
+        const moves = switch (case) {
+            .writes, .reads, .elsewhere => true,
+            .shared, .short, .kept, .once => false,
+        };
+        try t.expectEqual(moves, try run(a, &f, &facts, a));
+        if (!moves) continue;
+        try ssa.validateFunc(a, &f, null);
+        try t.expect(!try run(a, &f, &facts, a));
+        try t.expect(try @import("sroa.zig").runSroa(a, &f));
+        try ssa.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        // Two fields.
+        try t.expectEqual(2 * (@as(usize, 1) + @intFromBool(case == .writes)), std.mem.countScalar(ssa.Op, ops, .load64));
+        // The caller finds it where it was.
+        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .store64));
+    }
+}

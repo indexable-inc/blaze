@@ -111,42 +111,59 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
         else => false,
     };
-    if (floating and mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-    const cond: Cond = switch (op) {
-        .cmp_eq, .fcmp_eq => .eq,
-        .cmp_ne, .fcmp_ne => .ne,
+    if (!floating) return if (joined.isJoin(op)) joined.flags(allocator, code, func, locs, i, false, null) else integerFlags(allocator, code, func, mode, locs, i, false, null);
+    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
+    const single = func.insts.items(.ty)[lhss[i]] == .f32;
+    const left = try floatOperand(allocator, code, func, mode, locs[lhss[i]], single, SCR0, 0);
+    const right = try floatOperand(allocator, code, func, mode, locs[rhss[i]], single, SCR1, 1);
+    try code.append(allocator, enc.precision(enc.fcmpD(left, right), single));
+    return switch (op) {
+        .fcmp_eq => .eq,
+        .fcmp_ne => .ne,
+        .fcmp_lt => .mi,
+        .fcmp_le => .ls,
+        else => unreachable,
+    };
+}
+
+/// The largest constant in the field of a compare, and of a conditional compare.
+pub const compare_limit = 4095;
+pub const conditional_limit = 31;
+
+/// Compares the two sides of `i` and returns the condition under which it holds, or with `not` does not hold. With
+/// `held` it compares only where that holds, and the condition is false everywhere else.
+pub fn integerFlags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, not: bool, held: ?Cond) CodegenError!Cond {
+    const says: Cond = switch (func.insts.items(.op)[i]) {
+        .cmp_eq => .eq,
+        .cmp_ne => .ne,
         .cmp_lt => .lt,
         .cmp_le => .le,
         .cmp_ult => .cc,
-        .cmp_ule, .fcmp_le => .ls,
-        .fcmp_lt => .mi,
+        .cmp_ule => .ls,
         else => unreachable,
     };
-    const rhs = locs[rhss[i]];
-    if (floating) {
-        const single = func.insts.items(.ty)[lhss[i]] == .f32;
-        const left = try floatOperand(allocator, code, func, mode, locs[lhss[i]], single, SCR0, 0);
-        const right = try floatOperand(allocator, code, func, mode, rhs, single, SCR1, 1);
-        try code.append(allocator, enc.precision(enc.fcmpD(left, right), single));
-        return cond;
+    const limit: u64 = if (held == null) compare_limit else conditional_limit;
+    var cond = if (not) says.invert() else says;
+    var lhs = locs[func.insts.items(.lhs)[i]];
+    var rhs = locs[func.insts.items(.rhs)[i]];
+    if (lhs.tag == .remat and rhs.tag != .remat and func.constValueAt(lhs.val) <= limit) {
+        std.mem.swap(Loc, &lhs, &rhs);
+        cond = cond.swap();
     }
-    const lhs = locs[lhss[i]];
-    if (lhs.tag == .remat and rhs.tag != .remat and func.constValueAt(lhs.val) <= 4095) {
-        const other = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR0);
-        try code.append(allocator, enc.cmpImm(other, @intCast(func.constValueAt(lhs.val))));
-        return cond.swap();
-    }
+    // Neither loads nor constants change the flags.
     const ra = try emitLoadFromLoc(allocator, code, func, mode, lhs, SCR0);
-    if (rhs.tag == .remat and func.constValueAt(rhs.val) <= 4095) {
-        try code.append(allocator, enc.cmpImm(ra, @intCast(func.constValueAt(rhs.val))));
+    if (rhs.tag == .remat and func.constValueAt(rhs.val) <= limit) {
+        const k: u12 = @intCast(func.constValueAt(rhs.val));
+        try code.append(allocator, if (held) |c| enc.ccmpImm(ra, @intCast(k), c, cond.invert().example()) else enc.cmpImm(ra, k));
     } else {
         const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
-        try code.append(allocator, enc.cmpReg(ra, rb));
+        try code.append(allocator, if (held) |c| enc.ccmpReg(ra, rb, c, cond.invert().example()) else enc.cmpReg(ra, rb));
     }
     return cond;
 }
 
-pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!void {
+/// The truth value of `i` in its place. Natively the flags say it too, under the condition that comes back.
+pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!Cond {
     const dst = locs[i];
     const rd = dstRegOr(dst, SCR0);
     const cond = try flags(allocator, code, func, mode, locs, i);
@@ -159,9 +176,11 @@ pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
         try code.append(allocator, enc.cset(rd, cond));
     }
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+    return cond;
 }
 
 const mir = @import("../mfunc.zig");
+const joined = @import("joined.zig");
 
 pub fn floatHome(loc: Loc) ?u5 {
     const fp = @import("../regalloc_check.zig").FP;
@@ -292,7 +311,9 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     }
 }
 
-pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, cpu: types.CpuFeatures, locs: []const Loc, i: u32, fused: ?u32, byte_only: bool) CodegenError!void {
+/// `extrema`: the least and the greatest are one instruction. Returns the condition under which the flags say afterwards
+/// what this asked. Null: they do not.
+pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, extrema: bool, locs: []const Loc, i: u32, asked: types.Asked, byte_only: bool) CodegenError!?Cond {
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
@@ -300,10 +321,14 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     const rd = dstRegOr(dst, SCR0);
     const t = locs[rhss[i]];
     const f = locs[auxs[i]];
-    const fused_cond: ?Cond = if (fused) |cmp| blk: {
-        if (cpu.cssc and try extremum(allocator, code, func, locs, i, cmp)) return;
+    if (extrema and asked == .comparison and try extremum(allocator, code, func, locs, i, asked.comparison)) return null;
+    const held: ?Cond = switch (asked) {
+        .value => null,
+        .comparison => |cmp| try flags(allocator, code, func, mode, locs, cmp),
+        .flags => |cond| cond,
+    };
+    if (held) |cond| {
         std.debug.assert(mode == .native);
-        const cond = try flags(allocator, code, func, mode, locs, cmp);
         if (t.tag == .remat and f.tag == .remat) {
             const tv = func.constValueAt(t.val);
             const fv = func.constValueAt(f.val);
@@ -313,16 +338,23 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
                 const cc = if (tv == 0) cond.invert() else cond;
                 try code.append(allocator, if (mask) enc.csetm(rd, cc) else enc.cset(rd, cc));
                 if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
-                return;
+                return cond;
             }
         }
-        break :blk cond;
-    } else null;
+        // The inverse of zero needs no register.
+        for ([_]Loc{ t, f }, [_]Loc{ f, t }, [_]Cond{ cond.invert(), cond }) |ones, other, cc| {
+            if (ones.tag != .remat or func.constValueAt(ones.val) != std.math.maxInt(u64)) continue;
+            const r = try emit.emitLoadFromLocZero(allocator, code, func, mode, other, SCR0);
+            try code.append(allocator, enc.csinv(rd, r, types.XZR, cc));
+            if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+            return cond;
+        }
+    }
     // Reloads preserve NZCV but can use SCR2 for addresses, so load
     // the unfused condition into SCR2 only after both arms are ready.
     const rt = try emit.emitLoadFromLocZero(allocator, code, func, mode, t, SCR0);
     const rf = try emit.emitLoadFromLocZero(allocator, code, func, mode, f, SCR1);
-    if (fused_cond) |cond| {
+    if (held) |cond| {
         try code.append(allocator, enc.csel(rd, rt, rf, cond));
     } else {
         const rc = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
@@ -337,6 +369,7 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
         }
     }
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+    return held orelse if (mode == .native) .ne else null;
 }
 
 pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, inst: mir.Inst, i: u32) CodegenError!void {

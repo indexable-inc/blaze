@@ -43,7 +43,7 @@ pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
     }
     try w.publish(a);
     // Copies are only made in a graph without dead edges.
-    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, scratch);
+    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, last, scratch);
     if (w.edges or threaded) _ = try cfg.simplify(a, f, scratch, null);
     if (sunk or w.changed or w.edges or threaded) return true;
     // Nothing moved, so what the walk settled is about the function as it is.
@@ -147,14 +147,24 @@ const Walk = struct {
                 for (f.phiArgsOf(i)) |arg| if (arg.block == from) try s.equal(id, arg.value, .operation);
                 continue;
             }
+            // What is left of the room was asked before the ways met, and here again of the phis.
+            if (x.op == .sub) if (s.difference(on(f, to, from, x.lhs), on(f, to, from, x.rhs))) |same| try s.equal(id, same, .operation);
             try s.learn(id, s.transfer(id), .operation);
             left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
         }
-        if (left > cost.threaded_insts) return;
+        if (left > @import("choices.zig").limits.thread) return;
         const end_ = f.terminator(to);
         const r = s.of(end_.lhs);
         if (r.has(0) and r.umax != 0) return;
         try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
+    }
+
+    /// What `v` is for whoever comes to `to` from `from`.
+    fn on(f: *const F, to: Block, from: Block, v: Id) Id {
+        const info = f.blocks.items[to];
+        if (v <= info.inst_start or v >= info.inst_end or f.insts.items(.op)[v] != .phi) return v;
+        for (f.phiArgsOf(v)) |arg| if (arg.block == from) return arg.value;
+        unreachable;
     }
 
     fn operands(w: *Walk, id: Id) !void {
@@ -223,7 +233,10 @@ const Walk = struct {
     fn result(w: *Walk, id: Id) !void {
         const f = w.f;
         const x = f.insts.get(id);
-        if (x.op == .select) if (try w.kept(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
+        if (x.op == .select) {
+            if (try w.kept(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
+            if (try w.nested(id, x)) return;
+        }
         if (x.op == .const_u64 or x.op == .phi or !x.op.isPureValue() or x.ty != .u64 and x.ty != .i1) return;
         const new: ssa.Inst = if (w.s.of(id).single()) |c| .makeConst(x.ty, c) else switch (x.op) {
             .select => if (w.arm(id) != id) .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) } else return w.divided(id),
@@ -263,6 +276,47 @@ const Walk = struct {
             if (w.s.estimate(v, 3).single() == c) return v;
         }
         return null;
+    }
+
+    /// An arm counts only where its condition says so, and that may decide a `select` inside it: in `c ? 0 : f(c ? 9 : p)`
+    /// the second arm is `f(p)`. `f` is up to three operations with constants, which are written again without it.
+    fn nested(w: *Walk, id: Id, x: ssa.Inst) !bool {
+        const f = w.f;
+        const ops = f.insts.items(.op);
+        for ([_]bool{ true, false }) |truth| {
+            var steps: [3]ssa.Inst = undefined;
+            var count: usize = 0;
+            var v = if (truth) x.rhs else x.aux;
+            while (v < ops.len and ops[v] != .select and count < steps.len) : (count += 1) {
+                const step = f.insts.get(v);
+                if (step.op.operands() != .pair or !step.op.isPureValue() or step.op == .v128 or step.rhs >= ops.len or ops[step.rhs] != .const_u64) break;
+                steps[count] = step;
+                v = step.lhs;
+            }
+            if (v >= ops.len or ops[v] != .select) continue;
+            const inner = f.insts.get(v);
+            const decided = decided: {
+                const case = w.s.suppose();
+                defer w.s.forget(case);
+                try w.s.assume(x.lhs, truth, .operation);
+                break :decided w.s.estimate(inner.lhs, 2).single() orelse continue;
+            };
+            var arm_ = if (decided != 0) inner.rhs else inner.aux;
+            if (arm_ >= ops.len or f.insts.items(.ty)[arm_] != inner.ty) continue;
+            while (count > 0) {
+                count -= 1;
+                var step = steps[count];
+                step.lhs = arm_;
+                arm_ = try w.plan.emit(step);
+            }
+            var outer = x;
+            if (truth) outer.rhs = arm_ else outer.aux = arm_;
+            _ = try w.plan.emit(outer);
+            try w.plan.stage(id, .replace);
+            w.changed = true;
+            return true;
+        }
+        return false;
     }
 
     /// A test for which arm a `select` took is its condition: `(c ? p : 0) == 0` for a `p` that is not zero.
