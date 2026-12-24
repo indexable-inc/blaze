@@ -49,26 +49,22 @@ mod ffi {
     // SAFETY: Darwin libSystem C ABI. PIDs, signals, flavors and results are
     // 32-bit ints, flags are uint64_t and the sandbox error is a char **.
     unsafe extern "C" {
-        #[blaze::noalloc(trusted = "libSystem seatbelt C call")]
-        #[blaze::nopanic(trusted = "libSystem seatbelt C call")]
+        #[blaze::limit(panic, alloc, trusted = "libSystem seatbelt C call")]
         pub fn sandbox_init_with_parameters(
             profile: *const c_char,
             flags: u64,
             parameters: *const *const c_char,
             error: *mut *mut c_char,
         ) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem seatbelt C call")]
-        #[blaze::nopanic(trusted = "libSystem seatbelt C call")]
+        #[blaze::limit(panic, alloc, trusted = "libSystem seatbelt C call")]
         pub fn sandbox_free_error(error: *mut c_char);
-        #[blaze::noalloc(trusted = "POSIX killpg C syscall")]
-        #[blaze::nopanic(trusted = "POSIX killpg C syscall")]
+        #[blaze::limit(panic, alloc, trusted = "POSIX killpg C syscall")]
         pub fn killpg(group: c_int, signal: c_int) -> c_int;
     }
 }
 
 /// `killpg(group, signal)`: `signal` to every process of `group`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn kill_group(group: i32, signal: i32) -> Result<(), Errno> {
     // SAFETY: two numbers, no memory.
     if unsafe { ffi::killpg(group, signal) } != 0 {
@@ -79,8 +75,7 @@ pub fn kill_group(group: i32, signal: i32) -> Result<(), Errno> {
 
 /// `proc_pid_rusage(pid, RUSAGE_INFO_V4)`: what process `pid` has used since it began (its CPU
 /// time in Mach absolute units, its footprint and its most footprint in bytes).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn child_usage(pid: i32) -> Result<RusageInfoV4, Errno> {
     const INFO_V4: c_int = 4;
     let mut info = RusageInfoV4 { uuid: [0; 16], words: [0; 35] };
@@ -93,8 +88,7 @@ pub fn child_usage(pid: i32) -> Result<RusageInfoV4, Errno> {
 
 /// `proc_listpgrppids(group, out, size_of_val(out))`: fills `out` with the live PIDs in process
 /// group `group` and returns how many PIDs were written (`0` when no process remains in `group`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn group_pids(group: i32, out: &mut [i32]) -> Result<usize, Errno> {
     if out.is_empty() {
         return Ok(0);
@@ -181,7 +175,7 @@ mod tests {
     #[test]
     fn group_pids_lists_current_process_and_rusage_accessors_sum_self_and_children() {
         // SAFETY: `getpid` and `getpgrp` take no pointers and cannot fail.
-        let (pid, pgrp) = unsafe { (libc::getpid(), libc::getpgrp()) };
+        let (pid, pgrp) = unsafe { (crate::macos::ffi::getpid(), crate::macos::ffi::getpgrp()) };
         let mut buf = [0i32; 64];
         let count = crate::test_support::ok(super::group_pids(pgrp, &mut buf));
         assert!(count >= 1, "expected at least one PID in own process group {pgrp}");

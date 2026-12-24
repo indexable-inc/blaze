@@ -5,6 +5,7 @@ const defs = @import("defs.zig");
 const attrs = @import("attrs.zig");
 const tt = @import("tt.zig");
 const proc = @import("proc.zig");
+const reach = @import("../package/reach.zig");
 const replaced = @import("replaced.zig");
 const Dir = @import("modules.zig").Dir;
 const Crate = @import("crate.zig").Crate;
@@ -455,8 +456,7 @@ const Walk = struct {
             .enum_, .trait, .variant => true,
             .impl => c.ast(parent.place.buffer).as(.item_impl, parent.place.node).trait != .none,
             else => switch (node) {
-                .item_foreign_mod => true,
-                .item_impl => |x| x.name == .none,
+                .item_foreign_mod, .item_impl => true,
                 else => false,
             },
         }) try c.fault(.{ .buffer = p.buffer, .node = vis_node }, .needless_visibility, "");
@@ -525,7 +525,7 @@ const Walk = struct {
             } else {
                 // The file is no part of what was edited.
                 if (c.splice != null) return error.NotSpliced;
-                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return if (reach.why(err)) |why| c.fault(p, .refused_file, why) else c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
                 sub.dir = loaded.child.dir;
                 const file = try c.source(loaded.parsed catch |err| return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
                 const root = c.ast(file.buffer).as(.root, file.node);
@@ -596,12 +596,7 @@ const Walk = struct {
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
             },
-            // Impls of one name are one witness, reached through the first.
-            .impl => if (name != .empty) {
-                const first = c.table.defined(scope, .types, bound);
-                if (first == null or c.column(first.?, .kind) != .impl) try c.table.define(scope, .types, bound, d, vis);
-            },
-            .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
+            .impl, .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
             .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
         }
         if (generics != .none) try w.list(sub, p.buffer, c.ast(p.buffer).as(.generics, generics).params);

@@ -34,12 +34,8 @@ fn parse(p: *P, plus: bool) E!t.Index {
     try p.enter();
     defer p.leave();
     const at = p.at();
-    var base = try primary(p, plus);
-    // Binds tighter than `&`, so `&T via W` borrows a `T via W`.
-    if (p.tokens.extensions and p.word("via")) {
-        _ = p.bump();
-        base = try p.add(at, .{ .ty_via = .{ .ty = base, .witness = try paths.path(p, .ty) } });
-    }
+    const base = try primary(p, plus);
+    if (p.tokens.extensions and p.word("via")) return p.fail("use a wrapper type instead of `via`");
     if (plus and p.word("is")) {
         _ = p.bump();
         if (p.tag() == .bang and p.wordAt(1, "null")) {

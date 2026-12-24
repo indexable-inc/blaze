@@ -294,6 +294,8 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
             .rodata => |at| .{ .data = .{ .word_idx = r.at, .rodata_offset = at, .rd = 0 } },
             .global => |at| .{ .global = .{ .word_idx = r.at, .target = .{ .global = at }, .rd = 0 } },
             .external => |id| .{ .external = .{ .word_idx = r.at, .sym_id = id, .rd = 0 } },
+            // `Machine.fields` has them.
+            .thread => return error.UnsupportedOp,
         });
         return m.frame;
     }

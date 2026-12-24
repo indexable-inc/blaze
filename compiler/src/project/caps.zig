@@ -5,6 +5,8 @@ const Product = @import("../rust/mono/mod.zig").Product;
 const symbols = @import("../rust/mono/effects/symbols.zig");
 const S = []const u8;
 const mask: u16 = symbols.Set.initMany(&symbols.capabilities).bits.mask;
+/// The package calls what it was handed. The package that made it has what that can do.
+const given = @import("../rust/mono/effects/mod.zig").given_call;
 
 /// Conservative evidence for a recording header. A known host operation
 /// also needs an answer provider. No effect row proves that one was installed.
@@ -58,6 +60,9 @@ test "session replay separates reachable host effects, opaque calls and missing 
     defer std.testing.allocator.free(message);
     try std.testing.expect(std.mem.indexOf(u8, message, "files, clock") != null);
     product.capabilities = &.{ 0, 0, 1 << 15 };
+    try std.testing.expect(ReplayAudit.of(&product, body).unknown);
+    // An earlier cell may have made what this one calls.
+    product.capabilities = &.{ 0, 0, given };
     try std.testing.expect(ReplayAudit.of(&product, body).unknown);
     try std.testing.expect(ReplayAudit.of(&product, Def.none).unknown);
 }
@@ -136,7 +141,7 @@ pub const Policy = struct {
                 if (index == policy.root or (root.dir.len != 0 and std.mem.eql(u8, root.dir, pkg.dir))) continue;
                 break :blk policy.default orelse continue;
             };
-            const denied = actual & ~(allowed & mask);
+            const denied = actual & ~(allowed & mask) & ~given;
             if (denied == 0) continue;
             try w.print("package {s}@{s} exceeds its capability limit:", .{ pkg.name, pkg.version });
             for (symbols.capabilities) |effect| if (denied & bit(effect) != 0) try w.print(" {s}", .{@tagName(effect)});
@@ -183,6 +188,9 @@ test "pkgs: package limits cover every linked version and reject unknown or miss
     var product = Product{ .owners = &.{ .{ .index = 0, .crate = 5 }, .{ .index = 0, .crate = 8 }, .{ .index = 1, .crate = 8 } } };
     try t.expect(!try policy.check(t.allocator, &product, &out.writer));
     product.capabilities = &.{ 0, bit(.files), 0 };
+    try t.expect(try policy.check(t.allocator, &product, &out.writer));
+    // To call what it was handed is no capability of its own. Whoever made that has it.
+    product.capabilities = &.{ 0, bit(.files), given };
     try t.expect(try policy.check(t.allocator, &product, &out.writer));
     product.capabilities = &.{ 0, bit(.files), bit(.network) };
     try t.expect(!try policy.check(t.allocator, &product, &out.writer));

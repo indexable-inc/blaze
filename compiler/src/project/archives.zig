@@ -3,6 +3,7 @@ const std = @import("std");
 const names = @import("../rust/names/crate.zig");
 const links = @import("../rust/mono/linked.zig");
 const Archive = @import("../rust/mono/mod.zig").Archive;
+const Import = @import("../ir/ssa/mod.zig").Import;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
@@ -61,8 +62,7 @@ pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missin
 
 /// The first import whose library is found nowhere. Where the program is for this Linux, a bare `#[link]` name is looked
 /// for as a script's is, and joins `found.needed`.
-pub fn unresolved(a: A, io: Io, module: *const @import("../ir/ssa/mod.zig").Module, found: Found, target: links.Target) !?@import("../ir/ssa/mod.zig").Import {
-    const Import = @import("../ir/ssa/mod.zig").Import;
+pub fn unresolved(a: A, io: Io, module: *const @import("../ir/ssa/mod.zig").Module, found: Found, target: links.Target) !?Import {
     each: for (module.extern_syms.items, 0..) |symbol, i| {
         const import = try Import.parse(symbol);
         if (import.found()) continue;
@@ -123,7 +123,7 @@ const Walk = struct {
             };
             if (wanted.kind != .static) {
                 const path = try links.installed(w.a, wanted.name, wanted.kind == .framework, w.target) orelse continue;
-                if (std.mem.findScalar(u8, path, '/') != null) {
+                if ((Import{ .library = path, .name = "" }).found()) {
                     try w.libraries.put(w.a, path, {});
                     continue;
                 }
@@ -146,7 +146,7 @@ pub fn absent(a: A, imports: []const []u8, libraries: []const S) !?struct { libr
     for (libraries) |path| if (!system.has(path)) return .{ .library = path };
     const own = [_]S{"/usr/lib/libSystem.B.dylib"};
     each: for (imports) |symbol| {
-        const import = try @import("../ir/ssa/mod.zig").Import.parse(symbol);
+        const import = try Import.parse(symbol);
         if (import.weak or import.fromHost()) continue;
         const name = std.mem.cutPrefix(u8, import.name, "\x01") orelse try std.mem.concat(a, u8, &.{ "_", import.name });
         if (import.library) |path| {

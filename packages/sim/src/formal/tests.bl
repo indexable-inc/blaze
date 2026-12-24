@@ -1,7 +1,7 @@
 //! Unit tests, `blaze-sim` deterministic simulation tests (DST), planted-bug controls, and
 //! zero-leak `Counting::assert_empty()` proofs for [`crate::formal`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::mem;
 
@@ -464,7 +464,7 @@ fn dpor_dst_agrees_with_exhaustive_search() {
         counting.assert_empty();
 
         if dpor_hit != exhaustive_hit {
-            return Err(broke!(oracle: "DPOR disagreed with exhaustive DFS"));
+            return Err(Broke::oracle("DPOR disagreed with exhaustive DFS"));
         }
         Ok(())
     });
@@ -875,7 +875,7 @@ fn linearizability_dst_concurrent_fifo_and_planted_lifo_bug() {
         counting.assert_empty();
 
         if !outcome_ok {
-            return Err(broke!(oracle: "non-linearizable FIFO history"));
+            return Err(Broke::oracle("non-linearizable FIFO history"));
         }
         Ok(())
     };
@@ -1219,7 +1219,7 @@ fn buchi_dst_trace_lasso_semantics() {
         counting.assert_empty();
 
         if actual_violated != expected_violated {
-            return Err(broke!(oracle: "Buchi lasso disagreed with LTL reference semantics"));
+            return Err(Broke::oracle("Buchi lasso disagreed with LTL reference semantics"));
         }
         Ok(())
     });
@@ -1482,7 +1482,7 @@ fn quorum_dst_threshold_intersection_iff_theorem() {
         counting.assert_empty();
 
         if actual_strict != expected_strict || actual_byz != expected_byz {
-            return Err(broke!(oracle: "quorum verifier disagreed with threshold intersection theorem"));
+            return Err(Broke::oracle("quorum verifier disagreed with threshold intersection theorem"));
         }
         Ok(())
     });

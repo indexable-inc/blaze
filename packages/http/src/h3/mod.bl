@@ -65,7 +65,7 @@
 //! verification. Stream deadlines use the monotonic time supplied by the driver.
 
 // Each core module (`endpoint` and its `requests`, `request`, `frame`, `qpack`, `huffman`,
-// `varint`, `config`) is marked `#![blaze::sans_io]` itself, the leaf codecs and `request` with
+// `varint`, `config`) is marked `#![blaze::limit(io)]` itself, the leaf codecs and `request` with
 // `#![deny(blaze::sans_io_core)]` too: this module is not, since its children are part of a
 // marked module and `driver` is the driver.
 

@@ -12,9 +12,7 @@
 //! put where it keeps text, and [`nfd`] appends them to any [`core::iter::Extend<char>`].
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 

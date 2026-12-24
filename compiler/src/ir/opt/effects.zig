@@ -45,13 +45,44 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     return facts;
 }
 
+const PtrOrigin = enum { local, arg0, other };
+
+fn ptrOrigin(f: *const ssa.Function, start: Id) PtrOrigin {
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    const rhss = f.insts.items(.rhs);
+    const auxs = f.insts.items(.aux);
+    var v = start;
+    var hops: u8 = 0;
+    while (hops < 8 and v < ops.len) : (hops += 1) {
+        switch (ops[v]) {
+            .stack_alloc => return .local,
+            .param => return if (auxs[v] == 0) .arg0 else .other,
+            .gep, .copy, .reinterpret => v = lhss[v],
+            .add => {
+                const l = lhss[v];
+                const r = rhss[v];
+                if (l < ops.len and ops[l] == .const_u64) {
+                    v = r;
+                } else if (r < ops.len and ops[r] == .const_u64) {
+                    v = l;
+                } else return .other;
+            },
+            else => return .other,
+        }
+    }
+    return .other;
+}
+
 fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs {
-    if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system or f.ret_type.isPair()) return unknown;
+    if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return unknown;
+    const is_pair = f.ret_type.isPair();
     var out = unknown;
-    out.pure = true;
-    out.readonly = true;
+    out.pure = !is_pair;
+    out.readonly = !is_pair;
+    out.writes_only_arg0 = true;
     out.nounwind = true;
-    out.removable = !f.attrs.noreturn_;
+    out.removable = !is_pair and !f.attrs.noreturn_;
     const ops = f.insts.items(.op);
     // Forward edges give a cheap termination proof. Even a side-effect-free
     // loop must run when its result is unused.
@@ -106,9 +137,19 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                         out.removable = false;
                     } else {
                         out.pure = out.pure and callee.pure;
-                        out.readonly = out.readonly and callee.readonly;
                         out.nounwind = out.nounwind and callee.nounwind;
                         out.removable = out.removable and callee.removable;
+                        if (callee.readonly) {
+                            // Read-only callee preserves both readonly and writes_only_arg0.
+                        } else if (callee.writes_only_arg0) {
+                            const cargs = f.callArgsOf(idx);
+                            const orig: PtrOrigin = if (cargs.len >= 1) ptrOrigin(f, cargs[0]) else .other;
+                            if (orig != .local) out.readonly = false;
+                            if (orig == .other or (is_pair and orig == .arg0)) out.writes_only_arg0 = false;
+                        } else {
+                            out.readonly = false;
+                            out.writes_only_arg0 = false;
+                        }
                     }
                 },
                 .load8, .load16, .load32, .load64, .memchr => {
@@ -118,16 +159,22 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                 .store8, .store16, .store32, .store64 => {
                     out.pure = false;
                     out.removable = false;
-                    var base = lhs;
-                    var hops: u8 = 0;
-                    while (hops < 4 and base < ops.len and (ops[base] == .gep or ops[base] == .copy)) : (hops += 1) {
-                        base = f.insts.items(.lhs)[base];
+                    switch (ptrOrigin(f, lhs)) {
+                        .local => {},
+                        .arg0 => {
+                            out.readonly = false;
+                            if (is_pair) out.writes_only_arg0 = false;
+                        },
+                        .other => {
+                            out.readonly = false;
+                            out.writes_only_arg0 = false;
+                        },
                     }
-                    if (base >= ops.len or ops[base] != .stack_alloc) out.readonly = false;
                 },
                 .vector => {
                     out.pure = false;
                     out.readonly = false;
+                    out.writes_only_arg0 = false;
                     out.removable = false;
                 },
                 // Division can trap even though it neither unwinds nor touches memory.
@@ -169,7 +216,7 @@ pub fn whyOrdered(a: std.mem.Allocator, module: *const ssa.Module, function: ssa
 
 /// Source observations can veto motion. Empty rows never certify a call.
 pub const Observations = struct {
-    rows: []const u9 = &.{},
+    rows: []const u10 = &.{},
     capabilities: []const u16 = &.{},
 };
 

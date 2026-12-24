@@ -222,7 +222,7 @@ test "rust.live redefined function leaves a closure and pointer calling the orig
 test "rust.live drop each owned String once on overwrite and after a move" {
     var s = try Trial.init();
     defer s.deinit();
-    try s.run("struct Counted<'a>(String, &'a std::cell::Cell<usize>);", null);
+    try s.run("type Counted<'a>(String, &'a std::cell::Cell<usize>)", null);
     try s.run("impl Drop for Counted<'_> { fn drop(mut self) { self.1.set(self.1.get() + self.0.len()); } }", null);
     try s.run("let total = std::cell::Cell::new(0usize);", null);
     try s.run("let mut x = Counted(String::from(\"a\"), &total);", null);
@@ -244,7 +244,7 @@ test "rust.live drop each owned String once on overwrite and after a move" {
 test "rust.live replacing a local impl keeps the first closure's method" {
     var s = try Trial.init();
     defer s.deinit();
-    try s.run("struct Score(i32); impl Score { fn value(self) -> i32 { self.0 } }", null);
+    try s.run("type Score(i32) impl Score { fn value(self) -> i32 { self.0 } }", null);
     try s.run("let prior = || Score(6).value();", null);
     try s.run("impl Score { fn value(self) -> i32 { 2 * self.0 } }", null);
     try s.run("[prior(), Score(6).value()]", list(&.{ number("6"), number("12") }));

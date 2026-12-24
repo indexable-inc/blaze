@@ -1892,7 +1892,7 @@ fn constantData(q: anytype, ts: ty.Types, b: *const g.Body) !bool {
 /// Erased lifetimes are the only ones in `t`, and no binder has any.
 fn free(ts: ty.Types, t: ty.Ty) bool {
     const f = ts.flags(t);
-    return !(f.has_infer or f.has_param or f.has_alias or f.has_region or f.has_placeholder or f.has_err or f.has_unevaluated or f.has_via) and f.outer == 0;
+    return !(f.has_infer or f.has_param or f.has_alias or f.has_region or f.has_placeholder or f.has_err or f.has_unevaluated) and f.outer == 0;
 }
 fn slices(ts: ty.Types, t: ty.Ty) bool {
     return switch (ts.get(t)) {

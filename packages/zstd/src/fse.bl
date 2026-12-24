@@ -72,7 +72,7 @@ const fn pack_seq(code: u32, bits: u32, base: u32) -> u32 {
 }
 
 /// Packed 32-bit LL encoding table for `0..64`: `code | (bits << 8) | (base << 16)`.
-pub(crate) const LL_ENC_PACKED: [u32; 64] = [
+pub(crate) static LL_ENC_PACKED: [u32; 64] = [
     pack_seq(0, 0, 0), pack_seq(1, 0, 1), pack_seq(2, 0, 2), pack_seq(3, 0, 3),
     pack_seq(4, 0, 4), pack_seq(5, 0, 5), pack_seq(6, 0, 6), pack_seq(7, 0, 7),
     pack_seq(8, 0, 8), pack_seq(9, 0, 9), pack_seq(10, 0, 10), pack_seq(11, 0, 11),
@@ -92,7 +92,7 @@ pub(crate) const LL_ENC_PACKED: [u32; 64] = [
 ];
 
 /// Packed 32-bit ML encoding table for `match_len - 3` in `0..128`: `code | (bits << 8) | (base << 16)`.
-pub(crate) const ML_ENC_PACKED: [u32; 128] = [
+pub(crate) static ML_ENC_PACKED: [u32; 128] = [
     pack_seq(0, 0, 3), pack_seq(1, 0, 4), pack_seq(2, 0, 5), pack_seq(3, 0, 6),
     pack_seq(4, 0, 7), pack_seq(5, 0, 8), pack_seq(6, 0, 9), pack_seq(7, 0, 10),
     pack_seq(8, 0, 11), pack_seq(9, 0, 12), pack_seq(10, 0, 13), pack_seq(11, 0, 14),

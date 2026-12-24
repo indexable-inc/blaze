@@ -1,0 +1,72 @@
+# What a program takes from outside
+
+A build may use a file, a library of the system or a kept answer. One rule covers all of them: **what the source names is
+an input, and only that.** The compiler sees the name, records the content behind it, and does again exactly what read
+it. So nobody passes a flag, writes a stub or hashes the source by hand. Where a project needs one of those three, the
+fault is ours.
+
+## Files
+
+A package of the caller's own workspace may name any file of that workspace: `include_str!("../../assets/a.txt")`,
+`#[path]`, a module that is a link. The path stands in the source, so it is the declaration and needs no second one. A
+flag would have to be repeated by everybody who builds, and would be forgotten.
+
+- Refused, with the reason: a file outside the workspace, a link that leads there, and a hidden name such as `.env` or
+  `.git` at any depth. In its own folder a package may name what it likes.
+- A package from a registry stays inside its own folder, because nobody of the workspace wrote its paths. One from git stays
+  inside the repository that it was fetched with, because all files there come from its author and its packages share them.
+- A build script, a macro crate and what they use name such a file as one plain text. They are kept by the content of all that
+  they are compiled from, and that is needed before anything is expanded.
+- A build script opens files while it runs, so its source does not say which. It declares them: `build-reads`. A `#[path]` in
+  it gives it the source of a module and nothing to read while it runs.
+- In `.bl` no path goes up. A file is named from the workspace, `asset("terrain/height.png")`, and is a typed value.
+
+## Answers of build scripts
+
+A script's output reaches the code only through expansion: a `cfg` that keeps an item, the text of `env!`, an included
+file. After it, the text of each function says all. So a kept check depends on the expanded function and not on what the
+script printed. A script that prints another hash at each edit then costs the function that reads the hash, not the crate.
+
+## The name of code
+
+A project that hashes its source files wants to know whether *the code that made this answer* changed. A hash of files is
+too wide, since a comment or another module changes it, and a constant is wrong. The compiler knows the exact answer:
+
+```
+const TERRAIN: CodeDigest = code_digest(terrain::generate);
+```
+
+It covers the function and all that it calls, by meaning: a comment, a new name of a local or a moved file change nothing.
+A call that is not known at compile time is refused with its place, since the digest would leave something out.
+`memo` takes this as the key of a kept answer, so most code never writes it. With it the last use of a script that
+hashes sources is gone, which `blaze-2027` needs because it has no scripts.
+
+## Libraries of the system
+
+C code that a package brings along is compiled with it. A library of the *system* is another thing: ALSA, udev, Wayland and
+OpenGL talk to a service or driver of that machine, so it has to be the machine's own. A build needs little of it: the name
+that the loader looks for and the oldest version that is promised. Zig does the same for glibc.
+
+- The tool set has a table with one row for each (`fast/system_libraries.zig`): name in `pkg-config`, file for the loader,
+  oldest version, how its functions are named. `pkg-config` answers from it, and the program names the file as needed.
+- A file is not enough where a library has a function twice. ALSA has 66 of them in an old and a new form, and the loader of
+  glibc gives a program that says nothing the *old* one, which returns a value where the new one writes it through a
+  pointer. Such a row lists the version that each name means, and the program asks for it, as a linker would.
+- So a program for Linux builds on any machine, without a development package, and the same way everywhere. What the
+  machine that builds has installed is never looked at.
+- When the library is missing where the program runs, `blaze run` and `blaze test` say so by name before the start. A built
+  program gets the loader's own message.
+- There are no headers. A crate that compiles C against them fails with the header and the library it belongs to.
+- A library whose name or meaning changes between systems gets no row. It is compiled along or written in Blaze.
+- A program of ours that is confined needs the right to the device: `--grant audio`, with sound as an effect of its own.
+
+In the end `packages/audio` speaks to the kernel and to PipeWire itself, and needs no row.
+
+## What a test may write
+
+A test gets folders of its own for everything that is not source: `TMPDIR`, `HOME`, the cache folders and Cargo's
+`CARGO_TARGET_TMPDIR`. They are empty at the start and gone after it, so a cache works in a test and no test sees what
+another one left. The source is read only during a test, or the second run would be about other code than the first.
+
+A refused write names the path, the test and the grant that would allow it. A package whose tests must write elsewhere says so once in its
+manifest, not on each command line.

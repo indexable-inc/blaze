@@ -29,15 +29,18 @@ const Document = struct {
         return null;
     }
 
-    fn workspace(d: Document, a: A, io: Io) !?Document {
+    fn workspace(d: Document, a: A, io: Io, limit: ?S) !?Document {
         if (d.get("workspace") != null) return d;
         if (d.get("package")) |p| if (p.get("workspace")) |rel| {
-            const root = try open(a, io, try path.resolveAlloc(a, &.{ d.dir, rel }));
+            const folder = try path.resolveAlloc(a, &.{ d.dir, rel });
+            if (limit) |base| if (!within(base, folder)) return error.OutsideGitCheckout;
+            const root = try open(a, io, folder);
             if (root.get("workspace") == null) return error.MissingWorkspace;
             return root;
         };
         var dir = d.dir;
         while (path.dirname(dir)) |parent| {
+            if (limit) |base| if (!within(base, parent)) break;
             if (parent.len >= dir.len) break;
             dir = parent;
             const candidate = open(a, io, dir) catch |err| switch (err) {
@@ -109,22 +112,119 @@ fn holds(a: A, ws: toml.Table, root: S, dir: S) !bool {
     return true;
 }
 
+/// Whether the package in `dir` lies in the workspace of `root` and is of it. A package elsewhere may name a workspace, but
+/// that is its own word.
+pub fn isMember(a: A, io: Io, root: S, dir: S) !bool {
+    if (!within(root, dir)) return false;
+    const d = try Document.open(a, io, dir);
+    return eq((try d.workspace(a, io, null) orelse d).dir, root);
+}
+
 fn absolute(a: A, io: Io, dir: S) !S {
     return if (path.isAbsolute(dir)) try path.resolveAlloc(a, &.{dir}) else try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
 }
 
 pub fn single(a: A, io: Io, dir: S) !m.Package {
+    return singleBelow(a, io, dir, null);
+}
+
+pub fn singleBelow(a: A, io: Io, dir: S, limit: ?S) !m.Package {
     const d = try Document.open(a, io, try absolute(a, io, dir));
-    // A published manifest has already expanded workspace inheritance.
-    for (d.tables) |t| if (t.get("workspace") != null or t.is("workspace")) {
-        return d.package(a, io, try d.workspace(a, io));
+    // Check explicit targets before discovery probes the file system.
+    if (limit) |base| for (d.tables) |t| {
+        const rel = if (t.is("package")) t.get("build") else t.get("path");
+        if (rel) |s| if (!within(base, try path.resolveAlloc(a, &.{ d.dir, s }))) return error.OutsideGitCheckout;
     };
-    return d.package(a, io, null);
+    // A published manifest has already expanded workspace inheritance.
+    const ws = for (d.tables) |t| {
+        if (t.get("workspace") != null or t.is("workspace")) break try d.workspace(a, io, limit);
+    } else null;
+    const p = try d.package(a, io, ws);
+    if (limit) |base| for (p.deps) |dep| {
+        if (dep.path) |folder| if (!within(base, folder)) return error.OutsideGitCheckout;
+    };
+    return p;
+}
+
+/// Resolve leading parent steps in the walked name, never through the filesystem.
+/// A later parent step could follow a link before backing out of it.
+fn linkDestination(a: A, name: S, raw: S) !S {
+    if (raw.len == 0 or raw[0] == '/' or std.mem.indexOfAny(u8, raw, "\\:") != null) return error.UnsupportedGitEntry;
+    var base = path.dirname(name) orelse "";
+    var parts = std.mem.splitScalar(u8, raw, '/');
+    var names: std.ArrayList(S) = .empty;
+    defer names.deinit(a);
+    try names.append(a, base);
+    while (parts.next()) |part| {
+        if (part.len == 0) return error.UnsupportedGitEntry;
+        if (eq(part, ".")) {
+            if (parts.peek() == null) return error.UnsupportedGitEntry;
+            continue;
+        }
+        if (eq(part, "..")) {
+            if (names.items.len != 1 or base.len == 0) return error.OutsideGitCheckout;
+            base = path.dirname(base) orelse "";
+        } else {
+            try names.append(a, part);
+        }
+    }
+    if (names.items.len == 1) return error.UnsupportedGitEntry;
+    names.items[0] = base;
+    return path.join(a, names.items);
+}
+
+/// Cargo locates the package by name anywhere in the pinned tree. Inspect the
+/// entire tree before opening a manifest so a link cannot bypass path checks.
+pub fn gitPackages(a: A, io: Io, root: S) !std.StringHashMapUnmanaged(?S) {
+    var dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    var walk = try dir.walk(a);
+    defer walk.deinit();
+    var manifests: std.ArrayList(S) = .empty;
+    var destinations: std.StringHashMapUnmanaged(void) = .empty;
+    while (try walk.next(io)) |entry| {
+        if (entry.kind == .sym_link) {
+            if (eq(path.basename(entry.path), "Cargo.toml")) return error.UnsupportedGitEntry;
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const n = try dir.readLink(io, entry.path, &buf);
+            try destinations.put(a, try linkDestination(a, entry.path, buf[0..n]), {});
+            continue;
+        }
+        if (entry.kind != .file and entry.kind != .directory) return error.UnsupportedGitEntry;
+        if (entry.kind == .file and eq(path.basename(entry.path), "Cargo.toml")) {
+            try manifests.append(a, try path.resolveAlloc(a, &.{ root, path.dirname(entry.path) orelse "" }));
+        }
+    }
+    // A second walk only for trees with links keeps memory proportional to the
+    // links. A regular file seen without following links cannot be a chain,
+    // a directory alias or a target reached through a symlinked ancestor.
+    if (destinations.count() != 0) {
+        var files = try dir.walk(a);
+        defer files.deinit();
+        while (try files.next(io)) |entry| {
+            if (entry.kind == .file) _ = destinations.remove(entry.path);
+        }
+        if (destinations.count() != 0) return error.UnsupportedGitEntry;
+    }
+    std.mem.sortUnstable(S, manifests.items, {}, struct {
+        fn before(_: void, x: S, y: S) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.before);
+    var packages: std.StringHashMapUnmanaged(?S) = .empty;
+    for (manifests.items) |folder| {
+        const d = try Document.open(a, io, folder);
+        const pkg = d.get("package") orelse continue;
+        const name = pkg.get("name") orelse continue;
+        const entry = try packages.getOrPut(a, name);
+        entry.value_ptr.* = if (entry.found_existing) null else folder;
+    }
+    return packages;
 }
 
 pub fn patches(a: A, io: Io, dir: S) ![]const m.Patch {
     const d = try Document.open(a, io, try absolute(a, io, dir));
-    const root = (try d.workspace(a, io)) orelse d;
+    const root = (try d.workspace(a, io, null)) orelse d;
     return root.patchSources(a);
 }
 
@@ -146,7 +246,7 @@ const Selection = enum { defaults, all, single };
 /// An explicit member can be the workspace root, even when other packages are the defaults.
 pub fn readSelected(a: A, io: Io, dir: S, selection: Selection) !Workspace {
     const d = try Document.open(a, io, try absolute(a, io, dir));
-    const ws = try d.workspace(a, io);
+    const ws = try d.workspace(a, io, null);
     const root = ws orelse d;
     return .{ .roots = try select(a, io, if (selection == .all) root else d, ws, selection), .patches = try root.patchSources(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
 }

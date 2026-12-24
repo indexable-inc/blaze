@@ -37,7 +37,7 @@ pub fn take(r: *Reader, t: lexer.TokenTag) bool {
 }
 
 /// Also a word that only some places of the language reserve, as `default`.
-fn name(r: *Reader) ?S {
+pub fn name(r: *Reader) ?S {
     if (!r.tag().isIdentLike()) return null;
     r.i += 1;
     return r.lexed.slice(r.bytes, r.i - 1);

@@ -1,25 +1,23 @@
-//! `main`'s parameters as grants (crate::grant) and the run spec (crate::spec), on the
+//! `main`'s parameters as grants (blaze_grant::grant) and the run spec (blaze_grant::spec), on the
 //! simulated world: programs of several signatures run through [`launch_in`] with the body
-//! `#[blaze_entry::main]` makes (the `@launch_body` arm of [`crate::main!`]), each refusal with its own words, and the
-//! spec's round trip to equal bytes and an equal digest.
+//! `#[blaze_entry::main]` makes (the `@launch_body` arm of [`crate::main!`]), each refusal with its own words.
 
 use std::{cell::Cell, string::String as StdString};
 
 use blaze_own::{String, Vec};
-use blaze_sim::{Broke, Config, Tape};
 
 use super::{path, root};
-use blaze_runtime::{test::expect_ok, Plant, cx::Cx, io::Io};
-use crate::{
-    args::Args,
-    clock::Clock,
-    entry::{Error, Status, launch_in},
-    fs::{Dir, ReadOnly, ReadWrite},
+use blaze_runtime::{test::expect_ok, cx::Cx, io::Io};
+use blaze_args::Args;
+use blaze_clock::Clock;
+use blaze_net::Net;
+use crate::entry::{Error, Status, launch_in};
+use blaze_grant::{
     grant::{Grant, Kind, LaunchAlloc, Manifest, Param, Spec},
-    net::Net,
-    out::Out,
-    spec::{self, GrantName, Granted, Layer, Layers, Provider, RunLimits, RunSpec, Scope, Stream},
+    spec::{self, GrantName, Granted, Provider, RunSpec, Scope},
 };
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_output::out::Out;
 
 /// The allocator the tests' specs are in.
 fn a() -> LaunchAlloc {
@@ -58,7 +56,7 @@ fn written(io: &Io) -> StdString {
 fn with_fixture(seed: u64) -> Io {
     let io = Io::sim(seed);
     let cx = root(&io);
-    let fs = expect_ok(crate::fs::Fs::need(&io));
+    let fs = expect_ok(blaze_file_system::Fs::need(&io));
     let fixtures = expect_ok(fs.open_dir(&cx, &path("fixtures")));
     expect_ok(super::write_synced(&cx, &fixtures, &path("hello.txt"), b"hello from data"));
     io
@@ -106,7 +104,7 @@ fn own_spec(cx: &Cx, out: Out, spec: Spec) -> Result<(), Error> {
 }
 
 fn writes(cx: &Cx, out: Out, cache: Dir<ReadWrite>, api: Net) -> Result<(), Error> {
-    cache.publish_synced(cx, &path("made"), crate::fs::Content::bytes(b"made"))?;
+    cache.publish_synced(cx, &path("made"), blaze_file_system::Content::bytes(b"made"))?;
     let _ = api;
     out.line(cx, "wrote")?;
     Ok(())
@@ -254,7 +252,7 @@ fn a_main_without_the_heap_is_handed_none() {
     assert_eq!((status, said.as_str(), written(&io).as_str()), (Status::OK, "", "no heap\n"));
 }
 
-/// The names table lists the heap: `heap`, of type `Heap`, filling itself, meeting no fault,
+/// The names table lists the heap: `heap`, of type `Heap`, filling itself,
 /// no scope to grant. Prints `test tests::grants::the_names_table_lists_the_heap ... ok`.
 #[test]
 fn the_names_table_lists_the_heap() {
@@ -264,7 +262,6 @@ fn the_names_table_lists_the_heap() {
     assert!(Kind::fills_itself_named(b"heap"));
     assert!(Kind::FILLS_ITSELF.contains(&Kind::Heap));
     assert_eq!(Kind::Heap.scope_form(), "");
-    assert_eq!(crate::test::reach(Kind::Heap), 0);
 }
 
 /// Each refusal: `main` never runs, nothing is written, the status is `REFUSED`, and the words
@@ -359,94 +356,4 @@ fn a_fake_grant_reaches_the_fake_world_only() {
     let mut spec = bare();
     spec.put_grant(granted("data", dir_scope("fixtures", false)));
     assert_eq!(launch_cat(&with_fixture(10), Some(&delivered(&spec))).0, Status::OK);
-}
-
-/// A spec drawn from a tape.
-fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
-    const WORDS: [&str; 5] = ["a", "B_2", "fixtures", "x y \"q\" \\ é", ""];
-    let word = |label| match tape.pick(&WORDS, label) {
-        Some(word) => *word,
-        None => panic!("empty word list"),
-    };
-    let mut args = Vec::new_in(a());
-    for _ in 0..tape.below(4, "args") {
-        args.push(text(word("arg")));
-    }
-    let mut env = Vec::new_in(a());
-    for at in 0..tape.index(4, "vars") {
-        env.push((text(["PATH", "HOME", "CC", "Z"][at]), text(word("value"))));
-    }
-    let mut spec = RunSpec::defaults(args, env, text("/w"), a());
-    const NAMES: [&str; 4] = ["data", "api", "vars", "io"];
-    for _ in 0..tape.below(5, "grants") {
-        let scope = match tape.below(6, "scope") {
-            // A folder is a runtime path (relative, plain): the reader refuses any other.
-            0 => {
-                let Some(path) = tape.pick(&["fixtures", "a/b_2", "data.d"], "path") else { panic!("empty path list") };
-                dir_scope(path, tape.coin("write"))
-            }
-            1 => Scope::Net { at: text("example.com:8080"), listen: tape.coin("listen") },
-            2 => {
-                let mut names = Vec::new_in(a());
-                names.push(text("CC"));
-                Scope::Env { names }
-            }
-            3 => Scope::Whole { capability: text("fs"), device: None },
-            4 => Scope::Whole { capability: text("camera"), device: Some(text("front")) },
-            _ => Scope::Whole { capability: text("rng"), device: None },
-        };
-        let Some(name) = tape.pick(&NAMES, "name") else { panic!("empty grant names") };
-        let mut one = granted(name, scope);
-        if tape.coin("provider") {
-            one.provider = Some([Provider::Real, Provider::Fake, Provider::Replay][tape.index(3, "which")]);
-        }
-        if tape.coin("layers") {
-            one.layers = Some(Layers::NONE.with(Layer::Record).with([Layer::Overlay, Layer::Ask][tape.index(2, "layer")]));
-        }
-        spec.put_grant(one);
-    }
-    spec.provider = [Provider::Real, Provider::Fake][tape.index(2, "run provider")];
-    spec.seed = tape.next_u64("seed");
-    spec.limits = RunLimits { memory: tape.coin("memory").then(|| tape.next_u64("most")), time_ms: tape.coin("time").then_some(1500) };
-    spec.streams.stderr = match tape.coin("stderr") {
-        true => Stream::File(text("err.log")),
-        false => Stream::Null,
-    };
-    spec
-}
-
-/// The spec's round trip: what is read back is the spec, its text the same bytes, its digest the
-/// same id; and one changed field changes the digest.
-fn run(spec: &RunSpec<LaunchAlloc>, _plant: Plant) -> Result<(), Broke> {
-    let bytes = spec.write(a());
-    let back = RunSpec::read(bytes.as_bytes(), a()).map_err(|why| Broke::Oracle(std::format!("{why}\n{}", bytes.as_str())))?;
-    // A spec's value is its canonical text: equal bytes are the equal spec.
-    if back.write(a()).as_bytes() != bytes.as_bytes() || back.digest(a()) != spec.digest(a()) {
-        return Err(Broke::Oracle(std::format!("the round trip changed the bytes of {}", bytes.as_str())));
-    }
-    let mut seeded = back;
-    seeded.seed ^= 1;
-    if seeded.digest(a()) == spec.digest(a()) {
-        return Err(Broke::oracle("a changed seed kept the digest"));
-    }
-    Ok(())
-}
-
-#[test]
-fn a_spec_round_trips_to_equal_bytes_and_an_equal_digest() {
-    blaze_sim::check(Config::cases(300), |tape| blaze_sim::case(plan(tape), Plant::None, run));
-}
-
-/// `--grant` text, read by the parameter's kind.
-#[test]
-fn a_grant_argument_is_read_by_its_parameters_kind() {
-    static M: Manifest =
-        Manifest::new(&[Param::new("out", Kind::Out), Param::new("data", Kind::Dir { write: false }), Param::new("api", Kind::Net)]);
-    let data = expect_ok(spec::grant_arg(&M, "data=fixtures", a()));
-    assert!(matches!(&data.scope, Scope::Dir { path, write: false } if path.as_str() == "fixtures"), "{:?}", data.scope);
-    let api = expect_ok(spec::grant_arg(&M, "api=listen:localhost:8080", a()));
-    assert!(matches!(&api.scope, Scope::Net { at, listen: true } if at.as_str() == "localhost:8080"), "{:?}", api.scope);
-    assert_eq!(spec::grant_arg(&M, "out=x", a()).map(|_| ()), Err(spec::GrantArgError::FillsItself));
-    assert_eq!(spec::grant_arg(&M, "cache=x", a()).map(|_| ()), Err(spec::GrantArgError::NoParameter));
-    assert_eq!(spec::grant_arg(&M, "data", a()).map(|_| ()), Err(spec::GrantArgError::NoEquals));
 }

@@ -183,7 +183,7 @@ test "rust.session threads build the same crates in the plan's order" {
             .{ "/s/left/two.rs", "use crate::one::One; fn f(x: One) {}" },
             .{ "/s/top/lib.rs", "#![no_std] pub fn top(x: Shared) { left::left(x) }" },
         });
-        pub fn enter(_: @This()) void {}
+        pub fn enter(_: @This(), _: usize) void {}
         pub fn leave(_: @This()) void {}
         fn read(_: A, file: Str) !Str {
             return text.get(file) orelse error.FileNotFound;
@@ -259,4 +259,52 @@ test "rust.session a procedural macro crate sees the proc_macro library, another
         const c = (try p.next(&s, Source.read)).?;
         try t.expectEqual(macros, c.faults().len == 0);
     }
+}
+
+test "rust.session allocation failure never registers an incomplete crate" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn read(_: A, _: Str) !Str {
+            return "pub struct Item<T> { value: T }";
+        }
+
+        fn run(backing: A) !void {
+            var arena = std.heap.ArenaAllocator.init(backing);
+            defer arena.deinit();
+            var session = try Session.init(arena.allocator(), &.{});
+            const crate = session.add(.{
+                .symbols = session.symbols,
+                .id = @fromBackingInt(0),
+                .name = "client",
+                .file = "lib.rs",
+                .read = read,
+                .edition = .rust2021,
+            }) catch |err| {
+                try t.expectEqual(0, session.crates.items.len);
+                return err;
+            };
+            try t.expectEqual(0, crate.faults().len);
+            var db = try session.queries(1);
+            try t.expectEqual(1, db.offsets.len);
+            try t.expectEqual(crate.count(), db.definitions.len);
+            const item = crate.children(crate.table.root)[0];
+            // Force the query to request its own storage. After a failure a
+            // fresh worker must be able to fill the same slot in the same DB.
+            var answers = std.heap.ArenaAllocator.init(backing);
+            defer answers.deinit();
+            var q = db.worker(answers.allocator(), 0);
+            const result = q.generics(item) catch |err| {
+                try t.expect(db.memo.clean(.generics, db.position(item)) == null);
+                var recovery = std.heap.ArenaAllocator.init(t.allocator);
+                defer recovery.deinit();
+                var retry = db.worker(recovery.allocator(), 0);
+                try t.expectEqual(1, (try retry.generics(item)).own.len);
+                try t.expectEqual(0, retry.faults.items.len);
+                return err;
+            };
+            try t.expectEqual(1, result.own.len);
+            try t.expect(result == db.memo.clean(.generics, db.position(item)).?);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Fixture.run, .{});
 }

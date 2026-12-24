@@ -1,9 +1,9 @@
 //! refused: a `Many` of a kind that fills itself
-// A clock takes no grant, so there is nothing to have many of (blaze_entry::grant::compose `many_form`).
-#![feature(macro_attr)]
+// A clock takes no grant, so there is nothing to have many of (blaze_grant::grant::compose `many_form`).
 
 use blaze_runtime::Cx;
-use blaze_entry::{clock::Clock, grant::Many};
+use blaze_clock::Clock;
+use blaze_grant::grant::Many;
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, clocks: Many<Clock>) {

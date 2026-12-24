@@ -328,6 +328,21 @@ pub const Broker = struct {
 
     /// `more`: what only this command reads.
     pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !std.process.RunResult {
+        if (@import("builtin").os.tag == .linux) {
+            // One broker services commands serially. Keep the intermediate out of the script's output.
+            const temporary = try join(a, &.{ b.dir, "cache", "assembly.s" });
+            if (try native_tool.assembly(a, command, temporary)) |jobs| {
+                defer Dir.cwd().deleteFile(b.io, temporary) catch {};
+                const pre = try b.job(a, cwd, jobs.preprocess, more, null);
+                if (pre.term != .exited or pre.term.exited != 0) return pre;
+                return b.job(a, cwd, jobs.assemble, more, pre);
+            }
+        }
+        return b.job(a, cwd, command, more, null);
+    }
+
+    /// Both jobs share the command's output budget and report diagnostics in order.
+    fn job(b: *Broker, a: A, cwd: S, command: []const S, more: []const S, prior: ?std.process.RunResult) !std.process.RunResult {
         const zig = try join(a, &.{ b.o.tools.zig, "zig" });
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
@@ -342,7 +357,17 @@ pub const Broker = struct {
         try args.append(a, "--");
         try args.appendSlice(a, command);
         var clean = std.process.Environ.Map.init(a);
-        return std.process.run(a, b.io, .{ .argv = args.items, .environ_map = &clean, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(8 << 20) });
+        var result = try std.process.run(a, b.io, .{
+            .argv = args.items,
+            .environ_map = &clean,
+            .stdout_limit = .limited((64 << 20) - if (prior) |p| p.stdout.len else 0),
+            .stderr_limit = .limited((8 << 20) - if (prior) |p| p.stderr.len else 0),
+        });
+        if (prior) |p| {
+            if (p.stdout.len != 0) result.stdout = try std.mem.concat(a, u8, &.{ p.stdout, result.stdout });
+            if (p.stderr.len != 0) result.stderr = try std.mem.concat(a, u8, &.{ p.stderr, result.stderr });
+        }
+        return result;
     }
 
     fn granted(b: *Broker, a: A, path: S) !bool {
@@ -380,7 +405,7 @@ const Fixture = struct {
         f.secret = try join(a, &.{ root, "secret" });
         const zig = if (tool.len != 0) try join(a, &.{ root, tool }) else std.fs.path.dirname(testing.environ.getPosix("BLAZE_HOST_ZIG").?).?;
         f.zig = try join(a, &.{ zig, "zig" });
-        f.runner = .{ .io = testing.io, .worker = try join(a, &.{ root, "worker" }), .program = .{ .tools = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } } };
+        f.runner = .{ .io = testing.io, .worker = try join(a, &.{ root, "worker" }), .program = .{ .script = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } } };
     }
 
     fn out(f: *Fixture, name: S) !S {
@@ -477,7 +502,7 @@ test "rust.host only the C compiler reads the Apple SDK, and nothing beside it" 
     try h.init("hostile");
     defer h.arena.deinit();
     const src = try join(a, &.{ f.root, "csrc" });
-    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = h.runner.program.?.tools.?, .source = src, .out = try f.out("sdk"), .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
+    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = h.runner.program.?.script.?, .source = src, .out = try f.out("sdk"), .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
     defer b.deinit();
     for ([_]struct { S, S, S }{ .{ "read", settings, "0" }, .{ "read", beside, "1" }, .{ "exec", beside, "1" }, .{ "write", settings, "1" } }) |case| {
         const ran = try b.run(a, src, &.{ case[0], case[1] }, &.{sdk.dir});
@@ -584,7 +609,7 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
     f.runner.limits = null;
 
     // As proc macros run.
-    f.runner.program.?.tools = null;
+    f.runner.program.?.script = null;
     try testing.expectEqualStrings("become 1\n", (try f.child("become"))[1].stdout);
 }
 
@@ -597,7 +622,7 @@ test "rust.host only a script with tools reads the random devices" {
     const read = " 0\nwrite 1\nboth 1\n";
     const others = "/dev/zero" ++ refused ++ "/dev/ptmx" ++ refused;
     try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ read ++ "/dev/random" ++ read ++ others, (try f.script("devices"))[1].stdout);
-    f.runner.program.?.tools = null;
+    f.runner.program.?.script = null;
     try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ refused ++ "/dev/random" ++ refused ++ others, (try f.script("devices"))[1].stdout);
 }
 
@@ -615,7 +640,7 @@ test "rust.host neither a script nor its tool reaches past its grants" {
     }
     const src = try join(a, &.{ f.root, "csrc" });
     const dir = try f.out("direct");
-    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = f.runner.program.?.tools.?, .source = src, .out = dir, .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
+    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = f.runner.program.?.script.?, .source = src, .out = dir, .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
     defer b.deinit();
     const inside = try join(a, &.{ dir, "x" });
     for ([_]struct { S, S, S }{

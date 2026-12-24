@@ -1,0 +1,80 @@
+#[test]
+fn replay_into_an_empty_store() {
+    let grant = own::testing::heap().alloc();
+    with alloc = grant {
+        let mut source = git::storage::MemStore::new(grant);
+        let mut target = git::storage::MemStore::new(grant);
+        let signature = git::storage::Signature {
+            name: "Test", email: "test@example.org", timestamp: 1, tz: "+0000",
+        };
+        let parents = [git_fetch::Oid([1; 20]), git_fetch::Oid([2; 20])];
+        let mut state = super::State {
+            files: super::Files::new_in(grant),
+            original: super::Buffer::new_in(grant),
+        };
+        for (path, mode, bytes) in [
+            (b"d/a.bl".as_slice(), 0o100755, b"fn bad(\r\n".as_slice()),
+            (b"d.".as_slice(), 0o100644, b"\0\xff".as_slice()),
+            (b"link".as_slice(), 0o120000, b"d/a.bl".as_slice()),
+            (b"\xff:".as_slice(), 0o100644, b"a\r\nb".as_slice()),
+        ] {
+            state.files.push_in(super::File {
+                path: super::Buffer::from_slice_in(path, grant),
+                mode,
+                content: super::Content::Bytes(super::Buffer::from_slice_in(bytes, grant)),
+            });
+        }
+        state.files.push_in(super::File {
+            path: super::Buffer::from_slice_in(b"sub", grant),
+            mode: 0o160000, content: super::Content::Gitlink(parents[0]),
+        });
+        state.files.push_in(super::File {
+            path: super::Buffer::from_slice_in(b"empty/", grant),
+            mode: 0o040000, content: super::Content::EmptyTree,
+        });
+        let id = super::export_commit(&mut source, &mut state, Some(super::Metadata {
+            parents: &parents, author: signature, committer: signature, message: "merge\n",
+        })).unwrap_or_else(|_| panic!("export failed"));
+        let mut count = 0;
+        super::replay(&source, &mut target, &[id, id], |want, got| {
+            assert!(got.is_ok_and(|id| id == want));
+            count += 1;
+        });
+        assert_eq!(count, 2);
+        assert_eq!(source.object_count(), target.object_count());
+        let copy = super::import_commit(&target, id).unwrap_or_else(|_| panic!("reopen failed"));
+        assert!(copy.files == state.files);
+        let root = git_fetch::store::Commit::parse(&copy.original)
+            .unwrap_or_else(|_| panic!("invalid commit")).tree;
+        let mut verified = super::Verified::new_in(grant);
+        assert!(super::rebuild(&source, &mut target, &mut verified, root, Some(1)).is_ok());
+        // A cached tree must still respect a tighter budget or a different expected kind.
+        assert!(matches!(super::rebuild(&source, &mut target, &mut verified, root, Some(0)),
+            Err(super::Error::Depth)));
+        assert!(matches!(super::rebuild(&source, &mut target, &mut verified, root, None),
+            Err(super::Error::Object(_))));
+        let edits = super::delta(&[], &copy.files).unwrap_or_else(|_| panic!("initial delta failed"));
+        assert!(super::checkout(&edits).is_err());
+        assert!(super::delta(&state.files, &copy.files).is_ok_and(|delta| delta.files.is_empty()));
+    }
+}
+
+#[test]
+fn reserve_names_before_moves() {
+    let grant = own::testing::heap().alloc();
+    with alloc = grant {
+        let a = super::Item { path: b"a", name: None, mode: 0o100644, bytes: b"aaaa",
+            body: b"aaaa", kind: None, place: 0 };
+        let b = super::Item { path: b"b", bytes: b"bbbb", body: b"bbbb", ..a };
+        let old = [a, b];
+        let new = [
+            super::Item { path: b"c", ..a },
+            super::Item { bytes: b"cccc", body: b"cccc", ..a },
+            super::Item { path: b"d", bytes: b"bbbx", body: b"bbbx", ..b },
+        ];
+        let edits = super::compare(&old, &new).unwrap_or_else(|_| panic!("comparison failed"));
+        assert_eq!(edits[0].previous, None);
+        assert_eq!(edits[1].evidence, Some(super::Evidence::Name));
+        assert_eq!(edits[2].evidence, Some(super::Evidence::Guess));
+    }
+}

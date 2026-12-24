@@ -5,7 +5,7 @@
 //! `git-receive-pack`, using `blaze-deflate` (zlib + CRC-32) and `blaze-sha1` with
 //! zero `std` and zero third-party crates.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 
@@ -702,7 +702,8 @@ fn encode_pack_index(
 
     let mut sorted = Scratch::with_capacity(entries.len());
     sorted.extend_from_iter(entries.iter().enumerate());
-    sorted.sort_unstable_by_key(|&(index, entry)| (entry.oid, index));
+    blaze_sort::sort_stable_by_in(alloc, &mut sorted, |a, b| a.1.oid < b.1.oid)
+        .map_err(|why| pack_alloc_error(8, why))?;
     if sorted.windows(2).any(|pair| matches!(pair, [a, b] if a.1.oid == b.1.oid)) {
         return Err(pack_error(8, ErrorKind::Malformed));
     }
@@ -966,7 +967,8 @@ fn unpack_entries<'a>(
             external.push_in(oid);
         }
     }
-    external.sort_unstable();
+    blaze_sort::sort_stable_by_in(alloc, &mut external, |a, b| a < b)
+        .map_err(|why| pack_alloc_error(0, why))?;
     let mut result_buf = CodecVec::new_in(alloc);
     loop {
         let (offset, base_oid, depth) = match ready.pop() {

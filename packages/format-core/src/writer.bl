@@ -15,7 +15,7 @@
 //!
 //! The item under `alloc` that names `Global` ([`Aligned`]) exists only for callers not yet
 //! ported; it is deprecated in its doc and names [`AlignedIn`] as what replaces it.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::mem::{align_of, size_of};

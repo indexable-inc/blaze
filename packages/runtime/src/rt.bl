@@ -42,10 +42,8 @@ pub mod block;
 // Whether a standard stream is a terminal, and its size.
 pub(crate) mod tty;
 // A test's native world, from a test's root of real-OS authority (`crate::test::native`).
-#[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing_native;
 // A test's panic as a value (`crate::test::catch`, `expect_panic`), its output suppressed.
-#[cfg(any(test, feature = "testing"))]
 pub(crate) mod caught;
 
 /// An hour on the test clock so that shorter deadlines determine the outcome.
@@ -1231,9 +1229,7 @@ pub(crate) fn write_out(stream: crate::io::Stream, parts: &[&[u8]]) -> Result<()
 }
 
 /// The process's id.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block)]
 pub fn process_id() -> u32 {
     #[cfg(unix)]
     {
@@ -1260,8 +1256,7 @@ pub(crate) struct OneThread {
 
 impl OneThread {
     /// The calling thread.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub(crate) fn here() -> OneThread {
         OneThread {
             #[cfg(all(debug_assertions, not(blaze)))]
@@ -1297,9 +1292,7 @@ impl core::fmt::Debug for OneThread {
 pub(crate) type ThreadMark = u64;
 
 /// The calling thread's mark.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block)]
 pub(crate) fn thread_mark() -> ThreadMark {
     #[cfg(unix)]
     {
@@ -1313,9 +1306,9 @@ pub(crate) fn thread_mark() -> ThreadMark {
 
 /// Whether the calling thread is unwinding: a debug check in a destructor says nothing then,
 /// since a second panic would abort the process.
-#[blaze::nopanic(trusted = "std::thread::panicking reads the per-thread panic counter without panicking")]
-#[blaze::noalloc(trusted = "std::thread::panicking reads the per-thread panic counter without allocating")]
-#[blaze::nonblocking(trusted = "std::thread::panicking reads the per-thread panic counter without blocking")]
+#[blaze::limit(panic, trusted = "std::thread::panicking reads the per-thread panic counter without panicking")]
+#[blaze::limit(alloc, trusted = "std::thread::panicking reads the per-thread panic counter without allocating")]
+#[blaze::limit(block, trusted = "std::thread::panicking reads the per-thread panic counter without blocking")]
 pub(crate) fn panicking() -> bool {
     std::thread::panicking()
 }
@@ -1364,83 +1357,8 @@ impl blaze_error::Why for RtIgnore {
     }
 }
 
-/// Lock-free single-slot cell holding an optional `T` (written at most once, taken at most once).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub struct AtomicSlot<T> {
-    state: core::sync::atomic::AtomicU8,
-    value: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[expect(unsafe_code, reason = "AtomicSlot transfers exclusive ownership of `T` via atomic state transitions")]
-// SAFETY: `T` is moved across threads only through Acquire/Release state transitions.
-unsafe impl<T: Send> Send for AtomicSlot<T> {}
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[expect(unsafe_code, reason = "AtomicSlot synchronizes single-writer/single-taker access via AtomicU8 CAS")]
-// SAFETY: `value` is only accessed exclusively by the thread that wins a CAS transition.
-unsafe impl<T: Send> Sync for AtomicSlot<T> {}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl<T> AtomicSlot<T> {
-    const EMPTY: u8 = 0;
-    const WRITING: u8 = 1;
-    const FULL: u8 = 2;
-    const TAKING: u8 = 3;
-
-    pub const fn empty() -> Self {
-        Self {
-            state: core::sync::atomic::AtomicU8::new(Self::EMPTY),
-            value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
-        }
-    }
-
-    pub fn full(value: T) -> Self {
-        Self {
-            state: core::sync::atomic::AtomicU8::new(Self::FULL),
-            value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::new(value)),
-        }
-    }
-
-    #[expect(unsafe_code, reason = "writes `value` exclusively after winning EMPTY -> WRITING CAS")]
-    pub fn put(&self, value: T) {
-        use core::sync::atomic::Ordering;
-        if self
-            .state
-            .compare_exchange(Self::EMPTY, Self::WRITING, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            // SAFETY: We won `EMPTY -> WRITING`, so no other thread reads or writes `self.value`
-            // until we release `FULL`.
-            unsafe { (*self.value.get()).write(value) };
-            self.state.store(Self::FULL, Ordering::Release);
-        }
-    }
-
-    /// A writer still publishing has no result available yet.
-    #[expect(unsafe_code, reason = "reads `value` out once after winning FULL -> TAKING CAS")]
-    pub fn take(&self) -> Option<T> {
-        use core::sync::atomic::Ordering;
-        if self.state.compare_exchange(Self::FULL, Self::TAKING, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            return None;
-        }
-        // SAFETY: FULL was published with Release after initialization, and winning
-        // FULL -> TAKING grants exclusive ownership to move the value out once.
-        let value = unsafe { (*self.value.get()).assume_init_read() };
-        self.state.store(Self::EMPTY, Ordering::Release);
-        Some(value)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl<T> Drop for AtomicSlot<T> {
-    #[expect(unsafe_code, reason = "drops initialized `value` on exclusive `&mut self` when state is FULL")]
-    fn drop(&mut self) {
-        if *self.state.get_mut() == Self::FULL {
-            // SAFETY: `&mut self` guarantees exclusive access and `FULL` guarantees initialization.
-            unsafe { self.value.get_mut().assume_init_drop() };
-        }
-    }
-}
+pub use blaze_atomics::Slot as AtomicSlot;
 
 /// Lock-free handshake cell for one off-thread lock attempt (`Running` -> `Done` or `Abandoned`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2554,7 +2472,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             };
             rt_w.release_slot(&*backend_w);
             rt_w.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
-            result_w.put(res);
+            drop(result_w.put(res));
             signal_w.notify();
         });
         if spawned.is_err() {
@@ -2585,7 +2503,7 @@ impl<H: Send + 'static> LockRuntime<H> {
 }
 
 /// Exclusive advisory file lock acquired off the driver's polling thread on native Unix hosts so
-/// stalled FUSE/NFS `openat2`/`flock` calls never freeze driver polling, always honor
+/// stalled FUSE/NFS `openat`/`flock` calls never freeze driver polling, always honor
 /// `Cx::cancelled()` and `Cx::deadline()`, and NEVER close/drop a lock fd synchronously on the
 /// caller thread even under worker-cap overflow or `thread::spawn` failure.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2717,15 +2635,11 @@ impl LockStep {
             LockStep::OpenRoot => "openat (open native root dir)",
             LockStep::StatRoot => "fstat (open native root dir)",
             LockStep::MakeParent => "mkdirat (lock parent)",
-            LockStep::OpenParent if linux => "openat2 (lock parent)",
             LockStep::OpenParent => "openat (lock parent)",
-            LockStep::OpenLockFile if linux => "openat2 (lock file)",
             LockStep::OpenLockFile => "openat (lock file)",
             LockStep::Unlock => "flock (unlock)",
             LockStep::LockExclusive => "flock (exclusive)",
-            LockStep::OpenReadParent if linux => "openat2 (read parent)",
             LockStep::OpenReadParent => "openat (read parent)",
-            LockStep::OpenReadFile if linux => "openat2 (locked read)",
             LockStep::OpenReadFile => "openat (locked read)",
             LockStep::StatRead => "fstat (locked read)",
             LockStep::ReadAt => "pread (locked read)",
@@ -2733,7 +2647,6 @@ impl LockStep {
             LockStep::SyncFile => "F_FULLFSYNC (locked publish)",
             LockStep::SyncDir if linux => "fsync dir (locked publish)",
             LockStep::SyncDir => "F_FULLFSYNC dir (locked publish)",
-            LockStep::OpenTemp if linux => "openat2 (locked publish temp)",
             LockStep::OpenTemp => "openat (locked publish temp)",
             LockStep::UnlinkTemp => "unlinkat (locked publish temp)",
             LockStep::WriteTemp => "write (locked publish)",
@@ -2919,36 +2832,21 @@ fn with_component_cstr<R>(
     f(blaze_sys::Path::new(cstr))
 }
 
-#[cfg(target_os = "linux")]
-fn open_dir_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    part: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, mkdirat, openat2};
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC, 0, resolve);
-    with_component_cstr(part, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
-        Ok(fd) => Ok(fd),
-        Err(blaze_sys::Errno::NoEnt) => {
-            match retry_intr(|| mkdirat(parent, cpath, 0o755)) {
-                Ok(()) | Err(blaze_sys::Errno::Exist) => {}
-                Err(errno) => return Err(lock_err_errno(LockStep::MakeParent, errno)),
-            }
-            retry_intr(|| openat2(parent, cpath, &how)).map_err(|e| lock_err_errno(LockStep::OpenParent, e))
-        }
-        Err(errno) => Err(lock_err_errno(LockStep::OpenParent,errno)),
-    })
-}
-
+/// For one name of `with_component_cstr`, which holds no `/` and no `..`. So on Linux nothing but a link at that name
+/// can lead away, and `openat2` would add nothing: `blaze run` refuses it, as its filter cannot see what it asks for.
 /// Darwin rejects O_NOFOLLOW | O_NOFOLLOW_ANY with EINVAL. O_NOFOLLOW_ANY
 /// alone rejects symlinks in every component, including the final one.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn locked_open_flags() -> blaze_sys::posix::io::OpenFlags {
     use blaze_sys::posix::io::OpenFlags;
-    OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC
+    #[cfg(target_os = "linux")]
+    let link = OpenFlags::NO_FOLLOW;
+    #[cfg(target_os = "macos")]
+    let link = OpenFlags::NO_FOLLOW_ANY;
+    link | OpenFlags::CLOSE_ON_EXEC
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
@@ -2968,21 +2866,7 @@ fn open_dir_beneath_no_symlink(
     })
 }
 
-#[cfg(target_os = "linux")]
-fn open_leaf_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    leaf: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-    let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(flags, 0o600, resolve);
-    with_component_cstr(leaf, |cpath| {
-        retry_intr(|| openat2(parent, cpath, &how)).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
-    })
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_leaf_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
@@ -3166,23 +3050,7 @@ fn combine_io_and_cleanup(primary: LockFault, cleanup: Result<(), LockFault>) ->
     LockIoError { fault: primary, cleanup: cleanup.err() }
 }
 
-#[cfg(target_os = "linux")]
-fn open_existing_dir_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    part: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-    let flags = OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(flags, 0, resolve);
-    with_component_cstr(part, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(blaze_sys::Errno::NoEnt) => Ok(None),
-        Err(errno) => Err(lock_err_errno(LockStep::OpenReadParent, errno)),
-    })
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_existing_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
@@ -3196,23 +3064,7 @@ fn open_existing_dir_beneath_no_symlink(
     })
 }
 
-#[cfg(target_os = "linux")]
-fn open_existing_file_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    leaf: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-    let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(flags, 0, resolve);
-    with_component_cstr(leaf, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(blaze_sys::Errno::NoEnt) => Ok(None),
-        Err(errno) => Err(lock_err_errno(LockStep::OpenReadFile, errno)),
-    })
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_existing_file_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
@@ -3232,21 +3084,9 @@ fn create_exclusive_file_beneath_no_symlink(
     leaf: &str,
 ) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     with_component_cstr(leaf, |path| {
-        #[cfg(target_os = "linux")]
-        let opened = {
-            use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-            let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::CLOSE_ON_EXEC;
-            let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-            let how = OpenHow::new(flags, 0o600, resolve);
-            retry_intr(|| openat2(parent, path, &how))
-        };
-        #[cfg(target_os = "macos")]
-        let opened = {
-            use blaze_sys::posix::io::{OpenFlags, openat};
-            let flags = locked_open_flags() | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
-            retry_intr(|| openat(parent, path, flags, 0o600))
-        };
-        match opened {
+        use blaze_sys::posix::io::{OpenFlags, openat};
+        let flags = locked_open_flags() | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
+        match retry_intr(|| openat(parent, path, flags, 0o600)) {
             Ok(fd) => Ok(Some(fd)),
             // A single leaf beneath an open parent can only encounter a
             // symlink at the candidate itself. Leave that name untouched.
@@ -3306,12 +3146,12 @@ impl<R: Send + 'static> LockedIoHandshake<R> {
             LockedIoPlant::None => {
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
                 self.active_workers.fetch_sub(1, Ordering::AcqRel);
-                self.slot.put(res);
+                drop(self.slot.put(res));
                 self.signal.notify();
                 between();
             }
             LockedIoPlant::PublishBeforeDecrement => {
-                self.slot.put(res);
+                drop(self.slot.put(res));
                 self.signal.notify();
                 between();
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -3424,7 +3264,7 @@ where
             guards.disarm_for_handshake();
             let Some(in_flight_w) = in_flight_w else {
                 ACTIVE_LOCKED_IO.fetch_sub(1, Ordering::AcqRel);
-                slot_w.put(res);
+                drop(slot_w.put(res));
                 signal_w.notify();
                 return;
             };
@@ -3740,8 +3580,8 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod darwin_open_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod locked_open_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3771,12 +3611,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stalled_lock_publication_allows_cancellation_and_worker_cleanup() {
-        use super::{AtomicSlot, AttemptCell, AttemptPoll};
-        use core::sync::atomic::Ordering;
-
-        let result = AtomicSlot::<u8>::empty();
-        result.state.store(AtomicSlot::<u8>::WRITING, Ordering::Relaxed);
-        assert_eq!(result.take(), None);
+        use super::{AttemptCell, AttemptPoll};
 
         let attempt = AttemptCell::new();
         let recovered = attempt.worker_finish(42, || {

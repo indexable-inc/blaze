@@ -1,9 +1,2 @@
-features: (
-    batteries: [],
-    requests: [],
-    "sim-draws": ["runtime/testing"],
-    testing: ["runtime/testing"],
-),
-test: ["testing"],
-call_grant: "grant::Grant",
+call_grant: "expansion::blaze_grant::grant::Grant",
 call_context: "Cx",

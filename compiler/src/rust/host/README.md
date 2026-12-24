@@ -1,6 +1,6 @@
 # Native host
 
-Run `dev host` on an AC-powered Mac. This builds the
+Run `dev host` on an AC-powered Mac. The `host-fixture` build step supplies the same command shim and macro library that ship with Blaze. The test builds the
 supervisor and two private Rust libraries, runs the filtered tests with
 `BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
 worker. The supervised fixture skips without the temporary tree.
@@ -15,10 +15,14 @@ fresh private output directory. The supervisor spawns itself with a clean
 environment. The child confines itself before loading the library, including
 its initializers. Commands and arbitrary executables have no grant.
 
-`Image.program` marks an image that is an executable with `main` instead of a
-library. The worker applies the same rules, then replaces itself
-with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
-our shims, which only ask the driver, and what it compiled itself: see "Programs that a script starts". Memory,
+The trusted runtime selects one executable profile before launching a worker. A build script uses
+ordinary `Command::new` and file APIs. Its source cannot select the backend or grant access.
+`Program.script` with no tools denies child commands. With pinned tools it permits the shims
+and programs built below OUT_DIR. `Program.macro_library` opens one library and grants no commands.
+The workers reject combined profiles. The OS enforces the sandbox even when a shim answers locally.
+See "Programs that a script starts" for the command implementations.
+
+Memory,
 processes and processor time count the script with every process it started, and all of them end with it. The
 supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
@@ -38,6 +42,8 @@ Paths are workspace-relative. `omitted_scripts` counts scripts outside that scop
 `subjects` gives opaque answers for cache inputs, not a trace of file opens.
 `tree` covers a whole granted directory, including additions and removals.
 Explicit watches distinguish files, directories, missing paths and non-directory parents.
+`rerun-if-changed` grants no access. Capture and replay reopen each component under the package root.
+A symlink in a watch path prevents narrow reuse. Other permitted directories keep their own full tree keys.
 `evidence` is `partial` when a path was withheld or `unavailable` without observations.
 
 Call `Plan.prepareHost` before the first target unit with images
@@ -88,15 +94,29 @@ run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is 
 
 ## What a script reads
 
-Its package, declared local build dependencies, its dependencies' OUT_DIRs, and each package without a registry archive
-that its own package is built from, through any table (`local` in `images.zig`): a script may hash the sources of its
-path dependencies into its build id. Their trees join the key, so a change to one runs the script again. Also the package
-of each direct dependency whose `links` metadata it gets (`Image.published`): cxx-build links the headers that
-`DEP_CXXBRIDGE1_HEADER` names. That last grant is only for
+Its package, what the package declares of its workspace, local build dependencies, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
+gets (`Image.published`): cxx-build links the headers that `DEP_CXXBRIDGE1_HEADER` names. That last grant is only for
 packages of the registry. `corpus.intact` holds the directory against the archive before the script starts, and refuses
 one with a file more, less or other than the checksum covers. The checksum is in `modules.run`.
 A link in OUT_DIR to anything else is refused with its name, before the first C command and each time their number
 doubles, not only after the whole build.
+
+A package declares more in its Cargo.toml, by names in the workspace's directory:
+
+    [package.metadata.blaze]
+    build-reads = ["docs", "Cargo.lock"]
+
+The script then finds them where they lie, such as `../../docs`. All of them are in the key of its run, so an edit in
+`docs` runs it again. A directory comes with all below it, hidden files too, so name the smallest one. Refused with a reason:
+the whole workspace, `..`, an absolute path, a hidden name such as `.git` or `.env`, a symlink, and what is not there. A package
+that you copied into the workspace, such as `vendor/x`, can declare too if it is a member: read its Cargo.toml first. The
+declaration of a package that is not of the caller's workspace has no effect: its script would need the word of the caller, and
+there is no way to give it yet.
+
+A script, a macro crate and what they use are *compiled* from more: files elsewhere in the workspace that their sources name, if
+their package is a member (`package/reach.zig` says which files those can be). `foreseen.zig` looks for them before the
+key is made, so they are named by their content too. It finds plain texts only. The compiler refuses any other with its place, since the
+key would not have it. A script may not read such a file while it runs: declare it for that.
 
 ## Programs that a script starts
 
@@ -142,6 +162,9 @@ The C toolchain: the driver checks the command (`native_tool.zig`) and runs the 
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
 - it has its own limits (`Limits.tool` in `mod.zig`).
+- On Linux the broker runs the two jobs of `cc -c file.S -o file.o` separately under the same confinement.
+  The preprocessor writes dependencies for the object and assembly in the tool cache. The assembler runs only
+  after success. Clang then needs no child processes. The installed archive test covers both Linux targets.
 - a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
   fail the script by name. A compile error is an answer, and the script sees it.
 - the Apple SDK (`apple_sdk.zig`, D192): this machine's, because it cannot be redistributed. Only a compile for macOS
@@ -152,12 +175,15 @@ The digest of Zig and its library is part of the tool set and of each script's i
 Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
 grants fails every compile without a message.
 
-`pkg-config` (`libraries.zig`) knows the libraries of the tool set, none so far, and on Linux then the machine's: the
-driver reads the `.pc` files of pkg-config's default search path, never `PKG_CONFIG_PATH`. The script's `.asked` record
-holds the digest of each `.pc` that it asked for, also of one that was not there, so installing, removing or updating
-a library runs it again. After such an answer, the C compiler (not the script) may read the answer's `-I` directories
-and, after Zig's own headers, `/usr/include` (`-idirafter`, as with the Apple SDK). A program links what the script
-names by its `DT_SONAME` (`project/sonames.zig`).
+`pkg-config` (`libraries.zig`) knows the libraries of the tool set first. For a glibc target those are the rows of
+`fast/system_libraries.zig`: the program names the file, and nothing of the library is on the machine that builds.
+`PKG_CONFIG_ALLOW_CROSS` is set for another target, since that answer does not depend on the machine.
+What has no row, Linux then asks of the machine: the driver reads the `.pc` files of pkg-config's default search path,
+never `PKG_CONFIG_PATH`. The script's `.asked` record holds the digest of each `.pc` that it asked for, also of one that
+was not there, so installing, removing or updating a library runs it again. After such an answer, the C compiler (not
+the script) may read the answer's `-I` directories and, after Zig's own headers, `/usr/include` (`-idirafter`, as with
+the Apple SDK). A program links what the script names by its `DT_SONAME` (`project/sonames.zig`). Without a row or a
+`.pc`, there are no headers, so C that includes one fails with the header and its library by name.
 A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name; that
 refusal is not stored, because the library can be installed.
 If the script reads `DOCS_RS`, it first gets a second run with that variable, and `Cache.output` keeps what

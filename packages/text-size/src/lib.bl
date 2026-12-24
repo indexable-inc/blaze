@@ -23,9 +23,9 @@ use alloc::string::String;
 
 /// A byte offset or length in UTF-8 text.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TextSize {
+pub type TextSize(
     raw: u32,
-}
+)
 
 impl fmt::Debug for TextSize {
     fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -212,10 +212,10 @@ impl TextLen for char {
 
 /// The half-open range `start..end` of text, with `start <= end`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct TextRange {
+pub type TextRange(
     start: TextSize,
     end: TextSize,
-}
+)
 
 impl fmt::Debug for TextRange {
     fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -7,7 +7,7 @@
 //! The API is typed per operation, never a `syscall(n, a, b, c)` passthrough: a function takes
 //! an [`Fd`], a [`Path`] (a NUL-terminated view, never allocated here), flags as typed sets and
 //! a [`Timespec`], and returns `Result<T, Errno>`. System calls are marked
-//! `#[blaze::noalloc]` and `#[blaze::nopanic]`. Each documents its effect or wait. On macOS,
+//! `#[blaze::limit(panic, alloc)]`. Each documents its effect or wait. On macOS,
 //! `fork_atomic_swap` guarantees both properties only for the child code after `fork` returns
 //! because libSystem runs application-defined `pthread_atfork` handlers during `fork`.
 //!
@@ -42,21 +42,21 @@
 //! `linux::probe`'s docs. macOS has the same shape in `macos_facts::MacFacts`.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
 // `openat` and `ioctl` of macOS's table of calls found at first use are defined here (variadic).
-#![cfg_attr(target_os = "macos", feature(c_variadic))]
-#![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
     reason = "the one home of system calls: raw `asm!` system calls on Linux and libSystem's declared symbols on macOS, each `unsafe` block stating the kernel contract it relies on"
 )]
 #![deny(blaze::std_use)]
 
-// Tests compare against std and libc (files, threads, processes, clocks) and print what they
+// Tests compare against std and the platform C library (files, threads, processes, clocks) and print what they
 // saw; the crate itself sees `core` only.
 #[cfg(test)]
 #[macro_use]
 extern crate std;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod header_errno;
 
 #[cfg(test)]
 mod test_support {
@@ -85,6 +85,7 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("errno.bl"),
     include_bytes!("flags.bl"),
     include_bytes!("types.bl"),
+    include_bytes!("iovec.bl"),
     include_bytes!("posix.bl"),
     include_bytes!("linux/mod.bl"),
     include_bytes!("linux/nr.bl"),
@@ -155,7 +156,7 @@ pub use proc_telemetry::{
 pub use types::{Fd, Path, Timespec, WindowSize};
 #[cfg(unix)]
 pub(crate) use types::overflow;
-pub(crate) use types::{u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
+pub(crate) use types::{u16_to_u32, u16_to_usize, u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod linux;
@@ -176,6 +177,9 @@ pub mod macos_facts;
 /// `KERN_PROCARGS2` sysctl, and `kill(2)`.
 #[cfg(target_os = "macos")]
 pub mod macos_proc;
+
+#[cfg(unix)]
+pub(crate) mod iovec;
 
 #[cfg(unix)]
 pub mod posix;
@@ -222,8 +226,7 @@ pub mod windows;
 /// Fill `into` with cryptographic random bytes from the operating system CSPRNG (`getrandom` on
 /// Linux, `getentropy` on macOS, `bcryptprimitives::ProcessPrng` on Windows).
 /// Returns [`Errno::NoSys`] on targets without a supported generator.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
     #[cfg(unix)]
     {
@@ -271,8 +274,7 @@ impl core::error::Error for Unbuilt {}
 ///   `getprogname` retains the pointer passed to `setprogname`.
 /// - **Linux:** calls `prctl(PR_SET_NAME)` (updating `/proc/self/comm`, up to 15 bytes).
 /// - **Other targets:** no-op.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn set_process_name(name: &'static core::ffi::CStr) {
     #[cfg(target_os = "macos")]
     {

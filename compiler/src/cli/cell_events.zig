@@ -4,6 +4,7 @@ const e = @import("../project/events.zig");
 const live = @import("../project/live_session.zig");
 const check = @import("../rust/check.zig");
 const behavior = @import("behavior.zig");
+const assert = std.debug.assert;
 const A = std.mem.Allocator;
 const S = []const u8;
 
@@ -17,9 +18,42 @@ pub const Clock = struct {
     }
 };
 
+/// Takes each event of a cell that still runs.
+pub const Publisher = struct {
+    context: *anyopaque,
+    send: *const fn (*anyopaque, *const Batch, e.Event) anyerror!void,
+};
+
+/// Hands on what a cell prints when it is printed. Whoever stops the cell has it by then.
+pub const Listener = struct {
+    clock: *Clock,
+    batch: *Batch,
+    publisher: Publisher,
+    at: [2]u64 = .{ 0, 0 },
+
+    pub fn output(raw: *anyopaque, stream: e.Stream, bytes: S) !void {
+        const l: *Listener = @ptrCast(@alignCast(raw));
+        assert(bytes.len != 0);
+        // A repair took place before any output, including output from a
+        // trial that later crashed. Drain those pending events first.
+        for (l.batch.parts.items) |part| try l.send(part);
+        l.batch.parts.clearRetainingCapacity();
+        const at = &l.at[@backingInt(stream)];
+        try l.send(.{ .Output = .{ .stream = stream, .bytes = bytes, .at = at.* } });
+        at.* += bytes.len;
+    }
+
+    fn send(l: *Listener, what: e.What) !void {
+        try l.publisher.send(l.publisher.context, l.batch, try l.clock.next(l.batch.id, what));
+    }
+};
+
 pub const Batch = struct {
     a: A,
     id: u32,
+    /// The repairs of this cell, and whether an answer shows them.
+    did: []const behavior.Did = &.{},
+    say: bool = true,
     parts: std.ArrayList(e.What) = .empty,
     ending: e.Ending = .Done,
     audit_replay: bool = false,
@@ -85,7 +119,7 @@ pub const Batch = struct {
         if (r.exit_status) |status| try b.add(.{ .Problem = .{ .code = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "exit status {d}", .{status}), .at = place(b.id, "", 0, 0) } });
         b.ending = switch (r.status) {
             .ok => .Done,
-            .panic_cell => if (probe and r.code == 3) .Done else if (r.code == 2) .{ .Failed = .{ .ty = "blaze_rows::Error", .message = payload } } else .{ .Panicked = .{ .message = payload } },
+            .panic_cell => if (probe and r.code == 3) .Done else if (r.code == 2) .{ .Failed = .{ .ty = "Error", .message = payload } } else .{ .Panicked = .{ .message = payload } },
             .cpu => .{ .Stopped = .{ .limit = .Time } },
             .memory => .{ .Stopped = .{ .limit = .Memory } },
             .cancelled => .{ .Stopped = .{ .limit = .Asked } },
@@ -93,10 +127,15 @@ pub const Batch = struct {
             .crash => .{ .Crashed = .{ .signal = r.signal } },
             .piece, .prepared, .empty, .module, .slots, .threads, .system, .broken_frame => .{ .Failed = .{ .ty = "Host", .message = @tagName(r.status) } },
         };
-        if (b.ending == .Done and payload.len != 0) try b.value(ty, try e.sample(b.a, payload));
+        if (b.ending == .Done and payload.len != 0) {
+            const sample = try e.sample(b.a, payload);
+            const name = if (std.mem.find(u8, ty, "::") == null) ty else if (sample == .Record) sample.Record.name else @tagName(sample);
+            try b.value(name, sample);
+        }
     }
 
     pub fn edited(b: *Batch, did: []const behavior.Did) !void {
+        b.did = did;
         for (did) |action| for (action.changes) |change| try b.add(.{ .Edited = .{ .behavior = action.name, .edit = .{ .at = .{ .source = .{ .Cell = b.id }, .start = change.start, .end = change.end, .line = change.line }, .new = change.new } } });
     }
 

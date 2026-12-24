@@ -34,7 +34,7 @@
 //! [`crate::open_verified`]) after its deep check, and by the projections here from another
 //! proof; [`Verified::assume`] is private to this crate and `unsafe`. A projection to a field
 //! names it by its offset, checked at compile time by reflection to be a field of that type
-//! ([`Verified::field`], the [`crate::field!`] macro), never by a reference the caller hands
+//! ([`Verified::field`]), never by a reference the caller hands
 //! in: safe code can make a `&Rel` inside the buffer that no check covered (the buffer's own
 //! bytes viewed as records it built), so a proof taken from a caller's reference would be a
 //! promise nothing kept.
@@ -185,8 +185,8 @@ impl<T: Record, const N: usize> Verified<[T; N]> {
 }
 
 impl<R: Declared> Verified<R> {
-    /// The field of type `F` at byte `OFFSET` of the record, as a proof: what the
-    /// [`crate::field!`] macro calls, naming the field. `_ty` only names `F` and is never
+    /// The field of type `F` at byte `OFFSET` of the record, as a proof.
+    /// `_ty` only names `F` and is never
     /// called; the field is found by `OFFSET`, which reflection checks at compile time is a
     /// field of `R` of type `F`, so no reference of the caller's stands for it.
     /// An associated function, as [`Verified::get`] is.
@@ -239,27 +239,6 @@ impl<S: 'static, F: 'static, const OFFSET: usize> FieldAt<S, F, OFFSET> {
         found
     } else {
         Found::NotAStruct
-    };
-}
-
-/// The field `$field` of `$verified`, a `&Verified<$record>`, as a `&Verified` of its type:
-/// [`Verified::field`] at the field's offset.
-///
-/// ```ignore
-/// let root = blaze_format_core::open::<Node>(&buffer)?;
-/// let children = blaze_format_core::field!(root, Node, children).items();
-/// ```
-#[macro_export]
-macro_rules! field {
-    ($verified:expr, $record:ty, $field:ident) => {
-        $crate::Verified::<$record>::field::<_, {
-            $crate::declared::Reflected::<$record>::offset::<{
-                $crate::declared::Reflected::<$record>::COUNT
-            }>(::core::stringify!($field))
-        }>(
-            $verified,
-            |record: &$record| &record.$field,
-        )
     };
 }
 

@@ -9,6 +9,7 @@ const words = @import("mcp_text.zig");
 const repl = @import("repl_cmd.zig");
 const behavior = @import("behavior.zig");
 const engine = @import("cell.zig");
+const events = @import("../project/events.zig");
 const eval_cmd = @import("eval_cmd.zig");
 const common = @import("../fast/command.zig");
 const confined = @import("../project/confined.zig");
@@ -165,7 +166,7 @@ const Server = struct {
                 text = try std.fmt.allocPrint(a, "{s}\nblaze mcp: could not save the session: {t}", .{ text, err });
                 failed = true;
             };
-            try s.machine.finish(text, failed, said.change.did);
+            try s.machine.finish(text, failed, said.change.did, said.change.sample);
             try s.send();
         }
     }
@@ -313,13 +314,16 @@ const Token = [16]u8;
 const Change = struct {
     snapshot: ?S = null,
     did: []const behavior.Did = &.{},
+    sample: ?events.Sample = null,
 
     // The snapshot already contains a copy of the edits in its audit.
-    const limit = 2 * (64 << 20) + 1 + 2 * @sizeOf(Token);
+    const limit = 2 * (64 << 20) + most_output + 2 + 2 * @sizeOf(Token);
 
     fn write(change: Change, w: *Io.Writer, token: Token) !void {
         try w.writeAll(&token);
         try std.json.Stringify.value(change.did, .{}, w);
+        try w.writeByte('\n');
+        if (change.sample) |value| try events.write(w, value, false);
         try w.writeByte('\n');
         try w.writeAll(change.snapshot orelse return error.InvalidCell);
         try w.writeAll(&token);
@@ -330,9 +334,15 @@ const Change = struct {
         if (bytes.len < 2 * token.len or !std.mem.startsWith(u8, bytes, &token) or !std.mem.endsWith(u8, bytes, &token)) return error.InvalidCell;
         const data = bytes[token.len .. bytes.len - token.len];
         const end = std.mem.indexOfScalar(u8, data, '\n') orelse return error.InvalidCell;
-        const snapshot = data[end + 1 ..];
+        const rest = data[end + 1 ..];
+        const split = std.mem.indexOfScalar(u8, rest, '\n') orelse return error.InvalidCell;
+        const snapshot = rest[split + 1 ..];
         if (snapshot.len > 64 << 20) return error.SessionTooLarge;
-        return .{ .snapshot = snapshot, .did = try std.json.parseFromSliceLeaky([]const behavior.Did, a, data[0..end], .{}) };
+        return .{
+            .snapshot = snapshot,
+            .did = try std.json.parseFromSliceLeaky([]const behavior.Did, a, data[0..end], .{}),
+            .sample = if (split == 0) null else try events.sample(a, rest[0..split]),
+        };
     }
 };
 
@@ -357,14 +367,16 @@ fn one(a: A, io: Io, options: commands.RunOptions, stdout: *Io.Writer, stderr: *
     // The server watches stderr for output. Stdout carries only the session.
     var run_options = options;
     run_options.output = Io.File.stderr();
-    const request: engine.Cell = .{ .text = text, .options = run_options, .snapshot = snapshot, .interactive = true, .seconds = @intCast(seconds), .stream_stdout = true, .stream_writer = stderr };
+    var view: @import("render.zig").Agent = .{};
+    const request: engine.Cell = .{ .text = text, .options = run_options, .snapshot = snapshot, .interactive = true, .seconds = @intCast(seconds), .stream_stdout = true, .stream_writer = stderr, .stream_view = &view };
     const result = submit(a, io, endpoint, request) catch |err| {
         try engine.refuse(stderr, err);
         return 2;
     };
-    try @import("render.zig").agent(result, stderr);
+    try view.show(result, stderr);
+    try view.end(stderr);
     try stderr.flush();
-    const change: Change = .{ .snapshot = result.snapshot, .did = result.did };
+    const change: Change = .{ .snapshot = result.snapshot, .did = result.did, .sample = @import("render.zig").resultSample(result) };
     try change.write(stdout, token);
     return result.status;
 }
@@ -402,13 +414,14 @@ test "mcp keeps edits and the next choice separate from program text" {
     const token: Token = @splat(7);
     const did = &[_]behavior.Did{.{ .name = "imports", .edit = "use m::Item;\n" }};
     const record: behavior.Record = .{ .pending = &.{.{ .text = "Item", .did = did }} };
-    const change: Change = .{ .did = did, .snapshot = try record.save(a) };
+    const change: Change = .{ .did = did, .snapshot = try record.save(a), .sample = .{ .List = .{ .len = 1, .items = &.{.{ .Number = "42" }} } } };
     var out = Io.Writer.Allocating.init(a);
     try change.write(&out.writer, token);
     try t.expectError(error.InvalidCell, Change.read(a, out.written(), @splat(8)));
     try t.expectError(error.InvalidCell, Change.read(a, try std.mem.concat(a, u8, &.{ "[]\n", out.written() }), token));
     try t.expectError(error.InvalidCell, Change.read(a, out.written()[0 .. out.written().len - 1], token));
     const got = try Change.read(a, out.written(), token);
+    try t.expectEqualStrings("42", got.sample.?.List.items[0].Number);
     try t.expectEqualStrings(did[0].edit, got.did[0].edit);
     var next = try behavior.Record.load(a, got.snapshot.?);
     try t.expectEqualStrings("Item", next.take("yes").?.text);

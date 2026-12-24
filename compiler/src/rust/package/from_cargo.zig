@@ -3,6 +3,7 @@ const std = @import("std");
 const m = @import("model.zig");
 const graph = @import("mod.zig");
 const workspace = @import("workspace.zig");
+const publication = @import("project_lock.zig").publication;
 const targets = @import("targets.zig");
 const sv = @import("semver.zig");
 const Unit = @import("units.zig").Unit;
@@ -114,6 +115,7 @@ const Conversion = struct {
     }
 
     fn outside(c: *Conversion, p: m.Package, d: m.Dep) !void {
+        if (d.git != null) return error.UnsupportedGitDependency;
         const req = try sv.Req.parse(d.req);
         var version: ?S = null;
         var ids = c.lock.registry.keyIterator();
@@ -393,13 +395,22 @@ pub fn convert(a: A, io: std.Io, root: S, more: []const S, w: *std.Io.Writer) !v
         }
         for (facts.on.keys()) |name| _ = facts.tests.orderedRemove(name);
         var text: std.Io.Writer.Allocating = .init(a);
-        if (try c.describe(facts.*, &text.writer)) try cwd.writeFile(io, .{ .sub_path = try path.join(a, &.{ dir, "package.bl" }), .data = text.written() });
+        if (try c.describe(facts.*, &text.writer)) {
+            const manifest = try path.join(a, &.{ dir, "package.bl" });
+            try publication.write(io, cwd, manifest, &.{text.written()}, .{ .sync = .file });
+        }
     }
     var text: std.Io.Writer.Allocating = .init(a);
     try c.project(&text.writer);
-    try cwd.writeFile(io, .{ .sub_path = at, .data = text.written() });
+    try publishProject(io, at, text.written());
     for (c.notes.items) |line| try w.print("{s}\n", .{if (std.mem.startsWith(u8, line, root)) line[root.len + 1 ..] else line});
     try w.print("wrote {s} for {d} packages. Next: blaze lock, then blaze from-cargo --compare, then delete the manifests.\n", .{ at, c.packages.len });
+}
+
+/// A failed conversion must be retryable. A concurrent conversion or edit
+/// can create the project after the initial existence check.
+pub fn publishProject(io: std.Io, at: S, bytes: S) !void {
+    try publication.write(io, .cwd(), at, &.{bytes}, .{ .mode = .immutable, .sync = .file });
 }
 
 const Differences = struct {

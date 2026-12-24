@@ -74,7 +74,8 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
     h.update("BZSSA02");
     physicalAbi(&h, f);
     h.update(dense.one(&f.param_noalias_mask));
-    h.update(&.{ @bitCast(f.attrs), @intFromBool(f.machine != null) });
+    h.update(dense.one(&f.attrs));
+    h.update(&.{@intFromBool(f.machine != null)});
     if (f.machine) |machine| {
         put(&h, machine.code);
         h.update(dense.one(&machine.frame));
@@ -86,6 +87,7 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
             switch (ref.kind) {
                 .external => |id| put(&h, m.extern_syms.items[id]),
                 .call, .function, .rodata, .global => |id| h.update(dense.one(&id)),
+                .thread => |t| for ([_]u32{ t.number, t.offset }) |n| h.update(dense.one(&n)),
             }
         }
         return .{

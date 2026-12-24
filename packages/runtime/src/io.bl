@@ -383,7 +383,7 @@ pub struct Io {
 // more on the hosted hello's path (ladder README, "What the hosted hello executes"); the
 // `Copy` fields are copied.
 impl Clone for Io {
-    #[blaze::nopanic(trusted = "Arc::clone only aborts on isize::MAX refcount overflow")]
+    #[blaze::limit(panic, trusted = "Arc::clone only aborts on isize::MAX refcount overflow")]
     fn clone(&self) -> Io {
         Io { reach: blaze_own::Share::share(&self.reach), offers: self.offers, limits: self.limits, plant: self.plant, control: self.control.clone(), peer_temp: self.peer_temp }
     }
@@ -709,8 +709,7 @@ const WORKERS_SALT: u64 = 0x5745_524B_4552_5331;
 impl SimWorld {
     /// The world of [`Io::sim`]: no faults beyond latency, no environment, no arguments, the
     /// simulated host, every capability offered, with the bounds `limits`.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub fn new(seed: u64, limits: Limits) -> SimWorld {
         SimWorld {
             limits,
@@ -1079,18 +1078,14 @@ impl Io {
     }
 
     /// The bounds this world was made with.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn limits(&self) -> Limits {
         self.limits
     }
 
     /// Whether `self` and `other` share the same underlying driver world (and therefore the same
     /// driver poll lock).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn shares_world(&self, other: &Io) -> bool {
         match (&self.reach, &other.reach) {
             (Reach::Shared { world: a, .. }, Reach::Shared { world: b, .. }) => core::ptr::eq(&**a, &**b),
@@ -1124,9 +1119,7 @@ impl Io {
     }
 
     /// What the host offers: fixed when this `Io` was made.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn offers(&self) -> Offers {
         self.offers
     }
@@ -1298,7 +1291,6 @@ impl Io {
     }
 
     /// How many bytes `stream`'s buffer holds: a test's view of what is not written yet.
-    #[cfg(any(test, feature = "testing"))]
     pub fn held_out(&self, stream: Stream) -> usize {
         self.world().lock().pending[stream_at(stream)].held()
     }
@@ -1576,9 +1568,7 @@ impl Io {
     }
 
     /// Whether this world is the simulation's.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn is_sim(&self) -> bool {
         match &self.reach {
             Reach::Shared { beside, .. } => beside.has_disk,
@@ -1592,9 +1582,7 @@ impl Io {
     }
 
     /// Internal simulation control. Production worlds always return `Plant::None`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub(crate) fn plant(&self) -> Plant {
         self.plant
     }
@@ -1609,14 +1597,12 @@ impl Io {
     }
 
     /// The files effects named since [`Io::record`], and whether each effect changed it.
-    #[cfg(any(test, feature = "testing"))]
     pub fn touched(&self) -> Vec<(FileName, bool)> {
         // clone: a test's copy of the record.
         self.world().lock().touched.clone()
     }
 
     /// The effects handed to the driver since [`Io::record`], in order, the record emptied.
-    #[cfg(any(test, feature = "testing"))]
     pub fn asked(&self) -> Vec<Effect> {
         core::mem::take(&mut self.world().lock().asked)
     }
@@ -1867,7 +1853,6 @@ impl Io {
 
     /// How many effects the driver holds that have not completed: a test's view of whether
     /// anything a wait gave back is still in flight.
-    #[cfg(any(test, feature = "testing"))]
     pub fn in_flight(&self) -> usize {
         self.world().lock().driver.in_flight()
     }

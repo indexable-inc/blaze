@@ -2797,50 +2797,50 @@ test "rust.solve try_as_dyn requires an object without projection bounds" {
 }
 
 test "rust.items implied bounds follow the edition of the header" {
-    const dep = "#[lang=\"sized\"] pub trait Sized{} pub trait Read{type Item;} pub struct Wrapper<I:Read>(pub I);";
-    var cases: Table = .{ .in = .{ .dep = dep, .older = .rust2021, .edition = .blaze2027 } };
+    const traits = "#[lang=\"sized\"] pub trait Sized{} pub trait Read{type Item;} ";
+    var cases: Table = .{ .in = .{ .dep = traits ++ "pub struct Wrapper<I:Read>(pub I);", .older = .rust2021, .edition = .blaze2027 } };
     const header = "fn f<I>(x:&dep::Wrapper<I>){}";
     cases.items(header, null);
     cases.items("fn total<I>(it:dep::Wrapper<I>)->I::Item{loop{}}", null);
     cases.items("fn f<I>(x:&[(dep::Wrapper<I>,u8)])->I::Item{loop{}}", null);
     cases.items("fn f(x:&dep::Wrapper<u8>){}", "E0277");
-    cases.items("struct Field<I>(dep::Wrapper<I>);", "E0277");
-    cases.items("struct Field(dep::Wrapper<_>);", "E0121: an anonymous parameter requires a function input or an impl header");
-    cases.in = .{ .dep = dep, .older = .blaze2027, .edition = .rust2021 };
+    cases.items("type Field<I>(dep::Wrapper<I>)", "E0277");
+    cases.items("type Field(dep::Wrapper<_>)", "E0121: an anonymous parameter requires a function input or an impl header");
+    cases.in = .{ .dep = traits ++ "pub type Wrapper<I:Read>(pub I)", .older = .blaze2027, .edition = .rust2021 };
     cases.items(header, "E0277");
     cases.items("fn f(x:&dep::Wrapper<_>){}", "E0121");
     try cases.end();
 }
 
 test "rust.items implied bounds resolve associated types in the header" {
-    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "#[lang=\"sized\"] trait Sized{} trait Read{type Item;} struct Wrapper<I:Read>(I);" ++
-        "trait Other{type Item;} struct Second<T:Other>(T); trait Source<T:Read>{} struct Local<T>(T);" };
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "#[lang=\"sized\"] trait Sized{} trait Read{type Item;} type Wrapper<I:Read>(I)" ++
+        "trait Other{type Item;} type Second<T:Other>(T) trait Source<T:Read>{} type Local<T>(T)" };
     cases.items("impl<I> Wrapper<I>{fn total()->I::Item{loop{}}}", null);
     cases.items("impl<I> Source<I> for Local<I>{}", null);
-    cases.items("struct N<const K:usize>; trait Inspect{fn inspect(n:N<_>);} impl Inspect for u8{fn inspect(n:N<_>){}}", null);
-    cases.items("#![feature(adt_const_params,generic_const_parameter_types)] struct N<T,const K:T>(T); fn inspect(n:N<u8,_>){}", null);
+    cases.items("type N<const K:usize>() trait Inspect{fn inspect(n:N<_>);} impl Inspect for u8{fn inspect(n:N<_>){}}", null);
+    cases.items("#![feature(adt_const_params,generic_const_parameter_types)] type N<T,const K:T>(T) fn inspect(n:N<u8,_>){}", null);
     cases.items("fn arrays(a:&[u8;_],b:&[u8;_]){}", null);
     cases.items("trait Child<I>:Source<I>{fn total()->I::Item;}", null);
     cases.items("fn f<I>(a:&Wrapper<I>,b:&Wrapper<I>)->I::Item{loop{}}", null);
     cases.items("fn f<I>(a:&Wrapper<I>,b:&Second<I>)->I::Item{loop{}}", "E0221");
-    cases.items("trait Tr<B>{type Out;} struct C<A:Tr<B>,B>(A,B); fn f<A>(_:C<A,A::Out>){}", "E0391");
-    cases.items("trait Tr<B>{type Out;} struct C<A:Tr<u8>,B>(A,B); fn f<A>(_:C<A,A::Out>){}", null);
-    cases.items("struct W<T>(T) where T:Read; fn f<A>(_:W<A>)->A::Item{loop{}}", null);
+    cases.items("trait Tr<B>{type Out;} type C<A:Tr<B>,B>(A,B) fn f<A>(_:C<A,A::Out>){}", "E0391");
+    cases.items("trait Tr<B>{type Out;} type C<A:Tr<u8>,B>(A,B) fn f<A>(_:C<A,A::Out>){}", null);
+    cases.items("type W<T>(T) where T:Read fn f<A>(_:W<A>)->A::Item{loop{}}", null);
     cases.items("type W<T> = Wrapper<T>; fn f<A>(_:W<A>)->A::Item{loop{}}", "E0220");
     try cases.end();
 }
 
 test "rust.body anonymous parameters are independent and inferred at the call" {
-    const pool = "trait Allocator{fn id(self)->u32;} struct Pool<T,A:Allocator>(T,A);";
+    const pool = "trait Allocator{fn id(self)->u32;} type Pool<T,A:Allocator>(T,A)";
     var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "#[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} " ++
         @import("items/written.zig").receivers ++ pool };
     cases.row("impl<T> Pool<T,_>{fn alloc_id(self)->u32{self.1.id()}}", null);
     cases.row("fn len(pool:&Pool<_,_>)->usize{pool.len()} impl<T> Pool<T,_>{fn len(self)->usize{0}}", null);
     cases.row("fn f(){take::<u8>(1u8,true,2u8)} fn take<T>(a:T,b:_,c:_){}", null);
     cases.row("fn f(){take::<u8,bool>(1u8,true)} fn take<T>(a:T,b:_){}", .wrong_generic_count);
-    cases.row("fn f(a:&N<2>,b:&N<3>){take(a,b)} struct N<const K:usize>; fn take(a:&N<_>,b:&N<_>){}", null);
-    cases.row("fn f(a:&N<2>){a.read()} struct N<const K:usize>; impl N<_>{fn read(self){}}", null);
-    cases.row("fn f(a:&N<2>){take::<2>(a)} struct N<const K:usize>; fn take(a:&N<_>){}", .wrong_generic_count);
+    cases.row("fn f(a:&N<2>,b:&N<3>){take(a,b)} type N<const K:usize>() fn take(a:&N<_>,b:&N<_>){}", null);
+    cases.row("fn f(a:&N<2>){a.read()} type N<const K:usize>() impl N<_>{fn read(self){}}", null);
+    cases.row("fn f(a:&N<2>){take::<2>(a)} type N<const K:usize>() fn take(a:&N<_>){}", .wrong_generic_count);
     cases.in.implied_by = "Pool";
     cases.row("fn f(){let _=make::<u8>();} fn make<A>()->Pool<u8,A>{loop{}}", .unsatisfied_bound);
     try cases.end();
@@ -2856,7 +2856,7 @@ test "rust.names found names leave scoped names and pattern bindings alone" {
     table.row("fn f()->u8{pick()} fn pick()->u8{0}" ++ pair, null);
     table.row("fn f()->u8{pick()}" ++ pair, error.NameFault);
     table.row("fn f()->N{N} mod a{pub type N=u8;} mod b{pub const N:u8=7;}", null);
-    table.row("fn f(_:Array<WIDTH>){} struct Array<const N:usize>; mod a{pub const WIDTH:usize=7;}", null);
+    table.row("fn f(_:Array<WIDTH>){} type Array<const N:usize>() mod a{pub const WIDTH:usize=7;}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{pub use crate::a::pick;}", null);
     table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", null);
     table.row("fn f()->u8{pick()} mod a{pub(self) use crate::original as pick;} fn original()->u8{1}", error.NameFault);
@@ -2866,7 +2866,7 @@ test "rust.names found names leave scoped names and pattern bindings alone" {
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{#[deprecated] pub fn pick()->bool{true}}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn original()->u8{1}} mod b{#[doc(hidden)] pub use crate::a::original as pick;}", error.NameFault);
     table.row("fn f()->u8{fs::read()} mod a{pub mod fs{pub fn read()->u8{1}}}", null);
-    table.row("fn f()->u8{Map::new()} mod a{pub struct Map; impl Map{pub fn new()->u8{1}}}", null);
+    table.row("fn f()->u8{Map::new()} mod a{pub type Map() impl Map{pub fn new()->u8{1}}}", null);
     // The name is found, and the edition refuses the call.
     table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}}", error.NameFault);
     table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}} mod b{pub macro number(){9u8}}", error.NameFault);
@@ -2886,7 +2886,7 @@ test "rust.names found methods require an applicable trait and yield to ordinary
     const call = "fn f(x:X)->u8{x.size()} ";
     const one = "mod a{pub trait Measure{fn size(self)->u8;} impl Measure for crate::X{fn size(self)->u8{1}}}";
     const other = "mod b{pub trait Count{fn size(self)->bool;} impl Count for crate::X{fn size(self)->bool{false}}}";
-    var table: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "struct X; #[lang=\"sized\"] trait Sized{}" };
+    var table: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "type X() #[lang=\"sized\"] trait Sized{}" };
     table.row(call ++ one, null);
     table.row(call ++ one ++ "mod b{pub trait Count{fn size(self)->bool;}}", null);
     table.row(call ++ one ++ "mod b{pub use crate::a::Measure;}", null);
@@ -2930,17 +2930,18 @@ test "rust.names found names consider std and direct dependencies together" {
     const right = try rust.names.build(a, .{ .symbols = symbols, .file = "b.rs", .name = "right", .id = @fromBackingInt(2), .read = Input.read, .edition = .rust2024 });
     for ([_]*const rust.names.Crate{ &lib, &left, &right }) |c| try std.testing.expectEqual(0, c.faults().len);
     for ([_]struct { source: S, missing: bool = false, paths: []const S = &.{}, searched: bool = true }{
-        .{ .source = "fn f(_:Only,_:HashMap,_:Ready){} mod m{pub struct Ready;}" },
+        .{ .source = "fn f(_:Only,_:HashMap,_:Ready){} mod m{pub type Ready()}" },
         .{ .source = "fn f(_:Shared){}", .paths = &.{ "left::Shared", "right::Shared" } },
-        .{ .source = "fn f(_:HashMap){} mod m{pub struct HashMap;}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
-        .{ .source = "mod m{pub struct HashMap;} fn f(_:HashMap){}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
-        .{ .source = "fn f(_:HashMap){} struct HashMap;", .searched = false },
-        .{ .source = "fn f(_:Ready){} mod m{pub struct Ready;}", .searched = false },
+        .{ .source = "fn f(_:HashMap){} mod m{pub type HashMap()}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
+        .{ .source = "mod m{pub type HashMap()} fn f(_:HashMap){}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
+        .{ .source = "fn f(_:HashMap){} type HashMap()", .searched = false },
+        .{ .source = "fn f(_:Ready){} mod m{pub type Ready()}", .searched = false },
         .{ .source = "fn f(_:Secret){}", .missing = true },
         .{ .source = "fn f(_:Restricted){}", .missing = true },
         .{ .source = "fn f(_:Hidden){}", .missing = true },
         .{ .source = "fn f(_:Old){}", .missing = true },
-        .{ .source = "fn f(_:Future){}", .missing = true },
+        // Blaze has every unstable feature, with or without a line for it.
+        .{ .source = "fn f(_:Future){}" },
         .{ .source = "#![feature(future)] fn f(_:Future){}" },
         .{ .source = "fn f(_:collections){}", .missing = true },
     }) |case| {
@@ -3015,11 +3016,12 @@ test "rust.names the writer's edition and resolved crate decide which macros may
         .{ .source = "pub struct Target;", .target = true },
     }) |case| for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze, .blaze2027 }) |edition| {
         var fake: Fake = .{ .a = a };
+        const source = try @import("../syntax/spelled.zig").spelled(a, edition, case.source);
         const c = try rust.names.build(a, .{
             .symbols = symbols,
             .id = @fromBackingInt(3),
             .name = "client",
-            .file = case.source,
+            .file = source,
             .read = Fake.read,
             .edition = edition,
             .proc_macro_target = case.target,
@@ -3038,7 +3040,7 @@ test "rust.names the writer's edition and resolved crate decide which macros may
             try t.expect(std.mem.find(u8, f.text, "user macros") != null);
             if (case.target) continue;
             const spot = try c.find(f.place, @backingInt(f.token)) orelse return error.MissingLocation;
-            const word = case.source[spot.offset..][0..spot.len];
+            const word = source[spot.offset..][0..spot.len];
             for (case.names) |name| {
                 if (std.mem.eql(u8, name, word)) break;
             } else return error.WrongMacroName;
@@ -3046,12 +3048,12 @@ test "rust.names the writer's edition and resolved crate decide which macros may
     };
 }
 
-test "rust.names blaze-2027 refuses the same macros from blaze_entry and other dependencies" {
+test "rust.names blaze-2027 refuses the same macros from startup, simulation and other dependencies" {
     const t = std.testing;
     const Fake = @import("../names/proc.zig").Fake;
     const S = []const u8;
     const names = [_]S{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne", "id", "newtype", "format_in", "extra" };
-    for ([_]S{ "blaze_entry", "other" }) |provider| {
+    for ([_]S{ "blaze_entry", "blaze_sim_test", "other" }) |provider| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3066,6 +3068,8 @@ test "rust.names blaze-2027 refuses the same macros from blaze_entry and other d
         const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = provider, .file = definitions.items, .read = Fake.read, .edition = .rust2024 });
         try t.expectEqual(0, dep.faults().len);
         for (names) |name| {
+            if (std.mem.eql(u8, provider, "blaze_entry") and std.mem.eql(u8, name, "test")) continue;
+            if (std.mem.eql(u8, provider, "blaze_sim_test") and std.mem.eql(u8, name, "main")) continue;
             var call: std.ArrayList(u8) = .empty;
             if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "test")) {
                 try call.print(a, "#![feature(macro_attr)] #[{s}::{s}] fn f() {{}}", .{ provider, name });
@@ -3094,6 +3098,7 @@ test "rust.flow Blaze calls a Rust async function or method for its output" {
     const library =
         \\#[lang="sized"] pub trait Sized {}
         \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="drop"] pub trait Drop {}
         \\#[lang="future_trait"] pub trait Future { #[lang="future_output"] type Output; }
         \\#[lang="wait_future"] pub fn drive<F:Future<Output=T>,T>(f:F)->T { loop {} }
         \\pub async fn number()->u32 { 41 }
@@ -3116,8 +3121,8 @@ test "rust.calls labels must name the corresponding parameter" {
 
 test "rust.contracts a sampled scalar bound keeps the guard and exports no caller fact" {
     _ = try told(run(.body, .{ .edition = .blaze2027, .sampled_bound = true },
-        \\#[blaze::ensures(|out| *out < 3)]
-        \\fn f(x: u32) -> u32 { if x == 0 { 1 } else { 2 } }
+        \\#[blaze::ensures(|out| *out < 2)]
+        \\fn f(x: u32) -> u32 { let y = x & 255; (y * y) & 3 }
     ));
 }
 
@@ -3137,7 +3142,13 @@ test "rust.contracts reflect the fields of a user record" {
     _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "same(Pair { left: true, right: false })" },
         \\#[blaze::ensures(|out| *out)]
         \\fn same(pair: Pair) -> bool { pair.left == pair.right }
-        \\struct Pair { pub left: bool, pub right: bool }
+        \\type Pair(pub left: bool, pub right: bool)
+    ));
+    // A record that its function may change is not a value to try.
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "" },
+        \\#[blaze::ensures(|out| *out)]
+        \\fn same(mut pair: Pair) -> bool { pair.left == pair.right }
+        \\type Pair(pub left: bool, pub right: bool)
     ));
 }
 
@@ -3176,7 +3187,7 @@ test "rust.laws check a default trait predicate against the selected implementat
         \\    #[blaze::law]
         \\    fn accepts(x: Self) -> bool { Self::valid(x) }
         \\}
-        \\impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+        \\impl Check for u8 { fn valid(x: Self) -> bool { x != 7 } }
         \\#[lang="sized"] trait Sized {}
     ));
 }

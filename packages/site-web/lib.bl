@@ -1,0 +1,16 @@
+//! Navigation order and source text for the guide pages, search index and sitemap.
+
+pub const GUIDES: &[(&str, &str, &str, &str)] = &[
+    ("Install", "/install", "install.html", include_str!("guides/install.md")),
+    ("Usage", "/usage", "usage.html", include_str!("guides/usage.md")),
+    ("Benchmarks", "/benchmarks", "benchmarks.html", include_str!("guides/benchmarks.md")),
+    ("Sessions", "/session", "session.html", include_str!("guides/session.md")),
+    ("AGENTS.md", "/agents-md", "agents-md.html", include_str!("guides/agents-md.md")),
+    ("REPL", "/repl", "repl.html", include_str!("guides/repl.md")),
+    ("Blazepkgs", "/blazepkgs", "blazepkgs.html", include_str!("guides/blazepkgs.md")),
+    ("Ownership", "/ownership", "ownership.html", include_str!("guides/ownership.md")),
+    ("Docker", "/docker", "docker.html", include_str!("guides/docker.md")),
+    ("Disk space", "/gc", "gc.html", include_str!("guides/gc.md")),
+    ("Toolchain", "/toolchain", "toolchain.html", include_str!("guides/toolchain.md")),
+    ("Release", "/release", "release.html", include_str!("guides/release.md")),
+];

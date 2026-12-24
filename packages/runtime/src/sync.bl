@@ -37,7 +37,7 @@
 //! not take one: prefer [`Swap`], whose readers never wait.
 //!
 //! Nothing here starts a thread or sleeps: runtime has no bare thread spawn (work starts as a
-//! task of a [`crate::Scope`]) and no sleep but [`blaze_entry::Clock::sleep`], which takes a `Cx`.
+//! task of a [`crate::Scope`]) and no sleep but [`blaze_clock::Clock::sleep`], which takes a `Cx`.
 //! runtime has no thread-local storage either.
 //!
 //! `PublishOnce`, `LocalOnce` and `LocalLazy` are values to own and pass: runtime puts none of
@@ -121,18 +121,13 @@ pub struct Lock<T>(blaze_core::lock::Lock<T>);
 
 impl<T> Lock<T> {
     /// A lock named `name` over `value`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new(name: &'static str, value: T) -> Lock<T> {
         Lock(blaze_core::lock::Lock::new(name, value))
     }
 
     /// The lock's name: the span its waits open.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &'static str {
         self.0.name()
     }
@@ -162,15 +157,13 @@ impl<T> Lock<T> {
     }
 
     /// The value, through the only reference to the lock: no wait.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn get_mut(&mut self) -> &mut T {
         self.0.get_mut()
     }
 
     /// The value, the lock consumed.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn into_inner(self) -> T {
         self.0.into_inner()
     }

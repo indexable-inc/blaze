@@ -9,14 +9,12 @@
 //!   dark:X,light:Y` (or one name) against `$XDG_CONFIG_HOME/ghostty/themes`, then Ghostty.app's themes, and
 //!   `$HARNESS_HOME/theme` (same syntax) last. Within a layer the theme's colours go down first and the layer's own
 //!   colour keys over them; later lines win.
-//! - [`driver`] (driver over the caller's `blaze_entry::env::Env` grant, std's fs, threads and clock, and CoreFoundation): [`Live`] re-reads when any file it read (or
+//! - [`driver`] (driver over the caller's `blaze_env::Env` grant, std's fs, threads and clock, and CoreFoundation): [`Live`] re-reads when any file it read (or
 //!   looked for) changes; [`watch`] wakes a caller from a thread of its own; [`Appearance`] is the system appearance.
 //!
 //! Keys taken: background, foreground, palette (0..=255), cursor-color, cursor-text, selection-background,
 //! selection-foreground, font-family (and -bold, -italic, -bold-italic), font-size, window-padding-x/y,
 //! cursor-style-blink, theme, config-file. Everything else (custom-shader among them) is ignored.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 
 pub mod config;
 #[cfg(unix)]
@@ -220,7 +218,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn places_follow_the_env_grant() {
-        use blaze_entry::env::{Env, EnvVar, Vars};
+        use blaze_env::{Env, EnvVar, Vars};
 
         const HOME: EnvVar<'static> = EnvVar::new("HOME");
         let shared = blaze_own::testing::heap().shared();

@@ -15,6 +15,21 @@ pub const Edits = struct {
     }
 };
 
+pub fn resultSample(result: engine.Result) ?e.Sample {
+    for (result.events) |event| if (event.what == .Value) return event.what.Value.sample;
+    return null;
+}
+
+// Keep the event encoding for byte arrays and variants without payloads.
+pub const JsonSample = struct {
+    data: e.Sample,
+    pub fn jsonStringify(self: JsonSample, writer: *std.json.Stringify) std.json.Stringify.Error!void {
+        try writer.beginWriteRaw();
+        e.write(writer.writer, self.data, false) catch return error.WriteFailed;
+        writer.endWriteRaw();
+    }
+};
+
 pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     if (!json) {
         try render(result, out, err, .terminal);
@@ -27,10 +42,11 @@ pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     try render(result, &output.writer, &diagnostics.writer, .json);
     try std.json.Stringify.value(.{
         .status = result.status,
+        .sample = if (resultSample(result)) |s| JsonSample{ .data = s } else null,
         .did = Edits{ .items = result.did },
         .output = try valid(&output),
         .diagnostics = try valid(&diagnostics),
-    }, .{}, out);
+    }, .{ .emit_null_optional_fields = false }, out);
     try out.writeByte('\n');
     return result.status;
 }
@@ -47,9 +63,17 @@ fn valid(text: *Writer.Allocating) !S {
     return text.written();
 }
 
-pub fn agent(result: engine.Result, out: *Writer) !void {
-    try render(result, out, out, .model);
-}
+/// For a model. `show` takes the events of one cell in one or more parts, and `end` closes the last line.
+pub const Agent = struct {
+    view: View = .{ .mode = .model },
+
+    pub fn show(self: *Agent, part: engine.Result, out: *Writer) !void {
+        try write(&self.view, part, out, out);
+    }
+    pub fn end(self: *Agent, out: *Writer) !void {
+        try self.view.lines.finish(out);
+    }
+};
 
 const Mode = enum { terminal, json, model };
 
@@ -75,32 +99,44 @@ const Lines = struct {
 };
 
 fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
+    var view: View = .{ .mode = mode };
+    try write(&view, result, out, err);
+    try view.lines.finish(out);
+}
+
+const View = struct {
+    mode: Mode,
+    lines: Lines = .{},
+    /// Of the repairs of the cell, those shown, and the edits left of the last one.
+    did: usize = 0,
+    remaining: usize = 0,
+};
+
+fn write(v: *View, result: engine.Result, out: *Writer, err: *Writer) !void {
+    const mode = v.mode;
     if (result.events.len == 0) {
         try out.writeAll(result.output);
         return err.writeAll(result.diagnostics_text);
     }
-    var lines: Lines = .{};
-    var did: usize = 0;
-    var remaining: usize = 0;
     for (result.events) |event| {
-        if (event.what != .Output) try lines.finish(out);
+        if (event.what != .Output) try v.lines.finish(out);
         switch (event.what) {
             .Started => {},
             .Compiled => |info| try out.print("{s} {s} {d} bytes\n", .{ info.digest, info.target, info.size_bytes }),
             .Edited => |change| {
                 if (mode == .json or !result.say) continue;
                 // A single repair can replace several spans.
-                if (remaining != 0) {
-                    remaining -= 1;
+                if (v.remaining != 0) {
+                    v.remaining -= 1;
                     continue;
                 }
                 try out.writeAll("did: ");
-                if (did < result.did.len) {
-                    remaining = result.did[did].changes.len -| 1;
-                    try out.writeAll(result.did[did].edit);
+                if (v.did < result.did.len) {
+                    v.remaining = result.did[v.did].changes.len -| 1;
+                    try out.writeAll(result.did[v.did].edit);
                 } else try out.print("{s} {s}", .{ change.behavior, change.edit.new });
                 try out.writeByte('\n');
-                did += 1;
+                v.did += 1;
             },
             .Choice => |choice| {
                 for (choice.options, 0..) |fix, i| {
@@ -120,7 +156,7 @@ fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
                 for (p.fixes) |fix| try err.print("  {s} ({d} left, {d} new)\n", .{ fix.says, fix.leaves, fix.adds });
             },
             .Output => |output| {
-                if (mode == .model) try lines.write(out, output.bytes) else try (if (output.stream == .Out) out else err).writeAll(output.bytes);
+                if (mode == .model) try v.lines.write(out, output.bytes) else try (if (output.stream == .Out) out else err).writeAll(output.bytes);
             },
             .Touched => |touch| if (mode == .model) try err.print("{t} {f}\n", .{ touch.act, std.zig.fmtString(touch.target) }),
             .Refused => |r| {
@@ -139,9 +175,9 @@ fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
                     try err.writeAll("'\n");
                 }
             },
-            .Value => |v| {
-                if (std.mem.eql(u8, v.ty, "Behavior") and v.sample == .List) {
-                    for (v.sample.List.items) |row| {
+            .Value => |shown| {
+                if (std.mem.eql(u8, shown.ty, "Behavior") and shown.sample == .List) {
+                    for (shown.sample.List.items) |row| {
                         if (row != .Record) continue;
                         for (row.Record.fields, 0..) |f, i| {
                             if (i != 0) try out.writeAll(if (i == 1) " = " else "  ");
@@ -152,11 +188,11 @@ fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
                 } else if (mode == .model) {
                     var data = Writer.Allocating.init(std.heap.page_allocator);
                     defer data.deinit();
-                    try sample(&data.writer, v.sample, false);
-                    try lines.write(out, data.written());
-                    try lines.finish(out);
+                    try value(&data.writer, shown, null, "");
+                    try v.lines.write(out, data.written());
+                    try v.lines.finish(out);
                 } else {
-                    try sample(out, v.sample, false);
+                    try value(out, shown, result.eval_skip, if (result.events[0].what == .Started) result.events[0].what.Started.source else "");
                     try out.writeByte('\n');
                 }
             },
@@ -169,7 +205,6 @@ fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
             },
         }
     }
-    try lines.finish(out);
 }
 
 fn place(w: *Writer, p: e.Place) !void {
@@ -177,6 +212,34 @@ fn place(w: *Writer, p: e.Place) !void {
         .Cell => |id| try w.print(" in cell {d} --> cell:{d}:", .{ id, p.line }),
         .File => |path| try w.print(" --> {s}:{d}:", .{ path, p.line }),
     }
+}
+
+fn value(w: *Writer, v: e.Value, skip: ?u64, source: S) Writer.Error!void {
+    try sample(w, v.sample, false);
+    if (v.sample != .List) return;
+    const list = v.sample.List;
+    const total = list.len orelse return;
+    const next = (skip orelse 0) +| list.items.len;
+    if (total <= next) return;
+    try w.print("\nand {d} more: ", .{total - next});
+    if (skip == null) return w.print("page(&{s}, {d})", .{ v.name, next });
+    try w.print("blaze eval --skip {d} ", .{next});
+    if (source.len > 1024) return w.writeAll("-");
+    for (source) |c| if (std.ascii.isControl(c)) return w.writeAll("-");
+    try w.writeByte('\'');
+    for (source) |c| if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+    try w.writeByte('\'');
+}
+
+test "page calls resume after the last item shown" {
+    const t = std.testing;
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    const v: e.Value = .{ .name = "r4", .ty = "List", .sample = .{ .List = .{ .items = &.{.{ .Number = "1" }}, .len = 4 } } };
+    try value(&out.writer, v, null, "");
+    try t.expectEqualStrings("[1]\nand 3 more: page(&r4, 1)", out.written());
+    try value(&out.writer, v, 2, "numbers()");
+    try t.expect(std.mem.endsWith(u8, out.written(), "[1]\nand 1 more: blaze eval --skip 3 'numbers()'"));
 }
 
 fn sample(w: *Writer, s: e.Sample, nested: bool) Writer.Error!void {
@@ -198,11 +261,11 @@ fn sample(w: *Writer, s: e.Sample, nested: bool) Writer.Error!void {
         .List => |l| {
             try w.writeByte('[');
             for (l.items, 0..) |item, i| {
-                if (i != 0) try w.writeAll(", ");
+                if (i != 0) try w.writeAll(if (!nested and item == .Record) ",\n " else ", ");
                 try sample(w, item, true);
             }
             if (l.len) |n| {
-                if (l.items.len < n) try w.print(" … ({d} total)", .{n});
+                if (nested and l.items.len < n) try w.print(" … ({d} total)", .{n});
             } else try w.writeAll(" …");
             try w.writeByte(']');
         },
@@ -231,14 +294,25 @@ test "live markers stay inside output through a split character and a crash" {
     };
     var out = Writer.Allocating.init(t.allocator);
     defer out.deinit();
-    try agent(.{ .status = 1, .diagnostics_text = "", .events = &cell }, &out.writer);
-    try t.expectEqualStrings("| did: fake\n| PermissionDenied\n| é\nCell crashed with signal 9\n", out.written());
+    // Whole, and as a session that is still running sends it.
+    for ([_][]const usize{ &.{3}, &.{ 1, 1, 1 } }) |parts| {
+        out.clearRetainingCapacity();
+        var view: Agent = .{};
+        var at: usize = 0;
+        for (parts) |n| {
+            try view.show(.{ .status = 1, .diagnostics_text = "", .events = cell[at..][0..n] }, &out.writer);
+            at += n;
+        }
+        try view.end(&out.writer);
+        try t.expectEqualStrings("| did: fake\n| PermissionDenied\n| é\nCell crashed with signal 9\n", out.written());
+    }
 }
 
 test "live grant comes from Refused without output" {
     const t = std.testing;
     var out = Writer.Allocating.init(t.allocator);
     defer out.deinit();
-    try agent(.{ .status = 1, .diagnostics_text = "", .events = &.{.{ .cell = 1, .seq = 1, .what = .{ .Refused = .{ .touch = .{ .act = .Write, .target = "log" }, .grant = "fs=rw:log" } } }} }, &out.writer);
+    var view: Agent = .{};
+    try view.show(.{ .status = 1, .diagnostics_text = "", .events = &.{.{ .cell = 1, .seq = 1, .what = .{ .Refused = .{ .touch = .{ .act = .Write, .target = "log" }, .grant = "fs=rw:log" } } }} }, &out.writer);
     try t.expectEqualStrings("Refused Write log. Use --grant 'fs=rw:log'\n", out.written());
 }

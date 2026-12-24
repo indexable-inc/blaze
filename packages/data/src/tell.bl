@@ -1,0 +1,82 @@
+//! A [`Build`] as the [`Sink`] of a value told: a document told to it is a [`Value`].
+
+#![blaze::limit(io)]
+
+use core::{alloc::Allocator, convert::Infallible};
+
+use blaze_own::String;
+use blaze_text::Show;
+use blaze_typed::Sink;
+
+use crate::{Build, Int, Value};
+
+/// Makes the value told. A key said twice keeps its first place and takes the last value.
+impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
+    type Error = Infallible;
+
+    fn null(&mut self) -> Result<(), Infallible> {
+        self.value(Value::Null);
+        Ok(())
+    }
+
+    fn bool(&mut self, value: bool) -> Result<(), Infallible> {
+        self.value(Value::Bool(value));
+        Ok(())
+    }
+
+    fn int(&mut self, value: i64) -> Result<(), Infallible> {
+        self.value(Value::Int(Int::from_i64(value)));
+        Ok(())
+    }
+
+    fn uint(&mut self, value: u64) -> Result<(), Infallible> {
+        self.value(Value::Int(Int::from_u64(value)));
+        Ok(())
+    }
+
+    fn float(&mut self, value: f64) -> Result<(), Infallible> {
+        self.value(Value::Float(value));
+        Ok(())
+    }
+
+    fn text(&mut self, value: &str) -> Result<(), Infallible> {
+        let text = String::from_str_in(value, self.alloc().clone());
+        self.value(Value::Text(text));
+        Ok(())
+    }
+
+    fn shown<T: Show + ?Sized>(&mut self, value: &T) -> Result<(), Infallible> {
+        let mut text = String::new_in(self.alloc().clone());
+        value.show(&mut text);
+        self.value(Value::Text(text));
+        Ok(())
+    }
+
+    fn start_list(&mut self, len: usize) -> Result<(), Infallible> {
+        Build::start_list(self, len);
+        Ok(())
+    }
+
+    fn start_map(&mut self, len: usize) -> Result<(), Infallible> {
+        Build::start_map(self, len);
+        Ok(())
+    }
+
+    fn key(&mut self, key: &str) -> Result<(), Infallible> {
+        let key = String::from_str_in(key, self.alloc().clone());
+        self.key_last_wins(key);
+        Ok(())
+    }
+
+    fn key_shown<T: Show + ?Sized>(&mut self, key: &T) -> Result<(), Infallible> {
+        let mut text = String::new_in(self.alloc().clone());
+        key.show(&mut text);
+        self.key_last_wins(text);
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), Infallible> {
+        Build::end(self);
+        Ok(())
+    }
+}

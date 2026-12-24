@@ -4,7 +4,7 @@
 //! CAM, 2D vector SVG cross-sections via SIMD sampling, and classic or studio-lit pictures of any
 //! solid.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{
     CadPlant, CompileOpts, Detail, Ex, Graph, InspectError, Lanes, Placement, Points, Scratch, Solid, compile, eval_box_with, eval_points,

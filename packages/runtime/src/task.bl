@@ -151,10 +151,7 @@ pub enum Layout {
 
 impl Layout {
     /// How many tasks it runs at once: what [`Scope::must_overlap`] asks of it.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn workers(self) -> u32 {
         match self {
             Layout::Inline => 1,
@@ -437,9 +434,7 @@ impl Live {
         }
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn workers(&self) -> u32 {
         self.workers.get()
     }
@@ -451,9 +446,7 @@ impl Live {
         self.cx.pool().map_or(1, Pool::groups)
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn narrow_workers(&self, most: NonZeroU32, class: Class) {
         self.workers.set(self.workers.get().min(most.get()));
         if class == Class::Background {
@@ -461,38 +454,35 @@ impl Live {
         }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     fn cancel(&self) {
         self.cx.cancel();
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn running(&self) -> usize {
         let queued = self.shared.as_ref().map_or(0, |tally| tally.running());
         self.running.get().saturating_add(queued)
     }
 
     #[track_caller]
-    fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.spawn_optional(None, name, scratch, task)
     }
 
     #[track_caller]
-    fn spawn_optional<T: Send, E: fmt::Display>(
-        &self,
+    fn spawn_optional<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: Option<u32>,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         let (index, frame) = match self.prepare(name, scratch) {
             Ok(prepared) => prepared,
             Err(failed) => return failed,
@@ -527,12 +517,12 @@ impl Live {
     }
 
     #[track_caller]
-    fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         // The task and its spawner.
         let needed = 2;
         let have = self.workers();
@@ -657,6 +647,9 @@ pub struct SupervisorScope<'p> {
     unfinished: Unfinished,
 }
 
+/// The handle borrows the scope and bounds the lifetime of captured loans.
+/// Joining consumes the handle. Only scheduling state needs shared ownership.
+///
 /// One task of a scope, from [`Scope::may_overlap`] or [`Scope::must_overlap`]: finished by [`Task::join`], before its scope
 /// is. Linear for the scope's reason; dropping one in a panic drops its outcome, which its
 /// scope has seen already.
@@ -766,12 +759,12 @@ impl<'p> Scope<'p> {
     /// group: a spawn never waits for room and never grows a queue). The closure and its result
     /// are `Send` in every layout, so code proven under `Inline` runs unchanged on the pool.
     #[track_caller]
-    pub fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.may_overlap(name, scratch, task)
     }
 
@@ -786,13 +779,13 @@ impl<'p> Scope<'p> {
     /// [`Scope::groups`]) so the task and any sub-tasks it spawns stay warm inside one L3/CCX
     /// cluster on multi-cluster CPUs (EPYC, Graviton, Apple Silicon).
     #[track_caller]
-    pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap_in_group<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: u32,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.spawn_optional(Some(group), name, scratch, task)
     }
 
@@ -810,20 +803,18 @@ impl<'p> Scope<'p> {
     /// `workers - 1` tasks out (its budget, the spawner being one): a spawn never waits for a
     /// worker.
     #[track_caller]
-    pub fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         self.live.must_overlap(name, scratch, task)
     }
 
     /// How many of its tasks the scope runs at once: the layout's [`Layout::workers`], narrowed
     /// by [`Scope::narrow_workers`]. One under `Inline`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn workers(&self) -> u32 {
         self.live.workers()
     }
@@ -834,34 +825,27 @@ impl<'p> Scope<'p> {
     /// scope narrowed to [`Class::Background`] queues its tasks, and the scopes in them, on the
     /// pool's background queues: on a background worker (macOS: an efficiency core, at utility
     /// QoS), or on a foreground worker only when it sees no foreground work.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn narrow_workers(&self, most: NonZeroU32, class: Class) {
         self.live.narrow_workers(most, class);
     }
 
     /// Cancels the scope: the next wait of each task under it ends with
     /// [`Stopped::Cancelled`].
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn cancel(&self) {
         self.live.cancel();
     }
 
     /// The scope's own context.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn cx(&self) -> &Cx {
         &self.live.cx
     }
 
     /// How many of its tasks are running (or, under `Threads`, queued) now: none, under
     /// `Inline`, outside a task.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn running(&self) -> usize {
         self.live.running()
     }
@@ -904,12 +888,12 @@ impl<'p> SupervisorScope<'p> {
     /// Spawns `task` inside this supervisor scope. An error or panic in `task` is captured on its
     /// [`Task::join`] result WITHOUT cancelling healthy sibling tasks.
     #[track_caller]
-    pub fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.may_overlap(name, scratch, task)
     }
 
@@ -920,64 +904,55 @@ impl<'p> SupervisorScope<'p> {
 
     /// Like [`SupervisorScope::may_overlap`], steering the task onto L3-cache `group`.
     #[track_caller]
-    pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap_in_group<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: u32,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.spawn_optional(Some(group), name, scratch, task)
     }
 
     /// Runs `task` concurrently beside its spawner inside this supervisor scope, isolating its
     /// failure from siblings.
     #[track_caller]
-    pub fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         self.live.must_overlap(name, scratch, task)
     }
 
     /// How many of its tasks the supervisor scope runs at once.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn workers(&self) -> u32 {
         self.live.workers()
     }
 
     /// Narrows the supervisor scope's worker concurrency and queue class.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn narrow_workers(&self, most: NonZeroU32, class: Class) {
         self.live.narrow_workers(most, class);
     }
 
     /// Cooperatively cancels this supervisor scope and all of its children (without cancelling
     /// the enclosing parent context).
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn cancel(&self) {
         self.live.cancel();
     }
 
     /// The supervisor scope's own context.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn cx(&self) -> &Cx {
         &self.live.cx
     }
 
     /// How many of its tasks are currently running or queued.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn running(&self) -> usize {
         self.live.running()
     }
@@ -1362,9 +1337,7 @@ where
 
 impl<T> Task<'_, T> {
     /// Its name in its scope.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &'static str {
         self.name
     }
@@ -1399,18 +1372,16 @@ pub struct Panicked {
 
 impl Panicked {
     /// The job that panicked: the span of the context [`isolate`] was given. Free.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn task(&self) -> &'static str {
         self.task
     }
 
     /// What the panic said: its message where it carried text (`panic!("..")`, formatted or
     /// not), else `a payload that is not text`. Read in place: no allocation, two type checks.
-    #[blaze::nopanic(trusted = "Any::type_id is a compiler-generated constant TypeId read")]
-    #[blaze::noalloc(trusted = "Any::type_id allocates nothing")]
-    #[blaze::nonblocking(trusted = "Any::type_id never blocks")]
+    #[blaze::limit(panic, trusted = "Any::type_id is a compiler-generated constant TypeId read")]
+    #[blaze::limit(alloc, trusted = "Any::type_id allocates nothing")]
+    #[blaze::limit(block, trusted = "Any::type_id never blocks")]
     pub fn said(&self) -> &str {
         match self.payload.downcast_ref::<&'static str>() {
             Some(said) => *said,

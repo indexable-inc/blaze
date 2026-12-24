@@ -1263,3 +1263,20 @@ fn declared_rejects_packed_and_unsound_nested_fields() {
     assert!(std::panic::catch_unwind(|| Verdict::MisalignedField.assert()).is_err());
     assert!(std::panic::catch_unwind(|| Verdict::UnsoundField.assert()).is_err());
 }
+
+#[test]
+fn reflected_schema_preserves_the_explicit_field_frames() {
+    let explicit = <Leaf as Declared>::SCHEMA;
+    {
+        crate::record! {
+            #[derive(Clone, Copy)]
+            struct Leaf: 1 {
+                value: u32,
+                flag: bool,
+                kind: Kind,
+                pad: [u8; 2],
+            }
+        }
+        assert_eq!(<Leaf as Declared>::SCHEMA, explicit);
+    }
+}

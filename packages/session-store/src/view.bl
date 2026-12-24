@@ -1,0 +1,170 @@
+//! Bind the compiler's written refs (including the declaration) to store
+//! identities at import. Ranges are relative to the lossless item, including
+//! its leading gap. A new syntax digest requires a fresh set of bindings.
+type Id = code_store::Id;
+type Digest = code_store::Digest;
+
+#[derive(Clone, Copy)]
+pub type Binding<'a>(
+    pub start: usize,
+    pub spelling: &'a [u8],
+    pub target: Id,
+    pub shorthand: bool,
+)
+
+/// No scanning for words. A token can rewrite only its own spelling.
+/// The shorthand field and the value it was initialized from may diverge.
+pub fn print<'a>(text: &[u8], bindings: &[Binding<'_>],
+    move mut name: impl FnMut(Id) -> Result<&'a [u8],store::Error>,
+    move mut write: impl FnMut(&[u8]) -> Result<(),store::Error>) -> Result<(),store::Error>
+{
+    let mut cursor = 0;
+    for b in bindings {
+        let end = b.start.checked_add(b.spelling.len()).ok_or(store::Error::Corrupt)?;
+        if b.spelling.is_empty() || text.get(b.start..end) != Some(b.spelling) {
+            return Err(store::Error::Corrupt);
+        }
+        write(text.get(cursor..b.start).ok_or(store::Error::Corrupt)?)?;
+        let current = name(b.target)?;
+        write(current)?;
+        if b.shorthand && current != b.spelling {
+            write(b": ")?;
+            write(b.spelling)?;
+        }
+        cursor = end;
+    }
+    write(text.get(cursor..).ok_or(store::Error::Corrupt)?)
+}
+
+pub type View<'a>(
+    published: Option<code_store::Root>,
+    state: git_view::State<'a>,
+)
+
+impl<'a> View<'a> {
+    pub fn state(self) -> &git_view::State<'a> { &self.state }
+
+    pub fn export(move self, db: &mut impl git::storage::ObjectStore<'a>,
+        move metadata: git_view::Metadata<'_>) -> Result<git_view::Oid,git_view::Error>
+        using alloc: own::Alloc<'a>
+    {
+        let mut state = self.state;
+        git_view::export_commit(mut db, mut state, Some(metadata))
+    }
+}
+
+impl<'s> super::State<'s> {
+    /// Materialize only on request. Keep the view as the base for saves.
+    /// Callers provide labels interned by digest and compiler bindings
+    /// keyed by identity AND syntax, refusing incomplete resolution.
+    pub fn project<'a,'b>(self, cx: &runtime::Cx, db: &store::Store<'_>,
+        rows: &mut [code_store::Row], scratch: &mut [code_store::Row],
+        refs: impl Fn(Id,Digest) -> Result<&'b [Binding<'b>],store::Error>,
+        label: impl Fn(Digest) -> Result<&'b [u8],store::Error>)
+        -> Result<View<'a>,git_view_store::Error> using alloc: own::Alloc<'a>
+    {
+        let rows = rows.get_mut(..self.rows.len()).ok_or(git_view_store::Error::Scratch)?;
+        for (out,(id,value)) in rows.iter_mut().zip(self.rows.iter()) {
+            *out = code_store::Row { id, value: Some(value) };
+        }
+        let snapshot = code_store::Snapshot { head: self.root, read: self.root, rows, concurrent: 0 };
+        let state = git_view_store::project(cx, db, &snapshot, mut scratch, |id, _, text, out| {
+            let Some(code_store::Value::Definition { syntax, .. }) = self.get(id) else {
+                return Err(store::Error::Corrupt);
+            };
+            let bindings = refs(id, syntax)?;
+            print(text, bindings, |target| {
+                let Some(code_store::Value::Definition { name, .. }) = self.get(target) else {
+                    return Err(store::Error::Corrupt);
+                };
+                label(name)
+            }, |bytes| {
+                with alloc = alloc { out.try_extend_from_slice(bytes) }.map_err(|_| store::Error::Scratch)
+            })
+        })?;
+        Ok(View { published: self.published.then_some(self.root), state })
+    }
+}
+
+#[test]
+fn rename_only_bound_words() {
+    let input = b"f(); // f";
+    let binding = Binding { start: 0, spelling: b"f", target: 7, shorthand: false };
+    let mut result = [0u8; 14];
+    let mut n = 0;
+    let rendered = print(input, &[binding], |id| {
+        assert_eq!(id, 7);
+        Ok(b"longer")
+    }, |bytes| {
+        result[n..n + bytes.len()].copy_from_slice(bytes);
+        n += bytes.len();
+        Ok(())
+    });
+    assert!(rendered.is_ok());
+    assert_eq!(&result, b"longer(); // f");
+    assert!(print(b"g()", &[binding], |_| Ok(b"x"), |_| Ok(())).is_err());
+    assert!(print(input, &[binding,binding], |_| Ok(b"x"), |_| Ok(())).is_err());
+}
+
+type Dir = blaze_file_system::Dir<blaze_file_system::ReadWrite>;
+type Error = git_view_store::Error;
+
+/// Only materialize into a caller-owned view. Starting from empty means
+/// checkout never asks the adapter to remove a leaf.
+pub fn checkout<'a>(cx: &runtime::Cx, dir: &Dir, view: &View<'a>)
+    -> Result<(),Error> using alloc: own::Alloc<'a>
+{
+    let empty = git_view::State {
+        files: git_view::Files::new_in(alloc), original: git_view::Buffer::new_in(alloc),
+    };
+    git_view_store::follow(cx, dir, &empty, view.state())
+}
+
+/// Build the identity lookup used by git_view_store::saved. A printed
+/// caller has different bytes after a rename, even though its stored syntax
+/// has not changed. Match by file and emission order at the published head.
+/// Refuse a parser that grouped the output differently, or a sparse order
+/// that requires a whole-file renumbering before a partial save.
+pub fn saved<'a>(dir: &Dir, folder: &git_view::Folder<'_>, branch: &mut git_view_store::Branch<'_, '_>,
+    view: &View<'a>, path: &path::Path, ordered: &mut [code_store::Row],
+    lookup: &mut [code_store::Row]) -> Result<Option<git_view_store::Receipt>,Error>
+    using alloc: own::Alloc<'a>
+{
+    if view.published != Some(folder.read) || folder.read != branch.snapshot.head ||
+        folder.read != branch.snapshot.read {
+        return Err(Error::Identity);
+    }
+    let view = view.state();
+    let db = branch.store;
+    let owner = db.put(path.as_str().as_bytes()).map_err(Error::Disk)?;
+    let rows = branch.snapshot.file(owner, mut ordered).map_err(Error::Transaction)?;
+    let prior = view.files.iter().find(|f| f.path.as_slice() == path.as_str().as_bytes());
+    let files = match prior {
+        Some(file) => core::slice::from_ref(file),
+        None => &[],
+    };
+    let items = git_view::items(files).map_err(Error::View)?;
+    if items.len() != rows.len() { return Err(Error::Identity); }
+    let lookup = lookup.get_mut(..branch.snapshot.rows.len()).ok_or(Error::Scratch)?;
+    lookup.copy_from_slice(branch.snapshot.rows);
+    for (row, item) in rows.iter().zip(items.iter()) {
+        match row.value {
+            Some(code_store::Value::Definition { place, .. }) if place == item.place && item.name.is_some() => {}
+            Some(code_store::Value::File { .. }) if item.name.is_none() => {}
+            None | Some(code_store::Value::Definition { .. }) | Some(code_store::Value::File { .. }) =>
+                return Err(Error::Identity),
+        }
+        let slot = lookup.iter_mut().find(|r| r.id == row.id).ok_or(Error::Identity)?;
+        slot.value = Some(code_store::disk::intern(db, item.path, item.name, item.place,
+            item.bytes, item.mode).map_err(Error::Disk)?);
+    }
+    let snapshot = code_store::Snapshot {
+        head: folder.read, read: folder.read, rows: lookup, concurrent: 0,
+    };
+    let mut mapped = git_view_store::Branch {
+        cx: branch.cx, store: db, snapshot: &snapshot, fresh: branch.fresh,
+        author: branch.author, message: branch.message, changes: branch.changes,
+        rows: branch.rows, guesses: branch.guesses,
+    };
+    git_view_store::saved(branch.cx, dir, folder, mut mapped, view, path)
+}

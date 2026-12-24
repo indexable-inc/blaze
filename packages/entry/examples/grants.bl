@@ -1,14 +1,15 @@
-//! A program that says what it takes (blaze_entry::grant): standard output, and one folder read only.
+//! A program that says what it takes (blaze_grant::grant): standard output, and one folder read only.
 //! Started with no run spec it is refused, saying the grant and its fix; started with one on
 //! file descriptor 3 (`blaze run` writes it, or `3< spec.json` by hand), it prints the
 //! folder's `hello.txt`.
 
-#![feature(macro_attr)]
 #![forbid(unsafe_code)]
 
 use blaze_path::Path;
 use blaze_runtime::Cx;
-use blaze_entry::{entry::Error, fs::{Dir, ReadOnly}, out::Out};
+use blaze_entry::{entry::Error};
+use blaze_file_system::{Dir, ReadOnly};
+use blaze_output::out::Out;
 
 #[blaze_entry::main]
 fn main(cx: &Cx, out: Out, data: Dir<ReadOnly>) -> Result<(), Error> {

@@ -130,6 +130,7 @@ fn parse(a: A, args: []const Z) !Job {
         if (rest.len > 1 and is(rest[0], "+library")) {
             try grants.append(a, .{ .path = rest[1], .rights = .{ .read_file = true }, .required = true });
             rest = rest[2..];
+            if (rest.len > 0 and is(rest[0], "+tools")) return error.HostArguments;
         }
         if (rest.len > 2 and is(rest[0], "+tools")) {
             job.forks = true;
@@ -360,7 +361,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         const time = now();
         if (time - looked < look_each) continue;
         looked = time;
-        const sum = try s.tree.look();
+        const sum = try s.tree.?.look();
         if (sum.count > @import("linux_tree.zig").most) return .processes;
         if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));

@@ -26,10 +26,7 @@
 //!   and deterministic [`Script`] unit tests.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![cfg_attr(blaze, feature(lang_items))]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
@@ -237,7 +234,7 @@ impl<#[blaze::linear] Child, #[blaze::linear] K> Call<Child, K> {
 /// Its associated types (`Waits`, `Next`) state the node's incoming answer type and every outgoing
 /// edge directly in the signature. `Ctx` carries explicit non-storable capabilities needed during
 /// transitions (such as `&BrandedBump<'id, Frame>` from `drop-with.md`), keeping state structs
-/// compact and `#![blaze::sans_io]`-clean.
+/// compact and `#![blaze::limit(io)]`-clean.
 pub trait Waiting<Ctx = ()>: Sized {
     /// The typed request whose answer resumes this state.
     type Waits: Request;
@@ -297,7 +294,7 @@ impl<R, W, T, E> Step<R, W, T, E> {
 /// returned only after the cancelled operation completes, never before.
 #[blaze::linear]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Race<A, B> {
+pub struct Race<#[blaze::linear] A, #[blaze::linear] B> {
     pub first: A,
     pub second: B,
 }

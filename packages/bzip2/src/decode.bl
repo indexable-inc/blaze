@@ -35,7 +35,7 @@
 //! order of magnitude expected is tens of MB/s of output per core, the reference's own range.
 //! It runs once per pinned archive per machine, so clarity comes first.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

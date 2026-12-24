@@ -2,8 +2,6 @@
 //! Query answers compare exactly, including order and missing rows.
 #![forbid(unsafe_code)]
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 
 pub trait State: Copy {
     type Key: Copy + Ord;
@@ -24,9 +22,9 @@ pub trait State: Copy {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Error<S: State> {
-    Rejected(S::Error), Missing, Dependent(usize),
-    WrongName, Exhausted, Delivery, Allocation(own::AllocFailure),
+pub type Error<S: State> {
+    Rejected(S::Error) | Missing | Dependent(usize) |
+    WrongName | Exhausted | Delivery | Allocation(own::AllocFailure)
 }
 
 /// Must be deterministic and free of external effects on every rerun.
@@ -34,10 +32,10 @@ pub enum Error<S: State> {
 pub type Body<'a,S> = fn(&mut Tx<'a,S>, <S as State>::Input) -> Result<(), Error<S>>;
 
 #[derive(Clone, Copy)]
-pub enum Read<S: State> {
-    Key(S::Key, Option<S::Value>),
-    Range(S::Query, S::Answer),
-    Query(S::Query, S::Answer),
+pub type Read<S: State> {
+    Key(S::Key, Option<S::Value>) |
+    Range(S::Query, S::Answer) |
+    Query(S::Query, S::Answer)
 }
 
 impl<S: State> Read<S> {
@@ -50,32 +48,32 @@ impl<S: State> Read<S> {
 }
 
 #[derive(Clone, Copy)]
-enum Step<S: State> {
-    Saw(Read<S>),
-    Failed(S::Key, Option<S::Value>),
-    Write(S::Key, Option<S::Value>, Option<S::Value>),
-    Join(S::Key, Option<S::Value>, S::Value, Combine<S::Value>),
-    Send(S::Mail),
-    Save, Restore, Keep,
+type Step<S: State> {
+    Saw(Read<S>) |
+    Failed(S::Key, Option<S::Value>) |
+    Write(S::Key, Option<S::Value>, Option<S::Value>) |
+    Join(S::Key, Option<S::Value>, S::Value, Combine<S::Value>) |
+    Send(S::Mail) |
+    Save | Restore | Keep
 }
 
 /// Retain reads even inside failed parts. Their errors may affect control
 /// flow. Replay private writes between Save and Restore to validate them.
-pub struct Tx<'a, S: State + 'a> {
+pub type Tx<'a, S: State + 'a>(
     // Never expose a copyable recording to the body. Restoring a local
     // copy after observing a key would silently erase the dependency.
     trace: Trace<'a,S>,
-}
+)
 
 #[derive(Clone, Copy)]
-struct Trace<'a, S: State + 'a> {
+type Trace<'a, S: State + 'a>(
     state: S,
     steps: Map<'a,usize,Step<S>>,
     written: Map<'a,S::Key,usize>,
     order: Map<'a,usize,S::Key>,
     mail: Map<'a,usize,S::Mail>,
     failure: Option<own::AllocFailure>,
-}
+)
 
 impl<'a,S: State + 'a> Tx<'a,S> {
     fn new(state: S, arena: own::Arena<'a>) -> Self {
@@ -171,7 +169,7 @@ impl<'a,S: State + 'a> Tx<'a,S> {
 
 }
 
-enum Conflict<S: State> { Changed(Read<S>), Storage(own::AllocFailure) }
+type Conflict<S: State> { Changed(Read<S>) | Storage(own::AllocFailure) }
 
 impl<'a, S: State + 'a> Trace<'a,S> {
     fn keys(self) -> impl Iterator<Item = S::Key> + 'a { self.order.values() }
@@ -232,14 +230,14 @@ fn join<V: Copy + converge::Merge>(move old: Option<V>, move delta: V) -> Result
 }
 
 #[derive(Clone, Copy)]
-pub struct Record<'a, S: State + 'a> {
+pub type Record<'a, S: State + 'a>(
     owner: u64,
     base: u64,
     body: Option<Body<'a,S>>,
     input: S::Input,
     tx: Trace<'a,S>,
     retried: bool,
-}
+)
 
 impl<'a, S: State + 'a> Record<'a,S> {
     pub fn read(self) -> S { self.tx.state }
@@ -290,7 +288,7 @@ impl<'a, S: State + 'a> Record<'a,S> {
 
 /// The owner supplies a unique stable id and journal storage. Only the
 /// prefix returned by log() is committed. Drop a preview to cancel.
-pub struct Name<'a, S: State + 'a> {
+pub type Name<'a, S: State + 'a>(
     id: u64,
     initial: S,
     head: S,
@@ -299,7 +297,7 @@ pub struct Name<'a, S: State + 'a> {
     parent: Option<(u64, u64)>,
     blocked: Option<Blocked<S>>,
     cursor: (usize, usize),
-}
+)
 
 impl<'a, S: State + 'a> Name<'a,S> {
     pub fn new(id: u64, initial: S, arena: own::Arena<'a>) -> Self {
@@ -365,7 +363,7 @@ impl<'a, S: State + 'a> Name<'a,S> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Blocked<S: State> {
+pub type Blocked<S: State>(
     pub transaction: usize,
     pub read: Option<Read<S>>,
     pub parent: u64,
@@ -373,7 +371,7 @@ pub struct Blocked<S: State> {
     pub changed_at: u64,
     pub change: Option<S::Input>,
     pub reason: Error<S>,
-}
+)
 
 impl<'a, S: State + 'a> Name<'a,S> {
     pub fn branch(self, id: u64) -> Name<'a,S> {
@@ -460,11 +458,11 @@ impl<'a, S: State + 'a> Name<'a,S> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Number {
+pub type Number(
     pub name: u64,
     pub transaction: usize,
     pub slot: usize,
-}
+)
 
 impl<'a, S: State + 'a> Record<'a,S> {
     fn mail(self, index: usize) -> Option<S::Mail> {
@@ -513,16 +511,16 @@ mod ordinary;
 #[cfg(test)]
 mod tree;
 pub use persistent::{Tree as Map, Change, List, Set};
-#[blaze::sans_io]
+#[blaze::limit(io)]
 mod world;
 pub use world::{World, Named, Preview, part};
 
 #[derive(Debug)]
-pub enum LandError<E> {
-    Body(E),
-    WrongName,
-    Missing(usize),
-    Dependent(usize),
-    Broken(&'static str),
-    Allocation(own::AllocFailure),
+pub type LandError<E> {
+    Body(E) |
+    WrongName |
+    Missing(usize) |
+    Dependent(usize) |
+    Broken(&'static str) |
+    Allocation(own::AllocFailure)
 }

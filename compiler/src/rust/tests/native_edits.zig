@@ -51,24 +51,25 @@ const State = struct {
     }
 };
 
-fn build(a: A, source: S, home: ?S, fault: bool, hits: *usize) !struct { executable.Image, u32 } {
+fn build(a: A, source: S, files: ?*native.TestFiles, fault: bool, hits: *usize) !struct { executable.Image, u32, mono.footprint.Test } {
     const target = executable.Target.host orelse return error.SkipZigTest;
     var product: mono.Product = .{ .target = target.convention() };
-    try @import("../compile.zig").single(a, source, null, &product);
-    const image = try native.build(a, t.io, home, target, &product.module, hits, .{ .name = "edit", .omit_instructions = fault });
-    return .{ image, product.entry };
+    const test_case = try @import("../compile.zig").child(a, source, &product);
+    const image = try native.build(a, t.io, if (files == null) null else "memory", target, &product.module, hits, .{ .name = "edit", .files = files, .omit_instructions = fault });
+    return .{ image, product.entry, test_case };
 }
 
 fn sequence(fault: bool) !void {
     const trial = try @import("reuse.zig").EditRun.init();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
-    defer t.allocator.free(home);
+    std.debug.print("native BLAZE_SEED={d} BLAZE_EDIT_FUEL={d}\n", .{ trial.seed, trial.count });
+    var files: native.TestFiles = .{ .a = t.allocator };
+    defer files.deinit();
     var prng = std.Random.DefaultPrng.init(trial.seed);
     var state: State = .{};
     var before = state;
     var hits: usize = 0;
+    var answers: std.AutoHashMapUnmanaged(mono.footprint.Key, i32) = .empty;
+    defer answers.deinit(t.allocator);
     for (0..trial.count + 1) |i| {
         if (i != 0) {
             const kind = std.enums.values(Edit)[(i - 1) % std.enums.values(Edit).len];
@@ -82,20 +83,27 @@ fn sequence(fault: bool) !void {
         const source = try state.source(a);
         errdefer if (!fault) std.debug.print("seed {d}, edit {d}\n{s}\n", .{ trial.seed, i, source });
         var reused: usize = 0;
-        const cold, const entry = try build(a, source, null, false, &reused);
-        const hot, const at = try build(a, source, home, fault, &reused);
+        const cold, const entry, const fresh = try build(a, source, null, false, &reused);
+        const hot, const at, const kept = try build(a, source, &files, fault, &reused);
         hits += reused;
         const want = try cold.link(a, entry, "edit");
         const got = try hot.link(a, at, "edit");
         if (!std.mem.eql(u8, want, got)) return error.DifferentProgram;
         var code = switch (hot) {
-            inline else => |*compiled| try @import("../../codegen/jit.zig").JitArena.load(a, compiled),
+            inline .aarch64_macos, .aarch64_linux, .x86_64_linux, .x86_64_windows => |*compiled| try @import("../../codegen/jit.zig").JitArena.load(a, compiled),
         };
         defer code.deinit();
         const run = try code.getFn(*const fn () callconv(.c) i32, at);
-        try t.expectEqual(state.answer(), run());
+        const value = run();
+        try t.expectEqual(state.answer(), value);
+        try t.expectEqualDeep(fresh, kept);
+        if (kept.fixed and kept.outside == null) {
+            const slot = try answers.getOrPut(t.allocator, kept.key);
+            if (slot.found_existing) try t.expectEqual(slot.value_ptr.*, value) else slot.value_ptr.* = value;
+        }
     }
     try t.expect(hits != 0);
+    try t.expect(answers.count() != 0);
 }
 
 test "rust.mono native edits give the exact linked program and answer" {

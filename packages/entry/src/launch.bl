@@ -1,4 +1,4 @@
-//! The process's side of the launcher `#[blaze_entry::main]` makes (crate::grant): the run spec read
+//! The process's side of the launcher `#[blaze_entry::main]` makes (blaze_grant::grant): the run spec read
 //! from file descriptor 3, the native world made from it, and `main` run on it. Rust std is
 //! named here as in the rest of `rt`: to open the descriptor, to read it with a deadline, and to
 //! hand a path to the driver.
@@ -19,7 +19,7 @@ use blaze_text::{Writes as _, text_in};
 
 extern crate std;
 use self::std::io::Read as _;
-use crate::{
+use blaze_grant::{
     grant::{Given, LaunchAlloc, Manifest, Prepared, Refused, Started, main_of, prepare},
     spec::{RunSpec, SPEC_HEADER, SPEC_LIMITS},
 };
@@ -44,7 +44,7 @@ use blaze_runtime::{
 /// written nowhere.
 pub fn run_with_heap_at<R: Outcome>(
     os: &'static blaze_core::Os,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    level: fn(&blaze_args::Args) -> blaze_telemetry::Level,
     main: impl FnOnce(&Cx, Io, Heap) -> R,
 ) -> Exit {
     run_from_start(os, || process_start(os), level, main)
@@ -53,7 +53,7 @@ pub fn run_with_heap_at<R: Outcome>(
 fn run_from_start<R: Outcome>(
     os: &'static blaze_core::Os,
     start: impl FnOnce() -> Result<&'static block::Block, String>,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    level: fn(&blaze_args::Args) -> blaze_telemetry::Level,
     main: impl FnOnce(&Cx, Io, Heap) -> R,
 ) -> Exit {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -62,7 +62,7 @@ fn run_from_start<R: Outcome>(
     let world = start().and_then(|block| {
         let args = ArgList::process(block);
         // clone: the arguments' list (a borrow of the start block), read once by `level`.
-        let chosen = level(&crate::args::Args::from_list(args.clone()));
+        let chosen = level(&blaze_args::Args::from_list(args.clone()));
         let alloc = heap.shared();
         let io = open_native_with_telemetry(
             os,
@@ -98,7 +98,7 @@ pub unsafe fn run_with_argv<R: Outcome>(
     os: &'static blaze_core::Os,
     argc: core::ffi::c_int,
     argv: *const *const core::ffi::c_char,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    level: fn(&blaze_args::Args) -> blaze_telemetry::Level,
     main: impl FnOnce(&Cx, Io, Heap) -> R,
 ) -> Exit {
     // SAFETY: the caller promises program-lifetime strings and a readable vector.
@@ -208,8 +208,8 @@ pub fn launch_call<R: Outcome>(
     if exit.0 == Status::REFUSED { Exit(Status(2)) } else { exit }
 }
 
-fn offered(word: &str) -> Option<(crate::grant::Kind, &str)> {
-    use crate::grant::Kind;
+fn offered(word: &str) -> Option<(blaze_grant::grant::Kind, &str)> {
+    use blaze_grant::grant::Kind;
     if let Some(path) = word.strip_prefix("fs=ro:") {
         return Some((Kind::Dir { write: false }, path));
     }
@@ -220,11 +220,11 @@ fn offered(word: &str) -> Option<(crate::grant::Kind, &str)> {
 }
 
 fn candidates(
-    param: &crate::grant::Param,
+    param: &blaze_grant::grant::Param,
     grants: &[String],
     alloc: LaunchAlloc,
 ) -> blaze_own::Vec<blaze_own::String<LaunchAlloc>, LaunchAlloc> {
-    use crate::grant::{Form, Kind};
+    use blaze_grant::grant::{Form, Kind};
     let mut choices = blaze_own::Vec::new_in(alloc);
     let kinds = match param.form {
         Form::Many => return choices,
@@ -237,12 +237,12 @@ fn candidates(
             if held != kind && !matches!((held, kind), (Kind::Dir { write: true }, Kind::Dir { write: false })) {
                 continue;
             }
-            if crate::grant::compose_scope(kind, param.narrow, value, alloc).is_err() {
+            if blaze_grant::grant::compose_scope(kind, param.narrow, value, alloc).is_err() {
                 continue;
             }
             let choice = text_in(alloc, |out| {
                 if matches!(param.form, Form::OneOf(_)) {
-                    out.str(crate::grant::prefix(kind)).str(":");
+                    out.str(blaze_grant::grant::prefix(kind)).str(":");
                 }
                 out.str(value)
             });
@@ -383,7 +383,7 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
 #[cfg(test)]
 #[test]
 fn call_candidates_distinguish_missing_unique_and_ambiguous_scopes() {
-    use crate::grant::{Kind, Param};
+    use blaze_grant::grant::{Kind, Param};
     let alloc = blaze_own::testing::heap().shared();
     let read = Param::new("source", Kind::Dir { write: false });
     let write = Param::new("dest", Kind::Dir { write: true });

@@ -10,11 +10,11 @@ fn check(ok: bool) {
 }
 
 #[derive(Default)]
-struct Table {
+type Table(
     lists: Cell<usize>,
     stats: Cell<usize>,
     broken: bool,
-}
+)
 
 impl Disk for &Table {
     type Handle = ();
@@ -243,7 +243,7 @@ fn a_user_call_can_cross_a_size_test() {
     check(disk.lists.get() == 1 && disk.stats.get() == 1);
 }
 
-// The indirect write has no declared row. It may do I/O even on this fake disk.
+// The indirect write inherits the effects of the supplied audit sink.
 trait Audit {
     fn write(self, path: &String);
 }
@@ -260,14 +260,14 @@ fn record(out: &dyn Audit, path: &String) -> bool {
 }
 
 #[test]
-fn io_neither_moves_nor_allows_other_tests_to_cross() {
+fn indirect_write_neither_moves_nor_allows_other_tests_to_cross() {
     let disk = Table::default();
     let calls = Cell::new(0usize);
     let out: &dyn Audit = &calls;
     let list = || Query::new(Files::new(&disk, "src", false));
     let together = list().r#where(|f| f.size > 100 && record(out, &f.path) && f.is_dir);
     let plan = together.explain();
-    check(plan.contains("record(") && plan.contains("after size") && plan.contains("io"));
+    check(plan.contains("record(") && plan.contains("after size") && plan.contains("do what it was handed can do"));
     check(together.count().unwrap() == 0);
     check(calls.get() == 2 && disk.lists.get() == 1 && disk.stats.get() == 4);
     let separate =
@@ -276,7 +276,7 @@ fn io_neither_moves_nor_allows_other_tests_to_cross() {
     check(calls.get() == 4 && disk.lists.get() == 2 && disk.stats.get() == 8);
 }
 
-struct Generated(u64);
+type Generated(u64)
 
 impl Disk for Generated {
     type Handle = ();

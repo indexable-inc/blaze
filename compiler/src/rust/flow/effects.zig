@@ -71,6 +71,31 @@ pub fn state(sink: anytype, b: *const g.Body, st: g.Statement) !bool {
 
 pub const Filter = @import("../map.zig").Map(@import("../body/hir.zig").Origin, void);
 
+/// Memory that the compiler filled can hold functions. Nobody else makes them.
+fn constant(sink: anytype, op: g.Operand) !void {
+    if (op == .constant) try sink.constant(op.constant);
+}
+
+/// Whether a value made from bits can be a function that nobody made: `to` has a pointer to one or a `dyn`, and `from`
+/// has none, not even behind a pointer. An address of a place is none, since who filled the place made what is there.
+pub fn conjures(ts: ty.Types, from: ty.Ty, to: ty.Ty) bool {
+    return hides(ts, to, false) and !hides(ts, from, true);
+}
+fn hides(ts: ty.Types, t: ty.Ty, places: bool) bool {
+    return switch (ts.get(t)) {
+        .fn_ptr, .dynamic => true,
+        inline .ref, .ptr => |x| if (places) hides(ts, x.ty, places) else ts.tag(x.ty) == .dynamic,
+        inline .array, .slice => |x| hides(ts, x.elem, places),
+        .tuple => |x| for (ts.items(x.elems)) |e| {
+            if (hides(ts, e.term(), places)) break true;
+        } else false,
+        .adt => |x| for (ts.items(x.args)) |e| {
+            if (e.sort == .ty and hides(ts, e.term(), places)) break true;
+        } else false,
+        else => false,
+    };
+}
+
 fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
     const r = block.statements;
     // Stored flow retains terminator origins only. An unattributed state access
@@ -78,13 +103,23 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
     for (b.statements[r.start..][0..r.len], r.start..) |st, i| {
         if (filter) |f| if (b.statement_origins.len != 0 and !f.contains(b.statement_origins[i])) continue;
         if (try state(sink, b, st)) sink.seed(.state);
-        if (st == .assign and st.assign.value == .cast and st.assign.value.cast.kind == .reify_fn)
-            try sink.reify(b, st.assign.value.cast);
+        if (st == .assign) {
+            if (st.assign.value == .cast) try sink.cast(b, st.assign.value.cast);
+            switch (st.assign.value) {
+                .use => |op| try constant(sink, op),
+                inline .repeat, .cast, .unary => |v| try constant(sink, v.value),
+                inline .binary, .checked, .unchecked => |v| for ([_]g.Operand{ v.lhs, v.rhs }) |op| try constant(sink, op),
+                .aggregate => |v| for (b.operands[v.fields.start..][0..v.fields.len]) |op| try constant(sink, op),
+                .ref, .raw_ref, .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
+            }
+        }
     }
     if (filter) |f| if (!f.contains(block.origin)) return;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
             if (globals(b, c.args)) sink.seed(.state);
+            for (b.operands[c.args.start..][0..c.args.len]) |op| try constant(sink, op);
+            try constant(sink, c.callee);
             try sink.invoke(b, c);
         },
         .assert => |c| {
@@ -94,6 +129,7 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
         },
         .yield => |y| {
             if (global(y.value)) sink.seed(.state);
+            try constant(sink, y.value);
             sink.seed(.@"suspend");
         },
         .switch_int => |sw| if (global(sw.value)) sink.seed(.state),

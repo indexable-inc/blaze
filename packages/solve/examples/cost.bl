@@ -6,7 +6,6 @@
 //! `cargo run --release -p blaze-solve --example cost`
 
 #![forbid(unsafe_code)]
-#![feature(allocator_api)]
 
 use std::hint::black_box;
 use std::time::Instant;

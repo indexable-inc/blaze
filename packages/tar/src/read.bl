@@ -19,7 +19,7 @@
 // base-256), the checksum, the GNU `L`/`K` and pax `path`/`linkpath`/`size` records and the ustar
 // prefix; written here as a state machine fed in pieces, with the path rules above.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -311,6 +311,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
 }
 
 impl<A: Allocator, P> Drop for PlantedReader<A, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.alloc);
         with alloc = erased.handle() {

@@ -15,14 +15,14 @@ use crate::{entry::{Error, Status}, hosting::Hosting};
 
 const EXCHANGE: usize = 4096;
 
-fn hello(cx: &Cx, out: crate::out::Out) -> Result<(), Error> {
+fn hello(cx: &Cx, out: blaze_output::out::Out) -> Result<(), Error> {
     out.line(cx, "Hello, world!")?;
     Ok(())
 }
 
 /// What `#[blaze_entry::main]` makes of `hello` for a hosted start.
 fn hosted_hello(cx: &Cx, io: Io) -> Status {
-    let ran = hello(cx, match crate::entry::grant::<crate::out::Out>(&io, "out") {
+    let ran = hello(cx, match crate::entry::grant::<blaze_output::out::Out>(&io, "out") {
         Some(granted) => granted,
         None => return Status::REFUSED,
     });
@@ -31,7 +31,7 @@ fn hosted_hello(cx: &Cx, io: Io) -> Status {
 
 /// A program that asks the endpoint `api`, which a host gives only by a grant.
 fn hosted_net(_cx: &Cx, io: Io) -> Status {
-    match crate::entry::grant::<crate::net::Net>(&io, "api") {
+    match crate::entry::grant::<blaze_net::Net>(&io, "api") {
         Some(_) => Status::OK,
         None => Status::REFUSED,
     }
@@ -56,7 +56,7 @@ fn a_hosted_hello_writes_its_line_and_ends_ok() {
 /// What `#[blaze_entry::main]` makes of `fn main(cx: &Cx, out: Out)` (the owner's hello, D104) for a
 /// hosted start.
 fn hosted_granted_hello(cx: &Cx, io: Io) -> Status {
-    let out = match crate::entry::grant::<crate::out::Out>(&io, "out") {
+    let out = match crate::entry::grant::<blaze_output::out::Out>(&io, "out") {
         Some(granted) => granted,
         None => return Status::REFUSED,
     };
@@ -162,7 +162,7 @@ fn a_hosted_world_is_reached_only_inside_its_run() {
 /// A sleep is an escaped `Effect::Timer`: the host waits for it on its driver, whose clock
 /// moves by the sleep; the program's clock is the host's.
 fn sleeper(cx: &Cx, io: Io) -> Status {
-    let clock = match crate::entry::grant::<crate::clock::Clock>(&io, "clock") {
+    let clock = match crate::entry::grant::<blaze_clock::Clock>(&io, "clock") {
         Some(clock) => clock,
         None => return Status::REFUSED,
     };
@@ -178,9 +178,9 @@ fn sleeper(cx: &Cx, io: Io) -> Status {
 fn an_escaped_timer_is_waited_for_by_the_host() {
     let io = Io::sim(4);
     let hosting = host(io.clone(), &[]);
-    let before = crate::clock::Clock::of(&io).expect("the simulation's clock").now();
+    let before = blaze_clock::Clock::of(&io).expect("the simulation's clock").now();
     assert_eq!(guest::start(&hosting.table(), sleeper), 0);
-    let after = crate::clock::Clock::of(&io).expect("the simulation's clock").now();
+    let after = blaze_clock::Clock::of(&io).expect("the simulation's clock").now();
     assert!(after.since_start() - before.since_start() >= Duration::from_millis(30));
 }
 

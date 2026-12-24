@@ -1,4 +1,7 @@
 features: (
+    // `Io::seen` and `Io::record`: a world counts each reach of its lock and each effect, and a test can send all of
+    // them through the queue. Always on, each effect would cost
+    // about 4 ns more, and about 37 ns when four threads use one world (loaded Mac, 2026-12-23).
     testing: [],
 ),
 test: ["testing"],

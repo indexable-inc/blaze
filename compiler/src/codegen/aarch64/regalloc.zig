@@ -39,6 +39,24 @@ const Arm = @import("../regalloc.zig").For(struct {
         };
     }
 
+    /// Instruction count of `emitImm64(rd, val, .native)` so register allocation
+    /// keeps expensive 3-4 word constants (e.g. 64-bit magic divisors) hoisted
+    /// ahead of 1-word small constants.
+    pub fn constMaterializeCost(val: u64) u32 {
+        if (val == 0 or val == std.math.maxInt(u64)) return 1;
+        const shift: u6 = @intCast(@ctz(val) & 0x30);
+        if (val >> shift <= 0xffff) return 1;
+        const inv_shift: u6 = @intCast(@ctz(~val) & 0x30);
+        if (~val >> inv_shift <= 0xffff) return 1;
+        if (enc.encodeLogicalImm64(val) != null) return 1;
+        if (val & 0xffff != 0 and val >> 32 != 0 and enc.encodeLogicalImm64(val - 1) != null) return 2;
+        var chunks: u32 = 0;
+        inline for (0..4) |hw| {
+            if (@as(u16, @truncate(val >> (@as(u6, @intCast(hw)) * 16))) != 0) chunks += 1;
+        }
+        return chunks;
+    }
+
     /// The system's code behind the address of a thread-local returns in x0 and keeps x1 to x15.
     pub const THREAD_LOST: ?u16 = 1;
     pub const MAX_REGS = 32;

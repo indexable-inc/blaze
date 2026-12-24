@@ -481,23 +481,6 @@ test "rust.ext_comptime reflection refuses wrong domains and hidden members" {
     }
 }
 
-test "rust.ext_types a member loop cannot hide an impl that its scope replaces" {
-    const impls = "impl Low: Weigh for i32 { fn weigh(&self) -> i32 { 0 } } fn weigh<T: Weigh>(t: &T) -> i32 { t.weigh() } trait Far {} impl Far for i32 {} impl Off: Far for i32 {}";
-    for ([_]struct { []const u8, []const u8 }{
-        .{ "accepted", "let p = p(); with Off { inline for f in fields_of::<P>() { weigh(&p.[f]); } } 0" },
-        .{ "witness_unreached", "let p = p(); with Low { inline for f in fields_of::<P>() { weigh(&p.[f]); } } 0" },
-        .{ "witness_unreached", "let p = p(); with Low { inline for f in fields_of::<P>() { p.[f].weigh(); } } 0" },
-    }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var out: mono.Product = .{};
-        errdefer std.debug.print("{s}\n", .{case[1]});
-        const got = if (@import("../compile.zig").singleEdition(a, try source(a, impls, case[1]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
-        try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
-    }
-}
-
 test "rust.ext_comptime where const selects only true instances" {
     const pre = comptime blk: {
         @setEvalBranchQuota(1_000_000);

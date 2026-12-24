@@ -3,7 +3,7 @@
 //! Hardware-floor capability probes, datapath planners, and zero-C-library RDMA / NVMe wire ring
 //! batchers (`blaze_hw`).
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero heap allocations,
 //! zero stored allocators, zero `core::fmt`, and zero `as` casts:
 //!
 //! 1. **Strong Newtypes & Explicit Policy Enums (Rule 73, Rule 83):**
@@ -42,11 +42,8 @@
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(allocator_ext, custom_inner_attributes, default_field_values, register_tool)]
-#![register_tool(blaze)]
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::mem::size_of;
@@ -824,7 +821,7 @@ impl Show for NetDatapath {
 }
 
 impl NicCaps {
-    /// Projects a probed [`FastDatapathCap`] (from `blaze_entry::net::fast::probe_fast_datapath`) into
+    /// Projects a probed [`FastDatapathCap`] (from `blaze_net::fast::probe_fast_datapath`) into
     /// a [`NicCaps`] profile ready for [`NicCaps::plan_datapath`] and [`RdmaSqBatch::try_new`].
     #[inline]
     #[must_use]

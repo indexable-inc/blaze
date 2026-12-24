@@ -4,8 +4,6 @@
 //! in-process inside `blaze-shell` (zero `fork`/`exec`, thread-safe captured stdout/stderr,
 //! explicit `cwd`, and Git CLI compatibility via [`try_run_git_via_bgit`]).
 
-#![feature(allocator_api, default_field_values, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
 mod cli;
@@ -17,6 +15,8 @@ pub mod machine;
 mod net_driver;
 mod porcelain;
 mod remote_transport;
+#[cfg(test)]
+mod removed;
 mod status_driver;
 mod vfs_cli;
 mod vfs_driver;
@@ -511,7 +511,7 @@ pub fn query_log_entries<'a>(
 
 /// Show the working tree and index status for the granted directory.
 pub fn status(
-    dir: blaze_entry::fs::Dir<blaze_entry::fs::ReadOnly>,
+    dir: blaze_file_system::Dir<blaze_file_system::ReadOnly>,
     heap: blaze_runtime::mem::Heap,
 ) -> io::Result<blaze_git::PromptStatus<'static>> {
     let start = match dir.name().name() {

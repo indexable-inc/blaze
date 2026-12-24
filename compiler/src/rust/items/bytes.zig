@@ -57,14 +57,7 @@ fn prove(q: anytype, d: Def, i: *const query.Impl, plain: bool) anyerror!?Found 
     const env = try a.alloc(ty.Arg, facts.len);
     for (env, facts) |*arg, fact| arg.* = .of(.ty, fact);
     var solver = Solver.init(q, &table, &memo, try ts.list(env));
-    const Normal = struct {
-        fn run(context: *anyopaque, t: ty.Term) anyerror!ty.Term {
-            const s: *Solver = @ptrCast(@alignCast(context));
-            var out = t;
-            return if ((try s.normalize(&out)).status == .yes) out else error.GapUnnormalizedAlias;
-        }
-    };
-    var cache: layout.Cache(Q) = .{ .arena = a, .types = ts, .items = q, .normalizer = .{ .context = &solver, .run = Normal.run } };
+    var cache: layout.Cache(Q) = .{ .arena = a, .types = ts, .items = q, .normalizer = .of(&solver) };
 
     // Lifetimes do not change a layout.
     const bare = try types.fold.erase(ts, i.self);

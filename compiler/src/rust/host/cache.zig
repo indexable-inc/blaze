@@ -52,9 +52,19 @@ const Refused = struct { err: Final, said: S };
 /// What is hashed. `made`: what a script wrote, with the directories that it could read, which are in the key of its run.
 pub const Tree = union(enum) { package, made: []const S };
 
+/// Names what a script reads by a grant: a directory with all below it, or one file.
+pub fn ofGrant(a: A, io: std.Io, path: S, known: ?*Known) !Digest {
+    if ((try Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })).kind == .file) return Known.file(known, io, Dir.cwd(), path);
+    return if (known) |k| k.tree(a, path) else snapshot(a, io, path, .package, null);
+}
+
 /// Names what a script or a macro can read below `path`.
 pub fn snapshot(a: A, io: std.Io, path: S, of: Tree, known: ?*Known) !Digest {
-    var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+    return snapshotAt(a, io, Dir.cwd(), path, of, known);
+}
+
+pub fn snapshotAt(a: A, io: std.Io, parent: Dir, path: S, of: Tree, known: ?*Known) !Digest {
+    var dir = try parent.openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
     defer walk.deinit();
@@ -390,7 +400,7 @@ pub const Cache = struct {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
             .file => try Known.file(self.known, self.runner.io, Dir.cwd(), path),
-            .tree => if (self.known) |k| try k.tree(a, path) else try snapshot(a, self.runner.io, path, .package, null),
+            .tree => try ofGrant(a, self.runner.io, path, self.known),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;
@@ -404,13 +414,15 @@ pub const Cache = struct {
         }
         if (self.runner.program) |program| {
             add(&h, "program");
-            if (program.library) |path| {
-                add(&h, path);
-                add(&h, &try self.hashed(a, path, .file));
-            }
-            if (program.tools) |tools| {
-                for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
-                for (tools.libraries) |lib| for ([_]S{ lib.name, lib.version, lib.cflags, lib.libs }) |part| add(&h, part);
+            switch (program) {
+                .macro_library => |path| {
+                    add(&h, path);
+                    add(&h, &try self.hashed(a, path, .file));
+                },
+                .script => |maybe| if (maybe) |tools| {
+                    for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
+                    for (tools.libraries) |lib| for ([_]S{ lib.name, lib.version, lib.cflags, lib.libs }) |part| add(&h, part);
+                },
             }
         }
         add(&h, source);

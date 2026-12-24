@@ -194,10 +194,18 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
                 const int: Integer = if (n.hi == ssa.NONE) try .of(ts, sw.ty) else .{ .bits = 64 };
                 const targets = try range(graph.Target, body.targets, sw.targets);
                 const names: ?*const enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
-                const fallback = if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
+                // The type has no other value, so what is left when all targets but one are ruled out is that one.
+                // A build that looks for undefined behavior tests it all the same.
+                const watched = if (opts.checks) |checks| checks.ub else false;
+                const closed = targets.len != 0 and !watched and (sw.otherwise == null or try neverRuns(body, sw.otherwise.?));
+                const fallback = if (closed) ssa.NONE else if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
                 for (targets, 0..) |target, j| {
-                    const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const hit = try c.blockId(target.block);
+                    if (closed and j + 1 == targets.len) {
+                        try b.jump(hit);
+                        break;
+                    }
+                    const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const value = if (names) |e| try e.value(target.value) else target.value;
                     const literal = try b.constU64(int.word(@truncate(value)));
                     const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(value >> 64)) }, false);
@@ -227,6 +235,13 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
     var f = try b.finishLocated(if (locations) |loc| loc.out else null);
     if (opts.variadic_definition == .none and opts.slots.len == 0) f.param_noalias_mask = exclusiveInputs(ts, body, &plan);
     return f;
+}
+
+/// Whether the front end proved that control never gets here. No statement leaves a block, so one that ends
+/// in nothing is never entered.
+fn neverRuns(body: *const graph.Body, id: graph.Block) !bool {
+    if (@backingInt(id) >= body.blocks.len) return error.InvalidTarget;
+    return body.blocks[@backingInt(id)].terminator == .unreachable_;
 }
 
 // Only primitive data can be proved free of interior mutability, embedded
@@ -278,7 +293,7 @@ fn exclusiveInputs(ts: ty.Types, body: *const graph.Body, plan: *const @import("
             inline .binary, .checked, .unchecked => |op| if (op.op == .offset) return 0,
             .cast => |cast| switch (cast.kind) {
                 .int_to_int, .int_to_float, .float_to_int, .float_to_float => {},
-                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .transmute, .dyn_star, .witness, .member => return 0,
+                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .transmute, .dyn_star, .member => return 0,
             },
             else => return 0,
         },
@@ -432,7 +447,7 @@ pub const Context = struct {
     fn assign(c: *Context, p: graph.Place, r: graph.Rvalue) !void {
         const dest = try c.slot(p);
         const b = c.b;
-        if (r == .cast and (r.cast.kind == .transmute or r.cast.kind == .witness)) return values.transmute(c, dest, r.cast.value);
+        if (r == .cast and r.cast.kind == .transmute) return values.transmute(c, dest, r.cast.value);
         if (records_api.nominal(c.ts, dest.t)) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {

@@ -53,10 +53,17 @@ const Pair = struct {
     library: S = "",
 };
 
+/// `src` may declare data as the older editions do.
+fn inEdition(library: S, src: S, edition: rust.ids.Edition, expected: i32) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    return programs.expectAcross(library, try @import("../syntax/spelled.zig").spelled(arena.allocator(), edition, src), .{ .rust2024, edition }, expected);
+}
+
 fn runPair(rows: *programs.Rows, comptime pair: Pair) void {
     inline for (.{ rust.ids.Edition.blaze2027, rust.ids.Edition.rust2024, rust.ids.Edition.blaze }) |edition| {
-        const src = comptime if (edition == .blaze2027) pair.blaze else pair.ordinary;
-        rows.check(programs.expectAcross(base ++ pair.library, imports ++ src ++ entry, .{ .rust2024, edition }, pair.expected));
+        const src = comptime imports ++ (if (edition == .blaze2027) pair.blaze else pair.ordinary) ++ entry;
+        rows.check(inEdition(base ++ pair.library, src, edition, pair.expected));
     }
 }
 
@@ -270,7 +277,7 @@ test "rust.ownership Drop counts each moved value separately" {
     runPair(&rows, .{
         .expected = 37,
         .blaze =
-        \\struct Watch(&mut i32);
+        \\type Watch(&mut i32)
         \\impl Drop for Watch { fn drop(mut self) { tick(mut *self.0); } }
         \\fn finish(move x: Watch) {}
         \\
@@ -296,15 +303,15 @@ test "rust.ownership stored closure, trait object and callback" {
         \\}
     ;
     runPair(&rows, .{ .expected = 37, .blaze = stored, .ordinary = stored });
-    // Nobody can name the callee, so `blaze-2026.11` asks for every effect to be written.
+    // A call through an object is `given`, which `blaze-2026.11` asks to be written. Who made the object answers for the rest, here nothing.
     inline for (.{
         .{ rust.ids.Edition.blaze2027, "self", "dyn Shape", "x", "" },
-        .{ rust.ids.Edition.blaze, "&self", "&dyn Shape", "&x", " / {panic, alloc, block, diverge, io, suspend, positions, unbounded, state}" },
+        .{ rust.ids.Edition.blaze, "&self", "&dyn Shape", "&x", " / {given}" },
         .{ rust.ids.Edition.rust2024, "&self", "&dyn Shape", "&x", "" },
-    }) |x| rows.check(programs.expectAcross(base ++ coercions, imports ++
+    }) |x| rows.check(inEdition(base ++ coercions, imports ++
         "trait Shape { fn size(" ++ x[1] ++ ") -> i32; } struct Square(i32); impl Shape for Square { fn size(" ++ x[1] ++ ") -> i32 { self.0 } } " ++
         "fn area(x: " ++ x[2] ++ ") -> i32" ++ x[4] ++ " { x.size() } fn f()->i32" ++ x[4] ++ " { let x = Square(37); area(" ++ x[3] ++ ") } " ++
-        "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32" ++ x[4] ++ " { f() }", .{ .rust2024, x[0] }, 37));
+        "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32" ++ x[4] ++ " { f() }", x[0], 37));
     const row = "struct Row(i32); ";
     runPair(&rows, .{
         .expected = 37,
@@ -479,10 +486,13 @@ test "rust.ownership a row is a promise, and without one the effects are inferre
     const Edition = rust.ids.Edition;
     for ([_]struct { Edition, []const u8, bool }{
         .{ .blaze2027, src.of(""), true },
-        // A pointer may do more than panic.
+        // A call through a pointer is `given`, which a row has to list.
+        .{ .blaze2027, src.of(" / {given}"), true },
         .{ .blaze2027, src.of(" / {panic}"), false },
         .{ .blaze2027, src.of(" / {}"), false },
-        .{ .blaze, src.of(""), false },
+        // `blaze-2026.11` asks only for a panic to be written. This call is `given`, and the maker's function does not panic.
+        .{ .blaze, src.of(""), true },
+        .{ .blaze, src.of(" / {panic}"), false },
         .{ .rust2024, src.of(""), true },
     }) |case| {
         errdefer std.debug.print("{t} {s}\n", .{ case[0], case[1] });
@@ -494,16 +504,15 @@ test "rust.ownership a row is a promise, and without one the effects are inferre
 }
 
 test "rust.ownership callers use their own edition in either direction" {
-    const types = programs.items ++
+    const items = programs.items ++
         \\#[lang="copy"] pub trait Copy {}
         \\impl Copy for i32 {}
         \\#[lang="drop"] pub trait Drop {}
         \\#[lang="drop_glue"] pub fn glue<T>(_: &mut T) {}
-        \\pub struct X(pub i32);
         \\
     ;
-    const old = types ++ "pub fn put(x:&mut X,y:X){*x=y;} pub fn read(x:&X)->i32{x.0}";
-    const new = types ++ "pub fn put(mut x:X,move y:X){x=y;} pub fn read(x:X)->i32{x.0}";
+    const old = items ++ "pub struct X(pub i32); pub fn put(x:&mut X,y:X){*x=y;} pub fn read(x:&X)->i32{x.0}";
+    const new = items ++ "pub type X(pub i32) pub fn put(mut x:X,move y:X){x=y;} pub fn read(x:X)->i32{x.0}";
     const start = imports ++ "fn f()->i32{let mut x=X(2);let y=X(37);";
     const ordinary = start ++ "put(&mut x,y);read(&x)}" ++ entry;
     var rows: programs.Rows = .{};
@@ -525,7 +534,7 @@ fn refused(case: Refusal) !void {
         \\#[lang="copy"] trait Copy {}
         \\impl Copy for i32 {}
         \\#[lang="drop"] trait Drop {}
-        \\struct X(i32);
+        \\type X(i32)
         \\
     ;
     errdefer std.debug.print("expected {d} on {s} in {s}\n", .{ case[0], case[1], case[2] });
@@ -578,7 +587,7 @@ test "rust.ownership each refusal identifies the offending place" {
         .{ rust.check.lifetime, "return", "fn wrong(a: X, b: X) -> &X from a { return &b; }" },
         .{ 594, "x", "fn reset(x: X) { x = X(37); }" },
         .{ 499, "x", "fn both(mut a:X, mut b:X) {} " ++ x ++ "both(mut x, mut x); }" },
-        .{ 597, "text", "struct Parser { text: &X } fn f()->i32 { let p; { let text = X(3); p = Parser { text: &text }; } p.text.0 }" },
+        .{ 597, "text", "type Parser(text: &X) fn f()->i32 { let p; { let text = X(3); p = Parser { text: &text }; } p.text.0 }" },
     }) |case| rows.check(refused(case));
     try rows.end();
 }
@@ -586,7 +595,7 @@ test "rust.ownership each refusal identifies the offending place" {
 test "rust.ownership callback parameters accept captures, items and pointers" {
     var rows: programs.Rows = .{};
     inline for (.{
-        \\struct Row(i32);
+        \\type Row(i32)
         \\impl Row { fn value(self)->i32 { self.0 } }
         \\fn map<T,U>(x:&T, g:fn(&T)->U)->U { g(x) }
         \\fn f()->i32 {
@@ -596,7 +605,7 @@ test "rust.ownership callback parameters accept captures, items and pointers" {
         \\    map(&x, |r| r.0 | extra) | map::<Row,i32>(&x, Row::value) | map(&x, p)
         \\}
         ,
-        \\struct Token(i32);
+        \\type Token(i32)
         \\fn take(move t:Token)->i32 { t.0 }
         \\fn once(move g:fn()->i32)->i32 { g() }
         \\fn f()->i32 { let t = Token(37); let g = move || take(move t); once(move g) }
@@ -612,7 +621,7 @@ test "rust.ownership callback parameters accept captures, items and pointers" {
         \\fn f()->i32 { let p:fn()->i32 = ||37; let address:fn(&fn()->i32)->i32 = run; address(&p) }
         ,
         \\trait Apply { fn run(self, g:fn(i32)->i32)->i32; }
-        \\struct N(i32);
+        \\type N(i32)
         \\impl Apply for N { fn run(self, g:fn(i32)->i32)->i32 { g(self.0) } }
         \\fn twice(x:i32, g:fn(i32)->i32)->i32 { g(g(x)) }
         \\fn f()->i32 { let n = 32i32; N(5).run(|x| twice(x, |y| y | n)) }
@@ -624,7 +633,7 @@ test "rust.ownership callback parameters accept captures, items and pointers" {
 test "rust.ownership stored, mutable and foreign signatures stay pointers" {
     try programs.expectAcross(base, imports ++
         \\type P = fn()->i32;
-        \\struct Slot { p: fn()->i32 }
+        \\type Slot(p: fn()->i32)
         \\fn store(move p:P)->Slot { Slot { p } }
         \\fn get(p:&fn()->i32)->fn()->i32 { *p }
         \\fn optional(move p:Option<fn()->i32>)->Option<P> { p }
@@ -677,6 +686,10 @@ test "rust.ownership a callback row checks the closure even without a row on the
         var session = try rust.session.Session.init(a, &.{});
         var product: rust.mono.Product = .{};
         const dep = try rust.compile.add(&session, base, &product, .rust2024, &.{});
+        // What a pointer does can change from one call to the next, so nobody may keep its answer.
+        const held = source ++ "type Held(g:extern \"C\" fn()->i32) extern \"C\" fn seven()->i32 { 37 } fn f()->i32 { let h = Held(g: seven); run(||(h.g)()) }" ++ entry;
+        try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, held, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
+        try std.testing.expectEqualStrings("Forbidden effect given in callback to run", product.fault.?);
         const bad = source ++ "fn spin()->i32 { loop {} } fn f()->i32 { let x = true; run(||if x { spin() } else { 37 }) }" ++ entry;
         try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, bad, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
     }
@@ -856,20 +869,21 @@ test "rust.ownership omitted exits call the user's Try implementation" {
     try rows.end();
 }
 
+/// Only Blaze 2027 has the mode `move`, and `type`.
 fn tryTypes(comptime mode: S) S {
     return
     \\#[lang="sized"] trait Sized {}
     \\#[lang="copy"] trait Copy {}
     \\#[lang="drop"] trait Drop {}
-    \\enum Exit<E,T>{Stop(E), Done(T)}
-    \\struct Other;
     \\#[lang="future_trait"] trait Future { #[lang="future_output"] type Output; }
-    \\#[lang="error_union"] struct U<M>(M);
-    \\struct A; struct B;
     \\#[lang="Try"] trait Try { type Output; #[lang="from_output"] fn from_output(
     ++ mode ++ "x:Self::Output)->Self; }" ++
         \\impl<E,T> Try for Exit<E,T> { type Output=T; fn from_output(
-    ++ mode ++ "x:T)->Self { Exit::Done(x) } }";
+    ++ mode ++ "x:T)->Self { Exit::Done(x) } } " ++ if (mode.len == 0)
+        \\enum Exit<E,T>{Stop(E), Done(T)} struct Other; struct A; struct B; #[lang="error_union"] struct U<M>(M);
+    else
+        \\type Exit<E,T> { Stop(E) | Done(T) } type Other() type A() type B() #[lang="error_union"] type U<M>(M)
+    ;
 }
 
 test "rust.ownership only omitted exits with known Try and unit output succeed" {
@@ -880,9 +894,6 @@ test "rust.ownership only omitted exits with known Try and unit output succeed" 
         "fn f()->Exit<i32,()>{}",
         "fn f()->Exit<A|B,()>{return;}",
         "fn f()->Exit<i32,()>{let x=1;}",
-        "async fn f()->Exit<i32,()>{}",
-        "async fn f()->Exit<i32,()>{return;}",
-        "fn f()->impl Future<Output=Exit<i32,()>>{async {return;}}",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try t.expectEqual(null, try check(.blaze2027, src ++ defs));
@@ -986,7 +997,7 @@ pub const ending = base ++
 
 // Each digit identifies a call. Abandon adds five to distinguish it from end.
 pub const guard = imports ++
-    \\struct Guard(*mut i32,i32,bool);
+    \\type Guard(*mut i32,i32,bool)
     \\impl End for Guard {
     \\    type Error=i32;
     \\    fn end(move self)->Result<(),i32> {
@@ -1065,31 +1076,31 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         \\#[lang="sized"] trait Sized {}
         \\#[lang="copy"] trait Copy {}
         \\#[lang="drop"] trait Drop {}
-        \\#[lang="error_union"] struct U<M>(M);
-        \\enum Result<T,E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) }
+        \\#[lang="error_union"] type U<M>(M)
+        \\type Result<T,E> { #[lang="Ok"] Ok(T) | #[lang="Err"] Err(E) }
         \\#[lang="end"] trait End {
         \\    #[lang="end_error"] type Error=!;
         \\    #[lang="end_fn"] fn end(move self)->Result<(),Self::Error>;
         \\    #[lang="abandon"] fn abandon(move self);
         \\}
-        \\struct Read; struct Write; struct Close; struct Handle;
+        \\type Read() type Write() type Close() type Handle()
         \\impl End for Handle {
         \\    type Error=Close;
-        \\    fn end(move self)->Result<(),Close>{ Result::Err(Close) }
+        \\    fn end(move self)->Result<(),Close>{ Result::Err(Close()) }
         \\    fn abandon(move self){}
         \\}
         \\fn yes()->bool{true}
         \\
     ;
     inline for (.{
-        "fn f(){ let h=Handle; }",
-        "fn f()->Result<(),Read|Write>{ let h=Handle; Result::Ok(()) }",
+        "fn f(){ let h=Handle(); }",
+        "fn f()->Result<(),Read|Write>{ let h=Handle(); Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
     inline for (.{
-        "fn f()->Result<(),Read|Close>{ let h=Handle; Result::Ok(()) }",
-        "fn f(){ let h=Handle; match move h.end(){ Result::Err(_)=>{},Result::Ok(())=>{} } }",
-        "fn f()->Handle{ let h=Handle; h }",
-        "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle; if yes(){return Result::Err(Read);} Result::Ok(()) }",
+        "fn f()->Result<(),Read|Close>{ let h=Handle(); Result::Ok(()) }",
+        "fn f(){ let h=Handle(); match move h.end(){ Result::Err(_)=>{},Result::Ok(())=>{} } }",
+        "fn f()->Handle{ let h=Handle(); h }",
+        "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle(); if yes(){return Result::Err(Read());} Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(null, try check(.blaze2027, body ++ defs));
 }
 
@@ -1101,11 +1112,11 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
     var product: rust.mono.Product = .{};
     const dep = try rust.compile.add(&session, ending, &product, .rust2024, &.{});
     const src =
-        \\fn dropping() { let a=D; let b=D; }
-        \\fn ending_both() { let a=E; let b=E; }
-        \\struct D;
+        \\fn dropping() { let a=D(); let b=D(); }
+        \\fn ending_both() { let a=E(); let b=E(); }
+        \\type D()
         \\impl dep::Drop for D { fn drop(mut self) {} }
-        \\struct E;
+        \\type E()
         \\impl dep::End for E {
         \\    type Error=!;
         \\    fn end(move self)->dep::Result<(),!>{ dep::Ok(()) }
@@ -1147,7 +1158,7 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
     try std.testing.expect(calls >= 2);
 }
 
-test "rust.ownership End after a wait can fail the async body" {
+test "rust.ownership End after a wait can fail the body that waited" {
     const library = ending ++
         \\#[lang="pin"] pub struct Pin<P>(P);
         \\#[lang="Context"] pub struct Cx<'a>(&'a i32);
@@ -1171,21 +1182,22 @@ test "rust.ownership End after a wait can fail the async body" {
         \\        if self.0.0 { self.0.0=false; Poll::Pending } else { Poll::Ready(()) }
         \\    }
         \\}
-        \\pub fn run<F:Future>(mut f:F)->F::Output {
+        \\pub async fn pause() { Wait(true).await }
+        \\#[lang="wait_future"] pub fn run<F:Future<Output=T>,T>(mut f:F)->T {
         \\    let n=0;
         \\    loop { match F::poll(Pin(&mut f),&mut Cx(&n)) { Poll::Ready(x)=>break x, Poll::Pending=>{} } }
         \\}
     ;
     try programs.expectAcross(library, guard ++
-        \\async fn work(move p:*mut i32)->Result<(),i32> {
+        \\fn work(move p:*mut i32)->Result<(),i32> {
         \\    let a=Guard(p,1,true);
-        \\    Wait(true).await;
+        \\    pause();
         \\    record(p,3);
         \\    Ok(())
         \\}
         \\fn f()->i32 {
         \\    let mut n=0;
-        \\    match move run(work(&raw mut n)) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
+        \\    match move work(&raw mut n) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 311);
 }
@@ -1199,8 +1211,8 @@ test "rust.ownership given operations use written field methods on the active va
         \\impl Same<Number> for Number { fn same(&self, rhs: &Number) -> bool { self.0 == rhs.0 } }
     ;
     try programs.expectAcross(library, imports ++
-        \\struct Pair<T> { first: T, second: T }
-        \\enum Event<T> { Empty, Data(Pair<T>) }
+        \\type Pair<T>(first: T, second: T)
+        \\type Event<T> { Empty | Data(Pair<T>) }
         \\fn f() -> i32 {
         \\    let before = Event::Data(Pair { first: Number(10), second: Number(25) });
         \\    let after = before.duplicate();

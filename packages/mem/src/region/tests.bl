@@ -298,7 +298,7 @@ fn phys_footprint() -> u64 {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
-    use blaze_meter::{Call, Meter};
+    use blaze_meter::{Call, measure};
     #[cfg(target_os = "macos")]
     use crate::syscalls::{Kind, snapshot};
 
@@ -306,9 +306,7 @@ fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
     let mut region = ok(Region::reserve(96 << 20, Tag::Other));
 
     // 1. Fresh growth: 0 `mprotect` on macOS and Linux, and 0 `madvise` on macOS.
-    let before_grow = Meter::now();
-    ok(region.ensure(64 << 20));
-    let grow_used = ok(Meter::now().since(&before_grow));
+    let grow_used = ok(measure(|| ok(region.ensure(64 << 20))).1);
     assert_eq!(grow_used.calls(Call::Mprotect).0, 0, "fresh growth issues 0 mprotect");
     assert_eq!(grow_used.calls(Call::Mmap).0, 0, "fresh growth issues 0 mmap");
     #[cfg(target_os = "macos")]
@@ -328,9 +326,7 @@ fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
     assert_eq!(resident(&region, 1 << 20, 63 << 20), (63 << 20) / page, "touched pages resident");
 
     // 2. `discard_after(1 MiB)`: 0 `MAP_FIXED`, 0 `mprotect`, single `madvise`, drops footprint.
-    let before_discard = Meter::now();
-    ok(region.discard_after(1 << 20));
-    let discard_used = ok(Meter::now().since(&before_discard));
+    let discard_used = ok(measure(|| ok(region.discard_after(1 << 20))).1);
     assert_eq!(region.committed(), 1 << 20);
     assert_eq!(discard_used.calls(Call::Mmap).0, 0, "discard_after issues 0 MAP_FIXED");
     assert_eq!(discard_used.calls(Call::Mprotect).0, 0, "discard_after issues 0 mprotect");
@@ -354,9 +350,7 @@ fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
     }
 
     // 3. Regrow below `purged_hwm`: 0 `mprotect`, 0 `MAP_FIXED`, and `Kind::Reuse` on macOS.
-    let before_regrow = Meter::now();
-    ok(region.ensure(16 << 20));
-    let regrow_used = ok(Meter::now().since(&before_regrow));
+    let regrow_used = ok(measure(|| ok(region.ensure(16 << 20))).1);
     assert_eq!(regrow_used.calls(Call::Mprotect).0, 0, "regrow issues 0 mprotect");
     assert_eq!(regrow_used.calls(Call::Mmap).0, 0, "regrow issues 0 mmap");
     #[cfg(target_os = "macos")]
@@ -375,9 +369,7 @@ fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
 
     // 4. Grow past `purged_hwm`, then grow further strictly above `purged_hwm`: 0 reuse syscalls.
     ok(region.ensure(72 << 20));
-    let above_before = Meter::now();
-    ok(region.ensure(90 << 20));
-    let above_used = ok(Meter::now().since(&above_before));
+    let above_used = ok(measure(|| ok(region.ensure(90 << 20))).1);
     assert_eq!(above_used.calls(Call::Mprotect).0, 0, "growth above hwm issues 0 mprotect");
     assert_eq!(above_used.calls(Call::Mmap).0, 0, "growth above hwm issues 0 mmap");
     #[cfg(target_os = "macos")]
@@ -485,7 +477,7 @@ fn purge_batch_counts_each_page_once_across_flushes() {
 /// `decommit_after` still zeroes bytes on recommit, and regrow issues 0 `mprotect`.
 #[test]
 fn decommit_after_still_zeroes_bytes() {
-    use blaze_meter::{Call, Meter};
+    use blaze_meter::{Call, measure};
 
     let mut region = ok(Region::reserve(16 << 20, Tag::Other));
     ok(region.ensure(4 << 20));
@@ -501,9 +493,7 @@ fn decommit_after_still_zeroes_bytes() {
     assert_eq!(kept.first(), Some(&0xA5));
     assert_eq!(kept.last(), Some(&0xA5));
 
-    let before_regrow = Meter::now();
-    ok(region.ensure(4 << 20));
-    let regrow_used = ok(Meter::now().since(&before_regrow));
+    let regrow_used = ok(measure(|| ok(region.ensure(4 << 20))).1);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert_eq!(regrow_used.calls(Call::Mprotect).0, 0, "recommit after decommit_after issues 0 mprotect");
     let _ = regrow_used;

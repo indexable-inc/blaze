@@ -3,7 +3,7 @@
 //!
 //! All algorithms are strictly bounded by [`Limits`] and allocate only in the caller's [`Alloc`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 
@@ -106,6 +106,15 @@ impl<'b> TreeIter<'b> {
     }
 
     pub fn next_entry(&mut self) -> Result<Option<TreeEntry<'b>>, GitError> {
+        self.next_checked(crate::valid_git_entry)
+    }
+
+    /// Object database only. Validate paths separately before writing to disk.
+    pub fn next_raw(&mut self) -> Result<Option<TreeEntry<'b>>, GitError> {
+        self.next_checked(crate::object_entry)
+    }
+
+    fn next_checked(&mut self, valid: impl Fn(&[u8], u32) -> bool) -> Result<Option<TreeEntry<'b>>, GitError> {
         if self.pos == 0 && oid_of(ObjectKind::Tree, self.bytes) != self.tree_oid {
             return Err(GitError {
                 file: GitFile::TreeObject(self.tree_oid), at: 0, kind: ErrorKind::ChecksumMismatch,
@@ -133,7 +142,7 @@ impl<'b> TreeIter<'b> {
         let tail = self.bytes.get(name_start..).ok_or(bad_name)?;
         let nul = memchr(0, tail).ok_or(bad_name)?;
         let name = tail.get(..nul).ok_or(bad_name)?;
-        if !crate::valid_git_entry(name, mode) {
+        if !valid(name, mode) {
             return Err(bad_name);
         }
         if let Some(prev) = self.previous {

@@ -13,6 +13,8 @@ pub(crate) mod fixed;
 pub(crate) mod parse;
 pub(crate) mod ryu;
 
+pub use parse::decimal;
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -42,9 +44,6 @@ pub trait Float: Copy + sealed::Sealed {
     const INFINITY_BITS: u64;
     #[doc(hidden)]
     const NAN_BITS: u64;
-    /// `core`'s correctly rounded conversion of a scanned token; `None` past the range.
-    #[doc(hidden)]
-    fn core_parse(token: &str) -> Option<Self>;
     #[doc(hidden)]
     fn bits64(self) -> u64;
     #[doc(hidden)]
@@ -61,11 +60,11 @@ pub trait Float: Copy + sealed::Sealed {
     fn fast(w: u64, exp10: i64) -> Self;
 }
 
-const POW10_F64: [f64; 23] = [
+static POW10_F64: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
     1e20, 1e21, 1e22,
 ];
-const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+static POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
 
 impl sealed::Sealed for f64 {}
 impl Float for f64 {
@@ -78,10 +77,6 @@ impl Float for f64 {
     const INFINITY_BITS: u64 = 0x7FF0_0000_0000_0000;
     const NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
 
-    #[inline]
-    fn core_parse(token: &str) -> Option<f64> {
-        token.parse::<f64>().ok().filter(|x| x.is_finite())
-    }
     #[inline(always)]
     fn bits64(self) -> u64 {
         self.to_bits()
@@ -124,10 +119,6 @@ impl Float for f32 {
     const INFINITY_BITS: u64 = 0x7F80_0000;
     const NAN_BITS: u64 = 0x7FC0_0000;
 
-    #[inline]
-    fn core_parse(token: &str) -> Option<f32> {
-        token.parse::<f32>().ok().filter(|x| x.is_finite())
-    }
     #[inline(always)]
     fn bits64(self) -> u64 {
         u64::from(self.to_bits())

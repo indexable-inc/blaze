@@ -192,6 +192,7 @@ pub(crate) struct RawParts<T, I: LenIdx> {
 
 impl<T, I: LenIdx> RawParts<T, I> {
     #[inline]
+    #[blaze::nopanic]
     pub(crate) const fn new() -> Self {
         Self {
             ptr: I::Ptr::<T>::DANGLING,
@@ -601,6 +602,7 @@ impl<'id, T, I: LenIdx> Default for BrandedVecIdx<'id, T, I> {
 impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     /// Creates an empty `BrandedVecIdx` with zero allocations (needs no allocator handle).
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { raw: RawParts::new(), _brand: PhantomData }
     }
@@ -1048,7 +1050,21 @@ impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
 }
 
 impl_vec_slice_traits!(LenIdx, BrandedVecIdx<'_, T, I>, BrandedVecIdx<'_, U, J>);
-impl_vec_ref_iter!(LenIdx, BrandedVecIdx<'_, T, I>);
+impl<'a, T, I: LenIdx> IntoIterator for &'a BrandedVecIdx<'_, T, I> {
+    type Item = &'a T;
+    type IntoIter = slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter { self.as_slice().iter() }
+}
+
+impl<'a, T, I: LenIdx> IntoIterator for &'a mut BrandedVecIdx<'_, T, I> {
+    type Item = &'a mut T;
+    type IntoIter = slice::IterMut<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter { self.as_mut_slice().iter_mut() }
+}
 
 // Compile-time hardware-floor layout proofs (64-bit targets).
 #[cfg(target_pointer_width = "64")]

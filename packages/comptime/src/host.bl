@@ -22,7 +22,7 @@
 //! (where it cannot, its CPU time as [`Event::Cpu`]); kill the child on
 //! [`Effect::Kill`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::cap::Vec;
@@ -1110,30 +1110,38 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 let Ok(end_usize) = usize::try_from(end) else {
                     return self.reply(Answer::Error(SysError::NoSpace));
                 };
-                self.prepare_write(at, end, true, caps).map(|at| {
-                    let data = &mut self.buffers.0.files[at].data;
-                    if data.len() < end_usize {
-                        let growth = len64(end_usize - data.len());
-                        data.resize(end_usize, 0);
-                        self.out_bytes += growth;
+                match self.prepare_write(at, end, true, caps) {
+                    Ok(at) => {
+                        let data = &mut self.buffers.0.files[at].data;
+                        if data.len() < end_usize {
+                            let growth = len64(end_usize - data.len());
+                            data.resize(end_usize, 0);
+                            self.out_bytes += growth;
+                        }
+                        data[end_usize - bytes.len()..end_usize].copy_from_slice(bytes);
+                        Ok(())
                     }
-                    data[end_usize - bytes.len()..end_usize].copy_from_slice(bytes);
-                })
+                    Err(err) => Err(err),
+                }
             }
             OutOp::SetLen { len } => {
                 let Ok(len_usize) = usize::try_from(len) else {
                     return self.reply(Answer::Error(SysError::NoSpace));
                 };
-                self.prepare_write(at, len, false, caps).map(|at| {
-                    let data = &mut self.buffers.0.files[at].data;
-                    let cur = len64(data.len());
-                    data.resize(len_usize, 0);
-                    if len >= cur {
-                        self.out_bytes += len - cur;
-                    } else {
-                        self.out_bytes -= cur - len;
+                match self.prepare_write(at, len, false, caps) {
+                    Ok(at) => {
+                        let data = &mut self.buffers.0.files[at].data;
+                        let cur = len64(data.len());
+                        data.resize(len_usize, 0);
+                        if len >= cur {
+                            self.out_bytes += len - cur;
+                        } else {
+                            self.out_bytes -= cur - len;
+                        }
+                        Ok(())
                     }
-                })
+                    Err(err) => Err(err),
+                }
             }
             OutOp::CreateDir => match at {
                 Some(_) => Err(SysError::Exists),

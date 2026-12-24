@@ -2,7 +2,9 @@
 const std = @import("std");
 const engine = @import("cell.zig");
 const ev = @import("../project/events.zig");
-const Batch = @import("cell_events.zig").Batch;
+const events = @import("cell_events.zig");
+const Batch = events.Batch;
+const Listener = events.Listener;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const heap = std.heap.page_allocator;
@@ -19,8 +21,7 @@ pub const Pipe = struct {
     size_bytes: usize = 0,
     runtime: engine.Runtime = .{},
     snapshot: []const u8 = "",
-    publish: ?*const fn (*anyopaque, ev.Event) anyerror!void = null,
-    context: ?*anyopaque = null,
+    publisher: ?events.Publisher = null,
 
     pub fn deinit(p: *Pipe) void {
         var it = p.images.iterator();
@@ -49,7 +50,7 @@ pub const Pipe = struct {
         if (req == .Cell) {
             clock.cells = id;
             const what: ev.What = .{ .Started = req.Cell };
-            if (p.publish) |send| try send(p.context.?, try clock.next(id, what)) else try batch.add(what);
+            if (p.publisher) |to| try to.send(to.context, &batch, try clock.next(id, what)) else try batch.add(what);
         }
         const response = switch (req) {
             .Compile => |v| p.compile(io, base.options.build.dir, v.function, v.target, &batch),
@@ -123,30 +124,13 @@ pub const Pipe = struct {
         if (status != 0) b.ending = .{ .Failed = .{ .ty = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "{d}", .{status}) } };
     }
 
-    const Listener = struct {
-        pipe: *Pipe,
-        batch: *Batch,
-        at: [2]u64 = .{ 0, 0 },
-
-        fn output(raw: *anyopaque, stream: ev.Stream, bytes: []const u8) !void {
-            const self: *Listener = @ptrCast(@alignCast(raw));
-            const p = self.pipe;
-            const b = self.batch;
-            const send = p.publish.?;
-            // A repair took place before any output, including output from a
-            // trial that later crashed. Drain those pending events first.
-            for (b.parts.items) |part| try send(p.context.?, try p.runtime.clock.next(b.id, part));
-            b.parts.clearRetainingCapacity();
-            const at = &self.at[@backingInt(stream)];
-            try send(p.context.?, try p.runtime.clock.next(b.id, .{ .Output = .{ .stream = stream, .bytes = bytes, .at = at.* } }));
-            at.* += bytes.len;
-        }
-    };
-
     fn answer(p: *Pipe, a: A, io: Io, base: engine.Cell, req: ev.Request, b: *Batch) !void {
         const live = try p.runtime.open(io, base.options) orelse return error.LiveUnavailable;
-        var listener: Listener = .{ .pipe = p, .batch = b };
-        if (p.publish != null) live.host.observer = .{ .context = &listener, .output = Listener.output };
+        var listener: Listener = undefined;
+        if (p.publisher) |publisher| {
+            listener = .{ .clock = &p.runtime.clock, .batch = b, .publisher = publisher };
+            live.host.observer = .{ .context = &listener, .output = Listener.output };
+        }
         defer live.host.observer = null;
         switch (req) {
             .Cell => |v| {
@@ -190,6 +174,14 @@ pub const Pipe = struct {
     }
 };
 
+/// Prints the problems of an answer, for a test that got another answer than it expected.
+fn explain(answer: []const ev.Event) void {
+    for (answer) |event| switch (event.what) {
+        .Problem => |p| std.debug.print("problem: {s}\n", .{p.message}),
+        else => std.debug.print("event: {t}\n", .{event.what}),
+    };
+}
+
 test "session compiles one entry twice and exports the first image after the second" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -198,8 +190,23 @@ test "session compiles one entry twice and exports the first image after the sec
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "Project { name: \"example\" }" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "name: \"example\"" });
+    // A test program loads no standard library, so the package has what it needs of one.
+    // A parameter written as `fn() -> T` would be a callback of any type. The alias keeps it a pointer.
+    const lang =
+        \\#![feature(no_core, lang_items)] #![no_core]
+        \\#[lang = "pointee_sized"] pub trait PointeeSized {}
+        \\#[lang = "meta_sized"] pub trait MetaSized: PointeeSized {}
+        \\#[lang = "sized"] pub trait Sized: MetaSized {}
+        \\#[lang = "copy"] pub trait Copy {}
+        \\#[lang = "drop"] pub trait Drop {}
+        \\type Entry<T> = fn() -> T;
+        \\#[lang = "start"] fn begin<T>(move main: Entry<T>, move count: isize, move words: *const *const u8, move signal: u8) -> isize { 0 }
+        \\pub type Option<T> { #[lang = "None"] None | #[lang = "Some"] Some(T) }
+        \\use Option::*;
+        \\
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() {}" });
     var hash: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash("pub fn start() {}", &hash, .{});
     const function: commands.FunctionRef = .{ .path = "example::start", .digest = &std.fmt.bytesToHex(hash, .lower) };
@@ -209,6 +216,7 @@ test "session compiles one entry twice and exports the first image after the sec
     var first: S = "";
     for ([_]executable.Target{ .aarch64_linux, .x86_64_linux }) |target| {
         const answer = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = target.triple() } });
+        errdefer explain(answer);
         try t.expect(answer[0].what == .Compiled);
         const info = answer[0].what.Compiled;
         try t.expectEqualStrings(target.triple(), info.target);
@@ -216,14 +224,17 @@ test "session compiles one entry twice and exports the first image after the sec
         try t.expect(!std.mem.eql(u8, first, info.digest));
         if (first.len == 0) first = info.digest;
     }
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let changed = 1; }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() { let changed = 1; }" });
     const stale = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    errdefer explain(stale);
     try t.expect(stale[0].what == .Problem);
     try t.expect(std.mem.find(u8, stale[0].what.Problem.message, "function changed") != null);
     const exported = try p.submit(a, t.io, base, .{ .Export = .{ .digest = first } });
     try t.expectEqualStrings("\x7fELF", exported[0].what.Output.bytes[0..4]);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let n: Option<u32> = 1u32; }" });
+    // `project/wrappers.zig` offers `Some(..)` for the last expression of a block.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() { let _ = pick(); } fn pick() -> Option<u32> { 1u32 }" });
     const failed = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    errdefer explain(failed);
     try t.expect(failed[0].what == .Problem);
     const problem = failed[0].what.Problem;
     try t.expect(problem.fixes.len > 0);

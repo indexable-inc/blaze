@@ -3,7 +3,7 @@
 //! `..` is refused even where it would stay inside (`a/../b`), as a reader that took it would
 //! have to trust the order of the directories it makes.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{
     Alloc, AllocFailure, DropWith,

@@ -3,8 +3,6 @@
 //! [`Code<F>`] is machine code with the type `F`. It stays in memory as long as the value, and a call borrows it. So the
 //! borrow checker proves that nobody runs it when it goes. [`Live<F>`] builds the package of a module, loads it, and
 //! replaces it when its sources change.
-#![feature(core_intrinsics, fn_traits, intrinsics, panic_can_unwind, ptr_alignment_type, tuple_trait, unboxed_closures)]
-#![allow(internal_features)]
 
 mod compare;
 mod library;

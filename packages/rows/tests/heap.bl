@@ -2,12 +2,12 @@ use blaze_rows::query::Checks;
 use blaze_rows::{Error, Query, Source};
 use std::cell::Cell;
 
-struct Stream<'a>(&'a Cell<usize>);
+type Stream<'a>(&'a Cell<usize>)
 
-struct Row<'a> {
+type Row<'a>(
     live: &'a Cell<usize>,
     key: usize,
-}
+)
 
 impl Drop for Row<'_> {
     fn drop(mut self) {
@@ -27,7 +27,7 @@ impl<'a> Source for Stream<'a> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,

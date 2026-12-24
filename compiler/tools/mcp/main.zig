@@ -1,5 +1,7 @@
 //! Talks to a real `blaze mcp` as an agent's client does, on a package of its own, and prints how long the answers take.
-//! Usage: mcp BLAZE DIR   (`zig build test-mcp`). It runs each example of the tool's description.
+//! Usage: mcp BLAZE DIR [few]   (`zig build test-mcp`). It runs each example of the tool's description.
+//! On Linux each cell is compiled in a new process, which takes a compiler built without optimization half a minute. So
+//! `zig build test` asks a few, and archive.yml asks all of the optimized program that it built.
 //! Without the source of the standard library, as on the Mac of CI, no cell can run, and it checks the protocol alone.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -56,6 +58,9 @@ fn shows(a: A, pid: std.c.pid_t) !bool {
     return std.mem.find(u8, bytes[0..len], canary) != null;
 }
 const endless = "{ println!(\"begun\"); let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }";
+
+/// This checks answers, not speed. An unoptimised blaze beside the full suite needs most of the usual minute for one cell.
+const patient = "600";
 
 const Client = struct {
     a: A,
@@ -149,6 +154,15 @@ fn expect(want: S, got: S, whole: bool) !void {
     return error.WrongAnswer;
 }
 
+/// The protocol, what one cell leaves to the next, a file that is read and one that must not be written.
+fn few(c: *Client, dir: Io.Dir) !void {
+    try c.wants("fn double(x: i32) -> Option<i32> { x.checked_mul(2) }", false, &.{});
+    try c.wants("double(21)", false, &.{"Some(42)\n"});
+    try c.wants("std::fs::read_to_string(\"project.bl\").lines().count()", false, &.{"1\n"});
+    try c.wants("std::fs::write(\"new.txt\", \"text\")?", true, &.{});
+    if (dir.access(c.io, "new.txt", .{})) return error.WroteWithoutGrant else |err| if (err != error.FileNotFound) return err;
+}
+
 fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, c: *Client, description: S) !void {
     // The examples stand between the first two empty lines after "one cell each".
     const from = std.mem.find(u8, description, "one cell each:\n\n").? + "one cell each:\n\n".len;
@@ -161,11 +175,11 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try c.wants("double(\"a\")", true, &.{ "error", "cell:1:" });
     try c.wants("fn double() -> i32 { \"no\" }", true, &.{"error"});
     try c.wants("double(4)", false, &.{"Some(8)\n"});
-    try c.wants("struct Point { x: i32 }", false, &.{});
+    try c.wants("type Point(x: i32)", false, &.{});
     // This line and the missing `mut` are the first things that differ from Rust, so the answer must say what to write.
     try c.wants("impl Point { fn across(&self) -> i32 { self.x } }", true, &.{ "write `self`", "cell:1:" });
     try c.wants("impl Point { fn across(self) -> i32 { self.x } }", false, &.{});
-    try c.wants("Point { x: 7 }.across()", false, &.{"7\n"});
+    try c.wants("Point(x: 7).across()", false, &.{"7\n"});
     try c.wants("use std::collections::BTreeSet;", false, &.{});
     try c.wants("BTreeSet::from([2, 1, 2]).len()", false, &.{"2\n"});
     const binding = try c.cell("let v = vec![1]");
@@ -196,7 +210,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     }
 
     try c.wants("project.check()", false, &.{"[]"});
-    try c.wants("project.sig(\"twice\")", false, &.{"pub fn twice(x: u32) -> Option<u32>"});
+    try c.wants("project.sig(\"twice\")", false, &.{ "pub fn twice(x: u32) -> Option<u32>", "effects {" });
     try c.wants("project.test(\"doubles\")", false, &.{"1 passed"});
     if (builtin.os.tag == .macos) try c.wants("project.test(\"hides\")", false, &.{"1 passed"});
     // It prints a message of the protocol, which must stay text.
@@ -212,10 +226,10 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
 
     // Another server knows nothing of this one, and has what it was given.
     const grant = try std.fmt.allocPrint(a, "fs=rw:{s}", .{dir});
-    var other = try Client.open(a, io, env, program, &.{ "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
+    var other = try Client.open(a, io, env, program, &.{ "--limit", patient, "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
     try other.hello();
-    try other.wants("struct Sample { n: i32 }", false, &.{});
-    try other.wants("fn sample() -> Option<Sample> { Sample { n: 42 } }", true, &.{"accept: yes"});
+    try other.wants("type Sample(n: i32)", false, &.{});
+    try other.wants("fn sample() -> Option<Sample> { Sample(n: 42) }", true, &.{"accept: yes"});
     const accepted = try other.cell("yes");
     if (accepted.failed or accepted.did.len != 1) return error.ExpectedOneEdit;
     try expect("wrap", accepted.did[0].object.get("name").?.string, true);
@@ -224,7 +238,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try other.wants("match sample() { Some(s) => s.n, None => 0 }", false, &.{"42\n"});
     try other.wants("behavior.wrap = auto", false, &.{"wrap = auto"});
     try other.wants("behavior.say = off", false, &.{"say = off"});
-    const quiet = try other.cell("fn another() -> Option<Sample> { Sample { n: 7 } }");
+    const quiet = try other.cell("fn another() -> Option<Sample> { Sample(n: 7) }");
     if (quiet.failed or quiet.did.len != 1 or std.mem.find(u8, quiet.text, "did: ") != null) return error.ExpectedSilentEdit;
     try other.wants("double(21)", true, &.{"error"});
     try other.wants("{ std::fs::write(\"new.txt\", \"text\")?; std::fs::read_to_string(\"new.txt\")?.len() }", false, &.{"4\n"});
@@ -275,8 +289,9 @@ pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(a);
-    if (args.len != 3) {
-        print("usage: mcp BLAZE DIR\n", .{});
+    const short = args.len == 4 and std.mem.eql(u8, args[3], "few");
+    if (args.len != 3 and !short) {
+        print("usage: mcp BLAZE DIR [few]\n", .{});
         return 2;
     }
     const cwd = Io.Dir.cwd();
@@ -288,14 +303,14 @@ pub fn main(init: std.process.Init) !u8 {
     const root = try cwd.openDir(io, dir, .{});
     defer root.close(io);
     try root.createDirPath(io, "src");
-    try root.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"asked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" });
+    try root.writeFile(io, .{ .sub_path = "project.bl", .data = "name: \"asked\",\n" });
     try root.writeFile(io, .{ .sub_path = "src/lib.rs", .data = library });
 
     var env = try init.environ_map.clone(a);
     try env.put(hidden, canary);
     try env.put(given, canary);
     const start = Io.Timestamp.now(io, .awake);
-    var c = try Client.open(a, io, &env, program, &.{}, dir);
+    var c = try Client.open(a, io, &env, program, &.{ "--limit", patient }, dir);
     defer c.child.kill(io);
     try c.hello();
     print("{d:>7.1} ms  from the start of the process to the answer of initialize\n", .{since(io, start)});
@@ -304,7 +319,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (tools.len != 1) return error.ExpectedOneTool;
     try expect("blaze", tools[0].object.get("name").?.string, true);
     // Cells on Windows are not confined to what this checks.
-    if (builtin.os.tag != .windows) cells(a, io, &env, program, dir, &c, tools[0].object.get("description").?.string) catch |err| {
+    if (builtin.os.tag != .windows) (if (short) few(&c, root) else cells(a, io, &env, program, dir, &c, tools[0].object.get("description").?.string)) catch |err| {
         if (err != error.NoLibrary) return err;
         print("mcp: no cell ran, because the source of the standard library is not on this machine\n", .{});
     };

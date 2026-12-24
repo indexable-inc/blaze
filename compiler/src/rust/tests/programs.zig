@@ -28,7 +28,7 @@ pub const Rows = struct {
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 /// The lang items that `expectSource` declares.
-pub const items = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+pub const items = mono.fixture_items;
 pub fn expectSource(source: []const u8, expected: i32) !void {
     return expectSourceIn(.rust2024, source, expected);
 }
@@ -329,6 +329,32 @@ test "rust.code a framework import reaches the library its block names" {
     }
 }
 
+test "rust.code a block for Linux names the file of a library that every system has under one name" {
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "#[link(name=\"asound\")]", "libasound.so.2!f", true },
+        .{ "#[link(name=\"asound\", kind=\"dylib\")]", "libasound.so.2!f", true },
+        .{ "#[link(name=\"c\")]", "f", true },
+        // Each name finds its library by itself.
+        .{ "#[link(name=\"X11\")] #[link(name=\"Xi\")]", "f", true },
+        .{ "#[link(name=\"z\")]", "z!f", false },
+        .{ "#[link(name=\"X11\")] #[link(name=\"z\")]", "libX11.so.6 or z!f", false },
+        .{ "#[link(name=\"asound\", kind=\"static\")]", "asound!f", false },
+        .{ "#[link(name=\"asound\", kind=\"framework\")]", "asound!f", false },
+    }) |case| for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .aapcs64 }) |target| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .target = target };
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        try compile.single(a, try std.mem.concat(a, u8, &.{ start, case[0], " unsafe extern \"C\" { fn f() -> i32; } #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { unsafe { f() } }" }), null, &out);
+        try t.expectEqual(1, out.module.extern_syms.items.len);
+        try t.expectEqualStrings(case[1], out.module.extern_syms.items[0]);
+        try t.expectEqual(case[2], try @import("../mono/linked.zig").unlinked(&out.module) == null);
+    };
+}
+
 test "rust.code a library that a block names is loaded by its own path" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
@@ -477,6 +503,46 @@ test "rust.code a program links what it needs of an archive" {
     }
 }
 
+// A program of this system that calls the thread-locals of C in `archive_threads.c`, each way that a compiler reaches one.
+test "rust.code every thread of a program has its own thread-locals of an archive" {
+    const t = std.testing;
+    const builtin = @import("builtin");
+    const Target = @import("../../codegen/executable.zig").Target;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    for ([_]struct { Target, []const u8, bool }{
+        .{ .aarch64_macos, @embedFile("aarch64-macos-threads.a"), builtin.os.tag == .macos and builtin.cpu.arch == .aarch64 },
+        .{ .aarch64_linux, @embedFile("aarch64-linux-gnu-threads.a"), builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 },
+        .{ .x86_64_linux, @embedFile("x86_64-linux-gnu-threads.a"), builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 },
+    }) |case| {
+        const target, const archive, const here = case;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .target = target.convention(), .cfg = &.{.{ .key = "target_os", .value = if (target == .aarch64_macos) "macos" else "linux" }}, .archives = &.{.{ .name = "given", .bytes = archive }} };
+        errdefer std.debug.print("{t}: {?s}\n", .{ target, out.fault });
+        try compile.single(a, start ++
+            \\#[link(name="given", kind="static")] unsafe extern "C" { fn threads() -> i32; fn threads_wide() -> i32; }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+            \\    let (plain, wide) = unsafe { (threads(), threads_wide()) };
+            \\    // An exit function of the archive makes 37 of it.
+            \\    if plain != 37 { plain } else if wide != 37 { 10 + wide } else { 30 }
+            \\}
+        , null, &out);
+        try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const file = try std.fs.path.join(a, &.{ home, "program" });
+        var hits: usize = 0;
+        const image = try @import("../../codegen/native.zig").compile(a, t.io, home, target, &out.module, &hits);
+        // Every system writes each image. Only its own can run it.
+        try image.write(a, t.io, file, out.entry, "program");
+        if (!here) continue;
+        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        try t.expectEqual(std.process.Child.Term{ .exited = 37 }, got.term);
+    }
+}
+
 test "rust.code the entry of a program for Linux calls the constructors of an archive" {
     const t = std.testing;
     const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
@@ -492,28 +558,25 @@ test "rust.code the entry of a program for Linux calls the constructors of an ar
         const a = arena.allocator();
         var out: mono.Product = .{ .target = .aapcs64, .cfg = &.{.{ .key = "target_os", .value = "linux" }}, .archives = &.{.{ .name = given.name, .bytes = given.bytes, .whole = whole }} };
         errdefer std.debug.print("{?s}\n", .{out.fault});
-        const made = compile.single(a, source, null, &out);
-        if (whole) {
-            // The fourth member has one with a priority.
-            try t.expectError(error.GapObjectSection, made);
-            try t.expect(std.mem.endsWith(u8, out.fault.?, ".init_array.200"));
-            continue;
-        }
-        try made;
+        try compile.single(a, source, null, &out);
         // It loads each address from the globals, and the loader puts the code of the archive there.
         const insts = out.module.functions.items[out.entry].insts;
         var calls: usize = 0;
+        var last: u64 = std.math.maxInt(u64);
         for (insts.items(.op), insts.items(.aux)) |op, callee| {
             if (op != .call_indirect or insts.items(.op)[callee] != .load64) continue;
             const from = insts.get(insts.items(.lhs)[callee]);
             try t.expectEqual(.global_addr, from.op);
+            // The fourth member lies behind the second and has a priority, so it comes first.
+            try t.expect(from.lhs < last);
+            last = from.lhs;
             const held = for (out.module.data_pointers.items) |p| {
                 if (p.at == from.lhs) break p.target.external;
             } else return error.NoPointer;
             try t.expectEqualStrings("\x01archives", out.module.extern_syms.items[held.sym]);
             calls += 1;
         }
-        try t.expectEqual(1, calls);
+        try t.expectEqual(@as(usize, if (whole) 2 else 1), calls);
     }
 }
 
@@ -724,7 +787,9 @@ test "rust.code x86 archive refuses overflow before writing any byte of a field"
 
 test "rust.calls labels check a function and a method without changing the receiver or order" {
     try expectSourceIn(.blaze2027,
-        \\struct Score { value: i32 }
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\type Score(value: i32)
         \\impl Score { fn add(self, r#for: i32) -> i32 { self.value + r#for } }
         \\fn points(base: i32, bonus: i32) -> i32 { base + bonus }
         \\fn f() -> i32 { Score { value: 30 }.add(for: points(4, bonus: 3)) }
@@ -751,21 +816,36 @@ test "rust.ext_named a default and separate arguments emit the same AArch64 inst
     defer arena.deinit();
     const a = arena.allocator();
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main(x: i32, _: *const u8) -> i32 { ";
-    var words: [2][]const u32 = undefined;
+    const native = @import("../../codegen/native.zig");
+    var words: [3]std.EnumArray(native.Goal, []const u32) = undefined;
     for ([_][]const u8{
-        "fn pick(value: i32, hide: bool) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(x, false) }",
+        // A record has its fields in the order of their names (design/records.md), and travels in the registers of that order.
+        "fn pick(hide: bool, value: i32) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(false, x) }",
         "fn pick(opts: (value: i32, hide: bool = false)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x)) }",
+        "fn pick(opts: (value: i32, hide: bool)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x, hide: false)) }",
     }, &words) |src, *result| {
         var out: mono.Product = .{};
         try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ items, src }), null, &out, .blaze);
-        const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
-        result.* = image.words.items[0..image.code_words];
+        for (std.enums.values(native.Goal)) |goal| {
+            const image = (try native.emit(a, .aarch64_macos, &out.module, goal)).aarch64_macos;
+            result.set(goal, image.words.items[0..image.code_words]);
+        }
     }
-    try std.testing.expectEqualSlices(u32, words[0], words[1]);
+    for (std.enums.values(native.Goal)) |goal| {
+        errdefer std.debug.print("goal {t}: {any}, {any} and {any}\n", .{ goal, words[0].get(goal), words[1].get(goal), words[2].get(goal) });
+        const separate, const default, const written = .{ words[0].get(goal), words[1].get(goal), words[2].get(goal) };
+        try std.testing.expectEqualSlices(u32, written, default);
+        // `pick` masks a scalar parameter on entry but not the fields of a record, so only the callers are the same.
+        const ret = 0xd65f03c0;
+        const caller = 1 + std.mem.findScalar(u32, separate, ret).?;
+        try std.testing.expectEqualSlices(u32, separate[0..caller], default[0..caller]);
+        try std.testing.expect(caller < default.len and default.len <= separate.len);
+    }
 }
 
 test "rust.ext_named a method takes its defaults from the trait" {
     try expectSourceIn(.blaze,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
         \\trait Read { fn read(&self, opts: (value: i32 = 17)) -> i32; }
         \\struct Reader;
         \\impl Read for Reader {
@@ -803,6 +883,9 @@ test "rust.ext_named record update inherits fields from a single base" {
 
 test "rust.ext_named a place supplies nested struct types and defaults" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\#[lang="panic_bounds_check"] fn bounds(_: usize, _: usize) -> ! { loop {} }
         \\type Point(x: i32, y: i32 = 2)
         \\type Line(start: Point, end: Point)
         \\fn origin() -> Point { (x: 0) }
@@ -817,6 +900,8 @@ test "rust.ext_named a place supplies nested struct types and defaults" {
 
 test "rust.ext_named typed constructors and empty records use field defaults" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
         \\type Setting(value: i32 = 9)
         \\fn f() -> i32 {
         \\    let initial: Setting = ();
@@ -828,6 +913,7 @@ test "rust.ext_named typed constructors and empty records use field defaults" {
 
 test "rust.ext_named evaluate arguments in source order and fill omitted parameters" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="panic_const_sub_overflow"] fn overflow() -> ! { loop {} }
         \\fn read(a: i32, b: i32 = 3) -> i32 { a - b }
         \\fn f() -> i32 {
         \\    let mut value = 1;
@@ -837,8 +923,21 @@ test "rust.ext_named evaluate arguments in source order and fill omitted paramet
     , 4);
 }
 
-test "rust.ext_named macros build products and choices in Blaze 2027" {
-    try expectSourceIn(.blaze2027,
+test "rust.ext_named products and choices run in Blaze 2027, and no macro builds them" {
+    const lang = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    const declared = "pub type Number(pub value: i32) pub type State { Empty | Full(Number) } ";
+    const uses =
+        \\fn f() -> i32 {
+        \\    match State::Full(Number(value: 37)) {
+        \\        State::Empty => 0,
+        \\        State::Full(n) => n.value,
+        \\    }
+        \\}
+    ;
+    try expectSourceIn(.blaze2027, lang ++ declared ++ uses, 37);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const made =
         \\macro_rules! make {
         \\    ($p:ident, $e:ident, $t:ty) => {
         \\        pub type $p(pub value: $t)
@@ -846,11 +945,44 @@ test "rust.ext_named macros build products and choices in Blaze 2027" {
         \\    }
         \\}
         \\make!(Number, State, i32);
-        \\fn f() -> i32 {
-        \\    match State::Full(Number(value: 37)) {
-        \\        State::Empty => 0,
-        \\        State::Full(n) => n.value,
-        \\    }
+    ;
+    var product: mono.Product = .{};
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
+    try std.testing.expectError(error.NameFault, compile.singleEdition(arena.allocator(), items ++ lang ++ made ++ uses ++ main, null, &product, .blaze2027));
+    try std.testing.expectEqualStrings("compile_error", product.fault.?);
+}
+
+test "rust.mono overlapping task loans carry no atomic reference count" {
+    const program = items ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+        \\struct Input { word: i32 }
+        \\struct Work<'a> { input: &'a Input }
+        \\fn finish(work: Work<'_>) -> i32 { work.input.word }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(word: i32, _: *const u8) -> i32 {
+        \\    let input = Input { word };
+        \\    let a = Work { input: &input };
+        \\    let b = Work { input: &input };
+        \\    finish(a) | finish(b)
         \\}
-    , 37);
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    try compile.single(a, program, null, &product);
+    const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
+    try std.testing.expect(view.functions.items.len != 0);
+    for (view.functions.items) |*f| {
+        for (f.insts.items(.op)) |op| {
+            try std.testing.expect(@backingInt(op) < @backingInt(@TypeOf(op).atomic_load) or
+                @backingInt(op) > @backingInt(@TypeOf(op).atomic_fence));
+        }
+    }
+    const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &product.module);
+    try std.testing.expect(image.code_words > 0);
+    for (image.words.items[0..image.code_words]) |word| {
+        // Exclusive and acquire/release accesses, then LSE read-modify-write.
+        try std.testing.expect(word & 0x3f00_0000 != 0x0800_0000);
+        try std.testing.expect(word & 0x3f20_0c00 != 0x3820_0000);
+    }
 }

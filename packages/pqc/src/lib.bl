@@ -29,8 +29,6 @@
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
-#![feature(const_convert, const_trait_impl, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 
 // Used only by wire types for which every bit pattern of the right length is valid.
 fn wire_bytes<const N: usize, E>(

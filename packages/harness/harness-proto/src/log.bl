@@ -4,7 +4,7 @@
 //! mid-append leaves: it can only be the last, [`Log::torn`] says where it starts, and the daemon cuts it off before it
 //! appends again (so the next frame is reachable). A whole frame whose payload does not decode is reported and skipped;
 //! the records after it stand.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

@@ -1,7 +1,7 @@
 //! Zero-alloc stackless [`VerifiedRace`] combinator and linear [`TransferHandle`] pattern for
 //! `blaze-machine` (`Race<A, B>`).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocation,
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero heap allocation,
 //! zero `Pin`, zero `core::fmt`, zero `as` casts, strictly bounded by `max_steps` (Rule 18).
 //!
 //! ## Exact-Microsecond Linear Cancellation Semantics
@@ -23,6 +23,13 @@
 use crate::graph::HandleSlot;
 use crate::planted::{NoPlant, Planted, Plants};
 use crate::{CancelReason, GraceBudget, Race, Stopped};
+
+/// Consumes a non-linear associated output, error, or receipt value from a linear branch.
+#[blaze::consumes]
+#[inline]
+fn discard_branch_value<#[blaze::linear] T>(value: T) {
+    let _ = value;
+}
 
 /// Proof receipt proving that a linear [`TransferHandle`] was explicitly cancelled at an exact
 /// virtual-clock timestamp rather than silently dropped.
@@ -102,14 +109,25 @@ pub enum RaceSlot {
 }
 
 /// One stackless polling step of a [`RaceBranch`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BranchStep<B, Out, Err> {
+pub enum BranchStep<#[blaze::linear] B, Out, Err> {
     /// Branch made bounded progress and is still waiting for its next event.
     Pending(B),
     /// Branch produced a candidate output ready for verification predicate evaluation.
     Candidate(Out),
     /// Branch terminated with a typed domain error (having released its own linear handles).
     Failed(Err),
+}
+
+impl<#[blaze::linear] B: core::fmt::Debug, Out: core::fmt::Debug, Err: core::fmt::Debug>
+    core::fmt::Debug for BranchStep<B, Out, Err>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pending(branch) => f.debug_tuple("Pending").field(branch).finish(),
+            Self::Candidate(out) => f.debug_tuple("Candidate").field(out).finish(),
+            Self::Failed(err) => f.debug_tuple("Failed").field(err).finish(),
+        }
+    }
 }
 
 /// Why a losing or unsuccessful branch of a [`VerifiedRace`] did not win.
@@ -192,8 +210,7 @@ pub enum RaceVerdict<AOut, BOut, AErr, BErr, ACancel, BCancel> {
 }
 
 /// Outcome of a single incremental step on [`VerifiedRace::step_with`].
-#[derive(Debug)]
-pub enum RaceProgress<A: RaceBranch, B: RaceBranch> {
+pub enum RaceProgress<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> {
     /// Race is still active; continue stepping with the updated stackless [`VerifiedRace`].
     Pending(VerifiedRace<A, B>),
     /// Race concluded with a terminal [`RaceVerdict`].
@@ -209,16 +226,54 @@ pub enum RaceProgress<A: RaceBranch, B: RaceBranch> {
     ),
 }
 
+impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> core::fmt::Debug
+    for RaceProgress<A, B>
+where
+    A: core::fmt::Debug,
+    B: core::fmt::Debug,
+    A::Output: core::fmt::Debug,
+    B::Output: core::fmt::Debug,
+    A::Error: core::fmt::Debug,
+    B::Error: core::fmt::Debug,
+    A::CancelReceipt: core::fmt::Debug,
+    B::CancelReceipt: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pending(race) => f.debug_tuple("Pending").field(race).finish(),
+            Self::Finished(verdict) => f.debug_tuple("Finished").field(verdict).finish(),
+        }
+    }
+}
+
 /// Zero-alloc stackless race state machine pairing two concurrent [`RaceBranch`]es with
 /// deterministic exact-microsecond linear cancellation of the loser upon winner verification.
 #[blaze::linear]
-#[derive(Debug)]
-pub struct VerifiedRace<A: RaceBranch, B: RaceBranch> {
+pub struct VerifiedRace<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> {
     first: Option<A>,
     second: Option<B>,
     first_err: Option<BranchFailure<A::Error>>,
     second_err: Option<BranchFailure<B::Error>>,
     grace: GraceBudget,
+}
+
+impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> core::fmt::Debug
+    for VerifiedRace<A, B>
+where
+    A: core::fmt::Debug,
+    B: core::fmt::Debug,
+    A::Error: core::fmt::Debug,
+    B::Error: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifiedRace")
+            .field("first", &self.first)
+            .field("second", &self.second)
+            .field("first_err", &self.first_err)
+            .field("second_err", &self.second_err)
+            .field("grace", &self.grace)
+            .finish()
+    }
 }
 
 impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRace<A, B> {
@@ -254,7 +309,8 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
         stopped: Stopped,
         now_us: u64,
     ) -> (Option<A::CancelReceipt>, Option<B::CancelReceipt>) {
-        let VerifiedRace { first, second, .. } = self;
+        let VerifiedRace { first, second, first_err, second_err, grace } = self;
+        discard_branch_value((first_err, second_err, grace));
         let a = match first {
             Some(b) => Some(b.cancel_linear(stopped, now_us)),
             None => None,
@@ -300,17 +356,17 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
         VF: FnMut(&A::Output) -> bool,
         VS: FnMut(&B::Output) -> bool,
     {
-        let VerifiedRace { first, second, mut first_err, mut second_err, grace } = self;
+        let VerifiedRace { first, second, first_err, second_err, grace } = self;
         let cancel_at_us = if plant.has(RacePlant::DelayLoserCancel) {
             now_us.saturating_add(1)
         } else {
             now_us
         };
 
-        let (first, second) = match slot {
+        let (first, second, first_err, second_err) = match slot {
             RaceSlot::First => match first {
                 Some(first_branch) => match first_branch.poll_step(now_us) {
-                    BranchStep::Pending(next_first) => (Some(next_first), second),
+                    BranchStep::Pending(next_first) => (Some(next_first), second, first_err, second_err),
                     BranchStep::Candidate(out) => {
                         let verified = plant.has(RacePlant::SkipPredicate) || verify_first(&out);
                         if verified {
@@ -319,6 +375,7 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
                                     let receipt =
                                         loser.cancel_linear(Stopped::cancelled(grace), cancel_at_us);
                                     if plant.has(RacePlant::SkipLoserCancel) {
+                                        discard_branch_value(receipt);
                                         (None, None)
                                     } else {
                                         (Some(receipt), Some(cancel_at_us))
@@ -326,27 +383,34 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
                                 }
                                 None => (None, None),
                             };
+                            discard_branch_value(first_err);
                             return RaceProgress::Finished(RaceVerdict::FirstWon {
                                 winner: out,
                                 loser_cancel,
                                 verified_at_us: now_us,
                                 loser_cancelled_at_us,
-                                other_failure: second_err.take(),
+                                other_failure: second_err,
                             });
                         }
-                        first_err = Some(BranchFailure::RejectedByPredicate { at_us: now_us });
-                        (None, second)
+                        discard_branch_value(out);
+                        discard_branch_value(first_err);
+                        (
+                            None,
+                            second,
+                            Some(BranchFailure::RejectedByPredicate { at_us: now_us }),
+                            second_err,
+                        )
                     }
                     BranchStep::Failed(err) => {
-                        first_err = Some(BranchFailure::Domain(err));
-                        (None, second)
+                        discard_branch_value(first_err);
+                        (None, second, Some(BranchFailure::Domain(err)), second_err)
                     }
                 },
-                None => (None, second),
+                None => (None, second, first_err, second_err),
             },
             RaceSlot::Second => match second {
                 Some(second_branch) => match second_branch.poll_step(now_us) {
-                    BranchStep::Pending(next_second) => (first, Some(next_second)),
+                    BranchStep::Pending(next_second) => (first, Some(next_second), first_err, second_err),
                     BranchStep::Candidate(out) => {
                         let verified = plant.has(RacePlant::SkipPredicate) || verify_second(&out);
                         if verified {
@@ -355,6 +419,7 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
                                     let receipt =
                                         loser.cancel_linear(Stopped::cancelled(grace), cancel_at_us);
                                     if plant.has(RacePlant::SkipLoserCancel) {
+                                        discard_branch_value(receipt);
                                         (None, None)
                                     } else {
                                         (Some(receipt), Some(cancel_at_us))
@@ -362,38 +427,77 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
                                 }
                                 None => (None, None),
                             };
+                            discard_branch_value(second_err);
                             return RaceProgress::Finished(RaceVerdict::SecondWon {
                                 winner: out,
                                 loser_cancel,
                                 verified_at_us: now_us,
                                 loser_cancelled_at_us,
-                                other_failure: first_err.take(),
+                                other_failure: first_err,
                             });
                         }
-                        second_err = Some(BranchFailure::RejectedByPredicate { at_us: now_us });
-                        (first, None)
+                        discard_branch_value(out);
+                        discard_branch_value(second_err);
+                        (
+                            first,
+                            None,
+                            first_err,
+                            Some(BranchFailure::RejectedByPredicate { at_us: now_us }),
+                        )
                     }
                     BranchStep::Failed(err) => {
-                        second_err = Some(BranchFailure::Domain(err));
-                        (first, None)
+                        discard_branch_value(second_err);
+                        (first, None, first_err, Some(BranchFailure::Domain(err)))
                     }
                 },
-                None => (first, None),
+                None => (first, None, first_err, second_err),
             },
         };
 
-        if first.is_none()
-            && second.is_none()
-            && let (Some(fe), Some(se)) = (first_err.take(), second_err.take())
-        {
-            return RaceProgress::Finished(RaceVerdict::BothFailed {
-                first: fe,
-                second: se,
-                finished_at_us: now_us,
-            });
+        match (first, second) {
+            (None, None) => match (first_err, second_err) {
+                (Some(fe), Some(se)) => RaceProgress::Finished(RaceVerdict::BothFailed {
+                    first: fe,
+                    second: se,
+                    finished_at_us: now_us,
+                }),
+                (Some(fe), None) => RaceProgress::Pending(VerifiedRace {
+                    first: None,
+                    second: None,
+                    first_err: Some(fe),
+                    second_err: None,
+                    grace,
+                }),
+                (None, Some(se)) => RaceProgress::Pending(VerifiedRace {
+                    first: None,
+                    second: None,
+                    first_err: None,
+                    second_err: Some(se),
+                    grace,
+                }),
+                (None, None) => RaceProgress::Pending(VerifiedRace {
+                    first: None,
+                    second: None,
+                    first_err: None,
+                    second_err: None,
+                    grace,
+                }),
+            },
+            (Some(a), second) => RaceProgress::Pending(VerifiedRace {
+                first: Some(a),
+                second,
+                first_err,
+                second_err,
+                grace,
+            }),
+            (None, Some(b)) => RaceProgress::Pending(VerifiedRace {
+                first: None,
+                second: Some(b),
+                first_err,
+                second_err,
+                grace,
+            }),
         }
-
-        RaceProgress::Pending(VerifiedRace { first, second, first_err, second_err, grace })
     }
 
     /// Drives this [`VerifiedRace`] deterministically over `schedule` (bounded by `max_steps`)
@@ -437,7 +541,7 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
         for &(slot, now_us) in schedule {
             if steps_taken >= max_steps {
                 let grace = state.grace;
-                let _ = state.cancel_all(Stopped::deadline(grace), last_us);
+                discard_branch_value(state.cancel_all(Stopped::deadline(grace), last_us));
                 return RaceVerdict::StepBudgetExhausted { steps_taken, max_steps };
             }
             steps_taken = steps_taken.saturating_add(1);
@@ -449,7 +553,7 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
         }
 
         let grace = state.grace;
-        let _ = state.cancel_all(Stopped::deadline(grace), last_us);
+        discard_branch_value(state.cancel_all(Stopped::deadline(grace), last_us));
         RaceVerdict::StepBudgetExhausted { steps_taken, max_steps }
     }
 }
@@ -461,7 +565,8 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> Race<A, B> 
     #[blaze::consumes]
     #[inline]
     pub fn into_verified(self, grace: GraceBudget) -> VerifiedRace<A, B> {
-        VerifiedRace::new(self.first, self.second, grace)
+        let Race { first, second } = self;
+        VerifiedRace::new(first, second, grace)
     }
 
     /// Drives this [`Race<A, B>`] deterministically over `schedule` with exact-microsecond

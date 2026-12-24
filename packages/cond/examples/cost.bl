@@ -15,7 +15,6 @@
 //! random three-literal cubes).
 
 #![forbid(unsafe_code)]
-#![feature(macro_attr)]
 
 use core::{hint::black_box, time::Duration};
 
@@ -27,13 +26,13 @@ use blaze_cond::{
 };
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, Arena, DropWith, LinearGuard};
-use blaze_entry::args::Args;
-use blaze_entry::clock::{Clock, Instant};
+use blaze_args::Args;
+use blaze_clock::{Clock, Instant};
 use blaze_runtime::cx::Cx;
 use blaze_entry::entry::Error;
-use blaze_entry::fs::{Dir, ReadOnly};
+use blaze_file_system::{Dir, ReadOnly};
 use blaze_runtime::mem::Mem;
-use blaze_entry::out::Out;
+use blaze_output::out::Out;
 use blaze_path::Path;
 
 /// The most one measurement's arena hands out: two diagrams of up to 2^23 nodes, their unique

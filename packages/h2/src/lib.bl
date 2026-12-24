@@ -25,10 +25,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![cfg_attr(test, feature(allocator_api))]
-// `#![blaze::sans_io]` in the modules names blaze's tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
+// `#![blaze::limit(io)]` in the modules names blaze's tool; inert under rustc.
 // Below the runtime (the runtime depends on it): core and blaze-own only, every `std`/`alloc` path outside the
 // tests an error at the lint stage.
 #![deny(blaze::std_use)]

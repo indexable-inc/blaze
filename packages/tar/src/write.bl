@@ -4,7 +4,7 @@
 //! at its first `/` that fits; one that does not, or a link target past 100 bytes, gets a pax
 //! header of fixed name before it. So equal entries give equal bytes, on any machine.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::fmt;

@@ -11,7 +11,7 @@ use blaze_data::Int;
 use blaze_memchr::simd::{find_byte, find_json_string_special, skip_json_whitespace};
 use blaze_own::String;
 
-use crate::{Error, Expected, Limits, What, stack::Stack};
+use crate::{Error, Expected, Limits, What, number::Number, stack::Stack};
 
 /// A string as written between its quotes, checked; decoded only when asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,9 +71,9 @@ impl<'t> Str<'t> {
     }
 }
 
-/// The scalar and next byte offset for an escape starting at a backslash.
+/// The scalar and next byte offset for the escape in `text` whose backslash is at `i`.
 /// Both validation and decoding use the same surrogate and width checks.
-fn escape(text: &str, i: usize) -> Result<(char, usize), Error> {
+pub fn escape(text: &str, i: usize) -> Result<(char, usize), Error> {
     let bytes = text.as_bytes();
     let ch = match bytes.get(i + 1) {
         Some(b'"') => '"',
@@ -111,7 +111,7 @@ fn escape(text: &str, i: usize) -> Result<(char, usize), Error> {
     Ok((ch, i + 2))
 }
 
-fn unexpected(text: &str, at: usize, expected: Expected) -> Error {
+pub(crate) fn unexpected(text: &str, at: usize, expected: Expected) -> Error {
     let what = match text.get(at..).and_then(|rest| rest.chars().next()) {
         None => What::End { expected },
         Some(found) => What::Unexpected { found, expected },
@@ -195,24 +195,29 @@ impl<'t, S: Allocator> Reader<'t, S> {
     /// past the first thousand levels is held in `scratch`, a bit a level, so any depth limit
     /// is accepted and none recurses.
     pub fn new_in(bytes: &'t [u8], limits: Limits, scratch: S) -> Result<Reader<'t, S>, Error> {
-        if bytes.len() > limits.most_bytes {
-            return Err(Error {
-                at: 0,
-                what: What::TooLarge { len: bytes.len(), most: limits.most_bytes },
-            });
-        }
-        let text = match core::str::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(error) => return Err(Error { at: error.valid_up_to(), what: What::Utf8 }),
-        };
-        Ok(Reader {
+        Ok(Reader::over(limits.text(bytes)?, limits, scratch))
+    }
+
+    fn over(text: &'t str, limits: Limits, scratch: S) -> Reader<'t, S> {
+        Reader {
             text,
             at: 0,
             most_depth: limits.most_depth,
             most_number_len: limits.most_number_len,
             stack: Stack::new_in(scratch),
             state: State::Value,
-        })
+        }
+    }
+
+    /// Where the value ends that starts at `at` in `text`, inside of `depth` lists and maps.
+    pub(crate) fn end_of_value(text: &'t str, at: usize, limits: Limits, depth: usize, scratch: S) -> Result<usize, Error> {
+        let mut reader = Reader::over(text, limits, scratch);
+        reader.at = at;
+        reader.most_depth -= depth;
+        while reader.state != State::AfterValue || reader.depth() > 0 {
+            reader.next()?;
+        }
+        Ok(reader.at)
     }
 
     /// The text, as UTF-8.
@@ -392,81 +397,13 @@ impl<'t, S: Allocator> Reader<'t, S> {
         Ok(Str { raw, decoded_len: raw.len() - saved })
     }
 
-    /// The number at the cursor: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+    /// The number at the cursor.
     fn number(&mut self) -> Result<Event<'t>, Error> {
-        let bytes = self.text.as_bytes();
-        let start = self.at;
-        let mut i = start;
-        let negative = bytes.get(i) == Some(&b'-');
-        if negative {
-            i += 1;
+        let number = Number::read(self.text, self.at, self.most_number_len)?;
+        self.at = number.end();
+        if number.whole {
+            return number.int().map(Event::Int).ok_or_else(|| self.err(number.at, What::IntegerOutOfRange));
         }
-        let most = self.most_number_len;
-        let digits = |i: usize| {
-            let consumed = i.checked_sub(start).ok_or_else(|| self.unexpected(i, Expected::Digit))?;
-            let remaining = most.saturating_sub(consumed);
-            let rest = bytes.get(i..).ok_or_else(|| self.unexpected(i, Expected::Digit))?;
-            let n = rest.iter().take(remaining.saturating_add(1)).take_while(|b| b.is_ascii_digit()).count();
-            if consumed > most || n > remaining {
-                return Err(Error { at: start, what: What::NumberTooLong { most } });
-            }
-            Ok(n)
-        };
-        let int_digits = digits(i)?;
-        if int_digits == 0 {
-            return Err(self.unexpected(i, Expected::Digit));
-        }
-        if bytes.get(i) == Some(&b'0') && int_digits > 1 {
-            return Err(self.err(i, What::LeadingZero));
-        }
-        let int_start = i;
-        i += int_digits;
-        let int_end = i;
-        let mut float = false;
-        if bytes.get(i) == Some(&b'.') {
-            float = true;
-            i += 1;
-            let n = digits(i)?;
-            if n == 0 {
-                return Err(self.unexpected(i, Expected::Digit));
-            }
-            i += n;
-        }
-        if let Some(b'e' | b'E') = bytes.get(i) {
-            float = true;
-            i += 1;
-            if let Some(b'+' | b'-') = bytes.get(i) {
-                i += 1;
-            }
-            let n = digits(i)?;
-            if n == 0 {
-                return Err(self.unexpected(i, Expected::Digit));
-            }
-            i += n;
-        }
-        self.at = i;
-        if float {
-            let written = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
-            return match written.parse::<f64>() {
-                Ok(f) if f.is_finite() => Ok(Event::Float(f)),
-                Ok(_) | Err(_) => Err(self.err(start, What::FloatOutOfRange)),
-            };
-        }
-        let mut magnitude: u64 = 0;
-        let integer = bytes.get(int_start..int_end).ok_or_else(|| self.unexpected(int_start, Expected::Digit))?;
-        for &d in integer {
-            magnitude =
-                match magnitude.checked_mul(10).and_then(|m| m.checked_add(u64::from(d - b'0'))) {
-                    Some(m) => m,
-                    None => return Err(self.err(start, What::IntegerOutOfRange)),
-                };
-        }
-        match negative {
-            false => Ok(Event::Int(Int::from_u64(magnitude))),
-            true => match 0i64.checked_sub_unsigned(magnitude) {
-                Some(n) => Ok(Event::Int(Int::from_i64(n))),
-                None => Err(self.err(start, What::IntegerOutOfRange)),
-            },
-        }
+        number.float().map(Event::Float).ok_or_else(|| self.err(number.at, What::FloatOutOfRange))
     }
 }

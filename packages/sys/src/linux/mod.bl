@@ -16,6 +16,8 @@
 compile_error!("blaze-sys Linux raw syscalls require a 64-bit pointer ABI");
 
 pub mod nr;
+#[cfg(test)]
+mod header_nr;
 pub mod frontier;
 pub use slot::futex_waitv;
 mod raw;
@@ -129,8 +131,7 @@ pub use wait::{
 pub use wait::{futex_wait_bitset_shared, futex_wait_shared, futex_wake_shared};
 
 /// Read a fixed-width field from a possibly unaligned kernel record.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 fn take<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     let field = bytes.get(at..at.checked_add(N)?)?;
     match field.try_into() {

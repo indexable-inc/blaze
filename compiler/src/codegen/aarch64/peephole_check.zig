@@ -250,6 +250,13 @@ const Check = struct {
         return c.term(.{ .tag = .shl, .a = x, .k = k });
     }
     fn isZero(c: *Check, x: u32, wide: bool) Error!Condition {
+        if (wide) {
+            const v = c.terms.items[x];
+            if (v.tag == .choose) {
+                if (c.valueOf(v.b) == 1 and c.valueOf(v.c) == 0) return .{ .term = v.a, .is = false };
+                if (c.valueOf(v.b) == 0 and c.valueOf(v.c) == 1) return .{ .term = v.a, .is = true };
+            }
+        }
         const t = try c.term(.{ .tag = if (wide) .zero else .zero32, .a = x });
         return .{ .term = t, .is = true };
     }
@@ -257,8 +264,10 @@ const Check = struct {
         const is = code & 1 == 0;
         if (code >> 1 == 7) return .{ .term = try c.constant(1), .is = true };
         const f = c.terms.items[flags];
-        if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0)))
-            return .{ .term = (try c.isZero(f.a, true)).term, .is = is };
+        if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0))) {
+            const z = try c.isZero(f.a, true);
+            return .{ .term = z.term, .is = z.is == is };
+        }
         if (code >> 1 == 1) {
             if (f.tag == .flags_add) {
                 const t = try c.term(.{ .tag = .carry_add, .a = f.a, .b = f.b });

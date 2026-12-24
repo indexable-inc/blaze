@@ -14,7 +14,7 @@
 //!   with per-part colors (`pid`/`pindex` on `<object>`) and optional per-triangle role color tables
 //!   (`pid`/`p1` on `<triangle>`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::Verified;
 use blaze_cad_mesh::geom::wide;

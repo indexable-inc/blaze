@@ -1,5 +1,5 @@
 //! `blaze-frost`: RFC 9591 `FROST(Ed25519, SHA-512)` Threshold Signing and Pedersen Distributed
-//! Key Generation (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party
+//! Key Generation (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero third-party
 //! dependencies).
 //!
 //! Produces standard 64-byte RFC 8032 Ed25519 signatures verifiable directly by
@@ -26,9 +26,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(
     blaze::sans_io_core,
     blaze::std_use,
@@ -86,7 +84,7 @@ pub const SIGNATURE_LEN: usize = 64;
 /// Storing [`NonZeroU16`] makes a zero participant identifier (which would leak the secret
 /// polynomial's constant term `f(0)`) unrepresentable by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ParticipantId(NonZeroU16);
+pub type ParticipantId(NonZeroU16)
 
 impl ParticipantId {
     /// Constructs a participant identifier from a non-zero `u16`.
@@ -99,98 +97,98 @@ impl ParticipantId {
 
     /// Wraps an already non-zero `u16`.
     #[must_use]
-    pub const fn from_non_zero(id: NonZeroU16) -> Self {
+    pub const fn from_non_zero(move id: NonZeroU16) -> Self {
         Self(id)
     }
 
     /// Returns the raw non-zero `u16` value.
     #[must_use]
-    pub const fn get(self) -> u16 {
+    pub const fn get(move self) -> u16 {
         self.0.get()
     }
 
     /// Converts this identifier into its corresponding non-zero Edwards25519 scalar.
     #[must_use]
-    pub const fn to_scalar(self) -> Scalar {
+    pub const fn to_scalar(move self) -> Scalar {
         Scalar::from_u16(self.0.get())
     }
 
     /// Serializes this identifier as a 32-byte little-endian scalar per RFC 9591 Section 4.1.
     #[must_use]
-    pub const fn to_bytes(self) -> [u8; SCALAR_LEN] {
+    pub const fn to_bytes(move self) -> [u8; SCALAR_LEN] {
         self.to_scalar().to_bytes()
     }
 }
 
 impl fmt::Display for ParticipantId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0.get())
     }
 }
 
 /// Lossless, typed error surface for every FROST group, DKG, dealer, and signing failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrostError {
+pub type FrostError {
     /// Invalid threshold or participant count (`min_signers < 2`, `min_signers > max_signers`, or
     /// `max_signers > MAX_PARTICIPANTS`).
-    InvalidParameters { min_signers: u16, max_signers: u16 },
+    InvalidParameters(min_signers: u16, max_signers: u16) |
     /// Participant identifier 0 is forbidden (it evaluates a Shamir polynomial at the secret `f(0)`).
-    ZeroParticipantId,
+    ZeroParticipantId |
     /// The same participant identifier appeared more than once in a participant or package list.
-    DuplicateParticipant(ParticipantId),
+    DuplicateParticipant(ParticipantId) |
     /// Expected participant identifier was not found in the active signing set or key package.
-    UnknownParticipant(ParticipantId),
+    UnknownParticipant(ParticipantId) |
     /// Participant or commitment slice exceeded [`MAX_PARTICIPANTS`].
-    TooManyParticipants { max: usize, actual: usize },
+    TooManyParticipants(max: usize, actual: usize) |
     /// Fewer than `min_signers` participants committed or signed.
-    InsufficientSigners { required: u16, actual: usize },
+    InsufficientSigners(required: u16, actual: usize) |
     /// Number of signature shares did not match the number of signing commitments.
-    ShareCountMismatch { expected: usize, actual: usize },
+    ShareCountMismatch(expected: usize, actual: usize) |
     /// A 32-byte point failed strict canonical RFC 8032 decoding (`y >= p`, off-curve, or `-0`).
-    InvalidPointEncoding,
+    InvalidPointEncoding |
     /// A group element decoded to or evaluated to the Edwards25519 identity element.
-    IdentityElement,
+    IdentityElement |
     /// A group element lies in the 8-element cofactor torsion subgroup (`[8]P == O`).
-    SmallOrderElement,
+    SmallOrderElement |
     /// A group element has a non-trivial torsion component (`[L]P != O`).
-    NonPrimeOrderElement,
+    NonPrimeOrderElement |
     /// A 32-byte scalar encoding was not strictly below the prime group order `L`.
-    InvalidScalarEncoding,
+    InvalidScalarEncoding |
     /// A secret scalar or signing share was zero.
-    ZeroSecret,
+    ZeroSecret |
     /// A derived hiding or binding nonce was zero.
-    ZeroNonce,
+    ZeroNonce |
     /// Caller-supplied signing entropy was degenerate (identical 32-byte hiding and binding halves).
-    InvalidEntropy,
+    InvalidEntropy |
     /// A DKG Round 1 Schnorr proof-of-knowledge failed verification for `culprit`.
-    InvalidProofOfKnowledge { culprit: ParticipantId },
+    InvalidProofOfKnowledge(culprit: ParticipantId) |
     /// A DKG Round 1 package carried the wrong number of Feldman VSS commitments.
-    InvalidVssCommitmentCount { sender: ParticipantId, expected: usize, actual: usize },
+    InvalidVssCommitmentCount(sender: ParticipantId, expected: usize, actual: usize) |
     /// A DKG Round 2 share failed Feldman VSS verification against the sender's commitments.
-    InvalidVssShare { sender: ParticipantId, recipient: ParticipantId },
+    InvalidVssShare(sender: ParticipantId, recipient: ParticipantId) |
     /// Wrong number of DKG Round 1 packages for `max_signers - 1` peers.
-    InvalidRound1PackageCount { expected: usize, actual: usize },
+    InvalidRound1PackageCount(expected: usize, actual: usize) |
     /// Wrong number of DKG Round 2 packages for `max_signers - 1` peers.
-    InvalidRound2PackageCount { expected: usize, actual: usize },
+    InvalidRound2PackageCount(expected: usize, actual: usize) |
     /// A DKG Round 2 package was addressed to a different participant than the caller.
-    WrongRecipient { expected: ParticipantId, actual: ParticipantId },
+    WrongRecipient(expected: ParticipantId, actual: ParticipantId) |
     /// A DKG Round 2 package sender did not match the peer set from Round 1.
-    MissingRound1Package(ParticipantId),
+    MissingRound1Package(ParticipantId) |
     /// The Round 1 packages passed to DKG Round 3 did not match the Round 1 transcript verified
     /// during Round 2.
-    TranscriptMismatch,
+    TranscriptMismatch |
     /// A signer's own commitments in [`SigningPackage`] did not match its [`SigningNonces`].
-    CommitmentMismatch(ParticipantId),
+    CommitmentMismatch(ParticipantId) |
     /// The aggregated group commitment `R = sum(D_i + rho_i * E_i)` evaluated to the identity.
-    IdentityGroupCommitment,
+    IdentityGroupCommitment |
     /// Participant `culprit` produced a signature share failing `[z_i]G == D_i + [rho_i]E_i + [lambda_i * c]Y_i`.
-    InvalidSignatureShare { culprit: ParticipantId },
+    InvalidSignatureShare(culprit: ParticipantId) |
     /// Final aggregated signature failed strict RFC 8032 [`blaze_ed25519::verify`] cross-check.
-    Ed25519VerificationFailed(blaze_ed25519::Refused),
+    Ed25519VerificationFailed(blaze_ed25519::Refused)
 }
 
 impl fmt::Display for FrostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FrostError::InvalidParameters { min_signers, max_signers } => write!(
                 f,

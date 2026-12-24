@@ -11,7 +11,7 @@
 //! | [`List`], [`collect`] | a growable list in the test arena with slice access |
 //! | `with_arena`, `TestArena`, `TestArenaOpts` | an arena of the test's own for code that takes an `Arena<'a>`: one body (`with_arena(\|arena\| ..)`) or a loop of cases over one arena `reset` between them; freed when it ends (blaze-own testing.rs) |
 //! | [`Disp`] | a part that has only `Display` (an error not yet moved to `Show`), through `fmt`, named |
-//! | `blaze_sim::broke!` | a property's failure from parts (blaze-sim) |
+//! | `blaze_sim::Broke::oracle_parts` | a property's failure from parts (blaze-sim) |
 //!
 //! # Building text
 //!
@@ -35,7 +35,7 @@
 //! |---|---|
 //! | `{x}` of a type with `Display` only | `Disp(&x)` |
 //! | `{x:?}`, `{x:x}`, `{x:#x}`, `{x:.3}` | `Dbg(&x)`, `Hex(x)`, `"0x", Hex(x)`, `Fixed(x, 3)`; any other spec: `show_with(\|o\| _ = o.<writer>(..))` (blaze-text's table) |
-//! | `format!(..)` | `blaze_entry::fmt::format` with an explicit allocator |
+//! | `format!(..)` | `blaze_format_text::format` with an explicit allocator |
 //! | `x.to_string()` of a [`Show`] value | `let mut s = Text::new(); x.show(&mut s)` |
 //! | `String::from(s)`, `s.to_string()`, `s.to_owned()`, `s.into()` of a `&str` | `Text::from(s)` |
 //! | `String`, `String::new()`, `String::with_capacity(n)` | `Text`, `Text::new()`, `Text::with_capacity(n)` |
@@ -51,8 +51,8 @@
 //! | `panic::take_hook()` + `set_hook(Box::new(\|_\| {}))` around a caught panic | delete both: `catch` suppresses |
 //! | `std::panic::resume_unwind(payload)` | `caught.resume()` |
 //! | catch, then assert the message contains `x` | `expect_panic(f, "x")` |
-//! | `Broke::Oracle(format!("a {} b", x))`, `Broke::Harness(..)` | `broke!(oracle: "a ", x, " b")`, `broke!(harness: ..)` |
-//! | `Broke::Oracle(String::from("w"))`, `"w".to_owned()`, `"w".into()` | `broke!(oracle: "w")` |
+//! | `Broke::Oracle(format!("a {} b", x))`, `Broke::Harness(..)` | `Broke::oracle_parts`, `Broke::harness_parts` |
+//! | `Broke::Oracle(String::from("w"))`, `"w".to_owned()`, `"w".into()` | `Broke::oracle("w")` |
 //! | `include_str!("rel")` (relative to the source file) | unchanged: it is already no IO |
 //! | `Alloc::global()`, `Global` | `blaze_own::testing::heap().alloc()` |
 //! | `assert_eq!` / `unwrap` that need `Debug` | `blaze_runtime::test::assert_eq!`, `expect_ok`, `expect_err` |
@@ -68,9 +68,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(allocator_ext, custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 
 use core::{
     borrow::Borrow,

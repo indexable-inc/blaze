@@ -1,5 +1,4 @@
 //! Exercise the public contract from a reader's crate.
-#![feature(specialization)]
 extern crate alloc;
 use blaze_session::{Ask, Describe, Sample, Step};
 fn page() -> blaze_session::Ask {
@@ -24,9 +23,9 @@ fn future_messages() {
     assert!(matches!(result, Err(blaze_session::WireError::UnknownVariant(name)) if name == "Paused"));
 }
 
-struct Counted<'a> {
+type Counted<'a>(
     calls: &'a core::cell::Cell<u32>,
-}
+)
 
 impl Describe for Counted<'_> {
     fn describe(self, ask: Ask) -> Sample {
@@ -58,9 +57,9 @@ fn count_is_optional_and_zero_means_no_probe() {
     assert_eq!(value, Sample::List { items: vec![], len: None });
 }
 
-pub enum Row {
-    Empty,
-    Data { values: Vec<String> },
+pub type Row {
+    Empty |
+    Data(values: Vec<String>)
 }
 
 #[test]
@@ -92,9 +91,9 @@ fn bytes_and_tuple_fields() {
     assert_eq!(data.describe(ask), Sample::Bytes { start: vec![255, 128], len: 4 });
 }
 
-pub struct Link {
+pub type Link(
     pub next: core::cell::RefCell<Option<alloc::rc::Rc<Link>>>,
-}
+)
 
 #[test]
 fn cycle_stops_at_the_requested_depth() {

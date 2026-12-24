@@ -34,7 +34,7 @@
 //! **Caps** (rule 18, section 10.5): in addition to [`Limits`], a connection permits a burst
 //! of 4096 control and empty DATA frames, refilling by 4096 per second plus one per 8 KiB sent.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::VecDeque, planted::Planted, replace_linear};
 

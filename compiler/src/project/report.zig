@@ -541,6 +541,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .private => return w.print("`{s}` is private", .{f.reason}),
             .duplicate => return w.print("`{s}` is defined more than once", .{f.reason}),
             .missing_file => return w.print("there is no file for this module ({s})", .{f.reason}),
+            .refused_file => return w.print("this file is not read: {s}", .{f.reason}),
             .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
             .malformed_attribute => return w.print("`{s}` takes other arguments than these", .{f.reason}),
             .attribute_arguments => return w.print("`{s}` does not take this argument", .{f.reason}),
@@ -644,10 +645,6 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .wildcard_enum_arm => return w.writeAll("name every variant of the enum: in the blaze edition `_` does not stand for them"),
                 .write_the_type => return w.writeAll("write the type here: the blaze edition does not guess it"),
                 .no_such_member => return w.writeAll("the type has no such member"),
-                .witness_unreached => return w.writeAll("nothing in this scope uses the impl that `with` names"),
-                .ambiguous_witness => return w.writeAll("more than one impl that `with` names fits here"),
-                .witness_escapes => return w.writeAll("the opaque result would hide which impl `with` chose"),
-                .not_a_witness => return w.writeAll("`with` needs an impl here"),
                 .missing_capability => return w.writeAll("no value in scope has the type of the `using` parameter"),
                 .ambiguous_capability => return w.writeAll("several values in scope have the type of the `using` parameter"),
                 .unmarked_change => return w.writeAll("this call can change the value: write `mut` before it"),
@@ -703,12 +700,12 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 const o = f.operation.?;
                 const wider = if (o.widens()) ", use a wider type" else "";
                 if (code == .arithmetic_always_overflows) return w.print("this `{s}` always overflows, which is a panic: write {s}{s}, or correct the operands", .{ o.sign(), o.explicit(), wider });
-                return w.print("this `{s}` may overflow, which is a panic, and this function must not panic: write {s}{s}, or check the operands first", .{ o.sign(), o.explicit(), wider });
+                return w.print("this `{s}` may overflow, which is a panic, and this function must not panic{s}: write {s}{s}, or check the operands first", .{ o.sign(), f.limit, o.explicit(), wider });
             },
-            .divisor_may_be_zero => "this divisor may be zero",
+            .divisor_may_be_zero => return w.print("this divisor may be zero{s}", .{f.limit}),
             .index_may_be_outside => {
                 const guard = if (f.right.len == 0) "index < slice.len()" else f.right;
-                return w.print("cannot prove `{s}`. Guard the access with `if {s} {{ … }}`", .{ guard, guard });
+                return w.print("cannot prove `{s}`{s}. Guard the access with `if {s} {{ … }}`", .{ guard, f.limit, guard });
             },
             .linear_drop => "this value must be used up and is dropped instead. To give it up on purpose, write `unsafe(contract) { std::mem::abandon(value) }`",
             .linear_overwrite => "this value must be used up and is overwritten instead",

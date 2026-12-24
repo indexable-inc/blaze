@@ -56,6 +56,7 @@ fn all(cases: []const Case) !void {
 const io = effect.bit(.io);
 const alloc = effect.bit(.alloc);
 const block = effect.bit(.block);
+const given = effect.bit(.given);
 
 test "rust.ext_effects callbacks count for the caller that wrote them" {
     try all(&.{
@@ -87,9 +88,9 @@ test "rust.ext_effects a generic function is held to what its definition does by
         .{ "fn f<F:Fn()->i32>(f:F)->i32 / {} { call(|| grows() ^ f()) } " ++ entry ++ "{ f(||reads()) }", .{ .fault = "Forbidden effect alloc in f -> call -> <closure in f> -> grows -> grow" } },
         .{ "fn f<F:Fn()->i32>(f:F)->i32 / {io} { both(f, || waits()) } " ++ entry ++ "{ f(||waits()) }", .{ .fault = "Forbidden effect block in f -> both -> <closure in f> -> waits -> wait" } },
         .{ "fn f<F:Fn()->i32,G:Fn()->i32>(f:F,g:G)->i32 / {} { both(f,g) } " ++ entry ++ "/ {io,block} { f(||reads(), ||waits()) }", .{ .row = io | block } },
-        // A row that nobody wrote allows no panic.
+        // Without a row the effects are inferred.
         .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "/ {panic} { f(||booms()) }", .{ .row = effect.bit(.panic) } },
-        .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "{ f(||booms()) }", .{ .fault = "Forbidden effect panic in main -> f -> <closure in main> -> booms -> boom" } },
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "/ {} { f(||booms()) }", .{ .fault = "Forbidden effect panic in main -> f -> <closure in main> -> booms -> boom" } },
     });
 }
 
@@ -158,16 +159,95 @@ test "rust.ext_effects the end of a given value is the caller's, and of the func
     });
 }
 
-test "rust.ext_effects a pointer has no name, so whoever calls it answers for all" {
+test "rust.ext_effects a call through a pointer is given, and whoever made the pointer answers for it" {
+    const p = "fn three()->i32 {3} fn f<F:Fn()->i32>(f:F,p:fn()->i32)->i32 / {given} { p() ^ f() } ";
     try all(&.{
-        .{ "fn f<F:Fn()->i32>(f:F,p:fn()->i32)->i32 / {} { p() ^ f() } " ++ entry ++ "{ f(||3,waits) }", .{ .fault = "Forbidden effect panic in main -> f" } },
+        .{ p ++ entry ++ "/ {given,io} { f(||reads(),three) }", .{ .row = given | io } },
+        .{ p ++ entry ++ "/ {given,block} { f(||3,waits) }", .{ .row = given | block } },
+        .{ p ++ entry ++ "/ {given} { f(||3,waits) }", .{ .fault = "Forbidden effect block in main -> waits -> wait" } },
+        .{ p ++ entry ++ "/ {given} { f(||3,||reads()) }", .{ .fault = "Forbidden effect io in main -> <closure in main> -> <closure in main> -> reads -> read" } },
+        .{ "fn f<F:Fn()->i32>(f:F,p:fn()->i32)->i32 / {} { p() ^ f() } " ++ entry ++ "{ f(||3,waits) }", .{ .fault = "Forbidden effect given in f" } },
         .{ "fn f<F:Fn()->i32>(f:F,p:pure fn()->i32)->i32 / {} { p() ^ f() } fn three()->i32 {3} " ++ entry ++ "/ {io} { f(||reads(),three) }", .{ .row = io } },
         // The caller gave a pointer.
-        .{ "fn three()->i32 {3} " ++ entry ++ "/ {io} { let p:fn()->i32=three; call(p) }", .{ .fault = "Forbidden effect panic in main -> call" } },
+        .{ "fn three()->i32 {3} " ++ entry ++ "/ {io} { let p:fn()->i32=three; call(p) }", .{ .fault = "Forbidden effect given in main -> call" } },
+        // To make one that nobody calls counts too: it can go anywhere.
+        .{ entry ++ "/ {} { let p:fn()->i32=reads; 3 }", .{ .fault = "Forbidden effect io in main -> reads -> read" } },
+        // Which function a generic one points at can be its caller's choice.
+        .{ "trait Say { fn say()->i32; } impl Say for Loud { fn say()->i32 { reads() } } fn f<T:Say>()->fn()->i32 / {} { T::say } " ++ entry ++ "/ {io} { let p=f::<Loud>(); 3 }", .{ .row = io } },
+        // A constant holds what somebody made, and has no caller to tell.
+        .{ "struct Table { run:fn()->i32 } const T:Table=Table{run:reads}; " ++ entry ++ "/ {given} { (T.run)() }", .{ .fault = "Forbidden effect io in main -> reads -> read" } },
+        .{ "struct Table { run:fn()->i32 } static T:Table=Table{run:reads}; " ++ entry ++ "/ {given,state} { (T.run)() }", .{ .fault = "Forbidden effect io in main -> reads -> read" } },
+        // Nobody made this one.
+        .{ "#[rustc_intrinsic] const unsafe(transmute) fn transmute<T,U>(x:T)->U; " ++ entry ++ "/ {given,state} { let p:fn()->i32=unsafe(transmute) { transmute(3u64) }; p() }", .{ .fault = "Forbidden effect panic in main" } },
+        // Another view of a place that holds one makes none.
+        .{ "struct W<T>(*const T); fn three()->i32 {3} #[rustc_intrinsic] const unsafe(transmute) fn transmute<T,U>(x:T)->U; " ++ entry ++ "/ {state} { let p:fn()->i32=three; let w:W<fn()->i32>=unsafe(transmute) { transmute(&p as *const fn()->i32) }; 3 }", .{ .row = effect.bit(.state) } },
+        .{ "#[rustc_intrinsic] const unsafe(transmute) fn transmute<T,U>(x:T)->U; " ++ entry ++ "/ {state} { let p:*const fn()->i32=unsafe(transmute) { transmute(8u64) }; 3 }", .{ .row = effect.bit(.state) } },
         // The type of a pure pointer speaks of the whole instance.
         .{ "struct Q; trait Say { fn say()->i32; } impl Say for Q { fn say()->i32 { reads() } } impl Say for i32 { fn say()->i32 { 3 } } fn f<T:Say>()->i32 / {} { T::say() } " ++ entry ++ "{ let p:pure fn()->i32=f::<i32>; p() }", .{ .row = 0 } },
         .{ "struct Q; trait Say { fn say()->i32; } impl Say for Q { fn say()->i32 { reads() } } fn f<T:Say>()->i32 / {} { T::say() } " ++ entry ++ "{ let p:pure fn()->i32=f::<Q>; p() }", .{ .fault = "Forbidden effect io in f -> say -> reads -> read" } },
     });
+}
+
+const objects =
+    \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized {}
+    \\#[lang="coerce_unsized"] trait CoerceUnsized<T:PointeeSized> {}
+    \\impl<'a,'b:'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'b T {}
+    \\impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T {}
+    \\trait Say { fn say(&self)->i32; fn other(&self)->i32 { 3 } }
+    \\impl Say for i32 { fn say(&self)->i32 { *self } }
+    \\impl Say for Loud { fn say(&self)->i32 { 3 } fn other(&self)->i32 { grows() } }
+    \\struct Net; impl Say for Net { fn say(&self)->i32 { reads() } }
+    \\
+;
+
+test "rust.ext_effects a call through an object is given, and whoever made the object answers for it" {
+    try all(&.{
+        .{ objects ++ "fn f(x:&dyn Say)->i32 / {given} { x.say() } " ++ entry ++ "/ {given} { f(&3) }", .{ .row = given } },
+        .{ objects ++ "fn f(x:&dyn Say)->i32 / {} { x.say() } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect given in f" } },
+        .{ objects ++ "fn f(x:&dyn Say)->i32 / {given} { x.say() } " ++ entry ++ "/ {given,io} { f(&Net) }", .{ .row = given | io } },
+        .{ objects ++ "fn f(x:&dyn Say)->i32 / {given} { x.say() } " ++ entry ++ "/ {given} { f(&Net) }", .{ .fault = "Forbidden effect io in main -> say -> reads -> read" } },
+        // All that it can do, called or not, and its end.
+        .{ objects ++ "fn f(x:&dyn Say) / {} {} " ++ entry ++ "/ {io,alloc} { let x=Loud; f(&x); 3 }", .{ .row = io | alloc } },
+        // Without input and output it may call what it was handed, and may not make what has them.
+        .{ objects ++ "#[blaze::sans_io] fn f(x:&dyn Say)->i32 { x.say() } " ++ entry ++ "{ f(&Net) }", .{ .row = given | io } },
+        .{ objects ++ "fn f(x:&dyn Say)->i32 { x.say() } #[blaze::sans_io] fn g()->i32 { f(&Net) } " ++ entry ++ "{ g() }", .{ .fault = "Forbidden effect io in g -> say -> reads -> read" } },
+        // Pure is a promise to whoever moves and merges calls.
+        .{ objects ++ "#[blaze::pure] fn f(x:&dyn Say)->i32 { x.say() } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect given in f" } },
+        // Made of a value whose type the caller chose.
+        .{ objects ++ "fn f<T:Say>(x:&T)->&dyn Say / {} { x } " ++ entry ++ "/ {io} { f(&Net); 3 }", .{ .row = io } },
+        .{ objects ++ "struct Own<T>(T); impl<T> Say for Own<T> { fn say(&self)->i32 { reads() } } fn f<T>(x:&Own<T>)->&dyn Say / {} { x } " ++ entry ++ "{ f(&Own(3)); 3 }", .{ .fault = "Forbidden effect io in f -> say -> reads -> read" } },
+        // Recursion through an object goes through the place that makes it.
+        .{ objects ++ "struct Deep; fn ask(x:&dyn Say)->i32 / {given} { x.say() } impl Say for Deep { fn say(&self)->i32 { ask(&Deep) } } " ++ entry ++ "{ ask(&Deep) }", .{ .row = given | effect.cycle } },
+    });
+}
+
+test "rust.ext_effects a call of what was handed in stays, and two of them are two" {
+    // From 0 the first call makes 1 and the second 37, so it shows if one is lost, moved to compile time or merged.
+    const source = objects ++
+        \\trait Put { fn put(&mut self); }
+        \\struct Seen(i32);
+        \\impl Put for Seen { fn put(&mut self) { self.0 = if self.0 == 0 { 1 } else if self.0 == 1 { 37 } else { 5 }; } }
+        \\#[inline(never)] fn quiet(x:&mut dyn Put)->i32 { x.put(); 3 }
+        \\fn step(x:&mut i32) { *x = if *x == 0 { 1 } else if *x == 1 { 37 } else { 5 }; }
+        \\#[inline(never)] fn point(x:&mut i32,p:fn(&mut i32))->i32 { p(x); 3 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 {
+        \\    let mut s=Seen(0); let a=quiet(&mut s); let b=quiet(&mut s);
+        \\    let mut n=0; let c=point(&mut n,step); let d=point(&mut n,step);
+        \\    if a == b && c == d && n == 37 { s.0 } else { 1 }
+        \\}
+    ;
+    for ([_]bool{ false, true }) |optimized| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("optimized {}: {s}\n", .{ optimized, out.fault orelse "" });
+        try rust.compile.singleEdition(a, header ++ source, null, &out, .blaze);
+        if (optimized) _ = try @import("../../ir/opt.zig").optimizeModule(a, &out.module);
+        var code = try @import("../code/native_test.zig").publish(a, &out.module);
+        defer code.deinit();
+        try std.testing.expectEqual(37, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+    }
 }
 
 test "rust.ext_effects a pointer that is a constant names its function" {
@@ -177,8 +257,8 @@ test "rust.ext_effects a pointer that is a constant names its function" {
         .{ pick ++ "fn f<T>()->i32 / {} { (const { pick::<T>(true) })() } " ++ entry ++ "/ {} { f::<u8>() }", .{ .row = 0 } },
         .{ pick ++ "fn f<T>()->i32 { (const { pick::<T>(false) })() } " ++ entry ++ "/ {} { f::<u8>() }", .{ .fault = "Forbidden effect io in main -> f -> reads -> read" } },
         // It may hold another one by then.
-        .{ pick ++ entry ++ "/ {io} { let mut p=const { pick::<u8>(true) }; if reads()==3 { p=const { pick::<u8>(false) }; } p() }", .{ .fault = "Forbidden effect panic in main" } },
-        .{ pick ++ entry ++ "/ {io} { let mut p=const { pick::<u8>(true) }; let q=&mut p; *q=const { pick::<u8>(false) }; p() }", .{ .fault = "Forbidden effect panic in main" } },
+        .{ pick ++ entry ++ "/ {io} { let mut p=const { pick::<u8>(true) }; if reads()==3 { p=const { pick::<u8>(false) }; } p() }", .{ .fault = "Forbidden effect given in main" } },
+        .{ pick ++ entry ++ "/ {io} { let mut p=const { pick::<u8>(true) }; let q=&mut p; *q=const { pick::<u8>(false) }; p() }", .{ .fault = "Forbidden effect given in main" } },
     });
 }
 
@@ -191,7 +271,14 @@ test "rust.ext_effects trust is about the function's own code, not about what it
         // A given method can be one that needs no call.
         .{ "#[blaze::nopanic(trusted = \"never fails\")] fn keep<T:Duplicable+Step>(x:T)->i32 { let y=x; booms() ^ x.step() } impl Step for i32 { fn step(&self)->i32 { *self } } " ++ entry ++ "/ {} { keep(3) }", .{ .row = 0 } },
         .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(f) } " ++ entry ++ "/ {panic} { f(||booms()) }", .{ .row = effect.bit(.panic) } },
-        .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(||booms() ^ f()) } " ++ entry ++ "{ f(||3) }", .{ .fault = "Forbidden effect panic in main -> f -> safe -> <closure in f> -> booms -> boom" } },
+        .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(||booms() ^ f()) } " ++ entry ++ "/ {} { f(||3) }", .{ .fault = "Forbidden effect panic in main -> f -> safe -> <closure in f> -> booms -> boom" } },
+    });
+}
+
+test "rust.ext_effects shortest witness crosses from a generic definition into concrete callees" {
+    try expect(.{
+        "fn longer()->i32 { reads() } fn choose<T>(_:&T)->i32 / {} { longer() ^ reads() } " ++ entry ++ "/ {io} { choose(&3) }",
+        .{ .fault = "Forbidden effect io in choose -> reads -> read" },
     });
 }
 

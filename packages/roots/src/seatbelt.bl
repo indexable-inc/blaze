@@ -2,7 +2,7 @@
 //!
 //! `blaze_sandbox_plan::plan::profile` uses this profile for every `Level::Inputs` run on macOS.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::ops::Deref;
 
@@ -101,51 +101,54 @@ pub fn render_sbpl<'a, 'r>(rules: impl Iterator<Item = SbplRule<'r>>, alloc: All
         bytes.drop_with(alloc);
     }
     let mut out = SbplProfile { bytes: LinearGuard::new((Vec::new(), alloc), release) };
-    let mut put = |bytes: &[u8]| {
-        with alloc = alloc { out.bytes.0.try_extend_from_slice(bytes) }.map_err(|_| SbplError::OutOfMemory)
-    };
-    let mut allows_posix_shell = false;
-    put(PREAMBLE)?;
-    for (idx, rule) in rules.enumerate() {
-        let path = rule.path.as_bytes();
-        if !one_spelling(path) {
-            return Err(SbplError::BadPath { at: u32::try_from(idx).unwrap_or(u32::MAX) });
-        }
-        if rule.access == SbplAccess::Exec && matches!(rule.path, "/bin/bash" | "/bin/sh") {
-            allows_posix_shell = true;
-        }
-        let filter: &[u8] = if rule.subtree { b"subpath" } else { b"literal" };
-        let ops: &[&[u8]] = match rule.access {
-            SbplAccess::Exec => &[b"process-exec", b"file-read*"],
-            SbplAccess::Read => &[b"file-read*"],
-            SbplAccess::MapExec => &[b"file-read*", b"file-map-executable"],
-            SbplAccess::Write => &[b"file-read*", b"file-write*"],
+    {
+        let buf = &mut out.bytes.0;
+        let mut put = |bytes: &[u8]| {
+            with alloc = alloc { buf.try_extend_from_slice(bytes) }.map_err(|_| SbplError::OutOfMemory)
         };
-        for op in ops {
-            put(b"(allow ")?;
-            put(op)?;
-            put(b" (")?;
-            put(filter)?;
-            put(b" \"")?;
-            put(path)?;
-            put(b"\"))\n")?;
-        }
-        // Each ancestor folder's metadata: resolving the path stats every folder above it.
-        let mut end = 0usize;
-        while let Some(tail) = path.get(end + 1..) {
-            let Some(at) = tail.iter().position(|&b| b == b'/') else { break };
-            end += 1 + at;
-            if let Some(ancestor) = path.get(..end) {
-                put(b"(allow file-read-metadata (literal \"")?;
-                put(ancestor)?;
+        let mut allows_posix_shell = false;
+        put(PREAMBLE)?;
+        for (idx, rule) in rules.enumerate() {
+            let path = rule.path.as_bytes();
+            if !one_spelling(path) {
+                return Err(SbplError::BadPath { at: u32::try_from(idx).unwrap_or(u32::MAX) });
+            }
+            if rule.access == SbplAccess::Exec && matches!(rule.path, "/bin/bash" | "/bin/sh") {
+                allows_posix_shell = true;
+            }
+            let filter: &[u8] = if rule.subtree { b"subpath" } else { b"literal" };
+            let ops: &[&[u8]] = match rule.access {
+                SbplAccess::Exec => &[b"process-exec", b"file-read*"],
+                SbplAccess::Read => &[b"file-read*"],
+                SbplAccess::MapExec => &[b"file-read*", b"file-map-executable"],
+                SbplAccess::Write => &[b"file-read*", b"file-write*"],
+            };
+            for op in ops {
+                put(b"(allow ")?;
+                put(op)?;
+                put(b" (")?;
+                put(filter)?;
+                put(b" \"")?;
+                put(path)?;
                 put(b"\"))\n")?;
             }
+            // Each ancestor folder's metadata: resolving the path stats every folder above it.
+            let mut end = 0usize;
+            while let Some(tail) = path.get(end + 1..) {
+                let Some(at) = tail.iter().position(|&b| b == b'/') else { break };
+                end += 1 + at;
+                if let Some(ancestor) = path.get(..end) {
+                    put(b"(allow file-read-metadata (literal \"")?;
+                    put(ancestor)?;
+                    put(b"\"))\n")?;
+                }
+            }
         }
+        if allows_posix_shell {
+            put(BASH_HEREDOC_RULES)?;
+        }
+        put(&[0])?;
     }
-    if allows_posix_shell {
-        put(BASH_HEREDOC_RULES)?;
-    }
-    put(&[0])?;
     Ok(out)
 }
 

@@ -1,0 +1,107 @@
+//! Read git tree rows on stdin. One worker. Exclude decoding from both samples.
+use std::io::Read;
+use std::time::Instant;
+use blaze_rows::records::records;
+
+type File<'a>(
+    mode: &'a str,
+    bytes: u64,
+    path: &'a str,
+    object: &'a str,
+)
+
+fn sample<T: Eq + std::fmt::Debug>(n: u32, move ask: impl Fn() -> T) {
+    let start = Instant::now();
+    let first = ask();
+    let cold = start.elapsed().as_nanos();
+    let again = Instant::now();
+    let second = ask();
+    let warm = again.elapsed().as_nanos();
+    assert_eq!(first, second);
+    println!("{n} {first:?} {cold} {warm}");
+}
+
+fn busiest<'a>(move paths: impl Iterator<Item = &'a str>) -> (&'a str, usize) {
+    let mut counts = std::collections::BTreeMap::new();
+    for path in move paths {
+        let name = path.split('/').nth(1).unwrap();
+        *counts.entry(name).or_insert(0usize) += 1;
+    }
+    counts.into_iter().max_by_key(|r| r.1).unwrap()
+}
+
+fn tree(input: &str) {
+    let mut files = Vec::new();
+    for line in input.lines() {
+        let mut fields = line.splitn(4, ' ');
+        let mode = fields.next().unwrap();
+        let object = fields.next().unwrap();
+        let bytes = fields.next().unwrap().parse::<u64>().unwrap();
+        let path = fields.next().unwrap();
+        files.push(File { mode, object, bytes, path });
+    }
+    let rows = files.as_slice();
+    assert!(!rows.is_empty());
+    sample(8, || records(rows).where(.path.starts_with("compiler/") && .path.ends_with(".zig")).sort(|r| u64::MAX - r.bytes).take(1).run().unwrap()[0].path);
+    sample(9, || records(rows).where(.path.starts_with("packages/") && .path.ends_with(".bl")).sort(|r| u64::MAX - r.bytes).take(1).run().unwrap()[0].path);
+    sample(10, || {
+        let sources = records(rows).where(.path.starts_with("packages/") && .path.ends_with(".bl")).run().unwrap();
+        busiest(sources.iter().map(|r| r.path))
+    });
+    sample(11, || {
+        let mut seen = std::collections::BTreeSet::new();
+        records(rows).drive(|r| { seen.insert(r.object); true }).unwrap();
+        rows.len() - seen.len()
+    });
+    sample(12, || records(rows).where(.mode == "100755").count().unwrap());
+    sample(13, || records(rows).where(.path.starts_with("compiler/")).count().unwrap());
+    sample(16, || records(rows).where(.path == "AGENTS.md" || .path == "packages/AGENTS.md" || (.path.starts_with("packages/rows/") && .path.ends_with("/AGENTS.md"))).run().unwrap().iter().map(|r| r.path).collect::<Vec<_>>());
+}
+
+type Edit<'a>(kind: &'a str, path: &'a str)
+
+type Touch<'a>(revision: &'a str, path: &'a str)
+
+fn revisions(input: &str) {
+    let mut revision = "";
+    let mut touched = Vec::new();
+    for line in input.lines() {
+        if let Some(hash) = line.strip_prefix('@') {
+            revision = hash;
+        } else if !line.is_empty() {
+            touched.push(Touch { revision, path: line });
+        }
+    }
+    let rows = touched.as_slice();
+    sample(6, || records(rows).where(.path == "packages/rows/src/plan.bl").take(3).run().unwrap().iter().map(|t| t.revision).collect::<Vec<_>>());
+    sample(7, || records(rows).where(.path == "compiler/src/rust/world/graphs.zig").take(1).run().unwrap()[0].revision);
+}
+
+fn changes(input: &str) {
+    let edits: Vec<_> = input.lines().map(|line| {
+        let (kind, path) = line.split_once('\t').unwrap();
+        Edit { kind, path }
+    }).collect();
+    let rows = edits.as_slice();
+    sample(1, || records(rows).where(.path.starts_with("packages/")).run().unwrap().iter().map(|e| e.path).collect::<Vec<_>>());
+    sample(2, || records(rows).where(.path.starts_with("compiler/src/")).run().unwrap().iter().map(|e| e.path.split('/').nth(2).unwrap()).collect::<std::collections::BTreeSet<_>>());
+    sample(3, || records(rows).where(.kind == "A").count().unwrap());
+    sample(4, || records(rows).where(.kind == "D").run().unwrap().iter().map(|e| e.path).collect::<Vec<_>>());
+    sample(5, || records(rows).count().unwrap());
+}
+
+fn main() {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input).unwrap();
+    let mut sections = input.split("\0");
+    tree(sections.next().unwrap());
+    changes(sections.next().unwrap());
+    let parent: Vec<_> = sections.next().unwrap().lines().collect();
+    sample(14, || records(&parent).run().unwrap().iter().map(|p| p.split('/').take(2).collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>());
+    let history: Vec<_> = sections.next().unwrap().lines().collect();
+    sample(15, || {
+        let touched = records(&history).where(|p| p.starts_with("packages/")).run().unwrap();
+        busiest(touched.iter().map(|p| **p))
+    });
+    revisions(sections.next().unwrap());
+}

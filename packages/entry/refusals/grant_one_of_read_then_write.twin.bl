@@ -1,8 +1,8 @@
 // The twin: write if granted, else read (accepted).
-#![feature(macro_attr)]
 
 use blaze_runtime::Cx;
-use blaze_entry::{fs::{Dir, ReadOnly, ReadWrite}, grant::OneOf};
+use blaze_grant::{grant::OneOf};
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, store: OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>) {

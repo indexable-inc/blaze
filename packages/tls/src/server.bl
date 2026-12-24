@@ -13,7 +13,7 @@
 //! - ALPN negotiation, TLS 1.3 record encryption, and reusable handshake primitives shared with
 //!   [`crate::quic_keys::QuicTlsServer`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 
@@ -34,7 +34,8 @@ use crate::handshake::{
     EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY,
     HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_KEY_UPDATE, HT_SERVER_HELLO,
     MAX_ALPN_LEN, NamedGroup, ProtocolVersion, Reader, SeenExtensions, SignatureScheme,
-    TLS_VERSION_13, TlsPolicy, Writer, mark_codepoint, validate_authorities, validate_codepoints,
+    TLS_VERSION_13, TlsPolicy, Writer, cipher_suites_for_policy, mark_codepoint,
+    validate_authorities, validate_codepoints,
 };
 use crate::key_schedule::{
     Digest, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data,
@@ -405,17 +406,7 @@ impl ParsedClientHello<'_> {
 }
 
 pub(crate) fn server_suites_for_policy(policy: TlsPolicy) -> &'static [CipherSuite] {
-    match policy {
-        TlsPolicy::PostQuantumRequired => &[
-            CipherSuite::TlsAes256GcmSha384,
-            CipherSuite::TlsChacha20Poly1305Sha256,
-        ],
-        TlsPolicy::HybridPostQuantumPreferred | TlsPolicy::ClassicalOnly => &[
-            CipherSuite::TlsAes256GcmSha384,
-            CipherSuite::TlsChacha20Poly1305Sha256,
-            CipherSuite::TlsAes128GcmSha256,
-        ],
-    }
+    cipher_suites_for_policy(policy)
 }
 
 pub(crate) fn server_groups_for_policy(policy: TlsPolicy) -> &'static [NamedGroup] {

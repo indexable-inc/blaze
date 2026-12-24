@@ -31,7 +31,10 @@ const Options = @import("mod.zig").Options;
 const Team = @import("../fast/team.zig").Team;
 pub const Package = struct {
     root: []const u8,
+    /// Where its sources lie, with the corpus.
     base: []const u8,
+    /// Of a project, whose plan says where the sources lie.
+    planned: bool = false,
 };
 
 pub fn isVendored(a: A, io: Io, base: []const u8) !bool {
@@ -45,6 +48,11 @@ pub fn isVendored(a: A, io: Io, base: []const u8) !bool {
 
 fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !void {
     const base = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
+    var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = "", .index_dir = "", .until = null };
+    if (try graph.packagesIn(a, &cache, base)) |found| {
+        for (found) |x| try packages.append(a, .{ .root = x.dir, .base = base, .planned = true });
+        return;
+    }
     const cargo = try path.join(a, &.{ base, "Cargo.toml" });
     if (try files.hasFile(io, cargo)) {
         const doc = try Io.Dir.cwd().readFileAlloc(io, cargo, a, .limited(16 << 20));
@@ -402,7 +410,7 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options, which: Plans) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .faces = l.faces, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = if (pkg.planned) &.{} else &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .faces = l.faces, .unless = l.unless });
         defer p.release();
         r.inputs = p.inputs;
         var lacks_libraries = Io.Writer.Allocating.init(keep);
@@ -537,6 +545,8 @@ pub fn featuresFor(a: A, cache: *graph.Cache, units: []const graph.Unit, roots: 
 
 /// The second plan of a root that does not build with its defaults: as docs.rs builds it, and with `requests`.
 pub fn otherwise(a: A, cache: *graph.Cache, root: S, requests: []const S, defaults: graph.Options) !?graph.Options {
+    // A project has no other features to try.
+    if (try graph.locateProject(a, cache, root) != null) return null;
     const docs = try documented(a, cache, root, try cache.readPublished(root), defaults);
     if (docs == null and requests.len == 0) return null;
     var opts = docs orelse defaults;
@@ -644,7 +654,7 @@ const Lack = struct {
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
         .unresolved_import, .unresolved_path, .unresolved_unstable, .unresolved_macro => true,
-        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate, .missing_library, .missing_env, .gap => false,
+        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .refused_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate, .missing_library, .missing_env, .gap => false,
     };
 }
 

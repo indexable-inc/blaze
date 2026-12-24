@@ -13,7 +13,7 @@
 //! density is `I = tr(C_c) 1 − C_c`. Exact up to rounding: everything is `f64`, summed in
 //! triangle order, `o` the middle of the box so fewer digits cancel.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 use blaze_units::{Area, Length, Volume};

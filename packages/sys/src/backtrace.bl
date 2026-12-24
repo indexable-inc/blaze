@@ -19,8 +19,7 @@ use crate::sample::{SamplePlant, Stack, Stop, walk_with_records};
 
 /// Both ABIs store the next FP first and the return PC second. On Linux the
 /// caller supplies the current thread's live range starting at its saved SP.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
     if at == 0 || at & (crate::sample::ALIGN - 1) != 0 || !stack.holds_record(at) {
         return None;
@@ -77,9 +76,9 @@ const _: () = assert!(size_of::<usize>() == size_of::<u64>());
 /// the frame pointer is this function's own record (frame pointers are forced), whose return
 /// address is [`capture`]'s caller's.
 #[inline(always)]
-#[blaze::noalloc(trusted = "inline register read touches no memory and never allocates")]
-#[blaze::nopanic(trusted = "inline register read never panics")]
-#[blaze::nonblocking(trusted = "inline register read never blocks")]
+#[blaze::limit(alloc, trusted = "inline register read touches no memory and never allocates")]
+#[blaze::limit(panic, trusted = "inline register read never panics")]
+#[blaze::limit(block, trusted = "inline register read never blocks")]
 fn registers() -> (u64, u64) {
     let fp: u64;
     let sp: u64;
@@ -114,8 +113,7 @@ fn registers() -> (u64, u64) {
 /// replaces libc::backtrace
 /// replaces std::backtrace::Backtrace::capture (the addresses only: symbolizing is the reader's)
 #[inline(never)]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn capture(stack: StackRange, into: &mut [usize]) -> Captured {
     let (fp, sp) = registers();
     let (Ok(low), Ok(high)) = (u64::try_from(stack.low), u64::try_from(stack.high)) else {
@@ -139,21 +137,27 @@ pub fn capture(stack: StackRange, into: &mut [usize]) -> Captured {
 mod tests {
     use super::{Captured, Stack, StackRange, Stop, capture, read_frame};
 
-    /// The calling thread's stack by the oracle: macOS's own call; on Linux glibc's record
-    /// through the `libc` dev-dependency (`pthread_getattr_np`).
+    /// Query pthreads directly so the bounds do not depend on parsing Linux procfs.
     fn own_stack() -> StackRange {
         #[cfg(target_os = "macos")]
         return crate::test_support::ok(crate::posix::thread::this_thread_stack());
         #[cfg(target_os = "linux")]
         {
-            let mut attr = core::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+            use crate::posix::thread::{pthread_attr_t, pthread_self, pthread_t};
+            // SAFETY: pthread.h declares these queries over the caller's attribute storage.
+            unsafe extern "C" {
+                fn pthread_getattr_np(thread: pthread_t, attr: *mut pthread_attr_t) -> i32;
+                fn pthread_attr_getstack(attr: *const pthread_attr_t, low: *mut *mut core::ffi::c_void, size: *mut usize) -> i32;
+                fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> i32;
+            }
+            let mut attr = core::mem::MaybeUninit::<pthread_attr_t>::uninit();
             let (mut low, mut size) = (core::ptr::null_mut(), 0usize);
             // SAFETY: getattr initializes the aligned storage on success. Only
             // then query it into live outputs and destroy it even if the query fails.
             unsafe {
-                assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()), 0);
-                let status = libc::pthread_attr_getstack(attr.as_ptr(), &raw mut low, &raw mut size);
-                assert_eq!(libc::pthread_attr_destroy(attr.as_mut_ptr()), 0);
+                assert_eq!(pthread_getattr_np(pthread_self(), attr.as_mut_ptr()), 0);
+                let status = pthread_attr_getstack(attr.as_ptr(), &raw mut low, &raw mut size);
+                assert_eq!(pthread_attr_destroy(attr.as_mut_ptr()), 0);
                 assert_eq!(status, 0);
             }
             let low = low.addr();

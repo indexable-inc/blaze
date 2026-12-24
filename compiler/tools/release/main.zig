@@ -242,7 +242,17 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
     );
     try put(a, io, at, "src/answer.c",
         \\extern int value(void);
-        \\int answer(void) { return value() + 1; }
+        \\extern const int assembled;
+        \\int answer(void) { return value() + assembled; }
+    );
+    // #5227. A .S file needs both the preprocessor and the assembler on either Linux architecture.
+    try put(a, io, at, "src/value.S",
+        \\#include "value.h"
+        \\.section .rodata
+        \\.balign 4
+        \\.globl assembled
+        \\assembled:
+        \\.long VALUE
     );
     try put(a, io, at, "src/value.cpp",
         \\#include <type_traits>
@@ -259,18 +269,22 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
         \\    cc.env_clear().envs(std::env::vars_os());
         \\    if cfg!(target_arch = "x86_64") { cc.args(["-m64", "-march=x86-64"]); }
         \\    assert!(cc.args(["-c", "src/answer.c", "-o"]).arg(format!("{out}/answer.o")).status().unwrap().success());
+        \\    assert!(Command::new("cc").args(["-I", ".", "-Werror", "-MD", "-MF"]).arg(format!("{out}/asm.d"))
+        \\        .args(["-c", "src/value.S", "-o"]).arg(format!("{out}/asm.o")).status().unwrap().success());
+        \\    let asm_deps = std::fs::read_to_string(format!("{out}/asm.d")).unwrap();
+        \\    assert!(asm_deps.contains("asm.o:") && asm_deps.contains("value.h"));
         \\    assert!(Command::new("c++").args(["-MD", "-MF"]).arg(format!("{out}/value.d"))
         \\        .args(["-c", "src/value.cpp", "-o"]).arg(format!("{out}/value.o")).status().unwrap().success());
         \\    let deps = std::fs::read_to_string(format!("{out}/value.d")).unwrap();
         \\    assert!(deps.contains("value.h") && !deps.contains("type_traits"));
         \\    assert!(Command::new("ar").arg("crs").arg(format!("{out}/libanswer.a"))
-        \\        .arg(format!("{out}/answer.o")).arg(format!("{out}/value.o")).status().unwrap().success());
+        \\        .arg(format!("{out}/answer.o")).arg(format!("{out}/value.o")).arg(format!("{out}/asm.o")).status().unwrap().success());
         \\    println!("cargo:rustc-link-search=native={out}");
         \\    println!("cargo:rustc-link-lib=static=answer");
         \\    println!("cargo:rerun-if-changed=value.h");
         \\}
     );
-    for ([_]S{ "41", "42" }, [_]S{ "native=42\n", "native=43\n" }) |value, expected| {
+    for ([_]S{ "41", "42" }, [_]S{ "native=82\n", "native=84\n" }) |value, expected| {
         try put(a, io, at, "value.h", try std.mem.concat(a, u8, &.{ "#define VALUE ", value, "\n" }));
         const ran = try execute(a, io, &.{ program, "run" }, at);
         if (!passes(ran) or !std.mem.eql(u8, expected, ran.stdout)) {
@@ -278,7 +292,7 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
             return 1;
         }
     }
-    print("native: C and C++ with a changed header pass\n", .{});
+    print("native: C, C++ and preprocessed assembly with a changed header pass\n", .{});
     return 0;
 }
 
@@ -330,8 +344,34 @@ fn make(a: A, io: Io, dir: S) !S {
     const at = try std.fs.path.join(a, &.{ dir, "hello" });
     try cwd().deleteTree(io, at);
     try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
-    try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
-    try put(a, io, at, "src/main.rs", "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n");
+    try put(a, io, at, "project.bl", "name: \"hello\",\n");
+    try put(a, io, at, "src/main.rs",
+        \\fn main() {
+        \\    #[cfg(target_os = "linux")]
+        \\    modes();
+        \\    println!("hello from blaze");
+        \\}
+        \\#[test] fn adds() { assert_eq!(1 + 1, 2); }
+        \\#[cfg(target_os = "linux")]
+        \\fn modes() {
+        \\    use std::fs::{self, OpenOptions, Permissions};
+        \\    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        \\    let path = std::env::temp_dir().join("new-script");
+        \\    let file = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path).unwrap();
+        \\    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o7777, 0o700);
+        \\    // A program may change the mode of its own files, but no file may run as another user or group.
+        \\    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        \\    for foreign in [0o4700, 0o2700] {
+        \\        let denied = fs::set_permissions(&path, Permissions::from_mode(foreign)).unwrap_err();
+        \\        assert_eq!(denied.raw_os_error(), Some(1)); // EPERM
+        \\    }
+        \\    fs::set_permissions("/etc/hostname", Permissions::from_mode(0o600)).unwrap_err();
+        \\    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o7777, 0o600);
+        \\    fs::remove_file(path).unwrap();
+        \\}
+        \\#[cfg(target_os = "linux")]
+        \\#[test] fn new_script() { modes(); }
+    );
     return at;
 }
 
@@ -349,13 +389,15 @@ const Use = struct {
 };
 /// Published before `blaze eval` had sessions and could ask about a project.
 const no_sessions: []const Failing = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
+/// Published before a program could change the mode of its own files on Linux.
+const no_modes: []const Failing = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" } };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
-    .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
+    .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze", .fails = no_modes },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
-    .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    .{ .of = .hello, .words = &.{"test"}, .fails = no_modes },
     // Editors and other tools read the tests' results from this.
-    .{ .of = .hello, .words = &.{ "test", ".", "--", "-Z", "unstable-options", "--format", "json" }, .prints = "{ \"type\": \"test\", \"name\": \"adds\", \"event\": \"ok\" }", .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    .{ .of = .hello, .words = &.{ "test", ".", "--", "-Z", "unstable-options", "--format", "json" }, .prints = "{ \"type\": \"test\", \"name\": \"adds\", \"event\": \"ok\" }", .fails = no_modes },
     // A test build of the compiler loads no library, so cells are tested here.
     .{ .of = .hello, .words = &.{ "eval", "--session", "release", "let n = 84" }, .fails = no_sessions },
     .{ .of = .hello, .words = &.{ "eval", "--session", "release", "n / 2" }, .prints = "42", .fails = no_sessions },

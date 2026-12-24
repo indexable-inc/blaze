@@ -1,12 +1,10 @@
-//! `blaze-site-gen`: pure Blaze static site generator CLI driver over `blaze_entry::fs` and `blaze-ecs`.
+//! `blaze-site-gen`: pure Blaze static site generator CLI driver over `blaze_file_system` and `blaze-ecs`.
 //!
 //! Generates every HTML page, typed CSS stylesheet, `search.json`, `sitemap.xml`, and `.gen/`
 //! metadata into `packages/site-web/dist/` and `packages/site-web/.gen/` with zero TypeScript, zero Bun/Node, and zero
 //! hand-written `.css`/`.html`/`.flecs` files.
 
 #![forbid(unsafe_code)]
-#![feature(allocator_api, macro_attr, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 
 use core::fmt;
 use core::fmt::Write as _;
@@ -15,11 +13,11 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith as _, LinearGuard};
 use blaze_site_gen::{BuildInputs, RenderBuffer, SiteGenError, generate_site};
 use blaze_runtime::cx::Cx;
-use blaze_entry::args::Args;
+use blaze_args::Args;
 use blaze_entry::entry::{Error, Status};
-use blaze_entry::fs::{Content, Dir, EntryKind, FsError, FsKind, ReadWrite, Unsynced, WalkError, WalkLimits};
+use blaze_file_system::{Content, Dir, EntryKind, FsError, FsKind, ReadWrite, Unsynced, WalkError, WalkLimits};
 use blaze_runtime::mem::Bytes;
-use blaze_entry::out::{Out, OutError};
+use blaze_output::out::{Out, OutError};
 use blaze_path::{Path, PathError};
 
 const STATIC_WALK_LIMITS: WalkLimits = WalkLimits {
@@ -143,7 +141,6 @@ fn copy_tree<'a>(
     }
 
     rel_files.as_mut_slice().sort_unstable();
-    let mut copied = 0usize;
     let mut buf = Bytes::new_in(cx.frame(), "static copy");
     for p in rel_files.as_slice() {
         let s = p.as_str();
@@ -155,59 +152,51 @@ fn copy_tree<'a>(
         buf.clear();
         root.read_all(cx, p, &mut buf)?;
         dst.publish_unsynced(cx, &dst_p, Content::bytes(buf.as_slice()), Unsynced::No)?;
-        copied += 1;
     }
-    Ok(copied)
+    Ok(rel_files.len())
 }
 
-#[blaze_entry::main(root = dir("."))]
-fn main(
-    cx: &Cx,
-    out: Out,
-    args: Args,
-    heap: blaze_runtime::mem::Heap,
-    root: Dir<ReadWrite>,
-) -> Result<Status, Error> {
-    let heap = heap.root();
-    let alloc = heap.alloc();
+struct Options<'a> {
+    out_dir: &'a str,
+    gen_dir: &'a str,
+    wasm_override: Option<&'a str>,
+}
 
+fn options(args: &Args) -> Result<Option<Options<'_>>, GenCliError> {
     let mut out_dir = "packages/site-web/dist";
     let mut gen_dir = "packages/site-web/.gen";
     let mut wasm_override = None;
-    let mut iter = args.each().skip(1);
-    while let Some(arg) = iter.next() {
+    let mut index = 1usize;
+    while let Some(arg) = args.get(index) {
+        let value = args.get(index.saturating_add(1));
         match arg {
-            "--out" => {
-                out_dir = iter.next().ok_or(GenCliError::Usage("expected path after --out"))?;
-            }
-            "--gen" => {
-                gen_dir = iter.next().ok_or(GenCliError::Usage("expected path after --gen"))?;
-            }
+            "--out" => out_dir = value.ok_or(GenCliError::Usage("expected path after --out"))?,
+            "--gen" => gen_dir = value.ok_or(GenCliError::Usage("expected path after --gen"))?,
             "--wasm" => {
-                wasm_override = Some(iter.next().ok_or(GenCliError::Usage("expected path after --wasm"))?);
+                wasm_override = Some(value.ok_or(GenCliError::Usage("expected path after --wasm"))?);
             }
-            "--help" | "-h" => {
-                let msg = "usage: blaze-site-gen [--out <dist-dir>] [--gen <gen-dir>] [--wasm <wasm-path>]\n";
-                out.write_all(cx, msg.as_bytes()).map_err(GenCliError::from)?;
-                return Ok(Status::OK);
-            }
-            _ => return Err(Error::from(GenCliError::Usage("unknown argument; pass --help"))),
+            "--help" | "-h" => return Ok(None),
+            _ => return Err(GenCliError::Usage("unknown argument; pass --help")),
         }
+        index = index.saturating_add(2);
     }
+    Ok(Some(Options { out_dir, gen_dir, wasm_override }))
+}
 
-    let dist = root.subdir(&Path::new(out_dir).map_err(GenCliError::from)?);
-    let meta = root.subdir(&Path::new(gen_dir).map_err(GenCliError::from)?);
-    let yc_bytes = read_asset(cx, &root, "packages/site/assets/yc.svg", false)?;
-    let sig_bytes = read_asset(cx, &root, "packages/site/assets/signature.svg", false)?;
-    let tweets_bytes = read_asset(cx, &root, "packages/site-web/gen/tweets.json", false)?;
-    let github_bytes = read_asset(cx, &root, "packages/site-web/gen/github.json", false)?;
-    let brand_bytes = read_asset(cx, &root, "packages/site-web/gen/brand.json", false)?;
-    let shim_bytes = read_asset(cx, &root, "packages/site-web/static/blaze_shim.js", false)?;
-    let wasm_path = wasm_override.unwrap_or("packages/site-web/static/blaze_site.wasm");
-    let wasm_bytes = read_asset(cx, &root, wasm_path, wasm_override.is_some())?;
-    if wasm_override.is_some() && wasm_bytes.is_empty() {
-        return Err(Error::from(GenCliError::Usage("--wasm requires a nonempty file")));
-    }
+fn generate(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    dist: &Dir<ReadWrite>,
+    meta: &Dir<ReadWrite>,
+    wasm_bytes: &[u8],
+    alloc: Alloc<'_>,
+) -> Result<usize, GenCliError> {
+    let yc_bytes = read_asset(cx, root, "packages/site/assets/yc.svg", false)?;
+    let sig_bytes = read_asset(cx, root, "packages/site/assets/signature.svg", false)?;
+    let tweets_bytes = read_asset(cx, root, "packages/site-web/gen/tweets.json", false)?;
+    let github_bytes = read_asset(cx, root, "packages/site-web/gen/github.json", false)?;
+    let brand_bytes = read_asset(cx, root, "packages/site-web/gen/brand.json", false)?;
+    let shim_bytes = read_asset(cx, root, "packages/site-web/static/blaze_shim.js", false)?;
 
     let inputs = BuildInputs {
         yc_svg: core::str::from_utf8(yc_bytes.as_slice())
@@ -221,45 +210,77 @@ fn main(
         brand_json: core::str::from_utf8(brand_bytes.as_slice())
             .map_err(|e| GenCliError::Utf8("brand.json", e))?,
         shim_js_bytes: shim_bytes.as_slice(),
-        wasm_bytes: wasm_bytes.as_slice(),
+        wasm_bytes,
     };
 
-    let generated = generate_site(&inputs, alloc).map_err(GenCliError::from)?;
+    let generated = generate_site(&inputs, alloc)?;
     let generated = LinearGuard::new(generated, move |files| files.drop_with_alloc_elems(alloc));
     for file in generated.as_slice() {
-        let dir = if file.is_gen_meta { &meta } else { &dist };
-        let p = Path::new(file.rel_path).map_err(GenCliError::from)?;
-        dir.publish_unsynced(cx, &p, Content::bytes(file.bytes.as_slice()), Unsynced::No)
-            .map_err(GenCliError::from)?;
+        let dir = if file.is_gen_meta { meta } else { dist };
+        let p = Path::new(file.rel_path)?;
+        dir.publish_unsynced(cx, &p, Content::bytes(file.bytes.as_slice()), Unsynced::No)?;
     }
+    Ok(generated.len())
+}
+
+fn publish(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    options: &Options<'_>,
+    alloc: Alloc<'_>,
+) -> Result<(usize, usize), GenCliError> {
+    let dist = root.subdir(&Path::new(options.out_dir)?);
+    let meta = root.subdir(&Path::new(options.gen_dir)?);
+    let wasm_override = options.wasm_override;
+    let wasm_path = wasm_override.unwrap_or("packages/site-web/static/blaze_site.wasm");
+    let wasm_bytes = read_asset(cx, root, wasm_path, wasm_override.is_some())?;
+    if wasm_override.is_some() && wasm_bytes.is_empty() {
+        return Err(GenCliError::Usage("--wasm requires a nonempty file"));
+    }
+    let generated = generate(cx, root, &dist, &meta, wasm_bytes.as_slice(), alloc)?;
 
     // Publish the exact --wasm bytes hashed above after copying any bundled default.
-    let copied = copy_tree(cx, &root, "packages/site-web/static", &dist, alloc)?;
+    let copied = copy_tree(cx, root, "packages/site-web/static", &dist, alloc)?;
     if wasm_override.is_some() {
-        let p = Path::new("blaze_site.wasm").map_err(GenCliError::from)?;
-        dist.publish_unsynced(cx, &p, Content::bytes(wasm_bytes.as_slice()), Unsynced::No)
-            .map_err(GenCliError::from)?;
+        let p = Path::new("blaze_site.wasm")?;
+        dist.publish_unsynced(cx, &p, Content::bytes(wasm_bytes.as_slice()), Unsynced::No)?;
     }
     for &(src, dst_leaf) in &[
         ("packages/site-web/install.sh", "install.sh"),
         ("packages/site-web/install.ps1", "install.ps1"),
         ("packages/site-web/paper/blaze.pdf", "paper.pdf"),
     ] {
-        let data = read_asset(cx, &root, src, false)?;
+        let data = read_asset(cx, root, src, false)?;
         if !data.is_empty() {
-            let p = Path::new(dst_leaf).map_err(GenCliError::from)?;
-            dist.publish_unsynced(cx, &p, Content::bytes(data.as_slice()), Unsynced::No)
-                .map_err(GenCliError::from)?;
+            let p = Path::new(dst_leaf)?;
+            dist.publish_unsynced(cx, &p, Content::bytes(data.as_slice()), Unsynced::No)?;
         }
     }
+    Ok((generated, copied))
+}
 
+#[blaze_entry::main(root = dir("."))]
+fn main(
+    cx: &Cx,
+    out: Out,
+    args: Args,
+    heap: blaze_runtime::mem::Heap,
+    root: Dir<ReadWrite>,
+) -> Result<Status, Error> {
+    let Some(options) = options(&args)? else {
+        let msg = "usage: blaze-site-gen [--out <dist-dir>] [--gen <gen-dir>] [--wasm <wasm-path>]\n";
+        out.write_all(cx, msg.as_bytes()).map_err(GenCliError::from)?;
+        return Ok(Status::OK);
+    };
+    let alloc = heap.alloc();
+    let (generated, copied) = publish(cx, &root, &options, alloc)?;
     let mut summary = RenderBuffer::new_in(128, alloc);
     writeln!(
         summary,
         "blaze-site-gen: wrote {} generated files and copied {} static assets into {}",
-        generated.len(),
+        generated,
         copied,
-        out_dir
+        options.out_dir
     ).map_err(GenCliError::Format)?;
     let summary = summary.as_str().map_err(SiteGenError::Alloc).map_err(GenCliError::from)?;
     out.write_all(cx, summary.as_bytes()).map_err(GenCliError::from)?;

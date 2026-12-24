@@ -96,7 +96,7 @@ about: compiler/src/rust/names compiler/src/rust/items
 holds: compiler/src/rust/items/mod.zig has `.nothing = &.{`
 The build stops with "outlives a question: name it once in `keeps`". `.nothing` is for a field that no answer depends on.
 
-## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use broke! and plants!
+## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use plants!
 about: compiler/src/rust/names, compiler/src/rust/edition.zig, macros
 holds: compiler/src/rust/edition.zig has `.no_user_macros => ed == .blaze2027`
 
@@ -113,7 +113,7 @@ holds: project.bl has `name: "blaze"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-`packages/runtime` owns `Io` and tasks. `packages/entry` grants capabilities at startup. Name each package you use directly.
+`packages/runtime` owns `Io` and tasks. `packages/grant` defines capabilities a program can request and `packages/entry` starts it. `packages/sim-test` runs simulation tests. Name each package you use directly.
 
 ## A `zig build` with no CPU time for minutes can be waiting for another build's cache lock
 about: compiler
@@ -140,6 +140,11 @@ zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms ch
 about: compiler, linear, drop
 holds: compiler/src/rust/tests/linear.zig has `#[blaze::consumes]`
 Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
+
+## Count package macro definitions separately from parser input and documentation
+about: packages, macros, compiler/design/without-macros.md
+holds: compiler/design/without-macros.md has `### Missing general operations`
+The package inventory gives a source query, caller dependencies and examples of the missing language operations.
 
 ## The x86 archive tests check Linux and Windows relocation bytes on a Mac
 about: compiler/src/codegen/object.zig, compiler/src/rust/mono/natives.zig, compiler/tools/release/main.zig

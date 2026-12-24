@@ -803,7 +803,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
     #[inline(never)]
     fn exec_listen(
         &mut self,
-        req: Listen<'io>,
+        #[blaze::consumes] req: Listen<'io>,
     ) -> Result<Result<Listener<'io>, NetError>, DirectNetHandlerError> {
         let Listen { addr, _brand: _ } = req;
         self.listeners.check_capacity().map_err(DirectNetHandlerError::TableFull)?;
@@ -850,7 +850,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
     #[inline(never)]
     fn exec_connect(
         &mut self,
-        req: Connect<'io>,
+        #[blaze::consumes] req: Connect<'io>,
     ) -> Result<Result<ConnHandle<'io>, NetError>, DirectNetHandlerError> {
         let Connect { addr, _brand: _ } = req;
         self.conns.check_capacity().map_err(DirectNetHandlerError::TableFull)?;
@@ -1286,15 +1286,23 @@ mod tests {
                 }))));
                 _ = client.into_id();
             }
-            assert!(matches!(
-                handler.exec_connect(Connect::new(ConnectOpts { addr })),
-                Err(DirectNetHandlerError::TableFull(HandleError::TableFull { .. }))
-            ));
+            match handler.exec_connect(Connect::new(ConnectOpts { addr })) {
+                Err(error) => assert!(matches!(error, DirectNetHandlerError::TableFull(HandleError::TableFull { .. }))),
+                Ok(Err(error)) => panic!("unexpected network error: {error:?}"),
+                Ok(Ok(conn)) => {
+                    ok(ok(handler.exec_close_conn(conn.close())));
+                    panic!("connection exceeded the handle limit");
+                }
+            }
             assert_eq!(handler.backend().open_conn_count(), 512);
-            assert!(matches!(
-                handler.exec_accept(listener.accept()),
-                Err(DirectNetHandlerError::TableFull(HandleError::TableFull { .. }))
-            ));
+            match handler.exec_accept(listener.accept()) {
+                Err(error) => assert!(matches!(error, DirectNetHandlerError::TableFull(HandleError::TableFull { .. }))),
+                Ok(Err(error)) => panic!("unexpected network error: {error:?}"),
+                Ok(Ok(conn)) => {
+                    ok(ok(handler.exec_close_conn(conn.close())));
+                    panic!("connection exceeded the handle limit");
+                }
+            }
             assert_eq!(handler.backend().open_conn_count(), 512);
             _ = listener.into_id();
         });

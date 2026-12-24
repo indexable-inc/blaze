@@ -265,11 +265,8 @@ impl<'a> Parts<'a> {
         if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) {
             return Err(IpcError::Corrupt { field: Some(field), what: "a bitmap shorter than its rows" });
         }
-        let mut out = Vec::try_with_capacity_in(rows.min(4096), alloc.clone())?;
-        for bit in bitmap(bytes, rows) {
-            out.try_push(bit).map_err(|r| r.why)?;
-        }
-        Ok(out)
+        let mut bits = bitmap(bytes, rows);
+        Ok(Vec::try_build_in(rows, |_| bits.next().unwrap_or(false), alloc.clone())?)
     }
 
     /// A validity buffer: `None` when no row is null (its bytes may be absent then).
@@ -299,11 +296,8 @@ impl<'a> Parts<'a> {
     /// The next buffer as `count` values of `N` bytes.
     fn fixed<const N: usize>(&mut self, count: usize, field: usize) -> Result<impl Iterator<Item = [u8; N]> + 'a, IpcError> {
         let values = self.fixed_bytes(count, N, field)?;
-        Ok(values.chunks_exact(N).map(|it| {
-            let mut out = [0; N];
-            out.copy_from_slice(it);
-            out
-        }))
+        // fixed_bytes returned count * N bytes, so there is no partial record.
+        Ok(values.as_chunks::<N>().0.iter().copied())
     }
 
     /// `count + 1` offsets, rebased onto their first: the offsets and where they began.
@@ -394,19 +388,17 @@ impl<'a> Parts<'a> {
         Ok(out)
     }
 
-    fn floats<A: Allocator + Clone, const N: usize>(
+    /// `count` values of `N` bytes, each as `decode` reads it.
+    fn each<T, A: Allocator + Clone, const N: usize>(
         &mut self,
         count: usize,
         field: usize,
         alloc: &A,
-        decode: impl Fn([u8; N]) -> f64,
-    ) -> Result<Values<A>, IpcError> {
-        let bytes = self.fixed::<N>(count, field)?;
-        let mut values = Vec::try_with_capacity_in(count.min(4096), alloc.clone())?;
-        for raw in bytes {
-            values.try_push(decode(raw)).map_err(|r| r.why)?;
-        }
-        Ok(Values::F64(values))
+        decode: impl Fn([u8; N]) -> T,
+    ) -> Result<Vec<T, A>, IpcError> {
+        // There are `count` of them, so the zeros are never decoded.
+        let mut raw = self.fixed::<N>(count, field)?;
+        Ok(Vec::try_build_in(count, |_| decode(raw.next().unwrap_or([0; N])), alloc.clone())?)
     }
 
     /// `count` values of `phys`, as `scalar`'s.
@@ -423,6 +415,12 @@ impl<'a> Parts<'a> {
         let corrupt = IpcError::Corrupt { field: Some(field), what: "an integer past its column's type" };
         Ok(match phys {
             Phys::Bool => Values::Bool(self.bits(count, field, alloc)?),
+            // Stored as the column's own type.
+            Phys::Int { bytes: 4, signed: true } if scalar == Scalar::I32 => Values::I32(self.each(count, field, alloc, i32::from_le_bytes)?),
+            Phys::Int { bytes: 8, signed: true } if scalar == Scalar::I64 => Values::I64(self.each(count, field, alloc, i64::from_le_bytes)?),
+            Phys::Int { bytes: 2, signed: false } if scalar == Scalar::U16 => Values::U16(self.each(count, field, alloc, u16::from_le_bytes)?),
+            Phys::Int { bytes: 4, signed: false } if scalar == Scalar::U32 => Values::U32(self.each(count, field, alloc, u32::from_le_bytes)?),
+            Phys::Int { bytes: 8, signed: false } if scalar == Scalar::U64 => Values::U64(self.each(count, field, alloc, u64::from_le_bytes)?),
             Phys::Int { bytes, signed } => match scalar {
                 Scalar::I32 => Values::I32(self.integers(bytes, signed, count, field, None, alloc)?),
                 Scalar::I64 => Values::I64(self.integers(bytes, signed, count, field, None, alloc)?),
@@ -431,8 +429,8 @@ impl<'a> Parts<'a> {
                 Scalar::U64 => Values::U64(self.integers(bytes, signed, count, field, None, alloc)?),
                 Scalar::Bool | Scalar::F64 | Scalar::Text | Scalar::Dict => return Err(corrupt),
             },
-            Phys::F32 => self.floats::<A, 4>(count, field, alloc, |it| f64::from(f32::from_le_bytes(it)))?,
-            Phys::F64 => self.floats::<A, 8>(count, field, alloc, f64::from_le_bytes)?,
+            Phys::F32 => Values::F64(self.each(count, field, alloc, |it| f64::from(f32::from_le_bytes(it)))?),
+            Phys::F64 => Values::F64(self.each(count, field, alloc, f64::from_le_bytes)?),
             Phys::Utf8 => Values::Text(self.texts(count, field, valid, alloc)?),
             Phys::Dict { id, bytes, signed } => {
                 let keys = self.integers(bytes, signed, count, field, valid, alloc)?;

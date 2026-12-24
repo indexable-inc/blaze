@@ -19,6 +19,8 @@ pub const GlobalPatch = struct {
         /// The number of a thread-local. Each code generator says how long the site is and what it may change.
         thread: u32,
     },
+    /// Bytes after the start of a thread-local, for a part of an address.
+    offset: u32 = 0,
     rd: u5,
 
     /// For an image that has no place for thread-locals.

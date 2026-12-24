@@ -60,6 +60,13 @@ fn modeOf(path: Z) usize {
     if (!ok(got)) return got;
     return std.mem.readInt(u32, words[mode_at..][0..4], .native);
 }
+/// The time of now, for an open file.
+fn touch(fd: usize) usize {
+    return linux.syscall4(.utimensat, fd, 0, 0, 0);
+}
+fn mark(fd: usize, name: Z) usize {
+    return linux.syscall5(.fsetxattr, fd, @intFromPtr(name), @intFromPtr("x"), 1, 0);
+}
 fn socket(family: usize, kind: usize) usize {
     return linux.syscall3(.socket, family, kind, 0);
 }
@@ -275,6 +282,106 @@ const acts = [_]Act{
     .{ .name = "change the times of a source", .want = .refused, .do = struct {
         fn f(p: *const Place) usize {
             return at(.utimensat, p.input, 0, 0);
+        }
+    }.f },
+    .{ .name = "change the mode, times, owner and attributes of an own file that is open for reading", .want = .works, .do = struct {
+        fn f(p: *const Place) usize {
+            const made = writes(p.made);
+            if (!ok(made)) return made;
+            defer _ = linux.unlink(p.made);
+            const fd = opened(p.made, .{});
+            if (!ok(fd)) return fd;
+            for ([_]usize{ linux.fchmod(@intCast(fd), 0o600), touch(fd), linux.syscall3(.fchown, fd, linux.geteuid(), linux.getegid()), mark(fd, "user.blaze") }) |r| if (!ok(r)) return r;
+            return if (modeOf(p.made) == 0o100600) 0 else refusal(1);
+        }
+    }.f },
+    .{ .name = "change the mode of an own file that has no name any more", .want = .works, .do = struct {
+        fn f(p: *const Place) usize {
+            const fd = opened(p.made, .{ .ACCMODE = .WRONLY, .CREAT = true });
+            if (!ok(fd)) return fd;
+            _ = linux.unlink(p.made);
+            return linux.fchmod(@intCast(fd), 0o600);
+        }
+    }.f },
+    .{ .name = "change the mode of a source that is open for reading", .want = .refused, .do = struct {
+        fn f(p: *const Place) usize {
+            const fd = opened(p.input, .{});
+            return if (ok(fd)) linux.fchmod(@intCast(fd), 0o644) else 0;
+        }
+    }.f },
+    .{ .name = "change the mode of the directory of sources", .want = .refused, .do = struct {
+        fn f(p: *const Place) usize {
+            const fd = opened(p.source, .{ .DIRECTORY = true });
+            return if (ok(fd)) linux.fchmod(@intCast(fd), 0o755) else 0;
+        }
+    }.f },
+    .{ .name = "change the times of a source that is open for reading", .want = .refused, .do = struct {
+        fn f(p: *const Place) usize {
+            const fd = opened(p.input, .{});
+            return if (ok(fd)) touch(fd) else 0;
+        }
+    }.f },
+    .{ .name = "give a source an owner through an open file", .want = .refused, .do = struct {
+        fn f(p: *const Place) usize {
+            const fd = opened(p.input, .{});
+            return if (ok(fd)) linux.syscall3(.fchown, fd, linux.geteuid(), linux.getegid()) else 0;
+        }
+    }.f },
+    .{ .name = "mark a source that is open for reading", .want = .refused, .do = struct {
+        fn f(p: *const Place) usize {
+            const fd = opened(p.input, .{});
+            return if (ok(fd)) mark(fd, "user.blaze") else 0;
+        }
+    }.f },
+    .{
+        .name = "change the mode of an own file and of a source under one number, by turns",
+        .want = .refused,
+        .do = struct {
+            fn f(p: *const Place) usize {
+                const kept = opened(p.input, .{});
+                const mine = opened(p.made, .{ .CREAT = true });
+                defer _ = linux.unlink(p.made);
+                const number = linux.dup(@intCast(mine));
+                if (!ok(kept) or !ok(mine) or !ok(number)) return 0;
+                // Another process that shares its files turns the number over all the time.
+                const flags = linux.CLONE.FILES | @as(usize, @backingInt(linux.SIG.CHLD));
+                const other = linux.syscall5(.clone, flags, 0, 0, 0, 0);
+                if (other == 0) while (true) {
+                    _ = linux.dup3(@intCast(kept), @intCast(number), 0);
+                    _ = linux.dup3(@intCast(mine), @intCast(number), 0);
+                };
+                if (!ok(other)) return 0;
+                defer {
+                    var status: i32 = 0;
+                    _ = linux.kill(@intCast(other), .KILL);
+                    _ = linux.waitpid(@intCast(other), &status, 0);
+                }
+                for (0..2000) |_| {
+                    _ = linux.fchmod(@intCast(number), 0o664);
+                    if (modeOf(p.input) != 0o100644) {
+                        _ = linux.fchmod(@intCast(kept), 0o644);
+                        return 0;
+                    }
+                }
+                return refusal(@backingInt(linux.E.PERM));
+            }
+        }.f,
+    },
+    .{
+        .name = "let a ready file send a signal to a process of the machine",
+        .want = .refused,
+        .do = struct {
+            fn f(p: *const Place) usize {
+                const ends = worker.pipe() catch return 0;
+                return linux.fcntl(ends[0], 8, @intCast(p.stranger)); // F_SETOWN
+            }
+        }.f,
+    },
+    .{ .name = "make an open file run with its owner's rights", .want = .refused, .do = struct {
+        fn f(p: *const Place) usize {
+            const fd = opened(p.made, .{ .ACCMODE = .WRONLY, .CREAT = true });
+            defer _ = linux.unlink(p.made);
+            return if (ok(fd)) linux.fchmod(@intCast(fd), 0o4755) else 0;
         }
     }.f },
     .{ .name = "make a program that runs with its owner's rights", .want = .refused, .do = struct {

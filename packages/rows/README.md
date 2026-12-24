@@ -25,6 +25,13 @@ reports the path.
 `run()` collects the rows, `count()` counts them and `show()` prints files with
 their sizes. Each consumes the query except `explain()`.
 
+In a live cell, leave the query as the last expression. The session scans it
+once to count matches and keeps a page of row samples. JSON and MCP expose
+the columns in `sample.List.items`. To read the next page of a saved result,
+use `page(&r1, 10)`. A new scan sees changes to the files. For a standalone
+cell, use `blaze eval --skip 10 'ls(".")'`. An edit shows a diff. Only an
+explicit `.write()` applies it.
+
 A name, path or directory check can save a metadata read. In `a && b` or
 `.where(a).where(b)`, b can move ahead when it can only allocate and a can
 only allocate, panic, diverge or run without a bound. This can suppress a panic
@@ -55,12 +62,12 @@ channels().where(.rows > 0).sort(.rows).show()?;
 ## Search and change files
 
 ```rust
-walk("src").where(.name.ends_with(".rs")).lines().where(.text.contains("TODO")).take(5)
-walk("src").lines().sort(.number).take(1)
-walk("src").lines().count()
-read("Cargo.toml")
-edit("Cargo.toml").replace("0.1.0", "0.2.0")
-walk("src").where(.name.ends_with(".rs")).edit().replace_all("TODO", "DONE")
+walk("tests/fixtures").where(.name.ends_with(".txt")).lines().where(.text.contains("TODO")).take(5)
+walk("tests/fixtures").lines().sort(.number).take(1)
+walk("tests/fixtures").lines().count()
+read("tests/fixtures/notes.txt")
+edit("tests/fixtures/notes.txt").replace("draft", "revision")
+walk("tests/fixtures").where(.name.ends_with(".txt")).edit().replace_all("TODO", "DONE")
 ```
 
 File checks run before opening regular files. Recursive walks skip `.git` and
@@ -85,8 +92,8 @@ then rechecks each file before renaming its completed sibling over it. A writer
 can still race the final check and rename. Publication is atomic per file.
 An I/O failure can leave earlier files in a batch published.
 
-The CLI embeds this crate at build time. Run `blaze test .` in
-[`cells/`](cells/src/lib.bl) to exercise the examples against the checkout.
+The CLI embeds this crate at build time. Run `blaze test packages/rows`
+from the repository root to run [these examples](tests/cells.bl).
 Keep new modules in the embedding list in [sources.zig](/compiler/sources.zig).
 
 ## Supplying rows
@@ -94,6 +101,9 @@ Keep new modules in the embedding list in [sources.zig](/compiler/sources.zig).
 Implement `Source` and pass it to `Query::new`. In `scan`, run the supplied
 checks and stop when `emit` returns false. A source with only complete rows
 uses `Entry = ()`, `Size = ()` and calls `tests.row` as in `src/project.bl`.
+Scans borrow the source. Implement `previewable(self) -> bool` only when a
+scan is finite and read-only. Filters and sort keys must also pass the
+planner's effect check for the query to run during display.
 For staged access, declare `FIELDS` in row declaration order. Each field maps to
 a same-named entry field by index, the path, the size or the complete row.
 See `src/files.bl` for the stage calls and stable descending size cutoff.
@@ -108,3 +118,11 @@ See [tests/text.bl](tests/text.bl) for simulated interruption before rename.
 Quotes are limited to 256 nodes (`rows_node_limit`) and each generated stage
 to 16 KiB (`rows_program_too_long`). Invalid generated code is a compile error
 (`bad_code`).
+
+## Pinned snapshots
+
+`records(items).where(.cost > 2).sort(.cost).take(1).run()?` queries a
+borrowed slice of user-defined items. The result borrows the original rows.
+Keep the snapshot alive until the last reader finishes. Call `.explain()`
+before consuming the query. For examples of questions over code and their
+evidence requirements see [Forty questions](/compiler/design/questions.md).

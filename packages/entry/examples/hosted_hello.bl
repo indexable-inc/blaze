@@ -5,15 +5,14 @@
 //! calls the program's `blaze_hosted_start` with its table, as `blaze run` does; a debugger
 //! counts every function between that call and its return.
 
-#![feature(macro_attr)]
-
 use blaze_wire::HostTable;
 use blaze_runtime::Io;
 use blaze_entry::hosting::Hosting;
 
 mod program {
     use blaze_runtime::Cx;
-    use blaze_entry::{entry::Error, out::Out};
+    use blaze_entry::{entry::Error};
+    use blaze_output::out::Out;
 
     #[blaze_entry::main]
     pub fn main(cx: &Cx, out: Out) -> Result<(), Error> {

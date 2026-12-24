@@ -116,7 +116,7 @@ pub const Program = struct {
             if (!compared.edited.contains(file.path) and std.meta.eql(is, file.is)) continue;
             if (!row.kind.editable()) return error.NotSpliced;
             // Whoever checks it reads it again and says why it cannot be read.
-            const text = again.bytes(a, file.path) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
+            const text = again.ofAny(a, file.path) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
             try texts.put(a, file.path, text);
         }
         var scratch: Scratch = .init(backing);
@@ -323,7 +323,7 @@ const Rig = struct {
         const ready: project.Ready = try .of(mem, &cache, null, options);
         var witness: files.Witness = .{ .a = mem, .io = t.io };
         var record: Settled = .of(t.io, rig.root, @splat(0), @splat(0), &ready, app, null, "");
-        const compared: ?Settled.Compared = if (keeping) switch (try record.holds(mem, rig.root, ready.sources, .{ .pool = rig.pool })) {
+        const compared: ?Settled.Compared = if (keeping) switch (try record.holds(mem, rig.root, ready.reader(t.io), .{ .pool = rig.pool })) {
             .no, .yes => null,
             .edited => |x| x,
         } else null;
@@ -734,6 +734,42 @@ test "rust.reuse an equal length edit of included data changes the computed boun
         .{ .lib = lib, .part = "14", .edited = null, .faults = false },
         .{ .lib = lib, .part = "15", .edited = null, .faults = true },
     });
+}
+
+test "rust.reuse an edit of a file elsewhere in the workspace checks again the function that includes it alone" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.createDirPath(t.io, "assets");
+    for ([_][2]S{
+        .{ "Cargo.toml", "[workspace]\nmembers=['app']\nexclude=['src']\n" },
+        .{ "app/Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../src/dep-1.0.0'}\n" },
+        .{ "app/src/main.rs", "fn main() {}" },
+        .{ "app/src/lib.rs", "#![feature(rustc_attrs)] #[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} #[rustc_builtin_macro] macro_rules! include {()=>{}} include!(\"../../assets/part.rs\");\npub fn said()->&'static str {text!(\"../../assets/a.txt\")} pub fn other()->i32 {dep::one()} pub fn last()->i32 {3}" },
+        .{ "assets/a.txt", "one" },
+        .{ "assets/part.rs", "pub fn part()->i32 {4}" },
+    }) |x| try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = x[1] });
+    const all = try rig.check(a, true);
+    try t.expect(!all.faults);
+    for ([_]struct { S, S, usize }{
+        .{ "assets/unused.txt", "", 0 },
+        .{ "assets/a.txt", "two", 1 },
+        .{ "assets/part.rs", "pub fn part()->i32 {5}", 1 },
+        .{ "assets/part.rs", "pub fn part()->i32 {true}", 1 },
+    }) |edit| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = edit[0], .data = edit[1] });
+        const whole = try rig.check(a, false);
+        const said = try rig.check(a, true);
+        errdefer std.debug.print("{s}: {d} bodies of {d}\n{s}\n", .{ edit[0], said.bodies, all.bodies, said.text });
+        try t.expectEqualStrings(whole.text, said.text);
+        try t.expectEqual(edit[2], said.bodies);
+    }
 }
 
 test "rust.reuse permanent: a fault is told while a file that is not plain source changed too" {

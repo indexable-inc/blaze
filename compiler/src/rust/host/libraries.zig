@@ -1,11 +1,12 @@
-//! What `pkg-config` answers. It knows the system libraries of the pinned tool set, which has none yet, and then those
-//! of this machine, as D192 lets a compile read the Apple SDK: the driver reads the `.pc` files of pkg-config's default
-//! search path (never `PKG_CONFIG_PATH`: no answer depends on the driver's environment), and the script's record holds
-//! the digest of each that it asked for, also of one that is not there, so a change of either runs it again.
+//! What `pkg-config` answers. It knows the system libraries of `fast/system_libraries.zig` first, and then on Linux
+//! those of this machine, as D192 lets a compile read the Apple SDK: the driver reads the `.pc` files of pkg-config's
+//! default search path (never `PKG_CONFIG_PATH`: no answer depends on the driver's environment), and the script's record
+//! holds the digest of each that it asked for, also of one that is not there, so a change of either runs it again.
 //! A script that wanted one that is not here may fail for it, and then its refusal names it.
 const std = @import("std");
 const builtin = @import("builtin");
 const Asked = @import("probes.zig").Asked;
+const system = @import("../../fast/system_libraries.zig");
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -172,6 +173,22 @@ fn drop(a: A, flags: S, prefix: S, dirs: []const S) !S {
 /// A part of the tool set. Its digest covers every field.
 pub const Library = struct { name: S, version: S, cflags: S = "", libs: S = "" };
 
+/// What a program for this system may load.
+pub fn of(target: S) []const Library {
+    return if (std.mem.endsWith(u8, target, "-linux-gnu")) &linux else &.{};
+}
+
+/// No row has `cflags`: a program that needs only the file needs no header.
+const linux = blk: {
+    var rows: [system.table.len]Library = undefined;
+    for (&rows, system.table) |*row, l| {
+        var libs: S = "-l" ++ l.link;
+        for (l.with) |name| libs = libs ++ " -l" ++ name;
+        row.* = .{ .name = l.name, .version = l.version, .libs = libs };
+    }
+    break :blk rows;
+};
+
 pub const Answer = union(enum) {
     stdout: S,
     /// What is not here, as the script asked for it: `glib-2.0 >= 2.66`.
@@ -331,4 +348,21 @@ test "rust.host pkg-config reads this machine's .pc files and records what they 
     const none = try machine(a, t.io, &.{dir}, "oniguruma");
     try t.expectEqual(null, none.library);
     try t.expect(!std.mem.eql(u8, &none.digest, &(try machine(a, t.io, &.{dir}, "icu-uc")).digest));
+}
+
+test "rust.host pkg-config answers for Linux alone what every promised system has" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const have = of("aarch64-unknown-linux-gnu");
+    for ([_]struct { []const S, Answer }{
+        .{ &.{ "--libs", "--cflags", "alsa" }, .{ .stdout = "-lasound\n" } },
+        .{ &.{ "--modversion", "alsa" }, .{ .stdout = "1.2.6.1\n" } },
+        .{ &.{ "--libs", "x11-xcb", "xi >= 1.7" }, .{ .stdout = "-lX11-xcb -lX11 -lxcb -lXi\n" } },
+        .{ &.{ "--libs", "alsa >= 1.2.9" }, .{ .missing = "alsa >= 1.2.9" } },
+        .{ &.{ "--libs", "alsa", "jack" }, .{ .missing = "jack" } },
+    }) |case| try std.testing.expectEqualDeep(case[1], try answer(a, have, case[0]));
+    for ([_]S{ "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl" }) |target| {
+        try std.testing.expectEqualDeep(Answer{ .missing = "alsa" }, try answer(a, of(target), &.{ "--libs", "alsa" }));
+    }
 }

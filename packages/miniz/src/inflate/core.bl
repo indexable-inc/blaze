@@ -908,25 +908,6 @@ fn init_tree(r: &mut DecompressorOxide, l: &mut LocalVars) -> Option<Action> {
     Some(Action::Jump(DecodeLitlen))
 }
 
-// A helper macro for generating the state machine.
-//
-// As Rust doesn't have fallthrough on matches, we have to return to the match statement
-// and jump for each state change. (Which would ideally be optimized away, but often isn't.)
-macro_rules! generate_state {
-    ($state: ident, $state_machine: tt, $f: expr) => {
-        loop {
-            match $f {
-                Action::None => continue,
-                Action::Jump(new_state) => {
-                    $state = new_state;
-                    continue $state_machine;
-                },
-                Action::End(result) => break $state_machine result,
-            }
-        }
-    };
-}
-
 #[derive(Copy, Clone)]
 struct LocalVars {
     pub bit_buf: BitBuffer,
@@ -1323,9 +1304,9 @@ pub fn decompress_with_limit(
         num_extra: r.num_extra,
     };
 
-    let mut status = 'state_machine: loop {
-        match state {
-            Start => generate_state!(state, 'state_machine, {
+    let mut status = loop {
+        let action = match state {
+            Start => {
                 l.bit_buf = 0;
                 l.num_bits = 0;
                 l.dist = 0;
@@ -1340,24 +1321,24 @@ pub fn decompress_with_limit(
                 } else {
                     Action::Jump(State::ReadBlockHeader)
                 }
-            }),
+            }
 
-            ReadZlibCmf => generate_state!(state, 'state_machine, {
+            ReadZlibCmf => {
                 read_byte(&mut in_iter, flags, |cmf| {
                     r.z_header0 = u32::from(cmf);
                     Action::Jump(State::ReadZlibFlg)
                 })
-            }),
+            }
 
-            ReadZlibFlg => generate_state!(state, 'state_machine, {
+            ReadZlibFlg => {
                 read_byte(&mut in_iter, flags, |flg| {
                     r.z_header1 = u32::from(flg);
                     validate_zlib_header(r.z_header0, r.z_header1, flags, out_buf_size_mask)
                 })
-            }),
+            }
 
             // Read the block header and jump to the relevant section depending on the block type.
-            ReadBlockHeader => generate_state!(state, 'state_machine, {
+            ReadBlockHeader => {
                 read_bits(&mut l, 3, &mut in_iter, flags, |l, bits| {
                     r.finish = (bits & 1) as u8;
                     r.block_type = ((bits >> 1) & 3) as u8;
@@ -1375,18 +1356,18 @@ pub fn decompress_with_limit(
                         _ => unreachable!()
                     }
                 })
-            }),
+            }
 
             // Raw/Stored/uncompressed block.
-            BlockTypeNoCompression => generate_state!(state, 'state_machine, {
+            BlockTypeNoCompression => {
                 pad_to_bytes(&mut l, &mut in_iter, flags, |l| {
                     l.counter = 0;
                     Action::Jump(RawHeader)
                 })
-            }),
+            }
 
             // Check that the raw block header is correct.
-            RawHeader => generate_state!(state, 'state_machine, {
+            RawHeader => {
                 if l.counter < 4 {
                     // Read block length and block length check.
                     if l.num_bits != 0 {
@@ -1425,18 +1406,18 @@ pub fn decompress_with_limit(
                         Action::Jump(RawMemcpy1)
                     }
                 }
-            }),
+            }
 
             // Read the byte from the bit buffer.
-            RawReadFirstByte => generate_state!(state, 'state_machine, {
+            RawReadFirstByte => {
                 read_bits(&mut l, 8, &mut in_iter, flags, |l, bits| {
                     l.dist = bits as u32;
                     Action::Jump(RawStoreFirstByte)
                 })
-            }),
+            }
 
             // Write the byte we just read to the output buffer.
-            RawStoreFirstByte => generate_state!(state, 'state_machine, {
+            RawStoreFirstByte => {
                 if out_buf.bytes_left() == 0 {
                     Action::End(TINFLStatus::HasMoreOutput)
                 } else {
@@ -1452,9 +1433,9 @@ pub fn decompress_with_limit(
                         Action::Jump(RawReadFirstByte)
                     }
                 }
-            }),
+            }
 
-            RawMemcpy1 => generate_state!(state, 'state_machine, {
+            RawMemcpy1 => {
                 if l.counter == 0 {
                     Action::Jump(BlockDone)
                 } else if out_buf.bytes_left() == 0 {
@@ -1462,9 +1443,9 @@ pub fn decompress_with_limit(
                 } else {
                     Action::Jump(RawMemcpy2)
                 }
-            }),
+            }
 
-            RawMemcpy2 => generate_state!(state, 'state_machine, {
+            RawMemcpy2 => {
                 if in_iter.bytes_left() > 0 {
                     // Copy as many raw bytes as possible from the input to the output using memcpy.
                     // Raw block lengths are limited to 64 * 1024, so casting through usize and u32
@@ -1484,10 +1465,10 @@ pub fn decompress_with_limit(
                 } else {
                     end_of_input(flags)
                 }
-            }),
+            }
 
             // Read how many huffman codes/symbols are used for each table.
-            ReadTableSizes => generate_state!(state, 'state_machine, {
+            ReadTableSizes => {
                 if l.counter < 3 {
                     let num_bits = [5, 5, 4][l.counter as usize];
                     read_bits(&mut l, num_bits, &mut in_iter, flags, |l, bits| {
@@ -1512,11 +1493,11 @@ pub fn decompress_with_limit(
                         Action::Jump(BadDistOrLiteralTableLength)
                     }
                 }
-            }),
+            }
 
             // Read the 3-bit lengths of the huffman codes describing the huffman code lengths used
             // to decode the lengths of the main tables.
-            ReadHufflenTableCodeSize => generate_state!(state, 'state_machine, {
+            ReadHufflenTableCodeSize => {
                 if l.counter < r.table_sizes[HUFFLEN_TABLE].into() {
                     read_bits(&mut l, 3, &mut in_iter, flags, |l, bits| {
                         // These lengths are not stored in a normal ascending order, but rather one
@@ -1531,9 +1512,9 @@ pub fn decompress_with_limit(
                     r.table_sizes[HUFFLEN_TABLE] = MAX_HUFF_SYMBOLS_2 as u16;
                     init_tree(r, &mut l).unwrap_or(Action::End(TINFLStatus::Failed))
                 }
-            }),
+            }
 
-            ReadLitlenDistTablesCodeSize => generate_state!(state, 'state_machine, {
+            ReadLitlenDistTablesCodeSize => {
                 if l.counter < u32::from(r.table_sizes[LITLEN_TABLE]) + u32::from(r.table_sizes[DIST_TABLE]) {
                     decode_huffman_code(
                         r, &mut l, HUFFLEN_TABLE,
@@ -1574,9 +1555,9 @@ pub fn decompress_with_limit(
                     r.block_type -= 1;
                     init_tree(r, &mut l).unwrap_or(Action::End(TINFLStatus::Failed))
                 }
-            }),
+            }
 
-            ReadExtraBitsCodeSize => generate_state!(state, 'state_machine, {
+            ReadExtraBitsCodeSize => {
                 let num_extra = l.num_extra.into();
                 read_bits(&mut l, num_extra, &mut in_iter, flags, |l, mut extra_bits| {
                     // Mask to avoid a bounds check.
@@ -1600,9 +1581,9 @@ pub fn decompress_with_limit(
                     l.counter += extra_bits as u32;
                     Action::Jump(ReadLitlenDistTablesCodeSize)
                 })
-            }),
+            }
 
-            DecodeLitlen => generate_state!(state, 'state_machine, {
+            DecodeLitlen => {
                 if in_iter.bytes_left() < 4 || out_buf.bytes_left() < 2 {
                     // See if we can decode a literal with the data we have left.
                     // Jumps to next state (WriteSymbol) if successful.
@@ -1677,9 +1658,9 @@ pub fn decompress_with_limit(
                     }
 
                 }
-            }),
+            }
 
-            WriteSymbol => generate_state!(state, 'state_machine, {
+            WriteSymbol => {
                 if l.counter >= 256 {
                     Action::Jump(HuffDecodeOuterLoop1)
                 } else if out_buf.bytes_left() > 0 {
@@ -1688,9 +1669,9 @@ pub fn decompress_with_limit(
                 } else {
                     Action::End(TINFLStatus::HasMoreOutput)
                 }
-            }),
+            }
 
-            HuffDecodeOuterLoop1 => generate_state!(state, 'state_machine, {
+            HuffDecodeOuterLoop1 => {
                 // Mask the top bits since they may contain length info.
                 l.counter &= 511;
 
@@ -1718,17 +1699,17 @@ pub fn decompress_with_limit(
                         Action::Jump(DecodeDistance)
                     }
                 }
-            }),
+            }
 
-            ReadExtraBitsLitlen => generate_state!(state, 'state_machine, {
+            ReadExtraBitsLitlen => {
                 let num_extra = l.num_extra.into();
                 read_bits(&mut l, num_extra, &mut in_iter, flags, |l, extra_bits| {
                     l.counter += extra_bits as u32;
                     Action::Jump(DecodeDistance)
                 })
-            }),
+            }
 
-            DecodeDistance => generate_state!(state, 'state_machine, {
+            DecodeDistance => {
                 // Try to read a huffman code from the input buffer and look up what
                 // length code the decoded symbol refers to.
                 decode_huffman_code(r, &mut l, DIST_TABLE, flags, &mut in_iter, |_r, l, symbol| {
@@ -1752,17 +1733,17 @@ pub fn decompress_with_limit(
                         Action::Jump(HuffDecodeOuterLoop2)
                     }
                 })
-            }),
+            }
 
-            ReadExtraBitsDistance => generate_state!(state, 'state_machine, {
+            ReadExtraBitsDistance => {
                 let num_extra = l.num_extra.into();
                 read_bits(&mut l, num_extra, &mut in_iter, flags, |l, extra_bits| {
                     l.dist += extra_bits as u32;
                     Action::Jump(HuffDecodeOuterLoop2)
                 })
-            }),
+            }
 
-            HuffDecodeOuterLoop2 => generate_state!(state, 'state_machine, {
+            HuffDecodeOuterLoop2 => {
                 if (l.dist as usize > out_buf.position() &&
                     (flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF != 0)) || (l.dist as usize > out_buf.get_ref().len())
                 {
@@ -1801,9 +1782,9 @@ pub fn decompress_with_limit(
                         Action::Jump(DecodeLitlen)
                     }
                 }
-            }),
+            }
 
-            WriteLenBytesToEnd => generate_state!(state, 'state_machine, {
+            WriteLenBytesToEnd => {
                 if out_buf.bytes_left() > 0 {
                     let out_pos = out_buf.position();
                     let source_pos = out_buf.position()
@@ -1824,9 +1805,9 @@ pub fn decompress_with_limit(
                 } else {
                     Action::End(TINFLStatus::HasMoreOutput)
                 }
-            }),
+            }
 
-            BlockDone => generate_state!(state, 'state_machine, {
+            BlockDone => {
                 // End once we've read the last block.
                 if r.finish != 0 {
                     pad_to_bytes(&mut l, &mut in_iter, flags, |_| Action::None);
@@ -1847,9 +1828,9 @@ pub fn decompress_with_limit(
                 } else {
                     Action::Jump(ReadBlockHeader)
                 }
-            }),
+            }
 
-            ReadAdler32 => generate_state!(state, 'state_machine, {
+            ReadAdler32 => {
                 if l.counter < 4 {
                     if l.num_bits != 0 {
                         read_bits(&mut l, 8, &mut in_iter, flags, |l, bits| {
@@ -1869,7 +1850,7 @@ pub fn decompress_with_limit(
                 } else {
                     Action::Jump(DoneForever)
                 }
-            }),
+            }
 
             // We are done.
             DoneForever => break TINFLStatus::Done,
@@ -1881,6 +1862,11 @@ pub fn decompress_with_limit(
             // InvalidDist | InvalidCodeLen
             _ => break TINFLStatus::Failed,
         };
+        match action {
+            Action::None => continue,
+            Action::Jump(next) => state = next,
+            Action::End(result) => break result,
+        }
     };
 
     let in_undo = if status != TINFLStatus::NeedsMoreInput

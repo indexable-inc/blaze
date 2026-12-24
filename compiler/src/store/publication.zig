@@ -65,3 +65,24 @@ pub fn order(io: Io, file: Io.File) !void {
     }
     try file.sync(io);
 }
+
+pub const fail_io = @import("fail_io.zig");
+
+test "store failed immutable publication never exposes a partial executable" {
+    try fail_io.check(linkExecutable);
+}
+
+fn linkExecutable(io: Io, failure: ?fail_io.Failure) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const result = write(io, tmp.dir, "code", &.{ "first", "second" }, .{ .mode = .immutable, .kind = .executable });
+    var buffer: [16]u8 = undefined;
+    if (failure) |f| {
+        try t.expectError(f.err, result);
+        try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, "code", &buffer));
+    } else {
+        try result;
+        try t.expectEqualStrings("firstsecond", try tmp.dir.readFile(t.io, "code", &buffer));
+    }
+}

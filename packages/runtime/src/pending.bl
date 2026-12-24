@@ -1,6 +1,6 @@
 //! An op in flight (packages/runtime/std.md, "Tasks and waiting"): [`Pending`], what
-//! [`blaze_entry::fs::File::read_into`], [`blaze_entry::fs::File::write_from`],
-//! [`blaze_entry::net::Conn::read_into`] and [`blaze_entry::net::Conn::write_from`] return. The op is
+//! [`blaze_file_system::File::read_into`], [`blaze_file_system::File::write_from`],
+//! [`blaze_net::Conn::read_into`] and [`blaze_net::Conn::write_from`] return. The op is
 //! handed to the driver when the call returns; [`Pending::wait`] waits for its outcome and
 //! [`Pending::cancel`] gives it up, waiting for its end until a deadline its caller names. Both consume it, and both end only once the driver is done
 //! with the op, so nothing it does (a write landing, bytes read) happens after they return.
@@ -181,6 +181,7 @@ impl<'buf, C: Complete<'buf>> Pending<'buf, C> {
         }
     }
 
+    #[blaze::consumes]
     fn finish_with(self, done: Result<Done, Stopped>) -> C::Output {
         let Pending { into, from: _, finish, mut settle, unfinished } = self;
         unfinished.finished();
@@ -221,8 +222,8 @@ pub fn select2<'a, 'b, A: Complete<'a>, B: Complete<'b>>(
         let stopped = Stopped::Stalled { span: "blaze_runtime::pending::select2: distinct driver worlds", polls: 0 };
         return Err((stopped, first, second));
     }
-    let io = first.settle.io.clone();
-    match cx.wait_any(&io, &[tag_a, tag_b]) {
+    let waited = cx.wait_any(&first.settle.io, &[tag_a, tag_b]);
+    match waited {
         Ok((0, done)) => Ok(Either::First((first.finish_with(Ok(done)), second))),
         Ok((_, done)) => Ok(Either::Second((first, second.finish_with(Ok(done))))),
         Err(stopped) => Err((stopped, first, second)),
@@ -334,17 +335,13 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
     }
 
     /// How many operations remain in this set.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn len(&self) -> usize {
         self.slots.len()
     }
 
     /// Whether no operations remain in this set.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }

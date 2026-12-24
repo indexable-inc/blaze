@@ -9,6 +9,7 @@ const linux = std.os.linux;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
+const now = @import("../accel/platform.zig").now;
 
 /// Asked before a build whose result could not run.
 pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
@@ -54,6 +55,42 @@ pub const May = struct {
     told: ?S = null,
     /// What it prints goes nowhere.
     quiet: bool = false,
+    deadline: ?*Deadline = null,
+};
+
+/// Ends a program that may never end by itself, such as one whose code was changed on purpose. By `accel/platform.zig`'s
+/// clock, so `passed` says that this machine was too slow or the program too long, and never that the program is wrong.
+pub const Deadline = struct {
+    end_ns: u64,
+    /// Of processor time, for each process by itself. The system ends whatever the program started and left running,
+    /// also when nobody waits for it any more.
+    cpu_s: u32,
+    passed: bool = false,
+
+    fn wait(d: *Deadline, io: Io, pid: std.c.pid_t) !u8 {
+        var status: c_int = 0;
+        // Ends with the program: it is killed once, and then the wait blocks.
+        while (true) {
+            const result = std.c.waitpid(pid, &status, if (d.passed) 0 else std.posix.W.NOHANG);
+            if (result < 0) {
+                if (std.posix.errno(result) == .INTR) continue;
+                return error.ConfinedWait;
+            }
+            if (result == pid) return switch (Io.Threaded.statusToTerm(@bitCast(status))) {
+                .exited => |code| code,
+                .signal => |sig| {
+                    if (sig == .XCPU) d.passed = true;
+                    return ended(@intCast(@backingInt(sig)));
+                },
+                .stopped, .unknown => error.AbnormalTermination,
+            };
+            const left_ns = d.end_ns -| now();
+            if (left_ns == 0) {
+                try std.posix.kill(pid, .KILL);
+                d.passed = true;
+            } else try io.sleep(.fromNanoseconds(@intCast(@min(left_ns, 5 * std.time.ns_per_ms))), .awake);
+        }
+    }
 };
 
 fn containsPath(parent: S, path: S, insensitive: bool) bool {
@@ -185,11 +222,11 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
 
 pub const Host = struct {
     temp: S,
-    child: if (builtin.os.tag == .macos) std.process.Child else c_int,
+    child: if (builtin.os.tag == .macos) std.process.Child else Started,
 
     pub fn wait(self: *Host, io: Io) !u8 {
         defer cleanup(io, self.temp);
-        if (builtin.os.tag == .linux) return waitLinux(self.child);
+        if (builtin.os.tag == .linux) return self.child.wait();
         if (builtin.os.tag == .macos) {
             defer self.child.kill(io);
             return waitApple(&self.child, io);
@@ -270,7 +307,7 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
-    const whole: May = .{ .sample_report = may.sample_report, .package = null, .isolated = may.isolated, .input = may.input, .input_file = may.input_file, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
+    const whole: May = .{ .sample_report = may.sample_report, .package = null, .isolated = may.isolated, .input = may.input, .input_file = may.input_file, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet, .deadline = may.deadline };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;
     return .{ .whole = whole, .temp = temp, .home = home, .real = real, .env = env };
 }
@@ -350,6 +387,9 @@ const isolated_profile =
 /// Without both rules, sysctl shows the arguments and the environment of each process of this person. `deny default` does
 /// not cover that: either right is enough for it.
 const no_environments = "\n(deny process-info-pidinfo)\n(allow process-info-pidinfo (target self))\n(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))";
+/// After every rule that allows writing. The system then leaves both bits out of a mode, and says nothing: a program that
+/// others run with this person's rights is no change of a file.
+const no_foreign_rights = "\n(deny file-write-setugid)";
 const profile = isolated_profile ++ "\n(allow file-read* (subpath \"/dev\"))\n(allow file-write* (literal \"/dev/tty\"))";
 
 pub const Limit = enum { slow, loud };
@@ -458,7 +498,7 @@ pub fn capture(a: A, io: Io, package: S, real: S, args: []const S, at_home: bool
 }
 
 fn wrapped(a: A, dir: S, real: S, args: []const S) ![]const S {
-    const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{dir}), "-p", profile, real };
+    const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{dir}), "-p", profile ++ no_foreign_rights, real };
     return std.mem.concat(a, S, &.{ &head, args });
 }
 
@@ -550,6 +590,11 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     defer child.kill(io);
     try pipe.deliver(may.input);
     if (may.sample_report) |report| report.* = sampleApple(a, io, child.id.?) catch "";
+    if (may.deadline) |d| {
+        const status = try d.wait(io, child.id.?);
+        child.id = null;
+        return status;
+    }
     return waitApple(&child, io);
 }
 
@@ -592,6 +637,7 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     var policy = Io.Writer.Allocating.init(a);
     var words: std.ArrayList(S) = .empty;
     // The profile's own package is the program: all folders are given below.
+    if (may.deadline) |d| try words.appendSlice(a, &.{ "/bin/sh", "-c", "ulimit -t \"$0\" && exec \"$@\"", try std.fmt.allocPrint(a, "{d}", .{d.cpu_s}) });
     try words.appendSlice(a, &.{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{real}) });
     try policy.writer.writeAll(if (may.isolated) isolated_profile else profile);
     // The last rule that fits decides. Nobody but its own package may change a program.
@@ -621,6 +667,7 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     if (may.test_of) |programs| for (programs, 0..) |_, i| {
         try policy.writer.print("\n(deny file-write* (literal (param \"S{d}\")))", .{i});
     };
+    try policy.writer.writeAll(no_foreign_rights);
     try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);
     return std.process.spawn(io, .{
@@ -640,17 +687,18 @@ const rules = @import("../rust/host/linux_rules.zig");
 const Rights = rules.Rights;
 const Grant = rules.Grant;
 const Filter = rules.Filter;
+const answers = @import("../rust/host/linux_answers.zig");
 
 /// Every call that a program may make. No list names a socket, a new process, another process, a key,
-/// a mount, a trace or a ring of requests, which would go around this filter. Landlock does not see a
-/// change of a file's mode, owner, times or attributes, so that needs an open file.
+/// a mount, a trace or a ring of requests, which would go around this filter. What opens a file or changes
+/// its mode, owner, times or attributes is in `rules.descriptors`.
 const calls =
-    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 open openat openat2 creat close
+    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 close
     \\close_range lseek stat fstat lstat newfstatat statx statfs fstatfs access faccessat faccessat2 readlink
-    \\readlinkat getcwd chdir fchdir getdents getdents64 mkdir mkdirat rmdir unlink unlinkat rename renameat
+    \\readlinkat getcwd chdir fchdir getdents getdents64 rmdir unlink unlinkat rename renameat
     \\renameat2 link linkat symlink symlinkat truncate ftruncate fallocate fsync fdatasync sync_file_range fadvise64
-    \\readahead copy_file_range sendfile splice tee flock fcntl dup dup2 dup3 pipe pipe2 umask fchmod fchown
-    \\fgetxattr fsetxattr getxattr listxattr flistxattr
+    \\readahead copy_file_range sendfile splice tee flock dup dup2 dup3 pipe pipe2 umask
+    \\fgetxattr getxattr listxattr flistxattr
     \\poll ppoll select pselect6 epoll_create epoll_create1 epoll_ctl epoll_wait epoll_pwait epoll_pwait2 eventfd
     \\eventfd2 timerfd_create timerfd_settime timerfd_gettime signalfd signalfd4 inotify_init inotify_init1
     \\inotify_add_watch inotify_rm_watch
@@ -682,8 +730,7 @@ fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
         try out.appendSlice(a, &.{ Filter.call(.socket, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = linux.AF.INET }, .{ .code = Filter.equal, .no = 1, .value = linux.AF.INET6 }, .allow, .deny });
         try rules.each(a, &out, "connect accept accept4 bind listen getsockname getpeername getsockopt setsockopt sendto recvfrom sendmsg recvmsg sendmmsg recvmmsg shutdown socketpair", .allow);
     }
-    // `clone3` hides its flags in memory, and libc knows how to do without it.
-    try rules.each(a, &out, "clone3", Filter.refuse(.NOSYS));
+    try rules.each(a, &out, rules.hidden, Filter.refuse(.NOSYS));
     if (starts == .host) {
         // libc fork can use clone. No shared address space, threads or reparenting.
         try out.appendSlice(a, &.{ Filter.call(.clone, 4), .argument(0), .{ .code = Filter.any, .yes = 1, .value = rules.namespaces | linux.CLONE.VM | linux.CLONE.THREAD | linux.CLONE.PARENT }, .allow, .deny });
@@ -694,26 +741,12 @@ fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
         try rules.each(a, &out, "fork vfork setpgid setsid", .allow);
         try out.appendSlice(a, &.{ Filter.call(.clone, 4), .argument(0), .{ .code = Filter.any, .yes = 1, .value = rules.namespaces }, .allow, .deny });
     }
-    // Characters put into the terminal would be read by the shell.
-    try out.appendSlice(a, &.{
-        Filter.call(.ioctl, 5), .argument(1),
-        .{ .code = Filter.equal, .yes = 2, .value = 0x5412 }, // TIOCSTI
-        .{ .code = Filter.equal, .yes = 1, .value = 0x541C }, // TIOCLINUX
-        .allow,
-        .deny,
-    });
+    try rules.descriptors(a, &out, net);
     // The limits of 0 are its own, but a signal to 0 reaches the compiler too.
     try out.appendSlice(a, &.{ Filter.call(.prlimit64, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = 0 }, .{ .code = Filter.equal, .no = 1, .value = pid }, .allow, .deny });
     if (starts == .scoped or starts == .host) try rules.each(a, &out, "kill tgkill", .allow) else inline for (.{ .kill, .tgkill }) |number| {
         try out.appendSlice(a, &.{ Filter.call(number, 4), .argument(0), .{ .code = Filter.equal, .no = 1, .value = pid }, .allow, .deny });
     }
-    // Without a path it changes an open file.
-    try out.appendSlice(a, &.{
-        Filter.call(.utimensat, 6),                     .argument(1),
-        .{ .code = Filter.equal, .no = 3, .value = 0 }, .{ .code = Filter.load, .value = 16 + 8 * 1 + 4 },
-        .{ .code = Filter.equal, .no = 1, .value = 0 }, .allow,
-        .deny,
-    });
     try out.append(a, .deny);
     return out.items;
 }
@@ -725,15 +758,31 @@ const Step = rules.Step;
 fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
     var pipe = try Input.open(may.input);
     defer pipe.close();
-    const pid = try spawnLinux(a, io, may, home, real, args, env, if (may.input_file) |f| f.handle else pipe.child, false);
+    const started = try spawnLinux(a, io, may, home, real, args, env, if (may.input_file) |f| f.handle else pipe.child, false);
     // Always reap the child, even when it closed stdin early.
     const delivery = pipe.deliver(may.input);
-    const code = try waitLinux(pid);
+    const code = try if (may.deadline) |d| started.waitUntil(io, d) else started.wait();
     try delivery;
     return code;
 }
 
-fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map, input: c_int, host: bool) !linux.pid_t {
+/// The program, and who answers what its filter asks.
+const Started = struct {
+    pid: linux.pid_t,
+    beside: answers.Beside,
+
+    fn wait(s: Started) !u8 {
+        defer s.beside.end();
+        return waitLinux(s.pid);
+    }
+
+    fn waitUntil(s: Started, io: Io, d: *Deadline) !u8 {
+        defer s.beside.end();
+        return d.wait(io, s.pid);
+    }
+};
+
+fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map, input: c_int, host: bool) !Started {
     const argv = try a.allocSentinel(?[*:0]const u8, args.len + 1, null);
     argv[0] = try a.dupeSentinel(u8, real, 0);
     for (argv[1..], args) |*to, from| to.* = try a.dupeSentinel(u8, from, 0);
@@ -777,13 +826,21 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     const at: ?[*:0]const u8 = if (home) |p| try a.dupeSentinel(u8, p, 0) else null;
     // The child knows its number, and then writes it over this one.
     const unknown = std.math.maxInt(u32);
-    const program = try a.dupe(Filter, try filter(a, unknown, may.net, starts));
+    const whole = try filter(a, unknown, may.net, starts);
+    const asks = try rules.asking(a, whole);
+    const program = try rules.refusing(a, whole);
     // The child allocates nothing.
     const environ = try env.createPosixBlock(a, .{});
 
     var report: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
+    var hand: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &hand)) != .SUCCESS) {
+        _ = linux.close(report[1]);
+        return error.ConfinedPipe;
+    }
+    defer _ = linux.close(hand[0]);
     const forked = linux.fork();
     if (forked == 0) {
         if (may.quiet) {
@@ -791,9 +848,15 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
             if (linux.errno(nowhere) != .SUCCESS) linux.exit_group(127);
             for ([_]linux.fd_t{ 1, 2 }) |fd| if (linux.errno(linux.dup2(@intCast(nowhere), fd)) != .SUCCESS) linux.exit_group(127);
         }
-        become(report[1], input, if (may.output) |file| file.handle else -1, if (may.errors) |file| file.handle else -1, at, grants.items, starts == .scoped or starts == .host, program, unknown, argv, environ.slice.ptr);
+        if (may.deadline) |d| {
+            // The second comes after the first, or the kernel kills it with no word of why.
+            const most: linux.rlimit = .{ .cur = d.cpu_s, .max = @as(u64, d.cpu_s) + 1 };
+            if (linux.errno(linux.setrlimit(.CPU, &most)) != .SUCCESS) linux.exit_group(127);
+        }
+        become(report[1], hand[1], input, if (may.output) |file| file.handle else -1, if (may.errors) |file| file.handle else -1, at, grants.items, starts == .scoped or starts == .host, asks, program, unknown, argv, environ.slice.ptr);
     }
     _ = linux.close(report[1]);
+    _ = linux.close(hand[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
     const pid: linux.pid_t = @intCast(forked);
 
@@ -813,7 +876,13 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
         try Io.File.stderr().writeStreamingAll(io, text);
         return error.ConfinementFailed;
     }
-    return pid;
+    // It runs, and at most waits for an answer.
+    const beside = answers.Beside.receive(grants.items, hand[0]) catch |err| {
+        _ = linux.kill(pid, .KILL);
+        _ = try waitLinux(pid);
+        return err;
+    };
+    return .{ .pid = pid, .beside = beside };
 }
 
 fn waitLinux(pid: linux.pid_t) !u8 {
@@ -828,7 +897,7 @@ fn waitLinux(pid: linux.pid_t) !u8 {
 }
 
 /// Only system calls: no other thread of the compiler lives here, and one may have held a lock.
-fn become(report: linux.fd_t, input: c_int, output: c_int, errors: c_int, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
+fn become(report: linux.fd_t, hand: linux.fd_t, input: c_int, output: c_int, errors: c_int, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, asks: []const Filter, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
     const Report = struct {
         to: linux.fd_t,
         fn check(r: @This(), step: Step, result: usize) usize {
@@ -854,8 +923,13 @@ fn become(report: linux.fd_t, input: c_int, output: c_int, errors: c_int, home: 
     for (program) |*f| {
         if (f.code == Filter.equal and f.value == unknown) f.value = pid;
     }
-    const prog: extern struct { len: u16, filter: [*]const Filter } = .{ .len = @intCast(program.len), .filter = program.ptr };
-    _ = r.check(.filter, linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &prog));
+    const Program = extern struct { len: u16, filter: [*]const Filter };
+    // The first only asks, and lets this process hand the listener on. The second only refuses.
+    // Who holds the listener could answer its own questions: it closes with the start of the program.
+    const new_listener = 1 << 3;
+    const listener = r.check(.filter, linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, new_listener, &Program{ .len = @intCast(asks.len), .filter = asks.ptr }));
+    _ = r.check(.filter, answers.sendFile(hand, @intCast(listener)));
+    _ = r.check(.filter, linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &Program{ .len = @intCast(program.len), .filter = program.ptr }));
     _ = r.check(.start, linux.execve(argv[0].?, argv, environ));
     unreachable;
 }
@@ -868,28 +942,58 @@ test "rust.check the filter of a confined program answers each call" {
     const program = try filter(arena.allocator(), 77, false, .none);
     const allow = linux.SECCOMP.RET.ALLOW;
     const refused = Filter.deny.value;
-    for ([_]struct { linux.SYS, [2]u64, u32 }{
-        .{ .read, .{ 0, 0 }, allow },
-        .{ .socket, .{ 2, 1 }, refused },
-        .{ .ptrace, .{ 0, 0 }, refused },
-        .{ .io_uring_setup, .{ 0, 0 }, refused },
-        .{ .fchmodat, .{ 0, 0 }, refused },
-        .{ .clone, .{ linux.CLONE.THREAD | linux.CLONE.VM, 0 }, allow },
-        .{ .clone, .{ linux.CLONE.VM, 0 }, refused },
-        .{ .clone3, .{ 0, 0 }, linux.SECCOMP.RET.ERRNO | 38 },
-        .{ .ioctl, .{ 0, 0x5401 }, allow },
-        .{ .ioctl, .{ 0, 0x5412 }, refused },
-        .{ .ioctl, .{ 0, 0x541C }, refused },
-        .{ .ioctl, .{ 0, (1 << 32) | 0x5412 }, refused },
-        .{ .kill, .{ 77, 9 }, allow },
-        .{ .kill, .{ 78, 9 }, refused },
-        .{ .tgkill, .{ 77, 78 }, allow },
-        .{ .kill, .{ 0, 9 }, refused },
-        .{ .prlimit64, .{ 0, 0 }, allow },
-        .{ .prlimit64, .{ 78, 0 }, refused },
-        .{ .utimensat, .{ 3, 0 }, allow },
-        .{ .utimensat, .{ 3, 4096 }, refused },
-        .{ .utimensat, .{ 3, 1 << 32 }, refused },
+    const ask = Filter.ask.value;
+    const unknown = Filter.refuse(.NOTTY).value;
+    const asks = try rules.asking(arena.allocator(), program);
+    const rest = try rules.refusing(arena.allocator(), program);
+    for ([_]struct { linux.SYS, [4]u64, u32 }{
+        .{ .read, .{ 0, 0, 0, 0 }, allow },
+        .{ .socket, .{ 2, 1, 0, 0 }, refused },
+        .{ .ptrace, .{ 0, 0, 0, 0 }, refused },
+        .{ .io_uring_setup, .{ 0, 0, 0, 0 }, refused },
+        .{ .fchmodat, .{ 0, 0, 0o600, 0 }, ask },
+        .{ .fchmodat2, .{ 0, 0, 0o600, 0 }, ask },
+        .{ .fchownat, .{ 0, 0, 0, 0 }, ask },
+        .{ .setxattr, .{ 0, 0, 0, 0 }, ask },
+        .{ .lremovexattr, .{ 0, 0, 0, 0 }, ask },
+        .{ .mknodat, .{ 0, 0, 0, 0 }, refused },
+        .{ .openat, .{ 0, 0, 0, 0o6755 }, allow }, // Creates nothing, so the last is no mode.
+        .{ .openat, .{ 0, 0, 0x41, 0o755 }, allow },
+        .{ .openat, .{ 0, 0, 0x41, 0o4755 }, refused },
+        .{ .openat, .{ 0, 0, 0x41, 0o2755 }, refused },
+        .{ .openat, .{ 0, 0, 0x410001, 0o4755 }, refused }, // O_TMPFILE
+        .{ .openat, .{ 0, 0, 0x200000, 0o4755 }, allow }, // O_PATH
+        .{ .openat, .{ 0, 0, 0x41, 0o1755 }, refused },
+        .{ .mkdirat, .{ 0, 0, 0o777, 0 }, allow },
+        .{ .mkdirat, .{ 0, 0, 0o1777, 0 }, refused },
+        .{ .mkdirat, .{ 0, 0, 0o2755, 0 }, refused },
+        .{ .clone, .{ linux.CLONE.THREAD | linux.CLONE.VM, 0, 0, 0 }, allow },
+        .{ .clone, .{ linux.CLONE.VM, 0, 0, 0 }, refused },
+        .{ .clone3, .{ 0, 0, 0, 0 }, linux.SECCOMP.RET.ERRNO | 38 },
+        .{ .openat2, .{ 0, 0, 0, 24 }, linux.SECCOMP.RET.ERRNO | 38 },
+        .{ .ioctl, .{ 0, 0x5401, 0, 0 }, allow },
+        .{ .ioctl, .{ 0, 0x40049409, 0, 0 }, allow }, // FICLONE
+        .{ .ioctl, .{ 0, 0x5412, 0, 0 }, unknown }, // TIOCSTI
+        .{ .ioctl, .{ 0, 0x541C, 0, 0 }, unknown }, // TIOCLINUX
+        .{ .ioctl, .{ 0, (1 << 32) | 0x5412, 0, 0 }, unknown },
+        .{ .ioctl, .{ 0, 0x40086602, 0, 0 }, unknown }, // FS_IOC_SETFLAGS
+        .{ .ioctl, .{ 0, 0x401C5820, 0, 0 }, unknown }, // FS_IOC_FSSETXATTR
+        .{ .ioctl, .{ 0, 0x40806685, 0, 0 }, unknown }, // FS_IOC_ENABLE_VERITY
+        .{ .fcntl, .{ 0, 2, 0, 0 }, allow },
+        .{ .fcntl, .{ 0, 8, 0, 0 }, refused }, // F_SETOWN
+        .{ .fcntl, .{ 0, 10, 0, 0 }, refused }, // F_SETSIG
+        .{ .fcntl, .{ 0, 15, 0, 0 }, refused }, // F_SETOWN_EX
+        .{ .fchmod, .{ 3, 0o600, 0, 0 }, ask },
+        .{ .fchown, .{ 3, 0, 0, 0 }, ask },
+        .{ .fsetxattr, .{ 3, 0, 0, 0 }, ask },
+        .{ .kill, .{ 77, 9, 0, 0 }, allow },
+        .{ .kill, .{ 78, 9, 0, 0 }, refused },
+        .{ .tgkill, .{ 77, 78, 0, 0 }, allow },
+        .{ .kill, .{ 0, 9, 0, 0 }, refused },
+        .{ .prlimit64, .{ 0, 0, 0, 0 }, allow },
+        .{ .prlimit64, .{ 78, 0, 0, 0 }, refused },
+        .{ .utimensat, .{ 3, 0, 0, 0 }, ask },
+        .{ .utimensat, .{ 3, 4096, 0, 0 }, ask },
     }) |row| {
         var data: [16]u32 = @splat(0);
         data[0] = @intCast(@backingInt(row[0]));
@@ -903,6 +1007,10 @@ test "rust.check the filter of a confined program answers each call" {
             std.debug.print("{t} {any}\n", .{ row[0], row[1] });
             return err;
         };
+        // What the first filter hands on is what the whole one asks.
+        try t.expectEqual(if (row[2] == ask) ask else allow, try rules.judge(asks, data));
+        // Where two filters ask, the kernel takes the one without a listener.
+        try t.expectEqual(if (row[2] == ask) allow else row[2], try rules.judge(rest, data));
     }
     const host = try filter(arena.allocator(), 77, false, .host);
     var query: [16]u32 = @splat(0);

@@ -5,7 +5,7 @@ const S = []const u8;
 
 /// The only documentation that a model gets. `zig build test-mcp` runs each line of the examples.
 pub const description =
-    \\Run one Blaze cell (Rust with checked arithmetic) to compute, query files or inspect the project. Returns output and diagnostics.
+    \\Run one Blaze cell (Rust with checked arithmetic) to compute, query files or inspect the project. Returns text and structuredContent.sample.
     \\
     \\An expression prints its value. Live sessions keep bindings and mutations. Use rN for a stored result of cell N, counting all submissions and undo() to restore one of the last eight states. A replay notice means only items and literal bindings persist. Examples, one cell each:
     \\
@@ -17,7 +17,7 @@ pub const description =
     \\
     \\Unlike Rust: + - * never wrap; a result that does not fit stops the cell with a panic, in every build. Methods take `self`, `mut self` or `move self`, never `&self`. A parameter only looks at its argument unless marked: fn f(mut a: A, move b: B), called f(mut a, move b).
     \\
-    \\Project, one direct call each: project.check() has a row for each error, project.build(), project.test("name") runs tests whose name has that text, project.sig("module::item") shows a signature. Narrow rows with .where(.code == "E0507"), .sort(.line), .take(20). ls(dir) and walk(dir) have name, path, size, is_dir.
+    \\Project, one direct call each: project.packages() lists name and path, project.check() lists errors, project.build(), project.test("name") runs tests whose name has that text, project.sig("module::item") shows a signature. Narrow rows with .where(.code == "E0507"), .sort(.line), .take(20). ls(dir) and walk(dir) have name, path, size, is_dir.
     \\
     \\Cells read the working directory, write nothing, have no network or environment variables and start no program. Only the person starting Blaze can add grants.
 ;
@@ -26,7 +26,7 @@ pub const examples =
     \\fn double(x: i32) -> Option<i32> { x.checked_mul(2) }
     \\double(21)
     \\walk("src").where(.name.ends_with(".rs")).sort(-.size).take(5).run()?
-    \\std::fs::read_to_string("Cargo.toml").lines().filter(|l| l.contains("version")).count()
+    \\std::fs::read_to_string("project.bl").lines().filter(|l| l.contains("name")).count()
 ;
 
 /// The description, and how this server was started.

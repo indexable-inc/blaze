@@ -12,12 +12,14 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Does it typecheck? | `zig build check` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
+| Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
-| Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp` |
+| Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp`, or with `-Dblaze=PATH` to a built program |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
 | Try it on a project | `zig build run -- check <dir>` |
 | Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
 | Score the front end over real crates | `zig build ladder -- <dir> --rung=<rung>` |
+| Time a [one-function edit](#one-edit-through-changed-output) | `BLAZE_JOBS=1 zig build ladder -- --edit-output BLAZE NEW_DIR` |
 | Files no program or suite imports | `dev reach` |
 | Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
@@ -58,6 +60,11 @@ same query. Inspect `reason`, `cost`, `folded`, `checks`, `direct` and both samp
 before rewriting changes instruction numbers. The cost is an estimate in SSA operations.
 
 The runner prints each skipped test by name. The randomized edit suites default to 160 edits
+with the cache simulation also comparing diagnostics and world records through a re-export.
+`zig build quick` runs eight cache edits with seed 5087. Main prints a new seed and runs
+1000 edits per suite. Replay the cache case with `BLAZE_SEED=5087 BLAZE_EDIT_FUEL=8 zig build test -Dfilter="rust.world cache simulation"`.
+The unchanged replay counts include refused answers. A mismatch prints the reduced edit tape and sources.
+Local runs start
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.
 Use `BLAZE_EDIT_FUEL=1000 zig build test -j3 -Dfilter='rust.mono native edits'` to compare
@@ -67,6 +74,30 @@ the key causes a mismatch.
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
 with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
 `src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
+
+## One edit through changed output
+
+From `compiler/`, build a trusted compiler and run the fixed fixture in a new directory.
+
+```sh
+git rev-parse HEAD
+zig build user ladder-dev
+work=$(mktemp -d)
+BLAZE_JOBS=1 zig-out/bin/blaze-ladder-dev --edit-output "$PWD/zig-out/bin/blaze-user" "$work/project"
+```
+
+The [benchmark](src/ladder/commands.zig) writes a two-function Rust program that prints
+`answer()`. After checking the initial result of 1000, it runs 11 pairs. Each pair runs
+the same source, then changes only the number in `answer` and requires the next number
+on stdout. A failed process or stale output invalidates the run. No corpus code runs.
+
+Each sample includes starting `blaze run`, compilation or lookup, running the program
+and collecting output through process exit. Edit samples also include rewriting the
+file. The directory starts empty. The normal compiler store and OS file cache persist.
+The first invocation is reported separately. These are single-user wall times. They
+do not measure cache hit rates or predict savings across agents.
+
+[The benchmark guide](/packages/site-web/guides/benchmarks.md) has a dated measurement and the commands that repeat it.
 
 ## How source becomes a program
 
@@ -95,6 +126,8 @@ What the main commands do (`blaze --help` lists all):
   writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on
   Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
   `main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2.
+- `blaze release --stage DIR [TARGET ...]` builds into a new local store directory without publishing.
+  See [release snapshots](/packages/release/README.md) for the tree layout, tag workflow and trust limits.
 - `blaze run` builds one program and runs it confined (`project/confined.zig`). The program can read and
   write its package (a single file has none, so only itself) and a temporary folder of its own, uses the
   network, and starts nothing else.
@@ -110,6 +143,14 @@ What the main commands do (`blaze --help` lists all):
 
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
+
+A write grant is the right to change all that lies below its directory: what a file holds, its mode, owner, times and
+`user.*` attributes. The same rule holds for `blaze run`, `blaze test`, build scripts and macros. On Linux Landlock covers
+only the bytes and names, so Blaze itself makes the other changes (`rust/host/linux_answers.zig`): it opens the file,
+judges the path that the kernel gives for what it opened, and changes that file. A file elsewhere keeps its mode, whether the
+program names it by a path, a link or an open file. No program can give a file to another user, or make one setuid or
+setgid. On Linux `openat2` is therefore answered as by an old kernel: its mode lies where the filter cannot see it. A script made
+executable still does not start: that is a separate right, which only the package's own programs have, in tests.
 
 `ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as
 `blaze run`.
