@@ -352,7 +352,7 @@ fn share(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []c
 
 /// Whether only selects and one branch of this block read `carry`, and all of them still find the flags of the sum before
 /// it. They ask these then. A branch alone is not in question here.
-fn carries(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, carry: u32, end: u32) bool {
+fn shareCarry(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, carry: u32, end: u32) bool {
     const uses = a.use_count[carry];
     if (uses == 0 or uses > most_readers) return false;
     var rows: [most_readers]u32 = undefined;
@@ -598,7 +598,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 continue;
             }
             const difference = ops[i] == .sub;
-            if (c.last == i + 1 and carries(m, f, a, scalars, c.last, end)) {
+            if (c.last == i + 1 and shareCarry(m, f, a, scalars, c.last, end)) {
                 m.set(i, .{ .op = if (difference) .subs_flags else .adds_flags });
                 i = c.last;
                 continue;
