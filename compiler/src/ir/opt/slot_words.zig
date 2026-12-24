@@ -5,6 +5,9 @@
 //! A narrow store puts its bits into the word that was there before, and a narrow load takes them out, so each way
 //! through the function computes what memory would hold at its end. Bytes that nobody wrote since the slot was made are
 //! nothing in particular, and are zero here. Later passes see the tag in the bits, which decides who asked for it.
+//!
+//! An access that lies in two words, as a struct of 4-aligned fields that a move takes eight bytes at a time, is a part
+//! of each. It binds them: both become values, or both stay.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cost = @import("cost.zig");
@@ -51,20 +54,39 @@ pub fn run(a: A, f: *F, tracked: Bits, scratch: A) !bool {
     errdefer f.phi_incomings.shrinkRetainingCapacity(inputs);
     var first: usize = 0;
     while (first < list.len) {
-        var last = first;
-        while (last < list.len and list[last].slot == list[first].slot and list[last].word == list[first].word) last += 1;
-        const all = list[first..last];
-        first = last;
-        if (w.fuel < f.blocks.items.len) break;
-        w.fuel -= f.blocks.items.len;
-        if (w.fits(all)) try w.word(a, all);
+        // Words that an access binds are next to each other, so they are one run of the list.
+        var end = first;
+        var words: usize = 0;
+        var fit = true;
+        while (true) {
+            const all = same(list[end..]);
+            end += all.len;
+            words += 1;
+            const kind = w.kindOf(all);
+            fit = fit and kind.fits;
+            if (!kind.bound) break;
+        }
+        const price = words * f.blocks.items.len;
+        if (w.fuel < price) break;
+        w.fuel -= price;
+        while (first < end) {
+            const all = same(list[first..end]);
+            first += all.len;
+            if (fit) try w.word(a, all);
+        }
     }
     if (w.plan.edits.items.len == 0) return false;
     _ = try w.plan.commit(a, f);
     return true;
 }
 
-/// The accesses of tracked slots, by word. One that lies in two words is in neither, and spoils both.
+/// The accesses at the start of `list` that are to its first word.
+fn same(list: []const Access) []const Access {
+    for (list, 0..) |x, i| if (x.slot != list[0].slot or x.word != list[0].word) return list[0..i];
+    return list;
+}
+
+/// The accesses of tracked slots, by word. One that lies in two words is in both.
 fn find(s: A, f: *const F, tracked: Bits) ![]const Access {
     const ops = f.insts.items(.op);
     var list: std.ArrayList(Access) = .empty;
@@ -85,10 +107,24 @@ fn offset(x: ssa.Inst) u32 {
     return if (x.op.isStore()) x.aux else x.rhs;
 }
 
-/// The bits of an access of `width` bytes, before they are shifted to their place.
-fn mask(width: u32) u64 {
-    return if (width == 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(8 * width)) - 1;
-}
+/// Which bits of an access are in one word: `count` of them, after the `skip` that are in the word before, and where
+/// they start in the word.
+const Part = struct {
+    skip: u32,
+    shift: u32,
+    count: u32,
+
+    fn of(x: ssa.Inst, word: u32) Part {
+        const bits: u32 = 8 * @as(u32, x.op.accessWidth());
+        const start = offset(x) % 8 * 8;
+        if (offset(x) / 8 != word) return .{ .skip = 64 - start, .shift = 0, .count = start + bits - 64 };
+        return .{ .skip = 0, .shift = start, .count = @min(bits, 64 - start) };
+    }
+
+    fn mask(p: Part) u64 {
+        return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - p.count);
+    }
+};
 
 const State = struct {
     /// Someone asks for the word as it is at the start.
@@ -110,24 +146,31 @@ const Walk = struct {
     queue: []Block,
     fuel: usize,
     zero: Id = NONE,
+    /// Loads that go on in the next word, and what they find in this one.
+    begun: std.AutoHashMapUnmanaged(Id, Id) = .empty,
 
-    /// Whether the word can be a value, and is one only here: some store and some load, not all of one width.
-    fn fits(w: *const Walk, all: []const Access) bool {
+    /// `fits`: the word can be a value, and is one only here, as some store and some load are not all of one width.
+    /// `bound`: some access goes on in the next word.
+    fn kindOf(w: *const Walk, all: []const Access) struct { fits: bool, bound: bool } {
         const f = w.f;
         const tys = f.insts.items(.ty);
         var widths: u32 = 0;
         var stores: usize = 0;
+        var shared = false;
+        var bound = false;
+        var plain = true;
         for (all) |access| {
             const x = f.insts.get(access.at);
             const width = x.op.accessWidth();
-            const at = offset(x);
-            if (width > 8 or at / 8 != (at + width - 1) / 8) return false;
+            const last = (offset(x) + width - 1) / 8;
+            bound = bound or last > access.word;
+            shared = shared or last != offset(x) / 8;
             const ty = if (x.op.isStore()) tys[x.rhs] else x.ty;
-            if (ty != .u64 and !(ty == .ptr and width == 8)) return false;
+            plain = plain and width <= 8 and (ty == .u64 or (ty == .ptr and width == 8));
             widths |= width;
             stores += @intFromBool(x.op.isStore());
         }
-        return stores != 0 and stores != all.len and widths & (widths - 1) != 0;
+        return .{ .fits = plain and (shared or (stores != 0 and stores != all.len and widths & (widths - 1) != 0)), .bound = bound };
     }
 
     fn word(w: *Walk, a: A, all: []const Access) !void {
@@ -142,7 +185,8 @@ const Walk = struct {
             if (s.first == s.last) {
                 s.first = @intCast(i);
                 // Only a store of the whole word ends the one before it.
-                if (access.block != home and f.insts.items(.op)[access.at] != .store64) w.ask(access.block, &count);
+                const x = f.insts.get(access.at);
+                if (access.block != home and !(x.op == .store64 and offset(x) % 8 == 0)) w.ask(access.block, &count);
             }
             s.last = @intCast(i + 1);
         }
@@ -168,7 +212,7 @@ const Walk = struct {
                     s.phi = v;
                 }
             }
-            for (all[s.first..s.last]) |access| v = try w.over(access.at, v);
+            for (all[s.first..s.last]) |access| v = try w.over(access.at, access.word, v);
             s.out = v;
         }
         for (w.state) |s| if (s.phi != NONE) {
@@ -186,30 +230,46 @@ const Walk = struct {
         count.* += 1;
     }
 
-    /// The word after access `i`, which finds `v` there.
-    fn over(w: *Walk, i: Id, v: Id) !Id {
+    /// Word `number` after access `i`, which finds `v` there. New code goes where the access was, so that no phi of
+    /// another word comes after it.
+    fn over(w: *Walk, i: Id, number: u32, v: Id) !Id {
         const p = &w.plan;
         const x = w.f.insts.get(i);
-        const width = x.op.accessWidth();
-        const shift = offset(x) % 8 * 8;
-        const start = p.code.items.len;
+        const part: Part = .of(x, number);
+        const ends = part.skip + part.count == 8 * @as(u32, x.op.accessWidth());
         if (!x.op.isStore()) {
-            var part = if (shift == 0) v else try p.immediate(.lsr, v, shift);
-            if (width != 8) part = try p.immediate(.bit_and, part, mask(width));
-            if (x.ty != .u64) part = try p.emit(.{ .op = .reinterpret, .ty = x.ty, .lhs = part });
-            try p.replace(i, part);
+            if (!ends) {
+                try w.begun.put(w.a, i, v);
+                return v;
+            }
+            var bits = try w.cut(v, part);
+            if (part.skip != 0) {
+                const low = try w.cut(w.begun.get(i).?, .of(x, number - 1));
+                bits = try p.binary(.bit_or, low, try p.immediate(.shl, bits, part.skip));
+            }
+            if (x.ty != .u64) bits = try p.emit(.{ .op = .reinterpret, .ty = x.ty, .lhs = bits });
+            try p.replace(i, bits);
             return v;
         }
+        const start = p.code.items.len;
         var new = x.rhs;
         if (w.f.insts.items(.ty)[new] != .u64) new = try p.emit(.{ .op = .reinterpret, .ty = .u64, .lhs = new });
-        if (width != 8) {
-            var part = try p.immediate(.bit_and, new, mask(width));
-            if (shift != 0) part = try p.immediate(.shl, part, shift);
-            new = if (v == w.zero) part else try p.binary(.bit_or, try p.immediate(.bit_and, v, ~(mask(width) << @intCast(shift))), part);
+        if (part.count != 64) {
+            if (part.skip != 0) new = try p.immediate(.lsr, new, part.skip);
+            // The shift leaves nothing else where the part goes to the end of the word.
+            if (part.shift + part.count != 64) new = try p.immediate(.bit_and, new, part.mask());
+            if (part.shift != 0) new = try p.immediate(.shl, new, part.shift);
+            if (v != w.zero) new = try p.binary(.bit_or, try p.immediate(.bit_and, v, ~(part.mask() << @intCast(part.shift))), new);
         }
-        if (p.code.items.len != start) try p.stage(i, .insert);
-        try p.replace(i, NONE);
+        // The next word takes the store away. What comes after it here is before every other code of the next place.
+        if (ends) try p.replace(i, NONE) else if (p.code.items.len != start) try p.stage(i + 1, .insert);
         return new;
+    }
+
+    /// The bits of `part` out of the word `v`.
+    fn cut(w: *Walk, v: Id, part: Part) !Id {
+        const bits = if (part.shift == 0) v else try w.plan.immediate(.lsr, v, part.shift);
+        return if (part.shift + part.count == 64) bits else w.plan.immediate(.bit_and, bits, part.mask());
     }
 
     fn nothing(w: *Walk) !Id {
@@ -267,7 +327,7 @@ test "a sum type that two arms make, a move copies and a match cuts apart needs 
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .lsr));
 }
 
-test "a word with an access across its end, or a slot that a call sees, stays in memory" {
+test "a word is a value, also with an access across its end, but not in a slot that a call sees" {
     const t = std.testing;
     const a = t.allocator;
     for (0..3) |case| {
@@ -294,7 +354,12 @@ test "a word with an access across its end, or a slot that a call sees, stays in
         var tracked = try Bits.init(a, f.insts.len);
         defer tracked.deinit(a);
         @import("store_forward.zig").EscapeScan.direct(&f, tracked);
-        try t.expectEqual(case == 0, try run(a, &f, tracked, a));
+        try t.expectEqual(case != 2, try run(a, &f, tracked, a));
         try ssa.validateFunc(a, &f, null);
+        const accesses = for (f.insts.items(.op)) |op| {
+            if (op.accessWidth() != 0) break true;
+        } else false;
+        // Without the access across the end, only the first word has two widths.
+        if (case == 1) try t.expect(!accesses);
     }
 }

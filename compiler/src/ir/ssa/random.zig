@@ -531,7 +531,9 @@ const Generator = struct {
         const b = g.b;
         const word: u32 = @intCast(8 * g.below(2));
         const v = if (g.below(2) == 0) try g.read(g.operand()) else null;
-        switch (g.below(5)) {
+        switch (g.below(6)) {
+            // From one word into the next.
+            5 => if (v) |x| try b.store64(g.pair, x, 4) else try g.write(try b.load64(g.pair, 4)),
             0, 1 => {
                 const at = word + @as(u32, @intCast(g.below(8)));
                 if (v) |x| try b.store8(g.pair, x, at) else try g.write(try b.load8(g.pair, at));

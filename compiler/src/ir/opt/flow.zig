@@ -138,12 +138,19 @@ const Walk = struct {
         const start = f.terminator(from);
         if (start.op != .jump and (start.op != .branch or start.rhs == start.aux)) return;
         const info = f.blocks.items[to];
+        // What this way knows is no work in its copy: a match that packs the value again has the tag in every step.
+        var left: usize = 0;
         for (info.inst_start + 1..info.inst_end - 1) |i| {
             const id: Id = @intCast(i);
-            if (f.insts.items(.op)[i] == .phi) {
+            const x = f.insts.get(i);
+            if (x.op == .phi) {
                 for (f.phiArgsOf(i)) |arg| if (arg.block == from) try s.equal(id, arg.value, .operation);
-            } else try s.learn(id, s.transfer(id), .operation);
+                continue;
+            }
+            try s.learn(id, s.transfer(id), .operation);
+            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
         }
+        if (left > cost.threaded_insts) return;
         const end_ = f.terminator(to);
         const r = s.of(end_.lhs);
         if (r.has(0) and r.umax != 0) return;

@@ -557,7 +557,8 @@ test "MemorySSA follows a common unaligned definition through a diamond and keep
         try b.ret(try b.load32(slot, 6));
         var f = try b.finish();
         defer f.deinit(a);
-        try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
+        // Not `slot_words.zig`, which takes the word that stays here.
+        try std.testing.expect(try @import("../sroa.zig").forwardSlots(a, &f, a, null));
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         for ([_]Op{ .store32, .store8, .load32 }) |op| {
