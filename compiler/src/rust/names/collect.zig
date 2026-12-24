@@ -5,6 +5,7 @@ const defs = @import("defs.zig");
 const attrs = @import("attrs.zig");
 const tt = @import("tt.zig");
 const proc = @import("proc.zig");
+const reach = @import("../package/reach.zig");
 const replaced = @import("replaced.zig");
 const Dir = @import("modules.zig").Dir;
 const Crate = @import("crate.zig").Crate;
@@ -524,7 +525,7 @@ const Walk = struct {
             } else {
                 // The file is no part of what was edited.
                 if (c.splice != null) return error.NotSpliced;
-                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return if (reach.why(err)) |why| c.fault(p, .refused_file, why) else c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
                 sub.dir = loaded.child.dir;
                 const file = try c.source(loaded.parsed catch |err| return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
                 const root = c.ast(file.buffer).as(.root, file.node);

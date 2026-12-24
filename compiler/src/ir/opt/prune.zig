@@ -32,7 +32,7 @@ const Lane = struct {
             .call => |id| .{ .call = id },
             .function => |id| .{ .pointer = id },
             .rodata => |off| .{ .span = .{ .off = off, .width = 1 } },
-            .global, .external => continue,
+            .global, .external, .thread => continue,
         });
         for (insts.items(.op), 0..) |op, i| switch (op) {
             .call, .fn_ptr => try refs.append(a, if (op == .call) .{ .call = insts.items(.aux)[i] } else .{ .pointer = insts.items(.aux)[i] }),

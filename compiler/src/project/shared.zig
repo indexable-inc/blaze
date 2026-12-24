@@ -169,6 +169,7 @@ pub const Shared = struct {
             if (!need) continue;
             const e = try s.take(key, unit.dependencies, mine, held) orelse {
                 const claimed = held.entries.getLast();
+                _ = @import("files.zig").enter(reader.of(i));
                 s.make(claimed, plan, front, i) catch |err| {
                     s.forget(claimed, held);
                     return err;

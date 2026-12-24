@@ -65,6 +65,7 @@ fn emitPrecompiled(
         .rodata => |at| if (r.part != .site) return error.UnsupportedOp else try rodata_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .rodata_offset = at, .rd = r.register }),
         .global => |at| try global_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target = .{ .global = at }, .rd = r.register, .part = r.part }),
         .external => |id| try extern_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .sym_id = id, .rd = r.register, .part = r.part }),
+        .thread => |t| if (r.part == .site) return error.UnsupportedOp else try global_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target = .{ .thread = t.number }, .offset = t.offset, .rd = r.register, .part = r.part }),
     };
     return m.frame;
 }
