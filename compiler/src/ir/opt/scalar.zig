@@ -611,6 +611,17 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 .address => unreachable,
             };
 
+            // An unsigned sum wraps exactly when it is less than either addend.
+            // Test the other addend so the sum can reuse the accumulator's register.
+            if (cur_op == .cmp_ult and a < orig_n and b < orig_n and ops[a] == .add and tys[a] == .u64 and ops[b] == .phi and tys[b] == .u64) {
+                const other = if (lhss[a] == b) rhss[a] else if (rhss[a] == b) lhss[a] else b;
+                // A preceding rewrite may refer to an instruction still waiting for insertion.
+                if (other < orig_n and ops[other] != .phi and tys[other] == .u64 and !is_const.get(other)) {
+                    b = other;
+                    rhss[i] = b;
+                    stats.strength_reduced += 1;
+                }
+            }
             if (rules.isBool(&known, cur_op, b, NONE)) self.gvn.is_bool.set(i);
             _ = try self.intern(i, .{ .op = @backingInt(cur_op), .ty = @backingInt(tys[i]), .lhs = a, .rhs = b, .aux = NONE });
         }
@@ -859,6 +870,34 @@ test "select of one and zero needs a proven boolean to reuse its condition" {
             const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
             try std.testing.expectEqual(if (release and proven) Op.cmp_ult else Op.select, result.op);
         }
+    }
+}
+
+test "the overflow comparison lets the sum replace its accumulator" {
+    const a = std.testing.allocator;
+    for ([_]Op{ .cmp_ult, .cmp_lt }) |op| {
+        var b = try ssa.SsaBuilder.init(a, "carry", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const amount = try b.param(0);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(body);
+        b.switchToBlock(body);
+        const old = try b.readVar(0, body);
+        const sum = try b.add(old, amount);
+        try b.writeVar(0, body, sum);
+        try b.branch(try b.cmp(op, sum, old), exit, body);
+        b.switchToBlock(exit);
+        try b.ret(sum);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const cmp = std.mem.findScalar(Op, f.insts.items(.op), op) orelse return error.MissingComparison;
+        try std.testing.expectEqual(if (op == .cmp_ult) Op.param else Op.phi, f.insts.items(.op)[f.insts.items(.rhs)[cmp]]);
     }
 }
 
