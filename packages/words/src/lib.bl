@@ -118,24 +118,32 @@ impl WordSet {
         let mut taken = 0;
         while let Some(&(row, shorter)) = queue.get(taken) {
             taken += 1;
-            for column in 0..letters {
-                let to = self.rows[int::idx(row) + column];
-                // The empty prefix has no shorter one.
-                let other = if row == 0 { 0 } else { self.rows[int::idx(shorter) + column] };
-                if to == 0 {
-                    self.rows[int::idx(row) + column] = other;
-                    continue;
+            // Save the explicit transitions in their queue slots before inheriting
+            // the shorter prefix's whole row. Leave the output column alone.
+            let start = int::idx(row);
+            let children = queue.len();
+            for (column, &to) in self.rows[start..start + letters].iter().enumerate() {
+                if to != 0 {
+                    let slot = u32::try_from(start + column).map_err(|_| WordsError::TooLarge)?;
+                    queue.push((to, slot));
                 }
+            }
+            if row != 0 {
+                let from = int::idx(shorter);
+                self.rows.as_mut_slice().copy_within(from..from + letters, start);
+            }
+            for child in &mut queue[children..] {
+                let to = child.0;
+                let entry = int::idx(child.1);
+                let other = if row == 0 { 0 } else { self.rows[entry] };
                 let behind = other & !FOUND;
-                queue.push((to, behind));
+                child.1 = behind;
                 let more = self.first(behind);
                 match self.first(to) {
                     NONE => self.set_first(to, more),
                     own => self.follow(own, more),
                 }
-                if self.first(to) != NONE {
-                    self.rows[int::idx(row) + column] = to | FOUND;
-                }
+                self.rows[entry] = if self.first(to) == NONE { to } else { to | FOUND };
             }
         }
         Ok(())
@@ -231,6 +239,15 @@ mod tests {
             assert_eq!(found, slow(words, text), "{:?} in {:?}", &words, &text);
             found.len()
         }
+    }
+
+    #[test]
+    fn a_shorter_prefix_can_follow_its_child_in_storage() {
+        // Build the long word first. The suffix row is then at a higher address.
+        // The explicit 'd' edge overrides an inherited edge but keeps both outputs.
+        let text = b"abcdabce";
+        assert_eq!(check(&[b"abcd", b"bcd", b"bce", b"cd", b"d"], text), 5);
+        assert_eq!(check(&[b"d", b"cd", b"bce", b"bcd", b"abcd"], text), 5);
     }
 
     #[test]
