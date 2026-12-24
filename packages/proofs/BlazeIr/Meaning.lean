@@ -71,7 +71,10 @@ def Op.eval (op : Op) (a b : BitVec w) : Option (BitVec w) :=
 inductive Leaf where
   | x | y | z | f | m | A | B | C
   | zero | one | ones | sign | smax | low8 | low16 | low32
-  | log2A | «A-1» | «A+1» | «A+B» | «A-B» | «A&B» | «A|B» | «ones>>A» | «ones<<A» | «A*B+C» | «A+C» | «A%W» | «W-1»
+  | log2A | «A-1» | «A+1» | «A+B» | «A-B» | «~A» | «A&B» | «A|B» | «ones>>A» | «ones<<A» | «B<<A» | «A*B+C» | «A+C»
+  | «A%W» | «W-1»
+  /-- W, and a number: only rules from a file of trials have them. -/
+  | width | number (n : Nat)
   deriving Repr, DecidableEq
 
 /-- What stands for the letters of a rule. -/
@@ -79,11 +82,7 @@ structure Env (w : Nat) where
   (x y z A B C : BitVec w)
   deriving Repr, DecidableEq
 
-/-- `r`, unless the word of w bits is too small for the number `n`. -/
-def within (n : Nat) (r : BitVec w) : Option (BitVec w) := if n < 2 ^ w then some r else none
-
-/-- `f` stands for a value that is known to be 0 or 1, and `m` for a lane that is known to be 0 or all ones. The compiler computes the sums without a wrap where
-their name has one operation of plain arithmetic, so there an overflow is `none`. -/
+/-- `f` stands for a value that is known to be 0 or 1, and `m` for a lane that is known to be 0 or all ones. -/
 def Leaf.eval (e : Env w) : Leaf → Option (BitVec w)
   | .x => some e.x
   | .y => some e.y
@@ -102,18 +101,22 @@ def Leaf.eval (e : Env w) : Leaf → Option (BitVec w)
   | .low16 => some (BitVec.ofNat w 0xffff)
   | .low32 => some (BitVec.ofNat w 0xffffffff)
   | .log2A => some e.A.ctz
-  | .«A-1» => if e.A = 0#w then none else some (e.A - 1#w)
-  | .«A+1» => within (e.A.toNat + 1) (e.A + 1#w)
+  | .«A-1» => some (e.A - 1#w)
+  | .«A+1» => some (e.A + 1#w)
   | .«A+B» => some (e.A + e.B)
   | .«A-B» => some (e.A - e.B)
+  | .«~A» => some (~~~e.A)
   | .«A&B» => some (e.A &&& e.B)
   | .«A|B» => some (e.A ||| e.B)
   | .«ones>>A» => some (BitVec.allOnes w >>> e.A.toNat)
   | .«ones<<A» => some (BitVec.allOnes w <<< e.A.toNat)
-  | .«A*B+C» => within (e.A.toNat * e.B.toNat + e.C.toNat) (e.A * e.B + e.C)
-  | .«A+C» => within (e.A.toNat + e.C.toNat) (e.A + e.C)
+  | .«B<<A» => some (e.B <<< e.A.toNat)
+  | .«A*B+C» => some (e.A * e.B + e.C)
+  | .«A+C» => some (e.A + e.C)
   | .«A%W» => some (count e.A)
   | .«W-1» => some (BitVec.ofNat w (w - 1))
+  | .width => some (BitVec.ofNat w w)
+  | .number n => some (BitVec.ofNat w n)
 
 inductive Term where
   | leaf (l : Leaf)
@@ -147,6 +150,8 @@ inductive Guard where
   | always | «pow2(A)» | «A+1<W» | «A+B<W» | «A,B<W<=A+B» | «A+B=W» | «A=W-1» | «A<W» | «A<=B<W»
   | «A<B» | «A<=B» | «A!=0» | «A*B+C<2^(W/2)» | «A+C<2^(W/2)» | «A%W=0» | «A%W!=0» | «A&B=A»
   | «B<W,A>>B=ones>>B» | «B<W,A<<B=ones<<B»
+  /-- The term of constants is not 0: only rules from a file of trials have it. -/
+  | nonzero (t : Term)
   deriving Repr, DecidableEq
 
 /-- The tests of `allowed` in `rules.zig` and `vector_rules.zig`, each as it stands there: on words, whose sum wraps, and at twice the
@@ -174,6 +179,7 @@ def Guard.holds (e : Env w) (guard : Guard) : Prop :=
   | .«A&B=A» => a &&& b = a
   | .«B<W,A>>B=ones>>B» => b.toNat < w ∧ (~~~a) >>> b.toNat = 0#w
   | .«B<W,A<<B=ones<<B» => b.toNat < w ∧ (~~~a) <<< b.toNat = 0#w
+  | .nonzero t => (t.eval e).getD 0#w ≠ 0#w
 
 instance (e : Env w) (g : Guard) : Decidable (g.holds e) := by
   cases g <;> dsimp only [Guard.holds] <;> infer_instance

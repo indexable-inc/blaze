@@ -206,7 +206,7 @@ pub use paths::{DirId, PathId, PathsView};
 pub use segs::{Appender, SharedSegs};
 pub use blaze_memchr::blaze_int::{self, Idx, Int};
 pub use arc::Arc;
-pub use ascii::Ascii;
+pub use ascii::{Ascii, eight_digits};
 pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
 pub use buckets::{BucketBuilder, BucketCounts, BucketsIter};

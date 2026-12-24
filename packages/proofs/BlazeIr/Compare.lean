@@ -64,7 +64,7 @@ def Rule.map (leaf : Leaf → Leaf) (node : Term → Term) (r : Rule) : Rule :=
 uses is left out: no value could show the mistake. -/
 def wrongRules : List (String × (Rule → Rule)) :=
   let leaves : List Leaf := [.one, .ones, .sign, .smax, .low8, .low16, .low32, .log2A, .«A-1», .«A+1», .«A+B», .«A-B»,
-    .«A&B», .«A|B», .«ones>>A», .«ones<<A», .«A*B+C», .«A+C», .«A%W», .«W-1»]
+    .«~A», .«A&B», .«A|B», .«ones>>A», .«ones<<A», .«B<<A», .«A*B+C», .«A+C», .«A%W», .«W-1»]
   let guards : List Guard := [.«pow2(A)», .«A+1<W», .«A+B<W», .«A,B<W<=A+B», .«A+B=W», .«A=W-1», .«A<W», .«A<=B<W»,
     .«A<B», .«A<=B», .«A!=0», .«A*B+C<2^(W/2)», .«A+C<2^(W/2)», .«A%W=0», .«A%W!=0», .«A&B=A»,
     .«B<W,A>>B=ones>>B», .«B<W,A<<B=ones<<B»]

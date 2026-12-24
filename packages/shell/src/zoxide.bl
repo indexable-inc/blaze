@@ -431,7 +431,7 @@ fn normalize_dir(path: &str) -> String {
 
 fn append_jsonl(path: &Path, e: &FrecencyEntry) -> std::io::Result<()> {
     let quote = |s: &str| {
-        blaze_json::to_string_of_in(s, blaze_json::WriteOptions::COMPACT, Alloc::global())
+        blaze_json::to_string_in(s, blaze_json::WriteOptions::COMPACT, Alloc::global())
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
     };
     let line = format!(

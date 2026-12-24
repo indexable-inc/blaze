@@ -287,24 +287,28 @@ test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs
     try std.testing.expectEqual(0, try run(a, &f, arena.allocator()));
 }
 
-fn isSafeToSpeculate(op: Op) bool {
-    return switch (op) {
-        .const_u64, .copy, .select, .nop, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .reinterpret, .fadd, .fsub, .fmul, .fneg, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .u64_to_f64, .i64_to_f64, .float_resize => true,
-        else => false,
-    };
-}
-
-fn armPureCount(f: *const ssa.Function, blk: ssa.BlockInfo, limit: usize) ?usize {
+/// Nothing is computed there, or only what the choice computes on its way: `x + 1`, `0 - x` and `~x` (csinc, csneg, csinv).
+/// A way that computes more stays a way: both would be paid for, and what the branch says of its values, such as that a
+/// pointer is not null, would be lost to every later pass.
+fn idle(f: *const ssa.Function, blk: ssa.BlockInfo) bool {
     const ops = f.insts.items(.op);
-    var count: usize = 0;
-    for (blk.inst_start + 1..blk.inst_end - 1) |i| {
-        if (!isSafeToSpeculate(ops[i])) return null;
-        if (ops[i] != .const_u64 and ops[i] != .copy and ops[i] != .nop) {
-            count += 1;
-            if (count > limit) return null;
-        }
-    }
-    return count;
+    var free: u8 = 1;
+    for (blk.inst_start + 1..blk.inst_end - 1) |i| switch (ops[i]) {
+        .const_u64, .copy, .nop => {},
+        .add, .sub, .bit_xor => |op| {
+            const x = f.insts.get(i);
+            const at = if (op == .sub) x.lhs else x.rhs;
+            const word: u64 = switch (op) {
+                .add => 1,
+                .sub => 0,
+                else => std.math.maxInt(u64),
+            };
+            if (free == 0 or x.ty != .u64 or ops[at] != .const_u64 or f.insts.get(at).constVal() != word) return false;
+            free -= 1;
+        },
+        else => return false,
+    };
+    return true;
 }
 
 /// The arm runs whichever way the branch goes from now on.
@@ -337,13 +341,42 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
         const args = f.phiArgsOf(id);
         const ti: usize = @intFromBool(args[0].block != true_pred);
         std.debug.assert(args[ti].block == true_pred and args[1 - ti].block == false_pred);
+        for ([_]bool{ true, false }) |way| {
+            const some = args[if (way) ti else 1 - ti].value;
+            const none = args[if (way) 1 - ti else ti].value;
+            const claim = ssa.Known.decode(f.insts.get(some)) orelse continue;
+            if (claim.nonzero and f.insts.items(.op)[none] == .const_u64 and f.constValueAt(none) == 0) told(f, blk, id, cond, way);
+        }
         f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
     }
 }
 
-/// General pure-arm if-conversion: converts small branch diamonds (`bi -> L, R -> join`)
-/// and triangles (`bi -> arm -> join`, `bi -> join`) with non-trapping pure arithmetic arms
-/// into branchless straight-line `select` (`csel`) chains without renumbering SSA IDs.
+/// `id` is zero if and only if `cond` is not `some`, which the claim in the arm says and nobody knows once the arm always
+/// runs. So the tests in its block ask `cond` from now on: `if let Some(x) = slice.get(i)` is one comparison.
+fn told(f: *ssa.Function, blk: ssa.BlockInfo, id: Id, cond: Id, some: bool) void {
+    for (id + 1..blk.inst_end) |i| {
+        var x = f.insts.get(i);
+        switch (x.op) {
+            .cmp_eq, .cmp_ne => {
+                const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
+                if (f.insts.items(.op)[zero] != .const_u64 or f.constValueAt(zero) != 0) continue;
+                x.op = if ((x.op == .cmp_ne) == some) .cmp_ne else .cmp_eq;
+                x.lhs = cond;
+                x.rhs = zero;
+            },
+            .branch => {
+                if (x.lhs != id) continue;
+                x.lhs = cond;
+                if (!some) std.mem.swap(u32, &x.rhs, &x.aux);
+            },
+            else => continue,
+        }
+        f.insts.set(i, x);
+    }
+}
+
+/// Two ways that compute nothing and meet again (`bi -> L, R -> join`, or `bi -> arm -> join` and `bi -> join`) become
+/// choices between two values. No instruction gets another number.
 pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
     const blocks = f.blocks.items;
     if (blocks.len < 3) return false;
@@ -369,9 +402,7 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
             if (lx.op == .jump and rx.op == .jump and lx.aux == rx.aux and lx.aux != 0) {
                 const join = lx.aux;
                 if (join != bi and join != left_id and join != right_id and !touched.get(join) and blocks[join].preds_len == 2) {
-                    const lc = armPureCount(f, left, 8);
-                    const rc = armPureCount(f, right, 8);
-                    if (lc != null and rc != null and lc.? + rc.? <= 12 and canConvertPhis(f, join, left_id, right_id)) {
+                    if (idle(f, left) and idle(f, right) and canConvertPhis(f, join, left_id, right_id)) {
                         rewriteJoinPhis(f, join, br.lhs, left_id, right_id);
                         always(f, left);
                         always(f, right);
@@ -398,7 +429,7 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
             const ax = f.insts.get(arm_blk.inst_end - 1);
             if (ax.op != .jump or ax.aux != tri.join) continue;
             if (blocks[tri.join].preds_len != 2) continue;
-            if (armPureCount(f, arm_blk, 8) == null) continue;
+            if (!idle(f, arm_blk)) continue;
             if (!canConvertPhis(f, tri.join, tri.arm, bi)) continue;
             const true_pred = if (tri.arm_true) tri.arm else bi;
             const false_pred = if (tri.arm_true) bi else tri.arm;

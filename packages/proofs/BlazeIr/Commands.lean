@@ -76,7 +76,7 @@ private def lines (path start stop : String) : CommandElabM (List Line) := do
   | .error e => throwError "{path}: {e}"
 
 /-- Declares the theorem and gives the first error, if it was not proved. -/
-private def failure (command : Syntax) : CommandElabM (Option MessageData) := do
+def failure (command : Syntax) : CommandElabM (Option MessageData) := do
   let before := (← get).messages
   modify ({ · with messages := {} })
   withScope (fun s => { s with opts := Elab.async.set s.opts false }) (elabCommand command)
@@ -85,7 +85,7 @@ private def failure (command : Syntax) : CommandElabM (Option MessageData) := do
   return error.map (·.data)
 
 private def after (name : Ident) (part : String) := mkIdent (name.getId.appendAfter part)
-private def quoted (r : Rule) := liftTermElabM (PrettyPrinter.delab (toExpr r))
+def quoted (r : Rule) := liftTermElabM (PrettyPrinter.delab (toExpr r))
 
 /-- `prove_rules NAME PATH START STOP`: `def NAME`, the lines of the file between the two that start so, and
 `theorem NAME_holds`. -/

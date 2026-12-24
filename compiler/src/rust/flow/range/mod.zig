@@ -53,7 +53,7 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
 ///   borrow checks of every edition prove these for safe code. Unsafe code that breaks one is undefined in Rust too.
 /// - What the core library means by a range's `next`, `into_iter`, a slice's `len` and `from` between numbers. No other
 ///   crate can write those for these types.
-/// It takes nothing from `assert_unchecked` or `unreachable_unchecked`. Both become tests after the proof, and stay.
+/// It takes nothing from `assert_unchecked`, which costs nothing in return, or from `unreachable_unchecked`, which stops.
 /// What it cannot follow it does not name: a raw pointer, a union, a cell. A write through one ends what was known of
 /// every place whose address was taken.
 fn spares(q: anytype, owner: ids.Def) bool {

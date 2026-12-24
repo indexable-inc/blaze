@@ -5,6 +5,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
+const tried = @import("tried.zig");
 const Op = ssa.Op;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
@@ -58,6 +59,7 @@ pub const table = .{
     .{ "(add y (sub x y))", "x" },
     .{ "(sub (add x y) y)", "x" },
     .{ "(sub (add y x) y)", "x" },
+    .{ "(sub x (sub x y))", "y" },
     .{ "(add (sub x y) (add y z))", "(add x z)" },
     .{ "(add (sub x y) (add z y))", "(add x z)" },
     .{ "(shl (shl x A) B)", "(shl x A+B)", "A+B<W" },
@@ -73,7 +75,10 @@ pub const table = .{
     // A shift there and back is a mask, and two masks of one value are one.
     .{ "(lsr (shl x A) A)", "(bit_and x ones>>A)", "A<W" },
     .{ "(shl (lsr x A) A)", "(bit_and x ones<<A)", "A<W" },
+    // A field that is taken out and put back where it was.
+    .{ "(shl (bit_and (lsr x A) B) A)", "(bit_and x B<<A)", "A<W" },
     .{ "(bit_or (bit_and x A) (bit_and x B))", "(bit_and x A|B)" },
+    .{ "(sub x (bit_and x A))", "(bit_and x ~A)" },
     // A mask of bits that the shift drops anyway.
     .{ "(lsr (bit_and x A) B)", "(lsr x B)", "B<W,A>>B=ones>>B" },
     .{ "(shl (bit_and x A) B)", "(shl x B)", "B<W,A<<B=ones<<B" },
@@ -143,8 +148,8 @@ pub const table = .{
     .{ "(low64 x)", "x" },
 };
 
-const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"A*B+C", @"A+C" };
-const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B" };
+pub const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"~A", @"A&B", @"A|B", @"ones>>A", @"ones<<A", @"B<<A", @"A*B+C", @"A+C" };
+pub const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)", @"A+C<2^(W/2)", @"B<W,A>>B=ones>>B", @"B<W,A<<B=ones<<B" };
 
 pub const Head = union(enum) {
     op: Op,
@@ -165,7 +170,7 @@ pub const Head = union(enum) {
         };
     }
     /// Which argument is a field of the instruction in place of a value.
-    fn field(h: Head) ?usize {
+    pub fn field(h: Head) ?usize {
         return switch (h) {
             .op => |op| if (op == .gep) 2 else null,
             .address => 1,
@@ -174,7 +179,7 @@ pub const Head = union(enum) {
     }
 };
 const text = @import("rule_text.zig").Text(Leaf, Head);
-const Term = text.Term;
+pub const Term = text.Term;
 const parse = text.parse;
 pub const uses = text.uses;
 const Rule = struct { text: []const u8, lhs: Term, rhs: Term, when: Guard };
@@ -190,7 +195,7 @@ pub const rules = blk: {
 };
 
 /// Constants of a match at word type T.
-fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
+pub fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
     return switch (leaf) {
         .@"0" => 0,
         .@"1" => 1,
@@ -202,16 +207,18 @@ fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
         .B => b,
         .C => c,
         .log2A => @ctz(a),
-        .@"A-1" => a - 1,
-        .@"A+1" => a + 1,
+        .@"A-1" => a -% 1,
+        .@"A+1" => a +% 1,
         .@"A+B" => a +% b,
         .@"A-B" => a -% b,
+        .@"~A" => ~a,
         .@"A&B" => a & b,
         .@"A|B" => a | b,
         .@"ones>>A" => std.math.shr(T, std.math.maxInt(T), a),
         .@"ones<<A" => std.math.shl(T, std.math.maxInt(T), a),
-        .@"A*B+C" => a * b + c,
-        .@"A+C" => a + c,
+        .@"B<<A" => std.math.shl(T, b, a),
+        .@"A*B+C" => a *% b +% c,
+        .@"A+C" => a +% c,
         .x, .y, .z, .f => comptime unreachable,
     };
 }
@@ -290,7 +297,7 @@ pub const Facts = struct {
     }
 };
 
-const Known = struct { value: u64, id: Id = NONE };
+pub const Known = struct { value: u64, id: Id = NONE };
 
 const Match = struct {
     facts: *const Facts,
@@ -431,7 +438,7 @@ pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof
             }
         }
     }
-    return null;
+    return if (tried.rules.items.len != 0) tried.rewrite(facts, head, args) else null;
 }
 
 /// Whether the result is 0 or 1, which is what `f` in a rule relies on.
@@ -444,7 +451,7 @@ pub fn isBool(facts: *const Facts, op: Op, b: Id, c: Id) bool {
     };
 }
 
-fn atMostOne(facts: *const Facts, id: Id) bool {
+pub fn atMostOne(facts: *const Facts, id: Id) bool {
     return facts.is_bool.get(id) or (facts.is_const.get(id) and facts.values[id] <= 1);
 }
 
@@ -603,6 +610,8 @@ test "a wrong right side or guard of a rewrite rule is refused" {
         .{ "(gep x 1 A)", "x", .always },
         .{ "(address (gep x A B) C)", "(address x A*B+C)", .@"A!=0" },
         .{ "(low16 x)", "(bit_and x 0xff)", .always },
+        .{ "(shl (bit_and (lsr x A) B) A)", "(bit_and x B)", .@"A<W" },
+        .{ "(sub x (sub x y))", "x", .always },
         .{ "(low32 x)", "x", .always },
     }) |bad| {
         errdefer std.debug.print("accepted {s} -> {s}\n", .{ bad[0], bad[1] });

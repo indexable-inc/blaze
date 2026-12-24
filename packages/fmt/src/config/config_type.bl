@@ -5,7 +5,7 @@ use core::fmt;
 use std::path::PathBuf;
 use core::str::FromStr;
 
-use blaze_data::{Map, ToValue, Value};
+use blaze_data::{Map, Value};
 use blaze_own::Alloc;
 use blaze_toml::{Item, Kind};
 
@@ -167,7 +167,7 @@ impl fmt::Display for NoTomlForm {
 
 /// `text` as a TOML string value in `alloc`.
 pub(crate) fn toml_text<'a>(text: &str, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    text.to_value(alloc)
+    Value::from_in(&text, alloc)
 }
 
 /// The strings of a TOML array, each refused by its index when it is not one.
@@ -232,7 +232,7 @@ impl ConfigType for usize {
     }
 
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
-        Ok(self.to_value(alloc))
+        Ok(Value::from_in(self, alloc))
     }
 }
 
@@ -249,7 +249,7 @@ impl ConfigType for isize {
     }
 
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
-        Ok(self.to_value(alloc))
+        Ok(Value::from_in(self, alloc))
     }
 }
 
@@ -300,7 +300,7 @@ impl ConfigType for MacroSelectors {
     }
 
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
-        Ok(self.0.as_slice().to_value(alloc))
+        Ok(Value::from_in(&self.0.as_slice(), alloc))
     }
 }
 
@@ -454,7 +454,7 @@ impl ConfigType for IgnoreList {
                     .ok_or_else(|| NoTomlForm::NotUtf8(path.to_owned()))
             })
             .collect::<Result<_, _>>()?; // alloc: the paths as text, written once
-        Ok(paths.as_slice().to_value(alloc))
+        Ok(Value::from_in(&paths.as_slice(), alloc))
     }
 }
 

@@ -137,7 +137,7 @@ mod tests {
         assert!(!drawn.contains('`'), "{drawn:?}");
         assert!(drawn.contains("hello::add") && drawn.contains("src/main.rs"), "{drawn:?}");
         let alloc = blaze_own::testing::heap().alloc();
-        let Ok(json) = blaze_json::to_string_of_in(&text, blaze_json::WriteOptions::COMPACT, alloc) else {
+        let Ok(json) = blaze_json::to_string_in(&text, blaze_json::WriteOptions::COMPACT, alloc) else {
             panic!("typed message must encode as JSON");
         };
         let json = json.as_str();

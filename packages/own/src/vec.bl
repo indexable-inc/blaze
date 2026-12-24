@@ -16,6 +16,7 @@ use core::{
     mem::{DropGuard, ManuallyDrop, MaybeUninit},
     ops::{Bound, Deref, DerefMut, Index, IndexMut, Range, RangeBounds},
     ptr::{self, NonNull},
+    simd::{Simd, cmp::SimdPartialEq as _},
     slice::{self, SliceIndex},
 };
 
@@ -279,6 +280,31 @@ impl<A: Allocator> Vec<u8, A> {
         let block = alloc.allocate_zeroed(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
         // SAFETY: the block is `layout`'s, from this allocator, and holds `len` zeros.
         Ok(unsafe { Vec::from_raw_parts_in(block.cast(), len, len, alloc) })
+    }
+
+    /// Appends the bytes before the first `stop`, or all if there is none, and says how many that is. One pass finds and
+    /// copies them, so short pieces cost no call. It asks for room as if up to 15 bytes more came.
+    #[inline]
+    pub fn try_extend_until(&mut self, values: &[u8], stop: u8) -> Result<usize, AllocFailure> {
+        const WIDTH: usize = 16;
+        let mut rest = values;
+        while let Some((chunk, tail)) = rest.split_first_chunk::<WIDTH>() {
+            if self.buf.capacity() - self.len < WIDTH {
+                self.try_reserve(WIDTH)?;
+            }
+            // SAFETY: there is room for `WIDTH` bytes past the length, in the vector's buffer, which `values` (a shared
+            // borrow) is not. The length counts none of them yet.
+            unsafe { self.buf.ptr().add(self.len).cast::<[u8; WIDTH]>().write_unaligned(*chunk) };
+            let found = Simd::from_array(*chunk).simd_eq(Simd::splat(stop)).first_set();
+            self.len += found.unwrap_or(WIDTH);
+            if let Some(lane) = found {
+                return Ok(values.len() - rest.len() + lane);
+            }
+            rest = tail;
+        }
+        let last = rest.iter().position(|&byte| byte == stop).unwrap_or(rest.len());
+        self.try_extend_from_slice(rest.split_at(last).0)?;
+        Ok(values.len() - rest.len() + last)
     }
 
     /// Open a zero-pre-zeroing [`crate::ByteCursor`] appending into this vector's spare capacity.

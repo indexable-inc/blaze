@@ -148,6 +148,18 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .watched = if (opts.checks) |checks| checks.ub else false, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances, .routines = opts.routines, .target = opts.target };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
+    // The host has the addresses of a cell's locals.
+    var lives = if (opts.slots.len == 0) try @import("lives.zig").of(a, ts, opts.records, body) else null;
+    defer if (lives) |*l| l.deinit();
+    const runs = @import("../../ir/passes.zig").runs;
+    if (lives) |*l| if (runs(.handover)) {
+        c.handover = try @import("handover.zig").plan(a, l);
+    };
+    defer c.handover.deinit(a);
+    if (lives) |*l| if (runs(.shared_places)) {
+        c.sharing = try @import("frame.zig").plan(a, ts, opts.records, l);
+    };
+    defer if (c.sharing) |x| a.free(x);
     const entry = try calls.parameters(&c, &plan, opts);
     c.location = entry.location;
     const entered = try unwind.entered(&c, a, opts);
@@ -175,9 +187,12 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
                 },
                 .assume => |op| {
                     if (try c.operandType(op) != ty.Ty.bool) return error.InvalidAssumption;
-                    const next = try b.createBlock();
-                    try b.branch(try c.operand(op), next, try c.failure());
-                    b.switchToBlock(next);
+                    // A claim without a proof is no fact for the optimizer, so a test of it would only cost time.
+                    if (c.watched) {
+                        const next = try b.createBlock();
+                        try b.branch(try c.operand(op), next, try c.failure());
+                        b.switchToBlock(next);
+                    }
                 },
                 .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
                 .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
@@ -370,6 +385,9 @@ pub const Context = struct {
     instances: ?*const calls.Instances = null,
     routines: ?*const soft.Routines = null,
     target: ?@import("abi.zig").Target = null,
+    handover: @import("handover.zig").Handover = .{},
+    /// By local, the one whose place in memory it has: see `frame.zig`.
+    sharing: ?[]const u32 = null,
     /// The hidden argument of a body that is `Instance.location`.
     location: V = ssa.NONE,
     /// The terminator of the block being lowered.
@@ -380,12 +398,22 @@ pub const Context = struct {
         if (c.location != ssa.NONE) return c.location;
         return constants.located(c.pool, c.b, c.site);
     }
+    /// Whether the call that ends the block being lowered makes its result in its destination.
+    pub fn makesInPlace(c: *const Context) bool {
+        const results = c.handover.results;
+        return results.capacity() != 0 and results.isSet(@backingInt(c.block));
+    }
+    /// Whether a call may give away the place of its operand with this number.
+    pub fn givesAway(c: *const Context, operand_number: usize) bool {
+        const arguments = c.handover.arguments;
+        return arguments.capacity() != 0 and arguments.isSet(operand_number);
+    }
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();
         return c.trap_block.?;
     }
-    /// The way that is not taken, for what a proof says. What the source only claims, as `assert_unchecked` does,
-    /// keeps its check. See `ssa.proved_away`.
+    /// The way that is not taken, for what a proof says. What the source only claims is no
+    /// proof: `unreachable_unchecked` stops there, and `assert_unchecked` does nothing. See `ssa.proved_away`.
     pub fn never(c: *Context) !ssa.BlockId {
         if (c.watched) return c.failure();
         if (c.never_block == null) c.never_block = try c.b.createBlock();
@@ -686,6 +714,29 @@ test "rust.code backedge argument phis and shared unreachable paths" {
         const expected = try evaluator.program(a, ts, &check, &.{}, &.{}, 10, .{ .checks = opts });
         try std.testing.expectEqual(@as(u128, @intFromBool(kind != .contracts)), expected);
         try std.testing.expectEqual(expected, @as(u128, run()));
+    }
+}
+
+test "rust.code a claim is tested only where undefined behavior is looked for" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var body = try native.parse(a, "1 bool bool; 0 copy 1; 0 copy 1; ret");
+    const st = try a.dupe(graph.Statement, body.statements);
+    body.statements = st;
+    st[0] = .{ .assume = .{ .copy = .of(@fromBackingInt(1)) } };
+    for ([_]bool{ false, true }) |ub| {
+        const f = try lowerWith(a, ts, &body, .{ .checks = .{ .contracts = false, .ub = ub, .overflow = false } });
+        var branches: usize = 0;
+        for (0..f.blocks.items.len) |block| {
+            if (f.terminator(@intCast(block)).op == .branch) branches += 1;
+        }
+        try std.testing.expectEqual(@intFromBool(ub), branches);
     }
 }
 

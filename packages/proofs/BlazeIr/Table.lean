@@ -39,8 +39,9 @@ def Leaf.named : String → Option Leaf
   | "0" => some .zero | "1" => some .one | "ones" => some .ones | "sign" => some .sign | "smax" => some .smax
   | "0xff" => some .low8 | "0xffff" => some .low16 | "0xffffffff" => some .low32
   | "log2A" => some .log2A | "A-1" => some .«A-1» | "A+1" => some .«A+1» | "A+B" => some .«A+B»
-  | "A-B" => some .«A-B» | "A&B" => some .«A&B» | "A|B" => some .«A|B»
-  | "ones>>A" => some .«ones>>A» | "ones<<A" => some .«ones<<A» | "A*B+C" => some .«A*B+C» | "A+C" => some .«A+C»
+  | "A-B" => some .«A-B» | "~A" => some .«~A» | "A&B" => some .«A&B» | "A|B" => some .«A|B»
+  | "ones>>A" => some .«ones>>A» | "ones<<A" => some .«ones<<A» | "B<<A" => some .«B<<A»
+  | "A*B+C" => some .«A*B+C» | "A+C" => some .«A+C»
   | "A%W" => some .«A%W» | "W-1" => some .«W-1»
   | _ => none
 
@@ -55,13 +56,13 @@ def Guard.named : String → Option Guard
   | "B<W,A<<B=ones<<B" => some .«B<W,A<<B=ones<<B»
   | _ => none
 
-/-- One term from the front of the words of a side, and the rest. -/
-partial def Term.read : List String → Except String (Term × List String)
+/-- One term from the front of the words of a side, and the rest. `other` reads what is no name of a table. -/
+partial def Term.read (other : String → Option Leaf) : List String → Except String (Term × List String)
   | "(" :: head :: rest => do
     let mut args := #[]
     let mut rest := rest
     while rest.head?.any (· != ")") do
-      let (arg, after) ← Term.read rest
+      let (arg, after) ← Term.read other rest
       args := args.push arg
       rest := after
     let term : Term ← match head, args with
@@ -80,14 +81,14 @@ partial def Term.read : List String → Except String (Term × List String)
     match rest with
     | ")" :: after => pure (term, after)
     | _ => throw "a `)` is missing"
-  | word :: rest => match Leaf.named word with
+  | word :: rest => match Leaf.named word <|> other word with
     | some l => pure (.leaf l, rest)
     | none => throw s!"`{word}` has no meaning in Meaning.lean"
   | [] => throw "a term is missing"
 
-def Term.parse (text : String) : Except String Term := do
+def Term.parse (text : String) (other : String → Option Leaf := fun _ => none) : Except String Term := do
   let words := ((text.replace "(" "( ").replace ")" " )").splitOn " "
-  match ← Term.read (words.filter (· ≠ "")) with
+  match ← Term.read other (words.filter (· ≠ "")) with
   | (term, []) => pure term
   | (_, rest) => throw s!"`{" ".intercalate rest}` is left over"
 

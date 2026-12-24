@@ -15,19 +15,21 @@ const Id = ssa.ValueId;
 const Allocator = std.mem.Allocator;
 
 /// What a program does to the word and to the array it is given.
-const Outcome = struct {
+pub const Outcome = struct {
     end: union(enum) { returned: u64, trapped },
     array: [array_bytes]u8,
     object: [array_bytes]u8,
 };
-const array_bytes = 64;
-const words = 3;
+pub const array_bytes = 64;
+pub const words = 3;
 const table = std.mem.alignForward(u32, ssa.Module.runtime_globals_size, 8);
 const table_bytes = 32;
 const functions = 3;
+/// The one that nothing calls, which is where a program starts.
+pub const main: ssa.FnId = functions - 1;
 const steps = 1 << 18;
 const params = [_]ssa.IrType{.ptr} ++ @as([words]ssa.IrType, @splat(.u64)) ++ [_]ssa.IrType{ .ptr, .ptr };
-const borrowed_bytes = 16;
+pub const borrowed_bytes = 16;
 
 pub fn program(a: Allocator, seed: u64) !ssa.Module {
     var m: ssa.Module = .{};
@@ -107,31 +109,35 @@ const again = [_]u64{
     1358, // A copy that says something of its value got another one that agrees only in the bits that are read.
 };
 
-/// error.Different when a program returns, stores or stops differently after `change`, error.FalseClaim when a copy says
-/// of its value what is not so, and error.NotFollowed when the interpreter cannot say, though it could before.
-/// `change` keeps the number of the last function, and leaves a valid module.
-///
-/// Runs the programs from 0 to `least`, and those of `again`. The environment asks for others:
+/// Gives the programs from 0 to `least`, and those of `again`, to `one` with their number and what they do with each
+/// input. It says for how many inputs it could compare something. The environment asks for others:
 /// BLAZE_RANDOM_SEEDS for more than `least`, BLAZE_SEED for a stretch of programs of its own instead of those from 0,
-/// and BLAZE_RANDOM_PROGRAM for one alone, which is printed before and after `change`.
-pub fn check(a: Allocator, least: usize, change: anytype) !void {
+/// and BLAZE_RANDOM_PROGRAM for one alone, which is printed first.
+pub fn each(a: Allocator, least: usize, one: anytype) !void {
     if (try number("BLAZE_RANDOM_PROGRAM")) |seed| {
-        _ = try single(a, seed, change, true);
+        _ = try single(a, seed, one, true);
         return;
     }
     const count = @max(least, try number("BLAZE_RANDOM_SEEDS") orelse 0);
     const start = (try number("BLAZE_SEED") orelse 0) *% stretch;
     var compared: usize = 0;
-    for (0..count) |k| compared += try single(a, start +% k, change, false);
+    for (0..count) |k| compared += try single(a, start +% k, one, false);
     // Most of the programs must say something.
     try std.testing.expect(compared >= count * 4);
-    for (again) |seed| _ = try single(a, seed, change, false);
+    for (again) |seed| _ = try single(a, seed, one, false);
 }
 /// Two values of BLAZE_SEED have no program in common, up to this many programs each.
 const stretch = 100_000;
 
-/// For how many inputs program `seed` could be compared.
-fn single(a: Allocator, seed: u64, change: anytype, loud: bool) !usize {
+pub const Run = struct {
+    seed: u64,
+    input: [8][words]u64,
+    /// Null where the interpreter could not follow.
+    outcome: [8]?Outcome,
+    loud: bool,
+};
+
+fn single(a: Allocator, seed: u64, one: anytype, loud: bool) !usize {
     // A crash says no more than what the runner knows.
     const runner = @import("root");
     if (@hasDecl(runner, "program")) runner.program.store(seed, .monotonic);
@@ -140,30 +146,45 @@ fn single(a: Allocator, seed: u64, change: anytype, loud: bool) !usize {
     var m = try program(a, seed);
     defer m.deinit(a);
     try ssa.validateModule(a, &m);
-    const id: ssa.FnId = functions - 1;
-    const all = inputs(seed);
-    var before: [all.len]?Outcome = undefined;
-    var lie: ?ssa.Interp.Lie = null;
-    errdefer if (lie) |x| {
-        std.debug.print("false claim: %{d} of {s} says", .{ x.copy, x.in });
-        if (x.known.nonzero) std.debug.print(" not zero", .{});
-        if (x.known.below != 0) std.debug.print(" below {d}", .{x.known.below});
-        std.debug.print(" of %{d}, which is {d}\n", .{ x.of, x.word });
-    };
-    for (all, &before) |input, *o| o.* = try outcome(a, &m, id, input, &lie);
-    if (loud) show(&m, "before");
-    try change(a, &m);
-    if (loud) show(&m, "after");
-    try ssa.validateModule(a, &m);
-    var compared: usize = 0;
-    for (all, before) |input, o| {
-        const want = o orelse continue;
-        errdefer std.debug.print("with {any}\n", .{input});
-        const got = try outcome(a, &m, id, input, &lie) orelse return error.NotFollowed;
-        if (!std.meta.eql(want, got)) return error.Different;
-        compared += 1;
+    var run: Run = .{ .seed = seed, .input = inputs(seed), .outcome = undefined, .loud = loud };
+    for (run.input, &run.outcome) |input, *o| {
+        var lie: ?ssa.Interp.Lie = null;
+        errdefer if (lie) |x| tell(x);
+        o.* = try outcome(a, &m, main, input, &lie);
     }
-    return compared;
+    if (loud) show(&m, "before");
+    return one(a, &m, &run);
+}
+
+fn tell(x: ssa.Interp.Lie) void {
+    std.debug.print("false claim: %{d} of {s} says", .{ x.copy, x.in });
+    if (x.known.nonzero) std.debug.print(" not zero", .{});
+    if (x.known.below != 0) std.debug.print(" below {d}", .{x.known.below});
+    std.debug.print(" of %{d}, which is {d}\n", .{ x.of, x.word });
+}
+
+/// error.Different when a program returns, stores or stops differently after `change`, error.FalseClaim when a copy says
+/// of its value what is not so, and error.NotFollowed when the interpreter cannot say, though it could before.
+/// `change` keeps the number of the last function, and leaves a valid module.
+pub fn check(a: Allocator, least: usize, change: anytype) !void {
+    return each(a, least, struct {
+        fn one(gpa: Allocator, m: *ssa.Module, run: *const Run) !usize {
+            try change(gpa, m);
+            if (run.loud) show(m, "after");
+            try ssa.validateModule(gpa, m);
+            var compared: usize = 0;
+            for (run.input, run.outcome) |input, o| {
+                const want = o orelse continue;
+                errdefer std.debug.print("with {any}\n", .{input});
+                var lie: ?ssa.Interp.Lie = null;
+                errdefer if (lie) |x| tell(x);
+                const got = try outcome(gpa, m, main, input, &lie) orelse return error.NotFollowed;
+                if (!std.meta.eql(want, got)) return error.Different;
+                compared += 1;
+            }
+            return compared;
+        }
+    }.one);
 }
 
 fn number(name: [:0]const u8) !?u64 {

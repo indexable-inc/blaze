@@ -39,8 +39,8 @@ struct Fixture {
     value: Value<TestHeap>,
 }
 
-fn one<T: blaze_data::ToValue<TestHeap>>(name: &'static str, v: &T) -> Fixture {
-    Fixture { name, cbor: crate::cbor::encode(v, H), value: v.to_value(H) }
+fn one<T: blaze_data::Tell>(name: &'static str, v: &T) -> Fixture {
+    Fixture { name, cbor: crate::cbor::encode(v, H), value: Value::from_in(v, H) }
 }
 
 /// Every fixture's checked-in files, by name.
@@ -319,13 +319,13 @@ fn session_context_summary_is_optional_and_round_trips() -> Result<(), crate::cb
     let old = SessionInfo::default_in(H);
     let encoded = crate::cbor::encode(&old, H);
     assert!(crate::cbor::decode::<SessionInfo<_>, _>(encoded.as_slice(), H)?.context.is_none());
-    let value: Value<TestHeap> = blaze_data::ToValue::to_value(&old, H);
+    let value: Value<TestHeap> = Value::from_in(&old, H);
     assert!(value.get("context").is_none());
     let summary = crate::msg::ContextSummary { used: 12000, window: 200000, updated_ms: 42 };
     let row = SessionInfo { context: Some(summary), ..old };
     let encoded = crate::cbor::encode(&row, H);
     assert!(crate::cbor::decode::<SessionInfo<_>, _>(encoded.as_slice(), H)? == row);
-    let value: Value<TestHeap> = blaze_data::ToValue::to_value(&row, H);
+    let value: Value<TestHeap> = Value::from_in(&row, H);
     assert!(value.get("context") == Some(&blaze_data::value!(in H; {"used": 12000u64, "window": 200000u64, "updated_ms": 42u64})));
     Ok(())
 }

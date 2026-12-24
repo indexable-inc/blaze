@@ -321,7 +321,7 @@ impl<'t, 'id> Document<'t, 'id> {
         }
         let mut at = table.first_child;
         while let Some(node) = self.nodes.get(widen(at)) {
-            if self.text_of(node.key) == key {
+            if widen(node.key.len) == key.len() && self.text_of(node.key) == key {
                 return Some(at);
             }
             at = node.next_sibling;

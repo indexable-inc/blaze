@@ -211,6 +211,21 @@ theorem shl_drops (x : BitVec w) {A : BitVec w} {n : Nat} (h : (~~~A) <<< n = 0#
     rw [← BitVec.shiftLeft_or_distrib]; congr 1; ext i hi; simp; cases x[i] <;> cases A[i] <;> rfl
   rw [split, BitVec.shiftLeft_and_distrib (x := x) (y := ~~~A), h]; simp
 
+/-- What a mask leaves and what it takes away are the whole. -/
+theorem sub_and (x A : BitVec w) : x - (x &&& A) = x &&& ~~~A := by
+  have whole : x = (x &&& ~~~A) + (x &&& A) := by
+    rw [BitVec.add_eq_or_of_and_eq_zero] <;> ext i hi <;> simp <;> cases x[i] <;> cases A[i] <;> simp
+  have := congrArg (· - (x &&& A)) whole
+  simpa [BitVec.add_sub_cancel] using this
+
+/-- A field that is taken out and put back where it was. -/
+theorem put_back (x B : BitVec w) (n : Nat) : (x >>> n &&& B) <<< n = x &&& B <<< n := by
+  ext i hi
+  simp only [BitVec.getElem_shiftLeft, BitVec.getElem_and, BitVec.getLsbD_ushiftRight]
+  by_cases low : i < n
+  · simp [low]
+  · simp [low, show n + (i - n) = i by omega, hi]
+
 /-! ### Guards -/
 
 /-- The guards on the numbers that the words stand for. -/
@@ -234,6 +249,7 @@ def Guard.says (e : Env w) : Guard → Prop
   | .«A&B=A» => e.A &&& e.B = e.A
   | .«B<W,A>>B=ones>>B» => e.B.toNat < w ∧ (~~~e.A) >>> e.B.toNat = 0#w
   | .«B<W,A<<B=ones<<B» => e.B.toNat < w ∧ (~~~e.A) <<< e.B.toNat = 0#w
+  | .nonzero t => (t.eval e).getD 0#w ≠ 0#w
 
 theorem wide_fits {n : Nat} (h : n < 2 ^ (2 * w)) (z : BitVec.ofNat (2 * w) n >>> (w / 2) = 0#(2 * w)) :
     n < 2 ^ (w / 2) := by
@@ -281,11 +297,11 @@ macro "rule" : tactic => `(tactic| (
   -- The counts of the guard are below the width.
   try have a_lt : A.toNat < w := by omega
   try have b_lt : B.toNat < w := by omega
-  simp only [Term.eval, Leaf.eval, Op.eval, within, field, flag, lane, Turns, shl_count, lsr_count, asr_count, BitVec.shiftLeft_eq',
+  simp only [Term.eval, Leaf.eval, Op.eval, field, flag, lane, Turns, shl_count, lsr_count, asr_count, BitVec.shiftLeft_eq',
     BitVec.ushiftRight_eq', BitVec.sshiftRight', toNat_count, bind, pure,
     Option.bind_some, Option.bind_eq_some_iff, Option.ite_none_left_eq_some, Option.ite_none_right_eq_some,
     Option.some.injEq] at h ⊢
-  try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops,
+  try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
     self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, and_lt, and_le,
     low8_mask, low16_mask, low32_mask,
     half_fits, field_cut, BitVec.add_assoc, or_and_right, and_assoc]

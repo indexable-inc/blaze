@@ -348,7 +348,7 @@ fn session_row(r: &rusqlite::Row<'_>, a: H) -> rusqlite::Result<SessionInfo> {
     let jm = J::of(&meta);
     let u = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok());
     let argv: Vec<String> = args
-        .and_then(|s| blaze_json::from_slice_in::<Vec<String>, H>(s.as_bytes(), json::LIMITS, a).ok())
+        .and_then(|s| blaze_json::from_slice(s.as_bytes()).ok())
         .unwrap_or_default();
     let parent: Option<String> = r.get(3)?;
     Ok(SessionInfo {

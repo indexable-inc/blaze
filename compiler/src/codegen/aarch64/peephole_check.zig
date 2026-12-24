@@ -264,6 +264,11 @@ const Check = struct {
         const is = code & 1 == 0;
         if (code >> 1 == 7) return .{ .term = try c.constant(1), .is = true };
         const f = c.terms.items[flags];
+        // The rewrite may ask for the carry of a sum where the old words compared the sum, and a sum of constants no
+        // longer says of what it is made.
+        if (f.tag == .flags_add or f.tag == .flags_sub) if (c.valueOf(f.a)) |x| if (c.valueOf(f.b)) |y| {
+            return .{ .term = try c.constant(1), .is = holds(f.tag == .flags_sub, x, y, code >> 1) == is };
+        };
         if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0))) {
             const z = try c.isZero(f.a, true);
             return .{ .term = z.term, .is = z.is == is };
@@ -289,6 +294,24 @@ const Check = struct {
             }
         }
         return .{ .term = try c.term(.{ .tag = .holds, .a = flags, .k = code >> 1 }), .is = is };
+    }
+    /// The even condition of pair `pair`, after ADDS or SUBS of two words.
+    fn holds(sub: bool, x: u64, y: u64, pair: u32) bool {
+        const v = if (sub) x -% y else x +% y;
+        const n = v >> 63 != 0;
+        const z = v == 0;
+        const carry = if (sub) x >= y else v < x;
+        const over = ((x ^ v) & (if (sub) x ^ y else y ^ v)) >> 63 != 0;
+        return switch (pair) {
+            0 => z,
+            1 => carry,
+            2 => n,
+            3 => over,
+            4 => carry and !z,
+            5 => n == over,
+            6 => n == over and !z,
+            else => unreachable,
+        };
     }
     fn decided(c: *const Check, p: *const Path, w: Condition) ?bool {
         const t = c.terms.items[w.term];
@@ -747,4 +770,17 @@ const Check = struct {
 fn gpr(n: u32) u8 {
     const r: u8 = @intCast(n & 31);
     return if (r == 31) check.ZERO else r;
+}
+
+test "conditions after a sum and a difference are those of the numbers" {
+    const t = std.testing;
+    const words = [_]u64{ 0, 1, 5, 13, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) };
+    for (words) |x| for (words) |y| {
+        const a: i64 = @bitCast(x);
+        const b: i64 = @bitCast(y);
+        const less = [_]bool{ x == y, x >= y, x -% y >> 63 != 0, @subWithOverflow(a, b)[1] != 0, x > y, a >= b, a > b };
+        for (less, 0..) |want, pair| try t.expectEqual(want, Check.holds(true, x, y, @intCast(pair)));
+        try t.expectEqual(@addWithOverflow(x, y)[1] != 0, Check.holds(false, x, y, 1));
+        try t.expectEqual(@addWithOverflow(a, b)[1] != 0, Check.holds(false, x, y, 3));
+    };
 }

@@ -81,13 +81,13 @@ impl Drop for Saved {
     }
 }
 
-impl blaze_data::ToValue<H> for Saved {
-    fn to_value(&self, a: H) -> proto::Value {
-        let mut m = proto::Map::new_in(a);
-        m.insert(proto::text("courses", a), self.courses.to_value(a));
-        m.insert(proto::text("progress", a), self.progress.to_value(a));
-        m.insert(proto::text("tutor", a), self.tutor.to_value(a));
-        proto::Value::Map(m)
+impl blaze_data::Tell for Saved {
+    fn tell<S: blaze_data::Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(3)?;
+        to.field("courses", &self.courses)?;
+        to.field("progress", &self.progress)?;
+        to.field("tutor", &self.tutor)?;
+        to.end()
     }
 }
 
@@ -226,7 +226,7 @@ impl Learn {
         let p = path();
         // Insertion order: the keys as the old derive wrote them, so a file diffs against the last one it replaced.
         let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
-        let done = blaze_json::to_string_of_in(&self.saved, options, self.saved.a)
+        let done = blaze_json::to_string_in(&self.saved, options, self.saved.a)
             .map_err(|e| e.to_string())
             .and_then(|b| crate::prefs::replace_json(&p, b.as_bytes()).map_err(|e| e.to_string()));
         if let Err(e) = done {
