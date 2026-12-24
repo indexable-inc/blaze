@@ -69,14 +69,14 @@ void building(int face,vec2 uv){
     vec2 edge=q[next]-q[face];
     vec2 p=mix(q[face],q[next],uv.x),h=mix(upper[face],upper[next],uv.x);
     w=vec3(mix(p,h,uv.y),mix(wall.x,wall.y,uv.y));
-    n=normalize(cross(vec3(edge,0.),vec3(h-p,wall.y-wall.x)));
+    n=normalize(cross(vec3(edge,0.),vec3(upper[face]-q[face],wall.y-wall.x)));
     k=albedo;m=vec2(cap.z,cap.x);
     const float pitch[8]=float[](.01,.0104,.0108,.0142,.0086,.0092,.01,.0108);
     u=vec2(uv.x*max(1.,round(length(edge)/pitch[min(7,int(cap.z))])),(cap.z==7.?w.z-wall.x:w.z)/.0118);
   }else{
     if(face==5||cap.w==1055.)uv=vec2(0.);
     w=vec3(mix(mix(upper[0],upper[1],uv.x),mix(upper[3],upper[2],uv.x),uv.y),wall.y);
-    n=vec3(0.,0.,1.);k=unpackRGB(wall.w);m=vec2(cap.w-1024.,cap.x);
+    n=vec3(0.,0.,1.);k=unpackRGB(wall.w);m=vec2(above>.5?cap.z:cap.w-1024.,cap.x);
     u=w.xy*100.;
   }
   l=w.xy;
@@ -262,13 +262,14 @@ void main(){
   float d=away(p);
   float wet=1.-smoothstep(.049,.051,d);
   bool green=d<.096;
-  vec3 k=green?vec3(.345,.388,.23):vec3(.48,.475,.46);
-  if(d<.066)k=vec3(.55,.55,.54);
-  if(d<.055)k=vec3(.66,.64,.59);
+  vec3 k=green?vec3(86,95,60):vec3(150,149,146);
+  if(d<.066)k=vec3(142,141,138);
+  if(d<.055)k=vec3(119,115,106);
+  if(d<.0526)k=vec3(168,162,150);
   float foam=wake(p,A>.7?-.42:-.22,1.);
   if(A>.7)foam+=wake(p,.52,-1.);
-  skin=vec4(mix(k,mix(vec3(.17,.29,.32),vec3(.84,.89,.87),foam),wet),1.);
-  data=vec4(wet,green&&d>.066?1.:0.,0.,1.);
+  skin=vec4(mix(k,mix(vec3(43,74,82),vec3(214,226,223),foam),wet)/255.,1.);
+  data=vec4(wet,green&&d>.062?1.:0.,0.,1.);
 }
 "#;
 
@@ -280,6 +281,16 @@ flat in vec2 r;
 layout(location=0)out vec4 skin;
 layout(location=1)out vec4 data;
 void main(){
+  // Splat the same street lamps that illuminate the walls. Reflections
+  // sample this channel when their rays land near the water's edge.
+  if(pavement>1.5){
+    float d=length(q);
+    float light=d<.16?mix(.95,.50,d/.16):
+      d<.45?mix(.50,.13,(d-.16)/.29):.13*max(1.-d,0.)/.55;
+    skin=vec4(0.);
+    data=vec4(0.,0.,light*min(1.,k.z),0.);
+    return;
+  }
   if(k.w<0.) {
     if(pavement<.5||away(q)<.096)discard;
     if(k.w< -1.5){skin=vec4(k.rgb,1.);data=vec4(0.,0.,0.,1.);return;}
@@ -307,9 +318,8 @@ void main(){
     if(main_)g+=.20*(1.-smoothstep(.0002,.001,y));
   }
   if(((k.r>0.&&abs(start)<.003)||(k.g>0.&&abs(end)<.003))&&border<-.001&&fract((q.y+r.x)/.003)<.5)g+=.22;
-  float lamp=length(vec2(mod(q.x+.0115*sign(q.y),.046)-.023,y-r.x-.0032));
   skin=vec4(g,g-.004,g-.014,1.);
-  data=vec4(0.,0.,exp(-lamp*130.),1.);
+  data=vec4(0.,0.,0.,1.);
 }
 "#;
 
@@ -416,7 +426,14 @@ const SOFT: &str = r#"uniform sampler2D a;uniform vec2 d;uniform float cut;in ve
   o=vec4(0);float s=0.;for(int i=-7;i<=7;i++){float w=exp(-float(i*i)/17.);vec4 k=texture(a,v+d*float(i));if(cut>0.){float l=max(k.r,max(k.g,k.b));k=vec4(min(k.rgb*max(l-cut,0.)/max(l,1e-4),vec3(6.)),1.);}o+=k*w;s+=w;}o/=s;}
 "#;
 
-const STRIPS: &str = r#"layout(location=0)in vec4 a;layout(location=1)in vec4 b;layout(location=2)in vec4 c;uniform float A;out vec2 q;flat out vec4 k;flat out float l;flat out vec2 r;void main(){vec2 e=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;l=a.z;r=vec2(b.x,b.y);k=c;
+const STRIPS: &str = r#"layout(location=0)in vec4 a;layout(location=1)in vec4 b;layout(location=2)in vec4 c;uniform float A,pavement;uniform sampler2D lampT;out vec2 q;flat out vec4 k;flat out float l;flat out vec2 r;void main(){vec2 e=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;l=a.z;r=vec2(b.x,b.y);k=c;
+  if(pavement>1.5){
+    int cols=textureSize(lampT,0).x;
+    k=texelFetch(lampT,ivec2(gl_InstanceID%cols,gl_InstanceID/cols),0);
+    q=e;
+    gl_Position=vec4((k.xy+e*(k.z>0.?.030:0.))/vec2(A,H),0.,1.);
+    return;
+  }
   if(k.w<0.) {
     vec4 edge=gl_VertexID<2?a:b;
     q=(gl_VertexID&1)==0?edge.xy:edge.zw;

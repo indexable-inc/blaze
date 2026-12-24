@@ -78,7 +78,8 @@ impl Town {
         let low=z-0.0032;
         let green=sample(mut seed)<0.09 && w>0.03;
         let tar=if green {[0.085,0.105,0.062]} else {painted(mut seed,TAR,0.10)};
-        self.prism(rim,low-0.0001,low,0,k,s,if green {12} else {6},tar,0.0)?;
+        // Rays that reach the roof from the street see the facade below it.
+        self.prism(rim,low-0.0001,low,kind,k,s,if green {12} else {6},tar,0.0)?;
         for i in 0..4 {
             let j=(i+1)%4;
             self.detail([q[i],q[j],rim[j],rim[i]],low,z,k,s)?;

@@ -106,7 +106,7 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     return pair[1].colors[0];
   }
   let ground,way,halo,glare,wide,heights,lit,picture,glint,flare,film;
-  function allocate(width,height,dpr) {
+  function allocate(width,height,dpr,mapWidth,mapHeight) {
     for(const t of targets) {
       t.colors.forEach(c=>gl.deleteTexture(c));
       if(t.z) gl.deleteRenderbuffer(t.z);
@@ -119,7 +119,11 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     const scale=Math.min(2,2/dpr,gl.getParameter(gl.MAX_TEXTURE_SIZE)/Math.max(width,height));
     ground=target(Math.round(width*scale),Math.round(height*scale),2,false,gl.RGBA8);
     way=target(width,height,1,false,gl.RGBA8);
-    heights=target(width,height,3,true);
+    heights=target(mapWidth,mapHeight,3,true);
+    // A bilinear height sample turns a vertical wall into a ramp.
+    gl.bindTexture(gl.TEXTURE_2D,heights.colors[0]);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     lit=target(width>>1,height>>1);
     picture=target(width,height,2,true);
     film=target(width,height,1,false,gl.RGBA8);
@@ -128,7 +132,7 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
   function scene(ptr,frame,dpr,width,height,resize,turn,jit) {
     const [roads,tracks,count,A]=frame;
     const [offset,cols,rows,cell]=frame.subarray(12);
-    if(resize) allocate(width,height,dpr);
+    if(resize) allocate(width,height,dpr,frame[17],frame[18]);
     gl.bindBuffer(gl.ARRAY_BUFFER,objects);
     if(!turn) gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(w.memory.buffer,ptr+frame.byteLength,(roads+tracks+count)*16),gl.DYNAMIC_DRAW);
     const leaves=frame[16];
@@ -142,14 +146,18 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
         new Float32Array(w.memory.buffer,ptr+offset,cols*rows*4));
       gl.bindVertexArray(null);
       bind(ground); land({A}); full();
-      road({A,pavement:1}); draw(roads,0);
-      road({A,pavement:0}); draw(roads,0);
+      road({A,lampT,pavement:1}); draw(roads,0);
+      road({A,lampT,pavement:0}); draw(roads,0);
+      gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
+      road({A,lampT,pavement:2});
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,cols*rows);
+      gl.disable(gl.BLEND);
     }
     const [skin,data]=ground.colors;
     if(!turn) {
       bind(way);
       gl.enable(gl.BLEND);gl.blendEquation(gl.MAX);gl.blendFunc(gl.ONE,gl.ONE);
-      route({A});draw(tracks,roads);
+      route({A,lampT,pavement:0});draw(tracks,roads);
       gl.disable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);
       const h=blur(way.colors[0],halo,.00125/A,.00125/.44444444);
       const g=blur(h,glare,.0042/A,.0042/.44444444);
@@ -199,7 +207,7 @@ export function cityGraphics(overlay,w,text,patch,refresh) {
     }
     const ptr=w.city_stage(t,+dark.matches,+still.matches);
     if(!ptr) throw Error('City mesh exceeds its frame buffer.');
-    const frame=new Float32Array(w.memory.buffer,ptr,17);
+    const frame=new Float32Array(w.memory.buffer,ptr,19);
     const [roads,tracks,count,A,darkness,active,changed,moving,sample,x,y,settling]=frame;
     const dpr=Math.min(2,devicePixelRatio||1,1920/Math.max(1,overlay.clientWidth));
     const width=Math.max(32,Math.round(overlay.clientWidth*dpr));
