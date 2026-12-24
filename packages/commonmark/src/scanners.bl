@@ -28,7 +28,7 @@ use crate::strings::CowStr;
 use crate::{entities, BlockQuoteKind, HeadingLevel};
 use crate::{Alignment, LinkType};
 
-use blaze_memchr::memchr;
+use blaze_memchr::{memchr, memchr3};
 
 // sorted for binary search
 const HTML_TAGS: [&str; 62] = [
@@ -1162,7 +1162,8 @@ pub(crate) fn unescape<'a, I: Into<CowStr<'a>>>(input: I, is_in_table: bool) -> 
     let mut mark = 0;
     let mut i = 0;
     let bytes = input.as_bytes();
-    while i < bytes.len() {
+    while let Some(offset) = memchr3(b'\\', b'&', b'\r', &bytes[i..]) {
+        i += offset;
         match bytes[i..] {
             // Tables are special, because they're parsed as-if the tables
             // were parsed in a discrete pass, changing `\|` to `|`, and then
@@ -1523,6 +1524,19 @@ pub(crate) fn scan_inline_html_processing(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn unescape_across_byte_boundaries() {
+        for width in [0, 1, 15, 16, 31, 32, 63, 64, 65] {
+            let prefix = "x".repeat(width);
+            let input = format!("{prefix}\\*é&amp;λ\r&unknown;\\\\|\\");
+            let plain = format!("{prefix}*é&λ&unknown;\\|\\");
+            let table = format!("{prefix}*é&λ&unknown;|\\");
+            assert_eq!(unescape(input.as_str(), false).as_ref(), plain.as_str());
+            assert_eq!(unescape(input.as_str(), true).as_ref(), table.as_str());
+        }
+    }
+
     #[test]
     fn overflow_list() {
         assert!(

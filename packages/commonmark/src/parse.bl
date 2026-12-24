@@ -2256,45 +2256,42 @@ impl<'a, F: BrokenLinkCallback<'a>> Iterator for OffsetIter<'a, F> {
     type Item = (Event<'a>, Range<usize>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.inner.tree.cur() {
-            None => {
-                let ix = self.inner.tree.pop()?;
-                let ix = if matches!(self.inner.tree[ix].item.body, ItemBody::TightParagraph) {
-                    // tight paragraphs emit nothing
-                    self.inner.tree.next_sibling(ix);
-                    return self.next();
-                } else {
-                    ix
-                };
-                let tag_end = body_to_tag_end(&self.inner.tree[ix].item.body);
-                self.inner.tree.next_sibling(ix);
-                let span = self.inner.tree[ix].item.start..self.inner.tree[ix].item.end;
-                debug_assert!(span.start <= span.end);
-                Some((Event::End(tag_end), span))
-            }
-            Some(cur_ix) => {
-                let cur_ix =
-                    if matches!(self.inner.tree[cur_ix].item.body, ItemBody::TightParagraph) {
-                        // tight paragraphs emit nothing
-                        self.inner.tree.push();
-                        self.inner.tree.cur().unwrap()
-                    } else {
-                        cur_ix
-                    };
-                if self.inner.tree[cur_ix].item.body.is_maybe_inline() {
-                    self.inner.handle_inline();
-                }
+        self.inner.next_with_offset()
+    }
+}
 
-                let item = self.inner.tree[cur_ix].item.clone();
-                let event = item_to_event(&item, self.inner.text, &mut self.inner.allocs);
-                if let Event::Start(..) = event {
-                    self.inner.tree.push();
-                } else {
-                    self.inner.tree.next_sibling(cur_ix);
+impl<'a, F: BrokenLinkCallback<'a>> Parser<'a, F> {
+    /// Both iterators walk the same tree. Read a node in place before
+    /// advancing, keeping only its source range alongside the event.
+    fn next_with_offset(&mut self) -> Option<(Event<'a>, Range<usize>)> {
+        loop {
+            let Some(ix) = self.tree.cur() else {
+                let ix = self.tree.pop()?;
+                self.tree.next_sibling(ix);
+                let item = &self.tree[ix].item;
+                if matches!(item.body, ItemBody::TightParagraph) {
+                    continue;
                 }
                 debug_assert!(item.start <= item.end);
-                Some((event, item.start..item.end))
+                return Some((Event::End(body_to_tag_end(&item.body)), item.start..item.end));
+            };
+            if matches!(self.tree[ix].item.body, ItemBody::TightParagraph) {
+                self.tree.push();
+                continue;
             }
+            if self.tree[ix].item.body.is_maybe_inline() {
+                self.handle_inline();
+            }
+            let item = &self.tree[ix].item;
+            debug_assert!(item.start <= item.end);
+            let span = item.start..item.end;
+            let event = item_to_event(item, self.text, &mut self.allocs);
+            if let Event::Start(..) = event {
+                self.tree.push();
+            } else {
+                self.tree.next_sibling(ix);
+            }
+            return Some((event, span));
         }
     }
 }
@@ -2426,47 +2423,7 @@ impl<'a, F: BrokenLinkCallback<'a>> Iterator for Parser<'a, F> {
     type Item = Event<'a>;
 
     fn next(&mut self) -> Option<Event<'a>> {
-        match self.tree.cur() {
-            None => {
-                let ix = self.tree.pop()?;
-                let ix = if matches!(self.tree[ix].item.body, ItemBody::TightParagraph) {
-                    // tight paragraphs emit nothing
-                    self.tree.next_sibling(ix);
-                    return self.next();
-                } else {
-                    ix
-                };
-                let tag_end = body_to_tag_end(&self.tree[ix].item.body);
-                self.tree.next_sibling(ix);
-                Some(Event::End(tag_end))
-            }
-            Some(cur_ix) => {
-                let maybe_cur_ix =
-                    if matches!(self.tree[cur_ix].item.body, ItemBody::TightParagraph) {
-                        // tight paragraphs emit nothing
-                        self.tree.push();
-                        self.tree.cur()
-                    } else {
-                        Some(cur_ix)
-                    };
-                if let Some(cur_ix) = maybe_cur_ix {
-                    if self.tree[cur_ix].item.body.is_maybe_inline() {
-                        self.handle_inline();
-                    }
-
-                    let item = self.tree[cur_ix].item.clone();
-                    let event = item_to_event(&item, self.text, &mut self.allocs);
-                    if let Event::Start(ref _tag) = event {
-                        self.tree.push();
-                    } else {
-                        self.tree.next_sibling(cur_ix);
-                    }
-                    Some(event)
-                } else {
-                    None
-                }
-            }
-        }
+        self.next_with_offset().map(|(event, _)| event)
     }
 }
 

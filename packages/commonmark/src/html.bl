@@ -87,7 +87,7 @@ where
         self.writer.write_str(s)?;
 
         if !s.is_empty() {
-            self.end_newline = s.ends_with('\n');
+            self.end_newline = s.ends_with("\n");
         }
         Ok(())
     }
@@ -104,7 +104,7 @@ where
                 Text(text) => {
                     if !self.in_non_writing_block {
                         self.quotes.text(&mut self.writer, &text)?;
-                        self.end_newline = text.ends_with('\n');
+                        self.end_newline = text.ends_with("\n");
                     }
                 }
                 Code(text) => {
@@ -495,7 +495,7 @@ where
                     // Don't use escape_html_body_text here.
                     // The output of this function is used in the `alt` attribute.
                     self.quotes.attribute(&mut self.writer, &text)?;
-                    self.end_newline = text.ends_with('\n');
+                    self.end_newline = text.ends_with("\n");
                 }
                 InlineMath(text) => {
                     self.write("$")?;
@@ -564,6 +564,25 @@ where
     I: Iterator<Item = Event<'a>>,
 {
     HtmlWriter::new(iter, s, Quotes::AsSpecified).run().unwrap()
+}
+
+#[test]
+fn tight_list_events_and_source_ranges() {
+    let input = "- *α&β*\n- [élan](doc \"a&b\")\n\noutside\n";
+    let expected = "<ul>\n<li><em>α&amp;β</em></li>\n<li><a href=\"doc\" title=\"a&amp;b\">élan</a></li>\n</ul>\n<p>outside</p>\n";
+    let mut html = String::new();
+    push_html(&mut html, crate::Parser::new(input));
+    assert_eq!(html, expected);
+    html.clear();
+    let events = crate::Parser::new(input).into_offset_iter().map(|(event, span)| {
+        let source = &input[span];
+        if let Text(text) = &event {
+            assert_eq!(source, text.as_ref());
+        }
+        event
+    });
+    push_html(&mut html, events);
+    assert_eq!(html, expected);
 }
 
 #[test]
