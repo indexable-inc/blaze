@@ -361,10 +361,9 @@ test "rust.code a square root is one operation, and nothing but its body for a f
 test "rust.code a square root has the bits of the C library's" {
     // Called through a pointer that nobody knows, or Zig would write the instruction itself.
     const C = struct {
-        extern "c" fn sqrt(x: f64) f64;
-        extern "c" fn sqrtf(x: f32) f32;
-        var double: *const fn (f64) callconv(.c) f64 = &sqrt;
-        var single: *const fn (f32) callconv(.c) f32 = &sqrtf;
+        const library = @import("../../../fast/os_fast.zig");
+        var double: *const fn (f64) callconv(.c) f64 = &library.sqrt;
+        var single: *const fn (f32) callconv(.c) f32 = &library.sqrtf;
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
