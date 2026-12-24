@@ -228,6 +228,7 @@ const Walk = struct {
         const new: ssa.Inst = if (w.s.of(id).single()) |c| .makeConst(x.ty, c) else switch (x.op) {
             .select => if (w.arm(id) != id) .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) } else return w.divided(id),
             .udiv => return w.divided(id),
+            .urem => if (w.s.of(x.lhs).umax < w.s.of(x.rhs).umin) .{ .op = .copy, .ty = x.ty, .lhs = x.lhs } else return w.divided(id),
             .bit_and => for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
                 if (pair[0] >= f.insts.len or f.insts.items(.ty)[pair[0]] != x.ty) continue;
                 // Every bit that the mask can clear is clear.

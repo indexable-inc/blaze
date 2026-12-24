@@ -326,6 +326,13 @@ pub fn unsay(f: *Function, id: ValueId) void {
     if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
 }
 
+/// Whether a copied block may hold a second one of `inst`, where control gets to one or the other. A copy that says what a
+/// word is holds there too, and is no instruction. One that names a borrow does not: two of one scope are apart in one
+/// activation, and the copy at the end of a loop belongs to the next, though it stands behind the stores of this one.
+pub fn repeats(inst: Inst) bool {
+    return inst.op == .phi or inst.op == .const_u64 or (inst.op == .copy and Borrow.decode(inst) == null);
+}
+
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 

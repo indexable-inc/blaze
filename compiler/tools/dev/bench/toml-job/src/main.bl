@@ -7,7 +7,8 @@ fn main() -> Result<(), Failure> {
     let heap = own::Heap::process().shared();
     let json = own::BrandedAlloc::scope(heap, |alloc| {
         let doc = toml::Document::parse_in(&text, toml::Limits::SHIPPED, alloc)?;
-        let json = json::told_in(&doc, heap)?;
+        let options = json::WriteOptions { keys: json::KeyOrder::Insertion, ..json::WriteOptions::COMPACT };
+        let json = json::to_string_in(&doc, options, heap)?;
         doc.free(alloc);
         Ok::<_, Failure>(json)
     })?;

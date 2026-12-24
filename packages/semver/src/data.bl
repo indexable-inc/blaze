@@ -5,20 +5,19 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
-use blaze_own::format_in;
+use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell};
 
 use crate::{Limits, Version, VersionReq};
 
-impl<A: Allocator + Clone, B: Allocator> ToValue<A> for Version<B> {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        Value::Text(format_in!(alloc, "{self}"))
+impl<A: Allocator> Tell for Version<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.shown(&core::format_args!("{self}"))
     }
 }
 
-impl<A: Allocator + Clone, B: Allocator> ToValue<A> for VersionReq<B> {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        Value::Text(format_in!(alloc, "{self}"))
+impl<A: Allocator> Tell for VersionReq<A> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.shown(&core::format_args!("{self}"))
     }
 }
 

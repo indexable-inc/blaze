@@ -208,7 +208,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         disposition: DepDisposition::DirectPackage,
         target: "blaze_json",
         summary: "Strict RFC 8259 zero-dep JSON reader/writer over `blaze_data::Value` (`blaze-json`).",
-        // Typed JSON calls require a second allocator generic and FromValue/ToValue.
+        // Typed JSON calls require a second allocator generic and FromValue/Tell.
         // Renaming alone breaks even from_slice::<T>(bytes).
         path_rewrites: &[],
     },
@@ -216,8 +216,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "serde",
         rust_ident: "serde",
         disposition: DepDisposition::NeedsDecision,
-        target: "blaze_data::{FromValue, ToValue} / blaze_reflect::comptime",
-        summary: "Replace `Serialize`/`Deserialize` derives with `blaze_data::{FromValue, ToValue}` or `blaze_format_core` / comptime reflection, or keep `serde` for external wire types.",
+        target: "blaze_data::{FromValue, Tell} / blaze_reflect::comptime",
+        summary: "Replace `Serialize`/`Deserialize` derives with `blaze_data::{FromValue, Tell}` or `blaze_format_core` / comptime reflection, or keep `serde` for external wire types.",
         // Allocator-parametric value traits cannot stand in for serde traits or derives.
         path_rewrites: &[],
     },

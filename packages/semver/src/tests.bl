@@ -193,16 +193,16 @@ fn the_specs_order() {
 
 #[test]
 fn versions_and_requirements_are_their_text_as_values() {
-    use blaze_data::{Cursor, FromValue, Shape, ToValue, Value};
+    use blaze_data::{Cursor, FromValue, Shape, Value};
 
     let read = |value: &Value<Alloc<'static>>| V::from_value(&Cursor::root(value, heap()));
     let read_req = |value: &Value<Alloc<'static>>| Req::from_value(&Cursor::root(value, heap()));
     for text in ["1.2.3", "1.0.0-rc.1+x.7"] {
-        let value = v(text).to_value(heap());
+        let value = Value::from_in(&v(text), heap());
         assert_eq!(value.as_str(), Some(text));
         assert_eq!(read(&value).unwrap(), v(text));
     }
-    let value = req(">=1.2, <2").to_value(heap());
+    let value = Value::from_in(&req(">=1.2, <2"), heap());
     assert_eq!(value.as_str(), Some(">=1.2, <2"));
     assert_eq!(read_req(&value).unwrap(), req(">=1.2, <2"));
 
@@ -215,14 +215,14 @@ fn versions_and_requirements_are_their_text_as_values() {
     let invalid = Value::Bytes(bytes);
     assert!(matches!(read(&invalid).unwrap_err().shape, Shape::Expected { .. }));
     assert!(matches!(read_req(&invalid).unwrap_err().shape, Shape::Expected { .. }));
-    let bad = "1.x.3".to_value(heap());
+    let bad = Value::from_in(&"1.x.3", heap());
     let error = read(&bad).unwrap_err();
     assert_eq!(error.shape, Shape::Invalid { ty: "version" });
     assert_eq!(
         format_in!(heap(), "{error}"),
         format_in!(heap(), "the value: not a version: {}", version_err("1.x.3"))
     );
-    let error = read_req(&"*, ^1".to_value(heap())).unwrap_err();
+    let error = read_req(&Value::from_in(&"*, ^1", heap())).unwrap_err();
     assert_eq!(error.shape, Shape::Invalid { ty: "version requirement" });
     // `Version::parse` and `VersionReq::parse` are `parse_in` under `Limits::SHIPPED` in
     // `A::default()`, which no allocator but `Global` has: what they parse is tested above.

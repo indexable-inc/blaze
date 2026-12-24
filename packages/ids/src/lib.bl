@@ -51,7 +51,7 @@ pub mod producer;
 pub use blaze_radix as radix;
 pub use blaze_rng as rng;
 mod std_hash;
-// blaze-data's forms of the IDs (`ToValue`, `FromValue`): one byte string each, the IDs' only
+// blaze-data's forms of the IDs (`Tell`, `FromValue`): one byte string each, the IDs' only
 // persisted form.
 mod data;
 

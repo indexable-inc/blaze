@@ -300,6 +300,11 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         .fn_ptr => try b.fnPtr(0),
         .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
         .vector => return null,
+        .peek128 => blk: {
+            const v = try b.load128(.u8x16, try in.p(0), 32);
+            b.insts.items(.op)[v] = .peek128;
+            break :blk try b.v128(.vword1, v, ssa.NONE);
+        },
         .v128, .load128, .store128 => blk: {
             const v = try b.load128(.u8x16, try in.p(0), 32);
             try b.store128(try in.p(1), try b.v128(.vadd_u8x16, v, v), 16);

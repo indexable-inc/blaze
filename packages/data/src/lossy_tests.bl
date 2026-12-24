@@ -8,7 +8,7 @@ use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 
 use crate::{
     Cursor, Decoded, FromValue, FromValueLossy, Int, ItemOutcome, Kind, LossyPlant, Map, Shape,
-    ShapeError, ToValue, Value, decode_list_isolated, decode_lossy, decode_strict,
+    ShapeError, Sink, Tell, Value, decode_list_isolated, decode_lossy, decode_strict,
     decode_versioned_str, merge_unknown_into, merge_unknown_into_planted,
 };
 
@@ -93,9 +93,12 @@ impl FromValueLossy<Heap> for ThemeV1 {
     }
 }
 
-impl ToValue<Heap> for ThemeV1 {
-    fn to_value(&self, alloc: Heap) -> Value<Heap> {
-        Value::record(alloc).field("name", self.name.as_str()).field("bold", &self.bold).build()
+impl Tell for ThemeV1 {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("name", self.name.as_str())?;
+        to.field("bold", &self.bold)?;
+        to.end()
     }
 }
 
@@ -128,13 +131,13 @@ impl FromValueLossy<Heap> for ConfigV1 {
     }
 }
 
-impl ToValue<Heap> for ConfigV1 {
-    fn to_value(&self, alloc: Heap) -> Value<Heap> {
-        Value::record(alloc)
-            .field("schema", self.schema.as_str())
-            .field("font_size", &self.font_size)
-            .field("theme", &self.theme)
-            .build()
+impl Tell for ConfigV1 {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("schema", self.schema.as_str())?;
+        to.field("font_size", &self.font_size)?;
+        to.field("theme", &self.theme)?;
+        to.end()
     }
 }
 
@@ -155,9 +158,11 @@ impl FromValueLossy<Heap> for ShaderV2 {
     }
 }
 
-impl ToValue<Heap> for ShaderV2 {
-    fn to_value(&self, alloc: Heap) -> Value<Heap> {
-        Value::record(alloc).field("bloom", &self.bloom).build()
+impl Tell for ShaderV2 {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("bloom", &self.bloom)?;
+        to.end()
     }
 }
 
@@ -195,14 +200,14 @@ impl FromValueLossy<Heap> for ThemeV2 {
     }
 }
 
-impl ToValue<Heap> for ThemeV2 {
-    fn to_value(&self, alloc: Heap) -> Value<Heap> {
-        Value::record(alloc)
-            .field("name", self.name.as_str())
-            .field("bold", &self.bold)
-            .field("accent", self.accent.as_str())
-            .field("shader", &self.shader)
-            .build()
+impl Tell for ThemeV2 {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("name", self.name.as_str())?;
+        to.field("bold", &self.bold)?;
+        to.field("accent", self.accent.as_str())?;
+        to.field("shader", &self.shader)?;
+        to.end()
     }
 }
 
@@ -238,14 +243,14 @@ impl FromValueLossy<Heap> for ConfigV2 {
     }
 }
 
-impl ToValue<Heap> for ConfigV2 {
-    fn to_value(&self, alloc: Heap) -> Value<Heap> {
-        Value::record(alloc)
-            .field("schema", self.schema.as_str())
-            .field("font_size", &self.font_size)
-            .field("telemetry", &self.telemetry)
-            .field("theme", &self.theme)
-            .build()
+impl Tell for ConfigV2 {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("schema", self.schema.as_str())?;
+        to.field("font_size", &self.font_size)?;
+        to.field("telemetry", &self.telemetry)?;
+        to.field("theme", &self.theme)?;
+        to.end()
     }
 }
 
@@ -363,7 +368,7 @@ fn evolving_schema_v1_to_v2_downgrade_and_reupgrade_zero_data_loss() {
             shader: ShaderV2 { bloom: 7 },
         },
     };
-    let v2_disk = v2_config.to_value(heap());
+    let v2_disk = Value::from_in(&v2_config, heap());
 
     // Verify V2 reads strictly.
     assert_eq!(ok(decode_strict::<ConfigV2, _>(&Cursor::root(&v2_disk, heap()))), v2_config);
@@ -389,7 +394,7 @@ fn evolving_schema_v1_to_v2_downgrade_and_reupgrade_zero_data_loss() {
     // Step 5: V1 user edits V1-known fields and saves back using `merge_unknown_into`.
     downgraded.value.font_size = 18;
     downgraded.value.theme.name = text("solarized");
-    let mut saved_map = some(downgraded.value.to_value(heap()).into_map());
+    let mut saved_map = some(Value::from_in(&downgraded.value, heap()).into_map());
     merge_unknown_into(&mut saved_map, &downgraded.unknown, heap());
     let saved_disk = Value::Map(saved_map);
 

@@ -1,13 +1,13 @@
-//! Typed [`FromValue`] and [`ToValue`] helpers for `blaze-tab`.
+//! Typed [`FromValue`] and [`Tell`] helpers for `blaze-tab`.
 //!
 //! Reads bytes directly into a [`FromValue`] type (enforcing both `blaze-tab` syntax/schema rules
-//! and the type's strict field/kind rules) and writes any [`ToValue`] type directly to compact or
+//! and the type's strict field/kind rules) and writes any [`Tell`] type directly to compact or
 //! pretty `blaze-tab` text.
 
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
+use blaze_data::{Cursor, FromValue, ShapeError, Tell, Value};
 use blaze_own::{Alloc, DropWith, String, cap};
 
 use crate::{Limits, ReadError, WriteError, WriteOptions, read, write, write_into};
@@ -62,28 +62,28 @@ pub fn read_typed<'a, T: FromValue<Alloc<'a>>>(
     Ok(Cursor::root(&value, alloc).get::<T>()?)
 }
 
-/// Converts `value` via [`ToValue`] and formats it as compact `blaze-tab` text in `alloc`.
-pub fn write_typed<'a, T: ToValue<Alloc<'a>> + ?Sized>(
+/// Converts `value` via [`Tell`] and formats it as compact `blaze-tab` text in `alloc`.
+pub fn write_typed<'a, T: Tell + ?Sized>(
     value: &T,
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> {
-    let v = value.to_value(alloc);
+    let v = Value::from_in(value, alloc);
     write(&v, alloc)
 }
 
-/// Converts `value` via [`ToValue`] and formats it as pretty `blaze-tab` text in `alloc`.
-pub fn write_typed_pretty<'a, T: ToValue<Alloc<'a>> + ?Sized>(
+/// Converts `value` via [`Tell`] and formats it as pretty `blaze-tab` text in `alloc`.
+pub fn write_typed_pretty<'a, T: Tell + ?Sized>(
     value: &T,
 ) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
     write_typed_with(value, WriteOptions::PRETTY)
 }
 
-/// Converts `value` via [`ToValue`] and formats it as `blaze-tab` text with explicit `options`.
-pub fn write_typed_with<'a, T: ToValue<Alloc<'a>> + ?Sized>(
+/// Converts `value` via [`Tell`] and formats it as `blaze-tab` text with explicit `options`.
+pub fn write_typed_with<'a, T: Tell + ?Sized>(
     value: &T,
     options: WriteOptions,
 ) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
-    let v = value.to_value(alloc);
+    let v = Value::from_in(value, alloc);
     let mut text = cap::String::new();
     match write_into(&v, &mut text, options) {
         Ok(()) => Ok(text),

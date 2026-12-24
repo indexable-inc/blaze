@@ -1,4 +1,4 @@
-//! The report family as blaze-data's format-neutral [`Value`]: [`ToValue`] and [`FromValue`]
+//! The report family as blaze-data's format-neutral [`Tell`] and [`FromValue`]
 //! for [`Report`], [`Text`], [`Span`], [`Fact`], [`Fix`], [`Blocks`] and [`Severity`], which
 //! JSON ([`crate::json`]) and deterministic CBOR write and read.
 //!
@@ -18,37 +18,21 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell};
 
 use crate::{Blocks, Fact, Fix, PatchEdit, Report, Severity, Span, Text, WitnessChain, WitnessKind, WitnessStep};
-
-/// `fields` as a map, in their order, in `alloc`.
-pub(crate) fn map_of<A: Allocator + Clone, const N: usize>(fields: [(&str, Value<A>); N], alloc: A) -> Value<A> {
-    map_fields(fields.map(|(key, value)| (key, Some(value))), alloc)
-}
-
-fn map_fields<A: Allocator + Clone, const N: usize>(fields: [(&str, Option<Value<A>>); N], alloc: A) -> Value<A> {
-    let mut map = Map::with_capacity_in(N, alloc.clone());
-    for (key, value) in fields {
-        if let Some(value) = value {
-            map.insert(blaze_own::String::from_str_in(key, alloc.clone()), value);
-        }
-    }
-    Value::Map(map)
-}
 
 /// The names of [`Severity`]'s variants, in declaration order.
 const SEVERITIES: [&str; 3] = ["Error", "Warning", "Note"];
 
-impl<A: Allocator + Clone> ToValue<A> for Severity {
-    fn to_value(&self, alloc: A) -> Value<A> {
+impl Tell for Severity {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
         let [error, warning, note] = SEVERITIES;
-        let name = match self {
+        to.text(match self {
             Severity::Error => error,
             Severity::Warning => warning,
             Severity::Note => note,
-        };
-        Value::Text(blaze_own::String::from_str_in(name, alloc))
+        })
     }
 }
 
@@ -62,9 +46,9 @@ impl<A: Allocator + Clone> FromValue<A> for Severity {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Text {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        self.0.to_value(alloc)
+impl Tell for Text {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.0.tell(to)
     }
 }
 
@@ -81,25 +65,29 @@ const SPANS: [&str; 11] =
 /// What a span's map holds that is not one variant's name.
 const ONE_VARIANT: &str = "a map of exactly one key, a span's variant name";
 
-impl<A: Allocator + Clone> ToValue<A> for Span {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        let a = || alloc.clone();
-        let (variant, inner) = match self {
-            Span::Plain(it) => ("Plain", it.to_value(a())),
-            Span::Code(it) => ("Code", it.to_value(a())),
-            Span::Path(it) => ("Path", it.to_value(a())),
+impl Tell for Span {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(1)?;
+        match self {
+            Span::Plain(it) => to.field("Plain", it)?,
+            Span::Code(it) => to.field("Code", it)?,
+            Span::Path(it) => to.field("Path", it)?,
+            Span::Version(it) => to.field("Version", it)?,
+            Span::Hash(it) => to.field("Hash", it)?,
+            Span::Var(it) => to.field("Var", it)?,
+            Span::Count(n) => to.field("Count", n)?,
+            Span::Took(ns) => to.field("Took", ns)?,
+            Span::Command(it) => to.field("Command", it)?,
+            Span::Strong(it) => to.field("Strong", it)?,
             Span::Package { name, version } => {
-                ("Package", map_of([("name", name.to_value(a())), ("version", version.to_value(a()))], a()))
+                to.key("Package")?;
+                to.start_map(2)?;
+                to.field("name", name)?;
+                to.field("version", version)?;
+                to.end()?;
             }
-            Span::Version(it) => ("Version", it.to_value(a())),
-            Span::Hash(it) => ("Hash", it.to_value(a())),
-            Span::Var(it) => ("Var", it.to_value(a())),
-            Span::Count(n) => ("Count", n.to_value(a())),
-            Span::Took(ns) => ("Took", ns.to_value(a())),
-            Span::Command(it) => ("Command", it.to_value(a())),
-            Span::Strong(it) => ("Strong", it.to_value(a())),
-        };
-        map_of([(variant, inner)], alloc)
+        }
+        to.end()
     }
 }
 
@@ -142,9 +130,12 @@ fn span_of<A: Allocator + Clone>(name: &str, c: &Cursor<'_, '_, A>) -> Result<Sp
     })
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Fact {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        map_of([("key", self.key.to_value(alloc.clone())), ("text", self.text.to_value(alloc.clone()))], alloc)
+impl Tell for Fact {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(2)?;
+        to.field("key", &self.key)?;
+        to.field("text", &self.text)?;
+        to.end()
     }
 }
 
@@ -154,9 +145,9 @@ impl<A: Allocator + Clone> FromValue<A> for Fact {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for WitnessKind {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        Value::Text(blaze_own::String::from_str_in(self.label(), alloc))
+impl Tell for WitnessKind {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.text(self.label())
     }
 }
 
@@ -168,10 +159,13 @@ impl<A: Allocator + Clone> FromValue<A> for WitnessKind {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for WitnessStep {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        let a = || alloc.clone();
-        map_of([("at", self.at.to_value(a())), ("kind", self.kind.to_value(a())), ("detail", self.detail.to_value(a()))], a())
+impl Tell for WitnessStep {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(3)?;
+        to.field("at", &self.at)?;
+        to.field("kind", &self.kind)?;
+        to.field("detail", &self.detail)?;
+        to.end()
     }
 }
 
@@ -181,9 +175,12 @@ impl<A: Allocator + Clone> FromValue<A> for WitnessStep {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for WitnessChain {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        map_of([("steps", self.steps.to_value(alloc.clone())), ("summary", self.summary.to_value(alloc.clone()))], alloc)
+impl Tell for WitnessChain {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(2)?;
+        to.field("steps", &self.steps)?;
+        to.field("summary", &self.summary)?;
+        to.end()
     }
 }
 
@@ -193,20 +190,16 @@ impl<A: Allocator + Clone> FromValue<A> for WitnessChain {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for PatchEdit {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        let a = || alloc.clone();
-        map_of(
-            [
-                ("end", self.end().to_value(a())),
-                ("path", self.path().to_value(a())),
-                ("with", self.with().to_value(a())),
-                ("start", self.start().to_value(a())),
-                ("reason", self.reason().to_value(a())),
-                ("replace", self.replace().to_value(a())),
-            ],
-            a(),
-        )
+impl Tell for PatchEdit {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(6)?;
+        to.field("end", &self.end())?;
+        to.field("path", &self.path())?;
+        to.field("with", &self.with())?;
+        to.field("start", &self.start())?;
+        to.field("reason", &self.reason())?;
+        to.field("replace", &self.replace())?;
+        to.end()
     }
 }
 
@@ -226,17 +219,15 @@ impl<A: Allocator + Clone> FromValue<A> for PatchEdit {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Fix {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        let a = || alloc.clone();
-        map_fields(
-            [
-                ("note", Some(self.note.to_value(a()))),
-                ("lines", Some(self.lines.to_value(a()))),
-                ("patches", (!self.patches.is_empty()).then(|| self.patches.to_value(a()))),
-            ],
-            a(),
-        )
+impl Tell for Fix {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(0)?;
+        to.field("note", &self.note)?;
+        to.field("lines", &self.lines)?;
+        if !self.patches.is_empty() {
+            to.field("patches", &self.patches)?;
+        }
+        to.end()
     }
 }
 
@@ -254,18 +245,14 @@ impl<A: Allocator + Clone> FromValue<A> for Fix {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Blocks {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        let a = || alloc.clone();
-        map_of(
-            [
-                ("all", self.all.to_value(a())),
-                ("what", self.what.to_value(a())),
-                ("count", self.count.to_value(a())),
-                ("notable", self.notable.to_value(a())),
-            ],
-            a(),
-        )
+impl Tell for Blocks {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(4)?;
+        to.field("all", &self.all)?;
+        to.field("what", &self.what)?;
+        to.field("count", &self.count)?;
+        to.field("notable", &self.notable)?;
+        to.end()
     }
 }
 
@@ -277,46 +264,36 @@ impl<A: Allocator + Clone> FromValue<A> for Blocks {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for Report {
-    fn to_value(&self, alloc: A) -> Value<A> {
-        let scratch = blaze_own::Erased::new(&alloc);
-        // The root and each split become blaze_data::Value::List, which owns its allocator.
-        let mut finished = blaze_own::Vec::new_in(alloc.clone());
+impl Tell for Report {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        // The root and each cause say themselves in turn: the walk keeps the way back, not the stack.
+        let scratch = blaze_own::Erased::new(std::alloc::Global);
         for (visit, report, depth) in self.walk(scratch.handle()) {
-            if let crate::Visit::Leave = visit {
-                if depth == 0 {
-                    break;
+            match visit {
+                crate::Visit::Enter => {
+                    to.start_map(0)?;
+                    to.field("at", &report.at)?;
+                    to.field("log", &report.log)?;
+                    to.field("rule", &report.rule)?;
+                    to.field("facts", &report.facts)?;
+                    to.field("fixes", &report.fixes)?;
+                    to.field("blocks", &report.blocks)?;
+                    to.key("causes")?;
+                    to.start_list(report.causes.len())?;
                 }
-                // Each completed subtree leaves one value, so this report owns the
-                // last causes.len() values, already in the order they were declared.
-                let causes = finished.split_off(finished.len().saturating_sub(report.causes.len()));
-                let value = report.value_with_causes(Value::List(causes), alloc.clone());
-                finished.push(value);
+                crate::Visit::Leave => {
+                    to.end()?;
+                    to.opt_field("witness", &report.witness)?;
+                    to.field("headline", &report.headline)?;
+                    to.field("severity", &report.severity)?;
+                    to.end()?;
+                    if depth == 0 {
+                        break;
+                    }
+                }
             }
         }
-        // The remaining values are precisely the root's immediate causes.
-        self.value_with_causes(Value::List(finished), alloc)
-    }
-}
-
-impl Report {
-    fn value_with_causes<A: Allocator + Clone>(&self, causes: Value<A>, alloc: A) -> Value<A> {
-        let a = || alloc.clone();
-        map_fields(
-            [
-                ("at", Some(self.at.to_value(a()))),
-                ("log", Some(self.log.to_value(a()))),
-                ("rule", Some(self.rule.to_value(a()))),
-                ("facts", Some(self.facts.to_value(a()))),
-                ("fixes", Some(self.fixes.to_value(a()))),
-                ("blocks", Some(self.blocks.to_value(a()))),
-                ("causes", Some(causes)),
-                ("witness", self.witness.as_ref().map(|w| w.to_value(a()))),
-                ("headline", Some(self.headline.to_value(a()))),
-                ("severity", Some(self.severity.to_value(a()))),
-            ],
-            a(),
-        )
+        Ok(())
     }
 }
 

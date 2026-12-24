@@ -23,7 +23,7 @@ pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
     var body: usize = 0;
     for (info.inst_start + 1..info.inst_end - 1) |i| {
         const op = f.insts.items(.op)[i];
-        if (op == .phi or op == .const_u64) continue;
+        if (ssa.repeats(f.insts.get(i))) continue;
         if (!op.isPureValue() and !op.isLoad()) return false;
         body += 1;
     }
@@ -38,9 +38,17 @@ fn header(f: *const F, tree: *const ssa.DomInfo, b: Block) bool {
     return false;
 }
 
-/// With `late` nothing asks for the shape of a loop any more, so one may get another way back.
-/// `ways` are in no order. Takes those that do not touch each other, as far as the function may grow.
-pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, late: bool, scratch: A) !bool {
+/// `all` are in no order. Takes those that do not touch each other, as far as the function may grow. With `late` nothing
+/// asks for the shape of a loop any more, so one may get another way back.
+pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, all: []Way, late: bool, scratch: A) !bool {
+    // The way back to the top of a loop stays until then. When the other ways are gone from its block, the branch there is
+    // decided. From outside its loop a way to the top would be one more entry.
+    var len: usize = 0;
+    for (all) |way| if (!header(f, tree, way.to) or late and tree.dominates(way.to, way.over)) {
+        all[len] = way;
+        len += 1;
+    };
+    const ways = all[0..len];
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const s = arena.allocator();
@@ -67,9 +75,8 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, late: bool, scrat
         const info = f.blocks.items[over];
         const size = info.inst_end - info.inst_start;
         if (roles[over] != .none or size * 2 > budget) continue;
-        // From outside its loop a way to a header would be one more entry.
         const free = for (group) |way| {
-            if (roles[way.from] == .over or roles[way.to] == .over or (header(f, tree, way.to) and !(late and tree.dominates(way.to, over)))) break false;
+            if (roles[way.from] == .over or roles[way.to] == .over) break false;
         } else true;
         if (!free) continue;
         roles[over] = .over;
@@ -151,8 +158,8 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *std.ArrayList(repair.Copy
         leave(f, over, way.from);
     }
     try f.blocks.append(a, .{ .inst_start = start, .inst_end = @intCast(f.insts.len), .preds_start = preds, .preds_len = @intCast(ways.len) });
-    if (to == NONE) try arrive(a, f, end.rhs, over, new, map, info);
-    try arrive(a, f, end.aux, over, new, map, info);
+    if (to == NONE) try arrive(a, f, end.rhs, over, new, map, info.inst_start);
+    try arrive(a, f, end.aux, over, new, map, info.inst_start);
 }
 
 fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
@@ -160,7 +167,7 @@ fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
     unreachable;
 }
 
-fn retarget(f: *F, from: Block, old: Block, new: Block) void {
+pub fn retarget(f: *F, from: Block, old: Block, new: Block) void {
     const id = f.blocks.items[from].inst_end - 1;
     var x = f.insts.get(id);
     if (x.op == .jump) {
@@ -191,8 +198,9 @@ fn leave(f: *F, b: Block, from: Block) void {
     }
 }
 
-/// `b` has an edge from `new`, on which its phis are what they are from `like`, whose copy `new` is.
-fn arrive(a: A, f: *F, b: Block, like: Block, new: Block, map: []const Id, old: ssa.BlockInfo) !void {
+/// `b` has an edge from `new`, on which its phis are what they are from `like`, whose copy `new` is. The copies of
+/// the values from `base` on are in `map`.
+pub fn arrive(a: A, f: *F, b: Block, like: Block, new: Block, map: []const Id, base: Id) !void {
     const info = f.blocks.items[b];
     const preds: u32 = @intCast(f.block_preds.items.len);
     try f.block_preds.ensureUnusedCapacity(a, info.preds_len + 1);
@@ -207,8 +215,8 @@ fn arrive(a: A, f: *F, b: Block, like: Block, new: Block, map: []const Id, old: 
         const at: u32 = @intCast(f.phi_incomings.items.len);
         try f.phi_incomings.ensureUnusedCapacity(a, x.rhs + 1);
         f.phi_incomings.appendSliceAssumeCapacity(f.phi_incomings.items[x.lhs..][0..x.rhs]);
-        const own = v > old.inst_start and v < old.inst_end;
-        f.phi_incomings.appendAssumeCapacity(.{ .block = new, .value = if (own) map[v - old.inst_start] else v });
+        const own = v >= base and v - base < map.len;
+        f.phi_incomings.appendAssumeCapacity(.{ .block = new, .value = if (own) map[v - base] else v });
         f.insts.items(.lhs)[phi] = at;
         f.insts.items(.rhs)[phi] = x.rhs + 1;
     }
@@ -250,6 +258,90 @@ test "a tag that two arms make and a third block tests costs no branch" {
     try ssa.validateFunc(a, &f, null);
     try t.expectEqual(3, f.blocks.items.len);
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi));
+}
+
+test "a block that names a borrow is not copied" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |named| {
+        var b = try ssa.SsaBuilder.init(a, "scope", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const other = try b.createBlock();
+        const join = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const x = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(1));
+        try b.branch(x, other, join);
+        b.switchToBlock(other);
+        try b.writeVar(0, other, try b.load64(p, 8));
+        try b.jump(join);
+        b.switchToBlock(join);
+        const tag = try b.readVar(0, join);
+        const q = try b.know(p, .{ .nonzero = true });
+        const claim: ssa.Borrow = .{ .input = 0, .exclusive = true };
+        if (named) {
+            b.insts.items(.rhs)[q] = @bitCast(claim);
+            b.insts.items(.aux)[q] = 0;
+        }
+        const word = try b.load64(q, 0);
+        try b.branch(tag, yes, no);
+        b.switchToBlock(yes);
+        try b.ret(word);
+        b.switchToBlock(no);
+        try b.ret(try b.add(word, x));
+        var f = try b.finish();
+        defer f.deinit(a);
+        var tree = try ssa.computeDominators(a, &f);
+        defer tree.deinit(a);
+        try t.expectEqual(!named, fits(&f, &tree, join));
+    }
+}
+
+test "a search that says found or not to the block behind it asks once a turn" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "position", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    var blocks: [8]Block = undefined;
+    for (&blocks) |*x| x.* = try b.createBlock();
+    const entry, const top, const body, const found, const other, const join, const next, const out = blocks;
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const n = try b.param(1);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(top);
+    b.switchToBlock(top);
+    const i = try b.readVar(0, top);
+    try b.writeVar(1, top, i);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, out);
+    b.switchToBlock(body);
+    try b.branch(try b.cmp(.cmp_eq, try b.load8(try b.gep(p, i, 1), 0), try b.constU64(7)), found, other);
+    for ([_]Block{ found, other }, [_]u64{ 1, 0 }) |arm, tag| {
+        b.switchToBlock(arm);
+        try b.writeVar(2, arm, try b.constU64(tag));
+        try b.jump(join);
+    }
+    b.switchToBlock(join);
+    // The front end says of a flag that it is 0 or 1.
+    const flag = try b.know(try b.readVar(2, join), .{ .below = 2 });
+    try b.branch(try b.cmp(.cmp_ne, flag, try b.constU64(0)), out, next);
+    b.switchToBlock(next);
+    try b.writeVar(0, next, try b.add(i, try b.constU64(1)));
+    try b.jump(top);
+    b.switchToBlock(out);
+    try b.ret(try b.readVar(1, out));
+    var f = try b.finish();
+    defer f.deinit(a);
+    for (0..4) |_| {
+        _ = try @import("flow.zig").run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        _ = try @import("cfg.zig").simplify(a, &f, a, null);
+    }
+    try t.expectEqual(2, std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
 }
 
 test "a loop with two entries loses both while a block is copied whose value it uses" {

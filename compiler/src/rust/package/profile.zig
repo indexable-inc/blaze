@@ -23,6 +23,7 @@ const Key = enum {
 pub const Checks = struct {
     on: std.EnumArray(Key, bool) = .initFill(true),
     pub const none: Checks = .{ .on = .initFill(false) };
+    pub const arithmetic: Checks = .{ .on = .init(.{ .@"overflow-checks" = true, .@"debug-assertions" = false }) };
 
     pub fn has(c: Checks, flag: S) bool {
         for (std.enums.values(Key)) |k| for (k.cfgs()) |x| if (eq(x, flag)) return c.on.get(k);
