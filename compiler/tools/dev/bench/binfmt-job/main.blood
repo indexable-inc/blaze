@@ -1,0 +1,47 @@
+/// The first LC_UUID of each 96-byte thin Mach-O header and load-command region.
+/// Write the length (zero for absent) and the whole identifier, in input order.
+namespace binfmt_job;
+
+fn uuid_offset(image: [u8]) -> Option<u64> {
+    if binfmt.u32_le(image, 0u64)? != binfmt.MH_MAGIC_64 { return .None }
+    let count = binfmt.u32_le(image, binfmt.MH_NCMDS_OFF)?
+    let end = binfmt.MACH_HEADER_LEN + binfmt.u32_le(image, binfmt.MH_SIZEOFCMDS_OFF)?.to_u64()
+    if end > image.len() { return .None }
+    let commands = binfmt.LoadCommands { first: binfmt.MACH_HEADER_LEN, end, count }
+    let cursor = commands.cursor()
+    while !cursor.done() {
+        let command = cursor.next(image)?
+        if command.cmd == binfmt.LC_UUID {
+            if command.size < 24u32 { return .None }
+            return .Some(command.at + binfmt.LC_PAYLOAD_OFF)
+        }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let bytes: [u8] = input.view_of()
+            if bytes.len() % 96u64 != 0u64 { return 1u8 }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() / 96u64 * 17u64)
+            let at = 0u64
+            while at < bytes.len() {
+                let image: [u8] = bytes[at..at + 96u64]
+                match uuid_offset(image) {
+                    .Some(start) => {
+                        out.push_byte(16u8)
+                        out.push_bytes(image[start..start + 16u64])
+                    },
+                    .None => { out.push_byte(0u8) },
+                }
+                at += 96u64
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}
