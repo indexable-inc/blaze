@@ -374,7 +374,10 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 
 /// These have no x86-64 code to check.
 fn neonOnly(op: ssa.VectorOp) bool {
-    return op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null;
+    return switch (op) {
+        .veven_u8x16, .veven_u16x8, .veven_u32x4 => true,
+        else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null,
+    };
 }
 
 /// Both sides of every bound of an immediate field, and the shapes that have a shorter form.
