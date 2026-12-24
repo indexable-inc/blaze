@@ -145,7 +145,11 @@ fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Li
                 continue;
             }
             if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
-            const value = try builtin.decode(a, v, i + 2);
+            // What a macro takes as `$name:expr` stands in delimiters without a sign.
+            const last = if (v.tokens.tags[i + 2] == .open_none) v.mate(i + 2) else i + 2;
+            const literal = (cfg.Range{ .start = i + 2, .end = last + 1 }).ungroup(v);
+            if (literal.end - literal.start != 1) return error.GapLinkedLibrary;
+            const value = try builtin.decode(a, v, literal.start);
             const key = v.word(i);
             if (std.mem.eql(u8, key, "name")) {
                 name = value;
@@ -157,7 +161,8 @@ fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Li
             } else if (std.mem.eql(u8, key, "wasm_import_module")) {
                 host = true;
             } else return error.GapLinkedLibrary;
-            if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
+            if (last + 2 < end and v.tokens.tags[last + 1] != .comma) return error.GapLinkedLibrary;
+            i = last - 2;
         }
         if (link.kind == .host) {
             if (name != null or !link.plain or host) return error.GapLinkedLibrary;
