@@ -93,6 +93,7 @@ const Emitter = struct {
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
     landings: *std.ArrayListUnmanaged(types.Landing),
+    literals: u32 = 0,
     last_use: std.ArrayListUnmanaged(u32) = .empty,
     branch_patches: std.ArrayListUnmanaged(BranchPatch) = .empty,
     div_trap_patches: std.ArrayListUnmanaged(u32) = .empty,
@@ -628,6 +629,7 @@ const Emitter = struct {
             .externs = e.extern_patches.items,
             .landings = e.landings.items,
             .cuts = cuts,
+            .literals = &e.literals,
         };
         e.code.items.len = try @import("peephole.zig").optimize(e.scratch, e.code.items, .strict, relocations);
         const patches = if (check.on) try check.relocations(e.scratch, relocations) else {};
@@ -732,6 +734,7 @@ pub fn compileFunction(
         try emitter.emitBlock(@intCast(b_idx), blk);
     }
     try emitter.finalize(block_word_off, trace);
+    unwind.literals = emitter.literals;
     return allocation.frame_size;
 }
 

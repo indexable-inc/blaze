@@ -206,6 +206,8 @@ pub const Unwind = struct {
     landings: std.ArrayListUnmanaged(Landing) = .empty,
     /// None if the function makes no call.
     frame: ?tables.Frame = null,
+    /// How many of the function's last words are constants, not instructions. Only a new compilation says so.
+    literals: u32 = 0,
 };
 
 pub const FnAddrPatch = common.FnAddrPatch;

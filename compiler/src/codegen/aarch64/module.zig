@@ -92,7 +92,7 @@ const FnCompiled = struct {
         if (r.words.items.len == 0 or r.externs.items.len != 0) return FULL_CALLER_SAVED;
         // A return through a landing pad passed the unwinder, which keeps none of them.
         if (r.unwind.landings.items.len != 0) return FULL_CALLER_SAVED;
-        var mask = computeArm64ClobberMask(r.words.items);
+        var mask = computeArm64ClobberMask(r.words.items[0 .. r.words.items.len - r.unwind.literals]);
         // Before relocation direct BLs and address materializations are NOPs.
         // Real BLR and SVC instructions already saturate the decoder's mask.
         for (r.calls.items) |call| mask |= masks[call.callee];
