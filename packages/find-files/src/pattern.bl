@@ -69,3 +69,15 @@ fn escaped(text: &str) -> String {
     }
     out
 }
+
+#[test]
+fn names_that_match() {
+    let is = |text: &str, how: How, fold: bool, name: &str| Pattern::new(text, how, fold).unwrap().is_in(name.as_bytes());
+    assert!(is("", How::Regex, false, "any"));
+    assert!(is("oo", How::Regex, true, "FOO") && !is("oo", How::Regex, false, "FOO"));
+    assert!(is(r"^f.*\.log$", How::Regex, false, "foo.log") && !is(r"^f.*\.log$", How::Regex, false, "foo_log"));
+    assert!(is("a.b", How::Text, false, "xa.by") && !is("a.b", How::Text, false, "xaxby"));
+    // A glob is for the whole name.
+    assert!(is("*.log", How::Glob, false, "a.log") && !is("*.log", How::Glob, false, "a.log.gz"));
+    assert!(Pattern::new("(", How::Regex, false).is_err());
+}

@@ -2,8 +2,7 @@
 
 mod pattern;
 
-use disk_usage::Kind;
-use file_walk::{Entry, Found, Next, Rules};
+use file_walk::{Entry, Found, Kind, Next, Rules, place};
 use pattern::{How, Pattern};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
@@ -137,7 +136,6 @@ impl Wanted {
     fn is(self, entry: &Entry<'_>) -> bool {
         entry.depth >= self.least_depth
             && (self.kinds.is_empty() || self.kinds.contains(&entry.kind))
-            && (!self.empty || empty(entry))
             && (self.ends.is_empty() || self.ends.iter().any(|end| ends(entry.name(), end.as_bytes())))
             && match &self.root {
                 None => self.pattern.is_in(entry.name()),
@@ -147,6 +145,7 @@ impl Wanted {
                     self.pattern.is_in(&whole)
                 },
             }
+            && (!self.empty || empty(entry))
     }
 
     fn print(self, entry: &Entry<'_>, mut out: Vec<u8>) {
@@ -166,11 +165,8 @@ impl Wanted {
 
 fn empty(entry: &Entry<'_>) -> bool {
     match entry.kind {
-        .File => entry.len == 0,
-        .Directory => {
-            let path = String::from_utf8_lossy(entry.path);
-            std::fs::read_dir(&*path).is_ok_and(|mut entries| entries.next().is_none())
-        },
+        .File => std::fs::symlink_metadata(place(entry.path)).is_ok_and(|about| about.len() == 0),
+        .Directory => std::fs::read_dir(place(entry.path)).is_ok_and(|mut entries| entries.next().is_none()),
         .Link | .Other => false,
     }
 }
@@ -199,7 +195,7 @@ fn prepare(matches: &tool::Matches<'_>, here: bool) -> Result<(Rules, Wanted), S
         anywhere: matches.flag("no-require-git"),
         excluded: all("exclude")?.iter().map(|&text| text.to_owned()).collect(),
         depth: number("max-depth")?.unwrap_or(usize::MAX),
-        threads: threads.unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN).min(MOST_THREADS)),
+        threads: threads.unwrap_or_else(|| file_walk::threads_for_names()),
         ..
     };
     let how = match (matches.flag("fixed-strings"), matches.flag("glob")) {
@@ -242,6 +238,3 @@ fn prepare(matches: &tool::Matches<'_>, here: bool) -> Result<(Rules, Wanted), S
     };
     Ok((rules, wanted))
 }
-
-/// More threads wait for the file system instead of asking it.
-const MOST_THREADS: NonZeroUsize = NonZeroUsize::new(8).unwrap();

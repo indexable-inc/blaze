@@ -1,0 +1,291 @@
+//! `printf`, and numbers as texts.
+
+use crate::number;
+use crate::value::Value;
+
+/// One `%` of a format.
+type Spec(
+    minus: bool = false,
+    plus: bool = false,
+    blank: bool = false,
+    zero: bool = false,
+    other: bool = false,
+    wide: usize = 0,
+    exact: Option<usize> = None,
+)
+
+/// Appends a number as text: whole numbers as they are, others with `format`.
+pub fn push_number(number: f64, format: &[u8], mut out: Vec<u8>) {
+    if let Some(whole) = number::as_whole(number) {
+        return number::push_whole(whole, mut out);
+    }
+    // A whole number that is too long for an `i64`.
+    if number.is_finite() && number.trunc() == number {
+        return push_float(number, b'g', &Spec { exact: Some(30), .. }, mut out);
+    }
+    if format == b"%.6g" {
+        return push_float(number, b'g', &Spec { exact: Some(6), .. }, mut out);
+    }
+    // It has the one value that it is given, and more are empty.
+    printf(format, &[Value::Number(number)], format, mut out);
+}
+
+/// Appends what `format` makes of these values. False says that it needs more of them. `convert` is for numbers where a text is wanted.
+pub fn printf(format: &[u8], values: &[Value], convert: &[u8], mut out: Vec<u8>) -> bool {
+    let mut values = values.iter();
+    let mut at = 0;
+    while let Some(ahead) = memchr::memchr(b'%', &format[at..]) {
+        out.extend_from_slice(&format[at..at + ahead]);
+        let start = at + ahead;
+        at = start + 1;
+        let mut spec = Spec { .. };
+        while let Some(&flag) = format.get(at) {
+            match flag {
+                b'-' => spec.minus = true,
+                b'+' => spec.plus = true,
+                b' ' => spec.blank = true,
+                b'0' => spec.zero = true,
+                b'#' => spec.other = true,
+                _ => break,
+            }
+            at += 1;
+        }
+        let mut count = |at: &mut usize| {
+            if format.get(*at) == Some(&b'*') {
+                *at += 1;
+                return values.next().map_or(0, |value| value.number() as i64);
+            }
+            let mut count = 0i64;
+            while let Some(&digit) = format.get(*at) && digit.is_ascii_digit() {
+                count = (count * 10 + i64::from(digit - b'0')).min(1 << 30);
+                *at += 1;
+            }
+            count
+        };
+        let wide = count(&mut at);
+        spec.minus |= wide < 0;
+        spec.wide = usize::try_from(wide.unsigned_abs()).unwrap_or(0);
+        if format.get(at) == Some(&b'.') {
+            at += 1;
+            // A negative one counts as none.
+            spec.exact = usize::try_from(count(&mut at)).ok();
+        }
+        while let Some(b'h' | b'l' | b'L' | b'q' | b'j' | b'z') = format.get(at) {
+            at += 1;
+        }
+        let Some(&kind) = format.get(at) else {
+            out.extend_from_slice(&format[start..]);
+            return true;
+        };
+        at += 1;
+        if kind == b'%' {
+            out.push(b'%');
+            continue;
+        }
+        if !matches!(kind, b'd' | b'i' | b'o' | b'x' | b'X' | b'u' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'c' | b's') {
+            out.extend_from_slice(&format[start..at]);
+            continue;
+        }
+        let Some(value) = values.next() else { return false };
+        match kind {
+            b'd' | b'i' => push_whole(value.number(), &spec, mut out),
+            b'o' | b'x' | b'X' | b'u' => push_unsigned(value.number(), kind, &spec, mut out),
+            b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => push_float(value.number(), kind, &spec, mut out),
+            b'c' => {
+                let mut text = Vec::new();
+                if let Value::Number(number) = value {
+                    let code = number as i64;
+                    match u32::try_from(code).ok().and_then(char::from_u32) {
+                        Some(c) => text.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                        None => text.push((code & 0xFF) as u8),
+                    }
+                } else {
+                    value.push(convert, mut text);
+                    text.truncate(posix_patterns::width(&text).min(text.len()));
+                }
+                pad(&text, &spec, mut out);
+            },
+            b's' => {
+                let mut text = Vec::new();
+                value.push(convert, mut text);
+                if let Some(most) = spec.exact {
+                    text.truncate(offset(&text, most));
+                }
+                pad(&text, &spec, mut out);
+            },
+            _ => {},
+        }
+    }
+    out.extend_from_slice(&format[at..]);
+    true
+}
+
+/// How many characters are in a text. A byte that belongs to none counts as one.
+pub fn length(text: &[u8]) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
+    text.utf8_chunks().map(|chunk| chunk.valid().chars().count() + chunk.invalid().len()).sum()
+}
+
+/// Where the character with this number begins, from 0.
+pub fn offset(text: &[u8], count: usize) -> usize {
+    if text.is_ascii() {
+        return count.min(text.len());
+    }
+    let mut at = 0;
+    for _ in 0..count {
+        if at >= text.len() {
+            break;
+        }
+        at += posix_patterns::width(&text[at..]);
+    }
+    at
+}
+
+fn pad(text: &[u8], spec: &Spec, mut out: Vec<u8>) {
+    let missing = spec.wide.saturating_sub(length(text));
+    if !spec.minus {
+        out.extend(std::iter::repeat_n(b' ', missing));
+    }
+    out.extend_from_slice(text);
+    if spec.minus {
+        out.extend(std::iter::repeat_n(b' ', missing));
+    }
+}
+
+/// Puts a number together: its sign, zeros if they are wanted, and its digits.
+fn put(sign: &str, digits: &str, spec: &Spec, zeros: bool, mut out: Vec<u8>) {
+    let missing = spec.wide.saturating_sub(sign.len() + digits.len());
+    if zeros && !spec.minus {
+        out.extend_from_slice(sign.as_bytes());
+        out.extend(std::iter::repeat_n(b'0', missing));
+        out.extend_from_slice(digits.as_bytes());
+        return;
+    }
+    pad(format!("{sign}{digits}").as_bytes(), spec, mut out);
+}
+
+fn sign_of(minus: bool, spec: &Spec) -> &'static str {
+    if minus {
+        "-"
+    } else if spec.plus {
+        "+"
+    } else if spec.blank {
+        " "
+    } else {
+        ""
+    }
+}
+
+fn push_whole(number: f64, spec: &Spec, mut out: Vec<u8>) {
+    if !number.is_finite() {
+        return push_float(number, b'f', spec, mut out);
+    }
+    let whole = number.trunc();
+    let mut digits = format!("{:.0}", whole.abs());
+    if let Some(least) = spec.exact {
+        while digits.len() < least {
+            digits.insert(0, '0');
+        }
+    }
+    put(sign_of(whole < 0.0, spec), &digits, spec, spec.zero && spec.exact.is_none(), mut out);
+}
+
+fn push_unsigned(number: f64, kind: u8, spec: &Spec, mut out: Vec<u8>) {
+    let whole = number.trunc();
+    if !number.is_finite() || whole < 0.0 || whole >= 1.844_674_407_370_955_2e19 {
+        return push_whole(number, spec, mut out);
+    }
+    let whole = whole as u64;
+    let mut digits = match kind {
+        b'o' => format!("{whole:o}"),
+        b'x' => format!("{whole:x}"),
+        b'X' => format!("{whole:X}"),
+        _ => whole.to_string(),
+    };
+    if let Some(least) = spec.exact {
+        while digits.len() < least {
+            digits.insert(0, '0');
+        }
+    }
+    let mark = match kind {
+        b'x' if spec.other && whole != 0 => "0x",
+        b'X' if spec.other && whole != 0 => "0X",
+        b'o' if spec.other && !digits.starts_with('0') => "0",
+        _ => "",
+    };
+    put(mark, &digits, spec, spec.zero && spec.exact.is_none(), mut out);
+}
+
+fn push_float(number: f64, kind: u8, spec: &Spec, mut out: Vec<u8>) {
+    let sign = sign_of(number.is_sign_negative(), spec);
+    let value = number.abs();
+    if !value.is_finite() {
+        // The sign is always there, so that it can be read again.
+        let sign = if sign.is_empty() { "+" } else { sign };
+        return put(sign, if value.is_nan() { "nan" } else { "inf" }, spec, false, mut out);
+    }
+    let exact = spec.exact.unwrap_or(6);
+    let digits = match kind {
+        b'f' | b'F' => {
+            let mut digits = format!("{value:.exact$}");
+            if exact == 0 && spec.other {
+                digits.push('.');
+            }
+            digits
+        },
+        b'e' | b'E' => scientific(value, exact, spec.other),
+        _ => {
+            let exact = exact.max(1);
+            let digits = scientific(value, exact - 1, false);
+            let power = digits.split_once('e').and_then(|(_, power)| power.parse::<i64>().ok()).unwrap_or(0);
+            if power < -4 || power >= exact as i64 {
+                match digits.split_once('e') {
+                    Some((mantissa, power)) if !spec.other => format!("{}e{power}", shorter(mantissa)),
+                    Some(_) | None => digits,
+                }
+            } else {
+                let places = usize::try_from(exact as i64 - 1 - power).unwrap_or(0);
+                let digits = format!("{value:.places$}");
+                if spec.other { digits } else { shorter(&digits).to_owned() }
+            }
+        },
+    };
+    let digits = if kind.is_ascii_uppercase() { digits.to_uppercase() } else { digits };
+    put(sign, &digits, spec, spec.zero, mut out);
+}
+
+/// Without the zeros at the end of what stands behind the point.
+fn shorter(digits: &str) -> &str {
+    if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits }
+}
+
+fn scientific(value: f64, places: usize, point: bool) -> String {
+    let digits = format!("{value:.places$e}");
+    let Some((mantissa, power)) = digits.split_once('e') else { return digits };
+    let power: i32 = power.parse().unwrap_or(0);
+    let mark = if point && places == 0 { "." } else { "" };
+    format!("{mantissa}{mark}e{}{:02}", if power < 0 { '-' } else { '+' }, power.abs())
+}
+
+#[test]
+fn formats() {
+    let made = |format: &str, values: &[Value]| {
+        let mut out = Vec::new();
+        printf(format.as_bytes(), values, b"%.6g", mut out);
+        String::from_utf8(move out).unwrap()
+    };
+    let numbers = [
+        ("%d", 3.99, "3"), ("%5d|", 42.0, "   42|"), ("%-5d|", 42.0, "42   |"), ("%05d", -42.0, "-0042"), ("%+d", 42.0, "+42"), ("%.3d", 7.0, "007"),
+        ("%x", 255.0, "ff"), ("%#X", 255.0, "0XFF"), ("%o", 8.0, "10"), ("%e", 1234.5, "1.234500e+03"), ("%.2E", 0.00012, "1.20E-04"),
+        ("%g", 100000.0, "100000"), ("%g", 1_000_000.0, "1e+06"), ("%g", 0.0001, "0.0001"), ("%g", 0.00001, "1e-05"), ("%#g", 1.5, "1.50000"),
+        ("%.3f", 2.0005, "2.001"), ("%8.2f|", 3.14159, "    3.14|"), ("%08.2f", -3.14159, "-0003.14"), ("%c", 65.0, "A"), ("%c", 233.0, "é"),
+        ("%s", 0.1, "0.1"), ("%s", 3.0, "3"), ("%.0f", 2.5, "2"), ("100%%", 0.0, "100%"), ("%z", 1.0, "%z"),
+    ];
+    for (format, number, expected) in numbers {
+        assert_eq!(made(format, &[Value::Number(*number)]), *expected, "{format}");
+    }
+    assert_eq!(made("%5s|%-5s|%.1s|%c", &[Value::text(b"ab"), Value::text(b"cd"), Value::text("éa".as_bytes()), Value::text(b"xyz")]), "   ab|cd   |é|x");
+    assert_eq!(made("%*d|%.*f", &[Value::Number(4.0), Value::Number(7.0), Value::Number(1.0), Value::Number(0.25)]), "   7|0.2");
+}

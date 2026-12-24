@@ -1,0 +1,91 @@
+//! The program `sed`.
+
+use line_edit::run::{Options, run as edit};
+use line_edit::script::{How, Script};
+use std::io::{self, Read};
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "sed",
+    about: "Edit a text line by line, as a script says.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "quiet", short: Some('n'), help: "print only what a command prints", .. },
+        cli::FlagSpec { long: "silent", help: "the same", .. },
+        cli::FlagSpec { long: "regexp-extended", short: Some('E'), help: "( ) { } + ? | are special without a backslash", .. },
+        cli::FlagSpec { long: "extended", short: Some('r'), help: "the same", .. },
+        cli::FlagSpec { long: "separate", short: Some('s'), help: "each FILE is a text of its own", .. },
+        cli::FlagSpec { long: "null-data", short: Some('z'), help: "a zero byte ends a line", .. },
+        cli::FlagSpec { long: "unbuffered", short: Some('u'), help: "write each line at once", .. },
+        cli::FlagSpec { long: "posix", help: "without what GNU sed adds to POSIX", .. },
+    ],
+    opts: &[
+        cli::OptSpec { long: "expression", short: Some('e'), value_name: "SCRIPT", multiple: true, help: "a part of the script", .. },
+        cli::OptSpec { long: "file", short: Some('f'), value_name: "FILE", multiple: true, help: "a file with a part of the script", .. },
+        cli::OptSpec { long: "in-place", short: Some('i'), value_name: "SUFFIX", default_missing_value: Some(""), help: "write each FILE anew, and keep the old one with SUFFIX behind its name if one is given", .. },
+        cli::OptSpec { long: "line-length", short: Some('l'), value_name: "N", help: "how long the lines of the command l are", .. },
+    ],
+    positionals: &[
+        cli::PositionalSpec { name: "SCRIPT", help: "the script, without -e and -f", .. },
+        cli::PositionalSpec { name: "FILE", multiple: true, help: "a file, - for standard input, which is also what is read without one", .. },
+    ],
+    after_help: "Patterns know letters, digits and case in ASCII, and cannot refer to their own groups.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
+    let mut parts = Vec::new();
+    for (name, value) in matches.each_of(&["expression", "file"]) {
+        if name == "expression" {
+            parts.push(value.to_owned());
+            continue;
+        }
+        let mut text = String::new();
+        if let Err(error) = tool::open(Some(value)).and_then(|mut file| file.read_to_string(&mut text)) {
+            return Ok(tool.misused(&format!("{value}: {}", tool::why(&error))));
+        }
+        parts.push(text.strip_suffix('\n').unwrap_or(&text).to_owned());
+    }
+    let mut names = matches.positionals();
+    if parts.is_empty() {
+        let [script, files @ ..] = names else { return Ok(tool.misused("a SCRIPT is missing")) };
+        parts.push((*script).to_owned());
+        names = &files;
+    }
+    let extended = matches.flag("regexp-extended") || matches.flag("extended");
+    let posix = matches.flag("posix");
+    let zero = matches.flag("null-data");
+    let wide = match matches.opt("line-length").map(str::parse::<usize>) {
+        None => 70,
+        Some(Ok(wide)) => wide,
+        Some(Err(_)) => return Ok(tool.misused("--line-length needs a number")),
+    };
+    let how = How { dialect: if extended { .Extended } else { .Basic }, posix, zero };
+    let script = match Script::new(&parts.join("\n"), how) {
+        Ok(script) => script,
+        Err(error) => return Ok(tool.misused(&error)),
+    };
+    let options = Options {
+        quiet: matches.flag("quiet") || matches.flag("silent") || script.silent,
+        apart: matches.flag("separate"),
+        in_place: matches.opt("in-place").map(str::to_owned),
+        wide,
+        posix,
+        now: matches.flag("unbuffered"),
+        end: if zero { 0 } else { b'\n' },
+    };
+    let mut names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+    if names.is_empty() {
+        names.push("-".to_owned());
+    }
+    let done = edit(&script, move names, &options, Box::new(io::stdout()))?;
+    for fault in &done.faults {
+        tool.complain(fault);
+    }
+    Ok(done.status)
+}

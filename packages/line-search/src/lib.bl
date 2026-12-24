@@ -1,0 +1,10 @@
+//! Print the lines of files in which a pattern matches: the program `grep`.
+//!
+//! [`matcher`] says where a pattern matches in a block of lines, and [`search`] goes through one file with it and
+//! writes what was asked for. The program gives the files, by many threads.
+
+pub mod matcher;
+pub mod search;
+
+#[cfg(test)]
+mod tests;

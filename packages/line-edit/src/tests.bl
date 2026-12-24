@@ -1,0 +1,100 @@
+//! Scripts, and what they make of a text. The blocks of the tests are 8 bytes long, so most lines cross one.
+
+use crate::run::{Options, run};
+use crate::script::{How, Script};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+type Shared(all: Arc<Mutex<Vec<u8>>>)
+
+impl Write for Shared {
+    fn write(mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.all.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn file(name: &str, text: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("line-edit-{}-{name}", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn edited(script: &str, text: &str, name: &str, options: &Options) -> String {
+    let script = Script::new(script, How { dialect: .Extended, .. }).unwrap();
+    let path = file(name, text);
+    let all = Arc::new(Mutex::new(Vec::new()));
+    let done = run(&script, vec![path.to_str().unwrap().to_owned()], options, Box::new(Shared { all: all.clone() })).unwrap();
+    assert!(done.faults.is_empty());
+    std::fs::remove_file(&path).unwrap();
+    let all = all.lock().unwrap();
+    String::from_utf8(all.clone()).unwrap()
+}
+
+#[test]
+fn scripts() {
+    let numbers = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    let cases = [
+        ("s/a|b/<&>/g", "abc\nxyz\nb", "<a><b>c\nxyz\n<b>"),
+        ("s/(.)(.)/\\2\\u\\1/2", "abcd\nab\n", "abdC\nab\n"),
+        ("s/x*$/!/", "ax\nb", "a!\nb!"),
+        ("/3/,/5/d;$!s/$/;/", numbers, "1;\n2;\n6;\n7;\n8;\n9;\n10\n"),
+        ("2,3s/./x/;8,$d", numbers, "1\nx\nx\n4\n5\n6\n7\n"),
+        (":a;N;$!ba;s/\\n/,/g", numbers, "1,2,3,4,5,6,7,8,9,10\n"),
+        ("$!N;P;D", numbers, numbers),
+        ("1!G;h;$!d", "a\nb\nc\n", "c\nb\na\n"),
+        ("/4/{i\\\nbefore\na after\nn;s/5/five/}", "3\n4\n5\n", "3\nbefore\n4\nafter\nfive\n"),
+        ("2q", numbers, "1\n2\n"),
+        ("y/abc/xyz/", "aabbcc", "xxyyzz"),
+        ("4,6c none", numbers, "1\n2\n3\nnone\n7\n8\n9\n10\n"),
+    ];
+    for (at, (script, text, expected)) in cases.iter().enumerate() {
+        assert_eq!(edited(script, text, &format!("script{at}"), &Options { .. }), *expected, "{script}");
+    }
+}
+
+/// Lines on which nothing happens go by in blocks. The same script must do the same if none can.
+#[test]
+fn going_over_lines_changes_nothing() {
+    let mut text = String::new();
+    let mut seed = 7u32;
+    for _ in 0..400 {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        text.push_str(["a\n", "ab\n", "\n", "xx\n", "long line b\n"][usize::try_from(seed >> 16).unwrap() % 5]);
+    }
+    let scripts = ["s/b$/<&>/", "/^$/d", "/xx/,/a/s/a/A/", "3,300s/a+/A/;/long/d", "s/a/b/;s/b/c/g;/xx/=", "17,20d;/xx/s//y/", "$d;200q"];
+    for script in scripts {
+        for quiet in [false, true] {
+            let options = Options { quiet, .. };
+            let fast = edited(&format!("{script};/b/{{p}}"), &text, "fast", &options);
+            // A command for every line is the reason to look at every line.
+            let slow = edited(&format!("s/$//;{script};/b/{{p}}"), &text, "slow", &options);
+            assert_eq!(fast, slow, "{script}");
+        }
+    }
+}
+
+#[test]
+fn files_are_written_anew() {
+    let path = file("anew", "a\nb");
+    let script = Script::new("s/b/c/;1d", How { dialect: .Basic, .. }).unwrap();
+    let options = Options { in_place: Some(".old".to_owned()), .. };
+    run(&script, vec![path.to_str().unwrap().to_owned()], &options, Box::new(io::sink())).unwrap();
+    let old = PathBuf::from(format!("{}.old", path.display()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"c");
+    assert_eq!(std::fs::read(&old).unwrap(), b"a\nb");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&old).unwrap();
+}
+
+#[test]
+fn wrong_scripts() {
+    for script in ["s/a/b", "p}", "{p", "k", "3", "s/(a/b/", "s/a/\\1/", "y/ab/c/", "bnowhere", "1!!p", "0p"] {
+        assert!(Script::new(script, How { dialect: .Extended, .. }).is_err(), "{script}");
+    }
+}
