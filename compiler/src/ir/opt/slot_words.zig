@@ -166,7 +166,13 @@ const Walk = struct {
             bound = bound or last > access.word;
             shared = shared or last != offset(x) / 8;
             const ty = if (x.op.isStore()) tys[x.rhs] else x.ty;
-            plain = plain and width <= 8 and (ty == .u64 or (ty == .ptr and width == 8));
+            // A whole float survives the bit reinterpretations in over, including its NaN payload.
+            plain = plain and switch (ty) {
+                .u64 => width <= 8,
+                .ptr, .f64 => width == 8,
+                .f32 => width == 4,
+                else => false,
+            };
             widths |= width;
             stores += @intFromBool(x.op.isStore());
         }
@@ -325,6 +331,55 @@ test "a sum type that two arms make, a move copies and a match cuts apart needs 
     // The digit comes out as it went in, and only the word of the other arm is shifted.
     try t.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .shl));
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .lsr));
+}
+
+test "a word of floats keeps all bits and only promotes full-width float accesses" {
+    const t = std.testing;
+    const a = t.allocator;
+    const m: ssa.Module = .{};
+    for ([_]ssa.IrType{ .f32, .f64 }) |ty| {
+        for ([_]bool{ false, true }) |halves| {
+            var b = try ssa.SsaBuilder.init(a, "bits", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const exit = try b.createBlock();
+            b.switchToBlock(entry);
+            const bits = try b.param(0);
+            const slot = try b.stackAlloc(16, 8);
+            const shift = try b.constU64(32);
+            if (halves) {
+                try b.store32(slot, try b.reinterpret(bits, ty), 0);
+                try b.store32(slot, try b.reinterpret(try b.lsr(bits, shift), ty), 4);
+            } else {
+                // A double at offset four spans two stack words.
+                try b.store64(slot, try b.reinterpret(bits, ty), 4);
+            }
+            try b.jump(exit);
+            b.switchToBlock(exit);
+            if (halves) {
+                try b.ret(try b.load64(slot, 0));
+            } else {
+                const low = try b.load32(slot, 4);
+                const high = try b.load32(slot, 8);
+                try b.ret(try b.bitOr(low, try b.shl(high, shift)));
+            }
+            var f = try b.finish();
+            defer f.deinit(a);
+            var tracked = try Bits.init(a, f.insts.len);
+            defer tracked.deinit(a);
+            @import("store_forward.zig").EscapeScan.direct(&f, tracked);
+            const exact = halves == (ty == .f32);
+            try t.expectEqual(exact, try run(a, &f, tracked, a));
+            try ssa.validateFunc(a, &f, null);
+            if (!exact) continue;
+            for (f.insts.items(.op)) |op| try t.expectEqual(0, op.accessWidth());
+            // Negative zero and noncanonical NaNs must survive even the split access.
+            for ([_]u64{ 0x80000000_7fa12345, 0x80000000_00000000, 0x7ff00000_00000001 }) |word| {
+                var interp = ssa.Interp.init(a, &m, .{});
+                try t.expectEqual(word, try (try interp.run(&f, &.{.{ .word = word }})).bits());
+            }
+        }
+    }
 }
 
 test "a word is a value, also with an access across its end, but not in a slot that a call sees" {
