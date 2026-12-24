@@ -26,7 +26,7 @@ pub const panic = std.debug.FullPanic(struct {
 }.panic);
 
 /// They measure or need special instructions. `zig build test-bench` names them, a gate leaves them out.
-const hardware = [_][]const u8{ "accel.", "codegen.sfi.", "codegen.neon_kernels." };
+const hardware = [_][]const u8{ "accel.", "codegen.sfi." };
 
 const Verdict = enum(u8) { pass = 'p', skip = 's', fail = 'f', leak = 'l', logged = 'e' };
 

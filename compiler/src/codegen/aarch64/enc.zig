@@ -2,24 +2,18 @@
 const types = @import("types.zig");
 pub const Cond = types.Cond;
 const SFI_BASE_REG = types.SFI_BASE_REG;
-const Neon = @import("../neon_kernels.zig").NeonEnc;
-pub const andByteW = Neon.andByteW;
-pub const prfm = Neon.prfm;
-pub const PLDL1STRM = Neon.PLDL1STRM;
-pub const ldrQ = Neon.ldrQ;
-pub const dup16B = Neon.dup16B;
-pub const cmeq16B = Neon.cmeq16B;
-pub const orr16B = Neon.orr16B;
-pub const umaxv16B = Neon.umaxv16B;
-pub const umovW_B0 = Neon.umovW_B0;
-pub const umovX_D1 = Neon.umovX_D1;
-pub const rbit = Neon.rbit;
+pub const andByteW = TwoRegisters(0x1200_1C00).encode;
+pub const dup16B = TwoRegisters(0x4E01_0C00).encode;
+pub const umaxv16B = TwoRegisters(0x6E30_A800).encode;
+pub const umovW_B0 = TwoRegisters(0x0E01_3C00).encode;
+pub const umovX_D1 = TwoRegisters(0x4E18_3C00).encode;
+pub const rbit = TwoRegisters(0xDAC0_0000).encode;
 pub inline fn rbitW(rd: u5, rn: u5) u32 {
     return rbit(rd, rn) & 0x7FFF_FFFF;
 }
 pub const rev = TwoRegisters(0xDAC0_0C00).encode;
 pub const revW = TwoRegisters(0x5AC0_0800).encode;
-pub const clz = Neon.clz;
+pub const clz = TwoRegisters(0xDAC0_1000).encode;
 pub inline fn clzW(rd: u5, rn: u5) u32 {
     return clz(rd, rn) & 0x7FFF_FFFF;
 }
@@ -733,8 +727,27 @@ pub inline fn strbReg(rt: u5, rn: u5, rm: u5) u32 {
     return 0x3820_0000 | indexed(rt, rn, rm, false);
 }
 
-pub const strQ = Neon.strQ;
-pub const eor16B = Neon.eor16B;
+pub const PLDL1STRM: u5 = 0b00001;
+/// The offset counts 8 bytes.
+pub fn prfm(op: u5, rn: u5, offset: u12) u32 {
+    return 0xF980_0000 | (@as(u32, offset) << 10) | (@as(u32, rn) << 5) | op;
+}
+/// The offset counts 16 bytes.
+pub fn ldrQ(d: u5, n: u5, offset: u12) u32 {
+    return 0x3DC0_0000 | (@as(u32, offset) << 10) | (@as(u32, n) << 5) | d;
+}
+pub fn strQ(d: u5, n: u5, offset: u12) u32 {
+    return 0x3D80_0000 | (@as(u32, offset) << 10) | (@as(u32, n) << 5) | d;
+}
+pub fn cmeq16B(d: u5, n: u5, m: u5) u32 {
+    return neonBinary(0x6E20_8C00, d, n, m);
+}
+pub fn orr16B(d: u5, n: u5, m: u5) u32 {
+    return neonBinary(0x4EA0_1C00, d, n, m);
+}
+pub fn eor16B(d: u5, n: u5, m: u5) u32 {
+    return neonBinary(0x6E20_1C00, d, n, m);
+}
 
 pub fn neonBinary(base: u32, d: u5, n: u5, m: u5) u32 {
     const Fields = packed struct(u32) { rd: u5, rn: u5, low: u6, rm: u5, high: u11 };
@@ -748,6 +761,12 @@ pub fn neonBinary(base: u32, d: u5, n: u5, m: u5) u32 {
 /// UMOV Wd, V0.H[0] after UADDLV H0, Vn.16B.
 pub inline fn umovHalf(rd: u5) u32 {
     return 0x0e023c00 | @as(u32, rd);
+}
+
+test "aarch64 prefetch and byte mask instruction words" {
+    const equal = @import("std").testing.expectEqual;
+    for ([_]u12{ 0, 32, 48, 64 }, [_]u32{ 0xf9800061, 0xf9808061, 0xf980c061, 0xf9810061 }) |offset, word| try equal(word, prfm(PLDL1STRM, 3, offset));
+    try equal(0x12001c42, andByteW(2, 2));
 }
 
 test "aarch64 multiply and conditional negate instruction words" {

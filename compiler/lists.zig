@@ -20,7 +20,7 @@ const arm_stubs = std.StaticStringMap(void).initComptime(.{
 });
 
 /// `bench_tests.zig` owns these.
-const benches = [_][]const u8{ "accel/", "codegen/sfi/", "bench_tests.zig", "codegen/neon_kernels" };
+const benches = [_][]const u8{ "accel/", "codegen/sfi/", "bench_tests.zig" };
 
 /// Smallest first. `layers.zig` keeps what a suite compiles out of the parts above it.
 const suites = [_]struct { file: []const u8, holds: []const u8 }{
