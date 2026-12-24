@@ -1,6 +1,7 @@
 //! Vectors, strings and maps, each filled and read back.
 use crate::data::{SEED, absorb, fold, mix};
 use hash::{FixedState, Map, OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};
+use own::Text;
 
 type Shared = own::SharedAlloc<'static>;
 
@@ -29,7 +30,7 @@ pub fn intern(keys: [String]) -> u64 {
     let mut set = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc: heap(), capacity: Some(keys.len()) });
     let mut sum = 0;
     for key in keys {
-        sum += set.insert_full(key.clone()).0 as u64;
+        sum += set.insert_full(Text::new_in(key, heap())).0 as u64;
     }
     fold(sum, set.len() as u64)
 }
@@ -47,7 +48,7 @@ pub fn look_up(map: Map<u64, u64, FixedState, Shared>, n: u64) -> u64 {
 pub fn insert_texts(keys: [String]) -> u64 {
     let mut map = OrderMap::new(OrderMapOpts { hasher: FixedState, alloc: heap(), capacity: Some(keys.len()) });
     for (at, key) in keys.iter().enumerate() {
-        map.insert(key.clone(), at as u64);
+        map.insert(Text::new_in(key, heap()), at as u64);
     }
     let mut sum = fold(map.len() as u64, keys.first().map_or(0, |key| key.len() as u64));
     for (key, value) in map.iter() {
@@ -75,10 +76,10 @@ pub fn push_text(n: u64) -> u64 {
 
 pub fn count_words(n: u64) -> u64 {
     let words: Vec<String> = (0..256).map(|i| format!("word{}", i + 100)).collect();
-    let mut counts: Map<String, u64, FixedState, Shared> = Map::new_in(heap());
+    let mut counts: Map<Text<Shared>, u64, FixedState, Shared> = Map::new_in(heap());
     for i in 0..n {
         let word = words[(i * 7) as usize & 255].as_str();
-        *counts.get_or_insert_with(word, |word| (word.to_owned(), 0)) += 1;
+        *counts.get_or_insert_with(word, |word| (Text::new_in(word, heap()), 0)) += 1;
     }
     counts.len() as u64 ^ counts.get("word103").copied().unwrap_or(0)
 }
