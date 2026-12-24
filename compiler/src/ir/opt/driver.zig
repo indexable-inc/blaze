@@ -194,6 +194,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     if (runs(.tail_cycles)) try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
     try Trace.capture(module, "tail-cycle");
     if (opts.vectors and runs(.transfers)) try @import("transfers.zig").comparisons(allocator, module, changes);
+    try Trace.capture(module, "comparisons");
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
     // now. What stands for a division comes last, when no pass wants to read the division any more.
     const settled = try scratch.alloc(bool, module.functions.items.len);
