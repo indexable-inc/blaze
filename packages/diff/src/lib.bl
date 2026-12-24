@@ -395,6 +395,9 @@ pub(crate) fn hunks_planted<'a, A: Allocator + Copy>(
     opts: PatchOpts<'_, A>,
     plant: DiffPlant,
 ) -> Result<Vec<Hunk<'a, A>, A>, DiffError> {
+    if let Some(bytes) = numbered::sparse_text(old, new, opts.alloc)? {
+        return patch::text_hunks(old, new, bytes.as_slice(), opts.context, opts.alloc, plant);
+    }
     let scratch = Erased::new(opts.alloc);
     let grant = scratch.handle();
     let old_lines = LinearGuard::new(

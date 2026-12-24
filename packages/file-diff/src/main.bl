@@ -134,10 +134,40 @@ fn title(name: &str) -> String {
 
 const NO_NEWLINE: &str = "\\ No newline at end of file\n";
 
+// Four numbers with at most twenty digits each, and the punctuation.
+const HEADER: usize = 4 * 20 + b"@@ -, +, @@\n".len();
+
+fn header(old: (usize, usize), new: (usize, usize), mut bytes: [u8; HEADER]) -> &str {
+    let mut text = own::Ascii::new(mut bytes);
+    text.byte(b'@');
+    text.byte(b'@');
+    for (mark, (start, count)) in [(b'-', old), (b'+', new)] {
+        text.byte(b' ');
+        text.byte(mark);
+        text.decimal(start as u64);
+        if count != 1 {
+            text.byte(b',');
+            text.decimal(count as u64);
+        }
+    }
+    text.byte(b' ');
+    text.byte(b'@');
+    text.byte(b'@');
+    text.byte(b'\n');
+    text.finish()
+}
+
+#[test]
+fn header_omits_only_a_count_of_one() {
+    let mut bytes = [0; HEADER];
+    assert_eq!(header((0, 0), (1, 1), mut bytes), "@@ -0,0 +1 @@\n");
+    let n = usize::MAX;
+    assert_eq!(header((n, n), (n, n), mut bytes), format!("@@ -{n},{n} +{n},{n} @@\n"));
+}
+
 fn patch<W: std::io::Write>(hunk: &diff::Hunk<'_, Global>, mut out: pieces::Gather<W>) -> Result<()> {
-    let side = |start: usize, count: usize| if count == 1 { start.to_string() } else { format!("{start},{count}") };
-    let (old, new) = (side(hunk.old_start, hunk.old_count), side(hunk.new_start, hunk.new_count));
-    out.put(format!("@@ -{old} +{new} @@\n").as_bytes())?;
+    let mut bytes = [0; HEADER];
+    out.put(header((hunk.old_start, hunk.old_count), (hunk.new_start, hunk.new_count), mut bytes).as_bytes())?;
     let last_old = hunk.lines.iter().rposition(|line| !matches!(line, HunkLine::Insert(_)));
     let last_new = hunk.lines.iter().rposition(|line| !matches!(line, HunkLine::Delete(_)));
     for (at, line) in hunk.lines.iter().enumerate() {
@@ -147,8 +177,7 @@ fn patch<W: std::io::Write>(hunk: &diff::Hunk<'_, Global>, mut out: pieces::Gath
             HunkLine::Insert(text) => (b"+", text),
         };
         out.put(mark)?;
-        out.put(text.as_bytes())?;
-        out.put(b"\n")?;
+        out.put_ended(text.as_bytes(), b'\n')?;
         if hunk.old_no_newline_at_eof && last_old == Some(at) || hunk.new_no_newline_at_eof && last_new == Some(at) {
             out.put(NO_NEWLINE.as_bytes())?;
         }
