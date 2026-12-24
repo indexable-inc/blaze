@@ -4,7 +4,7 @@ use super::*;
 const R: [f64; 9] = [0.40, 0.56, 0.76, 0.98, 1.22, 1.50, 1.82, 2.18, 2.6];
 
 #[derive(Default, Clone, Copy)]
-type Ball(x: f64, y: f64, vx: f64, vy: f64, kind: usize, age: f64, tilt: f64, size: f64, blink: f64)
+type Ball(x: f64, y: f64, ox: f64, oy: f64, kind: usize, age: f64, tilt: f64, size: f64, blink: f64)
 type Balls(all: [Ball; 92], len: usize, next: usize, after: usize, wait: f64, high: f64, at: f64, aim: f64, chain: u32, sparks: Sparks)
 
 impl Default for Balls {
@@ -17,12 +17,12 @@ fn face(out: &mut impl core::fmt::Write, x: f64, y: f64, n: usize, r: f64, tilt:
     let angle = tilt.clamp(-9.0,9.0)*360.0/TAU;
     let ink = if n == 5 || n >= 7 { "white" } else { INK };
     let eye = if blink { 0.015 } else { 0.13 };
-    write!(out, r#"<g transform="translate({x:.2} {y:.2}) rotate({angle:.1}) scale({r:.3})" fill="{ink}"><circle r="1" fill="{}"/><g transform="translate({:.3} {:.3})"><ellipse cx="-.3" cy="-.06" rx=".085" ry="{eye}"/><ellipse cx=".3" cy="-.06" rx=".085" ry="{eye}"/><path d="M-.141 .191A.15 .15 0 0 0 .141 .191" fill="none" stroke="{ink}" stroke-width=".07"/></g></g>"#, PAINT[n%9],look.0*0.1,look.1*0.1)
+    write!(out, r#"<g transform="translate({x:.2} {y:.2}) rotate({angle:.1}) scale({r:.3})" fill="{ink}"><circle r="1" fill="{}"/><g transform="translate({:.3} {:.3})"><ellipse cx="-.3" cy="-.06" rx=".085" ry="{eye}"/><ellipse cx=".3" cy="-.06" rx=".085" ry="{eye}"/><path d="M-.141 .191A.15 .15 0 0 0 .141 .191" fill="none" stroke="{ink}" stroke-width=".07" stroke-linecap="round"/></g></g>"#, PAINT[n%9],look.0*0.1,look.1*0.1)
 }
 
 impl Balls {
     fn add(mut self, x: f64, y: f64, kind: usize, blink: f64) {
-        self.all[self.len%92] = Ball { x, y, kind, blink, size: 1.0, ..Ball::default() };
+        self.all[self.len%92] = Ball { x, y, ox: x, oy: y, kind, blink, size: 1.0, ..Ball::default() };
         self.len += 1;
     }
 
@@ -51,16 +51,19 @@ impl Balls {
 
     fn settle(mut self, mut s: Turn, h: f64) {
         for b in &mut self.all[..self.len] {
-            b.vx *= 0.9985;
-            b.vy = b.vy*0.9985 + 42.0*h;
-            b.x += b.vx*h;
-            b.y += b.vy*h;
+            let vx = (b.x-b.ox)*0.9985;
+            let vy = (b.y-b.oy)*0.9985;
+            b.ox = b.x;
+            b.oy = b.y;
+            b.x += vx;
+            b.y += vy+42.0*h*h;
             b.age += h;
             b.size += (1.0-b.size)*h*14.0;
         }
         for _ in 0..3 {
-            for i in 0..self.len {
-                if i >= self.len { break; }
+            let mut i = 0;
+            while i < self.len {
+                let mut merged = false;
                 for j in i+1..self.len {
                     let mut a = self.all[i%92];
                     let mut b = self.all[j%92];
@@ -71,51 +74,70 @@ impl Balls {
                     if d >= r { continue; }
                     if a.kind == b.kind && a.kind < 8 && a.age > 0.06 && b.age > 0.06 {
                         a.kind += 1;
-                        a.x += dx*0.5;
-                        a.y += dy*0.5;
-                        a.vx = (a.vx+b.vx)/3.0;
-                        a.vy = (a.vy+b.vy)/3.0;
+                        let vx = (a.x-a.ox+b.x-b.ox)/3.0;
+                        let vy = (a.y-a.oy+b.y-b.oy)/3.0;
+                        a.x = (a.x+b.x)*0.5;
+                        a.y = (a.y+b.y)*0.5;
+                        a.ox = a.x-vx;
+                        a.oy = a.y-vy;
                         a.age = 0.0;
                         a.size = 0.72;
                         a.blink = s.random()*4.0;
                         a.tilt = 0.0;
                         self.sparks.burst(mut s,a.x,a.y,a.kind-1,9,true);
+                        // Compact both holes in order. The new face goes on
+                        // top, and may touch a ball we already visited.
+                        self.all.copy_within(i+1..j,i);
+                        self.all.copy_within(j+1..self.len,j-1);
                         self.len -= 1;
-                        self.all[i%92] = a;
-                        self.all[j%92] = self.all[self.len%92];
+                        self.all[(self.len-1)%92] = a;
+                        merged = true;
                         self.chain += 1;
                         s.points += a.kind as u32 * self.chain;
                         break;
                     }
                     let (nx, ny) = (dx/d, dy/d);
-                    let k = R[a.kind%9] / R[b.kind%9];
-                    let ma = 1.0 / (1.0 + k*k);
-                    let mb = 1.0 - ma;
+                    let ra = R[a.kind%9];
+                    let rb = R[b.kind%9];
+                    let mb = ra*ra/(ra*ra+rb*rb);
+                    let ma = 1.0-mb;
                     let push = (r-d)*0.8;
+                    // Move previous and present positions together. Separation
+                    // alone must not add momentum.
                     a.x -= nx*push*ma;
+                    a.ox -= nx*push*ma;
                     a.y -= ny*push*ma;
+                    a.oy -= ny*push*ma;
                     b.x += nx*push*mb;
+                    b.ox += nx*push*mb;
                     b.y += ny*push*mb;
-                    let speed = ((b.vx-a.vx)*nx+(b.vy-a.vy)*ny).min(0.0);
-                    a.vx += nx*speed*ma;
-                    a.vy += ny*speed*ma;
-                    b.vx -= nx*speed*mb;
-                    b.vy -= ny*speed*mb;
-                    let slip = ((b.vy-a.vy)*nx-(b.vx-a.vx)*ny)*0.05;
-                    a.vx -= ny*slip;
-                    a.vy += nx*slip;
-                    b.vx += ny*slip;
-                    b.vy -= nx*slip;
-                    a.tilt += slip*h/R[a.kind%9];
-                    b.tilt -= slip*h/R[b.kind%9];
+                    b.oy += ny*push*mb;
+                    let speed = ((b.x-b.ox-a.x+a.ox)*nx+(b.y-b.oy-a.y+a.oy)*ny).min(0.0);
+                    a.ox -= nx*speed*ma;
+                    a.oy -= ny*speed*ma;
+                    b.ox += nx*speed*mb;
+                    b.oy += ny*speed*mb;
+                    let slip = ((b.y-b.oy-a.y+a.oy)*nx-(b.x-b.ox-a.x+a.ox)*ny)*0.05;
+                    a.ox += ny*slip;
+                    a.oy -= nx*slip;
+                    b.ox -= ny*slip;
+                    b.oy += nx*slip;
+                    a.tilt += slip/ra;
+                    b.tilt += slip/rb;
                     self.all[i%92] = a;
                     self.all[j%92] = b;
                 }
+                i = if merged { 0 } else { i+1 };
             }
             for b in &mut self.all[..self.len] {
                 let r = R[b.kind%9];
-                if b.x.abs() > 5.0-r { b.x = b.x.clamp(r-5.0,5.0-r); b.vx = 0.0; }
-                if b.y > 6.6-r { b.y = 6.6-r; b.vy = 0.0; b.vx *= 0.96; b.tilt += b.vx*h/r*0.3; }
+                b.x = b.x.clamp(r-5.0,5.0-r);
+                if b.y > 6.6-r {
+                    b.y = 6.6-r;
+                    let v = b.x-b.ox;
+                    b.ox += v*0.04;
+                    b.tilt += v/r*0.3;
+                }
             }
         }
     }
@@ -135,10 +157,10 @@ impl Balls {
             self.wait -= f.dt;
             if f.demo {
                 if self.wait < 0.1 && self.aim == 0.0 { self.aim = self.aim(); }
-                self.at += (self.aim-self.at)*(1.0-math::exp(-f.dt*7.0));
+                if self.aim != 0.0 { self.at += (self.aim-self.at)*physics::response(7.0,f.dt); }
             }
             else if s.horizontal() != 0.0 { self.at += s.horizontal()*f.dt*9.0; }
-            else if s.moved { self.at = f.x; }
+            else if s.moved || s.held { self.at = f.x; }
             let r = R[self.next%9];
             self.at = self.at.clamp(r-5.0,5.0-r);
             if self.wait <= 0.0 && (if f.demo { self.wait < -0.35 } else { s.up }) {
@@ -241,7 +263,7 @@ impl Pile {
         let before = math::sin(self.phase)*5.4;
         if s.over == 0.0 { self.phase += f.dt*(3.6+(n as f64*0.06).min(4.0))/3.2; }
         let mut off = math::sin(self.phase)*5.4;
-        let dropping = if f.demo { self.phase > -1.0 && (before-self.target).signum() != (off-self.target).signum() } else { s.hit };
+        let dropping = if f.demo { self.phase > -1.0 && (before-self.target).signum() != (off-self.target).signum() } else { s.tap() };
         if f.demo && dropping { off = self.target + if n > 34 { 9.0 } else { 0.0 }; }
         let mut moving = b;
         if z { moving.z += off; } else { moving.x += off; }

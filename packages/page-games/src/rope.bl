@@ -75,7 +75,7 @@ impl Rope {
         self.wait -= f.dt;
         let mut held = s.down();
         if !f.demo && self.far < 1.0 && !self.begun {
-            if s.hit { self.begun = true; }
+            if s.tap() { self.begun = true; }
             held = true;
         }
         if f.demo {

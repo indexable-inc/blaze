@@ -200,9 +200,9 @@ async function start() {
 
   // Map DOM sliders, keyboard activation and text fields to the same control events.
   const slider = '[data-min][data-max]';
-  function adjust(node,n) {
+  function adjust(node,start,dx,dy,key) {
     const {min,max,step,control,of} = node.dataset;
-    const value = Math.min(+max, Math.max(+min, Math.round(n / step) * step));
+    const value = w.adjust(+min,+max,+step,+node.matches('.dial'),start,dx,dy,key);
     const digits = (step.split('.')[1] || '').length;
     const label = value.toFixed(digits);
     node.setAttribute('aria-valuenow', label);
@@ -210,18 +210,27 @@ async function start() {
     send(control,value);
   }
   document.querySelectorAll(slider).forEach(node => {
-    let start,px;
+    let start,px,py;
     node.addEventListener('pointerdown',e => {
+      if (e.button) return;
       node.setPointerCapture(e.pointerId);
       start = +node.getAttribute('aria-valuenow');
       px = e.clientX;
+      py = e.clientY;
       node.classList.add('on');
     });
     node.addEventListener('pointermove',e => {
-      if (node.hasPointerCapture(e.pointerId)) adjust(node,start+(e.clientX-px)/170*(node.dataset.max-node.dataset.min));
+      if (node.hasPointerCapture(e.pointerId)) adjust(node,start,e.clientX-px,e.clientY-py,0);
     });
     node.addEventListener('lostpointercapture',() => node.classList.remove('on'));
-    node.addEventListener('dblclick',()=>adjust(node,0));
+    if (node.matches('.dial')) node.addEventListener('dblclick',()=>adjust(node,0,0,0,3));
+  });
+  document.querySelectorAll('#audio input[type=range]:not(.seek)').forEach(node => {
+    const initial = node.defaultValue;
+    node.addEventListener('dblclick',() => {
+      node.value = initial;
+      node.dispatchEvent(new Event('input',{bubbles:true}));
+    });
   });
   const dialog = pick('#play');
   // Translate the native history stack into the same events as the gallery links.
@@ -281,7 +290,7 @@ async function start() {
     let value = node.dataset.value ?? +(node.getAttribute('aria-pressed') === 'true');
     if (node.dataset.set) {
       const options = node.dataset.set.split(' ');
-      value = (options.indexOf(node.textContent)+1)%options.length;
+      value = w.choice(options.indexOf(node.textContent),options.length);
       node.textContent = options[value];
     }
     send(node.dataset.control,value);
@@ -318,10 +327,11 @@ async function start() {
     }
     if (event !== 'keydown' || !node.matches) return;
     if (e.key === 'Escape') return send(22);
-    if (node.matches(slider) && e.key.startsWith('Arrow')) {
+    const arrows = {ArrowRight:1,ArrowUp:1,ArrowLeft:-1,ArrowDown:-1};
+    const key = arrows[e.key] ?? (node.matches('.dial') && {Home:-2,End:2,Enter:3}[e.key]);
+    if (node.matches(slider) && key) {
       e.preventDefault();
-      const step = +node.dataset.step * (['ArrowRight','ArrowUp'].includes(e.key)?1:-1);
-      adjust(node,+node.getAttribute('aria-valuenow') + step);
+      adjust(node,+node.getAttribute('aria-valuenow'),0,0,key);
     } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {
       e.preventDefault();
       if (node instanceof SVGElement) node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));

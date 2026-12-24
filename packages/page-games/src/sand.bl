@@ -63,13 +63,13 @@ impl Box {
             if s.brush > 0 { self.brush = s.brush; }
             if s.hit && (y-f.y).abs() < 4.0 {
                 for k in 1..7 {
-                    if (f.x-(k as f64-3.5)*(w+1.0)).abs() < w*0.5 { self.brush = k; self.taken = true; }
+                    if (f.x-(k as f64-3.5)*(w+1.0)).abs() < w*0.5 { self.brush = k; self.taken = true; self.drawing = false; }
                 }
             }
-            if (s.down() || s.hit) && !self.taken {
+            if (s.held || s.hit) && !self.taken {
                 let x0 = if self.drawing { self.x } else { f.x };
                 let y0 = if self.drawing { self.y } else { f.y };
-                let n = 1+(norm(x0-f.x,y0-f.y)*0.5) as usize;
+                let n = (math::ceil(norm(x0-f.x,y0-f.y)*0.5) as usize).max(1);
                 let brush = self.brush;
                 let r = if brush == 5 { 2 } else { 4 };
                 for j in 1..=n {
@@ -80,7 +80,7 @@ impl Box {
                 self.y = f.y;
                 self.drawing = true;
             }
-            if !s.down() { self.drawing = false; self.taken = false; }
+            if !s.held { self.drawing = false; self.taken = false; }
         }
         self.spare = (self.spare+80.0*f.dt).min(4.0);
         while self.spare > 1.0 { self.world.step(|| s.random()); self.spare -= 1.0; }

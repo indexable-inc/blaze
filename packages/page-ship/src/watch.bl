@@ -12,6 +12,7 @@ const PUMP: usize = 14;
 
 #[derive(Clone,Copy,Default)]
 type Sailor(
+    outfit: crate::body::Outfit, time: f64, offset: [f64;2], hidden: bool, activity: usize,
     path: deck::Path, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
     delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3],
 )
@@ -47,12 +48,14 @@ impl Watch {
         // The captain has a uniform. Each scrubbing spot gets a direction.
         for i in 0..40 {
             let mut q = Sailor::default();
-            for _ in 0..if i == 0 { 5 } else { 8 } { self.random(); }
+            q.outfit = self.outfit(i == 0);
+            q.path.stride = self.random()*5.0;
             q.delay = self.random()*1.2;
             q.tired = self.random()*0.6;
             q.hungry = self.random()*0.7;
-            self.random();
+            q.time = self.random()*9.0;
             q.slot = FREE;
+            q.activity = FREE;
             q.path.n = deck::HATCH;
             q.path.at = deck::node(deck::HATCH);
             self.hands[i] = q;
@@ -157,11 +160,12 @@ impl Watch {
         self.n = n;
         for i in 0..40 {
             let mut q = self.hands[i];
+            q.time += dt;
             q.start = (q.start-dt).max(0.0);
             if flash > 0.95 && q.start == 0.0 { q.start = 0.5+self.random()*0.6; }
             if i >= n {
                 q.slot = FREE;
-                q.path = deck::Path::default();
+                q.path.left = 0;
                 q.path.n = deck::HATCH;
                 q.path.at = deck::node(deck::HATCH);
                 self.hands[i] = q;
@@ -190,7 +194,39 @@ impl Watch {
             }
             let rush = self.worth(q,q.slot) > 0.7;
             q.path.walk(dt,i,rush);
+            if q.path.left == 0 {
+                q.activity = q.slot;
+                if q.slot != FREE { q.path.target = deck::facing(q.spot); }
+            }
+            q.hidden = q.activity == SLEEP && q.path.left == 0;
+            if !q.hidden { self.balance(mut q,i,dt); }
             self.hands[i] = q;
+        }
+    }
+
+    // Turn along the shortest arc and step around other people on deck.
+    // The lateral offset never changes the underlying navigation path.
+    fn balance(self, mut q: Sailor, index: usize, dt: f64) {
+        let pi = core::f64::consts::PI;
+        let delta = (q.path.target-q.path.facing+3.0*pi) % (2.0*pi)-pi;
+        q.path.facing += delta*physics::response(9.0,dt);
+        if q.path.facing > pi { q.path.facing -= 2.0*pi; }
+        if q.path.facing < -pi { q.path.facing += 2.0*pi; }
+        let mut by = [0.0;2];
+        if q.path.next().is_some_and(|leg| leg.mode == 0) {
+            for (i,o) in self.hands[..self.n].iter().enumerate() {
+                if i == index || o.hidden || (q.path.at[2]-o.path.at[2]).abs() >= 0.6 { continue; }
+                let x = q.path.at[0]+q.offset[0]-o.path.at[0]-o.offset[0];
+                let y = q.path.at[1]+q.offset[1]-o.path.at[1]-o.offset[1];
+                let d = math::sqrt(x*x+y*y);
+                if d < 0.75 {
+                    by[0] += (if d > 0.01 { x/d } else { 0.5 })*(0.75-d);
+                    by[1] += (if d > 0.01 { y/d } else { (index%2) as f64-0.5 })*(0.75-d);
+                }
+            }
+        }
+        for i in 0..2 {
+            q.offset[i] += (by[i].clamp(-0.4,0.4)-q.offset[i])*physics::response(6.0,dt);
         }
     }
 }

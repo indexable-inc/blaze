@@ -1,7 +1,13 @@
 //! Moving traffic and pins consume a short tail of the instance buffer.
 //! They share the camera and light map with the static town.
 use super::{Scene, Town, Color, PX, N};
-use super::super::district::sample;
+use super::super::district::{sample,Pos};
+
+fn paint(mut seed:u32)->Color {
+    let paints:[[f32;3];8]=[[0.62,0.62,0.61],[0.10,0.10,0.105],[0.30,0.31,0.32],[0.44,0.45,0.46],
+        [0.70,0.69,0.66],[0.055,0.085,0.13],[0.27,0.045,0.035],[0.16,0.19,0.17]];
+    paints[(sample(mut seed)*8.0) as usize%8]
+}
 
 #[derive(Clone,Copy)]
 type Car(id: usize, to: usize, distance: f64, speed: f64, turn: f64, size: f64, paint: Color)
@@ -12,36 +18,26 @@ const NEW: Traffic = Traffic {a:0.0,seed:0,time:0.0,cars:[EMPTY;72],len:0,pins:[
 
 fn heading(scene: Scene, id: usize, to: usize) -> (f64,f64) {
     let Some(road)=scene.plan.links.get(id) else {return (0.0,1.0);};
-    let Some(&(x,y))=scene.plan.points.get(if road.a==to {road.b} else {road.a}) else {return (0.0,1.0);};
-    let Some(&(u,v))=scene.plan.points.get(to) else {return (0.0,1.0);};
-    let (dx,dy)=((u-x) as f64,(v-y) as f64);
-    (math::atan2(dy,dx),math::sqrt(dx*dx+dy*dy))
+    let Some(p)=scene.plan.world.get(if road.a==to {road.b} else {road.a}) else {return (0.0,1.0);};
+    let Some(q)=scene.plan.world.get(to) else {return (0.0,1.0);};
+    (math::atan2(q.y-p.y,q.x-p.x),p.distance(*q))
 }
 
 impl Traffic {
     fn new_map(mut self,scene: Scene) {
         self.a=scene.plan.a;
-        self.seed=scene.plan.seed;
-        let mut streets=[0usize;128];
-        let mut n=0;
-        for id in 1..128 {
-            if scene.plan.links[id].width==0 {continue;}
-            if n<128 { streets[n]=id; n+=1; }
-        }
+        let n=scene.plan.streets;
         self.len=(n*55+50)/100;
         for i in 0..self.len {
             let index=(sample(mut self.seed)*n as f64) as usize;
             if index>=128 || i>=72 { break; }
-            let id=streets[index];
+            let id=scene.plan.order[index];
             let Some(road)=scene.plan.links.get(id) else {continue;};
             let to=if sample(mut self.seed)<0.5 {road.a} else {road.b};
             let (turn,length)=heading(scene,id,to);
             let distance=sample(mut self.seed)*length;
-            let speed=(0.016+sample(mut self.seed)*0.012)*PX;
-            let paint=match (sample(mut self.seed)*6.0) as u32 {
-                0=>[0.33,0.054,0.04],1=>[0.095,0.12,0.21],2=>[0.46,0.45,0.43],
-                3=>[0.11,0.11,0.12],_=>[0.26,0.28,0.30],
-            };
+            let speed=0.016+sample(mut self.seed)*0.012;
+            let paint=paint(mut self.seed);
             self.cars[i]=Car(id:id,to:to,distance:distance,speed:speed,turn:turn,size:1.0,paint:paint);
         }
     }
@@ -62,6 +58,23 @@ impl Traffic {
 }
 
 impl Town {
+    fn car(mut self,p:Pos,angle:f64,k:Color,seed:f64,size:f64,moving:bool)->core::fmt::Result {
+        let (c,s)=(math::cos(angle),math::sin(angle));
+        let at=|u:f64,v:f64| Pos(x:p.x+c*u-s*v,y:p.y+s*u+c*v);
+        let quad=|lo:f64,hi:f64,w:f64|[at(lo,-w),at(hi,-w),at(hi,w),at(lo,w)];
+        let l=0.0044*size;
+        self.prism(quad(-l,l,0.002),0.0006,0.0021,13,k,seed,13,k,0.0)?;
+        self.wedge(quad(-l*0.72,l*0.34,0.00176),0.0021,0.0035,13,[0.03,0.035,0.04],seed,13,k,0.22/1.06,0.14/1.76)?;
+        if !moving {return Ok(());}
+        for (d,m) in [(l,2.0),(-l,1.0)] {
+            let light=if m>1.0 {[0.6;3]} else {[0.3,0.03,0.03]};
+            for side in [-0.0013,0.0013] {
+                self.object(at(d+0.00005,side),0.0009,[0.0007,0.0008,0.0008],angle,13,light,m)?;
+            }
+        }
+        Ok(())
+    }
+
     fn drive(mut self,scene: Scene,i: usize,dt: f64,still: bool) -> core::fmt::Result {
         if i>=72 {return Err(core::fmt::Error);}
         let mut car=self.traffic.cars[i];
@@ -80,31 +93,38 @@ impl Town {
         let street=scene.plan.links[id];
         let from=if street.a==car.to {street.b} else {street.a};
         if from>=N {return Err(core::fmt::Error);}
-        let hot=&self.search.way[..self.search.len];
-        let hide=self.search.lit[id] || (hot.contains(&car.to) && length-car.distance<0.04*PX)
-            || (hot.contains(&from) && car.distance<0.03*PX);
+        let hot=&self.search.reached;
+        let hide=self.search.lit[id] || (car.to<N && hot[car.to] && length-car.distance<0.04)
+            || (hot[from] && car.distance<0.03);
         let target=if hide {0.0} else {1.0};
         car.size+=(target-car.size)*if still {1.0} else {1.0-math::exp(-dt*9.0)};
         let delta=angle-car.turn;
         car.turn+=math::atan2(math::sin(delta),math::cos(delta))*(1.0-math::exp(-dt*7.0));
         self.traffic.cars[i]=car;
         if car.size<0.03 {return Ok(());}
-        let (x,y)=scene.plan.points[from];
-        let lane=PX*match street.width {27=>0.0085,20=>0.006,_=>0.0034};
-        let (c,s)=(math::cos(car.turn),math::sin(car.turn));
-        let x=x as f64+car.distance*math::cos(angle)-s*lane;
-        let y=y as f64+car.distance*math::sin(angle)+c*lane;
-        let a=car.size;
-        let k=car.paint;
-        self.solid([x,y,0.1],[4.95*a,2.3*a,1.16*a],car.turn,13,k,k,13,0)?;
-        let glass=[0.08,0.104,0.13];
-        self.solid([x-0.22*c,y-0.22*s,1.16*a],[2.9*a,1.99*a,0.74*a],car.turn,13,glass,k,13,0)?;
-        for end in [-1.0,1.0] {
-            let light=if end>0.0 {[0.63,0.65,0.70]} else {[0.36,0.03,0.02]};
-            for side in [-0.73,0.73] {
-                let u=x+(c*end*2.47-s*side)*a;
-                let v=y+(s*end*2.47+c*side)*a;
-                self.solid([u,v,0.5*a],[0.42*a,0.42*a,0.47*a],car.turn,13,light,light,13,if end>0.0 {2} else {1})?;
+        let origin=scene.plan.world[from];
+        let lane=match street.width {27=>0.0085,20=>0.006,_=>0.0034};
+        let p=Pos(x:origin.x+car.distance*math::cos(angle)+math::sin(car.turn)*lane,
+            y:origin.y+car.distance*math::sin(angle)-math::cos(car.turn)*lane);
+        self.car(p,car.turn,car.paint,0.0,car.size,true)
+    }
+
+    fn barricades(mut self,scene:Scene)->core::fmt::Result {
+        for id in 1..128 {
+            let street=scene.plan.links[id];
+            if !scene.closed[id] || street.width==0 || street.a>=N || street.b>=N {continue;}
+            let (a,b)=(scene.plan.world[street.a],scene.plan.world[street.b]);
+            let r=street.radius();
+            let angle=math::atan2(b.y-a.y,b.x-a.x);
+            let (c,s)=(math::cos(angle),math::sin(angle));
+            let inset=0.020/a.distance(b);
+            for p in [a.mix(b,inset),b.mix(a,inset)] {
+                for i in -2..=2 {
+                    let side=i as f64*r*0.4;
+                    let at=Pos(x:p.x-s*side,y:p.y+c*side);
+                    let k=if i%2==0 {[1.5,1.6,1.7]} else {[0.10,0.12,0.15]};
+                    self.object(at,0.0015,[0.0024,r*0.4,0.0045],angle,23,k,0.0)?;
+                }
             }
         }
         Ok(())
@@ -116,13 +136,14 @@ impl Town {
         let dt=if still || first {0.0} else {(t-self.traffic.time).clamp(0.0,0.1)};
         self.traffic.time=t;
         for i in 0..self.traffic.len { self.drive(scene,i,dt,still || first)?; }
+        self.barricades(scene)?;
         let k=if first || still {1.0} else {1.0-math::exp(-dt*22.0)};
         for i in 0..2 {
             let id=if i==0 { scene.from } else { scene.to };
             let held=scene.held==i as u32+1;
-            let Some(&base)=scene.plan.points.get(id as usize) else {return Err(core::fmt::Error);};
-            let (x,y)=if held {scene.tip} else {base};
-            let target=[x as f64,y as f64,if held {15.0} else {0.0}];
+            let Some(base)=scene.plan.world.get(id as usize) else {return Err(core::fmt::Error);};
+            let target=if held {[scene.tip.0 as f64,scene.tip.1 as f64,15.0]}
+                else {[480.0+base.x*PX,250.0-base.y*PX,0.0]};
             let mut p=self.traffic.pins[i];
             for j in 0..3 { p[j]+=(target[j]-p[j])*k; }
             self.traffic.pins[i]=p;
@@ -136,4 +157,18 @@ impl Town {
         }
         Ok(())
     }
+}
+
+#[test]
+fn an_open_turn_beats_a_u_turn_and_a_dead_end_reverses_the_car() {
+    let mut scene=Scene::new();
+    let mut traffic=NEW;
+    let mut car=EMPTY;
+    car.id=10;
+    car.to=11;
+    scene.closed.fill(true);
+    scene.closed[10]=false;
+    assert_eq!(traffic.exit(&scene,car),10);
+    scene.closed[11]=false;
+    assert_eq!(traffic.exit(&scene,car),11);
 }

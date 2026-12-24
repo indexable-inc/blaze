@@ -45,7 +45,13 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     if !repeated || ship.watch.n != crew as usize || ship.watch.wind != wind {
         ship.watch.step(seconds,crew,wind,gale,turn,flash);
     }
-    ship.deck.actors.update(ship.watch,pose as f32);
+    let pitch = ship.pitch.x;
+    let roll = ship.roll.x;
+    let (sp,cp) = math::sin_cos(pitch);
+    let (sr,cr) = math::sin_cos(roll);
+    let wheel = (steer-ship.heading)*2.6+ship.rate*2.0-sin((ship.seconds+46.3)*0.7)*0.12*(1.0+gale);
+    ship.wheel += (wheel-ship.wheel)*physics::response(5.0,seconds);
+    ship.deck.actors.update(ship.watch,seconds,ship.wheel,[sp,cp*sr,cp*cr],1.32-0.32*saved.2);
     if let Some(index) = print {
         (ship.pan,ship.tilt,ship.board) = saved;
         if index > 0 {
@@ -69,18 +75,12 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let wind = ship.wind;
     let high = (0.0016 * sqrt(130000.0_f64/9.81) * wind * sqrt(1.0 + 1.6*ramp(12.0,30.0,wind))).max(0.4);
     let lift = ship.lift.x;
-    let pitch = ship.pitch.x;
-    let roll = ship.roll.x;
     let ox = ship.east;
     let oy = ship.north;
     let speed = ship.speed;
     let heading = -2.62 + ship.heading;
     let ca = cos(heading);
     let sa = sin(heading);
-    let cp = cos(pitch);
-    let sp = sin(pitch);
-    let cr = cos(roll);
-    let sr = sin(roll);
     let body = [ca*cp,sa*cp,sp,-sa*cr-sp*ca*sr,ca*cr-sp*sa*sr,cp*sr,
         -sp*ca*cr+sa*sr,-sp*sa*cr-ca*sr,cp*cr];
     let hull = [body[0],body[3],body[6],body[1],body[4],body[7],body[2],body[5],body[8]];
@@ -138,5 +138,5 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
     ship.spray(mut out,gale)?;
-    write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.rate*4.0)
+    write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }

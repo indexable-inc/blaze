@@ -10,14 +10,20 @@ mod streets;
 mod motion;
 pub use paint::shader;
 
-const HEADER: usize = 12;
+const HEADER: usize = 17;
 const STRIDE: usize = 16;
 const LIMIT: usize = 14336;
+// Two light samples per street cell cover the widest possible plate.
+const CELL:f64=0.046;
+const LAMP_COLUMNS:usize=90;
+const LAMP_ROWS:usize=21;
+const LAMP_START:usize=HEADER+STRIDE*LIMIT;
+const WORDS:usize=LAMP_START+4*LAMP_COLUMNS*LAMP_ROWS;
 const PX: f64 = 562.5;
 type Color = [f32; 3];
 type Search(
     revision: u32, way: [usize; N], len: usize,
-    order: [usize; 128], visited: usize, lit: Closures,
+    order: [usize; 128], visited: usize, lit: Closures, reached:[bool;N],
 )
 
 impl Search {
@@ -56,7 +62,7 @@ impl Search {
 /// Zero-initialized storage. The header describes the ordered instances
 /// for streets, route strips, static geometry and moving objects.
 type Town(
-    data: [f32; HEADER + STRIDE * LIMIT], used: usize, search: Search, traffic: motion::Traffic,
+    data: [f32; WORDS], used: usize, search: Search, traffic: motion::Traffic,
     built: u32, started: f64, until: f64, reduced: bool, model: view::Model,
 )
 
@@ -119,10 +125,15 @@ impl Town {
 
     fn streets(mut self,scene: Scene,mut garden:streets::Garden) -> core::fmt::Result {
         scene.plan.blocks(mut |[a,b,c,d],green| {
-            if !green {sample(mut garden.seed);return Ok(());}
-            lots::park(mut garden,[a.at,b.at,c.at,d.at],scene.plan.a)?;
+            let finish=if green {
+                lots::park(mut garden,[a.at,b.at,c.at,d.at],scene.plan.a)?;
+                [0.0,0.0,0.0,-1.0]
+            } else {
+                let g=(108.0+sample(mut garden.seed)*26.0) as f32;
+                [g/255.0,(g-1.0)/255.0,(g-4.0)/255.0,-2.0]
+            };
             self.push([a.at.x as f32,a.at.y as f32,b.at.x as f32,b.at.y as f32],
-                [d.at.x as f32,d.at.y as f32,c.at.x as f32,c.at.y as f32],[0.0,0.0,0.0,-1.0],[0.0;4])
+                [d.at.x as f32,d.at.y as f32,c.at.x as f32,c.at.y as f32],finish,[0.0;4])
         })?;
         garden.street_side(mut self,scene.plan)
     }
@@ -134,16 +145,21 @@ impl Town {
             let p = scene.plan.world[s.a];
             let q = scene.plan.world[s.b];
             if scene.closed[id] {
-                self.strip(p.mix(q,0.1),q.mix(p,0.1),1.0,s.width as f64*0.37/PX,[0.0,0.0,1.0,0.0])?;
+                let inset=0.016/p.distance(q);
+                self.strip(p.mix(q,inset),q.mix(p,inset),1.0,s.radius()*0.74,[0.0,0.0,1.0,0.0])?;
             } else if !self.search.lit[id] && self.search.order[id] < N && (self.search.order[id] as f64) < age*110.0 {
                 self.strip(p,q,1.0,0.0011,[0.0,1.0,0.0,0.0])?;
             }
         }
+        self.search.reached.fill(false);
         let mut budget = (age-self.search.visited as f64*0.35/110.0).max(0.0)*2.3;
         for i in 1..N {
             if budget <= 0.0 || i >= self.search.len { break; }
             let p = *scene.plan.world.get(self.search.way[i-1]).ok_or(core::fmt::Error)?;
             let q = *scene.plan.world.get(self.search.way[i]).ok_or(core::fmt::Error)?;
+            for node in [self.search.way[i-1],self.search.way[i]] {
+                if node<N { self.search.reached[node]=true; }
+            }
             let length = p.distance(q);
             self.strip(p,q,(budget/length).min(1.0),0.0074,[1.0,0.0,0.0,0.0])?;
             budget -= length;
@@ -153,6 +169,11 @@ impl Town {
 
     fn construct(mut self, scene: Scene) -> core::fmt::Result {
         self.used = 0;
+        self.data[LAMP_START..].fill(0.0);
+        self.data[12]=(LAMP_START*4) as f32;
+        self.data[13]=LAMP_COLUMNS as f32;
+        self.data[14]=LAMP_ROWS as f32;
+        self.data[15]=CELL as f32;
         self.model.count=0;
         self.model.houses=0;
         let mut garden=streets::Garden::new(scene.plan);
@@ -177,6 +198,10 @@ impl Town {
         lots::build(mut self,mut garden,scene)?;
         self.model.a=scene.plan.a;
         self.model.bridges=garden.spans;
+        self.data[16]=if let Some(tree)=self.model.groups[..self.model.count].get(self.model.houses) {
+            (self.used-roads-tree.first) as f32
+        } else {0.0};
+        self.traffic.seed=garden.seed;
         self.data[1] = 0.0;
         self.data[2] = (self.used-roads) as f32;
         self.data[3] = scene.plan.a as f32;
@@ -216,9 +241,9 @@ impl Town {
 #[cfg(test)]
 fn empty() -> Town {
     Town {
-        data: [0.0; HEADER + STRIDE*LIMIT], used: 0, built: 0, started: 0.0, until: 0.0,
+        data: [0.0; WORDS], used: 0, built: 0, started: 0.0, until: 0.0,
         model: view::NEW, reduced: false, traffic: motion::NEW,
-        search: Search { revision: 0, way: [0; N], len: 0, order: [0; 128], visited: 0, lit: [false; 128] },
+        search: Search { revision: 0, way: [0; N], len: 0, order: [0; 128], visited: 0, lit: [false; 128], reached:[false;N] },
     }
 }
 
@@ -232,7 +257,9 @@ fn settled_links_grow_the_path_and_a_detour_reuses_the_buildings() {
     assert!(town.search.visited >= 8);
     assert_ne!(town.stage(&scene,0.0,false,false),0);
     assert_eq!(town.data[1],0.0);
+    assert!(!town.search.reached.contains(&true));
     assert_ne!(town.stage(&scene,2.0,false,false),0);
+    assert!(town.search.reached[10] && town.search.reached[48]);
     assert!(town.data[1] >= 8.0);
     assert!(town.data[2] > 2000.0);
     assert!(town.data.iter().all(|v| v.is_finite()));
@@ -260,6 +287,8 @@ fn settled_links_grow_the_path_and_a_detour_reuses_the_buildings() {
     assert_ne!(town.stage(&scene,6.0,true,true),0);
     assert_eq!(town.search.len,0);
     assert_eq!(town.data[1],67.0);
+    // Two five-stripe barricades per closed street, plus the pins.
+    assert_eq!(town.data[7],674.0);
     assert_eq!(footprint(&town),original);
     assert!(town.model.groups[..town.model.count].iter().any(|g|g.current>0.0));
     scene.control(8,0,7.0);
@@ -284,6 +313,17 @@ fn changing_aspect_rebuilds_the_road_graph_and_keeps_the_original_search_order()
         assert_eq!(town.model.houses,houses);
         assert_eq!(town.model.count,houses+trees);
         assert_eq!(town.model.bridges,spans);
+        let (cars,street)=if aspect<1.0 {(15,8)} else {(35,24)};
+        assert_eq!(town.traffic.len,cars);
+        assert_eq!(town.traffic.cars[0].id,scene.plan.order[street]);
+        assert_eq!(town.data[12] as usize,LAMP_START*4);
+        assert!(town.data[LAMP_START..].chunks_exact(4).any(|light|light.len()==4 && light[2]>0.0));
+        let leaves=town.data[16] as usize;
+        assert!(leaves>=trees*4 && leaves<=trees*8);
+        let first=HEADER+(town.used-leaves)*STRIDE;
+        for mesh in town.data[first..HEADER+town.used*STRIDE].chunks_exact(STRIDE) {
+            assert!(mesh.get(7)==Some(&8.0) && mesh.get(15)==Some(&8.0));
+        }
         assert!(town.search.len>1);
         scene.resize(aspect);
         assert!(!town.search(&scene));
@@ -332,8 +372,8 @@ fn a_phone_grab_lifts_the_head_until_release_and_uses_the_drawn_intersection() {
     assert_eq!(town.traffic.pins[0][2],15.0);
     scene.pointer(2,670.0,183.0,0,1.2);
     assert_ne!(town.stage(&scene,1.2,false,true),0);
-    let &(x,y)=scene.plan.points.get(scene.from as usize).unwrap();
-    assert_eq!(town.traffic.pins[0],[x as f64,y as f64,0.0]);
+    let p=scene.plan.world.get(scene.from as usize).unwrap();
+    assert_eq!(town.traffic.pins[0],[480.0+p.x*PX,250.0-p.y*PX,0.0]);
     scene.resize(0.0);
     assert_eq!(scene.from,10);
     assert_eq!(scene.to,48);
