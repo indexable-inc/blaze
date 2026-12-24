@@ -172,7 +172,8 @@ export function ocean(canvas, wasm) {
           else if (kind==='solid' || kind==='lines') {
             gl.drawArrays(gl.TRIANGLES,0,solid);
             if (kind==='lines') gl.drawArrays(gl.LINES,solid,vertices-solid);
-          } else gl.drawArrays(gl.TRIANGLES,0,kind==='grid' ? frame.grid[0]*frame.grid[1]*6 : 3);
+          } else if (kind==='grid') gl.drawArrays(gl.TRIANGLE_STRIP,0,frame.strip);
+          else gl.drawArrays(gl.TRIANGLES,0,3);
           break;
         }
         case 'clear': bind(a); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); break;

@@ -69,14 +69,15 @@ fn render(out: &mut impl core::fmt::Write, t: f64, wind: u32, crew: u32, steer: 
     let up = cross(q,f);
     let pose = if mask & 4 == 0 { t } else { 0.0 };
     let set = page_ship::sets(pose as f32);
-    let instances = (page_ship::crew(pose as f32).len()/64) * crew.min(24) as usize / 24;
+    let instances = page_ship::limbs(pose as f32,crew);
     let over = if aboard { 0 } else { 9 };
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
+    let strip = (2*grid[0]+4)*grid[1];
     let dt = 1.0/60.0;
     let by = [ca*speed*dt,sa*speed*dt];
     let off = [ox/397.0,oy/397.0,ox/61.0,oy/61.0,ox/9.7,oy/9.7];
     write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#,eye,f,q,up,sun)?;
-    write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"#,aspect,tall,w,h,grid)?;
+    write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
     write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"#,body,hull,light,lift)?;
     write!(out, r#""close":{},"over":{},"lean":[{},{}],"night":{},"#,aboard as u32,over,-3.0*pan,tilt-0.62,night)?;
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,t+46.3,dt,wind,high,flash)?;
