@@ -57,6 +57,17 @@ fn stack_link_requires_commit() {
 
 // Region
 
+/// The compiler judges this one: a function that does no io may ask how large a page is.
+#[test]
+#[cfg(unix)]
+fn the_page_size_is_no_io() {
+    #[blaze::limit(io)]
+    fn rounded(bytes: usize) -> usize {
+        bytes.next_multiple_of(crate::page_size())
+    }
+    assert_eq!(rounded(1), crate::page_size());
+}
+
 #[test]
 fn region_commits_on_growth_and_never_moves() {
     let region = ok(Region::reserve(64 << 20, Tag::Other));

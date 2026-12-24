@@ -113,6 +113,7 @@ pub(crate) fn try_page_size() -> Result<usize, PageSizeError> {
 /// to remove: the end state is the driver's `Aux` handed to blaze-mem at its entry (facts.rs:
 /// "no function looks any of them up"); blaze-mem has no entry that takes one yet.
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "a constant of the machine: every call gives the same")]
 fn query_page_size() -> Result<usize, PageSizeError> {
     use blaze_sys::facts::{Aux, AuxError};
     let aux = match blaze_sys::linux::auxv::prctl_get_auxv(&mut []) {
@@ -126,6 +127,7 @@ fn query_page_size() -> Result<usize, PageSizeError> {
 /// macOS: `sysconf(_SC_PAGESIZE)` through `blaze_sys::facts::Aux::from_system` (libSystem,
 /// checked a power of two).
 #[cfg(target_os = "macos")]
+#[blaze::limit(io, trusted = "a constant of the machine: every call gives the same")]
 fn query_page_size() -> Result<usize, PageSizeError> {
     blaze_sys::facts::Aux::from_system().map(|aux| aux.page_size())
 }
@@ -133,6 +135,7 @@ fn query_page_size() -> Result<usize, PageSizeError> {
 // Other Unix ABIs have different sysconf selectors. Ask for the size directly
 // and apply the same alignment checks as on Linux and macOS.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[blaze::limit(io, trusted = "a constant of the machine: every call gives the same")]
 fn query_page_size() -> Result<usize, PageSizeError> {
     unsafe extern "C" {
         fn getpagesize() -> core::ffi::c_int;
