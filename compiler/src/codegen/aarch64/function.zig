@@ -710,6 +710,7 @@ pub fn compileFunction(
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
+    if (mode == .native) try @import("../carries.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;

@@ -192,9 +192,7 @@ fn chain(func: *const Function, use_count: []const u32, i: u32, end: u32) ?Chain
         // The allocation checker records eight ordered operand pairs per
         // group. One low comparison and two per middle limb fit three.
         while (p - (carry + 1) < middle_rows and end - p >= limb_rows and use_count[p - 1] == 1 and limb(func, use_count, p)) p += limb_rows;
-        const carries = high(func, use_count, p - 1, end, false);
-        // Where nothing adds the carry it is a question, and a branch or a select asks the flags of the sum itself.
-        return if (carries.last == carry and asked(func, use_count, carry, end)) null else carries;
+        return high(func, use_count, p - 1, end, false);
     }
     const flag_op: Op = if (sub) .subs_b else .adds_c;
     if (ops[carry] == flag_op and lhss[carry] == lhss[i] and rhss[carry] == rhss[i]) {
@@ -465,7 +463,7 @@ fn change(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []
 }
 
 /// Whether only selects and one branch of this block read `carry`, and all of them still find the flags of the sum before
-/// it. They ask these then. A branch alone is not in question here.
+/// it. They ask these then.
 fn shareCarry(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, carry: u32, end: u32) bool {
     const uses = a.use_count[carry];
     if (uses == 0 or uses > most_readers) return false;
@@ -481,7 +479,6 @@ fn shareCarry(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars
         } else if (!keepsFlags(m, f, scalars, u)) return false;
     }
     const ops = f.insts.items(.op);
-    if (ops[rows[0]] == .branch) return false;
     for (rows[0..n]) |row| m.set(row, .{ .op = if (ops[row] == .branch) .flag_branch else .flag_select, .lhs = reg(carry) });
     return true;
 }
@@ -715,6 +712,11 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
             if (c.last == i + 1 and shareCarry(m, f, a, scalars, c.last, end)) {
                 m.set(i, .{ .op = if (difference) .subs_flags else .adds_flags });
                 i = c.last;
+                continue;
+            }
+            // Where nothing adds the carry it is a question, and a comparison answers it where the flags are gone.
+            if (c.last == i + 1 and !difference and asked(f, a.use_count, c.last, end)) {
+                m.rows.items(.op)[i] = .expand;
                 continue;
             }
             m.set(i, .{
