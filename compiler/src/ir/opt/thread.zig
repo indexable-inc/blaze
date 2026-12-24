@@ -15,8 +15,9 @@ pub const Way = struct { from: Block, over: Block, to: Block };
 
 /// Whether `over` may be copied for one way in. No loop gets a second entry, and nothing is copied that calls. A store
 /// may be: each way runs one of the two. Whoever knows the way asks as well what it leaves of the block
-/// (`cost.threaded_insts`).
-pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
+/// (`cost.threaded_insts`). A block that names a borrow is copied only `late`: the copy does not name it (`ssa.repeats`), so
+/// what is reached through it is not known to be apart from anything any more.
+pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block, late: bool) bool {
     const info = f.blocks.items[over];
     const end = f.terminator(over);
     if (over == 0 or end.op != .branch or end.rhs == end.aux or end.rhs == over or end.aux == over) return false;
@@ -24,7 +25,7 @@ pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
     var body: usize = 0;
     for (info.inst_start + 1..info.inst_end - 1) |i| {
         const op = f.insts.items(.op)[i];
-        if (ssa.repeats(f.insts.get(i))) continue;
+        if (ssa.repeats(f.insts.get(i)) or late and op == .copy) continue;
         if (!op.isPureValue() and !op.isLoad() and !op.isStore()) return false;
         body += 1;
     }
@@ -151,6 +152,7 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *std.ArrayList(repair.Copy
                 if (input.value > info.inst_start and input.value < info.inst_end) input.setDirect(&x, map[input.value - info.inst_start]);
             }
         }
+        if (x.op == .copy and !ssa.repeats(x)) x.rhs = NONE;
         const id: Id = @intCast(f.insts.len);
         map[i - info.inst_start] = id;
         try f.insts.append(a, x);
@@ -308,10 +310,10 @@ test "a known way back to the top of a loop skips the block between only when th
     }
 }
 
-test "a block that names a borrow is not copied" {
+test "a block that names a borrow is copied late and without the name" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_]bool{ false, true }) |named| {
+    for ([_]bool{ false, true }) |late| for ([_]bool{ false, true }) |named| {
         var b = try ssa.SsaBuilder.init(a, "scope", &.{ .ptr, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -333,7 +335,7 @@ test "a block that names a borrow is not copied" {
         const claim: ssa.Borrow = .{ .input = 0, .exclusive = true };
         if (named) {
             b.insts.items(.rhs)[q] = @bitCast(claim);
-            b.insts.items(.aux)[q] = 0;
+            b.insts.items(.aux)[q] = 1;
         }
         const word = try b.load64(q, 0);
         try b.branch(tag, yes, no);
@@ -345,8 +347,14 @@ test "a block that names a borrow is not copied" {
         defer f.deinit(a);
         var tree = try ssa.computeDominators(a, &f);
         defer tree.deinit(a);
-        try t.expectEqual(!named, fits(&f, &tree, join));
-    }
+        try t.expectEqual(late or !named, fits(&f, &tree, join, late));
+        // The copy has the word, and nothing is said of it.
+        try t.expectEqual(late or !named, try @import("flow.zig").run(a, &f, a, late));
+        try ssa.validateFunc(a, &f, null);
+        var claims: usize = 0;
+        for (0..f.insts.len) |i| claims += @intFromBool(ssa.Borrow.decode(f.insts.get(i)) != null);
+        try t.expectEqual(@intFromBool(named), claims);
+    };
 }
 
 test "a search that says found or not to the block behind it asks once a turn" {

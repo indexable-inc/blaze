@@ -80,6 +80,12 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (try passes.select()) try passes.narrow(5);
     const loops = try passes.loops();
     const cheaper = to.last and try passes.divisions();
+    if (cheaper) {
+        // A way that got its own copy of a block may have read the same word before, and says more of what follows it.
+        try passes.scalar();
+        if (try passes.loads()) try passes.scalar();
+        _ = try passes.divisions();
+    }
     passes.begin();
     const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
     try passes.done("licm", moved);

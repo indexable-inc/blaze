@@ -114,7 +114,7 @@ const Walk = struct {
         const first = f.blocks.items[to].inst_start + 1;
         // A block with one way in learns the same when the walk gets there. One where several meet may lack a phi and
         // still branch on what each way knows, as the second arm of a match does after the first has tested the length.
-        const threads = f.predsOf(to).len > 1 and thread.fits(f, w.s.tree, to);
+        const threads = f.predsOf(to).len > 1 and thread.fits(f, w.s.tree, to, w.last);
         if (!threads and f.insts.items(.op)[first] != .phi) return;
         const case = w.s.suppose();
         defer w.s.forget(case);
@@ -148,7 +148,7 @@ const Walk = struct {
         // The answer may be asked for one block later, with a check in between. This way gets a copy of the check, so
         // that the block behind it has two ways in, each of which decides its branch.
         for ([_]Block{ end_.rhs, end_.aux }) |next| {
-            if (next == from or f.predsOf(next).len != 1 or !thread.fits(f, s.tree, next)) continue;
+            if (next == from or f.predsOf(next).len != 1 or !thread.fits(f, s.tree, next, w.last)) continue;
             const case = s.suppose();
             defer s.forget(case);
             try w.passed(to, next);

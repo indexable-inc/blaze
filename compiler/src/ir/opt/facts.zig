@@ -187,18 +187,18 @@ pub fn leave(s: *Store, m: Mark) void {
     s.block = m.block;
 }
 
-/// What would hold on one edge. Ends with `forget`.
-pub const Case = struct { mark: Mark, orders: usize };
+/// What would hold on one edge, or behind it on the next. Ends with `forget`, the inner one first.
+pub const Case = struct { mark: Mark, orders: usize, inside: bool };
 
 pub fn suppose(s: *Store) Case {
-    std.debug.assert(!s.supposing);
+    const inside = s.supposing;
     s.supposing = true;
-    return .{ .mark = s.mark(), .orders = s.orders.items.len };
+    return .{ .mark = s.mark(), .orders = s.orders.items.len, .inside = inside };
 }
 
 pub fn forget(s: *Store, c: Case) void {
     std.debug.assert(s.supposing);
-    s.supposing = false;
+    s.supposing = c.inside;
     while (s.orders.items.len > c.orders) {
         const o = s.orders.pop().?;
         std.debug.assert(o.block == null);
@@ -683,7 +683,7 @@ fn shift(s: *const Store, v: ssa.Inst, at: ?Block) ?i128 {
     const c = s.settledOf(v.rhs).single() orelse return null;
     const x = s.rangeAt(v.lhs, at);
     if (v.op == .sub) return if (x.umin >= c) -@as(i128, c) else null;
-    if (x.umax <= full - c) return c;
+    if (x.umax <= full - c or s.most(v.lhs, at) <= full - c) return c;
     // Adding 2^64 - k takes k away.
     const down = 0 -% c;
     return if (down != 0 and x.umin >= down) -@as(i128, down) else null;
@@ -695,19 +695,19 @@ fn fits(s: *const Store, v: ssa.Inst, at: ?Block) bool {
     const r = s.rangeAt(v.rhs, at);
     if (v.op == .add) {
         if (@as(u128, l.umax) + r.umax <= full) return true;
-        return at == null and (@as(i128, s.most(v.lhs)) + r.umax <= full or @as(i128, s.most(v.rhs)) + l.umax <= full);
+        return @as(i128, s.most(v.lhs, at)) + r.umax <= full or @as(i128, s.most(v.rhs, at)) + l.umax <= full;
     }
     return l.umin >= r.umax or v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false, at);
 }
 
-/// The greatest that `id` can be here, also by what it is known to be below.
-fn most(s: *const Store, id: Id) u64 {
-    var all: i128 = s.of(id).umax;
+/// The greatest that `id` can be at the end of `at` or where the pass stands, also by what it is known to be below.
+fn most(s: *const Store, id: Id, at: ?Block) u64 {
+    var all: i128 = s.rangeAt(id, at).umax;
     var next = if (id < s.first.len) s.first[id] else NONE;
     while (next != NONE) {
         const o = s.orders.items[next];
         next = o.next;
-        if (!o.signed and s.holds(o, null)) all = @min(all, @as(i128, s.of(o.b).umax) + o.gap);
+        if (!o.signed and s.holds(o, at)) all = @min(all, @as(i128, s.rangeAt(o.b, at).umax) + o.gap);
     }
     return @intCast(@max(all, 0));
 }
