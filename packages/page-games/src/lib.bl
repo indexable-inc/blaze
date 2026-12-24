@@ -29,7 +29,7 @@ type Arcade(
 
 #[derive(Default, Clone, Copy)]
 type Turn(
-    ready: bool, last: f64, t: f64, over: f64, points: u32, best: u32, record: bool, seed: u64,
+    prepared: usize, aspect: f64, ready: bool, last: f64, t: f64, over: f64, points: u32, best: u32, record: bool, seed: u64,
     u: f64, v: f64, moved: bool, hit: bool, held: bool, up: bool, keys: u32, brush: u8,
 )
 
@@ -53,7 +53,12 @@ const LILAC: &str = "#c9aef0";
 const PEACH: &str = "#ffb98a";
 const TAU: f64 = core::f64::consts::TAU;
 const BACK: [&str; 7] = [LILAC, BONE, PETROL, PLUM, INK, SKY, INK];
-const SIZES: [(f64, f64); 7] = [(13.0,16.0),(32.0,22.0),(26.0,17.0),(11.0,13.0),(220.0,138.0),(30.0,20.0),(34.0,24.0)];
+// World size, preview steps and steps per idle slice. A dense material grid
+// takes much more work per step than a stack of slabs.
+const TILES: [(f64, f64, usize, usize); 7] = [
+    (13.0,16.0,900,48), (32.0,22.0,2100,40), (26.0,17.0,300,80),
+    (11.0,13.0,560,96), (220.0,138.0,800,6), (30.0,20.0,700,80), (34.0,24.0,900,12),
+];
 
 fn random(seed: u64) -> f64 { (rng::mix(seed) >> 32) as f64 / 4294967296.0 }
 fn norm(x: f64, y: f64) -> f64 { math::sqrt(x*x + y*y) }
@@ -114,26 +119,46 @@ fn key(mut g: Arcade, id: u32, code: u32, down: bool) {
 type Frame(dt: f64, first: bool, demo: bool, skip: bool, w: f64, h: f64, x: f64, y: f64)
 
 fn draw(mut g: Arcade, out: &mut impl core::fmt::Write, id: u32, t: f64, aspect: f64, demo: bool) -> core::fmt::Result {
+    advance(mut g, mut out, id, t, aspect, demo, true).map(|_| ())
+}
+
+type Silent()
+impl core::fmt::Write for Silent {
+    fn write_str(mut self, _: &str) -> core::fmt::Result { Err(core::fmt::Error) }
+}
+
+/// Use spare time before the tile comes into view. True means no more work is needed.
+/// The last step belongs to draw so that its clock always starts on first paint.
+fn prepare(mut g: Arcade, id: u32, aspect: f64) -> bool {
+    if id >= 7 || !aspect.is_finite() || g.games[1][id as usize].ready { return true; }
+    advance(mut g, &mut Silent(), id, 0.0, aspect, true, false).unwrap_or(true)
+}
+
+fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspect: f64, demo: bool, painting: bool) -> Result<bool, core::fmt::Error> {
     if id >= 7 || !aspect.is_finite() || !t.is_finite() { return Err(core::fmt::Error); }
-    let (w,h) = SIZES[id as usize];
+    let side = demo as usize;
+    let s = &mut g.games[side][id as usize];
+    let (w,h,warm,batch) = TILES[id as usize];
+    let mut sink = out;
     let ratio = aspect.clamp(0.2, 6.0);
     let wide = if id == 4 { w.min(h * ratio) } else { w.max(h * ratio) };
     let high = wide / ratio;
-    let side = demo as usize;
-    let s = &mut g.games[side][id as usize];
-    // Fast-forward each gallery tile once. No SVG is formatted during these steps.
-    let warm = [900,2100,300,560,800,700,900];
-    let steps = if demo && !s.ready { warm[id as usize] } else { 1 };
+    // A different viewport can change the simulation, including where enemies spawn.
+    if s.prepared > 0 && s.aspect != ratio { *s = Turn::default(); }
+    let remaining = if demo && !s.ready { warm - s.prepared } else { 1 };
+    let steps = if painting { remaining } else { batch.min(remaining-1) };
     let restart = s.over > 0.8 && s.hit;
-    let mut first = !s.ready || (demo && s.over > 1.4) || restart;
+    let mut first = if s.prepared > 0 { s.over > 0.0 }
+        else { !s.ready || (demo && s.over > 1.4) || restart };
     if restart { s.hit = false; s.up = false; s.held = false; s.keys = 0; s.moved = false; }
-    let dt = if first { 0.016 } else { (t - s.last).clamp(0.0, 0.034) };
-    s.last = t;
-    write!(out, r#"<rect width="1000" height="1000" fill="{}"/><g font-family="'Blaze Mono',monospace" transform="translate(500 500) scale({:.4} {:.4})">"#, back(id), 1000.0/wide, 1000.0/high)?;
+    let dt = if first || !s.ready { 0.016 } else { (t - s.last).clamp(0.0, 0.034) };
+    if painting {
+        s.last = t;
+        write!(sink, r#"<rect width="1000" height="1000" fill="{}"/><g font-family="'Blaze Mono',monospace" transform="translate(500 500) scale({:.4} {:.4})">"#, back(id), 1000.0/wide, 1000.0/high)?;
+    }
     for step in 0..steps {
         if first {
             s.seed = s.seed.wrapping_add(317 + id as u64);
-            s.ready = true;
             s.points = 0;
             s.record = false;
             s.over = 0.0;
@@ -143,16 +168,16 @@ fn draw(mut g: Arcade, out: &mut impl core::fmt::Write, id: u32, t: f64, aspect:
         let done = s.over > 0.0;
         if done { s.over += dt; }
         s.t += dt;
-        let f = Frame(dt: dt, first: first, demo: demo, skip: step+1 < steps,
+        let f = Frame(dt: dt, first: first, demo: demo, skip: !painting || step+1 < steps,
             w: wide, h: high, x: (s.u - 0.5)*wide, y: (s.v - 0.5)*high);
         match id {
-            0 => g.balls[side].run(mut s, f, mut out)?,
-            1 => g.crowds[side].run(mut s, f, mut out)?,
-            2 => g.ropes[side].run(mut s, f, mut out)?,
-            3 => g.piles[side].run(mut s, f, mut out)?,
-            4 => g.boxes[side].run(mut s, f, mut out)?,
-            5 => g.tracks[side].run(mut s, f, mut out)?,
-            _ => g.snakes[side].run(mut s, f, mut out)?,
+            0 => g.balls[side].run(mut s, f, &mut sink)?,
+            1 => g.crowds[side].run(mut s, f, &mut sink)?,
+            2 => g.ropes[side].run(mut s, f, &mut sink)?,
+            3 => g.piles[side].run(mut s, f, &mut sink)?,
+            4 => g.boxes[side].run(mut s, f, &mut sink)?,
+            5 => g.tracks[side].run(mut s, f, &mut sink)?,
+            _ => g.snakes[side].run(mut s, f, &mut sink)?,
         }
         s.up = false;
         s.hit = false;
@@ -163,7 +188,15 @@ fn draw(mut g: Arcade, out: &mut impl core::fmt::Write, id: u32, t: f64, aspect:
         }
         first = s.over > 0.0;
     }
-    out.write_str("</g>")
+    if painting {
+        s.prepared = 0;
+        s.ready = true;
+        sink.write_str("</g>")?;
+    } else {
+        s.prepared += steps;
+        s.aspect = ratio;
+    }
+    Ok(steps+1 >= remaining)
 }
 
 fn dot(out: &mut impl core::fmt::Write, x: f64, y: f64, r: f64, fill: &str) -> core::fmt::Result {
