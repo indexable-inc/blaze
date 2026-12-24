@@ -165,6 +165,34 @@ pub fn For(comptime Config: type) type {
             spills_base: u32,
             frame_size: u32,
             lr_save_bytes: u32,
+
+            /// Closes the frame over the stack objects that `register` puts in a register, which nothing reads or
+            /// writes in memory. A function whose vectors all fit then needs no frame for them.
+            pub fn leaveOut(a: *@This(), func: *const Function, register: []const u5) CodegenError!void {
+                const ops = func.insts.items(.op);
+                var bytes: u32 = 0;
+                for (ops, a.locs, register, 0..) |op, *loc, r, i| if (op == .stack_alloc) {
+                    if (r != 0) {
+                        loc.* = .{};
+                        continue;
+                    }
+                    loc.* = try stackObject(&bytes, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]);
+                    loc.val += a.locals_base;
+                };
+                const spills = alignUp(a.locals_base + bytes, 8);
+                const less = a.spills_base - spills;
+                // Both ends of the spills are at 8 bytes, and the frame ends at 16.
+                var end = spills;
+                for (a.locs) |*loc| if (loc.tag == .spill) {
+                    loc.val -= less;
+                    end = @max(end, loc.val + 8);
+                };
+                a.spills_base = spills;
+                a.frame_size = alignUp(end, 16);
+                for (ops, func.insts.items(.aux), a.locs) |op, aux, *loc| {
+                    if (op == .argument_area and aux == @backingInt(ssa.Area.incoming)) loc.val = a.frame_size;
+                }
+            }
         };
         pub const Clobbers = struct {
             callee_clobbers: ?[]const u32 = null,
@@ -239,6 +267,7 @@ pub fn For(comptime Config: type) type {
 
         fn callMask(func: *const Function, pos: usize, argc: usize, callee_clobbers: ?[]const u32) u16 {
             if (func.insts.items(.op)[pos] == .thread_addr) return Config.THREAD_LOST orelse 0;
+            if (func.insts.items(.op)[pos] == .vector and Config.vectorKeepsWords(ssa.VectorOp.decode(func.insts.items(.aux)[pos]))) return 0;
             const masks = callee_clobbers orelse return 0xffff;
             const target = func.insts.items(.aux)[pos];
             // A mask says what survives a return, not what survives unwinding.

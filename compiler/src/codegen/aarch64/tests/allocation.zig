@@ -584,6 +584,47 @@ test "native regalloc keeps multi-word constants hoisted over 1-word constants a
     }
 }
 
+test "vectors that have registers cost a leaf function no frame and leave its words where they are" {
+    const t = std.testing;
+    const a = t.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{ .ptr, .ptr, .ptr, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    var params: [6]ssa.ValueId = undefined;
+    for (&params, 0..) |*v, i| v.* = try b.param(@intCast(i));
+    try b.writeVar(0, entry, params[0]);
+    try b.writeVar(1, entry, try b.load128(.u64x2, params[2], 0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const p = try b.readVar(0, head);
+    const sum = try b.v128(.vadd_u64x2, try b.readVar(1, head), try b.load128(.u64x2, p, 0));
+    const next = try b.gep(p, try b.constU64(2), 8);
+    try b.writeVar(0, head, next);
+    try b.writeVar(1, head, sum);
+    try b.branch(try b.cmp(.cmp_ult, next, params[1]), head, done);
+    try b.sealBlock(head);
+    b.switchToBlock(done);
+    try b.store128(params[2], sum, 0);
+    try b.ret(try b.add(params[3], try b.mul(params[4], params[5])));
+    _ = try module.addFunction(a, try b.finish());
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+    try t.expectEqual(@as(u32, 0), image.fn_frame_sizes.items[0]);
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag == .windows or !@import("../../executable_memory.zig").live) return;
+    const code = try jit.loadJitBytes(std.mem.sliceAsBytes(image.words.items));
+    defer @import("../../../fast/os_fast.zig").unmapPages(code);
+    const input = [_]u64{ 1, 10, 2, 20, 3, 30, 4, 40 };
+    var total = [_]u64{ 100, 1000 };
+    const run: *const fn ([*]const u64, [*]const u64, *[2]u64, u64, u64, u64) callconv(.c) u64 = @ptrCast(code.ptr);
+    try t.expectEqual(@as(u64, 7 + 5 * 3), run(&input, input[input.len..].ptr, &total, 7, 5, 3));
+    try t.expectEqual([2]u64{ 110, 1100 }, total);
+}
+
 test "tail cycle changes arity, swaps possibly overlapping pointers and emits no calls" {
     const a = std.testing.allocator;
     var m: Module = .{};
