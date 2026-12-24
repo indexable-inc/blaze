@@ -47,7 +47,7 @@ cad-out,14382,417,31,0
 cad-picture,7286,157,20,0
 cad-poly,6210,167,14,0
 cad-print,4972,143,17,0
-cbor,2115,108,19,0
+cbor,2182,115,21,0
 cell,161,9,1,3
 cert,47906,1393,205,0
 channel,891,112,10,0
@@ -260,10 +260,10 @@ page-games,2009,86,17,0
 page-hill,456,25,2,14
 page-lessons,897,47,8,0
 page-mixer,291,13,4,0
-page-ocean,890,31,10,0
+page-ocean,909,32,11,0
 page-play,151,7,3,0
 page-relations,668,36,9,0
-page-ship,1013,63,9,0
+page-ship,1120,69,12,0
 page-wasm,786,70,0,70
 parallel,1642,81,11,2
 parquet,325,19,3,0
@@ -364,7 +364,7 @@ strx,1068,45,10,0
 swiss,2082,114,25,9
 syntax,46982,5021,147,1
 syntax-tree,10318,720,56,24
-sys,63412,2607,284,1845
+sys,63449,2612,285,1845
 sysmon,3344,96,21,0
 tab,3227,128,25,0
 tar,2936,128,24,0

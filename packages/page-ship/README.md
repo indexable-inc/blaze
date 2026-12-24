@@ -33,6 +33,11 @@ the station. [The body](src/body.bl) solves elbows and knees from wrist
 and ankle targets and draws the tools at the solved hand positions.
 The same [formation](src/formation.bl) supplies picking and both cameras.
 
+The watch count changes when the crew control moves. Dismissed sailors
+release their stations at once and stay in the formation on their way to
+the hatch. A recall preserves the current step until the sailor is below
+deck. After that, the sailor returns at the hatch.
+
 Run `blaze test packages/page-ship` to check the watch, routes, capsule
 ranges and tools. To compare draw buffers, pass the same time steps, wind,
 gale, helm, course change and flash to the prototype and the Blaze watch.
