@@ -82,9 +82,15 @@ impl Head {
 
     pub(crate) fn append<A: Allocator>(&self, out: &mut Vec<u8, A>, payload: &[u8]) {
         // Reserve the complete item before appending either part.
-        out.reserve(self.as_bytes().len().saturating_add(payload.len()));
-        out.extend_from_slice(self.as_bytes());
-        out.extend_from_slice(payload);
+        let head = self.as_bytes();
+        out.reserve(head.len().saturating_add(payload.len()));
+        match head {
+            [byte] => out.push(*byte),
+            _ => out.extend_from_slice(head),
+        }
+        if !payload.is_empty() {
+            out.extend_from_slice(payload);
+        }
     }
 }
 
