@@ -958,10 +958,9 @@ mod tests {
         assert!(wiped.as_slice().iter().all(|&b| b == 0));
 
         // Short ciphertext must fail with CiphertextTooShort.
-        assert_eq!(
-            with alloc = h.alloc() { aead.decrypt_in(nonce, &aad, &[0u8; 15]) }.map(|v| v.drop_with(h.alloc())),
-            Err(CryptoError::CiphertextTooShort { len: 15 })
-        );
+        let short = with alloc = h.alloc() { aead.decrypt_in(nonce, &aad, &[0u8; 15]) }
+            .map(|v| v.drop_with(h.alloc()));
+        assert_eq!(short, Err(CryptoError::CiphertextTooShort { len: 15 }));
     }
 
     #[test]
@@ -1145,10 +1144,9 @@ mod tests {
             let tag_pos = pt_len + tape.index(TAG_LEN, "tag_pos");
             let tag_bit = 1u8 << u8::try_from(tape.below(8, "tag_bit")).unwrap_or(0);
             bad_tag_ct.as_mut_slice()[tag_pos] ^= tag_bit;
-            assert_eq!(
-                with alloc = h.alloc() { aead.decrypt_in(nonce, aad.as_slice(), bad_tag_ct.as_slice()) }.map(|v| v.drop_with(h.alloc())),
-                Err(CryptoError::Auth(AuthError))
-            );
+            let bad_tag_result = with alloc = h.alloc() { aead.decrypt_in(nonce, aad.as_slice(), bad_tag_ct.as_slice()) }
+                .map(|v| v.drop_with(h.alloc()));
+            assert_eq!(bad_tag_result, Err(CryptoError::Auth(AuthError)));
 
             // Flip 1 bit in ciphertext (when non-empty) -> must be refused and wiped.
             if pt_len > 0 {
@@ -1172,10 +1170,9 @@ mod tests {
                 let aad_pos = tape.index(aad_len, "aad_pos");
                 let aad_bit = 1u8 << u8::try_from(tape.below(8, "aad_bit")).unwrap_or(0);
                 bad_aad.as_mut_slice()[aad_pos] ^= aad_bit;
-                assert_eq!(
-                    with alloc = h.alloc() { aead.decrypt_in(nonce, bad_aad.as_slice(), sealed.as_slice()) }.map(|v| v.drop_with(h.alloc())),
-                    Err(CryptoError::Auth(AuthError))
-                );
+                let bad_aad_result = with alloc = h.alloc() { aead.decrypt_in(nonce, bad_aad.as_slice(), sealed.as_slice()) }
+                    .map(|v| v.drop_with(h.alloc()));
+                assert_eq!(bad_aad_result, Err(CryptoError::Auth(AuthError)));
             }
         });
     }
