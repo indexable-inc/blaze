@@ -154,7 +154,8 @@ test "rust.session a crate only for unknown systems is told from one that fails 
         .{ .targets = "'aarch64-linux-android', 'thumbv7em-none-eabi'", .want = true },
         .{ .targets = "'aarch64-linux-android', 'thumbv7em-none-eabi'", .reason = "no_rule_matched: x", .want = false },
         .{ .targets = "'aarch64-linux-android', 'x86_64-unknown-linux-gnu'", .want = false },
-        .{ .targets = "'wasm32-unknown-unknown'", .reason = "gap: build outputs", .want = true },
+        .{ .targets = "'thumbv7em-none-eabi'", .reason = "gap: build outputs", .want = true },
+        .{ .targets = "'wasm32-unknown-unknown'", .reason = "gap: build outputs", .want = false },
         .{ .targets = "", .want = false },
     }) |case| {
         const root = try sample(a, case.reason, 3);
