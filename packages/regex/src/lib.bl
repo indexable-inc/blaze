@@ -138,6 +138,8 @@ pub enum RegexErrorKind {
     InvalidCaptureName,
     /// Duplicate named capture group name within the same pattern.
     DuplicateCaptureName,
+    /// The pattern names a newline, and [`ParseOptions::one_line`] says that no match has one.
+    NewlineInLine,
     /// Quantifier had nothing repeatable before it or malformed `{m,n}` syntax.
     InvalidQuantifier,
     /// Unrecognized or malformed inline flag group `(?...)`.
@@ -221,6 +223,9 @@ impl fmt::Display for RegexError {
                     "regex: byte {}: duplicate capture group name",
                     self.offset
                 )
+            }
+            RegexErrorKind::NewlineInLine => {
+                write!(f, "regex: byte {}: a match lies in one line, so it has no newline", self.offset)
             }
             RegexErrorKind::InvalidQuantifier => {
                 write!(f, "regex: byte {}: invalid quantifier", self.offset)
@@ -416,7 +421,8 @@ impl<A: Allocator> Regex<A> {
         let mut ast = parse::parse_pattern_internal(pattern, limits, options, storage, plant)?;
         let erased = Erased::new(&storage);
         with alloc = erased.handle() {
-            let nfa = nfa::compile_ast(&mut ast, limits, storage, plant)?;
+            let mut nfa = nfa::compile_ast(&mut ast, limits, storage, plant)?;
+            nfa.longest = options.longest;
             Ok(Self {
                 nfa,
                 named_captures: cap::Vec::try_from_slice(ast.named_captures.as_slice())
@@ -462,6 +468,18 @@ impl<A: Allocator> Regex<A> {
             }
         }
         None
+    }
+
+    /// A [`Scanner`] for this expression. With `groups` it can say where each group matched, which takes longer.
+    pub fn scanner<S: Allocator + Copy>(&self, groups: bool, storage: S) -> Result<Scanner<'_, A, S>, RegexError> {
+        let slots = if groups { self.nfa.num_slots() } else { 2 };
+        Ok(Scanner {
+            regex: self,
+            vm: PikeVmScratch::for_scan(self.nfa.state_count(), slots, storage)?,
+            tables: self.nfa.tables_for("", usize::MAX, storage)?,
+            spent: false,
+            slots,
+        })
     }
 
     /// Return `true` if `self` matches anywhere in `text` within `max_steps` PikeVM steps.
@@ -687,6 +705,62 @@ impl<A: Allocator> Regex<A> {
     }
 }
 
+/// Searches of many texts, one after the other, with one storage and with tables that stay.
+///
+/// A search with [`Regex::find`] makes its tables anew each time. For the lines of a file, or for its blocks,
+/// make one scanner and give it one text after the other:
+///
+/// ```ignore
+/// let mut scanner = regex.scanner(false, Global)?;
+/// for line in lines {
+///     scanner.begin(line);
+///     if let Some(found) = scanner.find_from(line, 0)? { … }
+/// }
+/// ```
+///
+/// The time stays linear in each text, as with every other search, so there is no limit to give.
+pub struct Scanner<'r, A: Allocator, S: Allocator> {
+    regex: &'r Regex<A>,
+    vm: PikeVmScratch<S>,
+    /// `None` when the characters have too many sorts.
+    tables: Option<Tables<S>>,
+    /// The tables gave up on the present text.
+    spent: bool,
+    slots: usize,
+}
+
+impl<'r, A: Allocator, S: Allocator + Copy> Scanner<'r, A, S> {
+    /// Says that `text` comes next.
+    #[inline]
+    pub fn begin(&mut self, text: &str) {
+        self.spent = false;
+        if let Some(tables) = &mut self.tables {
+            tables.renew(text.len());
+        }
+    }
+
+    /// The leftmost-first match of the present text at or after byte `start`, which must be a character boundary.
+    /// Anchors see what is before it.
+    pub fn find_from(&mut self, text: &str, start: usize) -> Result<Option<Match>, RegexError> {
+        let tables = if self.spent { None } else { self.tables.as_mut() };
+        let had = tables.is_some();
+        let mut search = Search::new(&self.regex.nfa, &mut self.vm, tables, self.slots, usize::MAX);
+        let found = search.next(text, start)?;
+        self.spent |= had && search.tables.is_none();
+        Ok(if found { self.vm.match_zero() } else { None })
+    }
+
+    /// The span of a group in the match that was found last, if the scanner keeps groups and this one took part.
+    #[inline]
+    pub fn group(&self, group: usize) -> Option<Match> {
+        let slots = self.vm.best_slots();
+        let first = group.checked_mul(2)?;
+        let start = slots.get(first).copied().flatten()?;
+        let end = slots.get(first.checked_add(1)?).copied().flatten()?;
+        Some(Match { start, end })
+    }
+}
+
 /// The searches of one operation, one after the other, which share their storage and their steps.
 struct Search<'r, A: Allocator, S: Allocator> {
     nfa: &'r Nfa<A>,
@@ -715,14 +789,15 @@ impl<'r, A: Allocator, S: Allocator + Copy> Search<'r, A, S> {
         let mut start = from;
         let mut stop = usize::MAX;
         if let Some(tables) = &mut self.tables {
-            match tables.find(self.nfa, text, from, self.slots == 0)? {
+            match tables.find(self.nfa, text, from, self.slots == 0, self.vm.empty_slots())? {
                 Found::Nothing => return Ok(false),
+                Found::Groups => return Ok(true),
                 Found::Match(found) => {
                     if self.slots <= 2 {
                         self.vm.set_match(found);
                         return Ok(true);
                     }
-                    // Only the threads know the groups, and now they have only the match to read.
+                    // Now the threads have only the match to read.
                     start = found.start;
                     stop = found.end;
                 }

@@ -31,6 +31,7 @@ const Meter = @import("../../fast/meter.zig").Meter;
 const DB = items.CrateDatabase;
 const A = std.mem.Allocator;
 const S = []const u8;
+const way = @import("way.zig");
 const Def = ids.Def;
 const T = tys.Term;
 const fold = types.fold;
@@ -2117,7 +2118,7 @@ pub const Queue = struct {
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spend(self.a, d, prices[count]);
-                    try coverage.failedFor(self, i, err);
+                    try coverage.instance(self, i, d, err);
                     continue;
                 };
                 if (self.workOf(i).linked != null) {
@@ -2145,8 +2146,9 @@ pub const Queue = struct {
                 if (coverage.digests) |all| try all.code.append(all.a, self.workOf(idx).digest);
                 try coverage.spend(self.a, self.ts.get(job.key).fn_def.def, price);
                 if (self.workOf(idx).failure) |err| {
+                    const d = self.ts.get(self.jobs.items[self.howOf(job).bounds orelse idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(idx, arena.allocator()) else null;
-                    try coverage.failedFor(self, self.howOf(job).bounds orelse idx, err);
+                    try coverage.instance(self, idx, d, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
         }
@@ -2297,10 +2299,13 @@ pub const Coverage = struct {
         }
     };
 
-    /// `why`: the fault of the item that is the cause. `chosen`: the types of the instance and who asked for it, for messages.
-    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null, chosen: []const u8 = "" };
+    /// `why`: the fault of the item that is the cause. `way`: which instance it is and who called it, if `ways` asks.
+    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null, way: Way = .{} };
     const Fault = @import("../types/cache.zig").Fault;
+    const Way = way.Way;
     root: ids.Crate,
+    /// Whether each failure of an instance says how the program gets there.
+    ways: bool = false,
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
     /// one fails only the crate that reaches it from outside.
     offered: usize = 0,
@@ -2343,27 +2348,13 @@ pub const Coverage = struct {
         return slot.value_ptr.*;
     }
 
-    /// The same for the instance that job `i` is, whose types it keeps: another instance of the function may compile.
-    fn failedFor(c: *Coverage, q: *Queue, i: usize, err: anyerror) !void {
-        const f = q.ts.get(q.jobs.items[i].key).fn_def;
+    /// Job `i` failed with `err`, in the function `d`.
+    fn instance(c: *Coverage, q: *Queue, i: usize, d: Def, err: anyerror) !void {
         const n = c.failures.items.len;
-        try c.failed(q, f.def, err);
-        if (c.failures.items.len == n) return;
-        var names_: std.ArrayList(u8) = .empty;
-        for (q.ts.items(f.args)) |arg| if (arg.sort == .ty)
-            try names_.print(q.a, "{s}`{s}`", .{ if (names_.items.len == 0) "" else ", ", try @import("intrinsics.zig").typeName(q, arg.term()) });
-        if (names_.items.len == 0) return;
-        // The nearest callers. The one whose own text chose the types is most often among them.
-        var at = i;
-        for (0..6) |k| {
-            const up = q.jobs.items[at].parent;
-            if (up == at) break;
-            at = up;
-            const caller = q.ts.get(q.jobs.items[at].key).fn_def.def;
-            const name = if (caller.isMade()) "<made>" else if (q.q.kind(caller) == .closure) "<closure>" else q.q.text(q.q.name(caller));
-            try names_.print(q.a, "{s}{s}", .{ if (k == 0) ", asked for by " else " <- ", name });
-        }
-        c.failures.items[n].chosen = names_.items;
+        try c.failed(q, d, err);
+        if (c.ways) for (c.failures.items[n..]) |*f| {
+            f.way = try way.of(q, i);
+        };
     }
 
     pub fn failed(c: *Coverage, q: *Queue, d: Def, err: anyerror) !void {

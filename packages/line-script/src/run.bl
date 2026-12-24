@@ -1,0 +1,1287 @@
+//! Runs a program.
+
+use crate::number;
+use crate::print::{length, offset, printf, push_number};
+use crate::record::{Record, Split, apart};
+use crate::streams::{End, Reader, Writer, answer, shell};
+use crate::table::{Look, Table};
+use crate::token::{Builtin, unescaped};
+use crate::tree::{Array, Expr, From, How, Op, Order, Pattern, Place, Program, Special, Stmt, To, When};
+use crate::value::{Value, true_input};
+use posix_patterns::{Dialect, Finder, Walk, With};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::io;
+use std::rc::Rc;
+
+/// Why the statements end before the last.
+#[derive(Debug)]
+pub type Stop {
+    Break
+    | Continue
+    | Next
+    | NextFile
+    | Exit
+    | Return(Box<Value>)
+    | /// Boxed, so that what can fail gives a small value.
+      Fault(Box<String>)
+}
+
+pub type Options(
+    /// Variables that are set before the program begins.
+    pub set: Vec<(String, String)>,
+    /// `ARGV`, with the name of the program first.
+    pub words: Vec<String>,
+    /// No commands, and no files but those of `ARGV`.
+    pub safe: bool = false,
+)
+
+/// Runs a program and gives its status.
+pub fn run(program: &Program, options: &Options, move out: Box<dyn io::Write>) -> Result<u8, String> {
+    let mut machine = Machine::new(&program, options, move out)?;
+    let ran = machine.all();
+    let closed = machine.close();
+    match move ran {
+        Ok(()) | Err(Stop::Exit) => closed.map(|()| machine.status),
+        Err(Stop::Fault(error)) => Err(*error),
+        Err(Stop::Break | Stop::Continue | Stop::Next | Stop::NextFile | Stop::Return(_)) => Err("a statement stands where it cannot be".to_owned()),
+    }
+}
+
+type Machine<'p>(
+    program: &'p Program,
+    globals: Vec<Value>,
+    /// The arrays: first one for each global name, then those of the functions that run.
+    tables: Vec<Table>,
+    /// The variables of the functions that run, and where those of the innermost begin.
+    owned: Vec<Owned>,
+    base: usize,
+    depth: usize = 0,
+    /// The patterns that stand in the program, and then those made of texts.
+    patterns: Vec<Finder<'static>>,
+    made: HashMap<Vec<u8>, usize>,
+    record: Record,
+    records: f64 = 0.0,
+    file_records: f64 = 0.0,
+    /// FS, RS, RSTART, RLENGTH and FILENAME by the number of the special name. The others are where they are used.
+    specials: Vec<Value>,
+    out_separator: Vec<u8>,
+    out_end: Vec<u8>,
+    subscript: Vec<u8>,
+    convert: Vec<u8>,
+    out_number: Vec<u8>,
+    end: End = End::Byte(b'\n'),
+    /// Which rules with two patterns are between them.
+    within: Vec<bool>,
+    out: Writer,
+    writers: Vec<(Vec<u8>, How, Writer)> = Vec::new(),
+    readers: Vec<(Vec<u8>, bool, Reader)> = Vec::new(),
+    /// The next word of ARGV to read, and whether any was a file.
+    word: usize = 1,
+    any: bool = false,
+    argc: usize,
+    argv: usize,
+    status: u8 = 0,
+    seed: f64 = 0.0,
+    random: u64 = 0,
+    safe: bool,
+    /// Whether some file could not be read.
+    missing: bool = false,
+    /// Buffers that are not in use.
+    spare: Vec<Vec<u8>> = Vec::new(),
+)
+
+type Owned { Value(Value) | Table(usize) }
+
+/// Calls within calls.
+const DEEPEST: usize = 10_000;
+
+impl<'p> Machine<'p> {
+    fn new(program: &'p Program, options: &Options, move out: Box<dyn io::Write>) -> Result<Machine<'p>, String> {
+        let named = |name: &str| program.names.iter().position(|named| named.name == name).unwrap_or(0);
+        let mut patterns = Vec::new();
+        for pattern in &program.patterns {
+            patterns.push(finder(pattern)?);
+        }
+        let mut specials = vec![Value::Unset; 13];
+        specials[Special::Separator as usize] = Value::text(b" ");
+        specials[Special::End as usize] = Value::text(b"\n");
+        specials[Special::Start as usize] = Value::Number(0.0);
+        specials[Special::Length as usize] = Value::Number(-1.0);
+        let mut machine = Machine {
+            program,
+            globals: vec![Value::Unset; program.names.len()],
+            tables: program.names.iter().map(|_| Table { .. }).collect(),
+            owned: Vec::new(),
+            base: 0,
+            patterns,
+            made: HashMap::new(),
+            record: Record { .. },
+            specials,
+            within: vec![false; program.rules.len()],
+            out: Writer::new(move out, false),
+            argc: named("ARGC"),
+            argv: named("ARGV"),
+            out_separator: b" ".to_vec(),
+            out_end: b"\n".to_vec(),
+            subscript: b"\x1C".to_vec(),
+            convert: b"%.6g".to_vec(),
+            out_number: b"%.6g".to_vec(),
+            safe: options.safe,
+            ..
+        };
+        let environ = named("ENVIRON");
+        for (name, value) in std::env::vars_os() {
+            *machine.tables[environ].at(Look::of(name.as_encoded_bytes())) = Value::input(value.as_encoded_bytes());
+        }
+        for (at, word) in options.words.iter().enumerate() {
+            *machine.tables[machine.argv].at(Look::Whole(at as i64)) = Value::input(word.as_bytes());
+        }
+        machine.globals[machine.argc] = Value::Number(options.words.len() as f64);
+        for (name, text) in &options.set {
+            machine.assign(name, text)?;
+        }
+        Ok(machine)
+    }
+
+    /// What `-v` and words such as `name=text` do.
+    fn assign(mut self, name: &str, text: &str) -> Result<(), String> {
+        let value = Value::input(&unescaped(text));
+        if let Some((_, special)) = crate::tree::SPECIALS.iter().find(|(known, _)| *known == name) {
+            return match self.set_special(*special, move value) {
+                Err(Stop::Fault(error)) => Err(*error),
+                Ok(()) | Err(_) => Ok(()),
+            };
+        }
+        // A name that the program does not have needs no value.
+        if let Some(at) = self.program.names.iter().position(|named| named.name == name) {
+            if self.program.names[at].array {
+                return Err(format!("{name} is an array"));
+            }
+            self.globals[at] = value;
+        }
+        Ok(())
+    }
+
+    fn all(mut self) -> Result<(), Stop> {
+        let program = self.program;
+        let ran = self.main(program);
+        // `exit` still runs what stands behind END, unless it is there.
+        match move ran {
+            Ok(()) | Err(Stop::Exit) => {},
+            Err(stop) => return Err(stop),
+        }
+        for body in &program.finish {
+            self.statements(body)?;
+        }
+        Ok(())
+    }
+
+    fn main(mut self, program: &'p Program) -> Result<(), Stop> {
+        for body in &program.begin {
+            self.statements(body)?;
+        }
+        if program.rules.is_empty() && program.finish.is_empty() {
+            return Ok(());
+        }
+        while self.read()? {
+            match self.rules(program) {
+                Ok(()) | Err(Stop::Next) => {},
+                Err(Stop::NextFile) => self.record.leave(),
+                Err(stop) => return Err(stop),
+            }
+        }
+        Ok(())
+    }
+
+    fn rules(mut self, program: &'p Program) -> Result<(), Stop> {
+        for (at, rule) in program.rules.iter().enumerate() {
+            let run = match &rule.when {
+                When::Always => true,
+                When::If(expr) => self.truth(expr)?,
+                When::Between(first, last) => {
+                    let run = self.within[at] || self.truth(first)?;
+                    if run {
+                        self.within[at] = !self.truth(last)?;
+                    }
+                    run
+                },
+            };
+            if !run {
+                continue;
+            }
+            match &rule.body {
+                Some(body) => self.statements(body)?,
+                None => {
+                    let line = self.record.whole(&self.out_separator, &self.convert);
+                    let out = self.out.buffer();
+                    out.extend_from_slice(line);
+                    out.extend_from_slice(&self.out_end);
+                    self.out.filled().map_err(fault)?;
+                },
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the next record of the main input in `record`.
+    fn read(mut self) -> Result<bool, Stop> {
+        loop {
+            if !self.record.is_open() && !self.open()? {
+                return Ok(false);
+            }
+            if self.record.next(&mut self.end).map_err(fault)? {
+                self.records += 1.0;
+                self.file_records += 1.0;
+                return Ok(true);
+            }
+            self.record.leave();
+        }
+    }
+
+    /// Goes on with the next file.
+    fn open(mut self) -> Result<bool, Stop> {
+        loop {
+            let count = self.globals[self.argc].number() as usize;
+            if self.word >= count {
+                if self.any {
+                    return Ok(false);
+                }
+                // Without a file the standard input is read, once.
+                self.any = true;
+                self.record.open(Reader::file("-").map_err(fault)?);
+                return Ok(true);
+            }
+            let at = self.word;
+            self.word += 1;
+            let mut word = Vec::new();
+            if let Some(value) = self.tables[self.argv].get(Look::Whole(at as i64)) {
+                value.push(&self.convert, mut word);
+            }
+            if word.is_empty() {
+                continue;
+            }
+            let word = String::from_utf8_lossy(&word).into_owned();
+            if let Some((name, text)) = word.split_once('=') && is_name(name) {
+                self.assign(name, text).map_err(refused)?;
+                continue;
+            }
+            self.any = true;
+            let opened = Reader::file(&word);
+            match move opened {
+                Ok(reader) => {
+                    self.record.open(move reader);
+                    self.file_records = 0.0;
+                    self.specials[Special::Name as usize] = Value::text(word.as_bytes());
+                    return Ok(true);
+                },
+                Err(error) => {
+                    self.missing = true;
+                    self.status = 2;
+                    self.out.flush().map_err(fault)?;
+                    eprintln!("awk: {word}: {}", tool::why(&error));
+                },
+            }
+        }
+    }
+
+    fn close(mut self) -> Result<(), String> {
+        let written = self.out.flush().map_err(|error| tool::why(&error));
+        for (_, _, writer) in std::mem::take(&mut self.writers) {
+            writer.close();
+        }
+        for (_, _, reader) in std::mem::take(&mut self.readers) {
+            reader.close();
+        }
+        written
+    }
+
+    fn statements(mut self, all: &'p [Stmt]) -> Result<(), Stop> {
+        for one in all {
+            self.statement(one)?;
+        }
+        Ok(())
+    }
+
+    fn statement(mut self, statement: &'p Stmt) -> Result<(), Stop> {
+        match statement {
+            Stmt::Expr(expr) => self.effect(expr),
+            Stmt::Print(parts, to) => {
+                let mut line = self.room();
+                for (at, part) in parts.iter().enumerate() {
+                    if at > 0 {
+                        line.extend_from_slice(&self.out_separator);
+                    }
+                    self.printed(part, mut line)?;
+                }
+                if parts.is_empty() {
+                    line.extend_from_slice(self.record.whole(&self.out_separator, &self.convert));
+                }
+                line.extend_from_slice(&self.out_end);
+                self.write(&line, to.as_ref())?;
+                self.spare.push(move line);
+                Ok(())
+            },
+            Stmt::Printf(parts, to) => {
+                let line = self.formatted(parts)?;
+                self.write(&line, to.as_ref())?;
+                self.spare.push(move line);
+                Ok(())
+            },
+            Stmt::If(when, yes, no) => if self.truth(when)? { self.statements(yes) } else { self.statements(no) },
+            Stmt::While(when, body) => {
+                while self.truth(when)? {
+                    if !self.turn(body)? {
+                        break;
+                    }
+                }
+                Ok(())
+            },
+            Stmt::Until(body, when) => {
+                while self.turn(body)? && self.truth(when)? {}
+                Ok(())
+            },
+            Stmt::For(first, when, then, body) => {
+                self.statements(first)?;
+                loop {
+                    if let Some(when) = when && !self.truth(when)? {
+                        break;
+                    }
+                    if !self.turn(body)? {
+                        break;
+                    }
+                    self.statements(then)?;
+                }
+                Ok(())
+            },
+            Stmt::ForIn(place, array, body) => {
+                let number = self.table(array);
+                for key in self.tables[number].keys() {
+                    // One that a turn before deleted does not come.
+                    if !self.tables[number].has(key.look()) {
+                        continue;
+                    }
+                    let mut text = Vec::new();
+                    key.push(mut text);
+                    self.set(place, Value::Input(Rc::new(move text)))?;
+                    if !self.turn(body)? {
+                        break;
+                    }
+                }
+                Ok(())
+            },
+            Stmt::Break => Err(Stop::Break),
+            Stmt::Continue => Err(Stop::Continue),
+            Stmt::Next => Err(Stop::Next),
+            Stmt::NextFile => Err(Stop::NextFile),
+            Stmt::Exit(status) => {
+                if let Some(status) = status {
+                    let status = self.number(status)?;
+                    self.status = (status as i64 & 0xFF) as u8;
+                }
+                Err(Stop::Exit)
+            },
+            Stmt::Return(value) => {
+                let value = match value {
+                    Some(value) => self.value(value)?,
+                    None => Value::Unset,
+                };
+                Err(Stop::Return(Box::new(move value)))
+            },
+            Stmt::Delete(array, subscripts) => {
+                let number = self.table(array);
+                if subscripts.is_empty() {
+                    self.tables[number].clear();
+                    return Ok(());
+                }
+                self.with_key(subscripts, |machine, key| machine.tables[number].remove(key))
+            },
+        }
+    }
+
+    /// One turn of a loop. No more follow after a `break`.
+    fn turn(mut self, body: &'p [Stmt]) -> Result<bool, Stop> {
+        match self.statements(body) {
+            Ok(()) | Err(Stop::Continue) => Ok(true),
+            Err(Stop::Break) => Ok(false),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// An empty buffer.
+    fn room(mut self) -> Vec<u8> {
+        let mut room = self.spare.pop().unwrap_or_default();
+        room.clear();
+        room
+    }
+
+    /// Runs an expression whose value nobody wants.
+    fn effect(mut self, expr: &'p Expr) -> Result<(), Stop> {
+        if let Expr::Step(place, by, _) = expr {
+            self.step(place, by)?;
+        } else if let Expr::Change(place, op, value) = expr {
+            self.change(place, op, value)?;
+        } else if let Expr::Set(place, value) = expr {
+            let value = self.value(value)?;
+            self.set(place, move value)?;
+        } else {
+            self.value(expr)?;
+        }
+        Ok(())
+    }
+
+    fn table(self, array: &Array) -> usize {
+        match array {
+            Array::Global(at) => at,
+            Array::Own(at) => match self.owned.get(self.base + at) {
+                Some(Owned::Table(number)) => *number,
+                // A name that is an array has a table.
+                Some(Owned::Value(_)) | None => 0,
+            },
+        }
+    }
+
+    /// Calls `then` with the key that the subscripts make.
+    fn with_key<T>(mut self, subscripts: &'p [Expr], move then: impl FnOnce(&mut Self, Look<'_>) -> T) -> Result<T, Stop> {
+        if let [only] = subscripts {
+            if let Expr::Get(Place::Field(at)) = only && at > 0 && self.record.changed().is_none() {
+                let mut key = self.room();
+                key.extend_from_slice(self.record.field(at).unwrap_or(b""));
+                let done = then(mut self, Look::of(&key));
+                self.spare.push(move key);
+                return Ok(done);
+            }
+            let value = self.value(only)?;
+            if let Value::Number(number) = &value && let Some(key) = Look::whole(*number) {
+                return Ok(then(mut self, key));
+            }
+            if let Value::Text(text) | Value::Input(text) = &value {
+                return Ok(then(mut self, Look::of(text)));
+            }
+            let mut key = self.room();
+            value.push(&self.convert, mut key);
+            let done = then(mut self, Look::of(&key));
+            self.spare.push(move key);
+            return Ok(done);
+        }
+        let mut key = self.room();
+        for (at, one) in subscripts.iter().enumerate() {
+            if at > 0 {
+                key.extend_from_slice(&self.subscript);
+            }
+            self.text(one, mut key)?;
+        }
+        let done = then(mut self, Look::of(&key));
+        self.spare.push(move key);
+        Ok(done)
+    }
+
+    fn get(mut self, place: &'p Place) -> Result<Value, Stop> {
+        Ok(match place {
+            Place::Global(at) => self.globals[at].clone(),
+            Place::Own(at) => match self.owned.get(self.base + at) {
+                Some(Owned::Value(value)) => value.clone(),
+                Some(Owned::Table(_)) | None => Value::Unset,
+            },
+            Place::Special(special) => self.special(special),
+            Place::Field(at) => self.field(at),
+            Place::FieldAt(at) => {
+                let at = self.field_number(at)?;
+                self.field(at)
+            },
+            Place::Item(array, subscripts) => {
+                let number = self.table(array);
+                self.with_key(subscripts, |machine, key| machine.tables[number].at(key).clone())?
+            },
+        })
+    }
+
+    fn field_number(mut self, expr: &'p Expr) -> Result<usize, Stop> {
+        let number = self.number(expr)?;
+        if number.is_nan() || number < 0.0 {
+            return Err(refused(format!("there is no field {number}")));
+        }
+        Ok(number as usize)
+    }
+
+    fn field(mut self, at: usize) -> Value {
+        if at == 0 {
+            return Value::input(self.record.whole(&self.out_separator, &self.convert));
+        }
+        if let Some(own) = self.record.changed() {
+            return own.get(at - 1).cloned().unwrap_or(Value::Unset);
+        }
+        self.record.field(at).map_or(Value::Unset, Value::input)
+    }
+
+    fn special(mut self, special: Special) -> Value {
+        match special {
+            Special::Fields => Value::Number(self.record.count() as f64),
+            Special::Records => Value::Number(self.records),
+            Special::FileRecords => Value::Number(self.file_records),
+            Special::OutSeparator => Value::text(&self.out_separator),
+            Special::OutEnd => Value::text(&self.out_end),
+            Special::Subscript => Value::text(&self.subscript),
+            Special::Convert => Value::text(&self.convert),
+            Special::OutNumber => Value::text(&self.out_number),
+            Special::Separator | Special::End | Special::Start | Special::Length | Special::Name => self.specials[special as usize].clone(),
+        }
+    }
+
+    fn set(mut self, place: &'p Place, move value: Value) -> Result<(), Stop> {
+        match place {
+            Place::Global(at) => self.globals[at] = value,
+            Place::Own(at) => {
+                let at = self.base + at;
+                if let Some(owned) = self.owned.get_mut(at) {
+                    *owned = Owned::Value(value);
+                }
+            },
+            Place::Special(special) => self.set_special(special, move value)?,
+            Place::Field(at) => self.set_field(at, move value),
+            Place::FieldAt(at) => {
+                let at = self.field_number(at)?;
+                self.set_field(at, move value);
+            },
+            Place::Item(array, subscripts) => {
+                let number = self.table(array);
+                self.with_key(subscripts, |machine, key| *machine.tables[number].at(key) = value)?;
+            },
+        }
+        Ok(())
+    }
+
+    fn set_field(mut self, at: usize, move value: Value) {
+        if at > 0 {
+            return self.record.set_field(at, move value);
+        }
+        let mut text = self.room();
+        value.push(&self.convert, mut text);
+        self.record.set(&text);
+        self.spare.push(move text);
+    }
+
+    fn set_special(mut self, special: Special, move value: Value) -> Result<(), Stop> {
+        let mut text = Vec::new();
+        value.push(&self.convert, mut text);
+        match special {
+            Special::Fields => {
+                let count = value.number();
+                if count < 0.0 {
+                    return Err(refused(format!("NF cannot be {count}")));
+                }
+                self.record.set_count(count as usize);
+            },
+            Special::Records => self.records = value.number(),
+            Special::FileRecords => self.file_records = value.number(),
+            Special::OutSeparator => {
+                // A line that waits to be put together has the old one.
+                self.record.whole(&self.out_separator, &self.convert);
+                self.out_separator = text;
+            },
+            Special::OutEnd => self.out_end = text,
+            Special::Subscript => self.subscript = text,
+            Special::Convert => self.convert = text,
+            Special::OutNumber => self.out_number = text,
+            Special::Separator => {
+                self.specials[special as usize] = value;
+                self.set_split(&text)?;
+            },
+            Special::End => {
+                self.end = match text.as_slice() {
+                    [] => End::Paragraph,
+                    [byte] => End::Byte(*byte),
+                    _ => End::Pattern(finder(&String::from_utf8_lossy(&text)).map_err(refused)?),
+                };
+                self.specials[special as usize] = value;
+                let mut by = Vec::new();
+                self.specials[Special::Separator as usize].push(&self.convert, mut by);
+                self.set_split(&by)?;
+            },
+            Special::Start | Special::Length | Special::Name => self.specials[special as usize] = value,
+        }
+        Ok(())
+    }
+
+    fn set_split(mut self, by: &[u8]) -> Result<(), Stop> {
+        let lines = matches!(self.end, End::Paragraph);
+        let split = Split::new(by, lines).map_err(refused)?;
+        self.record.set_split(move split);
+        Ok(())
+    }
+
+    /// Adds to a number and gives the old one.
+    fn step(mut self, place: &'p Place, by: f64) -> Result<f64, Stop> {
+        self.update(place, |old| old + by)
+    }
+
+    /// Puts another number in the place of one, and gives the old one.
+    fn update(mut self, place: &'p Place, move new: impl FnOnce(f64) -> f64) -> Result<f64, Stop> {
+        let slot = match place {
+            Place::Global(at) => &mut self.globals[at],
+            Place::Own(at) => {
+                let at = self.base + at;
+                let Some(Owned::Value(value)) = self.owned.get_mut(at) else { return Ok(0.0) };
+                value
+            },
+            Place::Item(array, subscripts) => {
+                let number = self.table(array);
+                return self.with_key(subscripts, |machine, key| {
+                    let slot = machine.tables[number].at(key);
+                    let old = slot.number();
+                    *slot = Value::Number(new(old));
+                    old
+                });
+            },
+            Place::Special(_) | Place::Field(_) | Place::FieldAt(_) => {
+                // The place is only looked for once.
+                let at = match place {
+                    Place::FieldAt(at) => Some(self.field_number(at)?),
+                    Place::Field(at) => Some(at),
+                    Place::Special(_) | Place::Global(_) | Place::Own(_) | Place::Item(..) => None,
+                };
+                let old = match at {
+                    Some(at) => self.field(at).number(),
+                    None => self.get(place)?.number(),
+                };
+                let value = Value::Number(new(old));
+                match at {
+                    Some(at) => self.set_field(at, move value),
+                    None => self.set(place, move value)?,
+                }
+                return Ok(old);
+            },
+        };
+        let old = slot.number();
+        *slot = Value::Number(new(old));
+        Ok(old)
+    }
+
+    /// `x += y` and its like. The value is the new one.
+    fn change(mut self, place: &'p Place, op: Op, value: &'p Expr) -> Result<f64, Stop> {
+        let right = self.number(value)?;
+        if right == 0.0 && matches!(op, Op::Divide | Op::Rest) {
+            return Err(refused("division by zero".to_owned()));
+        }
+        let mut made = 0.0;
+        self.update(place, |old| {
+            made = apply(op, old, right);
+            made
+        })?;
+        Ok(made)
+    }
+
+    fn number(mut self, expr: &'p Expr) -> Result<f64, Stop> {
+        Ok(match expr {
+            Expr::Number(number) => number,
+            Expr::Get(Place::Global(at)) => self.globals[at].number(),
+            Expr::Get(Place::Field(at)) if at > 0 && self.record.changed().is_none() => self.record.field(at).map_or(0.0, number::leading),
+            Expr::Get(Place::Special(Special::Records)) => self.records,
+            Expr::Get(Place::Special(Special::Fields)) => self.record.count() as f64,
+            Expr::Get(place) => self.get(place)?.number(),
+            Expr::Change(place, op, value) => self.change(place, op, value)?,
+            Expr::Step(place, by, old) => {
+                let before = self.step(place, by)?;
+                if old { before } else { before + by }
+            },
+            Expr::Binary(op, left, right) => {
+                let left = self.number(left)?;
+                let right = self.number(right)?;
+                if right == 0.0 && matches!(op, Op::Divide | Op::Rest) {
+                    return Err(refused("division by zero".to_owned()));
+                }
+                apply(op, left, right)
+            },
+            Expr::Minus(value) => -self.number(value)?,
+            Expr::Plus(value) => self.number(value)?,
+            Expr::Not(_) | Expr::And(..) | Expr::Or(..) | Expr::Compare(..) | Expr::Match(..) | Expr::In(..) => f64::from(u8::from(self.truth(expr)?)),
+            Expr::Text(_) | Expr::Set(..) | Expr::Join(_) | Expr::If(..) | Expr::Call(..) | Expr::Builtin(..) | Expr::Split(..) | Expr::Replace(..)
+            | Expr::Find(..) | Expr::GetLine(..) | Expr::List(_) => self.value(expr)?.number(),
+        })
+    }
+
+    fn truth(mut self, expr: &'p Expr) -> Result<bool, Stop> {
+        Ok(match expr {
+            Expr::Not(value) => !self.truth(value)?,
+            Expr::And(left, right) => self.truth(left)? && self.truth(right)?,
+            Expr::Or(left, right) => self.truth(left)? || self.truth(right)?,
+            Expr::Compare(order, left, right) => self.compare(order, left, right)?,
+            Expr::Match(on, pattern, not) => self.matches(on, pattern)? != not,
+            Expr::In(subscripts, array) => {
+                let number = self.table(array);
+                self.with_key(subscripts, |machine, key| machine.tables[number].has(key))?
+            },
+            Expr::Get(Place::Field(at)) if at > 0 && self.record.changed().is_none() => self.record.field(at).is_some_and(true_input),
+            Expr::Number(_) | Expr::Binary(..) | Expr::Change(..) | Expr::Step(..) | Expr::Minus(_) | Expr::Plus(_) => self.number(expr)? != 0.0,
+            Expr::Get(_) | Expr::Text(_) | Expr::Set(..) | Expr::Join(_) | Expr::If(..) | Expr::Call(..) | Expr::Builtin(..) | Expr::Split(..)
+            | Expr::Replace(..) | Expr::Find(..) | Expr::GetLine(..) | Expr::List(_) => self.value(expr)?.truth(),
+        })
+    }
+
+    fn compare(mut self, order: Order, left: &'p Expr, right: &'p Expr) -> Result<bool, Stop> {
+        let found = match (left, right) {
+            // The most common ones make no value.
+            (Expr::Get(Place::Field(at)), Expr::Number(number)) if *at > 0 && self.record.changed().is_none() => {
+                match self.record.field(*at).and_then(number::whole) {
+                    Some(own) => own.partial_cmp(number),
+                    None => match self.record.field(*at) {
+                        Some(text) => {
+                            let mut other = Vec::new();
+                            push_number(*number, &self.convert, mut other);
+                            Some(text.cmp(other.as_slice()))
+                        },
+                        None => 0.0.partial_cmp(number),
+                    },
+                }
+            },
+            (Expr::Get(Place::Field(at)), Expr::Text(text)) if *at > 0 && self.record.changed().is_none() => {
+                Some(self.record.field(*at).unwrap_or(b"").cmp(text.as_slice()))
+            },
+            _ if is_number(left) && is_number(right) => {
+                let left = self.number(left)?;
+                left.partial_cmp(&self.number(right)?)
+            },
+            _ => {
+                let left = self.value(left)?;
+                let right = self.value(right)?;
+                left.compare(&right, &self.convert)
+            },
+        };
+        Ok(match order {
+            Order::Less => found == Some(Ordering::Less),
+            Order::AtMost => matches!(found, Some(Ordering::Less | Ordering::Equal)),
+            Order::Equal => found == Some(Ordering::Equal),
+            Order::Other => found != Some(Ordering::Equal),
+            Order::AtLeast => matches!(found, Some(Ordering::Greater | Ordering::Equal)),
+            Order::More => found == Some(Ordering::Greater),
+        })
+    }
+
+    /// The number of a pattern in `patterns`.
+    fn pattern(mut self, pattern: &'p Pattern) -> Result<usize, Stop> {
+        let expr = match pattern {
+            Pattern::Known(number) => return Ok(number),
+            Pattern::Made(expr) => &*expr,
+        };
+        let mut text = self.room();
+        self.text(expr, mut text)?;
+        let number = self.made(&text)?;
+        self.spare.push(move text);
+        Ok(number)
+    }
+
+    /// The number of the pattern that a text is.
+    fn made(mut self, text: &[u8]) -> Result<usize, Stop> {
+        if let Some(number) = self.made.get(text) {
+            return Ok(*number);
+        }
+        let number = self.patterns.len();
+        self.patterns.push(finder(&String::from_utf8_lossy(text)).map_err(refused)?);
+        self.made.insert(text.to_vec(), number);
+        Ok(number)
+    }
+
+    fn matches(mut self, on: &'p Expr, pattern: &'p Pattern) -> Result<bool, Stop> {
+        let number = self.pattern(pattern)?;
+        if let Expr::Get(Place::Field(at)) = on && (at == 0 || self.record.changed().is_none()) {
+            let text = if at == 0 { self.record.whole(&self.out_separator, &self.convert) } else { self.record.field(at).unwrap_or(b"") };
+            return Ok(self.patterns[number].on(text).find(0).is_some());
+        }
+        let mut text = self.room();
+        self.text(on, mut text)?;
+        let found = self.patterns[number].on(&text).find(0).is_some();
+        self.spare.push(move text);
+        Ok(found)
+    }
+
+    /// Appends the text of an expression.
+    fn text(mut self, expr: &'p Expr, mut out: Vec<u8>) -> Result<(), Stop> {
+        if let Expr::Text(text) = expr {
+            out.extend_from_slice(text);
+        } else if let Expr::Join(parts) = expr {
+            for part in parts {
+                self.text(part, mut out)?;
+            }
+        } else if let Expr::Get(Place::Field(at)) = expr && (at == 0 || self.record.changed().is_none()) {
+            let text = if at == 0 { self.record.whole(&self.out_separator, &self.convert) } else { self.record.field(at).unwrap_or(b"") };
+            out.extend_from_slice(text);
+        } else if let Expr::Get(Place::Global(at)) = expr {
+            self.globals[at].push(&self.convert, mut out);
+        } else {
+            let value = self.value(expr)?;
+            value.push(&self.convert, mut out);
+        }
+        Ok(())
+    }
+
+    /// Appends what `print` writes for an expression.
+    fn printed(mut self, expr: &'p Expr, mut out: Vec<u8>) -> Result<(), Stop> {
+        if is_number(expr) || matches!(expr, Expr::Get(Place::Global(_) | Place::Own(_) | Place::Item(..)) | Expr::Call(..) | Expr::If(..) | Expr::Set(..)) {
+            let value = self.value(expr)?;
+            value.push(&self.out_number, mut out);
+            return Ok(());
+        }
+        self.text(expr, mut out)
+    }
+
+    fn formatted(mut self, parts: &'p [Expr]) -> Result<Vec<u8>, Stop> {
+        let mut out = self.room();
+        let [format, rest @ ..] = parts else { return Ok(out) };
+        let mut text = self.room();
+        self.text(format, mut text)?;
+        let mut values = Vec::with_capacity(rest.len());
+        for part in rest {
+            values.push(self.value(part)?);
+        }
+        if !printf(&text, &values, &self.convert, mut out) {
+            return Err(refused("printf has fewer values than its format needs".to_owned()));
+        }
+        self.spare.push(move text);
+        Ok(out)
+    }
+
+    fn write(mut self, bytes: &[u8], to: Option<&'p To>) -> Result<(), Stop> {
+        let Some(to) = to else {
+            self.out.buffer().extend_from_slice(bytes);
+            return self.out.filled().map_err(fault);
+        };
+        let mut name = self.room();
+        self.text(&to.name, mut name)?;
+        if to.how != .Command && matches!(name.as_slice(), b"/dev/stdout" | b"-") {
+            self.out.buffer().extend_from_slice(bytes);
+            return self.out.filled().map_err(fault);
+        }
+        let command = to.how == .Command;
+        let known = self.writers.iter().position(|(own, how, _)| *own == name && (*how == .Command) == command);
+        let at = match known {
+            Some(at) => at,
+            None => {
+                self.careful()?;
+                let text = String::from_utf8_lossy(&name).into_owned();
+                // What was printed before comes before what the command prints.
+                self.out.flush().map_err(fault)?;
+                let writer = if command { Writer::command(&text) } else { Writer::file(&text, to.how == .More) };
+                let writer = writer.map_err(|error| refused(format!("{text}: {}", tool::why(&error))))?;
+                self.writers.push((name.clone(), to.how, writer));
+                self.writers.len() - 1
+            },
+        };
+        self.spare.push(move name);
+        let (_, _, writer) = &mut self.writers[at];
+        writer.buffer().extend_from_slice(bytes);
+        writer.filled().map_err(fault)
+    }
+
+    fn careful(self) -> Result<(), Stop> {
+        if self.safe { Err(refused("--safe allows no commands and no other files".to_owned())) } else { Ok(()) }
+    }
+
+    /// Writes all that waits, before somebody else reads or writes.
+    fn flush(mut self) -> Result<(), Stop> {
+        self.out.flush().map_err(fault)?;
+        for (_, _, writer) in &mut self.writers {
+            writer.flush().map_err(fault)?;
+        }
+        Ok(())
+    }
+
+    fn value(mut self, expr: &'p Expr) -> Result<Value, Stop> {
+        Ok(match expr {
+            Expr::Text(text) => Value::Text(text.clone()),
+            Expr::Get(place) => self.get(place)?,
+            Expr::Set(place, value) => {
+                let value = self.value(value)?;
+                self.set(place, value.clone())?;
+                value
+            },
+            Expr::Join(parts) => {
+                let mut out = Vec::new();
+                for part in parts {
+                    self.text(part, mut out)?;
+                }
+                Value::Text(Rc::new(move out))
+            },
+            Expr::If(when, yes, no) => if self.truth(when)? { self.value(yes)? } else { self.value(no)? },
+            Expr::Call(function, values) => self.call(function, values)?,
+            Expr::Builtin(builtin, values) => self.builtin(builtin, values)?,
+            Expr::Split(text, array, by) => self.split(text, array, by.as_ref())?,
+            Expr::Replace(pattern, new, place, all) => self.replace(pattern, new, place, all)?,
+            Expr::Find(text, pattern) => self.find(text, pattern)?,
+            Expr::GetLine(from, to) => self.get_line(from, to.as_ref())?,
+            Expr::List(_) => return Err(refused("a list is no value".to_owned())),
+            Expr::Number(_) | Expr::Change(..) | Expr::Step(..) | Expr::Binary(..) | Expr::Compare(..) | Expr::Match(..) | Expr::And(..) | Expr::Or(..)
+            | Expr::Not(_) | Expr::Minus(_) | Expr::Plus(_) | Expr::In(..) => Value::Number(self.number(expr)?),
+        })
+    }
+
+    fn call(mut self, number: usize, values: &'p [Expr]) -> Result<Value, Stop> {
+        let program = self.program;
+        let function = &program.functions[number];
+        if values.len() > function.owned.len() {
+            return Err(refused(format!("{} takes {} values", function.name, function.owned.len())));
+        }
+        if self.depth == DEEPEST {
+            return Err(refused("too many calls within calls".to_owned()));
+        }
+        let tables = self.tables.len();
+        let mut owned = Vec::with_capacity(function.owned.len());
+        for (at, named) in function.owned.iter().enumerate() {
+            let value = values.get(at);
+            owned.push(match value {
+                Some(Expr::Get(Place::Global(from))) if named.array => Owned::Table(from),
+                Some(Expr::Get(Place::Own(from))) if named.array => Owned::Table(self.table(&Array::Own(from))),
+                Some(_) if named.array => return Err(refused(format!("{} needs an array", function.name))),
+                Some(value) => Owned::Value(self.value(value)?),
+                None if named.array => {
+                    self.tables.push(Table { .. });
+                    Owned::Table(self.tables.len() - 1)
+                },
+                None => Owned::Value(Value::Unset),
+            });
+        }
+        let base = std::mem::replace(&mut self.base, self.owned.len());
+        self.owned.append(&mut owned);
+        self.depth += 1;
+        let ran = self.statements(&function.body);
+        self.depth -= 1;
+        self.owned.truncate(self.base);
+        self.base = base;
+        self.tables.truncate(tables);
+        match move ran {
+            Ok(()) => Ok(Value::Unset),
+            Err(Stop::Return(value)) => Ok(*value),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// The array that a name without a subscript is, if it is one.
+    fn as_array(self, place: &Place) -> Option<Array> {
+        if let Place::Global(at) = place && self.program.names[at].array {
+            return Some(Array::Global(at));
+        }
+        if let Place::Own(at) = place && let Some(Owned::Table(_)) = self.owned.get(self.base + at) {
+            return Some(Array::Own(at));
+        }
+        None
+    }
+
+    fn owned_text(mut self, expr: &'p Expr) -> Result<Vec<u8>, Stop> {
+        let mut text = Vec::new();
+        self.text(expr, mut text)?;
+        Ok(text)
+    }
+
+    fn builtin(mut self, builtin: Builtin, values: &'p [Expr]) -> Result<Value, Stop> {
+        let one = values.first();
+        // The number of the first value, for the functions that take one.
+        let mut number = 0.0;
+        if let Builtin::Sin | Builtin::Cos | Builtin::Atan2 | Builtin::Exp | Builtin::Log | Builtin::Sqrt | Builtin::Int = builtin && let Some(one) = one {
+            number = self.number(one)?;
+        }
+        Ok(match builtin {
+            Builtin::Sin => Value::Number(number.sin()),
+            Builtin::Cos => Value::Number(number.cos()),
+            Builtin::Atan2 => {
+                let [_, by] = values else { return Ok(Value::Unset) };
+                Value::Number(number.atan2(self.number(by)?))
+            },
+            Builtin::Exp => Value::Number(number.exp()),
+            Builtin::Log => Value::Number(number.ln()),
+            Builtin::Sqrt => Value::Number(number.sqrt()),
+            Builtin::Int => Value::Number(number.trunc()),
+            Builtin::Length => {
+                if let Some(Expr::Get(place)) = one && let Some(array) = self.as_array(place) {
+                    return Ok(Value::Number(self.tables[self.table(&array)].len() as f64));
+                }
+                let mut text = self.room();
+                match one {
+                    Some(one) => self.text(one, mut text)?,
+                    None => text.extend_from_slice(self.record.whole(&self.out_separator, &self.convert)),
+                }
+                let long = length(&text);
+                self.spare.push(move text);
+                Value::Number(long as f64)
+            },
+            Builtin::Substr => {
+                let [text, from, rest @ ..] = values else { return Ok(Value::Unset) };
+                let text = self.owned_text(text)?;
+                let from = round(self.number(from)?);
+                let end = match rest.first() {
+                    Some(count) => from + round(self.number(count)?),
+                    None => f64::INFINITY,
+                };
+                let first = from.max(1.0);
+                // Also where one of them is no number.
+                if !(end > first) {
+                    return Ok(Value::text(b""));
+                }
+                let start = offset(&text, (first - 1.0) as usize);
+                let count = (end - first).min(text.len() as f64) as usize;
+                let rest = &text[start..];
+                Value::text(&rest[..offset(rest, count)])
+            },
+            Builtin::Index => {
+                let [text, part] = values else { return Ok(Value::Unset) };
+                let text = self.owned_text(text)?;
+                let part = self.owned_text(part)?;
+                Value::Number(memchr::memmem::find(&text, &part).map_or(0.0, |at| (length(&text[..at]) + 1) as f64))
+            },
+            Builtin::Sprintf => Value::Text(Rc::new(self.formatted(values)?)),
+            Builtin::Lower | Builtin::Upper => {
+                let Some(one) = one else { return Ok(Value::Unset) };
+                let mut text = self.owned_text(one)?;
+                if builtin == .Lower { text.make_ascii_lowercase() } else { text.make_ascii_uppercase() }
+                Value::Text(Rc::new(move text))
+            },
+            Builtin::Rand => {
+                // SplitMix64.
+                self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut mixed = self.random;
+                mixed = (mixed ^ mixed >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+                mixed ^= mixed >> 31;
+                Value::Number((mixed >> 11) as f64 / (1u64 << 53) as f64)
+            },
+            Builtin::Srand => {
+                let new = match one {
+                    Some(one) => self.number(one)?,
+                    None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |time| time.as_secs() as f64),
+                };
+                self.random = new.to_bits();
+                Value::Number(std::mem::replace(&mut self.seed, new))
+            },
+            Builtin::System => {
+                let Some(one) = one else { return Ok(Value::Unset) };
+                let line = self.owned_text(one)?;
+                self.careful()?;
+                self.flush()?;
+                let child = shell(&String::from_utf8_lossy(&line)).spawn().map_err(fault)?;
+                Value::Number(f64::from(answer(move child)))
+            },
+            Builtin::Close => {
+                let Some(one) = one else { return Ok(Value::Unset) };
+                let name = self.owned_text(one)?;
+                let mut answered = -1;
+                while let Some(at) = self.writers.iter().position(|(own, _, _)| *own == name) {
+                    self.out.flush().map_err(fault)?;
+                    let (_, _, writer) = self.writers.remove(at);
+                    answered = writer.close();
+                }
+                while let Some(at) = self.readers.iter().position(|(own, _, _)| *own == name) {
+                    let (_, _, reader) = self.readers.remove(at);
+                    answered = reader.close();
+                }
+                Value::Number(f64::from(answered))
+            },
+            Builtin::Flush => {
+                self.flush()?;
+                Value::Number(0.0)
+            },
+            Builtin::Split | Builtin::Sub | Builtin::Gsub | Builtin::Match => Value::Unset,
+        })
+    }
+
+    fn split(mut self, text: &'p Expr, array: &'p Array, by: Option<&'p Pattern>) -> Result<Value, Stop> {
+        let text = self.owned_text(text)?;
+        let mut parts: Vec<Value> = Vec::new();
+        let mut each = |start: usize, end: usize| {
+            parts.push(Value::input(&text[start..end]));
+            true
+        };
+        match by {
+            None => {
+                self.record.split_as(&text, move each);
+            },
+            Some(Pattern::Known(number)) => apart(&mut self.patterns[number], &text, |start, end| {
+                each(start, end);
+            }),
+            Some(Pattern::Made(expr)) => {
+                // A text of one character is meant as in FS, and any other is a pattern.
+                let by = self.owned_text(expr)?;
+                if by.len() > 1 {
+                    let number = self.made(&by)?;
+                    apart(&mut self.patterns[number], &text, |start, end| {
+                        each(start, end);
+                    });
+                } else {
+                    let mut split = Split::new(&by, false).map_err(refused)?;
+                    split.each(&text, 0, move each);
+                }
+            },
+        }
+        let number = self.table(array);
+        let table = &mut self.tables[number];
+        table.clear();
+        let count = parts.len();
+        for (at, part) in parts.into_iter().enumerate() {
+            *table.at(Look::Whole(at as i64 + 1)) = part;
+        }
+        Ok(Value::Number(count as f64))
+    }
+
+    fn replace(mut self, pattern: &'p Pattern, new: &'p Expr, place: &'p Place, all: bool) -> Result<Value, Stop> {
+        let number = self.pattern(pattern)?;
+        let new = self.owned_text(new)?;
+        // The subscript of the place may have an effect, so it is found once.
+        let place = match place {
+            Place::FieldAt(at) => Target::Field(self.field_number(at)?),
+            Place::Field(at) => Target::Field(at),
+            Place::Global(_) | Place::Own(_) | Place::Special(_) | Place::Item(..) => Target::Place(place),
+        };
+        let mut text = Vec::new();
+        let value = match &place {
+            Target::Field(at) => self.field(*at),
+            Target::Place(place) => self.get(place)?,
+        };
+        value.push(&self.convert, mut text);
+        let mut out = Vec::new();
+        let mut at = 0;
+        let mut count = 0;
+        let mut hunt = self.patterns[number].on(&text);
+        let mut walk = Walk::default();
+        while let Some(found) = hunt.next(mut walk) {
+            out.extend_from_slice(&text[at..found.start]);
+            substituted(&new, &text[found.start..found.end], mut out);
+            at = found.end;
+            count += 1;
+            if !all {
+                break;
+            }
+        }
+        if count > 0 {
+            out.extend_from_slice(&text[at..]);
+            let value = Value::Text(Rc::new(move out));
+            match place {
+                Target::Field(at) => self.set_field(at, move value),
+                Target::Place(place) => self.set(place, move value)?,
+            }
+        }
+        Ok(Value::Number(f64::from(count)))
+    }
+
+    fn find(mut self, text: &'p Expr, pattern: &'p Pattern) -> Result<Value, Stop> {
+        let text = self.owned_text(text)?;
+        let number = self.pattern(pattern)?;
+        let (start, long) = match self.patterns[number].on(&text).find(0) {
+            Some(found) => ((length(&text[..found.start]) + 1) as f64, length(&text[found.start..found.end]) as f64),
+            None => (0.0, -1.0),
+        };
+        self.specials[Special::Start as usize] = Value::Number(start);
+        self.specials[Special::Length as usize] = Value::Number(long);
+        Ok(Value::Number(start))
+    }
+
+    fn get_line(mut self, from: &'p From, to: Option<&'p Place>) -> Result<Value, Stop> {
+        let (command, name) = match from {
+            From::Main => {
+                let old = if to.is_some() { Some(self.record.whole(&self.out_separator, &self.convert).to_vec()) } else { None };
+                if !self.read()? {
+                    return Ok(Value::Number(0.0));
+                }
+                if let (Some(old), Some(to)) = (old, to) {
+                    let value = Value::input(self.record.whole(&self.out_separator, &self.convert));
+                    self.record.set(&old);
+                    self.set(to, move value)?;
+                }
+                return Ok(Value::Number(1.0));
+            },
+            From::File(name) => (false, &*name),
+            From::Command(name) => (true, &*name),
+        };
+        let name = self.owned_text(name)?;
+        let known = self.readers.iter().position(|(own, is, _)| *own == name && *is == command);
+        let at = match known {
+            Some(at) => at,
+            None => {
+                self.careful()?;
+                self.flush()?;
+                let text = String::from_utf8_lossy(&name);
+                let opened = if command { Reader::command(&text) } else { Reader::file(&text) };
+                match move opened {
+                    Ok(reader) => self.readers.push((name, command, reader)),
+                    Err(_) => return Ok(Value::Number(-1.0)),
+                }
+                self.readers.len() - 1
+            },
+        };
+        let (_, _, reader) = &mut self.readers[at];
+        let read = reader.next(&mut self.end);
+        let text = match move read {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(Value::Number(0.0)),
+            Err(_) => return Ok(Value::Number(-1.0)),
+        };
+        if command {
+            self.records += 1.0;
+        }
+        match to {
+            None => self.record.set(text),
+            Some(to) => {
+                let value = Value::input(text);
+                self.set(to, move value)?;
+            },
+        }
+        Ok(Value::Number(1.0))
+    }
+}
+
+/// Where `sub` puts its text.
+type Target<'p> { Field(usize) | Place(&'p Place) }
+
+/// The value of such an expression is a number whatever it works on.
+fn is_number(expr: &Expr) -> bool {
+    matches!(expr, Expr::Number(_) | Expr::Binary(..) | Expr::Change(..) | Expr::Step(..) | Expr::Minus(_) | Expr::Plus(_)
+        | Expr::Get(Place::Special(Special::Records | Special::FileRecords | Special::Fields)) | Expr::Builtin(Builtin::Length | Builtin::Index | Builtin::Int, _))
+}
+
+fn apply(op: Op, left: f64, right: f64) -> f64 {
+    match op {
+        Op::Add => left + right,
+        Op::Subtract => left - right,
+        Op::Multiply => left * right,
+        Op::Divide => left / right,
+        Op::Rest => left % right,
+        Op::Power => left.powf(right),
+    }
+}
+
+/// To the nearest whole number, and of two to the even one.
+fn round(number: f64) -> f64 {
+    number.round_ties_even()
+}
+
+/// Appends the new text for a match: `&` in it stands for the match, `\&` for itself.
+fn substituted(new: &[u8], found: &[u8], mut out: Vec<u8>) {
+    let mut at = 0;
+    while let Some(&byte) = new.get(at) {
+        at += 1;
+        if byte == b'&' {
+            out.extend_from_slice(found);
+        } else if byte == b'\\' && let Some(&(next @ (b'&' | b'\\'))) = new.get(at) {
+            out.push(next);
+            at += 1;
+        } else {
+            out.push(byte);
+        }
+    }
+}
+
+/// What searches for a pattern. It is kept as long as the program runs.
+fn finder(text: &str) -> Result<Finder<'static>, String> {
+    let pattern = posix_patterns::Pattern::new(text, Dialect::Awk, With::default())?;
+    Ok(Box::leak(Box::new(move pattern)).finder(false))
+}
+
+fn fault(move error: io::Error) -> Stop {
+    refused(tool::why(&error))
+}
+
+/// Whether a text is the name of a variable.
+fn is_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn refused(move why: String) -> Stop {
+    Stop::Fault(Box::new(move why))
+}

@@ -1,0 +1,237 @@
+//! What a program reads and writes.
+
+use crate::marks::Marks;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::process::{Child, Command, Stdio};
+
+/// What ends a record.
+pub type End {
+    Byte(u8)
+    | /// Lines without a character.
+      Paragraph
+    | Pattern(posix_patterns::Finder<'static>)
+}
+
+/// A file or the output of a command, cut into records.
+pub type Reader(
+    from: Box<dyn Read>,
+    child: Option<Child> = None,
+    buffer: Vec<u8> = Vec::new(),
+    /// What of the buffer is not taken yet.
+    at: usize = 0,
+    /// The ends of records that are one byte.
+    ends: Marks = Marks::new(b'\n'),
+    /// Nothing more comes.
+    over: bool = false,
+    /// It is a file with an end, and no stream that has more only when somebody writes it.
+    whole: bool,
+)
+
+/// Read at once.
+#[cfg(not(test))]
+const SIZE: usize = 128 << 10;
+/// The tests have small files.
+#[cfg(test)]
+const SIZE: usize = 8;
+
+impl Reader {
+    pub fn file(name: &str) -> io::Result<Reader> {
+        let file = tool::open(Some(name))?;
+        let whole = file.metadata()?.is_file();
+        Ok(Reader { from: Box::new(move file), whole, .. })
+    }
+
+    pub fn command(line: &str) -> io::Result<Reader> {
+        let mut child = shell(line).stdout(Stdio::piped()).spawn()?;
+        let Some(from) = child.stdout.take() else { return Err(io::Error::other("no pipe")) };
+        Ok(Reader { from: Box::new(move from), child: Some(child), whole: false, .. })
+    }
+
+    /// Reads more behind what is left, or says that there is no more.
+    fn more(mut self) -> io::Result<bool> {
+        if self.over {
+            return Ok(false);
+        }
+        self.buffer.drain(..self.at);
+        self.at = 0;
+        self.ends.clear();
+        let mut room = [0; 4096];
+        let got = loop {
+            let read = if self.whole { (&mut self.from).take(SIZE as u64).read_to_end(&mut self.buffer) } else { self.from.read(&mut room) };
+            match move read {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+                Err(error) => return Err(error),
+                Ok(got) => break got,
+            }
+        };
+        if !self.whole {
+            self.buffer.extend_from_slice(&room[..got]);
+        }
+        self.over = got == 0;
+        Ok(got > 0)
+    }
+
+    /// The next record without its end, or none behind the last.
+    pub fn next(mut self, mut end: End) -> io::Result<Option<&[u8]>> {
+        let place = self.place(mut end)?;
+        Ok(place.map(|(from, to)| &self.buffer[from..to]))
+    }
+
+    /// What was read. It moves when [`Reader::place`] reads more.
+    #[inline]
+    pub fn buffer(self) -> &[u8] {
+        &self.buffer
+    }
+
+    /// Where the next record is in the buffer, if a byte ends it and it is there already.
+    #[inline]
+    pub fn ready(mut self, end: &End) -> Option<(usize, usize)> {
+        let End::Byte(byte) = end else { return None };
+        if self.ends.byte() != byte {
+            self.ends = Marks::new(byte);
+        }
+        let from = self.at;
+        let to = self.ends.next(&self.buffer, from)?;
+        self.at = to + 1;
+        Some((from, to))
+    }
+
+    /// Where the next record is in the buffer.
+    pub fn place(mut self, mut end: End) -> io::Result<Option<(usize, usize)>> {
+        let mut looked = 0;
+        let mut done = self.over;
+        loop {
+            // The first byte of the record, how long it is, and how much belongs to it with its end.
+            let mut skip = 0;
+            let rest = &self.buffer[self.at..];
+            let found = match &mut end {
+                End::Byte(byte) => {
+                    if self.ends.byte() != *byte {
+                        self.ends = Marks::new(*byte);
+                    }
+                    let to = self.ends.next(&self.buffer, self.at + looked).map(|to| to - self.at);
+                    looked = rest.len();
+                    to.map(|to| (to, to + 1))
+                },
+                End::Paragraph => {
+                    skip = rest.iter().take_while(|byte| **byte == b'\n').count();
+                    memchr::memmem::find(&rest[skip..], b"\n\n").map(|ahead| (skip + ahead, skip + ahead + 2))
+                },
+                End::Pattern(finder) => {
+                    // A match that goes to the end of what is known may be longer.
+                    let found = finder.on(rest).find(0).filter(|found| found.end > found.start && (self.over || found.end < rest.len()));
+                    found.map(|found| (found.start, found.end))
+                },
+            };
+            if let Some((length, whole)) = found {
+                let from = self.at;
+                self.at += whole;
+                return Ok(Some((from + skip, from + length)));
+            }
+            // What a match at the end may still grow to is known only now.
+            if self.more()? || matches!(end, End::Pattern(_)) && !done {
+                done = self.over;
+                continue;
+            }
+            // The last record needs no end.
+            let from = self.at;
+            let mut to = self.buffer.len();
+            self.at = to;
+            if let End::Paragraph = end {
+                while to > from + skip && self.buffer[to - 1] == b'\n' {
+                    to -= 1;
+                }
+            }
+            return Ok(if from + skip < to || (from < self.buffer.len() && skip == 0) { Some((from + skip, to)) } else { None });
+        }
+    }
+
+    /// Ends it. The value is what the command answered.
+    pub fn close(move self) -> i32 {
+        let mut reader = self;
+        // The command may wait for somebody to read what it writes.
+        reader.from = Box::new(io::empty());
+        match reader.child.take() {
+            Some(child) => answer(move child),
+            None => 0,
+        }
+    }
+}
+
+/// Where `print` writes.
+pub type Writer(to: Option<Box<dyn Write>>, child: Option<Child> = None, kept: Vec<u8> = Vec::new(), now: bool = false)
+
+/// Written at once.
+const FULL: usize = 64 << 10;
+
+impl Writer {
+    pub fn new(move to: Box<dyn Write>, now: bool) -> Writer {
+        Writer { to: Some(to), now, .. }
+    }
+
+    pub fn file(name: &str, more: bool) -> io::Result<Writer> {
+        if name == "/dev/stderr" {
+            return Ok(Writer::new(Box::new(io::stderr()), true));
+        }
+        let file: File = OpenOptions::new().write(true).create(true).append(more).truncate(!more).open(name)?;
+        Ok(Writer::new(Box::new(move file), false))
+    }
+
+    pub fn command(line: &str) -> io::Result<Writer> {
+        let mut child = shell(line).stdin(Stdio::piped()).spawn()?;
+        let Some(to) = child.stdin.take() else { return Err(io::Error::other("no pipe")) };
+        Ok(Writer { to: Some(Box::new(move to)), child: Some(child), .. })
+    }
+
+    /// The buffer that the next bytes go to. Whoever fills it calls [`Writer::filled`].
+    pub fn buffer(mut self) -> &mut Vec<u8> {
+        &mut self.kept
+    }
+
+    pub fn filled(mut self) -> io::Result<()> {
+        if self.now || self.kept.len() >= FULL { self.flush() } else { Ok(()) }
+    }
+
+    pub fn flush(mut self) -> io::Result<()> {
+        let Some(to) = &mut self.to else { return Ok(()) };
+        let written = to.write_all(&self.kept);
+        self.kept.clear();
+        written?;
+        to.flush()
+    }
+
+    /// Ends it. The value is what the command answered.
+    pub fn close(move self) -> i32 {
+        let mut writer = self;
+        let written = writer.flush();
+        // The command ends once its input does.
+        writer.to = None;
+        match writer.child.take() {
+            Some(child) => answer(move child),
+            None => if written.is_ok() { 0 } else { -1 },
+        }
+    }
+}
+
+pub fn shell(line: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(line);
+    command
+}
+
+/// Waits for a command. The value is as POSIX has it for `system`: the status, or 256 and the signal that ended it.
+pub fn answer(move child: Child) -> i32 {
+    let mut child = child;
+    child.wait().map_or(-1, |status| status.code().unwrap_or_else(|| 256 + signal(&status)))
+}
+
+#[cfg(unix)]
+fn signal(status: &std::process::ExitStatus) -> i32 {
+    std::os::unix::process::ExitStatusExt::signal(status).unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn signal(_: &std::process::ExitStatus) -> i32 {
+    0
+}

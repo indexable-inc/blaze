@@ -1,0 +1,284 @@
+//! The words of a program.
+
+use crate::number;
+use std::iter::Peekable;
+use std::str::Chars;
+
+#[derive(Clone, PartialEq, Debug)]
+pub type Token {
+    Number(f64)
+    | Text(Vec<u8>)
+    | Regex(String)
+    | Name(String)
+    | /// A name with `(` right behind it.
+      Called(String)
+    | Word(Word)
+    | Builtin(Builtin)
+    | Mark(&'static str)
+    | Newline
+    | End
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Word {
+    Begin | Finish | Function | If | Else | While | For | Do | Break | Continue | Next | NextFile | Exit | Return | Delete
+    | In | Getline | Print | Printf
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Builtin {
+    Length | Substr | Index | Split | Sub | Gsub | Match | Sprintf | Sin | Cos | Atan2 | Exp | Log | Sqrt | Int | Rand
+    | Srand | Lower | Upper | System | Close | Flush
+}
+
+const WORDS: [(&str, Word); 21] = [
+    ("BEGIN", .Begin), ("END", .Finish), ("function", .Function), ("func", .Function), ("if", .If), ("else", .Else),
+    ("while", .While), ("for", .For), ("do", .Do), ("break", .Break), ("continue", .Continue), ("next", .Next),
+    ("nextfile", .NextFile), ("exit", .Exit), ("return", .Return), ("delete", .Delete), ("in", .In),
+    ("getline", .Getline), ("print", .Print), ("printf", .Printf), ("", .Print),
+];
+
+const BUILTINS: [(&str, Builtin); 22] = [
+    ("length", .Length), ("substr", .Substr), ("index", .Index), ("split", .Split), ("sub", .Sub), ("gsub", .Gsub),
+    ("match", .Match), ("sprintf", .Sprintf), ("sin", .Sin), ("cos", .Cos), ("atan2", .Atan2), ("exp", .Exp), ("log", .Log),
+    ("sqrt", .Sqrt), ("int", .Int), ("rand", .Rand), ("srand", .Srand), ("tolower", .Lower), ("toupper", .Upper),
+    ("system", .System), ("close", .Close), ("fflush", .Flush),
+];
+
+/// The longer ones first.
+const MARKS: [&str; 41] = [
+    "**=", "**", "+=", "-=", "*=", "/=", "%=", "^=", "==", "<=", ">=", "!=", "!~", "++", "--", "&&", "||", ">>", "{", "}",
+    "(", ")", "[", "]", ";", ",", "+", "-", "*", "/", "%", "^", "!", ">", "<", "|", "?", ":", "~", "$", "=",
+];
+
+/// All words of `text`, each with the number of its line.
+pub fn tokens(text: &str) -> Result<Vec<(Token, usize)>, String> {
+    let mut reader = Reader { rest: text.chars().peekable(), line: 1 };
+    let mut all: Vec<(Token, usize)> = Vec::new();
+    loop {
+        let line = reader.line;
+        let divides = all.last().is_some_and(|(last, _)| matches!(last,
+            Token::Number(_) | Token::Text(_) | Token::Name(_) | Token::Builtin(_) | Token::Mark(")" | "]" | "$" | "++" | "--")
+        ));
+        let token = reader.token(divides).map_err(|error| format!("line {}: {error}", reader.line))?;
+        let last = token == .End;
+        all.push((token, line));
+        if last {
+            return Ok(all);
+        }
+    }
+}
+
+type Reader<'a>(rest: Peekable<Chars<'a>>, line: usize)
+
+impl Reader<'_> {
+    /// `divides` says that a `/` here divides, and begins no pattern.
+    fn token(mut self, divides: bool) -> Result<Token, String> {
+        loop {
+            match self.rest.peek() {
+                Some(' ' | '\t' | '\r') => {
+                    self.rest.next();
+                },
+                Some('#') => while self.rest.next_if(|c| *c != '\n').is_some() {},
+                Some('\\') => {
+                    self.rest.next();
+                    self.rest.next_if_eq(&'\r');
+                    if self.rest.next() != Some('\n') {
+                        return Err("a backslash stands for itself only in a text or pattern".to_owned());
+                    }
+                    self.line += 1;
+                },
+                Some(_) | None => break,
+            }
+        }
+        let Some(&c) = self.rest.peek() else { return Ok(Token::End) };
+        match c {
+            '\n' => {
+                self.rest.next();
+                self.line += 1;
+                Ok(Token::Newline)
+            },
+            '"' => {
+                self.rest.next();
+                Ok(Token::Text(self.text()?))
+            },
+            '/' if !divides => {
+                self.rest.next();
+                Ok(Token::Regex(self.regex()?))
+            },
+            '0'..='9' | '.' => self.number(),
+            'a'..='z' | 'A'..='Z' | '_' => Ok(self.name()),
+            _ => {
+                let mut found = "";
+                for mark in MARKS {
+                    let mut ahead = self.rest.clone();
+                    if mark.chars().all(|c| ahead.next() == Some(c)) {
+                        found = mark;
+                        self.rest = ahead;
+                        break;
+                    }
+                }
+                match found {
+                    "" => Err(format!("'{c}' means nothing here")),
+                    "**" => Ok(Token::Mark("^")),
+                    "**=" => Ok(Token::Mark("^=")),
+                    _ => Ok(Token::Mark(found)),
+                }
+            },
+        }
+    }
+
+    fn name(mut self) -> Token {
+        let mut name = String::new();
+        while let Some(c) = self.rest.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') {
+            name.push(c);
+        }
+        if let Some((_, word)) = WORDS.iter().find(|(known, _)| *known == name) {
+            return Token::Word(*word);
+        }
+        if let Some((_, builtin)) = BUILTINS.iter().find(|(known, _)| *known == name) {
+            return Token::Builtin(*builtin);
+        }
+        if self.rest.peek() == Some(&'(') { Token::Called(name) } else { Token::Name(name) }
+    }
+
+    fn number(mut self) -> Result<Token, String> {
+        let mut text = String::new();
+        let mut ahead = self.rest.clone();
+        if ahead.next() == Some('0') && matches!(ahead.next(), Some('x' | 'X')) && ahead.peek().is_some_and(char::is_ascii_hexdigit) {
+            while let Some(c) = ahead.next_if(char::is_ascii_hexdigit) {
+                text.push(c);
+            }
+            self.rest = ahead;
+            return u64::from_str_radix(&text, 16).map(|number| Token::Number(number as f64)).map_err(|error| error.to_string());
+        }
+        while let Some(c) = self.rest.next_if(|c| c.is_ascii_digit() || *c == '.') {
+            text.push(c);
+        }
+        let mut ahead = self.rest.clone();
+        if ahead.next_if(|c| *c == 'e' || *c == 'E').is_some() {
+            let sign = ahead.next_if(|c| *c == '+' || *c == '-');
+            if ahead.peek().is_some_and(char::is_ascii_digit) {
+                text.push('e');
+                text.extend(sign);
+                while let Some(c) = ahead.next_if(char::is_ascii_digit) {
+                    text.push(c);
+                }
+                self.rest = ahead;
+            }
+        }
+        match number::whole(text.as_bytes()) {
+            Some(number) => Ok(Token::Number(number)),
+            None => Err(format!("'{text}' is no number")),
+        }
+    }
+
+    fn text(mut self) -> Result<Vec<u8>, String> {
+        let mut raw = String::new();
+        loop {
+            match self.rest.next() {
+                None | Some('\n') => return Err("a text has no end".to_owned()),
+                Some('"') => return Ok(unescaped(&raw)),
+                Some('\\') => {
+                    let Some(next) = self.rest.next() else { return Err("a text has no end".to_owned()) };
+                    if next == '\n' {
+                        self.line += 1;
+                        continue;
+                    }
+                    raw.push('\\');
+                    raw.push(next);
+                },
+                Some(c) => raw.push(c),
+            }
+        }
+    }
+
+    fn regex(mut self) -> Result<String, String> {
+        let mut out = String::new();
+        // Where a set began. In it a `/` is a character as any other.
+        let mut set = None::<usize>;
+        loop {
+            let c = match self.rest.next() {
+                None | Some('\n') => return Err("a pattern has no end".to_owned()),
+                Some(c) => c,
+            };
+            match (c, set) {
+                ('/', None) => return Ok(out),
+                ('\\', _) => {
+                    let Some(next) = self.rest.next() else { return Err("a pattern has no end".to_owned()) };
+                    if next != '/' {
+                        out.push('\\');
+                    }
+                    out.push(next);
+                },
+                ('[', None) => {
+                    out.push(c);
+                    set = Some(out.len());
+                },
+                ('[', Some(_)) if self.rest.peek() == Some(&':') => {
+                    out.push(c);
+                    while let Some(c) = self.rest.next_if(|c| *c != ']' && *c != '\n') {
+                        out.push(c);
+                    }
+                    out.extend(self.rest.next_if_eq(&']'));
+                },
+                (']', Some(from)) => {
+                    if !matches!(out.get(from..), Some("" | "^")) {
+                        set = None;
+                    }
+                    out.push(c);
+                },
+                _ => out.push(c),
+            }
+        }
+    }
+}
+
+/// The text that `raw` stands for, with its escapes.
+pub fn unescaped(raw: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = raw.chars().peekable();
+    let mut room = [0; 4];
+    while let Some(c) = rest.next() {
+        if c != '\\' {
+            out.extend_from_slice(c.encode_utf8(&mut room).as_bytes());
+            continue;
+        }
+        let Some(name) = rest.next() else {
+            out.push(b'\\');
+            break;
+        };
+        match name {
+            'n' => out.push(b'\n'),
+            't' => out.push(b'\t'),
+            'r' => out.push(b'\r'),
+            'a' => out.push(0x07),
+            'b' => out.push(0x08),
+            'f' => out.push(0x0C),
+            'v' => out.push(0x0B),
+            '\\' | '"' | '/' => out.extend(u8::try_from(name).ok()),
+            '0'..='7' => {
+                let mut value = name.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    let Some(digit) = rest.peek().and_then(|c| c.to_digit(8)) else { break };
+                    value = value * 8 + digit;
+                    rest.next();
+                }
+                out.push(u8::try_from(value & 0xFF).unwrap_or(0));
+            },
+            'x' if rest.peek().is_some_and(char::is_ascii_hexdigit) => {
+                let mut value = 0;
+                for _ in 0..2 {
+                    let Some(digit) = rest.peek().and_then(|c| c.to_digit(16)) else { break };
+                    value = value * 16 + digit;
+                    rest.next();
+                }
+                out.push(u8::try_from(value & 0xFF).unwrap_or(0));
+            },
+            _ => {
+                out.extend_from_slice(name.encode_utf8(&mut room).as_bytes());
+            },
+        }
+    }
+    out
+}
