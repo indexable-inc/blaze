@@ -1,0 +1,198 @@
+//! One instance per canvas. WebGL reads the buffers only between calls.
+use super::{Wave, equation, gradient};
+use core::fmt::Write;
+mod shaders;
+
+#[panic_handler]
+fn stop(_: &core::panic::PanicInfo<'_>) -> ! { core::arch::wasm32::unreachable() }
+
+const LIMIT: usize = 400000;
+const WIDTH: usize = 1024;
+const CELLS: usize = 220;
+const PAGE: usize = 65536;
+const RELAXED: core::sync::atomic::Ordering = core::sync::atomic::Ordering::Relaxed;
+static LIVE: core::sync::atomic::AtomicPtr<Hill> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+type Hill(
+    a: Wave, b: Wave, yaw: f64, spin: f64, big: f64, down: bool,
+    pointer: f64, pouring: bool, x: f64, y: f64,
+    few: usize, initialized: usize, seed: u32, grains: [[f32; 4]; LIMIT],
+    uniforms: [f32; 16], text: Text,
+)
+
+fn hill<R>(move run: impl FnOnce(&mut Hill) -> R) -> R {
+    // SAFETY: all fields accept zero. These fresh pages are aligned and stay
+    // allocated for the life of this non-shared instance. It has no imports
+    // or callbacks, so two callers cannot access the same storage at once.
+    let mut p = LIVE.load(RELAXED);
+    if p.is_null() {
+        let pages = core::arch::wasm32::memory_grow::<0>(core::mem::size_of::<Hill>().div_ceil(PAGE));
+        if pages == usize::MAX { core::arch::wasm32::unreachable(); }
+        p = (pages * PAGE) as *mut Hill;
+        let s = unsafe(ptr) { &mut *p };
+        s.few = 30 * WIDTH;
+        s.seed = 10346671;
+        s.yaw = 0.42;
+        s.big = 0.58;
+        s.a.rate = 3.0;
+        s.b.rate = 2.0;
+        LIVE.store(p, RELAXED);
+    }
+    run(unsafe(ptr) { &mut *p })
+}
+
+type Text(len: usize, data: [u8; 256])
+impl core::fmt::Write for Text {
+    fn write_str(mut self, s: &str) -> core::fmt::Result {
+        if s.len() > self.data.len() - self.len { return Err(core::fmt::Error); }
+        let end = self.len + s.len();
+        self.data[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn label(kind: u32, a: f64, b: f64, first: u32, second: u32) -> usize {
+    hill(|s| {
+        let out = &mut s.text;
+        out.len = 0;
+        let status = match kind {
+            0 => equation(mut out, Wave(rate: a, cosine: first != 0), Wave(rate: b, cosine: second != 0)),
+            1 => {
+                let n = WIDTH * WIDTH;
+                write!(out, "{} {:03} {:03} grains on the GPU.", n / 1000000, n / 1000 % 1000, n % 1000)
+            }
+            _ => write!(out, "{} {:03} grains on one CPU core. The demo uses fewer grains to keep up with each frame.", s.few / 1000, s.few % 1000),
+        };
+        if status.is_err() { return 0; }
+        out.data.as_ptr() as usize
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn length() -> usize { hill(|s| s.text.len) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn shader(id: u32) -> usize { shaders::part(id).as_ptr() as usize }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bytes(id: u32) -> usize { shaders::part(id).len() }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn width() -> usize { WIDTH }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cells() -> usize { CELLS }
+
+// The projection at zero height determines where a finger lands.
+#[unsafe(no_mangle)]
+pub extern "C" fn touch(event: u32, x: f64, y: f64) -> u32 {
+    hill(|s| {
+        let u = x / s.big;
+        let v = (y / s.big - 0.05) / 0.66;
+        let (sin, cos) = math::sin_cos(-s.yaw);
+        let px = (u * cos - v * sin) * 2.0;
+        let py = (u * sin + v * cos) * 2.0;
+        let on = px.abs() < 1.9 && py.abs() < 1.9;
+        match event {
+            1 => { s.down = true; s.pouring = on; }
+            2 => if s.down && !s.pouring {
+                s.spin = (x - s.pointer) * 0.9;
+                s.yaw += s.spin;
+            }
+            3 => { s.down = false; s.pouring = false; }
+            _ => return on as u32,
+        }
+        s.pointer = x;
+        s.x = px;
+        s.y = py;
+        on as u32
+    })
+}
+
+// Four vec4s: wave rates and their derivatives, camera, time and point size, pour.
+#[unsafe(no_mangle)]
+pub extern "C" fn frame(dt: f64, t: f64, a: f64, b: f64, first: u32, second: u32,
+    aspect: f64, density: f64, dark: u32, still: u32, cpu: u32) -> usize {
+    hill(|s| {
+        let step = dt.clamp(0.0, 0.034);
+        let ease = 1.0 - math::exp(-step * 7.0);
+        s.a.rate += (a.clamp(1.0, 6.0) - s.a.rate) * ease;
+        s.b.rate += (b.clamp(1.0, 6.0) - s.b.rate) * ease;
+        s.a.cosine = first != 0;
+        s.b.cosine = second != 0;
+        s.big = (aspect * 0.56).min(0.52);
+        if !s.down && still == 0 {
+            s.spin *= math::exp(-step * 3.0);
+            s.yaw += s.spin * 0.3 + step * 0.035;
+        }
+        let px = density * if cpu == 0 { 0.8 } else { 1.3 };
+        s.uniforms = [
+            s.a.rate as f32, s.b.rate as f32, s.a.factor() as f32, s.b.factor() as f32,
+            aspect as f32, s.yaw as f32, s.big as f32, dark as f32,
+            step.min(0.02) as f32, t as f32, px.max(1.0) as f32, CELLS as f32,
+            s.x as f32, s.y as f32, 0.0, if s.pouring { 0.06 } else { 0.0 },
+        ];
+        s.uniforms.as_ptr() as usize
+    })
+}
+
+fn random(seed: &mut u32) -> f64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    *seed as f64 / 4294967296.0
+}
+
+fn scatter(seed: &mut u32, extent: f64) -> [f32; 4] {
+    let x = (random(mut seed) * 2.0 - 1.0) * extent;
+    let y = (random(mut seed) * 2.0 - 1.0) * extent;
+    [x as f32, y as f32, 0.0, 0.0]
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn simulate() -> usize {
+    hill(|s| {
+        let dt = s.uniforms[8] as f64;
+        let drag = 1.0 - 2.1 * dt;
+        for grain in s.grains[..s.few].iter_mut().skip(s.initialized) {
+            *grain = scatter(mut s.seed, 1.95);
+        }
+        s.initialized = s.initialized.max(s.few);
+        for g in s.grains[..s.few].iter_mut() {
+            let x = g[0] as f64;
+            let y = g[1] as f64;
+            let (dx, dy) = gradient(s.a, s.b, x, y);
+            let u = g[2] as f64 * drag - dx * 1.25 * dt;
+            let v = g[3] as f64 * drag - dy * 1.25 * dt;
+            let nx = x + u * dt;
+            let ny = y + v * dt;
+            let q = random(mut s.seed);
+            *g = if s.pouring && q < 0.06 {
+                let (sin, cos) = math::sin_cos(random(mut s.seed) * 6.2831853);
+                let d = 0.13 * math::sqrt(random(mut s.seed));
+                [(s.x + d * cos) as f32, (s.y + d * sin) as f32, 0.0, 0.0]
+            } else if q > 0.9945 || nx.abs() > 1.99 || ny.abs() > 1.99 {
+                scatter(mut s.seed, 1.97)
+            } else {
+                [nx as f32, ny as f32, u as f32, v as f32]
+            };
+        }
+        s.grains.as_ptr() as usize
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn count() -> usize { hill(|s| s.few) }
+
+/// Aim for nine milliseconds per step and change the count only by whole texture rows.
+#[unsafe(no_mangle)]
+pub extern "C" fn budget(ms: f64) {
+    hill(|s| {
+        let n = s.few as f64;
+        let want = (n * 9.0 / ms.max(0.5)).clamp(4000.0, (LIMIT - WIDTH) as f64);
+        let rows = ((n + (want - n) * 0.08) / WIDTH as f64 + 0.5) as usize;
+        s.few = rows.clamp(4, LIMIT / WIDTH) * WIDTH;
+    })
+}
