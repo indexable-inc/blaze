@@ -821,10 +821,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
                     .value => &.{425},
                     .prefix => &.{433},
                     .macro => &.{},
-                } else nameCodes(f.code),
+                } else if (f.first != null) &.{428} else nameCodes(f.code),
                 .right = if (f.choices != null) f.text else "",
                 .reason = if (f.word.len != 0) f.word else if (f.text.len != 0) f.text else @tagName(f.code),
                 .at = .{ .crate = c, .place = f.place, .token = @backingInt(f.token) },
+                .related = if (f.first) |d| .{ .crate = c, .place = c.column(d, .place) } else null,
                 .certain = state.whole and f.code.state() == .wrong,
             });
         }
