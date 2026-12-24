@@ -557,3 +557,134 @@ test "the arms of a match test the length once and load the element once" {
         try t.expectEqual(lengths, tests);
     }
 }
+
+/// A saturating operation, and now and then one that takes the wrong arm.
+fn arms(b: *ssa.SsaBuilder, r: std.Random, wraps: ssa.ValueId, end: u64, inside: ssa.ValueId) !ssa.ValueId {
+    const stop = try b.constU64(end);
+    return if (r.uintLessThan(u8, 4) == 0) b.select(.u64, wraps, inside, stop) else b.select(.u64, wraps, stop, inside);
+}
+
+/// A chain of checks as those of a buffer: what is left of one length without another, sums of lengths, and both as
+/// saturating operations give them. Each check that fails returns its own number.
+fn checks(a: std.mem.Allocator, r: std.Random) !ssa.Module {
+    var b = try ssa.SsaBuilder.init(a, "checks", &.{ .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    var words: [32]ssa.ValueId = undefined;
+    var len: usize = 0;
+    for (0..4) |i| {
+        // The last two are small, so that a sum of them has two ends that differ.
+        words[len] = try b.param(@intCast(i));
+        if (i > 1) words[len] = try b.add(try b.bitAnd(words[len], try b.constU64(7)), try b.constU64(3));
+        len += 1;
+    }
+    var tests: u64 = 0;
+    for (0..18) |_| {
+        const x = words[r.uintLessThan(usize, len)];
+        const y = if (r.uintLessThan(u8, 4) == 0) try b.constU64(r.uintAtMost(u64, 17)) else words[r.uintLessThan(usize, len)];
+        words[len] = switch (r.uintLessThan(u8, 8)) {
+            0 => try b.sub(x, y),
+            1 => try b.add(x, y),
+            2 => blk: {
+                const sum = try b.add(x, y);
+                break :blk try arms(&b, r, try b.cmp(.cmp_ult, sum, x), std.math.maxInt(u64), sum);
+            },
+            3 => blk: {
+                const left = try b.sub(x, y);
+                break :blk try arms(&b, r, try b.cmp(.cmp_ult, x, y), 0, left);
+            },
+            else => {
+                const on = try b.createBlock();
+                const out = try b.createBlock();
+                const c = try b.cmp(if (r.boolean()) .cmp_ult else .cmp_ule, x, y);
+                if (r.boolean()) try b.branch(c, on, out) else try b.branch(c, out, on);
+                b.switchToBlock(out);
+                tests += 1;
+                try b.ret(try b.constU64(tests));
+                b.switchToBlock(on);
+                continue;
+            },
+        };
+        len += 1;
+    }
+    try b.ret(words[len - 1]);
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, try b.finish());
+    return m;
+}
+
+test "checks of lengths that earlier ones decide are gone, and the others give what they gave" {
+    const a = std.testing.allocator;
+    var random = std.Random.DefaultPrng.init(0x1e57);
+    const r = random.random();
+    const near = [_]u64{ 0, 1, 2, 15, 16, 17, 18, 40, 1 << 62, std.math.maxInt(i64), 1 << 63, std.math.maxInt(u64) - 16, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    var gone: usize = 0;
+    for (0..2500) |_| {
+        const seed = r.int(u64);
+        var both: [2]ssa.Module = undefined;
+        for (&both) |*m| {
+            var same = std.Random.DefaultPrng.init(seed);
+            m.* = try checks(a, same.random());
+        }
+        defer for (&both) |*m| m.deinit(a);
+        const f = &both[1].functions.items[0];
+        const before = std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch);
+        for (0..4) |_| if (!try flow.run(a, f, a, true)) break;
+        try ssa.validateFunc(a, f, null);
+        gone += before - std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch);
+        for (0..40) |_| {
+            var args: [4]u64 = undefined;
+            for (&args) |*x| x.* = near[r.uintLessThan(usize, near.len)] +% r.uintAtMost(u64, 3);
+            var got: [2]u64 = undefined;
+            for (&got, &both) |*g, *m| {
+                defer _ = arena.reset(.retain_capacity);
+                var i = ssa.Interp.init(arena.allocator(), m, .{});
+                var values: [4]ssa.Interp.Value = undefined;
+                for (&values, args) |*v, x| v.* = .{ .word = x };
+                g.* = try (try i.call(0, &values)).bits();
+            }
+            try std.testing.expectEqual(got[0], got[1]);
+        }
+    }
+    try std.testing.expect(gone > 1000);
+}
+
+test "what is left of a buffer decides the checks of a copy into it" {
+    const a = std.testing.allocator;
+    // The second asks for one more than the first has shown.
+    for ([_]u64{ 0, 1 }) |more| {
+        var b = try ssa.SsaBuilder.init(a, "room", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const capacity = try b.param(0);
+        const len = try b.param(1);
+        const n = try b.param(2);
+        const no = try b.createBlock();
+        const sum = try b.add(n, try b.constU64(16));
+        const wanted = try b.select(.u64, try b.cmp(.cmp_ult, sum, n), try b.constU64(std.math.maxInt(u64)), sum);
+        const left = try b.sub(capacity, len);
+        for ([_]ssa.ValueId{ try b.cmp(.cmp_ult, capacity, len), try b.cmp(.cmp_ult, left, wanted) }) |bad| {
+            const on = try b.createBlock();
+            try b.branch(bad, no, on);
+            b.switchToBlock(on);
+        }
+        // Neither the sum nor what it is compared with was asked before.
+        const last = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ult, capacity, try b.add(len, n)), no, last);
+        b.switchToBlock(last);
+        const end = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ult, left, try b.add(n, try b.constU64(17 * more))), no, end);
+        b.switchToBlock(end);
+        try b.ret(try b.add(len, n));
+        b.switchToBlock(no);
+        try b.ret(try b.constU64(0));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        for (0..4) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        try std.testing.expectEqual(2 + more, std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+    }
+}

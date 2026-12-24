@@ -44,6 +44,22 @@ test "bytes read at once keep what random programs do" {
     }.pass));
 }
 
+test "ways that skip a block keep what random programs do" {
+    const Joins = struct {
+        var changed: usize = 0;
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            for (0..3) |_| {
+                const joined = try @import("../joins.zig").run(a, f, scratch);
+                _ = try @import("../cfg.zig").simplify(a, f, scratch, null);
+                if (!joined) break;
+                changed += 1;
+            }
+        }
+    };
+    try check(std.testing.allocator, 400, each(Joins.pass));
+    try std.testing.expect(Joins.changed != 0);
+}
+
 test "rotated loops keep what random programs do" {
     try check(std.testing.allocator, 400, each(struct {
         fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {

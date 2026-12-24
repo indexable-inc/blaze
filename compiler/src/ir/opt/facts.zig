@@ -672,12 +672,11 @@ const Walk = struct {
                 if (s.minimum(v)) return w.show(v.rhs, y, gap, at, left - 1) or w.show(v.aux, y, gap, at, left - 1);
                 for ([_]bool{ true, false }) |truth| {
                     const taken = if (truth) v.rhs else v.aux;
-                    const t = s.unwrapped(v.lhs, truth, taken) orelse {
+                    const t = s.unwrapped(.sub, v.lhs, truth, taken) orelse {
                         if (w.show(taken, y, gap, at, left - 1)) continue;
                         return false;
                     };
-                    const r = s.settledOf(t.rhs);
-                    if (!w.show(t.lhs, y, if (t.op == .sub) gap + r.umin else gap - r.umax, at, left - 1)) return false;
+                    if (!w.show(t.lhs, y, gap + s.settledOf(t.rhs).umin, at, left - 1)) return false;
                 }
                 return true;
             },
@@ -702,13 +701,12 @@ const Walk = struct {
                 if (s.rangeAt(v.lhs, at).single()) |c| return w.show(x, if (c != 0) v.rhs else v.aux, gap, at, left - 1);
                 for ([_]bool{ true, false }) |truth| {
                     const taken = if (truth) v.rhs else v.aux;
-                    const t = s.unwrapped(v.lhs, truth, taken) orelse {
+                    const t = s.unwrapped(.add, v.lhs, truth, taken) orelse {
                         if (w.show(x, taken, gap, at, left - 1)) continue;
                         return false;
                     };
-                    const r = s.settledOf(t.rhs);
-                    if (w.show(x, t.lhs, if (t.op == .add) gap + r.umin else gap - r.umax, at, left - 1)) continue;
-                    if (t.op == .sub or !w.show(x, t.rhs, gap + s.settledOf(t.lhs).umin, at, left - 1)) return false;
+                    if (w.show(x, t.lhs, gap + s.settledOf(t.rhs).umin, at, left - 1)) continue;
+                    if (!w.show(x, t.rhs, gap + s.settledOf(t.lhs).umin, at, left - 1)) return false;
                 }
                 return true;
             },
@@ -761,22 +759,22 @@ fn rangeAt(s: *const Store, id: Id, at: ?Block) Range {
     return if (at == null) s.of(id) else s.settledOf(id);
 }
 
-/// The sum or difference `id`, if it is one over the integers whenever `asked` is `truth`: that is how a saturating
+/// The `op` that `id` is, a sum or a difference, if it is one over the integers whenever `asked` is `truth`: that is how a saturating
 /// operation asks whether it has to stop at the end.
-fn unwrapped(s: *const Store, asked: Id, truth: bool, id: Id) ?ssa.Inst {
+fn unwrapped(s: *const Store, op: Op, asked: Id, truth: bool, id: Id) ?ssa.Inst {
     if (!s.word(asked) or !s.word(id)) return null;
     const c = s.f.insts.get(asked);
     const v = s.f.insts.get(id);
-    if (v.op != .add and v.op != .sub or s.wide(v) or !s.word(v.lhs) or !s.word(v.rhs)) return null;
+    if (v.op != op or s.wide(v) or !s.word(v.lhs) or !s.word(v.rhs)) return null;
     // As a comparison that is false.
     const low, const high = switch (c.op) {
         .cmp_ult => if (truth) return null else .{ c.lhs, c.rhs },
         .cmp_ule => if (truth) .{ c.rhs, c.lhs } else return null,
-        .adds_c => return if (!truth and v.op == .add and pairs(v, c.lhs, c.rhs)) v else null,
-        .subs_b => return if (!truth and v.op == .sub and v.lhs == c.lhs and v.rhs == c.rhs) v else null,
+        .adds_c => return if (!truth and op == .add and pairs(v, c.lhs, c.rhs)) v else null,
+        .subs_b => return if (!truth and op == .sub and v.lhs == c.lhs and v.rhs == c.rhs) v else null,
         else => return null,
     };
-    return if (if (v.op == .add) low == id and (high == v.lhs or high == v.rhs) else low == v.lhs and high == v.rhs) v else null;
+    return if (if (op == .add) low == id and (high == v.lhs or high == v.rhs) else low == v.lhs and high == v.rhs) v else null;
 }
 
 /// The step of `v = lhs + step` over the integers, if it is a constant and cannot wrap.

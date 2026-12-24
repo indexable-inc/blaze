@@ -10,6 +10,7 @@ const sroa = @import("sroa.zig");
 const optimizePass = @import("pass.zig").optimizePass;
 const runs = @import("../passes.zig").runs;
 const Before = @import("honest.zig").Before;
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 
 pub const OptLevel = enum { dev, release };
 
@@ -92,6 +93,26 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     return passes.stats;
 }
 
+/// A phi that gets another name of a constant gets the constant, which needs no register of its own on the way.
+pub fn unname(f: *Function, scratch: Allocator) !void {
+    const ops = f.insts.items(.op);
+    for (ops, 0..) |op, phi| if (op == .phi) {
+        for (f.phi_incomings.items[f.insts.items(.lhs)[phi]..][0..f.insts.items(.rhs)[phi]]) |*arg| {
+            var v = arg.value;
+            while (ops[v] == .copy) v = f.insts.items(.lhs)[v];
+            if (ops[v] == .const_u64) arg.value = v;
+        }
+    };
+    // Dead code went before this. A name that nobody reads would still be written to a register.
+    var read = try Bitset.init(scratch, f.insts.len);
+    defer read.deinit(scratch);
+    for (0..ops.len) |user| {
+        var inputs = f.operands(user);
+        while (inputs.next()) |input| if (input.value < ops.len) read.set(input.value);
+    }
+    for (ops, 0..) |op, i| if (op == .copy and !read.get(i)) f.insts.set(i, .{ .op = .nop, .ty = .void });
+}
+
 /// Nobody asks any more what the front end knew of a word, so the copies that say it have no readers. At the very end
 /// nobody asks either which accesses go through one borrow.
 pub fn forget(f: *Function, what: enum { words, everything }) bool {
@@ -145,9 +166,10 @@ const Passes = struct {
     fn blocks(p: *Passes) !bool {
         defer p.scratch.reset();
         p.begin();
+        const joined = runs(.joins) and try @import("joins.zig").run(p.allocator, p.func, p.scratch.allocator());
         const changed = try cfg.simplify(p.allocator, p.func, p.scratch.allocator(), p.trace);
-        try p.before.check(p.func, "cfg", changed);
-        return changed;
+        try p.before.check(p.func, "cfg", joined or changed);
+        return joined or changed;
     }
 
     fn slots(p: *Passes) !bool {
