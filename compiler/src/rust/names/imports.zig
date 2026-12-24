@@ -687,6 +687,11 @@ pub const Table = struct {
         try t.offer(.{ .scope = u.scope, .ns = key.ns, .name = key.name }, id, binding);
     }
 
+    /// Whether `b` is the function that a procedural macro of another crate is written as. An import gives the macro alone.
+    fn behindMacro(t: *const Table, ns: Ns, b: Binding) bool {
+        return ns == .values and b.primitive == null and b.def.owner() != t.root.owner() and t.home(b.def).sorts.contains(b.def);
+    }
+
     fn check(t: *Table, id: u32) !void {
         const p = &t.uses.items[id];
         const u = p.use;
@@ -708,7 +713,7 @@ pub const Table = struct {
             if (a.problem) |issue| failure = issue;
             var imported_binding: ?Binding = null;
             if (a.binding) |b| {
-                if (a.rest == 0) {
+                if (a.rest == 0 and !t.behindMacro(ns, b)) {
                     if (u.glob) {
                         if (t.isModule(b.def) and b.def != u.scope) p.resolved = b.def;
                     } else {

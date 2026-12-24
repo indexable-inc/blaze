@@ -3030,6 +3030,17 @@ test "rust.flow a super let lives as long as a temporary in its place" {
     });
 }
 
+test "rust.flow let _ ends its value before the temporaries that made it" {
+    const items = " struct W<'a>(&'a i32); impl<'a> D for W<'a>{fn release(&mut self){}} struct G(i32); impl D for G{fn release(&mut self){}} impl G{fn w(&self)->W<'_>{W(&self.0)}} fn g()->G{G(1)}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let _=g().w();}" ++ items, 0 },
+        .{ "fn f(){let _=(g().w(),1);}" ++ items, 0 },
+        .{ "fn f(){let _=&g();}" ++ items, 0 },
+        .{ "fn f(){let _:W<'static>=g().w();}" ++ items, 716 },
+        .{ "fn f(){let x; let _={x=g().w(); 1}; x.0;}" ++ items, 716 },
+    });
+}
+
 test "rust.flow a closure captures the parts of a place that it uses" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(s:&V)->i32 {let g=|| s.a+s.c.1; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
