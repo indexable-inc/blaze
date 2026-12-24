@@ -42,18 +42,17 @@ impl Traffic {
         }
     }
 
-    // Reservoir sampling gives every open exit the same probability. Keep
-    // the current street as a last resort for a U-turn at a dead end.
+    // Pick once in construction order. Keyboard IDs and the number of exits
+    // at this junction must not change the next car's random choice.
     fn exit(mut self,scene: Scene,car: Car) -> usize {
-        let mut id=car.id;
-        let mut n=0;
-        for k in 1..128 {
-            let s=scene.plan.links[k];
-            if k==car.id || s.width==0 || scene.closed[k] || (s.a!=car.to && s.b!=car.to) {continue;}
-            n+=1;
-            if sample(mut self.seed)*(n as f64)<1.0 { id=k; }
-        }
-        id
+        let exits=||scene.plan.order.iter().copied().filter(|&id| {
+            if id==0 || id==car.id || id>=128 || scene.closed[id] {return false;}
+            let s=scene.plan.links[id];
+            s.a==car.to || s.b==car.to
+        });
+        let count=exits().count();
+        if count==0 {return car.id;}
+        exits().nth((sample(mut self.seed)*count as f64) as usize).unwrap_or(car.id)
     }
 }
 
@@ -102,10 +101,10 @@ impl Town {
         car.turn+=math::atan2(math::sin(delta),math::cos(delta))*(1.0-math::exp(-dt*7.0));
         self.traffic.cars[i]=car;
         if car.size<0.03 {return Ok(());}
-        let origin=scene.plan.world[from];
+        let Some(&destination)=scene.plan.world.get(car.to) else {return Err(core::fmt::Error);};
+        let center=scene.plan.world[from].mix(destination,car.distance/length);
         let lane=match street.width {27=>0.0085,20=>0.006,_=>0.0034};
-        let p=Pos(x:origin.x+car.distance*math::cos(angle)+math::sin(car.turn)*lane,
-            y:origin.y+car.distance*math::sin(angle)-math::cos(car.turn)*lane);
+        let p=Pos(x:center.x+math::sin(car.turn)*lane,y:center.y-math::cos(car.turn)*lane);
         self.car(p,car.turn,car.paint,0.0,car.size,true)
     }
 
@@ -171,4 +170,18 @@ fn an_open_turn_beats_a_u_turn_and_a_dead_end_reverses_the_car() {
     assert_eq!(traffic.exit(&scene,car),10);
     scene.closed[11]=false;
     assert_eq!(traffic.exit(&scene,car),11);
+}
+
+#[test]
+fn each_turn_draws_once_from_the_open_streets_in_creation_order() {
+    let scene=Scene::new();
+    let mut traffic=NEW;
+    let mut car=EMPTY;
+    car.id=10;
+    car.to=11;
+    let mut seed=traffic.seed;
+    // The first sample is 0.2664. Street 47 precedes 11 and 57 here.
+    sample(mut seed);
+    assert_eq!(traffic.exit(&scene,car),47);
+    assert_eq!(traffic.seed,seed);
 }
