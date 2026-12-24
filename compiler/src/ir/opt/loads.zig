@@ -288,21 +288,90 @@ const Key = struct {
     }
 };
 
-/// Leaves a copy or a constant where the load was.
+/// Whether the store starts at base + index + at. A constant index can already be part of its displacement.
+fn startsAt(f: *const F, store: ssa.Inst, base: Id, index: Id, at: u64) bool {
+    const input = Address.known(f, index);
+    const value = f.insts.get(input.from);
+    const offset = at +% input.at;
+    if (value.op == .const_u64) {
+        const pointer = Address.known(f, store.lhs);
+        return pointer.from == base and pointer.at +% store.aux == offset +% value.constVal();
+    }
+    const sum = Address.of(f, store.lhs) orelse return false;
+    if (sum.scale != 1 or sum.at +% store.aux != offset) return false;
+    return (sum.parts[0] == base and sum.parts[1] == input.from) or
+        (sum.parts[1] == base and sum.parts[0] == input.from);
+}
+
+/// The load reads the incoming memory version. On every edge its index phi must name the start
+/// of the last write in that predecessor. A wider store gives its low bytes on little-endian targets.
+fn forwardJoin(a: A, f: *F, m: *const Memory, plan: *Plan, b: Block, i: Id) !void {
+    const load = f.insts.get(i);
+    const width = load.op.accessWidth();
+    if (load.ty != .u64 or width == 0 or width > 8) return;
+    var values: [4]ssa.PhiIncoming = undefined;
+    const preds = f.predsOf(b);
+    if (preds.len < 2 or preds.len > values.len) return;
+    const sum = Address.of(f, load.lhs) orelse return;
+    if (sum.scale != 1) return;
+    const which: usize = @intFromBool(m.owner[sum.parts[0]] != b);
+    const index = sum.parts[which];
+    const base = sum.parts[1 - which];
+    // A second value defined at the join may itself have a different value on each edge.
+    if (m.owner[base] == b or m.owner[index] != b) return;
+    const phi = f.insts.get(index);
+    if (phi.op != .phi or phi.ty != .u64 or phi.rhs != preds.len) return;
+    for (f.phiArgsOf(index), 0..) |input, k| {
+        const p = input.block;
+        if (m.tree.rpo_num[p] == NONE or m.tree.dominates(b, p)) return;
+        const term = f.terminator(p);
+        if (term.op != .jump and term.op != .branch) return;
+        const last = m.out[p];
+        if (last >= f.insts.len or m.owner[last] != p) return;
+        const store = f.insts.get(last);
+        if (!store.op.isStore() or store.op.accessWidth() < width or store.op.accessWidth() > 8) return;
+        if (f.insts.items(.ty)[store.rhs] != .u64 or f.insts.items(.ty)[input.value] != .u64) return;
+        if (!startsAt(f, store, base, input.value, sum.at +% load.rhs)) return;
+        values[k] = .{ .block = p, .value = store.rhs };
+    }
+
+    const at: u32 = @intCast(f.phi_incomings.items.len);
+    try f.phi_incomings.appendSlice(a, values[0..preds.len]);
+    const word = try plan.emit(.{ .op = .phi, .ty = .u64, .lhs = at, .rhs = phi.rhs, .aux = b });
+    try plan.stage(f.blocks.items[b].inst_start + 1, .insert);
+    const result = if (width == 8) word else try plan.immediate(.bit_and, word, @as(u64, std.math.maxInt(u64)) >> @intCast(64 - 8 * width));
+    try plan.replace(i, result);
+}
+
+/// Leaves a copy, constant or incoming value where the load was.
 pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !bool {
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const a = arena.allocator();
     var loads: usize = 0;
-    for (f.insts.items(.op)) |op| loads += @intFromBool(op.isLoad());
+    var first: usize = 0;
+    for (f.insts.items(.op), 0..) |op, i| if (op.isLoad()) {
+        loads += 1;
+        if (loads == 2) break;
+        first = i;
+    };
     if (loads == 0) return false;
     var changed = if (module) |all| try constants(gpa, f, all, a) else false;
-    if (loads == 1) return changed;
+    if (loads == 1) {
+        if (changed or f.phi_incomings.items.len < 2) return changed;
+        const sum = Address.of(f, f.insts.items(.lhs)[first]) orelse return false;
+        const ops = f.insts.items(.op);
+        if (ops[sum.parts[0]] != .phi and ops[sum.parts[1]] != .phi) return false;
+    }
     const tree = try ssa.computeDominators(a, f);
     var m = try Memory.of(f, &tree, callees, a) orelse return changed;
     const order = try a.alloc(Block, tree.rpo_order.len);
     for (tree.rpo_order) |b| order[tree.tin[b]] = b;
     var held: std.AutoHashMapUnmanaged(Key, struct { value: Id, block: Block }) = .empty;
+    var plan: Plan = .{ .a = a, .base = f.insts.len };
+    defer plan.deinit();
+    const incoming = f.phi_incomings.items.len;
+    errdefer f.phi_incomings.shrinkRetainingCapacity(incoming);
     for (order) |b| {
         const info = f.blocks.items[b];
         var version = m.in[b];
@@ -324,8 +393,15 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
             if (slot.found_existing and tree.dominates(slot.value_ptr.block, b)) {
                 f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = slot.value_ptr.value });
                 changed = true;
-            } else slot.value_ptr.* = .{ .value = @intCast(i), .block = b };
+            } else {
+                slot.value_ptr.* = .{ .value = @intCast(i), .block = b };
+                if (version == m.met(b)) try forwardJoin(gpa, f, &m, &plan, b, @intCast(i));
+            }
         }
+    }
+    if (plan.edits.items.len != 0) {
+        _ = try plan.commit(gpa, f);
+        return true;
     }
     return changed;
 }
@@ -421,6 +497,91 @@ test "a load of a constant is the constant, but not where the linker writes" {
         };
     }
     try t.expectEqual(@as(usize, 1), seen);
+}
+
+test "a load indexed by a phi reads the low bytes of the last store on every incoming edge" {
+    const t = std.testing;
+    const Case = enum { byte, constant, half, int, word, both, other_index, other_offset, scaled, ancestor, clobber, join_write, fence, short };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "edge", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const base = try b.stackAlloc(32, 8);
+        const first = if (case == .constant) try b.constU64(1) else try b.param(1);
+        const second = if (case == .constant) try b.constU64(9) else try b.param(2);
+        const x = try b.param(3);
+        const y = try b.param(4);
+        const p = try b.gep(base, first, 1);
+        const q = try b.gep(base, second, 1);
+        if (case == .ancestor) try b.store16(q, y, 1);
+        try b.branch(try b.param(0), left, right);
+        b.switchToBlock(left);
+        try b.writeVar(0, left, first);
+        switch (case) {
+            .half => try b.store16(p, x, 1),
+            .int => try b.store32(p, x, 1),
+            .word, .both => try b.store64(p, x, 1),
+            else => try b.store8(p, x, 1),
+        }
+        try b.jump(join);
+        b.switchToBlock(right);
+        try b.writeVar(0, right, second);
+        switch (case) {
+            .half, .int, .word, .both => try b.store64(q, y, 1),
+            .other_index => try b.store16(p, y, 1),
+            .other_offset => try b.store16(q, y, 0),
+            .ancestor => {},
+            else => try b.store16(q, y, 1),
+        }
+        if (case == .clobber) try b.store8(p, x, 1);
+        if (case == .fence) try b.compilerFence();
+        try b.jump(join);
+        b.switchToBlock(join);
+        const index = try b.readVar(0, join);
+        const address = if (case == .scaled) try b.gep(base, index, 2) else try b.add(base, index);
+        if (case == .join_write) try b.store8(q, x, 1);
+        try b.ret(switch (case) {
+            .word => try b.load64(address, 1),
+            .both => try b.add(try b.load8(address, 1), try b.load64(address, 1)),
+            .int => try b.load32(address, 1),
+            .half, .short => try b.load16(address, 1),
+            else => try b.load8(address, 1),
+        });
+        var f = try b.finish();
+        // Incoming values are keyed by block, not by predecessor order.
+        std.mem.reverse(ssa.PhiIncoming, f.phi_incomings.items);
+        const mask: u64 = switch (case) {
+            .byte, .constant => 0xff,
+            .half => 0xffff,
+            .int => 0xffffffff,
+            .word, .both => std.math.maxInt(u64),
+            else => 0,
+        };
+        const m: ssa.Module = .{};
+        for ([_]bool{ false, true }) |after| {
+            if (after) try t.expectEqual(mask != 0, try run(a, &f, &.{}, null, a));
+            try ssa.validateFunc(a, &f, null);
+            if (mask == 0) continue;
+            if (after) for (f.insts.items(.op)) |op| try t.expect(!op.isLoad());
+            if (after and case == .both) try t.expectEqual(3, std.mem.countScalar(ssa.Op, f.insts.items(.op), .phi));
+            for (0..2) |edge| {
+                const words = [_]u64{ edge, 1, 9, 0xff00aa55_123456ab, 0xdeadbeef_4567dd82 };
+                var args: [words.len]ssa.Interp.Value = undefined;
+                for (&args, words) |*arg, word| arg.* = .{ .word = word };
+                var interp = ssa.Interp.init(a, &m, .{});
+                const stored = if (edge == 1) words[3] else words[4];
+                const expected = if (case == .both) stored +% (stored & 255) else stored & mask;
+                try t.expectEqual(expected, try (try interp.run(&f, &args)).bits());
+            }
+        }
+    }
 }
 
 test "a load is reused below it, and not where one way in writes" {
