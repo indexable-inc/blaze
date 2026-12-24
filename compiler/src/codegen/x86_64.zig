@@ -166,20 +166,24 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
         .const_u64 => return enc.movImmAuto(b, a, .rax, c.f.constValueAt(i)),
         .copy => return c.read(x.lhs, .rax),
         .mul, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .select, .gep => {},
-        .udiv, .sdiv, .urem, .umulh, .smulh => if (c.strict) return error.UnsupportedOp,
+        .udiv, .sdiv, .urem, .umulh, .smulh, .ror, .ror32 => if (c.strict) return error.UnsupportedOp,
         else => return error.UnsupportedOp,
     }
     try c.read(x.lhs, .rax);
-    if (x.op == .shl or x.op == .lsr or x.op == .asr) {
+    if (x.op == .shl or x.op == .lsr or x.op == .asr or x.op == .ror or x.op == .ror32) {
         if (x.op == .asr) try scalar.signed(c, x);
         const mask: u8 = if (x.ty == .u16) 15 else 63;
+        std.debug.assert(x.op != .ror32 or x.ty == .u64);
         if (c.f.insts.items(.op)[x.rhs] == .const_u64) {
             const k: u8 = @intCast(c.f.constValueAt(x.rhs) & mask);
-            if (k == 0) return;
+            // A rotation of the low half still clears the other.
+            if (k == 0 and x.op != .ror32) return;
             return switch (x.op) {
                 .shl => enc.shlImm64(b, a, .rax, k),
                 .lsr => enc.shrImm64(b, a, .rax, k),
                 .asr => enc.sarImm64(b, a, .rax, k),
+                .ror => enc.rorImm64(b, a, .rax, k),
+                .ror32 => enc.rorImm32(b, a, .rax, k),
                 else => unreachable,
             };
         }
@@ -190,6 +194,8 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
                 .shl => enc.shlCl64(b, a, .rax),
                 .lsr => enc.shrCl64(b, a, .rax),
                 .asr => enc.sarCl64(b, a, .rax),
+                .ror => enc.rorCl64(b, a, .rax),
+                .ror32 => enc.rorCl32(b, a, .rax),
                 else => unreachable,
             };
         }
@@ -356,7 +362,10 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
         .landings = &result.landings,
     };
     var lowered: ?ssa.Function = null;
-    if (!c.strict) c.counts = try countBits(c.tmp, c.f, &lowered);
+    if (!c.strict) {
+        try @import("rotations.zig").lower(c.tmp, c.f, &lowered);
+        c.counts = try countBits(c.tmp, c.f, &lowered);
+    }
     if (lowered) |*l| c.f = l;
     if (trace) |t| if (homes != null or lowered != null) try t.lower(c.f);
     try c.run(trace);

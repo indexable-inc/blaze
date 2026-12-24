@@ -212,6 +212,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .shl,
                 .lsr,
                 .asr,
+                .ror,
+                .ror32,
                 .cmp_eq,
                 .cmp_ne,
                 .cmp_lt,

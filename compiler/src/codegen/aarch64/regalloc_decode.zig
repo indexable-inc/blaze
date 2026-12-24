@@ -265,6 +265,8 @@ fn word(w: u32, pos: u32) ?Step {
     }
     // Minimum, maximum, and bit-field moves by an immediate.
     if (w & 0x1FC00000 == 0x11C00000 or w & 0x1F800000 == 0x13000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
+    // Two halves of one word are a rotation of it.
+    if (w & 0x1F800000 == 0x13800000 and gpr(n) == gpr(m)) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
     if (w & 0x1F800000 == 0x13800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith };
 
     if (w & 0x1F000000 == 0x0A000000) {
@@ -288,7 +290,7 @@ fn word(w: u32, pos: u32) ?Step {
     if (w & 0x7FE00C10 == 0x7A400000) return .{ .kind = .op, .a = gpr(n), .b = gpr(m), .order = .compare, .flags_in = true, .flags_out = true };
     if (w & 0x3FE00800 == 0x1A800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
     if (w & 0x7FE00000 == 0x1AC00000) return switch (w >> 10 & 63) {
-        2, 3, 8, 9, 10 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith },
+        2, 3, 8...11 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith },
         24...27 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m) },
         else => null,
     };

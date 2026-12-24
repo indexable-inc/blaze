@@ -441,6 +441,10 @@ pub const Op = enum(u8) {
     /// Sixteen bytes at any address. The value is a vector.
     load128 = 87,
     store128 = 88,
+    /// Rotates a word right by `rhs` modulo 64. Only code generation makes it: to every rule before, a rotation is two shifts.
+    ror = 89,
+    /// Rotates the low half of `lhs` right by `rhs` modulo 32. The high half does not matter and is zero in the result.
+    ror32 = 90,
 
     pub const Landing = enum(u32) { cleanup, catch_all };
     pub const Terminator = enum { jump, branch, unwind, ret, trap };
@@ -481,7 +485,7 @@ pub const Op = enum(u8) {
             .call_indirect => .{ .operands = .indirect, .kind = .effectful },
             .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr => .{ .operands = .none, .kind = .pure },
             .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
-            .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fadd, .fsub, .fmul, .fdiv => .{ .operands = .pair, .kind = .binary },
+            .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .ror, .ror32, .fadd, .fsub, .fmul, .fdiv => .{ .operands = .pair, .kind = .binary },
             .add, .mul, .umulh, .smulh, .adds_c, .bit_and, .bit_or, .bit_xor => .{ .operands = .pair, .kind = .commutative },
             .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => .{ .operands = .pair, .kind = .comparison },
             .cmp_eq, .cmp_ne => .{ .operands = .pair, .kind = .equality },

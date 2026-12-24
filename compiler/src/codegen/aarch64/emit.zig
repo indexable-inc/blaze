@@ -300,7 +300,7 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page
     code.items[miss] = enc.b(@intCast(code.items.len - miss));
 }
 
-pub const Scalar = union(enum) { ordinary, dead, cnt, ctz, clz, cnt32, ctz32, clz32, rbit, rbit32, abs, ror32: u5 };
+pub const Scalar = union(enum) { ordinary, dead, cnt, ctz, clz, cnt32, ctz32, clz32, rbit, rbit32, abs };
 
 pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, src: Loc, dst: Loc, kind: Scalar, cssc: bool) !void {
     const rn = try emitLoadFromLoc(a, code, func, .native, src, SCR0);
@@ -333,7 +333,6 @@ pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const
         .rbit => enc.rbit(rd, rn),
         .rbit32 => enc.rbitW(rd, rn),
         .abs => enc.abs(rd, rn),
-        .ror32 => |k| enc.rorW(rd, rn, k),
         .ordinary, .dead => unreachable,
     });
     try emitStoreToLoc(a, code, dst, rd);

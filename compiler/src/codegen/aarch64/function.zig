@@ -117,7 +117,7 @@ const Emitter = struct {
             if (e.scalars.len != 0) switch (e.scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
-                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .abs, .ror32 => {
+                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .abs => {
                     try emit.emitScalar(e.allocator, e.code, e.func, e.allocation.locs[e.func.insts.items(.lhs)[i]], e.allocation.locs[i], e.scalars[i], e.cpu.cssc);
                     continue;
                 },
@@ -229,7 +229,7 @@ const Emitter = struct {
                 const src_r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
                 try emitStoreToLoc(e.allocator, e.code, dst, src_r);
             },
-            .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => {
+            .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => {
                 try arithmetic.integer(e.allocator, e.code, e.func, e.mode, locs, i, e.scratch, &e.div_trap_patches);
                 // Preserve the local SSA death proof across a loop backedge.
                 // A register ALU op ends with its result word. The word pass also
@@ -610,6 +610,7 @@ pub fn compileFunction(
         page_safe = loops.page_safe;
     }
     defer if (lowered) |*f| f.deinit(scratch);
+    if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;

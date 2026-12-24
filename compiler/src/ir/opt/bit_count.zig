@@ -148,8 +148,13 @@ fn unswapStage(p: Pattern, comptime Word: type, v: u32, s: u6) ?u32 {
 
 /// Recognizes the full log2(width) bit-reversal swap network for u32 or u64.
 pub fn reverseBits(p: Pattern, i: u32, comptime Word: type) ?u32 {
+    return p.reversedBelow(i, Word, @bitSizeOf(Word) / 2);
+}
+
+/// The word that `i` has with the groups of `half` bits swapped, and all smaller ones.
+pub fn reversedBelow(p: Pattern, i: u32, comptime Word: type, half: u6) ?u32 {
     var v = i;
-    var s: u6 = @bitSizeOf(Word) / 2;
+    var s = half;
     while (true) {
         v = unswapStage(p, Word, v, s) orelse return null;
         if (s == 1) return v;
@@ -167,7 +172,7 @@ pub fn prune(scratch: std.mem.Allocator, f: *const Function, kinds: anytype, use
         i -= 1;
         if (counts[i] != 0) continue;
         switch (f.insts.items(.op)[i]) {
-            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .cmp_lt, .cmp_le => {
+            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .ror, .ror32, .cmp_lt, .cmp_le => {
                 counts[f.insts.items(.lhs)[i]] -= 1;
                 counts[f.insts.items(.rhs)[i]] -= 1;
                 kinds[i] = .dead;

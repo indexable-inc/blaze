@@ -38,6 +38,7 @@ pub const Pass = enum {
     proofs,
     // A function that is about to be emitted.
     reductions,
+    rotations,
     byte_search,
     rotation,
     renames,

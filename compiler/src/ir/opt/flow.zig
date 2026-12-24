@@ -47,7 +47,7 @@ pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
     if (w.edges or threaded) _ = try cfg.simplify(a, f, scratch, null);
     if (sunk or w.changed or w.edges or threaded) return true;
     // Nothing moved, so what the walk settled is about the function as it is.
-    return runs(.wanted_bits) and try @import("wanted.zig").run(a, f, &w.s, order, scratch);
+    return runs(.wanted_bits) and try @import("wanted.zig").run(a, f, w.s.settled, order, scratch);
 }
 
 /// A build that shows which checks cost what leaves them all in.

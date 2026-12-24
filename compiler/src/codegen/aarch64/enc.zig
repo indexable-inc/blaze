@@ -133,6 +133,10 @@ pub inline fn rorW(rd: u5, rn: u5, amount: u5) u32 {
     return 0x1380_0000 | (@as(u32, rn) << 16) | (@as(u32, amount) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
+pub inline fn rorvW(rd: u5, rn: u5, rm: u5) u32 {
+    return 0x1AC0_2C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+}
+
 pub inline fn lsrImm(rd: u5, rn: u5, shift: u6) u32 {
     return 0xD340_FC00 | (@as(u32, shift) << 16) | (@as(u32, rn) << 5) | rd;
 }
@@ -279,6 +283,7 @@ pub const eorReg = ThreeRegisters(0xCA00_0000).encode;
 pub const lslvReg = ThreeRegisters(0x9AC0_2000).encode;
 pub const lsrvReg = ThreeRegisters(0x9AC0_2400).encode;
 pub const asrvReg = ThreeRegisters(0x9AC0_2800).encode;
+pub const rorvReg = ThreeRegisters(0x9AC0_2C00).encode;
 pub inline fn cset(rd: u5, cond: Cond) u32 {
     const inv: u32 = @backingInt(cond.invert());
     return 0x9A9F_07E0 | (inv << 12) | rd;
@@ -554,24 +559,27 @@ pub fn encodeLogicalImm64(val: u64) ?LogicalImm64 {
     };
 }
 
-pub inline fn addRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
-    return addReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+/// What a shifted operand register goes through first. Only `and`, `orr` and `eor` can rotate it.
+pub const ShiftKind = @import("../mfunc.zig").Shift.Kind;
+
+pub inline fn addRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u32 {
+    return addReg(rd, rn, rm) | (@as(u32, @backingInt(how)) << 22) | (@as(u32, amount) << 10);
 }
 
-pub inline fn subRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
-    return subReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+pub inline fn subRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u32 {
+    return subReg(rd, rn, rm) | (@as(u32, @backingInt(how)) << 22) | (@as(u32, amount) << 10);
 }
 
-pub inline fn orrRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
-    return orrReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+pub inline fn orrRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u32 {
+    return orrReg(rd, rn, rm) | (@as(u32, @backingInt(how)) << 22) | (@as(u32, amount) << 10);
 }
 
-pub inline fn andRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
-    return andReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+pub inline fn andRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u32 {
+    return andReg(rd, rn, rm) | (@as(u32, @backingInt(how)) << 22) | (@as(u32, amount) << 10);
 }
 
-pub inline fn eorRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
-    return eorReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+pub inline fn eorRegShift(rd: u5, rn: u5, rm: u5, how: ShiftKind, amount: u6) u32 {
+    return eorReg(rd, rn, rm) | (@as(u32, @backingInt(how)) << 22) | (@as(u32, amount) << 10);
 }
 
 pub inline fn andImm(rd: u5, rn: u5, imm: LogicalImm64) u32 {

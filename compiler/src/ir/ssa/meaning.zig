@@ -39,6 +39,7 @@ pub fn lanes(comptime T: type, comptime n: usize, comptime op: Op, a: @Vector(n,
         .shl => a << count,
         .lsr => a >> count,
         .asr => @bitCast(sa >> count),
+        .ror => (a >> count) | (a << (-%count)),
         .cmp_eq => @select(T, a == b, yes, no),
         .cmp_ne => @select(T, a != b, yes, no),
         .cmp_lt => @select(T, sa < sb, yes, no),
@@ -51,7 +52,8 @@ pub fn lanes(comptime T: type, comptime n: usize, comptime op: Op, a: @Vector(n,
 /// Null for a zero divisor, a quotient that does not fit, and anything that is not a binary operation.
 pub fn binary(op: Op, a: u64, b: u64) ?u64 {
     return switch (op) {
-        inline .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => |o| word(o, a, b),
+        inline .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => |o| word(o, a, b),
+        .ror32 => std.math.rotr(u32, @truncate(a), b % 32),
         inline .udiv, .urem => |o| if (b != 0) word(o, a, b) else null,
         .sdiv => if (b == 0 or (a == 1 << 63 and b == std.math.maxInt(u64))) null else word(.sdiv, a, b),
         .fadd => @bitCast(@as(f64, @bitCast(a)) + @as(f64, @bitCast(b))),
