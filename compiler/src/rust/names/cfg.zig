@@ -44,11 +44,17 @@ pub const Set = struct {
         return .{ .flags = flags.items, .values = values.items, .features = features };
     }
 
+    /// The first value of `key`.
+    pub fn first(self: Set, key: Str) ?Str {
+        return for (self.values) |v| {
+            if (eq(v.key, key)) break v.value;
+        } else null;
+    }
+
     /// What a panic does in this crate's code. `cfg(panic)` and the code always agree, so a set that does not say
     /// `unwind` gets none.
     pub fn panic(self: Set) error{InvalidCfg}!package.Panic {
-        for (self.values) |v| if (eq(v.key, "panic")) return std.meta.stringToEnum(package.Panic, v.value) orelse error.InvalidCfg;
-        return .abort;
+        return std.meta.stringToEnum(package.Panic, self.first("panic") orelse return .abort) orelse error.InvalidCfg;
     }
 
     /// Whether `+` and the like panic in this crate's code where the result does not fit.

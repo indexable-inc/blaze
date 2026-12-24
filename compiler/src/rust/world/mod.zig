@@ -263,7 +263,7 @@ pub const World = struct {
         try to.print(",\"unsafe_count\":{d},\"known\":[", .{w.unsafe_count});
         for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
         try to.writeAll("],\"cfg\":");
-        try list(to, try active(a, o.c.options.cfg));
+        try list(to, try active(a, o.c.unkeyed.cfg));
         try to.writeAll(",\"files\":[");
         var before: S = "";
         for (o.files, 0..) |f, i| {

@@ -272,7 +272,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
                     .macro = d,
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
-                    .variables = if (c.options.expander != null) &c.macros.variables else null,
+                    .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
                     .foreign = if (h == c) null else h.contexts.items,
                 },
             });

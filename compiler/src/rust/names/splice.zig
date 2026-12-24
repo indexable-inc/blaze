@@ -317,17 +317,17 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     c.table.noting = true;
     c.scratch = scratch;
     // It asks for no file, and what it adds stays as long as the crate.
-    var files: @import("files.zig").Files = .{ .a = c.a, .texts = .{ .kept = c.a }, .symbols = c.symbols, .edition = c.options.edition, .cfg = c.options.cfg, .read = unread };
+    var files: @import("files.zig").Files = .{ .a = c.a, .texts = .{ .kept = c.a }, .symbols = c.symbols, .edition = c.options.edition, .cfg = c.unkeyed.cfg, .read = unread };
     c.files = &files;
     c.macros = .{};
     c.raw = .empty;
     c.reader = .items;
     c.options.read = unread;
-    c.options.queue = null;
-    c.options.expander = macros;
-    c.options.lane = null;
+    c.unkeyed.queue = null;
+    c.unkeyed.expander = macros;
+    c.unkeyed.lane = null;
     defer {
-        c.options.expander = null;
+        c.unkeyed.expander = null;
         c.work = undefined;
         c.table.a = undefined;
         c.table.noting = false;
