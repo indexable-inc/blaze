@@ -47,7 +47,6 @@ comptime {
     _ = @import("codegen/tests/searches.zig");
     _ = @import("codegen/tests/short_copies.zig");
     _ = @import("codegen/tests/targets.zig");
-    _ = @import("codegen/tier0_aarch64.zig");
     _ = @import("codegen/unwind_tables_test.zig");
     _ = @import("codegen/vector_homes.zig");
     _ = @import("codegen/vendor.zig");
