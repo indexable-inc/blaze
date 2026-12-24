@@ -124,6 +124,17 @@ impl<W: Write> Gather<W> {
         Ok(())
     }
 
+    /// A record and the byte that ends it.
+    pub fn put_ended(mut self, record: &[u8], last: u8) -> Result<()> {
+        if record.len() >= self.buffer.capacity() - self.buffer.len() {
+            self.put(record)?;
+            return self.put(&[last]);
+        }
+        self.buffer.extend_from_slice(record);
+        self.buffer.push(last);
+        Ok(())
+    }
+
     /// Writes what waits.
     pub fn flush(mut self) -> Result<()> {
         let written = self.sink.write_all(&self.buffer);

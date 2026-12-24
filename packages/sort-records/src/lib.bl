@@ -63,58 +63,65 @@ pub fn head(bytes: &[u8]) -> u64 {
 const FEW: usize = 24;
 /// So few pieces of a text are compared whole.
 const FEW_SPANS: usize = 8;
-/// The bits of a digit at most, and the runs of neighbouring bits that it is put together from.
-const WIDTH: u32 = 11;
-const WIDE: usize = 1 << WIDTH;
-const RUNS: usize = 4;
+/// From so many records on the counts of several wide digits are worth clearing. Below it there is one digit.
+const MANY: usize = 1024;
+const WIDE: usize = 1 << 11;
 
 /// Sorts the records by their keys. Equal keys stay in the order they are in. Reads and writes only as much of
 /// `spare` as there are records.
 ///
-/// Only bits on which two keys differ tell them apart. Of these the highest are sorted by first, as many as
-/// tell so many records apart if the keys are spread out. The records that are still equal then are few, or
-/// the same is done with them alone.
+/// Only bits on which two keys differ tell them apart, so the others are squeezed out of the keys for as long as
+/// this takes. Of the bits left the highest are sorted by first, as many as leave few records equal. Those are
+/// then nearly in order, or the same is done with each group of them alone.
 pub fn sort_keyed<V: Copy>(records: &mut [Keyed<V>], spare: &mut [Keyed<V>]) -> Result<(), NoRoom> {
     let (need, have) = (records.len(), spare.len());
     let Some(spare) = spare.get_mut(..need) else { return Err(NoRoom { need, have }) };
+    if need <= FEW {
+        insert(mut records, FEW);
+        return Ok(());
+    }
+    let (any, all) = records.iter().fold((0, u64::MAX), |(any, all), record| (any | record.key, all & record.key));
+    let squeeze = Squeeze::of(any, all);
+    if need < MANY || squeeze.is_one_piece() {
+        refine(mut records, mut spare);
+        return Ok(());
+    }
+    squeeze.shut_all(mut records);
     refine(mut records, mut spare);
+    for record in records {
+        record.key = squeeze.open(record.key);
+    }
     Ok(())
 }
 
 /// Both slices are as long as each other. Each call of itself has fewer bits left to look at.
 fn refine<V: Copy>(records: &mut [Keyed<V>], spare: &mut [Keyed<V>]) {
     if records.len() <= FEW {
-        return insert(mut records);
+        insert(mut records, FEW);
+        return;
     }
-    let (mut any, mut all) = (0, u64::MAX);
+    let (mut any, mut all, mut before, mut ordered) = (0, u64::MAX, 0, true);
     for record in records.iter() {
         any |= record.key;
         all &= record.key;
+        ordered &= before <= record.key;
+        before = record.key;
     }
-    let differ = any ^ all;
-    if differ == 0 || records.is_sorted_by_key(|record| record.key) {
+    if ordered {
         return;
     }
-    let wanted = (records.len().ilog2() + 1).min(2 * WIDTH);
-    let (high, rest) = Digit::take(differ, wanted.div_ceil(if wanted > WIDTH { 2 } else { 1 }));
-    let mut left = rest;
-    if wanted > high.width && rest != 0 {
-        let (low, rest) = Digit::take(rest, wanted - high.width);
-        left = rest;
-        low.scatter(records, mut spare);
-        high.scatter(spare, mut records);
-    } else {
-        high.scatter(records, mut spare);
-        records.copy_from_slice(spare);
-    }
-    if left == 0 {
+    // Two keys differ, so there are such bits.
+    let bits = (any ^ all).trailing_zeros()..64 - (any ^ all).leading_zeros();
+    let low = bits.start;
+    let known = if records.len() < MANY { by_one_digit(mut records, mut spare, bits) } else { by_wide_digits(mut records, mut spare, bits) };
+    // What is equal so far is most often a few records, so all are nearly in order.
+    if known == low || insert(mut records, FEW) {
         return;
     }
-    let known = differ & !left;
     let mut start = 0;
     while let Some(first) = records.get(start) {
-        let same = |record: &Keyed<V>| (record.key ^ first.key) & known == 0;
-        let count = records[start..].iter().take_while(|record| same(record)).count();
+        let first = first.key >> known;
+        let count = records[start..].iter().take_while(|record| record.key >> known == first).count();
         if count > 1 {
             refine(&mut records[start..start + count], &mut spare[..count]);
         }
@@ -122,75 +129,82 @@ fn refine<V: Copy>(records: &mut [Keyed<V>], spare: &mut [Keyed<V>]) {
     }
 }
 
-fn insert<V: Copy>(records: &mut [Keyed<V>]) {
-    for next in 1..records.len() {
-        let record = records[next];
-        let mut at = next;
-        while at > 0 && records[at - 1].key > record.key {
-            records[at] = records[at - 1];
-            at -= 1;
-        }
-        records[at] = record;
-    }
+// Functions of their own, so that the tables are not in the frames of the calls that `refine` makes of itself.
+#[inline(never)]
+fn by_one_digit<V: Copy>(records: &mut [Keyed<V>], spare: &mut [Keyed<V>], bits: core::ops::Range<u32>) -> u32 {
+    spread(mut records, mut spare, bits, &mut [[0; 256]])
 }
 
-/// Neighbouring bits of a key: `key >> down & keep` moves them to their place in the digit.
-#[derive(Clone, Copy, Default)]
-type Run(down: u32, keep: u64)
+#[inline(never)]
+fn by_wide_digits<V: Copy>(records: &mut [Keyed<V>], spare: &mut [Keyed<V>], bits: core::ops::Range<u32>) -> u32 {
+    spread(mut records, mut spare, bits, &mut [[0; WIDE]; 3])
+}
 
-/// Some bits of a key, moved together.
-type Digit(runs: [Run; RUNS], width: u32)
-
-impl Digit {
-    /// The highest `width` set bits of `differ`, or fewer if they do not lie in few enough runs, and the bits
-    /// that are left. `differ` is not zero.
-    fn take(differ: u64, width: u32) -> (Digit, u64) {
-        let mut runs = [Run::default(); RUNS];
-        let mut left = differ;
-        let mut taken = 0;
-        for run in &mut runs {
-            if left == 0 || taken == width {
-                break;
-            }
-            let top = 64 - left.leading_zeros();
-            let count = (left << (64 - top)).leading_ones().min(width - taken);
-            let low = top - count;
-            let ones = u64::MAX >> (64 - count);
-            left &= !(ones << low);
-            taken += count;
-            // As if this were the last run. Each later one moves it up.
-            *run = Run { down: low, keep: ones };
-        }
-        let mut digit = Digit { runs, width: taken };
-        let mut place = 0;
-        for run in digit.runs.iter_mut().rev() {
-            let count = run.keep.count_ones();
-            *run = Run { down: run.down.saturating_sub(place), keep: run.keep << place };
-            place += count;
-        }
-        (digit, left)
+/// Sorts by the highest of `bits`, digit by digit from the lowest, and gives the lowest bit sorted by. There are at
+/// most `DIGITS` digits of at most `N` values, and `counts` are zeros.
+#[inline(always)]
+fn spread<V: Copy, const N: usize, const DIGITS: usize>(
+    records: &mut [Keyed<V>], spare: &mut [Keyed<V>], bits: core::ops::Range<u32>, counts: &mut [[usize; N]; DIGITS],
+) -> u32 {
+    let width = (records.len().ilog2() + 1).min(N.ilog2());
+    let mut digits = [Digit::default(); DIGITS];
+    let mut top = bits.end;
+    for digit in &mut digits {
+        let down = top.saturating_sub(width).max(bits.start);
+        *digit = Digit { down: down & 63, keep: (1 << (top - down)) - 1 };
+        top = down;
     }
-
-    #[inline(always)]
-    fn of(self, key: u64) -> usize {
-        self.runs.iter().fold(0, |digit, run| digit | key.wrapping_shr(run.down) & run.keep) as usize
-    }
-
-    /// Copies the records in the order of this digit.
-    fn scatter<V: Copy>(self, from: &[Keyed<V>], to: &mut [Keyed<V>]) {
-        // Clearing the counts of a wide digit costs more than sorting a few records.
-        if self.width <= 8 { self.move_by::<V, 256>(from, mut to) } else { self.move_by::<V, WIDE>(from, mut to) }
-    }
-
-    fn move_by<V: Copy, const N: usize>(self, from: &[Keyed<V>], to: &mut [Keyed<V>]) {
-        let mut places = [0usize; N];
-        for record in from {
-            places[self.of(record.key) % N] += 1;
+    for record in records.iter() {
+        for (digit, counts) in digits.iter().zip(counts.iter_mut()) {
+            counts[digit.of(record.key) % N] += 1;
         }
+    }
+    // How many records a record is equal to so far, itself included, if the digits have nothing to do with each other.
+    let mut passes = 0;
+    let mut known = bits.end;
+    let mut equal = records.len();
+    for (digit, counts) in digits.iter().zip(counts.iter()) {
+        if equal <= FEW / 4 || digit.keep == 0 {
+            break;
+        }
+        passes += 1;
+        known = digit.down;
+        if passes == DIGITS {
+            break;
+        }
+        let squares = counts[..digit.keep + 1].iter().fold(0f64, |sum, &count| sum + count as f64 * count as f64);
+        let share = squares / records.len() as f64 / records.len() as f64;
+        equal = (equal as f64 * share) as usize;
+    }
+    let mut here = true;
+    for (digit, counts) in digits[..passes].iter().zip(counts.iter_mut()).rev() {
         let mut sum = 0;
-        for place in &mut places {
+        for place in &mut counts[..digit.keep + 1] {
             sum += core::mem::replace(mut place, sum);
         }
+        if here { digit.scatter(records, mut spare, mut counts) } else { digit.scatter(spare, mut records, mut counts) }
+        here = !here;
+    }
+    if !here {
+        records.copy_from_slice(spare);
+    }
+    known
+}
+
+/// Neighbouring bits of a key: `key >> down & keep`.
+#[derive(Clone, Copy, Default)]
+type Digit(down: u32, keep: usize)
+
+impl Digit {
+    #[inline(always)]
+    fn of(self, key: u64) -> usize {
+        key.wrapping_shr(self.down) as usize & self.keep
+    }
+
+    /// Copies the records in the order of this digit. `places` says where the first record of each value goes.
+    // A function of its own, so that its loop has the registers to itself.
+    #[inline(never)]
+    fn scatter<V: Copy, const N: usize>(self, from: &[Keyed<V>], to: &mut [Keyed<V>], places: &mut [usize; N]) {
         for record in from {
             let place = &mut places[self.of(record.key) % N];
             // Always there: the places are the sums of the counts of as many records.
@@ -200,6 +214,92 @@ impl Digit {
             *place += 1;
         }
     }
+}
+
+/// Keys without the bits that are the same in all of them, in the same order.
+type Squeeze(
+    /// Neighbouring bits that stay: `key >> down & keep` moves them to their new place.
+    pieces: [(u32, u64); PIECES],
+    /// The bits that go, as they are in every key.
+    gone: u64,
+)
+
+const PIECES: usize = 8;
+
+impl Squeeze {
+    /// Of keys that have the bits `any` together and the bits `all` in common.
+    fn of(any: u64, all: u64) -> Squeeze {
+        // In each byte the bits below one that stays do so too. So there is at most one piece for each byte.
+        let mut stay = any ^ all;
+        for by in [1, 2, 4] {
+            stay |= stay >> by & (0x0101_0101_0101_0101 * (0xff >> by));
+        }
+        let gone = all & !stay;
+        let mut pieces = [(0, 0); PIECES];
+        let mut place = 0;
+        for piece in &mut pieces {
+            if stay == 0 {
+                break;
+            }
+            let from = stay.trailing_zeros();
+            let count = (stay >> from).trailing_ones();
+            let ones = u64::MAX >> (64 - count);
+            stay &= !(ones << from);
+            *piece = (from - place, ones << place);
+            place += count;
+        }
+        Squeeze { pieces, gone }
+    }
+
+    /// Nothing is gained if the bits are neighbours as it is.
+    fn is_one_piece(self) -> bool {
+        self.pieces[1].1 == 0
+    }
+
+    fn shut_all<V: Copy>(self, records: &mut [Keyed<V>]) {
+        match self.pieces.iter().filter(|piece| piece.1 != 0).count() {
+            0..=2 => self.shut::<V, 2>(mut records),
+            3..=4 => self.shut::<V, 4>(mut records),
+            _ => self.shut::<V, PIECES>(mut records),
+        }
+    }
+
+    /// `COUNT`: at least as many pieces as are in use.
+    fn shut<V: Copy, const COUNT: usize>(self, records: &mut [Keyed<V>]) {
+        for record in records {
+            let key = record.key;
+            record.key = self.pieces.iter().take(COUNT).fold(0, |shut, &(down, keep)| shut | key.wrapping_shr(down) & keep);
+        }
+    }
+
+    #[inline(always)]
+    fn open(self, key: u64) -> u64 {
+        self.pieces.iter().fold(self.gone, |open, &(down, keep)| open | (key & keep).wrapping_shl(down))
+    }
+}
+
+/// Sorts by insertion, and gives up with false once a record moved by more than `far` places. Records with equal
+/// keys never pass each other, nor do those of two groups that are in order.
+fn insert<V: Copy>(records: &mut [Keyed<V>], far: usize) -> bool {
+    let Some(&first) = records.first() else { return true };
+    let mut before = first.key;
+    for next in 1..records.len() {
+        let record = records[next];
+        if before <= record.key {
+            before = record.key;
+            continue;
+        }
+        let mut at = next;
+        while at > 0 && records[at - 1].key > record.key {
+            records[at] = records[at - 1];
+            at -= 1;
+        }
+        records[at] = record;
+        if next - at > far {
+            return false;
+        }
+    }
+    true
 }
 
 /// Sorts pieces of `text` by their bytes, and pieces that are equal by the order they are in. The keys that the
@@ -220,17 +320,30 @@ fn deepen(text: &[u8], records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], d
         if records.len() <= FEW_SPANS {
             return compare(text, mut records, depth);
         }
+        let (mut any, mut all) = (0, u64::MAX);
         for record in records.iter_mut() {
-            record.key = record.value.head(text, depth);
+            let key = record.value.head(text, depth);
+            record.key = key;
+            any |= key;
+            all &= key;
         }
-        refine(mut records, mut spare);
+        if any != all {
+            let squeeze = Squeeze::of(any, all);
+            // The keys are not needed afterwards, so they stay shut.
+            if records.len() >= MANY && !squeeze.is_one_piece() {
+                squeeze.shut_all(mut records);
+            }
+            refine(mut records, mut spare);
+        }
         depth += 8;
         let mut largest = 0..0;
         let mut start = 0;
         while let Some(&first) = records.get(start) {
             let count = records[start..].iter().take_while(|record| record.key == first.key).count();
             let end = start + count;
-            if count > 1 {
+            // Equal pieces that end here are in order as they are.
+            let same = first.value.len as usize <= depth && records[start..end].iter().all(|record| record.value.len == first.value.len);
+            if count > 1 && !same {
                 let ended = end_first(&mut records[start..end], &mut spare[..count], depth);
                 let mut group = start + ended..end;
                 if group.len() > largest.len() {
@@ -266,17 +379,39 @@ fn end_first(records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], depth: usiz
     ended
 }
 
-/// Sorts a few pieces by insertion.
+/// Sorts a few pieces.
 fn compare(text: &[u8], records: &mut [Keyed<Span>], depth: usize) {
+    for record in records.iter_mut() {
+        record.key = record.value.head(text, depth);
+    }
+    place(text, mut records, depth);
+}
+
+/// Sorts by insertion pieces whose keys are the eight bytes from `depth` on.
+fn place(text: &[u8], records: &mut [Keyed<Span>], depth: usize) {
     for next in 1..records.len() {
         let record = records[next];
         let mut at = next;
-        while at > 0 && rest(text, &records[at - 1], depth) > rest(text, &record, depth) {
+        while at > 0 && follows(text, &records[at - 1], &record, depth) {
             records[at] = records[at - 1];
             at -= 1;
         }
         records[at] = record;
     }
+}
+
+/// Whether `a` belongs behind `b`.
+#[inline(always)]
+fn follows(text: &[u8], a: &Keyed<Span>, b: &Keyed<Span>, depth: usize) -> bool {
+    if a.key != b.key {
+        return a.key > b.key;
+    }
+    let after = depth + 8;
+    if a.value.len.max(b.value.len) as usize <= after {
+        // They differ by the zeros at their ends at most.
+        return a.value.len > b.value.len;
+    }
+    rest(text, a, after) > rest(text, b, after)
 }
 
 fn rest<'a>(text: &'a [u8], record: &Keyed<Span>, depth: usize) -> &'a [u8] {

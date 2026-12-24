@@ -28,10 +28,10 @@ fn keyed_records_are_sorted_by_key_and_then_by_place() {
     let mut rng = Rng::new(9);
     let masks = [
         0, 1, 1 << 63, u64::MAX, 0xff, 0xff << 56, 0x0f0f_0f0f_0f0f_0f0f, 0x5555_5555_5555_5555, 0x8000_0000_0000_0001,
-        0xffff_0000_0000_0000, 0xf800_0000_001f_0000, 0xfff,
+        0xffff_0000_0000_0000, 0xf800_0000_001f_0000, 0xfff, 0x7f00_0000_0000_0003, 0x1f00_1f00_1f00_1f00,
     ];
     for mask in masks {
-        for len in [0, 1, 2, 23, 24, 25, 26, 63, 200, 1000, 5000, 70_000] {
+        for len in [0, 1, 2, 23, 24, 25, 26, 63, 200, 1023, 1024, 5000, 70_000] {
             sorts(mut rng, len, *mask);
         }
     }
@@ -47,6 +47,21 @@ fn a_few_keys_far_from_the_others_are_sorted_too() {
     let mut spare = records.clone();
     assert_eq!(sort_keyed(mut records, mut spare), Ok(()));
     assert!(records == expected);
+}
+
+#[test]
+fn groups_too_large_for_insertion_are_sorted_too() {
+    // A few values of the high bits, each with many of the low ones, so that the first digits leave large groups.
+    for (len, high) in [(900u32, 3u64), (5000, 7), (70_000, 40)] {
+        let mut rng = Rng::new(3);
+        let mut records: Vec<Keyed<u32>> =
+            (0..len).map(|at| Keyed { key: (rng.next_u64() % high) << 55 | rng.next_u64() % 1000, value: at }).collect();
+        let mut expected = records.clone();
+        expected.sort_by_key(|record| record.key);
+        let mut spare = records.clone();
+        assert_eq!(sort_keyed(mut records, mut spare), Ok(()));
+        assert!(records == expected, "{len} records");
+    }
 }
 
 #[test]
