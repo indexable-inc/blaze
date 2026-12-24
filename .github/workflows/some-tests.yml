@@ -43,6 +43,8 @@ jobs:
       - uses: ./.github/actions/zig
         if: startsWith(matrix.system, inputs.systems)
       - uses: ./.github/actions/library
+        with:
+          cache: 'true'
         if: startsWith(matrix.system, inputs.systems)
       - if: startsWith(matrix.system, inputs.systems)
         env:
