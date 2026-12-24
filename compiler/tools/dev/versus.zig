@@ -437,7 +437,7 @@ const Bench = struct {
             var codes: [2]u8 = undefined;
             for (programs, both, &outputs, &codes, 0..) |exe, list, *output, *code, side| {
                 const file = try d.path(&.{ b.work, try d.fmt("out{d}", .{side}) });
-                code.* = (try b.sample(exe, list, row.locale, dir, file)).code;
+                code.* = (try b.sample(exe, list, row, dir, file)).code;
                 output.* = file;
             }
             if (codes[0] != codes[1] or (scale >= row.scale and codes[0] != row.exit)) {
@@ -451,7 +451,7 @@ const Bench = struct {
             if (row.check_args) |check| {
                 const list = try b.given(check, scale);
                 for (programs, outputs) |exe, file| {
-                    if ((try b.sample(exe, list, row.locale, dir, file)).code != 0) {
+                    if ((try b.sample(exe, list, row, dir, file)).code != 0) {
                         try d.note("{s} at {d}: {s} could not emit its answer\n", .{ row.name, scale, exe });
                         return error.WrongExit;
                     }
@@ -471,7 +471,7 @@ const Bench = struct {
             const dir = try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) });
             for (0..2) |slot| {
                 const side = slot ^ (round % 2);
-                samples[side][at][round] = try b.sample(programs[side], args[at][side], row.locale, dir, "/dev/null");
+                samples[side][at][round] = try b.sample(programs[side], args[at][side], row, dir, "/dev/null");
             }
         };
         for (&sides, samples, programs) |*side, of, exe| {
@@ -495,7 +495,7 @@ const Bench = struct {
     }
 
     /// The counters are read inside the sandbox, so its own start is not in them.
-    fn sample(b: *Bench, exe: S, args: []const S, locale: S, dir: S, output: S) !Sample {
+    fn sample(b: *Bench, exe: S, args: []const S, row: table.Row, dir: S, output: S) !Sample {
         const d = b.d;
         const log = try d.path(&.{ b.work, "may", "time" });
         const may = try d.makeDir(try d.path(&.{ b.work, "may" }));
@@ -505,7 +505,8 @@ const Bench = struct {
         const diagnostics = if (timed) output else try d.fmt("{s}.stderr", .{output});
         const step: r.Step = .{
             .cwd = dir,
-            .env = &.{ .{ "LC_ALL", locale }, .{ "TMPDIR", may } },
+            .env = &.{ .{ "LC_ALL", row.locale }, .{ "TMPDIR", may } },
+            .reads = if (row.stdin) try d.path(&.{ dir, row.inputs[0] }) else null,
             .argv = try std.mem.concat(d.a, S, &.{ &head, args }),
             .log = diagnostics,
             .answer = if (timed) null else output,
@@ -685,6 +686,7 @@ fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result) !void {
         .check_args = row.check_args,
         .rival_args = row.args,
         .inputs = row.inputs,
+        .stdin = if (row.stdin) row.inputs[0] else null,
         .locale = row.locale,
     };
     if (result.outcome == .sides) try d.write(try d.fmt("{s}.tsv", .{base}), try numbers(d, &.{result}));

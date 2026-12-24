@@ -1,0 +1,36 @@
+{
+    use rustc_lexer::{tokenize, FrontmatterAllowed, TokenKind};
+    let index = std::fs::read_to_string("packages/page-directory/src/index.txt")?;
+    let mut names: Vec<_> = index.lines().map(|row| row.split('\t').next().unwrap()).collect();
+    names.sort_unstable();
+    for path in names {
+        let name = path.strip_prefix("packages/").unwrap();
+        let (mut lines, mut functions, mut tests, mut unsafe_tokens) = (0usize, 0usize, 0usize, 0usize);
+        let root = std::path::Path::new(path).join("src");
+        let mut dirs = Vec::new();
+        if root.try_exists()? { dirs.push(move root); }
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(move dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                let file = entry.path();
+                if kind.is_dir() { dirs.push(move file); continue; }
+                if !kind.is_file() || !matches!(file.extension().and_then(|x| x.to_str()), Some("bl" | "rs")) { continue; }
+                let code = std::fs::read_to_string(move file)?;
+                lines += code.lines().count();
+                let mut rest = code.as_str();
+                let mut prev = ["", "", ""];
+                for token in tokenize(&code, FrontmatterAllowed::No) {
+                    let (text, after) = rest.split_at(token.len as usize);
+                    rest = after;
+                    if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) { continue; }
+                    if text == "]" && prev == ["#", "[", "test"] { tests += 1; }
+                    if text == "unsafe" { unsafe_tokens += 1; }
+                    if prev[2] == "fn" && token.kind == TokenKind::Ident { functions += 1; }
+                    prev = [prev[1], prev[2], text];
+                }
+            }
+        }
+        println!("row {name},{lines},{functions},{tests},{unsafe_tokens}");
+    }
+}
