@@ -160,9 +160,17 @@ impl Bitmap {
         }
         for (_, part) in &self.parts {
             match part {
+                // A list and a bitmap already have their portable representation
+                // on little-endian machines. Append each as a single byte slice.
+                #[cfg(target_endian = "little")]
+                .Few(few) => out.extend_from_slice(own::pod::bytes_of_slice(few.as_slice())),
+                #[cfg(target_endian = "little")]
+                .Many(bits) => out.extend_from_slice(own::pod::bytes_of_slice(bits.words.as_slice())),
+                #[cfg(target_endian = "big")]
                 .Few(few) => for low in few {
                     out.extend_from_slice(&low.to_le_bytes());
                 },
+                #[cfg(target_endian = "big")]
                 .Many(bits) => for word in bits.words.iter() {
                     out.extend_from_slice(&word.to_le_bytes());
                 },
