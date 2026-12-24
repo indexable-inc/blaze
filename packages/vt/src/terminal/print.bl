@@ -60,6 +60,51 @@ fn continues(cps: &[u32], c: u32) -> bool {
 }
 
 impl<P: Planted<VtPlant>> Terminal<'_, P> {
+    /// Prints a run of printable ASCII, as [`print`](Self::print) would each of its characters: up to the margin at
+    /// once where the cells just take them, else one by one.
+    pub(super) fn print_ascii(&mut self, run: &[u8]) {
+        let mut rest = run;
+        while let Some((&first, tail)) = rest.split_first() {
+            let done = self.print_plain(rest);
+            if done == 0 {
+                self.print(u32::from(first));
+                rest = tail;
+            } else {
+                rest = rest.get(done..).unwrap_or(&[]);
+            }
+        }
+    }
+
+    /// Writes the front of `run` up to the margin into the cursor's row and moves the cursor. Gives how much that was, 0
+    /// if the next character needs [`print`](Self::print): a wrap is pending, cells are to be inserted, or the screen
+    /// refuses.
+    fn print_plain(&mut self, run: &[u8]) -> usize {
+        if self.status_display != StatusDisplay::Main || self.modes.get(Mode::Insert) {
+            return 0;
+        }
+        let (cols, right) = (self.cols, self.region.right);
+        let s = self.scr();
+        let x = s.cursor.x;
+        let limit = if x > right { cols } else { right + 1 };
+        let Some(run) = run.get(..run.len().min(limit.saturating_sub(x))) else { return 0 };
+        let Some(&last) = run.last() else { return 0 };
+        if s.cursor.pending_wrap {
+            return 0;
+        }
+        if !s.print_plain(run) {
+            // A wide character at the far end would otherwise make us look through
+            // every suffix of this row before reaching it.
+            for &byte in run {
+                self.print(u32::from(byte));
+            }
+            return run.len();
+        }
+        s.cursor.pending_wrap = x + run.len() == limit;
+        s.cursor.x = (x + run.len()).min(limit - 1);
+        self.previous_char = Some(u32::from(last));
+        run.len()
+    }
+
     /// Prints `c` at the cursor.
     pub(super) fn print(&mut self, c: u32) {
         if self.status_display != StatusDisplay::Main {

@@ -27,6 +27,10 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
         Terminal::print(self, u32::from(c));
     }
 
+    fn print_ascii(&mut self, run: &[u8]) {
+        Terminal::print_ascii(self, run);
+    }
+
     fn execute(&mut self, c0: u8) {
         match c0 {
             0x00..=0x02 => {}

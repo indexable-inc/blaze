@@ -1310,6 +1310,33 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
     }
 
+    /// Writes a run of printable ASCII at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
+    /// characters one by one. Does nothing and says so with false where that takes more than one look at the run: a
+    /// character set that maps it, an open link, a wide character in the way, the row's end.
+    pub(crate) fn print_plain(&mut self, run: &[u8]) -> bool {
+        let Some(set) = self.charset.sets.get(self.charset.gl.index()) else { return false };
+        if self.charset.single_shift.is_some()
+            || !matches!(set, Charset::Utf8 | Charset::Ascii)
+            || self.cursor.hyperlink != 0
+            || self.cursor.y >= self.rows()
+            || self.plant.has(VtPlant::StyleFreedWhileNamed)
+        {
+            return false;
+        }
+        let Ok(n) = u32::try_from(run.len()) else { return false };
+        let mut like = Cell::new(0, self.cursor.style_id, Wide::Narrow);
+        like.set_protected(self.cursor.protected);
+        like.set_semantic(self.cursor.semantic);
+        let r = self.cursor_r();
+        let (styles, ext, links) = (&mut self.styles, &mut self.ext, &mut self.links);
+        let done = self.pages.write(r, self.cursor.x, run, like, |cell, n| give_up(styles, ext, links, cell, n));
+        if done {
+            // The cursor holds the style too, so it cannot have gone with the old cells.
+            self.styles.add(self.cursor.style_id, n);
+        }
+        done
+    }
+
     /// A wide character that wrapped from the row above leaves a spacer head there; writing
     /// over its first cells drops it (Terminal.zig:1288).
     fn unhead_prev(&mut self, r: usize, glyph_x: usize) {
