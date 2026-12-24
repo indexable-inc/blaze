@@ -473,6 +473,10 @@ impl<'o, O: Buffer, S: Allocator + Clone> Writer<'o, O, S> {
         Ok(())
     }
 
+    pub(crate) fn number(&mut self, number: crate::document::Spelling<'_>) -> Result<(), StreamError> {
+        self.word(number.text())
+    }
+
     #[inline]
     fn open(&mut self, map: bool) -> Result<(), StreamError> {
         self.before_value()?;
