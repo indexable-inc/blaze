@@ -52,6 +52,7 @@ async function start() {
   const response = await fetch('page.wasm');
   if (!response.ok) throw Error('Cannot load Blaze (' + response.status + ').');
   const {instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
+  w.visit(performance.timeOrigin);
   function text(ptr, len = w.length()) {
     if (!ptr) throw Error('A Blaze view could not write its frame.');
     return decoder.decode(new Uint8Array(w.memory.buffer, ptr, len));

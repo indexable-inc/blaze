@@ -399,12 +399,31 @@ fn a_full_sandbox_with_no_adjacent_identical_shades_fits_one_frame() {
     assert!(image.len() < 262144);
 }
 
+fn visit(n: u64) -> std::boxed::Box<Arcade> {
+    let mut games = gallery();
+    seed(mut games, n);
+    games
+}
+
+#[test]
+fn previews_vary_between_visits_and_replay_with_the_same_seed() {
+    let picture = |n| {
+        let mut games = visit(n);
+        let mut image = std::string::String::new();
+        draw(mut games, &mut image, 0, 0.0, 1.5, true).unwrap();
+        image
+    };
+    let first = picture(602);
+    assert!(first == picture(602));
+    assert!(first != picture(603));
+}
+
 #[test]
 fn idle_work_preserves_first_frame_time_and_resizes() {
-    let mut direct = gallery();
-    let mut started = gallery();
-    let mut complete = gallery();
-    let mut resized = gallery();
+    let mut direct = visit(8124);
+    let mut started = visit(8124);
+    let mut complete = visit(8124);
+    let mut resized = visit(8124);
     let mut expected = std::string::String::new();
     let mut image = std::string::String::new();
     for id in 0..7 {

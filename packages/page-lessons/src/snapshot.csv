@@ -256,7 +256,7 @@ page-city,2950,132,14,0
 page-code,156,14,5,0
 page-diagrams,820,39,11,0
 page-directory,321,22,6,0
-page-games,2082,90,21,0
+page-games,2109,93,22,0
 page-hill,456,25,2,14
 page-lessons,897,47,8,0
 page-mixer,291,13,4,0
@@ -264,7 +264,7 @@ page-ocean,909,32,11,0
 page-play,151,7,3,0
 page-relations,668,36,9,0
 page-ship,1120,69,12,0
-page-wasm,788,70,0,70
+page-wasm,793,71,0,71
 parallel,1642,81,11,2
 parquet,325,19,3,0
 parser,30447,1404,323,24
