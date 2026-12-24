@@ -304,7 +304,7 @@ fn word(w: u32, pos: u32) ?Step {
     }
     if (w & 0x1FE0FC00 == 0x1A000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 30 & 1 == 1) .arith else .none, .flags_in = true, .flags_out = w >> 29 & 1 == 1 };
     // Conditional compare of a register with five bits, then of two registers.
-    if (w & 0x7FE00C10 == 0x7A400800) return .{ .kind = .op, .a = gpr(n), .flags_in = true, .flags_out = true };
+    if (w & 0x3FE00C10 == 0x3A400800) return .{ .kind = .op, .a = gpr(n), .flags_in = true, .flags_out = true };
     if (w & 0x7FE00C10 == 0x7A400000) return .{ .kind = .op, .a = gpr(n), .b = gpr(m), .order = .compare, .flags_in = true, .flags_out = true };
     if (w & 0x3FE00800 == 0x1A800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
     if (w & 0x7FE00000 == 0x1AC00000) return switch (w >> 10 & 63) {

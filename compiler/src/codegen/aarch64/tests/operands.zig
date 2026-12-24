@@ -146,3 +146,62 @@ test "one instruction makes a constant of every shape that it has, and no other"
         for (0..8) |i| try t.expectEqual(@as(u8, @truncate(value >> @intCast(8 * (i % size)))), @as(u8, @truncate(got >> @intCast(8 * i))));
     }
 }
+
+test "a compare takes a constant, its negative, thousands of 4096 and the high end of 32 bits without a register" {
+    const compares = [_]ssa.Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule };
+    const Limit = struct { k: u64, half: bool = false, held: bool = false };
+    const limits = [_]Limit{
+        .{ .k = 4095 },                                    .{ .k = 4096 },                      .{ .k = 0xfff000 },
+        .{ .k = max },                                     .{ .k = 0 -% @as(u64, 4095) },       .{ .k = 0 -% @as(u64, 4096) },
+        .{ .k = 0 -% @as(u64, 0xfff000) },                 .{ .k = 0xffff_ffff, .half = true }, .{ .k = 0xffff_f001, .half = true },
+        .{ .k = 31, .held = true },                        .{ .k = max, .held = true },         .{ .k = 0 -% @as(u64, 31), .held = true },
+        .{ .k = 0xffff_ffe1, .half = true, .held = true },
+    };
+    var m: ssa.Module = .{};
+    defer m.deinit(t.allocator);
+    for (limits) |c| for (compares) |op| for ([_]bool{ false, true }) |first| {
+        var b = try ssa.SsaBuilder.init(t.allocator, "compare", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const whole = try b.param(0);
+        const x = if (c.half) try b.bitAnd(whole, try b.constU64(0xffff_ffff)) else whole;
+        const k = try b.constU64(c.k);
+        const asks = if (first) try b.cmp(op, k, x) else try b.cmp(op, x, k);
+        const cond = if (c.held) try b.bitAnd(try b.cmp(.cmp_ult, whole, try b.param(1)), asks) else asks;
+        try b.ret(try b.select(.u64, cond, try b.param(1), try b.constU64(max)));
+        var f = try b.finish();
+        errdefer f.deinit(t.allocator);
+        _ = try m.addFunction(t.allocator, f);
+    };
+    var image = try aarch64.compileModule(t.allocator, &m, .native, .native());
+    defer image.deinit(t.allocator);
+    // Signed comparisons read the top bit, so the low half cannot answer for them.
+    var k: usize = 0;
+    for (limits) |c| for (compares) |op| for (0..2) |_| {
+        defer k += 1;
+        if (c.half and (op == .cmp_lt or op == .cmp_le)) continue;
+        const from = image.fn_byte_offsets.items[k] / 4;
+        const to = if (k + 1 < image.fn_byte_offsets.items.len) image.fn_byte_offsets.items[k + 1] / 4 else image.code_words;
+        for (image.words.items[from..to]) |w| t.expect(w & 0x1F80_0000 != 0x1280_0000) catch |err| {
+            std.debug.print("{t} with {x}: {any}\n", .{ op, c.k, image.words.items[from..to] });
+            return err;
+        };
+    };
+    if (!jit.arm_host) return error.SkipZigTest;
+    var arena = try jit.JitArena.load(t.allocator, &image);
+    defer arena.deinit();
+    for (0..m.functions.items.len) |i| {
+        const run = try arena.getFn(*const fn (u64, u64) callconv(.c) u64, @intCast(i));
+        const near = limits[i / (2 * compares.len)].k;
+        for ([_]u64{ 0, 1, 1 << 63, (1 << 63) - 1, max, near -% 1, near, near +% 1, near | 1 << 32, 0 -% near }) |x| for ([_]u64{ 5, max - 1 }) |y| {
+            var vm = ssa.Interp.init(t.allocator, &m, .{ .fuel = 1000, .depth = 4 });
+            const want = try (try vm.call(@intCast(i), &.{ .{ .word = x }, .{ .word = y } })).bits();
+            t.expectEqual(want, run(x, y)) catch |err| {
+                std.debug.print("{t} with {x} of {x} and {x}\n", .{ compares[i / 2 % compares.len], near, x, y });
+                return err;
+            };
+        };
+    }
+}

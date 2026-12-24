@@ -499,7 +499,7 @@ fn oneWord(f: *const Function, a: regalloc.Allocation, v: u32) bool {
     for ([_]u32{ f.insts.items(.lhs)[v], f.insts.items(.rhs)[v] }) |x| switch (a.locs[x].tag) {
         .reg => {},
         .remat => {
-            if (f.constValueAt(x) > @import("arithmetic.zig").compare_limit) return false;
+            if (@import("arithmetic.zig").Field.init(f, v, f.constValueAt(x), false) == null) return false;
             constants += 1;
         },
         else => return false,
