@@ -39,6 +39,10 @@ The last line removed by sed is the unit result printed by the REPL.
 - [shim.js](/packages/page-web/shim.js) forwards browser input and applies returned
   markup and attribute changes. Its WebGL adapters bind the browser's GPU
   APIs. Keep shader sources, geometry, search and application state in Blaze.
+  Declare the graphics adapter, pointer capture area, leave events and idle
+  preparation in [the page](/packages/page/src/document.bl) with `data-render`,
+  `data-pointer`, `data-leave` and `data-prepare`. The bridge passes surface
+  numbers through to WebAssembly without choosing behavior from them.
 - [page-diagrams](/packages/page-diagrams/src/scene.bl) supplies the four block
   illustrations. Compare the canvas pixels after settling, in light and dark
   mode. Exercise the switches, restart the race, change the mask and switch

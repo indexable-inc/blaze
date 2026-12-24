@@ -121,6 +121,31 @@ fn the_query_counts_every_entry_in_the_directory() {
 }
 
 #[test]
+fn the_document_declares_graphics_input_and_idle_work() {
+    let source = html();
+    let mut idle = 0;
+    for markup in source.split("data-surface=").skip(1) {
+        let tag = markup.split('>').next().unwrap();
+        let id = tag.split('"').nth(1).unwrap();
+        let renderer = match id {
+            "1" => "ocean",
+            "4" => "city",
+            "6" => "cloth",
+            "8" => "cad",
+            "22" => "hill",
+            "30" | "31" | "32" | "33" => "blocks",
+            _ => "",
+        };
+        if !renderer.is_empty() {
+            assert!(tag.contains(&std::format!("data-render=\"{}\"",renderer)));
+        }
+        if tag.contains("data-prepare") { idle += 1; }
+        assert_eq!(tag.contains("data-leave"),matches!(id,"1" | "2" | "6"));
+    }
+    assert_eq!(idle,8);
+}
+
+#[test]
 fn every_section_is_reachable_and_only_the_shim_runs() {
     let source = html();
     assert_eq!(source.matches("<script").count(), 1);
