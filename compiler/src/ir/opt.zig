@@ -7,6 +7,7 @@ const pipeline = @import("opt/pipeline.zig");
 pub const OptStats = pipeline.OptStats;
 pub const OptLevel = pipeline.OptLevel;
 pub const optimizeFunc = pipeline.optimizeFunc;
+pub const optimizeFuncFor = pipeline.optimizeFuncFor;
 pub const optimizeFuncDev = pipeline.optimizeFuncDev;
 pub const optimizeScalar = pipeline.optimizeScalar;
 
@@ -59,6 +60,8 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const autovec = @import("opt/autovec.zig");
     pub const distributeDispatch = @import("opt/cfg.zig").distributeDispatch;
     pub const forwardStores = @import("opt/dse.zig").run;
+    pub const loop_lanes = @import("opt/loop_lanes.zig");
+    pub const random_loops = @import("opt/tests/loop_lanes.zig");
     pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions;
     pub const periodic = @import("opt/periodic.zig").run;
     pub const valId = @import("opt/poly_dedup.zig").valId;

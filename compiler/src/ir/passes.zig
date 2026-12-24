@@ -39,6 +39,8 @@ pub const Pass = enum {
     pointer_walks,
     /// A loop of a few turns, whose number is known, is written out.
     short_loops,
+    /// The turns of a loop that do not touch each other are done several at once.
+    loop_lanes,
     periodic,
     unroll,
     /// One branch asks about the checks of four turns.

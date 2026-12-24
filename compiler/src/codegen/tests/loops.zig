@@ -97,7 +97,8 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
             for (0..51) |len| try std.testing.expectEqual(try autovec.executeLoop(&original, len, 32, &data), try autovec.executeLoop(&f, len, 32, &data));
             continue;
         }
-        _ = try @import("../../ir/opt.zig").optimizeFunc(a, &f);
+        // Where vectors are values, the loop form makes them, and nothing of this is left to do.
+        _ = try @import("../../ir/opt.zig").optimizeFuncFor(a, &f, false);
         if (independent) try std.testing.expectEqual(2, f.param_noalias_mask);
         try std.testing.expectEqual(7, f.blocks.items.len);
         try std.testing.expect(!try autovec.unroll(a, &f, a));

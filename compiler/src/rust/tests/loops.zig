@@ -99,7 +99,7 @@ test "rust.loops a walk by addresses gives what it did for every length" {
     var product: mono.Product = .{};
     errdefer std.debug.print("fault {?s}\n", .{product.fault});
     try compile.single(a, library ++ source, null, &product);
-    _ = try opt.optimizeModule(a, &product.module);
+    try @import("../../codegen/tests/calling.zig").optimize(a, &product.module);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     try std.testing.expectEqual(0, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());

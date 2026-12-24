@@ -11,6 +11,8 @@
 //! - `SfiAArch64_v1` 4 GiB `uxtw` mode (`[x26, w_idx, uxtw]` + `x27` fuel guard + `BTI c`)
 
 const types = @import("aarch64/types.zig");
+/// Vectors of 16 bytes are values here: `v128`, `load128` and `store128`.
+pub const VECTOR_VALUES = true;
 pub const CodegenMode = types.CodegenMode;
 pub const CodegenError = types.CodegenError;
 pub const CpuFeatures = types.CpuFeatures;

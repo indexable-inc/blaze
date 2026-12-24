@@ -1,3 +1,5 @@
+/// Vectors of 16 bytes are values here: `v128`, `load128` and `store128`.
+pub const VECTOR_VALUES = false;
 pub const enc = @import("x86_64/enc.zig");
 pub const Reg = enc.Reg;
 pub const Cond = enc.Cond;

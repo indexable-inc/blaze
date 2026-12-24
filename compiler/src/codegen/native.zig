@@ -65,7 +65,7 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     try explain.Trace.capture(&source, "input");
     const session = if (cache) |c| c.session else null;
     var timer = @import("../accel/platform.zig").Timer.start();
-    const module = try optimizeCached(scratch, a, if (ex != null) &source else input, goal, session);
+    const module = try optimizeCached(scratch, a, if (ex != null) &source else input, goal, target.vectors(), session);
     timer.lap("native optimize");
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
@@ -97,9 +97,13 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
 
 /// What every build does: marked leaves in place of their calls, and vectors. The input keeps its columns.
 pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
+    return prepareFor(a, temp, input, executable.host_vectors);
+}
+
+fn prepareFor(a: A, temp: A, input: *const ssa.Module, vectors: bool) !ssa.Module {
     var view = try opt.inlineSingle(a, input);
     try explain.Trace.capture(&view, "inline");
-    try opt.mapModule(a, temp, &view);
+    try opt.mapModule(a, temp, &view, vectors);
     try explain.Trace.capture(&view, "vector");
     return view;
 }
@@ -244,7 +248,7 @@ pub const Goal = saved.Goal;
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.
 pub fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
-    return optimizeCached(a, temp, input, goal, null);
+    return optimizeCached(a, temp, input, goal, executable.host_vectors, null);
 }
 
 /// Capture the inliner decisions before the trace arenas disappear. Vector
@@ -277,9 +281,9 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 
 const Session = @import("optimized.zig").Session;
 /// `a` is an arena.
-fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*Session) !ssa.Module {
+fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: bool, reuse: ?*Session) !ssa.Module {
     var view = switch (goal) {
-        .build, .speed => try prepare(a, temp, input),
+        .build, .speed => try prepareFor(a, temp, input, vectors),
         // Substituting tiny marked leaves often removes a whole call sequence.
         .size => try opt.inlineSingle(a, input),
     };
@@ -293,7 +297,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*
     const constants = view.rodata.items.len;
     const kept = if (reuse) |s| s.kept() else null;
     if (goal == .speed) {
-        _ = try opt.optimizeModuleWithOptions(a, &view, .{ .kept = kept, .borrowed = true });
+        _ = try opt.optimizeModuleWithOptions(a, &view, .{ .kept = kept, .borrowed = true, .vectors = vectors });
     } else {
         try opt.compactModule(a, &view, kept);
     }
@@ -417,7 +421,7 @@ test "rust.mono reuse optimized callers across private edits but track callee he
                 _ = try m.addFunction(a, try b.finish());
             }
             session.hits = 0;
-            const actual = try optimizeCached(a, t.allocator, &m, goal, &session);
+            const actual = try optimizeCached(a, t.allocator, &m, goal, executable.host_vectors, &session);
             const expected = try optimized(a, t.allocator, &m, goal);
             try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
             for (expected.functions.items, actual.functions.items) |*x, *y| try t.expectEqual(digest.of(x), digest.of(y));

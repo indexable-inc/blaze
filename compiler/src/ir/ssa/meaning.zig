@@ -213,6 +213,7 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vhigh_u32x4 => interlaced(u32, x[1], y[1]),
         .vhigh_u64x2 => .{ x[1], y[1] },
         .vsplat64 => .{ x[0], x[0] },
+        .vsplat32 => @splat(@as(u64, @as(u32, @truncate(x[0]))) * 0x0000_0001_0000_0001),
         .tbl => blk: {
             const table: [16]u8 = @bitCast(x);
             var out: [16]u8 = @bitCast(y);

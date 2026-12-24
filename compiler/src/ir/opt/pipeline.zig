@@ -31,6 +31,14 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
     return alone(.release, allocator, func);
 }
 
+/// For a code generator that may not take vectors as values.
+pub fn optimizeFuncFor(allocator: Allocator, func: *Function, vectors: bool) !OptStats {
+    var scratch: ssa.jobs.Scratch = undefined;
+    scratch.init(allocator);
+    defer scratch.deinit();
+    return optimize(.release, allocator, func, &scratch, &.{}, .{ .vectors = vectors }, null);
+}
+
 /// One pass and no loops.
 pub fn optimizeFuncDev(allocator: Allocator, func: *Function) !OptStats {
     return alone(.dev, allocator, func);
@@ -65,6 +73,8 @@ pub const To = struct {
     layout: bool = true,
     /// Nothing looks at a division after this, so it may become what is cheaper.
     last: bool = true,
+    /// The code generator takes vectors as values.
+    vectors: bool = true,
     /// Where the read-only data is that the function points at.
     module: ?*const ssa.Module = null,
 };
@@ -72,14 +82,15 @@ pub const To = struct {
 pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: *ssa.jobs.Scratch, callees: ssa.CalleeFacts, to: To, trace: ?*Trace) !OptStats {
     if (level == .dev) return optimizePass(.dev, allocator, func, scratch.allocator(), callees, to.layout, trace);
     if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
-    var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .trace = trace };
+    var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .vectors = to.vectors, .trace = trace };
     try passes.straighten();
     _ = try passes.short();
     try passes.walks();
     try passes.narrow(6);
     if (try passes.short()) try passes.narrow(5);
     if (try passes.select()) try passes.narrow(5);
-    const loops = try passes.loops();
+    // A loop is changed once, when nothing moves into it or out of it any more. The passes before see it as it is written.
+    const loops = try passes.loops(to.last);
     // Nothing makes more of these after this, and nobody has to look at the copies again.
     if (to.last and try passes.once()) try passes.narrow(2);
     const cheaper = to.last and try passes.divisions();
@@ -151,6 +162,7 @@ const Passes = struct {
     callees: ssa.CalleeFacts,
     module: ?*const ssa.Module,
     layout: bool,
+    vectors: bool,
     trace: ?*Trace,
     stats: OptStats = .{},
     before: Before = undefined,
@@ -318,11 +330,16 @@ const Passes = struct {
         return true;
     }
 
-    fn loops(p: *Passes) !bool {
+    fn loops(p: *Passes, last: bool) !bool {
         p.begin();
         const laid = runs(.private_layout) and try @import("private_layout.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("private_layout", laid);
-        if (p.func.blocks.items.len < 4) return laid;
+        if (!last) return laid;
+        p.begin();
+        const wide = p.vectors and runs(.loop_lanes) and try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("loop_lanes", wide);
+        if (wide) try p.scalar();
+        if (p.func.blocks.items.len < 4) return laid or wide;
         p.begin();
         const repeated = runs(.periodic) and try @import("periodic.zig").runWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
         try p.done("periodic", repeated);
@@ -340,7 +357,7 @@ const Passes = struct {
         p.begin();
         const evolved = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("scev", evolved);
-        return laid or repeated or unrolled or joined or evolved;
+        return laid or wide or repeated or unrolled or joined or evolved;
     }
 
     fn divisions(p: *Passes) !bool {

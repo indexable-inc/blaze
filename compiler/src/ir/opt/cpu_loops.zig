@@ -44,13 +44,14 @@ pub fn lower(a: Allocator, f: *const Function) !Lowered {
     return made;
 }
 
-fn vectors(f: *const Function) usize {
-    return std.mem.countScalar(ssa.Op, f.insts.items(.op), .vector);
+fn vectorsOf(f: *const Function) usize {
+    const ops = f.insts.items(.op);
+    return std.mem.countScalar(ssa.Op, ops, .vector) + std.mem.countScalar(ssa.Op, ops, .store128);
 }
 
 /// Vectors for the loops that map one array to another, for builds that skip the other passes. Columns may belong
 /// to someone else, and only a function that got a map is replaced.
-pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module) !void {
+pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module, vectors: bool) !void {
     var arena = std.heap.ArenaAllocator.init(temp);
     defer arena.deinit();
     for (module.functions.items) |*f| {
@@ -59,9 +60,9 @@ pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module) !void {
         defer _ = arena.reset(.retain_capacity);
         const scratch = arena.allocator();
         var candidate = try f.clone(scratch);
-        _ = try pipeline.optimizeFunc(scratch, &candidate);
+        _ = try pipeline.optimizeFuncFor(scratch, &candidate, vectors);
         // With the checks of the index gone, the optimizer has already made the map, and none is left to find.
-        const mapped = vectors(&candidate) > vectors(f);
+        const mapped = vectorsOf(&candidate) > vectorsOf(f);
         if (!try autovec.elementMap(scratch, &candidate) and !mapped) continue;
         _ = try pipeline.optimizeFuncDev(scratch, &candidate);
         f.* = try candidate.clone(a);

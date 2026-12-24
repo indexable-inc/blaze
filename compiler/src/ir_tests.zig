@@ -51,6 +51,7 @@ comptime {
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/flow.zig");
     _ = @import("ir/opt/tests/loop_form.zig");
+    _ = @import("ir/opt/tests/loop_lanes.zig");
     _ = @import("ir/opt/tests/memory.zig");
     _ = @import("ir/opt/tests/random.zig");
     _ = @import("ir/opt/tests/searches.zig");
