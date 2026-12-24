@@ -402,7 +402,8 @@ test "a field that a loop changes is a value there and in its place behind it, i
         };
         const hash = if (input) given else try b.stackAlloc(56, 8);
         try b.store32(hash, one, 36);
-        const copied = try b.callIndirect(try b.externAddr(memcpy), .ptr, &.{ try b.gep(hash, count, 1), bytes, one });
+        const move = try b.externAddr(memcpy);
+        const copied = try b.callIndirect(move, .ptr, &.{ try b.gep(hash, count, 1), bytes, one });
         if (case == .kept) _ = try b.call(1, .void, &.{hash});
         if (case == .stored) try b.store64(bytes, hash, 0);
         try b.writeVar(0, entry, zero);
@@ -427,7 +428,13 @@ test "a field that a loop changes is a value there and in its place behind it, i
             else => {},
         }
         try b.writeVar(0, body, try b.add(i, one));
-        try b.jump(head);
+        if (case == .fresh) {
+            const out = try b.createBlock();
+            try b.branch(word, head, out);
+            b.switchToBlock(out);
+            _ = try b.callIndirect(move, .ptr, &.{ try b.gep(state, count, 1), bytes, one });
+            try b.ret(zero);
+        } else try b.jump(head);
         b.switchToBlock(exit);
         try b.ret(if (case == .unread or case == .fresh or input) zero else try b.load32(hash, 36));
         for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
