@@ -118,6 +118,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         /// A phi is its only incoming value, if it has only one besides itself.
+        /// `f` and `phi(f, 0)` are the same question, so no second test makes a boolean of it.
         pub fn phi(self: *const Self, i: ValueId) void {
             const start = self.func.insts.items(.lhs)[i];
             const count = self.func.insts.items(.rhs)[i];
@@ -130,7 +131,12 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 if (inc.value == i or inc.value == same) continue;
                 if (same == NONE) same = inc.value else trivial = false;
             }
-            if (!trivial or same == NONE) return;
+            if (!trivial or same == NONE) {
+                if (!release) return;
+                const known = self.facts();
+                for (self.func.phi_incomings.items[start .. start + count]) |inc| if (inc.value != i and !rules.atMostOne(&known, inc.value)) return;
+                return self.gvn.is_bool.set(i);
+            }
             self.alias(i, same);
             self.stats.folded += 1;
         }

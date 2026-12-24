@@ -16,9 +16,8 @@ use blaze_own::{Ascii, eight_digits};
 
 pub mod req;
 
-const SECS_PER_MINUTE: i64 = 60;
-const SECS_PER_HOUR: i64 = 3_600;
 const SECS_PER_DAY: i64 = 86_400;
+const DAY_SECS: i32 = 86_400;
 const MAX_OFFSET_SECS: i32 = 86_399;
 const NANOS_PER_SEC_U32: u32 = 1_000_000_000;
 const NANOS_PER_SEC_U128: u128 = 1_000_000_000;
@@ -261,8 +260,6 @@ impl Date {
     #[must_use]
     pub const fn days_in_month(year: i32, month: u8) -> u8 {
         match month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
             2 => {
                 if Self::is_leap_year(year) {
                     29
@@ -270,6 +267,8 @@ impl Date {
                     28
                 }
             }
+            // The odd ones have 31 up to July, and the even ones after it.
+            1..=12 => 30 | ((month ^ (month >> 3)) & 1),
             _ => 0,
         }
     }
@@ -311,6 +310,33 @@ impl Date {
             5 => Weekday::Saturday,
             _ => Weekday::Sunday,
         }
+    }
+
+    /// The day after. `None` if its year overflows `i32`.
+    #[inline]
+    #[must_use]
+    pub fn tomorrow(&self) -> Option<Self> {
+        if self.day < Self::days_in_month(self.year, self.month) {
+            return Some(Self { day: self.day + 1, ..*self });
+        }
+        if self.month < 12 {
+            return Some(Self { month: self.month + 1, day: 1, ..*self });
+        }
+        Some(Self { year: self.year.checked_add(1)?, month: 1, day: 1 })
+    }
+
+    /// The day before. `None` if its year overflows `i32`.
+    #[inline]
+    #[must_use]
+    pub fn yesterday(&self) -> Option<Self> {
+        if self.day > 1 {
+            return Some(Self { day: self.day - 1, ..*self });
+        }
+        if self.month > 1 {
+            let month = self.month - 1;
+            return Some(Self { year: self.year, month, day: Self::days_in_month(self.year, month) });
+        }
+        Some(Self { year: self.year.checked_sub(1)?, month: 12, day: 31 })
     }
 
     /// Convert signed days since `1970-01-01` to a proleptic Gregorian [`Date`].
@@ -438,6 +464,16 @@ impl Time {
         self.nanosecond
     }
 
+    /// The time `seconds` after midnight, which are less than a day.
+    #[inline]
+    const fn at(seconds: u32, nanosecond: u32) -> Self {
+        // Each field fits a byte.
+        let [hour, ..] = (seconds / 3_600).to_le_bytes();
+        let [minute, ..] = (seconds % 3_600 / 60).to_le_bytes();
+        let [second, ..] = (seconds % 60).to_le_bytes();
+        Self { hour, minute, second, nanosecond }
+    }
+
     /// Whole seconds elapsed since midnight (`0..86_400`).
     #[inline]
     #[must_use]
@@ -544,13 +580,8 @@ impl DateTime {
     fn from_parts(secs: i64, nanosecond: u32) -> Option<Self> {
         let (days, sod) = split::<SECS_PER_DAY>(secs);
         let Some(date) = Date::from_unix_days(days) else { return None };
-        // Euclidean remainder is in 0..86400, so each field fits a byte.
-        let hour = (sod / SECS_PER_HOUR).to_le_bytes()[0];
-        let rem = sod % SECS_PER_HOUR;
-        let minute = (rem / SECS_PER_MINUTE).to_le_bytes()[0];
-        let second = (rem % SECS_PER_MINUTE).to_le_bytes()[0];
-        let time = Time { hour, minute, second, nanosecond };
-        Some(Self { date, time, offset: UtcOffset::UTC })
+        let [a, b, c, d, ..] = sod.to_le_bytes();
+        Some(Self { date, time: Time::at(u32::from_le_bytes([a, b, c, d]), nanosecond), offset: UtcOffset::UTC })
     }
 
     /// Convert Unix nanoseconds since `1970-01-01T00:00:00Z` to a UTC [`DateTime`].
@@ -589,10 +620,16 @@ impl DateTime {
         if self.offset.is_utc() {
             return Some(*self);
         }
-        let secs = self.to_unix_secs();
-        let mut utc = Self::from_unix_secs(secs)?;
-        utc.time.nanosecond = self.time.nanosecond;
-        Some(utc)
+        // An offset is less than a day, so the date moves by one day at most.
+        let seconds = self.time.seconds_since_midnight().cast_signed() - self.offset.seconds;
+        let (date, seconds) = if seconds < 0 {
+            (self.date.yesterday()?, seconds + DAY_SECS)
+        } else if seconds >= DAY_SECS {
+            (self.date.tomorrow()?, seconds - DAY_SECS)
+        } else {
+            (self.date, seconds)
+        };
+        Some(Self { date, time: Time::at(seconds.cast_unsigned(), self.time.nanosecond), offset: UtcOffset::UTC })
     }
 
     /// Strictly parse an RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`).
@@ -1162,6 +1199,20 @@ mod tests {
                 Err(TimeError::UnexpectedEnd { offset: at })
             );
         }
+    }
+
+    #[test]
+    fn the_days_around_a_day_are_those_of_the_calendar() {
+        let first = Date::from_unix_days(-800_000).unwrap();
+        let mut day = first;
+        for n in -800_000..200_000 {
+            assert_eq!(Date::from_unix_days(n), Some(day));
+            let next = day.tomorrow().unwrap();
+            assert_eq!(next.yesterday(), Some(day));
+            day = next;
+        }
+        assert_eq!(Date::new(i32::MAX, 12, 31).unwrap().tomorrow(), None);
+        assert_eq!(Date::new(i32::MIN, 1, 1).unwrap().yesterday(), None);
     }
 
     #[test]

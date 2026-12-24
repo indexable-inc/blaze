@@ -14,6 +14,16 @@ pub fn dropPad(f: *Function, call: usize) void {
     f.insts.items(.rhs)[call + 1] = NONE;
 }
 
+/// Whether a function of the C library returns whatever happens. It calls nothing of the program, so no panic starts below it.
+pub fn returns(symbol: []const u8) bool {
+    return library.has(symbol);
+}
+
+const library = std.StaticStringMap(void).initComptime(.{
+    .{"memcpy"}, .{"memmove"}, .{"memset"},  .{"memcmp"},  .{"bcmp"},           .{"memchr"},        .{"memrchr"}, .{"strlen"},
+    .{"malloc"}, .{"calloc"},  .{"realloc"}, .{"reallocf"}, .{"posix_memalign"}, .{"aligned_alloc"}, .{"free"},
+});
+
 /// No call has a landing pad any more: a panic ends the program and nothing is cleaned up on its way. The program then
 /// does something else when it panics, so this only measures what landing pads cost.
 pub fn dropPads(a: A, m: *ssa.Module) !void {
