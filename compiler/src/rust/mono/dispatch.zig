@@ -170,6 +170,9 @@ pub const Dispatch = struct {
                 if (runtime == .other) continue;
                 const weak = linkage(q, d) == .weak;
                 const slot = try self.providers.getOrPut(queue.a, found);
+                // The program says what a panic does. What a library says is for programs that do not.
+                if (slot.found_existing and found.kind == .hook and queue.root != null and slot.value_ptr.def != Def.none and
+                    slot.value_ptr.def.crate == @backingInt(queue.root.?.options.id)) continue;
                 if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
                     slot.value_ptr.* = .{ .def = d, .weak = weak };
                 } else if (!weak) slot.value_ptr.def = Def.none;
