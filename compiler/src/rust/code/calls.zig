@@ -46,7 +46,7 @@ pub const Entry = struct {
         const as = try abi.carrier(c.ts, c.records, result, e.c_abi);
         if (as != result) return e.pass(c, as, try values.load(c, as, c.homes.?[0].base));
         const spread = e.c_abi and try abi.spread(c.ts, c.records, result);
-        if (spread or e.c_abi and e.registers.len != 0 and try values.inMemory(c.ts, c.records, result)) {
+        if (spread or e.registers.len != 0 and try values.inMemory(c.ts, c.records, result)) {
             const size = (try values.layoutOf(c.ts, c.records, result)).size;
             const base = if (spread) try spill(c, result, try values.read(c, .{ .copy = .of(.ret) })) else c.homes.?[0].base;
             if (e.indirect) |ptr| {
@@ -497,7 +497,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const spread = is_c and dest.t != ty.Ty.never and try abi.spread(c.ts, c.records, dest.t);
     const landing = if (spread or plan.indirect and !c.makesInPlace()) try values.reserve(c, try values.layoutOf(c.ts, c.records, dest.t)) else null;
     // Before the call, which can change what leads to the destination.
-    const place = if (plan.indirect and !spread) try dest.address(c) else ssa.NONE;
+    const in_words = !spread and plan.registers.len != 0 and try values.inMemory(c.ts, c.records, dest.t);
+    const place = if (in_words or plan.indirect and !spread) try dest.address(c) else ssa.NONE;
     if (plan.indirect) try out.push(b, try floats.bits(b, landing orelse place, plan.params[0]));
     const pair_slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(plan.slot(), 16) else ssa.NONE;
     if (pair_slot != ssa.NONE) try out.push(b, try floats.bits(b, pair_slot, plan.params[0]));
@@ -538,9 +539,9 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (as != dest.t) {
         const parts: [2]V = if (pair_slot != ssa.NONE) .{ try b.load64(pair_slot, 0), try b.load64(pair_slot, 8) } else .{ v, ssa.NONE };
         try hold(c, dest, as, parts, plan.result);
-    } else if (landing != null or is_c and plan.registers.len != 0 and try values.inMemory(c.ts, c.records, dest.t)) {
+    } else if (landing != null or in_words) {
         const size = (try values.layoutOf(c.ts, c.records, dest.t)).size;
-        const base = landing orelse try dest.address(c);
+        const base = landing orelse place;
         for (0..plan.registers.len) |i| try aggregate.store(b, plan.registers, @intCast(i), size, base, if (pair_slot != ssa.NONE) try b.load64(pair_slot, @intCast(8 * i)) else v);
         if (landing) |from| if (place != ssa.NONE) try values.store(c, dest.t, place, 0, .{ .memory = from }) else try values.put(c, dest, try values.load(c, dest.t, from));
     } else if (pair_slot != ssa.NONE) {

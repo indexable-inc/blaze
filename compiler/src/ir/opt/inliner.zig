@@ -564,6 +564,8 @@ const Scope = struct {
     fn argument(s: Scope, plan: *Plan, f: *const ssa.Function, ci: usize, arg: ValueId) !ValueId {
         var proof = f.borrow(@intCast(ci)) orelse return arg;
         if (s.id == NONE) return arg;
+        // The place may hold a value of the caller's by now.
+        proof.made = false;
         // The next input of the caller is not the length.
         if (proof.counted) {
             proof.counted = false;
@@ -867,8 +869,10 @@ pub const Decision = struct {
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > choices.limits.graph or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
-    const args = c.caller.callArgsOf(c.site);
+    if (f.insts.len > choices.limits.graph or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
+    const args = c.caller.physicalArgs(c.site);
+    // Two words come back in registers. The slot that says so is not there after the call is gone.
+    const result = if (f.ret_type.isPair()) resultSlot(f) else NONE;
     var known: [choices.most]?u64 = undefined;
     @memset(known[0..f.insts.len], null);
     var pending: u64 = 1;
@@ -915,9 +919,22 @@ fn estimate(c: Call, d: *Decision) void {
             for (v.targets()) |target| if (target) |t| {
                 pending |= (@as(u64, 1) << @intCast(t.*)) & ~seen;
             };
+            if (i == result or v.op.isStore() and v.lhs == result) continue;
             if (v.op != .ret and v.op != .jump and v.op != .copy) d.cost += 1;
         }
     }
+}
+
+/// The slot that every return names, if there is one.
+fn resultSlot(f: *const ssa.Function) ValueId {
+    var slot: ValueId = NONE;
+    for (f.blocks.items) |b| {
+        const end = f.insts.get(b.inst_end - 1);
+        if (end.op != .ret) continue;
+        if (slot != NONE and slot != end.lhs) return NONE;
+        slot = end.lhs;
+    }
+    return slot;
 }
 
 /// The speed pass calls this after proving the body can be relocated.
