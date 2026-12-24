@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..1b39c020a2530bbbb2eb68d48f0193317dffd41e
+index 0000000000000000000000000000000000000000..0c531b79f0ee1585aaedbcef9612e10396d00457
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+2cf787874a3cca7aa13eb3ae59f991e63ea46c249dc21fed330d7faf38c94f69
++40af25e18547586f66aa816663f2a698a8888b91659e65f2b10d696f5d2858e6
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -6641,7 +6641,7 @@ index ff675d22f1dc34d56afa04937477d9631fa6b7ea..124c406722d360bfe62ab63a600d7586
  #[cfg(any(all(target_vendor = "fortanix", target_env = "sgx"), test))]
  #[cfg_attr(not(all(target_vendor = "fortanix", target_env = "sgx")), allow(dead_code))]
 diff --git a/std/src/sys/sync/mutex/futex.rs b/std/src/sys/sync/mutex/futex.rs
-index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae00680e7d1 100644
+index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..6099877471de25924bfb34ea78f78403c9d3033b 100644
 --- a/std/src/sys/sync/mutex/futex.rs
 +++ b/std/src/sys/sync/mutex/futex.rs
 @@ -22,6 +22,9 @@ impl Mutex {
@@ -6654,7 +6654,7 @@ index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae0
          self.futex.compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed).is_ok()
      }
  
-@@ -29,6 +32,10 @@ impl Mutex {
+@@ -29,12 +32,18 @@ impl Mutex {
      // Make this a diagnostic item for Miri's concurrency model checker.
      #[cfg_attr(not(test), rustc_diagnostic_item = "sys_mutex_lock")]
      pub fn lock(&self) {
@@ -6665,7 +6665,15 @@ index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae0
          if self.futex.compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed).is_err() {
              self.lock_contended();
          }
-@@ -87,6 +94,11 @@ impl Mutex {
+     }
+ 
++    // The thread waits for a word of this program's own memory. No end is set to that, so no clock is read.
+     #[cold]
++    #[blaze::limit(io, trusted = "it only waits for another thread of this program")]
+     fn lock_contended(&self) {
+         // Spin first to speed things up if the lock is released quickly.
+         let mut state = self.spin();
+@@ -87,6 +96,11 @@ impl Mutex {
      // Make this a diagnostic item for Miri's concurrency model checker.
      #[cfg_attr(not(test), rustc_diagnostic_item = "sys_mutex_unlock")]
      pub unsafe fn unlock(&self) {
@@ -6677,6 +6685,14 @@ index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..1ab8713ab8901879e3db3bcad033fae0
          if self.futex.swap(UNLOCKED, Release) == CONTENDED {
              // We only wake up one thread. When that thread locks the mutex, it
              // will mark the mutex as CONTENDED (see lock_contended above),
+@@ -97,6 +111,7 @@ impl Mutex {
+     }
+ 
+     #[cold]
++    #[blaze::limit(io, trusted = "it only wakes another thread of this program")]
+     fn wake(&self) {
+         futex_wake(&self.futex);
+     }
 diff --git a/std/src/sys/sync/once/futex.rs b/std/src/sys/sync/once/futex.rs
 index 8f17f065669a80c86fe5537061a093324e6c254b..90b8eb128ccce67e9d6720c402e3c689d4fc1647 100644
 --- a/std/src/sys/sync/once/futex.rs

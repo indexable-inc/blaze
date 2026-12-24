@@ -3146,7 +3146,7 @@ test "project.world a function that first uses a value of its thread does no io,
     );
 }
 
-/// The tests of a package that is this one file build and pass.
+/// The tests of a package that is this one file build and pass, and they build for Linux, whose library has other ways to the system.
 fn testsPass(source: S) !void {
     if (comptime Target.host == null) return error.SkipZigTest;
     const t = std.testing;
@@ -3160,6 +3160,12 @@ fn testsPass(source: S) !void {
     errdefer std.debug.print("{s}\n", .{out.written()});
     const made = try trial.build(source, &out.writer);
     try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+
+    if (trial.host == .x86_64_linux) return;
+    var linux: Trial = undefined;
+    try linux.openFor(a, .x86_64_linux);
+    defer linux.close();
+    _ = try linux.build(source, &out.writer);
 }
 
 /// A package whose tests are built and run here, with the library open for all its builds.
@@ -3172,11 +3178,14 @@ const Trial = struct {
     lib: Library,
 
     fn open(t: *Trial, a: A) !void {
+        return t.openFor(a, Target.host orelse return error.SkipZigTest);
+    }
+    /// Programs for another system than this one are built and cannot run.
+    fn openFor(t: *Trial, a: A, host: Target) !void {
         const io = std.testing.io;
         // Every test runs there each time, and nothing goes on after a panic.
         if (builtin.os.tag == .windows) return error.SkipZigTest;
         confined.supported() catch return error.SkipZigTest;
-        const host = Target.host orelse return error.SkipZigTest;
         const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
         if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
         const source = named orelse try session.pinned(a);
