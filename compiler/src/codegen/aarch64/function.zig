@@ -767,7 +767,15 @@ pub fn compileFunction(
     var allocation = try regalloc.settle(scratch, split.plan, mode);
     try @import("../../ir/opt.zig").BitCount.prune(scratch, func, scalars, allocation.use_count);
     const vectors: vector_homes.Given = if (mode == .native) try vector_homes.registers(scratch, func, allocation.use_count, split.plan.often) else .{};
-    if (vectors.registers.len != 0) try allocation.leaveOut(func, vectors.registers);
+    // Leave room for all four pairs, including the signed offset of the last store.
+    const saved_bytes = 8 * @sizeOf(f64);
+    const last_pair = allocation.outgoing_bytes + allocation.vectorsAt() + saved_bytes - 2 * @sizeOf(f64);
+    const extra = if (mode == .native and last_pair <= @sizeOf(f64) * @as(u32, std.math.maxInt(i7)) and
+        allocation.frame_size <= std.math.maxInt(u24) - saved_bytes)
+        @import("../regalloc.zig").savedInputs(&machine, func, allocation.use_count, split.plan.depth)
+    else
+        0;
+    if (vectors.registers.len != 0 or extra != 0) try allocation.leaveOut(func, vectors.registers, extra);
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     unwind.frame = frame.unwinding(mode, &allocation);
 
