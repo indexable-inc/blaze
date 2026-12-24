@@ -27,7 +27,8 @@ function patch(source, surface) {
   for (const fragment of templates.content.children) {
     const {target,attr,remove} = fragment.dataset;
     for (const node of document.querySelectorAll(target)) {
-      if (remove) node.removeAttribute(remove);
+      if (fragment.hasAttribute('data-focus')) node.focus({preventScroll:true});
+      else if (remove) node.removeAttribute(remove);
       else if (attr) {
         const value = fragment.content.textContent;
         if (node.getAttribute(attr) !== value) node.setAttribute(attr,value);
@@ -140,6 +141,38 @@ async function start() {
     node.addEventListener('dblclick',()=>adjust(node,0));
   });
   const dialog = pick('#play');
+  // Translate the native history stack into the same events as the gallery links.
+  const cards = [...document.querySelectorAll('#cards a[data-control]')];
+  const coarse = matchMedia('(pointer: coarse)');
+  function syncLocation() {
+    const card = cards.find(a => a.hash === location.hash);
+    const current = pick('#index [aria-current]');
+    const previous = cards.find(a => a.dataset.control === current?.dataset.control);
+    if (!card && dialog.inert) return;
+    if (dialog.inert || !card) {
+      const tile = (card || previous)?.querySelector('.stage');
+      if (tile && !still.matches) {
+        const {left,top,width,height} = tile.getBoundingClientRect();
+        const drawing = dialog.querySelector('.drawing');
+        drawing.getAnimations().forEach(a => a.cancel());
+        drawing.animate([
+          {left:left+'px',top:top+'px',width:width+'px',height:height+'px',borderRadius:'14px'},
+          {left:'0',top:'0',width:'100%',height:'100%',borderRadius:'0'}
+        ], {duration:320,easing:'cubic-bezier(.25,.9,.3,1)',direction:card?'normal':'reverse'});
+      }
+    }
+    send(card?.dataset.control ?? 408, +coarse.matches);
+  }
+  function leave() {
+    if (history.state?.fromGallery) history.back();
+    else {
+      history.replaceState(null,'',location.pathname+location.search);
+      syncLocation();
+    }
+  }
+  addEventListener('popstate',syncLocation);
+  addEventListener('blur',() => { if (!dialog.inert) send(409); });
+  syncLocation();
   document.addEventListener('click',async e => {
     const node = e.target.closest('[data-control],[data-set],[data-copy],.load,[data-id],[data-of]');
     if (!node || node.matches('input,form,[data-min]')) return;
@@ -152,6 +185,15 @@ async function start() {
     }
     if (node.matches('.load')) return node.closest('.deck').querySelector('.pick').click();
     if (node.matches('#ask [data-id]')) return send(131,+node.dataset.id);
+    if (node.matches('#close')) return leave();
+    if (node.matches('#cards a,#index button')) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+      e.preventDefault();
+      const link = cards.find(a => a.dataset.control === node.dataset.control);
+      if (dialog.inert) history.pushState({fromGallery:true},'',link.hash);
+      else history.replaceState(history.state,'',link.hash);
+      return syncLocation();
+    }
     if (node.matches('a[data-control]')) e.preventDefault();
     let value = node.dataset.value ?? +(node.getAttribute('aria-pressed') === 'true');
     if (node.dataset.set) {
@@ -182,8 +224,12 @@ async function start() {
   for (const event of ['keydown','keyup']) document.addEventListener(event,e => {
     const node=e.target;
     if (!dialog.inert) {
-      if (e.key === 'Escape') { send(408); return; }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'Escape') { if (event==='keydown' && !e.repeat) leave(); return; }
+      if (event==='keydown' && node.tagName==='BUTTON') return;
       const key = ['','ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' ','1','2','3','4','5','6'].indexOf(e.key);
+      const direction = 'adws'.indexOf(e.key.toLowerCase());
+      if (direction>=0) { e.preventDefault(); w.key(direction+1,+(event==='keydown')); }
       if (key>0) { e.preventDefault(); w.key(key,+(event==='keydown')); }
       return;
     }
