@@ -153,19 +153,21 @@ fn inherits(tables: []const Table) bool {
 }
 
 /// `[lints.rust]`, or `[workspace.lints.rust]`. A lint has a level or a table with one.
-fn overflowing(tables: []const Table, of_workspace: bool) m.Overflowing {
-    const name = "overflowing_literals";
+fn lints(p: *m.Package, tables: []const Table, of_workspace: bool) void {
     for (tables) |t| {
         const path = if (of_workspace) (if (t.path.len != 0 and eq(t.path[0], "workspace")) t.path[1..] else continue) else t.path;
         if (path.len < 2 or !eq(path[0], "lints") or !eq(path[1], "rust")) continue;
-        const level = switch (path.len) {
-            2 => t.get(name),
-            3 => if (eq(path[2], name)) t.get("level") else null,
-            else => null,
-        } orelse continue;
-        return if (eq(level, "allow") or eq(level, "warn")) .allowed else .wrong;
+        for (t.fields) |field| {
+            const name = switch (path.len) {
+                2 => field.key,
+                3 => if (eq(field.key, "level")) path[2] else continue,
+                else => continue,
+            };
+            if (eq(name, m.overflowing_lint)) {
+                p.overflowing = if (eq(field.value, "allow") or eq(field.value, "warn")) .allowed else .wrong;
+            } else if (m.uncheckedLint(name, field.value)) p.unchecked_lints = true;
+        }
     }
-    return .wrong;
 }
 
 pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Table, workspace_dir: S) !m.Package {
@@ -231,7 +233,8 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     }
     p.deps = deps.items;
     p.features = features.items;
-    p.overflowing = overflowing(if (inherits(tables)) ws else tables, inherits(tables));
+    const inherited_lints = inherits(tables);
+    lints(&p, if (inherited_lints) ws else tables, inherited_lints);
     p.env = try environment(a, p, pkg);
     return p;
 }
@@ -245,7 +248,7 @@ test "rust.package a manifest lets numbers wrap that their type cannot hold" {
     defer arena.deinit();
     const a = arena.allocator();
     const package = "[package]\nname='a'\n";
-    const ws = "[workspace.lints.rust]\noverflowing_literals = 'allow'\n";
+    const ws = "[workspace.lints.rust]\noverflowing_literals = 'allow'\nunsafe_code = 'forbid'\n";
     for ([_]struct { S, ?S, m.Overflowing }{
         .{ "", null, .wrong },
         .{ "", ws, .wrong },
@@ -257,7 +260,9 @@ test "rust.package a manifest lets numbers wrap that their type cannot hold" {
         .{ "[lints]\nworkspace = true", ws, .allowed },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
-        try std.testing.expectEqual(case[2], (try parse(a, try std.mem.concat(a, u8, &.{ package, case[0] }), "a", case[1])).overflowing);
+        const parsed = try parse(a, try std.mem.concat(a, u8, &.{ package, case[0] }), "a", case[1]);
+        try std.testing.expectEqual(case[2], parsed.overflowing);
+        try std.testing.expectEqual(eq(case[0], "[lints]\nworkspace = true"), parsed.unchecked_lints);
     }
 }
 
