@@ -321,6 +321,8 @@ test "native regalloc hoists non-immediate loop constants into GP registers and 
     const one = try b.constU64(1);
     const step = try b.constU64(0x4000000);
     const mix = try b.constU64(0xa282_ead8_f0f0_f0f1);
+    const top = try b.constU64(128);
+    const byte = try b.constU64(255);
     try b.writeVar(0, entry, n);
     try b.writeVar(1, entry, seed);
     try b.jump(loop);
@@ -328,7 +330,10 @@ test "native regalloc hoists non-immediate loop constants into GP registers and 
     const i = try b.readVar(0, loop);
     const acc = try b.readVar(1, loop);
     const acc1 = try b.add(acc, step);
-    const acc2 = try b.bitXor(acc1, mix);
+    const mixed = try b.bitXor(acc1, mix);
+    // A shifted-register instruction cannot also encode an immediate.
+    const marked = try b.bitOr(try b.lsr(mixed, one), top);
+    const acc2 = try b.bitAnd(marked, byte);
     const next = try b.sub(i, one);
     try b.writeVar(0, loop, next);
     try b.writeVar(1, loop, acc2);
@@ -346,14 +351,14 @@ test "native regalloc hoists non-immediate loop constants into GP registers and 
     for (f.insts.items(.op), alloc.locs, 0..) |op, loc, idx| {
         if (op != .const_u64) continue;
         const val = f.constValueAt(@intCast(idx));
-        if (val == 0 or val == 1) {
+        if (val == 0 or val == 1 or val == 255) {
             try std.testing.expectEqual(.remat, loc.tag);
         } else {
             try std.testing.expectEqual(.reg, loc.tag);
             seen_hoisted += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 2), seen_hoisted);
+    try std.testing.expectEqual(@as(usize, 3), seen_hoisted);
 
     var image = try compileModule(a, &module, .native, .native());
     defer image.deinit(a);
