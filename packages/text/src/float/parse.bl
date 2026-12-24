@@ -4,7 +4,8 @@
 //! Three paths. The first is Clinger's (1990): at most 19 significant digits whose integer
 //! `w` is exact in the type (`w <= 2^53`, or `2^24` for `f32`) and a power of ten that is
 //! exact too (`|exp10| <= 22`, or 10): one IEEE multiply or divide rounds once, so the result
-//! is correctly rounded. The second is [`near`], in the manner of Eisel and Lemire: one
+//! is correctly rounded. For f32, [`short_f32`] extends it to inexact mantissas by bounding the
+//! rounding error in f64. The second is [`near`], in the manner of Eisel and Lemire: one
 //! multiplication by 125 bits of the power of ten, which gives the value between two bounds,
 //! and an answer when both round to the same float. That is nearly always. The rest takes the
 //! exact one: the "simple decimal conversion"
@@ -72,10 +73,33 @@ pub(crate) fn value<F: Float>(number: &Number<'_>) -> Option<F> {
 /// between them.
 #[inline]
 pub fn decimal<F: Float>(w: u64, exp10: i64) -> Option<F> {
-    if w <= F::FAST_MAX_MANTISSA && exp10.abs() <= F::FAST_MAX_EXP10 {
+    if w <= F::FAST_MAX_MANTISSA && exp10.unsigned_abs() <= F::FAST_MAX_EXP10.cast_unsigned() {
         return Some(F::fast(w, exp10));
     }
+    if F::MANTISSA_BITS == f32::MANTISSA_BITS {
+        if let Some(x) = short_f32(w, exp10) {
+            return Some(F::from_bits64(u64::from(x.to_bits())));
+        }
+    }
     near(w, exp10)
+}
+
+/// Beyond Clinger's range the integer and the product or quotient may each round in f64.
+/// Each relative error is at most 2^-53, since the power of ten is exact. Their combined
+/// error relative to the result is below 3 * 2^-53. Four adjacent f64 steps on either
+/// side cover that even across a power of two. Only accept an unambiguous rounding to f32.
+#[inline]
+fn short_f32(w: u64, exp10: i64) -> Option<f32> {
+    // 1e-22 through u64::MAX * 1e19 are finite normal values in both precisions.
+    if w == 0 || !(-22..=19).contains(&exp10) {
+        return None;
+    }
+    let power = super::POW10_F64[exp10.unsigned_abs().truncate_to::<usize>()];
+    let value = w as f64;
+    let bits = if exp10 < 0 { value / power } else { value * power }.to_bits();
+    let below = f64::from_bits(bits - 4) as f32;
+    let above = f64::from_bits(bits + 4) as f32;
+    (below == above).then_some(below)
 }
 
 /// [`decimal`] by one multiplication.
@@ -473,4 +497,30 @@ fn long_decimal_exponents_preserve_limits_and_token_boundaries() {
     let exponent = "9".repeat(1000);
     assert_eq!(parse_all::<f32>(&format!("-1e-{exponent}")).map(f32::to_bits), Ok((-0.0f32).to_bits()));
     assert!(parse_all::<f32>(&format!("1e{exponent}")).is_err());
+}
+
+#[test]
+fn short_f32_decimals_leave_midpoints_and_subnormals_to_the_exact_reader() {
+    use crate::{parse_all, parse::parse_float_exact};
+
+    // The first midpoint above 1 is 1.000000059604644775390625. Both of these
+    // decimals round to it as f64 but belong to opposite sides as f32.
+    assert_eq!(short_f32(1_000_000_059_604_644_775, -18), None);
+    assert_eq!(short_f32(1_000_000_059_604_644_776, -18), None);
+    assert_eq!(short_f32(16_777_217, 0), None);
+    assert_eq!(short_f32(16_777_219, 0), None);
+    assert_eq!(short_f32(1, -45), None);
+    assert_eq!(short_f32(0, -22), None);
+    assert_eq!(decimal::<f32>(1, i64::MIN), None);
+    assert_eq!(decimal::<f64>(1, i64::MIN), None);
+    assert_eq!(short_f32(1_250_000_000_000_000_000, -18), Some(1.25));
+    for text in [
+        "1.000000059604644775", "1.000000059604644776",
+        "-1.000000059604644775", "-1.000000059604644776",
+        "16777217", "16777219", "1e-45", "7.006492321624085e-46",
+        "7.006492321624086e-46", "-1e-60", "1.1754943508222875e-38",
+        "1e-22", "9999999999999999999e19", "3.4028235e38", "3.4028236e38",
+    ] {
+        assert_eq!(parse_all::<f32>(text).ok().map(f32::to_bits), parse_float_exact::<f32>(text).map(f32::to_bits));
+    }
 }
