@@ -68,3 +68,30 @@ test "rust.code become undoes a frame of several pages, a million times" {
         "fn pong(n: u64, k: u64) -> u64 { if n == 0 { return wrapping_add(k, 5); }\n" ++ room ++ "become ping(wrapping_sub(n, 1), next) }\n" ++
         "fn f() -> i32 { if ping(1_000_001, 0) == 1_000_006 { 7 } else { 0 } }", 7);
 }
+
+test "rust.code a caller loses what the callee of become may change" {
+    // `enter` writes hardly a register itself, but whoever it jumps to may write each that a call may change.
+    try run(
+        \\static mut NEXT: fn(u64, u64) -> u64 = noisy;
+        \\#[inline(never)] fn noisy(x: u64, n: u64) -> u64 {
+        \\    let (mut b, mut c, mut d, mut e, mut f, mut g, mut h, mut i) = (x ^ 1, x ^ 2, x ^ 3, x ^ 4, x ^ 5, x ^ 6, x ^ 7, x ^ 8);
+        \\    let (mut j, mut k, mut l, mut m) = (x ^ 9, x ^ 10, x ^ 11, x ^ 12);
+        \\    let mut t = n;
+        \\    while t != 0 {
+        \\        b = wrapping_add(b, c) ^ t; c = wrapping_add(c, d) ^ b; d = wrapping_add(d, e) ^ c; e = wrapping_add(e, f) ^ d;
+        \\        f = wrapping_add(f, g) ^ e; g = wrapping_add(g, h) ^ f; h = wrapping_add(h, i) ^ g; i = wrapping_add(i, j) ^ h;
+        \\        j = wrapping_add(j, k) ^ i; k = wrapping_add(k, l) ^ j; l = wrapping_add(l, m) ^ k; m = wrapping_add(m, b) ^ l;
+        \\        t = wrapping_sub(t, 1);
+        \\    }
+        \\    b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ m
+        \\}
+        \\#[inline(never)] fn enter(x: u64, n: u64) -> u64 { let g = unsafe { NEXT }; become g(x, n) }
+        \\#[inline(never)] fn holds(a: u64, b: u64, c: u64, d: u64) -> u64 {
+        \\    let (p, q, r, s) = (wrapping_add(a, b), wrapping_add(b, c), wrapping_add(c, d), wrapping_add(d, a));
+        \\    let got = enter(a, b);
+        \\    if got == 1 { return 1; }
+        \\    if p == 303 && q == 505 && r == 707 && s == 505 && a == 101 && b == 202 && c == 303 && d == 404 { 7 } else { 0 }
+        \\}
+        \\fn f() -> i32 { holds(101, 202, 303, 404) as i32 }
+    , 7);
+}

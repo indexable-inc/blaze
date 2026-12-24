@@ -212,8 +212,8 @@ pub fn computeArm64ClobberMask(words: []const u32) u32 {
                 if (w & 0x1fe0_0000 != 0x1a40_0000) mask |= bit(w); // CCMP/CCMN
             },
             10, 11 => {
-                if (w & 0xfc00_0000 == 0x9400_0000 or w & 0xffff_fc1f == 0xd63f_0000 or
-                    w & 0xffe0_001f == 0xd400_0001) return abi_mask; // BL, BLR, SVC
+                if (w & 0xfc00_0000 == 0x9400_0000 or w & 0xffdf_fc1f == 0xd61f_0000 or
+                    w & 0xffe0_001f == 0xd400_0001) return abi_mask; // BL, BR, BLR, SVC. A BR is a tail call.
                 if (w & 0xfff0_0000 == 0xd530_0000) mask |= bit(w); // MRS
             },
             4, 6, 12, 14 => {

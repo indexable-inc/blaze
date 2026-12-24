@@ -85,14 +85,14 @@ fn sum(s: *facts.Store, l: Counted, phi: Id, turns: u128, because: facts.Because
     }
     const t = turn orelse return;
     const first = if (t.again) |r| r.join(from orelse return) else from orelse return;
-    // `turns` is at most 2^64 and each step is less than 2^67.
-    const most = first.umax + turns *| t.up;
+    // A product that does not fit stays at the end of its type, so what is added to it must too.
+    const most = first.umax +| turns *| t.up;
     if (most <= full) try s.settle(phi, .{ .umin = first.umin, .umax = @intCast(most) }, because);
     // It grows by one at most when the counter does, so it stays as far from it as at the start.
     if (t.up <= 1 and t.again == null) try s.precede(phi, l.phi, @as(i128, first.umax) - s.of(l.from).umin, because);
     const count: i128 = @intCast(turns);
-    const low = first.smin + count *| @min(t.low, 0);
-    const high = first.smax + count *| @max(t.high, 0);
+    const low = first.smin +| count *| @min(t.low, 0);
+    const high = first.smax +| count *| @max(t.high, 0);
     try s.settle(phi, .within(low, high), because);
 }
 

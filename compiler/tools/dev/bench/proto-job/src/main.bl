@@ -1,0 +1,18 @@
+//! The encoded size of each Protobuf varint, one byte per answer.
+//! Shift each little-endian word by its low six bits to cover short and long encodings.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let path = std::env::args().nth(1).ok_or("usage: proto FILE")?;
+    let input = std::fs::read(move path)?;
+    let (words, tail) = input.as_chunks::<8>();
+    if !tail.is_empty() { return Err("incomplete word".into()); }
+    let mut out = Vec::with_capacity(words.len());
+    for &bytes in words {
+        let word = u64::from_le_bytes(bytes);
+        let value = word >> (word & 63);
+        out.push(u8::try_from(leb128::len_u64(value))?);
+    }
+    std::io::Write::write_all(mut std::io::stdout(), &out)?;
+    Ok(())
+}

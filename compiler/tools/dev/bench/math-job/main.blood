@@ -1,0 +1,31 @@
+/// Cross products of pairs of vectors packed as 11, 11 and 10 unsigned bits.
+/// Write each x, y and z as a little-endian f32.
+namespace math_job;
+
+fn vector(bytes: [u8], at: u64) -> math.Vec3 {
+    let v: u32 = std.bytes.load_u32_le(bytes, at)
+    math.Vec3.new((v & 2047u32).to_f32(), ((v >> 11u32) & 2047u32).to_f32(), (v >> 22u32).to_f32())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let bytes: [u8] = input.view_of()
+            if bytes.len() % 8u64 != 0u64 { return 1u8 }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() / 8u64 * 12u64)
+            let at: u64 = 0u64
+            while at < bytes.len() {
+                let product = vector(bytes, at).cross(vector(bytes, at + 4u64))
+                out.push_u32_le(product.x.to_bits())
+                out.push_u32_le(product.y.to_bits())
+                out.push_u32_le(product.z.to_bits())
+                at += 8u64
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}
