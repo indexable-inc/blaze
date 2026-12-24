@@ -417,6 +417,7 @@ comptime {
     _ = @import("rust/tests/body/pattern.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
+    _ = @import("rust/tests/code_digest.zig");
     _ = @import("rust/tests/code_facts.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
@@ -462,7 +463,6 @@ comptime {
     _ = @import("rust/tests/portable.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/quote.zig");
-    _ = @import("rust/tests/code_digest.zig");
     _ = @import("rust/tests/recursion.zig");
     _ = @import("rust/tests/reuse.zig");
     _ = @import("rust/tests/row.zig");
