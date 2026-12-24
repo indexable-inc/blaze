@@ -38,6 +38,7 @@
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`FixedString`] | up to `N` bytes inline. A write past the bound is refused and records [`Overflow`] |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
+//! | [`Ascii`] | digits and other ASCII written into a caller's buffer, read as a `str` with no check of the bytes |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types |
 //! | [`LenIdx`], [`cap::VecIdx`], [`cap::StringIdx`] | choose the width of the length and capacity fields |
@@ -134,6 +135,7 @@ pub mod arc;
 pub mod archetypal;
 pub mod indexed_soa;
 pub mod arena_ptr;
+pub mod ascii;
 mod bit_col;
 pub mod boxed;
 pub mod brand;
@@ -204,6 +206,7 @@ pub use paths::{DirId, PathId, PathsView};
 pub use segs::{Appender, SharedSegs};
 pub use blaze_memchr::blaze_int::{self, Idx, Int};
 pub use arc::Arc;
+pub use ascii::Ascii;
 pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
 pub use buckets::{BucketBuilder, BucketCounts, BucketsIter};
