@@ -61,13 +61,15 @@ pub const rotated_loops = 64;
 /// How long the turns of a loop are when they are written out, all together and with a call counted as several, and how
 /// many turns and blocks it may have. Only the blocks that a turn can come to count.
 pub const short_loop_insts = 160;
+/// When turns make indexed writes direct, fields of a local can become registers as well.
+pub const short_local_insts = 512;
 pub const short_loop_turns = 16;
 pub const short_loop_blocks = 64;
 pub const short_loop_call = 8;
 
 /// How much all loops of a function may grow in one run.
 pub fn shortLoopGrowth(insts: usize) usize {
-    return @max(512, insts / 2);
+    return @max(short_local_insts, insts / 2);
 }
 
 /// How many comparisons one byte may take: a value, a span, or a value that the program computes. A set of more spans is
