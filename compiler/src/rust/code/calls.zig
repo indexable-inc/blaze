@@ -227,9 +227,10 @@ fn constructor(c: *Context) !bool {
 
 fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
     const ref = c.ts.get(t).ref;
-    const elem = switch (c.ts.get(ref.ty)) {
+    const elem: ty.Ty = switch (c.ts.get(ref.ty)) {
         .array => |array| array.elem,
         .slice => |slice| slice.elem,
+        .prim => |p| if (p == .str) .prim(.u8) else ref.ty,
         else => ref.ty,
     };
     var proof = ssa.Borrow{ .input = input, .alignment = 1 };
@@ -242,7 +243,7 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
     proof.alignment = @intCast(@min(info.alignment, 128));
     proof.frozen = ref.mutability == .not and (frozen or c.ts.tag(elem) == .prim);
     // Nothing says so of a length on the stack.
-    if (c.ts.tag(ref.ty) == .slice and info.size != 0 and info.size <= 255) {
+    if (elem != ref.ty and c.ts.tag(ref.ty) != .array and info.size != 0 and info.size <= 255) {
         proof.counted = true;
         proof.bytes = @intCast(info.size);
     }
