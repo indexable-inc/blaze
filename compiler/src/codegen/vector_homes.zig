@@ -324,8 +324,6 @@ const Home = struct {
     gain: u64 = 0,
     /// The home that a copy joined this one to, or itself.
     parent: u32,
-    /// No copy joined another one to it.
-    alone: bool = true,
     register: u5 = 0,
 };
 
@@ -553,7 +551,6 @@ fn give(s: *State, index: []const u32, bit: []const u32, across: bool, live_out:
     for (homes) |h| if (index[h.slot] != NONE) {
         regs[h.slot] = homes[s.root(index[h.slot])].register;
     };
-    shortLives(s, &given, regs, index);
     return given;
 }
 
@@ -901,7 +898,6 @@ fn join(s: *State, words: usize) !void {
         s.homes.items[x].weight += s.homes.items[y].weight;
         s.homes.items[x].gain += s.homes.items[y].gain;
         s.homes.items[y].parent = x;
-        s.homes.items[x].alone = false;
     }
 }
 
@@ -957,71 +953,6 @@ fn colour(s: *State, given: *const Given, index: []const u32, price: u64) void {
             }
         }
     }
-}
-
-/// Positions of the longest life for `arm.between`. It is for what the next operations read.
-const short = 32;
-
-/// A home that found no register may still have the one that some operations take, if none of those is where it lives:
-/// it is written and read at once. By now every other home has its place, so each operation knows what it takes.
-fn shortLives(s: *State, given: *const Given, regs: []u5, index: []const u32) void {
-    const homes = s.homes.items;
-    const line = given.line(arm.between);
-    // A joined home has several slots, and all of them move.
-    for (homes, 0..) |*h, k| {
-        if (index[h.slot] == NONE or h.parent != k or h.register != 0 or h.length > short) continue;
-        rename(s, regs, index, @intCast(k), arm.between);
-        var at = h.spans;
-        const fits = while (at != NONE) : (at = s.spans.items[at].next) {
-            const span = s.spans.items[at];
-            if (!freeOn(line, span.from, span.to) or !leftAlone(s.f, regs, span)) break false;
-        } else true;
-        if (!fits) {
-            rename(s, regs, index, @intCast(k), 0);
-            continue;
-        }
-        h.register = arm.between;
-        at = h.spans;
-        while (at != NONE) : (at = s.spans.items[at].next) fill(line, s.spans.items[at].from, s.spans.items[at].to);
-    }
-}
-
-fn rename(s: *State, regs: []u5, index: []const u32, root: u32, to: u5) void {
-    if (s.homes.items[root].parent == root and s.homes.items[root].alone) {
-        regs[s.homes.items[root].slot] = to;
-        return;
-    }
-    for (s.homes.items) |h| if (index[h.slot] != NONE and s.root(index[h.slot]) == root) {
-        regs[h.slot] = to;
-    };
-}
-
-/// Whether no instruction from one end of `span` to the other takes `arm.between`.
-fn leftAlone(f: *const Function, regs: []const u5, span: Span) bool {
-    const mine = @as(u32, 1) << arm.between;
-    // The operation that writes it does so when it needs its operands no more.
-    for ((span.from + 1) / 2..span.to / 2 + 1) |i| {
-        if (f.insts.items(.op)[i] != .vector) {
-            if (!arm.leavesBetween(f.insts.items(.op)[i])) return false;
-            continue;
-        }
-        const op = ssa.VectorOp.decode(f.insts.items(.aux)[i]).?;
-        if (op == .cas128) continue;
-        const args = f.callArgsOf(@intCast(i));
-        var inputs: [3]u5 = @splat(0);
-        var to: u5 = 0;
-        for (args, 0..) |v, j| switch (access(op, j, args.len)) {
-            .none => {},
-            .read => inputs[j] = regs[v],
-            .write, .update => if (op == .vstore128) {
-                inputs[j] = regs[v];
-            } else {
-                to = regs[v];
-            },
-        };
-        if (arm.hands(op, inputs, to).takes & mine != 0) return false;
-    }
-    return true;
 }
 
 fn usual(a: Allocator, f: *const Function) ![]u32 {
@@ -1240,9 +1171,11 @@ test "a vector that goes round loops within loops keeps its register, however de
     }
 }
 
+/// Some that need registers for themselves, and some that need none.
+const mixed = [_]ssa.VectorOp{ .vadd_u8x16, .vxor128, .vadd_u32x4, .vmul_u64x2, .vshr_u32x4, .vshl_u8x16, .vsub_u8x16 };
+
 /// Blocks in any order with sums of vectors, words from memory and calls, some of which have a pad.
-fn tangle(a: Allocator, random: std.Random) !Function {
-    const variables = 5;
+fn tangle(a: Allocator, random: std.Random, comptime variables: usize) !Function {
     var b = try ssa.SsaBuilder.init(a, "tangle", &.{ .ptr, .u64 }, .void);
     var blocks: [9]ssa.BlockId = undefined;
     var pads: [3]ssa.BlockId = undefined;
@@ -1270,7 +1203,7 @@ fn tangle(a: Allocator, random: std.Random) !Function {
                 },
                 1 => try b.store128(p, here[v], @intCast(16 * random.uintLessThan(u32, 8))),
                 2 => here[v] = try b.load128(.u8x16, p, @intCast(16 * random.uintLessThan(u32, 8))),
-                else => here[v] = try b.v128(.vadd_u8x16, here[random.uintLessThan(usize, variables)], here[random.uintLessThan(usize, variables)]),
+                else => here[v] = try b.v128(if (variables == 5) .vadd_u8x16 else mixed[random.uintLessThan(usize, mixed.len)], here[random.uintLessThan(usize, variables)], here[random.uintLessThan(usize, variables)]),
             }
         }
         for (here, 0..) |x, v| try b.writeVar(@intCast(v), block, x);
@@ -1370,7 +1303,7 @@ test "a vector that lives across calls is what it was, in its register or back f
         defer arena.deinit();
         const a = arena.allocator();
         var prng: std.Random.DefaultPrng = .init(seed);
-        const source = try tangle(a, prng.random());
+        const source = try tangle(a, prng.random(), 5);
         const f = try lower(a, &source) orelse continue;
         const out = try split(a, a, &f, &.{}) orelse continue;
         try ssa.validateFunc(a, &out, null);
@@ -1387,4 +1320,59 @@ test "a vector that lives across calls is what it was, in its register or back f
     }
     try t.expect(parted > 40);
     try t.expect(late > 10 and late < 1000);
+}
+
+/// A module whose second function is `tangle`. It calls the first one.
+fn tangled(a: Allocator, seed: u64, comptime variables: usize) !ssa.Module {
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "called", &.{.ptr}, .void);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    _ = try b.param(0);
+    try b.ret(NONE);
+    _ = try m.addFunction(a, try b.finish());
+    var prng: std.Random.DefaultPrng = .init(seed);
+    _ = try m.addFunction(a, try tangle(a, prng.random(), variables));
+    return m;
+}
+
+test "more vectors than registers use all registers, and the proof finds each where it has to be" {
+    const t = std.testing;
+    var seen: u32 = 0;
+    inline for (.{ 12, 24, 40 }) |variables| for (0..40) |seed| {
+        errdefer std.debug.print("{d} vectors, program {d}\n", .{ variables, seed });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const m = try tangled(a, seed, variables);
+        const f = try lower(a, &m.functions.items[1]) orelse continue;
+        for ((try registers(a, &f, try useCounts(a, &f), try usual(a, &f))).registers) |r| seen |= @as(u32, 1) << r;
+        // Its own check refuses a wrong one. Without a personality a landing pad has no table.
+        var out = @import("aarch64.zig").compileModule(a, &m, .native, .native()) catch |err| {
+            try t.expectEqual(error.NoUnwindTables, err);
+            continue;
+        };
+        out.deinit(a);
+    };
+    // Bit 0 stands for memory, and nobody gets v1.
+    try t.expectEqual(~@as(u32, 1 << 1), seen);
+}
+
+test "a whole vector that a call leaves half of is refused" {
+    const t = std.testing;
+    arm.planted = true;
+    defer arm.planted = false;
+    var refused: usize = 0;
+    for (0..20) |seed| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const m = try tangled(a, seed, 5);
+        var out = @import("aarch64.zig").compileModule(a, &m, .native, .native()) catch |err| {
+            refused += @intFromBool(err == error.WrongAllocation);
+            continue;
+        };
+        out.deinit(a);
+    }
+    try t.expect(refused > 5);
 }

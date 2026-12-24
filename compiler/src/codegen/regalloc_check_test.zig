@@ -185,7 +185,7 @@ fn Planter(comptime decode: type) type {
                     last = .{ pos, s };
                 } else last = null;
                 if (s.kind == .store and pos < in.starts[0]) for ([_]u8{ s.a, s.b }) |r| {
-                    if (r < check.FP and in.abi.preserved >> @intCast(r) & 1 != 0) try saves.put(a, r, {});
+                    if (r < 64 and in.abi.preserved >> @intCast(r) & 1 != 0) try saves.put(a, r, {});
                 };
                 pos = s.next;
             }
@@ -218,7 +218,7 @@ fn Planter(comptime decode: type) type {
             }
             var spills: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
             for (in.locs) |loc| if (loc.tag == .spill) try spills.put(a, loc.val, {});
-            for (spills.keys()[1..], spills.keys()[0 .. spills.count() - 1]) |x, y| {
+            if (spills.count() != 0) for (spills.keys()[1..], spills.keys()[0 .. spills.count() - 1]) |x, y| {
                 const locs = try a.dupe(@TypeOf(in.locs[0]), in.locs);
                 for (locs) |*loc| if (loc.tag == .spill and loc.val == x) {
                     loc.val = y;
@@ -226,7 +226,7 @@ fn Planter(comptime decode: type) type {
                 var bad = in;
                 bad.locs = locs;
                 try self.plant(.reuse_slot, bad, .{ .isa = isa, .sp_slots = .{ x, y } });
-            }
+            };
             for (in.jumps, 0..) |j, k| {
                 const jumps = try a.dupe(check.Jump, in.jumps);
                 jumps[k].target = (j.target + 1) % @as(u32, @intCast(in.starts.len));
@@ -291,6 +291,52 @@ test "planted allocation faults are all refused" {
         defer m.deinit(testing.allocator);
         try plantAll(a, &m, pad);
     }
+}
+
+/// A loop over more vectors than calls leave registers for.
+fn wide(a: std.mem.Allocator) !ssa.Module {
+    const count = 28;
+    var m = ssa.Module{};
+    errdefer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "wide", &.{ .ptr, .u64 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    for (0..count) |v| try b.writeVar(@intCast(v), entry, try b.load128(.u8x16, p, @intCast(16 * v)));
+    const n = try b.param(1);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    for (0..count) |v| {
+        const x = try b.readVar(@intCast(v), loop);
+        const y = try b.readVar(@intCast((v + 1) % count), loop);
+        try b.writeVar(@intCast(v), loop, try b.v128(.vadd_u32x4, x, y));
+    }
+    try b.branch(n, loop, exit);
+    b.switchToBlock(exit);
+    for (0..count) |v| try b.store128(p, try b.readVar(@intCast(v), exit), @intCast(16 * v));
+    try b.ret(ssa.NONE);
+    for ([_]ssa.BlockId{ entry, loop, exit }) |k| try b.sealBlock(k);
+    _ = try m.addFunction(a, try b.finish());
+    return m;
+}
+
+test "a vector register that the caller wants back and does not get is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try wide(a);
+    const decode = @import("aarch64/regalloc_decode.zig");
+    var planter = Planter(decode){ .a = a };
+    decode.witness = &planter.witness;
+    defer decode.witness = null;
+    var out = try arm.compileModule(a, &m, .native, .native());
+    defer out.deinit(a);
+    // v8 to v15: nothing else is saved here.
+    try testing.expectEqual(8, planter.tried.get(.unsaved_register));
+    try testing.expectEqual(0, planter.missed);
 }
 
 fn plantAll(a: std.mem.Allocator, m: *const ssa.Module, pad: bool) !void {
