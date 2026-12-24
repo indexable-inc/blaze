@@ -32,12 +32,16 @@ code, so we need not lose any of it. That is the only lasting lead. A better pee
 A **schedule** says how the turns run: how many at once, in lanes or side by side, where the checks are asked. One emitter writes it, and
 one cost table for the machine picks it. Unrolling, vectors, a byte search, `memset` and a sum with a check are schedules, not passes.
 
-**The rule that makes all of them right.** A group of turns first computes and writes nothing. Then one branch asks whether any turn would
-have left the loop. If none would, the group writes. If one would, its results are thrown away and the old loop runs these turns again, one
-by one. So the old loop stays in the program, finds the first failure in the order that was written, and does the last few turns. This is
-one argument to prove, not one for each pattern. `checked.zig` is its first case.
+**The rule that makes all of them right.** A group of turns first computes and writes nothing. Then one branch asks whether a turn might
+have left the loop. If surely none did, the group writes. If one might have, its results are thrown away and the old loop runs these turns
+again, one by one. So the old loop stays in the program and finds the first failure in the order that was written. A wrong "might" costs
+time and nothing else, so the question may be a simple one: the sum so far and the sum of the sizes of what is added fit, and not that the
+last sum fits, which says nothing of the middle. This is one argument to prove, not one for each pattern. `checked.zig` is its first case.
 
-A group may read ahead only what a type says is there. A sum of floats keeps its order unless the program frees it.
+After a failed group the old loop gives control back. When groups keep failing, it keeps more and more turns before the next try.
+
+A group may read ahead for one of two reasons, named for each access: a type says that the bytes are there, or they lie in the same aligned
+16 bytes as one that is proved readable. A sum of floats keeps its order unless the program frees it.
 
 ## 2. One plan for the machine
 
@@ -79,8 +83,8 @@ field, and a flag goes into spare bits. This comes after 1 and 2, since they say
 
 ## Order
 
-1. The form alone, as text for every loop of every program, with the reason where it is refused. The number to raise is the share of executed
-   instructions in loops that it understands.
+1. The form alone, as text for every loop of every program, with the reason where it is refused. Four numbers, as shares of the executed
+   instructions: in innermost loops, in those that the form reads completely, in those where a schedule is possible, and where it also pays.
 2. The emitter for maps and sums with checks. Delete `checked`, `reductions`, `autovec`.
 3. Ways out: searches. Delete `byte_search`, `loop_egraph`, `fusion`. Then conditions as masks, then `periodic` and `scev`.
 4. Lives that split, own conventions, order. At the same time as 1 to 3, since it touches only `codegen`.
