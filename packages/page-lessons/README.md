@@ -20,6 +20,7 @@ live field. The host supplies the surrounding controls and handles their keys.
 | 127–129 | Speed, time and operator index |
 | 130 | Exclusive prime bound |
 | 131 | Prepare a rename by definition number |
+| 184 | Explain a dotted word in a code sample and link to its source or design |
 
 The example project has seven stable definition numbers and room for sixteen
 changes. No input runs as code. The promise messages use the original compiler

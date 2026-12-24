@@ -250,7 +250,7 @@ otp,1404,45,10,0
 output,1304,85,15,0
 own,50199,3475,319,1298
 ownership,616,48,2,0
-page,879,7,4,0
+page,896,8,5,0
 page-cad,432,11,4,0
 page-city,1484,59,7,0
 page-code,156,14,5,0
@@ -258,13 +258,13 @@ page-diagrams,820,39,11,0
 page-directory,321,22,6,0
 page-games,1712,73,8,0
 page-hill,456,25,2,14
-page-lessons,830,45,7,0
+page-lessons,867,46,7,0
 page-mixer,253,10,2,0
 page-ocean,888,31,10,0
 page-play,151,7,3,0
 page-relations,667,37,9,0
 page-ship,322,24,6,0
-page-wasm,743,66,0,67
+page-wasm,744,66,0,67
 parallel,1642,81,11,2
 parquet,325,19,3,0
 parser,30447,1404,323,24
@@ -337,7 +337,7 @@ silicon,14732,677,51,384
 sim,27625,1397,250,1
 sim-test,2901,115,15,0
 site,8854,226,13,0
-site-gen,5205,137,5,0
+site-gen,5221,138,6,0
 site-wasm,1283,47,2,49
 site-web,0,0,0,0
 site/assets,0,0,0,0

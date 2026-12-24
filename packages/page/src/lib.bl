@@ -12,6 +12,23 @@ const FRAME_BYTES: usize = 2097152;
 extern crate std;
 
 #[test]
+fn every_dotted_word_has_an_explanation_and_a_source() {
+    let mut card = std::string::String::new();
+    for tag in html().split("data-more=\"").skip(1) {
+        let name = tag.split_once('"').unwrap().0;
+        card.clear();
+        page_lessons::hint(mut card, name).unwrap();
+        assert!(card.contains("<b>") && card.contains("href=\"https://github.com/indexable-inc/blaze/"), "{name}");
+        if !card.contains("/design/") {
+            assert!(card.contains(" lines, ") && (card.contains(" tests, ") || card.contains(" 1 test, ")));
+        }
+    }
+    card.clear();
+    page_lessons::hint(mut card, "<img onerror=alert(1)>").unwrap();
+    assert!(card.is_empty());
+}
+
+#[test]
 fn the_page_examples_fit_the_browser_and_use_the_listed_packages() {
     let mut out = std::string::String::new();
     page_directory::draw(&mut out, "").unwrap();
