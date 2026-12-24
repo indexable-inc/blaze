@@ -1,4 +1,4 @@
-//! Loops that look for a byte, 16 bytes at first and then 64 at once, up or down.
+//! Loops that look for a byte, 16 bytes at first and then 64 at once, up or down. For wider words see `prefix`.
 //!
 //! A turn reads the byte next to the one before, goes on or leaves by what that byte is, and ends when a counter says so.
 //! `loop_form.zig` tells all that. The loop stays as it was. Vector code goes before it, passes over the turns that would
@@ -64,14 +64,25 @@ pub fn write(a: A, r: *loop_form.Reader, form: *const loop_form.Form) Error!*Dra
     if (form.blocks.len > most_blocks or form.insts > most_insts) return keep(.shape);
     if (form.exits.len == 0 or form.accesses.len == 0) return keep(.no_memory_or_exit);
     const first = &form.accesses[0];
-    for (form.accesses) |*x| {
-        if (x.write or x.width != 1) return keep(.access);
-        if (x.how != .steps or @abs(x.stride()) != 1 or !x.place.eql(first.place)) return keep(.stride);
-    }
+    if (first.write or first.how != .steps) return keep(.access);
+    if (@abs(first.stride()) != first.width) return keep(.stride);
     const d = try Draft.init(a, r, form);
     if (d.latch() == null) return keep(.shape);
     d.down = first.stride() < 0;
     var s: Search = .{ .d = d, .down = d.down };
+    if (first.width > 1) {
+        if (d.down or !first.always or form.accesses.len != 1 or form.forks != 0) return keep(.access);
+        switch (r.f.insts.items(.op)[first.inst]) {
+            .load16, .load32, .load64 => {},
+            else => return keep(.access),
+        }
+        try s.prefix(first);
+        return d;
+    }
+    for (form.accesses[1..]) |*x| {
+        if (x.write or x.width != 1) return keep(.access);
+        if (x.how != .steps or @abs(x.stride()) != 1 or !x.place.eql(first.place)) return keep(.stride);
+    }
     try s.leaves();
     try s.emit(first);
     return d;
@@ -138,6 +149,94 @@ const Search = struct {
     tables: ?struct { low: Id, high: Id, half: Id, zero: Id } = null,
 
     const Test = struct { value: Id, limit: Id = NONE };
+
+    fn invariant(s: *const Search, id: Id) Error!Id {
+        const d = s.d;
+        const x = d.inst(id);
+        if (x.ty != .u64) return keep(.type);
+        if (!d.form.has(d.r.store.home[id])) return id;
+        if (x.op == .const_u64) return d.word(x.constVal());
+        return keep(.in_the_turn);
+    }
+
+    /// One comparison keeps the loop going: (word & mask) == expected, with the mask optional.
+    fn equality(s: *const Search, load: Id) Error!struct { mask: Id, expected: Id } {
+        const d = s.d;
+        var cond: Id = NONE;
+        for (d.form.exits) |e| {
+            if (e.asks.onlyCount()) continue;
+            const same: ssa.Op = if (e.stays) .cmp_eq else .cmp_ne;
+            if (cond != NONE or !e.always or d.inst(e.cond).op != same) return keep(.exit);
+            cond = e.cond;
+        }
+        if (cond == NONE) return keep(.exit);
+        const x = d.inst(cond);
+        for ([_]Id{ x.lhs, x.rhs }, [_]Id{ x.rhs, x.lhs }) |v, expected| {
+            if (v == load) return .{ .mask = NONE, .expected = try s.invariant(expected) };
+            const y = d.inst(v);
+            if (y.op != .bit_and or y.ty != .u64 or (y.lhs != load and y.rhs != load)) continue;
+            const bits = try s.invariant(if (y.lhs == load) y.rhs else y.lhs);
+            return .{ .mask = bits, .expected = try s.invariant(expected) };
+        }
+        return keep(.exit);
+    }
+
+    /// Skip whole groups of equal words. The counters allow every turn in the group, so the first word is
+    /// readable. Keep all peeks on its page. Bytes beyond a mismatch cannot cancel a difference, so the
+    /// scalar loop always decides the first mismatch, including when it is the last readable word.
+    fn prefix(s: *Search, access: *const loop_form.Access) Error!void {
+        const d = s.d;
+        const bits = @as(u32, access.width) * 8;
+        const group = wide / access.width;
+        std.debug.assert(bits == 16 or bits == 32 or bits == 64);
+        std.debug.assert(group * access.width == wide);
+        const enter = d.block();
+        const check = d.block();
+        const read = d.block();
+        const back = d.block();
+        d.now = enter;
+        d.ready = enter;
+        try d.begin();
+        const comparison = try s.equality(access.inst);
+        var turns = try d.limit();
+        if (d.constant(turns)) |n| if (n < group) return keep(.few_turns);
+        // If the expected value has bits outside the mask or the loaded width, no word could match.
+        // Otherwise (word & mask) ^ expected == (word ^ expected) & mask. Apply the mask once per group.
+        if (bits < 64 or comparison.mask != NONE) {
+            const low = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - bits);
+            const allowed = if (comparison.mask == NONE) try d.word(low) else if (bits == 64) comparison.mask else try d.immediate(.bit_and, comparison.mask, low);
+            const fits = try d.binary(.cmp_eq, try d.binary(.bit_and, comparison.expected, allowed), comparison.expected);
+            turns = try d.select(fits, turns, try d.word(0));
+        }
+        const groups = try d.immediate(.lsr, turns, std.math.log2_int(u32, group));
+        const base = try d.sumAt(access.place);
+        const expected = try d.splat(comparison.expected, bits);
+        const masked = if (comparison.mask == NONE) NONE else try d.splat(comparison.mask, bits);
+        const zero = try d.word(0);
+        try d.jump(d.number(check));
+
+        d.now = check;
+        const i = try d.phi(.u64);
+        try d.give(i, d.number(enter), zero);
+        const address = try d.binary(.add, base, try d.immediate(.mul, i, wide));
+        const end = try d.binary(.cmp_eq, i, groups);
+        try d.branch(try d.binary(.bit_or, end, try s.crosses(address, wide)), d.number(back), d.number(read));
+
+        d.now = read;
+        var parts: [wide / narrow]Id = undefined;
+        for (&parts, 0..) |*v, k| v.* = try d.put(.{ .op = .peek128, .ty = .u8x16, .lhs = address, .rhs = @intCast(k * narrow) });
+        var diff: Id = NONE;
+        for (parts) |v| {
+            const changed = try d.v128(.vxor128, v, expected);
+            diff = if (diff == NONE) changed else try d.v128(.vor128, diff, changed);
+        }
+        if (masked != NONE) diff = try d.v128(.vand128, diff, masked);
+        try d.give(i, d.number(read), try d.immediate(.add, i, 1));
+        try d.branch(try d.v128(.max, diff, diff), d.number(back), d.number(check));
+
+        d.now = back;
+        try s.turn(try d.immediate(.mul, i, group));
+    }
 
     /// Fills in the bytes on which a turn leaves. Refuses if something else can decide it, or if the bytes are too many
     /// or too scattered.
