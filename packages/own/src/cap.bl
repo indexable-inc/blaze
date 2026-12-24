@@ -1711,22 +1711,30 @@ impl<T> Box<T> {
 
     #[inline]
     fn try_new_in<A: Allocator>(alloc: &A, #[blaze::consumes] value: T) -> Result<Self, Refused<T>> {
+        Self::try_fill(alloc, value, |value| value)
+    }
+
+    // The incoming owner can carry its cleanup through allocation. Only
+    // disarm it to return the value or initialize the new block.
+    #[inline]
+    fn try_fill<A: Allocator, V>(alloc: &A, #[blaze::consumes] input: V, take: impl FnOnce(V) -> T) -> Result<Self, Refused<T>> {
         let layout = Layout::new::<T>();
-        if layout.size() == 0 {
-            let ptr = NonNull::<T>::dangling();
-            // SAFETY: writing a ZST to a dangling aligned pointer is a no-op and takes ownership of `value`.
-            unsafe { ptr.as_ptr().write(value) };
-            return Ok(Self { ptr, _owns: PhantomData });
-        }
-        let Ok(block) = alloc.allocate(layout) else {
-            return Err(Refused {
-                value,
-                why: AllocFailure::Refused { what: type_name::<T>(), layout },
-            });
+        let ptr: NonNull<T> = if layout.size() == 0 {
+            NonNull::dangling()
+        } else {
+            let Ok(block) = alloc.allocate(layout) else {
+                return Err(Refused {
+                    value: take(input),
+                    why: AllocFailure::Refused { what: type_name::<T>(), layout },
+                });
+            };
+            block.cast()
         };
-        let ptr: NonNull<T> = block.cast();
-        // SAFETY: `block` is freshly allocated for `Layout::new::<T>()`, properly aligned and valid for writes.
+        let mut guard = DeallocGuard { ptr: ptr.cast(), layout: (layout.size() > 0).then_some(layout), alloc };
+        let value = take(input);
+        // SAFETY: this block holds T and is properly aligned even for a ZST.
         unsafe { ptr.as_ptr().write(value) };
+        guard.layout = None;
         Ok(Self { ptr, _owns: PhantomData })
     }
 
@@ -1803,7 +1811,7 @@ impl_container_drop!([T] Box<T>);
 /// BrandedAlloc::scope(&storage, |cx| {
 ///     let mut values = BrandedVec::with_capacity_in(cx, 2);
 ///     values.push(cx, 7u32);
-///     let slot = Some(BrandedBox::new(cx, values));
+///     let slot = Some(BrandedBox::new_nested(cx, values));
 ///     if let Some(mut owner) = slot {
 ///         if let Some(first) = owner.get_mut_at(0) {
 ///             *first += 1;
@@ -1854,6 +1862,36 @@ impl<'id, T> BrandedBox<'id, T> {
         match Self::try_new(alloc, value) {
             Ok(owner) => owner,
             Err(refused) => fail_in(refused.why, alloc.alloc()),
+        }
+    }
+
+    /// Box an owner of this brand, returning it on refusal and ending it
+    /// through the same allocator if allocation unwinds.
+    pub fn try_new_nested<'a, A: Allocator>(
+        alloc: &'a BrandedAlloc<'id, A>,
+        #[blaze::consumes] value: T,
+    ) -> Result<Self, Refused<T>>
+    where
+        T: DropWith<&'a BrandedAlloc<'id, A>>,
+    {
+        let value = crate::LinearGuard::new(value, |v| v.drop_with(alloc));
+        let brand = alloc.brand();
+        let inner = Box::try_fill(alloc.alloc(), value, crate::LinearGuard::dismiss)?;
+        Ok(Self { inner, _brand: brand })
+    }
+
+    /// As [`Self::try_new_nested`], ending the value before panicking on refusal.
+    #[track_caller]
+    pub fn new_nested<'a, A: Allocator>(alloc: &'a BrandedAlloc<'id, A>, #[blaze::consumes] value: T) -> Self
+    where
+        T: DropWith<&'a BrandedAlloc<'id, A>>,
+    {
+        match Self::try_new_nested(alloc, value) {
+            Ok(owner) => owner,
+            Err(refused) => {
+                refused.value.drop_with(alloc);
+                fail_in(refused.why, alloc.alloc())
+            }
         }
     }
 
@@ -2530,6 +2568,23 @@ impl<C: Columns> Soa<C> {
         let Self { raw } = self;
         // SAFETY: `raw` was allocated by `alloc` and `self` is consumed once.
         unsafe { raw.free_in(&alloc) };
+    }
+
+    /// Gives each row to `end`, the last one first, and deallocates the slab: for rows that must be used up.
+    /// If `end` panics, the rows before that one still go to it.
+    #[blaze::consumes]
+    pub fn drop_with_fn(self, alloc: Alloc<'_>, end: impl FnMut(C)) {
+        let mut rows = crate::LinearGuard::new(self, |table| {
+            let Self { raw } = table;
+            // clear_with has retired every row even if the callback unwinds.
+            let slab = raw.into_empty_slab();
+            let _release = DeallocGuard {
+                ptr: slab.base(),
+                layout: crate::soa::slab_layout(C::FIELDS, slab.capacity()),
+                alloc,
+            };
+        });
+        rows.clear_with(end);
     }
 
     /// Drops live rows without deallocating the slab (0 instructions when `!needs_drop::<C>()`).
@@ -6009,7 +6064,7 @@ pub(crate) mod tests {
     use core::mem::size_of;
 
     use crate::{
-        Alloc, DropWith, Erased, FixedVec, Inline, Provide,
+        Alloc, DropWith, Erased, FixedVec, Inline, LinearGuard, Provide,
         cap::{Box, CompactString, CompactVec, SmallString, SmallVec, String, Vec, VecIdx},
         testing::{Counting, every_failure, heap},
     };
@@ -6421,7 +6476,7 @@ pub(crate) mod tests {
             assert_eq!(names.as_slice(), &["a", "b", "a"]);
             names.free();
 
-            let mut values = Vec::<String>::new();
+            let mut values = LinearGuard::new(Vec::<String>::new(), |it| it.drop_with_alloc_elems(cx));
             for name in ["a", "a", "b", "b", "b", "a", "c", "c"] {
                 values.push(String::from_str(name));
             }
@@ -6431,7 +6486,6 @@ pub(crate) mod tests {
             for (value, expected) in values.iter().zip(["a", "b", "a", "c"]) {
                 assert_eq!(value.as_str(), expected);
             }
-            values.drop_with_alloc_elems(cx);
         }
         counting.assert_empty();
     }
@@ -6587,7 +6641,7 @@ pub(crate) mod tests {
     }
 
     fn build_nested_vec_u32() -> VecIdx<VecIdx<u32, usize>, usize> using alloc: Alloc<'_> {
-        let mut outer: Vec<Vec<u32>> = Vec::with_capacity(4);
+        let mut outer = LinearGuard::new(Vec::<Vec<u32>>::with_capacity(4), |it| it.drop_with_alloc_elems(alloc));
         for row in 0..4u32 {
             let mut inner: Vec<u32> = Vec::with_capacity(8);
             for col in 0..=row {
@@ -6595,30 +6649,28 @@ pub(crate) mod tests {
             }
             outer.push(inner);
         }
-        outer
+        LinearGuard::dismiss(outer)
     }
 
     fn build_nested_strings() -> CompactVec<String> using alloc: Alloc<'_> {
-        let mut names: CompactVec<String> = CompactVec::with_capacity(3);
+        let mut names = LinearGuard::new(CompactVec::<String>::with_capacity(3), |it| it.drop_with_alloc_elems(alloc));
         names.push(String::from_str("alpha"));
         names.push(String::from_str("beta"));
         names.push(String::from_str("gamma"));
-        names
+        LinearGuard::dismiss(names)
     }
 
     fn build_nested_boxes() -> Vec<Box<u64>> using alloc: Alloc<'_> {
-        let mut items: Vec<Box<u64>> = Vec::new();
+        let mut items = LinearGuard::new(Vec::<Box<u64>>::new(), |it| it.drop_with_alloc_elems(alloc));
         for k in 1..=3u64 {
             items.push(Box::new(k * 10));
         }
-        items
+        LinearGuard::dismiss(items)
     }
 
     fn run_nested_boxes_drop_with_alloc() -> u64 using alloc: Alloc<'_> {
-        let boxed = build_nested_boxes();
-        let sum = *boxed[0] + *boxed[1] + *boxed[2];
-        boxed.drop_with_alloc_elems(alloc);
-        sum
+        let boxed = LinearGuard::new(build_nested_boxes(), |it| it.drop_with_alloc_elems(alloc));
+        *boxed[0] + *boxed[1] + *boxed[2]
     }
 
     fn run_box_of_vec_into_inner() -> u32 using alloc: Alloc<'_> {
@@ -6630,71 +6682,60 @@ pub(crate) mod tests {
     }
 
     fn run_fallible_nested_vec() -> Result<usize, crate::AllocFailure> using alloc: Alloc<'_> {
-        let mut outer: Vec<Vec<u32>> = Vec::new();
+        let mut outer = LinearGuard::new(Vec::<Vec<u32>>::new(), |it| it.drop_with_alloc_elems(alloc));
         for row in 0..3u32 {
             let mut inner: Vec<u32> = Vec::new();
             for col in 0..4u32 {
                 if let Err(r) = inner.try_push(row * 10 + col) {
                     inner.free();
-                    outer.drop_with_alloc_elems(alloc);
                     return Err(r.why);
                 }
             }
             if let Err(r) = outer.try_push(inner) {
                 r.value.free();
-                outer.drop_with_alloc_elems(alloc);
                 return Err(r.why);
             }
         }
-        let total = outer.len();
-        outer.drop_with_alloc_elems(alloc);
-        Ok(total)
+        Ok(outer.len())
     }
 
     fn run_nested_vec_alloc_elems() -> (usize, u32) using alloc: Alloc<'_> {
-        let outer = build_nested_vec_u32();
-        let outer_len = outer.len();
-        let row3_sum: u32 = outer[3].iter().copied().sum();
-        outer.drop_with_alloc_elems(alloc);
-        (outer_len, row3_sum)
+        let outer = LinearGuard::new(build_nested_vec_u32(), |it| it.drop_with_alloc_elems(alloc));
+        (outer.len(), outer[3].iter().copied().sum())
     }
 
     fn run_nested_strings_alloc_elems() -> bool using alloc: Alloc<'_> {
-        let names = build_nested_strings();
-        let second_ok = names[1].as_str() == "beta" && names.len() == 3;
-        names.drop_with_alloc_elems(alloc);
-        second_ok
+        let names = LinearGuard::new(build_nested_strings(), |it| it.drop_with_alloc_elems(alloc));
+        names[1].as_str() == "beta" && names.len() == 3
     }
 
     fn run_custom_handles_drop_with_fn(registry: &mut HandleRegistry) -> usize using alloc: Alloc<'_> {
-        let mut handles: Vec<CustomLinearHandle> = Vec::with_capacity(4);
+        let mut handles = LinearGuard::new(Vec::<CustomLinearHandle>::with_capacity(4), |it| {
+            it.drop_with_fn(alloc, |elem| elem.drop_with(&mut *registry));
+        });
         handles.push(CustomLinearHandle::new(10));
         handles.push(CustomLinearHandle::new(20));
         handles.push(CustomLinearHandle::new(30));
-        let n = handles.len();
-        handles.drop_with_fn(alloc, |elem| elem.drop_with(&mut *registry));
-        n
+        handles.len()
     }
 
     fn run_shared_handles_drop_with_each(log: &SharedLog) using alloc: Alloc<'_> {
-        let mut handles: SmallVec<SharedLinearHandle> = SmallVec::new();
+        let mut handles = LinearGuard::new(SmallVec::<SharedLinearHandle>::new(), |it| it.drop_with_each(alloc, log));
         handles.push(SharedLinearHandle::new(1));
         handles.push(SharedLinearHandle::new(2));
         handles.push(SharedLinearHandle::new(3));
-        handles.drop_with_each(alloc, log);
     }
 
     fn run_empty_and_zst_linear_handles(empty_reg: &mut HandleRegistry, zst_drops: &mut u32) using alloc: Alloc<'_> {
         let empty: Vec<CustomLinearHandle> = Vec::new();
         empty.drop_with_fn(alloc, |elem| elem.drop_with(&mut *empty_reg));
 
-        let mut zsts: Vec<LinearZst> = Vec::new();
+        let mut zsts = LinearGuard::new(Vec::<LinearZst>::new(), |it| {
+            it.drop_with_fn(alloc, |elem| elem.drop_with(&mut *zst_drops));
+        });
         for _ in 0..3 {
-            if let Err(r) = zsts.try_push(LinearZst) {
-                r.value.drop_with(zst_drops);
-            }
+            zsts.push(LinearZst);
         }
-        zsts.drop_with_fn(alloc, |elem| elem.drop_with(&mut *zst_drops));
     }
 
     #[test]
@@ -6816,14 +6857,14 @@ pub(crate) mod tests {
             assert!(lists.items().is_empty());
             lists.free();
 
-            let mut nested = Lists::new();
+            let mut nested = LinearGuard::new(Lists::new(), |Lists { items, ends }| {
+                items.drop_with_alloc_elems(alloc);
+                ends.free();
+            });
             let mut row = nested.open_row();
             row.push(CompactVec::from_slice(&[7u32, 8]));
             assert_eq!(row.finish(), 0);
             assert_eq!(nested.row(0)[0].as_slice(), &[7, 8]);
-            let Lists { items, ends } = nested;
-            items.drop_with_alloc_elems(alloc);
-            ends.free();
         };
         counting.assert_empty();
     }
