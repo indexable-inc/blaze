@@ -129,12 +129,8 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
         2 => s.crew = n.clamp(4, 40),
         3 => {
             s.query = n.min(3);
-            out.write_str(r##"<template data-target="#relations .shape">"##)?;
-            page_relations::outline(mut *out, s.query)?;
-            out.write_str("</template>")?;
-            for i in 0..4 {
-                write!(out,r##"<template data-target="[data-ask][data-value='{i}']" data-attr="aria-checked">{}</template>"##, i == s.query)?;
-            }
+            s.mobile.sync(s.voyage.watch);
+            s.mobile.ask(mut *out, s.crew, s.query)?;
         },
         10 => if s.sheet != 0 {
             super::again(s.sheet, s.pins);
@@ -300,9 +296,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
                 s.height = h;
                 s.mobile.sync(s.voyage.watch);
                 s.mobile.draw(mut *out, t, s.crew, s.query, w, h).and_then(|_| {
-                    out.write_str(r##"<template data-target="#relations .says">"##)?;
-                    s.mobile.answer(mut *out, s.crew, s.query)?;
-                    out.write_str("</template>")
+                    s.mobile.say(mut *out, s.crew, s.query)
                 })
             },
             870..=880 | 882 => page_city::shader(mut *out,id),

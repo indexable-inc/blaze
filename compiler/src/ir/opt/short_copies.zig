@@ -12,6 +12,9 @@
 //! - The 32 bytes from the source on lie in the page of the first, so the hardware has them, see `peek128`.
 //! What lies behind the source is masked off before it goes anywhere. So the bytes that this writes are those of the
 //! source and zeros, whatever else is in memory, and no byte beside a text ends up in the copy of it.
+//!
+//! A fresh local that starts with eight zeros has room for one word. For a short copy into it, pack exactly
+//! the requested bytes into a zero-extended word. Every byte behind them keeps its value.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const inliner = @import("inliner.zig");
@@ -28,32 +31,98 @@ const wide = 32;
 /// 32 bytes from `wide - n` on are n times 0xff and then zeros.
 const ones_and_zeros: [2 * wide]u8 = @as([wide]u8, @splat(0xff)) ++ @as([wide]u8, @splat(0));
 
-/// The room of a copy that has one.
-fn roomAt(m: *const ssa.Module, f: *const F, i: usize) ?ssa.ValueId {
-    if (f.insts.items(.op)[i] != .call_indirect or f.unwinds(i)) return null;
-    const callee = f.insts.items(.aux)[i];
-    if (callee >= f.insts.len or f.insts.items(.op)[callee] != .extern_addr) return null;
-    if (!std.mem.eql(u8, m.extern_syms.items[f.insts.items(.lhs)[callee]], "memcpy")) return null;
-    const args = f.callArgsOf(i);
-    return if (args.len == 4) args[3] else null;
+/// Only an uninterrupted initialization of this very local. No call, escape or other path can change its bytes.
+fn zeroPrefix(f: *const F, dest: ssa.ValueId, i: usize) bool {
+    const p = @import("address.zig").known(f, dest);
+    if (p.at != 0 or p.from >= i or i - p.from > 32) return false;
+    const slot = f.insts.get(p.from);
+    if (slot.op != .stack_alloc or slot.aux != ssa.NONE or slot.lhs < 8) return false;
+    var zeros: u32 = 0;
+    for (p.from + 1..i) |j| {
+        const x = f.insts.get(j);
+        switch (x.op) {
+            .nop, .const_u64, .copy, .reinterpret, .extern_addr => continue,
+            else => if (!x.op.isStore() or x.lhs != p.from) return false,
+        }
+        if (x.aux >= 8) continue;
+        if (x.aux != zeros or f.insts.items(.op)[x.rhs] != .const_u64 or f.constValueAt(x.rhs) != 0) return false;
+        zeros += x.op.accessWidth();
+    }
+    return zeros >= 8;
 }
 
-/// Whether a copy in function `id` became vectors.
+/// Whether a copy in function `id` became loads and stores.
 pub fn run(c: *Copies, a: A, m: *ssa.Module, id: usize, scratch: A) !bool {
     const f = &m.functions.items[id];
-    // The places of calls have 16 bits.
-    if (f.insts.len > std.math.maxInt(u16)) return false;
     var sites: std.ArrayList(u16) = .empty;
-    for (0..f.insts.len) |i| {
-        const room = roomAt(m, f, i) orelse continue;
-        if (f.insts.items(.op)[room] == .const_u64 and f.constValueAt(room) < wide) continue;
-        try sites.append(scratch, @intCast(i));
+    var changed = false;
+    // Splicing renumbers the remaining calls. Each shape needs its own list of current sites.
+    inline for (.{ false, true }) |append_call| {
+        if (f.insts.len > std.math.maxInt(u16)) return changed;
+        sites.clearRetainingCapacity();
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op != .call_indirect or f.unwinds(i) or f.tailCall(i)) continue;
+            const args = f.callArgsOf(i);
+            if (append_call) {
+                if (args.len != 4) continue;
+                if (f.insts.items(.op)[args[3]] == .const_u64 and f.constValueAt(args[3]) < wide) continue;
+            } else {
+                if (args.len != 3 or f.insts.items(.op)[args[2]] == .const_u64 or !zeroPrefix(f, args[0], i)) continue;
+            }
+            if (@import("derived.zig").library(m, f, i) == .memcpy) try sites.append(scratch, @intCast(i));
+        }
+        if (sites.items.len != 0) {
+            const body = if (append_call) blk: {
+                const at = c.masks orelse try m.addAlignedRodata(a, &ones_and_zeros, 16);
+                c.masks = at;
+                break :blk try copy(scratch, m, at);
+            } else try packedCopy(scratch, m);
+            try inliner.splice(a, scratch, f, body, sites.items);
+            changed = true;
+        }
     }
-    if (sites.items.len == 0) return false;
-    const at = c.masks orelse try m.addAlignedRodata(a, &ones_and_zeros, 16);
-    c.masks = at;
-    try inliner.splice(a, scratch, f, try copy(scratch, m, at), sites.items);
-    return true;
+    return changed;
+}
+
+/// Two in-bounds words cover the whole source. Their shared bytes agree, so OR joins them.
+/// Make one store where the following load would otherwise have to merge partial stores.
+fn packedCopy(a: A, m: *ssa.Module) !F {
+    const B = ssa.SsaBuilder;
+    var b = try B.init(a, "packed_copy", &.{ .u64, .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    const dest = try b.param(0);
+    const source = try b.param(1);
+    const n = try b.param(2);
+    const small = try b.createBlock();
+    const far = try b.createBlock();
+    const end = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ule, n, try b.constU64(8)), small, far);
+    b.switchToBlock(far);
+    _ = try b.callIndirect(try b.externAddr(try m.internExternSym(a, "memcpy")), .u64, &.{ dest, source, n });
+    try b.jump(end);
+    b.switchToBlock(small);
+    inline for (.{ 4, 2, 1 }, .{ B.load32, B.load16, B.load8 }) |width, load| {
+        const fits = try b.createBlock();
+        const less = try b.createBlock();
+        const w = try b.constU64(width);
+        try b.branch(try b.cmp(.cmp_ule, w, n), fits, less);
+        b.switchToBlock(fits);
+        const first = try load(&b, source, 0);
+        if (width == 1) {
+            try b.store64(dest, first, 0);
+        } else {
+            const last = try b.sub(n, w);
+            const final = try load(&b, try b.add(source, last), 0);
+            const shift = try b.mul(last, try b.constU64(8));
+            try b.store64(dest, try b.bitOr(first, try b.shl(final, shift)), 0);
+        }
+        try b.jump(end);
+        b.switchToBlock(less);
+    }
+    try b.jump(end);
+    b.switchToBlock(end);
+    try b.ret(dest);
+    return b.finish();
 }
 
 fn copy(a: A, m: *ssa.Module, at: u32) !F {
@@ -99,6 +168,51 @@ fn copy(a: A, m: *ssa.Module, at: u32) !F {
 }
 
 const t = std.testing;
+
+fn localCopy(a: A, m: *ssa.Module, filled: u64) !ssa.FnId {
+    var b = try ssa.SsaBuilder.init(a, "local", &.{ .ptr, .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    const source = try b.param(0);
+    const n = try b.param(1);
+    const k = try b.param(2);
+    const dest = try b.stackAlloc(24, 8);
+    try b.store64(dest, try b.constU64(filled), 0);
+    try b.store64(dest, try b.constU64(0xcccc_cccc_cccc_cccc), 8);
+    try b.store64(dest, try b.constU64(0xcccc_cccc_cccc_cccc), 16);
+    const copy_to = try b.externAddr(try m.internExternSym(a, "memcpy"));
+    const address = try b.reinterpret(dest, .u64);
+    const result = try b.callIndirect(copy_to, .u64, &.{ address, source, n });
+    try b.ret(try b.load8(try b.add(result, k), 0));
+    return m.addFunction(a, try b.finish());
+}
+
+test "a variable copy can use the zeroed prefix of a fresh local" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    const id = try localCopy(a, &m, 0);
+    const partial = try localCopy(a, &m, 1);
+    var copies: Copies = .{};
+    try t.expect(!try copies.run(a, &m, partial, a));
+    try t.expect(try copies.run(a, &m, id, a));
+    try ssa.validateModule(a, &m);
+    for (0..10) |n| for (0..24) |k| {
+        var call = std.heap.ArenaAllocator.init(t.allocator);
+        defer call.deinit();
+        var i = ssa.Interp.init(call.allocator(), &m, .{});
+        i.place = 0;
+        const src: ssa.Interp.Value = if (n == 0) .{ .word = 0 } else .{ .slot = try i.allocate(@intCast(n), 1) };
+        for (0..n) |j| try i.store(src, @intCast(j), 1, .{ .word = 0x80 + j });
+        const got = i.call(id, &.{ src, .{ .word = n }, .{ .word = k } });
+        if (n > 8) {
+            try t.expectError(error.Unknown, got);
+            continue;
+        }
+        const expected: u64 = if (k < n) 0x80 + k else if (k < 8) 0 else 0xcc;
+        try t.expectEqual(expected, try (try got).bits());
+    };
+}
 
 /// `fn(dest, source, n, room)`, or without what is given here.
 fn append(m: *ssa.Module, given: struct { n: ?u64 = null, room: ?u64 = null }) !ssa.FnId {
