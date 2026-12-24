@@ -191,11 +191,11 @@ test "rust.digest code that is not known is refused at its place" {
             .says = &.{ "`entry::one::on` calls a function pointer", "an argument can bring one", "entry.rs:2:35" },
         },
         .{
-            .source = "trait Get { fn get(&self) -> i32; }\npub fn go(x: &dyn Get) -> i32 { x.get() }",
+            .source = "pub trait Get { fn get(&self) -> i32; }\npub fn go(x: &dyn Get) -> i32 { x.get() }",
             .says = &.{ "`entry::one::go` calls a method of a trait object", "an argument can bring one", "entry.rs:3:35" },
         },
         .{
-            .source = "struct Job { run: fn() -> i32 } pub fn go(x: &Job) -> i32 { (x.run)() }",
+            .source = "pub struct Job { run: fn() -> i32 } pub fn go(x: &Job) -> i32 { (x.run)() }",
             .says = &.{ "calls a function pointer", "an argument can bring one" },
         },
         .{
