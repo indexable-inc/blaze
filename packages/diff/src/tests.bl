@@ -290,6 +290,78 @@ fn edits(a: &[u32], b: &[u32], algorithm: Algorithm) -> usize {
         .sum()
 }
 
+#[test]
+fn sparse_changes_need_no_table_for_the_unchanged_middle() {
+    let old = core::array::from_fn::<_, 4096, _>(|i| i);
+    let mut new = old;
+    new[1] = 5000;
+    new[4094] = 6000;
+    for algorithm in [Algorithm::Myers, Algorithm::Patience] {
+        let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
+        let script = ops(&old, &new, DiffOpts { algorithm, budget: 0, alloc: &arena }).expect("two substitutions");
+        assert_eq!(script.as_slice(), &[
+            Op::Equal { old_start: 0, new_start: 0, len: 1 },
+            Op::Delete { old_start: 1, len: 1 },
+            Op::Insert { new_start: 1, len: 1 },
+            Op::Equal { old_start: 2, new_start: 2, len: 4092 },
+            Op::Delete { old_start: 4094, len: 1 },
+            Op::Insert { new_start: 4094, len: 1 },
+            Op::Equal { old_start: 4095, new_start: 4095, len: 1 },
+        ]);
+        assert!(arena.used() < old.len(), "even one byte per unchanged element is too much");
+    }
+}
+
+#[test]
+fn sparse_mixed_edits_keep_repetitions_even_with_hash_collisions() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Item(usize);
+    impl core::hash::Hash for Item {
+        fn hash<H: core::hash::Hasher>(&self, into: &mut H) { into.write_u8(0); }
+    }
+    let mut old = core::array::from_fn::<_, 96, _>(Item);
+    // The deleted value also occurs inside an unchanged run.
+    old[11] = old[0];
+    let mut new = old;
+    new[..23].copy_from_slice(&old[1..24]);
+    new[23] = Item(100);
+    new[95] = Item(101);
+    for algorithm in [Algorithm::Myers, Algorithm::Patience] {
+        let script = ops(&old, &new, DiffOpts { algorithm, budget: usize::MAX, alloc: heap().alloc() })
+            .expect("delete, insert and replace");
+        assert_eq!(script.as_slice(), &[
+            Op::Delete { old_start: 0, len: 1 },
+            Op::Equal { old_start: 1, new_start: 0, len: 23 },
+            Op::Insert { new_start: 23, len: 1 },
+            Op::Equal { old_start: 24, new_start: 24, len: 71 },
+            Op::Delete { old_start: 95, len: 1 },
+            Op::Insert { new_start: 95, len: 1 },
+        ]);
+    }
+}
+
+#[test]
+fn sparse_edits_with_ambiguous_boundaries_match_the_distance_oracle() {
+    let heap = heap();
+    blaze_sim::check(Config::cases(128), |tape| {
+        let mut old = [0u32; 80];
+        for item in &mut old {
+            *item = tape.below(8, "value") as u32;
+        }
+        let mut new = old;
+        new[0] = 8;
+        new[79] = 9;
+        let at = tape.below(76, "position") as usize + 1;
+        match tape.below(3, "edit") {
+            0 => new.swap(at, at + 1),
+            1 => new[at] = old[at + 1],
+            _ => new[at] = 10,
+        }
+        let least = dp_edit_distance(&old, &new, heap.alloc());
+        assert_eq!(edits(&old, &new, Algorithm::Myers), least);
+    });
+}
+
 /// More elements than are compared directly, so that they get numbers.
 #[test]
 fn property_numbered_elements_match_dp_oracle() {
