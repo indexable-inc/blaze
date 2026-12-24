@@ -41,6 +41,25 @@ fn paths(text: &str) -> Option<Vec<String>> {
 }
 
 #[test]
+fn comparing_a_picked_integer_agrees_with_reading_it() {
+    use crate::output::picked_order;
+    let read = |text: &str| crate::read::value(text, 0).unwrap().0;
+    for right in ["-1.5", "0", "42.00", "1e3", "9007199254740993", "1e500"] {
+        let wanted = read(right);
+        for left in ["-999999999999999", "-1", "0", "42", "1000", "999999999999999"] {
+            let got = picked_order(Some((left, true)), &wanted);
+            assert_eq!(got, Some(crate::value::order(&read(left), &wanted)), "{left} and {right}");
+        }
+    }
+    let wanted = read("9007199254740993");
+    for text in ["9007199254740992", "-0", "1.5", "1e3", "true", "null", r#""42""#, "[1]", "{}"] {
+        assert_eq!(picked_order(Some((text, true)), &wanted), None, "{text}");
+    }
+    assert_eq!(picked_order(None, &wanted), None);
+    assert_eq!(picked_order(Some(("1", true)), &Value::Num(f64::NAN)), None);
+}
+
+#[test]
 fn a_filter_of_paths_does_not_need_the_record() {
     let some = |paths: &[&str]| Some(paths.iter().map(|path| path.to_string()).collect::<Vec<_>>());
     assert_eq!(paths(".a.b"), some(&["a.b"]));
