@@ -76,6 +76,9 @@ pub const Callee = enum {
 };
 
 pub const Holding = struct {
+    /// Only on a body-local graph. Provider obligations depend on the
+    /// instantiated End signature in this body's environment.
+    contexts: IdMap(Ty, void) = .empty,
     ids: IdMap(Ty, u32) = .empty,
     nodes: std.ArrayList(Node) = .empty,
     list: std.ArrayList(Part) = .empty,
@@ -161,7 +164,7 @@ pub const Holding = struct {
             .adt => |v| {
                 const marks = try q.marks(v.def);
                 const info = try q.adt(v.def);
-                var mark: Bits = .{ .linear = marks.contains(.linear), .must_handle = marks.contains(.must_handle) };
+                var mark: Bits = .{ .linear = marks.contains(.linear) or h.contexts.contains(t), .must_handle = marks.contains(.must_handle) };
                 mark.loose = mark.any();
                 if (mark.any()) {
                     const tr = q.lang(.drop) orelse return error.GapDropLangItem;

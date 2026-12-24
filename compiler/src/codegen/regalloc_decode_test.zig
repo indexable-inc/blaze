@@ -333,17 +333,28 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
 
 /// One function around one operation, on memory and values that nothing folds.
 /// Null when the operation has no form for `ty`; `used` tells which operands it has.
-fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, at: usize, operand: Operand, used: *u8) !?ssa.Module {
+fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, at: usize, operand: Operand, scratch: bool, used: *u8) !?ssa.Module {
     var m = ssa.Module{};
     var b = try ssa.SsaBuilder.init(a, "one", &.{ .u64, .u64, .u64, ty, ty }, .u64);
     b.switchToBlock(try b.createBlock());
     try b.sealBlock(0);
     var in = Inputs{ .a = a, .b = &b, .m = &m, .ty = ty, .at = at, .operand = operand };
     for (&in.params, 0..) |*v, k| v.* = try b.param(@intCast(k));
+    if (scratch) {
+        const next = try b.createBlock();
+        try b.jump(next);
+        b.switchToBlock(next);
+        try b.sealBlock(next);
+        // x86-64 reads the second operand through a scratch register. That was its last use, so its home is free.
+        in.params[0] = try b.select(.u64, in.params[1], in.params[0], in.params[2]);
+    }
     const v = if (vector) |lanes| blk: {
         const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
         const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
-        const out = try b.vector(lanes, try in.p(0), second, to);
+        const out = if (lanes.immediate()) turned: {
+            try b.turnedAt(lanes, try in.p(0), .{ .width = 32, .by = 5 }, to);
+            break :turned to;
+        } else try b.vector(lanes, try in.p(0), second, to);
         break :blk if (lanes.resultType() == .void) in.params[0] else out;
     } else try apply(&in, op) orelse return null;
     used.* = in.used;
@@ -357,7 +368,7 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 
 /// These have no x86-64 code to check.
 fn neonOnly(op: ssa.VectorOp) bool {
-    return op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128);
+    return op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.immediate() or op.shifts() != null;
 }
 
 /// Both sides of every bound of an immediate field, and the shapes that have a shorter form.
@@ -368,12 +379,14 @@ const Sweep = struct {
     arena: std.heap.ArenaAllocator,
     bad: usize = 0,
     tried: usize = 0,
+    /// Whether a scratch register still holds a value from before the block, whose home is free again.
+    scratch: bool = false,
 
     fn run(s: *Sweep, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, at: usize, operand: Operand) !u8 {
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
         var used: u8 = 0;
-        const m = (around(a, op, vector, ty, at, operand, &used) catch |err| return if (err == error.NoSuchOperation or err == error.VariableChangesType) 0 else err) orelse return 0;
+        const m = (around(a, op, vector, ty, at, operand, s.scratch, &used) catch |err| return if (err == error.NoSuchOperation or err == error.VariableChangesType) 0 else err) orelse return 0;
         inline for (.{ arm.CodegenMode, x86.CodegenMode }) |Mode| for (std.enums.values(Mode)) |mode| {
             // Confined memory has no meaning outside SFI.
             if (!mode.isSfi() and (confined(op) or operand == .result and confined(operand.result))) continue;
@@ -421,6 +434,16 @@ test "every operation passes the allocation check with every kind of constant" {
     try s.all(&types, &others);
 }
 
+test "every operation passes the allocation check while a scratch register holds a value from before the block" {
+    var s = Sweep{ .arena = .init(testing.allocator), .scratch = true };
+    defer s.arena.deinit();
+    const ops = std.enums.values(ssa.Op);
+    var others: [ops.len + 1]Operand = undefined;
+    for (others[0..ops.len], ops) |*x, op| x.* = .{ .result = op };
+    others[ops.len] = .{ .constant = 127 };
+    try s.all(&.{ .u64, .f32, .f64 }, &others);
+}
+
 test "every operation passes the allocation check on the result of every other" {
     var s = Sweep{ .arena = .init(testing.allocator) };
     defer s.arena.deinit();
@@ -430,7 +453,7 @@ test "every operation passes the allocation check on the result of every other" 
     try s.all(&.{ .u64, .f64 }, &others);
 }
 
-/// Plants faults in what the check sees: each ordered lane instruction with its inputs exchanged,
+/// Plants faults in what the check sees: each ordered lane instruction with its inputs exchanged, each word of a pair in the other's place,
 /// an operation with a shared address at the other of its two addresses, and each instruction unreadable, which shows that the check reads every one.
 fn Planter(comptime D: type) type {
     return struct {
@@ -439,11 +462,15 @@ fn Planter(comptime D: type) type {
             isa: D.Decoder,
             at: u32 = std.math.maxInt(u32),
             hide: bool = false,
+            /// The store at `at` goes to the other half of 16 bytes.
+            half: bool = false,
             bases: ?[2]u8 = null,
             pub fn decode(self: @This(), pos: u32) ?Step {
                 var s = self.isa.decode(pos) orelse return null;
                 if (pos == self.at and self.hide) return null;
-                if (pos == self.at) std.mem.swap(u8, &s.a, &s.b);
+                if (pos == self.at) if (self.half) {
+                    s.disp ^= 8;
+                } else std.mem.swap(u8, &s.a, &s.b);
                 if (self.bases) |p| if (std.mem.indexOfScalar(u8, &p, s.base)) |k| {
                     s.base = p[1 - k];
                 };
@@ -452,6 +479,8 @@ fn Planter(comptime D: type) type {
         };
         witness: D.Witness = .{ .see = see },
         a: std.mem.Allocator,
+        /// The operation joins two words, which a target without vector registers stores one by one.
+        words: bool = false,
         refused: u32 = 0,
         missed: u32 = 0,
         unread: u32 = 0,
@@ -472,9 +501,10 @@ fn Planter(comptime D: type) type {
                 if (s.shared) {
                     self.plant(in, .{ .isa = isa, .bases = .{ private, s.base } });
                 } else if (s.kind == .load and s.base != check.NO) private = s.base;
-                if (s.order == .arith and s.a >= FP and s.b >= FP and s.a != s.b and s.b < 64) {
+                if (s.order == .arith and s.a >= FP and s.a != s.b and s.b < 64) {
                     self.plant(in, .{ .isa = isa, .at = pos });
                 }
+                if (self.words and s.kind == .store and s.width == 8 and s.base != SP) self.plant(in, .{ .isa = isa, .at = pos, .half = true });
                 pos = s.next;
             }
         }
@@ -490,7 +520,7 @@ test "the allocation check reads every instruction and the order of every lane o
     inline for (.{ arm_decode, x86_decode }, 0..) |decode, isa| {
         for (std.enums.values(ssa.Op)) |op| for (types) |ty| {
             if (Sweep.confined(op)) continue;
-            const m = try around(a, op, null, ty, 0, .param, &used) orelse continue;
+            const m = try around(a, op, null, ty, 0, .param, false, &used) orelse continue;
             var planter = Planter(decode){ .a = a };
             decode.witness = &planter.witness;
             defer decode.witness = null;
@@ -501,8 +531,8 @@ test "the allocation check reads every instruction and the order of every lane o
             std.debug.print("{t} of {t}: {d} instructions unread\n", .{ op, ty, planter.unread });
         };
         for (std.enums.values(ssa.VectorOp)) |op| {
-            const m = (try around(a, .syscall, op, .u64, 0, .param, &used)).?;
-            var planter = Planter(decode){ .a = a };
+            const m = (try around(a, .syscall, op, .u64, 0, .param, false, &used)).?;
+            var planter = Planter(decode){ .a = a, .words = op == .vwords };
             decode.witness = &planter.witness;
             defer decode.witness = null;
             compile(a, &m, isa) catch |err| {

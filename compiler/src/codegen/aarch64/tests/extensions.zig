@@ -759,6 +759,45 @@ test "native RBIT lowers 64-bit and 32-bit reverse_bits swap networks and reject
     }
 }
 
+test "the bytes of a word in the other order are one REV, and with one pair left in place are not" {
+    const t = std.testing;
+    const a = t.allocator;
+    inline for (.{ u64, u32 }) |Word| for ([_]bool{ false, true }) |masked| for ([_]bool{ false, true }) |broken| {
+        // A mask of all ones is gone before code is made.
+        if (Word == u64 and masked) continue;
+        const ones: u64 = std.math.maxInt(Word);
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "swap_bytes", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        var v = try b.param(0);
+        const stages = [_]struct { by: u64, mask: u64 }{ .{ .by = 8, .mask = 0x00ff_00ff_00ff_00ff }, .{ .by = 16, .mask = 0x0000_ffff_0000_ffff }, .{ .by = 32, .mask = 0xffff_ffff } };
+        for (stages[0..if (Word == u64) 3 else 2]) |stage| {
+            // A mask with a hole keeps one byte out of the exchange.
+            const hole: u64 = if (broken and stage.by == 8) 0xff else 0;
+            const mask = try b.constU64(stage.mask & ones & ~hole);
+            const by = try b.constU64(stage.by);
+            v = try b.bitOr(try b.bitAnd(try b.lsr(v, by), mask), try b.shl(try b.bitAnd(v, mask), by));
+            if (masked) v = try b.bitAnd(v, try b.constU64(ones));
+        }
+        try b.ret(v);
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const want = if (Word == u64) enc.rev(0, 0) else enc.revW(0, 0);
+        var count: usize = 0;
+        for (image.words.items[0..image.code_words]) |w| count += @intFromBool(w & 0xffff_fc00 == want);
+        try t.expectEqual(@as(usize, @intFromBool(!broken)), count);
+        if (!broken and builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            for ([_]u64{ 0, 1, 0x8000_0000, 0x1234_5678_9abc_def0, std.math.maxInt(u64) }) |in| {
+                try t.expectEqual(@as(u64, @byteSwap(@as(Word, @truncate(in)))), try jit.runJitRaw(image.words.items, in, 0, 0));
+            }
+        }
+    };
+}
+
 test "native CLZ matches smear after simplifying (x | 1) >> 1 to x >> 1" {
     const t = std.testing;
     const a = t.allocator;

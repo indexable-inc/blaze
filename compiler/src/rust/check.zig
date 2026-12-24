@@ -365,6 +365,27 @@ const Lane = struct {
         return fixes;
     }
 
+    fn providerFault(f: flows.Fault) bool {
+        return f.code == .linear_context or f.code == .provider_gone or f.code == .wrong_provider;
+    }
+
+    fn candidates(l: *Lane, c: *const Crate, f: flows.Fault) !S {
+        if (f.providers.len == 0) return "";
+        var out: std.Io.Writer.Allocating = .init(l.keep);
+        for (f.providers, 0..) |p, i| {
+            if (i != 0) try out.writer.writeAll(", ");
+            try out.writer.writeAll(try l.provider(c, p.origin, p.name));
+        }
+        return out.written();
+    }
+
+    fn provider(l: *Lane, c: *const Crate, origin: ?defs.Origin, name: @FieldType(flows.Fault, "through")) !S {
+        const at = origin orelse return "";
+        const text = if (name == .empty) "temporary" else l.q.text(name);
+        const spot = try c.find(at.place, @backingInt(at.token)) orelse return text;
+        return std.fmt.allocPrint(l.keep, "`{s}` on line {d}", .{ text, spot.line() });
+    }
+
     fn fieldFix(l: *Lane, c: *const Crate, f: bodies.stored.Checked.Fault) ![]const Fix {
         const p = f.origin.place;
         if (p.node == .none or c.view(p.buffer).tokens.origin != .file) return &.{};
@@ -398,7 +419,7 @@ const Lane = struct {
         const view = c.view(place.buffer);
         if (view.tokens.origin != .file) return &.{};
         const f = l.q.node(d).item_fn;
-        if (f.flags.is_unsafe or f.flags.is_async or f.flags.is_gen or f.flags.variadic) return &.{};
+        if (f.flags.is_unsafe or f.flags.suspends() or f.flags.variadic) return &.{};
         const end = view.mate(@backingInt(c.ast(place.buffer).token(f.body)));
         const last = try c.find(place, end) orelse return &.{};
         if (last.expanded) return &.{};
@@ -488,11 +509,12 @@ const Lane = struct {
             },
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
+                .field = try l.candidates(c, f),
                 .copy = f.copy,
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
-                .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
-                .right = if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else "",
+                .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else if (providerFault(f)) try l.provider(c, f.related, f.through) else "",
+                .right = if (f.lengths) |pair| try lengthGuard(l.keep, c, f.origin, .{ pair.left, pair.right }) else if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else if (providerFault(f)) try l.provider(c, f.taken, f.moved_name) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .operation = f.operation,
@@ -509,6 +531,29 @@ const Lane = struct {
     }
 };
 const check = @This();
+
+/// The condition that a caller has to test. A side that is no simple name is called by its position.
+fn lengthGuard(a: A, c: *const Crate, o: defs.Origin, pair: [2]u32) !S {
+    const tree = c.ast(o.place.buffer);
+    const n = o.place.node;
+    var sides: [2]S = .{ "left", "right" };
+    if (n != .none) for (pair, &sides) |pos, *name| {
+        var arg = switch (tree.get(n)) {
+            .expr_call => |x| if (pos < x.args.len) tree.list(x.args)[pos] else continue,
+            .expr_method => |x| if (pos == 0) x.receiver else if (pos <= x.args.len) tree.list(x.args)[pos - 1] else continue,
+            else => continue,
+        };
+        if (tree.tag(arg) == .expr_mode) arg = tree.as(.expr_mode, arg).value;
+        if (tree.tag(arg) == .expr_path) {
+            const token = @backingInt(tree.token(arg));
+            name.* = try @import("names/builtin.zig").stringify(a, c.view(o.place.buffer), token, token + 1);
+        } else {
+            const text = try headText(a, c, .{ .place = .{ .buffer = o.place.buffer, .node = arg }, .token = tree.token(arg) });
+            if (text.len != 0) name.* = text;
+        }
+    };
+    return std.fmt.allocPrint(a, "{s}.len() == {s}.len()", .{ sides[0], sides[1] });
+}
 
 /// Only repeat simple names in a guard. Evaluating a call twice could change the index.
 fn indexGuard(a: A, c: *const Crate, o: defs.Origin) !S {
@@ -1011,6 +1056,7 @@ fn nameCodes(code: defs.Code) []const u16 {
         .private => &.{ 603, 616, 624, 364, 365 },
         .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 259, 260, 496 },
         .missing_file => &.{583},
+        .refused_file => &.{},
         .feature_gate => &.{658},
     };
 }

@@ -348,23 +348,29 @@ fn make(a: A, io: Io, dir: S) !S {
     try put(a, io, at, "src/main.rs",
         \\fn main() {
         \\    #[cfg(target_os = "linux")]
-        \\    creation_mode();
+        \\    modes();
         \\    println!("hello from blaze");
         \\}
         \\#[test] fn adds() { assert_eq!(1 + 1, 2); }
         \\#[cfg(target_os = "linux")]
-        \\fn creation_mode() {
+        \\fn modes() {
         \\    use std::fs::{self, OpenOptions, Permissions};
         \\    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         \\    let path = std::env::temp_dir().join("new-script");
         \\    let file = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path).unwrap();
-        \\    let denied = fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap_err();
-        \\    assert_eq!(denied.raw_os_error(), Some(1)); // EPERM
-        \\    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        \\    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o7777, 0o700);
+        \\    // A program may change the mode of its own files, but no file may run as another user or group.
+        \\    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        \\    for foreign in [0o4700, 0o2700] {
+        \\        let denied = fs::set_permissions(&path, Permissions::from_mode(foreign)).unwrap_err();
+        \\        assert_eq!(denied.raw_os_error(), Some(1)); // EPERM
+        \\    }
+        \\    fs::set_permissions("/etc/hostname", Permissions::from_mode(0o600)).unwrap_err();
+        \\    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o7777, 0o600);
         \\    fs::remove_file(path).unwrap();
         \\}
         \\#[cfg(target_os = "linux")]
-        \\#[test] fn new_script() { creation_mode(); }
+        \\#[test] fn new_script() { modes(); }
     );
     return at;
 }
@@ -383,13 +389,15 @@ const Use = struct {
 };
 /// Published before `blaze eval` had sessions and could ask about a project.
 const no_sessions: []const Failing = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
+/// Published before a program could change the mode of its own files on Linux.
+const no_modes: []const Failing = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" } };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
-    .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
+    .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze", .fails = no_modes },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
-    .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    .{ .of = .hello, .words = &.{"test"}, .fails = no_modes },
     // Editors and other tools read the tests' results from this.
-    .{ .of = .hello, .words = &.{ "test", ".", "--", "-Z", "unstable-options", "--format", "json" }, .prints = "{ \"type\": \"test\", \"name\": \"adds\", \"event\": \"ok\" }", .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    .{ .of = .hello, .words = &.{ "test", ".", "--", "-Z", "unstable-options", "--format", "json" }, .prints = "{ \"type\": \"test\", \"name\": \"adds\", \"event\": \"ok\" }", .fails = no_modes },
     // A test build of the compiler loads no library, so cells are tested here.
     .{ .of = .hello, .words = &.{ "eval", "--session", "release", "let n = 84" }, .fails = no_sessions },
     .{ .of = .hello, .words = &.{ "eval", "--session", "release", "n / 2" }, .prints = "42", .fails = no_sessions },

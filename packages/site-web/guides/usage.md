@@ -21,6 +21,19 @@ Test with the optimization goal you plan to ship. For example, pair
 `blaze test --opt speed` with `blaze build --opt speed -o app`.
 Each goal keeps its own test results.
 
+## Find code that no test checks
+
+`blaze test --weak` changes the package's own code in one place at a time, such as `<` to `<=` or
+`true` to `false`, and runs its tests after each change. It lists each change after which every test
+still passed. It works in a copy, so your files stay as they are.
+
+```sh
+blaze test --weak --limit 20
+```
+
+It tries 50 places without `--limit`, in the order of the files. Your tests have to pass first.
+A change that makes them take far longer is stopped and listed as not known. macOS and Linux only.
+
 ## Ask one process about several packages
 
 Use the [`blaze session` protocol](session.md). Start in the directory

@@ -1090,12 +1090,12 @@ impl<T, I: Iterator<Item = T> + TrustedLen, A: Allocator> SpecExtend<T, I> for V
         // The length is set as the guard drops, a panic in the iterator among the ways, so every
         // value written is owned.
         let mut at = DropGuard::new((&mut self.len, start), |(len, written): (&mut usize, usize)| *len = written);
-        iter.for_each(|value| {
+        for value in iter {
             // SAFETY: `TrustedLen` gives exactly `additional` values, and room for that many was
             // reserved past `start`; slot `at.1` is one of them and empty.
             unsafe { base.add(at.1).write(value) };
             at.1 += 1;
-        });
+        }
     }
 }
 

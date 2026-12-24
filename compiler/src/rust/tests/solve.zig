@@ -1759,13 +1759,13 @@ test "rust.body an unsized type expected of a call says nothing about its argume
 }
 
 test "rust.body a result hoped for without a size says nothing about what holds the arguments" {
-    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} impl<T:?Z> De for &T{type Target=T; fn deref(&self)->&T{*self}} #[lang=\"unsize\"] trait U<T:?Z>{} #[lang=\"coerce_unsized\"] trait C<T>{} impl<'a,'b:'a,T:?Z+U<V>,V:?Z> C<&'a V> for &'b T{} struct L<T>(T); fn a<T>(x:&[T])->&T{loop{}} fn b<T>(x:&L<T>)->&T{&x.0} fn c<T:?Z>(x:&L<&T>)->&T{x.0}" };
-    t.row("fn f(v:&[&'static str;2])->&str{a(v)}", null);
-    t.row("fn f(v:&L<&'static str>)->&str{b(v)}", null);
-    t.row("fn f(v:&[&'static [u8];2])->&[u8]{a(v)}", null);
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} impl<T:?Z> De for &T{type Target=T; fn deref(&self)->&T{*self}} #[lang=\"unsize\"] trait U<T:?Z>{} #[lang=\"coerce_unsized\"] trait C<T>{} impl<'a,'b:'a,T:?Z+U<V>,V:?Z> C<&'a V> for &'b T{} struct L<T>(T); fn a<T>(x:&[T])->&T{loop{}} fn b<T>(x:&L<T>)->&T{&x.0} fn c<'a,T:?Z>(x:&'a L<&T>)->&'a T{x.0}" };
+    t.row("fn f<'a>(v:&'a [&'static str;2])->&'a str{a(v)}", null);
+    t.row("fn f<'a>(v:&'a L<&'static str>)->&'a str{b(v)}", null);
+    t.row("fn f<'a>(v:&'a [&'static [u8];2])->&'a [u8]{a(v)}", null);
     t.row("fn f(v:&[u8;2])->&u8{a(v)}", null);
     // Without a size of its own `T` is the `str`.
-    t.row("fn f(v:&L<&'static str>)->&str{c(v)}", null);
+    t.row("fn f<'a>(v:&'a L<&'static str>)->&'a str{c(v)}", null);
     t.row("fn f(v:&[u8;2])->&str{a(v)}", true);
     try t.end();
 }

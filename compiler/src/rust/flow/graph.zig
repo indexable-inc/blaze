@@ -143,9 +143,12 @@ pub const Unwind = union(enum) { resume_, unreachable_, terminate, cleanup: Bloc
 /// The binding that ends a linear value where its scope does. Only in `built`.
 pub const Teardown = union(enum) {
     ambiguous,
+    rejected: u32,
+    choices: Range,
     /// `callee(move place, context)`, borrowing `context` when `by` says how.
-    call: struct { callee: ty.Ty, context: Place, by: ?BorrowKind, ty: ty.Ty },
+    call: EndCall,
 };
+pub const EndCall = struct { callee: ty.Ty, context: Place, by: ?BorrowKind, ty: ty.Ty };
 
 pub const Terminator = union(enum) {
     goto: Block,
@@ -212,6 +215,9 @@ pub const LocalInfo = struct {
     mutable: bool,
     name: ids.Symbol = .empty,
     origin: Origin,
+    given: bool = false,
+    /// Bound by `with`: from here calls take their `using` arguments. All of one `with` have the same number, from 1.
+    with: u32 = 0,
     head: enum { ordinary, ends, required } = .ordinary,
 };
 pub const BlockInfo = struct {
@@ -220,6 +226,9 @@ pub const BlockInfo = struct {
     origin: Origin,
     /// Runs while unwinding.
     cleanup: bool = false,
+    /// The crate whose source `origin` is in, null for that of the body. Only an instance has blocks of other
+    /// functions in it: see `mono/walk.zig`.
+    crate: ?u16 = null,
 };
 
 pub const Phase = enum {
@@ -254,6 +263,9 @@ pub const Body = struct {
     locals: []const LocalInfo,
     session: []const SessionLocal = &.{},
     blocks: []const BlockInfo,
+    /// Only the built graph needs the possible calls and deferred faults.
+    end_calls: []const EndCall = &.{},
+    end_faults: []const @import("fault.zig").Fault = &.{},
     statements: []const Statement,
     /// Empty in a stored body: only the checks of flow read them.
     statement_origins: []const Origin,
@@ -279,6 +291,11 @@ pub const Body = struct {
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];
+    }
+
+    /// The crate whose source the origin of `block` is in.
+    pub fn crateOf(self: *const Body, block: BlockInfo) u32 {
+        return block.crate orelse self.owner.crate;
     }
 };
 

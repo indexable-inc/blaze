@@ -13,6 +13,8 @@ pub const Dep = struct {
     renamed: bool = false,
     req: S = "*",
     path: ?S = null,
+    /// Cargo source identity, including the selector but excluding the resolved commit.
+    git: ?S = null,
     features: []const S = &.{},
     optional: bool = false,
     default_features: bool = true,
@@ -40,6 +42,10 @@ pub const Package = struct {
     /// SHA-256 of the registry's archive that `dir` was unpacked from. Null for a package from anywhere else.
     checksum: ?[32]u8 = null,
     env: []const Env = &.{},
+    /// The canonical directory of the caller's workspace, for a member of it, or of the repository that a package of git was
+    /// fetched with. Its sources may name files there (`reach.zig`).
+    /// Only `build_reads.zig` and `project.zig` write it.
+    workspace: ?S = null,
     /// The names of what its build script wants to read of the workspace, as the package wrote them. They give nothing.
     wanted_reads: []const S = &.{},
     /// Absolute paths of what its build script reads. Only `build_reads.zig` writes them.

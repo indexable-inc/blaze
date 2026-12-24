@@ -74,7 +74,7 @@ const timing = @import("../accel/platform.zig").timing;
 // Only the sequential driver enters this scope. Workers receive the pool explicitly.
 threadlocal var active: ?*Persistent = null;
 
-fn testLibrary() ?*Library {
+pub fn testLibrary() ?*Library {
     if (!builtin.is_test) return null;
     const p = active orelse return null;
     return if (p.test_home != null) p.lib.? else null;
@@ -157,9 +157,6 @@ pub const From = union(enum) {
     kept,
     /// Nothing, and it leaves nothing. The library and the published packages still come from their images.
     fresh,
-    /// A source grant lasts one invocation. Neither a previous image nor a later
-    /// unprivileged check may stand in for reading the files under these roots.
-    shared_source: S,
     /// The verdicts on whole crates.
     verdicts,
     /// These, and `error.Unchanged` when an earlier build wrote the same programs and all is as it was then.
@@ -323,7 +320,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     const settling = opened.settling;
     var p = opened.package;
     errdefer p.release();
-    const at: ?verdicts.At = if (how.from == .fresh or how.from == .shared_source) null else placed(all);
+    const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
     const also = if (how.records) |x| try x.choose(a, &p, w) else null;
     const judged = try a.create(verdicts.Own);
@@ -354,8 +351,8 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
-    if (how.from == .shared_source and (file != null or active != null)) return error.SourceNeedsLocalPackage;
     var cache = try project.registry(a, io, how.until);
+    if (how.until == null) cache.configure_registry = project.configureRegistry;
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .single_package = how.single_package, .features = how.features, .all_features = how.all_features };
@@ -372,10 +369,6 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| done(l, w, false);
     const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
-    const shared_source = if (how.from == .shared_source)
-        try files.SharedSource.open(a, io, try graph.workspaceDir(a, &cache, dir), how.from.shared_source)
-    else
-        null;
     const planned = project.Ready.of(a, &cache, from, o);
     if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
     var ready: project.Ready = planned catch |err| switch (err) {
@@ -398,6 +391,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
             if (builtin.is_test or how.until != null or cache.project_root != null) return err;
             try project.fetchMissing(a, io, dir, options, w);
             cache = try project.registry(a, io, null);
+            cache.configure_registry = project.configureRegistry;
             break :blk try .of(a, &cache, from, o);
         },
         else => return err,
@@ -409,7 +403,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const what: ?S = switch (how.from) {
         .kept => "",
         .built => |b| b.what,
-        .fresh, .shared_source, .verdicts => null,
+        .fresh, .verdicts => null,
     };
     if (what) |build_of| if (!builtin.is_test) {
         const home = try userHome();
@@ -417,7 +411,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
         const record = try a.create(Settled);
         record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file, build_of);
-        const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) {
+        const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.reader(io), .{ .pool = workers })) {
             .yes => reuse: {
                 if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made)) break :reuse null;
                 if (how.from == .built) {
@@ -459,10 +453,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     // The caller keeps what a shared one learns, and calls `leave` before `a` ends.
     const all = lib orelse shared;
     var above = o;
-    if (shared_source) |root| {
-        // Host programs and scripts have already been built with their ordinary roots.
-        ready.shared_source = root;
-    } else if (all) |l| {
+    if (all) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
         // The image holds one plan, and a mixed one is checked as two.
         if (how.from == .kept and !mixed) if (settling) |s| {
@@ -560,8 +551,6 @@ pub const checked: Target = Target.parse(graph.machine).?;
 fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
     try w.print("not {s}: {s}: ", .{ what, dir });
     switch (err) {
-        error.SourceOutsideWorkspace => try w.writeAll("--source-root must resolve to a directory inside this workspace.\n"),
-        error.SourceNeedsLocalPackage => try w.writeAll("--source-root needs a local package outside a persistent session.\n"),
         error.MissingLibrarySource => try w.print("the source of the standard library is not on this machine. It belongs in {s}\n", .{try session.pinned(a)}),
         error.MissingScriptCompiler => try w.print("the build scripts of the standard library run first and get Zig {s} as their C compiler, which is not on this machine. It belongs in {s}\n", .{ builtin.zig_version_string, try @import("../rust/host/mod.zig").images.Parts.compiler(a, try userHome()) }),
         else => try w.print("{t}\n", .{err}),
@@ -890,7 +879,7 @@ fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?
 }
 
 /// Ends the use of a library. A process that ends anyway saves itself the time that closing takes.
-fn done(l: *Library, w: *Io.Writer, stays: bool) void {
+pub fn done(l: *Library, w: *Io.Writer, stays: bool) void {
     keep(l, w);
     if (active != null) l.leave() else if (stays) l.close();
 }
@@ -955,40 +944,27 @@ const Optimization = struct {
     }
 };
 
-fn sourceRoot(previous: ?S, args: []const S, i: usize) ?S {
-    if (previous != null or i >= args.len) return null;
-    const arg = args[i];
-    return if (arg.len == 0 or arg[0] == '-' or std.mem.findScalar(u8, arg, 0) != null) null else arg;
-}
-
 /// A later pass must see the original argument even if it looks like another flag.
 fn expectsValue(args: []const S, i: usize) bool {
-    return i != 0 and (std.mem.eql(u8, args[i - 1], "--opt") or std.mem.eql(u8, args[i - 1], "--source-root"));
+    return i != 0 and std.mem.eql(u8, args[i - 1], "--opt");
 }
 
 pub fn checkOptions(args: []const S) ?struct { of: S, from: From } {
     var fresh = false;
     var selected: ?S = null;
-    var shared: ?S = null;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
+    for (args) |arg| {
         if (std.mem.eql(u8, arg, "--fresh")) {
             if (fresh) return null;
             fresh = true;
-        } else if (std.mem.eql(u8, arg, "--source-root")) {
-            i += 1;
-            shared = sourceRoot(shared, args, i) orelse return null;
         } else {
             if (selected != null or std.mem.startsWith(u8, arg, "-")) return null;
             selected = arg;
         }
     }
-    return .{ .of = selected orelse ".", .from = if (shared) |root| .{ .shared_source = root } else if (fresh) .fresh else .kept };
+    return .{ .of = selected orelse ".", .from = if (fresh) .fresh else .kept };
 }
 
 pub const BuildOptions = struct {
-    source_root: ?S = null,
     inventory: ?*Inventory = null,
     /// Return one linked value in the caller's arena without publishing a file.
     result: ?*Compiled = null,
@@ -1032,7 +1008,7 @@ pub const BuildOptions = struct {
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
-        const Flag = enum { @"--source-root", @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--without", @"--bin", @"--module", @"-o" };
+        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--without", @"--bin", @"--module", @"-o" };
         while (words.next()) |arg| {
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
@@ -1042,7 +1018,6 @@ pub const BuildOptions = struct {
             };
             const word = words.next() orelse return null;
             switch (flag) {
-                .@"--source-root" => o.source_root = sourceRoot(o.source_root, args, words.index - 1) orelse return null,
                 .@"--opt" => {
                     if (has_goal) return null;
                     o.goal = std.meta.stringToEnum(native.Goal, word) orelse return null;
@@ -1070,7 +1045,6 @@ pub const BuildOptions = struct {
                 .@"-o" => o.output = if (o.output == null) word else return null,
             }
         }
-        if (o.source_root != null and o.module != null) return null;
         if (o.explain_only != null and o.explain == null) return null;
         if (o.explain != null and o.module != null) return null;
         if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
@@ -1105,6 +1079,7 @@ pub fn buildWith(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows, 
 }
 
 const grants = @import("grants.zig");
+const machine_files = @import("loaded.zig");
 
 const Permissions = struct {
     read: std.ArrayList(S) = .empty,
@@ -1235,10 +1210,6 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
         try w.print("not a package of GitHub: {s}. Its form is github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]\n", .{o.dir});
         return error.Diagnosed;
     } orelse return false;
-    if (o.source_root != null) {
-        try w.writeAll("--source-root is only available for a local workspace.\n");
-        return error.Diagnosed;
-    }
     const at = try checkout(a, io, spec, w);
     try w.print("{s}/{s} at {s}\n", .{ spec.owner, spec.repo, at.commit[0..12] });
     try w.flush();
@@ -1305,6 +1276,7 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     try w.flush();
     var run_options = given;
     run_options.build.sample_run = o.sample_run;
+    if (try machine_files.refused(a, io, made.programs[0], w)) return 1;
     return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
 }
 
@@ -1373,6 +1345,16 @@ fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requ
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
+    if (asked.weak) {
+        if (args.len != 0) {
+            try w.writeAll("--weak runs all tests: take away what is after --\n");
+            return 1;
+        }
+        if (builtin.os.tag == .windows) return error.GapConfinedRunner;
+        var with_rows = asked;
+        with_rows.build = o;
+        return @import("weak.zig").run(a, io, with_rows, lease.pool, w);
+    }
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
@@ -1405,11 +1387,12 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
     return status;
 }
 
-fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer, inventory: ?*passed.Inventory) !u8 {
+pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer, inventory: ?*passed.Inventory) !u8 {
     if (asked.why) for (made.started) |exe| try passed.explainProgram(a, io, exe, w);
     var status: u8 = 0;
     var sampled: std.ArrayList(u8) = .empty;
     for (made.programs, 0..) |file, i| {
+        if (asked.trial != null and status != 0) break;
         var env = try confined.environment(a);
         _ = try confined.programPaths(a, io, &env, made.started);
         const guard = try passed.lock(a, io, file);
@@ -1429,6 +1412,7 @@ fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *
                 continue;
             }
         };
+        if (try machine_files.refused(a, io, file, w)) return 1;
         try w.print("running {s}\n", .{file});
         try w.flush();
         var retries: passed.Retries = .{};
@@ -1437,9 +1421,9 @@ fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *
             defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
             try passed.tell(a, io, file, p, folder, &retries);
             const launch = now();
-            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .deadline = asked.trial, .input = if (asked.trial != null) "" else if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
             var captured: S = "";
-            if (!made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
+            if (asked.trial == null and !made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
             if (inventory != null and asked.capture == null and !asked.quiet) may.output = Io.File.stderr();
             const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
             if (asked.why) {
@@ -1452,7 +1436,7 @@ fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *
                 try w.flush();
                 continue;
             };
-            if (retries.failed or (p == null and said != 0)) {
+            if (asked.trial != null) {} else if (retries.failed or (p == null and said != 0)) {
                 try passed.forget(a, io, file);
             } else if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
                 try passed.forget(a, io, file);
@@ -1509,6 +1493,11 @@ pub const TestOptions = struct {
     rerun: bool = false,
     /// Says why a test runs every time.
     why: bool = false,
+    /// Changes the code instead, and lists what no test notices: `weak.zig`.
+    weak: bool = false,
+    limit: ?u32 = null,
+    /// The code was changed on purpose. The first failure ends the run, and what passes is not recorded.
+    trial: ?*confined.Deadline = null,
     /// Nobody sees what the tests print. For tests, whose runner talks through this process's output.
     quiet: bool = false,
 
@@ -1517,8 +1506,19 @@ pub const TestOptions = struct {
         var o: TestOptions = .{};
         var rest: std.ArrayList(S) = .empty;
         for (args, 0..) |arg, i| {
+            if (i != 0 and std.mem.eql(u8, args[i - 1], "--limit")) {
+                if (o.limit != null) return null;
+                o.limit = std.fmt.parseInt(u32, arg, 10) catch return null;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--limit") and !expectsValue(args, i)) {
+                if (i + 1 == args.len) return null;
+                continue;
+            }
             const flag = if (std.mem.eql(u8, arg, "--rerun"))
                 &o.rerun
+            else if (std.mem.eql(u8, arg, "--weak"))
+                &o.weak
             else if (std.mem.eql(u8, arg, "--why"))
                 &o.why
             else if (std.mem.eql(u8, arg, "--inventory"))
@@ -1535,6 +1535,8 @@ pub const TestOptions = struct {
         if (o.inventory and o.list) return null;
         o.build = BuildOptions.parse(rest.items) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
+        if (!o.weak and o.limit != null) return null;
+        if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null)) return null;
         return o;
     }
 };
@@ -1552,6 +1554,21 @@ test "rust.check test inventory stays out of the executable identity" {
         try t.expectEqual(null, try TestOptions.parse(a, &.{ flag, flag }));
     }
     try t.expectEqual(null, try TestOptions.parse(a, &.{ "--inventory", "--list" }));
+}
+
+test "rust.check weak takes a limit and none of the words that choose tests" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try TestOptions.parse(a, &.{ "--limit", "7", "app", "--weak" })).?;
+    try t.expect(o.weak and o.limit == 7);
+    try t.expectEqualStrings("app", o.build.dir);
+    for ([_][]const S{
+        &.{ "--limit", "7" },                           &.{ "--weak", "--limit" }, &.{ "--weak", "--limit", "x" },
+        &.{ "--weak", "--limit", "1", "--limit", "2" }, &.{ "--weak", "--weak" },  &.{ "--weak", "--rerun" },
+        &.{ "--weak", "--why" },                        &.{ "--weak", "--list" },  &.{ "--weak", "--bin", "a" },
+    }) |words| try t.expectEqual(null, try TestOptions.parse(a, words));
 }
 
 pub const Made = struct {
@@ -1578,7 +1595,7 @@ pub const Made = struct {
 };
 
 /// Tests keep machine code beside their own package.
-fn store(o: BuildOptions) !S {
+pub fn store(o: BuildOptions) !S {
     return if (builtin.is_test) (if (std.mem.endsWith(u8, o.dir, ".rs")) std.fs.path.dirname(o.dir).? else o.dir) else userHome();
 }
 
@@ -1622,7 +1639,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (o.source_root) |root| .{ .shared_source = root } else if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
@@ -1895,7 +1912,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         return null;
     }
     var q = db.worker(a, 0);
-    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+    if (target != .x86_64_windows) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
     const external = linked.archives.len != 0 or linked.libraries.count() != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
     const early = dest != null and place != null and !external and policy == null and optimization.inventory == null and root.harness != Def.none;
@@ -1992,9 +2009,12 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     switch (image) {
         inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
+    switch (image) {
+        inline .aarch64_linux, .aarch64_macos, .x86_64_linux => |*machine| machine.libraries = linked.libraries.keys(),
+        .x86_64_windows => {},
+    }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
-        machine.libraries = linked.libraries.keys();
         if (builtin.os.tag == .macos) if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
             if (x.name) |name| {
                 try w.print("not built: `{s}`: `{s}` is in no library that it links\n", .{ root.options.name, name });
@@ -2114,72 +2134,6 @@ test "native optimization goals select distinct executable records across build,
         try t.expectEqual(null, try RunOptions.parse(a, bad));
         try t.expectEqual(null, try TestOptions.parse(a, bad));
     }
-}
-
-test "rust.check source root is separate from runtime grants" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const args = &[_]S{ "./app", "--source-root", "shared" };
-    try t.expectEqualStrings("shared", checkOptions(args).?.from.shared_source);
-    try t.expectEqualStrings("shared", BuildOptions.parse(args).?.source_root.?);
-    try t.expectEqualStrings("shared", (try TestOptions.parse(a, args)).?.build.source_root.?);
-    const run_opts = (try RunOptions.parse(a, args)).?;
-    try t.expectEqualStrings("shared", run_opts.build.source_root.?);
-    try t.expect(run_opts.read.len == 0 and run_opts.write.len == 0 and !run_opts.saved);
-    for ([_][]const S{ &.{"--source-root"}, &.{ "--source-root", "" }, &.{ "--source-root", "a", "--source-root", "b" }, &.{ "--source-root", "--rerun", "a" }, &.{ "--source-root", "--grant", "net", "a" } }) |bad| {
-        try t.expectEqual(null, checkOptions(bad));
-        try t.expectEqual(null, BuildOptions.parse(bad));
-        try t.expectEqual(null, try RunOptions.parse(a, bad));
-        try t.expectEqual(null, try TestOptions.parse(a, bad));
-    }
-}
-
-test "rust.check source root shares a module for one invocation" {
-    try checkSharedModule(false);
-}
-
-test "rust.check source root follows a link to an authorized module" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    try checkSharedModule(true);
-}
-
-fn checkSharedModule(link: bool) !void {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try tmp.dir.createDirPath(t.io, "app/src");
-    try tmp.dir.createDirPath(t.io, "shared");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['app']\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/util.rs", .data = "pub fn value() -> bool { true }" });
-    const app = try tmp.dir.realPathFileAlloc(t.io, "app", a);
-    const shared = try tmp.dir.realPathFileAlloc(t.io, "shared", a);
-    if (link) {
-        const file = try tmp.dir.realPathFileAlloc(t.io, "shared/util.rs", a);
-        try tmp.dir.symLink(t.io, file, "app/src/util.rs", .{});
-    }
-    const source: S = if (link)
-        \\#[rustc_builtin_macro] macro_rules! include_str { () => {} }
-        \\mod util;
-        \\fn main() { include_str!("util.rs"); let x: bool = util::value(); }
-    else
-        \\#[rustc_builtin_macro] macro_rules! include_str { () => {} }
-        \\#[path = "../../shared/util.rs"] mod util;
-        \\fn main() { include_str!("../../shared/util.rs"); let x: bool = util::value(); }
-    ;
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = source });
-    var out = Io.Writer.Allocating.init(a);
-    errdefer std.debug.print("{s}", .{out.written()});
-    try t.expectEqual(0, try check(t.io, app, .{ .shared_source = shared }, &out.writer));
-    try t.expect(try check(t.io, app, .kept, &out.writer) != 0);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/util.rs", .data = "pub fn value() -> u8 { 0 }" });
-    try t.expectEqual(1, try check(t.io, app, .{ .shared_source = shared }, &out.writer));
-    try t.expect(std.mem.find(u8, out.written(), "E0308") != null);
 }
 
 test "rust.check workspace checks all targets and dependencies, separating faults from gaps" {
@@ -2752,6 +2706,13 @@ test "rust.check a confined program changes a file by its path only where it may
         \\    fn pthread_create(id: *mut usize, how: *const u8, f: extern "C" fn(*const Args) -> *const u8, x: *const Args) -> i32;
         \\}
         \\#[repr(C)] struct Args { program: *const u8, own: *const u8, outside: *const u8, link: *const u8, other: *const u8, set: *const u8 }
+        \\// Its mode lies in memory, where no filter sees it. So it must make no file at all.
+        \\#[cfg(target_os = "macos")] unsafe extern "C" fn openat2(p: *const u8) -> i64 { -1 }
+        \\#[cfg(not(target_os = "macos"))] unsafe extern "C" { fn syscall(n: i64, dir: i64, p: *const u8, how: *const u64, size: usize) -> i64; }
+        \\#[cfg(not(target_os = "macos"))] unsafe extern "C" fn openat2(p: *const u8) -> i64 {
+        \\    let how = [65u64, 2541, 0];
+        \\    unsafe { syscall(437, -100, p, &how as *const [u64; 3] as *const u64, 24) }
+        \\}
         \\// The name is now an own file and now a link to the other one.
         \\extern "C" fn swap(args: *const Args) -> *const u8 {
         \\    unsafe {
@@ -2788,6 +2749,7 @@ test "rust.check a confined program changes a file by its path only where it may
         \\        unlink(a.link);
         \\        if link(a.outside, a.link) == 0 && chmod(a.link, 511) == 0 { return 12; }
         \\        unlink(a.link);
+        \\        if openat2(a.set) != -1 { return 13; }
         \\        close(creat(a.set, 2541));
         \\        close(creat(a.set, 448));
         \\        chmod(a.set, 2541);

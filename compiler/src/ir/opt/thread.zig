@@ -54,6 +54,7 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, scratch: A) !bool
     @memset(roles, .none);
     var copies: std.ArrayList(repair.Copy) = .empty;
     var budget = cost.threadGrowth(f.insts.len);
+    const before = f.blocks.items.len;
     var first: usize = 0;
     while (first < ways.len) {
         const over = ways[first].over;
@@ -79,7 +80,8 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, scratch: A) !bool
             start = i + 1;
         }
     }
-    if (copies.items.len == 0) return false;
+    // A block may hold its branch alone and ask what another block computed. Then no value has a second definition.
+    if (f.blocks.items.len == before) return false;
     try settle(a, f, &copies, scratch);
     return true;
 }
@@ -245,4 +247,54 @@ test "a tag that two arms make and a third block tests costs no branch" {
     try ssa.validateFunc(a, &f, null);
     try t.expectEqual(3, f.blocks.items.len);
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi));
+}
+
+test "a loop with two entries loses both while a block is copied whose value it uses" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "ring", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    var blocks: [11]Block = undefined;
+    for (&blocks) |*x| x.* = try b.createBlock();
+    const entry, const some, const none, const join, const yes, const first, const one, const second, const two, const no, const out = blocks;
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    try b.branch(try b.cmp(.cmp_ult, x, y), some, none);
+    for ([_]Block{ some, none }, [_]Id{ x, y }, 0..) |arm, value, tag| {
+        b.switchToBlock(arm);
+        try b.writeVar(0, arm, try b.constU64(tag));
+        try b.writeVar(1, arm, value);
+        try b.jump(join);
+    }
+    b.switchToBlock(join);
+    const twice = try b.add(try b.readVar(1, join), x);
+    try b.branch(try b.cmp(.cmp_eq, try b.readVar(0, join), try b.constU64(1)), yes, no);
+    // Whoever comes from here finds a zero in `first` and in `second`, and never goes round.
+    b.switchToBlock(yes);
+    try b.writeVar(2, yes, try b.constU64(0));
+    try b.branch(try b.cmp(.cmp_ult, twice, y), first, second);
+    for ([_][3]Block{ .{ first, one, second }, .{ second, two, first } }) |half| {
+        b.switchToBlock(half[0]);
+        try b.branch(try b.cmp(.cmp_eq, try b.readVar(2, half[0]), try b.constU64(0)), out, half[1]);
+        b.switchToBlock(half[1]);
+        try b.writeVar(2, half[1], try b.call(0, .u64, &.{twice}));
+        try b.jump(half[2]);
+    }
+    b.switchToBlock(no);
+    try b.ret(twice);
+    b.switchToBlock(out);
+    try b.ret(y);
+    var f = try b.finish();
+    defer f.deinit(a);
+    for (0..3) |_| {
+        _ = try @import("flow.zig").run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+    }
+    // Nothing that runs calls any more.
+    var tree = try ssa.computeDominators(a, &f);
+    defer tree.deinit(a);
+    for (f.blocks.items, tree.rpo_num) |info, live| if (live != NONE) {
+        try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op)[info.inst_start..info.inst_end], .call));
+    };
 }

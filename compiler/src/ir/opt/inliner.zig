@@ -11,14 +11,18 @@ const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const call_graph = @import("call_graph.zig");
 
-const Replacement = union(enum) { none, operation, param: u8, forward };
+/// `operation` and `forward` name the only instruction that does something. Copies may stand around it.
+const Replacement = union(enum) { none, operation: u32, param: u8, forward: u32 };
+
+/// The most instructions, besides its parameters, of a function that is always worth more than its call.
+const native_size = 10;
 
 /// A lowered call can leave a jump to its continuation. The linear
 /// remapper can fuse these blocks only in execution order.
 fn nativeResult(f: *const ssa.Function) ?Inst {
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return null;
     const n: usize = f.param_count;
-    if (f.insts.len < n + 2 or f.insts.len > n + 10) return null;
+    if (f.insts.len < n + 2 or f.insts.len > n + native_size) return null;
     return linearResult(f, f.ret_type);
 }
 
@@ -69,7 +73,7 @@ fn pairLeaf(f: *const ssa.Function) bool {
 /// Plain reads stay at their original call site, once and in order. This
 /// permission is local to substitution: a load is not a pure expression.
 fn substitutable(op: ssa.Op) bool {
-    return op.isPureValue() or (op.accessWidth() != 0 and !op.isStore());
+    return op == .copy or op.isPureValue() or (op.accessWidth() != 0 and !op.isStore());
 }
 
 fn singleOperation(f: *const ssa.Function) Replacement {
@@ -79,30 +83,43 @@ fn singleOperation(f: *const ssa.Function) Replacement {
     // Every block after the first must be an empty continuation.
     if (stop < n + 1 or stop + 1 + 2 * (f.blocks.items.len - 1) != f.insts.len) return .none;
     for (f.insts.items(.op)[1..][0..n]) |op| if (op != .param) return .none;
-    if (stop == n + 1) {
-        if (end.lhs > n) return .none;
-        if (!f.ret_type.isInt() and f.ret_type != .ptr) return .none;
-        return .{ .param = @intCast(end.lhs) };
+    var only: ?u32 = null;
+    for (f.insts.items(.op)[n + 1 .. stop], n + 1..) |op, i| {
+        if (op == .copy) continue;
+        if (only != null) return .none;
+        only = @intCast(i);
     }
-    if (stop != n + 2 or end.lhs != n + 1) return .none;
-    const result = f.insts.get(n + 1);
-    if (result.op == .call) return .forward;
-    return if (substitutable(result.op)) .operation else .none;
+    const answer = named(f, end.lhs);
+    const i = only orelse {
+        if (answer > n or f.insts.items(.ty)[answer] != f.ret_type) return .none;
+        if (!f.ret_type.isInt() and f.ret_type != .ptr) return .none;
+        return .{ .param = @intCast(answer) };
+    };
+    if (answer != i) return .none;
+    if (f.insts.items(.op)[i] == .call) return .{ .forward = i };
+    return if (substitutable(f.insts.items(.op)[i])) .{ .operation = i } else .none;
+}
+
+/// The value itself. What a copy says about it is lost, which only costs what a later pass could have made of it.
+fn named(f: *const ssa.Function, value: ValueId) ValueId {
+    var v = value;
+    while (f.insts.items(.op)[v] == .copy) v = f.insts.items(.lhs)[v];
+    return v;
 }
 
 /// Follow only a direct projection. A second forwarder (including a
 /// recursive call) cannot qualify, independent of traversal order.
-fn forwarded(f: *const ssa.Function, funcs: []const ssa.Function, eligible: []const Replacement) ?ValueId {
-    const i = @as(usize, f.param_count) + 1;
+fn forwarded(f: *const ssa.Function, i: u32, funcs: []const ssa.Function, eligible: []const Replacement) ?ValueId {
     const target = f.insts.items(.aux)[i];
     if (target >= funcs.len or eligible[target] != .param) return null;
     const callee = &funcs[target];
     const args = f.callArgsOf(i);
     if (args.len != callee.param_count or f.ret_type != callee.ret_type) return null;
     for (args, callee.param_types[0..args.len]) |arg, ty| {
-        if (arg == 0 or arg > f.param_count or f.insts.items(.ty)[arg] != ty) return null;
+        const value = named(f, arg);
+        if (value == 0 or value > f.param_count or f.insts.items(.ty)[arg] != ty) return null;
     }
-    return args[callee.insts.items(.aux)[eligible[target].param]];
+    return named(f, args[callee.insts.items(.aux)[eligible[target].param]]);
 }
 
 /// Arena-backed view borrowing unchanged columns from the input. Always
@@ -123,17 +140,21 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
             const f = &funcs[id];
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
-            var map: [ssa.MAX_PARAMS + 1]ValueId = undefined;
+            var map: [ssa.MAX_PARAMS + native_size]ValueId = undefined;
             for (1..args.len + 1) |i| {
                 const arg = args[f.insts.items(.aux)[i]];
                 if (caller.insts.items(.ty)[arg] != f.insts.items(.ty)[i]) continue :sites;
                 map[i] = arg;
             }
+            for (args.len + 1..f.blocks.items[0].inst_end) |i| {
+                const value = named(f, @intCast(i));
+                if (value <= args.len) map[i] = map[value];
+            }
             var result: Inst = switch (eligible[id]) {
                 .none => unreachable,
-                .operation => f.insts.get(args.len + 1),
+                .operation => |i| f.insts.get(i),
                 .param => |v| .{ .op = .copy, .ty = f.ret_type, .lhs = v },
-                .forward => .{ .op = .copy, .ty = f.ret_type, .lhs = forwarded(f, funcs, eligible) orelse continue },
+                .forward => |i| .{ .op = .copy, .ty = f.ret_type, .lhs = forwarded(f, i, funcs, eligible) orelse continue },
             };
             operands(&result, &map);
             if (shared) {
@@ -537,8 +558,13 @@ const Scope = struct {
     last: *u32,
 
     fn argument(s: Scope, plan: *Plan, f: *const ssa.Function, ci: usize, arg: ValueId) !ValueId {
-        const proof = f.borrow(@intCast(ci)) orelse return arg;
+        var proof = f.borrow(@intCast(ci)) orelse return arg;
         if (s.id == NONE) return arg;
+        // The next input of the caller is not the length.
+        if (proof.counted) {
+            proof.counted = false;
+            proof.bytes = 0;
+        }
         return plan.emit(.{ .op = .copy, .ty = f.insts.items(.ty)[ci], .lhs = arg, .rhs = @bitCast(proof), .aux = s.id });
     }
 
@@ -1207,7 +1233,8 @@ test "inliner separates exclusive inputs only within the same call" {
     const dest = try leaf.param(0);
     const src = try leaf.param(1);
     const old = try leaf.load64(src, 0);
-    try leaf.store64(dest, old, 0);
+    // Beside what the second call reads, which would otherwise be known.
+    try leaf.store64(dest, old, 8);
     try leaf.ret(old);
     const id = try m.addFunction(a, try leaf.finish());
     m.functions.items[id].param_noalias_mask = 3;
@@ -1458,6 +1485,40 @@ test "inliner leaves an exhausted caller intact and still processes another call
     try std.testing.expectEqualSlices(bool, &.{ false, false, true }, &changed);
     try std.testing.expect(std.mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
     try ssa.validateModule(a, &m);
+}
+
+test "a copy that says something of a parameter does not stop the replacement of a small function" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    const Body = enum { identity, forward, read, twice };
+    for (std.enums.values(Body)) |body| {
+        var b = try ssa.SsaBuilder.init(a, @tagName(body), &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.know(try b.param(0), .{ .nonzero = true });
+        try b.ret(switch (body) {
+            .identity => p,
+            .forward => try b.call(@backingInt(Body.identity), .u64, &.{p}),
+            .read => try b.load64(p, 8),
+            .twice => try b.add(try b.load64(p, 8), p),
+        });
+        var f = try b.finish();
+        f.attrs.inlining = .hint;
+        _ = try m.addFunction(a, f);
+    }
+    var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    var v = try b.param(0);
+    for (0..std.enums.values(Body).len) |callee| v = try b.call(@intCast(callee), .u64, &.{v});
+    try b.ret(v);
+    const caller = try m.addFunction(a, try b.finish());
+    const view = try inlineSingle(a, &m);
+    try ssa.validateModule(a, &view);
+    const ops = view.functions.items[caller].insts.items(.op);
+    try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .call));
+    try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .load64));
 }
 
 test "explain inliner splices forward identity chains in place and drops only removed argument rows" {

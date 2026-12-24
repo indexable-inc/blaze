@@ -51,7 +51,7 @@ use core::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    iter::FusedIterator,
+    iter::{FusedIterator, Walk},
     marker::PhantomData,
     mem::{self, DropGuard, ManuallyDrop, MaybeUninit, align_of, size_of},
     ops::{Bound, Deref, DerefMut, Index, IndexMut, RangeBounds},
@@ -2920,6 +2920,17 @@ impl<'a, T> Iterator for DequeIter<'a, T> {
     }
 }
 
+impl<'a, T> Walk for DequeIter<'a, T> {
+    gen fn run(self) -> &'a T {
+        for value in self.front {
+            yield value;
+        }
+        for value in self.back {
+            yield value;
+        }
+    }
+}
+
 impl<'a, T> DoubleEndedIterator for DequeIter<'a, T> {
     #[inline]
     fn next_back(&mut self) -> Option<&'a T> {
@@ -2948,6 +2959,17 @@ impl<'a, T> Iterator for DequeIterMut<'a, T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let len = self.front.len() + self.back.len();
         (len, Some(len))
+    }
+}
+
+impl<'a, T> Walk for DequeIterMut<'a, T> {
+    gen fn run(self) -> &'a mut T {
+        for value in self.front {
+            yield value;
+        }
+        for value in self.back {
+            yield value;
+        }
     }
 }
 
@@ -4677,7 +4699,11 @@ impl<T, const K: usize> BucketWriter<T, K> {
         };
         let starts = core::iter::once(0).chain(ends.iter().copied());
         let prefixes = starts.zip(write_at.iter().copied());
-        let mut remaining = DropGuard::new(prefixes, |rest| rest.for_each(drop_bucket));
+        let mut remaining = DropGuard::new(prefixes, |rest| {
+            for prefix in rest {
+                drop_bucket(prefix);
+            }
+        });
         for prefix in &mut *remaining {
             drop_bucket(prefix);
         }

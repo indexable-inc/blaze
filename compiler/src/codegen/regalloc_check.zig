@@ -56,7 +56,8 @@ pub const Step = struct {
     target: i64 = 0,
 };
 
-pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE };
+/// `own` is the one constant that the code of `inst` brings along and that no operand of it holds.
+pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE, own: ?u64 = null };
 pub const Jump = struct { pos: u32, target: u32 };
 pub const Patch = struct { pos: u32, rd: u8 = NO, value: u32 };
 pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{}, thread_addr: []const Patch = &.{} };
@@ -344,9 +345,12 @@ pub fn For(comptime Isa: type) type {
         n_stores: usize = 0,
         /// The operand that a shared access goes through, if the operation has two addresses.
         shared: u28 = 0,
+        /// The low and the high word of a pair, and where a target without vector registers puts them.
+        words: ?struct { data: [2]u28, to: u32 } = null,
         stored: usize = 0,
         halves: u4 = 0,
         own_consts: bool = false,
+        own: ?u64 = null,
         returned: bool = false,
         /// The bound that a byte fill reads although it is no operand.
         extra: u28 = 0,
@@ -598,7 +602,7 @@ pub fn For(comptime Isa: type) type {
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
                     for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
-                    if (!c.own_consts and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
+                    if (!c.own_consts and c.own != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
                 },
                 .addr => blk: {
@@ -695,7 +699,11 @@ pub fn For(comptime Isa: type) type {
                     c.must |= c.group_deps[i];
                     if (ssa.VectorOp.decode(c.aux[i])) |v| if (v.ordered()) {
                         const args = c.in.f.callArgsOf(i);
-                        if (v == .cas128) c.shared = try c.operand(args[1]) else try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
+                        const l = try c.operand(args[0]);
+                        const r = try c.operand(args[1]);
+                        if (v == .vwords) c.words = .{ .data = .{ l, r }, .to = args[2] };
+                        // Without a register that both other inputs share, a pick takes the second one by the mask first.
+                        if (v == .cas128) c.shared = r else try c.pair(.arith, if (v == .vpick128) l | try c.operand(args[2]) else l, r);
                     };
                     return;
                 },
@@ -947,6 +955,11 @@ pub fn For(comptime Isa: type) type {
                 try c.addressed(s, where);
                 const data = try c.read(r);
                 all |= where | data;
+                if (c.words) |w| if (s.width == 8) {
+                    if (k != 0 or s.disp != 0 and s.disp != 8) return c.fail(.unsupported, r, NONE, .junk);
+                    try c.expect(s.base, id(w.to), .wrong_value);
+                    if (data != w.data[@intCast(@divExact(s.disp, 8))]) return c.fail(.operands_swapped, r, NONE, c.s.regs[r]);
+                };
                 for (c.stores[0..c.n_stores], 0..) |m, j| {
                     if (s.b != NO and j != k) continue;
                     if (where & ~(m.l | c.extra) == 0 and data & ~m.r == 0) break;
@@ -1110,6 +1123,13 @@ pub fn For(comptime Isa: type) type {
             c.s.guard = guard;
         }
 
+        /// Whether the home of `v` can hold it where the block begins. A home that is free again there
+        /// goes to a value of the block, and a copy of what it held before is not that value.
+        fn entered(c: *const Self, v: u32) bool {
+            const blk = c.in.f.blocks.items[c.block];
+            return v < blk.inst_start or v >= blk.inst_end or c.ops[v] == .param or c.ops[v] == .phi;
+        }
+
         /// Dependencies when any path may supply the value, null when unusable.
         fn known(c: *Self, cell: Cell) Error!?u28 {
             return switch (cell.tag) {
@@ -1120,14 +1140,14 @@ pub fn For(comptime Isa: type) type {
                 .constant => if (cell.val < c.const_begin) null else 0,
                 .addr => 0,
                 .in => blk: {
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val) {
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val and c.entered(v)) {
                         try c.need(c.block, cell.val, id(v));
                         break :blk @as(u28, 1) << @intCast(k);
                     };
-                    if (c.twin(cell.val)) |t| {
+                    if (c.twin(cell.val)) |t| if (c.entered(t.v)) {
                         try c.need(c.block, cell.val, id(t.v));
                         break :blk t.bit;
-                    }
+                    };
                     break :blk null;
                 },
                 .junk, .joined, .entry, .arg, .undef => null,
@@ -1354,6 +1374,7 @@ pub fn For(comptime Isa: type) type {
                 const more = mark.* < c.in.marks.len and c.in.marks[mark.*].inst > i and c.in.marks[mark.*].inst < blk.inst_end;
                 const last = if (more) c.in.marks[mark.*].inst else blk.inst_end;
                 const until = if (more) c.in.marks[mark.*].pos else stop;
+                c.own = m.own;
                 try c.group(i, last, until, m.extra);
                 i = last;
             }
@@ -1390,6 +1411,7 @@ pub fn For(comptime Isa: type) type {
             c.n_pairs = 0;
             c.n_stores = 0;
             c.shared = 0;
+            c.words = null;
             c.stored = 0;
             c.halves = 0;
             c.returned = false;

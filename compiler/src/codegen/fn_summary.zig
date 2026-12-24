@@ -87,6 +87,7 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
             switch (ref.kind) {
                 .external => |id| put(&h, m.extern_syms.items[id]),
                 .call, .function, .rodata, .global => |id| h.update(dense.one(&id)),
+                .thread => |t| for ([_]u32{ t.number, t.offset }) |n| h.update(dense.one(&n)),
             }
         }
         return .{

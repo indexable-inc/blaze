@@ -350,6 +350,8 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                             const at = base + fp.word_idx;
                             m.words[at] = enc.half(m.words[at], fp.part == .low, @as(u64, at) * 4, m.offsets[fp.target_fn]) orelse return error.AdrOutOfRange;
                         },
+                        // Only the distance of a thread-local has these.
+                        .high, .upper, .lower => return error.UnsupportedOp,
                     };
                     for (result.rodata.items) |rp| try patchAddress(m.words, base + rp.word_idx, rp.rd, m.rodata + rp.rodata_offset);
                     inline for (.{ result.globals.items, result.externs.items }) |patches| {
@@ -521,7 +523,10 @@ test "rust.mono native parallel callers track register kills, tier and unwind fr
         var leaf = try ssa.SsaBuilder.init(a, "dep", &.{ .u64, .u64 }, .u64);
         defer leaf.deinit();
         leaf.switchToBlock(try leaf.createBlock());
-        try leaf.ret(if (case.sum) try leaf.add(try leaf.param(0), try leaf.param(1)) else try leaf.constU64(42));
+        const x = try leaf.param(0);
+        const y = try leaf.param(1);
+        // The sum needs a register of its own, because both parameters are read again. The constant needs only x0.
+        try leaf.ret(if (case.sum) try leaf.sub(try leaf.add(x, y), try leaf.mul(x, y)) else try leaf.constU64(42));
         _ = try m.addFunction(a, try leaf.finish());
         var cache = try saved.Store.open(a, t.io, try dir.dir.realPathFileAlloc(t.io, ".", a), .{ .name = "parallel", .goal = case.tier }, .aarch64_macos, .{}, &m);
         const expected = try compileModule(a, &m, .native, .{});

@@ -11,12 +11,15 @@ A package of the caller's own workspace may name any file of that workspace: `in
 `#[path]`, a module that is a link. The path stands in the source, so it is the declaration and needs no second one. A
 flag would have to be repeated by everybody who builds, and would be forgotten.
 
-- Refused, with the reason: a file outside the workspace, a link that leads there, and a hidden name such as `.env` or `.git`.
-- A package from a registry or from git stays inside its own folder. Nobody of the workspace wrote its paths.
-- A build script opens files while it runs, so its source does not say which. It declares them: `build-reads`.
+- Refused, with the reason: a file outside the workspace, a link that leads there, and a hidden name such as `.env` or
+  `.git` at any depth. In its own folder a package may name what it likes.
+- A package from a registry stays inside its own folder, because nobody of the workspace wrote its paths. One from git stays
+  inside the repository that it was fetched with, because all files there come from its author and its packages share them.
+- A build script, a macro crate and what they use name such a file as one plain text. They are kept by the content of all that
+  they are compiled from, and that is needed before anything is expanded.
+- A build script opens files while it runs, so its source does not say which. It declares them: `build-reads`. A `#[path]` in
+  it gives it the source of a module and nothing to read while it runs.
 - In `.bl` no path goes up. A file is named from the workspace, `asset("terrain/height.png")`, and is a typed value.
-
-`--source-root` goes when this works.
 
 ## Answers of build scripts
 
@@ -44,11 +47,16 @@ C code that a package brings along is compiled with it. A library of the *system
 OpenGL talk to a service or driver of that machine, so it has to be the machine's own. A build needs little of it: the name
 that the loader looks for and the oldest version that is promised. Zig does the same for glibc.
 
-- The tool set has a table with one row for each: name in `pkg-config`, file for the loader, oldest version. `pkg-config`
-  answers from it, and the program names the file as needed.
+- The tool set has a table with one row for each (`fast/system_libraries.zig`): name in `pkg-config`, file for the loader,
+  oldest version, how its functions are named. `pkg-config` answers from it, and the program names the file as needed.
+- A file is not enough where a library has a function twice. ALSA has 66 of them in an old and a new form, and the loader of
+  glibc gives a program that says nothing the *old* one, which returns a value where the new one writes it through a
+  pointer. Such a row lists the version that each name means, and the program asks for it, as a linker would.
 - So a program for Linux builds on any machine, without a development package, and the same way everywhere. What the
   machine that builds has installed is never looked at.
-- When the library is missing where the program runs, Blaze says so by name before the start.
+- When the library is missing where the program runs, `blaze run` and `blaze test` say so by name before the start. A built
+  program gets the loader's own message.
+- There are no headers. A crate that compiles C against them fails with the header and the library it belongs to.
 - A library whose name or meaning changes between systems gets no row. It is compiled along or written in Blaze.
 - A program of ours that is confined needs the right to the device: `--grant audio`, with sound as an effect of its own.
 

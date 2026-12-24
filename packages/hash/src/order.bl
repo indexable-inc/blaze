@@ -29,7 +29,7 @@
 //! insert appends; iteration is a walk of a vector. [`OrderMap::with_capacity_in`] makes two
 //! allocations (the entries, the table) and none after while the map stays within it.
 
-use core::{alloc::Allocator, fmt, ops::Index};
+use core::{alloc::Allocator, fmt, iter::Walk, ops::Index};
 
 use blaze_own::{AllocFailure, Erased, cap::Vec};
 
@@ -541,6 +541,14 @@ impl<'a, K, V> DoubleEndedIterator for Iter<'a, K, V> {
     }
 }
 
+impl<'a, K, V> Walk for Iter<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a V) {
+        for slot in self.0 {
+            yield slot.pair();
+        }
+    }
+}
+
 impl<'a, K, V> ExactSizeIterator for Iter<'a, K, V> {}
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
@@ -561,6 +569,14 @@ impl<'a, K, V> DoubleEndedIterator for IterMut<'a, K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.0.next_back().map(Slot::pair_mut)
+    }
+}
+
+impl<'a, K, V> Walk for IterMut<'a, K, V> {
+    gen fn run(self) -> (&'a K, &'a mut V) {
+        for slot in self.0 {
+            yield slot.pair_mut();
+        }
     }
 }
 

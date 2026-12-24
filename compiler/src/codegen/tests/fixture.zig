@@ -18,8 +18,14 @@ pub fn builder(name: []const u8, params: []const IrType) !SsaBuilder {
 }
 
 pub fn load(mod: *Module) !jit.JitArena {
+    try optimize(testing.allocator, mod);
+    return loadAsWritten(mod);
+}
+
+/// Without the optimizer, so that what `mod` says stays the answer to compare with.
+pub fn loadAsWritten(mod: *const Module) !jit.JitArena {
     const allocator = testing.allocator;
-    var compiled = try compileNative(allocator, mod);
+    var compiled = try aarch64.compileModule(allocator, mod, .native, .native());
     defer compiled.deinit(allocator);
     try requireArmJit();
     return jit.JitArena.load(allocator, &compiled);

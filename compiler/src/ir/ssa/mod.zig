@@ -205,7 +205,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u16) {
+pub const Attributes = packed struct(u32) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -214,6 +214,9 @@ pub const Attributes = packed struct(u16) {
     nounwind: bool = false,
     removable: bool = false,
     writes_only_arg0: bool = false,
+    /// With `writes_only_arg0`, all of it is in these bytes behind that pointer. An end of zero: not known where.
+    written_first: u8 = 0,
+    written_end: u8 = 0,
     _: u7 = 0,
 
     pub const CallOrder = enum { barrier, repeat_only, free };
@@ -251,9 +254,17 @@ pub const Borrow = packed struct(u32) {
     frozen: bool = false,
     alignment: u8 = 0,
     bytes: u8 = 0,
-    tag: u9 = marker,
+    /// A slice: `bytes` is the size of one element, and the next input is how many there are.
+    counted: bool = false,
+    tag: u8 = marker,
 
-    const marker = 0x10b;
+    /// Not the upper bits of the marker of `Known`.
+    const marker = 0x85;
+
+    /// So many bytes behind the pointer are there, whatever the length of a slice.
+    pub fn whole(b: Borrow) u64 {
+        return if (b.counted) 0 else b.bytes;
+    }
 
     pub fn decode(inst: Inst) ?Borrow {
         if (inst.op != .param and inst.op != .copy) return null;
@@ -277,6 +288,13 @@ pub const Known = packed struct(u32) {
         return if (known.tag == marker) known else null;
     }
 };
+
+/// What a copy says holds from where it stands: `if (p != 0) use(know(p))` says nothing of `p` before the test. A pass that
+/// moves one to where its branch is not yet taken must take that away first, and is left with the word.
+/// It speaks of every bit, so a pass that gives it another input needs the same word and not only the bits that are read.
+pub fn unsay(f: *Function, id: ValueId) void {
+    if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
+}
 
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
@@ -332,18 +350,22 @@ pub const Machine = struct {
             rodata: u32,
             global: u32,
             external: u32,
+            /// A thread-local by its number, and how many bytes after its start.
+            thread: struct { number: u32, offset: u32 },
         },
         register: u5 = 0,
         part: Part = .site,
 
         /// What of the address goes to `at` on aarch64. Compiled C has the two halves apart, each in an instruction of
         /// its own: `page` is the `adrp`, and `low` is the addition, load or store that adds the last twelve bits.
-        pub const Part = enum { site, page, low };
+        /// Of the distance of a thread-local on Linux: `high` is an addition with bits 12 to 23, `upper` a `movz` with
+        /// bits 16 to 31, and `lower` the `movk` with bits 0 to 15.
+        pub const Part = enum { site, page, low, high, upper, lower };
 
         pub fn target(r: *Ref) ?*FnId {
             return switch (r.kind) {
                 .call, .function => |*id| id,
-                .rodata, .global, .external => null,
+                .rodata, .global, .external, .thread => null,
             };
         }
     };
@@ -562,11 +584,13 @@ pub const Import = struct {
         return .{ .library = if (at == 0) null else text[0..at], .name = text[at + 1 ..], .weak = weak };
     }
 
-    /// A bare name stands for a library that nobody found. Code can call it, and no macOS image can load it.
+    /// A bare name stands for a library that nobody found. Code can call it, and no image can load it.
     pub fn found(i: Import) bool {
         const path = i.library orelse return true;
         // Windows looks for a file by its name alone.
-        return std.mem.findScalar(u8, path, '/') != null or std.ascii.endsWithIgnoreCase(path, ".dll") or std.ascii.endsWithIgnoreCase(path, ".drv");
+        if (std.mem.findScalar(u8, path, '/') != null or std.ascii.endsWithIgnoreCase(path, ".dll") or std.ascii.endsWithIgnoreCase(path, ".drv")) return true;
+        // So does Linux, where only these have the same name everywhere.
+        return @import("../../fast/system_libraries.zig").ofFile(path) != null;
     }
 };
 

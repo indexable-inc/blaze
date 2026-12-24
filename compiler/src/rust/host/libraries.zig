@@ -1,11 +1,28 @@
-//! What `pkg-config` answers. It knows the system libraries of the pinned tool set, which has none yet, and never
-//! those of the machine. A script that wanted one that is not here may fail for it, and then its refusal names it.
+//! What `pkg-config` answers. It knows the system libraries of `fast/system_libraries.zig`, and never those of the
+//! machine. A script that wanted one that is not here may fail for it, and then its refusal names it.
 const std = @import("std");
+const system = @import("../../fast/system_libraries.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 
 /// A part of the tool set. Its digest covers every field.
 pub const Library = struct { name: S, version: S, cflags: S = "", libs: S = "" };
+
+/// What a program for this system may load.
+pub fn of(target: S) []const Library {
+    return if (std.mem.endsWith(u8, target, "-linux-gnu")) &linux else &.{};
+}
+
+/// No row has `cflags`: a program that needs only the file needs no header.
+const linux = blk: {
+    var rows: [system.table.len]Library = undefined;
+    for (&rows, system.table) |*row, l| {
+        var libs: S = "-l" ++ l.link;
+        for (l.with) |name| libs = libs ++ " -l" ++ name;
+        row.* = .{ .name = l.name, .version = l.version, .libs = libs };
+    }
+    break :blk rows;
+};
 
 pub const Answer = union(enum) {
     stdout: S,
@@ -124,4 +141,21 @@ test "rust.host pkg-config knows the tool set's libraries and names what is miss
         .{ &.{ "--libs-only-L", "glib-2.0" }, .{ .unknown = "--libs-only-L" } },
         .{ &.{ "--variable=prefix", "gio-2.0" }, .{ .missing = "gio-2.0" } },
     }) |case| try std.testing.expectEqualDeep(case[1], try answer(a, &have, case[0]));
+}
+
+test "rust.host pkg-config answers for Linux alone what every promised system has" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const have = of("aarch64-unknown-linux-gnu");
+    for ([_]struct { []const S, Answer }{
+        .{ &.{ "--libs", "--cflags", "alsa" }, .{ .stdout = "-lasound\n" } },
+        .{ &.{ "--modversion", "alsa" }, .{ .stdout = "1.2.6.1\n" } },
+        .{ &.{ "--libs", "x11-xcb", "xi >= 1.7" }, .{ .stdout = "-lX11-xcb -lX11 -lxcb -lXi\n" } },
+        .{ &.{ "--libs", "alsa >= 1.2.9" }, .{ .missing = "alsa >= 1.2.9" } },
+        .{ &.{ "--libs", "alsa", "jack" }, .{ .missing = "jack" } },
+    }) |case| try std.testing.expectEqualDeep(case[1], try answer(a, have, case[0]));
+    for ([_]S{ "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl" }) |target| {
+        try std.testing.expectEqualDeep(Answer{ .missing = "alsa" }, try answer(a, of(target), &.{ "--libs", "alsa" }));
+    }
 }

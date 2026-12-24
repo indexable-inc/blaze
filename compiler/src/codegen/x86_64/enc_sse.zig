@@ -273,11 +273,11 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
             return enc.addReg64(b, a, .rax, .r10);
         },
         .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
-        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmla_u32x4, .vmla_f64x2 => {
+        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmla_u32x4, .vmla_f64x2, .vpick128 => {
             try b.appendSlice(a, "\xf3\x0f\x6f\x00");
             try c.read(args[1], .rax);
             try b.appendSlice(a, "\xf3\x0f\x6f\x08");
-            if (op == .vmla_u32x4 or op == .vmla_f64x2) {
+            if (op.updates()) {
                 try c.read(args[2], .rax);
                 try b.appendSlice(a, "\xf3\x0f\x6f\x18"); // movdqu xmm3,[rax]
             }
@@ -287,6 +287,7 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                 .vadd_f64x2 => "\x66\x0f\x58\xc1",
                 .vand128 => "\x66\x0f\xdb\xc1",
                 .vxor128 => "\x66\x0f\xef\xc1",
+                .vpick128 => "\x66\x0f\xdb\xc3\x66\x0f\xdf\xd9\x66\x0f\xeb\xc3", // pand xmm0,xmm3; pandn xmm3,xmm1; por xmm0,xmm3
                 // VFMADD213PD xmm0,xmm1,xmm3. Explicit fused ops require
                 // FMA3; splitting the multiply would round twice.
                 .vmla_f64x2 => "\xc4\xe2\xf1\xa8\xc3",
