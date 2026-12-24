@@ -1,7 +1,7 @@
 //! The program `diff`.
 use diff::{Algorithm, DiffError, DiffOpts, HunkLine, Op, PatchOpts};
 use std::alloc::Global;
-use std::io::{Read, Result};
+use std::io::{Read, Result, Write};
 
 const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
 
@@ -91,8 +91,9 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
             match diff::hunks(old, new, opts) {
                 Ok(hunks) => {
                     out.put(format!("--- {old_title}\n+++ {new_title}\n").as_bytes())?;
+                    let mut header = Vec::new();
                     for hunk in &hunks {
-                        patch(hunk, mut out)?;
+                        patch(hunk, mut header, mut out)?;
                     }
                     None
                 },
@@ -134,10 +135,19 @@ fn title(name: &str) -> String {
 
 const NO_NEWLINE: &str = "\\ No newline at end of file\n";
 
-fn patch<W: std::io::Write>(hunk: &diff::Hunk<'_, Global>, mut out: pieces::Gather<W>) -> Result<()> {
-    let side = |start: usize, count: usize| if count == 1 { start.to_string() } else { format!("{start},{count}") };
-    let (old, new) = (side(hunk.old_start, hunk.old_count), side(hunk.new_start, hunk.new_count));
-    out.put(format!("@@ -{old} +{new} @@\n").as_bytes())?;
+fn patch<W: Write>(hunk: &diff::Hunk<'_, Global>, mut header: Vec<u8>, mut out: pieces::Gather<W>) -> Result<()> {
+    header.clear();
+    header.extend_from_slice(b"@@");
+    for (mark, start, count) in [(b'-', hunk.old_start, hunk.old_count), (b'+', hunk.new_start, hunk.new_count)] {
+        header.push(b' ');
+        header.push(mark);
+        write!(header, "{start}")?;
+        if count != 1 {
+            write!(header, ",{count}")?;
+        }
+    }
+    out.put(header)?;
+    out.put(b" @@\n")?;
     let last_old = hunk.lines.iter().rposition(|line| !matches!(line, HunkLine::Insert(_)));
     let last_new = hunk.lines.iter().rposition(|line| !matches!(line, HunkLine::Delete(_)));
     for (at, line) in hunk.lines.iter().enumerate() {
@@ -147,8 +157,7 @@ fn patch<W: std::io::Write>(hunk: &diff::Hunk<'_, Global>, mut out: pieces::Gath
             HunkLine::Insert(text) => (b"+", text),
         };
         out.put(mark)?;
-        out.put(text.as_bytes())?;
-        out.put(b"\n")?;
+        out.put_ended(text.as_bytes(), b'\n')?;
         if hunk.old_no_newline_at_eof && last_old == Some(at) || hunk.new_no_newline_at_eof && last_new == Some(at) {
             out.put(NO_NEWLINE.as_bytes())?;
         }

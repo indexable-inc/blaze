@@ -18,7 +18,7 @@
 
 pub mod number;
 
-use memchr::simd::positions;
+use memchr::simd::{holds, positions};
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
@@ -69,32 +69,58 @@ type Quotes {
       Doubled
 }
 
+/// In a plain row that fits in one block, bit i marks a field ending at byte i.
+#[derive(Clone, Copy)]
+type Fields<'a> { Ends(u64) | Index(&'a [Field]) }
+
 /// One row, for as long as the reader lends it.
 #[derive(Clone, Copy)]
-pub type Row<'a>(piece: &'a [u8], fields: &'a [Field], dialect: Dialect, start: usize, end: usize)
+pub type Row<'a>(piece: &'a [u8], fields: Fields<'a>, dialect: Dialect, start: usize, end: usize)
 
 impl<'a> Row<'a> {
     /// How many fields it has. An empty line has none.
     pub fn len(self) -> usize {
-        self.fields.len()
+        match self.fields {
+            .Ends(ends) => ends.count_ones() as usize,
+            .Index(fields) => fields.len(),
+        }
     }
 
     pub fn is_empty(self) -> bool {
-        self.fields.is_empty()
+        self.len() == 0
     }
 
     /// The text of a field. It is a copy only if there are doubled quotes in it.
     #[inline]
     pub fn get(self, at: usize) -> Option<Cow<'a, [u8]>> {
-        let field = *self.fields.get(at)?;
-        let text = &self.piece[field.start..field.end];
-        Some(if field.quotes == .Doubled { single(text, self.dialect.quote).into() } else { text.into() })
+        match self.fields {
+            .Ends(ends) => {
+                let mut ends = ends;
+                if at >= ends.count_ones() as usize { return None; }
+                let from = if at == 0 { 0 } else {
+                    for _ in 1..at {
+                        ends &= ends.wrapping_sub(1);
+                    }
+                    let start = ends.trailing_zeros() as usize + 1;
+                    ends &= ends.wrapping_sub(1);
+                    start
+                };
+                let to = ends.trailing_zeros() as usize;
+                Some(Cow::Borrowed(&self.piece[self.start + from..self.start + to]))
+            },
+            .Index(fields) => {
+                let field = *fields.get(at)?;
+                let text = &self.piece[field.start..field.end];
+                Some(if field.quotes == .Doubled { single(text, self.dialect.quote).into() } else { text.into() })
+            },
+        }
     }
 
     /// Writes the row in the dialect it was read in, without its end. Quotes are left only where they are needed.
     pub fn put(self, mut out: pieces::Gather<impl Write>) -> io::Result<()> {
         let written = &self.piece[self.start..self.end];
-        let bare = self.fields.iter().all(|field| field.quotes == .Bare);
+        let Fields::Index(fields) = self.fields else { return out.put(written) };
+        let bare = fields.iter().all(|field| field.quotes == .Bare);
         if bare && self.len() != 1 && memchr::memchr(self.dialect.quote, written).is_none() {
             return out.put(written);
         }
@@ -190,13 +216,38 @@ impl<R: Read> Rows<R> {
         let mut ended = false;
         loop {
             let piece = self.pieces.held();
-            let mut scan = Scan::new(piece, self.dialect);
             let mut taken = 0;
+            // A block can lend all its complete plain rows directly. Keep the
+            // delimiter mask so a caller reading one column pays only for it.
+            if self.dialect.comment.is_none() && self.dialect.delimiter != b'\n' {
+                while let Some(bytes) = piece[taken..].first_chunk::<BLOCK>() {
+                    if !plain(bytes, self.dialect.quote) { break; }
+                    let mut lines = positions(bytes, b'\n');
+                    if lines == 0 { break; }
+                    let separators = positions(bytes, self.dialect.delimiter);
+                    let block = taken;
+                    while lines != 0 {
+                        let offset = lines.trailing_zeros() as usize;
+                        let last = lines & lines.wrapping_neg();
+                        lines &= lines - 1;
+                        let end = block + offset;
+                        let ends = if end == taken { 0 } else { ((separators & (last - 1)) | last) >> (taken - block) };
+                        let row = Row { piece, fields: Fields::Ends(ends), dialect: self.dialect, start: taken, end };
+                        self.read += 1;
+                        taken = end + 1;
+                        if !f(move row)? {
+                            self.pieces.take(taken);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let mut scan = Scan::new(piece, self.dialect, taken);
             let mut open = false;
             loop {
                 match scan.row(mut self.fields, ended) {
                     .Row(end) => {
-                        let row = Row { piece, fields: &self.fields, dialect: self.dialect, start: taken.max(scan.start), end };
+                        let row = Row { piece, fields: Fields::Index(&self.fields), dialect: self.dialect, start: scan.start, end };
                         self.read += 1;
                         taken = scan.at;
                         if !f(move row)? {
@@ -263,13 +314,19 @@ impl<R: Read> Rows<R> {
 /// Bytes that are looked at together.
 const BLOCK: usize = 64;
 
+/// Only newlines can end rows, and none is inside quotes.
+#[inline]
+fn plain(bytes: &[u8; BLOCK], quote: u8) -> bool {
+    !holds(bytes, quote) && !holds(bytes, b'\r')
+}
+
 /// The whole blocks at the start of a piece that hold neither quote nor carriage return, up to their last
 /// newline: how many bytes, and how many newlines.
 fn simple(piece: &[u8], quote: u8) -> (usize, u64) {
     let mut end = 0;
     let mut newlines = 0;
     for (at, block) in piece.as_chunks::<BLOCK>().0.iter().enumerate() {
-        if positions(block, quote) | positions(block, b'\r') != 0 {
+        if !plain(block, quote) {
             break;
         }
         let found = positions(block, b'\n');
@@ -304,9 +361,9 @@ type Found {
 }
 
 impl<'a> Scan<'a> {
-    fn new(piece: &'a [u8], dialect: Dialect) -> Scan<'a> {
-        let mut scan = Scan { piece, dialect, start: 0, at: 0, ends: 0, block: 0 };
-        scan.look(0);
+    fn new(piece: &'a [u8], dialect: Dialect, at: usize) -> Scan<'a> {
+        let mut scan = Scan { piece, dialect, start: at, at, ends: 0, block: at };
+        scan.look(at);
         scan
     }
 

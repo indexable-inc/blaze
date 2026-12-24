@@ -54,6 +54,39 @@ fn rows_are_the_same_in_pieces_of_any_size() {
 }
 
 #[test]
+fn plain_rows_need_no_field_array() {
+    let text = b"a,b,\n\n,\n1,2,3\n".repeat(20);
+    let mut rows = Rows::new(text.as_slice(), Dialect::CSV);
+    rows.each(|row: Row<'_>| {
+        assert_eq!(row.len(), 3);
+        assert_eq!(row.get(2).unwrap().as_ref(), b"");
+        assert!(row.get(3).is_none());
+        Ok::<bool, Fault>(false)
+    }).unwrap();
+    assert_eq!(rows.fields.capacity(), 0);
+    assert_eq!(rows.count().unwrap(), 79);
+}
+
+#[test]
+fn plain_and_general_scans_agree_at_every_boundary() {
+    for dialect in [Dialect::CSV, Dialect::TSV] {
+        let mut text = String::new();
+        for width in 0..=65 {
+            text.push_str(&"x".repeat(width));
+            text.push('\n');
+            text.push_str(&char::from(dialect.delimiter).to_string().repeat(width));
+            text.push_str("\n,é,\t\n");
+        }
+        text.push_str("a,\"x\nb\",z\r\nend");
+        // No line starts with a zero byte. Enabling comments forces the general scanner.
+        let reference = read(&text, Dialect { comment: Some(0), ..dialect }, 4096).unwrap();
+        for size in [63, 64, 65, 128, 255, 4096] {
+            assert_eq!(read(&text, dialect, size).unwrap(), reference, "by {size}");
+        }
+    }
+}
+
+#[test]
 fn comments_are_skipped_where_a_row_could_start() {
     let dialect = Dialect { comment: Some(b'#'), ..Dialect::CSV };
     for size in [1, 5, 4096] {
