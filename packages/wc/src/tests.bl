@@ -100,3 +100,18 @@ fn a_row_keeps_its_name_on_one_line() {
     assert_eq!(table::row(&counts, Want::ALL, 3, Some("a b")), "  1  22   3   4   5 a b\n");
     assert_eq!(table::row(&counts, Want { words: true, ..Want::default() }, 1, None), "22\n");
 }
+
+#[test]
+fn byte_locale_breaks_at_a0_but_an_embedded_utf8_continuation_does_not() {
+    let mut bytes = vec![b'x'; 62];
+    bytes.extend_from_slice("àword".as_bytes());
+    for (encoding, expected) in [(Encoding::Bytes, 2), (Encoding::Utf8, 1)] {
+        for boundary in 61..=65 {
+            let mut counter = Counter::new(Want::ALL, encoding);
+            let read = counter.feed(&bytes[..boundary]);
+            let count = counter.end(&bytes[read..]);
+            assert_eq!(count.words, expected);
+            assert_eq!(count.lines, 0);
+        }
+    }
+}

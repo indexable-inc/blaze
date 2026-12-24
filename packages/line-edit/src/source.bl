@@ -73,6 +73,13 @@ impl Source {
             Block::Bytes(bytes) => bytes,
         };
         block.clear();
+        // Carry a partial line into the buffer that just held a whole block.
+        // This keeps the read buffer in service for the next block too.
+        if self.rest.len() < SIZE / 2 && self.rest.len() <= block.capacity() {
+            block.extend_from_slice(&self.rest);
+            self.rest.clear();
+            std::mem::swap(&mut block, &mut self.rest);
+        }
         while self.rest.is_empty() {
             if self.file.is_none() && !self.open() {
                 return false;
