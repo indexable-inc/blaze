@@ -10,8 +10,8 @@ const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
 
 pub fn check(q: anytype, d: Def) !void {
-    var w: Walk(@TypeOf(q)) = .{ .q = q, .local = d };
-    defer for (&w.seen) |*seen| seen.deinit(q.types.allocator());
+    var w: Walk(@TypeOf(q)) = .{ .q = q, .local = d, .scratch = q.types.allocator() };
+    defer w.deinit();
     const owned = switch (q.kind(d)) {
         .impl => owned: {
             const imp = try q.impl(d);
@@ -47,7 +47,7 @@ pub fn check(q: anytype, d: Def) !void {
             },
             else => {},
         }
-        if (w.leaked) return q.fail(item, "E0446");
+        if (w.leaked != null) return q.fail(item, "E0446");
     }
 }
 
@@ -56,30 +56,28 @@ fn Walk(comptime Q: type) type {
         const W = @This();
         q: Q,
         local: Def,
+        scratch: std.mem.Allocator,
         /// What sees the associated type.
         least: Visibility = .public,
         /// Lowers `least` to what the walk finds, in place of comparing with it.
         narrow: bool = false,
         /// Only what bounds an opaque type counts.
         opaques: bool = false,
-        leaked: bool = false,
+        leaked: ?Def = null,
         depth: u32 = 0,
         /// By `opaques`: a type can stand both inside of such bounds and outside.
         seen: [2]IdMap(Term, void) = @splat(.empty),
+
+        pub fn deinit(w: *W) void {
+            for (&w.seen) |*seen| seen.deinit(w.scratch);
+        }
 
         fn wider(w: *W, a: Visibility, b: Visibility) !bool {
             return switch (a) {
                 .public => true,
                 .restricted => |module| switch (b) {
                     .public => false,
-                    .restricted => |other| {
-                        var at = other;
-                        for (0..256) |_| {
-                            if (at == module) return true;
-                            at = w.q.parent(at) orelse return false;
-                        }
-                        return error.VisibilityDepth;
-                    },
+                    .restricted => |other| @import("../names/defs.zig").within(w.q, module, other),
                 },
             };
         }
@@ -88,12 +86,12 @@ fn Walk(comptime Q: type) type {
             if (w.opaques or d.crate != w.local.crate) return;
             const vis = w.q.column(d, .vis);
             if (try w.wider(vis, w.least)) return;
-            if (w.narrow) w.least = vis else w.leaked = true;
+            if (w.narrow) w.least = vis else w.leaked = d;
         }
 
         pub fn visit(w: *W, t: Term) anyerror!Term {
             const ts = w.q.types;
-            if (w.leaked or (try w.seen[@intFromBool(w.opaques)].getOrPut(ts.allocator(), t)).found_existing) return t;
+            if (w.leaked != null or (try w.seen[@intFromBool(w.opaques)].getOrPut(w.scratch, t)).found_existing) return t;
             if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
