@@ -354,6 +354,8 @@ pub const Machine = struct {
     /// Object fields whose values depend on the final address of a segment.
     fields: []const Field = &.{},
     frame: u32,
+    /// Where the code is that a text in the source stands for, without what the compiler put around it.
+    text: [2]u32 = @splat(0),
     /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
     vendor: bool = false,
     /// Proven by the target instruction form. Other vendor calls can access memory or clocks.

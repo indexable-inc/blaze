@@ -66,7 +66,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     for (made.in, 0..) |name, i| try operands.append(a, .{ .reg = .{ .name = name, .explicit = true, .in = try assembly.slot(queue, in.?, @intCast(i)) } });
     for (made.out, slots.items) |name, slot| try operands.append(a, .{ .reg = .{ .name = name, .explicit = true, .written = true, .late = true, .out = slot } });
     var o: asmr.Output = .{ .a = a, .underscore = assembly.underscored(queue.out.target.?) };
-    const frame = maker.make(&o, target, .{ .template = &.{.{ .text = made.text }}, .operands = operands.items }) catch |err| return assembly.refuse(queue, &o, err);
+    const function = maker.make(&o, target, .{ .template = &.{.{ .text = made.text }}, .operands = operands.items }) catch |err| return assembly.refuse(queue, &o, err);
     const alignment = o.alignment(0, o.here()) catch |err| return assembly.refuse(queue, &o, err);
     const register_only = switch (row) {
         .arm => |arm| arm.registerOnly(),
@@ -77,7 +77,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
         for (x.in[0..x.count], 0..) |*part, i| part.* = try piece(assembly.slot(queue, in.?, @intCast(i)));
         x.out = try piece(slots.items[0]);
     }
-    try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = frame, .vendor = true, .register_only = register_only, .one = one }, inputs.items, in, out, depth);
+    try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = function.frame, .text = function.text, .vendor = true, .register_only = register_only, .one = one }, inputs.items, in, out, depth);
 }
 
 fn piece(slot: anyerror!maker.Slot) !ssa.Machine.One.Part {
