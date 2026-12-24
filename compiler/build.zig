@@ -184,7 +184,7 @@ fn buildBlaze(b: *std.Build) void {
     layers.addDirectoryArg(b.path("src"));
     layers.has_side_effects = true;
     structure.dependOn(&layers.step);
-    for ([_][]const u8{ "layers", "lists", "sources" }) |name| {
+    for ([_][]const u8{ "layers", "lists", "sources", "test_runner" }) |name| {
         const root = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}.zig", .{name})), .target = b.graph.host });
         check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = name, .root_module = root })).step);
     }
@@ -301,6 +301,10 @@ fn buildBlaze(b: *std.Build) void {
         // Compiled code calls routines that a test exports, and finds them with dlsym. ELF hides them from it otherwise.
         binary.rdynamic = true;
         const runner = b.addRunArtifact(binary);
+        if (correctness) {
+            if (b.option([]const u8, "shard", "Run part I/N of the selected compiler tests (1-based)")) |part|
+                runner.addArg(b.fmt("--shard={s}", .{part}));
+        }
         if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         runner.has_side_effects = true;
         for (selected) |filter| runner.addArg(b.fmt("--filter={s}", .{filter}));

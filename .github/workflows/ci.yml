@@ -63,7 +63,11 @@ jobs:
             ($labels // [] | map(ascii_downcase)) as $tags |
             def tagged($name): $tags | index("ci:" + $name) != null;
             map(select(if $event != "pull_request" then $text == "false"
-              else tagged("all") or tagged(.system) or tagged(.system | split("-")[0]) end))' <<< "$SYSTEMS")
+              else tagged("all") or tagged(.system) or tagged(.system | split("-")[0]) end)) |
+            # Windows spends most of its time compiling. Elsewhere split the long integration tests.
+            map((if .system == "windows-x86_64" then 1 else 2 end) as $count |
+              . + {part:"tools", shard:""},
+              (range(1; $count + 1) as $i | . + {part:"suite", shard:"\($i)/\($count)"}))' <<< "$SYSTEMS")
           printf "text=%s\nsystems=%s\ngreen=%s\n" "$text" "$systems" "$green" | tee -a "$GITHUB_OUTPUT"
 
   quick:
@@ -107,13 +111,12 @@ jobs:
   test:
     needs: what
     if: needs.what.outputs.systems != '[]'
-    name: test (${{ matrix.platform.system }}, ${{ matrix.part }})
+    name: test (${{ matrix.system }}, ${{ matrix.shard || matrix.part }})
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(needs.what.outputs.systems) }}
-        part: [suite, tools]
-    runs-on: ${{ matrix.platform.runner }}
+        include: ${{ fromJSON(needs.what.outputs.systems) }}
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
@@ -128,19 +131,22 @@ jobs:
         with:
           cache: 'true'
       - run: zig fmt --check .
-        if: matrix.platform.system == 'linux-x86_64' && matrix.part == 'suite'
+        if: matrix.system == 'linux-x86_64' && matrix.part == 'tools'
       # LLVM takes 13 GB there for the tests alone, and what does not fit stops the whole machine.
       - run: sudo sh -c 'fallocate -l 16G /mnt/more && chmod 600 /mnt/more && mkswap /mnt/more && swapon /mnt/more' && free -g
-        if: matrix.platform.system == 'linux-arm64'
+        if: matrix.system == 'linux-arm64'
       # Each Linux integration test builds std with two compiler threads on a four-core runner.
-      - run: |
+      - env:
+          SHARD: ${{ matrix.shard }}
+          BLAZE_TEST_TIMES: '1'
+        run: |
           if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
             export BLAZE_SEED="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
             export BLAZE_EDIT_FUEL=1000
             echo "BLAZE_SEED=$BLAZE_SEED BLAZE_EDIT_FUEL=$BLAZE_EDIT_FUEL"
           fi
-          BLAZE_TEST_TIMES=1 zig build test-${{ matrix.part }} --summary all
+          zig build test-${{ matrix.part }} --summary all ${SHARD:+"-Dshard=$SHARD"}
 
   # Each pass of the optimizer on many more random programs than `test` has. main tries new ones every time.
   random:

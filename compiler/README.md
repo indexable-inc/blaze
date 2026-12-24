@@ -31,6 +31,9 @@ CI runs `quick-native`, `quick-cross` and `quick-tools` in parallel. Together th
 For a full run, `zig build test` combines `test-suite` (the correctness tests) and
 `test-tools` (the generated corpus, MCP and maintainer tools). CI builds them on separate
 runners so the CLI and the test binary can compile at the same time on arm64 Linux.
+On Linux and macOS, CI runs `zig build test-suite -Dshard=1/2` and `-Dshard=2/2`
+in parallel. Each runner builds for its own CPU. The full test name determines which
+part runs it, even if discovery order changes. Omit `-Dshard` to run both parts locally.
 
 `test_runner.zig` reports results in declaration order across parallel workers (`BLAZE_TEST_JOBS`).
 Use `BLAZE_TEST_TIMES=1 zig build test` or `dev ci RUN '^TIME '` to see tests that took

@@ -5,6 +5,7 @@
 //! program was compiled with all of them. Each filter must match one, so a misspelled one fails.
 //!
 //! Without a filter every test runs but those of `hardware`.
+//! --shard=I/N runs one of N disjoint parts of that selection, numbered from 1.
 //!
 //! BLAZE_TEST_JOBS sets the number of workers (default: one per CPU, at most 12).
 //! BLAZE_TEST_TIMES prints elapsed milliseconds for tests taking at least a second.
@@ -44,8 +45,14 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     };
     var unmatched = false;
+    var shard: ?Shard = null;
     var filters: std.ArrayList([]const u8) = .empty;
     for (args[1..]) |arg| {
+        if (std.mem.cutPrefix(u8, arg, "--shard=")) |part| {
+            if (shard != null) return error.DuplicateShard;
+            shard = try Shard.parse(part);
+            continue;
+        }
         const filter = std.mem.cutPrefix(u8, arg, "--filter=") orelse continue;
         try filters.append(init.arena.allocator(), filter);
         for (builtin.test_functions) |t| {
@@ -55,7 +62,46 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("no test has \"{s}\" in its name; a name is the file's path under src with dots, .test. and the title (src/all_tests.zig must import the file)\n", .{filter});
         }
     }
-    return if (unmatched) 1 else supervise(init, filters.items);
+    return if (unmatched) 1 else supervise(init, filters.items, shard);
+}
+
+const Shard = struct {
+    number: u32,
+    count: u32,
+
+    fn parse(text: []const u8) error{InvalidShard}!Shard {
+        const part, const total = std.mem.cut(u8, text, "/") orelse return error.InvalidShard;
+        const number = std.fmt.parseUnsigned(u32, part, 10) catch return error.InvalidShard;
+        const count = std.fmt.parseUnsigned(u32, total, 10) catch return error.InvalidShard;
+        if (number == 0 or number > count) return error.InvalidShard;
+        return .{ .number = number, .count = count };
+    }
+
+    // Each runner compiles for its own CPU. Declaration order can differ between builds.
+    fn owns(shard: Shard, name: []const u8) bool {
+        std.debug.assert(shard.number != 0);
+        std.debug.assert(shard.number <= shard.count);
+        return std.hash.Wyhash.hash(0, name) % shard.count == shard.number - 1;
+    }
+};
+
+test "shards partition the selected names regardless of discovery order" {
+    for ([_][]const u8{ "", "1", "0/2", "1/0", "3/2", "1/2/3", "1/-1" }) |bad|
+        try testing.expectError(error.InvalidShard, Shard.parse(bad));
+    const parts = [_]Shard{ try .parse("3/3"), try .parse("1/3"), try .parse("2/3") };
+    var sizes: [parts.len]u32 = @splat(0);
+    for (0..100) |i| {
+        var buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "module.test.case {d}", .{i});
+        var owners: u32 = 0;
+        for (parts, &sizes) |part, *size| if (part.owns(name)) {
+            owners += 1;
+            size.* += 1;
+        };
+        try testing.expectEqual(1, owners);
+        try testing.expect((try Shard.parse("1/1")).owns(name));
+    }
+    for (sizes) |size| try testing.expect(size > 0);
 }
 
 fn matches(name: []const u8, filter: []const u8) bool {
@@ -186,19 +232,27 @@ fn setting(init: std.process.Init, name: []const u8, default: u32) !u32 {
     return value;
 }
 
-fn supervise(init: std.process.Init, filters: []const []const u8) !u8 {
+fn supervise(init: std.process.Init, filters: []const []const u8, shard: ?Shard) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
     const tests = builtin.test_functions;
     const jobs = @min(tests.len, try setting(init, "BLAZE_TEST_JOBS", @intCast(@min(12, std.Thread.getCpuCount() catch 1))));
     var chosen: std.ArrayList(u32) = try .initCapacity(arena, tests.len);
+    var total: usize = 0;
     for (tests, 0..) |t, i| {
         const wanted = if (filters.len != 0) for (filters) |filter| {
             if (matches(t.name, filter)) break true;
         } else false else for (hardware) |prefix| {
             if (std.mem.startsWith(u8, t.name, prefix)) break false;
         } else true;
-        if (wanted) chosen.appendAssumeCapacity(@intCast(i));
+        if (!wanted) continue;
+        total += 1;
+        if (shard) |part| if (!part.owns(t.name)) continue;
+        chosen.appendAssumeCapacity(@intCast(i));
+    }
+    if (shard) |part| {
+        std.debug.print("shard {d}/{d}: {d} of {d} tests\n", .{ part.number, part.count, chosen.items.len, total });
+        if (chosen.items.len == 0) return error.EmptyShard;
     }
     const order = chosen.items;
     const results = try arena.alloc(Outcome, tests.len);
