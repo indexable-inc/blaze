@@ -363,7 +363,7 @@ test "a loop that writes, calls, or leaves for another reason than its byte stay
             // The way back that is there twice would be joined before the search saw it.
             var arena: std.heap.ArenaAllocator = .init(a);
             defer arena.deinit();
-            _ = try @import("../../ir/opt/loop_lanes.zig").run(a, &f, arena.allocator());
+            _ = try @import("../../ir/opt.zig").testing.loop_lanes.run(a, &f, arena.allocator());
         }
         try std.testing.expect(!vectors(&f));
     }

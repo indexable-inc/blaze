@@ -49,6 +49,9 @@ pub const Rewrite = @import("opt/rewrite.zig");
 /// Which bits of a word anything reads.
 pub const wanted = @import("opt/wanted.zig");
 
+/// Which blocks are the loops of a function, and which loop is in which.
+pub const loop_tree = @import("opt/loop_tree.zig");
+
 // What was counted while a program ran.
 pub const profile = @import("opt/profile.zig");
 

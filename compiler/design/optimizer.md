@@ -22,7 +22,7 @@ All three, measured in turns on one machine, and shown again for every release:
 | Scalar rules are data, each proved for all values | there: `rules.zig`, `vector_rules.zig`, proofs in `packages/proofs` |
 | Control flow is data flow: `Option`, `match` and drop flags dissolve | there: `thread.zig`, `joins.zig` |
 | The front end hands over a loop with its body in it | there for `yields`: [loops](/compiler/design/loops.md) |
-| **One loop form** | in part: `loop_form.zig` reads the loop, `loop_lanes.zig` runs maps and checked sums in lanes. `byte_search`, `scev` and what is left of `autovec` still match loops of their own shape |
+| **One loop form** | in part: `loop_form.zig` reads the loop, `loop_lanes.zig` runs maps and checked sums in lanes, `loop_search.zig` looks at 16 places at once. `scev` and what is left of `autovec` still match loops of their own shape |
 | **One plan for registers, order and calls** | **no.** A value has one place for its whole life, instructions stay in the order they were written |
 | **What was learned is kept** | **no.** The search finds rules, people carry them over |
 
@@ -130,6 +130,6 @@ field, and a flag goes into spare bits. This comes after 1 and 2, since they say
    instructions: in innermost loops, in those that the form reads completely, in those where a schedule is possible, and where it also pays.
 2. The emitter for maps and sums with checks. Done, and `checked`, `reductions`, `periodic` and `loop_egraph` are gone. Of `autovec` there is still
    what does four turns in scalar registers with one question.
-3. Ways out: searches. Delete `byte_search` and `fusion`. Then conditions as masks, then `scev`.
+3. Ways out: searches. Done, and `byte_search` is gone. Then `fusion`, then conditions as masks, then `scev`.
 4. Lives that split, own conventions, order. At the same time as 1 to 3, since it touches only `codegen`.
 5. The kept results. At the same time as well.
