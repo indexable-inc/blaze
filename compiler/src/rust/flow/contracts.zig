@@ -288,7 +288,7 @@ const Grid = struct {
 /// The value inside the success that lowering puts around an exit of a function that returns `T ! E`.
 fn success(b: *const h.Body, e: h.Expr) ?h.Expr {
     const node = b.exprs[@backingInt(e)];
-    if (node != .call or !h.succeeds(b.exprs, node.call.callee)) return null;
+    if (node != .call or !h.wraps(b.exprs, node.call.callee)) return null;
     return b.list(node.call.args)[0];
 }
 

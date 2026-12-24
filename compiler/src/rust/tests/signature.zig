@@ -10,7 +10,13 @@ const lib =
     \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop {} impl Copy for i32 {} impl Copy for bool {} impl<T> Copy for &T {}
     \\#[lang="freeze"] pub unsafe auto trait Freeze {}
     \\pub enum Outcome<T, E> { #[lang="Ok"] Good(T), #[lang="Err"] Bad(E) }
-    \\#[lang="error_union"] pub struct Set<M>(M); #[lang="error_union_from"] pub trait Fits<T> { type P; }
+    \\#[lang="error_union"] pub struct Set<M: Members>(pub M::Repr); pub trait Members { type Repr; } pub enum Two<A, B> { First(A), Second(B) }
+    \\impl<A, B> Members for (A, B) { type Repr = Two<A, B>; } #[lang="error_union_from"] pub trait Fits<T> { type P; }
+    \\pub trait Inject<S, P> { fn inject(move x: S) -> Self; } impl<A, B> Inject<A, ()> for Set<(A, B)> { fn inject(move x: A) -> Self { Set(Two::First(move x)) } }
+    \\impl<A, B> Inject<B, ((),)> for Set<(A, B)> { fn inject(move x: B) -> Self { Set(Two::Second(move x)) } }
+    \\#[lang="error_union_widen"] pub fn widen<S, U>(move x: S) -> U where U: Fits<S> + Inject<S, <U as Fits<S>>::P> { <U as Inject<S, <U as Fits<S>>::P>>::inject(move x) }
+    \\extern "C" { fn exit(code: i32) -> !; } #[lang="panic"] fn failed(_: &'static str) -> ! { unsafe(ffi) { exit(77) } }
+    \\pub enum Choice<T> { #[lang="Some"] Has(T), #[lang="None"] Missing }
     \\pub enum Flow<B, C> { #[lang="Continue"] Go(C), #[lang="Break"] Stop(B) }
     \\#[lang="Try"] pub trait Try { type Output; type Residual; #[lang="from_output"] fn from_output(move x: Self::Output) -> Self; #[lang="branch"] fn branch(move self) -> Flow<Self::Residual, Self::Output>; }
     \\#[lang="FromResidual"] pub trait FromResidual<R> { #[lang="from_residual"] fn from_residual(move r: R) -> Self; }
@@ -163,7 +169,8 @@ test "rust.signature conditions speak of the answer by its name" {
     try table(&.{
         .{ "fn f(x: i32) -> i32 ensures result == x { x }", null },
         .{ "fn f(x: i32) -> i32 ! Zero ensures result == x { x }", null },
-        .{ "fn f(x: i32) -> i32 ! Zero ensures result == x { if x == 0 { fail Zero() } x }", "not proved, 256 inputs tried" },
+        .{ "fn f(x: i32) -> i32 ! Zero ensures result == x { if x == 0 { fail Zero() } x }", null },
+        .{ "fn f(x: i32) -> i32 ! Zero ensures result ^ x == 0 { if x == 0 { fail Zero() } x }", "inputs tried" },
         .{ "struct Pair { left: i32 } fn f() -> Pair ensures result.left == 1 { Pair { left: 1 } }", "not proved" },
         .{ "fn f(result: i32) -> i32 ensures result > 0 { 1 }", "give the parameter `result` another name" },
         .{ "fn f(x: i32) -> i32 requires result > 0 { x }", "result" },
@@ -199,9 +206,8 @@ test "rust.signature `before` keeps what holds on entry" {
         .{ "fn f(x: i32) -> i32 requires before(x) == 1 { x }", "before" },
         .{ "fn f(x: i32) -> i32 ensures result == before(true) { x }", "mismatched_types" },
     });
-    const stop = "extern \"C\" { fn exit(code: i32) -> !; } #[lang=\"panic\"] fn failed(_: &'static str) -> ! { unsafe(ffi) { exit(77) } } ";
     const list = "type List(n: i32) impl List { fn len(self) -> i32 { self.n } fn push(mut self) { self.n = 4; } } ";
     // The list is changed in between, and lent the whole time.
-    try runs(stop ++ list ++ "fn add(mut v: List) ensures v.len() == before(v.len()) + 1 { v.push() } fn f() -> i32 { let mut v = List(n: 3); add(mut v); v.n }", 4);
-    try runs(stop ++ list ++ "fn add(mut v: List) -> i32 ! Zero ensures result == before(v.len()) { let n = v.n; v.push(); if n == 0 { fail Zero() } n } fn f() -> i32 { let mut v = List(n: 9); match add(mut v) { Outcome::Good(n) => n + v.n, Outcome::Bad(_) => 0 } }", 13);
+    try runs(list ++ "fn add(mut v: List) ensures v.len() == before(v.len()) + 1 { v.push() } fn f() -> i32 { let mut v = List(n: 3); add(mut v); v.n }", 4);
+    try runs(list ++ "fn add(mut v: List) -> i32 ! Zero ensures result == before(v.len()) { let n = v.n; v.push(); if n == 0 { fail Zero() } n } fn f() -> i32 { let mut v = List(n: 9); match add(mut v) { Outcome::Good(n) => n + v.n, Outcome::Bad(_) => 0 } }", 13);
 }

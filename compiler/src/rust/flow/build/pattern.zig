@@ -568,6 +568,13 @@ fn measure(s: anytype, o: hir.Origin, p: g.Place, op: g.BinaryOp, n: u32, miss: 
     try s.end(mark, o);
 }
 
+/// What the only field of the variant in `p` is, where every way here made that variant.
+pub fn payload(s: anytype, o: hir.Origin, at: g.Place, t: ty.Term, p: hir.Pat) !g.Place {
+    const index = s.t.pat_resolution[@backingInt(p)].variant;
+    const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapPatternLayout;
+    return s.project(try within(s, o, at, info, index, null), .{ .field = .{ .index = 0, .ty = s.ts.items(info.elems)[0].term() } });
+}
+
 /// The fields of one variant, after the test for it when `miss` is given.
 fn within(s: anytype, o: hir.Origin, p: g.Place, info: Variant, index: u32, miss: ?g.Block) anyerror!g.Place {
     const t = info.tag orelse return p;

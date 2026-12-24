@@ -871,6 +871,15 @@ test "rust.contracts the proof of subscripts proves a condition, and its caller 
     });
 }
 
+test "rust.contracts a value is proved at the exits that give one" {
+    // What a caller has to see is that the check is gone, so the function must not panic.
+    const types = panicking ++ "type Outcome<T, E> { #[lang=\"Ok\"] Good(T) | #[lang=\"Err\"] Bad(E) } ";
+    try each(.blaze2027, &.{
+        .{ types ++ "fn half(x: u32) -> u32 ! u8 never panic ensures result < 50 { if x == 0 { fail 1 } if x >= 100 { fail 2 } if x == 7 { return 49 } x / 2 }", null },
+        .{ types ++ "fn half(x: u32) -> u32 ! u8 never panic ensures result < before(x) { if x < 2 { fail 1 } x / 2 }", null },
+    });
+}
+
 test "rust.contracts a value on entry takes part in a proof" {
     const caller = "fn caller(t: &[u8; 16], x: u64) -> u8 never panic { t[low(x)] }" ++ panicking;
     try each(.blaze2027, &.{

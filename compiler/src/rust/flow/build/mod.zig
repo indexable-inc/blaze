@@ -69,7 +69,8 @@ const Builder = struct {
     waiting: usize = 0,
     /// The last expression that was a scope of temporaries by itself. Its operands end in one order with them.
     root: ?E = null,
-    post: ?struct { target: g.Block, mark: usize } = null,
+    /// Where an exit goes while conditions on the result are open. An error goes `past` those that speak of the value.
+    post: ?struct { target: g.Block, past: ?g.Block = null, mark: usize } = null,
     in_condition: bool = false,
     /// The operation being made is `root`.
     rooted: bool = false,
@@ -834,6 +835,14 @@ const Builder = struct {
         const o = s.h.expr_origins[i];
         const e = if (clause.ensures) blk: {
             const closure = s.h.exprs[i].closure;
+            if (clause.success) {
+                const arm = s.h.list(s.h.exprs[@backingInt(closure.body)].match.arms)[0];
+                const name = s.h.list(s.h.pats[@backingInt(arm.pat)].tuple_struct.elems)[0];
+                try s.declare(name, o);
+                const value = try pattern.payload(s, o, .of(.ret), s.locals.items[@backingInt(g.Local.ret)].ty, arm.pat);
+                try s.assign(.of(s.map.get(s.h.pats[@backingInt(name)].bind.local).?), .{ .ref = .{ .place = value, .region = .erased, .kind = .shared } }, o);
+                break :blk arm.body;
+            }
             const p = closure.params[0].pat;
             if (s.simple(p)) {
                 try s.declare(p, o);
@@ -1305,7 +1314,7 @@ const Builder = struct {
             .return_ => |v| {
                 if (s.in_condition) return error.GapTailCall;
                 try s.bodyResult(i, v, .of(.ret), o);
-                if (s.post) |post| try s.leave(post.mark, .{ .goto = post.target }, o) else try s.leave(0, .return_, o);
+                if (s.post) |post| try s.leave(post.mark, .{ .goto = if (s.h.succeeds(v)) post.target else post.past orelse post.target }, o) else try s.leave(0, .return_, o);
                 s.start(try s.block());
             },
             .closure => try closures.emit(s, i, t, d, o),
@@ -1478,6 +1487,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         for (h.befores) |entry| if (!facts.contracts.proved(entry.clause)) try s.remember(entry);
         for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) {
             if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
+            if (clause.success and s.post.?.past == null) s.post.?.past = try s.block();
         };
         for (h.input_bounds) |bound| try s.measured(bound.pat, bound.limit, true);
         if (h.output_limit != .none and s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
@@ -1489,8 +1499,13 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         try s.end(post.mark, o);
         s.finish(.{ .goto = post.target }, o);
         s.start(post.target);
+        if (post.past) |past| {
+            for (h.contracts, 0..) |clause, index| if (clause.success and !facts.contracts.proved(index)) try s.condition(clause, index);
+            s.finish(.{ .goto = past }, o);
+            s.start(past);
+        }
         if (h.output_limit.unwrap()) |limit| try s.measured(null, limit, false);
-        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause, index);
+        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !clause.success and !facts.contracts.proved(index)) try s.condition(clause, index);
     }
     try s.end(0, o);
     s.finish(.return_, o);

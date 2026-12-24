@@ -238,7 +238,7 @@ pub fn Context(comptime Q: type) type {
                 depth -= 1;
                 const parent = c.stack[depth];
                 const inside = switch (c.b.exprs[@backingInt(parent)]) {
-                    .call => |x| return h.succeeds(c.b.exprs, x.callee),
+                    .call => |x| return h.wraps(c.b.exprs, x.callee),
                     .block => |x| x.tail.unwrap() == child,
                     .if_ => |x| x.then == child or x.else_.unwrap() == child,
                     .match => |x| for (c.b.list(x.arms)) |arm| {
@@ -1267,7 +1267,7 @@ pub fn Context(comptime Q: type) type {
             if (c.success_body == null or !@import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[i]))) return false;
             // Lowering has wrapped every exit of `T ! E`, the omitted ones too.
             const body = c.b.exprs[@backingInt(c.success_body.?)];
-            if (body == .call and h.succeeds(c.b.exprs, body.call.callee)) return false;
+            if (body == .call and h.wraps(c.b.exprs, body.call.callee)) return false;
             // An omitted exit contributes no errors. Check Try and its output
             // in the body pass once the error set is known.
             if (c.leaving) |l| if (c.output == l.output) return true;

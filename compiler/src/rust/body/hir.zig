@@ -287,6 +287,12 @@ pub const Body = struct {
         }
     };
 
+    /// Whether an exit with `e` gives the value of a function that returns `T ! E`. Every other exit is an error: `fail` or `?`.
+    pub fn succeeds(self: *const Body, e: Opt(Expr)) bool {
+        const node = self.exprs[@backingInt(e.unwrap() orelse return false)];
+        return node == .call and wraps(self.exprs, node.call.callee);
+    }
+
     pub fn hasContracts(self: *const Body) bool {
         return self.contracts.len != 0 or self.input_bounds.len != 0 or self.output_limit != .none;
     }
@@ -357,7 +363,7 @@ pub const Param = struct { pat: Pat, ty: Opt(TyNode) };
 
 /// Whether `callee` is the variant that lowering puts around an exit of a function that returns `T ! E`. Nothing that a
 /// program writes has a language item for its path.
-pub fn succeeds(exprs: []const Node, callee: Expr) bool {
+pub fn wraps(exprs: []const Node, callee: Expr) bool {
     const node = exprs[@backingInt(callee)];
     return node == .path and node.path.base == .lang and node.path.base.lang == .Ok;
 }
