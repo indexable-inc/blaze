@@ -36,7 +36,6 @@
 use core::alloc::Allocator;
 use core::fmt;
 use core::simd::Simd;
-use core::simd::cmp::SimdOrd as _;
 use core::simd::num::SimdUint as _;
 
 use blaze_own::{Ascii, String, Vec};
@@ -390,19 +389,22 @@ pub fn is_encoding(text: &str, bytes: &[u8]) -> bool {
 
 /// Sixteen bytes from 32 digits of either case, or `None` where one is no digit.
 ///
-/// Counted down from the top of a byte, `0` to `9` are F6 to FF and nothing else is, so taking six away without
-/// going below zero leaves F0 to F9 for them alone. Letters are counted from A, and ten added without going above FF.
+/// Each table returns the nibble with bit 4 set on a match and zero otherwise,
+/// including out-of-range lanes. Only one table can match. Bit 4 survives
+/// the AND of two lanes exactly when both digits are valid.
 #[inline(always)]
 fn decode16(text: &[u8; 32]) -> Option<[u8; 16]> {
     let value = |c: V16| {
-        let digit = (c + V16::splat(255 - b'9')).saturating_sub(V16::splat(6)) - V16::splat(0xF0);
-        let letter = ((c & V16::splat(0xDF)) - V16::splat(b'A')).saturating_add(V16::splat(10));
-        digit.simd_min(letter)
+        let digits = V16::from_array([16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 0, 0, 0, 0, 0, 0]);
+        let letters = V16::from_array([26, 27, 28, 29, 30, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let digit = digits.swizzle_dyn(c - V16::splat(b'0'));
+        let letter = letters.swizzle_dyn((c | V16::splat(32)) - V16::splat(b'a'));
+        digit | letter
     };
     let (halves, _) = text.as_chunks::<16>();
     let (high, low) = V16::from_array(halves[0]).deinterleave(V16::from_array(halves[1]));
     let (high, low) = (value(high), value(low));
-    ((high | low).reduce_max() < 16).then(|| ((high << V16::splat(4)) | low).to_array())
+    ((high & low).reduce_min() >= 16).then(|| ((high << V16::splat(4)) | (low & V16::splat(15))).to_array())
 }
 
 /// Decodes blocks of 32 digits to the start of `out`, up to the first that holds something else, and the rest one
@@ -410,14 +412,18 @@ fn decode16(text: &[u8; 32]) -> Option<[u8; 16]> {
 fn decode_text(text: &[u8], out: &mut [u8]) -> Result<(), DecodeError> {
     let (blocks, _) = text.as_chunks::<32>();
     let (places, _) = out.as_chunks_mut::<16>();
-    let mut done = 0;
-    for (block, place) in blocks.iter().zip(places) {
-        let Some(bytes) = decode16(block) else { break };
+    let pairs = blocks.iter().zip(places);
+    let mut done = pairs.len();
+    for (index, (block, place)) in pairs.enumerate() {
+        let Some(bytes) = decode16(block) else {
+            done = index;
+            break;
+        };
         *place = bytes;
-        done += 16;
     }
-    decode_with(false, &text[2 * done..], &mut out[done..]).map_err(|error| match error {
-        DecodeError::NotADigit { at, byte } => DecodeError::NotADigit { at: at + 2 * done, byte },
+    let offset = 32 * done;
+    decode_with(false, &text[offset..], &mut out[16 * done..]).map_err(|error| match error {
+        DecodeError::NotADigit { at, byte } => DecodeError::NotADigit { at: at + offset, byte },
         other => other,
     })
 }

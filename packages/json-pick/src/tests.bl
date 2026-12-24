@@ -2,6 +2,33 @@ use blaze_own::{Alloc, Erased};
 
 use crate::{Picked, Picker, Paths};
 
+#[test]
+fn the_first_special_byte_in_a_string_is_exact() {
+    for at in 0..8 {
+        for byte in 0..=u8::MAX {
+            let mut input = *b"ab\xc3\xa9xyz!";
+            input[at] = byte;
+            let first = crate::specials(u64::from_le_bytes(input)).trailing_zeros() as usize / 8;
+            assert_eq!(first, if matches!(byte, 0..=31 | b'"' | b'\\') { at } else { 8 });
+        }
+    }
+}
+
+#[test]
+fn digits_end_before_the_first_other_byte() {
+    for len in 0..=24 {
+        let mut input = [b'7'; 32];
+        let short = &input[..len];
+        assert_eq!(crate::digits(short), (len > 0).then_some(&short[len..]));
+        for byte in 0..=u8::MAX {
+            if !byte.is_ascii_digit() {
+                input[len] = byte;
+                assert_eq!(crate::digits(&input), (len > 0).then_some(&input[len..]));
+            }
+        }
+    }
+}
+
 /// What stands at each of `paths` (`a.b`, or nothing for the whole value) in `text`, and where the value ends.
 fn pick(paths: [&str], text: &str, alloc: Alloc<'_>) -> (Option<usize>, std::vec::Vec<std::string::String>) {
     let mut tree = Paths::new_in(alloc);
@@ -38,6 +65,25 @@ fn values_come_out_as_they_are_spelled() {
 fn the_last_of_two_equal_keys_counts() {
     picks(&["a", "a.b"], r#"{"a":{"b":1},"a":{"c":2}}"#, &[r#"{"c":2}"#, "-"]);
     picks(&["a"], r#"{"\u0061":1}"#, &["1"]);
+}
+
+#[test]
+fn length_collisions_and_escapes_still_match_the_whole_key() {
+    let long = "a".repeat(65);
+    let input = format!(r#"{{"a":1,"{long}":2, "b":3 , "\u00e9" : 4}}"#);
+    picks(&["a", "é"], &input, &["1", "4"]);
+    picks(&[&long, "a"], &input, &["2", "1"]);
+}
+
+#[test]
+fn unselected_members_are_checked_even_after_a_match() {
+    let heap = Erased::new(std::alloc::Global);
+    for value in ["-", "01", "-01", "1.", "1e", "1e+", "truex", "fals", "nul", r#""\q""#, "[1,]", r#"{"k":}"#] {
+        let text = format!(r#"{{"a":1,"other":{value}}}"#);
+        let (end, _) = pick(&["a"], &text, heap.handle());
+        assert_eq!(end, None, "{text}");
+    }
+    picks(&["a"], r#"{"a":1,"x":-0.3e-8,"y":"é\n","z":[false,null],"\u0061":2}"#, &["2"]);
 }
 
 #[test]
