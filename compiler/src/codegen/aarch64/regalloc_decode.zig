@@ -441,6 +441,8 @@ fn lanes(w: u32) ?Step {
         else => switch (w >> 11 & 31) {
             // SUB and CMTST share an opcode, as FADD and FSUB, FDIV and FRECPS do.
             0x05, 0x06, 0x07, 0x08 => joined,
+            // ADDP.
+            0x17 => joined,
             0x10 => if (w >> 29 & 1 == 1) joined else two,
             0x1A => if (w >> 23 & 1 == 1) joined else two,
             0x1F => joined,
