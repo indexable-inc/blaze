@@ -177,19 +177,18 @@ test "rust.ext_types a function of another crate says its errors" {
 
 fn public(comptime source: []const u8) []const u8 {
     @setEvalBranchQuota(200_000);
-    var out: []const u8 = "";
-    var rest = source;
-    while (std.mem.find(u8, rest, "struct ")) |at| {
-        out = out ++ rest[0..at] ++ "pub struct ";
-        rest = rest[at + "struct ".len ..];
+    // A library signature also exposes the trait of a projected type such as Try::Output.
+    var library = source;
+    inline for (.{ "struct ", "enum ", "trait " }) |kind| {
+        var out: []const u8 = "";
+        var rest = library;
+        while (std.mem.find(u8, rest, kind)) |at| {
+            out = out ++ rest[0..at] ++ "pub " ++ kind;
+            rest = rest[at + kind.len ..];
+        }
+        library = out ++ rest;
     }
-    rest = out ++ rest;
-    out = "";
-    while (std.mem.find(u8, rest, "enum ")) |at| {
-        out = out ++ rest[0..at] ++ "pub enum ";
-        rest = rest[at + "enum ".len ..];
-    }
-    return out ++ rest;
+    return library;
 }
 
 test "rust.ext_types omitted exits still require unit success after error inference" {
