@@ -186,6 +186,7 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vsub_u16x8 => wrapping(u16, .sub, x, y),
         .vsub_u32x4 => wrapping(u32, .sub, x, y),
         .vsub_u64x2 => wrapping(u64, .sub, x, y),
+        .vmul_u8x16 => wrapping(u8, .mul, x, y),
         .vmul_u16x8 => wrapping(u16, .mul, x, y),
         .vmul_u32x4 => wrapping(u32, .mul, x, y),
         .vmul_u64x2 => wrapping(u64, .mul, x, y),

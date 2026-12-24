@@ -449,6 +449,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vsub_u16x8 => enc.neonBinary(0x6e608400, out_reg, n, m),
         .vsub_u32x4 => enc.neonBinary(0x6ea08400, out_reg, n, m),
         .vsub_u64x2 => enc.neonBinary(0x6ee08400, out_reg, n, m),
+        .vmul_u8x16 => enc.neonBinary(0x4e209c00, out_reg, n, m),
         .vmul_u16x8 => enc.neonBinary(0x4e609c00, out_reg, n, m),
         .vmul_u32x4 => enc.neonBinary(0x4ea09c00, out_reg, n, m),
         .veq_u8x16 => enc.neonBinary(0x6e208c00, out_reg, n, m),
