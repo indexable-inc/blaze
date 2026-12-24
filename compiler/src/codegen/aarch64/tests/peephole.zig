@@ -245,6 +245,63 @@ test "a carry that only a branch reads is the condition of the branch" {
     };
 }
 
+test "a branch over a jump tests the opposite condition once" {
+    const a = std.testing.allocator;
+    for ([_]u32{ enc.cbz(1, 2), enc.cbnz(1, 2), enc.bCond(.lt, 2), enc.bCond(.ge, 2) }) |cond| {
+        const old = [_]u32{ enc.cmpImm(1, 3), cond, enc.b(3), enc.movReg(0, 2), enc.RET, enc.movReg(0, 3), enc.RET };
+        var words = old;
+        var cuts: [old.len]u32 = undefined;
+        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        try std.testing.expectEqual(old.len - 1, n);
+        const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+        try proof.prove(a, in);
+        words[1] ^= if (cond >> 24 == 0x54) @as(u32, 1) else 1 << 24;
+        try std.testing.expect(try refused(in));
+    }
+}
+
+test "a bit branch over a jump keeps its bit and branches the other way" {
+    const a = std.testing.allocator;
+    const mask = enc.encodeLogicalImm64(@as(u64, 1) << 31).?;
+    const old = [_]u32{ enc.andImm(9, 1, mask), enc.cbnz(9, 2), enc.b(3), enc.movReg(0, 2), enc.RET, enc.movReg(0, 3), enc.RET };
+    var words = old;
+    var cuts: [old.len]u32 = undefined;
+    const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{0}, .cuts = &cuts });
+    try std.testing.expectEqual(old.len - 2, n);
+    try std.testing.expectEqual(@as(u32, 0x3600_0000 | 31 << 19 | 3 << 5 | 1), words[0]);
+    const in: proof.Input = .{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts };
+    try proof.prove(a, in);
+    words[0] ^= 1 << 24;
+    try std.testing.expect(try refused(in));
+}
+
+test "a branch over a jump relocates a loop back edge" {
+    try expectStream(
+        &.{ enc.movReg(0, 2), enc.cbz(1, 2), enc.b(-2), enc.RET },
+        &.{ enc.movReg(0, 2), enc.cbnz(1, -1), enc.RET },
+    );
+}
+
+test "a bit branch over a jump must reach the destination" {
+    const a = std.testing.allocator;
+    const words = try a.alloc(u32, 8194);
+    defer a.free(words);
+    @memset(words, enc.RET);
+    words[0] = 0x3600_0000 | 2 << 5 | 1;
+    words[1] = enc.b(8192);
+    try std.testing.expectEqual(words.len, try ph.optimize(a, words, .strict, .{}));
+    words[1] = enc.b(8191);
+    try std.testing.expectEqual(words.len - 1, try ph.optimize(a, words, .strict, .{}));
+    try std.testing.expectEqual(@as(u32, 0x3700_0000 | 8191 << 5 | 1), words[0]);
+}
+
+test "a branch over a jump keeps a second entry to that jump" {
+    const old = [_]u32{ enc.cbz(2, 2), enc.cbnz(1, 2), enc.b(3), enc.movReg(0, 2), enc.RET, enc.movReg(0, 3), enc.RET };
+    var words = old;
+    const n = try ph.optimize(std.testing.allocator, &words, .strict, .{});
+    try std.testing.expectEqualSlices(u32, &old, words[0..n]);
+}
+
 test "a bit that only a branch reads is asked by the branch" {
     const a = std.testing.allocator;
     for ([_]u6{ 0, 5, 31, 32, 63 }) |k| for ([_]bool{ false, true }) |nonzero| for ([_]u5{ 9, 1 }) |t| for ([_]bool{ false, true }) |once| {

@@ -338,6 +338,20 @@ fn addOverflow(a: u32, b: u32, c: u32) ?[2]u32 {
     if (c & 0xBFE0_0800 == 0x9A80_0000 and (c >> 12 & 14) == 2) return .{ adds, c ^ (1 << 12) };
     return null;
 }
+/// A conditional that skips one jump can branch straight to the jump's
+/// destination. AL and NV are both unconditional on AArch64.
+fn branchOverJump(test_word: u32, jump: u32) ?u32 {
+    const kind = Branch.decode(test_word) orelse return null;
+    if (kind == .direct or kind.target(test_word, 0) != 2) return null;
+    const distance = Branch.direct.target(jump, 0);
+    if (kind == .bit) {
+        if (std.math.cast(i14, distance) == null) return null;
+    } else if (std.math.cast(i19, distance) == null) return null;
+    const flags = test_word >> 24 == 0x54;
+    if (flags and test_word & 14 == 14) return null;
+    return kind.relocate(test_word ^ (if (flags) @as(u32, 1) else 1 << 24), distance);
+}
+
 /// `adc xR, xzr, xzr; cbz/cbnz xR`: the flags have the carry already. They stay as they were, so whoever reads them
 /// behind the branch reads the same.
 fn carryBranch(a: u32, b: u32) ?u32 {
@@ -527,6 +541,19 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         }
         const a = w[0];
         map[i] = out;
+        // The preceding word can itself be a fused bit test. The jump owns
+        // the retained word for relocation, but cannot be entered separately.
+        // Two consecutive jumps are the full-range edges of a long branch.
+        // Only shorten a diamond with a real fallthrough.
+        if (a >> 26 == 5 and w.len >= 2 and w[1] >> 26 != 5 and entries[i].incoming == 0 and out != 0 and map[i - 1] == out - 1) {
+            if (branchOverJump(words[out - 1], a)) |reversed| {
+                words[out - 1] = reversed;
+                map[i] = out - 1;
+                entries[i].inside = true;
+                i += 1;
+                continue;
+            }
+        }
         if (Constant.init(w, entries[i..])) |c| {
             const known = std.mem.findScalar(u64, literals.items, c.value) orelse literals.items.len;
             if (known == literals.items.len) try literals.append(allocator, c.value);
