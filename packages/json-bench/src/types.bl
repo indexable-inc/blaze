@@ -1,0 +1,425 @@
+//! The types of [json-benchmark](https://github.com/serde-rs/json-benchmark), with the names that
+//! stand in its files.
+
+use std::collections::BTreeMap;
+
+use blaze_text::Show;
+use blaze_typed::{Record, Sink, Source, Take, Tell, fill_fields, take_name, tell_fields, tell_name};
+
+/// A map whose keys are numbers in quotes.
+type ById<T> = BTreeMap<u32, T>;
+
+#[derive(Clone, Copy, Default)]
+type Shape {
+    #[default]
+    FeatureCollection |
+    Feature |
+    Polygon
+}
+
+impl Tell for Shape {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        tell_name(self, mut to)
+    }
+}
+
+impl Take for Shape {
+    fn take<S: Source>(mut from: S) -> Result<Shape, S::Error> {
+        take_name(mut from)
+    }
+}
+
+#[derive(Default)]
+type Canada(r#type: Shape, features: Vec<Feature>)
+
+impl Record for Canada {}
+
+#[derive(Default)]
+type Feature(r#type: Shape, properties: BTreeMap<String, String>, geometry: Geometry)
+
+impl Record for Feature {}
+
+#[derive(Default)]
+type Geometry(r#type: Shape, coordinates: Vec<Vec<(f32, f32)>>)
+
+impl Record for Geometry {}
+
+#[derive(Default)]
+type CitmCatalog(
+    areaNames: ById<String>,
+    audienceSubCategoryNames: ById<String>,
+    blockNames: ById<String>,
+    events: ById<Event>,
+    performances: Vec<Performance>,
+    seatCategoryNames: ById<String>,
+    subTopicNames: ById<String>,
+    subjectNames: ById<String>,
+    topicNames: ById<String>,
+    topicSubTopics: ById<Vec<u32>>,
+    venueNames: BTreeMap<String, String>,
+)
+
+impl Record for CitmCatalog {}
+
+#[derive(Default)]
+type Event(
+    description: (),
+    id: u32,
+    logo: Option<String>,
+    name: String,
+    subTopicIds: Vec<u32>,
+    subjectCode: (),
+    subtitle: (),
+    topicIds: Vec<u32>,
+)
+
+impl Record for Event {}
+
+#[derive(Default)]
+type Performance(
+    eventId: u32,
+    id: u32,
+    logo: Option<String>,
+    name: (),
+    prices: Vec<Price>,
+    seatCategories: Vec<SeatCategory>,
+    seatMapImage: (),
+    start: u64,
+    venueCode: String,
+)
+
+impl Record for Performance {}
+
+#[derive(Default)]
+type Price(amount: u32, audienceSubCategoryId: u32, seatCategoryId: u32)
+
+impl Record for Price {}
+
+#[derive(Default)]
+type SeatCategory(areas: Vec<Area>, seatCategoryId: u32)
+
+impl Record for SeatCategory {}
+
+#[derive(Default)]
+type Area(areaId: u32, blockIds: Empty)
+
+impl Record for Area {}
+
+/// A list with nothing in it.
+#[derive(Clone, Copy, Default)]
+type Empty()
+
+impl Tell for Empty {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.start_list(0)?;
+        to.end()
+    }
+}
+
+impl Take for Empty {
+    fn take<S: Source>(mut from: S) -> Result<Empty, S::Error> {
+        if from.start_list()? { Err(from.refused("an empty list")) } else { Ok(Empty {}) }
+    }
+}
+
+#[derive(Default)]
+type Twitter(statuses: Vec<Status>, search_metadata: SearchMetadata)
+
+impl Record for Twitter {}
+
+/// A number that is written as a text.
+#[derive(Clone, Copy, Default)]
+type Quoted<T>(number: T)
+
+impl<T: Show> Tell for Quoted<T> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.shown(&self.number)
+    }
+}
+
+impl<T: std::str::FromStr> Take for Quoted<T> {
+    fn take<S: Source>(mut from: S) -> Result<Quoted<T>, S::Error> {
+        let number = from.word()?.parse::<T>();
+        match move number {
+            Ok(number) => Ok(Quoted { number }),
+            Err(_) => Err(from.refused("a number in quotes")),
+        }
+    }
+}
+
+#[derive(Default)]
+type Status(
+    metadata: Metadata,
+    created_at: String,
+    id: u64,
+    id_str: Quoted<u64>,
+    text: String,
+    source: String,
+    truncated: bool,
+    in_reply_to_status_id: Option<u64>,
+    in_reply_to_status_id_str: Option<Quoted<u64>>,
+    in_reply_to_user_id: Option<u32>,
+    in_reply_to_user_id_str: Option<Quoted<u32>>,
+    in_reply_to_screen_name: Option<String>,
+    user: User,
+    geo: (),
+    coordinates: (),
+    place: (),
+    contributors: (),
+    retweeted_status: Option<Box<Status>>,
+    retweet_count: u32,
+    favorite_count: u32,
+    entities: StatusEntities,
+    favorited: bool,
+    retweeted: bool,
+    possibly_sensitive: Option<bool>,
+    lang: LanguageCode,
+)
+
+// A status holds another one, so it is no `Record`.
+impl Tell for Status {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        tell_fields(self, mut to)
+    }
+}
+
+impl Take for Status {
+    fn take<S: Source>(mut from: S) -> Result<Status, S::Error> {
+        let mut status = Status::default();
+        fill_fields(mut status, mut from)?;
+        Ok(status)
+    }
+}
+
+#[derive(Default)]
+type Metadata(result_type: ResultType, iso_language_code: LanguageCode)
+
+impl Record for Metadata {}
+
+#[derive(Default)]
+type User(
+    id: u32,
+    id_str: Quoted<u32>,
+    name: String,
+    screen_name: String,
+    location: String,
+    description: String,
+    url: Option<String>,
+    entities: UserEntities,
+    protected: bool,
+    followers_count: u32,
+    friends_count: u32,
+    listed_count: u32,
+    created_at: String,
+    favourites_count: u32,
+    utc_offset: Option<i32>,
+    time_zone: Option<String>,
+    geo_enabled: bool,
+    verified: bool,
+    statuses_count: u32,
+    lang: LanguageCode,
+    contributors_enabled: bool,
+    is_translator: bool,
+    is_translation_enabled: bool,
+    profile_background_color: Color,
+    profile_background_image_url: String,
+    profile_background_image_url_https: String,
+    profile_background_tile: bool,
+    profile_image_url: String,
+    profile_image_url_https: String,
+    profile_banner_url: Option<String>,
+    profile_link_color: Color,
+    profile_sidebar_border_color: Color,
+    profile_sidebar_fill_color: Color,
+    profile_text_color: Color,
+    profile_use_background_image: bool,
+    default_profile: bool,
+    default_profile_image: bool,
+    following: bool,
+    follow_request_sent: bool,
+    notifications: bool,
+)
+
+impl Record for User {}
+
+/// Six hexadecimal digits.
+#[derive(Clone, Copy, Default)]
+type Color(rgb: u32)
+
+impl Show for Color {
+    fn show<P: blaze_text::Put + ?Sized>(self, mut out: P) {
+        for at in 0..6 {
+            out.put_byte(b"0123456789ABCDEF"[(self.rgb >> (20 - 4 * at) & 15) as usize]);
+        }
+    }
+}
+
+impl Tell for Color {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.shown(self)
+    }
+}
+
+impl Take for Color {
+    fn take<S: Source>(mut from: S) -> Result<Color, S::Error> {
+        let digits = from.word()?;
+        let rgb = if digits.len() == 6 && !digits.starts_with('+') { u32::from_str_radix(digits, 16).ok() } else { None };
+        match rgb {
+            Some(rgb) => Ok(Color { rgb }),
+            None => Err(from.refused("a colour")),
+        }
+    }
+}
+
+#[derive(Default)]
+type UserEntities(url: Option<UserUrl>, description: UserEntitiesDescription)
+
+impl Record for UserEntities {}
+
+#[derive(Default)]
+type UserUrl(urls: Vec<Url>)
+
+impl Record for UserUrl {}
+
+#[derive(Default)]
+type Url(url: String, expanded_url: String, display_url: String, indices: (u8, u8))
+
+impl Record for Url {}
+
+#[derive(Default)]
+type UserEntitiesDescription(urls: Vec<Url>)
+
+impl Record for UserEntitiesDescription {}
+
+#[derive(Default)]
+type StatusEntities(
+    hashtags: Vec<Hashtag>,
+    symbols: Empty,
+    urls: Vec<Url>,
+    user_mentions: Vec<UserMention>,
+    media: Option<Vec<Media>>,
+)
+
+impl Record for StatusEntities {}
+
+#[derive(Default)]
+type Hashtag(text: String, indices: (u8, u8))
+
+impl Record for Hashtag {}
+
+#[derive(Default)]
+type UserMention(screen_name: String, name: String, id: u32, id_str: Quoted<u32>, indices: (u8, u8))
+
+impl Record for UserMention {}
+
+#[derive(Default)]
+type Media(
+    id: u64,
+    id_str: Quoted<u64>,
+    indices: (u8, u8),
+    media_url: String,
+    media_url_https: String,
+    url: String,
+    display_url: String,
+    expanded_url: String,
+    r#type: String,
+    sizes: Sizes,
+    source_status_id: Option<u64>,
+    source_status_id_str: Option<Quoted<u64>>,
+)
+
+impl Record for Media {}
+
+#[derive(Default)]
+type Sizes(medium: Size, small: Size, thumb: Size, large: Size)
+
+impl Record for Sizes {}
+
+#[derive(Default)]
+type Size(w: u16, h: u16, resize: Resize)
+
+impl Record for Size {}
+
+#[derive(Default)]
+type SearchMetadata(
+    completed_in: f32,
+    max_id: u64,
+    max_id_str: Quoted<u64>,
+    next_results: String,
+    query: String,
+    refresh_url: String,
+    count: u8,
+    since_id: u64,
+    since_id_str: Quoted<u64>,
+)
+
+impl Record for SearchMetadata {}
+
+#[derive(Clone, Copy, Default)]
+type Resize {
+    #[default]
+    #[blaze::tag("fit")]
+    Fit |
+    #[blaze::tag("crop")]
+    Crop
+}
+
+impl Tell for Resize {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        tell_name(self, mut to)
+    }
+}
+
+impl Take for Resize {
+    fn take<S: Source>(mut from: S) -> Result<Resize, S::Error> {
+        take_name(mut from)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+type LanguageCode {
+    #[default]
+    #[blaze::tag("zh-cn")]
+    Cn |
+    #[blaze::tag("en")]
+    En |
+    #[blaze::tag("es")]
+    Es |
+    #[blaze::tag("it")]
+    It |
+    #[blaze::tag("ja")]
+    Ja |
+    #[blaze::tag("zh")]
+    Zh
+}
+
+impl Tell for LanguageCode {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        tell_name(self, mut to)
+    }
+}
+
+impl Take for LanguageCode {
+    fn take<S: Source>(mut from: S) -> Result<LanguageCode, S::Error> {
+        take_name(mut from)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+type ResultType {
+    #[default]
+    #[blaze::tag("recent")]
+    Recent
+}
+
+impl Tell for ResultType {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        tell_name(self, mut to)
+    }
+}
+
+impl Take for ResultType {
+    fn take<S: Source>(mut from: S) -> Result<ResultType, S::Error> {
+        take_name(mut from)
+    }
+}
