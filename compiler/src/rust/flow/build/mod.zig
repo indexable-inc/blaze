@@ -881,8 +881,9 @@ const Builder = struct {
             try adjust.extends(s, p, e);
             const held = s.active.items.len;
             const origin = s.h.expr_origins[@backingInt(e)];
-            const tmp = try s.temp(s.result(e), origin);
+            const tmp = try s.unsettled(s.result(e), origin);
             try s.into(e, tmp);
+            try s.settle(tmp.local, origin);
             break :blk .{ held, tmp, origin };
         };
         try s.ascribe(p, value, o);
