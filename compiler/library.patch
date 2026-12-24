@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..9efeba8f93f851967fe2ef2eb3593638fa0064e2
+index 0000000000000000000000000000000000000000..f6d5e9d6ef7b333da06f6c07b8196e695c957151
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+b39c3ce7972fabca9edacbd72776b8130e3346f685ebe1ab49a92a13a1e8ce5f
++6e7a2a5eda9d52e9ab4f68f5d60286be46dcb4a1598ef6e9ec435982f60e15b3
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..13a1cb4b9444d356735c98a827212b3a77b4df80
@@ -3604,7 +3604,7 @@ index edd7d8dfb092d708fed63feced9c5beb89800053..4f7eca9d79b70ceb5c79b7b1ceb15e2f
      where
          F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 diff --git a/std/src/panicking.rs b/std/src/panicking.rs
-index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54acf333c5a4 100644
+index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..7e2c7bf0a5efd8de0755900a389c125a38f1436d 100644
 --- a/std/src/panicking.rs
 +++ b/std/src/panicking.rs
 @@ -137,6 +137,7 @@ static HOOK: RwLock<Hook> = RwLock::new(Hook::Default);
@@ -3718,15 +3718,18 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54ac
      match *HOOK.read() {
          // Some platforms (like wasm) know that printing to stderr won't ever actually
          // print anything, and if that's the case we can skip the default
-@@ -839,6 +854,7 @@ fn panic_with_hook(
+@@ -839,6 +854,10 @@ fn panic_with_hook(
  /// This is the entry point for `resume_unwind`.
  /// It just forwards the payload to the panic runtime.
  #[cfg_attr(panic = "immediate-abort", inline)]
++// To count a panic and to unwind print nothing. A panic inside the panic hook or inside `always_abort`,
++// and an unwinder that cannot start, print one line and abort.
++#[blaze::limit(io, trusted = "it prints only where the process ends at once, so no caller can see it")]
 +#[blaze::footprint(hidden, trusted = "only the runtime handles the panic after this point")]
  pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
      if let Some(must_abort) = panic_count::increase(false) {
          match must_abort {
-@@ -879,6 +895,7 @@ pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+@@ -879,6 +898,7 @@ pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
  #[inline(never)]
  #[cfg_attr(not(test), rustc_std_internal_symbol)]
  #[cfg(not(panic = "immediate-abort"))]
@@ -3734,7 +3737,7 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54ac
  fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
      let code = __rust_start_panic(msg);
      rtabort!("failed to initiate panic, error {code}")
-@@ -886,6 +903,7 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
+@@ -886,6 +906,7 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
  
  #[cfg_attr(not(test), rustc_std_internal_symbol)]
  #[cfg(panic = "immediate-abort")]
