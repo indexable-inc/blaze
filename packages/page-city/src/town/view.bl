@@ -126,7 +126,11 @@ impl Town {
             if shift==0.0 {continue;}
             for p in data[(start+g.first)*STRIDE..(start+g.end)*STRIDE].chunks_exact_mut(STRIDE) {
                 if p.len()<STRIDE {return Err(core::fmt::Error);}
-                if g.tree {p[2]+=shift;} else {p[8]+=shift;p[9]+=shift;}
+                if g.tree {p[2]+=shift;} else {
+                    p[8]+=shift;
+                    p[9]+=shift;
+                    if p[15]==1024.0+super::houses::OPEN as f32 {p[11]=next;}
+                }
             }
             g.current=next;
         }
