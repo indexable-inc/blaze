@@ -203,6 +203,10 @@ fn horizontal(c: anytype, op: ssa.VectorOp) !void {
     const b = c.b;
     const a = c.a;
     try b.appendSlice(a, "\xf3\x0f\x6f\x00"); // movdqu xmm0,[rax]
+    if (op == .vsum_f64x2) {
+        // Bring the high double into xmm1 and add it to the low one.
+        return b.appendSlice(a, "\x66\x0f\x70\xc8\xee\xf2\x0f\x58\xc1" ++ to_rax);
+    }
     if (op == .vpopcnt128) {
         // Pair adjacent bit fields until every byte holds a count in 0..8.
         inline for (.{ 1, 2, 4 }, .{ 0x55555555, 0x33333333, 0x0f0f0f0f }) |shift, mask| {
@@ -252,7 +256,7 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
     switch (op) {
         .vword0 => return enc.loadBase64(b, a, .rax, .rax, 0),
         .vword1 => return enc.loadBase64(b, a, .rax, .rax, 8),
-        .sum, .vsum_u8x16, .vsum_u32x4, .vpopcnt128 => return horizontal(c, op),
+        .sum, .vsum_u8x16, .vsum_u32x4, .vsum_f64x2, .vpopcnt128 => return horizontal(c, op),
         .vsplat64 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x6c\xc0"), // punpcklqdq
         .vsplat32 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x70\xc0\x00"), // pshufd
         .viota64 => {
@@ -274,10 +278,6 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
         .vpaddl_u8x16 => try b.appendSlice(a, "\xf3\x0f\x6f\x00\x66\x0f\x6f\xc8" ++
             "\x66\x0f\x71\xf0\x08\x66\x0f\x71\xd0\x08" ++
             "\x66\x0f\x71\xd1\x08\x66\x0f\xfd\xc1"),
-        .vsum_f64x2 => {
-            // movsd xmm0,[rax] / addsd xmm0,[rax+8] / movq rax,xmm0
-            return b.appendSlice(a, "\xf2\x0f\x10\x00\xf2\x0f\x58\x40\x08\x66\x48\x0f\x7e\xc0");
-        },
         .vsum_u64x2 => {
             try enc.loadBase64(b, a, .r10, .rax, 8);
             try enc.loadBase64(b, a, .rax, .rax, 0);
