@@ -1369,7 +1369,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for Iter<'a, K, V> {
-    fn run(self) yields (&'a K, &'a V) {
+    gen fn run(self) -> (&'a K, &'a V) {
         for index in self.live.all(self.ctrl, self.groups) {
             // SAFETY: `index` is live and borrowed for `'a`.
             let (k, v) = unsafe { &*self.slots.as_ptr().add(index) };
@@ -1415,7 +1415,7 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for IterMut<'a, K, V> {
-    fn run(self) yields (&'a K, &'a mut V) {
+    gen fn run(self) -> (&'a K, &'a mut V) {
         for index in self.live.all(self.ctrl, self.groups) {
             // SAFETY: `index` is live and each slot is yielded at most once for `'a`.
             let (k, v) = unsafe { &mut *self.slots.as_ptr().add(index) };
@@ -1457,7 +1457,7 @@ impl<'a, K, V> Iterator for Keys<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for Keys<'a, K, V> {
-    fn run(self) yields &'a K {
+    gen fn run(self) -> &'a K {
         for (k, _) in self.0 {
             yield k;
         }
@@ -1482,7 +1482,7 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for Values<'a, K, V> {
-    fn run(self) yields &'a V {
+    gen fn run(self) -> &'a V {
         for (_, v) in self.0 {
             yield v;
         }
@@ -1507,7 +1507,7 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for ValuesMut<'a, K, V> {
-    fn run(self) yields &'a mut V {
+    gen fn run(self) -> &'a mut V {
         for (_, v) in self.0 {
             yield v;
         }
@@ -2111,7 +2111,7 @@ impl<K, V> DoubleEndedIterator for OrderIter<'_, K, V> {
 }
 
 impl<'a, K, V> Walk for OrderIter<'a, K, V> {
-    fn run(self) yields (&'a K, &'a V) {
+    gen fn run(self) -> (&'a K, &'a V) {
         for slot in self.0 {
             yield (&slot.key, &slot.value);
         }
@@ -2146,7 +2146,7 @@ impl<K, V> DoubleEndedIterator for OrderIterMut<'_, K, V> {
 }
 
 impl<'a, K, V> Walk for OrderIterMut<'a, K, V> {
-    fn run(self) yields (&'a K, &'a mut V) {
+    gen fn run(self) -> (&'a K, &'a mut V) {
         for slot in self.0 {
             yield (&slot.key, &mut slot.value);
         }

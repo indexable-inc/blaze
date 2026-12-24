@@ -873,7 +873,7 @@ impl<K, V, A: Allocator> FusedIterator for Drain<'_, K, V, A> {}
 
 // A `for` over a borrow of the table goes through its slots a group at a time.
 impl<'a, K, V> Walk for Iter<'a, K, V> {
-    fn run(self) yields (&'a K, &'a V) {
+    gen fn run(self) -> (&'a K, &'a V) {
         for (key, value) in self.0 {
             yield (key, value);
         }
@@ -881,7 +881,7 @@ impl<'a, K, V> Walk for Iter<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for IterMut<'a, K, V> {
-    fn run(self) yields (&'a K, &'a mut V) {
+    gen fn run(self) -> (&'a K, &'a mut V) {
         for (key, value) in self.0 {
             yield (&*key, value);
         }
@@ -889,7 +889,7 @@ impl<'a, K, V> Walk for IterMut<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for Keys<'a, K, V> {
-    fn run(self) yields &'a K {
+    gen fn run(self) -> &'a K {
         for (key, _) in self.0 {
             yield key;
         }
@@ -897,7 +897,7 @@ impl<'a, K, V> Walk for Keys<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for Values<'a, K, V> {
-    fn run(self) yields &'a V {
+    gen fn run(self) -> &'a V {
         for (_, value) in self.0 {
             yield value;
         }
@@ -905,7 +905,7 @@ impl<'a, K, V> Walk for Values<'a, K, V> {
 }
 
 impl<'a, K, V> Walk for ValuesMut<'a, K, V> {
-    fn run(self) yields &'a mut V {
+    gen fn run(self) -> &'a mut V {
         for (_, value) in self.0 {
             yield value;
         }

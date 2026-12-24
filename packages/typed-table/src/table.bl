@@ -449,7 +449,7 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
     }
 
     /// The ids in, ascending.
-    pub fn iter(&self) yields I {
+    pub gen fn iter(&self) -> I {
         for (at, &word) in self.storage.words.iter().enumerate() {
             let mut left = word;
             while left != 0 {

@@ -487,7 +487,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 // ---------------------------------------------------------------------------
 
 /// Each line of `input` without its ending, and the ending.
-fn lines_with_endings(input: &str) yields (&str, &str) {
+gen fn lines_with_endings(input: &str) -> (&str, &str) {
     for line in input.split_inclusive('\n') {
         if let Some(content) = line.strip_suffix("\r\n") {
             yield (content, "\r\n");
