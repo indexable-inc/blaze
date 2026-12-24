@@ -26,7 +26,7 @@ fn anyChanging(sink: anytype, b: *const g.Body, r: g.Range) error{OutOfMemory}!b
 
 /// A cast of pointers must preserve read-only access. It may keep the same pointee,
 /// go between plain values or erase the pointee to compare addresses.
-/// A transparent or packed struct holding one field shows what that field does, even for an unaligned read.
+/// A transparent, packed or SIMD struct holding one field shows what that field does, even for an unaligned read.
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
 /// New bits for a value that holds no address lead nowhere: `AtomicBool::new` makes its cell from a `bool`.
 fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
