@@ -151,6 +151,9 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
     const entry = try calls.parameters(&c, &plan, opts);
     c.location = entry.location;
     const entered = try unwind.entered(&c, a, opts);
+    // The host has the addresses of a cell's locals.
+    if (opts.slots.len == 0) c.handover = try @import("handover.zig").plan(a, ts, opts.records, body);
+    defer c.handover.deinit(a);
     defer if (entered) |x| a.free(x);
     if (opts.variadic_definition != .none) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
@@ -370,6 +373,7 @@ pub const Context = struct {
     instances: ?*const calls.Instances = null,
     routines: ?*const soft.Routines = null,
     target: ?@import("abi.zig").Target = null,
+    handover: @import("handover.zig").Handover = .{},
     /// The hidden argument of a body that is `Instance.location`.
     location: V = ssa.NONE,
     /// The terminator of the block being lowered.
@@ -379,6 +383,11 @@ pub const Context = struct {
     pub fn callerLocation(c: *Context) !V {
         if (c.location != ssa.NONE) return c.location;
         return constants.located(c.pool, c.b, c.site);
+    }
+    /// Whether the call that ends the block being lowered makes its result in its destination.
+    pub fn makesInPlace(c: *const Context) bool {
+        const results = c.handover.results;
+        return results.capacity() != 0 and results.isSet(@backingInt(c.block));
     }
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();

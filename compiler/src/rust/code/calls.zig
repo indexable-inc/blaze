@@ -189,42 +189,6 @@ fn hold(c: *Context, dest: places.Slot, as: ty.Ty, parts: [2]V, n: u2) !void {
     try values.store(c, as, try dest.address(c), 0, if (n == 2) .{ .pair = .{ .lo = parts[0], .hi = parts[1] } } else .{ .word = try floats.bits(c.b, parts[0], kind) });
 }
 
-fn readsResult(op: g.Operand) bool {
-    return switch (op) {
-        .copy, .move => |p| p.local == .ret,
-        .constant => false,
-    };
-}
-
-/// A Rust constructor can fill its caller's slot once all inputs are in
-/// registers. A memory field could still point into the output at that point.
-fn constructor(c: *Context) !bool {
-    const body = c.body;
-    if (body.blocks.len != 1 or body.blocks[0].terminator != .return_) return false;
-    const stmts = try lower.range(g.Statement, body.statements, body.blocks[0].statements);
-    var found = false;
-    for (stmts) |stmt| {
-        if (stmt == .storage_live or stmt == .storage_dead) continue;
-        if (found or stmt != .assign) return false;
-        const x = stmt.assign;
-        if (x.place.path.len != 0) return false;
-        if (x.place.local != .ret) {
-            if (x.value != .use or readsResult(x.value.use)) return false;
-            continue;
-        }
-        if (x.value != .aggregate) return false;
-        const ag = x.value.aggregate;
-        if (ag.kind != .adt and ag.kind != .tuple) return false;
-        const rec = try records_api.lookup(c.records, body.locals[0].ty);
-        if (rec.enumeration != null or rec.overlay) return false;
-        for (try lower.range(g.Operand, body.operands, ag.fields)) |op| {
-            if (readsResult(op) or try values.inMemory(c.ts, c.records, try c.operandType(op))) return false;
-        }
-        found = true;
-    }
-    return found;
-}
-
 fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
     const ref = c.ts.get(t).ref;
     const elem = switch (c.ts.get(ref.ty)) {
@@ -256,7 +220,6 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
 }
 
 pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
-    const direct = plan.indirect and plan.c == null and try constructor(c);
     var args: [limit]V = undefined;
     const first: u32 = @intFromBool(plan.output.isPair());
     if (first == 1) args[0] = try c.b.stackAlloc(plan.slot(), 16);
@@ -265,8 +228,8 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
         if (plan.hidden() or plan.count == 0 or plan.fixed == 0) return error.InvalidBody;
         try places.bindSlots(c, args[0], opts.slots);
     }
-    try places.reserve(c, c.b.allocator, opts.drops, direct);
-    if (direct) c.homes.?[0].base = args[0];
+    // The caller gives a new place for the result, so it is made there: see `handover.zig`. C says less of its callers.
+    try places.reserve(c, c.b.allocator, opts.drops, if (plan.indirect and plan.c == null) args[0] else null);
     const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes(), plan.convention) else ssa.NONE;
     var cursor = if (plan.c) |p| p.start else null;
     var index: u32 = @intFromBool(plan.hidden());
@@ -495,8 +458,11 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     var out: Out = .{ .plan = &plan };
     if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes(), plan.convention);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
-    const landing = if (is_c and dest.t != ty.Ty.never and try abi.spread(c.ts, c.records, dest.t)) try values.reserve(c, try values.layoutOf(c.ts, c.records, dest.t)) else null;
-    if (plan.indirect) try out.push(b, try floats.bits(b, landing orelse try dest.address(c), plan.params[0]));
+    const spread = is_c and dest.t != ty.Ty.never and try abi.spread(c.ts, c.records, dest.t);
+    const landing = if (spread or plan.indirect and !c.makesInPlace()) try values.reserve(c, try values.layoutOf(c.ts, c.records, dest.t)) else null;
+    // Before the call, which can change what leads to the destination.
+    const place = if (plan.indirect and !spread) try dest.address(c) else ssa.NONE;
+    if (plan.indirect) try out.push(b, try floats.bits(b, landing orelse place, plan.params[0]));
     const pair_slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(plan.slot(), 16) else ssa.NONE;
     if (pair_slot != ssa.NONE) try out.push(b, try floats.bits(b, pair_slot, plan.params[0]));
     var cursor = if (plan.c) |p| p.start else null;
@@ -539,7 +505,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         const size = (try values.layoutOf(c.ts, c.records, dest.t)).size;
         const base = landing orelse try dest.address(c);
         for (0..plan.registers.len) |i| try aggregate.store(b, plan.registers, @intCast(i), size, base, if (pair_slot != ssa.NONE) try b.load64(pair_slot, @intCast(8 * i)) else v);
-        if (landing) |from| try values.put(c, dest, try values.load(c, dest.t, from));
+        if (landing) |from| if (place != ssa.NONE) try values.store(c, dest.t, place, 0, .{ .memory = from }) else try values.put(c, dest, try values.load(c, dest.t, from));
     } else if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });

@@ -376,7 +376,8 @@ pub fn bindSlots(c: *C, table: V, slots: []const ?u32) !void {
     }
 }
 
-pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table, direct_result: bool) !void {
+/// Gives each local that needs an address its home. `result` is one that the caller made for the return slot.
+pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table, result: ?V) !void {
     const frame = @import("frame.zig");
     var planned = c.homes != null;
     var lives: []frame.Life = &.{};
@@ -385,7 +386,10 @@ pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig"
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
         if (homes[i * lower.stride].base != ssa.NONE) continue;
-        if (i == 0 and direct_result) continue;
+        if (i == 0) if (result) |ptr| {
+            homes[0].base = ptr;
+            continue;
+        };
         if (!planned and i > c.body.args and i + 1 < c.body.locals.len) {
             lives = try frame.plan(a, c.body);
             planned = true;
