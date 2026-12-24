@@ -8,7 +8,7 @@ const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev versus [SUITE[/ROW]...] [--blood DIR] [--blaze EXE] [--runs N] [--tsv FILE]
+    \\dev versus [SUITE[/ROW]...] [--blood DIR] [--blaze EXE] [--runs N] [--tsv FILE] [--artifacts DIR]
     \\  Builds Blaze's and each rival's program of every workload, requires the same output, measures both and
     \\  prints one table, the worst loss first. Without SUITE all of them; packages/cbor is one row. Apple Silicon only.
     \\  For a new compiler: dev versus --blaze EXE --runs 1 >TABLE
@@ -17,6 +17,7 @@ pub const usage =
     \\  --blaze EXE   default compiler/zig-out/bin/blaze
     \\  --runs N      timed runs for each side, alternating. Default 5. With fewer nothing counts as won.
     \\  --tsv FILE    every number behind the table
+    \\  --artifacts DIR   create a new directory for the measured binaries, disassembly and per-row reports
     \\  Exit 0: every workload was measured and Blaze won each. Otherwise 1.
     \\
 ;
@@ -108,7 +109,7 @@ const Result = struct {
     }
 };
 
-const Options = struct { suites: []const S, blood: ?S = null, blaze: ?S = null, runs: usize = 5, tsv: ?S = null };
+const Options = struct { suites: []const S, blood: ?S = null, blaze: ?S = null, runs: usize = 5, tsv: ?S = null, artifacts: ?S = null };
 
 /// `packages` is a whole suite, `packages/cbor` one row of it.
 fn named(arg: S, row: table.Row) bool {
@@ -141,6 +142,8 @@ fn options(d: *Dev, argv: []const S) !Options {
             found.blaze = argv[i];
         } else if (r.eql(arg, "--tsv")) {
             found.tsv = argv[i];
+        } else if (r.eql(arg, "--artifacts")) {
+            found.artifacts = argv[i];
         } else if (r.eql(arg, "--runs")) {
             found.runs = std.fmt.parseUnsigned(usize, argv[i], 10) catch return error.Usage;
             if (found.runs == 0) return error.Usage;
@@ -165,18 +168,26 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         .built = .empty,
     };
     defer d.discard(bench.work);
+    const compiler = try digest(d, &.{try d.read(bench.blaze)});
+    if (asked.artifacts) |dir| {
+        try std.Io.Dir.cwd().createDir(d.io, dir, .default_dir);
+        bench.artifacts = try d.real(dir);
+        const run_info = .{ .blaze_sha256 = @as(S, &compiler), .blood = pin.version, .blood_sha256 = pin.compiler_sha256, .runs = bench.runs };
+        try d.write(try d.path(&.{ dir, "run.json" }), try std.json.Stringify.valueAlloc(d.a, run_info, .{}));
+    }
     try bench.prepare();
 
     var results: std.ArrayList(Result) = .empty;
-    for (table.rows) |row| {
+    for (table.rows, 1..) |row, ordinal| {
         for (asked.suites) |suite| {
             if (named(suite, row)) break;
         } else if (asked.suites.len != 0) continue;
         try d.note("{s} {s}\n", .{ row.suite, row.name });
-        try results.append(d.a, try bench.compare(row));
+        const result = try bench.compare(row);
+        try results.append(d.a, result);
+        if (bench.artifacts) |dir| try saveResult(d, dir, ordinal, result);
     }
     std.mem.sort(Result, results.items, {}, Result.worse);
-    const compiler = try digest(d, &.{try d.read(bench.blaze)});
     try print(d, results.items, asked.runs, compiler[0..12]);
     if (asked.tsv) |name| try d.write(name, try numbers(d, results.items));
     if (asked.runs < enough_runs) return .fail;
@@ -238,6 +249,7 @@ const Bench = struct {
     home: S,
     work: S,
     inputs: S = "",
+    artifacts: ?S = null,
     /// By the text that `key` gives a program. Null: it did not build, and has said why.
     built: std.StringHashMapUnmanaged(?S),
 
@@ -259,6 +271,21 @@ const Bench = struct {
         try d.write(try d.path(&.{ space, "workspace.blood" }), try d.fmt("{s}] }}\n", .{members}));
     }
 
+    fn fetched(name: S) ?table.Fetched {
+        for (table.fetched) |one| {
+            if (r.eql(one.name, name)) return one;
+        }
+        return null;
+    }
+
+    test "versus checks every pinned input before falling back to the generator" {
+        for (table.fetched) |one| {
+            const input_file = fetched(one.name) orelse return error.MissingFixture;
+            try std.testing.expectEqualStrings(one.sha256, input_file.sha256);
+        }
+        try std.testing.expectEqual(null, fetched("generated"));
+    }
+
     /// One directory for each scale, with the same names in it: both sides get the same arguments at every scale.
     fn input(b: *Bench, scale: u64, names: []const S) !S {
         const d = b.d;
@@ -266,10 +293,9 @@ const Bench = struct {
         for (names) |name| {
             const file = try d.path(&.{ dir, name });
             if (try d.exists(file)) continue;
-            for (table.fetched) |one| if (r.eql(one.name, name)) {
+            if (fetched(name)) |one| {
                 try d.run(.{ .argv = &.{ "curl", "-fsSL", "-o", file, one.url } });
                 try checksum(d, file, one.sha256);
-                break;
             } else try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
         }
         return dir;
@@ -315,6 +341,12 @@ const Bench = struct {
         const exe: ?S = if (!try b.has(which)) null else b.build(which, key) catch |err| switch (err) {
             error.StepFailed => null,
             else => return err,
+        };
+        // One copy per executable. The scratch area and the rival's cache are both disposable.
+        if (b.artifacts) |dir| if (exe) |source| {
+            const copy = try d.path(&.{ dir, key });
+            try d.copy(source, copy);
+            try d.run(.{ .argv = &.{ "/usr/bin/otool", "-tvV", copy }, .log = try d.fmt("{s}.s", .{copy}) });
         };
         try b.built.put(d.a, key, exe);
         return exe;
@@ -551,6 +583,30 @@ fn print(d: *Dev, results: []const Result, runs: usize, compiler: S) !void {
             },
         }
     }
+}
+
+/// Save finished rows even when the run stops before the final table. The same executable
+/// often answers several questions, so record both the workload and the two program keys.
+fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result) !void {
+    const row = result.row;
+    const label = try d.fmt("row-{d:0>3}", .{ordinal});
+    const base = try d.path(&.{ dir, label });
+    const record = .{
+        .suite = row.suite,
+        .workload = row.name,
+        .scale = row.scale,
+        .same_work = row.same_work,
+        .fault = if (result.outcome == .fault) result.outcome.fault.text() else null,
+        .note = result.note,
+        .ours = if (row.ours) |prog| try prog.key(d.a) else null,
+        .theirs = if (row.rival) |prog| try prog.key(d.a) else null,
+        .args = row.our_args orelse row.args,
+        .rival_args = row.args,
+        .inputs = row.inputs,
+        .locale = row.locale,
+    };
+    if (result.outcome == .sides) try d.write(try d.fmt("{s}.tsv", .{base}), try numbers(d, &.{result}));
+    try d.write(try d.fmt("{s}.json", .{base}), try std.json.Stringify.valueAlloc(d.a, record, .{}));
 }
 
 fn numbers(d: *Dev, results: []const Result) !S {
