@@ -273,14 +273,18 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     return true;
                 },
                 .turned => |turned| {
+                    // A vector has the type of its operation. Sixteen bytes are the same register under each.
                     insts.items(.aux)[i] = turned.aux;
+                    insts.items(.ty)[i] = ssa.VectorOp.decode(turned.aux).?.valueType();
                     insts.items(.lhs)[i] = self.canonical[turned.of];
                     insts.items(.rhs)[i] = self.canonical[turned.of];
                     self.stats.folded += 1;
                     return false;
                 },
                 .zeros, .ones => {
-                    insts.items(.aux)[i] = vector_rules.spelled(found).encode();
+                    const same = vector_rules.spelled(found);
+                    insts.items(.aux)[i] = same.encode();
+                    insts.items(.ty)[i] = same.valueType();
                     insts.items(.rhs)[i] = x.lhs;
                     self.stats.folded += 1;
                     return false;
