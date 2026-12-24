@@ -175,10 +175,10 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 at += 64;
                 continue;
             }
-            starts = simd::positions(a, one) & simd::positions(b, other);
+            starts = simd::pair_positions(a, one, b, other);
         } else if let (Some(a), Some(b)) = (ones.last_chunk::<64>(), others.last_chunk::<64>()) {
             // The last 64 again: the lower bits are of starts that were looked at.
-            starts = simd::positions(a, one) & simd::positions(b, other);
+            starts = simd::pair_positions(a, one, b, other);
             let from = firsts.len() - 64;
             starts &= u64::MAX << (at - from);
             at = from;
@@ -187,7 +187,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             let (mut a, mut b) = ([0; 64], [0; 64]);
             a.get_mut(..ones.len())?.copy_from_slice(ones);
             b.get_mut(..others.len())?.copy_from_slice(others);
-            starts = simd::positions(&a, one) & simd::positions(&b, other) & ((1 << firsts.len()) - 1);
+            starts = simd::pair_positions(&a, one, &b, other) & ((1 << firsts.len()) - 1);
         }
         while starts != 0 {
             let start = at + starts.trailing_zeros() as usize;
