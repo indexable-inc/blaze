@@ -29,8 +29,9 @@ const Arm = @import("../regalloc.zig").For(struct {
             // With the constant first, the comparison is made the other way round.
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => @import("arithmetic.zig").Field.init(func, user, val, false) != null,
             .shl, .lsr, .asr, .ror, .ror32 => is_rhs,
-            .bit_and, .bit_or => is_rhs and enc.encodeLogicalImm64(val) != null,
-            .bit_xor => is_rhs and (val == std.math.maxInt(u64) or enc.encodeLogicalImm64(val) != null),
+            .bit_and, .bit_or, .bit_xor => is_rhs and
+                ((ops[user] == .bit_xor and val == std.math.maxInt(u64)) or
+                    (enc.encodeLogicalImm64(val) != null and !@import("selection.zig").logicalShift(func, func.insts.items(.lhs)[user]))),
             .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => enc.encodeFpImm8(val, func.insts.items(.ty)[user] == .f32) != null,
             .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => enc.encodeFpImm8(val, func.insts.items(.ty)[func.insts.items(.lhs)[user]] == .f32) != null,
             .select => blk: {
