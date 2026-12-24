@@ -32,11 +32,14 @@ pub fn lower(a: Allocator, f: *const Function) !Lowered {
     }
     const f_now = if (made.function) |*g| g else f;
     const search = runs(.byte_search) and byte_search.candidate(f_now);
-    if (!search and (!runs(.rotation) or !rotate.candidate(f_now.*))) return made;
+    const bounds = runs(.sets) and sets.bounded(f_now);
+    if (!search and !bounds and (!runs(.rotation) or !rotate.candidate(f_now.*))) return made;
     if (made.function == null) made.function = try f.clone(a);
     const g = &made.function.?;
     if (runs(.rotation)) _ = try rotate.run(a, g, a);
     if (search) _ = try byte_search.run(a, g, a);
+    // The search reads a set of bytes from its bounds, so they stay as they are written until here.
+    if (bounds) _ = try sets.ranges(a, g, a);
     return made;
 }
 

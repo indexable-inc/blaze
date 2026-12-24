@@ -1,5 +1,6 @@
 //! `x == 1 or x == 3 or x == 5 …`, as `match` writes it: one test of the range and one of a bit in a mask. A chain of
-//! comparisons costs two instructions for each member and a branch that history has to predict.
+//! comparisons costs two instructions for each member and a branch that history has to predict. And `1 <= x and x <= 5`,
+//! which is one comparison of `x - 1`.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
@@ -33,7 +34,7 @@ fn question(f: *const F, b: Block) ?Question {
 fn asks(f: *const F, b: Block) bool {
     const info = f.blocks.items[b];
     for (f.insts.items(.op)[info.inst_start + 1 .. info.inst_end - 1]) |op| switch (op) {
-        .const_u64, .cmp_eq, .cmp_ne, .copy, .nop => {},
+        .const_u64, .cmp_eq, .cmp_ne, .cmp_ult, .cmp_ule, .copy, .nop => {},
         else => return false,
     };
     return true;
@@ -98,7 +99,7 @@ fn dropComparisons(f: *F, scratch: A) !void {
         };
     }
     for (f.insts.items(.op), read, 0..) |op, used, i| {
-        if (!used and (op == .cmp_eq or op == .cmp_ne)) f.insts.set(i, .{ .op = .nop, .ty = .void });
+        if (!used and (op == .cmp_eq or op == .cmp_ne or op == .cmp_ult or op == .cmp_ule)) f.insts.set(i, .{ .op = .nop, .ty = .void });
     }
 }
 
@@ -155,6 +156,109 @@ fn chain(a: A, f: *F, first: Block, scratch: A) !bool {
     f.insts.set(at_end, .{ .op = .branch, .ty = .void, .lhs = member, .rhs = start.hit, .aux = last.miss });
     _ = try plan.commit(a, f);
     return true;
+}
+
+/// The words from `low` on, `more` besides the first. They go on at zero behind the greatest.
+const Span = struct {
+    low: u64,
+    more: u64,
+
+    const all = std.math.maxInt(u64);
+
+    fn others(s: Span) ?Span {
+        return if (s.more == all) null else .{ .low = s.low +% s.more +% 1, .more = all - s.more - 1 };
+    }
+
+    /// What is in both, if that is a span as well.
+    fn meet(a: Span, b: Span) ?Span {
+        // Counted from the first of `a`.
+        const start = b.low -% a.low;
+        const end, const wraps = @addWithOverflow(start, b.more);
+        if (wraps == 0) return if (start > a.more) null else .{ .low = b.low, .more = @min(a.more, end) - start };
+        return if (start > a.more) .{ .low = a.low, .more = @min(a.more, end) } else null;
+    }
+};
+
+/// The words that `x` may be when `cond` is `truth`.
+fn span(f: *const F, cond: Id, truth: bool) ?struct { x: Id, words: Span } {
+    if (cond >= f.insts.len) return null;
+    const test_ = f.insts.get(cond);
+    if (test_.op != .cmp_eq and test_.op != .cmp_ne and test_.op != .cmp_ult and test_.op != .cmp_ule) return null;
+    const right = f.insts.items(.op)[test_.rhs] == .const_u64;
+    var x = if (right) test_.lhs else test_.rhs;
+    const c = if (right) test_.rhs else test_.lhs;
+    if (f.insts.items(.op)[c] != .const_u64 or f.insts.items(.ty)[x] != .u64) return null;
+    const n = f.constValueAt(c);
+    // `x < n` is what `n <= x` is not, and `n < x` what `x <= n` is not.
+    const up_to: Span = .{ .low = 0, .more = n };
+    const from: Span = .{ .low = n, .more = Span.all - n };
+    var words: Span = switch (test_.op) {
+        .cmp_eq => .{ .low = n, .more = 0 },
+        .cmp_ne => (Span{ .low = n, .more = 0 }).others().?,
+        .cmp_ule => if (right) up_to else from,
+        else => (if (right) from else up_to).others() orelse return null,
+    };
+    if (!truth) words = words.others() orelse return null;
+    const made = f.insts.get(x);
+    if ((made.op == .sub or made.op == .add) and f.insts.items(.op)[made.rhs] == .const_u64 and f.insts.items(.ty)[made.lhs] == .u64) {
+        const by = f.constValueAt(made.rhs);
+        words.low = if (made.op == .sub) words.low +% by else words.low -% by;
+        x = made.lhs;
+    }
+    return .{ .x = x, .words = words };
+}
+
+pub fn bounded(f: *const F) bool {
+    var found: usize = 0;
+    for (0..f.blocks.items.len) |b| {
+        const end = f.terminator(@intCast(b));
+        found += @intFromBool(end.op == .branch and span(f, end.lhs, true) != null);
+        if (found == 2) return true;
+    }
+    return false;
+}
+
+/// Two comparisons of one word that lead to the same place when one of them fails are one.
+pub fn ranges(a: A, f: *F, scratch: A) !bool {
+    var changed = false;
+    for (0..f.blocks.items.len) |first| changed = try range(a, f, @intCast(first), scratch) or changed;
+    if (!changed) return false;
+    _ = try cfg.simplify(a, f, scratch, null);
+    try dropComparisons(f, scratch);
+    return true;
+}
+
+fn range(a: A, f: *F, first: Block, scratch: A) !bool {
+    const start = f.terminator(first);
+    if (start.op != .branch or start.rhs == start.aux) return false;
+    for ([_]bool{ true, false }) |truth| {
+        const second = if (truth) start.rhs else start.aux;
+        const out = if (truth) start.aux else start.rhs;
+        if (second == first or out == first or f.blocks.items[second].preds_len != 1 or !asks(f, second)) continue;
+        const end = f.terminator(second);
+        if (end.op != .branch or end.rhs == end.aux or (end.rhs != out and end.aux != out) or !alike(f, out, first, second)) continue;
+        const one = span(f, start.lhs, truth) orelse continue;
+        const other = span(f, end.lhs, end.aux == out) orelse continue;
+        if (one.x != other.x) continue;
+        const words = one.words.meet(other.words) orelse continue;
+        const in = if (end.aux == out) end.rhs else end.aux;
+        if (in == second) continue;
+        thread.leave(f, out, first);
+        jump(f, first, second);
+        // The block runs whatever the first comparison said.
+        const info = f.blocks.items[second];
+        for (info.inst_start + 1..info.inst_end - 1) |i| ssa.unsay(f, @intCast(i));
+        var plan: Plan = .{ .a = scratch, .base = f.insts.len };
+        defer plan.deinit();
+        const from = if (words.low == 0) one.x else try plan.immediate(.sub, one.x, words.low);
+        const inside = try plan.emit(.{ .op = .cmp_ule, .ty = .i1, .lhs = from, .rhs = try plan.emit(ssa.Inst.makeConst(.u64, words.more)) });
+        const at = info.inst_end - 1;
+        try plan.stage(at, .insert);
+        f.insts.set(at, .{ .op = .branch, .ty = .void, .lhs = inside, .rhs = in, .aux = out });
+        _ = try plan.commit(a, f);
+        return true;
+    }
+    return false;
 }
 
 fn jump(f: *F, b: Block, to: Block) void {
@@ -215,4 +319,52 @@ test "membership in a set of small constants is what the comparisons said, and a
             try t.expectEqual(want, try (try i.run(&f, &.{.{ .word = value }})).bits());
         };
     };
+}
+
+test "two bounds of a word are one comparison, and say what they said" {
+    const t = std.testing;
+    const max = std.math.maxInt(u64);
+    const edges = [_]u64{ 0, 1, 2, 47, 48, 49, 57, 58, 126, 127, max - 1, max };
+    const Bound = struct { op: ssa.Op, n: u64, left: bool, truth: bool };
+    var joined: usize = 0;
+    for ([_]ssa.Op{ .cmp_eq, .cmp_ne, .cmp_ult, .cmp_ule }) |op| for ([_]u64{ 0, 48, max }) |low| for (0..16) |form| for ([_]ssa.Op{ .cmp_ne, .cmp_ult, .cmp_ule }) |op2| for ([_]u64{ 1, 57, 48 }) |high| {
+        const bounds = [2]Bound{
+            .{ .op = op, .n = low, .left = form & 1 != 0, .truth = form & 2 != 0 },
+            .{ .op = op2, .n = high, .left = form & 4 != 0, .truth = form & 8 != 0 },
+        };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "range", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const out = try b.createBlock();
+        for (bounds, 0..) |bound, i| {
+            const next = try b.createBlock();
+            const n = try b.constU64(bound.n);
+            // The second one asks about the word behind it.
+            const y = if (i == 1 and form == 5) try b.sub(x, try b.constU64(3)) else x;
+            const is = if (bound.left) try b.cmp(bound.op, n, y) else try b.cmp(bound.op, y, n);
+            if (bound.truth) try b.branch(is, next, out) else try b.branch(is, out, next);
+            b.switchToBlock(next);
+        }
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(out);
+        try b.ret(try b.constU64(2));
+        var f = try b.finish();
+        var old = try f.clone(a);
+        const changed = try ranges(a, &f, a);
+        joined += @intFromBool(changed);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, if (changed) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+        const m: ssa.Module = .{};
+        for (edges) |value| {
+            errdefer std.debug.print("{any}: {d}\n", .{ bounds, value });
+            var before = ssa.Interp.init(a, &m, .{});
+            var after = ssa.Interp.init(a, &m, .{});
+            const word: ssa.Interp.Value = .{ .word = value };
+            try t.expectEqual(try (try before.run(&old, &.{word})).bits(), try (try after.run(&f, &.{word})).bits());
+        }
+    };
+    try t.expect(joined > 100);
 }

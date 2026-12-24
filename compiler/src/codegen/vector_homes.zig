@@ -711,7 +711,7 @@ const Splits = struct {
                 back.set(place);
                 const block = f.blocks.items[t];
                 const at = for (block.inst_start + 1..block.inst_end) |i| {
-                    if (ops[i] != .phi) break i;
+                    if (ops[i] != .phi and ops[i] != .caught) break i;
                 } else unreachable;
                 try moves.append(scratch, .{ .at = @intCast(at), .home = c.home, .out = false });
             }
@@ -1057,4 +1057,153 @@ test "instructions of the processor keep their operands in registers round a loo
     // Three loads and two stores, all of them outside of the loop.
     try t.expectEqual(2, rounds);
     try t.expectEqual(5, memory);
+}
+
+/// Blocks in any order with sums of vectors, words from memory and calls, some of which have a pad.
+fn tangle(a: Allocator, random: std.Random) !Function {
+    const variables = 5;
+    var b = try ssa.SsaBuilder.init(a, "tangle", &.{ .ptr, .u64 }, .void);
+    var blocks: [9]ssa.BlockId = undefined;
+    var pads: [3]ssa.BlockId = undefined;
+    for (&blocks) |*x| x.* = try b.createBlock();
+    for (&pads) |*x| x.* = try b.createBlock();
+    b.switchToBlock(blocks[0]);
+    const p = try b.param(0);
+    const n = try b.param(1);
+    for (0..variables) |v| try b.writeVar(@intCast(v), blocks[0], try b.load128(.u8x16, p, @intCast(16 * v)));
+    try b.jump(blocks[1]);
+    for (blocks[1..] ++ pads, 1..) |block, at| {
+        b.switchToBlock(block);
+        const pad = at >= blocks.len;
+        const last = block == blocks[blocks.len - 1];
+        var here: [variables]Id = undefined;
+        for (&here, 0..) |*x, v| x.* = try b.readVar(@intCast(v), block);
+        var called = false;
+        for (0..random.uintLessThan(usize, 5)) |_| {
+            const v = random.uintLessThan(usize, variables);
+            called = false;
+            switch (random.uintLessThan(u8, 8)) {
+                0 => {
+                    _ = try b.call(0, .void, &.{p});
+                    called = true;
+                },
+                1 => try b.store128(p, here[v], @intCast(16 * random.uintLessThan(u32, 8))),
+                2 => here[v] = try b.load128(.u8x16, p, @intCast(16 * random.uintLessThan(u32, 8))),
+                else => here[v] = try b.v128(.vadd_u8x16, here[random.uintLessThan(usize, variables)], here[random.uintLessThan(usize, variables)]),
+            }
+        }
+        for (here, 0..) |x, v| try b.writeVar(@intCast(v), block, x);
+        if (last) {
+            for (here, 0..) |x, v| try b.store128(p, x, @intCast(16 * v));
+            try b.ret(NONE);
+            continue;
+        }
+        const next = blocks[1 + random.uintLessThan(usize, blocks.len - 1)];
+        // Every block gets to the end some day.
+        const on = if (pad) blocks[blocks.len - 1] else blocks[at + 1];
+        if (called and random.boolean()) {
+            // Where a call throws to begins with what was caught, so no two of them share it.
+            const landing = try b.createBlock();
+            try b.unwind(on, landing);
+            try b.sealBlock(landing);
+            b.switchToBlock(landing);
+            _ = try b.caught(.catch_all);
+            // One goes on as it is, one with a sum.
+            if (random.boolean()) try b.writeVar(0, landing, try b.v128(.vadd_u8x16, try b.readVar(1, landing), try b.readVar(2, landing)));
+            try b.jump(pads[random.uintLessThan(usize, pads.len)]);
+        } else if (next == on) try b.jump(on) else try b.branch(n, next, on);
+    }
+    for (blocks ++ pads) |k| try b.sealBlock(k);
+    return b.finish();
+}
+
+/// Goes one way through a function and says what reached memory. A call leaves nothing of a home in a register.
+const Trip = struct {
+    f: *const Function,
+    given: []const u5,
+    held: []u64,
+
+    fn name(t: Trip, id: Id) u64 {
+        const x = t.f.insts.get(id);
+        return switch (x.op) {
+            .stack_alloc => t.held[id],
+            .const_u64 => x.constVal(),
+            .param => 1000 + @as(u64, x.aux),
+            .copy, .reinterpret => t.name(x.lhs),
+            .add, .gep => std.hash.int(t.name(x.lhs)) +% 3 *% t.name(x.rhs),
+            else => 7,
+        };
+    }
+
+    fn run(t: Trip, seed: u64) !u64 {
+        const f = t.f;
+        var way: std.Random.DefaultPrng = .init(seed);
+        @memset(t.held, 0);
+        var said: u64 = 0;
+        var calls: u64 = 0;
+        var b: ssa.BlockId = 0;
+        for (0..200) |_| {
+            const block = f.blocks.items[b];
+            for (block.inst_start..block.inst_end) |i| {
+                const op = f.insts.items(.op)[i];
+                if (loses(op)) {
+                    calls += 1;
+                    for (t.held, 0..) |*x, slot| if (slot < t.given.len and t.given[slot] != 0) {
+                        x.* = 0xbad0000 + calls;
+                    };
+                }
+                if (op != .vector) continue;
+                const what = ssa.VectorOp.decode(f.insts.items(.aux)[i]).?;
+                const args = f.callArgsOf(@intCast(i));
+                const copies = what == .vload128 or what == .vstore128;
+                var sum: u64 = if (copies) 0 else @backingInt(what);
+                for (args, 0..) |id, j| {
+                    const how = access(what, j, args.len);
+                    if (how == .write) continue;
+                    sum = if (copies and how == .read) t.name(id) else std.hash.int(sum *% 31 +% t.name(id));
+                }
+                for (args, 0..) |id, j| {
+                    const how = access(what, j, args.len);
+                    if (how == .write or how == .update) t.held[id] = sum;
+                }
+                for (args) |id| if (f.insts.items(.op)[id] != .stack_alloc) {
+                    said = std.hash.int(said +% sum);
+                };
+            }
+            const end = f.terminator(b);
+            const edges = end.edges();
+            if (end.op == .ret) return said;
+            b = if (edges[0] == NONE) edges[1] else if (edges[1] == NONE) edges[0] else edges[way.random().uintLessThan(usize, 2)];
+        }
+        return said;
+    }
+};
+
+test "a vector that lives across calls is what it was, in its register or back from memory" {
+    const t = std.testing;
+    var parted: usize = 0;
+    var late: usize = 0;
+    for (0..400) |seed| {
+        errdefer std.debug.print("program {d}\n", .{seed});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const source = try tangle(a, prng.random());
+        const f = try lower(a, &source) orelse continue;
+        const out = try split(a, a, &f, &.{}) orelse continue;
+        try ssa.validateFunc(a, &out, null);
+        parted += 1;
+        const old: Trip = .{ .f = &f, .given = try registers(a, &f, try useCounts(a, &f)), .held = try a.alloc(u64, f.insts.len) };
+        const new: Trip = .{ .f = &out, .given = try registers(a, &out, try useCounts(a, &out)), .held = try a.alloc(u64, out.insts.len) };
+        for (0..60) |way| try t.expectEqual(try old.run(way), try new.run(way));
+        // One that goes to memory in front of a call and not where it is written.
+        for (1..out.insts.len) |i| {
+            if (!loses(out.insts.items(.op)[i]) or out.insts.items(.op)[i - 1] != .vector) continue;
+            const args = out.callArgsOf(@intCast(i - 1));
+            late += @intFromBool(args.len == 2 and args[0] < new.given.len and args[1] < new.given.len and new.given[args[0]] != 0 and new.given[args[1]] == 0);
+        }
+    }
+    try t.expect(parted > 40);
+    try t.expect(late > 10 and late < 1000);
 }

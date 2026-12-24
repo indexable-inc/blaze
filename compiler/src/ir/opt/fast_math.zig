@@ -357,16 +357,31 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
             const some = args[if (way) ti else 1 - ti].value;
             const none = args[if (way) 1 - ti else ti].value;
             const claim = ssa.Known.decode(f.insts.get(some)) orelse continue;
-            if (claim.nonzero and f.insts.items(.op)[none] == .const_u64 and f.constValueAt(none) == 0) told(f, blk, id, cond, way);
+            if (claim.nonzero and f.insts.items(.op)[none] == .const_u64 and f.constValueAt(none) == 0) told(f, join, id, cond, way);
         }
         f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
     }
 }
 
 /// `id` is zero if and only if `cond` is not `some`, which the claim in the arm says and nobody knows once the arm always
-/// runs. So the tests in its block ask `cond` from now on: `if let Some(x) = slice.get(i)` is one comparison.
-fn told(f: *ssa.Function, blk: ssa.BlockInfo, id: Id, cond: Id, some: bool) void {
-    for (id + 1..blk.inst_end) |i| {
+/// runs. So the tests in its block, and in those that only it goes on to, ask `cond` from now on:
+/// `if let Some(x) = slice.get(i)` is one comparison.
+fn told(f: *ssa.Function, join: u32, id: Id, cond: Id, some: bool) void {
+    var b = join;
+    var first = id + 1;
+    // As many as an inlined call or two leave behind.
+    for (0..8) |_| {
+        const blk = f.blocks.items[b];
+        asks(f, first, blk.inst_end, id, cond, some);
+        const end = f.insts.get(blk.inst_end - 1);
+        if (end.op != .jump or f.blocks.items[end.aux].preds_len != 1) return;
+        b = end.aux;
+        first = f.blocks.items[b].inst_start + 1;
+    }
+}
+
+fn asks(f: *ssa.Function, first: Id, last: Id, id: Id, cond: Id, some: bool) void {
+    for (first..last) |i| {
         var x = f.insts.get(i);
         switch (x.op) {
             .cmp_eq, .cmp_ne => {
