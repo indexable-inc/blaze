@@ -61,6 +61,10 @@ const Tag = enum(u32) {
     flags_sub,
     flags_and,
     carry_add,
+    /// A double occupies the low half of a vector. A scalar load or move into
+    /// that half clears the high half. A store or move out reads only the low half.
+    to_double,
+    from_double,
     load,
     store,
     seen_load,
@@ -443,10 +447,18 @@ const Check = struct {
                 const from = try c.get(s, x.rd);
                 set(s, x.rd, if (c.valueOf(from)) |v| try c.constant(v & x.keep | x.imm) else try c.term(.{ .tag = .word, .a = from, .k = w }));
             },
-            .move => set(s, x.rd, if (x.a < check.FP and x.rd < check.FP or x.a == check.ZERO)
-                try c.get(s, x.a)
-            else
-                try c.term(.{ .tag = .word, .a = try c.get(s, x.a), .k = w })),
+            .move => {
+                const source = try c.get(s, x.a);
+                const result = switch (w & 0xfffffc00) {
+                    0x9e670000 => try c.term(.{ .tag = .to_double, .a = source }),
+                    0x9e660000 => try c.term(.{ .tag = .from_double, .a = source }),
+                    else => if (x.a < check.FP and x.rd < check.FP or x.a == check.ZERO)
+                        source
+                    else
+                        try c.term(.{ .tag = .word, .a = source, .k = w }),
+                };
+                set(s, x.rd, result);
+            },
             .add, .sp_set => {
                 const from = try c.get(s, x.a);
                 const sum_term = try c.plus(from, @bitCast(x.disp));
@@ -561,6 +573,12 @@ const Check = struct {
         if (x.flags_out) s.r[FLAGS] = try c.term(.{ .tag = .word_flags, .a = in });
     }
 
+    fn transferred(c: *Check, reg: u8, width: u8, value: u32, direction: Tag) Error!u32 {
+        std.debug.assert(direction == .to_double or direction == .from_double);
+        if (width != 8 or reg < check.FP or reg >= check.FP + 32) return value;
+        return c.term(.{ .tag = direction, .a = value });
+    }
+
     fn memory(c: *Check, s: *Side, x: Step, w: u32) Error!void {
         const base = try c.get(s, x.base);
         const at = if (x.index == check.NO) try c.plus(base, @bitCast(x.disp)) else try c.term(.{ .tag = .index, .a = base, .b = try c.get(s, x.index), .k = w >> 12 & 15 });
@@ -577,15 +595,15 @@ const Check = struct {
         }
         if (x.kind == .store) {
             const v = [2]u32{ try c.get(s, x.a), try c.get(s, x.b) };
-            s.memory = try c.store(s.memory, at, v[0], x.width);
-            if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, x.width), v[1], x.width);
+            s.memory = try c.store(s.memory, at, try c.transferred(x.a, x.width, v[0], .from_double), x.width);
+            if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, x.width), try c.transferred(x.b, x.width, v[1], .from_double), x.width);
             return;
         }
         const plain = try c.load(s, at, x.width);
         const first = if (x.signed) try c.term(.{ .tag = .extend, .a = plain, .k = x.width }) else plain;
         const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, x.width), x.width) else NONE;
-        set(s, x.rd, first);
-        set(s, x.rd2, second);
+        set(s, x.rd, try c.transferred(x.rd, x.width, first, .to_double));
+        set(s, x.rd2, try c.transferred(x.rd2, x.width, second, .to_double));
     }
     /// Whether a store touches none of the `width` bytes at `at`: the same base, at a distance that the check knows.
     fn apart(c: *const Check, other: Term, at: u32, width: u8) bool {
