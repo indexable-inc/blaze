@@ -14,6 +14,7 @@ comptime {
     _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/alive.zig");
     _ = @import("codegen/assembler.zig");
+    _ = @import("codegen/carries.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/forward.zig");
@@ -23,7 +24,6 @@ comptime {
     _ = @import("codegen/inline_asm.zig");
     _ = @import("codegen/jit_image.zig");
     _ = @import("codegen/low_parts.zig");
-    _ = @import("codegen/carries.zig");
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
     _ = @import("codegen/native.zig");
