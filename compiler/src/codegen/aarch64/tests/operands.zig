@@ -205,3 +205,32 @@ test "a compare takes a constant, its negative, thousands of 4096 and the high e
         };
     }
 }
+
+test "a choice between a value and 1 or all ones needs no register for the constant" {
+    var m: ssa.Module = .{};
+    defer m.deinit(t.allocator);
+    for ([_]u64{ 1, max }) |k| for ([_]bool{ false, true }) |first| {
+        var b = try ssa.SsaBuilder.init(t.allocator, "choice", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const x = try b.param(0);
+        const cond = try b.cmp(.cmp_ult, x, try b.param(1));
+        const c = try b.constU64(k);
+        try b.ret(if (first) try b.select(.u64, cond, c, x) else try b.select(.u64, cond, x, c));
+        var f = try b.finish();
+        errdefer f.deinit(t.allocator);
+        _ = try m.addFunction(t.allocator, f);
+    };
+    var image = try aarch64.compileModule(t.allocator, &m, .native, .native());
+    defer image.deinit(t.allocator);
+    for (image.words.items[0..image.code_words]) |w| try t.expect(w & 0x1F80_0000 != 0x1280_0000);
+    if (!jit.arm_host) return error.SkipZigTest;
+    var arena = try jit.JitArena.load(t.allocator, &image);
+    defer arena.deinit();
+    for ([_]u64{ 1, 1, max, max }, 0..) |k, i| {
+        const run = try arena.getFn(*const fn (u64, u64) callconv(.c) u64, @intCast(i));
+        for ([_][2]u64{ .{ 3, 9 }, .{ 9, 3 } }) |x| try t.expectEqual(if ((x[0] < x[1]) == (i % 2 == 1)) k else x[0], run(x[0], x[1]));
+    }
+}

@@ -36,8 +36,11 @@ const Arm = @import("../regalloc.zig").For(struct {
                 const r = func.insts.items(.rhs)[user];
                 const a = func.insts.items(.aux)[user];
                 if (c != r and c != a) break :blk false;
+                if (val != 1 and val != std.math.maxInt(u64)) break :blk false;
+                // One more than zero, or its inverse. Without flags to ask it takes two more instructions and no register.
+                if (ops[func.insts.items(.lhs)[user]].isCompare() and !func.insts.items(.ty)[user].isFloat()) break :blk true;
                 const other = if (c == r) a else r;
-                break :blk (val == 1 or val == std.math.maxInt(u64)) and ops[other] == .const_u64 and func.constValueAt(other) == 0;
+                break :blk ops[other] == .const_u64 and func.constValueAt(other) == 0;
             },
             else => false,
         };

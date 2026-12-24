@@ -446,11 +446,13 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
                 return cond;
             }
         }
-        // The inverse of zero needs no register.
-        for ([_]Loc{ t, f }, [_]Loc{ f, t }, [_]Cond{ cond.invert(), cond }) |ones, other, cc| {
-            if (ones.tag != .remat or func.constValueAt(ones.val) != std.math.maxInt(u64)) continue;
+        // The inverse of zero, and one more than zero, need no register.
+        for ([_]Loc{ t, f }, [_]Loc{ f, t }, [_]Cond{ cond.invert(), cond }) |made, other, cc| {
+            if (made.tag != .remat) continue;
+            const k = func.constValueAt(made.val);
+            if (k != 1 and k != std.math.maxInt(u64)) continue;
             const r = try emit.emitLoadFromLocZero(allocator, code, func, mode, other, SCR0);
-            try code.append(allocator, enc.csinv(rd, r, types.XZR, cc));
+            try code.append(allocator, if (k == 1) enc.csinc(rd, r, XZR, cc) else enc.csinv(rd, r, XZR, cc));
             if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
             return cond;
         }
