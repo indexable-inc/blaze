@@ -58,6 +58,8 @@ pub const Row = struct {
     check_args: ?[]const S = null,
     /// What bench-inputs writes for it.
     inputs: []const S = &.{},
+    /// Reopen the first input as standard input for every invocation of either program.
+    stdin: bool = false,
     /// Of the measured input. Large enough that both do twenty times the work of starting.
     scale: u64 = 1,
     exit: u8 = 0,
@@ -254,8 +256,17 @@ pub const rows = [_]Row{
         "INDEXED_EQ", "RANGE_SUM", "RANGE_ROWS", "APPEND_INSERT", "RANDOM_INSERT", "PLAIN_UPDATE", "ARITH_UPDATE", "DELETE",    "WAL_AUTOCOMMIT_INSERT", "SPILLED_UPDATE", "CREATE_INDEX",
         "VACUUM",
     }, "nearest: packages/db and sql") //
-    ++ missing("blood-sd", &.{"find and replace"}, "nearest: packages/regex and the program sed") //
     ++ [_]Row{
+        // Blood plans a suite on the CLI log and text corpora but supplies no commands.
+        // Its filter writes a named file in place. Give both filters stdin and compare all of stdout.
+        with(cli("blood-sd", "find and replace", "line-edit", "blood_sd", &.{ "-F", "svc-", "service-" }, &.{log}, 8), .{
+            .stdin = true,
+            .our_args = &.{"s/svc-/service-/g"},
+        }),
+        with(cli("blood-sd", "capture", "line-edit", "blood_sd", &.{ "value=([0-9]+)", "[$1]" }, &.{"old50k.txt"}, 64), .{
+            .stdin = true,
+            .our_args = &.{ "-E", "s/value=([0-9]+)/[\\1]/g" },
+        }),
         with(fuzzy("instclose", 64), .{ .exit = 1 }),
         fuzzy("cli_verdict", 64),
         fuzzy("test", 32),
@@ -303,4 +314,20 @@ test "a silent DOM loop also compares the whole encoded document" {
         count += 1;
     }
     try std.testing.expectEqual(6, count);
+}
+
+test "find and replace uses the real Blood filter and checks complete output" {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "blood-sd")) continue;
+        const theirs = row.rival orelse return error.MissingFilter;
+        try std.testing.expectEqualStrings("blood_sd.main", theirs.blood_app);
+        try std.testing.expect(row.ours != null and row.our_args != null);
+        try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
+        try std.testing.expect(row.stdin and row.inputs.len == 1);
+        for (row.args) |arg| try std.testing.expect(!std.mem.eql(u8, arg, row.inputs[0]));
+        for (row.our_args.?) |arg| try std.testing.expect(!std.mem.eql(u8, arg, row.inputs[0]));
+        count += 1;
+    }
+    try std.testing.expectEqual(2, count);
 }
