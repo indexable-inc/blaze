@@ -29,6 +29,17 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
             };
             if (off != 0 or (aux[i] != 1 and aux[i] != size)) return false;
         },
+        // An address of a base and an index that the optimizer wrote as a sum.
+        .add => {
+            const plain = switch (op) {
+                .load8, .load16, .load32, .load64 => rhs[u] == 0,
+                .store8, .store16, .store32, .store64 => aux[u] == 0,
+                else => false,
+            };
+            // The value of a store is an operand too. A constant is an offset, or the carry after this reads the same two.
+            if (!plain or lhs[u] != i or ops[lhs[i]] == .const_u64 or ops[rhs[i]] == .const_u64 or ops[i + 1] == .adds_c) return false;
+            for ([_]u32{ lhs[i], rhs[i] }) |v| if (a.locs[v].tag == .stack_obj) return false;
+        },
         .shl, .lsr => {
             switch (op) {
                 .sub => if (rhs[u] != i) return false,
@@ -186,11 +197,11 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
     const lhs = f.insts.items(.lhs);
     const rhs = f.insts.items(.rhs);
     var inst: mir.Inst = switch (ops[i]) {
-        .gep => .{
+        .gep, .add => .{
             .op = if (ops[u].isStore()) .str_index else .ldr_index,
             .lhs = reg(lhs[i]),
             .rhs = reg(rhs[i]),
-            .shift = .{ .amount = @intCast(@ctz(f.insts.items(.aux)[i])) },
+            .shift = .{ .amount = if (ops[i] == .gep) @intCast(@ctz(f.insts.items(.aux)[i])) else 0 },
         },
         .shl, .lsr => .{
             .op = alu(ops[u]).?,
