@@ -271,6 +271,7 @@ const Emitter = struct {
             .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, e.allocation.frame_size, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
             .v128, .load128, .peek128, .store128 => return error.UnsupportedOp,
+            .encoded => try e.calls.encoded(i),
             .syscall => try e.calls.syscall(i, e.syscall_target),
             .memchr => try e.calls.memchr(i, e.page_safe),
             // The unwinder put it in x0, which nothing before this has written.

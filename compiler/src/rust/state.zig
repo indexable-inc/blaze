@@ -330,7 +330,6 @@ pub const Gap = error{
     GapRecordUpdate,
     GapRegionAnnotation,
     GapRegionCallee,
-    GapRegionConstraint,
     GapRegionCount,
     GapRegionDepth,
     GapRegionDeref,

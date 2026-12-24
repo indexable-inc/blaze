@@ -1,6 +1,6 @@
 //! The lexer against `rustc_lexer` alone: the same tokens, checkpoints, long tokens and errors
 //! from [`LexedStr::lex`] with and without the byte classes, on the parser's files in every
-//! edition, on every `.rs` file of the tree's `packages/`, and on texts
+//! edition, on every `.rs` and `.bl` file of the tree's `packages/`, and on texts
 //! a mutation fuzzer makes from them.
 
 use std::{
@@ -169,7 +169,7 @@ pub(super) fn random_text(rng: &mut SplitMix64) -> String {
     text
 }
 
-/// Every `.rs` file under `dirs`, depth first, without `target` or hidden directories.
+/// Every `.rs` and `.bl` file under `dirs`, depth first, without `target` or hidden directories.
 fn rust_files(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
     let mut out = Vec::new();
@@ -185,7 +185,7 @@ fn rust_files(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
                 if name != "target" && !name.starts_with('.') {
                     dirs.push(path);
                 }
-            } else if path.extension().is_some_and(|it| it == "rs") {
+            } else if path.extension().is_some_and(|it| it == "rs" || it == "bl") {
                 out.push(path);
             }
         }
@@ -383,7 +383,7 @@ fn special_tokens_lex_alike_at_every_offset_of_a_window() {
     }
 }
 
-/// Every `.rs` file of `packages/` lexes alike, in the 2015 edition and the current one,
+/// Every `.rs` and `.bl` file of `packages/` lexes alike, in the 2015 edition and the current one,
 /// on as many threads as the machine has.
 #[test]
 fn every_file_of_the_corpus_lexes_alike() {

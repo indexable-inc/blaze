@@ -16,7 +16,11 @@ pub const Pass = enum {
     vector_maps,
     diamonds,
     aligned_slots,
+    /// A local that calls borrow now and then is values between them.
+    lent,
     slots,
+    /// Two phis that are equal because each other pair of them is become one.
+    twins,
     halves,
     /// A word of a slot that some take by parts is one value.
     slot_words,

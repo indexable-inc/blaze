@@ -208,7 +208,8 @@ fn narrow(c: *C, op: Op, k: @FieldType(Op.Kind, "narrow"), base: V, from: V) !vo
         while (2 * len < all.items.len) : (len += 1) {
             // The last one may have no other beside it.
             const y = all.items[@min(2 * len + 1, all.items.len - 1)];
-            all.items[len] = try m.narrow(all.items[2 * len], y);
+            const both = try m.narrow(all.items[2 * len], y);
+            all.items[len] = both;
         }
         all.items.len = len;
     }

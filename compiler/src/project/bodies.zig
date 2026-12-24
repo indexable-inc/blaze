@@ -1066,6 +1066,52 @@ test "rust.portable a compiler with other later stages asks them again, and refu
     }
 }
 
+test "rust.portable a second check gets the value of a constant argument before it knows the body around it" {
+    const t = std.testing;
+    const Program = @import("../rust/tests/portable.zig").Program;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    // Only the check of `edges` says what type the argument has, and it needs the value.
+    const source =
+        \\#![no_core] use entry::*;
+        \\struct Square; impl Square { const EDGES: usize = 4; fn filled<const N: usize>(n: i32) -> [i32; N] { [n; N] } }
+        \\fn edges(n: i32) -> [i32; 4] { Square::filled::<{ Square::EDGES }>(n) }
+    ;
+    for (0..2) |step| {
+        const p = try Program.init(a, null, source);
+        var b = try shelf(a, p, home);
+        defer b.close();
+        var q = p.db.worker(a, 0);
+        q.query_scratch = t.allocator;
+        defer checked.release(&q);
+        errdefer for (q.faults.items) |f| std.debug.print("{t} {s}\n", .{ f.state, p.front.symbols.get(f.reason) });
+        try q.buildIndex();
+        const own = p.front.crates.items[p.keys.len - 1];
+        if (step == 0) {
+            for (0..own.rows.len) |i| {
+                const d: Def = try .init(own.options.id, @intCast(i));
+                if (@import("../rust/check.zig").hasBody(own, d, q.kind(d))) try t.expect((try checked.checked(&q, d)).* == .body);
+            }
+            _ = try b.keep(t.allocator, .{});
+            continue;
+        }
+        // What was asked is known from the file, and the bodies are not.
+        b.records[@backingInt(own.options.id)] = @splat(null);
+        var arguments: usize = 0;
+        for (try a.dupe(asked.Ask, p.db.asked.list.items)) |x| {
+            if (q.kind(x.def) == .anon_const and q.column(x.def, .const_context) == .argument) arguments += 1;
+            errdefer std.debug.print("{t} of {t} {d} was {t}\n", .{ x.what, q.kind(x.def), x.def.index, x.outcome });
+            try t.expect(try Bodies.holds(&q, x));
+        }
+        try t.expect(arguments != 0);
+        try t.expectEqual(0, q.faults.items.len);
+    }
+}
+
 test "rust.portable losing law evidence leaves the checked body reusable" {
     const t = std.testing;
     const Program = @import("../rust/tests/portable.zig").Program;

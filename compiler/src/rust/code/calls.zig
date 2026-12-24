@@ -220,6 +220,16 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
     return proof;
 }
 
+/// Rust validity requires a non-null, aligned data word. A raw pointer or slice length never receives this certificate.
+/// `t` is the reference that argument `i` is, or that is all of it.
+fn promise(c: *Context, v: V, t: ty.Ty, i: usize, input: u5, opts: Options) void {
+    const frozen = i <= ssa.MAX_PARAMS and opts.frozen_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
+    var proof = reference(c, t, input, frozen);
+    // The function carries this in its mask, which `Function.borrow` reads.
+    proof.exclusive = opts.alone(i);
+    c.b.insts.items(.rhs)[v] = @bitCast(proof);
+}
+
 /// The caller gives a new place for a result in memory, so it is made there, and an argument in memory comes in a place
 /// that is the callee's own from now on. See `handover.zig`. C promises neither.
 fn takePlaces(c: *Context, plan: *const Plan, args: []const V) !void {
@@ -273,9 +283,13 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
                     .stack => |s| try s.load(c.b, area),
                     .pointer => return error.InvalidCarrier,
                 };
-            } else for (parts[0..n]) |*part| {
-                part.* = try wordAt(c.b, plan, &args, index);
-                index += 1;
+            } else {
+                // A union or an enum around a reference comes as the same word and may hold none.
+                if (plan.offset(index) == null and opts.alone(i)) promise(c, args[index], as, i, @intCast(index - first), opts);
+                for (parts[0..n]) |*part| {
+                    part.* = try wordAt(c.b, plan, &args, index);
+                    index += 1;
+                }
             }
             try hold(c, dest, as, parts, n);
             continue;
@@ -295,14 +309,9 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
         for (0..n) |j| {
             defer index += 1;
             var v = try wordAt(c.b, plan, &args, index);
-            if (j == 0 and plan.offset(index) == null and c.ts.tag(local.ty) == .ref) {
-                // Rust validity requires a non-null, aligned data word. A raw
-                // pointer or slice length never receives this certificate.
-                const frozen = i <= ssa.MAX_PARAMS and opts.frozen_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
-                var proof = reference(c, local.ty, @intCast(index - first), frozen);
-                // The function carries this in its mask, which `Function.borrow` reads.
-                proof.exclusive = i <= ssa.MAX_PARAMS and opts.exclusive_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
-                c.b.insts.items(.rhs)[v] = @bitCast(proof);
+            if (j == 0 and plan.offset(index) == null) {
+                const t = if (opts.alone(i)) try abi.unwrapped(c.ts, c.records, local.ty) else local.ty;
+                if (c.ts.tag(t) == .ref) promise(c, v, t, i, @intCast(index - first), opts);
             }
             if (!records_api.nominal(c.ts, local.ty) or n != 1) {
                 if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));

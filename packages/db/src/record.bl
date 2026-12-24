@@ -416,7 +416,7 @@ impl<A: Allocator + Copy> VerifiedRecord<A> {
         let mut cursor = 8usize;
         let mut row = Row::new(alloc);
         let heap = Erased::new(alloc);
-        with (alloc = heap.handle()) { row.values.try_reserve_exact(col_count)?; }
+        with alloc = heap.handle() { row.values.try_reserve_exact(col_count)?; }
 
         for index in 0..col_count {
             let Some(&tag) = bytes.get(cursor) else {

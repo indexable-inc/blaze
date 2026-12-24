@@ -15,6 +15,7 @@ pub const passes = @import("passes.zig");
 
 /// Limits and single decisions, for a search that tries others.
 pub const choices = @import("opt/choices.zig");
+pub const tried = @import("opt/tried.zig");
 
 // A module.
 const driver = @import("opt/driver.zig");
@@ -41,6 +42,8 @@ pub const lowerLoops = cpu_loops.lower;
 pub const LoweredLoops = cpu_loops.Lowered;
 pub const mapModule = cpu_loops.mapModule;
 pub const BitCount = @import("opt/bit_count.zig");
+/// Which bits of a word anything reads.
+pub const wanted = @import("opt/wanted.zig");
 
 // What was counted while a program ran.
 pub const profile = @import("opt/profile.zig");

@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use crate::{Errno, Fd, Path};
 use crate::posix::thread::{RTLD_DEFAULT, symbol};
 use super::{ATTR_BIT_MAP_COUNT, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
-    ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, CloneFlags, attrlist, getattrlistbulk, said};
+    ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, CloneFlags, attrgroup_t, attrlist, getattrlistbulk, said};
 
 fn lookup(name: &CStr) -> Result<*mut c_void, Errno> {
     // SAFETY: the process-wide lookup handle is always live.
@@ -67,10 +67,34 @@ impl DarwinCaps {
 /// Each record starts with its byte length and returned attribute bitmap. Consult
 /// that bitmap before reading the name reference, object type, mtime and data size.
 pub fn directory_batch(dir: Fd, buffer: &mut [u8]) -> Result<usize, Errno> {
+    let wanted = Attributes {
+        common: ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME,
+        directory: 0,
+        file: ATTR_FILE_DATALENGTH,
+    };
+    attribute_batch(dir, wanted, buffer)
+}
+
+/// What [`attribute_batch`] asks of each entry, as `ATTR_*` bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attributes {
+    /// Of every entry. The name and the returned attribute bitmap always come.
+    pub common: attrgroup_t,
+    /// Of directories.
+    pub directory: attrgroup_t,
+    /// Of everything else.
+    pub file: attrgroup_t,
+}
+
+/// Fetch one batch of packed Darwin records with the attributes that the caller names. Returns
+/// the entry count (zero at EOF). Each record starts with its byte length and returned attribute
+/// bitmap. The attributes follow in the order of their bits.
+pub fn attribute_batch(dir: Fd, wanted: Attributes, buffer: &mut [u8]) -> Result<usize, Errno> {
     let mut attrs = attrlist {
         bitmapcount: ATTR_BIT_MAP_COUNT,
-        commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME,
-        fileattr: ATTR_FILE_DATALENGTH,
+        commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | wanted.common,
+        dirattr: wanted.directory,
+        fileattr: wanted.file,
         ..attrlist::default()
     };
     // SAFETY: the request and exclusive output buffer live through the synchronous call.

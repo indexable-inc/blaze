@@ -336,7 +336,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     var name: ?[]const u8 = null;
     if (machine.refs.len == 0) {
-        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.register_only), machine.code });
+        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.register_only), &.{@intFromBool(machine.one != null)}, machine.code });
         if (queue.assembled.get(name.?)) |known| {
             if (queue.asks) |asks| try asks.add(.{ .machine = known });
             return known;
@@ -361,9 +361,36 @@ pub fn register(queue: anytype, m: *const ssa.Machine, sig: ty.FnShape, depth: u
     return key;
 }
 
+/// A function that does the one instruction on values, which every caller takes into its own body.
+fn operation(a: std.mem.Allocator, x: ssa.Machine.One) !ssa.Function {
+    const Home = @import("../code/places.zig").Home;
+    var b = try ssa.SsaBuilder.init(a, "", &.{ .ptr, .ptr }, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const from = try b.param(0);
+    const to = try b.param(1);
+    var all: [ssa.Encoded.most]ssa.ValueId = undefined;
+    for (x.in[0..x.count], all[0..x.count]) |part, *v| {
+        const home: Home = .{ .base = from, .offset = part.offset, .size = part.size };
+        // An operand of less than a register is in its low end. The instruction does not look at the rest.
+        v.* = if (part.size == 16) try b.load128(.u8x16, from, part.offset) else if (x.words) try home.load(&b) else try b.v128(.vsplat64, try home.load(&b), ssa.NONE);
+    }
+    const word: ssa.IrType = if (x.out.size == 8) .u64 else .u32;
+    const v = try b.encoded(x.code, if (x.words) word else .u8x16, all[0..x.count]);
+    if (x.out.size == 16) try b.store128(to, v, x.out.offset) else {
+        const home: Home = .{ .base = to, .offset = x.out.offset, .size = x.out.size };
+        try home.store(&b, if (x.words) v else try b.v128(.vword0, v, ssa.NONE));
+    }
+    try b.ret(null);
+    var f = try b.finish();
+    f.attrs.inlining = .always;
+    return f;
+}
+
 /// `sig` is null where only the text knows it.
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, m: *const ssa.Machine, sig: ?ty.FnShape) !ssa.Function {
     const count = if (sig) |s| s.items(ts).len - 1 else 0;
+    if (m.one) |x| return operation(a, x);
     var b = try ssa.SsaBuilder.init(a, "", (&[_]ssa.IrType{ .ptr, .ptr })[0..count], .void);
     defer b.deinit();
     var f = try b.finish();

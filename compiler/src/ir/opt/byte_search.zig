@@ -25,7 +25,7 @@
 //! the loop takes by itself, and no hit is missed for them, since the lowest one counts.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const meaning = @import("../ssa/meaning.zig");
+const meaning = ssa.meaning;
 const bit_count = @import("bit_count.zig");
 const cost = @import("cost.zig");
 const choices = @import("choices.zig");

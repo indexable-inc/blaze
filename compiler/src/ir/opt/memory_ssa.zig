@@ -10,7 +10,7 @@ pub const UNWRITTEN: Id = NONE - 1;
 const Memory = @This();
 
 /// How far an address is followed to the value it was made from.
-const hops = 12;
+const hops = 64;
 
 /// An address as the value it was made from and a distance. Two of them with the same `from` and known distances
 /// are compared by arithmetic alone, so nothing has to be known of the pointer itself.

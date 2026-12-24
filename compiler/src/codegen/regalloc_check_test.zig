@@ -23,7 +23,16 @@ fn Faulty(comptime Isa: type) type {
         from: u32 = 0,
 
         pub fn decode(self: Self, pos: u32) ?Step {
-            var s = self.isa.decode(pos) orelse return null;
+            return self.changed(pos, self.isa.decode(pos) orelse return null);
+        }
+
+        pub fn given(self: Self, pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
+            if (!@hasDecl(Isa, "given")) return null;
+            return self.changed(pos, self.isa.given(pos, code, sources, words) orelse return null);
+        }
+
+        fn changed(self: Self, pos: u32, step: Step) Step {
+            var s = step;
             if (std.mem.findScalar(u32, self.dropped, pos) != null) return .{ .kind = .nop, .next = s.next };
             if (self.exchanged == pos) std.mem.swap(u8, &s.a, &s.b);
             if (self.crossed) |pair| if (pos == pair[0] or pos == pair[1]) {
