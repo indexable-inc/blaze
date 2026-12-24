@@ -50,6 +50,9 @@ pub fn run(scratch: Allocator, f: *const Function, comptime Fact: type, facts: [
         const loops = for (f.predsOf(b)) |p| {
             if (number[p] != NONE and number[p] >= number[b]) break true;
         } else false;
+        if (loops and kind[b] != .rare) if (std.c.getenv("FLOOR")) |w| {
+            into[b] = @max(into[b], once / (std.fmt.parseInt(u64, std.mem.span(w), 10) catch unreachable));
+        };
         const here: u64 = @max(1, @min(most, into[b] * @as(u64, if (loops) turns else 1)));
         often[b] = @intCast(here);
         const to = f.terminator(b).edges();

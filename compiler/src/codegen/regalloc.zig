@@ -266,6 +266,7 @@ pub fn For(comptime Config: type) type {
             /// `given`: empty, or what `splits.zig` decided for each value.
             pub fn init(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32, given: []const webs_.Given) CodegenError!Plan {
                 const often = try frequency.run(scratch, func, u32, callee_clobbers orelse &.{}, frequency.marked);
+                @import("oracle.zig").counts(often);
                 const alive = try scratch.create(Alive);
                 alive.* = try Alive.init(scratch, func);
                 const loose = try scratch.alloc(bool, func.insts.len);
@@ -293,9 +294,34 @@ pub fn For(comptime Config: type) type {
                 told = false;
                 tellgiven = given;
                 for (order) |w| {
-                    if (given.len == 0 or !try self.placing.put(w, given[w].place)) try self.placing.place(w);
+                    if (given.len == 0 or !try self.placing.put(w, given[w].place)) try self.placing.settle(w);
                 }
+                self.placing.count();
                 self.saves = try self.placing.saves(order);
+                if (std.c.getenv("WEBS")) |w| if (std.fmt.parseInt(u32, std.mem.span(w), 10) catch 0 == @import("oracle.zig").id) {
+                    std.debug.print("PLAN insts {d}\n", .{func.insts.len});
+                    for (order, 0..) |x, k| {
+                        const web = self.placing.webs.web[x];
+                        var crossed: u64 = 0;
+                        var calls = self.placing.crossed(x);
+                        while (calls.next()) |c| crossed += c.often;
+                        std.debug.print("WEB {d} %{d} {t} {t} {d} worth {d} paid {d} rate {d} length {d} calls {d}\n", .{ k, x, func.insts.items(.op)[x], self.placing.where[x].tag, self.placing.where[x].val, web.worth, self.placing.paid[x], web.worth *| 1024 / @max(1, self.placing.room(web.spans)), n: {
+                            var n: usize = 0;
+                            for (web.spans) |sp| n += @popCount(sp.bits);
+                            break :n n;
+                        }, crossed });
+                    }
+                };
+                if (std.c.getenv("BRANCHES") != null) @import("oracle.zig").describe(func, often, callee_clobbers orelse &.{});
+                if (std.c.getenv("JUDGE") != null) {
+                    const real = try scratch.dupe(u32, often);
+                    if (@import("oracle.zig").judge(real)) |runs| {
+                        var other = self;
+                        other.often = real;
+                        other.worth = try worths(scratch, func, mode, alive, real, try scratch.alloc(bool, func.insts.len));
+                        std.debug.print("JUDGE {d} {d} {any} {d}\n", .{ @import("oracle.zig").id, runs, other.parts(), other.cost() });
+                    }
+                }
                 return self;
             }
 
@@ -360,7 +386,7 @@ pub fn For(comptime Config: type) type {
                 };
                 for (self.saves) |x| sum[5] += @as(u64, @intFromBool(x.store and x.place.tag == .spill)) * self.often[self.alive.home[x.at]] + @as(u64, @intFromBool(x.load)) * self.often[self.alive.home[x.at]];
                 for (self.placing.kept) |r| {
-                    if (self.placing.used >> r & 1 != 0) sum[6] += kept_price;
+                    if (self.placing.used >> r & 1 != 0) sum[6] += @intCast(keptPrice());
                 }
                 for (self.wishes) |x| if (x.other >= webs_.Wish.fixed) {
                     const loc = self.at(x.value);
@@ -380,7 +406,11 @@ pub fn For(comptime Config: type) type {
 
         /// For the caller's value in a register: once for all that will be there, and a little less than around a call,
         /// as two are saved together.
-        const kept_price = 2 * frequency.once - 1;
+        const kept_price_ = 2 * frequency.once - 1;
+        pub fn keptPrice() i64 {
+            const w = std.c.getenv("KEPT") orelse return kept_price_;
+            return std.fmt.parseInt(i64, std.mem.span(w), 10) catch unreachable;
+        }
 
         /// What the frame holds whatever the values do.
         const Frame = struct {
@@ -529,6 +559,19 @@ pub fn For(comptime Config: type) type {
             kept: []const u5,
             used: u32 = 0,
             native: bool,
+            /// What each web pays for its register: calls, moves, the first use of one that is saved.
+            paid: []i64,
+            homeless: std.ArrayListUnmanaged(u32) = .empty,
+            /// How often a web lost its register again.
+            moved: u32 = 0,
+
+            /// Those that lost their register since the last web was placed, and what they had.
+            trail: std.ArrayListUnmanaged(struct { web: u32, register: u5, paid: i64, value: i64 }) = .empty,
+
+            settling: u32 = NONE,
+
+            const most_moves = 1 << 14;
+            const longest_trail = 64;
 
             fn init(a: Allocator, func: *const Function, mode: CodegenMode, alive: *const Alive, often: []const u32, webs: webs_.Webs, moves: []const webs_.Wish, masks: ?[]const u32) !Placing {
                 const n = func.insts.len;
@@ -549,6 +592,7 @@ pub fn For(comptime Config: type) type {
                     .taken = try a.alloc(u64, chunks * Config.MAX_REGS),
                     .where = try a.alloc(Loc, n),
                     .slot_of = try a.alloc(u32, n),
+                    .paid = try a.alloc(i64, n),
                     .pool = if (mode == .native) Config.NATIVE_CALLER_REGS else Config.CALLER_REGS,
                     .kept = kept,
                     .native = mode == .native,
@@ -556,6 +600,7 @@ pub fn For(comptime Config: type) type {
                 @memset(self.taken, 0);
                 @memset(self.where, .{});
                 @memset(self.slot_of, NONE);
+                @memset(self.paid, 0);
                 try self.readCalls(masks);
                 try self.readWishes(moves);
                 return self;
@@ -687,12 +732,61 @@ pub fn For(comptime Config: type) type {
                     }
                 }
                 for (self.kept) |r| {
-                    if (self.used >> r & 1 == 0) cost[r] = kept_price;
+                    if (self.used >> r & 1 == 0) cost[r] = keptPrice();
                 }
                 return cost;
             }
 
-            fn place(self: *Placing, web: u32) !void {
+            /// Finds a place for `web`, and new ones for those that gave theirs up for it. If all of them together save less
+            /// than before, everything stays as it was.
+            fn settle(self: *Placing, web: u32) !void {
+                std.debug.assert(self.homeless.items.len == 0 and self.trail.items.len == 0);
+                defer self.trail.clearRetainingCapacity();
+                self.settling = web;
+                try self.place(web, true);
+                if (self.homeless.items.len == 0) return;
+                const kept = self.used;
+                while (self.homeless.pop()) |w| try self.place(w, self.trail.items.len < longest_trail);
+                var gain = self.value(web);
+                for (self.trail.items) |x| gain += self.value(x.web) - x.value;
+                if (gain > 0) return;
+                self.used = kept;
+                self.leave(web);
+                for (self.trail.items) |x| self.leave(x.web);
+                for (self.trail.items) |x| {
+                    self.take(x.web, x.register);
+                    self.paid[x.web] = x.paid;
+                }
+                self.where[web] = try self.memory(web);
+            }
+
+            fn followed(self: *const Placing, web: u32) bool {
+                if (web == self.settling) return true;
+                for (self.trail.items) |x| if (x.web == web) return true;
+                return false;
+            }
+
+            /// What the register of `web` saves.
+            fn value(self: *const Placing, web: u32) i64 {
+                return if (self.where[web].tag != .reg) 0 else @as(i64, @intCast(@min(self.webs.web[web].worth, never - 1))) - self.paid[web];
+            }
+
+            fn leave(self: *Placing, web: u32) void {
+                const loc = self.where[web];
+                self.where[web] = .{};
+                if (loc.tag != .reg) return;
+                for (self.webs.web[web].spans) |s| self.taken[@as(usize, loc.val) * self.chunks + s.chunk] &= ~s.bits;
+            }
+
+            /// Which registers hold something in the end.
+            fn count(self: *Placing) void {
+                self.used = 0;
+                for (self.where, 0..) |loc, w| {
+                    if (loc.tag == .reg and self.webs.of[w] == w) self.used |= @as(u32, 1) << @intCast(loc.val);
+                }
+            }
+
+            fn place(self: *Placing, web: u32, evicts: bool) !void {
                 const w = self.webs.web[web];
                 var cost = self.prices(web, w.spans);
                 for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
@@ -709,7 +803,58 @@ pub fn For(comptime Config: type) type {
                     best = r;
                     least = cost[r];
                 };
-                if (best) |r| self.take(web, r) else self.where[web] = try self.memory(web);
+                if (best) |r| {
+                    self.paid[web] = cost[r];
+                    return self.take(web, r);
+                }
+                if (evicts) if (self.weakest(web, &cost)) |r| {
+                    try self.clear(r, w.spans);
+                    self.paid[web] = cost[r];
+                    return self.take(web, r);
+                };
+                self.where[web] = try self.memory(web);
+            }
+
+            /// The register where all that is in the way of `web` saves less than `web` would, or finds another one. A value of
+            /// code that seldom runs came first if it takes little room, but it must not keep out one that a loop reads.
+            fn weakest(self: *Placing, web: u32, cost: *const [Config.MAX_REGS]i64) ?u5 {
+                if (self.moved >= most_moves or !@import("../ir/opt.zig").passes.runs(.evictions)) return null;
+                const w = self.webs.web[web];
+                const margin: i64 = if (std.c.getenv("MARGIN")) |m| std.fmt.parseInt(i64, std.mem.span(m), 10) catch unreachable else 1;
+                var left: [Config.MAX_REGS]i64 = @splat(0);
+                const worth: i64 = @intCast(@min(w.worth, never - 1));
+                for ([_][]const u5{ self.pool, self.kept }) |pool| for (pool) |r| {
+                    left[r] = worth - cost[r];
+                };
+                for (self.where, 0..) |loc, x| {
+                    if (loc.tag != .reg or left[loc.val] <= 0 or self.webs.of[x] != x) continue;
+                    if (alive_.meet(self.webs.web[x].spans, w.spans)) left[loc.val] -= margin * self.loss(@intCast(x));
+                }
+                const r = std.mem.findMax(i64, &left);
+                return if (left[r] > 0) @intCast(r) else null;
+            }
+
+            /// What is lost if `web` goes from its register to the best one that is free, or to memory.
+            fn loss(self: *const Placing, web: u32) i64 {
+                const spans = self.webs.web[web].spans;
+                var least = self.value(web);
+                const costs = self.prices(web, spans);
+                for ([_][]const u5{ self.pool, self.kept }) |pool| for (pool) |r| {
+                    const more = costs[r] - self.paid[web];
+                    if (more < least and self.free(r, spans)) least = more;
+                };
+                return @max(0, least);
+            }
+
+            fn clear(self: *Placing, r: u5, spans: []const alive_.Span) !void {
+                for (self.where, 0..) |loc, x| {
+                    if (loc.tag != .reg or loc.val != r or self.webs.of[x] != x) continue;
+                    if (!alive_.meet(self.webs.web[x].spans, spans)) continue;
+                    if (!self.followed(@intCast(x))) try self.trail.append(self.a, .{ .web = @intCast(x), .register = r, .paid = self.paid[x], .value = self.value(@intCast(x)) });
+                    try self.homeless.append(self.a, @intCast(x));
+                    self.leave(@intCast(x));
+                    self.moved += 1;
+                }
             }
 
             fn take(self: *Placing, web: u32, r: u5) void {

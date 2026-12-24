@@ -599,6 +599,7 @@ const Emitter = struct {
     fn finalize(e: *Emitter, block_word_off: []const u32, trace: ?*Trace) CodegenError!void {
         try frame.finish(e.allocator, e.code, e.mode, &e.allocation, e.div_trap_patches.items, e.fuel_trap_patches.items, e.branch_patches.items, block_word_off);
         types.Landing.place(e.landings.items, block_word_off);
+        if (std.c.getenv("BLOCKS") != null) return;
         const proved = if (check.on) try check.input(e.scratch, e.func, e.mode, &e.allocation, e.callee_clobbers, .{
             .code = e.code.items,
             .marks = e.marks.items,
@@ -747,9 +748,17 @@ pub fn compileFunction(
     };
     for (func.blocks.items, 0..) |blk, b_idx| {
         block_word_off[b_idx] = @intCast(code.items.len);
+        if (std.c.getenv("BLOCKS") != null) try code.append(allocator, 0xd503201f);
         try emitter.emitBlock(@intCast(b_idx), blk);
     }
     try emitter.finalize(block_word_off, trace);
+    if (std.c.getenv("BLOCKS") != null) {
+        var line: std.ArrayListUnmanaged(u8) = .empty;
+        try line.appendSlice(scratch, "BLOCKS ");
+        try line.appendSlice(scratch, try std.fmt.allocPrint(scratch, "f{d}", .{@import("../oracle.zig").id}));
+        for (block_word_off) |o| try line.appendSlice(scratch, try std.fmt.allocPrint(scratch, " {d}", .{o}));
+        std.debug.print("{s} {d}\n", .{ line.items, code.items.len });
+    }
     unwind.literals = emitter.literals;
     return allocation.frame_size;
 }
