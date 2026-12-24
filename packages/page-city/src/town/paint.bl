@@ -15,6 +15,7 @@ fn shader(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
         879 => &[HASH, HOUSE, AIR, LAMPS, SKIN],
         880 => &[FILM, OVER],
         882 => &[FILM, MOVING],
+        883 => &[SETTLE],
         _ => return Err(core::fmt::Error),
     };
     for part in parts { out.write_str(part)?; }
@@ -451,6 +452,32 @@ const HASH: &str = r#"float rnd(vec2 p){p=fract(p*vec2(.1031,.1030));p+=dot(p,p.
 "#;
 
 const HOUSE: &str = r#"float office(float k){return step(2.5,k)*step(k,5.5);}float busy(float k,float s){float r=rnd(vec2(s*71.3,3.1));return mix(.06+.12*r,.06+.26*r*r,office(k));}
+"#;
+
+// Accumulate in compressed colour space to keep a single bright reflection
+// from leaving a trail. When the route moves, restrict the history to colours
+// and depths that still exist within one pixel of the current sample.
+const SETTLE: &str = r#"uniform sampler2D now,now2,old,old2;
+uniform float keep,strict;
+layout(location=0)out vec4 o;
+layout(location=1)out vec4 more;
+vec4 soft(vec4 c){return vec4(c.rgb/(1.+max(c.r,max(c.g,c.b))),c.a);}
+vec4 hard(vec4 c){return vec4(c.rgb/max(1.-max(c.r,max(c.g,c.b)),1e-3),c.a);}
+void main(){
+  ivec2 i=ivec2(gl_FragCoord.xy);
+  vec4 c=soft(texelFetch(now,i,0)),a=soft(texelFetch(old,i,0));
+  vec4 m=texelFetch(now2,i,0),b=texelFetch(old2,i,0);
+  if(strict>.5){
+    vec4 lo=c,hi=c,l2=m,h2=m;
+    for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){
+      ivec2 j=clamp(i+ivec2(x,y),ivec2(0),textureSize(now,0)-1);
+      vec4 e=soft(texelFetch(now,j,0)),f=texelFetch(now2,j,0);
+      lo=min(lo,e);hi=max(hi,e);l2=min(l2,f);h2=max(h2,f);
+    }
+    a=clamp(a,lo,hi);b=clamp(b,l2,h2);
+  }
+  o=hard(mix(c,a,keep));more=mix(m,b,keep);
+}
 "#;
 
 const SOFT: &str = r#"uniform sampler2D a;uniform vec2 d;uniform float cut;in vec2 v;out vec4 o;void main(){
