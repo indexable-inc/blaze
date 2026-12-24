@@ -760,7 +760,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
     change(m, f, a, scalars, first, end);
     if (has_fp) {
         forward(m, a, scalars, first, end);
-        @import("../regalloc.zig").floatSlots(m, f, a, vectors, !a.has_calls, first, end);
+        @import("../regalloc.zig").floatSlots(m, f, a, vectors, first, end);
     }
 }
 
