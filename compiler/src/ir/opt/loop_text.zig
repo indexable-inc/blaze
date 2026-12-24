@@ -48,6 +48,7 @@ pub fn write(w: *W, a: A, f: *const ssa.Function, callees: ssa.CalleeFacts, star
         try w.print("\t{d}\t{d}\n", .{ form.blocks.len, form.insts });
         const t: Text = .{ .w = w, .f = f, .form = &form };
         try t.all(plan);
+        if (form.refused == null) if (try @import("loop_lanes.zig").refusal(a, r, &form)) |why| try w.print("| no lanes: {t}\n", .{why});
     }
 }
 

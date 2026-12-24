@@ -18,7 +18,7 @@ instructions or a kind of processor, 92 of assembly and 2,405 orders to inline o
 | A producer fills fresh storage or stops early | package | [guard the written prefix](/compiler/design/fresh-storage.md) and publish only initialized values |
 | An index is checked although it cannot be wrong | both | an index belongs to its list, ranges in types, and checks that move out of the loop |
 | Lists with links both ways, graphs, trees with parents | language | links are indexes of a pool that nobody can mix up. No count, no check |
-| A check for overflow keeps a loop from becoming vectors | optimizer | run four turns that write nothing, ask once, and on a failure run them again one by one to find the first (`ir/opt/checked.zig`) |
+| A check for overflow keeps a loop from becoming vectors | optimizer | ask once whether the sum before a group is so small that no turn of the group can go past the end, and else let the old loop do these turns (`ir/opt/loop_lanes.zig`) |
 | Shuffles, masks, carry chains, multiplication without carry, AES | package and optimizer | each instruction is a safe function with a meaning written in Blaze. The optimizer also finds it from the plain form |
 | Vectors as wide as the machine that runs it | both | the width is no number in the source. One body, compiled for each machine, chosen once |
 | A `for` asks for each value and unwraps the answer | language | [the collection runs the body](/compiler/design/loops.md) |

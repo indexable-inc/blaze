@@ -10,7 +10,6 @@ const Allocator = std.mem.Allocator;
 pub const convention = @import("convention.zig");
 pub const digest = @import("digest.zig");
 pub const order = @import("order.zig");
-pub const byte_map = @import("byte_map.zig");
 pub const jobs = @import("jobs.zig");
 pub const remap = @import("remap.zig");
 pub const meaning = @import("meaning.zig");

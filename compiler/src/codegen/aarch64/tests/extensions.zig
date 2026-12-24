@@ -500,9 +500,10 @@ test "native MFunc FP bank materializes shared results and keeps vector slots di
     try t.expectEqual(0, store.vector.rhs);
 }
 
-test "native vector population reduction counts whole words and never includes padding" {
+test "native vector population reduction counts whole words, and those of a part of them" {
     const t = std.testing;
     const a = t.allocator;
+    // Without the 64th a full word counts for nothing.
     for ([_]u64{ 0xffff_ffff, 63 }) |mask| {
         var module: Module = .{};
         defer module.deinit(a);
@@ -529,17 +530,18 @@ test "native vector population reduction counts whole words and never includes p
         try b.writeVar(1, body, try b.add(sum, bits));
         try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
         try b.jump(head);
+        for ([_]ssa.BlockId{ head, body, exit }) |block| try b.sealBlock(block);
         b.switchToBlock(exit);
         try b.ret(sum);
         _ = try module.addFunction(a, try b.finish());
+        _ = try @import("../../../ir/opt.zig").optimizeModuleWithOptions(a, &module, .{ .vectors = true });
         var image = try compileModule(a, &module, .native, .{});
         defer image.deinit(a);
         var vectors: usize = 0;
         for (image.words.items[0..image.code_words]) |word| {
             if (word & 0xffff_fc00 == 0x4e20_5800) vectors += 1;
         }
-        // A mask that drops the 64th bit count must stay scalar.
-        try t.expectEqual(mask != 63, vectors != 0);
+        try t.expect(vectors != 0);
         if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
             var arena = try @import("../../jit.zig").JitArena.load(a, &image);
             defer arena.deinit();

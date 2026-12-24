@@ -10,6 +10,9 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
+/// What `Target.vectors` says of the CPU that this compiler runs on.
+pub const host_vectors = if (builtin.cpu.arch == .x86_64) x86_64.VECTOR_VALUES else aarch64.VECTOR_VALUES;
+
 pub const Target = enum {
     aarch64_macos,
     aarch64_linux,
@@ -53,6 +56,14 @@ pub const Target = enum {
             .x86_64_linux => .sysv,
             .x86_64_windows => .win64,
             .wasm32 => .wasm32,
+        };
+    }
+    /// The optimizer may make vectors that are values.
+    pub fn vectors(t: Target) bool {
+        return switch (t) {
+            .aarch64_macos, .aarch64_linux => aarch64.VECTOR_VALUES,
+            .x86_64_linux, .x86_64_windows => x86_64.VECTOR_VALUES,
+            .wasm32 => @import("wasm.zig").VECTOR_VALUES,
         };
     }
     /// Of a program's file. Windows starts none without it.

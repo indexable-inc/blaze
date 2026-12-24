@@ -184,7 +184,7 @@ fn packet(aux: u32, l: Value, r: Value) Error!Value {
     const op = ssa.VectorOp.decode(aux) orelse return error.Unknown;
     switch (op) {
         .vwords => return .{ .packet = .{ try l.bits(), try r.bits() } },
-        .vsplat64, .splat => return .{ .packet = meaning.packet(aux, @splat(try l.bits()), .{ 0, 0 }).? },
+        .vsplat64, .vsplat32, .splat => return .{ .packet = meaning.packet(aux, @splat(try l.bits()), .{ 0, 0 }).? },
         .shrn => return .{ .word = (meaning.packet(aux, if (l == .packet) l.packet else return error.Unknown, .{ try r.bits(), 0 }) orelse return error.Unknown)[0] },
         else => if (l != .packet or r != .packet) return error.Unknown,
     }
@@ -230,6 +230,8 @@ pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) 
         words = .{ l.word, r.word };
     } else if (op == .add) {
         return if (r == .word) m.offset(l, r, 1) else m.offset(r, l, 1);
+    } else if (op == .sub and l == .slot and r == .word) {
+        return m.offset(l, .{ .word = 0 -% r.word }, 1);
     } else if (op == .bit_and and l == .slot and r == .word and m.place != null and (r.word < smallest_page or ~r.word < smallest_page)) {
         const low = (m.place.? +% l.slot.base +% l.slot.off) % smallest_page;
         if (r.word < smallest_page) return .{ .word = low & r.word };

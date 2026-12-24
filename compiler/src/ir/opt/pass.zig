@@ -201,6 +201,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .encoded => {
                     var inputs = func.operands(i);
                     while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
+                    if (release) scalar.lowEnds(i);
                     // The one that stands dominates this one, so the processor has the instruction.
                     if (release) _ = try scalar.interned(i);
                 },

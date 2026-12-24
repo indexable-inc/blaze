@@ -93,6 +93,47 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             }
         }
 
+        /// An operand of which an instruction reads only the low end may be what that end was taken from. A value of less
+        /// than a register goes from one instruction to the next through a word, which none of them needs.
+        pub fn lowEnds(self: *const Self, i: ValueId) void {
+            const code: ssa.Encoded = @bitCast(self.func.insts.items(.aux)[i]);
+            const vectors = self.func.insts.items(.ty)[i].isVector();
+            const start = self.func.insts.items(.lhs)[i];
+            for (self.func.call_args.items[start..][0..self.func.insts.items(.rhs)[i]], 0..) |*arg, j| {
+                const bytes = code.reads(j) orelse continue;
+                while (true) {
+                    const x = self.at(arg.*);
+                    const word = if (!vectors) arg.* else switch (if (x.op == .v128) ssa.VectorOp.decode(x.aux) orelse break else break) {
+                        .vsplat64, .vwords => x.lhs,
+                        .vsplat32 => if (bytes == 4) x.lhs else break,
+                        else => break,
+                    };
+                    const low = self.lowEnd(word, bytes);
+                    if (vectors) {
+                        const from = self.at(low);
+                        if (from.op != .v128 or from.aux != ssa.VectorOp.vword0.encode()) break;
+                        arg.* = self.canonical[from.lhs];
+                    } else {
+                        if (low == arg.*) break;
+                        arg.* = low;
+                    }
+                    self.stats.folded += 1;
+                }
+            }
+        }
+
+        /// A word with the same low bytes, without what only clears the ones above.
+        fn lowEnd(self: *const Self, word: ValueId, bytes: u32) ValueId {
+            const keeps = (@as(u64, 1) << @intCast(8 * bytes - 1) << 1) -% 1;
+            var v = word;
+            while (true) {
+                const x = self.at(v);
+                if (x.op != .bit_and or !self.is_const.get(x.rhs) or self.const_val[x.rhs] & keeps != keeps) return v;
+                if (!self.at(x.lhs).ty.isInt()) return v;
+                v = self.canonical[x.lhs];
+            }
+        }
+
         fn facts(self: *const Self) rules.Facts {
             const n = self.func.insts.len;
             const insts = &self.func.insts;
