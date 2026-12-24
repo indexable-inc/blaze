@@ -372,6 +372,7 @@ comptime {
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/linear_library.zig");
     _ = @import("rust/tests/linux.zig");
+    _ = @import("rust/tests/loops.zig");
     _ = @import("rust/tests/module.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/assembly.zig");
@@ -390,7 +391,6 @@ comptime {
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/ownership.zig");
     _ = @import("rust/tests/portable.zig");
-    _ = @import("rust/tests/loops.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/quote.zig");
     _ = @import("rust/tests/recursion.zig");
