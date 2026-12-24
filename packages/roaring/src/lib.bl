@@ -1,0 +1,211 @@
+//! Sets of `u32` that are small in memory and quick to combine, in the format that the Roaring libraries share.
+//!
+//! ```blaze
+//! let few: Bitmap = [1, 5, 100_000].into_iter().collect();
+//! let many = Bitmap::from(3..=70_000);
+//! assert_eq!((&few & &many).iter().collect::<Vec<_>>(), [5]);
+//! assert_eq!((&few | &many).len(), 70_000);
+//! ```
+//!
+//! The numbers are parted by their upper 16 bits. Each part is kept in the form that suits it: a list, one bit
+//! for each number, or runs. [`Bitmap::shrink`] picks the smallest for each; the operators only keep a list from
+//! growing longer than its bits would be. Two sets with the same numbers are equal, whatever their forms.
+//!
+//! [`Bitmap::write`] and [`Bitmap::read`] use the portable format of <https://github.com/RoaringBitmap/RoaringFormatSpec>.
+//! What is read is checked in full, so bytes from anywhere are safe to give to it.
+
+mod part;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+pub use wire::{Fault, What};
+
+use part::{Op, Part, Run};
+use std::ops::{BitAnd, BitOr, BitXor, RangeInclusive, Sub};
+
+#[derive(Clone, Default)]
+pub type Bitmap(
+    /// In the order of their upper halves, and none without a number.
+    parts: Vec<(u16, Part)>,
+)
+
+/// The two halves of a number.
+fn halves(number: u32) -> (u16, u16) {
+    ((number >> 16) as u16, number as u16)
+}
+
+fn whole(high: u16, low: u16) -> u32 {
+    u32::from(high) << 16 | u32::from(low)
+}
+
+impl Bitmap {
+    pub fn new() -> Bitmap { Bitmap::default() }
+
+    pub fn is_empty(self) -> bool { self.parts.is_empty() }
+
+    /// How many numbers there are.
+    pub fn len(self) -> u64 { self.parts.iter().map(|(_, part)| u64::from(part.count())).sum() }
+
+    fn find(self, high: u16) -> Result<usize, usize> {
+        self.parts.binary_search_by_key(&high, |(high, _)| *high)
+    }
+
+    pub fn contains(self, number: u32) -> bool {
+        let (high, low) = halves(number);
+        self.find(high).is_ok_and(|at| self.parts[at].1.contains(low))
+    }
+
+    /// Put `number` in. False if it was there.
+    pub fn insert(mut self, number: u32) -> bool {
+        let (high, low) = halves(number);
+        // Numbers in order go to the last part.
+        let place = match self.parts.last() {
+            Some((last, _)) if *last == high => Ok(self.parts.len() - 1),
+            Some((last, _)) if *last < high => Err(self.parts.len()),
+            Some(_) | None => self.find(high),
+        };
+        match place {
+            Ok(at) => self.parts[at].1.insert(low),
+            Err(at) => {
+                self.parts.insert(at, (high, Part::Few(vec![low])));
+                true
+            },
+        }
+    }
+
+    /// Take `number` out. False if it was not there.
+    pub fn remove(mut self, number: u32) -> bool {
+        let (high, low) = halves(number);
+        let Ok(at) = self.find(high) else { return false };
+        if !self.parts[at].1.contains(low) {
+            return false;
+        }
+        match self.parts[at].1.with(&Part::Runs(vec![Run { first: low, last: low }]), .Less) {
+            Some(part) => self.parts[at].1 = part,
+            None => _ = self.parts.remove(at),
+        }
+        true
+    }
+
+    /// The numbers in order.
+    pub fn iter(self) -> impl Iterator<Item = u32> {
+        self.parts.iter().flat_map(|(high, part)| part.iter().map(move |low| whole(*high, low)))
+    }
+
+    /// How many numbers are at most `number`.
+    pub fn rank(self, number: u32) -> u64 {
+        let (high, low) = halves(number);
+        let before = self.parts.iter().take_while(|(at, _)| *at < high).map(|(_, part)| u64::from(part.count())).sum::<u64>();
+        before + self.find(high).map_or(0, |at| u64::from(self.parts[at].1.rank(low)))
+    }
+
+    /// Give each part the form that takes the fewest bytes.
+    pub fn shrink(mut self) {
+        for (_, part) in &mut self.parts {
+            part.shrink();
+        }
+    }
+
+    fn combine(self, other: &Bitmap, op: Op) -> Bitmap {
+        let (mut left, mut right) = (self.parts.as_slice(), other.parts.as_slice());
+        let mut parts = Vec::with_capacity(if op == .And { left.len().min(right.len()) } else { left.len() + right.len() });
+        loop {
+            match (left, right) {
+                ([(high, a), rest @ ..], [(other, b), others @ ..]) if high == other => {
+                    if let Some(part) = a.with(b, op) {
+                        parts.push((*high, part));
+                    }
+                    (left, right) = (rest, others);
+                },
+                ([first @ (high, _), rest @ ..], [(other, _), ..]) if high < other => {
+                    if op != .And {
+                        parts.push(first.clone());
+                    }
+                    left = rest;
+                },
+                ([_, ..], [first, others @ ..]) => {
+                    if op.keeps_right() {
+                        parts.push(first.clone());
+                    }
+                    right = others;
+                },
+                (left, right) => {
+                    if op != .And {
+                        parts.extend_from_slice(left);
+                    }
+                    if op.keeps_right() {
+                        parts.extend_from_slice(right);
+                    }
+                    return Bitmap { parts };
+                },
+            }
+        }
+    }
+}
+
+impl BitAnd for &Bitmap {
+    type Output = Bitmap;
+    fn bitand(move self, move other: &Bitmap) -> Bitmap { self.combine(other, .And) }
+}
+
+impl BitOr for &Bitmap {
+    type Output = Bitmap;
+    fn bitor(move self, move other: &Bitmap) -> Bitmap { self.combine(other, .Or) }
+}
+
+impl BitXor for &Bitmap {
+    type Output = Bitmap;
+    fn bitxor(move self, move other: &Bitmap) -> Bitmap { self.combine(other, .Xor) }
+}
+
+/// The numbers that the other set does not have.
+impl Sub for &Bitmap {
+    type Output = Bitmap;
+    fn sub(move self, move other: &Bitmap) -> Bitmap { self.combine(other, .Less) }
+}
+
+impl PartialEq for Bitmap {
+    fn eq(self, other: &Bitmap) -> bool {
+        self.parts.len() == other.parts.len()
+            && self.parts.iter().zip(&other.parts).all(|((high, a), (other, b))| high == other && a.same(b))
+    }
+}
+
+impl Eq for Bitmap {}
+
+impl std::fmt::Debug for Bitmap {
+    fn fmt(self, mut f: std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl Extend<u32> for Bitmap {
+    fn extend<I: IntoIterator<Item = u32>>(mut self, move numbers: I) {
+        for number in move numbers {
+            self.insert(number);
+        }
+    }
+}
+
+impl FromIterator<u32> for Bitmap {
+    fn from_iter<I: IntoIterator<Item = u32>>(move numbers: I) -> Bitmap {
+        let mut set = Bitmap::new();
+        set.extend(move numbers);
+        set
+    }
+}
+
+impl From<RangeInclusive<u32>> for Bitmap {
+    fn from(move range: RangeInclusive<u32>) -> Bitmap {
+        if range.is_empty() {
+            return Bitmap::new();
+        }
+        let ((from, first), (to, last)) = (halves(*range.start()), halves(*range.end()));
+        let part = |high: u16| {
+            let run = Run { first: if high == from { first } else { 0 }, last: if high == to { last } else { u16::MAX } };
+            (high, Part::Runs(vec![run]))
+        };
+        Bitmap { parts: (from..=to).map(part).collect() }
+    }
+}

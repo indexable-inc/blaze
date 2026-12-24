@@ -1,0 +1,20 @@
+//! Two sets of numbers in the portable Roaring format, read and combined in four ways, each result written again
+//! in its smallest form.
+use roaring::Bitmap;
+
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: bitmap FILE")?;
+    let input = std::fs::read(move name)?;
+    let (long, sets) = input.split_first_chunk::<4>().ok_or("no length")?;
+    let (first, second) = sets.split_at_checked(u32::from_le_bytes(*long) as usize).ok_or("the first set is cut")?;
+    let (a, b) = (Bitmap::read(first)?, Bitmap::read(second)?);
+    let mut out = Vec::new();
+    for mut set in [&a & &b, &a | &b, &a ^ &b, &a - &b] {
+        set.shrink();
+        set.write(mut out);
+    }
+    std::io::Write::write_all(mut std::io::stdout(), &out)?;
+    Ok(())
+}
