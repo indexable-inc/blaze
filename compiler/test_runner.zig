@@ -7,6 +7,7 @@
 //! Without a filter every test runs but those of `hardware`.
 //!
 //! BLAZE_TEST_JOBS sets the number of workers (default: one per CPU, at most 12).
+//! BLAZE_TEST_TIMES prints elapsed milliseconds for tests taking at least a second.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -118,6 +119,7 @@ const Run = struct {
     environ: *const std.process.Environ.Map,
     order: []const u32,
     results: []Outcome,
+    times: bool,
     next: std.atomic.Value(usize) = .init(0),
 
     /// One supervising thread per worker process.
@@ -127,12 +129,17 @@ const Run = struct {
             const at = run.next.fetchAdd(1, .monotonic);
             if (at >= run.order.len) break;
             const index = run.order[at];
+            const start = if (run.times) Io.Clock.awake.now(run.io) else null;
             // Forked guests inherit the worker's resident pages. Earlier compiler tests
             // can put them over the memory limit before the action under test starts.
             if (builtin.os.tag == .linux and std.mem.find(u8, builtin.test_functions[index].name, ".linux_acts.test.") != null)
                 run.retire(&child);
             run.results[index] = run.one(&child, index) catch |err|
                 std.debug.panic("cannot run test workers: {t}", .{err});
+            if (start) |then| {
+                const ms = then.durationTo(Io.Clock.awake.now(run.io)).toMilliseconds();
+                if (ms >= 1000) std.debug.print("TIME {d} ms {s}\n", .{ ms, builtin.test_functions[index].name });
+            }
         }
         run.retire(&child);
     }
@@ -202,6 +209,7 @@ fn supervise(init: std.process.Init, filters: []const []const u8) !u8 {
         .environ = init.environ_map,
         .order = order,
         .results = results,
+        .times = init.environ_map.get("BLAZE_TEST_TIMES") != null,
     };
     const lanes = try arena.alloc(std.Thread, jobs);
     for (lanes) |*lane| lane.* = try std.Thread.spawn(.{}, Run.lane, .{&run});

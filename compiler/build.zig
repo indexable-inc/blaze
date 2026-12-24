@@ -256,6 +256,14 @@ fn buildBlaze(b: *std.Build) void {
         // Zig discovers fuzz targets through its server protocol. Our parallel runner
         // speaks a different protocol and replays the corpus in ordinary runs.
         if (correctness) {
+            // A new backend can typecheck and still disagree with package selection
+            // or the scorer about which targets are supported.
+            const targets = b.addTest(.{
+                .name = "targets",
+                .root_module = tests,
+                .filters = &.{ "rust.package.cfg.test.", "ladder.system.test." },
+            });
+            cross.dependOn(&b.addRunArtifact(targets).step);
             const swarm = b.addTest(.{ .name = "swarm", .root_module = tests, .filters = &.{"test.swarm "} });
             claim(swarm, 5);
             swarm.stack_size = stack_bytes;

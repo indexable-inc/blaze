@@ -1,4 +1,4 @@
-# A pull request gets one quick job, so that it merges soon. main gets every test on every system afterwards.
+# Run the parts of quick in parallel. main gets every test on every system afterwards.
 # One run on main at a time: it always ends, and only the newest commit waits for it, so a queue never grows.
 # Before a merge: cd compiler && zig build quick
 name: ci
@@ -45,7 +45,8 @@ jobs:
           # Whether a page of changed files holds only text and pictures. Both paths of a rename count.
           only='length > 0 and length < 300 and all(.[] | .filename, (.previous_filename // empty);
             (test("[[:cntrl:]]") | not) and test("^(packages/site-web/(guides|philosophy)/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$"))'
-          pages= green=
+          pages=''
+          green=''
           if [[ $EVENT == pull_request ]]; then
             pages=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files?per_page=100" --jq "$only") || pages=
           elif [[ $EVENT == push ]]; then
@@ -68,6 +69,10 @@ jobs:
   quick:
     needs: what
     if: github.event_name == 'pull_request' && needs.what.outputs.text == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [native, cross, tools]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -75,6 +80,7 @@ jobs:
     steps:
       # A red main belongs to nobody, so every pull request shows it. It is no fault of the pull request: never fail here.
       - name: Is main red?
+        if: matrix.part == 'native'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -95,18 +101,19 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
-      - run: zig build quick --summary all
+      - run: zig build quick-${{ matrix.part }} --summary all
         working-directory: compiler
 
   test:
     needs: what
     if: needs.what.outputs.systems != '[]'
-    name: test (${{ matrix.system }})
+    name: test (${{ matrix.platform.system }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.what.outputs.systems) }}
-    runs-on: ${{ matrix.runner }}
+        platform: ${{ fromJSON(needs.what.outputs.systems) }}
+        part: [suite, tools]
+    runs-on: ${{ matrix.platform.runner }}
     defaults:
       run:
         shell: bash
@@ -121,10 +128,10 @@ jobs:
         with:
           cache: 'true'
       - run: zig fmt --check .
-        if: matrix.system == 'linux-x86_64'
+        if: matrix.platform.system == 'linux-x86_64' && matrix.part == 'suite'
       # LLVM takes 13 GB there for the tests alone, and what does not fit stops the whole machine.
       - run: sudo sh -c 'fallocate -l 16G /mnt/more && chmod 600 /mnt/more && mkswap /mnt/more && swapon /mnt/more' && free -g
-        if: matrix.system == 'linux-arm64'
+        if: matrix.platform.system == 'linux-arm64'
       # Each Linux integration test builds std with two compiler threads on a four-core runner.
       - run: |
           if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
@@ -133,7 +140,7 @@ jobs:
             export BLAZE_EDIT_FUEL=1000
             echo "BLAZE_SEED=$BLAZE_SEED BLAZE_EDIT_FUEL=$BLAZE_EDIT_FUEL"
           fi
-          zig build test --summary all
+          BLAZE_TEST_TIMES=1 zig build test-${{ matrix.part }} --summary all
 
   # Each pass of the optimizer on many more random programs than `test` has. main tries new ones every time.
   random:
