@@ -71,7 +71,8 @@ pub const Row = struct {
     inputs: []const S = &.{},
     /// Reopen the first input as standard input for every invocation of either program.
     stdin: bool = false,
-    /// Of the measured input. Large enough that both do twenty times the work of starting.
+    /// Fixed for both sides. When calibrating, aim for thirty times each side's
+    /// startup cost so ordinary variation clears the twentyfold gate.
     scale: u64 = 1,
     exit: u8 = 0,
     /// `LC_ALL` of both.
@@ -160,9 +161,9 @@ pub const rows = [_]Row{
     // With one byte for each character, the size of the file is the answer.
     with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16), .{ .locale = "en_US.UTF-8" }),
     cli("cli-bwc", "words", "wc", "bwc", &.{ "-w", "rows500k.tsv" }, &.{"rows500k.tsv"}, 48),
-    cli("bsed", "replace", "line-edit", "bsed", &.{ "s/ERROR/FATAL/g", log }, &.{log}, 8),
+    cli("bsed", "replace", "line-edit", "bsed", &.{ "s/ERROR/FATAL/g", log }, &.{log}, 16),
     cli("bsed", "delete", "line-edit", "bsed", &.{ "/DEBUG/d", log }, &.{log}, 8),
-    cli("bsed", "print", "line-edit", "bsed", &.{ "-n", "/ERROR/p", log }, &.{log}, 8),
+    cli("bsed", "print", "line-edit", "bsed", &.{ "-n", "/ERROR/p", log }, &.{log}, 16),
     cli("bsed", "several expressions", "line-edit", "bsed", &.{ "-E", "-e", "s/svc-([0-9]+)/S\\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log }, &.{log}, 4),
     cli("bsort", "by bytes", "sort-lines", "bsort", &.{ "--parallel=1", log }, &.{log}, 3),
     cli("bsort", "by number", "sort-lines", "bsort", &.{ "--parallel=1", "-n", nums }, &.{nums}, 8),
@@ -210,7 +211,7 @@ pub const rows = [_]Row{
     turning("bvr", "vec_sum_i64", 900),
     turning("bvr", "bytes_eq", 4200),
     turning("bvr", "str_split_lines", 200),
-    turning("bvr", "u64_to_str", 5),
+    turning("bvr", "u64_to_str", 10),
     turning("bvr", "str_to_u64", 300),
     turning("bvr", "hex_encode", 1200),
     turning("bvr", "hex_decode", 600),
@@ -222,7 +223,7 @@ pub const rows = [_]Row{
     turning("bvr", "map_u64_lookup", 450),
     turning("bvr", "map_str_insert", 60),
     turning("bvr", "diff_10k", 30),
-    turning("bvr", "str_push", 80),
+    turning("bvr", "str_push", 160),
     turning("bvr", "map_count_words", 7),
     turning("bvr", "vec_sort_str", 30),
     turning("bvr", "str_join", 4),
@@ -250,10 +251,10 @@ pub const rows = [_]Row{
     turning("bvr", "sha256_16mb", 60),
     // Coded once and decoded once is the start. The codes differ, so what counts is that the plain bytes come back.
     packing("zstd.decode.bvr", "zstd-decode", "zstd-frame", 100),
-    packing("zstd.encode.bvr", "zstd-encode", "compress-source", 20),
+    packing("zstd.encode.bvr", "zstd-encode", "compress-source", 48),
     packing("gzip.decode.text", "gzip-decode", "compress-text.gz", 360),
     packing("gzip.encode.text", "gzip-encode", "compress-text", 30),
-    packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
+    packing("gzip.encode.binary", "gzip-encode", "compress-binary", 60),
     packing("gzip.encode.random", "gzip-encode", "compress-random", 600),
     packing("brotli.decode.text", "brotli-decode", "brotli_text.br", 500),
     // Reading one file into a value or into the types of that file, and there and back.
