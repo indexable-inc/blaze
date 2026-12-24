@@ -1,0 +1,82 @@
+use super::*;
+
+fn frame(state: &mut State, id: u32, t: f64) -> std::string::String {
+    let mut out = std::string::String::new();
+    draw(mut out, mut *state, id, t).unwrap();
+    assert!(out.len() < 262144);
+    assert!(!out.contains("NaN"));
+    out
+}
+
+#[test]
+fn permission_text_and_switches_change_together() {
+    let mut state = new();
+    let s = frame(mut state, 30, 0.0);
+    assert_eq!(s.matches(">allowed<").count(), 1);
+    control(mut state, 152, 0, 0.0);
+    pointer(mut state, 30, 1, 0.875, 0.5, 5.0, 0.1);
+    let s = frame(mut state, 30, 0.2);
+    assert_eq!(s.matches(">allowed<").count(), 3);
+    assert!(s.contains("stream microphone audio"));
+    assert!(s.contains("photos") && s.contains("Net") && s.contains("Mic"));
+    assert!(!s.contains("home<span"));
+}
+
+#[test]
+fn race_can_be_restarted() {
+    let mut state = new();
+    assert_eq!(frame(mut state, 31, 55.0).matches(">building<").count(), 2);
+    let result = frame(mut state, 31, 58.1);
+    assert!(result.contains("1.1 s") && result.contains("2.0 s"));
+    control(mut state, 154, 0, 59.0);
+    assert!(frame(mut state, 31, 60.0).contains(">running<"));
+}
+
+#[test]
+fn a_mask_can_reach_only_its_subsets() {
+    let mut state = new();
+    for m in 1..=23 {
+        control(mut state, 155, m, 0.0);
+        let text = frame(mut state, 32, 0.0);
+        assert_eq!(text.contains("out of bounds"), m >= 16);
+        assert_eq!(text.matches("data-reachable=").count(), 1usize << m.count_ones());
+    }
+}
+
+#[test]
+fn storage_order_preserves_every_field() {
+    let mut state = new();
+    let columns = frame(mut state, 33, 0.0);
+    control(mut state, 156, 1, 0.01);
+    let rows = frame(mut state, 33, 0.3);
+    assert!(columns.contains("32 bytes") && rows.contains("56 bytes"));
+    for view in [columns, rows] {
+        assert_eq!(view.matches("href=\"#word\"").count(), 168);
+    }
+}
+
+#[test]
+fn live_edits_preserve_position_and_velocity() {
+    let mut state = new();
+    frame(mut state, 34, 2.0);
+    pointer(mut state, 34, 1, 0.0, 0.0, 3.0, 2.0);
+    frame(mut state, 34, 2.05);
+    let y = state.live.y;
+    let v = state.live.v;
+    control(mut state, 157, 600, 2.05);
+    assert!(frame(mut state, 34, 2.05).contains("1 edit · 0 restarts"));
+    assert_eq!(y, state.live.y);
+    assert_eq!(v, state.live.v);
+}
+
+#[test]
+fn playback_can_seek_in_either_direction() {
+    let mut state = new();
+    let original = frame(mut state, 35, 1.0);
+    control(mut state, 161, 0, 2.0);
+    assert!(frame(mut state, 35, 2.0).contains("0.00 s · (0.0600, 0.9000)"));
+    control(mut state, 161, 800, 3.0);
+    assert!(frame(mut state, 35, 3.0).contains("8.00 s"));
+    control(mut state, 161, 320, 4.0);
+    assert_eq!(frame(mut state, 35, 4.0), original);
+}
