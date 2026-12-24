@@ -53,7 +53,7 @@ fn views_preserve_drafts_and_filters() {
     assert!(step(&mut s, 104, 0).contains("lift"));
     step(&mut s, 101, 0);
     assert!(step(&mut s, 108, 0).contains("goods * 19%"));
-    assert!(step(&mut s, 110, 0).contains("23 December 2026"));
+    assert!(step(&mut s, 110, 0).contains("in this build"));
 }
 
 #[test]
@@ -81,11 +81,16 @@ fn numeric_questions_can_be_composed() {
 
 #[test]
 fn predicates_preserve_order_and_totals() {
-    let mut rows = [""; 160];
+    let mut rows = [""; packages::COUNT];
+    let mut sizes: std::vec::Vec<usize> = packages::DATA.lines().map(|row| row.split(',').nth(1).unwrap().parse().unwrap()).collect();
+    sizes.sort_unstable();
     let filtered = packages::run(&mut rows, "packages.where(.tests > 100 && .lines < 5k)").unwrap();
-    assert_eq!(filtered.n, 0);
+    assert_eq!(filtered.n, packages::DATA.lines().filter(|row| {
+        let fields = |n| row.split(',').nth(n).unwrap().parse::<usize>().unwrap();
+        fields(3) > 100 && fields(1) < 5000
+    }).count());
     let sum = packages::run(&mut rows, "packages.sort(-.lines).take(2).sum(.lines)").unwrap();
-    assert_eq!(sum.sum, Some(60222 + 49832));
+    assert_eq!(sum.sum, Some(sizes.iter().rev().take(2).sum::<usize>() as u32));
     assert!(packages::run(&mut rows, "packages.count().take(2)").is_none());
     assert!(packages::run(&mut rows, "packages.where(.lines > 999999999M)").is_none());
 }

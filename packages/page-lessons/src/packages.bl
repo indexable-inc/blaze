@@ -1,6 +1,16 @@
-//! Numeric questions over the prototype's package census of 2026-12-23.
+//! Numeric questions over the same checkout as the package directory.
 //! Apply each operation to a bounded list of rows, never to source code.
 const DATA: &str = include_str!("snapshot.csv");
+const COUNT: usize = {
+    let bytes = DATA.as_bytes();
+    let mut n = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' { n += 1; }
+        i += 1;
+    }
+    n
+};
 const COLUMNS: [&str; 5] = [".name", ".lines", ".functions", ".tests", ".unsafe"];
 
 fn numeric(field: &str) -> Option<usize> {
@@ -101,7 +111,7 @@ fn run(rows: &mut [&'static str], text: &str) -> Option<Selection> {
 }
 
 fn query(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
-    let mut rows = [""; 160];
+    let mut rows = [""; COUNT];
     let Some(selection) = run(&mut rows, text) else {
         return super::say(mut *out, "ask", false, format_args!("error: Try packages.where(.tests &gt; 100).sort(-.lines).take(5)"));
     };
@@ -125,5 +135,5 @@ fn query(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
         out.write_str("</table>")?;
     }
     out.write_str("</template>")?;
-    super::say(mut *out, "ask", true, format_args!("{n} packages · 23 December 2026"))
+    super::say(mut *out, "ask", true, format_args!("{n} packages · {COUNT} in this build"))
 }
