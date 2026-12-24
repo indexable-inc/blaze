@@ -64,12 +64,14 @@ pub fn write(a: A, r: *loop_form.Reader, form: *const loop_form.Form) Error!*Dra
     if (form.blocks.len > most_blocks or form.insts > most_insts) return keep(.shape);
     if (form.exits.len == 0 or form.accesses.len == 0) return keep(.no_memory_or_exit);
     const first = &form.accesses[0];
-    if (first.write or first.how != .steps) return keep(.access);
-    if (@abs(first.stride()) != first.width) return keep(.stride);
+    if (first.write) return keep(.access);
+    const masked = if (first.how == .steps) null else try Masked.read(r, form, first);
+    const stride: i64 = if (masked) |m| @bitCast(m.cursor.turn.at) else first.stride();
+    if (@abs(stride) != first.width) return keep(.stride);
     const d = try Draft.init(a, r, form);
     if (d.latch() == null) return keep(.shape);
-    d.down = first.stride() < 0;
-    var s: Search = .{ .d = d, .down = d.down };
+    d.down = stride < 0;
+    var s: Search = .{ .d = d, .down = d.down, .masked = masked };
     if (first.width > 1) {
         if (d.down or !first.always or form.accesses.len != 1 or form.forks != 0) return keep(.access);
         switch (r.f.insts.items(.op)[first.inst]) {
@@ -87,6 +89,53 @@ pub fn write(a: A, r: *loop_form.Reader, form: *const loop_form.Form) Error!*Dra
     try s.emit(first);
     return d;
 }
+
+/// A counter can carry more than the address. Its low bits still walk
+/// consecutive bytes up to the first wrap. Only search that first stretch.
+const Masked = struct {
+    cursor: loop_form.Sum,
+    base: loop_form.Sum,
+    mask: u64,
+    end: Id,
+
+    fn read(r: *loop_form.Reader, form: *const loop_form.Form, load: *const loop_form.Access) Error!Masked {
+        // The header compares exactly the offset used by the load. All
+        // other ways out must depend on that byte, as checked by leaves.
+        if (form.accesses.len != 1 or load.block == form.head or r.f.insts.items(.op)[load.inst] != .load8) return keep(.access);
+        for (form.exits) |e| if (e.from != form.head and e.asks.onlyCount()) return keep(.exit);
+        const guard = for (form.exits) |e| {
+            if (e.from == form.head) break e;
+        } else return keep(.exit);
+        const cmp = r.f.insts.get(guard.cond);
+        const equality: ssa.Op = if (guard.stays) .cmp_ne else .cmp_eq;
+        if (cmp.op != equality) return keep(.exit);
+        const left = form.has(r.store.home[cmp.lhs]) and r.f.insts.items(.op)[cmp.lhs] == .bit_and;
+        const offset = if (left) cmp.lhs else cmp.rhs;
+        const end = if (left) cmp.rhs else cmp.lhs;
+        const x = r.f.insts.get(offset);
+        if (x.op != .bit_and or x.ty != .u64 or !form.has(r.store.home[offset])) return keep(.access);
+        if (r.f.insts.items(.op)[x.rhs] != .const_u64) return keep(.access);
+        const mask = r.f.constValueAt(x.rhs);
+        if (mask < narrow or mask & (mask +% 1) != 0) return keep(.access);
+        const cursor = form.sums.get(x.lhs) orelse return keep(.access);
+        if (!form.regular(r, cursor) or cursor.turn.by != null) return keep(.stride);
+        const base = load.place.plus(.of(offset), std.math.maxInt(u64)) orelse return keep(.access);
+        if (!form.regular(r, base) or !base.turn.none()) return keep(.access);
+        return .{ .cursor = cursor, .base = base, .mask = mask, .end = end };
+    }
+
+    fn range(m: Masked, s: *Search) Error!struct { address: Id, turns: Id } {
+        const d = s.d;
+        const at = try d.immediate(.bit_and, try d.sumAt(m.cursor), m.mask);
+        // An end outside the mask is unreachable. Its low bits can only
+        // shorten the search. If a wrap is needed, keep the scalar loop.
+        const end = try d.immediate(.bit_and, try s.invariant(m.end), m.mask);
+        const lo = if (s.down) end else at;
+        const hi = if (s.down) at else end;
+        const turns = try d.select(try d.binary(.cmp_ult, lo, hi), try d.binary(.sub, hi, lo), try d.word(0));
+        return .{ .address = try d.binary(.add, try d.sumAt(m.base), at), .turns = turns };
+    }
+};
 
 /// Which bytes stop the loop.
 const Stops = struct {
@@ -139,6 +188,7 @@ const Span = struct { first: u8, more: u8 };
 const Search = struct {
     d: *Draft,
     down: bool,
+    masked: ?Masked,
     stops: Stops = .{},
     /// A counter is asked before the byte is read, so there may be no first turn that reads.
     asked: bool = false,
@@ -258,7 +308,7 @@ const Search = struct {
                 continue;
             }
             const counts = for (d.form.exits) |e| {
-                if (e.from == b) break e.asks.onlyCount();
+                if (e.from == b) break e.asks.onlyCount() or (s.masked != null and b == d.form.head);
             } else false;
             if (counts) {
                 s.asked = s.asked or !read;
@@ -417,7 +467,8 @@ const Search = struct {
         d.now = enter;
         d.ready = enter;
         try d.begin();
-        var turns = try d.limit();
+        const span = if (s.masked) |m| try m.range(s) else null;
+        var turns = if (span) |v| v.turns else try d.limit();
         // A loop of a few turns has nothing to win.
         if (d.constant(turns)) |n| if (n < narrow) return keep(.few_turns);
         if (s.asked) {
@@ -429,7 +480,7 @@ const Search = struct {
             d.now = start;
             d.ready = start;
         }
-        const address = try d.sumAt(access.place);
+        const address = if (span) |v| v.address else try d.sumAt(access.place);
         // How many turns the last one that reads comes after the first.
         const most = if (s.asked) try d.immediate(.sub, turns, 1) else turns;
         try s.prepare();

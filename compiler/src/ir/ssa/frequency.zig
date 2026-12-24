@@ -24,6 +24,13 @@ pub fn marked(mask: u32) bool {
 
 /// `facts` belongs to the callees, by number. One that is not there is not known to be rare.
 pub fn run(scratch: Allocator, f: *const Function, comptime Fact: type, facts: []const Fact, comptime isRare: fn (Fact) bool) ![]u32 {
+    return (try profile(scratch, f, Fact, facts, isRare)).often;
+}
+
+pub const Profile = struct { often: []u32, depth: []const u32 };
+
+/// A loop in a seldom chosen branch can still repeat its work on each visit.
+pub fn profile(scratch: Allocator, f: *const Function, comptime Fact: type, facts: []const Fact, comptime isRare: fn (Fact) bool) !Profile {
     const n = f.blocks.items.len;
     const often = try scratch.alloc(u32, n);
     @memset(often, 0);
@@ -63,7 +70,7 @@ pub fn run(scratch: Allocator, f: *const Function, comptime Fact: type, facts: [
         into[to[0]] += part;
         into[to[1]] += here - part;
     }
-    return often;
+    return .{ .often = often, .depth = depth };
 }
 
 const Kind = enum { plain, calls, rare };

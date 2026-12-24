@@ -130,6 +130,39 @@ pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, homes: *const H
     keepInputs(m, a, homes, first, end);
 }
 
+/// Estimate how many more doubles could stay in registers across a run of
+/// arithmetic. A repeated input lives back to its definition or the start
+/// of the run. Saving and restoring one register costs two transfers.
+pub fn savedInputs(m: *const mir.MFunc, f: *const Function, counts: []const u32, depth: []const u32) u8 {
+    var live: [fp_pool.len + 8]ValueId = undefined;
+    var peak: usize = fp_pool.len;
+    for (f.blocks.items, depth) |block, loops| {
+        if (loops == 0 or block.inst_end - block.inst_start <= fp_pool.len) continue;
+        var n: usize = 0;
+        var i = block.inst_end;
+        while (i > block.inst_start + 1) {
+            i -= 1;
+            if (m.op(i) != .fp) {
+                n = 0;
+                continue;
+            }
+            if (std.mem.findScalar(ValueId, live[0..n], i)) |k| {
+                n -= 1;
+                live[k] = live[n];
+            }
+            for ([_]mir.VReg{ m.rows.items(.lhs)[i], m.rows.items(.rhs)[i] }) |operand| {
+                if (operand == .zero or counts[operand.id()] < 2) continue;
+                if (std.mem.findScalar(ValueId, live[0..n], operand.id()) != null) continue;
+                live[n] = operand.id();
+                n += 1;
+                if (n == live.len) return 0xff;
+                peak = @max(peak, n);
+            }
+        }
+    }
+    return (@as(u8, 1) << @intCast(peak - fp_pool.len)) - 1;
+}
+
 /// Inputs retain their ordinary homes. A read can also put the value in a spare
 /// floating register for the rest of a run of consecutive arithmetic instructions.
 fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u32) void {
@@ -141,24 +174,42 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u
     var free: u32 = 0;
     for (fp_pool) |reg| {
         const bit = @as(u32, 1) << reg;
-        if (used & bit == 0 and homes.free(reg, 2 * first, 2 * end - 1)) free |= bit;
+        if (homes.free(reg, 2 * first, 2 * end - 1)) free |= bit;
+    }
+    for (8..16) |v| {
+        const r: u5 = @intCast(v);
+        if (a.saved_vectors & (@as(u8, 1) << @intCast(v - 8)) != 0 and homes.free(r, 2 * first, 2 * end - 1))
+            free |= @as(u32, 1) << r;
     }
     if (free == 0) return;
+    const available = free;
     var held: [32]ValueId = undefined;
     var taken: u32 = 0;
     var i = first;
     while (i < end) : (i += 1) {
+        // Only this block's definitions receive floating registers. A copy may
+        // borrow one until then. The new value displaces it before either read.
+        const dst = a.locs[i];
+        if (dst.tag == .reg and dst.val >= fp_base) {
+            free &= ~(@as(u32, 1) << @intCast(dst.val - fp_base));
+            taken &= free;
+        }
         if (m.op(i) != .fp) {
             taken = 0;
             continue;
         }
-        if (taken == 0 and (i + 1 == end or m.op(i + 1) != .fp)) continue;
+        var released: u32 = 0;
         var slots: [2]mir.Float.Input = @splat(.{});
         for ([_]mir.VReg{ m.rows.items(.lhs)[i], m.rows.items(.rhs)[i] }, &slots) |input, *slot| {
             if (input == .zero) continue;
             const id = input.id();
             const loc = a.locs[id];
-            if (a.use_count[id] < 2 or (loc.tag == .reg and loc.val >= fp_base)) continue;
+            if (loc.tag == .reg and loc.val >= fp_base) {
+                // Only an arithmetic read here is known to occur at this exact position.
+                if (a.alive.last[id] == i) released |= @as(u32, 1) << @intCast(loc.val - fp_base);
+                continue;
+            }
+            if (a.use_count[id] < 2 or (taken == 0 and (i + 1 == end or m.op(i + 1) != .fp))) continue;
             var rest = taken;
             var cheapest = a.use_count[id];
             var reg: u5 = 0;
@@ -169,12 +220,19 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u
                     break;
                 }
                 // The left input must survive until the arithmetic instruction.
-                if (r != slots[0].reg and a.use_count[held[r]] < cheapest) {
+                if (r != slots[0].reg and used & (@as(u32, 1) << r) == 0 and a.use_count[held[r]] < cheapest) {
                     cheapest = a.use_count[held[r]];
                     reg = r;
                 }
             } else {
-                if (free & ~taken != 0) reg = @intCast(@ctz(free & ~taken));
+                const empty = free & ~taken;
+                // Give the most frequent inputs registers that last the whole run.
+                // The result allocator fills from the low end, so borrow from the high end.
+                if (empty & ~used != 0) {
+                    reg = @intCast(@ctz(empty & ~used));
+                } else if (reg == 0 and empty != 0) {
+                    reg = @intCast(31 - @clz(empty));
+                }
                 if (reg == 0) continue;
                 slot.reg = reg;
                 held[reg] = id;
@@ -184,6 +242,7 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, first: u32, end: u
         std.debug.assert(slots[0].reg == 0 or slots[0].reg != slots[1].reg or m.rows.items(.lhs)[i] == m.rows.items(.rhs)[i]);
         m.rows.items(.fp)[i].left = slots[0];
         m.rows.items(.fp)[i].right = slots[1];
+        free |= released & available;
     }
 }
 
@@ -259,16 +318,17 @@ pub fn For(comptime Config: type) type {
             /// Closes the frame over the stack objects that `register` puts in a register, which nothing reads or
             /// writes in memory. A function whose vectors all fit then needs no frame for them. Gives those registers a
             /// place that the caller wants back.
-            pub fn leaveOut(a: *@This(), func: *const Function, register: []const u5) CodegenError!void {
+            pub fn leaveOut(a: *@This(), func: *const Function, register: []const u5, saved: u8) CodegenError!void {
                 const ops = func.insts.items(.op);
                 std.debug.assert(a.saved_vectors == 0);
+                a.saved_vectors = saved;
                 for (register) |r| if (Config.savedVector(r)) {
                     a.saved_vectors |= @as(u8, 1) << @intCast(r - 8);
                 };
                 a.locals_base += alignUp(@popCount(a.saved_vectors) * @as(u32, 8), 16);
                 var bytes: u32 = 0;
-                for (ops, a.locs, register, 0..) |op, *loc, r, i| if (op == .stack_alloc) {
-                    if (r != 0) {
+                for (ops, a.locs, 0..) |op, *loc, i| if (op == .stack_alloc) {
+                    if (register.len != 0 and register[i] != 0) {
                         loc.* = .{};
                         continue;
                     }
@@ -334,6 +394,7 @@ pub fn For(comptime Config: type) type {
         pub const Plan = struct {
             func: *const Function,
             often: []const u32,
+            depth: []const u32,
             alive: *const Alive,
             loose: []const bool,
             worth: []const u64,
@@ -343,7 +404,8 @@ pub fn For(comptime Config: type) type {
 
             /// `given`: empty, or what `splits.zig` decided for each value.
             pub fn init(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32, given: []const webs_.Given) CodegenError!Plan {
-                const often = try frequency.run(scratch, func, u32, callee_clobbers orelse &.{}, frequency.marked);
+                const profile = try frequency.profile(scratch, func, u32, callee_clobbers orelse &.{}, frequency.marked);
+                const often = profile.often;
                 const alive = try scratch.create(Alive);
                 alive.* = try Alive.init(scratch, func);
                 const loose = try scratch.alloc(bool, func.insts.len);
@@ -360,6 +422,7 @@ pub fn For(comptime Config: type) type {
                 var self: Plan = .{
                     .func = func,
                     .often = often,
+                    .depth = profile.depth,
                     .alive = alive,
                     .loose = loose,
                     .worth = worth,
@@ -1113,6 +1176,94 @@ test "regalloc spills a cold parameter before a longer live loop condition" {
     try std.testing.expect(scan.frame_size > scan.spills_base);
 }
 
+test "a hot floating loop pays to preserve extra registers only under pressure" {
+    const t = std.testing;
+    const arm = @import("aarch64.zig");
+    const enc = @import("aarch64/enc.zig");
+    const Case = enum { small, repeated, once };
+    for (std.enums.values(Case)) |case| {
+        const count: usize = if (case == .small) 4 else 30;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "sum", &.{ .u64, .f64 }, .f64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const limit = try b.param(0);
+        try b.writeVar(0, entry, try b.param(1));
+        try b.writeVar(1, entry, try b.constU64(0));
+        const one = try b.constU64(1);
+        const values = try a.alloc(ValueId, count);
+        for (values, 1..) |*x, n| x.* = try b.reinterpret(try b.constU64(@bitCast(@as(f64, @floatFromInt(n)))), .f64);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(1, head);
+        const start = try b.readVar(0, head);
+        if (case == .once) try b.jump(body) else try b.branch(try b.cmp(.cmp_ult, i, limit), body, exit);
+        b.switchToBlock(body);
+        var sum = start;
+        for (0..2) |_| for (values) |x| {
+            sum = try b.fadd(sum, x);
+        };
+        try b.writeVar(0, body, sum);
+        try b.writeVar(1, body, try b.add(i, one));
+        try b.jump(if (case == .once) exit else head);
+        b.switchToBlock(exit);
+        try b.ret(if (case == .once) sum else start);
+        var module: ssa.Module = .{};
+        _ = try module.addFunction(a, try b.finish());
+        const image = try arm.compileModule(a, &module, .native, .{});
+        const words = image.words.items[0..image.code_words];
+        const mask: u32 = ~@as(u32, 0x7f << 15);
+        var saved = false;
+        var restored = false;
+        for (words) |word| {
+            if (word & mask == enc.stpD(8, 9, 31, 0)) saved = true;
+            if (word & mask == enc.ldpD(8, 9, 31, 0)) restored = true;
+        }
+        try t.expectEqual(case == .repeated, saved);
+        try t.expectEqual(saved, restored);
+        const builtin = @import("builtin");
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var jit = try @import("jit.zig").JitArena.load(a, &image);
+            defer jit.deinit();
+            const run = try jit.getFn(*const fn (u64, f64) callconv(.c) f64, 0);
+            for ([_]u64{ 0, 3 }) |turns| {
+                const passes = if (case == .once) 1 else turns;
+                try t.expectEqual(@as(f64, @floatFromInt(17 + passes * count * (count + 1))), run(turns, 17));
+            }
+        }
+    }
+}
+
+test "a spare floating register belongs to its result from definition through last read" {
+    const t = std.testing;
+    var m = try mir.MFunc.init(t.allocator, &.{.{ .inst_end = 10 }});
+    defer m.deinit(t.allocator);
+    m.begin(3, 10);
+    for (3..10) |i| m.set(@intCast(i), .{ .op = .fp, .lhs = .of(1), .rhs = .of(if (i == 6 or i == 7) 5 else 2) });
+    var locs: [10]Loc = @splat(.{ .tag = .spill, .val = 8 });
+    locs[5] = .{ .tag = .reg, .val = fp_base + 2 };
+    const counts = [_]u32{ 0, 7, 5, 0, 0, 2 };
+    const last = [_]u32{ 0, 9, 9, 0, 0, 7 };
+    var lines: [32]usize = @splat(std.math.maxInt(usize));
+    lines[2] = 0;
+    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &last }, .saved_vectors = 0 }, &.{ .lines = &lines, .words = 1 }, 3, 10);
+    try t.expectEqual(2, m.get(3).fp.left.reg);
+    try t.expect(m.get(4).fp.left.ready);
+    for (5..8) |i| {
+        const fp = m.get(@intCast(i)).fp;
+        try t.expectEqual(0, fp.left.reg);
+        try t.expectEqual(0, fp.right.reg);
+    }
+    try t.expect(!m.get(8).fp.left.ready);
+    try t.expectEqual(2, m.get(8).fp.left.reg);
+    try t.expect(m.get(9).fp.left.ready);
+}
+
 test "two spare floating registers retain the left input through eviction and forget both at a barrier" {
     const t = std.testing;
     const a = t.allocator;
@@ -1127,7 +1278,7 @@ test "two spare floating registers retain the left input through eviction and fo
     const counts = [_]u32{ 4, 5, 6 };
     var lines: [32]usize = @splat(std.math.maxInt(usize));
     @memset(lines[2..5], 0);
-    keepInputs(&m, .{ .locs = &locs, .use_count = &counts }, &.{ .lines = &lines, .words = 1 }, 4, 10);
+    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &counts }, .saved_vectors = 0 }, &.{ .lines = &lines, .words = 1 }, 4, 10);
     try t.expectEqual(2, m.get(4).fp.left.reg);
     try t.expectEqual(3, m.get(4).fp.right.reg);
     try t.expect(m.get(5).fp.left.ready and !m.get(5).fp.right.ready);
