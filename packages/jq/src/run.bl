@@ -346,7 +346,9 @@ impl<'r> Reader<'r, '_> {
             let start = self.at;
             let before = out.text.len();
             if list.error.is_none() {
-                list.error = self.input(mut picker, mut slots, planned, &items.code, mut out)?.err();
+                if let Err(error) = self.input(mut picker, mut slots, planned, &items.code, mut out)? {
+                    list.error = Some(error);
+                }
             } else {
                 self.at = value(self.text, start)?.1;
             }
