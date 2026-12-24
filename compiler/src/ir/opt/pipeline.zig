@@ -92,9 +92,14 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
         if (try passes.short()) try passes.narrow(5);
         if (try passes.select()) try passes.narrow(5);
     }
-    // A loop is changed once, when nothing moves into it or out of it any more. The passes before see it as it is written.
-    const loops = try passes.loops(to.last);
-    if (to.settled and !loops) return passes.stats;
+    // All is as the earlier round left it, but for the loops.
+    if (to.settled) {
+        try passes.wide();
+        return passes.stats;
+    }
+    passes.begin();
+    const laid = runs(.private_layout) and try @import("private_layout.zig").run(allocator, func, scratch.allocator());
+    try passes.done("private_layout", laid);
     // Nothing makes more of these after this, and nobody has to look at the copies again.
     if (to.last and try passes.once()) try passes.narrow(2);
     const cheaper = to.last and try passes.divisions();
@@ -110,9 +115,10 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     passes.begin();
     const told = to.last and forget(func, .everything);
     try passes.before.check(func, "forget", told);
-    if (moved or loops or cheaper or told) try passes.scalar();
+    if (moved or laid or cheaper or told) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
     if (told) try passes.narrow(3);
+    if (to.last) try passes.wide();
     return passes.stats;
 }
 
@@ -322,16 +328,19 @@ const Passes = struct {
         return true;
     }
 
-    fn loops(p: *Passes, last: bool) !bool {
+    /// A loop is changed once, when nothing moves into it or out of it any more. All other passes see it as it is written,
+    /// and none of them has to look at the blocks that come before it here.
+    fn wide(p: *Passes) !void {
+        if (!p.vectors) return;
         p.begin();
-        const laid = runs(.private_layout) and try @import("private_layout.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("private_layout", laid);
-        if (!last or !p.vectors) return laid;
+        const any = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("loop_lanes", any);
+        if (!any) return;
+        // The new blocks have their constants inside.
         p.begin();
-        const wide = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("loop_lanes", wide);
-        if (wide) try p.scalar();
-        return laid or wide;
+        const moved = runs(.hoisting) and try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
+        try p.done("licm", moved);
+        try p.scalar();
     }
 
     fn divisions(p: *Passes) !bool {

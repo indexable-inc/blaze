@@ -152,7 +152,7 @@ const Generator = struct {
         g.x = try b.param(4);
         const zero = try b.constU64(0);
         const one = try b.constU64(1);
-        // 0 is the counter, 1 a sum, 2 one that must stay a word.
+        // 0 is the counter, 1 a sum, 2 one that must stay a word, 3 a second counter.
         const checked = g.below(2) == 0;
         const signed = g.below(3) == 0;
         // One in fewer bits. What stands above them is of no interest until the end.
@@ -160,11 +160,21 @@ const Generator = struct {
         try b.writeVar(0, entry, if (g.down) n else zero);
         try b.writeVar(1, entry, zero);
         try b.writeVar(2, entry, g.x);
+        // It takes its step before the turn reads it, as the index of a ring does.
+        const ring: u64 = if (g.below(3) == 0) 1 + g.below(9) else 0;
+        try b.writeVar(3, entry, if (g.below(2) == 0) g.x else zero);
         try b.branch(try b.cmp(.cmp_eq, n, zero), done, head);
         b.switchToBlock(head);
         const from = try b.readVar(0, head);
         g.i = if (g.down) try b.sub(from, one) else from;
         for ([_]Id{ g.x, g.i, try b.constU64(g.below(300)) }) |v| g.know(v);
+        if (ring != 0) {
+            const old = try b.readVar(3, head);
+            const next = if (g.below(4) == 0) try b.sub(old, try b.constU64(ring)) else try b.add(old, try b.constU64(ring));
+            try b.writeVar(3, head, next);
+            // The number of the next turn too.
+            for ([_]Id{ old, next, next, try b.add(from, one) }) |v| g.know(v);
+        }
         // Most loops have one width, or two.
         const logs = [_]u2{ @intCast(g.below(4)), @intCast(g.below(4)) };
         if (g.below(4) == 0) try g.insist(try b.cmp(.cmp_ult, g.i, try b.bitAnd(g.x, try b.constU64(63))));
@@ -202,7 +212,8 @@ const Generator = struct {
         // It left in this turn, with this in the memory.
         try b.ret(try b.add(try b.mul(try b.readVar(0, g.fault), try b.constU64(1 << 40)), try b.readVar(1, g.fault)));
         b.switchToBlock(done);
-        try b.ret(try b.bitXor(try b.readVar(1, done), try b.mul(try b.readVar(2, done), try b.constU64(31))));
+        const words = try b.bitXor(try b.readVar(1, done), try b.mul(try b.readVar(2, done), try b.constU64(31)));
+        try b.ret(if (ring == 0) words else try b.add(words, try b.readVar(3, done)));
     }
 };
 
@@ -212,7 +223,7 @@ pub fn program(a: A, seed: u64) !ssa.Module {
     var prng = std.Random.DefaultPrng.init(seed);
     var b = try ssa.SsaBuilder.init(a, "loop", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
     defer b.deinit();
-    for (0..3) |v| try b.declareVar(@intCast(v), .u64);
+    for (0..4) |v| try b.declareVar(@intCast(v), .u64);
     var g: Generator = .{ .b = &b, .r = prng.random(), .down = false };
     g.down = g.below(4) == 0;
     try g.function();
@@ -304,7 +315,7 @@ fn compare(a: A, first: u64, number: usize, optimized: bool) !Count {
 
 test "random loops do in lanes what they do turn by turn" {
     const a = std.testing.allocator;
-    const more = if (std.testing.environ.getPosix("BLAZE_RANDOM_SEEDS")) |text| try std.fmt.parseInt(usize, text, 10) else 0;
+    const more = try random.number("BLAZE_RANDOM_SEEDS") orelse 0;
     for ([_]bool{ false, true }) |optimized| {
         const number = @max(more, 600);
         const n = try compare(a, 0, number, optimized);

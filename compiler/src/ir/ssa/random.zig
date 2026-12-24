@@ -192,7 +192,8 @@ pub fn check(a: Allocator, least: usize, change: anytype) !void {
     }.one);
 }
 
-fn number(name: [:0]const u8) !?u64 {
+/// A number from the environment, which only a test asks for.
+pub fn number(name: [:0]const u8) !?u64 {
     if (@import("builtin").os.tag == .windows) return null;
     return try std.fmt.parseInt(u64, std.testing.environ.getPosix(name) orelse return null, 10);
 }

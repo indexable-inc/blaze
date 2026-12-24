@@ -369,7 +369,7 @@ comptime {
     _ = @import("rust/tests/flow/pattern.zig");
     _ = @import("rust/tests/flow/tidy.zig");
     _ = @import("rust/tests/flow/unions.zig");
-    _ = @import("rust/tests/fusion.zig");
+    _ = @import("rust/tests/maps.zig");
     _ = @import("rust/tests/given.zig");
     _ = @import("rust/tests/handover.zig");
     _ = @import("rust/tests/host/package.zig");

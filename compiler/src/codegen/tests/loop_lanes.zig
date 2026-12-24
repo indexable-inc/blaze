@@ -11,7 +11,7 @@ test "machine code does in lanes what random loops do turn by turn" {
     if (!(if (x86) builtin.os.tag == .linux or builtin.os.tag.isDarwin() else @import("../jit.zig").arm_host)) return error.SkipZigTest;
     if (x86 and !@import("../x86_64.zig").VECTOR_VALUES) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const number = if (std.testing.environ.getPosix("BLAZE_RANDOM_SEEDS")) |text| try std.fmt.parseInt(usize, text, 10) else 300;
+    const number = try ssa.testing.random.number("BLAZE_RANDOM_SEEDS") orelse 300;
     var made: usize = 0;
     for (0..number) |seed| {
         errdefer std.debug.print("random loop {d}\n", .{seed});

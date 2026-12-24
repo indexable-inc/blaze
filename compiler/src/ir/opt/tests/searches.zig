@@ -237,18 +237,13 @@ fn compare(a: A, seed: u64, loud: bool) !bool {
     return true;
 }
 
-fn number(name: [:0]const u8) !?u64 {
-    if (@import("builtin").os.tag == .windows) return null;
-    return try std.fmt.parseInt(u64, std.testing.environ.getPosix(name) orelse return null, 10);
-}
-
 test "searches for random sets keep what random programs do" {
     const a = std.testing.allocator;
-    if (try number("BLAZE_RANDOM_PROGRAM")) |seed| {
+    if (try ssa.testing.random.number("BLAZE_RANDOM_PROGRAM")) |seed| {
         _ = try compare(a, seed, true);
         return;
     }
-    const count = @max(600, try number("BLAZE_RANDOM_SEEDS") orelse 0);
+    const count = @max(600, try ssa.testing.random.number("BLAZE_RANDOM_SEEDS") orelse 0);
     var taken: usize = 0;
     tables = 0;
     joined = 0;

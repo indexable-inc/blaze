@@ -492,17 +492,16 @@ fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
     try compile.single(a, source, null, &product);
     const view = try native.prepare(a, a, &product.module);
     var maps: usize = 0;
-    var checked: usize = 0;
     for (view.functions.items, product.module.functions.items) |*f, *original| {
-        if (std.mem.findScalar(ssa.Op, original.insts.items(.op), .phi) == null) continue;
+        // `main` calls the others.
+        if (original.param_count == 0 or std.mem.findScalar(ssa.Op, original.insts.items(.op), .phi) == null) continue;
         try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
-        // Both source loops have a panic edge. Only the slice length proves the index valid.
+        // Both source loops have a panic edge, and only the slice length proves an index valid.
         try std.testing.expect(std.mem.findScalar(ssa.Op, original.insts.items(.op), .call) != null);
-        if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) checked += 1;
         maps += @intFromBool(std.mem.findScalar(ssa.Op, f.insts.items(.op), .store128) != null);
     }
-    try std.testing.expectEqual(1, maps);
-    try std.testing.expectEqual(1, checked);
+    // Groups of turns ask whether one of them would panic. A target without vectors in the IR keeps the turns one by one.
+    try std.testing.expectEqual(if (executable.host_vectors) 2 else 0, maps);
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const home = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
