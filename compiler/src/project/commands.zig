@@ -908,7 +908,7 @@ pub const Artifact = struct {
     fn link(inv: native.Inventory, image: *const executable.Image, product: *const mono.Product, name: S) !Artifact {
         const a = inv.a;
         const names_list = switch (image.*) {
-            inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names,
+            inline else => |*machine| machine.names,
         };
         if (names_list.len != inv.functions.len) return error.InvalidSymbol;
         for (inv.functions, names_list) |*row, symbol| row.name = try a.dupe(u8, symbol);
@@ -1669,6 +1669,10 @@ pub fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
+    if (!target.programs() and (o.tests or o.module != null or o.explain != null)) {
+        try w.print("{s} makes a library that its host calls, so --explain, --module and tests do not go with it\n", .{target.triple()});
+        return .{ .status = 1 };
+    }
     var map: ?ProfileMap = null;
     var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
     var explanation = native.Explanation{ .filter = o.explain_only orelse "" };
@@ -1728,14 +1732,18 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             if (ownLibrary(&u, l.dir) and std.mem.eql(u8, u.package.dir, l.dir)) try bins.append(a, i);
             continue;
         }
+        if (!target.programs()) {
+            if (o.bin == null and ownLibrary(&u, l.dir) and std.mem.eql(u8, u.package.dir, l.dir)) try bins.append(a, i);
+            continue;
+        }
         if (o.module != null or u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
         if (!matchesTarget(o.bin, u.target.name)) continue;
         starts = starts or u.target.kind == .@"test";
         try bins.append(a, i);
     }
-    var entries: []const Def = if (o.result != null or o.tests or o.bin != null) &.{} else try moduleEntries(a, l.db, &l.package, l.dir, o.module);
+    var entries: []const Def = if (o.result != null or o.tests or o.bin != null or !target.programs()) &.{} else try moduleEntries(a, l.db, &l.package, l.dir, o.module);
     if (bins.items.len == 0 and entries.len == 0) {
-        if (o.module) |name| try w.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, l.dir }) else if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
+        if (o.module) |name| try w.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, l.dir }) else if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else if (target.programs()) "program" else "library" });
         // As for cargo, a package without tests has passed them.
         const none = o.tests and o.bin == null;
         if (!none) if (o.rows) |result| try result.add(.{ .crate = o.bin orelse l.name, .file = l.dir, .code = "missing_target", .message = "no matching program to build" });
@@ -1804,7 +1812,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             var failed: ?@import("../ir/ssa/mod.zig").Machine.Field.Origin = null;
             switch (image.*) {
                 .x86_64_linux, .x86_64_windows => |*x| x.failed_field = &failed,
-                .aarch64_macos, .aarch64_linux => {},
+                .aarch64_macos, .aarch64_linux, .wasm32 => {},
             }
             dest.owners = p.product.module.functions.items.len;
             if (map) |profile| {
@@ -1980,7 +1988,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const start = now();
     var absent: ?archives.Missing = null;
     const linked = try archives.find(a, io, root, target.convention(), &absent);
-    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .function = optimization.function, .test_child = child, .explain = optimization.explanation, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
+    var product: mono.Product = .{ .target = target.convention(), .library = !target.programs(), .archives = linked.archives, .function = optimization.function, .test_child = child, .explain = optimization.explanation, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
     if (absent) |x| {
         if (x.static) {
             try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
@@ -2047,7 +2055,11 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
     };
     var hits: usize = 0;
-    product.module.entries = try a.dupe(@FieldType(mono.Product, "entry"), if (product.loads) |*x| &x.functions else &.{product.entry});
+    product.module.entries = if (product.library) entries: {
+        const all = try a.alloc(@FieldType(mono.Product, "entry"), product.module.exports.len);
+        for (all, product.module.exports) |*to, x| to.* = x.function;
+        break :entries all;
+    } else try a.dupe(@FieldType(mono.Product, "entry"), if (product.loads) |*x| &x.functions else &.{product.entry});
     if (optimization.map) |out| out.* = measured.template(a) catch |err| if (optimization.opportunistic) "" else return err;
     const input = if (optimization.counts) |counts| (if (optimization.project_samples) measured.reuse(a, counts) else measured.apply(a, counts)) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -2081,10 +2093,19 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     var image = if (optimization.explanation) |ex|
         try native.buildExplained(a, io, null, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, ex)
     else
-        try native.measured(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.inventory);
+        native.measured(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.inventory) catch |err| {
+            if (err != error.UnresolvedWasmExternal) return err;
+            // The host has no names to give, so all code has to be in the module.
+            try w.print("not built: `{s}` needs these functions, and {s} has no library that they could be from:\n", .{ root.options.name, target.triple() });
+            for (input.extern_syms.items) |text| {
+                const import = try @import("../ir/ssa/mod.zig").Import.parse(text);
+                if (@import("../codegen/wasm.zig").Routine.of(import) == null) try w.print("  {s}\n", .{import.name});
+            }
+            return null;
+        };
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
-        inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
+        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
     switch (image) {
         inline .aarch64_linux, .x86_64_linux => |*machine| {
@@ -2092,7 +2113,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
             machine.needed = linked.needed.items;
         },
         .aarch64_macos => |*machine| machine.libraries = linked.libraries.keys(),
-        .x86_64_windows => {},
+        .x86_64_windows, .wasm32 => {},
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
@@ -2108,7 +2129,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
 
 /// One line for each cause, the one that stops most functions first.
 fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
-    var product: mono.Product = .{ .target = target.convention() };
+    var product: mono.Product = .{ .target = target.convention(), .library = !target.programs() };
     var coverage: mono.Coverage = .{ .root = root.options.id, .ways = true };
     mono.fromDatabase(a, db, root, workers, &product, .{ .backing = general, .coverage = &coverage, .from = .entry }) catch |err| {
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
@@ -2960,7 +2981,7 @@ test "rust.check build writes a program for every target from any machine" {
     const here_only = try std.fmt.allocPrint(a, "#[cfg(all(target_os = \"{s}\", target_arch = \"{s}\"))] pub const HERE: u8 = 1;", .{ if (std.mem.endsWith(u8, checked.triple(), "darwin")) "macos" else if (std.mem.endsWith(u8, checked.triple(), "msvc")) "windows" else "linux", checked.triple()[0..std.mem.findScalar(u8, checked.triple(), '-').?] });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "used/src/lib.rs", .data = here_only });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
-    for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF", "MZ\x00\x00" }, [_]u8{ 21, 22, 12, 13 }) |target, magic, code| {
+    for (Target.systems, [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF", "MZ\x00\x00" }, [_]u8{ 21, 22, 12, 13 }) |target, magic, code| {
         const name = try std.mem.concat(a, u8, &.{ @tagName(target), target.ending() });
         const file = try std.fs.path.join(a, &.{ root, name });
         var out = Io.Writer.Allocating.init(a);
@@ -2976,11 +2997,96 @@ test "rust.check build writes a program for every target from any machine" {
         try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "used/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ here_only, " const WRONG: u8 = true;" }) });
-    for (std.enums.values(Target)) |target| {
+    for (Target.systems) |target| {
         var out = Io.Writer.Allocating.init(a);
         try t.expectEqual(1, try build(t.io, .{ .dir = root, .target = target }, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), "used/src/lib.rs:1:") != null);
     }
+}
+
+/// The names in one section of a WebAssembly module, each with its kind.
+fn wasmExports(a: A, bytes: S) !std.StringArrayHashMapUnmanaged(u8) {
+    var found: std.StringArrayHashMapUnmanaged(u8) = .empty;
+    var r: Io.Reader = .fixed(bytes);
+    if (!std.mem.eql(u8, try r.take(8), "\x00asm\x01\x00\x00\x00")) return error.InvalidWasm;
+    while (r.bufferedLen() != 0) {
+        const id = try r.takeByte();
+        var section: Io.Reader = .fixed(try r.take(try r.takeLeb128(u32)));
+        if (id == 2) return error.WasmImport;
+        if (id != 7) continue;
+        for (0..try section.takeLeb128(u32)) |_| {
+            const name = try section.take(try section.takeLeb128(u32));
+            try found.put(a, name, try section.takeByte());
+            _ = try section.takeLeb128(u32);
+        }
+    }
+    return found;
+}
+
+test "wasm a package and what it depends on are one module of its exported functions" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.createDirPath(t.io, "app/spring/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nspring={path='spring'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/spring/Cargo.toml", .data = "[package]\nname='spring'\nversion='1.0.0'\nedition='2024'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/spring/src/lib.rs", .data =
+        \\pub fn pull(x: f32, rest: f32) -> f32 { (x - rest) * 0.5 }
+        \\// The app does not export what only its dependency marks.
+        \\#[unsafe(no_mangle)] pub extern "C" fn unused() -> u32 { 7 }
+    });
+    const app =
+        \\#![feature(link_llvm_intrinsics, lang_items)]
+        \\#![allow(internal_features)]
+        \\#[lang = "panic_bounds_check"] fn bounds(_: usize, _: usize) -> ! { loop {} }
+        \\#[lang = "panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\unsafe extern "llvm-intrinsic" {
+        \\    #[link_name = "llvm.wasm.memory.grow.i32"] fn grow(memory: u32, pages: usize) -> usize;
+        \\    #[link_name = "llvm.wasm.memory.size.i32"] fn pages(memory: u32) -> usize;
+        \\}
+        \\#[blaze::limit(io, alloc)]
+        \\#[unsafe(no_mangle)] pub extern "C" fn size() -> usize { unsafe { pages(0) } }
+        \\#[blaze::limit(io)]
+        \\#[unsafe(no_mangle)] pub extern "C" fn reserve(pages: usize) -> usize { unsafe { grow(0, pages) } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn relax(at: *mut [f32; 64], rest: f32) -> f32 {
+        \\    let xs = unsafe { &mut *at };
+        \\    let mut i = 0;
+        \\    let mut sum = 0.0;
+        \\    while i < 64 {
+        \\        xs[i] = spring::pull(xs[i], rest);
+        \\        sum = sum + xs[i];
+        \\        i += 1;
+        \\    }
+        \\    sum
+        \\}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = app });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const file = try std.fs.path.join(a, &.{ root, "app.wasm" });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try build(t.io, .{ .dir = root, .output = file, .target = .wasm32 }, &out.writer));
+    const exported = try wasmExports(a, try tmp.dir.readFileAlloc(t.io, "app/app.wasm", a, .unlimited));
+    try t.expectEqual(4, exported.count());
+    try t.expectEqual(0, exported.get("size").?);
+    try t.expectEqual(0, exported.get("reserve").?);
+    try t.expectEqual(0, exported.get("relax").?);
+    try t.expectEqual(2, exported.get("memory").?);
+    // Memory belongs to the instance. Reading its size needs state, and growing it needs allocation too.
+    for ([_]S{ "alloc", "state" }) |forbidden| {
+        const stricter = try std.mem.replaceOwned(u8, a, app, "#[blaze::limit(io)]", try std.fmt.allocPrint(a, "#[blaze::limit({s})]", .{forbidden}));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = stricter });
+        try t.expect(0 != try build(t.io, .{ .dir = root, .output = file, .target = .wasm32 }, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), try std.fmt.allocPrint(a, "Forbidden effect {s} in reserve", .{forbidden})) != null);
+    }
+    // A host without a linker has no other name to call.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "pub fn f() -> u32 { 1 }" });
+    try t.expect(0 != try build(t.io, .{ .dir = root, .output = file, .target = .wasm32 }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "MissingExport") != null);
 }
 
 test "rust.check a program that uses std runs" {

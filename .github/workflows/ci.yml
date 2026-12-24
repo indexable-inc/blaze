@@ -118,6 +118,8 @@ jobs:
       - uses: ./.github/actions/zig
       # For the tests that build and run a program with std.
       - uses: ./.github/actions/library
+        with:
+          cache: 'true'
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
       # LLVM takes 13 GB there for the tests alone, and what does not fit stops the whole machine.

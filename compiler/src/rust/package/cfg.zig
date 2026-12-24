@@ -129,6 +129,15 @@ const Parser = struct {
     }
 };
 
+/// Bits of an address, as the configuration has them.
+pub fn pointerWidth(triple: S) !S {
+    const key = "target_pointer_width=\"";
+    for (try flags(triple, .target)) |flag| {
+        if (std.mem.startsWith(u8, flag, key)) return flag[key.len .. flag.len - 1];
+    }
+    unreachable; // A test reads it for every target.
+}
+
 pub const Panic = enum { abort, unwind };
 
 /// What a panic does in the code of one side: for `cfg(panic)`, for the graph of an instance and for the rustc it is
@@ -353,6 +362,7 @@ test "rust.package every unit cfg round trips through target selection" {
         } else false;
         try std.testing.expectEqual(if (tables) Panic.unwind else .abort, try panic(platform.triple, .target));
         try std.testing.expectEqual(Panic.unwind, try panic(platform.triple, .host));
+        try std.testing.expectEqualStrings(if (std.mem.startsWith(u8, platform.triple, "wasm32")) "32" else "64", try pointerWidth(platform.triple));
         // Only the panic strategy tells the sides apart.
         for (cfg, try flags(platform.triple, .host)) |x, y| {
             if (std.mem.startsWith(u8, x, "panic=")) try std.testing.expectEqualStrings("panic=\"unwind\"", y) else try std.testing.expectEqualStrings(x, y);

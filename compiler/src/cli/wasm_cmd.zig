@@ -12,12 +12,24 @@ const eq = common.eq;
 const triple = "wasm32-unknown-unknown";
 pub const usage = "blaze build FILE.rs --target " ++ triple ++ " --export NAME [--export NAME ...] -o FILE.wasm";
 
+/// Whether the command line names the exports. Without that, a directory is a package like any other.
 pub fn requested(args: []const S) bool {
+    var target = false;
+    var exports = false;
     for (args, 0..) |word, i| {
-        if (eq(word, "--target=" ++ triple)) return true;
-        if (eq(word, "--target") and i + 1 < args.len and eq(args[i + 1], triple)) return true;
+        target = target or eq(word, "--target=" ++ triple) or
+            (eq(word, "--target") and i + 1 < args.len and eq(args[i + 1], triple));
+        exports = exports or eq(word, "--export");
     }
-    return false;
+    return target and exports;
+}
+
+test "wasm only a command line that names exports is for one file" {
+    const t = std.testing;
+    try t.expect(requested(&.{ "a.bl", "--target", triple, "--export", "f", "-o", "a.wasm" }));
+    try t.expect(!requested(&.{ "dir", "--target", triple, "-o", "a.wasm" }));
+    try t.expect(!requested(&.{ "a.bl", "--export", "f" }));
+    try t.expect(@import("../project/commands.zig").BuildOptions.parse(&.{ "dir", "--target", triple, "-o", "a.wasm" }).?.target == .wasm32);
 }
 
 const Options = struct { file: S, output: S, names: []const S };

@@ -55,6 +55,7 @@ comptime {
     _ = @import("codegen/vendor.zig");
     _ = @import("codegen/verify_packet.zig");
     _ = @import("codegen/wasm.zig");
+    _ = @import("codegen/wasm_vendor.zig");
     _ = @import("codegen/webs.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");

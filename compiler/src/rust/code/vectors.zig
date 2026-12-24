@@ -48,7 +48,7 @@ pub const Op = struct {
     pub fn formed(op: Op, ts: ty.Types, target: ssa.convention.Target) bool {
         const m: registers.Machine = .{ .ts = ts, .b = null, .shifts = switch (target) {
             .apple_arm64, .aapcs64 => true,
-            .sysv, .win64 => false,
+            .sysv, .win64, .wasm32 => false,
         } };
         op.dry(m) catch return false;
         return true;
