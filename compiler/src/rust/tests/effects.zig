@@ -199,6 +199,13 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         .{ turn ++ "fn f(n:u24)->i32{ let x: i24 = unsafe(transmute) { transmute(n) }; x as i32 } " ++ entry ++ "/ {} { f(3) }", null },
         .{ "fn f(s:&str)->i32{ let p = s as *const str as *const u8; 3 } " ++ entry ++ "/ {} { f(\"a\") }", null },
         .{ "fn f(s:&[u8;2])->i32{ let p = s as *const [u8;2] as *const [i8;2]; 3 } " ++ entry ++ "/ {} { f(&[1,2]) }", null },
+        .{ "fn f<T>(a:*const T,b:*const T)->i32{ (a as *const () == b as *const ()) as i32 } " ++ entry ++ "/ {} { f::<u8>(&1,&2) }", null },
+        .{ "fn f(p:*const ())->i32{ let q = p as *const u8; 3 } " ++ entry ++ "/ {} { f(&()) }", state },
+        .{ "fn f(p:*const u8)->i32{ let q = p as *mut (); 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "fn f(p:*mut u8)->i32{ let q = p as *mut (); 3 } " ++ entry ++ "/ {} { let mut n = 1; f(&mut n) }", state },
+        .{ "fn f(p:*mut u8)->i32{ let q = p as *const (); 3 } " ++ entry ++ "/ {} { let mut n = 1; f(&mut n) }", state },
+        .{ "fn f(p:*const u8)->i32{ let q = p as *const () as *mut (); 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "fn f(n:usize)->i32{ let q = n as *const (); 3 } " ++ entry ++ "/ {} { f(0) }", state },
         .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; " ++
             "fn f(s:*mut u8)->i32{ let n: N<u8> = unsafe(transmute) { transmute(s) }; let p: *mut u8 = unsafe(transmute) { transmute(n) }; 3 } " ++ entry ++ "/ {} { let mut x = 1u8; f(&mut x) }", null },
         // The text of a message is behind a pointer that could write, in a field that only its own functions see.
