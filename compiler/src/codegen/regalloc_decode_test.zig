@@ -152,8 +152,8 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
             var given: [4]u8 = undefined;
             var n: usize = 0;
             inline for (params, 0..) |T, k| switch (T.?) {
-                // ROR W takes a five-bit immediate after its two registers.
-                u5 => if (comptime k == 2 and named(name, .{"rorW"})) {
+                // ROR W takes a five-bit immediate after its two registers, CCMP one after its first.
+                u5 => if (comptime (k == 2 and named(name, .{"rorW"})) or (k == 1 and named(name, .{"ccmpImm"}))) {
                     args[k] = if (flag) 31 else 0;
                 } else {
                     args[k] = regs[n];

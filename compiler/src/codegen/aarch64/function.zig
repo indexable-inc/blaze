@@ -145,6 +145,10 @@ const Emitter = struct {
             .expand => return .{ .expand = null },
             .folded => return .{ .done = i },
             .cmp_branch, .cmp_select => return .{ .expand = inst.lhs.id() },
+            .cmp_value => {
+                try arithmetic.compare(e.allocator, e.code, e.func, e.mode, locs, i);
+                return .{ .done = i };
+            },
             .neon => {
                 try e.calls.vector(i, inst);
                 return .{ .done = i };

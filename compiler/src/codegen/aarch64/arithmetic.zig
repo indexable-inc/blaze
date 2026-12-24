@@ -111,37 +111,53 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
         else => false,
     };
-    if (floating and mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-    const cond: Cond = switch (op) {
-        .cmp_eq, .fcmp_eq => .eq,
-        .cmp_ne, .fcmp_ne => .ne,
+    if (!floating) return if (joined.isJoin(op)) joined.flags(allocator, code, func, locs, i, false, null) else integerFlags(allocator, code, func, mode, locs, i, false, null);
+    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
+    const single = func.insts.items(.ty)[lhss[i]] == .f32;
+    const left = try floatOperand(allocator, code, func, mode, locs[lhss[i]], single, SCR0, 0);
+    const right = try floatOperand(allocator, code, func, mode, locs[rhss[i]], single, SCR1, 1);
+    try code.append(allocator, enc.precision(enc.fcmpD(left, right), single));
+    return switch (op) {
+        .fcmp_eq => .eq,
+        .fcmp_ne => .ne,
+        .fcmp_lt => .mi,
+        .fcmp_le => .ls,
+        else => unreachable,
+    };
+}
+
+/// The largest constant in the field of a compare, and of a conditional compare.
+pub const compare_limit = 4095;
+pub const conditional_limit = 31;
+
+/// Compares the two sides of `i` and returns the condition under which it holds, or with `not` does not hold. With
+/// `held` it compares only where that holds, and the condition is false everywhere else.
+pub fn integerFlags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, not: bool, held: ?Cond) CodegenError!Cond {
+    const says: Cond = switch (func.insts.items(.op)[i]) {
+        .cmp_eq => .eq,
+        .cmp_ne => .ne,
         .cmp_lt => .lt,
         .cmp_le => .le,
         .cmp_ult => .cc,
-        .cmp_ule, .fcmp_le => .ls,
-        .fcmp_lt => .mi,
+        .cmp_ule => .ls,
         else => unreachable,
     };
-    const rhs = locs[rhss[i]];
-    if (floating) {
-        const single = func.insts.items(.ty)[lhss[i]] == .f32;
-        const left = try floatOperand(allocator, code, func, mode, locs[lhss[i]], single, SCR0, 0);
-        const right = try floatOperand(allocator, code, func, mode, rhs, single, SCR1, 1);
-        try code.append(allocator, enc.precision(enc.fcmpD(left, right), single));
-        return cond;
+    const limit: u64 = if (held == null) compare_limit else conditional_limit;
+    var cond = if (not) says.invert() else says;
+    var lhs = locs[func.insts.items(.lhs)[i]];
+    var rhs = locs[func.insts.items(.rhs)[i]];
+    if (lhs.tag == .remat and rhs.tag != .remat and func.constValueAt(lhs.val) <= limit) {
+        std.mem.swap(Loc, &lhs, &rhs);
+        cond = cond.swap();
     }
-    const lhs = locs[lhss[i]];
-    if (lhs.tag == .remat and rhs.tag != .remat and func.constValueAt(lhs.val) <= 4095) {
-        const other = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR0);
-        try code.append(allocator, enc.cmpImm(other, @intCast(func.constValueAt(lhs.val))));
-        return cond.swap();
-    }
+    // Neither loads nor constants change the flags.
     const ra = try emitLoadFromLoc(allocator, code, func, mode, lhs, SCR0);
-    if (rhs.tag == .remat and func.constValueAt(rhs.val) <= 4095) {
-        try code.append(allocator, enc.cmpImm(ra, @intCast(func.constValueAt(rhs.val))));
+    if (rhs.tag == .remat and func.constValueAt(rhs.val) <= limit) {
+        const k: u12 = @intCast(func.constValueAt(rhs.val));
+        try code.append(allocator, if (held) |c| enc.ccmpImm(ra, @intCast(k), c, cond.invert().example()) else enc.cmpImm(ra, k));
     } else {
         const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
-        try code.append(allocator, enc.cmpReg(ra, rb));
+        try code.append(allocator, if (held) |c| enc.ccmpReg(ra, rb, c, cond.invert().example()) else enc.cmpReg(ra, rb));
     }
     return cond;
 }
@@ -162,6 +178,7 @@ pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
 }
 
 const mir = @import("../mfunc.zig");
+const joined = @import("joined.zig");
 
 pub fn floatHome(loc: Loc) ?u5 {
     const fp = @import("../regalloc_check.zig").FP;

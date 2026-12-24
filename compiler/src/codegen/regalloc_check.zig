@@ -339,7 +339,7 @@ pub fn For(comptime Isa: type) type {
         const_leaves: u28 = 0,
         must: u28 = 0,
         seen: u28 = 0,
-        pairs: [8]struct { order: Order, l: u28, r: u28 } = undefined,
+        pairs: [8]struct { order: Order, l: u28, r: u28, either: bool } = undefined,
         n_pairs: usize = 0,
         stores: [4]struct { l: u28, r: u28 } = undefined,
         n_stores: usize = 0,
@@ -676,7 +676,7 @@ pub fn For(comptime Isa: type) type {
 
         fn pair(c: *Self, order: Order, l: u28, r: u28) Error!void {
             if (c.n_pairs == c.pairs.len) return c.fail(.unsupported, NONE, NONE, .junk);
-            c.pairs[c.n_pairs] = .{ .order = order, .l = l, .r = r };
+            c.pairs[c.n_pairs] = .{ .order = order, .l = l, .r = r, .either = false };
             c.n_pairs += 1;
         }
 
@@ -728,6 +728,11 @@ pub fn For(comptime Isa: type) type {
             switch (c.ops[i]) {
                 .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .ror, .ror32, .fsub, .fdiv => try c.pair(.arith, l, r),
                 .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try c.pair(.compare, l, r),
+                // Beside comparisons that do have an order.
+                .cmp_eq, .cmp_ne => {
+                    try c.pair(.compare, l, r);
+                    c.pairs[c.n_pairs - 1].either = true;
+                },
                 // x86 compares the other way round so that NaN fails.
                 .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
                 .select => try c.pair(.choose, r, x),
@@ -757,7 +762,7 @@ pub fn For(comptime Isa: type) type {
             var any = false;
             for (c.pairs[0..c.n_pairs]) |p| {
                 if (p.order != order) continue;
-                if (d0 & ~p.l == 0 and d1 & ~p.r == 0) return;
+                if (d0 & ~p.l == 0 and d1 & ~p.r == 0 or p.either and d1 & ~p.l == 0 and d0 & ~p.r == 0) return;
                 any = true;
             }
             if (any) return c.fail(.operands_swapped, NONE, NONE, .junk);

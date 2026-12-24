@@ -1,0 +1,147 @@
+//! Joined comparisons against the interpreter: `joined.zig`.
+const std = @import("std");
+const ssa = @import("../../../ir/ssa/mod.zig");
+const aarch64 = @import("../../aarch64.zig");
+const jit = @import("../../jit.zig");
+const joined = @import("../joined.zig");
+const t = std.testing;
+const Op = ssa.Op;
+
+const compares = [_]Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule };
+const Use = enum { branch, select, mask, value, stored };
+const Fn = *const fn (u64, u64, u64, u64) callconv(.c) u64;
+
+const max = std.math.maxInt(u64);
+const top = @as(u64, 1) << 63;
+/// Every outcome of the four flags: equal, less and greater in both orders alike, in one only, and with overflow.
+const sides = [_][2]u64{ .{ 7, 7 }, .{ 7, 8 }, .{ 8, 7 }, .{ max, 0 }, .{ 0, max }, .{ top, 1 }, .{ top - 1, max }, .{ top, top } };
+
+fn finish(b: *ssa.SsaBuilder, cond: u32, use: Use) !void {
+    switch (use) {
+        .branch => {
+            const yes = try b.createBlock();
+            const no = try b.createBlock();
+            try b.branch(cond, yes, no);
+            for ([_]u32{ yes, no }, [_]u64{ 11, 22 }) |block, k| {
+                b.switchToBlock(block);
+                try b.sealBlock(block);
+                try b.ret(try b.constU64(k));
+            }
+        },
+        .select => try b.ret(try b.select(.u64, cond, try b.param(0), try b.param(3))),
+        .mask => try b.ret(try b.select(.u64, cond, try b.constU64(0), try b.constU64(max))),
+        .value => try b.ret(try b.select(.u64, cond, try b.constU64(1), try b.constU64(0))),
+        // Read twice, so it is a value of its own.
+        .stored => try b.ret(try b.add(try b.select(.u64, cond, try b.param(1), try b.param(2)), try b.reinterpret(cond, .u64))),
+    }
+}
+
+fn start() !ssa.SsaBuilder {
+    var b = try ssa.SsaBuilder.init(t.allocator, "joined", &.{ .u64, .u64, .u64, .u64 }, .u64);
+    errdefer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    return b;
+}
+
+fn add(m: *ssa.Module, b: *ssa.SsaBuilder) !void {
+    var f = try b.finish();
+    errdefer f.deinit(t.allocator);
+    _ = try m.addFunction(t.allocator, f);
+}
+
+/// How many words of function `k` are conditional compares.
+fn count(image: *const aarch64.CompiledModule, k: usize) usize {
+    const from = image.fn_byte_offsets.items[k] / 4;
+    const to = if (k + 1 < image.fn_byte_offsets.items.len) image.fn_byte_offsets.items[k + 1] / 4 else image.code_words;
+    var n: usize = 0;
+    for (image.words.items[from..to]) |w| n += @intFromBool(w & 0xFFE0_0410 == 0xFA40_0000);
+    return n;
+}
+
+fn same(m: *const ssa.Module, run: Fn, k: u32, args: [4]u64) !void {
+    var vm = ssa.Interp.init(t.allocator, m, .{ .fuel = 200, .depth = 1 });
+    const want = try (try vm.call(k, &.{ .{ .word = args[0] }, .{ .word = args[1] }, .{ .word = args[2] }, .{ .word = args[3] } })).bits();
+    const got = run(args[0], args[1], args[2], args[3]);
+    if (want == got) return;
+    std.debug.print("function {d} of {any}: {d} instead of {d}\n", .{ k, args, got, want });
+    return error.WrongCondition;
+}
+
+test "joined comparisons: every pair of conditions in every use says what the interpreter says" {
+    var m: ssa.Module = .{};
+    defer m.deinit(t.allocator);
+    for (compares) |one| for (compares) |two| for ([_]Op{ .bit_and, .bit_or }) |both| for (std.enums.values(Use)) |use| {
+        var b = try start();
+        defer b.deinit();
+        const x = try b.cmp(one, try b.param(0), try b.param(1));
+        const y = try b.cmp(two, try b.param(2), try b.param(3));
+        try finish(&b, if (both == .bit_and) try b.bitAnd(x, y) else try b.bitOr(x, y), use);
+        try add(&m, &b);
+    };
+    var image = try aarch64.compileModule(t.allocator, &m, .native, .native());
+    defer image.deinit(t.allocator);
+    for (0..m.functions.items.len) |k| try t.expectEqual(1, count(&image, k));
+    if (!jit.arm_host) return error.SkipZigTest;
+    var arena = try jit.JitArena.load(t.allocator, &image);
+    defer arena.deinit();
+    for (0..m.functions.items.len) |k| {
+        const run = try arena.getFn(Fn, @intCast(k));
+        for (sides) |l| for (sides) |r| try same(&m, run, @intCast(k), .{ l[0], l[1], r[0], r[1] });
+    }
+}
+
+const Tree = struct {
+    b: *ssa.SsaBuilder,
+    r: std.Random,
+
+    /// A comparison of two parameters, or of one with a constant about the limits of both fields, on either side.
+    fn leaf(tree: Tree) !u32 {
+        const op = compares[tree.r.uintLessThan(usize, compares.len)];
+        const x = try tree.b.param(tree.r.uintLessThan(u8, 4));
+        const constants = [_]u64{ 0, 1, 7, 31, 32, 4095, 4096, max, top };
+        const y = if (tree.r.boolean()) try tree.b.param(tree.r.uintLessThan(u8, 4)) else try tree.b.constU64(constants[tree.r.uintLessThan(usize, constants.len)]);
+        return if (tree.r.boolean()) tree.b.cmp(op, x, y) else tree.b.cmp(op, y, x);
+    }
+
+    fn make(tree: Tree, leaves: u32) anyerror!u32 {
+        if (leaves == 1) return tree.leaf();
+        const left = 1 + tree.r.uintLessThan(u32, leaves - 1);
+        const l = try tree.make(left);
+        const r = try tree.make(leaves - left);
+        return if (tree.r.boolean()) tree.b.bitAnd(l, r) else tree.b.bitOr(l, r);
+    }
+};
+
+test "joined comparisons: random trees say what the interpreter says" {
+    var prng = std.Random.DefaultPrng.init(0x6a6f696e);
+    const r = prng.random();
+    var m: ssa.Module = .{};
+    defer m.deinit(t.allocator);
+    for (0..1500) |k| {
+        var b = try start();
+        defer b.deinit();
+        // Five are one more than a sequence holds.
+        try finish(&b, try (Tree{ .b = &b, .r = r }).make(2 + r.uintLessThan(u32, joined.most)), @fromBackingInt(@intCast(k % std.enums.values(Use).len)));
+        try add(&m, &b);
+    }
+    var image = try aarch64.compileModule(t.allocator, &m, .native, .native());
+    defer image.deinit(t.allocator);
+    var seen: [joined.most + 1]usize = @splat(0);
+    for (0..m.functions.items.len) |k| seen[@min(count(&image, k), joined.most)] += 1;
+    // Sequences of every length are there.
+    for (seen[1..joined.most]) |n| try t.expect(n > 50);
+    if (!jit.arm_host) return error.SkipZigTest;
+    var arena = try jit.JitArena.load(t.allocator, &image);
+    defer arena.deinit();
+    const edges = [_]u64{ 0, 1, 7, 31, 32, 33, 4095, 4096, top - 1, top, max - 1, max };
+    for (0..m.functions.items.len) |k| {
+        const run = try arena.getFn(Fn, @intCast(k));
+        for (0..200) |_| {
+            var args: [4]u64 = undefined;
+            for (&args) |*v| v.* = edges[r.uintLessThan(usize, edges.len)];
+            try same(&m, run, @intCast(k), args);
+        }
+    }
+}

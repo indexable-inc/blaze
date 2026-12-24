@@ -1,11 +1,13 @@
 //! Match machine instructions without mutating emission state.
+const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const Function = ssa.Function;
 const Op = ssa.Op;
 const ValueId = ssa.ValueId;
 const regalloc = @import("regalloc.zig");
+const joined = @import("joined.zig");
 
-fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
+fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
     const ops = func.insts.items(.op);
     const lhs = func.insts.items(.lhs);
     const rhs = func.insts.items(.rhs);
@@ -43,7 +45,7 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
         },
         else => return false,
     }
-    return survive(func, a, .{ lhs[i], rhs[i] }, i, u);
+    return survive(m, func, a, .{ lhs[i], rhs[i] }, i, u, &.{});
 }
 
 /// How many bytes `u` reads or writes at the address `i`, and nowhere beside it.
@@ -61,8 +63,8 @@ fn addresses(f: *const Function, i: u32, u: u32) ?u32 {
 }
 
 /// Whether both values are still where they were at `i` when `u` runs. Expired registers and spill slots survive gaps
-/// that do not clobber their home.
-fn survive(func: *const Function, a: regalloc.Allocation, values: [2]u32, i: u32, u: u32) bool {
+/// that do not clobber their home. A row that emits nothing where it stands does not, and neither do those of `with`.
+fn survive(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, values: [2]u32, i: u32, u: u32, with: []const u32) bool {
     const ops = func.insts.items(.op);
     for (values) |v| {
         const loc = a.locs[v];
@@ -71,7 +73,7 @@ fn survive(func: *const Function, a: regalloc.Allocation, values: [2]u32, i: u32
         if (loc.tag == .reg and loc.val >= 31) return false;
         for (i + 1..u) |g| {
             const gap = a.locs[g];
-            if (gap.tag == loc.tag and gap.val == loc.val) return false;
+            if (gap.tag == loc.tag and gap.val == loc.val and m.op(@intCast(g)) != .folded and std.mem.findScalar(u32, with, @intCast(g)) == null) return false;
             if (loc.tag == .reg) switch (ops[g]) {
                 .call, .call_indirect, .syscall, .memchr, .thread_addr, .vector, .v128, .caught, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => return false,
                 else => {},
@@ -197,7 +199,7 @@ fn scaled(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, end
     var inst = m.get(i);
     if (inst.shift.how != .lsl or @as(u64, 1) << inst.shift.amount != size) return false;
     if (a.locs[inst.lhs.id()].tag != .reg and a.locs[inst.lhs.id()].tag != .spill) return false;
-    if (!survive(f, a, .{ inst.lhs.id(), inst.rhs.id() }, i, u)) return false;
+    if (!survive(m, f, a, .{ inst.lhs.id(), inst.rhs.id() }, i, u, &.{})) return false;
     inst.op = if (f.insts.items(.op)[u].isStore()) .str_index else .ldr_index;
     m.set(i, .{ .op = .folded });
     m.set(u, inst);
@@ -212,7 +214,7 @@ pub const float = @import("../selection.zig").float;
 fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, end: u32) bool {
     if (a.use_count[i] != 1) return false;
     const u = a.single_user[i];
-    if (u <= i or u >= end or !canDelay(f, a, i, u)) return false;
+    if (u <= i or u >= end or !canDelay(m, f, a, i, u)) return false;
     // Two shifts can feed one ALU instruction. Claim its shifted operand once.
     if (m.op(u) != .expand and m.rows.items(.shift)[u].amount != 0) return false;
     const ops = f.insts.items(.op);
@@ -254,6 +256,47 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
     }
     m.set(i, .{ .op = .folded });
     m.set(u, inst);
+    return true;
+}
+
+/// Makes comparisons that only `root` puts together one sequence, at the branch or the select that reads `root` if their
+/// operands are still there, and otherwise at `root`.
+fn joinConditions(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, first: u32, root: u32, end: u32) bool {
+    const ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    if (!joined.isJoin(ops[root])) return false;
+    var nodes: [2 * joined.most - 1]u32 = undefined;
+    nodes[0] = root;
+    var n: usize = 1;
+    var k: usize = 0;
+    while (k < n) : (k += 1) {
+        const v = nodes[k];
+        if (joined.isComparison(ops[v])) continue;
+        for ([_]u32{ lhs[v], rhs[v] }) |x| {
+            if (n == nodes.len or x < first or x >= root or a.use_count[x] != 1) return false;
+            if (scalars.len != 0 and scalars[x] != .ordinary) return false;
+            if (!joined.isJoin(ops[x]) and !joined.isComparison(ops[x])) return false;
+            nodes[n] = x;
+            n += 1;
+        }
+    }
+    if (!joined.possible(f, root)) return false;
+    const u = a.single_user[root];
+    const fused = a.use_count[root] == 1 and u > root and u < end and lhs[u] == root and
+        (ops[u] == .branch or ops[u] == .select) and lasts(m, f, a, nodes[0..n], u);
+    if (!fused and !lasts(m, f, a, nodes[0..n], root)) return false;
+    for (nodes[0..n]) |v| m.set(v, .{ .op = .folded });
+    if (fused) m.set(u, .{ .op = if (ops[u] == .branch) .cmp_branch else .cmp_select, .lhs = reg(root) }) else m.set(root, .{ .op = .cmp_value });
+    return true;
+}
+
+/// Whether both sides of every comparison among `nodes` are still there at `u`.
+fn lasts(m: *const mir.MFunc, f: *const Function, a: regalloc.Allocation, nodes: []const u32, u: u32) bool {
+    for (nodes) |v| {
+        const x = f.insts.get(v);
+        if (joined.isComparison(x.op) and !survive(m, f, a, .{ x.lhs, x.rhs }, v, u, nodes)) return false;
+    }
     return true;
 }
 
@@ -410,8 +453,9 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 continue;
             },
             .expand => {},
-            .folded, .cmp_branch, .cmp_select, .ldr_index, .str_index, .ubfx, .extr, .adds_adc, .subs_sbc => continue,
+            .folded, .cmp_branch, .cmp_select, .cmp_value, .ldr_index, .str_index, .ubfx, .extr, .adds_adc, .subs_sbc => continue,
         }
+        if (joinConditions(m, f, a, scalars, first, i, end)) continue;
         if (extract(f, a, i, end)) |x| {
             m.set(i, .{ .op = .extr, .lhs = reg(x.hi), .rhs = reg(x.lo), .result = reg(x.last), .shift = .{ .amount = x.amount } });
             i = x.last;
@@ -449,7 +493,6 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
 }
 
 test "native MFunc keeps v0 over independent integer arithmetic without reordering" {
-    const std = @import("std");
     const t = std.testing;
     const builtin = @import("builtin");
     const enc = @import("enc.zig");
@@ -489,7 +532,6 @@ test "native MFunc keeps v0 over independent integer arithmetic without reorderi
 }
 
 test "native MFunc retains both blocks and refuses shared or interrupted FP chains" {
-    const std = @import("std");
     const t = std.testing;
     for ([_]bool{ false, true }) |shared| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -535,7 +577,6 @@ test "native MFunc retains both blocks and refuses shared or interrupted FP chai
 }
 
 test "native MFunc FP bank reuses two simultaneous shared results without transfers" {
-    const std = @import("std");
     const t = std.testing;
     const builtin = @import("builtin");
     const enc = @import("enc.zig");

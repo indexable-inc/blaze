@@ -76,6 +76,16 @@ pub const Cond = enum(u4) {
             .mi, .pl => unreachable,
         };
     }
+
+    /// Flags under which it holds: N is 8, Z is 4, C is 2 and V is 1.
+    pub fn example(self: Cond) u4 {
+        return switch (self) {
+            .mi, .lt => 8,
+            .eq, .le => 4,
+            .cs, .hi => 2,
+            .ne, .cc, .pl, .ls, .ge, .gt => 0,
+        };
+    }
 };
 
 pub const FP: u5 = 29;

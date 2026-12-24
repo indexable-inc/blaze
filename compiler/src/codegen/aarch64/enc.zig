@@ -179,9 +179,13 @@ pub inline fn stlxp(rs: u5, rt: u5, rt2: u5, rn: u5) u32 {
     return 0xC820_8000 | (@as(u32, rs) << 16) | (@as(u32, rt2) << 10) | (@as(u32, rn) << 5) | rt;
 }
 
-/// Compares when the flags say equal, else leaves them unequal.
-pub inline fn ccmpEq(rn: u5, rm: u5) u32 {
-    return 0xFA40_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5);
+/// Compares where `cond` holds, else makes the flags `nzcv`.
+pub inline fn ccmpReg(rn: u5, rm: u5, cond: Cond, nzcv: u4) u32 {
+    return 0xFA40_0000 | (@as(u32, rm) << 16) | (@as(u32, @backingInt(cond)) << 12) | (@as(u32, rn) << 5) | nzcv;
+}
+
+pub inline fn ccmpImm(rn: u5, imm: u5, cond: Cond, nzcv: u4) u32 {
+    return 0xFA40_0800 | (@as(u32, imm) << 16) | (@as(u32, @backingInt(cond)) << 12) | (@as(u32, rn) << 5) | nzcv;
 }
 
 pub inline fn clrex() u32 {

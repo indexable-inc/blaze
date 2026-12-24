@@ -22,6 +22,7 @@ pub const Op = enum(u8) {
     folded, // scheduled at its sole consumer
     cmp_branch,
     cmp_select,
+    cmp_value, // joined comparisons whose truth value is the result
     ldr_index,
     str_index,
     add,

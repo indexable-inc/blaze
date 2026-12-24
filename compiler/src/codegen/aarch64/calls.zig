@@ -319,7 +319,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             enc.ldp64(4, 5, 0, 2),
             enc.ldaxp(6, 7, 1),
             enc.cmpReg(6, 2),
-            enc.ccmpEq(7, 3),
+            enc.ccmpReg(7, 3, .eq, 0),
             enc.csel(9, 4, 6, .eq),
             enc.csel(10, 5, 7, .eq),
             enc.stlxp(8, 9, 10, 1),
