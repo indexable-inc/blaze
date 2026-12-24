@@ -105,9 +105,11 @@ type Ahead { Unknown | At(Match) | Never }
 
 type Later { Text(Vec<u8>) | File(String) }
 
-/// A literal selection or substitution with no state between lines. Copy
-/// whole spans between matches without building a pattern space.
-type Batch<'a>(needle: &'a [u8], edit: Edit<'a>)
+/// A selection or substitution with no state between lines.
+type Batch<'a> {
+    Literal(needle: &'a [u8], edit: Edit<'a>) |
+    Global(which: usize, how: &'a Substitute)
+}
 type Edit<'a> { Select(bool) | Replace(text: &'a [u8], all: bool) }
 
 impl<'a> Batch<'a> {
@@ -123,50 +125,55 @@ impl<'a> Batch<'a> {
                 };
                 if !selects { return None; }
                 let needle = script.patterns.get(*which)?.lines.as_ref()?.literal()?;
-                Some(Batch { needle, edit: Edit::Select(options.quiet != command.others) })
+                Some(Batch::Literal { needle, edit: Edit::Select(options.quiet != command.others) })
             },
             (When::Always, What::Substitute(how)) if !command.others && !options.quiet
                 && how.first == 1 && !how.print && how.write.is_none() => {
-                // A literal always consumes bytes, and never crosses a line.
-                let needle = script.patterns.get(how.which?)?.lines.as_ref()?.literal()?;
+                let which = how.which?;
+                let lines = script.patterns.get(which)?.lines.as_ref()?;
                 let text = match how.parts.as_slice() {
-                    [] => b"".as_slice(),
-                    [Part::Text(bytes)] => bytes.as_slice(),
-                    _ => return None,
+                    [] => Some(b"".as_slice()),
+                    [Part::Text(bytes)] => Some(bytes.as_slice()),
+                    _ => None,
                 };
-                Some(Batch { needle, edit: Edit::Replace { text, all: how.all } })
+                if let (Some(needle), Some(text)) = (lines.literal(), text) {
+                    return Some(Batch::Literal { needle, edit: Edit::Replace { text, all: how.all } });
+                }
+                if how.all { Some(Batch::Global { which, how }) } else { None }
             },
             _ => None,
         }
     }
+}
 
-    fn apply(self, block: &mut [u8], mut out: Out) -> io::Result<()> {
+impl Edit<'_> {
+    fn apply(self, needle: &[u8], block: &mut [u8], mut out: Out) -> io::Result<()> {
         let mut at = 0;
-        match &self.edit {
+        match self {
             Edit::Select(keep) => {
-                while let Some(offset) = memchr::memmem::find(&block[at..], self.needle) {
+                while let Some(offset) = memchr::memmem::find(&block[at..], needle) {
                     let start = line_start(block, at, at + offset);
-                    let end = line_end(block, at + offset + self.needle.len());
-                    out.lines(if *keep { &block[start..end] } else { &block[at..start] })?;
+                    let end = line_end(block, at + offset + needle.len());
+                    out.lines(if keep { &block[start..end] } else { &block[at..start] })?;
                     at = end;
                 }
-                if !*keep { out.lines(&block[at..])?; }
+                if !keep { out.lines(&block[at..])?; }
             },
             Edit::Replace { text, all } => {
                 let mut copied = 0;
                 let open = !block.ends_with(b"\n");
-                while let Some(offset) = memchr::memmem::find(&block[at..], self.needle) {
+                while let Some(offset) = memchr::memmem::find(&block[at..], needle) {
                     let start = at + offset;
-                    let end = start + self.needle.len();
+                    let end = start + needle.len();
                     // Keeping the width leaves all following offsets intact.
-                    if text.len() == self.needle.len() {
+                    if text.len() == needle.len() {
                         block[start..end].copy_from_slice(text);
                     } else {
                         out.text(&block[copied..start])?;
                         out.text(text)?;
                         copied = end;
                     }
-                    at = if *all { end } else { line_end(block, end) };
+                    at = if all { end } else { line_end(block, end) };
                 }
                 out.piece(&block[copied..], open)?;
             },
@@ -318,9 +325,24 @@ impl<'a> Machine<'a> {
         if let Some(batch) = Batch::of(self.script, self.options) {
             loop {
                 if !self.fill()? { return Ok(0); }
-                let Block::Bytes(block) = &mut self.source.block else { break };
-                batch.apply(&mut *block, mut self.outs[0])?;
-                self.at = block.len();
+                match &batch {
+                    Batch::Literal { needle, edit } => {
+                        let Block::Bytes(block) = &mut self.source.block else { break };
+                        edit.apply(needle, &mut *block, mut self.outs[0])?;
+                        self.at = block.len();
+                    },
+                    Batch::Global { which, how } => {
+                        // The block pattern respects line boundaries. Omit the last
+                        // delimiter so an empty match cannot start a phantom line.
+                        if !self.in_block(*which) { break; }
+                        let block = self.source.block.bytes();
+                        self.at = block.len();
+                        self.space.whole = block.ends_with(b"\n");
+                        self.space.line = Some((0, self.at - usize::from(self.space.whole)));
+                        self.substitute(how, true)?;
+                        self.print(0)?;
+                    },
+                }
             }
         }
         let mut again = false;
@@ -644,7 +666,7 @@ impl<'a> Machine<'a> {
             match &command.what {
                 What::Open(_) => {},
                 What::Substitute(substitute) => {
-                    if self.substitute(substitute)? {
+                    if self.substitute(substitute, false)? {
                         self.done = true;
                         if substitute.print {
                             self.print(0)?;
@@ -798,7 +820,7 @@ impl<'a> Machine<'a> {
     }
 
     /// Replaces what matches in the line, and says if anything did.
-    fn substitute(mut self, how: &Substitute) -> io::Result<bool> {
+    fn substitute(mut self, how: &Substitute, stream: bool) -> io::Result<bool> {
         let which = self.used(how.which)?;
         let place = self.space.line.filter(|_| self.in_block(which));
         let first = match place {
@@ -852,6 +874,12 @@ impl<'a> Machine<'a> {
                 }
                 if !how.all {
                     break;
+                }
+                // With no later command to read it, keep at most one block
+                // plus one replacement in hand even for large expansions.
+                if stream && new.len() >= text.len() {
+                    self.outs[0].text(new)?;
+                    new.clear();
                 }
             }
             next = hunt.next(mut walk);
@@ -964,6 +992,10 @@ fn listed(text: &[u8], wide: usize) -> Vec<u8> {
 fn batch_only_independent_edits() {
     for (text, quiet, yes) in [
         ("s/o/xx/g", false, true),
+        ("s/([a-z]+)/[\\1]/g", false, true),
+        ("s/([a-z]+)/[\\1]/", false, false),
+        ("s/([a-z]+)/[\\1]/g", true, false),
+        ("s/([a-z]+)/[\\1]/gp", false, false),
         ("/a/!d", false, true),
         ("/b/p", true, true),
         ("s/o/xx/gp", false, false),
