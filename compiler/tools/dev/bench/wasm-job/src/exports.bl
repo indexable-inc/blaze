@@ -1,0 +1,52 @@
+//! Only a single fresh allocation is exposed for a single input. No imports or shared memory.
+use super::*;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+#[panic_handler]
+fn stop(_: &core::panic::PanicInfo<'_>) -> ! { core::arch::wasm32::unreachable() }
+
+static BUFFER: AtomicUsize = AtomicUsize::new(0);
+static SIZE: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bench_alloc(len: usize) -> usize {
+    if BUFFER.load(Ordering::Relaxed) != 0 || len > isize::MAX as usize { return 0; }
+    let pages = core::arch::wasm32::memory_grow::<0>(len.max(1).div_ceil(65536));
+    if pages == usize::MAX { return 0; }
+    SIZE.store(len, Ordering::Relaxed);
+    BUFFER.store(pages * 65536, Ordering::Relaxed);
+    pages * 65536
+}
+
+fn drive(ptr: usize, len: usize, seed: u32, iters: u32, one: impl Fn(&[u8]) -> Option<u64>) -> u64 {
+    if ptr == 0 || ptr != BUFFER.load(Ordering::Relaxed) || len != SIZE.load(Ordering::Relaxed) { return REJECTED; }
+    // SAFETY: the allocation is from bench_alloc above. Only the host writes it,
+    // between calls to this module. The bytes cannot overlap the stack or data.
+    let bytes = unsafe(contract) { core::slice::from_raw_parts(ptr as *const u8, len) };
+    let mut h = 0u64;
+    for i in 0..iters {
+        let answer = one(core::hint::black_box(bytes)).unwrap_or(REJECTED);
+        h = h.wrapping_mul(P) ^ answer ^ seed as u64 ^ i as u64;
+    }
+    h
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn b_bench_csv_parse(ptr: usize, len: usize, seed: u32, iters: u32) -> u64 {
+    drive(ptr, len, seed, iters, csv_parse)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn b_bench_csv_count(ptr: usize, len: usize, seed: u32, iters: u32) -> u64 {
+    drive(ptr, len, seed, iters, csv_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn b_bench_regex_teddy(ptr: usize, len: usize, seed: u32, iters: u32) -> u64 {
+    drive(ptr, len, seed, iters, regex_teddy)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn b_bench_json_ndjson(ptr: usize, len: usize, seed: u32, iters: u32) -> u64 {
+    drive(ptr, len, seed, iters, json_ndjson)
+}

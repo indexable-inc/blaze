@@ -327,6 +327,9 @@ const Bench = struct {
                 defer out.close(d.io);
                 for (0..scale) |_| try out.writeStreamingAll(d.io, corpus);
             } else try d.run(.{ .argv = &.{ try d.path(&.{ b.work, "bench-inputs" }), name, try d.fmt("{d}", .{scale}), file } });
+            for (table.generated) |one| {
+                if (r.eql(name, one.name)) try checksum(d, file, one.sha256);
+            }
         }
         return dir;
     }
@@ -376,7 +379,9 @@ const Bench = struct {
         if (b.artifacts) |dir| if (exe) |source| {
             const copy = try d.path(&.{ dir, key });
             try d.copy(source, copy);
-            try d.run(.{ .argv = &.{ "/usr/bin/otool", "-tvV", copy }, .log = try d.fmt("{s}.s", .{copy}) });
+            if (std.mem.endsWith(u8, copy, ".wasm")) {
+                try d.run(.{ .argv = &.{ "wasm-tools", "print", copy }, .log = try d.fmt("{s}.wat", .{copy}) });
+            } else try d.run(.{ .argv = &.{ "/usr/bin/otool", "-tvV", copy }, .log = try d.fmt("{s}.s", .{copy}) });
         };
         try b.built.put(d.a, key, exe);
         return exe;
@@ -386,14 +391,15 @@ const Bench = struct {
         const d = b.d;
         const log = try d.path(&.{ b.work, try d.fmt("{s}.log", .{key}) });
         switch (which) {
-            .package, .job => |name| {
-                const dir = if (which == .job) try d.path(&.{ b.fixtures, try d.fmt("{s}-job", .{name}) }) else try d.path(&.{ d.root, "packages", name });
+            .package, .job, .wasm_job => |name| {
+                const dir = if (which != .package) try d.path(&.{ b.fixtures, try d.fmt("{s}-job", .{name}) }) else try d.path(&.{ d.root, "packages", name });
                 const exe = try d.path(&.{ b.work, key });
-                try d.run(.{ .argv = &.{ b.blaze, "build", dir, "--opt", "speed", "-o", exe }, .log = log, .tail = 40 });
+                const target: []const S = if (which == .wasm_job) &.{ "--target", "wasm32-unknown-unknown" } else &.{};
+                try d.run(.{ .argv = try std.mem.concat(d.a, S, &.{ &.{ b.blaze, "build", dir, "--opt", "speed", "-o", exe }, target }), .log = log, .tail = 40 });
                 return exe;
             },
             .blood_app => |entry| return b.buildBlood(entry, key, log),
-            .blood_job => |name| {
+            .blood_job, .blood_wasm_job => |name| {
                 const from = try d.path(&.{ b.fixtures, try d.fmt("{s}-job", .{name}) });
                 const to = try d.makeDir(try d.path(&.{ b.home, "space-" ++ pin.version, "jobs", name }));
                 const source = try d.read(try d.path(&.{ from, "main.blood" }));
@@ -401,7 +407,8 @@ const Bench = struct {
                 try d.write(try d.path(&.{ to, "main.blood" }), source);
                 try d.write(try d.path(&.{ to, "package.blood" }), manifest);
                 const hash = try digest(d, &.{ source, manifest });
-                return b.buildBlood(try d.fmt("{s}_job.main", .{name}), try d.fmt("{s}-{s}", .{ key, hash[0..12] }), log);
+                const cache = if (which == .blood_wasm_job) try d.fmt("{s}-{s}", .{ hash[0..12], key }) else try d.fmt("{s}-{s}", .{ key, hash[0..12] });
+                return b.buildBlood(try d.fmt("{s}_job.main", .{name}), cache, log);
             },
         }
     }
@@ -414,10 +421,13 @@ const Bench = struct {
         if (try d.exists(exe)) return exe;
         _ = try d.makeDir(try d.path(&.{ space, "out" }));
         const part = try d.fmt("{s}.part", .{exe});
+        // Blood only supports ThinLTO on its Wasm target.
+        const target: []const S = if (std.mem.endsWith(u8, exe, ".wasm")) &.{ "thin", "--cdylib", "--target", "wasm32-unknown-unknown" } else &.{"full"};
+        const command = [_]S{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{space}), "-p", profile, try d.path(&.{ b.blood, "x", "blood" }), "--db", try d.path(&.{ space, "db" }), "build", entry, "--release", "--opt", "3", "--lto" };
         try d.run(.{
             .cwd = space,
             .env = &.{.{ "TMPDIR", space }},
-            .argv = &.{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{space}), "-p", profile, try d.path(&.{ b.blood, "x", "blood" }), "--db", try d.path(&.{ space, "db" }), "build", entry, "--release", "--opt", "3", "--lto", "full", "-o", part },
+            .argv = try std.mem.concat(d.a, S, &.{ &command, target, &.{ "-o", part } }),
             .log = log,
             .tail = 40,
         });
@@ -499,7 +509,8 @@ const Bench = struct {
         const d = b.d;
         const log = try d.path(&.{ b.work, "may", "time" });
         const may = try d.makeDir(try d.path(&.{ b.work, "may" }));
-        const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{may}), "-p", profile, "/usr/bin/time", "-l", "-o", log, exe };
+        const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try d.fmt("MAY={s}", .{may}), "-p", profile, "/usr/bin/time", "-l", "-o", log };
+        const host: []const S = if (std.mem.endsWith(u8, exe, ".wasm")) &.{ "node", try d.path(&.{ b.fixtures, "wasm-job", "run.mjs" }) } else &.{};
         // Compare the whole answer. Diagnostics such as compressed size belong to each program's log.
         const timed = r.eql(output, "/dev/null");
         const diagnostics = if (timed) output else try d.fmt("{s}.stderr", .{output});
@@ -507,13 +518,13 @@ const Bench = struct {
             .cwd = dir,
             .env = &.{ .{ "LC_ALL", row.locale }, .{ "TMPDIR", may } },
             .reads = if (row.stdin) try d.path(&.{ dir, row.inputs[0] }) else null,
-            .argv = try std.mem.concat(d.a, S, &.{ &head, args }),
+            .argv = try std.mem.concat(d.a, S, &.{ &head, host, &.{exe}, args }),
             .log = diagnostics,
             .answer = if (timed) null else output,
             .quiet = true,
         };
         // 0 and 1 are answers of grep and diff, as they are of the others.
-        const code = d.runFor(step, &.{ 0, 1 }) catch |err| {
+        const code = (if (host.len == 0) d.runFor(step, &.{ 0, 1 }) else d.runFor(step, &.{0})) catch |err| {
             try d.note("{s} {s}: exit {d}: {s}\n", .{ exe, try std.mem.join(d.a, " ", args), d.code, if (timed) "" else r.tail(try d.read(diagnostics), 4) });
             return err;
         };

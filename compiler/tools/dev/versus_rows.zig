@@ -12,10 +12,13 @@ pub const Program = union(enum) {
     blood_app: S,
     /// bench/NAME-job/main.blood: the same over Blood's package.
     blood_job: S,
+    /// A pair of freestanding modules executed under the same Wasm engine.
+    wasm_job: S,
+    blood_wasm_job: S,
 
     pub fn key(program: Program, a: std.mem.Allocator) !S {
         return switch (program) {
-            inline else => |name, tag| std.fmt.allocPrint(a, "{t}-{s}", .{ tag, name }),
+            inline else => |name, tag| std.fmt.allocPrint(a, "{t}-{s}{s}", .{ tag, name, if (tag == .wasm_job or tag == .blood_wasm_job) ".wasm" else "" }),
         };
     }
 };
@@ -28,6 +31,7 @@ pub const Member = struct {
 };
 
 pub const members = [_]Member{
+    .{ .dir = "bench/wasm/blood" },
     .{ .dir = "bench/1brc" },
     .{ .dir = "bench/jsonbench" },
     .{ .dir = "bench/bvr", .manifest = "Package { name: \"bvr_rows\", src: \".\", deps: [Dep { name: \"tls\", caps: [.Fs] }], caps: [.Fs, .Env, .Stdio, .Process] }\n" },
@@ -42,6 +46,13 @@ pub const fetched = [_]Fetched{
     .{ .name = "canada.json", .url = json_benchmark ++ "canada.json", .sha256 = "f83b3b354030d5dd58740c68ac4fecef64cb730a0d12a90362a7f23077f50d78" },
     .{ .name = "citm_catalog.json", .url = json_benchmark ++ "citm_catalog.json", .sha256 = "a73e7a883f6ea8de113dff59702975e60119b4b58d451d518a929f31c92e2059" },
     .{ .name = "twitter.json", .url = json_benchmark ++ "twitter.json", .sha256 = "a08b769f32b95f426cbc3abafcec65c1a19d3eb544d4ddf320eae142c99efc5d" },
+};
+
+/// Generated, fixed-size corpora from the pinned release's bench/wasm/fixtures/SHA256SUMS.
+pub const generated = [_]struct { name: S, sha256: S }{
+    .{ .name = "csv_18k.csv", .sha256 = "e4eb5f0837737c2e8a1e1ceac551c94cfc59e18b9e5967b2f47a0b072357c7a0" },
+    .{ .name = "regex_corpus.txt", .sha256 = "3f073a2fb8cfc9200feb4cd3dc8bd9c286ed16825bc9a8a6c012606ad4394927" },
+    .{ .name = "ndjson_64k.ndjson", .sha256 = "213f0767f6388366c04fc3a34e01aae9d3163042a8a93006f2605754ae10000d" },
 };
 
 pub const Row = struct {
@@ -107,6 +118,20 @@ fn json(comptime name: S, comptime mode: S, comptime file: S, comptime turns: u6
     var row = cli("jsonbench", name, "json-bench", "jsonbench", &.{ "loop", mode, file, "{scale+1}" }, &.{file}, turns);
     if (std.mem.startsWith(u8, mode, "dom")) row.check_args = &.{ "emit", "dom", file };
     return row;
+}
+
+/// One turn at scale zero covers host startup, compilation and one pass over the same fixture.
+fn wasm(comptime name: S, comptime file: S, comptime turns: u64) Row {
+    return .{
+        .suite = "wasm",
+        .name = name,
+        .ours = .{ .wasm_job = "wasm" },
+        .rival = .{ .blood_wasm_job = "wasm" },
+        .args = &.{ name, "{scale+1}", file },
+        .inputs = &.{file},
+        .scale = turns,
+        .note = "import-free modules under Node/V8",
+    };
 }
 
 /// One row for each workload that a suite of Blood's names, while we have no program for it.
@@ -244,13 +269,17 @@ pub const rows = [_]Row{
     json("twitter DOM and back", "dom-rt", "twitter.json", 160),
     json("twitter STRUCT", "struct", "twitter.json", 240),
     json("twitter STRUCT and back", "struct-rt", "twitter.json", 160),
+    wasm("csv_parse", "csv_18k.csv", 2400),
+    wasm("csv_count", "csv_18k.csv", 3000),
+    with(wasm("regex_teddy", "regex_corpus.txt", 1400), .{ .same_work = false, .note = "leftmost-longest on Node/V8: Blaze Aho-Corasick, Blood Teddy" }),
+    wasm("json_ndjson", "ndjson_64k.ndjson", 200),
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
     ++ missing("ui", &.{ "short", "typical", "typical_memo", "long", "adversarial", "noop_warm_frame", "steady_hover" }, "nearest: packages/ui with graphics") //
     ++ missing("zoekt", &.{ "scan", "index" }, "nearest: packages/ripgrep and automaton; the trigram index is missing") //
     ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
     ++ missing("ingress", &.{ "steady", "overload", "storm", "recovery" }, "nearest: packages/net, live and rate") //
-    ++ missing("wasm", &.{ "csv_parse", "csv_count", "regex_teddy", "json_ndjson", "blake3_4mb", "sha256_4mb" }, "Blaze has a wasm target; the driver is missing") //
+    ++ missing("wasm", &.{ "blake3_4mb", "sha256_4mb" }, "Blaze has a wasm target; the driver is missing") //
     ++ missing("bsqlite", &.{
         "PK",         "PREPARE",   "COUNT",      "SUM",           "FILTERED_AGG",  "GROUP_BY",     "TOP_K",        "FULL_SORT", "IN_NOT_IN",             "JOIN",           "WINDOW",
         "INDEXED_EQ", "RANGE_SUM", "RANGE_ROWS", "APPEND_INSERT", "RANDOM_INSERT", "PLAIN_UPDATE", "ARITH_UPDATE", "DELETE",    "WAL_AUTOCOMMIT_INSERT", "SPILLED_UPDATE", "CREATE_INDEX",
@@ -330,4 +359,22 @@ test "find and replace uses the real Blood filter and checks complete output" {
         count += 1;
     }
     try std.testing.expectEqual(2, count);
+}
+
+test "Wasm jobs use one pinned input for both modules at every scale" {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "wasm") or row.ours == null) continue;
+        try std.testing.expect(row.ours.? == .wasm_job);
+        try std.testing.expect(row.rival.? == .blood_wasm_job);
+        try std.testing.expectEqualStrings(row.name, row.args[0]);
+        try std.testing.expectEqualStrings("{scale+1}", row.args[1]);
+        try std.testing.expectEqualStrings(row.inputs[0], row.args[2]);
+        try std.testing.expect(row.our_args == null);
+        for (generated) |pin| {
+            if (std.mem.eql(u8, row.inputs[0], pin.name)) break;
+        } else return error.MissingFixture;
+        count += 1;
+    }
+    try std.testing.expectEqual(4, count);
 }

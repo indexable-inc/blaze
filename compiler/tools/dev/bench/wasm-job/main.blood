@@ -1,0 +1,34 @@
+/// Use the four text kernels and iteration loop in Blood's pinned bench/wasm/blood.
+namespace wasm_job;
+
+@export("b_bench_csv_parse")
+pub fn b_bench_csv_parse(data: [u8], seed: u32, iters: u32) -> u64 {
+    bench.wasm.drive(data, seed, iters, bench.wasm.one_csv_parse)
+}
+
+@export("b_bench_csv_count")
+pub fn b_bench_csv_count(data: [u8], seed: u32, iters: u32) -> u64 {
+    bench.wasm.drive(data, seed, iters, bench.wasm.one_csv_count)
+}
+
+@export("b_bench_regex_teddy")
+pub fn b_bench_regex_teddy(data: [u8], seed: u32, iters: u32) -> u64 {
+    bench.wasm.drive(data, seed, iters, bench.wasm.one_regex_teddy)
+}
+
+@export("b_bench_json_ndjson")
+pub fn b_bench_json_ndjson(data: [u8], seed: u32, iters: u32) -> u64 {
+    bench.wasm.drive(data, seed, iters, bench.wasm.one_json_ndjson)
+}
+
+@export("b_bench_root")
+pub fn main(flag: u32) -> u32 {
+    if flag == 0x424c_4431 {
+        let one: [u8; 1] = [0u8]
+        let _ = b_bench_csv_parse(one, 0u32, 1u32)
+        let _ = b_bench_csv_count(one, 0u32, 1u32)
+        let _ = b_bench_regex_teddy(one, 0u32, 1u32)
+        let _ = b_bench_json_ndjson(one, 0u32, 1u32)
+    }
+    0x424c_4431
+}

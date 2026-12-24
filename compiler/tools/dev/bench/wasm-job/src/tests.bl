@@ -1,0 +1,34 @@
+use super::*;
+
+#[test]
+fn count_and_visit_preserve_the_original_quoted_contents() {
+    let input = b"a,\"b,b\",\"c\"\"d\",,\r\n";
+    let mut h = START;
+    for (len, quoting) in [(1, 0), (3, 1), (4, 2), (0, 0), (0, 0)] {
+        h = mix(mix(h, len), quoting);
+    }
+    assert_eq!(csv_parse(input), Some(mix(mix(mix(mix(h, 5), 1), 5), 0)));
+    assert_eq!(csv_count(input), Some(mix(1_000_008, 1)));
+    assert_eq!(csv_parse(b"a,\"bad"), None);
+    assert_eq!(csv_count(b"a,\"bad"), None);
+}
+
+#[test]
+fn literal_search_rejects_overlaps_but_accepts_touching_matches() {
+    assert!(NEEDLES.iter().all(|s| s.len() <= 32));
+    let first = mix(mix(mix(START, 0), 16), 5);
+    let second = mix(mix(mix(first, 16), 13), 4);
+    assert_eq!(regex_teddy(b"connection resetimeout after"), Some(mix(mix(first, 1), 28)));
+    assert_eq!(regex_teddy(b"connection resettimeout after"), Some(mix(mix(second, 2), 29)));
+}
+
+#[test]
+fn records_decode_text_and_require_the_five_typed_fields() {
+    let plain = br#"{"id":3,"level":"info","ts":42,"lat":100,"msg":"ok"}"#;
+    let reordered = br#"{"msg":"\u006fk","lat":100,"ts":42,"level":"inf\u006f","\u0069d":3}"#;
+    assert!(json_ndjson(plain).is_some());
+    assert_eq!(json_ndjson(plain), json_ndjson(reordered));
+    assert_eq!(json_ndjson(br#"{"id":3,"ts":42,"lat":100,"msg":"ok"}"#), None);
+    assert_eq!(json_ndjson(br#"{"id":3,"id":3,"level":"info","ts":42,"lat":100,"msg":"ok"}"#), None);
+    assert_eq!(json_ndjson(br#"{"id":3.4,"level":"info","ts":42,"lat":100,"msg":"ok"}"#), None);
+}
