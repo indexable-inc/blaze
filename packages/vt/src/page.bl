@@ -70,6 +70,7 @@ pub struct Cell(u64);
 #[derive(Clone, Copy)]
 pub(crate) enum Text<'a> {
     Ascii(&'a [u8]),
+    Narrow(&'a [char]),
     Glyph(u32, bool),
 }
 
@@ -77,6 +78,7 @@ impl Text<'_> {
     pub(crate) fn len(self) -> usize {
         match self {
             Text::Ascii(bytes) => bytes.len(),
+            Text::Narrow(chars) => chars.len(),
             Text::Glyph(_, wide) => 1 + usize::from(wide),
         }
     }
@@ -627,6 +629,11 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             Text::Ascii(bytes) => {
                 for (slot, &byte) in cells.iter_mut().zip(bytes) {
                     *slot = Cell(like.0 | u64::from(byte));
+                }
+            }
+            Text::Narrow(chars) => {
+                for (slot, &c) in cells.iter_mut().zip(chars) {
+                    *slot = Cell(like.0 | u64::from(c));
                 }
             }
             Text::Glyph(cp, wide) => {

@@ -23,6 +23,7 @@ enum Ev {
 #[derive(Default)]
 struct Rec {
     evs: Vec<Ev>,
+    runs: usize,
     osc: Option<Vec<u8>>,
     apc: Option<Vec<u8>>,
 }
@@ -30,6 +31,12 @@ struct Rec {
 impl Sink for Rec {
     fn print(&mut self, c: char) {
         self.evs.push(Ev::Print(c));
+    }
+    fn print_chars(&mut self, run: &[char]) {
+        self.runs += 1;
+        for &c in run {
+            self.print(c);
+        }
     }
     fn execute(&mut self, c0: u8) {
         self.evs.push(Ev::Exec(c0));
@@ -91,6 +98,22 @@ fn csi(inter: &[u8], params: &[u16], colons: u32, fin: u8) -> Ev {
 
 fn prints(s: &str) -> Vec<Ev> {
     s.chars().map(Ev::Print).collect()
+}
+
+#[test]
+fn decoded_runs_end_before_controls_and_keep_incomplete_characters() {
+    let mut parser = Parser::new();
+    let mut r = Rec::default();
+    parser.feed("αβx猫🙂".as_bytes(), &mut r);
+    assert_eq!(r.runs, 1);
+    assert_eq!(r.evs, prints("αβx猫🙂"));
+    parser.feed(b"\xc3", &mut r);
+    assert!(!parser.at_rest());
+    parser.feed(b"\xa9\xff\xe2\x82\x1b[2C\xd0\n", &mut r);
+    assert!(parser.at_rest());
+    let mut expected = prints("αβx猫🙂é��");
+    expected.extend([csi(b"", &[2], 0, b'C'), Ev::Print('�'), Ev::Exec(10)]);
+    assert_eq!(r.evs, expected);
 }
 
 #[test]
@@ -422,6 +445,9 @@ fn csi_parameters_and_utf8_agree_across_every_feed_boundary() {
         b"\x1b[65535;65536;9999999;0;:m\x1b[;:;H\x1b[1\x18A",
         b"\x1b[1;2;3;4;5;6;7;8;9;0;1;2;3;4;5;6;7;8;9;0;1;2;3;4;5mABC",
         b"\xc2\x1b[5m\xe2\x82\xac\x1b[2;4H\x1b[1\x1b[;m\r\n",
+        "αβx猫🙂\x1b[1mёяe\u{301}\x1b[0m\n".as_bytes(),
+        b"\xf0\x90\x80X\xe0\x80\xbf\xed\xa0\x80\xf4\x90\x80\x80\xd0\x1b[31m\xc2\x9b\xe2\x82",
+        b"\xc3\xa9abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\xe2\x82\x1b[6n",
     ] {
         let mut single = Parser::new();
         let mut expected = Rec::default();
