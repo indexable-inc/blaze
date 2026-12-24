@@ -37,6 +37,34 @@ fn references_can_expire_before_the_owners_drop() {
 }
 
 #[test]
+fn retained_vectors_never_call_an_elements_contextual_destructor() {
+    use crate::{Alloc, DropWith};
+
+    struct Field<'n>(&'n str);
+    impl DropWith<Alloc<'_>> for Field<'_> {
+        fn drop_with(self, _alloc: Alloc<'_>) {
+            panic!("a retained owner must not dispatch to payload methods");
+        }
+    }
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    {
+        let mut items = OwnedVec::new_in(erased.handle());
+        let mut pairs = OwnedVec::new_in(erased.handle());
+        {
+            let text = std::string::String::from("temporary");
+            items.push_in(Field(&text));
+            pairs.push_in((1u32, Field(&text)));
+            assert_eq!(items.as_slice().first().map(|item| item.0), Some("temporary"));
+            assert_eq!(pairs.as_slice().first().map(|pair| pair.1.0), Some("temporary"));
+        }
+        assert_eq!(counting.live(), 2);
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn frozen_cache_borrow_can_end_before_teardown() {
     struct Cache<'n, 'a> {
         members: RefCell<OwnedVec<'a, &'n str>>,

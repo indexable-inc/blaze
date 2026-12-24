@@ -184,13 +184,14 @@ impl<T, F: FnMut(T)> DrainFnGuard<T, F> {
     // Run explicitly first so Drop resumes at the next slot if teardown unwinds.
     #[inline]
     fn finish(&mut self) {
+        let teardown = &mut self.teardown;
         while self.rem > 0 {
             self.rem -= 1;
             // SAFETY: before decrement, 0..rem was initialized and owned. The new rem is
             // the last of those slots, now excluded from any drain resumed on unwind.
             // For a ZST, the aligned pointer stays fixed and rem counts logical values.
             let elem = unsafe { self.ptr.as_ptr().add(self.rem).read() };
-            (self.teardown)(elem);
+            teardown(elem);
         }
     }
 }
@@ -942,11 +943,36 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     /// `self` if allocation fails or overflows `I::MAX`.
     #[inline]
     pub fn try_push(#[blaze::consumes] &mut self, #[blaze::consumes] value: T) -> Result<(), Refused<T>> using alloc: Alloc<'_> {
-        if self.raw.len() == self.raw.capacity() {
-            if let Err(why) = self.try_reserve(1) {
-                return Err(Refused { value, why });
-            }
+        self.try_push_from(value, |value| value)
+    }
+
+    /// Append a nested owner. Keep its teardown armed until the vector has space.
+    /// On refusal or unwind during reserve, release it through the active allocator.
+    /// Use [`Self::try_push`] to recover the original value instead.
+    #[inline]
+    pub fn try_push_or_drop<'a>(
+        #[blaze::consumes] &mut self,
+        #[blaze::consumes] value: T,
+    ) -> Result<(), AllocFailure>
+    using alloc: Alloc<'a>
+    where
+        T: DropWith<Alloc<'a>>,
+    {
+        let guarded = crate::LinearGuard::new(value, |value| value.drop_with(alloc));
+        self.try_push_from(guarded, crate::LinearGuard::dismiss).map_err(|r| r.why)
+    }
+
+    #[inline]
+    fn try_push_from<V>(
+        #[blaze::consumes] &mut self,
+        #[blaze::consumes] input: V,
+        take: impl FnOnce(V) -> T,
+    ) -> Result<(), Refused<V>>
+    using alloc: Alloc<'_> {
+        if let Err(why) = self.try_reserve(1) {
+            return Err(Refused { value: input, why });
         }
+        let value = take(input);
         // SAFETY: `self.raw.len() < self.raw.capacity()` after reserving at least 1 slot.
         unsafe { self.raw.push_unchecked(value) };
         Ok(())
@@ -1311,22 +1337,62 @@ impl<T, I: LenIdx> VecIdx<MaybeUninit<T>, I> {
 
 /// How a vector ends its elements in the context that it is ended in.
 trait EndElems<C>: Sized {
+    fn end_keys<U, I: LenIdx>(all: VecIdx<(Self, U), I>, cx: C);
     #[blaze::consumes]
     fn end_elems<I: LenIdx>(all: VecIdx<Self, I>, cx: C);
 }
 
 impl<'a, T> EndElems<Alloc<'a>> for T {
     #[inline]
-    default fn end_elems<I: LenIdx>(all: VecIdx<T, I>, cx: Alloc<'a>) {
+    default fn end_keys<U, I: LenIdx>(all: VecIdx<(Self, U), I>, cx: Alloc<'a>) {
         with alloc = cx { all.free() }
+    }
+
+    #[inline]
+    default fn end_elems<I: LenIdx>(all: VecIdx<T, I>, cx: Alloc<'a>) {
+        T::end_fields(all, cx);
     }
 }
 
 // An element that needs the allocator itself may be one that must be used up, which `free` cannot end.
 impl<'a, T: DropWith<Alloc<'a>>> EndElems<Alloc<'a>> for T {
     #[inline]
+    fn end_keys<U, I: LenIdx>(all: VecIdx<(Self, U), I>, cx: Alloc<'a>) {
+        all.drop_with_fn(cx, |(key, _value)| key.drop_with(cx));
+    }
+
+    #[inline]
     fn end_elems<I: LenIdx>(all: VecIdx<T, I>, cx: Alloc<'a>) {
         all.drop_with_alloc_elems(cx);
+    }
+}
+
+// DropWith already handles pairs when both fields take the context.
+// Check the value, then the key, preserving ordinary slice drop when neither does.
+trait EndFields<'a>: Sized {
+    fn end_fields<I: LenIdx>(all: VecIdx<Self, I>, cx: Alloc<'a>);
+}
+
+impl<'a, T> EndFields<'a> for T {
+    #[inline]
+    default fn end_fields<I: LenIdx>(all: VecIdx<T, I>, cx: Alloc<'a>) {
+        with alloc = cx { all.free() }
+    }
+}
+
+impl<'a, T, U> EndFields<'a> for (T, U) {
+    #[inline]
+    default fn end_fields<I: LenIdx>(all: VecIdx<Self, I>, cx: Alloc<'a>) {
+        T::end_keys(all, cx);
+    }
+}
+
+impl<'a, T, U: DropWith<Alloc<'a>>> EndFields<'a> for (T, U) {
+    fn end_fields<I: LenIdx>(all: VecIdx<Self, I>, cx: Alloc<'a>) {
+        all.drop_with_fn(cx, |(key, value)| {
+            let _guard = crate::LinearGuard::new(value, |it| it.drop_with(cx));
+            drop(key);
+        });
     }
 }
 
@@ -5983,6 +6049,48 @@ pub(crate) mod tests {
             check::<u32>();
             check::<usize>();
         }
+    }
+
+    #[test]
+    fn cap_pairs_end_each_field_in_its_own_way() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut keys = CompactVec::new();
+            keys.push((String::from_str("key"), 1u32));
+            keys.drop_with(alloc);
+
+            let mut values = CompactVec::new();
+            values.push((2u32, Vec::<u8>::with_capacity(8)));
+            values.drop_with(alloc);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_pairs_end_the_value_and_remaining_pairs_if_a_key_panics() {
+        struct Key(bool);
+        impl Drop for Key {
+            fn drop(&mut self) {
+                if self.0 {
+                    panic!("key destructor");
+                }
+            }
+        }
+
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let cx = erased.handle();
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with alloc = cx {
+                let mut values = CompactVec::new();
+                values.push((Key(false), String::from_str("one")));
+                values.push((Key(true), String::from_str("two")));
+                values.drop_with(alloc);
+            }
+        }));
+        assert!(ended.is_err());
+        counting.assert_empty();
     }
 
     #[test]

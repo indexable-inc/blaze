@@ -102,11 +102,7 @@ pub(crate) fn push_linear_in<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
 ) -> Result<(), EcsError>
 using alloc: Alloc<'a> {
-    if let Err(refused) = vec.try_push(value) {
-        refused.value.drop_with(alloc);
-        return Err(EcsError::Alloc(refused.why));
-    }
-    Ok(())
+    vec.try_push_or_drop(value).map_err(EcsError::Alloc)
 }
 
 /// Insert `(key, value)` into a [`CapFlatMap`] with a `#[blaze::linear]` key and non-linear value,
@@ -424,6 +420,35 @@ pub fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
         Ok(parsed) if parsed.is_finite() => Some(parsed),
         Ok(_) | Err(_) => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn refused_growth_releases_only_the_incoming_owner() -> Result<(), EcsError> {
+    use blaze_own::Provide;
+    use blaze_own::testing::{Counting, FailAt, TestHeap};
+
+    let counts = Counting::new(TestHeap);
+    let fail = FailAt::never(&counts);
+    let storage = blaze_own::Erased::new(&fail);
+    with alloc = storage.provide() {
+        let mut rows = guard_vec_linear(cap::Vec::<CapString>::new(), alloc);
+        push_linear_in(&mut rows.0, CapString::try_from_str("kept")?)?;
+        let capacity = rows.0.capacity();
+        for _ in 1..capacity {
+            push_linear_in(&mut rows.0, CapString::try_from_str("kept")?)?;
+        }
+        let live = counts.live();
+        let next = CapString::try_from_str("refused")?;
+        assert_eq!(counts.live(), live + 1);
+        fail.fail_at(fail.seen());
+        assert!(matches!(push_linear_in(&mut rows.0, next), Err(EcsError::Alloc(_))));
+        assert_eq!(counts.live(), live);
+        assert_eq!(rows.0.len(), capacity);
+        assert!(rows.0.as_slice().iter().all(|s| s.as_str() == "kept"));
+    }
+    counts.assert_empty();
+    Ok(())
 }
 
 #[cfg(test)]

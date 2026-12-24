@@ -19,9 +19,46 @@ use crate::{
     soa::{CloneColumns, ColumnAt, Columns},
 };
 
-// SAFETY: RawParts owns T via PhantomData<T>. Its sealed length and pointer
-// representations contain only metadata. free_in drops the initialized slice.
-unsafe impl<T, I: LenIdx> MayDangleDropWith<Alloc<'_>> for VecIdx<T, I> {}
+use private::Retained;
+
+impl<T: for<'a> MayDangleDropWith<Alloc<'a>>> Retained for T {
+    fn drop_retained(self, cx: Alloc<'_>) {
+        self.drop_with(cx);
+    }
+}
+
+// VecIdx::drop_with may call an element's DropWith. Only ordinary drop
+// glue is covered by the ownership edge in RawParts and the drop checker.
+impl<T, I: LenIdx> Retained for VecIdx<T, I> {
+    fn drop_retained(self, cx: Alloc<'_>) {
+        with alloc = cx { self.free() }
+    }
+}
+
+macro_rules! retained_vector {
+    ([$($params:tt)+] $ty:ty, $field:ident $(, $other:ident)*) => {
+        impl<$($params)+> Retained for $ty {
+            fn drop_retained(self, cx: Alloc<'_>) {
+                let Self { $field $(, $other: _)* } = self;
+                $field.drop_retained(cx);
+            }
+        }
+    };
+}
+
+retained_vector!([K, V] FlatMap<K, V>, entries);
+retained_vector!([K] FlatSet<K>, values);
+retained_vector!([T: Ord] Heap4<T>, data);
+retained_vector!([T, const K: usize] Buckets<T, K>, items, ends);
+
+impl<T> Retained for Lists<T> {
+    fn drop_retained(self, cx: Alloc<'_>) {
+        let Self { items, ends } = self;
+        let _guard = crate::LinearGuard::new(ends, |ends| ends.drop_retained(cx));
+        items.drop_retained(cx);
+    }
+}
+
 // SAFETY: Box witnesses T directly and drops it in place under a deallocation guard.
 unsafe impl<T> MayDangleDropWith<Alloc<'_>> for Box<T> {}
 // SAFETY: RawSoa witnesses C, the actual row tuple. Sealed Columns drops
@@ -38,19 +75,9 @@ unsafe impl<K, V> MayDangleDropWith<Alloc<'_>> for BTreeMap<K, V> {}
 // SAFETY: The sole map owns (T, ()) and receives the context unchanged.
 unsafe impl<T> MayDangleDropWith<Alloc<'_>> for BTreeSet<T> {}
 
-// SAFETY: The owned vector witnesses (K, V) and drops entries without sorting.
-unsafe impl<K, V> MayDangleDropWith<Alloc<'_>> for FlatMap<K, V> {}
-// SAFETY: The owned vector witnesses K and drops keys without comparing them.
-unsafe impl<K> MayDangleDropWith<Alloc<'_>> for FlatSet<K> {}
-// SAFETY: The data vector owns T. Teardown delegates without invoking Ord.
-unsafe impl<T: Ord> MayDangleDropWith<Alloc<'_>> for Heap4<T> {}
-// SAFETY: Only the items vector owns elements and receives contextual teardown.
-unsafe impl<T, const K: usize> MayDangleDropWith<Alloc<'_>> for Buckets<T, K> {}
 // SAFETY: PhantomData<T> covers the initialized prefixes selected by the
 // cursors. drop_written runs slice glue, including on the unwind path.
 unsafe impl<T, const K: usize> MayDangleDropWith<Alloc<'_>> for BucketWriter<T, K> {}
-// SAFETY: The two vectors own T and u32. Both use ordinary vector teardown.
-unsafe impl<T> MayDangleDropWith<Alloc<'_>> for Lists<T> {}
 // SAFETY: Only bytes and indices are owned. No T is materialized or decoded.
 unsafe impl<T: Pack, const K: usize> MayDangleDropWith<Alloc<'_>> for Packed<T, K> {}
 // SAFETY: PhantomData<T> covers the published prefix. Exclusive teardown
@@ -75,6 +102,14 @@ unsafe impl MayDangleDropWith<Alloc<'_>> for BitCol {}
 unsafe impl<const BITS: u32> MayDangleDropWith<Alloc<'_>> for SmallTagCol<BITS> {}
 
 mod private {
+    use super::{Alloc, DropWith};
+
+    // Keep this private. Owner's destructor relies on every implementation
+    // remaining valid after non-dropping borrows expire.
+    pub trait Retained: for<'a> DropWith<Alloc<'a>> {
+        fn drop_retained(self, cx: Alloc<'_>);
+    }
+
     pub trait Sealed {}
     impl Sealed for crate::Alloc<'_> {}
     impl Sealed for crate::SharedAlloc<'_> {}
@@ -100,7 +135,7 @@ impl OwnerAlloc for SharedAlloc<'_> {
 /// An owner that retains the live allocator through teardown. Send and Sync
 /// follow both fields automatically. Use [`SharedOwned`] for a shared allocator.
 ///
-/// Only the outer container receives `DropWith`. Its elements, boxed value or
+/// Only the outer container receives the allocator. Its elements, boxed value or
 /// row fields must support ordinary drop glue. For nested containers, use
 /// [`OwnedVec`], [`OwnedBox`] or [`OwnedSoa`] in place of bare linear handles.
 /// Each nested owner runs its own teardown with its retained allocator.
@@ -152,7 +187,7 @@ impl OwnerAlloc for SharedAlloc<'_> {
 ///     }
 /// }
 /// ```
-pub struct Owner<T: for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> {
+pub struct Owner<T: Retained, A: OwnerAlloc> {
     value: ManuallyDrop<T>,
     alloc: A,
     _owns: PhantomData<T>,
@@ -165,7 +200,7 @@ pub type OwnedBox<'a, T> = Owned<'a, Box<T>>;
 pub type OwnedSoa<'a, C> = Owned<'a, Soa<C>>;
 pub type OwnedString<'a> = Owned<'a, String>;
 
-impl<T: for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> Owner<T, A> {
+impl<T: Retained, A: OwnerAlloc> Owner<T, A> {
     /// Adopt an existing linear owner.
     ///
     /// # Safety
@@ -222,20 +257,20 @@ impl<T: for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> Owner<T, A> {
     }
 }
 
-// SAFETY: A stays live. T's contract permits moving it into contextual teardown
-// after non-dropping borrows expire. PhantomData<T> preserves all transitive
-// drop obligations. The value is taken once even when teardown unwinds.
-unsafe impl<#[may_dangle] T: for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> Drop for Owner<T, A> {
+// SAFETY: A stays live. The private Retained implementations use ordinary
+// drop glue for vector elements or delegate to MayDangleDropWith. PhantomData<T>
+// preserves transitive drop obligations. The value is taken once even on unwind.
+unsafe impl<#[may_dangle] T: Retained, A: OwnerAlloc> Drop for Owner<T, A> {
     fn drop(&mut self) {
         // SAFETY: into_inner suppresses Drop and this is the only other take.
         let value = unsafe { ManuallyDrop::take(&mut self.value) };
-        DropWith::drop_with(value, self.alloc.handle());
+        value.drop_retained(self.alloc.handle());
     }
 }
 
 // Expose the contents for mutation, never an &mut to the unbranded owner.
 // Swapping two bare containers would detach both from their allocators.
-impl<T: Deref + for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> Deref for Owner<T, A> {
+impl<T: Deref + Retained, A: OwnerAlloc> Deref for Owner<T, A> {
     type Target = T::Target;
 
     fn deref(&self) -> &Self::Target {
@@ -243,7 +278,7 @@ impl<T: Deref + for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> Deref for O
     }
 }
 
-impl<T: DerefMut + for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> DerefMut for Owner<T, A> {
+impl<T: DerefMut + Retained, A: OwnerAlloc> DerefMut for Owner<T, A> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         T::deref_mut(&mut self.value)
     }
@@ -257,7 +292,7 @@ impl<C: Columns, A: OwnerAlloc> Deref for Owner<Soa<C>, A> {
     }
 }
 
-impl<T: for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> PartialEq for Owner<T, A>
+impl<T: Retained, A: OwnerAlloc> PartialEq for Owner<T, A>
 where
     Self: Deref,
     <Self as Deref>::Target: PartialEq,
@@ -267,13 +302,13 @@ where
     }
 }
 
-impl<T: for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> Eq for Owner<T, A>
+impl<T: Retained, A: OwnerAlloc> Eq for Owner<T, A>
 where
     Self: Deref,
     <Self as Deref>::Target: Eq,
 {}
 
-impl<T: for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> Hash for Owner<T, A>
+impl<T: Retained, A: OwnerAlloc> Hash for Owner<T, A>
 where
     Self: Deref,
     <Self as Deref>::Target: Hash,
@@ -283,7 +318,7 @@ where
     }
 }
 
-impl<T: for<'b> MayDangleDropWith<Alloc<'b>>, A: OwnerAlloc> fmt::Debug for Owner<T, A>
+impl<T: Retained, A: OwnerAlloc> fmt::Debug for Owner<T, A>
 where
     Self: Deref,
     <Self as Deref>::Target: fmt::Debug,
