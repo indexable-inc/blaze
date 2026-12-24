@@ -672,13 +672,13 @@ pub const Draft = struct {
         // From where the old loop goes on, each with what it goes on from.
         var ends: std.ArrayList(struct { from: Block, state: State }) = .empty;
         const enter = d.now;
-        const before = try d.a.alloc([]const Id, d.growths.len);
-        for (d.growths, before) |g, *s| {
+        const sums = try d.a.alloc([]const Id, d.growths.len);
+        for (d.growths, sums) |g, *s| {
             const all = try d.a.alloc(Id, @max(1, g.vectors));
             @memset(all, if (g.vectors == 0) d.start(g.phi) else try d.every(0, 64));
             s.* = all;
         }
-        var state: State = .{ .turn = try d.word(0), .sums = before };
+        var state: State = .{ .turn = try d.word(0), .sums = sums };
         const large = if (two) try d.binary(.bit_and, turns, try d.word(~@as(u64, d.most - 1))) else NONE;
         const small = try d.binary(.bit_and, turns, try d.word(~@as(u64, d.lanes() - 1)));
         const some = try d.binary(.cmp_ne, if (two) large else small, state.turn);
