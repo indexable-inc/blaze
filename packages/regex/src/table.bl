@@ -738,6 +738,17 @@ impl Alone {
     const UNMADE: Self = Self { next: UNMADE, saves: 0 };
     /// There is no step, or more than one.
     const MANY: Self = Self { next: UNMADE - 1, saves: 0 };
+
+    #[inline]
+    fn save(self, slots: &mut [Option<usize>], at: usize) {
+        let mut left = self.saves;
+        while left != 0 {
+            if let Some(slot) = slots.get_mut(idx(left.trailing_zeros())) {
+                *slot = Some(at);
+            }
+            left &= left.wrapping_sub(1);
+        }
+    }
 }
 
 impl<A: Allocator> Nfa<A> {
@@ -1103,20 +1114,28 @@ impl<S: Allocator + Copy> Tables<S> {
         for slot in slots.iter_mut() {
             *slot = None;
         }
-        let bytes = text.as_bytes();
+        let Some(bytes) = text.as_bytes().get(..found.end) else { return Ok(false) };
         let mut state = nfa.start;
         let mut at = found.start;
         loop {
-            let byte = if at < found.end { bytes.get(at).copied().unwrap_or(0) } else { 0 };
-            let mut width = 1;
-            let mut ch = Some(char::from(byte));
-            let mut sort = usize::from(sorts.of_byte[usize::from(byte)]);
-            if at >= found.end {
-                (ch, width, sort) = (None, 0, sorts.end());
-            } else if byte >= 128 {
-                let Some(wide) = char_after(text, at) else { return Ok(false) };
-                (ch, width, sort) = (Some(wide), wide.len_utf8(), sorts.of(wide));
+            // As in Table::forward, follow the known byte steps. A wide
+            // character has its own column that always remains unmade.
+            let steps = self.alone.as_slice();
+            while at < bytes.len() {
+                let sort = usize::from(sorts.of_byte[usize::from(bytes[at])]);
+                let place = (idx(state.0) << bits).wrapping_add(sort);
+                let Some(step) = steps.get(place) else { break };
+                if step.next >= Alone::MANY.next { break; }
+                step.save(slots, at);
+                state = StateId(step.next);
+                at = at.wrapping_add(1);
             }
+            let (ch, width, sort) = if at >= found.end {
+                (None, 0, sorts.end())
+            } else {
+                let Some(ch) = char_after(text, at) else { return Ok(false) };
+                (Some(ch), ch.len_utf8(), sorts.of(ch))
+            };
             let place = (idx(state.0) << bits).saturating_add(sort);
             let mut step = self.alone.as_slice().get(place).copied().unwrap_or(Alone::MANY);
             if step.next == UNMADE {
@@ -1131,13 +1150,7 @@ impl<S: Allocator + Copy> Tables<S> {
             if step.next == Alone::MANY.next {
                 return Ok(false);
             }
-            let mut left = step.saves;
-            while left != 0 {
-                if let Some(slot) = slots.get_mut(idx(left.trailing_zeros())) {
-                    *slot = Some(at);
-                }
-                left &= left.wrapping_sub(1);
-            }
+            step.save(slots, at);
             if width == 0 {
                 return Ok(true);
             }
