@@ -4,11 +4,25 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This downloads and runs a shell script. It checks the archive checksum, installs under
-`~/.blaze` and updates your shell's `PATH`. To inspect the script first or check who
-published the archive, see [verification](#verify-a-release). On [Windows](#windows), use PowerShell.
+On macOS or Linux, this command runs the downloaded script immediately. To read it first
+or check who published the archive, follow [Verify a release](#verify-a-release).
+On [Windows](#windows), use PowerShell.
 
-Run `blaze run` in a project, then follow the [usage guide](usage.md).
+## What the command does
+
+- `curl` downloads the installer from the release site.
+- `-fsSL` combines four options. `-f` fails on HTTP errors, `-s` hides the progress meter, `-S` keeps error messages visible and `-L` follows redirects.
+- The pipe (`|`) sends the downloaded text to `sh`, which runs it with your account's permissions.
+
+The installer checks the archive checksum, puts Blaze in `~/.blaze/bin` and adds that
+folder to your shell's `PATH`. Open a new terminal so the change takes effect, then check
+which version is installed.
+
+```sh
+blaze --version
+```
+
+Follow the [usage guide](usage.md) to check, run and test your first project.
 
 ## What you need
 

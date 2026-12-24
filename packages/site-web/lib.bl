@@ -1,4 +1,8 @@
 //! Navigation order and source text for the guide pages, search index and sitemap.
+#![no_std]
+
+/// The command the landing page displays and the platform picker copies.
+pub const INSTALL_UNIX: &str = "curl -fsSL https://blaze-releases.ix.dev/install.sh | sh";
 
 pub const GUIDES: &[(&str, &str, &str, &str)] = &[
     ("Install", "/install", "install.html", include_str!("guides/install.md")),
@@ -14,3 +18,26 @@ pub const GUIDES: &[(&str, &str, &str, &str)] = &[
     ("Toolchain", "/toolchain", "toolchain.html", include_str!("guides/toolchain.md")),
     ("Release", "/release", "release.html", include_str!("guides/release.md")),
 ];
+
+/// The generator derives each sidebar link, search entry and sitemap location
+/// from this registry. A sibling Markdown link must resolve there as well.
+#[test]
+fn guide_routes_are_unique_and_cover_links_between_guides() {
+    for (i, &(label, route, file, source)) in GUIDES.iter().enumerate() {
+        assert!(source.starts_with("# "), "{label} needs a page title");
+        let slug = route.strip_prefix('/').expect("a guide needs a root-relative route");
+        assert_eq!(file.strip_suffix(".html"), Some(slug), "{file}");
+        for &(_, other, _, _) in GUIDES.iter().take(i) {
+            assert_ne!(route, other, "two guides use {route}");
+        }
+        for link in source.split("](").skip(1) {
+            let Some((target, _)) = link.split_once(')') else { continue };
+            let path = target.split_once('#').map_or(target, |(path, _)| path);
+            if path.contains('/') { continue; }
+            if let Some(name) = path.strip_suffix(".md") {
+                assert!(GUIDES.iter().any(|g| g.1.strip_prefix('/') == Some(name)),
+                    "{file} links to {path}, missing from the guide registry");
+            }
+        }
+    }
+}

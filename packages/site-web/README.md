@@ -27,19 +27,26 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
 
 ## Build
 
-Run both commands from the repository root. The first fails for now: the compiler builds WebAssembly from one source
-file, and the client is a package.
+Run from the repository root. Check the guide registry first. That test checks for duplicate
+routes and missing guide links even when the full generator cannot build.
 
 ```sh
+blaze test packages/site-web
 blaze build packages/site-wasm --target wasm32-unknown-unknown -o packages/site-web/static/blaze_site.wasm
 blaze run ./packages/site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
 ```
 
-The generator copies `packages/site-web/static/_headers` to `packages/site-web/dist/_headers`. Verify the copy after building
-from the repository root.
+After a successful build, check the generated files. The install instructions and the
+edit-to-output benchmark should both appear in search and the sitemap.
 
 ```sh
+set -e
 cmp packages/site-web/static/_headers packages/site-web/dist/_headers
+for page in install benchmarks; do
+  test -s "packages/site-web/dist/$page.html"
+  jq -e --arg path "/blaze/$page" 'any(.[]; .u == $path)' packages/site-web/dist/search.json
+  rg -Fq "<loc>https://ix.dev/blaze/$page</loc>" packages/site-web/dist/sitemap.xml
+done
 ```
 
 The [site workflow](/.github/workflows/site.yaml) builds pull requests and pushes to `main`
