@@ -120,6 +120,12 @@ const again = [_]u64{
 /// BLAZE_RANDOM_SEEDS for more than `least`, BLAZE_SEED for a stretch of programs of its own instead of those from 0,
 /// and BLAZE_RANDOM_PROGRAM for one alone, which is printed first.
 pub fn each(a: Allocator, least: usize, one: anytype) !void {
+    return until(a, least, one, null);
+}
+
+/// Stop a witness search once every requested example has been found.
+/// Ordinary checks use each, which always runs the whole sequence.
+pub fn until(a: Allocator, least: usize, one: anytype, comptime complete: ?*const fn () bool) !void {
     if (try number("BLAZE_RANDOM_PROGRAM")) |seed| {
         _ = try single(a, seed, one, true);
         return;
@@ -127,10 +133,32 @@ pub fn each(a: Allocator, least: usize, one: anytype) !void {
     const count = @max(least, try number("BLAZE_RANDOM_SEEDS") orelse 0);
     const start = (try number("BLAZE_SEED") orelse 0) *% stretch;
     var compared: usize = 0;
-    for (0..count) |k| compared += try single(a, start +% k, one, false);
+    for (0..count) |k| {
+        compared += try single(a, start +% k, one, false);
+        if (complete) |done| if (done()) return;
+    }
     // Most of the programs must say something.
     try std.testing.expect(compared >= count * 4);
-    for (again) |seed| _ = try single(a, seed, one, false);
+    for (again) |seed| {
+        _ = try single(a, seed, one, false);
+        if (complete) |done| if (done()) return;
+    }
+}
+
+test "a witness search stops after the first successful program" {
+    const Probe = struct {
+        var calls: usize = 0;
+        fn one(_: Allocator, _: *ssa.Module, _: *const Run) !usize {
+            calls += 1;
+            return 0;
+        }
+        fn done() bool {
+            return calls != 0;
+        }
+    };
+    Probe.calls = 0;
+    try until(std.testing.allocator, 2, Probe.one, Probe.done);
+    try std.testing.expectEqual(1, Probe.calls);
 }
 /// Two values of BLAZE_SEED have no program in common, up to this many programs each.
 const stretch = 100_000;
