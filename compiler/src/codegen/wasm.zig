@@ -622,6 +622,25 @@ test "wasm memory takes an address of 32 bits as it is and reserves the export o
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\x3e\x02\x07") != null);
 }
 
+test "wasm horizontal double sum adds the low lane to the high lane" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.load128(.f64x2, try b.param(0), 0);
+    const sum = try b.v128(.vsum_f64x2, x, ssa.NONE);
+    const both = try b.v128(.vsplat64, sum, ssa.NONE);
+    try b.ret(try b.v128(.vword1, both, ssa.NONE));
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try b.finish());
+    const bytes = try emit(a, &m, &.{"sum"});
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x1d\x00\xbf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x1d\x01\xbf\xa0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x14") != null);
+}
+
 test "wasm a store reads the bits of a float that already left the operand stack" {
     const a = std.testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "write", &.{ .u64, .f64 }, .void);

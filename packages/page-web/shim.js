@@ -35,9 +35,21 @@ function patch(source, surface) {
   if (offset < 0) return;
   templates.innerHTML = source.slice(offset);
   for (const fragment of templates.content.children) {
-    const {target,attr,remove} = fragment.dataset;
+    const {target,attr,remove,history:action,zoom,from} = fragment.dataset;
     for (const node of document.querySelectorAll(target)) {
-      if (fragment.hasAttribute('data-focus')) node.focus({preventScroll:true});
+      if (action === 'push') history.pushState({fromGallery:true},'',node.hash);
+      else if (action === 'replace') history.replaceState(history.state,'',node.hash);
+      else if (action === 'back') history.back();
+      else if (action === 'clear') history.replaceState(null,'',location.pathname+location.search);
+      else if (zoom) {
+        const {left,top,width,height} = pick(from).getBoundingClientRect();
+        const {radius,zoomMs,easing} = node.closest('[data-zoom-ms]').dataset;
+        node.getAnimations().forEach(a => a.cancel());
+        node.animate([
+          {left:left+'px',top:top+'px',width:width+'px',height:height+'px',borderRadius:radius},
+          {left:'0',top:'0',width:'100%',height:'100%',borderRadius:'0'}
+        ], {duration:+zoomMs,easing,direction:zoom});
+      } else if (fragment.hasAttribute('data-focus')) node.focus({preventScroll:true});
       else if (remove) node.removeAttribute(remove);
       else if (attr) {
         const value = fragment.content.textContent;
@@ -144,7 +156,7 @@ async function start() {
     const {render,pointer} = el.dataset;
     const camera = el.parentElement.querySelector('canvas[data-camera]');
     let last, film;
-    const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,paint(t) {
+    const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,link:el.closest('a'),paint(t) {
       const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
       if (source !== last) patch(last = source,el);
       if (camera) {
@@ -166,7 +178,7 @@ async function start() {
         const pin = e.target.closest('[data-pin]');
         if (kind === 1 && (pointer !== 'pins' || pin)) box.setPointerCapture(e.pointerId);
         const r = box.getBoundingClientRect();
-        w.pointer(id,kind,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height,r.width/r.height,clock(),
+        w.pointer(id,kind,e.clientX,e.clientY,r.left,r.top,r.width,r.height,clock(),
           pin ? +pin.dataset.pin+1 : 0,+(e.pointerType==='touch'),+(name==='pointercancel'));
         if (pointer !== 'pins' || box.hasPointerCapture(e.pointerId)) view.dirty = true;
       });
@@ -174,8 +186,8 @@ async function start() {
   }
   function tick(ms) {
     for (const [el,v] of views) {
-      if (!v.visible || el.parentElement.inert) continue;
-      if (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id,+still.matches))) continue;
+      if (!v.visible || el.closest('[inert]')) continue;
+      if (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id,+still.matches,v.link?.matches(':hover')))) continue;
       try { v.paint(ms/1000,v.entered); v.entered = false; }
       catch (e) { report(e); v.visible = false; }
       v.last = ms;
@@ -185,6 +197,7 @@ async function start() {
   }
   addEventListener('resize',refresh);
   still.addEventListener('change',refresh);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change',refresh);
   for (const id of document.body.dataset.init.split(' ')) send(+id,0,'');
   requestAnimationFrame(tick);
 
@@ -239,38 +252,21 @@ async function start() {
       node.dispatchEvent(new Event('input',{bubbles:true}));
     });
   });
-  const dialog = pick('#play');
-  // Translate the native history stack into the same events as the gallery links.
-  const cards = [...document.querySelectorAll('#cards a[data-control]')];
+  const choices = [...document.querySelectorAll('[data-set]')];
+  const dialog = pick('[data-close]');
+  const links = [...document.querySelectorAll('[data-route] a[data-control]')];
   const coarse = matchMedia('(pointer: coarse)');
+  function navigate(control,clicked) {
+    patch(text(w.navigate(control,+clicked,+(history.state?.fromGallery === true),+still.matches,+coarse.matches,clock())));
+    refresh();
+  }
   function syncLocation() {
-    const card = cards.find(a => a.hash === location.hash);
-    const current = pick('#index [aria-current]');
-    const previous = cards.find(a => a.dataset.control === current?.dataset.control);
-    if (!card && dialog.inert) return;
-    if (dialog.inert || !card) {
-      const tile = (card || previous)?.querySelector('.stage');
-      if (tile && !still.matches) {
-        const {left,top,width,height} = tile.getBoundingClientRect();
-        const drawing = dialog.querySelector('.drawing');
-        drawing.getAnimations().forEach(a => a.cancel());
-        drawing.animate([
-          {left:left+'px',top:top+'px',width:width+'px',height:height+'px',borderRadius:dialog.dataset.radius},
-          {left:'0',top:'0',width:'100%',height:'100%',borderRadius:'0'}
-        ], {duration:+dialog.dataset.zoomMs,easing:dialog.dataset.easing,direction:card?'normal':'reverse'});
-      }
-    }
-    send(card?.dataset.control ?? dialog.dataset.close, +coarse.matches);
+    const link = links.find(a => a.hash === location.hash);
+    navigate(link?.dataset.control ?? dialog.dataset.close,false);
   }
-  function leave() {
-    if (history.state?.fromGallery) history.back();
-    else {
-      history.replaceState(null,'',location.pathname+location.search);
-      syncLocation();
-    }
-  }
-  addEventListener('popstate',syncLocation);
-  addEventListener('blur',() => { if (!dialog.inert) send(dialog.dataset.blur); });
+  // The browser can focus a fragment after popstate. Apply Blaze's focus last.
+  addEventListener('popstate',() => requestAnimationFrame(syncLocation));
+  addEventListener('blur',() => { if (w.playing()) send(dialog.dataset.blur); });
   syncLocation();
   document.addEventListener('click',async e => {
     const node = e.target.closest('[data-control],[data-set],[data-copy],.load,[data-id],[data-of]');
@@ -286,20 +282,16 @@ async function start() {
     }
     if (node.matches('.load')) return node.closest('.deck').querySelector('.pick').click();
     if (node.dataset.id) return send(node.closest('[data-select]')?.dataset.select,+node.dataset.id);
-    if (node.matches('#close')) return leave();
-    if (node.matches('#cards a,#index button')) {
-      if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+    if (node.closest('[data-route]')) {
+      if (node.href && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
       e.preventDefault();
-      const link = cards.find(a => a.dataset.control === node.dataset.control);
-      if (dialog.inert) history.pushState({fromGallery:true},'',link.hash);
-      else history.replaceState(history.state,'',link.hash);
-      return syncLocation();
+      return navigate(node.dataset.control,true);
     }
     if (node.matches('a[data-control]')) e.preventDefault();
-    let value = node.dataset.value ?? +(node.getAttribute('aria-pressed') === 'true');
+    let value = node.dataset.value ?? 0;
     if (node.dataset.set) {
       const options = node.dataset.set.split(' ');
-      value = w.choice(+(node.dataset.choice ?? 0),options.length);
+      value = w.choice(choices.indexOf(node),options.length);
       node.dataset.choice = value;
       node.textContent = options[value];
     }
@@ -321,13 +313,14 @@ async function start() {
     send(node.dataset.control,+node.value);
   });
   for (const event of ['pointerover','focusin']) document.addEventListener(event,e=>{
-    if (e.target.dataset.about) send(183,0,e.target.dataset.about);
+    const node = e.target.closest('[data-about]');
+    if (node) send(node.closest('[data-preview]').dataset.preview,0,node.dataset.about);
   });
   for (const event of ['keydown','keyup']) document.addEventListener(event,e => {
     const node=e.target;
-    if (!dialog.inert) {
+    if (w.playing()) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === 'Escape') { if (event==='keydown' && !e.repeat) leave(); return; }
+      if (e.key === 'Escape') { if (event==='keydown' && !e.repeat) navigate(dialog.dataset.close,true); return; }
       if (event==='keydown' && node.tagName==='BUTTON') return;
       input(e.key);
       const key = w.button(1,0);

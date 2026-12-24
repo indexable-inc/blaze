@@ -84,6 +84,10 @@ fn signedQuotient(p: *Plan, comptime T: type, x: Id, c: T) !Inst {
     return if (negative) binary(.sub, sign, q) else binary(.sub, q, sign);
 }
 
+fn remainder(p: *Plan, x: Id, y: Id, quotient: Id) !Inst {
+    return binary(.sub, x, try p.emit(binary(.mul, quotient, y)));
+}
+
 /// `x op c`, where y holds the constant c.
 fn integer(p: *Plan, comptime T: type, op: Op, x: Id, y: Id, c: T) !?Inst {
     switch (op) {
@@ -91,7 +95,7 @@ fn integer(p: *Plan, comptime T: type, op: Op, x: Id, y: Id, c: T) !?Inst {
         .urem => if (c != 0) {
             if (std.math.isPowerOfTwo(c)) return binary(.bit_and, x, try imm(p, c - 1));
             const q = try p.emit(try unsignedQuotient(p, T, x, c));
-            return binary(.sub, x, try p.emit(binary(.mul, q, y)));
+            return try remainder(p, x, y, q);
         },
         // Keep the exceptional INT_MIN / -1 case visible.
         .sdiv => if (c > 1 and c != std.math.maxInt(T)) return try signedQuotient(p, T, x, c),
@@ -107,13 +111,21 @@ fn integer(p: *Plan, comptime T: type, op: Op, x: Id, y: Id, c: T) !?Inst {
     return null;
 }
 
-fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst) !?Inst {
+fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst, quotient: Id) !?Inst {
     var x = inst.lhs;
     var y = inst.rhs;
     if (inst.op.isCommutative() or inst.op == .fmul or inst.op == .fadd) {
         if (constant(f, x) != null) std.mem.swap(Id, &x, &y);
     }
-    const c = constant(f, y) orelse return null;
+    const c = constant(f, y) orelse {
+        // The division stays in place, including its zero check. Whenever
+        // execution reaches this remainder the same divisor was nonzero.
+        if (inst.op != .urem or quotient == ssa.NONE) return null;
+        const q = f.insts.get(quotient);
+        std.debug.assert(q.op == .udiv);
+        if (q.ty != inst.ty or q.lhs != x or q.rhs != y) return null;
+        return try remainder(p, x, y, quotient);
+    };
     const inner = f.insts.get(x);
     if (inner.op == .const_u64) return null;
     switch (inst.op) {
@@ -157,8 +169,14 @@ fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst) !?Inst {
 pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
     var plan = Plan{ .a = scratch, .base = f.insts.len };
     defer plan.deinit();
+    // The most recent unsigned division in this block dominates the use.
+    var quotient: Id = ssa.NONE;
     for (f.insts.items(.op), 0..) |op, i| {
         switch (op) {
+            .block => {
+                quotient = ssa.NONE;
+                continue;
+            },
             .mul, .udiv, .sdiv, .urem, .fmul, .fdiv, .fadd => {},
             else => continue,
         }
@@ -170,7 +188,8 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
         } else {
             if (inst.ty != .u64 and inst.ty != .u32) continue;
         }
-        var replacement = try reduce(&plan, f, inst) orelse continue;
+        if (op == .udiv) quotient = @intCast(i);
+        var replacement = try reduce(&plan, f, inst, quotient) orelse continue;
         replacement.ty = inst.ty;
         _ = try plan.emit(replacement);
         try plan.stage(@intCast(i), .replace);
@@ -266,6 +285,55 @@ test "fast_math exact reciprocal and doubling preserve signed zero and subnormal
     const inputs = [_]u64{ 0, 1 << 63, 1, 0x8000000000000001, 0x0010000000000000, 0x3ff0000000000000, 0x7fefffffffffffff, 0x7ff0000000000000 };
     for ([_]u64{ 0x4000000000000000, 0xc010000000000000, 0x0010000000000000, 0x7fe0000000000000 }) |d| try differential(.fdiv, d, &inputs);
     try differential(.fmul, 0x4000000000000000, &inputs);
+}
+
+test "fast_math reuse an unsigned quotient without moving a trap or a store" {
+    const t = std.testing;
+    const a = t.allocator;
+    const empty: ssa.Module = .{};
+    for (std.enums.values(enum { both, guarded, signed, swapped, sibling })) |case| {
+        var b = try ssa.SsaBuilder.init(a, "divide", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        if (case == .guarded or case == .sibling) {
+            const other = try b.createBlock();
+            const body = try b.createBlock();
+            try b.branch(try b.cmp(.cmp_eq, y, try b.constU64(0)), other, body);
+            b.switchToBlock(other);
+            if (case == .guarded) try b.trap() else try b.ret(try b.udiv(x, y));
+            b.switchToBlock(body);
+        }
+        const slot = try b.stackAlloc(8, 8);
+        const q = switch (case) {
+            .both, .guarded => try b.udiv(x, y),
+            .signed => try b.sdiv(x, y),
+            .swapped => try b.udiv(y, x),
+            .sibling => x,
+        };
+        try b.store64(slot, q, 0);
+        const r = try b.urem(x, y);
+        try b.ret(try b.add(try b.load64(slot, 0), r));
+        var f = try b.finish();
+        defer f.deinit(a);
+        const reuse = case == .both or case == .guarded;
+        try t.expectEqual(@intFromBool(reuse), try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@intFromBool(!reuse), std.mem.countScalar(Op, f.insts.items(.op), .urem));
+        if (!reuse) continue;
+        for ([_][2]u64{ .{ 0, 1 }, .{ 5, 7 }, .{ 10, 3 }, .{ 1 << 63, 8 }, .{ ~@as(u64, 0), 7 } }) |pair| {
+            var i = ssa.Interp.init(a, &empty, .{});
+            const n, const d = pair;
+            const result = try i.run(&f, &.{ .{ .word = n }, .{ .word = d } });
+            try t.expectEqual(n / d + n % d, try result.bits());
+        }
+        var i = ssa.Interp.init(a, &empty, .{});
+        const stopped = i.run(&f, &.{ .{ .word = 1 }, .{ .word = 0 } });
+        try t.expectError(if (case == .guarded) error.Trap else error.Unknown, stopped);
+        if (case == .both) try t.expectEqual(Op.udiv, i.stopped.?);
+        try t.expectEqual(0, i.written.count());
+    }
 }
 
 test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs alone" {

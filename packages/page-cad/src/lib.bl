@@ -220,16 +220,34 @@ fn the_last_sample_sleeps_until_the_scene_or_surface_changes() {
     assert!(draw(target, 8, 90).contains(r#""size":[402,100]"#));
 }
 
+#[test]
+fn zoom_rounds_the_canvas_before_computing_the_camera() {
+    let p = canvas(201, 51, 1.5);
+    assert_eq!((p.width, p.height), (302, 77));
+    assert_eq!(p.aspect(), 302.0 / 77.0);
+    assert_eq!(canvas(0, 1, 0.0).height, 2);
+    assert_eq!(canvas(390, 200, 0.0).width, 390);
+    assert_eq!(canvas(390, 200, 3.0).density, 2.0);
+}
+
 /// CSS dimensions, screen density, and browser preferences for this paint.
 /// A fresh WebGL context has no texture, even if the dimensions are unchanged.
 #[derive(Clone, Copy)]
 type Surface(width: u32, height: u32, density: f64, dark: bool, still: bool, fresh: bool)
 
-impl Surface {
-    fn pixels(self, length: u32) -> u32 {
-        let scale = if self.density > 0.0 { self.density.min(2.0) } else { 1.0 };
-        ((length as f64 * scale + 0.5) as u32).max(2)
-    }
+/// The rotor, block diagrams and hill use the same display limit. The
+/// projection sees the rounded backing store, even at fractional zoom.
+#[derive(Clone, Copy)]
+type Canvas(width: u32, height: u32, density: f64)
+
+fn canvas(width: u32, height: u32, density: f64) -> Canvas {
+    let scale = if density > 0.0 { density.min(2.0) } else { 1.0 };
+    let pixels = |n: u32| ((n as f64 * scale + 0.5) as u32).max(2);
+    Canvas(width: pixels(width), height: pixels(height), density: scale)
+}
+
+impl Canvas {
+    fn aspect(self) -> f64 { self.width as f64 / self.height as f64 }
 }
 
 #[derive(Default, PartialEq)]
@@ -296,8 +314,8 @@ impl Motion {
     /// and send nothing once the image settles. Keep the motion clock current.
     fn render(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, surface: Surface) -> core::fmt::Result {
         let rotor = self.advance(blades, twist, t, surface.still)?;
-        let width = surface.pixels(surface.width);
-        let height = surface.pixels(surface.height);
+        let size = canvas(surface.width, surface.height, surface.density);
+        let (width, height) = (size.width, size.height);
         let scene = Scene { width, height, dark: surface.dark, blades, sweep: twist, angle: self.angle, twist: self.twist };
         let resize = surface.fresh || width != self.scene.width || height != self.scene.height;
         let pass = if resize || scene != self.scene { 1 } else { self.samples + 1 };

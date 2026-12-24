@@ -133,7 +133,7 @@ mod storm;
 mod voyage;
 mod deck;
 mod watch;
-pub use storm::{render,frame};
+pub use storm::{render,frame,Surface};
 pub use voyage::Voyage;
 
 #[test]
@@ -163,6 +163,46 @@ fn storm_camera() {
     let mut voyage = Voyage::default();
     render(mut out, mut voyage, 0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
     assert!(!out.contains("NaN"));
+}
+
+#[test]
+fn surface_uses_css_coordinates_for_the_lens_and_device_pixels_for_the_buffers() {
+    let mut surface = Surface {
+        width: 271, height: 189, density: 3.0, limit: 4096,
+        left: 30.5, top: 125.0, wide: 271.5, tall: 189.5,
+        viewport: 850.0, pointer: 261.0, dark: true, still: true,
+    };
+    assert_eq!(surface.resolution(), [434,302]);
+    assert_eq!(surface.mouse(), 1.0);
+    assert_eq!(surface.parallax(), (250.0 + 189.5 - 850.0) / 850.0);
+    let mut ship = Voyage::default();
+    let mut out = std::string::String::new();
+    surface.draw(mut out, mut ship, 1.0,18,24,0.0,0.0,false,0,None).unwrap();
+    assert!(out.contains(r#""view":[434,302]"#));
+    assert!(out.contains(r#""mirror":[217,151"#));
+    assert!(out.contains(r#""ghost":[108,75"#));
+    assert!(out.contains(r#""night":1"#));
+    surface.pointer = f64::NAN;
+    surface.dark = false;
+    surface.width = 1000;
+    surface.height = 500;
+    surface.limit = 1024;
+    assert_eq!(surface.mouse(), 0.0);
+    assert_eq!(surface.resolution(), [1024,512]);
+    out.clear();
+    surface.draw(mut out, mut ship, 9.0,18,24,0.0,0.0,false,0,None).unwrap();
+    assert!(out.contains(r#""night":0"#));
+    assert_eq!(ship.seconds, 0.0);
+}
+
+#[test]
+fn the_graph_sizes_crew_and_wave_targets_from_their_inputs() {
+    let mut out = std::string::String::new();
+    graph::write(mut out).unwrap();
+    let vertices = page_ship::capsule().len() / core::mem::size_of::<[f32;4]>();
+    assert!(out.contains(&std::format!(r#""capsule":[{vertices},[4]"#)));
+    assert!(out.contains(r#""disp":[256,256,"RGBA16F","tile","slope",3,9]"#));
+    assert_eq!(out.matches(r#"["draw","keep","disp""#).count(), 3);
 }
 
 #[test]

@@ -350,6 +350,8 @@ pub const VectorOp = enum(u8) {
     vmul_u8x16,
     /// The 16 bytes that begin `by` bytes into the first input, with the second behind it. The width is 16.
     vwindow,
+    /// Add double lanes zero and one in that order.
+    vsum_f64x2,
 
     /// For the instruction with this number of operands.
     pub fn encoded(onto: bool, operands: usize) VectorOp {
@@ -416,7 +418,7 @@ pub const VectorOp = enum(u8) {
         } else byte;
     }
 
-    /// Whether operand `i` is a general register. Every other operand is a vector.
+    /// Whether operand `i` is a scalar. Every other operand is a vector.
     pub fn scalarInput(self: VectorOp, i: usize) bool {
         if (self.sources()) |n| return i == n;
         return switch (self) {
@@ -426,6 +428,12 @@ pub const VectorOp = enum(u8) {
             else => false,
         };
     }
+    /// A 64-bit broadcast copies bits, including the sign of zero and NaN payloads.
+    pub fn accepts(self: VectorOp, i: usize, t: IrType) bool {
+        if (self.scalarInput(i)) return t.isIntOrPtr() or (self == .vsplat64 and t == .f64);
+        return t.isVector() and t.byteWidth() == 16;
+    }
+
     /// The destination is an input too.
     pub fn updates(self: VectorOp) bool {
         return self == .vmla_u32x4 or self == .vmla_f64x2 or self == .vpick128 or self == .vonto1 or self == .vonto2;
@@ -439,7 +447,7 @@ pub const VectorOp = enum(u8) {
     }
     /// The type of a `v128` that does this. Every vector of 16 bytes fits every operand.
     pub fn valueType(self: VectorOp) IrType {
-        return if (self.vectorResult()) self.packet() orelse .u8x16 else .u64;
+        return if (self.vectorResult()) self.packet() orelse .u8x16 else self.resultType();
     }
 
     /// Register-only operations with two inputs and no destination read.
@@ -451,7 +459,7 @@ pub const VectorOp = enum(u8) {
             .vadd_u64x2, .vsub_u64x2, .vmul_u64x2, .vlow_u64x2, .vhigh_u64x2, .vshl_u64x2, .vshr_u64x2, .vshr_i64x2 => .u64x2,
             .vadd_f32x4, .vsub_f32x4, .vmul_f32x4, .vdiv_f32x4 => .f32x4,
             .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2 => .f64x2,
-            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1, .vwords, .vpick128, .vshli, .vshri, .vsari, .vroli, .cas128, .vcode1, .vcode2, .vcode3, .vonto1, .vonto2 => null,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .vsum_f64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1, .vwords, .vpick128, .vshli, .vshri, .vsari, .vroli, .cas128, .vcode1, .vcode2, .vcode3, .vonto1, .vonto2 => null,
         };
     }
     /// Both targets encode these as one instruction.
@@ -467,7 +475,7 @@ pub const VectorOp = enum(u8) {
             .vsub_f32x4, .vsub_f64x2, .vdiv_f32x4, .vdiv_f64x2, .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2, .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 => true,
             .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2, .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 => true,
             .vshli, .vshri, .vsari, .vroli => false,
-            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .vsum_f64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             .vadd_u64x2, .vmul_u64x2, .vmul_u8x16, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vor128, .vadd_u8x16, .vadd_u16x8, .vmul_u16x8, .vmul_u32x4, .veq_u8x16, .veq_u16x8, .veq_u32x4 => false,
             .vqadd_u8x16, .vqadd_u16x8, .vqadd_i8x16, .vqadd_i16x8, .vadd_f32x4, .vmul_f32x4, .vmul_f64x2 => false,
             // A private buffer and the shared address.
@@ -489,7 +497,8 @@ pub const VectorOp = enum(u8) {
         return 1 + @as(u32, @intFromBool(self.binary() or self == .shrn)) + @as(u32, @intFromBool(self.vectorResult()));
     }
     pub fn resultType(self: VectorOp) IrType {
-        return if (self.vectorResult() or self == .vstore128 or self == .cas128) .void else .u64;
+        if (self.vectorResult() or self == .vstore128 or self == .cas128) return .void;
+        return if (self == .vsum_f64x2) .f64 else .u64;
     }
     pub fn binary(self: VectorOp) bool {
         if (self.sources()) |n| return n > 1;
@@ -497,14 +506,14 @@ pub const VectorOp = enum(u8) {
         return switch (self) {
             .vshli, .vshri, .vsari, .vroli => false,
             .vwindow, .eq, .and_, .or_, .xor, .tbl, .pmax, .vwords, .vstore128, .vadd_u64x2, .vmul_u64x2, .vmul_u8x16, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vpick128, .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4, .cas128 => true,
-            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
+            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .vsum_f64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             else => unreachable,
         };
     }
     pub fn vectorResult(self: VectorOp) bool {
         if (self.lanewise() or self.shifts() != null or self.immediate() or self.sources() != null) return true;
         return switch (self) {
-            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vword0, .vword1, .cas128 => false,
+            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vsum_f64x2, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vword0, .vword1, .cas128 => false,
             .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vmul_u8x16, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16, .vcnt128, .vwords, .vpick128, .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4, .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 => true,
             else => unreachable,
         };

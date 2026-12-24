@@ -960,13 +960,15 @@ test "x86 vector slots lower inline on both native ABIs" {
         _ = try b.vector(op, x, y, z);
     }
     _ = try b.vector(.vstore128, z, ptr, ssa.NONE);
+    const sum = try b.vector(.vsum_f64x2, z, ssa.NONE, ssa.NONE);
+    _ = try b.vector(.vsplat64, sum, ssa.NONE, z);
     try b.ret(try b.vector(.vsum_u64x2, z, ssa.NONE, ssa.NONE));
     const id = try m.addFunction(a, try b.finish());
     for ([_]CodegenMode{ .native, .native_windows }) |mode| {
         var c = try compileModule(a, &m, mode);
         defer c.deinit(a);
         const code = c.functionBytes(id);
-        for ([_][]const u8{ "\xf3\x0f\x7f", "\x66\x0f\xf4", "\x66\x0f\xd4", "\x66\x0f\xfe", "\x66\x0f\x58", "\xc4\xe2\xf1\xa8\xc3" }) |opcode| {
+        for ([_][]const u8{ "\xf3\x0f\x7f", "\x66\x0f\xf4", "\x66\x0f\xd4", "\x66\x0f\xfe", "\x66\x0f\x58", "\xc4\xe2\xf1\xa8\xc3", "\xf2\x0f\x58\xc1" }) |opcode| {
             try std.testing.expect(std.mem.count(u8, code, opcode) > 0);
         }
     }
