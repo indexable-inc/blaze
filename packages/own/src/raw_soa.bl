@@ -424,6 +424,14 @@ pub(crate) struct RawSoa<C: Columns> {
 }
 
 impl<C: Columns> RawSoa<C> {
+    /// Transfer an empty slab after every row has gone to its owner.
+    #[blaze::consumes]
+    pub(crate) fn into_empty_slab(self) -> SoaSlab {
+        let Self { slab, _owns } = self;
+        assert!(slab.is_empty());
+        slab
+    }
+
     #[inline]
     pub(crate) const fn new() -> Self {
         // The columns are known when the program is built, so nothing is computed here, and nothing can panic.
@@ -848,12 +856,13 @@ impl<C: Columns> crate::cap::Soa<C> {
                 f(row);
             }
         });
-        while guard.0 > 0 {
-            guard.0 -= 1;
+        let (remaining, visit) = &mut *guard;
+        while *remaining > 0 {
+            *remaining -= 1;
             // SAFETY: the old count included this last initialized row. Decrementing
             // before the read excludes it from the guard if the callback unwinds.
-            let row = unsafe { C::read(cols, guard.0) };
-            (guard.1)(row);
+            let row = unsafe { C::read(cols, *remaining) };
+            visit(row);
         }
         DropGuard::dismiss(guard);
     }
