@@ -85,6 +85,8 @@ pub const Pass = enum {
     vector_splits,
     /// `codegen/splits.zig`: a word that has no register for its whole life has one where it is read often.
     splits,
+    /// Schedule two adjacent loads before allocating their destination registers.
+    paired_loads,
 };
 
 pub const Set = std.EnumSet(Pass);

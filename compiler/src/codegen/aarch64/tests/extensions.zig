@@ -7,6 +7,44 @@ const enc = aarch64.enc;
 const jit = @import("../../tier0_aarch64.zig");
 const builtin = @import("builtin");
 
+test "native pairs adjacent words before a long arithmetic chain reuses the register" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for (std.enums.values(enum { plain, fence, divide, store })) |how| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "words", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const data = try b.param(0);
+        const factor = try b.param(1);
+        var x = try b.load64(data, 0);
+        for (0..4) |_| x = try b.bitXor(try b.mul(x, factor), factor);
+        switch (how) {
+            .plain => {},
+            .fence => try b.atomicFence(),
+            .divide => x = try b.udiv(x, factor),
+            .store => try b.store64(data, x, 8),
+        }
+        const y = try b.load64(data, 8);
+        try b.ret(try b.sub(x, y));
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        var pair = false;
+        for (image.words.items) |w| {
+            if (w & 0xffff8000 == 0xa9400000 and w >> 5 & 31 != 31) pair = true;
+        }
+        try std.testing.expectEqual(how == .plain, pair);
+        var input = [2]u64{ 137, 61 };
+        var want = input[0];
+        for (0..4) |_| want = (want *% 17) ^ 17;
+        if (how == .divide) want /= 17;
+        const result = try jit.runJitRaw(image.words.items, @intFromPtr(&input), 17, 0);
+        try std.testing.expectEqual(if (how == .store) 0 else want -% 61, result);
+    }
+}
+
 test "native NEON broadcasts a scalar double without a trip through an integer" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const a = std.testing.allocator;
