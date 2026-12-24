@@ -144,9 +144,9 @@ pub const rows = [_]Row{
     cli("bhash", "BLAKE3", "checksum", "bhash", &.{ "--blake3", log }, &.{log}, 8),
     // Planned there: it has the program and no runner. The workloads are ours.
     cli("1brc", "ten million rows", "brc", "brc", &.{"measurements.txt"}, &.{"measurements.txt"}, 1),
-    cli("bcsv", "count", "csvkit", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 16),
-    cli("bcsv", "statistics", "csvkit", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
-    cli("bcsv", "filter", "csvkit", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
+    cli("bcsv", "count", "csv-rows", "bcsv", &.{ "count", "rows500k.csv" }, &.{"rows500k.csv"}, 16),
+    with(cli("bcsv", "statistics", "csv-rows", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4), .{ .our_args = &.{ "stats", "bytes", "rows500k.csv" } }),
+    cli("bcsv", "filter", "csv-rows", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
     cli("btoml", "format", "tomlfmt", "btoml", &.{ "fmt", "toml" }, &.{"toml"}, 2),
     with(cli("bmd", "render Markdown", "markdown-html", "bmd", &.{ "--commonmark", "--unsafe-html", "manual.md" }, &.{"manual.md"}, 1), .{ .our_args = &.{"manual.md"} }),
     // Our packages against Blood's, by their public functions.

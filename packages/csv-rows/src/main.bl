@@ -1,0 +1,378 @@
+//! The program `csv`.
+
+use csv_rows::number::{Number, Summary};
+use csv_rows::{Dialect, Fault, Row, Rows};
+use std::borrow::Cow;
+use std::io;
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const FLAGS: &[cli::FlagSpec<'static>] = &[
+    cli::FlagSpec { long: "tsv", help: "tabs between the fields", .. },
+    cli::FlagSpec { long: "no-headers", help: "the first row is no names", .. },
+];
+
+const DIALECT: [cli::OptSpec<'static>; 3] = [
+    cli::OptSpec { long: "delimiter", short: Some('d'), value_name: "BYTE", help: "what is between the fields: a comma, if nothing is said", .. },
+    cli::OptSpec { long: "quote", short: Some('q'), value_name: "BYTE", help: "what is around a field", .. },
+    cli::OptSpec { long: "comment", value_name: "BYTE", help: "skip lines that start with this", .. },
+];
+
+const FILE: cli::PositionalSpec<'static> = cli::PositionalSpec { name: "FILE", help: "a file; without one, or for `-`, the standard input", .. };
+const COLUMN: cli::PositionalSpec<'static> = cli::PositionalSpec { name: "COLUMN", required: true, help: "a name, or a number from 1 on", .. };
+
+const COMMON: cli::CommandSpec<'static> = cli::CommandSpec { name: "csv", flags: FLAGS, opts: &DIALECT, positionals: &[FILE], .. };
+
+const COUNT: cli::CommandSpec<'static> = cli::CommandSpec { name: "count", about: "Count the rows, and the columns of the first one", ..COMMON };
+const NAMES: cli::CommandSpec<'static> = cli::CommandSpec { name: "headers", about: "List the names of the columns with their numbers", ..COMMON };
+const SELECT: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "select",
+    about: "Keep some columns, in the order named",
+    positionals: &[
+        cli::PositionalSpec { name: "COLUMNS", required: true, help: "names and numbers with commas between them, as a row of CSV", .. },
+        FILE,
+    ],
+    ..COMMON
+};
+const FILTER: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "filter",
+    about: "Keep the rows whose field compares as said",
+    positionals: &[
+        COLUMN,
+        cli::PositionalSpec { name: "OPERATOR", required: true, help: "==, !=, contains, <, <=, > or >=", .. },
+        cli::PositionalSpec { name: "VALUE", required: true, help: "the text or number to compare with", .. },
+        FILE,
+    ],
+    after_help: "With a number, <, <=, > and >= compare numbers, and a field that is none is left out. Else they compare bytes.",
+    ..COMMON
+};
+const SLICE: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "slice",
+    about: "Keep some rows that follow each other",
+    opts: &[
+        DIALECT[0],
+        DIALECT[1],
+        DIALECT[2],
+        cli::OptSpec { long: "start", value_name: "N", help: "leave out the first N", .. },
+        cli::OptSpec { long: "len", value_name: "N", help: "stop after N", .. },
+    ],
+    ..COMMON
+};
+const STATS: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "stats",
+    about: "Count, sum, least, most, mean and standard deviation of the numbers in a column",
+    positionals: &[COLUMN, FILE],
+    ..COMMON
+};
+const TO_TSV: cli::CommandSpec<'static> = cli::CommandSpec { name: "to-tsv", about: "Write tabs between the fields", ..COMMON };
+const TO_JSON: cli::CommandSpec<'static> = cli::CommandSpec { name: "to-json", about: "Write each row as a JSON object, or without names as an array", ..COMMON };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "csv",
+    about: "Look at tables of comma or tab separated values and take parts of them.",
+    version: Some("0.1.0"),
+    subcommands: &[
+        cli::SubcommandSpec { name: "count", about: COUNT.about, spec: &COUNT, .. },
+        cli::SubcommandSpec { name: "headers", about: NAMES.about, spec: &NAMES, .. },
+        cli::SubcommandSpec { name: "select", about: SELECT.about, spec: &SELECT, .. },
+        cli::SubcommandSpec { name: "filter", about: FILTER.about, spec: &FILTER, .. },
+        cli::SubcommandSpec { name: "slice", about: SLICE.about, spec: &SLICE, .. },
+        cli::SubcommandSpec { name: "stats", about: STATS.about, spec: &STATS, .. },
+        cli::SubcommandSpec { name: "to-tsv", about: TO_TSV.about, spec: &TO_TSV, .. },
+        cli::SubcommandSpec { name: "to-json", about: TO_JSON.about, spec: &TO_JSON, .. },
+    ],
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+/// Why the program stops.
+type Stop {
+    /// Of no use to the reader of the output: the table or the command line is at fault.
+    Said(String)
+    | /// The output cannot be written.
+      Output(io::Error)
+}
+
+impl From<Fault> for Stop {
+    fn from(move fault: Fault) -> Stop {
+        match fault {
+            .Read(error) => Stop::Said(tool::why(&error)),
+            .Open { .. } => Stop::Said(fault.to_string()),
+        }
+    }
+}
+
+impl From<io::Error> for Stop {
+    fn from(move error: io::Error) -> Stop {
+        Stop::Output(error)
+    }
+}
+
+type Out<'a> = pieces::Gather<io::StdoutLock<'a>>;
+type Table = Rows<std::fs::File>;
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
+    let mut out = pieces::Gather::new(io::stdout().lock());
+    let done = work(matches, mut out);
+    out.finish()?;
+    match move done {
+        Ok(()) => Ok(0),
+        Err(.Said(text)) => {
+            tool.complain(&text);
+            Ok(2)
+        },
+        Err(.Output(error)) => Err(error),
+    }
+}
+
+fn work(matches: &tool::Matches<'_>, mut out: Out<'_>) -> Result<(), Stop> {
+    let Some(command) = matches.subcommand() else {
+        return Err(Stop::Said("say what to do: see `csv --help`".to_owned()));
+    };
+    let dialect = dialect(matches)?;
+    let named = !matches.flag("no-headers");
+    let words = matches.positionals();
+    let own = match command {
+        "select" | "stats" => 1,
+        "filter" => 3,
+        _ => 0,
+    };
+    let name = words.get(own).copied();
+    let file = tool::open(name).map_err(|error| Stop::Said(format!("{}: {}", name.unwrap_or("-"), tool::why(&error))))?;
+    let mut table = Rows::new(move file, dialect);
+    table.skip_mark().map_err(Fault::Read)?;
+    let first = first(mut table)?;
+    match command {
+        "count" => {
+            let rows = table.count()? + u64::from(!named && first.is_some());
+            let columns = first.map_or(0, |first| first.len());
+            out.put(format!("{rows}\t{columns}\n").as_bytes())?;
+        },
+        "headers" => {
+            for (at, name) in first.unwrap_or_default().iter().enumerate() {
+                let name = String::from_utf8_lossy(name);
+                let shown = name.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
+                out.put(format!("{}\t{shown}\n", at + 1).as_bytes())?;
+            }
+        },
+        "select" => {
+            let columns = columns(words.first().copied().unwrap_or(""), first.as_deref(), named)?;
+            all(mut table, first.as_deref(), |row: Row<'_>| {
+                csv_rows::put_fields(columns.iter().map(|&at| row.get(at).unwrap_or_default()), dialect, mut out)?;
+                out.put(b"\n")?;
+                Ok(true)
+            })?;
+        },
+        "filter" => {
+            let &[name, operator, value, ..] = matches.positionals() else { return Ok(()) };
+            let column = column(name.as_bytes(), first.as_deref(), named)?;
+            let test = Test::new(operator, value)?;
+            let mut names = named;
+            all(mut table, first.as_deref(), |row: Row<'_>| {
+                if std::mem::take(&mut names) || test.holds(&row.get(column).unwrap_or_default()) {
+                    row.put(mut out)?;
+                    out.put(b"\n")?;
+                }
+                Ok(true)
+            })?;
+        },
+        "slice" => slice(matches, mut table, first.as_deref(), named, mut out)?,
+        "stats" => {
+            let column = column(words.first().copied().unwrap_or("").as_bytes(), first.as_deref(), named)?;
+            let mut summary = Summary::default();
+            let mut names = named;
+            all(mut table, first.as_deref(), |row: Row<'_>| {
+                if !std::mem::take(&mut names) && let Some(text) = row.get(column) && let Some(number) = Number::read(&text) {
+                    summary.add(number.real());
+                }
+                Ok(true)
+            })?;
+            let s = summary;
+            out.put(b"count,sum,min,max,mean,stddev\n")?;
+            let line = match s.count {
+                0 => "0,0,,,,\n".to_owned(),
+                _ => format!("{},{:?},{:?},{:?},{:?},{:?}\n", s.count, s.sum(), s.least, s.most, s.mean(), s.deviation()),
+            };
+            out.put(line.as_bytes())?;
+        },
+        "to-tsv" => all(mut table, first.as_deref(), |row: Row<'_>| {
+            row.put_as(Dialect::TSV, mut out)?;
+            out.put(b"\n")?;
+            Ok(true)
+        })?,
+        _ => objects(mut table, first.as_deref(), named, mut out)?,
+    }
+    Ok(())
+}
+
+fn dialect(matches: &tool::Matches<'_>) -> Result<Dialect, Stop> {
+    let byte = |name: &str| match matches.opt(name) {
+        None => Ok(None),
+        Some("\\t" | "tab") => Ok(Some(b'\t')),
+        Some(text) => match text.as_bytes() {
+            &[byte] if byte != b'\n' && byte != b'\r' => Ok(Some(byte)),
+            _ => Err(Stop::Said(format!("--{name} is one byte and no end of a line, not '{text}'"))),
+        },
+    };
+    let usual = if matches.flag("tsv") { Dialect::TSV } else { Dialect::CSV };
+    let dialect = Dialect {
+        delimiter: byte("delimiter")?.unwrap_or(usual.delimiter),
+        quote: byte("quote")?.unwrap_or(usual.quote),
+        comment: byte("comment")?,
+    };
+    if dialect.delimiter == dialect.quote {
+        return Err(Stop::Said("the delimiter and the quote are the same byte".to_owned()));
+    }
+    Ok(dialect)
+}
+
+/// The first row, taken from the table.
+fn first(mut table: Table) -> Result<Option<Vec<Vec<u8>>>, Stop> {
+    let mut first = None;
+    table.each(|row: Row<'_>| {
+        first = Some((0..row.len()).map(|at| row.get(at).unwrap_or_default().into_owned()).collect());
+        Ok::<bool, Stop>(false)
+    })?;
+    Ok(first)
+}
+
+/// Gives the first row, which was taken already, and all others to `f`.
+fn all(mut table: Table, first: Option<&[Vec<u8>]>, move mut f: impl FnMut(Row<'_>) -> Result<bool, Stop>) -> Result<(), Stop> {
+    let Some(first) = first else { return Ok(()) };
+    let mut again = pieces::Gather::new(Vec::new());
+    csv_rows::put_fields(first.iter().map(|field| Cow::Borrowed(field.as_slice())), Dialect::CSV, mut again)?;
+    again.put(b"\n")?;
+    let again = again.finish()?;
+    Rows::new(again.as_slice(), Dialect::CSV).each(|row: Row<'_>| f(row))?;
+    table.each(move f)
+}
+
+/// The place of the column that is named, or that has this number.
+fn column(text: &[u8], first: Option<&[Vec<u8>]>, named: bool) -> Result<usize, Stop> {
+    let names = first.unwrap_or_default();
+    let shown = String::from_utf8_lossy(text);
+    if let Ok(number) = shown.parse::<usize>() {
+        let at = number.checked_sub(1).filter(|&at| at < names.len());
+        return at.ok_or_else(|| Stop::Said(format!("there is no column {number}: the first row has {}", names.len())));
+    }
+    let found = if named { names.iter().position(|name| name.as_slice() == text) } else { None };
+    found.ok_or_else(|| Stop::Said(format!("no column is named '{shown}'")))
+}
+
+fn columns(text: &str, first: Option<&[Vec<u8>]>, named: bool) -> Result<Vec<usize>, Stop> {
+    let mut columns = Vec::new();
+    Rows::new(text.as_bytes(), Dialect::CSV).each(|row: Row<'_>| {
+        for at in 0..row.len() {
+            columns.push(column(&row.get(at).unwrap_or_default(), first, named)?);
+        }
+        Ok::<bool, Stop>(true)
+    })?;
+    Ok(columns)
+}
+
+/// What the filter asks of a field.
+type Test<'a>(operator: Operator, text: &'a [u8], number: Option<Number>)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+type Operator { Same | Other | Contains | Less | AtMost | More | AtLeast }
+
+impl<'a> Test<'a> {
+    fn new(operator: &str, value: &'a str) -> Result<Test<'a>, Stop> {
+        let operator = match operator {
+            "==" => Operator::Same,
+            "!=" => Operator::Other,
+            "contains" => Operator::Contains,
+            "<" => Operator::Less,
+            "<=" => Operator::AtMost,
+            ">" => Operator::More,
+            ">=" => Operator::AtLeast,
+            _ => return Err(Stop::Said(format!("'{operator}' is none of ==, !=, contains, <, <=, > and >="))),
+        };
+        Ok(Test { operator, text: value.as_bytes(), number: Number::read(value.as_bytes()) })
+    }
+
+    fn holds(self, field: &[u8]) -> bool {
+        let order = || match self.number {
+            Some(number) => Number::read(field).map(|field| field.order(number)),
+            None => Some(field.cmp(self.text)),
+        };
+        match self.operator {
+            .Same => field == self.text,
+            .Other => field != self.text,
+            .Contains => memchr::memmem::find(field, self.text).is_some(),
+            .Less => order().is_some_and(|order| order.is_lt()),
+            .AtMost => order().is_some_and(|order| order.is_le()),
+            .More => order().is_some_and(|order| order.is_gt()),
+            .AtLeast => order().is_some_and(|order| order.is_ge()),
+        }
+    }
+}
+
+fn slice(matches: &tool::Matches<'_>, mut table: Table, first: Option<&[Vec<u8>]>, named: bool, mut out: Out<'_>) -> Result<(), Stop> {
+    let number = |name: &str| match matches.opt(name).map(|text| text.parse::<u64>()) {
+        None => Ok(None),
+        Some(Ok(number)) => Ok(Some(number)),
+        Some(Err(_)) => Err(Stop::Said(format!("--{name} is no number of rows"))),
+    };
+    let start = number("start")?.unwrap_or(0);
+    let end = number("len")?.map_or(u64::MAX, |len| start.saturating_add(len));
+    // The names are no row of the table.
+    let mut names = named;
+    let mut at = 0;
+    all(mut table, first, |row: Row<'_>| {
+        let name = std::mem::take(&mut names);
+        if name || (start..end).contains(&at) {
+            row.put(mut out)?;
+            out.put(b"\n")?;
+        }
+        at += u64::from(!name);
+        Ok(at < end)
+    })
+}
+
+/// The field as JSON writes it.
+fn quoted(field: &[u8], row: u64) -> Result<String, Stop> {
+    match str::from_utf8(field) {
+        Ok(text) => json::to_string_in(text, json::WriteOptions::COMPACT, std::alloc::Global)
+            .map(|text| text.as_str().to_owned())
+            .map_err(|error| Stop::Said(error.to_string())),
+        Err(_) => Err(Stop::Said(format!("row {row} has a field that is not UTF-8"))),
+    }
+}
+
+fn objects(mut table: Table, first: Option<&[Vec<u8>]>, named: bool, mut out: Out<'_>) -> Result<(), Stop> {
+    let mut row_number = 0;
+    let mut names = Vec::new();
+    if named {
+        for name in first.unwrap_or_default() {
+            names.push(quoted(name, 1)?);
+        }
+    }
+    all(mut table, first, |row: Row<'_>| {
+        row_number += 1;
+        // An empty line says nothing.
+        if named && row_number == 1 || row.is_empty() {
+            return Ok(true);
+        }
+        out.put(if named { b"{" } else { b"[" })?;
+        for at in 0..row.len().max(names.len()) {
+            if at > 0 {
+                out.put(b",")?;
+            }
+            if named {
+                match names.get(at) {
+                    Some(name) => out.put(name.as_str().as_bytes())?,
+                    // The row has more fields than there are names.
+                    None => out.put(format!("\"_extra_{}\"", at + 1 - names.len()).as_bytes())?,
+                }
+                out.put(b":")?;
+            }
+            out.put(quoted(&row.get(at).unwrap_or_default(), row_number)?.as_bytes())?;
+        }
+        out.put(if named { b"}\n" } else { b"]\n" })?;
+        Ok(true)
+    })
+}
