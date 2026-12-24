@@ -5,6 +5,7 @@
 //! place of its only branch. A loop with two ways in has no such form. Its function is a loop around a table of blocks.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
+const BitCount = @import("../ir/opt.zig").BitCount;
 const wasm = @import("wasm.zig");
 const vectors = @import("wasm_vectors.zig");
 const Writer = wasm.Writer;
@@ -43,7 +44,10 @@ pub fn write(a: A, w: *Writer, module: *const ssa.Module, f: *const ssa.Function
 
     var dom = try ssa.computeDominators(temp, f);
     const structured = reducible(f, &dom);
-    var body: Body = .{ .w = w, .f = f, .module = module, .layout = layout, .calls = calls, .dispatcher = params };
+    var lowered = f.*;
+    var body: Body = .{ .w = w, .f = &lowered, .module = module, .layout = layout, .calls = calls, .dispatcher = params };
+    // Only reachable instructions have had their operands validated.
+    if (dom.rpo_order.len == f.blocks.items.len) body.counts = try selectCounts(temp, f, &lowered);
     try body.assign(temp, params, structured);
     try body.frames();
     if (structured) try body.nest(temp, &dom) else try body.dispatch();
@@ -63,6 +67,56 @@ pub fn group(t: Type) !u8 {
     return first_type - try wasm.valueType(t);
 }
 
+const Count = enum(u8) {
+    ordinary,
+    dead,
+    clz32 = 0x67,
+    ctz32 = 0x68,
+    popcnt32 = 0x69,
+    clz64 = 0x79,
+    ctz64 = 0x7a,
+    popcnt64 = 0x7b,
+
+    fn emit(count: Count, b: *Body, x: Inst) !void {
+        std.debug.assert(x.op == .copy);
+        std.debug.assert(x.ty == .u64);
+        const narrow = @backingInt(count) <= @backingInt(Count.popcnt32);
+        try b.get(x.lhs, if (narrow) .u32 else .u64);
+        try b.w.byte(@backingInt(count));
+        if (narrow) try b.w.byte(code.extend_u);
+    }
+};
+
+/// Present the unary read to use counting without changing the caller's SSA.
+fn selectCounts(a: A, f: *const ssa.Function, lowered: *ssa.Function) ![]Count {
+    var counts: []Count = &.{};
+    var pattern = BitCount.init(f);
+    if (std.mem.findScalar(ssa.Op, pattern.ops, .lsr) == null) return counts;
+    // The identities use word arithmetic with explicit masks. A narrower
+    // operation may truncate earlier, so never look through one.
+    const ops = try a.dupe(ssa.Op, pattern.ops);
+    for (ops, f.insts.items(.ty)) |*op, ty| {
+        if (ty != .u64) op.* = .nop;
+    }
+    pattern.ops = ops;
+    for (ops, 0..) |op, i| {
+        if (op != .lsr) continue;
+        const count = pattern.count(@intCast(i)) orelse continue;
+        if (counts.len == 0) {
+            counts = try a.alloc(Count, ops.len);
+            @memset(counts, .ordinary);
+            lowered.insts = try f.insts.clone(a);
+        }
+        counts[i] = switch (count.kind) {
+            .ones => if (count.wide) .popcnt64 else .popcnt32,
+            .leading => if (count.wide) .clz64 else .clz32,
+            .trailing => if (count.wide) .ctz64 else .ctz32,
+        };
+        lowered.insts.set(i, .{ .op = .copy, .ty = .u64, .lhs = count.src });
+    }
+    return counts;
+}
+
 pub const Body = struct {
     w: *Writer,
     module: *const ssa.Module,
@@ -74,6 +128,7 @@ pub const Body = struct {
     locals: []u32 = &.{},
     /// How many operands read each value.
     uses: []u32 = &.{},
+    counts: []Count = &.{},
     /// A word of memory that every reader takes for a float is one from the start.
     floats: []bool = &.{},
     /// Two words and a vector for the operations that take several steps.
@@ -87,6 +142,10 @@ pub const Body = struct {
     nested: Nested = .{},
 
     // Locals
+
+    fn countAt(b: *const Body, i: usize) Count {
+        return if (b.counts.len == 0) .ordinary else b.counts[i];
+    }
 
     fn assign(b: *Body, a: A, params: u32, structured: bool) !void {
         const f = b.f;
@@ -102,6 +161,7 @@ pub const Body = struct {
                 b.uses[input.value] += 1;
             };
         }
+        try BitCount.prune(a, f, b.counts, b.uses);
         try b.findFloats(a);
 
         var counts: [groups]u32 = @splat(0);
@@ -154,6 +214,7 @@ pub const Body = struct {
 
     /// Whether instruction `i` makes a value that has a local of its own.
     fn holds(b: *const Body, i: usize) bool {
+        if (b.countAt(i) == .dead) return false;
         const op = b.f.insts.items(.op)[i];
         const t = b.f.insts.items(.ty)[i];
         return op != .param and op != .const_u64 and op.producesValue() and t != .void and t != .pair64;
@@ -461,7 +522,11 @@ pub const Body = struct {
                 else => {},
             }
             b.again = false;
-            try b.emit(@intCast(i), x);
+            switch (b.countAt(i)) {
+                .dead => continue,
+                .ordinary => try b.emit(@intCast(i), x),
+                else => |count| try count.emit(b, x),
+            }
             if (x.op.producesValue() and x.ty != .void and x.ty != .pair64) try b.set(@intCast(i));
         }
         b.again = false;
