@@ -13,6 +13,7 @@ mod git;
 mod image;
 mod keys;
 mod lz4;
+mod markdown;
 mod ordered;
 mod ratelimit;
 mod regex;
@@ -54,6 +55,7 @@ fn main() -> Result<(), Failure> {
         "image" => image::make(scale),
         "keys" => keys::make(scale),
         "lz4" => lz4::make(scale),
+        "manual.md" => markdown::make(scale),
         "ordered-get" => ordered::get(scale),
         "ordered-insert" => ordered::insert(scale),
         "ordered-remove" => ordered::remove(scale),

@@ -88,6 +88,7 @@ const Result = struct {
 
     /// Wall time is not asked: on a machine with other work it says who waited.
     fn wins(result: Result) bool {
+        if (!result.row.same_work) return false;
         for ([_]Metric{ .cycles, .instructions, .memory, .size }) |metric| {
             if ((result.ratio(metric) orelse return false) >= 1) return false;
         }
@@ -179,7 +180,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     try print(d, results.items, asked.runs, compiler[0..12]);
     if (asked.tsv) |name| try d.write(name, try numbers(d, results.items));
     if (asked.runs < enough_runs) return .fail;
-    for (results.items) |result| if (!result.wins()) return .fail;
+    for (results.items) |result| if (result.row.same_work and !result.wins()) return .fail;
     return .ok;
 }
 
@@ -521,13 +522,16 @@ fn print(d: *Dev, results: []const Result, runs: usize, compiler: S) !void {
     var fewer: usize = 0;
     var measured: usize = 0;
     var missing: usize = 0;
+    var other: usize = 0;
     for (results) |result| {
         won += @intFromBool(result.wins());
-        if (result.ratio(.cycles)) |cycles| fewer += @intFromBool(cycles < 1);
+        if (result.ratio(.cycles)) |cycles| fewer += @intFromBool(result.row.same_work and cycles < 1);
+        other += @intFromBool(!result.row.same_work);
         measured += @intFromBool(result.outcome == .sides);
         missing += @intFromBool(result.outcome == .fault and result.outcome.fault == .missing);
     }
     try d.say("{d} of {d} workloads are measured with equal output, {d} have no program of ours yet, {d} failed.\n", .{ measured, results.len, missing, results.len - measured - missing });
+    if (other != 0) try d.say("In {d} both do not do the same work. They count for nobody.\n", .{other});
     try d.say("Blaze needs fewer cycles in {d} of them. ", .{fewer});
     if (runs < enough_runs) {
         try d.say("Nothing counts as won: {d} is too few runs.\n", .{runs});
@@ -543,7 +547,7 @@ fn print(d: *Dev, results: []const Result, runs: usize, compiler: S) !void {
                 const million = 1e6;
                 try d.say(" {d:.0} | {s} {d:.0} | **{d:.2}x** | {d:.2}x |", .{ sides[0].numbers.get(.cycles) / million, row.who, sides[1].numbers.get(.cycles) / million, result.ratio(.cycles).?, result.ratio(.instructions).? });
                 for ([_]Metric{ .memory, .size }) |metric| try d.say(" {d:.1} / {d:.1} |", .{ sides[0].numbers.get(metric) / million, sides[1].numbers.get(metric) / million });
-                try d.say(" {d:.2}x | {d:.2}x | {s}{s} |\n", .{ result.ratio(.start).?, result.ratio(.wall).?, if (runs >= enough_runs and result.wins()) "win. " else "", result.note });
+                try d.say(" {d:.2}x | {d:.2}x | {s}{s} |\n", .{ result.ratio(.start).?, result.ratio(.wall).?, if (!row.same_work) "not the same work. " else if (runs >= enough_runs and result.wins()) "win. " else "", result.note });
             },
         }
     }

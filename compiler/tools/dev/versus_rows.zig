@@ -62,6 +62,8 @@ pub const Row = struct {
     locale: S = "C",
     /// Lines of the output may come in any order, as they do from a walk by several threads.
     any_order: bool = false,
+    /// Whether both do the same. If not, the note says why, and the row is no win and no loss.
+    same_work: bool = true,
     note: S = "",
 };
 
@@ -121,7 +123,7 @@ pub const rows = [_]Row{
     cli("cli-bjq", "filter an array", "jq", "bjq", &.{ "-r", ".[] | select(.status >= 500) | .id", "array15m.json" }, &.{"array15m.json"}, 4),
     cli("cli-bawk", "sum a column", "awk", "bawk2", &.{ "-F", "\\t", "{s+=$3} END{printf \"%.0f\\n\", s}", "rows500k.tsv" }, &.{"rows500k.tsv"}, 8),
     cli("cli-bawk", "count rows", "awk", "bawk2", &.{ "-F,", "NR>1 && $5==500 {n++} END{print n}", "rows500k.csv" }, &.{"rows500k.csv"}, 8),
-    with(cli("cli-bdiff", "unified", "diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 16), .{ .exit = 1 }),
+    with(cli("cli-bdiff", "unified", "file-diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 16), .{ .exit = 1 }),
     cli("cli-bwc", "lines", "wc", "bwc", &.{ "-l", log }, &.{log}, 16),
     // With one byte for each character, the size of the file is the answer.
     with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16), .{ .locale = "en_US.UTF-8" }),
@@ -146,6 +148,7 @@ pub const rows = [_]Row{
     cli("bcsv", "statistics", "csvkit", "bcsv", &.{ "--jobs", "1", "stats", "bytes", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
     cli("bcsv", "filter", "csvkit", "bcsv", &.{ "filter", "status", "==", "500", "rows500k.csv" }, &.{"rows500k.csv"}, 4),
     cli("btoml", "format", "tomlfmt", "btoml", &.{ "fmt", "toml" }, &.{"toml"}, 2),
+    with(cli("bmd", "render Markdown", "markdown-html", "bmd", &.{ "--commonmark", "--unsafe-html", "manual.md" }, &.{"manual.md"}, 1), .{ .our_args = &.{"manual.md"} }),
     // Our packages against Blood's, by their public functions.
     pair("ansi", 1),
     pair("arrow", 3),
@@ -219,8 +222,8 @@ pub const rows = [_]Row{
     packing("gzip.encode.binary", "gzip-encode", "compress-binary", 30),
     packing("gzip.encode.random", "gzip-encode", "compress-random", 60),
     // Reading one file into a value or into the types of that file, and there and back.
-    with(json("canada DOM", "dom", "canada.json", 60), .{ .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
-    with(json("canada DOM and back", "dom-rt", "canada.json", 40), .{ .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
+    with(json("canada DOM", "dom", "canada.json", 60), .{ .same_work = false, .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
+    with(json("canada DOM and back", "dom-rt", "canada.json", 40), .{ .same_work = false, .note = "Blood keeps a number as its text and never reads it; we make an f64 of it" }),
     json("canada STRUCT", "struct", "canada.json", 60),
     json("canada STRUCT and back", "struct-rt", "canada.json", 40),
     json("citm_catalog DOM", "dom", "citm_catalog.json", 60),
@@ -245,7 +248,6 @@ pub const rows = [_]Row{
         "VACUUM",
     }, "nearest: packages/db and sql") //
     ++ missing("blood-sd", &.{"find and replace"}, "nearest: packages/regex and the program sed") //
-    ++ missing("bmd", &.{"render Markdown"}, "nearest: packages/commonmark") //
     ++ missing("bfzf", &.{ "instclose", "cli_verdict", "test", "compiler blood !test" }, "no package ranks a fuzzy match") //
     ++ missing("terminal", &.{"vtebench"}, "nearest: packages/vt, whose parser is measured as packages vt") //
     ++ missing("blood-test", &.{ "cold", "warm", "after an edit" }, "measures the compiler: `blaze test` against `blood test`") //
