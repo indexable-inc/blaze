@@ -262,10 +262,10 @@ test "native complements and same-source shifted operands take one instruction" 
     defer out.deinit(a);
     const expected = [_]u32{
         0xaa20_03e0,
-        enc.subRegShift(0, 0, 0, true, 7),
-        enc.subRegShift(0, 0, 0, false, 7),
-        enc.orrRegShift(0, 0, 0, true, 8),
-        enc.orrRegShift(0, 0, 0, false, 8),
+        enc.subRegShift(0, 0, 0, .lsr, 7),
+        enc.subRegShift(0, 0, 0, .lsl, 7),
+        enc.orrRegShift(0, 0, 0, .lsr, 8),
+        enc.orrRegShift(0, 0, 0, .lsl, 8),
     };
     for (out.fn_byte_offsets.items, expected) |offset, word| {
         // The parameter arrives and the result leaves in X0, so nothing moves.

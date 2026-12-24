@@ -299,6 +299,8 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .shl,
                 .lsr,
                 .asr,
+                .ror,
+                .ror32,
                 .cmp_eq,
                 .cmp_ne,
                 .cmp_lt,

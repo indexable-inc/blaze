@@ -275,7 +275,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
-        switch (g.below(40)) {
+        switch (g.below(42)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -300,6 +300,7 @@ const Generator = struct {
             34, 35 => try g.guarded(),
             36, 37, 38 => try g.shared(),
             39 => try g.choice(),
+            40, 41 => try g.bytewise(),
             else => unreachable,
         }
     }
@@ -407,6 +408,33 @@ const Generator = struct {
             1 => if (v) |x| try b.store32(at, x, 4) else try g.write(try b.load32(at, 0)),
             else => if (v) |x| try b.store64(at, x, 0) else try g.write(try b.load64(at, 0)),
         }
+    }
+
+    /// Reads a word by its bytes, most often in the order of memory, and at times with a store among them.
+    fn bytewise(g: *Generator) !void {
+        const b = g.b;
+        const count = ([_]u32{ 2, 3, 4, 4, 8 })[g.below(5)];
+        const from: u32 = @intCast(g.below(array_bytes - 8));
+        const base = if (g.below(2) == 0) g.array else g.own;
+        const swapped = g.below(6) == 0;
+        const up = if (count <= 4 and g.below(4) == 0) 8 * g.below(4) else 0;
+        const store_at = g.below(3 * count);
+        const join = ([_]Op{ .bit_or, .bit_or, .add, .bit_xor })[g.below(4)];
+        var bytes: [8]Id = undefined;
+        for (bytes[0..count], 0..) |*byte, k| {
+            if (k == store_at) try b.store8(if (g.below(2) == 0) g.array else g.own, try g.read(g.operand()), from + @as(u32, @intCast(g.below(count))));
+            const at = from + @as(u32, @intCast(k));
+            byte.* = if (g.below(2) == 0) try b.load8(base, at) else try b.load8(try b.gep(base, try b.constU64(at), 1), 0);
+        }
+        const first = g.below(count);
+        var all: ?Id = null;
+        for (0..count) |n| {
+            const k = (first + n) % count;
+            const part = try b.shl(bytes[k], try b.constU64(up + 8 * (if (swapped) count - 1 - k else k)));
+            all = if (all) |x| try b.binop(join, .u64, x, part) else part;
+        }
+        try g.write(all.?);
+        if (g.below(5) == 0) try g.write(bytes[0]);
     }
 
     fn call(g: *Generator, array: Id, input: [words]Id) !Id {

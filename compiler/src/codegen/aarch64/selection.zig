@@ -15,24 +15,21 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (lhs[u] != i or (op != .branch and op != .select)) return false,
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (lhs[u] != i or op != .branch) return false,
         .gep => {
-            if (lhs[u] != i or a.locs[lhs[i]].tag == .stack_obj) return false;
-            const size: u32 = switch (op) {
-                .load8, .store8 => 1,
-                .load16, .store16 => 2,
-                .load32, .store32 => 4,
-                .load64, .store64 => 8,
-                else => return false,
-            };
-            const off = switch (op) {
-                .load8, .load16, .load32, .load64 => rhs[u],
-                else => aux[u],
-            };
-            if (off != 0 or (aux[i] != 1 and aux[i] != size)) return false;
+            if (a.locs[lhs[i]].tag == .stack_obj) return false;
+            const size = addresses(func, i, u) orelse return false;
+            if (aux[i] != 1 and aux[i] != size) return false;
         },
-        .shl, .lsr => {
+        .add => {
+            _ = addresses(func, i, u) orelse return false;
+            if (ops[i + 1] == .adds_c) return false;
+            // A sum with a constant is one instruction, and the constant would take one too.
+            for ([_]u32{ lhs[i], rhs[i] }) |v| if (a.locs[v].tag != .reg and a.locs[v].tag != .spill) return false;
+        },
+        .shl, .lsr, .ror => {
             switch (op) {
-                .sub => if (rhs[u] != i) return false,
-                .add, .bit_and, .bit_or, .bit_xor => {},
+                .sub => if (rhs[u] != i or ops[i] == .ror) return false,
+                .add => if (ops[i] == .ror) return false,
+                .bit_and, .bit_or, .bit_xor => {},
                 else => return false,
             }
             // A carry chain can consume either of the next two high additions.
@@ -46,8 +43,28 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
         },
         else => return false,
     }
-    // Expired registers and spill slots survive gaps that do not clobber their home.
-    for ([_]u32{ lhs[i], rhs[i] }) |v| {
+    return survive(func, a, .{ lhs[i], rhs[i] }, i, u);
+}
+
+/// How many bytes `u` reads or writes at the address `i`, and nowhere beside it.
+fn addresses(f: *const Function, i: u32, u: u32) ?u32 {
+    const x = f.insts.get(u);
+    const size: u32 = switch (x.op) {
+        .load8, .store8 => 1,
+        .load16, .store16 => 2,
+        .load32, .store32 => 4,
+        .load64, .store64 => 8,
+        else => return null,
+    };
+    const off = if (x.op.isLoad()) x.rhs else x.aux;
+    return if (x.lhs == i and off == 0 and f.insts.items(.ty)[i].byteWidth() == 8) size else null;
+}
+
+/// Whether both values are still where they were at `i` when `u` runs. Expired registers and spill slots survive gaps
+/// that do not clobber their home.
+fn survive(func: *const Function, a: regalloc.Allocation, values: [2]u32, i: u32, u: u32) bool {
+    const ops = func.insts.items(.op);
+    for (values) |v| {
         const loc = a.locs[v];
         if (loc.tag == .remat or loc.tag == .stack_obj or a.iv_end[v] >= u) continue;
         if (loc.tag != .reg and loc.tag != .spill) return false;
@@ -171,6 +188,22 @@ fn high(func: *const Function, use_count: []const u32, carry: u32, end: u32, sub
 const mir = @import("../mfunc.zig");
 const reg = mir.VReg.of;
 
+/// `base + (index << k)` that took its shift in already is the address of one access of `1 << k` bytes.
+fn scaled(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, end: u32) bool {
+    if (m.op(i) != .add or a.use_count[i] != 1) return false;
+    const u = a.single_user[i];
+    if (u <= i or u >= end) return false;
+    const size = addresses(f, i, u) orelse return false;
+    var inst = m.get(i);
+    if (inst.shift.how != .lsl or @as(u64, 1) << inst.shift.amount != size) return false;
+    if (a.locs[inst.lhs.id()].tag != .reg and a.locs[inst.lhs.id()].tag != .spill) return false;
+    if (!survive(f, a, .{ inst.lhs.id(), inst.rhs.id() }, i, u)) return false;
+    inst.op = if (f.insts.items(.op)[u].isStore()) .str_index else .ldr_index;
+    m.set(i, .{ .op = .folded });
+    m.set(u, inst);
+    return true;
+}
+
 const alu = @import("../selection.zig").alu;
 pub const float = @import("../selection.zig").float;
 
@@ -186,17 +219,21 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
     const lhs = f.insts.items(.lhs);
     const rhs = f.insts.items(.rhs);
     var inst: mir.Inst = switch (ops[i]) {
-        .gep => .{
+        .gep, .add => .{
             .op = if (ops[u].isStore()) .str_index else .ldr_index,
             .lhs = reg(lhs[i]),
             .rhs = reg(rhs[i]),
-            .shift = .{ .amount = @intCast(@ctz(f.insts.items(.aux)[i])) },
+            .shift = .{ .amount = if (ops[i] == .gep) @intCast(@ctz(f.insts.items(.aux)[i])) else 0 },
         },
-        .shl, .lsr => .{
+        .shl, .lsr, .ror => .{
             .op = alu(ops[u]).?,
             .lhs = reg(if (rhs[u] == i) lhs[u] else rhs[u]),
             .rhs = reg(lhs[i]),
-            .shift = .{ .amount = @intCast(f.constValueAt(rhs[i])), .right = ops[i] == .lsr },
+            .shift = .{ .amount = @intCast(f.constValueAt(rhs[i])), .how = switch (ops[i]) {
+                .shl => .lsl,
+                .lsr => .lsr,
+                else => .ror,
+            } },
         },
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => .{
             .op = if (ops[u] == .branch) .cmp_branch else .cmp_select,
@@ -204,7 +241,7 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
         },
         else => unreachable,
     };
-    if (inst.op == .and_ and inst.shift.right and ops[inst.lhs.id()] == .const_u64) {
+    if (inst.op == .and_ and inst.shift.how == .lsr and ops[inst.lhs.id()] == .const_u64) {
         const mask = f.constValueAt(inst.lhs.id());
         const width = @ctz(~mask);
         if (width < 64 and mask & (mask +% 1) == 0) {
@@ -368,7 +405,10 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 v.* = vector(m, f, a, first, i, v.op, vectors);
                 continue;
             },
-            .add, .sub, .and_, .orr, .eor => if (m.rows.items(.shift)[i].amount != 0) continue,
+            .add, .sub, .and_, .orr, .eor => if (m.rows.items(.shift)[i].amount != 0) {
+                _ = scaled(m, f, a, i, end);
+                continue;
+            },
             .expand => {},
             .folded, .cmp_branch, .cmp_select, .ldr_index, .str_index, .ubfx, .extr, .adds_adc, .subs_sbc => continue,
         }

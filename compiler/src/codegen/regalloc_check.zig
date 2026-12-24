@@ -687,7 +687,7 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn shiftOperand(c: *const Self, v: u32) bool {
-            return (c.deferred[v] or (v >= c.first and v < c.last)) and (c.ops[v] == .shl or c.ops[v] == .lsr);
+            return (c.deferred[v] or (v >= c.first and v < c.last)) and (c.ops[v] == .shl or c.ops[v] == .lsr or c.ops[v] == .ror);
         }
 
         fn member(c: *Self, i: u32) Error!void {
@@ -726,7 +726,7 @@ pub fn For(comptime Isa: type) type {
         /// Records which operands may not trade places.
         fn describe(c: *Self, i: u32, l: u28, r: u28, x: u28) Error!void {
             switch (c.ops[i]) {
-                .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fsub, .fdiv => try c.pair(.arith, l, r),
+                .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .ror, .ror32, .fsub, .fdiv => try c.pair(.arith, l, r),
                 .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try c.pair(.compare, l, r),
                 // x86 compares the other way round so that NaN fails.
                 .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
@@ -1557,7 +1557,7 @@ pub fn For(comptime Isa: type) type {
                 // Untouched since the pad began, which only the unwinder enters.
                 .caught => return cell.tag == .in and cell.val == c.in.abi.result[0],
                 .copy, .reinterpret => if (try c.isCopy(cell, c.lhs[i])) return true,
-                .shl, .lsr, .asr => if (c.ops[c.rhs[i]] == .const_u64 and c.in.f.constValueAt(c.rhs[i]) & (if (c.in.f.insts.items(.ty)[i] == .u16) @as(u64, 15) else 63) == 0) {
+                .shl, .lsr, .asr, .ror => if (c.ops[c.rhs[i]] == .const_u64 and c.in.f.constValueAt(c.rhs[i]) & (if (c.in.f.insts.items(.ty)[i] == .u16) @as(u64, 15) else 63) == 0) {
                     if (try c.isCopy(cell, c.lhs[i])) return true;
                 },
                 .select => if (c.leaf(c.rhs[i]) == c.leaf(c.aux[i]) and try c.isCopy(cell, c.rhs[i])) return true,

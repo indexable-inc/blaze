@@ -36,6 +36,14 @@ test "what is decided from facts keeps what random programs do" {
     }.pass));
 }
 
+test "bytes read at once keep what random programs do" {
+    try check(std.testing.allocator, 400, each(struct {
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            _ = try @import("../gather.zig").run(a, f, scratch);
+        }
+    }.pass));
+}
+
 test "rotated loops keep what random programs do" {
     try check(std.testing.allocator, 400, each(struct {
         fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {

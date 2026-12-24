@@ -364,7 +364,7 @@ fn instruction(r: *Reader) ?Step {
         },
         0xc1, 0xd3 => {
             const kind = m.reg & 7;
-            if (!r.wide or (kind != 4 and kind != 5 and kind != 7)) return null;
+            if (kind != 1 and (!r.wide or kind != 4 and kind != 5 and kind != 7)) return null;
             if (op == 0xd3) return .{ .kind = .op, .rd = rm, .a = rm, .b = RCX, .order = .arith, .flags_out = true };
             _ = r.byte();
             return .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true };
