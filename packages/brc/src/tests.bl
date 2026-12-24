@@ -46,3 +46,19 @@ fn every_number_is_read() {
         }
     }
 }
+
+#[test]
+fn fast_temperatures_match_the_row_parser_on_arbitrary_bytes() {
+    // Mutating the high bytes of the final case used to overflow the digit check.
+    for row in [b"0.1\nxxxx", b"12.3\nxxx", b"-4.5\nxxx", b"-67.8\nxx", &[0xff; 8]] {
+        for at in 0..8 {
+            for byte in 0..=255u8 {
+                let mut sample = *row;
+                sample[at] = byte;
+                let scalar = sample.iter().position(|&c| c == b'\n')
+                    .and_then(|n| tenths(&sample[..n]).map(|value| (value, n + 1)));
+                assert_eq!(tenths_line(u64::from_le_bytes(sample)), scalar, "{sample:?}");
+            }
+        }
+    }
+}
