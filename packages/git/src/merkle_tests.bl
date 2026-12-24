@@ -130,7 +130,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         let mut git_src = MemStore::new(alloc);
         let mut all_src_oids = with alloc = alloc { Scratch::new() };
 
-        // Build tricky blobs (empty, text, binary, symlink target).
+        // Build tricky blobs (empty, text, binary).
         let n_blobs = tape.int_in(3usize..=6, "blobs");
         let mut blob_oids = with alloc = alloc { Scratch::new() };
         let mut blob_bodies = with alloc = alloc { Scratch::new() };
@@ -147,6 +147,10 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
                 all_src_oids.push(oid);
             }
         }
+        // A link has a target that a worktree may have. A commit refuses others, and a drawn body
+        // can be one: it can end in a space or have a backslash.
+        let link_oid = git_src.write_object(ObjectKind::Blob, b"a/run.sh").expect("write link");
+        with alloc = alloc { all_src_oids.push(link_oid); }
 
         // Build nested subdirectory `a/` with tricky sibling names `a-b` and `a.txt` so
         // `git_tree_name_cmp` puts `a-b` BEFORE dir `a` (since '-' = 0x2d < '/' = 0x2f)!
@@ -171,7 +175,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
                 &[
                     TreeBuildEntry { mode: 0o100644, name: b"a-b", oid: blob_oids[0] },
                     TreeBuildEntry { mode: 0o040000, name: b"a", oid: sub_tree_oid },
-                    TreeBuildEntry { mode: 0o120000, name: b"link", oid: blob_oids[1] },
+                    TreeBuildEntry { mode: 0o120000, name: b"link", oid: link_oid },
                     TreeBuildEntry { mode: 0o160000, name: b"submod", oid: submod_oid },
                 ],
                 &mut root_tree_buf,
