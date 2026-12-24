@@ -289,6 +289,17 @@ pub const Draft = struct {
             if (g.asked != 0 or g.terms.len != 1 or d.ones(g.terms[0].value) != null or d.bits(g.terms[0].value) != 64) continue;
             g.vectors = @min(most_at_once, d.most / 2);
         }
+        // When the loaded words go straight into a sum there are no other vectors
+        // to keep live. Reuse the accumulators for four loads each before the next
+        // test of the counter. The tail still uses one register at a time.
+        if (d.growths.len == 1 and form.accesses.len == 1) {
+            const g = d.growths[0];
+            if (g.vectors != 0 and g.terms[0].value == form.accesses[0].inst) {
+                std.debug.assert(g.asked == 0);
+                std.debug.assert(d.least == 64);
+                d.most = d.lanes() * g.vectors * 4;
+            }
+        }
     }
 
     /// The one block that goes back to the head.
