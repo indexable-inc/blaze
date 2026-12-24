@@ -154,3 +154,49 @@ fn a_key_is_the_part_of_the_line_between_its_places() {
     assert_eq!(part(at(5, 0, false), None, None), "");
     assert!(Key { kind: Kind::Text, filter: Filter::default(), ..Key::line() }.to.is_none());
 }
+
+#[test]
+fn repeated_lines_preserve_stable_keys_and_run_boundaries() {
+    let data = b"1 first\n1 later\n1 first\n".repeat(32_000);
+    let stable = Sorter { order: Order { last_resort: false, ..order("n") }, .. };
+    assert_eq!(sorted(&stable, &[&data]), data);
+    let mut expected = b"1 first\n".repeat(64_000);
+    expected.extend_from_slice(&b"1 later\n".repeat(32_000));
+    for memory in [300_000, 1 << 30] {
+        let sorter = Sorter { memory, threads: 2, .. };
+        assert!(sorted(&sorter, &[&data]) == expected);
+        let unique = Sorter { unique: true, ..sorter };
+        assert_eq!(sorted(&unique, &[&data]), b"1 first\n1 later\n");
+    }
+}
+
+#[test]
+fn batched_lines_have_one_delimiter_per_copy() {
+    let mut out = pieces::Gather::of_size(Vec::new(), 113);
+    let mut expected = Vec::new();
+    for width in [0, 1, 6, 7, 8, 9, 65, 510, 511, 512, 1024] {
+        let line = vec![b'l'; width];
+        for copies in [0, 1, 2, 3, 23, 1025] {
+            crate::put_copies(mut out, &line, 0, copies).unwrap();
+            for _ in 0..copies {
+                expected.extend_from_slice(&line);
+                expected.push(0);
+            }
+        }
+    }
+    assert!(out.finish().unwrap() == expected);
+}
+
+#[test]
+fn merging_parts_restores_every_copy() {
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    for i in (0..5000).rev() {
+        input.extend_from_slice(format!("record {i:04}\n").as_bytes());
+    }
+    for i in 0..5000 {
+        expected.extend_from_slice(format!("record {i:04}\n").repeat(6).as_bytes());
+    }
+    let sorter = Sorter { threads: 2, .. };
+    assert!(sorted(&sorter, &[&input.repeat(6)]) == expected);
+}

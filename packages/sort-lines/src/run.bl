@@ -3,16 +3,98 @@
 use crate::Order;
 use crate::merge::{self, Source};
 use sort_records::{Keyed, NoRoom, Span, sort_keyed, sort_spans};
+use std::hash::BuildHasher;
 use std::io::{Error, Read, Result};
 
 /// Bytes asked of a source before its lines are looked for, so that they still are in the cache.
 const PIECE: u64 = 256 << 10;
+
+/// For runs with many repetitions, sort one record per distinct line and
+/// restore its multiplicity when giving the result. A collision never changes
+/// the order. After a bounded probe, index a line normally.
+#[derive(Default)]
+type Counts(slots: Vec<Slot>)
+
+#[derive(Clone, Copy)]
+type Slot(tag: u64, start: u32, count: u32)
+
+const PROBES: usize = 8;
+const EMPTY: Slot = Slot { tag: 0, start: 0, count: 0 };
+
+/// Up to seven bytes plus their length fit in one word. A longer line
+/// stores just its length and a marker, and still compares byte for byte.
+#[inline]
+fn identify(text: &[u8], span: Span) -> (u64, usize) {
+    if span.len < 8 {
+        let tag = span.head(text, 0) | u64::from(span.len);
+        (tag, blaze_hash::FixedState.hash_one(tag) as usize)
+    } else {
+        let tag = (u64::from(span.len) << 8) | 255;
+        (tag, blaze_hash::FixedState.hash_one(span.of(text)) as usize)
+    }
+}
+
+impl Counts {
+    /// A small sample decides whether the table is worth its space. Hashes
+    /// in the sample are only estimates. Every actual hit compares the bytes.
+    fn begin(mut self, text: &[u8], last: u8, limit: usize) {
+        if text.len() < PIECE as usize || limit < PIECE as usize { return; }
+        let mut recent = [0u64; 4096];
+        let mut start = 0;
+        let mut hits = 0;
+        for end in memchr::memchr_iter(last, text).take(8192) {
+            let hash = blaze_hash::FixedState.hash_one(&text[start..end]);
+            let at = hash as usize % recent.len();
+            hits += usize::from(recent[at] == hash);
+            recent[at] = hash;
+            start = end + 1;
+        }
+        if hits < 64 { return; }
+        // Reserve at most one eighth of the budget. The extra slots at the
+        // end let a probe stay contiguous even at the last bucket.
+        let room = (limit / 8 / size_of::<Slot>() - (PROBES - 1)).min(1 << 18);
+        let slots = (1usize << room.ilog2()) + PROBES - 1;
+        if self.slots.try_reserve_exact(slots).is_ok() {
+            self.slots.resize(slots, EMPTY);
+        }
+    }
+
+    #[inline]
+    fn record(mut self, text: &[u8], span: Span) -> bool {
+        if self.slots.is_empty() { return false; }
+        let (tag, hash) = identify(text, span);
+        let at = hash & (self.slots.len() - PROBES);
+        for slot in &mut self.slots[at..at + PROBES] {
+            if slot.count == 0 {
+                *slot = Slot { tag, start: span.start, count: 1 };
+                return false;
+            }
+            let first = Span { start: slot.start, len: span.len };
+            if slot.tag == tag && (span.len < 8 || first.of(text) == span.of(text)) {
+                slot.count += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn copies(self, text: &[u8], span: Span) -> u32 {
+        if self.slots.is_empty() { return 1; }
+        let at = identify(text, span).1 & (self.slots.len() - PROBES);
+        for slot in &self.slots[at..at + PROBES] {
+            if slot.count == 0 { break; }
+            if slot.start == span.start { return slot.count; }
+        }
+        1
+    }
+}
 
 /// Lines, in the order they came in until [`Run::sort`] is called.
 #[derive(Default)]
 pub(crate) type Run(
     text: Vec<u8>,
     lines: Vec<Keyed<Span>>,
+    counts: Counts,
     /// Where the line begins whose end was not read yet.
     open: usize,
     /// Lines whose keys are not exact: see [`Order::image`].
@@ -28,7 +110,7 @@ impl Run {
 
     /// The memory of the text, the lines, and the spare room that sorting them takes.
     fn size(self) -> usize {
-        self.text.len() + self.lines.len() * 2 * size_of::<Keyed<Span>>()
+        self.text.len() + self.lines.len() * 2 * size_of::<Keyed<Span>>() + self.counts.slots.len() * size_of::<Slot>()
     }
 
     pub(crate) fn is_empty(self) -> bool {
@@ -50,6 +132,11 @@ impl Run {
                 }
                 return Ok(true);
             }
+            // Stable keys can put different lines between two identical ones.
+            if from == 0 && (order.last_resort || order.is_plain()) {
+                let budget = limit.min(self.text.capacity().saturating_mul(2));
+                self.counts.begin(&self.text, last, budget);
+            }
             self.index(from, order, last)?;
         }
     }
@@ -61,6 +148,9 @@ impl Run {
             let line = &self.text[self.open..from + at];
             let start = u32::try_from(self.open).map_err(long)?;
             let len = u32::try_from(line.len()).map_err(long)?;
+            let span = Span { start, len };
+            self.open = from + at + 1;
+            if self.counts.record(&self.text, span) { continue; }
             // Sorting by bytes makes keys of its own.
             let key = if order.is_plain() {
                 0
@@ -69,8 +159,7 @@ impl Run {
                 self.inexact += usize::from(!image.exact);
                 image.key
             };
-            self.lines.push(Keyed { key, value: Span { start, len } });
-            self.open = from + at + 1;
+            self.lines.push(Keyed { key, value: span });
         }
         Ok(())
     }
@@ -79,23 +168,25 @@ impl Run {
     pub(crate) fn clear(mut self) {
         self.text.drain(..self.open);
         self.lines.clear();
+        self.counts.slots.clear();
         self.inexact = 0;
         self.open = 0;
     }
 
     /// Sorts the lines on `threads` threads, and gives them as [`merge::merge`] does.
     pub(crate) fn give(
-        mut self, order: &Order, threads: usize, unique: bool, mut sink: impl FnMut(&[u8]) -> Result<()>,
+        mut self, order: &Order, threads: usize, unique: bool, mut sink: impl FnMut(&[u8], u32) -> Result<()>,
     ) -> Result<()> {
         let parts = self.sort(order, threads)?;
-        let [only] = &parts[..] else { return merge::merge(move parts, order, unique, mut sink) };
+        let [only] = &parts[..] else { return merge::merge(move parts, order, unique, mut |line: &[u8]| sink(line, 1)) };
         let mut last: Option<&[u8]> = None;
         for line in only.lines.as_slice() {
+            let copies = if unique { 1 } else { only.counts.copies(only.text, line.value) };
             let line = line.value.of(only.text);
             if unique && last.replace(line).is_some_and(|last| order.same(last, line)) {
                 continue;
             }
-            sink(line)?;
+            sink(line, copies)?;
         }
         Ok(())
     }
@@ -122,7 +213,7 @@ impl Run {
             })
         });
         sorted.map_err(Error::other)?;
-        Ok(self.lines.chunks(share).map(|lines| Listed { text, lines: lines.iter() }).collect())
+        Ok(self.lines.chunks(share).map(|lines| Listed { text, lines: lines.iter(), counts: &self.counts, left: 0 }).collect())
     }
 }
 
@@ -158,7 +249,7 @@ fn sort_lines(text: &[u8], lines: &mut [Keyed<Span>], spare: &mut [Keyed<Span>],
 }
 
 /// Sorted lines in memory.
-pub(crate) type Listed<'a>(text: &'a [u8], lines: std::slice::Iter<'a, Keyed<Span>>)
+pub(crate) type Listed<'a>(text: &'a [u8], lines: std::slice::Iter<'a, Keyed<Span>>, counts: &'a Counts, left: u32)
 
 impl Source for Listed<'_> {
     fn line(self) -> Option<&[u8]> {
@@ -166,7 +257,52 @@ impl Source for Listed<'_> {
     }
 
     fn advance(mut self) -> Result<()> {
-        self.lines.next();
+        if self.left == 0 {
+            let Some(line) = self.lines.as_slice().first() else { return Ok(()) };
+            self.left = self.counts.copies(self.text, line.value);
+        }
+        self.left -= 1;
+        if self.left == 0 { self.lines.next(); }
         Ok(())
+    }
+}
+
+#[test]
+fn duplicate_records_share_one_sort_key() {
+    let text = b"abcd\na\0b\n\n1\nlong common prefix a\nlong common prefix b\n".repeat(10_000);
+    let mut run = Run::default();
+    run.expect(text.len());
+    let mut input = text.as_slice();
+    let order = Order { keys: Vec::new(), separator: None, reverse: true, last_resort: true };
+    assert!(run.fill(mut input, &order, b'\n', 1 << 30).unwrap());
+    assert_eq!(run.lines.len(), 6);
+    let mut result = Vec::new();
+    run.give(&order, 1, false, mut |line: &[u8], copies: u32| {
+        for _ in 0..copies {
+            result.extend_from_slice(line);
+            result.push(b'\n');
+        }
+        Ok(())
+    }).unwrap();
+    let mut expected = text[..text.len()-1].split(|byte| *byte == b'\n').collect::<Vec<_>>();
+    expected.sort_unstable_by(|a, b| b.cmp(a));
+    for (a, b) in result.split(|byte| *byte == b'\n').zip(move expected) { assert_eq!(a, b); }
+    assert_eq!(result.len(), text.len());
+}
+
+#[test]
+fn bounded_probes_never_combine_different_bytes() {
+    // A one-bucket table forces every line to probe the same slots.
+    let mut counts = Counts { slots: vec![EMPTY; PROBES] };
+    let text = b"\na\na\0\na\0\0\n0123456\n01234567\nabcdefghA\nabcdefghB\nx\ny\n";
+    for pass in 0..2 {
+        let mut start = 0;
+        for (i, end) in memchr::memchr_iter(b'\n', text).enumerate() {
+            let span = Span { start: start as u32, len: (end - start) as u32 };
+            let repeated = pass > 0 && i < PROBES;
+            assert_eq!(counts.record(text, span), repeated);
+            assert_eq!(counts.copies(text, span), if repeated { 2 } else { 1 });
+            start = end + 1;
+        }
     }
 }
