@@ -269,8 +269,9 @@ fn buildBlaze(b: *std.Build) void {
             swarm.stack_size = stack_bytes;
             const replay = b.addRunArtifact(swarm);
             quick.dependOn(&replay.step);
-            const tools = b.step("test-tools", "Run the generated corpus, MCP conversation and maintainer tests");
-            tools.dependOn(&replay.step);
+            // The full test-suite already replays the corpus. Only quick needs
+            // a separate filtered binary because it does not run that suite.
+            const tools = b.step("test-tools", "Run the MCP conversation and maintainer tests");
             tools.dependOn(&greeting.step);
             tools.dependOn(dev_tests);
             if (filters.len == 0) run_step.dependOn(tools);
