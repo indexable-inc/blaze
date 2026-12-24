@@ -106,6 +106,13 @@ const instances = [_]Case{
     // What ends the value is a local `Hd`, and the bound of `B` is about one that the caller has.
     .{ null, contexts ++ alike ++ "impl<'a> Long for Hd<'a> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
     .{ "dangling", contexts ++ alike ++ "impl Long for Hd<'static> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
+    // The impl makes the local lifetime the caller's.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a> Long for Two<'a, 'a> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    .{ null, contexts ++ alike ++ pairs ++ "impl<'a, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    // Here the local one would have to outlive the caller's.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a: 'b, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(tie(&n), r); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
+    // A loss: this one is right. The impl has a condition, so only the bound of `B` is asked, and it is about the caller's lifetimes.
+    .{ "dangling", contexts ++ alike ++ pairs ++ "impl<'a: 'b, 'b> Long for Two<'a, 'b> {}" ++ mixed ++ "let k = Two(r, tie(&n)); let _v = value; 2 }", "let x = 1; f(Both(Two(tie(&x), tie(&x)), 2), tie(&x), Slow(1))" },
     // The instance knows the value of `impl Walk`, and the signature of `walk` does not say which lifetimes are in it.
     .{ null, contexts ++ walks ++ "fn keys<A>(t: &Table<A>, h: &mut Heap) -> i32 { let mut w = t.walk(); let mut e = Bag(0, w.step()); e.1 = w.step(); e.end(h); 1 }", "let mut h = Heap(0); keys(&Table(2, 3), &mut h)" },
     // The loan behind that value is still there when the argument ends.
@@ -114,6 +121,7 @@ const instances = [_]Case{
     // The function around the closure proved `&'a &'b i32` well formed for it, and the impl of `Show` asks that.
     .{ null, contexts ++ calls ++ "fn go<T: Show>(x: T) -> i32 { text(|| { let _y = x; }) }", "let n = 1; go(&&n)" },
     .{ null, contexts ++ calls ++ "fn item<T: Show>() {} fn go<T: Show>(_x: T) -> i32 { text(item::<T>) }", "let n = 1; go(&&n)" },
+    .{ "unproved_loan", contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
     .{ "linear_drop", "", "drop(open()); 0" },
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
     .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
@@ -145,6 +153,14 @@ const alike =
     \\
 ;
 const ends = " fn f<T, B: Long>(b: Both<B>, value: T) -> i32 { let n = 1; let k = Hd(&n); let _v = value; 2 }";
+/// `Tie` keeps its lifetime exact, so none of the two in `Two` can become shorter.
+const pairs =
+    \\struct Tie<'a>(*mut &'a i32);
+    \\fn tie<'a>(_x: &'a i32) -> Tie<'a> { Tie(0 as *mut &'a i32) }
+    \\struct Two<'a, 'b>(Tie<'a>, Tie<'b>);
+    \\
+;
+const mixed = " fn f<'r, T, B: Long>(b: Both<B>, r: Tie<'r>, value: T) -> i32 { let n = 1; ";
 const walks =
     \\trait Walk { type Item; fn step(&mut self) -> Self::Item; }
     \\struct By<'a, A>(&'a A);
@@ -343,6 +359,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
     try audit.expect(.{ .drop_with = 9 });
+    try audit.expect(.{ .drop_with = 6 });
 }
 
 test "rust.ext_effects drop_with transfers glue on return, residual and unwind" {
