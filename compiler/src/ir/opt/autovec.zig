@@ -1022,7 +1022,6 @@ const EmbeddedUnroll = struct {
     aux_iv: u32 = none,
     aux_init: u32 = none,
     aux_step: u64 = 0,
-    aux_next: u32 = none,
     kind: Combine,
 
     fn lanes(k: EmbeddedUnroll) usize {
@@ -1097,7 +1096,6 @@ fn matchEmbeddedUnroll(f: *const F, loop: loops.Counted) ?EmbeddedUnroll {
         .aux_iv = loop.aux_iv,
         .aux_init = loop.aux_init,
         .aux_step = loop.aux_step,
-        .aux_next = loop.aux_next,
         .kind = kind,
     };
 }
@@ -1125,7 +1123,10 @@ fn mapOperand(e: *loops.Emitter, id: u32, body_start: u32, body_end: u32, header
     if (id == iv) return cur_iv;
     if (aux_iv != none and id == aux_iv) return cur_aux;
     if (id == acc) return cur_acc;
-    if (id > body_start and id < body_end) return local[id - body_start];
+    if (id > body_start and id < body_end) {
+        std.debug.assert(local[id - body_start] != none);
+        return local[id - body_start];
+    }
     if (id > header_start and id < header_end) {
         const lit = e.f.insts.get(id);
         std.debug.assert(lit.op == .const_u64);
@@ -1139,7 +1140,6 @@ fn cloneBody(e: *loops.Emitter, k: EmbeddedUnroll, cur_iv: u32, cur_aux: u32, cu
     const header = e.f.blocks.items[k.header];
     var local: [max_embedded_body + 2]u32 = @splat(none);
     for (body.inst_start + 1..body.inst_end - 1) |id| {
-        if (k.aux_next != none and id == k.aux_next) continue;
         var x = e.f.insts.get(id);
         var inputs = x.directOperands();
         while (inputs.next()) |use| {
@@ -1906,4 +1906,52 @@ test "autovec adds two f32 views with a shared count" {
         if (op == .vector and ssa.VectorOp.decode(aux) == .vadd_f32x4) return;
     }
     return error.TestExpectedEqual;
+}
+
+test "an unrolled body may read what its second counter is next" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var module: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "ring", &.{ .u64, .u64 }, .u64);
+    const head = blk: {
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        break :blk try b.createBlock();
+    };
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    for ([_]u64{ 0, 5, 0 }, 0..) |init, v| try b.writeVar(@intCast(v), 0, try b.constU64(init));
+    const n = try b.param(0);
+    const x = try b.param(1);
+    try b.jump(head);
+    b.switchToBlock(head);
+    try b.branch(try b.cmp(.cmp_ult, try b.readVar(0, head), n), body, exit);
+    try b.sealBlock(body);
+    b.switchToBlock(body);
+    const i = try b.readVar(0, body);
+    const next = try b.add(try b.readVar(1, body), try b.constU64(3));
+    const seen = try b.mul(try b.bitXor(next, x), try b.add(i, x));
+    try b.writeVar(2, body, try b.add(try b.readVar(2, body), seen));
+    try b.writeVar(1, body, next);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try b.sealBlock(exit);
+    b.switchToBlock(exit);
+    try b.ret(try b.readVar(2, exit));
+    try module.functions.append(a, try b.finish());
+    const f = &module.functions.items[0];
+    var want: [14]u64 = undefined;
+    const Run = struct {
+        fn one(m: *const ssa.Module, to: Allocator, count: usize) !u64 {
+            var run_: ssa.Interp = .init(to, m, .{});
+            return (try run_.call(0, &.{ .{ .word = count }, .{ .word = 77 } })).bits();
+        }
+    };
+    for (&want, 0..) |*w, count| w.* = try Run.one(&module, a, count);
+    try t.expect(try unroll(a, f, a));
+    try ssa.validateFunc(a, f, null);
+    for (want, 0..) |w, count| try t.expectEqual(w, try Run.one(&module, a, count));
 }

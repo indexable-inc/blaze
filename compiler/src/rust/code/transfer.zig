@@ -63,12 +63,12 @@ pub fn emit(c: *C, s: Spec, args: []const g.Operand) !void {
     } else null;
     if (s.routine()) |name| if (!arrays.isShort(b, bytes) and try calledWithin(c, name, dest, second, bytes, room)) return;
     const unit: u8 = if (s.@"volatile") @intCast(@min(info.alignment, 8)) else arrays.unitOf(info.size);
-    if (s.kind != .fill) return arrays.transferBytes(c, dest, unit, bytes, .{ .copy = second }, .{ .ascending = s.kind == .copy, .empty = true, .each = s.@"volatile" });
+    if (s.kind != .fill) return arrays.transferBytes(c, dest, unit, bytes, .{ .copy = second }, .{ .ascending = s.kind == .copy, .each = s.@"volatile" });
     const word: arrays.Source = .{ .fill = try b.mul(second, try b.constU64(0x0101010101010101)) };
-    if (s.@"volatile" or unit == 8) return arrays.transferBytes(c, dest, unit, bytes, word, .{ .empty = true, .each = s.@"volatile" });
+    if (s.@"volatile" or unit == 8) return arrays.transferBytes(c, dest, unit, bytes, word, .{ .each = s.@"volatile" });
     const whole = try b.bitAnd(bytes, try b.constU64(~@as(u64, 7)));
-    try arrays.transferBytes(c, dest, 8, whole, word, .{ .empty = true });
-    try arrays.transferBytes(c, try b.add(dest, whole), unit, try b.sub(bytes, whole), word, .{ .empty = true });
+    try arrays.transferBytes(c, dest, 8, whole, word, .{});
+    try arrays.transferBytes(c, try b.add(dest, whole), unit, try b.sub(bytes, whole), word, .{});
 }
 
 /// A target without the C library has no such routine, and its programs copy in a loop.
