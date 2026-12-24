@@ -261,6 +261,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try otherDoor(a, io, env, dir, &.{ program, "eval", "--grant", "env=" ++ given, asks }, "", canary, "");
     try otherDoor(a, io, env, dir, &.{ program, "repl" }, sees ++ "\n", "false\n", env_hint);
     try otherDoor(a, io, env, dir, &.{ program, "repl", "--grant", "env=" ++ given }, asks ++ "\n", canary, "");
+    try newcomer(a, io, env, program, dir);
 }
 
 fn otherDoor(a: A, io: Io, env: *const std.process.Environ.Map, dir: S, argv: []const S, input: S, out: S, err: S) !void {
@@ -283,6 +284,80 @@ fn otherDoor(a: A, io: Io, env: *const std.process.Environ.Map, dir: S, argv: []
     }
     try expect(out, said[0], false);
     try expect(err, said[1], false);
+}
+
+const fetching = "  fetching the source of the standard library\n";
+
+/// Whether a first cell had to do without the library: there is no network, or no release has published this library yet.
+/// The message must then say so.
+fn without(text: S) !bool {
+    try expect(fetching, text, false);
+    if (std.mem.find(u8, text, "not fetched: ") == null) return false;
+    try expect("A cell needs the source of the standard library. The next cell tries again.\n", text, false);
+    return true;
+}
+
+/// The first thing that a new installation runs is a cell, and its home folder is empty.
+fn newcomer(a: A, io: Io, given_env: *const std.process.Environ.Map, program: S, dir: S) !void {
+    const root = try Io.Dir.cwd().openDir(io, dir, .{});
+    defer root.close(io);
+    var env = try given_env.clone(a);
+    try env.put("HOME", try std.fs.path.join(a, &.{ dir, "home" }));
+
+    // Two that start at once fetch once.
+    try root.createDirPath(io, "home");
+    try root.writeFile(io, .{ .sub_path = "input", .data = "1 + 1\n2 + 1\n" });
+    var children: [2]std.process.Child = undefined;
+    const names = [2][2]S{ .{ "out", "err" }, .{ "other-out", "other-err" } };
+    for (&children, names) |*child, name| {
+        const in = try root.openFile(io, "input", .{});
+        defer in.close(io);
+        const out = try root.createFile(io, name[0], .{});
+        defer out.close(io);
+        const err = try root.createFile(io, name[1], .{});
+        defer err.close(io);
+        child.* = try std.process.spawn(io, .{ .argv = &.{ program, "repl", "--limit", patient }, .cwd = .{ .path = dir }, .environ_map = &env, .stdin = .{ .file = in }, .stdout = .{ .file = out }, .stderr = .{ .file = err } });
+    }
+    for (&children) |*child| _ = try child.wait(io);
+    var fetches: usize = 0;
+    var absent = false;
+    for (names) |name| {
+        const out = try root.readFileAlloc(io, name[0], a, .unlimited);
+        const err = try root.readFileAlloc(io, name[1], a, .unlimited);
+        const said = std.mem.count(u8, err, fetching);
+        fetches += said;
+        if (said != 0 and try without(err)) {
+            absent = true;
+            // The second cell tried again.
+            if (said != 2) return error.TriedOnce;
+        } else {
+            try expect("2\n", out, false);
+            try expect("3\n", out, false);
+        }
+    }
+    if (!absent and fetches != 1) {
+        print("mcp: two sessions fetched the library {d} times\n", .{fetches});
+        return error.FetchedTwice;
+    }
+    print("            repl in an empty home folder: {s}\n", .{if (absent) "the library is not published or not reachable, and the message says so" else "fetched once"});
+
+    try root.deleteTree(io, "home");
+    try root.createDirPath(io, "home");
+    var c = try Client.open(a, io, &env, program, &.{ "--limit", patient }, dir);
+    defer c.child.kill(io);
+    try c.hello();
+    const first = try c.cell("1 + 1");
+    if (try without(first.text)) {
+        if (!first.failed or !try without((try c.cell("1 + 1")).text)) return error.WrongEnd;
+        // It comes while the session runs. A link would lead out of the home folder, which is refused.
+        var it = (try root.openDir(io, "home/.blaze/library", .{ .iterate = true })).iterate();
+        const digest = (try it.next(io) orelse return error.NoLockFile).name;
+        const from = try std.fs.path.join(a, &.{ given_env.get("HOME") orelse return error.MissingHome, ".blaze/library", digest, "library" });
+        const copied = try std.process.run(a, io, .{ .argv = &.{ "cp", "-R", from, try std.fs.path.join(a, &.{ "home/.blaze/library", digest }) }, .cwd = .{ .path = dir } });
+        if (!copied.term.success()) return error.LibraryNotCopied;
+    }
+    try c.wants("1 + 1", false, &.{"2\n"});
+    try c.leave();
 }
 
 pub fn main(init: std.process.Init) !u8 {
