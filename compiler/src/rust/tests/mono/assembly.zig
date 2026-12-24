@@ -313,3 +313,31 @@ test "rust.code an instruction of the ARM processor stays one operation in the b
     }
     try std.testing.expectEqual(4, most);
 }
+
+test "rust.code an instruction of the ARM processor on a float keeps its types" {
+    const ssa = @import("../../../ir/ssa/mod.zig");
+    const Value = @import("../../names/cfg.zig").Value;
+    inline for (.{ .{ "f32", "llvm.aarch64.neon.frecpe.f32" }, .{ "f64", "llvm.aarch64.neon.frecpe.f64" } }) |row| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{ .target = .apple_arm64, .cfg = &[_]Value{ .{ .key = "target_os", .value = "macos" }, .{ .key = "target_arch", .value = "aarch64" } } };
+        errdefer std.debug.print("fault {?s}\n", .{product.fault});
+        const source = try std.mem.concat(a, u8, &.{
+            mono.fixture[0..std.mem.find(u8, mono.fixture, "fn leaf").?],
+            "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} unsafe extern \"llvm-intrinsic\"{#[link_name=\"" ++ row[1] ++ "\"] fn guess(_:" ++ row[0] ++ ")->" ++ row[0] ++ ";} " ++
+                "#[inline(never)] unsafe fn g(x:" ++ row[0] ++ ")->" ++ row[0] ++ "{unsafe{guess(x)}} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{g(3.25);} 0}",
+        });
+        try compile.single(a, source, null, &product);
+        const m = &product.module;
+        for (m.functions.items) |*f| if (f.machine == null) try ssa.validateFunc(a, f, m);
+        _ = try @import("../../../ir/opt.zig").optimizeModule(a, m);
+        for (m.functions.items) |*f| {
+            if (f.machine != null) continue;
+            errdefer {
+                for (f.insts.items(.op), f.insts.items(.ty), f.insts.items(.lhs), f.insts.items(.rhs), f.insts.items(.aux), 0..) |op, t, l, r, x, i| std.debug.print("{d} {t} {t} {d} {d} {x}\n", .{ i, op, t, l, r, x });
+            }
+            try ssa.validateFunc(a, f, m);
+        }
+    }
+}

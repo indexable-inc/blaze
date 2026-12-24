@@ -111,9 +111,13 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     for (tys, ops) |t, op| count += @intFromBool(t.isVector() or op == .store128 or op == .v128);
     if (count == 0) return null;
     if (source.insts.len + 8 * count >= NONE or source.call_args.items.len + 5 * count >= NONE) return error.UnsupportedOp;
-    ssa.validateFunc(a, source, null) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.UnsupportedOp,
+    ssa.validateFunc(a, source, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            // An optimizer pass broke the function. Without its name and the reason nobody could find which.
+            if (!@import("builtin").is_test) std.log.err("the optimizer left {s} wrong: {t}", .{ source.name, err });
+            return error.UnsupportedOp;
+        },
     };
     var b: Builder = .{ .a = a, .source = source, .out = source.emptyBody() };
     errdefer b.out.deinit(a);
