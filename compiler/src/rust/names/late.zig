@@ -755,7 +755,7 @@ pub const Walk = struct {
         const depth = w.depth;
         defer w.depth = depth;
         const node = t.get(n);
-        if (w.code_barrier == w.barrier and (node == .expr_try or node == .expr_return or node == .expr_fail or node == .expr_break or node == .expr_continue))
+        if (w.code_barrier == w.barrier and (node == .expr_try or (node == .expr_handle and node.expr_handle.rest == .yes) or node == .expr_return or node == .expr_fail or node == .expr_break or node == .expr_continue))
             return w.c.fault(w.at, .syntax, "move ?, return, break or continue before the call and pass the resulting value to the code parameter");
         const outer = w.enclosing;
         defer w.enclosing = outer;
@@ -1138,7 +1138,7 @@ pub const Walk = struct {
                 try w.visit(p.value);
                 try w.whole(p.pat);
             },
-            .expr_match => |p| {
+            inline .expr_match, .expr_handle => |p| {
                 try w.visit(p.value);
                 try w.many(p.arms);
             },

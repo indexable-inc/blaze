@@ -130,6 +130,24 @@ test "rust.signature a range is a condition on a parameter or an answer" {
         .{ "fn f() -> 0..9? { Choice::Missing }", "a range cannot stand before `?` yet" },
     });
 }
+test "rust.signature `else` handles some errors and `?` passes the rest" {
+    const two = "fn two(x: i32) -> i32 ! Zero | Big { if x == 0 { fail Zero() } if x > 9 { fail Big(x) } x } ";
+    try table(&.{
+        .{ two ++ "fn f(x: i32) -> i32 ! Big { two(x) else { Zero() => 7 }? }", null },
+        .{ two ++ "fn f(x: i32) -> i32 { two(x) else { Zero() => 7, Big(n) => n } }", null },
+        .{ two ++ "fn f(x: i32) -> i32 { two(x) else { _ => 7 } }", null },
+        .{ two ++ "fn f(x: i32) -> i32 ! Zero | Big { two(x) else { Big(n) if n > 20 => n }? }", null },
+        // An arm is a value of the same type, or leaves.
+        .{ two ++ "fn f(x: i32) -> i32 ! Big { let y = two(x) else { Zero() => return 3 }?; y + 1 }", null },
+        .{ two ++ "fn f(x: i32) -> i32 { let Outcome::Good(y) = two(x) else { return 3 }; y }", null },
+        .{ two ++ "fn f(x: i32) -> i32 ! Zero { two(x) else { Zero() => 7 }? }", "" },
+        .{ two ++ "fn f(x: i32) -> i32 ! Big { two(x) else { Zero() => true }? }", "" },
+        .{ two ++ "fn f(x: i32) -> i32 { two(x) else { Zero() => 7 } }", "" },
+    });
+    const told = "fn told(move r: i32 ! Big) -> i32 { match r { Outcome::Good(v) => v, Outcome::Bad(Big(n)) => 100 + n } } ";
+    try runs(two ++ told ++ "fn some(x: i32) -> i32 ! Big { two(x) else { Zero() => 7 }? } fn f() -> i32 { told(some(0)) + told(some(2)) + told(some(11)) }", 7 + 2 + 111);
+    try runs(two ++ "fn f() -> i32 { let g = |x: i32| -> i32 { two(x) else { Zero() => 7, Big(n) => n } }; g(0) + g(3) + g(20) }", 30);
+}
 test "rust.signature an exit gives the value and `fail` an error" {
     try table(&.{
         .{ "fn f(x: i32) -> i32 ! Zero { if x == 0 { fail Zero() } x }", null },

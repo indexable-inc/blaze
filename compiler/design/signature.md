@@ -55,6 +55,16 @@ variant also works in a `const fn` and for a type parameter.
 `fail` is a name before `(`, `.name`, `::`, an operator or an end. It is the exit when a value follows it. The words of the clauses are names
 everywhere else.
 
+## Handling some errors
+
+```rust
+let half = half(x) else { Zero() => 0 }?
+```
+
+Each arm takes errors and gives a value of the same type, or leaves. The `?` returns the errors that no arm takes, so the set of the function
+needs only those. Without the `?` the arms have to take every error. The block of a `let .. else` has statements and no `=>` of its own,
+which is how the two differ.
+
 ## A range as a type
 
 `x: 0..100` is an integer and a promise: the value travels as `usize`, and as `i32` where the range starts below zero. Another width is
@@ -95,8 +105,8 @@ and the message says that the condition is checked while the program runs.
 
 - A constant range as the type of a field, a `let`, a parameter of a closure or a `using` parameter. There it is still a type apart from its
   integer, which nothing converts to.
-- `f() else { Missing => value }?`, which handles some errors and passes the rest.
 - `ensures Missing => e`, a condition on one error.
+- A message for `else` arms that take every error and still have a `?`.
 - A caller learns nothing from a proved `ensures` of a function that can fail. It has the value only on one side of a `match`.
 - `requires` and `ensures` on a method that a trait only declares.
 - A new line that ends a statement, `test name { }` and the rest of [the review](/compiler/design/syntax-without-habits.md#decided).

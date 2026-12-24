@@ -302,6 +302,8 @@ pub const Node = union(enum(u8)) {
     expr_if: struct { cond: Index, then: Index, else_: Index },
     expr_let: struct { pat: Index, value: Index },
     expr_match: struct { value: Index, arms: List },
+    /// `value else { arms }`, where each arm takes errors. With a `?` behind it the function returns the `rest`.
+    expr_handle: struct { value: Index, arms: List, rest: enum(u32) { no, yes } },
     arm: struct { attrs: List, pat: Index, guard: Index, body: Index },
     expr_while: struct { label: OptToken, cond: Index, body: Index },
     expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, kind: enum(u32) { plain, await, @"inline" } },

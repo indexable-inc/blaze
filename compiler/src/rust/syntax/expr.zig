@@ -336,6 +336,10 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
                 _ = p.bump();
                 lhs = try p.add(at, .{ .expr_try = .{ .value = lhs } });
             },
+            .kw_else => {
+                if (!control.handles(p)) return lhs;
+                lhs = try control.handle(p, at, lhs);
+            },
             .l_paren => lhs = try p.add(at, .{ .expr_call = .{ .callee = lhs, .args = try arguments(p) } }),
             .l_bracket => {
                 _ = p.bump();

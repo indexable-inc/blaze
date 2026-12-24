@@ -60,6 +60,29 @@ pub fn succeed(b: anytype, i: I, v: ?E) Error!E {
 pub fn fail(b: anytype, i: I, value: I) Error!h.Node {
     return .{ .return_ = .of(try call(b, i, .Err, try b.expr(value))) };
 }
+/// `value else { Missing => 0 }?` is `match value { Ok(v) => v, Err(e) => match e { Missing => 0, rest => Err(rest)? } }`.
+/// Without the `?` there is no last arm, so the others have to take every error.
+pub fn handle(b: anytype, i: I, x: @FieldType(t.Node, "expr_handle")) Error!h.Node {
+    const value = try b.expr(x.value);
+    const success = try temp(b, i, false);
+    const failure = try temp(b, i, false);
+    const enabled = try b.active(x.arms);
+    const count: u32 = @intCast(enabled.len + @backingInt(x.rest));
+    const start = try reserve(h.Arm, b.a, &b.arms, count);
+    for (enabled, start..) |n, j| {
+        const arm = b.tree().as(.arm, n);
+        const v: h.Arm = .{ .pat = try b.pat(arm.pat, .{ .look = .moves }), .guard = if (arm.guard == .none) .none else .of(try b.expression(arm.guard, true)), .body = try b.expr(arm.body) };
+        b.arms.items[j] = v;
+    }
+    if (x.rest == .yes) {
+        const rest = try temp(b, i, false);
+        const body = try b.push(i, try branch(b, i, try call(b, i, .Err, rest.value), .none));
+        b.arms.items[start + count - 1] = .{ .pat = rest.pat_id, .guard = .none, .body = body };
+    }
+    const failed = try b.push(i, .{ .match = .{ .value = failure.value, .arms = .{ .start = start, .len = count }, .source = .match } });
+    const arms = try twoArms(b, try variant(b, i, .Ok, success.pat_id), success.value, try variant(b, i, .Err, failure.pat_id), failed);
+    return .{ .match = .{ .value = value, .arms = arms, .source = .match } };
+}
 /// `before(e)`: `e` runs when the function starts, in its own scope, and the condition reads what it gave.
 pub fn before(b: anytype, i: I, value: I) Error!h.Node {
     const saved = b.enter(b.root);

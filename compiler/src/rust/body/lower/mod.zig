@@ -1189,7 +1189,7 @@ fn Builder(comptime Names: type) type {
         pub fn expr(b: *B, i: I) Error!E {
             return b.expression(i, false);
         }
-        fn expression(b: *B, i: I, condition: bool) Error!E {
+        pub fn expression(b: *B, i: I, condition: bool) Error!E {
             if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
@@ -1243,6 +1243,7 @@ fn Builder(comptime Names: type) type {
                     if (tag == .expr_is and !condition) break :blk try sugar.isPattern(b, i, input.value, pattern, look);
                     break :blk .{ .let_ = .{ .pat = pattern, .value = input.value, .look = look } };
                 },
+                .expr_handle => |x| try sugar.handle(b, i, x),
                 .expr_match => |x| blk: {
                     const input = try b.operand(x.value, b.implicitMode(i));
                     const look = b.lookOf(input);
