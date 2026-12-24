@@ -1,0 +1,34 @@
+use super::*;
+
+#[test]
+fn the_two_decks_start_and_pause_independently() {
+    let mut panel = Mixer::default();
+    let mut html = std::string::String::new();
+    panel.update(mut html, 210, 0.0, 0.0).unwrap();
+    assert!(html.contains("Pause A"));
+    html.clear();
+    panel.update(mut html, 399, 0.5, 0.25).unwrap();
+    assert!(html.contains("rotate("));
+    html.clear();
+    panel.update(mut html, 220, 0.0, 0.5).unwrap();
+    assert_eq!(panel.running, [true, true]);
+    panel.update(mut html, 200, 0.0, 0.8).unwrap();
+    assert_eq!(panel.running, [false, false]);
+    html.clear();
+    panel.update(mut html, 399, 0.0, 1.0).unwrap();
+    assert!(html.is_empty());
+}
+
+#[test]
+fn tempo_is_bounded_and_a_drag_cancels_the_fade() {
+    let mut panel = Mixer::default();
+    let mut html = std::string::String::new();
+    panel.update(mut html, 205, 210.0, 0.0).unwrap();
+    assert_eq!(panel.bpm, 200);
+    panel.update(mut html, 204, 0.0, 0.0).unwrap();
+    panel.update(mut html, 399, 0.0, 0.4).unwrap();
+    assert!(panel.cross > 50 && panel.cross < 100);
+    panel.update(mut html, 203, 23.0, 0.5).unwrap();
+    panel.update(mut html, 399, 0.0, 3.0).unwrap();
+    assert_eq!(panel.cross, 23);
+}

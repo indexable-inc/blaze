@@ -1,6 +1,8 @@
 project.packages().sort(.name)
 {
     let homes = std::fs::read_to_string("compiler/tools/dev/homes.txt")?;
+    let shelf = std::fs::read_to_string("packages/page-directory/src/shelf.txt")?;
+    let mut rows = Vec::new();
     for package in r1.run()?.iter() {
         let path = package.path.as_str();
         if !path.starts_with("packages/") { continue; }
@@ -10,6 +12,20 @@ project.packages().sort(.name)
             let subject = fields.next().unwrap_or("");
             if fields.next() == Some(path) { subjects.push(subject); }
         }
-        if subjects.is_empty() { println!("{}", path); } else { println!("{}\t{}", path, subjects.join(", ")); }
+        let mut order = usize::MAX;
+        let mut entry = "";
+        for (i, row) in shelf.lines().enumerate() {
+            let (name, details) = row.split_once('\t').unwrap();
+            if path.rsplit('/').next() == Some(name) { order = i; entry = details; break; }
+        }
+        let mut text = String::from(path);
+        if !subjects.is_empty() || !entry.is_empty() {
+            text.push('\t');
+            text.push_str(&subjects.join(", "));
+        }
+        if !entry.is_empty() { text.push('\t'); text.push_str(entry); }
+        rows.push((order, text));
     }
+    rows.sort_by_key(|row| row.0);
+    for (_, line) in rows { println!("{}", line); }
 }

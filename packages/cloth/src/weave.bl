@@ -3,7 +3,7 @@ use super::*;
 
 /// A side of a triangle, and the corner across from it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-type Edge(a: usize, b: usize, across: usize)
+type Edge(a: usize, b: usize, order: usize, across: usize)
 
 impl Sheet<'_> {
     /// Hang a whole piece in the place of this one.
@@ -109,7 +109,8 @@ impl Sheet<'_> {
         for c in self.corners.iter() {
             for k in 0..3 {
                 let (i, j) = (c[k], c[(k + 1) % 3]);
-                self.edges.push(Edge(a: i.min(j), b: i.max(j), across: c[(k + 2) % 3]));
+                let order = self.edges.len();
+                self.edges.push(Edge(a: i.min(j), b: i.max(j), order: order, across: c[(k + 2) % 3]));
             }
         }
         self.edges.sort_unstable();
@@ -117,20 +118,24 @@ impl Sheet<'_> {
         self.folds.clear();
         for on in self.raw.iter_mut() { *on = false; }
         for same in self.edges.chunk_by(|x, y| (x.a, x.b) == (y.a, y.b)) {
-            let [Edge { a, b, across }, others @ ..] = same else { continue; };
+            let [Edge { a, b, order, across }, others @ ..] = same else { continue; };
             let way = self.flat[b] - self.flat[a];
             // Along a thread it hardly stretches, across the weave it gives.
             let stiff = if way.x.abs() < 1e-5 || way.y.abs() < 1e-5 { 0.96 } else { 0.34 };
-            self.threads.push(Thread { a, b, long: way.length(), stiff, tired: 0 });
+            self.threads.push(Thread { a, b, long: way.length(), stiff, tired: 0, order });
             for other in others {
                 let long = (self.flat[other.across] - self.flat[across]).length();
-                self.folds.push(Thread { a: across, b: other.across, long, stiff: 0.055, tired: 0 });
+                self.folds.push(Thread { a: across, b: other.across, long, stiff: 0.055, tired: 0, order: other.order });
             }
             if same.len() == 1 && self.rim[a] & self.rim[b] == 0 {
                 self.raw[a] = true;
                 self.raw[b] = true;
             }
         }
+        // Every pull changes the next one. Resume walking the triangles after
+        // matching their sides, including when a tear has renumbered a point.
+        self.threads.sort_unstable_by_key(|t| t.order);
+        self.folds.sort_unstable_by_key(|t| t.order);
         self.tether();
     }
 

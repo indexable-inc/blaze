@@ -9,60 +9,52 @@ const clock = () => performance.now() / 1000;
 const decoder = new TextDecoder('utf-8', {fatal: true});
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 
-function graphics(canvas, w, text) {
-  const gl = canvas.getContext('webgl2', {alpha: true, antialias: true});
-  if (!gl) throw Error('This view needs WebGL 2.');
-  const program = gl.createProgram();
-  for (const [kind, source] of [
-    [gl.VERTEX_SHADER, text(w.vertex_shader(), w.vertex_length())],
-    [gl.FRAGMENT_SHADER, text(w.fragment_shader(), w.fragment_length())]
-  ]) {
-    const shader = gl.createShader(kind);
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
-    gl.attachShader(program, shader);
-    gl.deleteShader(shader);
-  }
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
-  gl.useProgram(program);
-  gl.enable(gl.DEPTH_TEST);
-  gl.depthFunc(gl.LEQUAL);
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  gl.uniform1f(gl.getUniformLocation(program, 'scale'), w.scale());
-  const aspect = gl.getUniformLocation(program, 'aspect');
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-  for (let i = 0; i < 3; i++) {
-    gl.enableVertexAttribArray(i);
-    gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 48, 16 * i);
-  }
-  return t => {
-    const handle = w.mesh(t, +still.matches);
-    if (!handle) throw Error('The drawing could not allocate memory.');
-    const start = w.draw(handle), n = w.vertex_count(handle);
-    const pixel = Math.min(devicePixelRatio, 2);
-    const width = Math.round(canvas.clientWidth * pixel), height = Math.round(canvas.clientHeight * pixel);
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width;
-      canvas.height = height;
+import {graphics} from './cloth.js';
+import {ocean} from './gl.js';
+import {cadGraphics} from './cad.js';
+import {mountHill} from './hill.js';
+
+const pick = s => document.querySelector(s);
+const templates = document.createElement('template');
+
+// Parse the drawing and the surrounding controls in their respective namespaces.
+function patch(source, surface) {
+  if (!source) return;
+  const offset = source.indexOf('<template ');
+  if (surface && offset !== 0) surface.innerHTML = offset < 0 ? source : source.slice(0,offset);
+  if (offset < 0) return;
+  templates.innerHTML = source.slice(offset);
+  for (const fragment of templates.content.children) {
+    const {target,attr,remove} = fragment.dataset;
+    for (const node of document.querySelectorAll(target)) {
+      if (remove) node.removeAttribute(remove);
+      else if (attr) {
+        const value = fragment.content.textContent;
+        if (node.getAttribute(attr) !== value) node.setAttribute(attr,value);
+        if (attr === 'value') node.value = value;
+      } else if (node.innerHTML !== fragment.innerHTML) node.innerHTML = fragment.innerHTML;
     }
-    gl.viewport(0, 0, width, height);
-    gl.uniform1f(aspect, width / height);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(w.memory.buffer, start, n * 12), gl.STREAM_DRAW);
-    gl.drawArrays(gl.TRIANGLES, 0, n);
-  };
+  }
 }
 
 async function start() {
   const response = await fetch('page.wasm');
-  if (!response.ok) throw Error('Cannot load the Blaze module (' + response.status + ').');
-  const {instance} = await WebAssembly.instantiate(await response.arrayBuffer());
-  const w = instance.exports;
-  const text = (ptr, len) => decoder.decode(new Uint8Array(w.memory.buffer, ptr, len));
+  if (!response.ok) throw Error('Cannot load Blaze (' + response.status + ').');
+  const {instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
+  function text(ptr, len = w.length()) {
+    if (!ptr) throw Error('A Blaze view could not write its frame.');
+    return decoder.decode(new Uint8Array(w.memory.buffer, ptr, len));
+  }
   const views = new Map();
+  const refresh = () => { for (const v of views.values()) v.dirty = true; };
+  function send(id, value = 0, query) {
+    if (query !== undefined) {
+      w.search_byte(0, 256);
+      new TextEncoder().encode(query).forEach((byte,i) => w.search_byte(i,byte));
+    }
+    if (id) patch(text(w.control(id,value,clock())));
+    refresh();
+  }
   const watch = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const view = views.get(entry.target);
@@ -70,71 +62,44 @@ async function start() {
       view.dirty = true;
     }
   });
-  for (const el of document.querySelectorAll('[data-view]')) {
-    const id = +el.dataset.view;
-    let paint;
-    if (el instanceof HTMLCanvasElement) {
-      try { paint = graphics(el, w, text); }
-      catch (e) { el.replaceWith(document.createTextNode(e.message)); report(e); continue; }
-    } else {
-      let last;
-      paint = t => {
-        const ptr = w.view(id, t);
-        if (!ptr) throw Error('The view exceeded its output buffer.');
-        const markup = text(ptr, w.length());
-        if (markup !== last) el.innerHTML = last = markup;
-      };
-    }
-    const view = {paint, dirty:true, last:0, visible:false, id, fps:+el.dataset.fps};
-    views.set(el, view);
+  const adapters = {1:ocean,6:graphics,8:cadGraphics};
+  for (const el of document.querySelectorAll('[data-surface]')) {
+    const id = +el.dataset.surface;
+    let last;
+    const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,paint(t) {
+      const source = text(w.view(id,id===4 && still.matches ? -1 : t,el.clientWidth,el.clientHeight));
+      if (source !== last) patch(last = source,el);
+    }};
+    if (adapters[id]) view.paint = t => {
+      view.paint = adapters[id](el,w,text);
+      view.paint(t);
+    };
+    if (id === 22) view.paint = () => {
+      view.paint = () => {};
+      mountHill(el.closest('section'),'hill.wasm').then(render => {
+        view.paint = t => render(t-view.last/1000,t);
+        view.dirty = true;
+      }).catch(report);
+    };
+    views.set(el,view);
     watch.observe(el);
-    if (el.hasAttribute('data-pointer')) {
-      for (const [name, kind] of [['pointermove',0],['pointerdown',1],['pointerup',2],['pointercancel',2]]) {
-        el.addEventListener(name, e => {
-          if (!e.isPrimary) return;
-          if (kind === 1) el.setPointerCapture(e.pointerId);
-          const r = el.getBoundingClientRect();
-          w.pointer(id, kind, (e.clientX-r.left)/r.width, (e.clientY-r.top)/r.height, r.width/r.height, clock());
-          view.dirty = true;
-        });
-      }
+    if (id === 22 || id === 399 || id >= 40 && id < 47) continue;
+    const box = id === 6 ? el.parentElement : el;
+    for (const [name,kind] of [['pointermove',0],['pointerdown',1],['pointerup',2],['pointercancel',2],['pointerleave',3]]) {
+      box.addEventListener(name,e => {
+        if (!e.isPrimary || kind === 3 && id !== 2) return;
+        const pin = e.target.closest('[data-pin]');
+        if (kind === 1 && (id !== 4 || pin)) box.setPointerCapture(e.pointerId);
+        const r = box.getBoundingClientRect();
+        w.pointer(id,kind,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height,r.width/r.height,clock(),pin ? +pin.dataset.pin+1 : 0);
+        if (id !== 4 || box.hasPointerCapture(e.pointerId)) view.dirty = true;
+      });
     }
   }
-  function refresh() { for (const v of views.values()) v.dirty = true; }
-  function send(el) {
-    const {control, source, value} = el.dataset;
-    const input = source ? document.querySelector('[data-control="'+source+'"]') : el;
-    const output = el.parentNode.querySelector('output');
-    if (output && el.matches('input[type=range]')) output.value = el.value;
-    w.control(+control, +(value ?? input.value), clock());
-    refresh();
-  }
-  document.addEventListener('input', e => {
-    if (e.target.matches('input[type=search]')) {
-      const bytes = new TextEncoder().encode(e.target.value);
-      if (!bytes.length) w.search_byte(0, 256);
-      bytes.forEach((byte, i) => w.search_byte(i, byte));
-      refresh();
-    }
-    if (e.target.matches('input[data-control]')) send(e.target);
-  });
-  document.addEventListener('click', e => {
-    const el = e.target.closest('[data-control]:not(input)');
-    if (el) send(el);
-  });
-  document.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    if (!e.target.matches('[role=button][data-control]')) return;
-    e.preventDefault();
-    const {control, value} = e.target.dataset;
-    send(e.target);
-    requestAnimationFrame(() => document.querySelector('[data-control="'+control+'"][data-value="'+value+'"]')?.focus({preventScroll:true}));
-  });
-  addEventListener('resize', refresh);
-  still.addEventListener('change', refresh);
   function tick(ms) {
-    for (const v of views.values()) {
-      if (!v.visible || (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id, +still.matches)))) continue;
+    for (const [el,v] of views) {
+      if (!v.visible || (v.id === 47 && el.parentElement.inert)) continue;
+      if (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id,+still.matches))) continue;
       try { v.paint(ms/1000); }
       catch (e) { report(e); v.visible = false; }
       v.last = ms;
@@ -142,6 +107,93 @@ async function start() {
     }
     requestAnimationFrame(tick);
   }
+  addEventListener('resize',refresh);
+  still.addEventListener('change',refresh);
+  send(100);
+  send(181,0,'');
   requestAnimationFrame(tick);
+
+  // Map DOM sliders, keyboard activation and text fields to the same control events.
+  const slider = '[data-min][data-max]';
+  function adjust(node,n) {
+    const {min,max,step,control,of} = node.dataset;
+    const value = Math.min(+max, Math.max(+min, Math.round(n / step) * step));
+    const digits = (step.split('.')[1] || '').length;
+    const label = value.toFixed(digits);
+    node.setAttribute('aria-valuenow', label);
+    if (of) node.textContent = label;
+    send(control,value);
+  }
+  document.querySelectorAll(slider).forEach(node => {
+    let start,px;
+    node.addEventListener('pointerdown',e => {
+      node.setPointerCapture(e.pointerId);
+      start = +node.getAttribute('aria-valuenow');
+      px = e.clientX;
+      node.classList.add('on');
+    });
+    node.addEventListener('pointermove',e => {
+      if (node.hasPointerCapture(e.pointerId)) adjust(node,start+(e.clientX-px)/170*(node.dataset.max-node.dataset.min));
+    });
+    node.addEventListener('lostpointercapture',() => node.classList.remove('on'));
+    node.addEventListener('dblclick',()=>adjust(node,0));
+  });
+  const dialog = pick('#play');
+  document.addEventListener('click',async e => {
+    const node = e.target.closest('[data-control],[data-set],[data-copy],.load,[data-id],[data-of]');
+    if (!node || node.matches('input,form,[data-min]')) return;
+    if (node.dataset.copy) {
+      const pre = node.parentElement.querySelector(node.dataset.copy);
+      try { await navigator.clipboard.writeText(pre.innerText); node.textContent='Copied'; }
+      catch { node.textContent='Copy unavailable'; }
+      setTimeout(()=>node.textContent='Copy',1300);
+      return;
+    }
+    if (node.matches('.load')) return node.closest('.deck').querySelector('.pick').click();
+    if (node.matches('#ask [data-id]')) return send(131,+node.dataset.id);
+    if (node.matches('a[data-control]')) e.preventDefault();
+    let value = node.dataset.value ?? +(node.getAttribute('aria-pressed') === 'true');
+    if (node.dataset.set) {
+      const options = node.dataset.set.split(' ');
+      value = (options.indexOf(node.textContent)+1)%options.length;
+      node.textContent = options[value];
+    }
+    send(node.dataset.control,value);
+  });
+  document.addEventListener('submit',e => {
+    e.preventDefault();
+    send(e.target.dataset.control,0,e.target.querySelector('input').value);
+  });
+  document.addEventListener('input',e => {
+    const node=e.target;
+    if (!node.dataset.control) return;
+    if (node.type === 'file') {
+      if (!node.files.length) return;
+      node.closest('.deck').querySelector('.title').textContent=node.files[0].name;
+      return send(node.dataset.control,1);
+    }
+    if (node.type === 'search') return send(node.dataset.control,0,node.value);
+    send(node.dataset.control,+node.value);
+  });
+  for (const event of ['pointerover','focusin']) document.addEventListener(event,e=>{
+    if (e.target.dataset.about) send(183,0,e.target.dataset.about);
+  });
+  for (const event of ['keydown','keyup']) document.addEventListener(event,e => {
+    const node=e.target;
+    if (!dialog.inert) {
+      if (e.key === 'Escape') { send(408); return; }
+      const key = ['','ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' ','1','2','3','4','5','6'].indexOf(e.key);
+      if (key>0) { e.preventDefault(); w.key(key,+(event==='keydown')); }
+      return;
+    }
+    if (event !== 'keydown' || !node.matches) return;
+    if (node.matches(slider) && e.key.startsWith('Arrow')) {
+      e.preventDefault();
+      const step = +node.dataset.step * (['ArrowRight','ArrowUp'].includes(e.key)?1:-1);
+      adjust(node,+node.getAttribute('aria-valuenow') + step);
+    } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {
+      e.preventDefault(); node.click();
+    }
+  });
 }
 start().catch(report);
