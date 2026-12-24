@@ -420,6 +420,8 @@ pub fn For(comptime Isa: type) type {
             var objects: List([2]u32) = .empty;
             for (c.ops, 0..) |op, i| if (op == .stack_alloc) {
                 const loc = c.in.locs[i];
+                // One that is in a register all the time needs no place, and then no access to memory is one to it.
+                if (loc.tag == .none and i < c.in.vectors.len and c.in.vectors[i] != 0) continue;
                 if (loc.tag != .stack_obj) return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
                 const stop = std.math.add(u32, loc.val, @max(c.lhs[i], 1)) catch return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
                 try objects.append(c.a, .{ loc.val, stop });
@@ -785,7 +787,7 @@ pub fn For(comptime Isa: type) type {
         /// Frame offset of an object; an argument area comes from the ABI alone.
         fn objectAt(c: *const Self, v: u32) ?i64 {
             return switch (c.ops[v]) {
-                .stack_alloc => c.in.locs[v].val,
+                .stack_alloc => if (c.in.locs[v].tag == .stack_obj) c.in.locs[v].val else null,
                 .argument_area => if (c.aux[v] == @backingInt(ssa.Area.incoming)) c.in.incoming else c.in.choice(@fromBackingInt(@intCast(c.rhs[v]))).shadow,
                 else => null,
             };

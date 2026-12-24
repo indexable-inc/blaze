@@ -400,6 +400,9 @@ fn ArchConfig(comptime win: bool) type {
         const row = ssa.convention.of(if (win) .win64 else .sysv);
         pub const LINK_REGISTER = false;
         pub const THREAD_LOST: ?u16 = null;
+        pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+            return false;
+        }
         pub const REMAT_CONSTANTS = false;
         pub const NATIVE_CALLER_REGS = CALLER_REGS;
         pub const MAX_FRAME = std.math.maxInt(u24);
