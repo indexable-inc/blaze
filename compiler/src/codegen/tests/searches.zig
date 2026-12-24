@@ -195,6 +195,7 @@ pub const Island = struct {
     page: []u8,
 
     pub fn init() !Island {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
         const size = std.heap.pageSize();
         const all = try os.mmap(null, 3 * size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         for ([_]usize{ 0, 2 }) |k| {

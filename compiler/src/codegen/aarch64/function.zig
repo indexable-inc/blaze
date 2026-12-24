@@ -348,7 +348,8 @@ const Emitter = struct {
                 if (e.mode == .sc_sfi_guard4g) return error.UnsupportedOp;
                 const fence = ssa.Barrier.decode(e.func.insts.items(.aux)[i]) orelse return error.UnsupportedOp;
                 switch (fence.kind) {
-                    .compiler => {},
+                    // The peephole moves plain loads past each other, and stops at a word that is none.
+                    .compiler => try e.code.append(e.allocator, enc.NOP),
                     // All threads of one program are in the inner shareable domain.
                     .full => try e.code.append(e.allocator, (ssa.Barrier{ .kind = .dmb, .option = 11 }).aarch64().?),
                     .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence, .breakpoint => try e.code.append(e.allocator, fence.aarch64() orelse return error.UnsupportedOp),
@@ -708,6 +709,7 @@ pub fn compileFunction(
     var lowered: ?Function = null;
     defer if (lowered) |*f| f.deinit(scratch);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
+    if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../../ir/opt.zig").joined_branches.lower(scratch, original, &lowered);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;

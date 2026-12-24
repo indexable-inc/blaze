@@ -1089,8 +1089,9 @@ test "instructions of the processor keep their operands in registers round a loo
     for (image.words.items[0..image.code_words]) |w| {
         rounds += @intFromBool(w & 0xffe0ec00 == 0x5e004000);
         memory += @intFromBool(w & 0xffb00000 == 0x3d800000);
+        memory += 2 * @as(usize, @intFromBool(w & 0xff800000 == 0xad000000));
     }
-    // Three loads and two stores, all of them outside of the loop.
+    // Three loads and two stores, some of them as pairs, all of them outside of the loop.
     try t.expectEqual(2, rounds);
     try t.expectEqual(5, memory);
 }
