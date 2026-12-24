@@ -844,8 +844,18 @@ pub const Module = struct {
     /// What the outside calls. The optimizer drops what these do not reach. Null where someone asks for functions by
     /// number later.
     entries: ?[]const FnId = null,
+    /// The functions that the host of a library calls, for a target where the image has their names.
+    exports: []const Export = &.{},
     /// What `rodata` and `globals` consist of, for `ir/opt/reach.zig`. Thread-locals are not here.
     pieces: std.ArrayListUnmanaged(Piece) = .empty,
+
+    pub const Export = struct {
+        name: []const u8,
+        function: FnId,
+        /// What the host sees. In the function every whole number is a word.
+        params: []const IrType,
+        result: IrType,
+    };
 
     pub const Piece = struct {
         at: u32,

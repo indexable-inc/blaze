@@ -219,6 +219,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
 
     if (eq(cmd, "release")) return @import("cli/release.zig").run(init, args, stdout, stderr);
     if (eq(cmd, "build")) {
+        // One file that names its exports on the command line. A package names them in its source.
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
         const capture = args.len != 0 and eq(args[0], "--script-inputs");
         var o = commands.BuildOptions.parse(args[@intFromBool(capture)..]) orelse return diagnose("usage: " ++ build_usage, .{});

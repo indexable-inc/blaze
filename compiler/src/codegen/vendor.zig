@@ -2,6 +2,7 @@
 const std = @import("std");
 const arm = @import("aarch64/vendor.zig");
 const x86 = @import("x86_64/vendor.zig");
+pub const wasm = @import("wasm_vendor.zig");
 const ssa = @import("../ir/ssa/mod.zig");
 const asmr = @import("assembler.zig");
 const arm_asm = @import("aarch64/asm.zig");
@@ -26,6 +27,8 @@ pub const Call = struct { text: []const u8, in: []const []const u8, out: []const
 pub const Row = union(enum) {
     arm: arm.Row,
     x86: x86.Row,
+    /// Its code has no registers and no text: see `wasm_vendor.body`.
+    wasm: wasm.Row,
 
     /// Whether the instruction holds this one of `count` arguments.
     pub fn immediate(row: Row, index: usize, count: usize) bool {
@@ -37,7 +40,7 @@ pub const Row = union(enum) {
     /// The feature whose processors have an encoding of their own for it, where the name of the intrinsic does not say so.
     pub fn older(row: Row) ?[]const u8 {
         return switch (row) {
-            .arm => null,
+            .arm, .wasm => null,
             .x86 => |r| r.older(),
         };
     }
@@ -47,6 +50,7 @@ pub const Row = union(enum) {
         return switch (row) {
             .arm => |r| r.call(a, args, out),
             .x86 => |r| r.call(a, args, out, vex),
+            .wasm => error.InvalidVendorIntrinsic,
         };
     }
 };
@@ -113,6 +117,7 @@ pub fn find(target: Target, link: []const u8) ?Row {
     return switch (target) {
         .apple_arm64, .aapcs64 => .{ .arm = arm.find(link) orelse return null },
         .sysv, .win64 => .{ .x86 = x86.find(link) orelse return null },
+        .wasm32 => .{ .wasm = wasm.find(link) orelse return null },
     };
 }
 

@@ -50,6 +50,15 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
             try slots.append(a, try assembly.slot(queue, t, @intCast(i)));
         }
     };
+    if (row == .wasm) {
+        const places = try a.alloc(maker.Slot, inputs.items.len);
+        for (places, 0..) |*to, i| to.* = try assembly.slot(queue, in.?, @intCast(i));
+        const body = vendor.wasm.body(a, row.wasm, places, if (slots.items.len == 0) null else slots.items[0]) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.InvalidVendorIntrinsic => return refuse(queue, link, " with these types"),
+        };
+        return assembly.invoke(queue, r, block, .{ .code = body, .refs = &.{}, .frame = 0, .vendor = true }, inputs.items, in, out, depth);
+    }
     // Only the function around the call says which processor it is for.
     const vex = if (row.older()) |feature| blk: {
         if (processor.has(queue.q, r.owner, feature)) break :blk true;
@@ -70,7 +79,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     const alignment = o.alignment(0, o.here()) catch |err| return assembly.refuse(queue, &o, err);
     const register_only = switch (row) {
         .arm => |arm| arm.registerOnly(),
-        .x86 => false,
+        .x86, .wasm => false,
     };
     var one = if (register_only) try vendor.single(a, target, made) else null;
     if (one) |*x| {

@@ -3,7 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
+pub const Target = enum { apple_arm64, aapcs64, sysv, win64, wasm32 };
 
 /// The convention of C code on the machine that runs this compiler. An x86-64 Mac runs our tests alone:
 /// its routines between f16 and f32 or f64 take the f16 as a u16, unlike `sysv`, and no program is made for it.
@@ -32,7 +32,7 @@ pub const Choice = enum(u8) {
         return switch (wanted) {
             .sysv => if (system == .win64) .sysv else null,
             .win64 => if (system == .sysv) .win64 else null,
-            .apple_arm64, .aapcs64 => null,
+            .apple_arm64, .aapcs64, .wasm32 => null,
         };
     }
 };
@@ -85,6 +85,7 @@ pub const Convention = struct {
 };
 
 const first8: []const u5 = &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
+const first15: []const u5 = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
 
 const table = std.EnumArray(Target, Convention).init(.{
     .apple_arm64 = .{
@@ -166,6 +167,28 @@ const table = std.EnumArray(Target, Convention).init(.{
         .indirect = .argument,
         .variadic = .mirrored,
         .clobbers = .{ .gp = 0xf07, .fp = 0x3f },
+    },
+    // WebAssembly has no registers. The numbers count the parameters that a signature names, so they are as many
+    // as an SSA header holds. A result of two words is a result of two values.
+    .wasm32 = .{
+        .gp = first15,
+        .fp = first15,
+        .positional = false,
+        .result_gp = &.{ 0, 1 },
+        .result_fp = &.{0},
+        .shadow = 0,
+        .slot = 8,
+        .stack_alignment = 16,
+        .closes = false,
+        .wide = .pointer,
+        .wide_result = .gp,
+        .quad = .pointer,
+        .half = .routine,
+        .records = .integer,
+        .large = .pointer,
+        .indirect = .argument,
+        .variadic = .stack,
+        .clobbers = .{ .gp = 0xffffffff, .fp = 0xffffffff },
     },
 });
 

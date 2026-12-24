@@ -1,0 +1,62 @@
+//! The instruction behind an intrinsic that LLVM has for WebAssembly.
+const std = @import("std");
+const code = @import("wasm_body.zig").code;
+const Slot = @import("inline_asm.zig").Slot;
+const A = std.mem.Allocator;
+
+pub const Row = struct {
+    /// What follows the operands.
+    code: []const u8,
+    /// The first argument is a number that the instruction holds: the memory, which is always the first one.
+    memory: bool,
+
+    pub fn immediate(row: Row, index: usize, count: usize) bool {
+        std.debug.assert(index < count);
+        return row.memory and index == 0;
+    }
+};
+
+const rows = std.StaticStringMap(Row).initComptime(.{
+    .{ "llvm.wasm.memory.size.i32", Row{ .code = "\x3f\x00", .memory = true } },
+    .{ "llvm.wasm.memory.grow.i32", Row{ .code = "\x40\x00", .memory = true } },
+});
+
+pub fn find(link: []const u8) ?Row {
+    return rows.get(link);
+}
+
+/// The body of a function without locals that takes the address of the operands, where there are any, and that of the
+/// result. Each operand is a word of 32 bits, and so is the result.
+pub fn body(a: A, row: Row, in: []const Slot, out: ?Slot) error{ OutOfMemory, InvalidVendorIntrinsic }![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    const result = out orelse return error.InvalidVendorIntrinsic;
+    if (result.size != 4) return error.InvalidVendorIntrinsic;
+    try text.appendSlice(a, &.{ code.get, @intFromBool(in.len != 0), code.wrap });
+    for (in) |slot| {
+        if (slot.size != 4) return error.InvalidVendorIntrinsic;
+        try text.appendSlice(a, &.{ code.get, 0, code.wrap, 0x28, 0 });
+        try offset(a, &text, slot.offset);
+    }
+    try text.appendSlice(a, row.code);
+    try text.appendSlice(a, &.{ 0x36, 0 });
+    try offset(a, &text, result.offset);
+    try text.append(a, code.end);
+    return text.items;
+}
+
+fn offset(a: A, text: *std.ArrayList(u8), n: u32) !void {
+    var rest = n;
+    while (rest >= 0x80) : (rest >>= 7) try text.append(a, @as(u8, @truncate(rest)) | 0x80);
+    try text.append(a, @intCast(rest));
+}
+
+test "codegen.wasm_vendor growing memory reads its operand and writes the result in memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const row = find("llvm.wasm.memory.grow.i32").?;
+    try std.testing.expect(row.immediate(0, 2) and !row.immediate(1, 2));
+    const made = try body(arena.allocator(), row, &.{.{ .offset = 200, .size = 4 }}, .{ .offset = 0, .size = 4 });
+    try std.testing.expectEqualStrings("\x20\x01\xa7\x20\x00\xa7\x28\x00\xc8\x01\x40\x00\x36\x00\x00\x0b", made);
+    try std.testing.expectEqual(null, find("llvm.wasm.absent"));
+    try std.testing.expectError(error.InvalidVendorIntrinsic, body(arena.allocator(), row, &.{}, null));
+}

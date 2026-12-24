@@ -85,7 +85,7 @@ pub fn native(queue: anytype, op: Op, key: T, caller: ?ids.Def) !?Native {
                 .of = s.elem,
                 .by = switch (queue.out.target orelse return null) {
                     .apple_arm64, .aapcs64 => .extremes,
-                    .sysv, .win64 => .signs,
+                    .sysv, .win64, .wasm32 => .signs,
                 },
             } },
             .fused => |f| if (f == .exact) exact: {
@@ -118,6 +118,7 @@ fn only(queue: anytype, op: Native) ?Native {
 fn fuses(queue: anytype, caller: ids.Def) bool {
     return switch (queue.out.target orelse return false) {
         .apple_arm64, .aapcs64 => true,
+        .wasm32 => false,
         .sysv, .win64 => @import("../items/processor.zig").has(queue.q, caller, "fma"),
     };
 }

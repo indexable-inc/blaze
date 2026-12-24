@@ -188,6 +188,8 @@ pub const Product = struct {
     /// Set for code that a running program loads, in place of `entry`.
     loads: ?loaded.Module = null,
     entry: ssa.FnId = 0,
+    /// The crate is a library, and what its host calls takes the place of `entry`: `module.exports`.
+    library: bool = false,
     module: ssa.Module = .{},
     /// What each function of `module` was made from.
     owners: []const Def = &.{},
@@ -548,6 +550,7 @@ pub const Queue = struct {
         const queue = try a.create(Queue);
         const out = try a.create(Product);
         out.* = .{};
+        out.module.word = q.types.global.word;
         const local = try a.create(tys.Types.Local);
         try local.init(a);
         const arena = &memory[1];
@@ -706,7 +709,7 @@ pub const Queue = struct {
                 .vtable => {
                     const target = try p.represented(active, args_[1]);
                     const payload = try info.option(active, dst, try q.reflects(t, target)) orelse return;
-                    if ((try active.shape(payload.t)).size != 8) return error.GapTypeInfo;
+                    if ((try active.shape(payload.t)).size != active.mem.word) return error.GapTypeInfo;
                     try q.dispatch.vtable(q, t, target, p.depth);
                     const ptr = try active.vtables.metadata(active, t, target);
                     try active.mem.writePointer(payload.address, payload.by(active.mem.word), ptr);
@@ -1311,7 +1314,7 @@ pub const Queue = struct {
     }
 
     /// What a function or a pointer that names `abi` follows here, null where `abi` is Rust's own or has no code.
-    fn follows(self: *const Queue, abi: ids.Symbol) ?ssa.convention.Target {
+    pub fn follows(self: *const Queue, abi: ids.Symbol) ?ssa.convention.Target {
         return self.c.follows(abi, self.out.target orelse return null);
     }
 
@@ -1341,7 +1344,7 @@ pub const Queue = struct {
         instance.how = try .shimmed(id);
     }
 
-    fn seed(self: *Queue, d: Def) !void {
+    pub fn seed(self: *Queue, d: Def) !void {
         try self.demand(try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } }), 1);
     }
 
@@ -2104,7 +2107,7 @@ pub const Queue = struct {
     }
 
     /// Like `finish`, but goes on after a failure and keeps no code. Of `root` it takes every function.
-    fn measure(self: *Queue, backing: A, coverage: *Coverage, workers: ?*work.WorkPool, root: ?*const names.Crate) !void {
+    pub fn measure(self: *Queue, backing: A, coverage: *Coverage, workers: ?*work.WorkPool, root: ?*const names.Crate) !void {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         self.scratch = arena.allocator();
@@ -2495,6 +2498,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         if (queue.sections.begins()) return error.GapLinkSection;
         return;
     }
+    if (out.library) return exports.make(&queue, root, workers, measurement);
     var wrap = false;
     {
         // `items/entry.zig` says why, where the crate was checked.
@@ -2563,6 +2567,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         out.entry = try out.module.addFunction(a, try b.finish());
     }
 }
+
+const exports = @import("exports.zig");
 
 test {
     _ = @import("sections.zig");
