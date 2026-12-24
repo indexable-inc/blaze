@@ -98,6 +98,10 @@ pub const Walk = struct {
     canonical: ?struct { start: usize, end: usize } = null,
     /// Where the names of the pattern or parameter list being read begin: each is new there. Null: nothing binds.
     pattern: ?usize = null,
+    /// Where the names of an `ensures` begin, which `before(..)` in it does not see.
+    promised: usize = 0,
+    /// Inside `before(..)`: the names that do not exist on entry.
+    later: ?struct { start: usize, end: usize } = null,
 
     fn ast(w: *Walk) *const tree.Tree {
         return w.c.ast(w.at.buffer);
@@ -117,12 +121,15 @@ pub const Walk = struct {
     // A local macro can capture locals visible where it was declared.
     // Walk back through definition contexts and exclude later shadows.
     fn lexical(w: *Walk, initial: Key) ?Entry {
+        return w.stack.items[w.lexicalAt(initial) orelse return null];
+    }
+    fn lexicalAt(w: *Walk, initial: Key) ?usize {
         var k = initial;
         var limit = w.stack.items.len;
         while (true) {
             var id = w.heads.get(k);
             while (id) |i| {
-                if (i < limit) return w.stack.items[i];
+                if (i < limit) return i;
                 id = w.stack.items[i].prev;
             }
             const site = collect.localSite(w.c, k.context) orelse return null;
@@ -323,6 +330,7 @@ pub const Walk = struct {
         const x = w.ast().as(.condition, at.node);
         if (x.kind == .ensures) if (w.lexical(w.answer(at.node))) |named| if (named.res == .local)
             return w.c.fault(at, .syntax, "in `ensures`, `result` is what the function gives: give the parameter `result` another name");
+        w.promised = w.stack.items.len;
         try w.visit(x.value);
     }
     /// The name that the condition of an `ensures` has for what the function gives.
@@ -397,7 +405,12 @@ pub const Walk = struct {
         var first: ?Res = null;
         if (ns == .values and p.global == .no and p.qself == .none and segments.len == 1) {
             const k = w.key(t.token(segments[0]), .local);
-            if (w.lexical(k)) |e| {
+            if (w.lexicalAt(k)) |i| {
+                const e = w.stack.items[i];
+                if (w.later) |later| if (i >= later.start and i < later.end) {
+                    try w.c.fault(w.at, .syntax, "`before(..)` reads what holds when the function starts: use its parameters, and `result` or a name of the condition outside it");
+                    return w.set(.err);
+                };
                 if (e.constants != w.constants) {
                     try w.c.fault(w.at, .constant_local, w.c.symbols.get(k.name));
                     return w.set(.err);
@@ -1052,6 +1065,14 @@ pub const Walk = struct {
             inline .expr_assign, .expr_assign_op => |p| {
                 try w.visit(p.lhs);
                 try w.visit(p.rhs);
+            },
+            .expr_before => |p| {
+                // A closure in it belongs to the function and not to a closure of the condition.
+                w.enclosing = null;
+                w.barrier += 1;
+                w.later = .{ .start = w.promised, .end = w.stack.items.len };
+                defer w.later = null;
+                try w.visit(p.value);
             },
             .expr_default => |p| {
                 try w.visit(p.value);

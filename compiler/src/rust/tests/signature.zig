@@ -182,3 +182,26 @@ test "rust.signature `Never` is the type without values" {
     try t.expectError(error.NameFault, @import("solve.zig").checkIn(.rust2024, "fn f() -> Never { loop {} }"));
     try t.expectError(error.NameFault, @import("solve.zig").checkIn(.rust2024, "fn f() never alloc { }"));
 }
+
+test "rust.signature `before` keeps what holds on entry" {
+    const once = "`before(..)` is what holds on entry already";
+    const later = "`before(..)` reads what holds when the function starts";
+    try table(&.{
+        .{ "fn f(x: i32) -> i32 ensures result == before(x) { x }", null },
+        .{ "fn f(x: i32) -> i32 ensures before(x) <= result && result <= before(x) { x }", null },
+        // The word is the condition's own, and elsewhere a name.
+        .{ "fn before(x: i32) -> i32 { x } fn f() -> i32 { before(1) }", null },
+        .{ "fn f(x: i32) -> i32 ensures result == before(before(x)) { x }", once },
+        .{ "fn f(x: i32) -> i32 ensures result == before(result) { x }", later },
+        .{ "fn f(x: i32) -> i32 ensures (match x { y => before(y) == result }) { x }", later },
+        .{ "fn f(x: i32) -> i32 ensures result == before() { x }", "takes the expression to read on entry" },
+        .{ "fn f(x: i32) -> i32 ensures result == before(x, 1) { x }", "takes one expression" },
+        .{ "fn f(x: i32) -> i32 requires before(x) == 1 { x }", "before" },
+        .{ "fn f(x: i32) -> i32 ensures result == before(true) { x }", "mismatched_types" },
+    });
+    const stop = "extern \"C\" { fn exit(code: i32) -> !; } #[lang=\"panic\"] fn failed(_: &'static str) -> ! { unsafe(ffi) { exit(77) } } ";
+    const list = "type List(n: i32) impl List { fn len(self) -> i32 { self.n } fn push(mut self) { self.n = 4; } } ";
+    // The list is changed in between, and lent the whole time.
+    try runs(stop ++ list ++ "fn add(mut v: List) ensures v.len() == before(v.len()) + 1 { v.push() } fn f() -> i32 { let mut v = List(n: 3); add(mut v); v.n }", 4);
+    try runs(stop ++ list ++ "fn add(mut v: List) -> i32 ! Zero ensures result == before(v.len()) { let n = v.n; v.push(); if n == 0 { fail Zero() } n } fn f() -> i32 { let mut v = List(n: 9); match add(mut v) { Outcome::Good(n) => n + v.n, Outcome::Bad(_) => 0 } }", 13);
+}

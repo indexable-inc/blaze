@@ -58,13 +58,33 @@ everywhere else.
 `ensures` speaks of the value only and an error passes. [Contracts](/compiler/design/contracts.md#evidence) says how a condition is proved, tried and
 checked.
 
+`before(e)` in an `ensures` is what `e` was on entry, after the requirements were checked. So a function that changes what it was lent can say
+how:
+
+```rust
+fn add(mut list: List, x: Item)
+    ensures list.len() == before(list.len()) + 1
+```
+
+Only the value of `e` is kept, never the list. `e` reads the parameters. `result` and the names that the condition binds do not exist yet, and
+naming one is an error. Where the condition is proved, `e` does not run. In an `ensures`, `before(` is always this word: a function of your own
+with that name is called by its path there.
+
 A limit on one number belongs in its type and not in `requires`.
+
+### Question: should a program with an unproved `ensures` run?
+
+[Contracts](/compiler/design/contracts.md#who-checks-what-and-what-may-be-believed) says yes: whatever is not proved is checked before the
+parameters are dropped, in every build. The compiler emits that check. But `blaze run` does not start the program, since `blaze check` calls a
+condition that was only tried "not checked in full" and ends with 2. That holds for the attribute too, and nothing here changes it.
+
+Recommended: run it. The check is there, so no false answer can leave the function. `blaze check` keeps its exit code 2 for whoever wants proof,
+and the message says that the condition is checked while the program runs.
 
 ## Open
 
 - Number ranges as types of parameters and answers: [numbers](/compiler/design/numbers.md).
 - `f() else { Missing => value }?`, which handles some errors and passes the rest.
-- `before(e)` in `ensures`, the value on entry.
 - `ensures Missing => e`, a condition on one error.
 - A caller learns nothing from a proved `ensures` of a function that can fail. It has the value only on one side of a `match`.
 - `requires` and `ensures` on a method that a trait only declares.

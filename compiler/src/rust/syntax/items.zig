@@ -101,6 +101,8 @@ fn clauses(p: *P) E!L {
             .may => try p.add(at, .{ .clause = .{ .kind = .may, .words = try effectWords(p) } }),
             .requires => try p.add(at, .{ .condition = .{ .kind = .requires, .value = try condition(p) } }),
             .ensures => blk: {
+                p.entry = .yes;
+                defer p.entry = .no;
                 const body = try condition(p);
                 const over = try p.add(at, .{ .expr_closure = .{ .binder = .{}, .flags = .{ .result = true }, .params = .{}, .ret = .none, .body = body } });
                 break :blk try p.add(at, .{ .condition = .{ .kind = .ensures, .value = over } });

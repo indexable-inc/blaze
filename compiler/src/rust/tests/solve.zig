@@ -3145,6 +3145,8 @@ test "rust.contracts a sampled scalar bound keeps the guard and exports no calle
 }
 
 test "rust.contracts search respects requirements and distinguishes a sample from a proof" {
+    // The proof of the subscripts does not run in an edition of Rust, which says nothing for a condition.
+    _ = try told(run(.body, .{ .edition = .rust2024, .expected_failure = "f(5)" }, "#[blaze::ensures(|out| *out != 5)] pub fn f(x: u64) -> u64 { x }"));
     _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "f(42)" },
         \\#[blaze::requires(x > 41)]
         \\#[blaze::ensures(|out| *out < 42)]
@@ -3163,6 +3165,8 @@ test "rust.contracts a condition after the signature is searched as the attribut
         // Of a function that can fail, a condition judges the value and not the error.
         .{ "fn f(x: u8) -> u8 ! u8 ensures result != 7 { if x == 3 { fail 7 } if x > 200 { return 1 } x }", "f(7)" },
         .{ "fn f(x: u8) -> u8 ! u8 ensures result != 3 { if x == 3 { fail 3 } x }", "" },
+        .{ "fn f(x: u8) -> u8 ensures result == before(x) { if x == 7 { return 0 } x }", "f(7)" },
+        .{ "fn f(x: u32) -> u32 ensures result == before(x & 3) { x & 3 }", "" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = case[1] }, try std.mem.concat(std.heap.page_allocator, u8, &.{ case[0], " type Outcome<T, E> { #[lang=\"Ok\"] Good(T) | #[lang=\"Err\"] Bad(E) } #[lang=\"sized\"] trait Sized {}" })));

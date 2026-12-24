@@ -192,7 +192,7 @@ test "rust.syntax print retains contextual words in 2027 expressions and signatu
         \\fn f(x: T) -> &str from x.field { g(move x, f"{x}", x is Some(_) ?? false) }
         \\fn slot(x: 0..64) -> Slot<1..=64> { make(x) }
         \\fn each(x: List<T>) yields &T { yield x }
-        \\fn half(x: u32) -> u32 ! Zero | Big<u8> never alloc, block may panic requires x > 1 requires x < 9 ensures result < x { if x == 3 { fail Zero() } if x == 4 { fail .Big } x }
+        \\fn half(x: u32) -> u32 ! Zero | Big<u8> never alloc, block may panic requires x > 1 requires x < 9 ensures result < before(x) { if x == 3 { fail Zero() } if x == 4 { fail .Big } x }
         \\fn save<T>(run: fn(T) ! Zero) ! _ where T: Copy never alloc { let x: (T ! Zero) = fail; fail(x) }
         \\type Kept(last: u32 ! Zero) trait Get { fn get(self) -> Never ! Zero never panic; }
     , .blaze2027);

@@ -60,6 +60,15 @@ pub fn succeed(b: anytype, i: I, v: ?E) Error!E {
 pub fn fail(b: anytype, i: I, value: I) Error!h.Node {
     return .{ .return_ = .of(try call(b, i, .Err, try b.expr(value))) };
 }
+/// `before(e)`: `e` runs when the function starts, in its own scope, and the condition reads what it gave.
+pub fn before(b: anytype, i: I, value: I) Error!h.Node {
+    const saved = b.enter(b.root);
+    defer b.scope = saved;
+    const v = try b.expr(value);
+    const local = try b.addLocal(i, .empty, .temp);
+    try b.befores.append(b.a, .{ .value = v, .local = local, .clause = b.clause });
+    return .{ .local = local };
+}
 /// The condition of an `ensures` where the function returns `T ! E`: `match *out { Ok(result) => condition, _ => true }`.
 fn aboutValue(b: anytype, i: I, out: h.Local, result: h.Local, condition: I) Error!E {
     const place = try b.push(i, .{ .unary = .{ .op = .deref, .value = try b.push(i, .{ .local = out }) } });

@@ -309,6 +309,8 @@ pub const Node = union(enum(u8)) {
     expr_yeet: struct { value: Index },
     /// `fail e`.
     expr_fail: struct { value: Index },
+    /// `before(value)` in an `ensures`: what `value` is when the function starts.
+    expr_before: struct { value: Index },
     /// Each entry is a `stmt_let` for `name = value`.
     expr_with: struct { entries: List, body: Index },
     expr_closure: struct { binder: List, flags: ClosureFlags, params: List, ret: Index, body: Index },

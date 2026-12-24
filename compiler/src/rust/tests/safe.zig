@@ -568,6 +568,27 @@ test "rust.ext_safe an optimized program counts, and stops where a result does n
     }
 }
 
+test "rust.contracts a condition compares what a mutable loan holds with what it held on entry" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const list = "#[lang=\"panic\"] fn broken(_: &'static str) -> ! { stop() } type List(n: i32) impl List { fn len(self) -> i32 { self.n } } ";
+    const run = " fn run() -> i32 { let mut v = List(n: 3); grow(mut v, 2); v.n }";
+    for ([_]struct { []const u8, u8 }{
+        .{ "fn grow(mut v: List, x: i32) ensures v.len() == before(v.len()) + x { v.n += x; }", 5 },
+        .{ "fn grow(mut v: List, x: i32) ensures v.len() == before(v.len()) + 1 { v.n += x; }", 101 },
+        // Without `before` the condition reads what there is at the end.
+        .{ "fn grow(mut v: List, x: i32) ensures v.len() == v.len() + 1 { v.n += x; }", 101 },
+        // An early exit, and two values.
+        .{ "fn grow(mut v: List, x: i32) ensures v.n - before(v.n) == before(x) { if x == 2 { v.n = 5; return } v.n = 0; }", 5 },
+        // What it reads on entry comes after the requirements.
+        .{ "fn grow(mut v: List, x: i32) requires x < 2 ensures v.n > before(v.n + 2147483647) { v.n += x; }", 101 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try ends(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ list, case[0], run })));
+    }
+}
+
 test "rust.ext_safe what the terms decide holds for every value" {
     const terms = @import("../flow/range/terms.zig");
     var random = std.Random.DefaultPrng.init(7);
@@ -847,6 +868,15 @@ test "rust.contracts the proof of subscripts proves a condition, and its caller 
         // The implementation at the call may be another.
         .{ "#[blaze::nopanic] fn caller<L: Low>(t: &[u8; 16], x: u64) -> u8 { t[L::low(x)] } trait Low { #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize } }" ++ panicking, outside },
         .{ "struct Mask; impl Mask { #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize } } #[blaze::nopanic] fn caller(t: &[u8; 16], x: u64) -> u8 { t[Mask::low(x)] }" ++ panicking, null },
+    });
+}
+
+test "rust.contracts a value on entry takes part in a proof" {
+    const caller = "fn caller(t: &[u8; 16], x: u64) -> u8 never panic { t[low(x)] }" ++ panicking;
+    try each(.blaze2027, &.{
+        .{ caller ++ "fn low(x: u64) -> usize ensures result < 16 && before(x) == x { (x & 15) as usize }", null },
+        // What runs on entry may stop the program, so the condition keeps its check and says nothing to a caller.
+        .{ caller ++ "fn low(x: u64) -> usize ensures result < 16 && before(x + 1) > 0 { (x & 15) as usize }", "index_may_be_outside" },
     });
 }
 

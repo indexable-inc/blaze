@@ -71,7 +71,7 @@ pub const Choices = struct {
 pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*Choices) Error!h.Body {
     const row = names.row(owner);
     const place = row.place;
-    var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .scope = .{ .owner = owner } };
+    var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .root = owner, .scope = .{ .owner = owner } };
     b.choices = choices;
     b.function_name = row.name;
     const tr = b.tree();
@@ -145,6 +145,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
                 continue;
             }
             const clause_node = b.tree().tag(attr.node) == .condition;
+            b.clause = @intCast(contracts.items.len);
             const condition = try b.expr(if (clause_node) b.tree().as(.condition, attr.node).value else try b.expand(attr.node));
             try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native, .success = clause_node and clause.ensures and b.success });
         };
@@ -157,7 +158,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
     // Blocks and loops reserve their id before their children. Each operand has one parent.
     std.mem.sortUnstable(h.Pass, b.passes.items, {}, passBefore);
-    return .{ .input_bounds = bounds.items, .output_limit = output_limit, .contracts = contracts.items, .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+    return .{ .input_bounds = bounds.items, .output_limit = output_limit, .contracts = contracts.items, .befores = b.befores.items, .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
 }
 
 fn passBefore(_: void, x: h.Pass, y: h.Pass) bool {
@@ -182,8 +183,13 @@ fn Builder(comptime Names: type) type {
         symbols: *Symbols,
         scope: Scope,
         function_name: ids.Symbol = .empty,
+        /// The owner of the body, whatever closure `scope` is in.
+        root: ids.Def,
         /// Whether the owner returns `T ! E`, where `ensures` speaks of `T`.
         success: bool = false,
+        befores: List(h.Body.Before) = .empty,
+        /// The condition being lowered, by its index in the body.
+        clause: u32 = 0,
         trace_residual: ?ids.Def = null,
         buffer: ids.Buffer,
         depth: u16 = 0,
@@ -1259,6 +1265,7 @@ fn Builder(comptime Names: type) type {
                 },
                 .expr_return => |x| .{ .return_ = if (b.scope.fails) .of(try sugar.succeed(b, i, (try b.opt(x.value)).unwrap())) else try b.opt(x.value) },
                 .expr_fail => |x| try sugar.fail(b, i, x.value),
+                .expr_before => |x| try sugar.before(b, i, x.value),
                 .expr_continue => |x| .{ .continue_ = try b.label(i, x.label) },
                 .expr_break => |x| .{ .break_ = .{ .label = try b.label(i, x.label), .value = try b.opt(x.value) } },
                 .expr_become => |x| .{ .become_ = try b.expr(x.value) },

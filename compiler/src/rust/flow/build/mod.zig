@@ -3,6 +3,7 @@ const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const hir = @import("../../body/hir.zig");
+const Clause = @import("../range/prove.zig").Clause;
 const typed = @import("../../body/typed.zig");
 const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
@@ -802,9 +803,31 @@ const Builder = struct {
     /// Postconditions borrow the return slot after the body's temporaries
     /// have ended and before parameters are dropped. A closure has its own
     /// returns and never enters its parent's checks.
+    /// Keeps the value on entry until the conditions on the result have read it.
+    fn remember(s: *Builder, entry: hir.Body.Before) !void {
+        const o = s.h.expr_origins[@backingInt(entry.value)];
+        const l = try s.local(s.result(entry.value), false, .empty, o);
+        try s.map.put(s.a, entry.local, l);
+        try s.live(l, o);
+        const mark = s.active.items.len;
+        var kept = s.span(entry.clause);
+        kept.locals = @backingInt(l);
+        try s.into(entry.value, .of(l));
+        try s.end(mark, o);
+        kept.yes = s.current;
+        if (s.facts.clauses) |list| try s.finished(list, &kept);
+    }
+    fn span(s: *Builder, index: u32) Clause {
+        return .{ .index = index, .from = s.current, .blocks = .{ .start = @intCast(s.blocks.items.len) }, .statements = .{ .start = @intCast(s.statements.items.len) }, .locals = @intCast(s.locals.items.len) };
+    }
+    fn finished(s: *Builder, list: *std.ArrayList(Clause), at: *Clause) !void {
+        at.blocks.end = @intCast(s.blocks.items.len);
+        at.statements.end = @intCast(s.statements.items.len);
+        try list.append(s.a, at.*);
+    }
     fn condition(s: *Builder, clause: hir.Body.Contract, index: usize) anyerror!void {
         const mark = s.active.items.len;
-        var span: @import("../range/prove.zig").Clause = .{ .index = @intCast(index), .from = s.current, .blocks = .{ .start = @intCast(s.blocks.items.len) }, .statements = .{ .start = @intCast(s.statements.items.len) }, .locals = @intCast(s.locals.items.len) };
+        var made = s.span(@intCast(index));
         s.in_condition = true;
         defer s.in_condition = false;
         const i = @backingInt(clause.condition);
@@ -833,11 +856,9 @@ const Builder = struct {
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = .of(dest), .target = null, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(yes);
         if (clause.ensures) if (s.facts.clauses) |list| {
-            span.yes = yes;
-            span.no = no;
-            span.blocks.end = @intCast(s.blocks.items.len);
-            span.statements.end = @intCast(s.statements.items.len);
-            try list.append(s.a, span);
+            made.yes = yes;
+            made.no = no;
+            try s.finished(list, &made);
         };
         try s.end(mark, o);
     }
@@ -1451,12 +1472,13 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         if (i < capture.params.len) try s.ascribe(capture.params[i].pat, .of(own), from.origin);
     };
     if (env == null) for (h.contracts, 0..) |clause, index| {
-        if (!clause.native or facts.contracts.proved(index)) continue;
-        if (!clause.ensures) {
-            try s.condition(clause, index);
-        } else if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
+        if (clause.native and !clause.ensures and !facts.contracts.proved(index)) try s.condition(clause, index);
     };
     if (env == null) {
+        for (h.befores) |entry| if (!facts.contracts.proved(entry.clause)) try s.remember(entry);
+        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) {
+            if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
+        };
         for (h.input_bounds) |bound| try s.measured(bound.pat, bound.limit, true);
         if (h.output_limit != .none and s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
     }

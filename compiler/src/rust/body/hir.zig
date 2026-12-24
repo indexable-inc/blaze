@@ -234,6 +234,8 @@ pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { pa
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
     pub const InputBound = struct { pat: Pat, limit: Expr };
+    /// `before(value)` in the condition `clause`: the value on entry, which `local` keeps.
+    pub const Before = struct { value: Expr, local: Local, clause: u32 };
     /// `success`: an `ensures` that speaks of the value of a function that can fail. Its closure is a `match` whose
     /// first arm has the condition.
     pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false, success: bool = false };
@@ -257,6 +259,7 @@ pub const Body = struct {
     params: []const Pat,
     /// Independent roots. Flow checks native clauses around value.
     contracts: []const Contract = &.{},
+    befores: []const Before = &.{},
     input_bounds: []const InputBound = &.{},
     output_limit: Opt(Expr) = .none,
     value: Expr,

@@ -354,6 +354,7 @@ pub fn Context(comptime Q: type) type {
             for (c.b.input_bounds) |bound| _ = try c.expr(bound.limit, .usize);
             if (c.b.output_limit.unwrap()) |limit| _ = try c.expr(limit, .usize);
             const before = if (c.choices) |choices| choices.widen.count() else 0;
+            for (c.b.befores) |entry| c.local_ty[@backingInt(entry.local)] = try c.expr(entry.value, null);
             for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
                 if (clause.law) {

@@ -22,8 +22,8 @@ fn next(x: u32) -> u32
 
 The result is evaluated once. A predicate such as
 `#[blaze::ensures(|out| out.is_sorted())]` can use ordinary methods.
-Use pure expressions. Checking purity transitively and snapshotting entry
-values across mutation remain open. Rust's nightly contract attributes
+In a clause, [`before(e)`](/compiler/design/signature.md#conditions) is the value of `e` on entry.
+Use pure expressions. Checking purity transitively remains open. Rust's nightly contract attributes
 retain their own capture and evaluation rules.
 
 ## Evidence

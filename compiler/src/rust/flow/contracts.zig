@@ -113,7 +113,15 @@ fn walked(q: *Worker, a: A, ts: ty.Types, body: *const stored.Checked.Body) quer
         q.forget(mark);
         return out;
     };
-    for (list) |c| out[c.index] = c.proved;
+    // Without the condition itself among them nothing was walked, as in an edition of Rust.
+    for (body.h.contracts, out, 0..) |c, *settled, i| {
+        var walk = false;
+        settled.* = c.native and c.ensures and for (list) |part| {
+            if (part.index != i) continue;
+            if (!part.proved) break false;
+            walk = walk or part.no != null;
+        } else walk;
+    }
     return out;
 }
 
@@ -312,6 +320,13 @@ fn valueOf(b: *const h.Body, t: *const Typed, e: h.Expr) ?h.Local {
     return base.local;
 }
 
+/// What `before(..)` left in `local`. The search and the proof here know only parameters that nothing changes, so the
+/// expression has its value on entry at every place.
+fn entered(b: *const h.Body, local: h.Local) ?h.Expr {
+    for (b.befores) |entry| if (entry.local == local) return entry.value;
+    return null;
+}
+
 /// The type of the value that a parameter names. Null for one that its function may change.
 fn parameterType(ts: ty.Types, b: *const h.Body, local: h.Local, written: ty.Term) ?ty.Term {
     if (!b.locals[@backingInt(local)].through) return written;
@@ -423,7 +438,7 @@ const Model = struct {
                 .byte => |x| x,
                 .float, .char, .str, .byte_str, .c_str => return null,
             },
-            .local => m.known(valueOf(m.b, m.t, e) orelse return null) orelse return null,
+            .local => |l| if (entered(m.b, l)) |on_entry| m.eval(on_entry, depth - 1) orelse return null else m.known(valueOf(m.b, m.t, e) orelse return null) orelse return null,
             inline .field, .index => |x| blk: {
                 const base = valueOf(m.b, m.t, x.value) orelse return null;
                 const field: usize = if (m.b.exprs[i] == .index)
@@ -566,6 +581,7 @@ const Proof = struct {
         const d = Domain.of(t.expr_ty[i]) orelse return null;
         if (t.adjust_at[i] != t.adjust_at[i + 1] or t.resolution[i] == .item) return null;
         const s = &p.table;
+        if (b.exprs[i] == .local) if (entered(b, b.exprs[i].local)) |on_entry| return p.term(on_entry, depth - 1);
         if (valueOf(b, t, e)) |l| {
             if (p.binding == l) return p.output;
             for (p.m.args) |*arg| {
