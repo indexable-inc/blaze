@@ -1,0 +1,25 @@
+/// The encoded size of each Protobuf varint, one byte per answer.
+/// Shift each little-endian word by its low six bits to cover short and long encodings.
+namespace proto_job;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let bytes: [u8] = input.view_of()
+            if bytes.len() % 8u64 != 0u64 { return 1u8 }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() / 8u64)
+            let at: u64 = 0u64
+            while at < bytes.len() {
+                let word: u64 = std.bytes.load_u64_le(bytes, at)
+                let value = word >> (word & 63u64)
+                out.push_byte(proto.size_varint(value).to_u8())
+                at += 8u64
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

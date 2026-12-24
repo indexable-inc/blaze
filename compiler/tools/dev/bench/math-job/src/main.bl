@@ -1,0 +1,26 @@
+//! Cross products of pairs of vectors packed as 11, 11 and 10 unsigned bits.
+//! Write each x, y and z as a little-endian f32. Every product and difference
+//! is an integer below 2^22 in magnitude, so both libraries can represent it exactly.
+type Failure = Box<dyn std::error::Error>;
+
+fn vector(bytes: [u8; 4]) -> gpu::vec::Vec3 {
+    let v = u32::from_le_bytes(bytes);
+    gpu::vec::vec3((v & 2047) as f32, (v >> 11 & 2047) as f32, (v >> 22) as f32)
+}
+
+fn main() -> Result<(), Failure> {
+    let path = std::env::args().nth(1).ok_or("usage: math FILE")?;
+    let input = std::fs::read(move path)?;
+    let (words, tail) = input.as_chunks::<4>();
+    let (pairs, last) = words.as_chunks::<2>();
+    if !tail.is_empty() || !last.is_empty() { return Err("incomplete pair of vectors".into()); }
+    let mut out = Vec::with_capacity(pairs.len() * 12);
+    for &[a, b] in pairs {
+        let product = vector(a).cross(vector(b));
+        out.extend_from_slice(&product.x.to_le_bytes());
+        out.extend_from_slice(&product.y.to_le_bytes());
+        out.extend_from_slice(&product.z.to_le_bytes());
+    }
+    std::io::Write::write_all(mut std::io::stdout(), &out)?;
+    Ok(())
+}
