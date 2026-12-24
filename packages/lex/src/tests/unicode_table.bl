@@ -1,0 +1,118 @@
+//! `core::str::from_utf8` against Unicode's table of well-formed byte sequences (table 3-7), written out here
+//! without any of the code it judges. [`validate`](crate::validate) ends in `from_utf8`, so it cannot be the judge.
+
+use std::vec::Vec;
+
+/// What a validator says: the bytes before the error, and the length of the wrong sequence if it is not just cut off.
+type Verdict = Result<(), (usize, Option<usize>)>;
+
+/// The ranges of the bytes after `first`, or nothing if no sequence starts with it.
+fn row(first: u8) -> Option<&'static [(u8, u8)]> {
+    const TAIL: (u8, u8) = (0x80, 0xbf);
+    Some(match first {
+        0x00..=0x7f => &[],
+        0xc2..=0xdf => &[TAIL],
+        0xe0 => &[(0xa0, 0xbf), TAIL],
+        0xe1..=0xec | 0xee | 0xef => &[TAIL, TAIL],
+        0xed => &[(0x80, 0x9f), TAIL],
+        0xf0 => &[(0x90, 0xbf), TAIL, TAIL],
+        0xf1..=0xf3 => &[TAIL, TAIL, TAIL],
+        0xf4 => &[(0x80, 0x8f), TAIL, TAIL],
+        _ => return None,
+    })
+}
+
+fn by_the_table(bytes: &[u8]) -> Verdict {
+    let mut at = 0;
+    while let Some(&first) = bytes.get(at) {
+        let Some(ranges) = row(first) else { return Err((at, Some(1))) };
+        for (place, &(low, high)) in ranges.iter().enumerate() {
+            match bytes.get(at + 1 + place) {
+                None => return Err((at, None)),
+                Some(byte) if (low..=high).contains(byte) => {}
+                Some(_) => return Err((at, Some(place + 1))),
+            }
+        }
+        at += 1 + ranges.len();
+    }
+    Ok(())
+}
+
+fn by_core(bytes: &[u8]) -> Verdict {
+    match core::str::from_utf8(bytes) {
+        Ok(_) => Ok(()),
+        Err(error) => Err((error.valid_up_to(), error.error_len())),
+    }
+}
+
+/// Two of the blocks that `from_utf8` skips at once.
+const TWO_BLOCKS: usize = 64;
+/// One past each place where the address of a block can start.
+const OFFSETS: usize = 32;
+/// The bytes on both sides of every edge in the table.
+const EDGES: [u8; 10] = [0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0x00, 0xff];
+
+/// The first text on which `says` and the table differ.
+fn difference(says: impl Fn(&[u8]) -> Verdict) -> Option<Vec<u8>> {
+    let differs = |text: &[u8]| (says(text) != by_the_table(text)).then(|| text.to_vec());
+    // Every length at every offset, whole and with one byte that is not ASCII in every place.
+    let mut buffer = [b'a'; OFFSETS + TWO_BLOCKS + 1];
+    for offset in 0..OFFSETS {
+        for len in 0..=TWO_BLOCKS + 1 {
+            if let found @ Some(_) = differs(&buffer[offset..offset + len]) {
+                return found;
+            }
+            for place in offset..offset + len {
+                for wrong in [0x80, 0xc3, 0xff] {
+                    buffer[place] = wrong;
+                    let found = differs(&buffer[offset..offset + len]);
+                    buffer[place] = b'a';
+                    if found.is_some() {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+    // Every first byte with every edge behind it, whole and cut off, around the edges of words and blocks.
+    let mut text = [b'a'; TWO_BLOCKS + 8];
+    for before in [0, 1, 7, 8, 9, 31, 32, 33] {
+        for first in 0..=u8::MAX {
+            for second in EDGES {
+                for third in [0x7f, 0x80, 0xbf, 0xc0] {
+                    for fourth in [0x7f, 0x80, 0xbf, 0xc0] {
+                        text[before..before + 4].copy_from_slice(&[first, second, third, fourth]);
+                        for end in [before + 1, before + 2, before + 3, before + 4, text.len()] {
+                            if let found @ Some(_) = differs(&text[..end]) {
+                                return found;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        text[before..before + 4].fill(b'a');
+    }
+    None
+}
+
+#[test]
+fn from_utf8_is_the_table_of_unicode() {
+    assert_eq!(difference(by_core), None);
+}
+
+#[test]
+fn a_validator_with_a_fault_is_found() {
+    let fault = |place: usize| {
+        difference(move |bytes| {
+            let mut bytes = bytes.to_vec();
+            if let Some(byte) = bytes.get_mut(place) {
+                *byte &= 0x7f;
+            }
+            by_core(&bytes)
+        })
+    };
+    assert!((0..=TWO_BLOCKS).all(|place| fault(place).is_some()), "a byte that is never looked at");
+    assert!(difference(|bytes| by_core(bytes).map_err(|(at, _)| (at, Some(1)))).is_some(), "a wrong length");
+    assert!(difference(|bytes| by_core(bytes).map_err(|(at, len)| (at & !7, len))).is_some(), "a wrong place");
+}
