@@ -73,7 +73,8 @@ test "a pass that hides a change is found, whether it is in an instruction, a ph
             1 => std.mem.swap(ssa.ValueId, &g.phi_incomings.items[0].value, &g.phi_incomings.items[1].value),
             else => g.blocks.items[exit].preds_len -= 1,
         }
-        try before.check(&g, "honest", true);
+        // An edge that is missing on one side makes it no function at all.
+        if (what == 2) try t.expectError(error.BrokenFunction, before.check(&g, "honest", true)) else try before.check(&g, "honest", true);
         try t.expect(before.digest != digest(&g));
     }
 }
