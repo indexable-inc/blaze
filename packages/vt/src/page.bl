@@ -15,6 +15,8 @@
 //! What a cell names out of line (style, graphemes, hyperlink) is the screen's
 //! ([`crate::screen`]); this module stores and moves cells and never interprets those ids.
 
+use core::ops::Range;
+
 use blaze_own::planted::Planted;
 use blaze_own::cap::{Vec, VecDeque};
 use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
@@ -84,6 +86,11 @@ const MAX_PAGES: usize = 1 << 18;
 
 fn page_count(rows: usize, page_rows: usize) -> usize {
     rows / page_rows + usize::from(rows % page_rows != 0)
+}
+
+/// `n` columns; a row has no more than fit ([`PageList::validate_size`]).
+fn columns(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
 }
 
 const fn style_bits(style: u16) -> u64 {
@@ -166,6 +173,11 @@ impl Cell {
     /// Whether the cell is in a hyperlink, named in its ext entry.
     pub const fn has_hyperlink(self) -> bool {
         self.0 & HYPERLINK_BIT != 0
+    }
+
+    /// The style and the out-of-line entry that the cell holds a reference on, as one number: 0 for neither.
+    const fn held(self) -> u64 {
+        self.0 & (0xFFFF << STYLE_SHIFT | (MAX_EXT as u64) << EXT_SHIFT)
     }
 
     pub fn set_hyperlink(&mut self, on: bool) {
@@ -255,6 +267,10 @@ pub enum RowPrompt {
 pub struct Row {
     /// The first of the row's cells in its page's cell buffer.
     cells: u32,
+    /// Every cell of the row from this one on is [`Cell::BLANK`]: no text, no background, no wide half, no link, no
+    /// mark, style 0. Cells before it may be blank too. An erase that leaves a background raises it.
+    /// Only [`PageList`] writes it, together with the cells.
+    used: u16,
     /// The row soft-wraps into the next.
     pub wrap: bool,
     /// The row is the continuation of a soft wrap.
@@ -270,6 +286,7 @@ impl Row {
     const fn at(cells: u32) -> Row {
         Row {
             cells,
+            used: 0,
             wrap: false,
             wrap_continuation: false,
             dirty: true,
@@ -280,7 +297,7 @@ impl Row {
 
     /// The row's flags reset (ghostty's `row.* = .{ .cells = cells }`), marked dirty.
     pub fn reset(&mut self) {
-        *self = Row::at(self.cells);
+        *self = Row { used: self.used, ..Row::at(self.cells) };
     }
 }
 
@@ -399,7 +416,8 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             len: rows,
             additional: cols,
         };
-        if cols == 0 || rows == 0 || page_rows == 0 {
+        // `Row::used` counts up to `cols`.
+        if cols == 0 || rows == 0 || page_rows == 0 || u16::try_from(cols).is_err() {
             return Err(overflow);
         }
         let pages = page_count(rows, page_rows);
@@ -492,12 +510,8 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         page.cells.get(at..at.saturating_add(self.cols)).unwrap_or(&[])
     }
 
-    pub fn cells_mut(&mut self, r: usize) -> &mut [Cell] {
-        self.row_and_cells_mut(r).1
-    }
-
-    /// The row's header and cells, both writable.
-    pub fn row_and_cells_mut(&mut self, r: usize) -> (&mut Row, &mut [Cell]) {
+    /// The row's header and cells, both writable. Who writes a cell keeps [`Row::used`] true.
+    fn row_and_cells_mut(&mut self, r: usize) -> (&mut Row, &mut [Cell]) {
         if r < self.total {
             let (p, i) = self.locate(r);
             if let Some(page) = self.pages.get_mut(p) {
@@ -518,9 +532,67 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     }
 
     pub fn set_cell(&mut self, r: usize, x: usize, c: Cell) {
-        if let Some(slot) = self.cells_mut(r).get_mut(x) {
+        let (row, cells) = self.row_and_cells_mut(r);
+        if let Some(slot) = cells.get_mut(x) {
             *slot = c;
+            if c != Cell::BLANK {
+                row.used = row.used.max(columns(x + 1));
+            }
         }
+    }
+
+    /// Sets the cells `range` of row `r` to `with`. `gone` is told of what they held references on: a cell, and how
+    /// many in a row held the same. One that has an out-of-line entry is always told alone.
+    pub fn fill(&mut self, r: usize, range: Range<usize>, with: Cell, mut gone: impl FnMut(Cell, u32)) {
+        let (row, cells) = self.row_and_cells_mut(r);
+        debug_assert!(cells.iter().skip(row.used.into()).all(|&cell| cell == Cell::BLANK));
+        let used = usize::from(row.used);
+        let Some(cells) = cells.get_mut(..range.end.min(cells.len())) else { return };
+        let end = cells.len();
+        let written = cells.get_mut(range.start..used.min(end)).unwrap_or(&mut []);
+        let mut rest = &*written;
+        while let Some((&first, _)) = rest.split_first() {
+            let held = first.held();
+            let alike = if first.ext() == 0 { rest.iter().take_while(|cell| cell.held() == held).count() } else { 1 };
+            if held != 0 {
+                gone(first, u32::from(columns(alike)));
+            }
+            rest = rest.get(alike..).unwrap_or(&[]);
+        }
+        if with == Cell::BLANK {
+            written.fill(with);
+            if end >= used {
+                row.used = row.used.min(columns(range.start));
+            }
+        } else if let Some(cells) = cells.get_mut(range.start..) {
+            cells.fill(with);
+            row.used = row.used.max(columns(end));
+        }
+    }
+
+    /// Copies `from` over the first cells of row `r`. The caller has seen to what those held.
+    pub fn copy_cells(&mut self, r: usize, from: &[Cell]) {
+        let (row, cells) = self.row_and_cells_mut(r);
+        for (slot, &cell) in cells.iter_mut().zip(from) {
+            *slot = cell;
+        }
+        let written = from.iter().rposition(|&cell| cell != Cell::BLANK).map_or(0, |last| last + 1);
+        row.used = row.used.max(columns(written.min(cells.len())));
+    }
+
+    /// Row `r` as a new one: blank, with its flags reset. The caller has seen to what its cells held.
+    fn renew(&mut self, r: usize) {
+        self.fill(r, 0..self.cols, Cell::BLANK, |_, _| {});
+        self.row_mut(r).reset();
+    }
+
+    /// Whether every row's `used` tells the truth, also of rows past the end that wait to be used again.
+    #[cfg(test)]
+    pub fn used_is_true(&self) -> bool {
+        self.pages.iter().all(|page| page.rows.iter().all(|row| {
+            let at = row.cells as usize;
+            page.cells[at + usize::from(row.used)..at + self.cols].iter().all(|&cell| cell == Cell::BLANK)
+        }))
     }
 
     /// Marks every row dirty.
@@ -634,9 +706,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
         self.total += 1;
         let r = self.total - 1;
-        let (row, cells) = self.row_and_cells_mut(r);
-        row.reset();
-        cells.fill(Cell::BLANK);
+        self.renew(r);
         Ok(Grown { pruned })
     }
 
@@ -695,9 +765,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         self.start = 0;
         self.truncate_back(self.scrollback());
         for r in 0..self.rows {
-            let (row, cells) = self.row_and_cells_mut(r);
-            row.reset();
-            cells.fill(Cell::BLANK);
+            self.renew(r);
         }
         Ok(())
     }
@@ -741,9 +809,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
         self.total += 1;
         let r = self.total - 1;
-        let (row, cells) = self.row_and_cells_mut(r);
-        row.reset();
-        cells.fill(Cell::BLANK);
+        self.renew(r);
         Ok(())
     }
 

@@ -160,6 +160,9 @@ fn compare<P: Planted<VtPlant>>(
             return Err(Broken::Oracle(VtBroken::Wrap { op, row, want: (want.wrap, want.cont) }));
         }
     }
+    if !t.screen().pages.used_is_true() {
+        return Err(Broken::Harness(alloc::format!("after op {op}, a row is written past what it says")));
+    }
     let c = t.screen().cursor;
     let (want, got) = ((m.x, m.y, m.pending_wrap), (c.x, c.y, c.pending_wrap));
     if want != got {
