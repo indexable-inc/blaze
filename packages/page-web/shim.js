@@ -185,6 +185,7 @@ async function start() {
   }
   addEventListener('resize',refresh);
   still.addEventListener('change',refresh);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change',refresh);
   for (const id of document.body.dataset.init.split(' ')) send(+id,0,'');
   requestAnimationFrame(tick);
 

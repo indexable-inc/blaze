@@ -331,7 +331,8 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
 pub extern "C" fn length() -> usize { browser(|s| s.frame.len) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sea(t: f32, w: f32, h: f32, night: u32, parallax: f32, mouse: f32, camera: u32) -> usize {
+pub extern "C" fn sea(t: f32, width: u32, height: u32, dark: u32, still: u32, pointer: f64, camera: u32,
+    density: f64, limit: u32, left: f64, top: f64, wide: f64, tall: f64, viewport: f64) -> usize {
     browser(|s| {
         let out = &mut s.frame;
         out.len = 0;
@@ -339,8 +340,10 @@ pub extern "C" fn sea(t: f32, w: f32, h: f32, night: u32, parallax: f32, mouse: 
         let steer = s.voyage.deck.steer;
         let aboard = s.voyage.deck.selected != 0;
         let print = if camera == 0 { None } else { Some(s.mobile.subject()) };
-        let result = page_ocean::frame(mut *out, mut s.voyage, t as f64, s.wind, s.crew, steer, flash,
-            w as f64, h as f64, night, parallax as f64, mouse as f64, aboard, s.mask, print);
+        let surface = page_ocean::Surface { width, height, density, limit, left, top, wide, tall,
+            viewport, pointer, dark: dark != 0, still: still != 0 };
+        let result = surface.draw(mut *out, mut s.voyage, t as f64, s.wind, s.crew,
+            steer, flash, aboard, s.mask, print);
         out.finish(result)
     })
 }
