@@ -115,6 +115,17 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (moved or cheaper or told) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
     if (told) try passes.narrow(3);
+    // Only now do the call and all reads name the same pointer without borrow copies.
+    if (to.last and runs(.temporary)) if (to.module) |m| {
+        passes.begin();
+        const borrowed = try @import("temporary.zig").run(scratch.allocator(), m, func);
+        try passes.done("temporary", borrowed);
+        if (borrowed) {
+            try passes.scalar();
+            if (try passes.blocks()) try passes.scalar();
+            try passes.narrow(2);
+        }
+    };
     if (to.last) try passes.wide();
     return passes.stats;
 }

@@ -129,7 +129,7 @@ const CompileBatch = struct {
         const f = &batch.module.functions.items[idx];
         const trace = @import("../../ir/explain.zig").Trace.get(batch.module, idx);
         if (batch.pending) |dirty| {
-            if (dirty[idx]) opt.finish(batch.output.allocator(), f, core, trace) catch |err| {
+            if (dirty[idx]) opt.finish(batch.output.allocator(), batch.module, f, core, trace) catch |err| {
                 batch.failures[id] = err;
                 return;
             };

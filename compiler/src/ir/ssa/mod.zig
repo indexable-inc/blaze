@@ -60,6 +60,7 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// Operand conventions:
 /// - `const_u64`: `lhs` = low 32 bits, `rhs` = high 32 bits (inline, zero pool indirection)
 /// - `param`: `aux` = parameter index (`0..MAX_PARAMS - 1`)
+/// - `extern_addr`: `lhs` = symbol index, `rhs` = SystemHeap origin or NONE
 /// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
 /// - `global_addr`: `lhs` = byte offset in the globals. Both name the object that holds that byte or starts there, never
 ///   one that ends there: `gep` or `add` makes the end of an object from its start. A pass that finds an address and
@@ -434,6 +435,9 @@ pub const Machine = struct {
     };
 };
 
+/// The two default heap operations. A program that supplies its own has neither fact.
+pub const SystemHeap = enum(u32) { allocate, release, unknown = NONE };
+
 pub const Function = struct {
     pub fn physicalArgs(self: *const Function, i: usize) []const ValueId {
         return self.callArgsOf(i)[@intFromBool(self.insts.items(.ty)[i].isPair())..];
@@ -497,6 +501,7 @@ pub const Function = struct {
     param_noalias_mask: u32 = 0,
     /// Applied after restoring the front-end product. Zero means no samples.
     profile_count: u64 = 0,
+    system_heap: SystemHeap = .unknown,
     name: []const u8,
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
     machine: ?*const Machine = null,
