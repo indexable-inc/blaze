@@ -976,6 +976,22 @@ pub const Queue = struct {
         return self.hasAuto(lang, t);
     }
 
+    /// What `t` borrows for itself alone, if it is a `&mut` or a struct that is nothing but one, as a cursor is.
+    fn unique(self: *Queue, t: T) !?T {
+        var at = t;
+        while (self.ts.tag(at) == .adt) {
+            const info = try self.q.adt(self.ts.get(at).adt.def);
+            // The last two may outlive what they point to.
+            if (info.kind != .struct_ or info.flags.manually_drop or info.flags.maybe_dangling) return null;
+            const shape = self.records.get(at) orelse return null;
+            if (shape.refused != null) return null;
+            at = self.ts.bare(try @import("../code/abi.zig").wrapped(self.ts, &self.records, shape) orelse return null);
+        }
+        if (self.ts.tag(at) != .ref) return null;
+        const ref = self.ts.get(at).ref;
+        return if (ref.mutability == .mut) ref.ty else null;
+    }
+
     /// Whether a mutable reference to a value of `t` is the only way to it. A value that must not move may hold
     /// addresses of itself.
     pub fn movable(self: *Queue, t: T) !bool {
@@ -1713,16 +1729,16 @@ pub const Queue = struct {
         // Record trait dependencies before parallel lowering. An ambiguous
         // Freeze goal gives the optimizer no permission to move loads.
         for (g.locals[1..][0..@min(g.args, ssa.MAX_PARAMS)], 0..) |arg, index| {
-            if (self.ts.tag(arg.ty) != .ref) continue;
-            const ref = self.ts.get(arg.ty).ref;
-            if (ref.mutability == .mut) {
-                const alone = self.movable(ref.ty) catch |err| switch (err) {
+            if (try self.unique(arg.ty)) |target| {
+                const alone = self.movable(target) catch |err| switch (err) {
                     error.GapFreezeTrait => false,
                     else => return err,
                 };
                 if (alone) self.workOf(i).exclusive_inputs |= @as(u32, 1) << @intCast(index);
                 continue;
             }
+            if (self.ts.tag(arg.ty) != .ref) continue;
+            const ref = self.ts.get(arg.ty).ref;
             const tag = self.ts.tag(ref.ty);
             if (tag != .adt and tag != .tuple) continue;
             const stable = self.frozen(ref.ty) catch |err| switch (err) {

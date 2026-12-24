@@ -42,7 +42,7 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
                 break;
             } else {
                 facts[frame.id] = analyze(f, facts, facts[frame.id]);
-                facts[frame.id].lent = lent(f, facts, from[0..f.insts.len]);
+                borrows(f, facts, from[0..f.insts.len], &facts[frame.id]);
                 depth -= 1;
             }
         }
@@ -214,11 +214,11 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
     return out;
 }
 
-/// `Attributes.lent`. `from` says of each value from which parameters it may be an address.
+/// `Attributes.lent` and `Attributes.unwritten`. `from` says of each value from which parameters it may be an address.
 /// A comparison tells one bit of an address, and what is loaded is no address of the place itself unless somebody stored
 /// that, which counts. Everything else that is computed from an address may be one.
-fn lent(f: *const ssa.Function, facts: ssa.CalleeFacts, from: []u32) u32 {
-    if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return 0;
+fn borrows(f: *const ssa.Function, facts: ssa.CalleeFacts, from: []u32, out: *Attrs) void {
+    if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return;
     const ops = f.insts.items(.op);
     @memset(from, 0);
     var all: u32 = 0;
@@ -228,7 +228,7 @@ fn lent(f: *const ssa.Function, facts: ssa.CalleeFacts, from: []u32) u32 {
         for (ops, 0..) |op, i| {
             const now: u32 = switch (op) {
                 .param => if (f.insts.items(.aux)[i] < 32) @as(u32, 1) << @intCast(f.insts.items(.aux)[i]) else 0,
-                .argument_area => return 0,
+                .argument_area => return,
                 .phi, .copy, .reinterpret, .select, .gep, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .udiv, .sdiv, .urem => of: {
                     var mask: u32 = 0;
                     var inputs = f.operands(i);
@@ -243,25 +243,25 @@ fn lent(f: *const ssa.Function, facts: ssa.CalleeFacts, from: []u32) u32 {
         }
     }
     var kept: u32 = 0;
+    var written: u32 = 0;
     for (ops, 0..) |op, i| switch (op) {
         .block, .param, .phi, .copy, .reinterpret, .select, .gep, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .udiv, .sdiv, .urem => {},
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .branch, .load8, .load16, .load32, .load64, .load128 => {},
-        .store8, .store16, .store32, .store64, .store128 => kept |= from[f.insts.items(.rhs)[i]],
+        .store8, .store16, .store32, .store64, .store128 => {
+            kept |= from[f.insts.items(.rhs)[i]];
+            written |= from[f.insts.items(.lhs)[i]];
+        },
         else => {
-            const target = f.insts.items(.aux)[i];
-            const borrowed = if (op == .call and target < facts.len) facts[target].lent else 0;
-            const pair = op == .call and f.insts.items(.ty)[i].isPair();
             var inputs = f.operands(i);
             var k: usize = 0;
             while (inputs.next()) |input| : (k += 1) {
-                // The first operand of a call with two results is where they go.
-                if (pair and k == 0) continue;
-                const parameter = k - @intFromBool(pair);
-                if (parameter >= 32 or borrowed >> @intCast(parameter) & 1 == 0) kept |= from[input.value];
+                if (op != .call or !Attrs.takes(facts, .lent, f, i, k)) kept |= from[input.value];
+                if (op != .call or !Attrs.takes(facts, .unwritten, f, i, k)) written |= from[input.value];
             }
         },
     };
-    return all & ~kept;
+    out.lent = @truncate(all & ~kept);
+    out.unwritten = @truncate(all & ~kept & ~written);
 }
 
 const Access = @import("memory_ssa.zig").Access;
@@ -487,5 +487,9 @@ test "a function tells which addresses it does not keep" {
         }
         try m.functions.append(a, try b.finish());
     }
-    for (try infer(a, &m), [_]u32{ 0b001, 0b010, 0b110 }) |fact, want| try t.expectEqual(want, fact.lent);
+    // The last one loses its first parameter, which it returns, and only reads by way of the others.
+    for (try infer(a, &m), [_]u16{ 0b001, 0b010, 0b110 }, [_]u16{ 0, 0, 0b110 }) |fact, kept, read| {
+        try t.expectEqual(kept, fact.lent);
+        try t.expectEqual(read, fact.unwritten);
+    }
 }

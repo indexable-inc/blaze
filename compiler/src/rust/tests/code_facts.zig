@@ -100,6 +100,34 @@ test "rust.code facts a unique borrow is alone unless its target must not move, 
     }
 }
 
+test "rust.code facts a struct that is nothing but a unique borrow is one" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const f = try probe(arena.allocator(),
+        \\#[lang="unpin"] auto trait Unpin{} #[lang="manually_drop"] struct Keep<T>(T); struct Two{a:u64,b:u64} struct Pinned{a:u64} impl !Unpin for Pinned{}
+        \\union Raw<'a>{some:&'a Two,none:()} struct Mark; struct Cursor<'a>{two:&'a mut Two,mark:Mark} struct Around<'a>{inner:Cursor<'a>} struct Still<'a>{p:&'a mut Pinned}
+        \\fn call(){} fn probe(x:Cursor<'_>,y:Around<'_>,z:Still<'_>,w:Keep<&mut Two>,v:&Two,o:Maybe<Cursor<'_>>,u:Raw<'_>)->u64{x.two.a=1;y.inner.two.a=2;z.p.a=3;call();w.0.b+v.a+match o{Maybe::Yes(o)=>o.two.b,Maybe::No=>4}}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
+        \\    let mut x=Two{a:0,b:0};let mut y=Two{a:0,b:0};let mut z=Pinned{a:0};let mut w=Two{a:0,b:3};let v=Two{a:0,b:0};
+        \\    probe(Cursor{two:&mut x,mark:Mark},Around{inner:Cursor{two:&mut y,mark:Mark}},Still{p:&mut z},Keep(&mut w),&v,Maybe::No,Raw{none:()}) as i32
+        \\}
+    );
+    try t.expectEqual(0b00011, f.param_noalias_mask);
+    for (0..2) |k| {
+        const at = for (0..f.insts.len) |i| {
+            if (f.insts.items(.op)[i] == .param and f.insts.items(.aux)[i] == k) break i;
+        } else return error.NoParameter;
+        try t.expectEqual(16, f.borrow(@intCast(at)).?.bytes);
+    }
+    // The last two are words around a reference as well, but here they hold none.
+    for (5..7) |k| {
+        const at = for (0..f.insts.len) |i| {
+            if (f.insts.items(.op)[i] == .param and f.insts.items(.aux)[i] == k) break i;
+        } else return error.NoParameter;
+        try t.expectEqual(null, f.borrow(@intCast(at)));
+    }
+}
+
 /// The ways that the front end proved are never taken.
 fn proofs(f: *const ssa.Function) usize {
     var n: usize = 0;

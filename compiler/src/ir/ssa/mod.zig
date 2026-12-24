@@ -219,8 +219,26 @@ pub const Attributes = packed struct(u64) {
     written_end: u8 = 0,
     _: u7 = 0,
     /// Parameters of which no address is left when the function ends: it stores none, returns none, and gives none to a
-    /// callee that might. The first is bit 0.
-    lent: u32 = 0,
+    /// callee that might. The first is bit 0, and what has no bit is not among them.
+    lent: u16 = 0,
+    /// Those of `lent` behind which the function writes nothing by way of the parameter.
+    unwritten: u16 = 0,
+
+    /// Whether argument `k` of call `i` goes to one of the parameters in a field.
+    pub fn takes(facts: []const Attributes, comptime field: enum { lent, unwritten }, f: *const Function, i: usize, k: usize) bool {
+        const x = f.insts.get(i);
+        std.debug.assert(x.op == .call);
+        // The first operand of a call with two results is where they go.
+        const pair = x.ty.isPair();
+        if (pair and k == 0) return field == .lent;
+        const parameter = k - @intFromBool(pair);
+        if (x.aux >= facts.len or parameter >= 16) return false;
+        const mask = switch (field) {
+            .lent => facts[x.aux].lent,
+            .unwritten => facts[x.aux].unwritten,
+        };
+        return mask >> @intCast(parameter) & 1 != 0;
+    }
 
     /// Whoever calls it expects not to.
     pub fn rare(a: Attributes) bool {

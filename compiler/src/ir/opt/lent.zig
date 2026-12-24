@@ -102,11 +102,7 @@ const Lent = struct {
         if (f.unwinds(call)) for (f.insts.get(call + 1).edges()) |to| {
             if (f.predsOf(to).len != 1) return false;
         };
-        // The first operand of a call with two results is where they go.
-        const pair = f.insts.items(.ty)[call].isPair();
-        if (pair and k == 0) return true;
-        const parameter = k - @intFromBool(pair);
-        return parameter < 32 and l.callees[target].lent >> @intCast(parameter) & 1 != 0;
+        return ssa.Attributes.takes(l.callees, .lent, f, call, k);
     }
 
     /// The first instruction behind a call, on the way that `to` names.
