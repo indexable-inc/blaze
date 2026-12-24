@@ -9,6 +9,7 @@ ansi styling and terminal tables	packages/terminal	blaze_terminal
 arena collections (no stored allocator)	packages/own	blaze_own::cap::Vec
 arena hash map and set (no stored allocator)	packages/hash	blaze_hash::cap
 arena-backed test collections	packages/test-collections	blaze_test_collections
+ascii text built from checked bytes	packages/own	blaze_own::Ascii
 assertions and comparison diagnostics	packages/assert	blaze_assert
 atomic counters and publication	packages/atomics	blaze_atomics
 authenticated encryption and key derivation	packages/crypto	blaze_crypto
