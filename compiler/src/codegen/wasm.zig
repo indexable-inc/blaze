@@ -40,7 +40,10 @@ pub const Writer = struct {
         // Rust reifies function items into word slots. Table indices and
         // pointers already have that representation until checked narrowing.
         if (try valueType(from) == try valueType(to)) return;
-        if (from == .f32 and (to == .u32 or to == .u64)) {
+        if (from.isIntOrPtr() and to.isIntOrPtr()) {
+            // An atomic or a comparison has an i32 result, even when its caller takes a whole word.
+            try self.byte(if (try valueType(to) == i64_type) 0xad else 0xa7);
+        } else if (from == .f32 and (to == .u32 or to == .u64)) {
             try self.byte(0xbc);
             if (to == .u64) try self.byte(0xad);
         } else if (from == .f64 and to == .u64) {
@@ -485,6 +488,17 @@ test "wasm module rejects malformed export tables and imports" {
     try std.testing.expectError(error.InvalidWasmSignature, emitTyped(a, &m, &.{"a"}, &.{sig}));
     _ = try m.internExternSym(a, "host");
     try std.testing.expectError(error.UnresolvedWasmExternal, emit(a, &m, &.{"a"}));
+}
+
+test "wasm an atomic value widens to its word without a sign and a word narrows to its low bits" {
+    const a = std.testing.allocator;
+    var out = Writer{ .a = a };
+    defer out.deinit();
+    try out.reinterpret(.u32, .u64);
+    try out.reinterpret(.ptr, .u32);
+    try out.reinterpret(.i1, .ptr);
+    try out.reinterpret(.u64, .ptr);
+    try std.testing.expectEqualSlices(u8, &.{ 0xad, 0xa7, 0xad }, out.bytes.items);
 }
 
 test "wasm module exports an i32 wrapper over wide slots with both extensions" {
