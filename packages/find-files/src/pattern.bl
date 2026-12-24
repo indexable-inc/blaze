@@ -1,0 +1,71 @@
+//! What a name has to be like.
+
+use regex::{ParseOptions, Regex, RegexLimits};
+use std::alloc::Global;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub type How { Text | Glob | Regex }
+
+pub type Pattern(kind: Kind, fold: bool)
+
+type Kind {
+    All
+    | /// It is a part of the name.
+      Text(Vec<u8>)
+    | Glob(String)
+    | Regex(Regex<Global>)
+}
+
+impl Pattern {
+    /// With `fold` capitals and small letters are the same.
+    pub fn new(text: &str, how: How, fold: bool) -> Result<Pattern, String> {
+        // Such an expression matches what is written, and nothing else.
+        let plain = how == .Text || how == .Regex && !text.contains(['\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$']);
+        let kind = if text.is_empty() && how != .Glob {
+            Kind::All
+        } else if plain && (text.is_ascii() || !fold) {
+            Kind::Text(if fold { text.to_ascii_lowercase().into_bytes() } else { text.as_bytes().to_vec() })
+        } else if how == .Glob {
+            let text = if fold { text.to_lowercase() } else { text.to_owned() };
+            if let Err(error) = glob::PathPattern::new(&text) {
+                return Err(format!("'{text}' is no glob: {error}"));
+            }
+            Kind::Glob(text)
+        } else {
+            let options = ParseOptions { case_insensitive: fold, ..ParseOptions::DEFAULT };
+            let text = if how == .Text { escaped(text) } else { text.to_owned() };
+            match Regex::compile_with_options(&text, RegexLimits::SHIPPED, options, Global) {
+                Ok(regex) => Kind::Regex(regex),
+                Err(error) => return Err(format!("'{text}' is no regular expression: {error}")),
+            }
+        };
+        Ok(Pattern { kind, fold })
+    }
+
+    pub fn is_in(self, name: &[u8]) -> bool {
+        match &self.kind {
+            .All => true,
+            .Text(text) if self.fold => memchr::memmem::find(&name.to_ascii_lowercase(), text).is_some(),
+            .Text(text) => memchr::memmem::find(name, text).is_some(),
+            .Glob(glob) => {
+                let name = String::from_utf8_lossy(name);
+                let name = if self.fold { name.to_lowercase() } else { name.into_owned() };
+                glob::PathPattern::new(glob).is_ok_and(|glob| glob.matches(&name))
+            },
+            // A name is short: no limit is ever near.
+            .Regex(regex) => regex.is_match(&String::from_utf8_lossy(name), usize::MAX, Global).unwrap_or(false),
+        }
+    }
+}
+
+/// An expression that matches this text.
+fn escaped(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_punctuation() {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}

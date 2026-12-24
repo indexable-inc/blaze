@@ -1,0 +1,252 @@
+//! The rules of `.gitignore` and `.ignore`, directory by directory.
+//!
+//! In one file the last rule that matches counts. A file in a deeper directory counts before one above it, and
+//! an `.ignore` before every `.gitignore`. A `.gitignore` counts only inside of its own repository.
+
+use crate::Rules;
+use glob::PathPattern;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Verdict { In | Out }
+
+/// One line of such a file.
+#[derive(Debug)]
+type Rule(shape: Shape, verdict: Verdict, folders_only: bool)
+
+#[derive(Debug)]
+type Shape {
+    /// The name is this.
+    Name(String)
+    | /// The name ends like this.
+      End(String)
+    | /// The name matches.
+      NameLike(String)
+    | /// The path from the directory of the file on matches.
+      PathLike(String)
+}
+
+impl Rule {
+    fn read(line: &str) -> Option<Rule> {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut text = line.trim_end_matches(' ');
+        // A blank that is escaped stays.
+        if text.len() < line.len() && text.ends_with('\\') && !text.ends_with("\\\\") {
+            text = &line[..=text.len()];
+        }
+        if text.is_empty() || text.starts_with('#') {
+            return None;
+        }
+        let (text, verdict) = match text.strip_prefix('!') {
+            Some(rest) => (rest, Verdict::In),
+            None => (text, Verdict::Out),
+        };
+        let (text, folders_only) = match text.strip_suffix('/') {
+            Some(rest) => (rest, true),
+            None => (text, false),
+        };
+        // `**/name` is what `name` is.
+        let text = text.strip_prefix("**/").filter(|rest| !rest.contains('/')).unwrap_or(text);
+        let from_here = text.contains('/');
+        let text = text.strip_prefix('/').unwrap_or(text);
+        // What is no pattern matches nothing.
+        let pattern = PathPattern::new(text).ok()?;
+        let literal = |text: &str| PathPattern::new(text).is_ok_and(|pattern| pattern.is_literal()) && !text.contains('\\');
+        let shape = if from_here {
+            Shape::PathLike(text.to_owned())
+        } else if literal(text) {
+            Shape::Name(text.to_owned())
+        } else if let Some(end) = text.strip_prefix('*') && literal(end) {
+            Shape::End(end.to_owned())
+        } else {
+            Shape::NameLike(pattern.as_str().to_owned())
+        };
+        Some(Rule { shape, verdict, folders_only })
+    }
+
+    fn matches(self, path: &str, name: &str, folder: bool) -> bool {
+        let like = |pattern: &str, text: &str| PathPattern::new(pattern).is_ok_and(|pattern| pattern.matches(text));
+        (folder || !self.folders_only) && match self.shape {
+            .Name(text) => name == text,
+            .End(end) => name.ends_with(end.as_str()),
+            .NameLike(pattern) => like(pattern, name),
+            .PathLike(pattern) => like(pattern, path),
+        }
+    }
+}
+
+/// The rules of one kind of file in one directory.
+#[derive(Debug, Default)]
+type Set(rules: Vec<Rule>)
+
+impl Set {
+    fn read(text: &str) -> Set {
+        Set { rules: text.lines().filter_map(Rule::read).collect() }
+    }
+
+    fn verdict(self, path: &str, name: &str, folder: bool) -> Option<Verdict> {
+        self.rules.iter().rev().find(|rule| rule.matches(path, name, folder)).map(|rule| rule.verdict)
+    }
+}
+
+/// The rules that count in a directory: those that are in it, and all above.
+#[derive(Debug)]
+pub type Levels(
+    above: Option<Arc<Levels>>,
+    /// How many bytes of a path are not looked at: they lead to the directory of these rules, or to the start.
+    from: usize,
+    /// What leads from the directory of the rules to the start, if they are above it.
+    before: String,
+    /// `.gitignore`, `.ignore` and the program's own file.
+    sets: [Set; 3],
+    /// A repository begins here: no `.gitignore` above it counts.
+    repository: bool,
+    /// Whether there is a repository here or above.
+    inside: bool,
+)
+
+const GIT: usize = 0;
+const PLAIN: usize = 1;
+const OWN: usize = 2;
+
+impl Levels {
+    /// The rules above a start, and those that the caller gave.
+    pub fn above(start: &str, rules: &Rules) -> Levels {
+        let own = Set { rules: rules.excluded.iter().filter_map(|line| Rule::read(line)).collect() };
+        let from = start.len() + usize::from(!start.ends_with('/'));
+        let mut levels = Levels {
+            above: None, from, before: String::new(), sets: [Set::default(), Set::default(), own],
+            repository: false, inside: rules.anywhere,
+        };
+        let Ok(place) = std::fs::canonicalize(start) else { return levels };
+        if rules.ignored {
+            return levels;
+        }
+        let mut chain: Vec<&Path> = place.ancestors().skip(1).collect();
+        chain.reverse();
+        for folder in chain {
+            let below = place.strip_prefix(folder).map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+            let (sets, repository) = sets(folder, Files::ALL, rules);
+            if repository || sets.iter().any(|set| !set.rules.is_empty()) {
+                let inside = levels.inside || repository;
+                levels = Levels {
+                    above: Some(Arc::new(move levels)), from, before: below + "/", sets, repository, inside,
+                };
+            }
+        }
+        levels
+    }
+
+    /// The rules of `above`, and those in the directory at `path`.
+    pub fn with(above: &Arc<Levels>, path: &[u8], files: Files, rules: &Rules) -> Arc<Levels> {
+        if rules.ignored || files == Files::default() {
+            return above.clone();
+        }
+        let (sets, repository) = sets(Path::new(&*String::from_utf8_lossy(path)), files, rules);
+        if !repository && sets.iter().all(|set| set.rules.is_empty()) {
+            return above.clone();
+        }
+        let from = path.len() + usize::from(path.last() != Some(&b'/'));
+        Arc::new(Levels { above: Some(above.clone()), from, before: String::new(), sets, repository, inside: above.inside || repository })
+    }
+
+    /// Whether the rules leave out what is at `path`. Its name begins at `name`.
+    pub fn verdict(self, path: &[u8], name: usize, folder: bool) -> Verdict {
+        if self.above.is_none() && self.sets[OWN].rules.is_empty() {
+            return .In;
+        }
+        let text = String::from_utf8_lossy(path);
+        let name = String::from_utf8_lossy(&path[name..]);
+        let say = |kind: usize| self.kind(kind, &text, &name, folder);
+        let git = || if self.inside { say(GIT) } else { None };
+        say(OWN).or_else(|| say(PLAIN)).or_else(git).unwrap_or(Verdict::In)
+    }
+
+    /// What the files of one kind say, here and then above.
+    fn kind(self, kind: usize, path: &str, name: &str, folder: bool) -> Option<Verdict> {
+        let here = self.sets.get(kind)?.verdict(&self.place(path), name, folder);
+        if here.is_some() || kind == GIT && self.repository {
+            return here;
+        }
+        self.above.as_ref()?.kind(kind, path, name, folder)
+    }
+
+    /// A path as it is from the directory of these rules.
+    fn place<'a>(self, path: &'a str) -> std::borrow::Cow<'a, str> {
+        let rest = path.get(self.from..).unwrap_or(path);
+        if self.before.is_empty() { rest.into() } else { format!("{}{rest}", self.before).into() }
+    }
+}
+
+/// Which files with rules are in a directory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub type Files(git: bool, plain: bool, own: bool, repository: bool)
+
+impl Files {
+    const ALL: Files = Files { git: true, plain: true, own: true, repository: true };
+
+    /// Takes notice of a name in the directory.
+    #[inline]
+    pub fn note(mut self, name: &[u8], rules: &Rules) {
+        if name.first() != Some(&b'.') {
+            return;
+        }
+        self.git |= name == b".gitignore";
+        self.plain |= name == b".ignore";
+        self.repository |= name == b".git";
+        self.own |= rules.own_file.is_some_and(|own| own.as_bytes() == name);
+    }
+}
+
+/// What the files in a directory say, and whether a repository begins in it.
+fn sets(folder: &Path, files: Files, rules: &Rules) -> ([Set; 3], bool) {
+    let read = |there: bool, name: &str| if there { rules_in(&folder.join(name)) } else { Set::default() };
+    let repository = if files.repository { common(&folder.join(".git")) } else { None };
+    let mut git = Set::default();
+    // What comes first in a set gives way.
+    if let Some(repository) = &repository {
+        if rules.users && let Some(file) = everywhere() {
+            git.rules.append(mut rules_in(&file).rules);
+        }
+        git.rules.append(mut rules_in(&repository.join("info/exclude")).rules);
+    }
+    git.rules.append(mut read(files.git, ".gitignore").rules);
+    let own = rules.own_file.map_or_else(Set::default, |name| read(files.own, name));
+    ([git, read(files.plain, ".ignore"), own], repository.is_some())
+}
+
+fn rules_in(path: &Path) -> Set {
+    let mut text = Vec::new();
+    match std::fs::File::open(path).and_then(|file| file.take(LONGEST).read_to_end(mut text)) {
+        Ok(_) => Set::read(&String::from_utf8_lossy(&text)),
+        Err(_) => Set::default(),
+    }
+}
+
+/// The directory of a repository, given its `.git`. A worktree has a file there that names a directory of its
+/// own, and that one names the directory of all worktrees.
+fn common(git: &Path) -> Option<PathBuf> {
+    if git.is_dir() {
+        return Some(git.to_path_buf());
+    }
+    let text = std::fs::read_to_string(git).ok()?;
+    let own = git.parent()?.join(text.strip_prefix("gitdir:")?.trim());
+    match std::fs::read_to_string(own.join("commondir")) {
+        Ok(text) => Some(own.join(text.trim())),
+        Err(_) => Some(own),
+    }
+}
+
+/// Where git looks for the rules that a user has for all repositories, if its settings name no other file.
+fn everywhere() -> Option<PathBuf> {
+    let settings = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(settings) if !settings.is_empty() => PathBuf::from(move settings),
+        Some(_) | None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    };
+    Some(settings.join("git/ignore"))
+}
+
+/// More of a file with rules is not read: nobody writes so many.
+const LONGEST: u64 = 16 << 20;

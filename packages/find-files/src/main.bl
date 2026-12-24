@@ -1,0 +1,247 @@
+//! The program `find`.
+
+mod pattern;
+
+use disk_usage::Kind;
+use file_walk::{Entry, Found, Next, Rules};
+use pattern::{How, Pattern};
+use std::io::{self, Write};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
+
+const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "find",
+    about: "Print the files and directories whose name matches. What a project ignores and what is hidden is left out.",
+    version: Some("0.1.0"),
+    flags: &[
+        cli::FlagSpec { long: "hidden", short: Some('H'), help: "names that start with a dot too", .. },
+        cli::FlagSpec { long: "no-ignore", short: Some('I'), help: "what .gitignore and .ignore leave out too", .. },
+        cli::FlagSpec { long: "unrestricted", short: Some('u'), help: "both of these", .. },
+        cli::FlagSpec { long: "no-require-git", help: "heed .gitignore outside of a repository too", .. },
+        cli::FlagSpec { long: "fixed-strings", short: Some('F'), help: "PATTERN is plain text", .. },
+        cli::FlagSpec { long: "glob", short: Some('g'), help: "PATTERN is one of the shell, for the whole name", .. },
+        cli::FlagSpec { long: "full-path", short: Some('p'), help: "match the path from the root, not the name", .. },
+        cli::FlagSpec { long: "ignore-case", short: Some('i'), help: "a and A are the same; so too if PATTERN has no capital", .. },
+        cli::FlagSpec { long: "case-sensitive", short: Some('s'), help: "a and A are never the same", .. },
+        cli::FlagSpec { long: "print0", short: Some('0'), help: "a zero byte behind each path in place of a newline", .. },
+        cli::FlagSpec { long: "absolute-path", short: Some('a'), help: "print paths from the root", .. },
+        cli::FlagSpec { long: "quiet", short: Some('q'), help: "print nothing, and stop at the first one", .. },
+    ],
+    opts: &[
+        cli::OptSpec { long: "type", short: Some('t'), value_name: "TYPE", multiple: true, help: "f(ile), d(irectory), l (symlink); e(mpty) with or without one of them", .. },
+        cli::OptSpec { long: "extension", short: Some('e'), value_name: "END", multiple: true, help: "only names with a dot and this at the end", .. },
+        cli::OptSpec { long: "max-depth", short: Some('d'), value_name: "N", help: "go down N directories at most", .. },
+        cli::OptSpec { long: "min-depth", value_name: "N", help: "leave out what is less than N down", .. },
+        cli::OptSpec { long: "exclude", short: Some('E'), value_name: "GLOB", multiple: true, help: "leave out what matches, with all below it", .. },
+        cli::OptSpec { long: "max-results", value_name: "N", help: "stop after N", .. },
+        cli::OptSpec { long: "threads", short: Some('j'), value_name: "N", help: "how many threads look", .. },
+    ],
+    positionals: &[
+        cli::PositionalSpec { name: "PATTERN", help: "a regular expression for a part of the name; all names without one", .. },
+        cli::PositionalSpec { name: "PATH", multiple: true, help: "where to look; here without one", .. },
+    ],
+    after_help: "The order is that in which they are found. Links are printed and not followed.\n\
+        The status is 1 if a PATH cannot be read, or if --quiet finds nothing.",
+    ..
+};
+
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
+}
+
+/// What to print.
+type Wanted(
+    pattern: Pattern,
+    /// Where paths begin that are matched from the root.
+    root: Option<String>,
+    kinds: Vec<Kind>,
+    /// Only files and directories with nothing in them.
+    empty: bool,
+    ends: Vec<String>,
+    least_depth: usize,
+    most: u64,
+    /// Before each path, and how many bytes of the path it takes the place of.
+    before: String,
+    cut: usize,
+    last: u8,
+    quiet: bool,
+)
+
+/// What one thread has.
+type State(out: Vec<u8>, found: u64, unread: bool, fault: Option<io::Error>)
+
+/// More than this waits in no thread.
+const FULL: usize = 64 << 10;
+
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
+    let here = matches.positionals().len() < 2;
+    let starts = if here { vec!["."] } else { matches.positionals()[1..].to_vec() };
+    let (rules, wanted) = match prepare(matches, here) {
+        Ok(ready) => ready,
+        Err(wrong) => return Ok(tool.misused(&wrong)),
+    };
+    let taken = AtomicU64::new(0);
+    let states = file_walk::walk(
+        &starts,
+        &rules,
+        || State { out: Vec::new(), found: 0, unread: false, fault: None },
+        |state: &mut State, found: Found<'_>| {
+            let entry = match found {
+                .Entry(entry) => entry,
+                .Unread(path, error) => {
+                    tool.complain(&format!("{}: {}", String::from_utf8_lossy(path), tool::why(&error)));
+                    state.unread |= starts.iter().any(|start| start.as_bytes() == path);
+                    return .On;
+                },
+            };
+            if entry.depth == 0 && entry.kind == .Directory || !wanted.is(&entry) {
+                return .On;
+            }
+            if taken.fetch_add(1, Ordering::Relaxed) >= wanted.most {
+                return .Stop;
+            }
+            state.found += 1;
+            if wanted.quiet {
+                return .Stop;
+            }
+            wanted.print(&entry, mut state.out);
+            if state.out.len() >= FULL && let Err(error) = write(mut state.out) {
+                state.fault = Some(error);
+                return .Stop;
+            }
+            Next::On
+        },
+    );
+    let mut found = 0;
+    let mut unread = false;
+    for mut state in move states {
+        if let Some(error) = state.fault.take() {
+            return Err(error);
+        }
+        write(mut state.out)?;
+        found += state.found;
+        unread |= state.unread;
+    }
+    Ok(u8::from(unread || wanted.quiet && found == 0))
+}
+
+fn write(mut out: Vec<u8>) -> io::Result<()> {
+    let written = io::stdout().lock().write_all(&out);
+    out.clear();
+    written
+}
+
+impl Wanted {
+    fn is(self, entry: &Entry<'_>) -> bool {
+        entry.depth >= self.least_depth
+            && (self.kinds.is_empty() || self.kinds.contains(&entry.kind))
+            && (!self.empty || empty(entry))
+            && (self.ends.is_empty() || self.ends.iter().any(|end| ends(entry.name(), end.as_bytes())))
+            && match &self.root {
+                None => self.pattern.is_in(entry.name()),
+                Some(root) => {
+                    let path = entry.path.strip_prefix(b"./").unwrap_or(entry.path);
+                    let whole = if path.first() == Some(&b'/') { path.to_vec() } else { [root.as_bytes(), b"/", path].concat() };
+                    self.pattern.is_in(&whole)
+                },
+            }
+    }
+
+    fn print(self, entry: &Entry<'_>, mut out: Vec<u8>) {
+        // A path from the root needs nothing before it.
+        if entry.path.first() == Some(&b'/') {
+            out.extend_from_slice(entry.path);
+        } else {
+            out.extend_from_slice(self.before.as_bytes());
+            out.extend_from_slice(&entry.path[self.cut.min(entry.path.len())..]);
+        }
+        if entry.kind == .Directory && out.last() != Some(&b'/') {
+            out.push(b'/');
+        }
+        out.push(self.last);
+    }
+}
+
+fn empty(entry: &Entry<'_>) -> bool {
+    match entry.kind {
+        .File => entry.len == 0,
+        .Directory => {
+            let path = String::from_utf8_lossy(entry.path);
+            std::fs::read_dir(&*path).is_ok_and(|mut entries| entries.next().is_none())
+        },
+        .Link | .Other => false,
+    }
+}
+
+/// Whether a name has a dot and then `end` at its end, whatever the case, and something before that.
+fn ends(name: &[u8], end: &[u8]) -> bool {
+    let Some((before, last)) = name.split_at_checked(name.len().saturating_sub(end.len())) else { return false };
+    before.len() > 1 && before.last() == Some(&b'.') && last.eq_ignore_ascii_case(end)
+}
+
+fn prepare(matches: &tool::Matches<'_>, here: bool) -> Result<(Rules, Wanted), String> {
+    let number = |name: &str| match matches.opt(name).map(|text| text.parse::<usize>()) {
+        None => Ok(None),
+        Some(Ok(number)) => Ok(Some(number)),
+        Some(Err(_)) => Err(format!("--{name} is no number")),
+    };
+    let all = |name: &str| {
+        matches.opt_all(name, own::Alloc::global()).map(|all| all.to_vec()).map_err(|_| "there is no memory left".to_owned())
+    };
+    let free = matches.flag("unrestricted");
+    let threads = number("threads")?.and_then(NonZeroUsize::new);
+    let rules = Rules {
+        hidden: free || matches.flag("hidden"),
+        ignored: free || matches.flag("no-ignore"),
+        own_file: Some(".fdignore"),
+        anywhere: matches.flag("no-require-git"),
+        excluded: all("exclude")?.iter().map(|&text| text.to_owned()).collect(),
+        depth: number("max-depth")?.unwrap_or(usize::MAX),
+        threads: threads.unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN).min(MOST_THREADS)),
+        ..
+    };
+    let how = match (matches.flag("fixed-strings"), matches.flag("glob")) {
+        (true, true) => return Err("PATTERN is either plain text or a glob".to_owned()),
+        (true, false) => How::Text,
+        (false, true) => How::Glob,
+        (false, false) => How::Regex,
+    };
+    let text = matches.positional(0).unwrap_or("");
+    let fold = !matches.flag("case-sensitive") && (matches.flag("ignore-case") || !text.chars().any(|c| c.is_uppercase()));
+    let mut kinds = Vec::new();
+    let mut empty = false;
+    for name in all("type")? {
+        match name {
+            "f" | "file" => kinds.push(Kind::File),
+            "d" | "dir" | "directory" => kinds.push(Kind::Directory),
+            "l" | "symlink" => kinds.push(Kind::Link),
+            "e" | "empty" => empty = true,
+            _ => return Err(format!("'{name}' is none of the types f, d, l and e")),
+        }
+    }
+    let place = match std::env::current_dir() {
+        Ok(place) => place.to_string_lossy().into_owned(),
+        Err(error) => return Err(format!("the current directory: {}", tool::why(&error))),
+    };
+    let (absolute, zero) = (matches.flag("absolute-path"), matches.flag("print0"));
+    let wanted = Wanted {
+        pattern: Pattern::new(text, how, fold)?,
+        root: matches.flag("full-path").then(|| place.clone()),
+        kinds,
+        empty,
+        ends: all("extension")?.iter().map(|&end| end.strip_prefix('.').unwrap_or(end).to_owned()).collect(),
+        least_depth: number("min-depth")?.unwrap_or(0),
+        most: number("max-results")?.map_or(u64::MAX, |most| most as u64),
+        // A name that starts with `-` is no option for the next program if it has `./` before it.
+        before: if absolute { place + "/" } else if here && zero { "./".to_owned() } else { String::new() },
+        cut: if here { 2 } else { 0 },
+        last: if zero { 0 } else { b'\n' },
+        quiet: matches.flag("quiet"),
+    };
+    Ok((rules, wanted))
+}
+
+/// More threads wait for the file system instead of asking it.
+const MOST_THREADS: NonZeroUsize = NonZeroUsize::new(8).unwrap();

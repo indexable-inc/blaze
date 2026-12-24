@@ -1,0 +1,152 @@
+//! Numbers as they stand in tables, and what is said about a column of them.
+
+use std::cmp::Ordering;
+
+/// A number, exact if it is a whole one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub type Number { Whole(i64) | Real(f64) }
+
+/// Digits that a whole number may have here without a look at whether it fits.
+const SURE: usize = 18;
+
+impl Number {
+    /// The number that the whole text is. No spaces, no infinity and no NaN.
+    pub fn read(text: &[u8]) -> Option<Number> {
+        let negative = text.first() == Some(&b'-');
+        let digits = if negative || text.first() == Some(&b'+') { &text[1..] } else { text };
+        if (1..=SURE).contains(&digits.len()) {
+            let mut value = 0i64;
+            let mut whole = true;
+            for &byte in digits {
+                let digit = byte.wrapping_sub(b'0');
+                whole &= digit < 10;
+                value = value.wrapping_mul(10).wrapping_add(i64::from(digit));
+            }
+            if whole {
+                return Some(Number::Whole(if negative { -value } else { value }));
+            }
+        }
+        if !digits.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')) {
+            return None;
+        }
+        let text = str::from_utf8(text).ok()?;
+        if let Ok(value) = text.parse() {
+            return Some(Number::Whole(value));
+        }
+        text.parse().ok().filter(|value: &f64| value.is_finite()).map(Number::Real)
+    }
+
+    pub fn real(self) -> f64 {
+        match self {
+            .Whole(value) => value as f64,
+            .Real(value) => value,
+        }
+    }
+
+    /// The exact order: a whole number and a real one are not rounded to be compared.
+    pub fn order(self, other: Number) -> Ordering {
+        match (self, other) {
+            (.Whole(a), .Whole(b)) => a.cmp(&b),
+            (.Real(a), .Real(b)) => a.total_cmp(&b),
+            (.Whole(a), .Real(b)) => against(a, b),
+            (.Real(a), .Whole(b)) => against(b, a).reverse(),
+        }
+    }
+}
+
+fn against(whole: i64, real: f64) -> Ordering {
+    let limit = 9_223_372_036_854_775_808.0;
+    if real >= limit {
+        return .Less;
+    }
+    if real < -limit {
+        return .Greater;
+    }
+    whole.cmp(&(real.trunc() as i64)).then((-real.fract()).total_cmp(&-0.0))
+}
+
+/// What is said about a column of numbers. The sum carries the part that rounding takes from it (Neumaier),
+/// and the spread is gathered around the first number (Welford), so both stay right for many numbers that are
+/// large and near each other.
+#[derive(Clone, Copy, Default, Debug)]
+pub type Summary(
+    pub count: u64,
+    pub least: f64,
+    pub most: f64,
+    sum: f64,
+    lost: f64,
+    first: f64,
+    /// The mean less the first number.
+    middle: f64,
+    squares: f64,
+)
+
+impl Summary {
+    pub fn add(mut self, value: f64) {
+        self.count += 1;
+        if self.count == 1 {
+            self = Summary { count: 1, least: value, most: value, sum: value, first: value, ..Summary::default() };
+            return;
+        }
+        self.least = self.least.min(value);
+        self.most = self.most.max(value);
+        let sum = self.sum + value;
+        self.lost += if self.sum.abs() >= value.abs() { (self.sum - sum) + value } else { (value - sum) + self.sum };
+        self.sum = sum;
+        let away = value - self.first;
+        let step = away - self.middle;
+        self.middle += step / self.count as f64;
+        self.squares += step * (away - self.middle);
+    }
+
+    pub fn sum(self) -> f64 {
+        self.sum + self.lost
+    }
+
+    pub fn mean(self) -> f64 {
+        let count = self.count as f64;
+        self.sum / count + self.lost / count
+    }
+
+    /// The standard deviation of these numbers, not of what they may be a sample of.
+    pub fn deviation(self) -> f64 {
+        (self.squares / self.count as f64).sqrt()
+    }
+}
+
+#[test]
+fn numbers_are_read_whole_or_not_at_all() {
+    let read = |text: &str| Number::read(text.as_bytes());
+    assert_eq!(read("-9223372036854775808"), Some(Number::Whole(i64::MIN)));
+    assert_eq!(read("+7"), Some(Number::Whole(7)));
+    assert_eq!(read("9223372036854775808"), Some(Number::Real(9_223_372_036_854_775_808.0)));
+    assert_eq!(read(".5e1"), Some(Number::Real(5.0)));
+    for text in ["", "-", ".", " 1", "1 ", "inf", "nan", "1e999", "1-2", "2024-01-02", "0x1"] {
+        assert_eq!(read(text), None, "{text}");
+    }
+}
+
+#[test]
+fn whole_and_real_numbers_have_one_exact_order() {
+    let big = 9_007_199_254_740_993;
+    assert_eq!(Number::Whole(big).order(Number::Real(9_007_199_254_740_992.0)), Ordering::Greater);
+    assert_eq!(Number::Real(1e19).order(Number::Whole(i64::MAX)), Ordering::Greater);
+    assert_eq!(Number::Whole(-1).order(Number::Real(-1.5)), Ordering::Greater);
+    assert_eq!(Number::Whole(1).order(Number::Real(1.5)), Ordering::Less);
+    assert_eq!(Number::Whole(3).order(Number::Real(3.0)), Ordering::Equal);
+    assert_eq!(Number::Real(-0.0).order(Number::Whole(0)), Ordering::Equal);
+}
+
+#[test]
+fn a_small_number_between_large_ones_is_not_lost() {
+    let mut all = Summary::default();
+    for value in [4e15, 1.0, -4e15, 0.25] {
+        all.add(value);
+    }
+    assert_eq!((all.count, all.sum(), all.mean(), all.least, all.most), (4, 1.25, 0.3125, -4e15, 4e15));
+    let mut near = Summary::default();
+    for value in [1e15, 1e15 + 2.0, 1e15 + 4.0] {
+        near.add(value);
+    }
+    assert_eq!(near.deviation(), (8.0f64 / 3.0).sqrt());
+}
