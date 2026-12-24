@@ -29,7 +29,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     flash: f64, w: f64, h: f64, display: u32, parallax: f64, mouse: f64, aboard: bool,
     mask: u32, print: Option<usize>) -> core::fmt::Result {
     if t < 0.0 {
-        return out.write_str(crate::graph::GRAPH);
+        return crate::graph::write(mut *out);
     }
     let wind = if mask & 1 == 0 { wind as f64 } else { 2.5 };
     let night = display & 1;
@@ -78,7 +78,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let ox = ship.east;
     let oy = ship.north;
     let speed = ship.speed;
-    let heading = -2.62 + ship.heading;
+    let heading = crate::voyage::COURSE + ship.heading;
     let ca = cos(heading);
     let sa = sin(heading);
     let body = [ca*cp,sa*cp,sp,-sa*cr-sp*ca*sr,ca*cr-sp*sa*sr,cp*sr,
@@ -128,7 +128,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
     let strip = (2*grid[0]+4)*grid[1];
     let by = [ca*speed*dt,sa*speed*dt];
-    let off = [ox/397.0,oy/397.0,ox/61.0,oy/61.0,ox/9.7,oy/9.7];
+    let [x,y] = ship.origin;
+    let off = [x/397.0,y/397.0,x/61.0,y/61.0,x/9.7,y/9.7];
     write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#,eye,f,q,up,sun)?;
     write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
     write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"#,body,hull,light,lift)?;

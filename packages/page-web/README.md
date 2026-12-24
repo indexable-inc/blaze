@@ -55,6 +55,11 @@ rectangles of `header, header h1, header .lead, header nav, main > section, foot
 Check moving content separately in both color schemes and with reduced motion.
 The prototype scripts are not needed at build time or in the browser.
 
+Compare the first reduced-motion ocean frame at both widths. The trail and
+breaking waves should already be visible. Each lens prepares its own textures
+from the setup passes in [the Blaze graph](/packages/page-ocean/src/graph.bl).
+Drawing a second lens must leave the ship's clock and sea origin alone.
+
 Check the install command at phone and tablet widths, including both sides
 of the layout breakpoint. The whole command should be visible with no
 horizontal scrolling. Wrapping is visual so Copy still receives a single line.
