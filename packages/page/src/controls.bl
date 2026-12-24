@@ -1,4 +1,34 @@
 //! Drag distances are CSS pixels. Keyboard steps are independent of screen density.
+/// Each list of choices in the document has an independent cursor.
+#[derive(Default)]
+type Choices(selected: [u32; 6])
+
+impl Choices {
+    fn advance(mut self, index: usize, count: u32) -> u32 {
+        let Some(value) = self.selected.get_mut(index) else { return 0; };
+        *value = if *value + 1 < count { *value + 1 } else { 0 };
+        *value
+    }
+}
+
+#[test]
+fn each_list_of_choices_advances_and_wraps_independently() {
+    let mut state = Choices::default();
+    let mut count = 0;
+    for tag in super::html().split(" data-set=\"").skip(1) {
+        let labels = tag.split_once('"').unwrap().0;
+        let n = labels.split_ascii_whitespace().count() as u32;
+        assert!(n >= 2);
+        assert_eq!(state.advance(count, n), 1);
+        for i in 2..=n { assert_eq!(state.advance(count, n), i % n); }
+        count += 1;
+    }
+    assert_eq!(count, state.selected.len());
+    assert_eq!(state.advance(0, 4), 1);
+    assert_eq!(state.advance(2, 2), 1);
+    assert_eq!(state.advance(0, 4), 2);
+}
+
 type Slider(min: f64, max: f64, step: f64, dial: bool)
 
 impl Slider {
