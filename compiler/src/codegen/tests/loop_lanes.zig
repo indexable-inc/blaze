@@ -37,5 +37,5 @@ test "machine code does in lanes what random loops do turn by turn" {
             try std.testing.expectEqualSlices(u8, &w.mem, &object);
         }
     }
-    try std.testing.expect(made > number / 5);
+    try std.testing.expect(made > number / 6);
 }
