@@ -76,7 +76,7 @@ cpu,1668,244,11,61
 cron,1060,36,7,0
 crypto,1469,51,11,0
 csv,664,19,4,0
-csv-rows,1057,55,7,0
+csv-rows,1147,58,9,0
 data,7775,448,47,0
 db,11908,422,52,0
 deflate,5755,289,43,0
@@ -84,7 +84,7 @@ defmerge,149,8,0,0
 delta,589,57,4,0
 device,670,54,1,0
 diag-parse,1089,34,15,0
-diff,4413,132,18,0
+diff,4641,157,21,0
 digest,363,17,4,0
 disk-ledger,277,13,0,0
 disk-usage,1183,53,9,0
@@ -102,7 +102,7 @@ enum_int,154,10,1,0
 env,621,48,8,0
 error,1517,89,19,0
 eval,1863,154,11,0
-file-diff,218,7,0,0
+file-diff,227,7,0,0
 file-effects,486,10,1,0
 file-lines,292,13,2,0
 file-options,2259,82,10,0
