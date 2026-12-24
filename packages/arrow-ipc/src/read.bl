@@ -184,6 +184,11 @@ struct Parts<'a> {
     body: &'a [u8],
 }
 
+/// A row of a bitmap that has already been checked against the row count.
+fn bit(bytes: &[u8], row: usize) -> bool {
+    bytes[row >> 3] >> (row & 7) & 1 != 0
+}
+
 /// How many of the first `rows` bits are set. `bytes` has that many. Arrow bitmaps are least significant bit
 /// first, with padding after the last row.
 fn set_bits(bytes: &[u8], rows: usize) -> usize {
@@ -204,6 +209,22 @@ fn set_bits_counts_the_first_rows() {
 }
 
 impl<'a> Parts<'a> {
+    fn batch(record: Tab<'a>, body: &'a [u8], empty: bool) -> Result<Self, IpcError> {
+        let parts = Self::of(record, body)?;
+        if empty && parts.rows != 0 {
+            return Err(IpcError::Unsupported { field: None, what: "a nonempty batch with no columns", code: 0 });
+        }
+        Ok(parts)
+    }
+
+    fn column_node(&mut self, field: usize) -> Result<(usize, usize), IpcError> {
+        let (rows, nulls) = self.node(field)?;
+        if rows != self.rows {
+            return Err(IpcError::Corrupt { field: Some(field), what: "a column of other rows than its batch" });
+        }
+        Ok((rows, nulls))
+    }
+
     fn of(record: Tab<'a>, body: &'a [u8]) -> Result<Parts<'a>, IpcError> {
         if record.table(3)?.is_some() {
             return Err(IpcError::Unsupported { field: None, what: "a compressed record batch", code: 0 });
@@ -260,16 +281,18 @@ impl<'a> Parts<'a> {
     }
 
     /// `rows` bits of a bitmap buffer.
+    fn bitmap(&mut self, rows: usize, field: usize) -> Result<&'a [u8], IpcError> {
+        self.buffer(field)?.get(..rows.div_ceil(8))
+            .ok_or(IpcError::Corrupt { field: Some(field), what: "a bitmap shorter than its rows" })
+    }
+
     fn bits<A: Allocator + Clone>(&mut self, rows: usize, field: usize, alloc: &A) -> Result<Vec<bool, A>, IpcError> {
-        let bytes = self.buffer(field)?;
-        if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) {
-            return Err(IpcError::Corrupt { field: Some(field), what: "a bitmap shorter than its rows" });
-        }
-        Ok(Vec::try_build_in(rows, |row| bytes[row >> 3] >> (row & 7) & 1 != 0, alloc.clone())?)
+        let bytes = self.bitmap(rows, field)?;
+        Ok(Vec::try_build_in(rows, |row| bit(bytes, row), alloc.clone())?)
     }
 
     /// A validity buffer: `None` when no row is null (its bytes may be absent then).
-    fn validity<A: Allocator + Clone>(&mut self, rows: usize, nulls: usize, field: usize, alloc: &A) -> Result<Option<Vec<bool, A>>, IpcError> {
+    fn valid_bits(&mut self, rows: usize, nulls: usize, field: usize) -> Result<Option<&'a [u8]>, IpcError> {
         if nulls == 0 {
             let bytes = self.buffer(field)?;
             if !bytes.is_empty() {
@@ -279,11 +302,16 @@ impl<'a> Parts<'a> {
             }
             return Ok(None);
         }
-        let bits = self.bits(rows, field, alloc)?;
-        if bits.iter().map(|&bit| usize::from(!bit)).sum::<usize>() != nulls {
+        let bits = self.bitmap(rows, field)?;
+        if rows - set_bits(bits, rows) != nulls {
             return Err(IpcError::Corrupt { field: Some(field), what: "a null count inconsistent with validity bits" });
         }
         Ok(Some(bits))
+    }
+
+    fn validity<A: Allocator + Clone>(&mut self, rows: usize, nulls: usize, field: usize, alloc: &A) -> Result<Option<Vec<bool, A>>, IpcError> {
+        let Some(bytes) = self.valid_bits(rows, nulls, field)? else { return Ok(None) };
+        Ok(Some(Vec::try_build_in(rows, |row| bit(bytes, row), alloc.clone())?))
     }
 
     fn fixed_bytes(&mut self, count: usize, width: usize, field: usize) -> Result<&'a [u8], IpcError> {
@@ -299,8 +327,8 @@ impl<'a> Parts<'a> {
         Ok(values.as_chunks::<N>().0)
     }
 
-    /// `count + 1` offsets, rebased onto their first: the offsets and where they began.
-    fn offsets<A: Allocator + Clone>(&mut self, count: usize, field: usize, alloc: &A) -> Result<(Vec<u32, A>, usize), IpcError> {
+    /// All offsets, nonnegative and in order, with the starting byte of the first value.
+    fn raw_offsets(&mut self, count: usize, field: usize) -> Result<(&'a [[u8; 4]], usize), IpcError> {
         let corrupt = IpcError::Corrupt { field: Some(field), what: "offsets that are negative or go down" };
         let len = count.checked_add(1).ok_or(corrupt)?;
         let offsets = self.fixed::<4>(len, field)?;
@@ -316,9 +344,14 @@ impl<'a> Parts<'a> {
         if !rises {
             return Err(corrupt);
         }
-        let first = extent(first, corrupt)?;
+        Ok((offsets, extent(first, corrupt)?))
+    }
+
+    /// `count + 1` offsets, rebased onto their first: the offsets and where they began.
+    fn offsets<A: Allocator + Clone>(&mut self, count: usize, field: usize, alloc: &A) -> Result<(Vec<u32, A>, usize), IpcError> {
+        let (offsets, first) = self.raw_offsets(count, field)?;
         let base = u32::from_le_bytes(offsets[0]);
-        let out = Vec::try_build_in(len, |at| u32::from_le_bytes(offsets[at]) - base, alloc.clone())?;
+        let out = Vec::try_build_in(offsets.len(), |at| u32::from_le_bytes(offsets[at]) - base, alloc.clone())?;
         Ok((out, first))
     }
 
@@ -454,17 +487,10 @@ fn record<A: Allocator + Clone>(
     body: &[u8],
     alloc: &A,
 ) -> Result<Batch<A>, IpcError> {
-    let mut parts = Parts::of(record, body)?;
-    // Batch derives its row count from its first column.
-    if schema.fields.is_empty() && parts.rows != 0 {
-        return Err(IpcError::Unsupported { field: None, what: "a nonempty batch with no columns", code: 0 });
-    }
+    let mut parts = Parts::batch(record, body, schema.fields.is_empty())?;
     let mut columns = Vec::try_with_capacity_in(schema.fields.len().min(256), alloc.clone())?;
     for (at, (field, leaf)) in schema.fields.iter().zip(schema.layout.leaves.iter()).enumerate() {
-        let (rows, nulls) = parts.node(at)?;
-        if rows != parts.rows {
-            return Err(IpcError::Corrupt { field: Some(at), what: "a column of other rows than its batch" });
-        }
+        let (rows, nulls) = parts.column_node(at)?;
         let valid = parts.validity(rows, nulls, at, alloc)?;
         let scalar = field.ty.scalar();
         let column = if leaf.list {
@@ -625,13 +651,13 @@ pub fn messages<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Vec<Mess
 }
 
 /// A stream's (or a file's) fields, metadata and batches.
-pub struct Read<A: Allocator> {
+pub struct Read<A: Allocator, B = Batch<A>> {
     pub fields: Vec<Field<A>, A>,
     pub metadata: Vec<(String<A>, String<A>), A>,
-    pub batches: Vec<Batch<A>, A>,
+    pub batches: Vec<B, A>,
 }
 
-impl<A: Allocator> Read<A> {
+impl<A: Allocator, B> Read<A, B> {
     /// The value of the schema's metadata `key`.
     pub fn value(&self, key: &str) -> Option<&str> {
         self.metadata.iter().find(|it| it.0.as_str() == key).map(|it| it.1.as_str())
@@ -722,6 +748,14 @@ pub fn read_stream<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<
 /// An Arrow IPC file: its footer's schema, then its dictionaries and record batches where the
 /// footer's blocks say.
 pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>, IpcError> {
+    file_with(bytes, alloc, record)
+}
+
+fn file_with<'a, A: Allocator + Clone, B>(
+    bytes: &'a [u8],
+    alloc: A,
+    decode: impl Fn(&Schema<A>, Tab<'a>, &'a [u8], &A) -> Result<B, IpcError>,
+) -> Result<Read<A, B>, IpcError> {
     if bytes.len() < 8 + 10 || !bytes.starts_with(&MAGIC) || !bytes.ends_with(&MAGIC) {
         return Err(IpcError::NotArrow { why: "it does not begin and end with ARROW1" });
     }
@@ -805,7 +839,7 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
         if tag == header::DICTIONARY {
             dictionary(&mut schema, header, body, &alloc)?;
         } else {
-            batches.try_push(record(&schema, header, body, &alloc)?).map_err(|r| r.why)?;
+            batches.try_push(decode(&schema, header, body, &alloc)?).map_err(|r| r.why)?;
         }
     }
     Ok(Read { fields: schema.fields, metadata: schema.metadata, batches })
