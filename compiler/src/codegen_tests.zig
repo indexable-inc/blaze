@@ -21,6 +21,7 @@ comptime {
     _ = @import("codegen/gpu/msl.zig");
     _ = @import("codegen/inline_asm.zig");
     _ = @import("codegen/jit_image.zig");
+    _ = @import("codegen/low_parts.zig");
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
     _ = @import("codegen/native.zig");
@@ -30,7 +31,6 @@ comptime {
     _ = @import("codegen/regalloc_check_test.zig");
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/rotations.zig");
-    _ = @import("codegen/low_parts.zig");
     _ = @import("codegen/tests/execution.zig");
     _ = @import("codegen/tests/fields.zig");
     _ = @import("codegen/tests/instructions.zig");
