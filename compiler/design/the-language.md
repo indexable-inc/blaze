@@ -26,6 +26,12 @@ compiler know all three.
 2. **How it can fail.** Infer the exact error set in `Result<T, _>`. Write it out where others store it or build on it.
 3. **What must hold.** Use contracts where types cannot express a condition. Ask for proof per function.
 
+## Types
+
+A type is a value that is known early or late: where it is written, where a function is used, or while the program runs. All three have the
+same names and patterns. A match turns a late type into an early one, and a function that asks what its `T` is has the effect `reflect`.
+See [one kind of type](/compiler/design/types-are-values.md).
+
 ## What it leaves out
 
 - **Visibility marks.** Items need no `pub`, and [`sealed struct`](/compiler/src/rust/body/sealed.zig) reserves construction
