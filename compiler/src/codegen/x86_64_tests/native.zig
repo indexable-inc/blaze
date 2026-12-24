@@ -104,6 +104,15 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try pads.addFunction(a, try caller.finish());
     for (pads.functions.items[0].insts.items(.op)) |op| covered.insert(op);
     try std.testing.expectError(error.NoUnwindTables, x.compileModule(a, &pads, .native));
+    // A word of an ARM processor, here CRC32CX. `codegen/vendor.zig` makes none for x86-64, so it is refused, not guessed at.
+    var foreign: ssa.Module = .{};
+    defer foreign.deinit(a);
+    var word = try builder("arm_word");
+    defer word.deinit();
+    try word.ret(try word.encoded(@bitCast(@as(u32, 0x9ac05c00)), .u64, &.{ try word.param(0), try word.constU64(3) }));
+    _ = try foreign.addFunction(a, try word.finish());
+    for (foreign.functions.items[0].insts.items(.op)) |op| covered.insert(op);
+    try std.testing.expectError(error.UnsupportedOp, x.compileModule(a, &foreign, .native));
     var missing = covered.complement().iterator();
     while (missing.next()) |op| std.debug.print("no function has {t}\n", .{op});
     try std.testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());

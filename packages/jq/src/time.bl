@@ -340,43 +340,10 @@ fn name_in<'t>(text: &'t str, names: &[&str]) -> Option<(i64, &'t str)> {
 
 /// How far the local clock is ahead of UTC at a moment, in seconds, and what the zone is called.
 fn local_offset(at: f64) -> (i64, String) {
-    let utc = (0, "UTC".to_string());
-    let path = match std::env::var("TZ") {
-        Ok(name) if name.is_empty() => return utc,
-        Ok(name) => {
-            let name = name.trim_start_matches(':');
-            if name.starts_with('/') { name.to_string() } else { format!("/usr/share/zoneinfo/{name}") }
-        }
-        Err(_) => "/etc/localtime".to_string(),
-    };
-    std::fs::read(move path).ok().and_then(|file| offset_in(&file, at as i64)).unwrap_or(move utc)
-}
-
-/// The offset by a file in the TZif format of RFC 8536, from its part with 64-bit times.
-fn offset_in(file: &[u8], at: i64) -> Option<(i64, String)> {
-    let number = |from: usize| -> Option<usize> { Some(u32::from_be_bytes(file.get(from..from + 4)?.try_into().ok()?) as usize) };
-    let counts = |from: usize| -> Option<[usize; 6]> {
-        Some([number(from + 20)?, number(from + 24)?, number(from + 28)?, number(from + 32)?, number(from + 36)?, number(from + 40)?])
-    };
-    if file.get(..4)? != b"TZif" || *file.get(4)? < b'2' {
-        return None;
+    let zone = std::env::var("TZ").ok();
+    let file = std::fs::read(blaze_time::zone::place(zone.as_deref()).concat()).unwrap_or_default();
+    match blaze_time::zone::offset_at(&file, at as i64) {
+        Some((offset, name)) => (i64::from(offset.whole_seconds()), name.to_string()),
+        None => (0, "UTC".to_string()),
     }
-    let [utc, walls, leaps, times, kinds, names] = counts(0)?;
-    let second = 44 + times * 5 + kinds * 6 + names + leaps * 8 + walls + utc;
-    let [_, _, _, times, kinds, names] = counts(second)?;
-    let start = second + 44;
-    let mut kind = 0;
-    for change in 0..times {
-        let from = start + change * 8;
-        if i64::from_be_bytes(file.get(from..from + 8)?.try_into().ok()?) > at {
-            break;
-        }
-        kind = usize::from(*file.get(start + times * 8 + change)?);
-    }
-    let from = start + times * 9 + kind * 6;
-    let offset = i32::from_be_bytes(file.get(from..from + 4)?.try_into().ok()?);
-    let name_at = start + times * 9 + kinds * 6 + usize::from(*file.get(from + 5)?);
-    let name = file.get(name_at..start + times * 9 + kinds * 6 + names)?;
-    let name = name.split(|byte| *byte == 0).next()?;
-    Some((i64::from(offset), String::from_utf8_lossy(name).into_owned()))
 }

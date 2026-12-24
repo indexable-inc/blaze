@@ -106,6 +106,10 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                 const inst = func.insts.get(i);
                 const invariant = switch (inst.op) {
                     .udiv, .sdiv, .urem => read_only and b == mandatory and invariantOperands(inst, owner, inside),
+                    // Only where every iteration has it: a test of the processor may stand before it.
+                    .encoded => b == mandatory and for (func.callArgsOf(i)) |arg| {
+                        if (inside.get(owner[arg])) break false;
+                    } else true,
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         if (inside.get(owner[inst.lhs])) break :blk false;
                         if (!frozen(func, inst) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;

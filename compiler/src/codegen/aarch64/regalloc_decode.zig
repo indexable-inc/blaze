@@ -26,6 +26,22 @@ pub const Decoder = struct {
         s.next = pos + 1;
         return s;
     }
+
+    /// The instruction `code` with any registers, or null where the word is another one.
+    pub fn given(self: Decoder, pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
+        if (pos >= self.words.len or sources == 0 or sources > ssa.Encoded.most) return null;
+        const w = self.words[pos];
+        const all = [ssa.Encoded.most]u5{ @truncate(w >> 5), @truncate(w >> 16), @truncate(w >> 10) };
+        if (code.with(@truncate(w), all[0..sources]) != w) return null;
+        const name = if (words) &gpr else &vec;
+        var s: Step = .{ .kind = .op, .next = pos + 1, .rd = name(w), .a = name(all[0]) };
+        if (sources > 1) {
+            s.b = name(all[1]);
+            s.order = .arith;
+        }
+        if (sources > 2) s.c = name(all[2]) else if (code.onto) s.c = s.rd;
+        return s;
+    }
 };
 
 pub const Emitted = struct {
@@ -289,7 +305,7 @@ fn word(w: u32, pos: u32) ?Step {
     if (w & 0x3FE00800 == 0x1A800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
     if (w & 0x7FE00000 == 0x1AC00000) return switch (w >> 10 & 63) {
         2, 3, 8, 9, 10 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith },
-        24...27 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m) },
+        16...27 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m) },
         else => null,
     };
     if (w & 0x7FFF0000 == 0x5AC00000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
@@ -435,5 +451,11 @@ fn lanes(w: u32) ?Step {
     // SRA, SRI and SLI keep some of what was there.
     if (w & 0x9F800400 == 0x0F000400) return if (w >> 11 & 31 == 2 or w >> 29 & 1 == 1 and (w >> 11 & 31 == 8 or w >> 11 & 31 == 10)) onto else one;
     if (w & 0xBF208C00 == 0x0E000800 or w & 0xBFE0FC00 == 0x0E000000) return joined;
+    // EOR3, BCAX and SM3SS1 have four registers.
+    if (w & 0xFF808000 == 0xCE000000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = vec(w >> 10), .order = .arith };
+    // A scalar float instruction may write a general register, and so may one that copies a lane.
+    if (w & 0x5E000000 == 0x1E000000 or w & 0x9FE08400 == 0x0E000400) return null;
+    // Any other one reads at most what its three fields say. More than it reads is no fault here: `given` is exact.
+    if (w & 0x0E000000 == 0x0E000000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = d, .order = .arith };
     return null;
 }

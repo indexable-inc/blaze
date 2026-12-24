@@ -56,7 +56,7 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
             const gap = a.locs[g];
             if (gap.tag == loc.tag and gap.val == loc.val) return false;
             if (loc.tag == .reg) switch (ops[g]) {
-                .call, .call_indirect, .syscall, .memchr, .thread_addr, .vector, .v128, .caught, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => return false,
+                .call, .call_indirect, .syscall, .memchr, .thread_addr, .vector, .v128, .encoded, .caught, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => return false,
                 else => {},
             };
         }
@@ -254,6 +254,7 @@ fn vector(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, first: u32,
     if (slots.len != 0) {
         if (!op.scalarInput(0)) v.lhs = slots[args[0]];
         if (op.binary() and !op.scalarInput(1)) v.rhs = slots[args[1]];
+        if (op == .vcode3) v.third = slots[args[2]];
         if (op.vectorResult()) v.dst = slots[args[args.len - 1]];
     }
     if (!op.scalarInput(0)) {

@@ -787,7 +787,7 @@ const Lower = struct {
                         try b.appendNTimes(a, 0x90, image.thread_site); // NOP
                         try c.refs.append(a, .{ .global = .{ .word_idx = at, .target = .{ .thread = x.lhs }, .rd = 0 } });
                     },
-                    .v128, .load128, .store128 => return error.UnsupportedOp,
+                    .v128, .encoded, .load128, .store128 => return error.UnsupportedOp,
                     .call, .call_indirect, .syscall, .vector => {
                         const all = c.f.callArgsOf(i);
                         const pair = x.ty.isPair();

@@ -198,6 +198,8 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                 },
                 // Division can trap even though it neither unwinds nor touches memory.
                 .udiv, .sdiv, .urem => out.removable = false,
+                // Removable would let a call of it run before the test that the processor has the instruction.
+                .encoded => out.removable = false,
                 .argument_area, .extern_addr, .thread_addr => return unknown,
                 .caught, .unwind, .call_indirect, .syscall, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return unknown,
                 .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => return unknown,
@@ -355,7 +357,7 @@ const Graph = struct {
                 break :blk if (Attrs.movable(g.facts, g.f, i)) null else .call;
             },
             .call_indirect => .call,
-            .udiv, .sdiv, .urem, .memchr, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
+            .udiv, .sdiv, .urem, .encoded, .memchr, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
             .load8, .load16, .load32, .load64, .load128, .store8, .store16, .store32, .store64, .store128 => .observable,
             .stack_alloc, .argument_area, .vector, .caught, .syscall => .observable,
             .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => .observable,

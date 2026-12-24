@@ -1,0 +1,274 @@
+//! The walk over a tree of directories, which adds up what is in each.
+
+use crate::folder::{Clock, Facts, Folder, Kind, Moment, ROOM, facts};
+use crate::pattern::Pattern;
+use std::collections::HashSet;
+use std::io::{Error, Result};
+
+/// Which links lead somewhere. Otherwise a link counts as itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub type Follow {
+    #[default]
+    None |
+    /// Those that the caller names.
+    Named |
+    All
+}
+
+/// What is added up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub type Measure {
+    /// The bytes held on disk.
+    #[default]
+    Held |
+    /// The lengths of files and links in bytes. A directory has none.
+    Length |
+    /// The number of entries.
+    Entries
+}
+
+/// What something comes to, and the last moment of all in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Usage(pub amount: u64 = 0, pub last: Moment = Moment { seconds: i64::MIN, nanos: 0 })
+
+impl Usage {
+    pub fn plus(self, other: Usage) -> Usage {
+        Usage { amount: self.amount.saturating_add(other.amount), last: self.last.max(other.last) }
+    }
+}
+
+/// How to walk.
+pub type Rules(
+    pub measure: Measure = .Held,
+    pub follow: Follow = .None,
+    pub clock: Clock = .Written,
+    /// Count a file with several names once for each name.
+    pub every_name: bool = false,
+    /// Count each file and directory once, whichever way it is reached. For several trees that may overlap:
+    /// without it only a file with several names is looked for.
+    pub overlap: bool = false,
+    /// Stay on the device of the tree's root.
+    pub one_device: bool = false,
+    /// A directory does not count what its directories hold.
+    pub separate: bool = false,
+    /// What to leave out.
+    pub without: Vec<Pattern> = Vec::new(),
+)
+
+/// What the walk finds. A directory comes after everything in it.
+pub type Found<'a> {
+    Entry(path: &'a [u8], depth: usize, kind: Kind, usage: Usage) |
+    /// Nothing is known of what has this path.
+    Unknown(&'a [u8], Error) |
+    /// The directory is counted, but not all that is in it.
+    Unread(&'a [u8], Error)
+}
+
+/// Walks one tree after the other, each directory in the order that the system lists it. A file with several names
+/// counts where the walk comes first, and nowhere else.
+pub type Walk(
+    rules: Rules,
+    /// What all trees come to together.
+    pub total: Usage = Usage { .. },
+    seen: HashSet<(u64, u64)>,
+    room: Vec<u8>,
+)
+
+/// A directory whose entries are being walked.
+type Level(
+    /// None if it was closed, to have few open at once.
+    folder: Option<Folder>,
+    facts: Facts,
+    /// Where its path ends.
+    path: usize,
+    /// Where its entries start among those that wait, and their names among the names.
+    waiting: usize,
+    names: usize,
+    /// It and what is directly in it, without directories.
+    own: Usage,
+    /// What its directories come to.
+    below: Usage,
+)
+
+/// So many directories are open at once at most.
+const OPEN: usize = 100;
+
+/// The state of one walk.
+type Stack(levels: Vec<Level>, waiting: Vec<Waiting>, names: Vec<u8>, path: Vec<u8>)
+
+/// An entry whose turn has not come: a directory, or a file that may have counted already.
+type Waiting(name: core::ops::Range<usize>, facts: Facts)
+
+impl Walk {
+    pub fn new(move rules: Rules) -> Walk {
+        Walk { rules, seen: HashSet::new(), room: vec![0; ROOM], .. }
+    }
+
+    /// Walks the tree at `root`. An error is one of `tell`.
+    pub fn tree(mut self, root: &[u8], mut tell: impl FnMut(Found<'_>) -> Result<()>) -> Result<()> {
+        let follow = self.rules.follow != .None;
+        let known = match facts(None, root, follow, self.rules.clock) {
+            Ok(known) => known,
+            Err(error) => return tell(.Unknown(root, error)),
+        };
+        if self.left_out(root) || !self.first(&known) {
+            return Ok(());
+        }
+        let usage = self.usage(&known);
+        if known.kind != .Directory {
+            self.total = self.total.plus(usage);
+            return tell(.Entry { path: root, depth: 0, kind: known.kind, usage });
+        }
+        let mut stack = Stack { levels: Vec::new(), waiting: Vec::new(), names: Vec::new(), path: root.to_vec() };
+        self.enter(mut stack, root, known, follow, mut tell)?;
+        while let Some(level) = stack.levels.last() {
+            if stack.waiting.len() > level.waiting && let Some(next) = stack.waiting.pop() {
+                // A link, or a second mount of a directory in itself, may lead back up. There is no end that way.
+                let above = stack.levels.iter().any(|level| level.facts.is(&next.facts));
+                if above || !self.first(&next.facts) {
+                    continue;
+                }
+                let Some(level) = stack.levels.last_mut() else { return Ok(()) };
+                let name = stack.names.get(next.name.clone()).unwrap_or_default().to_vec();
+                stack.path.truncate(level.path);
+                join(mut stack.path, &name);
+                if next.facts.kind == .Directory {
+                    self.enter(mut stack, &name, next.facts, self.rules.follow == .All, mut tell)?;
+                } else {
+                    let usage = self.usage(&next.facts);
+                    level.own = level.own.plus(usage);
+                    tell(.Entry { path: &stack.path, depth: stack.levels.len(), kind: next.facts.kind, usage })?;
+                }
+            } else {
+                self.leave(mut stack, mut tell)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the directory that the path names, and counts the files directly in it that need no turn.
+    fn enter(
+        mut self, stack: &mut Stack, name: &[u8], known: Facts, follow: bool, mut tell: impl FnMut(Found<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let parent = stack.levels.last();
+        let folder = match Folder::open(parent.and_then(|level| level.folder.as_ref()), name, follow) {
+            Ok(folder) => Some(folder),
+            Err(error) => {
+                tell(.Unread(&stack.path, error))?;
+                None
+            }
+        };
+        let device = stack.levels.first().map_or(known.device, |root| root.facts.device);
+        let depth = stack.levels.len() + 1;
+        let (path, waiting, names) = (stack.path.len(), stack.waiting.len(), stack.names.len());
+        let mut own = self.usage(&known);
+        let mut stopped = None;
+        let clock = self.rules.clock;
+        let mut room = std::mem::take(&mut self.room);
+        let read = folder.as_ref().map_or(Ok(()), |folder| folder.each(clock, mut room, mut |name: &[u8], found: Result<Facts>| {
+            stack.path.truncate(path);
+            join(mut stack.path, name);
+            let found = match found {
+                Ok(link) if link.kind == .Link && self.rules.follow == .All => facts(Some(folder), name, true, clock),
+                Ok(_) | Err(_) => found,
+            };
+            let told = match move found {
+                Ok(_) | Err(_) if self.left_out(&stack.path) => Ok(()),
+                Err(error) => tell(.Unknown(&stack.path, error)),
+                Ok(found) if self.rules.one_device && found.device != device => Ok(()),
+                Ok(found) if found.kind == .Directory || self.looked_for(&found) => {
+                    let start = stack.names.len();
+                    stack.names.extend_from_slice(name);
+                    stack.waiting.push(Waiting { name: start..stack.names.len(), facts: found });
+                    Ok(())
+                },
+                Ok(found) => {
+                    let usage = self.usage(&found);
+                    own = own.plus(usage);
+                    tell(.Entry { path: &stack.path, depth, kind: found.kind, usage })
+                },
+            };
+            told.map_err(|error| {
+                stopped = Some(error);
+                Error::other("stopped")
+            })
+        }));
+        self.room = room;
+        if let Some(error) = move stopped {
+            return Err(error);
+        }
+        stack.path.truncate(path);
+        // The last one is taken first.
+        if let Some(entries) = stack.waiting.get_mut(waiting..) {
+            entries.reverse();
+        }
+        if let Err(error) = move read {
+            tell(.Unread(&stack.path, error))?;
+        }
+        // Each directory that is walked needs only the one above it.
+        if let Some(far) = stack.levels.len().checked_sub(OPEN) && let Some(level) = stack.levels.get_mut(far) {
+            level.folder = None;
+        }
+        stack.levels.push(Level { folder, facts: known, path, waiting, names, own, below: Usage { .. } });
+        Ok(())
+    }
+
+    /// Leaves the last directory: it is known now what it comes to.
+    fn leave(mut self, stack: &mut Stack, mut tell: impl FnMut(Found<'_>) -> Result<()>) -> Result<()> {
+        let Some(level) = stack.levels.pop() else { return Ok(()) };
+        stack.path.truncate(level.path);
+        stack.names.truncate(level.names);
+        let all = level.own.plus(level.below);
+        let usage = if self.rules.separate { level.own } else { all };
+        tell(.Entry { path: &stack.path, depth: stack.levels.len(), kind: .Directory, usage })?;
+        let Some(above) = stack.levels.last_mut() else {
+            self.total = self.total.plus(all);
+            return Ok(());
+        };
+        above.below = above.below.plus(all);
+        if above.folder.is_none() {
+            // The way up is short, but not the way of a link, and the tree may have changed. Then the whole path
+            // is the way, if it still leads to the same directory.
+            let same = |folder: &Folder| {
+                folder.facts(self.rules.clock).is_ok_and(|now| now.is(&above.facts))
+            };
+            let up = level.folder.as_ref().and_then(|folder| Folder::open(Some(folder), b"..", false).ok());
+            above.folder = up.filter(same).or_else(|| {
+                Folder::open(None, stack.path.get(..above.path)?, true).ok().filter(same)
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether this is the first time that the walk comes to it.
+    fn first(mut self, facts: &Facts) -> bool {
+        !self.looked_for(facts) || self.seen.insert((facts.device, facts.inode))
+    }
+
+    /// Whether the walk may come to it twice.
+    fn looked_for(self, facts: &Facts) -> bool {
+        let twice = self.rules.overlap || self.rules.follow == .All || facts.kind != .Directory && facts.links > 1;
+        twice && !self.rules.every_name
+    }
+
+    fn left_out(self, path: &[u8]) -> bool {
+        self.rules.without.iter().any(|pattern| pattern.finds(path))
+    }
+
+    fn usage(self, facts: &Facts) -> Usage {
+        let amount = match self.rules.measure {
+            .Held => facts.held,
+            .Length if facts.kind == .File || facts.kind == .Link => facts.len,
+            .Length => 0,
+            .Entries => 1,
+        };
+        Usage { amount, last: facts.time }
+    }
+}
+
+fn join(path: &mut Vec<u8>, name: &[u8]) {
+    if path.last() != Some(&b'/') {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+}
