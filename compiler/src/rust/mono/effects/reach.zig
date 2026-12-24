@@ -497,6 +497,8 @@ const One = struct {
     /// What the call of it chose.
     passed: Choice = .none,
     filter: ?flow.Filter = null,
+    /// The constants whose source it has read.
+    made: Map(struct { def: Def, args: T, promoted: ?u32 }, void) = .empty,
 
     fn unknown(o: *One) void {
         o.own.rows.perhaps = all;
@@ -993,13 +995,14 @@ const One = struct {
                 else => {},
             }
         }
-        /// Nobody evaluates it here, so one that can hold a function may hold any.
+        /// Nobody evaluates it here. One that can hold a function holds one that its source names, or any.
         pub fn constant(c: Calls, k: g.Constant) !void {
             const o = c.one;
             if (k.value == .bytes or k.value == .assembly or c.ts().tag(k.ty) == .fn_def) return;
             const t = try c.whole(k.ty) orelse return o.unknown();
             var seen: Map(T, void) = .empty;
-            if (try o.holds(t, &seen)) o.unknown();
+            if (!try o.holds(t, &seen)) return;
+            if (k.value != .item or !try o.makes(k.value.item, c.args)) o.unknown();
         }
 
         pub fn drop(c: Calls, body: *const g.Body, x: @FieldType(g.Terminator, "drop")) !void {
@@ -1032,6 +1035,40 @@ const One = struct {
             },
             .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .yield, .false_edge, .false_unwind => {},
         };
+    }
+
+    /// Lists what the source of a constant takes the address of. The compiler runs what it calls, and a function that
+    /// such a call hands on is one that it names, so a call counts too. False where nobody can say.
+    fn makes(o: *One, item: @FieldType(@FieldType(g.Constant, "value"), "item"), outer: T) anyerror!bool {
+        if (o.e.question != .contract) return false;
+        const q = o.e.q;
+        var def = item.def;
+        var args = o.instance(item.args, outer) catch |err| return if (err == error.OutOfMemory) err else false;
+        const parent = q.parent(def) orelse return false;
+        if (q.kind(parent) == .trait and item.promoted == null) {
+            const found = o.solver.provider(def, args) catch |err| return if (err == error.OutOfMemory) err else false;
+            // The caller chose the impl, and with it the functions.
+            const from = found orelse return o.chosen(parent, args);
+            def = from.def;
+            args = from.args;
+        }
+        if ((try o.made.getOrPut(o.a, .{ .def = def, .args = args, .promoted = item.promoted })).found_existing) return true;
+        if (!hasBody(q.bodySource(def), def, q.kind(def))) return false;
+        const family = switch ((try flows.stored.graph(q, def, false)).*) {
+            .family => |family| family,
+            .fault, .refused => return false,
+        };
+        const passed = o.passed;
+        const filter = o.filter;
+        defer {
+            o.passed = passed;
+            o.filter = filter;
+        }
+        o.passed = .none;
+        o.filter = null;
+        const source = if (item.promoted) |i| family.body.promoted[i] else &family.body;
+        try o.scan(&try source.body(o.a), args);
+        return true;
     }
 
     fn instance(o: *One, t: T, args: T) !T {

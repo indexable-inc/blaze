@@ -313,6 +313,37 @@ test "rust.ext_effects a generic function answers for its walk and not for what 
     }
 }
 
+test "rust.ext_effects a generic function answers for the functions of a table by what its source names" {
+    const far = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose { fn drop(&mut self); } unsafe extern \"C\" { fn leaf(n:i32); } fn far(n:i32) {unsafe{leaf(n)}} fn near(n:i32) {} trait Do {fn run(n:i32);} struct Loud; impl Do for Loud {fn run(n:i32) {far(n)}} struct Table{run:fn(i32),end:fn(i32)} fn run<T:Do>(n:i32) {T::run(n)} ";
+    const main_ = "#[blaze::limit(io)] fn hold<T:Do>()->&'static Table {<T as Has>::TABLE} ";
+    // The program's instance of `hold` has a table with a function that does io. `T` brought it, or `hold` names it.
+    for ([_]struct { []const u8, bool }{
+        .{ "trait Has {const TABLE:&'static Table;} impl<T:Do> Has for T {const TABLE:&'static Table=&Table{run:run::<T>,end:near};} " ++ main_, true },
+        .{ "trait Has {const TABLE:&'static Table;} impl<T:Do> Has for T {const TABLE:&'static Table=&Table{run:run::<T>,end:far};} " ++ main_, false },
+        // By way of another constant, and of a function that the compiler runs.
+        .{ "trait Has {const TABLE:&'static Table; const RUN:fn(i32);} impl<T:Do> Has for T {const RUN:fn(i32)=run::<T>; const TABLE:&'static Table=&Table{run:<T as Has>::RUN,end:near};} " ++ main_, true },
+        .{ "trait Has {const TABLE:&'static Table; const RUN:fn(i32);} impl<T:Do> Has for T {const RUN:fn(i32)=far; const TABLE:&'static Table=&Table{run:<T as Has>::RUN,end:near};} " ++ main_, false },
+        .{ "const fn pick()->fn(i32) {near} trait Has {const TABLE:Table;} impl<T:Do> Has for T {const TABLE:Table=Table{run:run::<T>,end:pick()};} #[blaze::limit(io)] fn hold<T:Do>()->Table {<T as Has>::TABLE} ", true },
+        .{ "const fn pick()->fn(i32) {far} trait Has {const TABLE:Table;} impl<T:Do> Has for T {const TABLE:Table=Table{run:run::<T>,end:pick()};} #[blaze::limit(io)] fn hold<T:Do>()->Table {<T as Has>::TABLE} ", false },
+        // The impl is the caller's, and so is what is in it.
+        .{ "trait Has {const TABLE:fn(i32);} impl Has for Loud {const TABLE:fn(i32)=far;} #[blaze::limit(io)] fn hold<T:Has>()->fn(i32) {<T as Has>::TABLE} ", true },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const src = try std.mem.concat(a, u8, &.{ header, far, case[0], entry, "{hold::<Loud>(); 0}" });
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], out.fault orelse "" });
+        const result = rust.compile.single(a, src, null, &out);
+        if (case[1]) {
+            try result;
+        } else {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expect(std.mem.startsWith(u8, out.fault.?, "Forbidden effect io in hold"));
+        }
+    }
+}
+
 test "rust.ext_effects changing a leaf invalidates its recursive callers only" {
     const graph = @import("../mono/effects/graph.zig");
     const effect = @import("../effect.zig");
