@@ -176,7 +176,7 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
         lane.keep.deinit();
     };
     if (oracle) return oracleSample(a, &lanes[0], cases, top, w);
-    const workers = try pool.WorkPool.initWithArena(a, io, threads, 0);
+    const workers = try pool.WorkPool.init(a, io, threads);
     defer workers.deinit();
     const results = try a.alloc(Result, cases.len);
     const graphs = try a.alloc(?p.Graph, cases.len);

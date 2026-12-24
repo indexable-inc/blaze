@@ -1,5 +1,3 @@
-const fixture = @import("fixture.zig");
-const n = fixture.n;
 const std = @import("std");
 const builtin = @import("builtin");
 const t = std.testing;
@@ -9,6 +7,13 @@ const wp = @import("../../fast/work_pool.zig");
 const fast = builtin.mode == .fast;
 const mode = @tagName(builtin.mode);
 const print = std.debug.print;
+
+fn now() std.Io.Timestamp {
+    return std.Io.Clock.awake.now(t.io);
+}
+fn us(start: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(start.durationTo(now()).nanoseconds)) / 1000;
+}
 
 const Stress = struct {
     queue: wp.ChaseLevDeque(u32, 8192) = .{},
@@ -20,22 +25,7 @@ const Stress = struct {
     }
 };
 
-test "work_pool: BumpArena O(1) reset & ChaseLevDeque lock-free work-stealing stress" {
-    var arena = try wp.BumpArena.init(a, 128);
-    defer arena.deinit(a);
-    const first = try arena.alloc(u8, 3);
-    const words = try arena.alloc(u64, 2);
-    try t.expectEqual(0, @intFromPtr(words.ptr) % 8);
-    try t.expectEqual(24, arena.used());
-    const block = try arena.allocBytes(64, 64);
-    try t.expectEqual(0, @intFromPtr(block.ptr) % 64);
-    try t.expectEqual(0, arena.remaining());
-    try t.expectError(error.OutOfMemory, arena.alloc(u8, 1));
-    try t.expectError(error.OutOfMemory, arena.alloc(u64, std.math.maxInt(usize)));
-    arena.reset();
-    try t.expectEqual(0, arena.used());
-    try t.expect(first.ptr == (try arena.alloc(u8, 128)).ptr);
-
+test "work_pool: ChaseLevDeque lock-free work-stealing stress" {
     var q: wp.ChaseLevDeque(u32, 4) = .{};
     for (0..4) |i| try t.expect(q.push(@intCast(i)));
     try t.expect(!q.push(4));
@@ -66,16 +56,16 @@ fn small(out: *[1000]usize, i: usize, _: *wp.WorkerCtx) void {
     out[i] = i + 1;
 }
 
-test "work_pool: persistent 18-core warm dispatch latency (< 50 us for 1,000 jobs) + LPT parallel mmap/pread read+lex of 105 generated files" {
+test "work_pool: persistent 18-core warm dispatch latency (< 50 us for 1,000 jobs)" {
     const pool = try wp.WorkPool.init(smp, t.io, 0);
     defer pool.deinit();
     var samples: [200]f64 = undefined;
     var out: [1000]usize = undefined;
     for (0..220) |round| {
         @memset(&out, 0);
-        const start = fixture.now();
+        const start = now();
         pool.parallelFor(out.len, &out, small);
-        const elapsed = fixture.us(start);
+        const elapsed = us(start);
         var sum: usize = 0;
         for (out) |value| sum += value;
         try t.expectEqual(500500, sum);
@@ -84,36 +74,10 @@ test "work_pool: persistent 18-core warm dispatch latency (< 50 us for 1,000 job
     std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
     const median = (samples[99] + samples[100]) / 2;
     print("[ARCH3 POOL DISPATCH] mode={s} threads={d} jobs=1000 median={d:.2}us min={d:.2}us\n", .{ mode, pool.threadCount(), median, samples[0] });
-
-    var c = try fixture.Corpus.load();
-    defer c.deinit();
-    pool.resetAllArenas();
-    const start = fixture.now();
-    const mapped = try wp.readFilesParallel(pool, smp, c.paths, .mmap);
-    defer fixture.release(mapped);
-    var batch = fixture.Batch{ .files = mapped };
-    const tokens = try batch.run(pool);
-    const mmap_us = fixture.us(start);
-    pool.resetAllArenas();
-    const second = fixture.now();
-    const read = try wp.readFilesParallel(pool, smp, c.paths, .pread_arena);
-    defer fixture.release(read);
-    batch.files = read;
-    const other = try batch.run(pool);
-    const pread_us = fixture.us(second);
-    try t.expectEqual(tokens, other);
-    var bytes: usize = 0;
-    for (mapped, read, c.sizes) |x, y, size| {
-        try t.expectEqual(size, x.data.len);
-        try t.expectEqualSlices(u8, x.data, y.data);
-        bytes += y.data.len;
-    }
-    try t.expectEqual(c.bytes, bytes);
-    print("[ARCH3 POOL READ+LEX] mode={s} threads={d} files={d} bytes={d} tokens={d} mmap={d:.3}ms pread={d:.3}ms\n", .{ mode, pool.threadCount(), n, bytes, tokens, mmap_us / 1000, pread_us / 1000 });
     if (fast) try t.expect(samples[0] < 500);
 }
 
-test "work_pool: parallelForSteal, dispatchSplit, and readFilesParallel(.auto) exactness" {
+test "work_pool: parallelForSteal exactness" {
     const pool = try wp.WorkPool.init(smp, t.io, 0);
     defer pool.deinit();
 
@@ -127,35 +91,6 @@ test "work_pool: parallelForSteal, dispatchSplit, and readFilesParallel(.auto) e
     var sc: StealCtx = .{ .out = &steal_out };
     pool.parallelForSteal(steal_out.len, &sc, StealCtx.run);
     for (steal_out, 0..) |v, idx| try t.expectEqual(idx * 3 + 1, v);
-
-    const SplitCtx = struct {
-        w0: std.atomic.Value(u32) = .init(0),
-        peers: std.atomic.Value(u32) = .init(0),
-        fn onW0(self: *@This(), wc: *wp.WorkerCtx) void {
-            std.debug.assert(wc.worker_id == 0);
-            _ = self.w0.fetchAdd(1, .monotonic);
-        }
-        fn onPeer(self: *@This(), peer_idx: usize, peer_count: usize, _: *wp.WorkerCtx) void {
-            std.debug.assert(peer_idx < peer_count);
-            _ = self.peers.fetchAdd(1, .monotonic);
-        }
-    };
-    var split: SplitCtx = .{};
-    pool.dispatchSplit(&split, SplitCtx.onW0, SplitCtx.onPeer);
-    try t.expectEqual(@as(u32, 1), split.w0.load(.acquire));
-    try t.expectEqual(@as(u32, @intCast(@max(@as(usize, 1), pool.threadCount() - 1))), split.peers.load(.acquire));
-
-    var c = try fixture.Corpus.load();
-    defer c.deinit();
-    pool.resetAllArenas();
-    const auto_files = try wp.readFilesParallel(pool, smp, c.paths, .auto);
-    defer fixture.release(auto_files);
-    var total_bytes: usize = 0;
-    for (auto_files, c.sizes) |f, sz| {
-        try t.expectEqual(sz, f.data.len);
-        total_bytes += f.data.len;
-    }
-    try t.expectEqual(c.bytes, total_bytes);
 }
 
 test "chase_lev: wraparound, FIFO steals, last item and local LIFO latency" {
@@ -174,13 +109,13 @@ test "chase_lev: wraparound, FIFO steals, last item and local LIFO latency" {
     }
     const pairs = 100_000;
     try q.push(0);
-    const start = fixture.now();
+    const start = now();
     var total: usize = 0;
     for (1..pairs + 1) |i| {
         try q.push(i);
         total += q.pop().?;
     }
-    const ns = fixture.us(start) * 1000;
+    const ns = us(start) * 1000;
     try t.expectEqual(pairs * (pairs + 1) / 2, total);
     try t.expectEqual(0, q.pop().?);
     print("\nchase_lev ({s}) local LIFO {d:.2} ns/op (push + pop pair)\n", .{ mode, ns / pairs });
@@ -224,9 +159,9 @@ test "chase_lev: 18 workers execute each dynamic DAG node once across five round
     var elapsed: f64 = 0;
     for (0..5) |_| {
         @memset(hits, .init(0));
-        const start = fixture.now();
+        const start = now();
         try wp.runDynamicDag(usize, a, 18, &.{0}, hits, Tree.visit);
-        elapsed += fixture.us(start);
+        elapsed += us(start);
         for (hits) |*hit| try t.expectEqual(1, hit.load(.monotonic));
     }
     print("\nchase_lev ({s}) dynamic DAG, 18 workers, 5 x 50,000 jobs: {d:.0} jobs/s\n", .{ mode, 250_000e6 / elapsed });

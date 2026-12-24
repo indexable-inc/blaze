@@ -215,7 +215,7 @@ test "rust.session threads build the same crates in the plan's order" {
         Source.unit("unused", "/s/unused/lib.rs", &.{}),
         Source.unit("top", "/s/top/lib.rs", &.{ .{ .extern_name = "left", .unit = 2 }, .{ .extern_name = "other", .unit = 1 } }),
     };
-    const pool = try WorkPool.initWithArena(t.allocator, t.io, 4, 0);
+    const pool = try WorkPool.init(t.allocator, t.io, 4);
     defer pool.deinit();
     var want: ?Str = null;
     var kept = std.heap.ArenaAllocator.init(t.allocator);
