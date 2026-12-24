@@ -174,44 +174,59 @@ pub const Terms = struct {
         s.fuel = 4000;
     }
 
+    /// A query and all its subqueries read one unchanged set of facts.
+    const Query = struct {
+        facts: *const Facts,
+    };
+
     /// Every value `id` can have where `f` holds.
     pub fn range(s: *Terms, f: *const Facts, id: Id, depth: u32) Range {
+        var q = Query{ .facts = f };
+        return s.interval(&q, id, depth);
+    }
+
+    fn interval(s: *Terms, q: *Query, id: Id, depth: u32) Range {
         const t = s.get(id);
         var r: Range = .{ .lo = t.lo, .hi = t.hi };
         if (t.kind == .int or depth == 0 or !s.step()) return r;
-        for (f.bounds.items) |b| if (b.t == id) {
+        for (q.facts.bounds.items) |b| if (b.t == id) {
             r.lo = @max(r.lo, b.lo);
             r.hi = @min(r.hi, b.hi);
         };
-        for (f.gaps.items) |x| {
-            if (x.a == id) r.hi = @min(r.hi, s.range(f, x.b, depth - 1).hi + x.k);
-            if (x.b == id) r.lo = @max(r.lo, s.range(f, x.a, depth - 1).lo - x.k);
+        for (q.facts.gaps.items) |x| {
+            if (x.a == id) r.hi = @min(r.hi, s.interval(q, x.b, depth - 1).hi + x.k);
+            if (x.b == id) r.lo = @max(r.lo, s.interval(q, x.a, depth - 1).lo - x.k);
         }
-        if (s.compute(f, t, depth)) |c| {
+        if (s.compute(q, t, depth)) |c| {
             r.lo = @max(r.lo, c.lo);
             r.hi = @min(r.hi, c.hi);
         }
         return r;
     }
 
-    fn compute(s: *Terms, f: *const Facts, t: Term, depth: u32) ?Range {
+    fn compute(s: *Terms, q: *Query, t: Term, depth: u32) ?Range {
         const kind: Kind = switch (t.kind) {
             .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or, .bit_xor => t.kind,
             else => return null,
         };
-        return s.result(f, kind, @fromBackingInt(t.a), @fromBackingInt(t.b), depth);
+        return s.arithmetic(q, kind, @fromBackingInt(t.a), @fromBackingInt(t.b), depth);
     }
 
     /// The exact result of an operation, before any type limits it.
     pub fn result(s: *Terms, f: *const Facts, kind: Kind, x: Id, y: Id, depth: u32) ?Range {
-        const a = s.range(f, x, depth - 1);
-        const b = s.range(f, y, depth - 1);
+        var q = Query{ .facts = f };
+        return s.arithmetic(&q, kind, x, y, depth);
+    }
+
+    fn arithmetic(s: *Terms, q: *Query, kind: Kind, x: Id, y: Id, depth: u32) ?Range {
+        const a = s.interval(q, x, depth - 1);
+        const b = s.interval(q, y, depth - 1);
         if (a.lo > a.hi or b.lo > b.hi) return null;
         return switch (kind) {
-            .add => .{ .lo = a.lo + b.lo, .hi = @min(a.hi + b.hi, s.midpoint(f, x, y, depth)) },
+            .add => .{ .lo = a.lo + b.lo, .hi = @min(a.hi + b.hi, s.midpoint(q, x, y, depth)) },
             .sub => .{
-                .lo = @max(a.lo - b.hi, -s.gap(f, y, x, depth - 1)),
-                .hi = @min(a.hi - b.lo, s.gap(f, x, y, depth - 1)),
+                .lo = @max(a.lo - b.hi, -s.distance(q, y, x, depth - 1)),
+                .hi = @min(a.hi - b.lo, s.distance(q, x, y, depth - 1)),
             },
             .mul => corners(.{ a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi }),
             .div => if (b.lo <= 0) null else corners(.{ @divTrunc(a.lo, b.lo), @divTrunc(a.lo, b.hi), @divTrunc(a.hi, b.lo), @divTrunc(a.hi, b.hi) }),
@@ -241,13 +256,13 @@ pub const Terms = struct {
     }
 
     /// `h` when `y` is at most `h - x`, as in `lo + (hi - lo) / 2`.
-    fn rest(s: *Terms, f: *const Facts, x: Id, y: Id, depth: u32) ?struct { top: Id, strict: bool } {
+    fn rest(s: *Terms, q: *Query, x: Id, y: Id, depth: u32) ?struct { top: Id, strict: bool } {
         var t = s.get(y);
         var strict = false;
         if (t.kind == .div or t.kind == .shr) {
-            const by = s.range(f, @fromBackingInt(t.b), depth -| 1);
+            const by = s.interval(q, @fromBackingInt(t.b), depth -| 1);
             const inner: Id = @fromBackingInt(t.a);
-            const v = s.range(f, inner, depth -| 1);
+            const v = s.interval(q, inner, depth -| 1);
             if (v.lo < 0 or by.lo < @as(N, if (t.kind == .div) 1 else 0)) return null;
             strict = v.lo >= 1 and by.lo >= @as(N, if (t.kind == .div) 2 else 1);
             t = s.get(inner);
@@ -256,45 +271,50 @@ pub const Terms = struct {
         return .{ .top = @fromBackingInt(t.a), .strict = strict };
     }
 
-    fn midpoint(s: *Terms, f: *const Facts, x: Id, y: Id, depth: u32) N {
-        const r = s.rest(f, x, y, depth) orelse s.rest(f, y, x, depth) orelse return inf;
-        return s.range(f, r.top, depth - 1).hi - @intFromBool(r.strict);
+    fn midpoint(s: *Terms, q: *Query, x: Id, y: Id, depth: u32) N {
+        const r = s.rest(q, x, y, depth) orelse s.rest(q, y, x, depth) orelse return inf;
+        return s.interval(q, r.top, depth - 1).hi - @intFromBool(r.strict);
     }
 
     /// The smallest known `k` with `x - y <= k`.
     pub fn gap(s: *Terms, f: *const Facts, x: Id, y: Id, depth: u32) N {
+        var q = Query{ .facts = f };
+        return s.distance(&q, x, y, depth);
+    }
+
+    fn distance(s: *Terms, q: *Query, x: Id, y: Id, depth: u32) N {
         if (x == y) return 0;
-        const rx = s.range(f, x, @min(depth, 2));
-        const ry = s.range(f, y, @min(depth, 2));
+        const rx = s.interval(q, x, @min(depth, 2));
+        const ry = s.interval(q, y, @min(depth, 2));
         var k = rx.hi - ry.lo;
         if (depth == 0 or !s.step()) return k;
-        for (f.gaps.items) |e| if (e.a == x) {
-            k = @min(k, e.k + s.gap(f, e.b, y, depth - 1));
+        for (q.facts.gaps.items) |e| if (e.a == x) {
+            k = @min(k, e.k + s.distance(q, e.b, y, depth - 1));
         };
         const a = s.get(x);
         const al: Id = @fromBackingInt(a.a);
         const ar: Id = @fromBackingInt(a.b);
         switch (a.kind) {
             .add => {
-                k = @min(k, s.gap(f, al, y, depth - 1) + s.range(f, ar, depth - 1).hi);
-                k = @min(k, s.gap(f, ar, y, depth - 1) + s.range(f, al, depth - 1).hi);
-                if (s.rest(f, al, ar, depth) orelse s.rest(f, ar, al, depth)) |r|
-                    k = @min(k, s.gap(f, r.top, y, depth - 1) - @intFromBool(r.strict));
+                k = @min(k, s.distance(q, al, y, depth - 1) + s.interval(q, ar, depth - 1).hi);
+                k = @min(k, s.distance(q, ar, y, depth - 1) + s.interval(q, al, depth - 1).hi);
+                if (s.rest(q, al, ar, depth) orelse s.rest(q, ar, al, depth)) |r|
+                    k = @min(k, s.distance(q, r.top, y, depth - 1) - @intFromBool(r.strict));
             },
-            .sub => k = @min(k, s.gap(f, al, y, depth - 1) - s.range(f, ar, depth - 1).lo),
-            .rem => if (s.range(f, ar, depth - 1).lo > 0) {
-                k = @min(k, s.gap(f, ar, y, depth - 1) - 1);
-                if (s.range(f, al, depth - 1).lo >= 0) k = @min(k, s.gap(f, al, y, depth - 1));
+            .sub => k = @min(k, s.distance(q, al, y, depth - 1) - s.interval(q, ar, depth - 1).lo),
+            .rem => if (s.interval(q, ar, depth - 1).lo > 0) {
+                k = @min(k, s.distance(q, ar, y, depth - 1) - 1);
+                if (s.interval(q, al, depth - 1).lo >= 0) k = @min(k, s.distance(q, al, y, depth - 1));
             },
-            .div => if (s.range(f, al, depth - 1).lo >= 0 and s.range(f, ar, depth - 1).lo >= 1) {
-                k = @min(k, s.gap(f, al, y, depth - 1) - @intFromBool(s.range(f, al, depth - 1).lo >= 1 and s.range(f, ar, depth - 1).lo >= 2));
+            .div => if (s.interval(q, al, depth - 1).lo >= 0 and s.interval(q, ar, depth - 1).lo >= 1) {
+                k = @min(k, s.distance(q, al, y, depth - 1) - @intFromBool(s.interval(q, al, depth - 1).lo >= 1 and s.interval(q, ar, depth - 1).lo >= 2));
             },
-            .shr => if (s.range(f, al, depth - 1).lo >= 0) {
-                k = @min(k, s.gap(f, al, y, depth - 1));
+            .shr => if (s.interval(q, al, depth - 1).lo >= 0) {
+                k = @min(k, s.distance(q, al, y, depth - 1));
             },
             .bit_and => {
-                if (s.range(f, al, depth - 1).lo >= 0) k = @min(k, s.gap(f, al, y, depth - 1));
-                if (s.range(f, ar, depth - 1).lo >= 0) k = @min(k, s.gap(f, ar, y, depth - 1));
+                if (s.interval(q, al, depth - 1).lo >= 0) k = @min(k, s.distance(q, al, y, depth - 1));
+                if (s.interval(q, ar, depth - 1).lo >= 0) k = @min(k, s.distance(q, ar, y, depth - 1));
             },
             else => {},
         }
@@ -303,10 +323,10 @@ pub const Terms = struct {
         const br: Id = @fromBackingInt(b.b);
         switch (b.kind) {
             .add => {
-                k = @min(k, s.gap(f, x, bl, depth - 1) - s.range(f, br, depth - 1).lo);
-                k = @min(k, s.gap(f, x, br, depth - 1) - s.range(f, bl, depth - 1).lo);
+                k = @min(k, s.distance(q, x, bl, depth - 1) - s.interval(q, br, depth - 1).lo);
+                k = @min(k, s.distance(q, x, br, depth - 1) - s.interval(q, bl, depth - 1).lo);
             },
-            .sub => k = @min(k, s.gap(f, x, bl, depth - 1) + s.range(f, br, depth - 1).hi),
+            .sub => k = @min(k, s.distance(q, x, bl, depth - 1) + s.interval(q, br, depth - 1).hi),
             else => {},
         }
         return k;

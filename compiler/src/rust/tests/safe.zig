@@ -632,6 +632,32 @@ test "rust.contracts every exit checks a condition that is not proved" {
     }
 }
 
+test "rust.ext_safe a shared subexpression pays for both visits even at the proof limit" {
+    const terms = @import("../flow/range/terms.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var s: terms.Terms = .{ .a = arena.allocator() };
+    var f: terms.Facts = .{};
+    const x = try s.make(.{ .kind = .free, .lo = 0, .hi = 100 });
+    try s.bound(&f, x, 1, 6);
+    const twice = try s.op(.add, x, x, 0, 200);
+    const four = try s.op(.add, twice, twice, 0, 400);
+    // Seven visits. At six only the last x has its type's bounds.
+    for ([_]u32{ 6, 7, 8 }) |budget| for ([_]bool{ false, true }) |local| {
+        s.fuel = if (local) budget else 20;
+        s.left = if (local) 20 else budget;
+        const want: terms.Range = if (budget == 6) .{ .lo = 3, .hi = 118 } else .{ .lo = 4, .hi = 24 };
+        try t.expectEqual(want, s.range(&f, four, 3));
+        try t.expectEqual(budget -| 7, @min(s.fuel, s.left));
+        try t.expectEqual(@as(u32, 20) - @min(budget, 7), @max(s.fuel, s.left));
+    };
+    s.ask();
+    s.left = 100;
+    try s.bound(&f, x, 4, 4);
+    try t.expectEqual(terms.Range{ .lo = 16, .hi = 16 }, s.range(&f, four, 3));
+    try t.expectEqual(terms.Range{ .lo = 0, .hi = 400 }, s.range(&f, four, 2));
+}
+
 test "rust.ext_safe what the terms decide holds for every value" {
     const terms = @import("../flow/range/terms.zig");
     var random = std.Random.DefaultPrng.init(7);
