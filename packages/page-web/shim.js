@@ -77,10 +77,15 @@ async function start() {
   const adapters = {1:ocean,4:cityGraphics,6:graphics,8:cadGraphics,30:blockGraphics,31:blockGraphics,32:blockGraphics,33:blockGraphics};
   for (const el of document.querySelectorAll('[data-surface]')) {
     const id = +el.dataset.surface;
-    let last;
+    const camera = el.parentElement.querySelector('canvas[data-camera]');
+    let last, film;
     const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,paint(t) {
-      const source = text(w.view(id,id===4 && still.matches ? -1 : t,el.clientWidth,el.clientHeight));
+      const source = text(w.view(id,still.matches && id===4 ? -1 : still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
       if (source !== last) patch(last = source,el);
+      if (camera) {
+        film ??= ocean(camera,w,text,patch,() => { view.dirty = true; });
+        film(t);
+      }
     }};
     if (adapters[id]) view.paint = t => {
       view.paint = adapters[id](el,w,text,patch,() => { view.dirty = true; });

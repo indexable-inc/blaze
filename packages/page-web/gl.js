@@ -20,7 +20,7 @@ export function ocean(canvas, wasm, text, patch, invalidate) {
     const rect = canvas.getBoundingClientRect();
     const scroll = (2*rect.top + rect.height - innerHeight) / innerHeight;
     const flags = +night.matches | (+still.matches << 1);
-    const ptr = wasm.sea(t,canvas.width,canvas.height,flags,scroll,mouse);
+    const ptr = wasm.sea(t,canvas.width,canvas.height,flags,scroll,mouse,Number(canvas.dataset.camera || 0));
     if (!ptr) throw Error('Render packet does not fit in the frame.');
     return JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer,ptr,wasm.length())));
   };
