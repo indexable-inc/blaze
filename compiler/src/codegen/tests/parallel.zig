@@ -153,7 +153,7 @@ test "regalloc packed and general liveness agree across a diamond and a loop" {
         try testing.expectEqual(128, values);
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const packed_alloc = try arm.referenceAllocate(arena.allocator(), f, .native, &.{});
+        const packed_alloc = try arm.allocate(arena.allocator(), f, .native, &.{});
         var packed_x86 = try x86.compileModule(a, &mod, .native);
         defer packed_x86.deinit(a);
 
@@ -165,10 +165,10 @@ test "regalloc packed and general liveness agree across a diamond and a loop" {
         try f.insts.append(a, ret);
         f.insts.set(last, f.insts.get(slot));
         f.blocks.items[done].inst_end += 1;
-        const general = try arm.referenceAllocate(arena.allocator(), f, .native, &.{});
+        const general = try arm.allocate(arena.allocator(), f, .native, &.{});
         try testing.expectEqualDeep(packed_alloc.locs[0..last], general.locs[0..last]);
-        for (packed_alloc.iv_end[0..last], 0..) |end, i| {
-            try testing.expectEqual(end + @as(u32, @intFromBool(i == ret.lhs)), general.iv_end[i]);
+        for (packed_alloc.alive.last[0..last], 0..) |end, i| {
+            try testing.expectEqual(end + @as(u32, @intFromBool(i == ret.lhs)), general.alive.last[i]);
         }
         var general_x86 = try x86.compileModule(a, &mod, .native);
         defer general_x86.deinit(a);

@@ -68,7 +68,7 @@ fn survive(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, v
     const ops = func.insts.items(.op);
     for (values) |v| {
         const loc = a.locs[v];
-        if (loc.tag == .remat or loc.tag == .stack_obj or a.iv_end[v] >= u) continue;
+        if (loc.tag == .remat or loc.tag == .stack_obj or a.holds(v, u)) continue;
         if (loc.tag != .reg and loc.tag != .spill) return false;
         if (loc.tag == .reg and loc.val >= 31) return false;
         for (i + 1..u) |g| {
@@ -320,7 +320,7 @@ fn vectorAddrFold(f: *const Function, a: regalloc.Allocation, first: u32, u: u32
     } else return null;
     if ((off_bytes & 15) != 0 or (off_bytes >> 4) > 4095) return null;
     const tag = a.locs[base].tag;
-    if (tag != .remat and tag != .stack_obj and a.iv_end[base] < u) {
+    if (tag != .remat and tag != .stack_obj and !a.holds(base, u)) {
         for (a.locs[v + 1 .. u]) |gap| if (gap.tag != .remat) return null;
     }
     return .{ .base = base, .imm12 = @intCast(off_bytes >> 4) };

@@ -9,6 +9,8 @@ const Arm = @import("../regalloc.zig").For(struct {
     pub const MAX_PARAMS = ssa.MAX_PARAMS;
     pub const LINK_REGISTER = true;
     pub const REMAT_CONSTANTS = true;
+    /// Whether the back end saves registers around calls.
+    pub const SAVES = true;
     pub const NATIVE_CALLER_REGS = CALLER_REGS ++ ARG_REGS;
     pub const MAX_FRAME = std.math.maxInt(u24);
     pub fn guardedFrame(mode: types.CodegenMode) bool {
@@ -82,7 +84,5 @@ const Arm = @import("../regalloc.zig").For(struct {
 pub const thread_lost: u32 = 1 << 16 | 1 << 17 | 1 << 30;
 
 pub const allocate = Arm.allocate;
-pub const referenceAllocate = Arm.referenceAllocate;
-pub const tryForward = Arm.tryForward;
 pub const Allocation = Arm.Allocation;
 pub const Clobbers = Arm.Clobbers;

@@ -337,7 +337,37 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
         const args = f.phiArgsOf(id);
         const ti: usize = @intFromBool(args[0].block != true_pred);
         std.debug.assert(args[ti].block == true_pred and args[1 - ti].block == false_pred);
+        for ([_]bool{ true, false }) |way| {
+            const some = args[if (way) ti else 1 - ti].value;
+            const none = args[if (way) 1 - ti else ti].value;
+            const claim = ssa.Known.decode(f.insts.get(some)) orelse continue;
+            if (claim.nonzero and f.insts.items(.op)[none] == .const_u64 and f.constValueAt(none) == 0) told(f, blk, id, cond, way);
+        }
         f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
+    }
+}
+
+/// `id` is zero if and only if `cond` is not `some`, which the claim in the arm says and nobody knows once the arm always
+/// runs. So the tests in its block ask `cond` from now on: `if let Some(x) = slice.get(i)` is one comparison.
+fn told(f: *ssa.Function, blk: ssa.BlockInfo, id: Id, cond: Id, some: bool) void {
+    for (id + 1..blk.inst_end) |i| {
+        var x = f.insts.get(i);
+        switch (x.op) {
+            .cmp_eq, .cmp_ne => {
+                const zero = if (x.lhs == id) x.rhs else if (x.rhs == id) x.lhs else continue;
+                if (f.insts.items(.op)[zero] != .const_u64 or f.constValueAt(zero) != 0) continue;
+                x.op = if ((x.op == .cmp_ne) == some) .cmp_ne else .cmp_eq;
+                x.lhs = cond;
+                x.rhs = zero;
+            },
+            .branch => {
+                if (x.lhs != id) continue;
+                x.lhs = cond;
+                if (!some) std.mem.swap(u32, &x.rhs, &x.aux);
+            },
+            else => continue,
+        }
+        f.insts.set(i, x);
     }
 }
 

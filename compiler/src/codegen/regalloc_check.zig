@@ -331,6 +331,8 @@ pub fn For(comptime Isa: type) type {
         last: u32 = 0,
         begin: u32 = 0,
         const_begin: u32 = 0,
+        /// Registers written since this operation began.
+        overwritten: u64 = 0,
         ids: [27]u32 = undefined,
         n: u5 = 0,
         /// Constants equal to an earlier operand, whose bit they share. Each has a home of its own.
@@ -494,6 +496,7 @@ pub fn For(comptime Isa: type) type {
             if (r >= FLAGS) return;
             c.s.regs[r] = cell;
             c.s.written |= @as(u64, 1) << @intCast(r);
+            c.overwritten |= @as(u64, 1) << @intCast(r);
         }
 
         // ---- values ----
@@ -572,10 +575,38 @@ pub fn For(comptime Isa: type) type {
             return c.s.regs[r];
         }
 
+        /// Like `raw`, for a reader. A value that comes back from where it was saved arrives from a slot that is the home of
+        /// nobody, and a constant is made again. In the home of an operand that is taken for the operand: the constant if
+        /// it is equal, and the value as a guess that the need has proved.
+        fn settled(c: *Self, r: u8) Error!Cell {
+            const cell = try c.raw(r);
+            // What this operation wrote there is not what came back before it.
+            if (r >= FLAGS or c.overwritten >> @intCast(r) & 1 != 0) return cell;
+            switch (cell.tag) {
+                .in => if (cell.val == r) return cell,
+                .constant => if (cell.val >= c.const_begin) return cell,
+                else => return cell,
+            }
+            if (cell.tag == .in and c.ofHome(cell.val, null) != null) return cell;
+            const v = c.ofHome(r, if (cell.tag == .constant) cell else null) orelse return cell;
+            if (cell.tag == .in) try c.need(c.block, cell.val, id(v));
+            c.s.regs[r] = id(v);
+            return id(v);
+        }
+
+        /// The operand whose home is `loc`, and that holds what `same` is.
+        fn ofHome(c: *const Self, loc: u32, same: ?Cell) ?u32 {
+            for (c.ids[0..c.n]) |v| {
+                if (c.home(v) == loc and (same == null or c.holds(same.?, id(v)) == true)) return v;
+            }
+            const t = c.twin(loc) orelse return null;
+            return if (same == null or c.holds(same.?, id(t.v)) == true) t.v else null;
+        }
+
         /// An operation, address or branch reads a register.
         fn read(c: *Self, r: u8) Error!u28 {
             if (r == NO or r == ZERO) return 0;
-            const cell = try c.raw(r);
+            const cell = try c.settled(r);
             if (r < 64 and c.in.abi.pinned >> @intCast(r) & 1 != 0) return 0;
             // The search kernel's vectors depend on the path; none is allocated.
             if (r >= FP and r < FLAGS and c.ops[c.first] == .memchr) return 0;
@@ -813,7 +844,7 @@ pub fn For(comptime Isa: type) type {
         fn step(c: *Self, s: Step) Error!void {
             switch (s.kind) {
                 .nop, .jump, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
-                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.raw(s.a) else try c.raw(s.a)),
+                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.settled(s.a) else try c.settled(s.a)),
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
@@ -1412,6 +1443,7 @@ pub fn For(comptime Isa: type) type {
             c.const_begin = @intCast(c.consts.items.len);
             c.n = 0;
             c.n_twins = 0;
+            c.overwritten = 0;
             c.const_leaves = 0;
             c.must = 0;
             c.seen = 0;
