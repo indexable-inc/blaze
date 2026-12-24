@@ -69,7 +69,8 @@ impl Balls {
                     let mut b = self.all[j%92];
                     let dx = b.x-a.x;
                     let dy = b.y-a.y;
-                    let d = norm(dx,dy).max(0.001);
+                    let distance = norm(dx,dy);
+                    let d = if distance == 0.0 { 0.001 } else { distance };
                     let r = R[a.kind%9]*(a.size+0.15).min(1.0) + R[b.kind%9]*(b.size+0.15).min(1.0);
                     if d >= r { continue; }
                     if a.kind == b.kind && a.kind < 8 && a.age > 0.06 && b.age > 0.06 {
@@ -159,7 +160,7 @@ impl Balls {
                 if self.wait < 0.1 && self.aim == 0.0 { self.aim = self.aim(); }
                 if self.aim != 0.0 { self.at += (self.aim-self.at)*physics::response(7.0,f.dt); }
             }
-            else if s.horizontal() != 0.0 { self.at += s.horizontal()*f.dt*9.0; }
+            else if s.keys & 6 != 0 { self.at += s.horizontal()*f.dt*9.0; }
             else if s.moved || s.held { self.at = f.x; }
             let r = R[self.next%9];
             self.at = self.at.clamp(r-5.0,5.0-r);
@@ -171,7 +172,11 @@ impl Balls {
                 self.chain = 0;
                 self.wait = 0.5;
             }
-            for _ in 0..5 { self.settle(mut s, f.dt/5.0); }
+            // Verlet carries the last displacement even when gravity is zero.
+            // A repaint with no elapsed time must not advance the pile.
+            if f.dt > 0.0 {
+                for _ in 0..5 { self.settle(mut s, f.dt/5.0); }
+            }
             self.sparks.tick(f.dt,true);
             let high = self.all[..self.len].iter().any(|b| b.age > 1.2 && b.y-R[b.kind%9] < -4.6);
             self.high = if high { self.high + f.dt } else { 0.0 };
@@ -179,9 +184,9 @@ impl Balls {
         }
         if f.skip { return Ok(()); }
         out.write_str(r##"<rect x="-5.28" y="-4.8" width="10.56" height="11.7" rx=".7" fill="#00000014"/><path d="M-5.1-4.8V6.1Q-5.1 6.7-4.5 6.7H4.5Q5.1 6.7 5.1 6.1V-4.8" fill="none" stroke="#151515" stroke-width=".16" stroke-linecap="round"/>"##)?;
-        if self.high > 0.2 { write!(out,r##"<path d="M-5-4.6H5" stroke="#151515" opacity="{:.2}" stroke-width=".06" stroke-dasharray=".3 .3"/>"##,0.5+0.5*math::sin(self.high*20.0))?; }
+        if self.high > 0.2 { write!(out,r##"<path d="M-5-4.6H5" stroke="#151515" opacity="{:.2}" stroke-width=".06" stroke-linecap="round" stroke-dasharray=".3 .3"/>"##,0.5+0.5*math::sin(self.high*20.0))?; }
         if s.over == 0.0 {
-            write!(out, r##"<path d="M{:.2}-5.6V6.6" stroke="#15151530" stroke-width=".05"/>"##, self.at)?;
+            write!(out, r##"<path d="M{:.2}-5.6V6.6" stroke="#15151530" stroke-width=".05" stroke-linecap="round"/>"##, self.at)?;
             face(mut out, self.at, -5.7, self.next, r_scaled(self.next,self.wait), 0.0, false, (0.0,1.0))?;
         }
         for (i,b) in self.all[..self.len].iter().enumerate() {
@@ -192,7 +197,7 @@ impl Balls {
                 let d = norm(o.x-b.x,o.y-b.y);
                 if d > 0.0 && d < nearest { nearest = d; look = ((o.x-b.x)/d,(o.y-b.y)/d); }
             }
-            face(mut out, b.x, b.y, b.kind, R[b.kind%9]*b.size, b.tilt, (s.t+b.blink)%4.0 < 0.12, look)?;
+            face(mut out, b.x, b.y, b.kind, R[b.kind%9]*b.size, b.tilt, (s.last+b.blink)%4.0 < 0.12, look)?;
         }
         self.sparks.paint(mut out,0.0,0.0,0.3)
     }
