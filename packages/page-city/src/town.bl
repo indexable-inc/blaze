@@ -10,7 +10,10 @@ mod streets;
 mod motion;
 pub use paint::shader;
 
-const HEADER: usize = 34;
+// 0..19 scene, 19..34 viewport and blur radii, 34..40 pass controls,
+// 40..52 target dimensions, 52..64 instance draws, 64..66 sampling state.
+const HEADER: usize = 66;
+const SAMPLES: f32 = 110.0;
 const STRIDE: usize = 16;
 const LIMIT: usize = 14336;
 // Two light samples per street cell cover the widest possible plate.
@@ -229,20 +232,24 @@ impl Town {
         self.used=fixed;
         self.reduced = still;
         self.built = scene.revision;
-        let sample=if dirty {0.0} else {self.data[8]+1.0};
-        self.data[8]=sample.min(9.0);
-        // Begin on the pin anchors, then sample each ninth of the pixel
-        // once per axis. Opposite pairs keep the image centred as it settles.
-        let (x,y)=match sample as u32 {
-            1=>(1,3),2=>(-1,-3),3=>(2,-4),4=>(-2,4),
-            5=>(3,-1),6=>(-3,1),7=>(4,2),8=>(-4,-2),_=>(0,0),
-        };
-        self.data[9]=x as f32*2.1/9.0;
-        self.data[10]=y as f32*2.1/9.0;
-        self.data[11]=(sample<=8.0) as u32 as f32;
+        let sample=if dirty {0.0} else {(self.data[8]+1.0).min(SAMPLES)};
+        self.data[8]=sample;
+        self.data[11]=(sample<SAMPLES) as u32 as f32;
+        self.data[35]=(self.data[11]!=0.0 || self.data[4]!=dark as u32 as f32) as u32 as f32;
+        self.data[36]=(!still || sample+1.0<SAMPLES) as u32 as f32;
         self.data[4] = dark as u32 as f32;
         self.data[5] = (!still && t < self.until) as u32 as f32;
         self.data[6] = dirty as u32 as f32;
+        let (roads,tracks,objects,leaves)=(self.data[0],self.data[1],self.data[2],self.data[16]);
+        let actors=self.data[7]-self.traffic.pins.len() as f32;
+        // Instance count, first instance, vertices per mesh. The final two
+        // draws address the moving buffer, whose first instance is zero.
+        self.data[52..64].copy_from_slice(&[
+            objects-leaves,roads+tracks,36.0,
+            leaves,roads+tracks+objects-leaves,60.0,
+            actors,0.0,36.0,
+            self.traffic.pins.len() as f32,actors,24.0*12.0*6.0,
+        ]);
         self.data.as_ptr() as usize
     }
 
@@ -256,13 +263,39 @@ impl Town {
         let scale=(2.0/d).min(2.0).min(texture_limit/x.max(y));
         let a=self.data[3] as f64;
         let h=0.44444444;
-        self.data[9]/=x as f32;
-        self.data[10]/=y as f32;
-        self.data[19..HEADER].copy_from_slice(&[
-            x,y,math::round(x*scale),math::round(y*scale),
+        let pavement=[x,y,math::round(x*scale),math::round(y*scale)];
+        let resize=self.data[19..23]!=pavement.map(|v|v as f32) || self.data[65]!=self.data[17];
+        self.data[65]=self.data[17];
+        self.data[34]=resize as u32 as f32;
+        if resize {
+            self.data[8]=0.0;
+            self.data[11]=1.0;
+            self.data[35]=1.0;
+            self.data[36]=1.0;
+            self.data[64]=0.0;
+        }
+        // A fresh low-discrepancy offset even when a road is still growing.
+        let sample=self.data[8];
+        if self.data[11]!=0.0 {
+            self.data[64]=if self.data[64]>=65536.0 {1.0} else {self.data[64]+1.0};
+        }
+        let phase=self.data[64] as f64;
+        let jitter=|step:f64| ((phase*step).fract()-0.5)*2.1;
+        self.data[9]=(jitter(0.754877666)/x) as f32;
+        self.data[10]=(jitter(0.569840291)/y) as f32;
+        self.data[37]=1.0/(sample+1.0);
+        let strict=self.data[6]!=0.0 && !resize;
+        self.data[38]=if resize {0.0} else if strict {0.84} else {1.0-(1.0/(sample+5.0)).max(0.05)};
+        self.data[39]=strict as u32 as f32;
+        self.data[19..34].copy_from_slice(&[
+            pavement[0],pavement[1],pavement[2],pavement[3],
             0.00125/a,0.00125/h,0.0042/a,0.0042/h,0.019/a,0.019/h,
             1.6*d/x,1.6*d/y,0.9,7.0*d/x,7.0*d/y,
         ].map(|v|v as f32));
+        // Street lighting, route halo, glare, wide glow, highlights and flare.
+        for (size,divisor) in self.data[40..52].chunks_exact_mut(2).zip([2.0,4.0,8.0,32.0,4.0,16.0].into_iter()) {
+            size.copy_from_slice(&[x,y].map(|n|math::floor(n/divisor).max(2.0) as f32));
+        }
     }
 }
 
@@ -284,26 +317,59 @@ fn scene_blur_uses_world_units_and_the_glow_uses_css_pixels() {
     assert_eq!(&town.data[23..29],&[0.0025,0.0028125,0.0084,0.00945,0.038,0.04275]);
     assert_eq!(town.data[29],(1.6/960.0) as f32);
     assert_eq!(town.data[33],(7.0/500.0) as f32);
+    assert_eq!(&town.data[40..52],&[720.0,375.0,360.0,187.0,180.0,93.0,45.0,23.0,360.0,187.0,90.0,46.0]);
     town.viewport(2400.0,1200.0,3.0,2048.0);
     assert_eq!(&town.data[19..23],&[1920.0,960.0,2048.0,1024.0]);
     assert_eq!(town.data[29],(1.6/2400.0) as f32);
+    town.viewport(32.0,32.0,1.0,4096.0);
+    assert_eq!(&town.data[46..48],&[2.0,2.0]);
 }
 
 #[test]
-fn a_settled_map_keeps_the_same_centre_as_the_unfiltered_pin_layer() {
+fn illumination_finishes_and_restarts_on_a_pixel_resize_without_a_new_search() {
     let scene=Scene::new();
     let mut town=empty();
     let (mut x,mut y)=(0.0,0.0);
-    for i in 0..9 {
+    for i in 0..110 {
         assert_ne!(town.stage(&scene,i as f64,true,true),0);
+        town.viewport(997.0,501.0,1.0,4096.0);
         assert_eq!(town.data[8],i as f32);
         assert_eq!(town.data[11],1.0);
-        x+=town.data[9];
-        y+=town.data[10];
+        assert_eq!(town.data[36],(i<109) as u32 as f32);
+        assert_eq!(town.data[37],1.0/(i+1) as f32);
+        x+=town.data[9]*997.0;
+        y+=town.data[10]*501.0;
     }
-    assert!(x.abs()<0.0001 && y.abs()<0.0001);
-    assert_ne!(town.stage(&scene,9.0,true,true),0);
+    // After the low-discrepancy sequence the centre is within .02 px of the pins.
+    assert!(x.abs()/110.0<0.02 && y.abs()/110.0<0.02);
+    assert_ne!(town.stage(&scene,110.0,true,true),0);
+    town.viewport(997.0,501.0,1.0,4096.0);
     assert_eq!(town.data[11],0.0);
+    assert_eq!(&town.data[34..37],&[0.0,0.0,0.0]);
+    assert!(!town.search(&scene));
+    assert_ne!(town.stage(&scene,111.0,true,true),0);
+    town.viewport(997.0,501.0,1.5,4096.0);
+    assert_eq!(town.data[8],0.0);
+    assert_eq!(town.data[11],1.0);
+    assert_eq!(&town.data[34..40],&[1.0,1.0,1.0,1.0,0.0,0.0]);
+}
+
+#[test]
+fn a_detour_reuses_only_nearby_history_and_draws_the_beads_last() {
+    let mut scene=Scene::new();
+    let mut town=empty();
+    for i in 0..2 {
+        if i==1 {scene.control(6,88,1.0);}
+        assert_ne!(town.stage(&scene,i as f64,false,true),0);
+        town.viewport(960.0,500.0,1.0,4096.0);
+        assert_eq!(town.data[52]+town.data[55],town.data[2]);
+        assert_eq!(town.data[53]+town.data[52],town.data[56]);
+        assert_eq!(town.data[56]+town.data[55],town.used as f32);
+        assert_eq!(town.data[58]+town.data[61],town.data[7]);
+        assert_eq!(town.data[62],town.data[58]);
+        assert_eq!(town.data[63],1728.0);
+    }
+    assert_eq!(&town.data[34..40],&[0.0,1.0,1.0,1.0,0.84,1.0]);
 }
 
 #[test]
@@ -433,7 +499,7 @@ fn every_supported_layout_fits_and_traffic_moves_without_rebuilding_the_city() {
             assert_ne!(town.stage(&scene,2.0+t as f64*0.03,false,false),0);
             assert_eq!(town.data[6],0.0);
         }
-        assert_eq!(town.data[11],0.0);
+        assert_eq!(town.data[8],10.0);
         assert_ne!(town.traffic.cars[0].distance,car.distance);
         assert!(town.data.iter().all(|v| v.is_finite()));
         assert_ne!(town.stage(&scene,3.0,false,true),0);
