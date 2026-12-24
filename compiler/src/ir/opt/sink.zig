@@ -86,28 +86,31 @@ fn side(f: *const F, tree: *const ssa.DomInfo, uses: []const Block, b: Block, id
     return at;
 }
 
-/// A loop may need the old counter across a call on one path. If both paths meet
-/// before using the next counter, make it there, after the last use of the old one.
-/// A join has several predecessors, so side() cannot move a user ahead of us.
+/// Make the next counter after the old one dies, in the same block or where
+/// two paths meet. Then the update can reuse the old counter's register.
+/// Across blocks the destination needs several predecessors so that side()
+/// cannot move a user ahead of us. Within a block we stop at the first use.
 fn update(f: *const F, b: Block, id: Id, x: ssa.Inst, join: Block) ?Id {
-    if (join == NONE or join == b or (x.op != .add and x.op != .sub) or x.ty != .u64) return null;
+    if (join == NONE or (x.op != .add and x.op != .sub) or x.ty != .u64) return null;
     const ops = f.insts.items(.op);
     if (ops[x.lhs] != .phi or ops[x.rhs] != .const_u64) return null;
     for (f.phiArgsOf(x.lhs)) |arg| {
         if (arg.block == join and arg.value == id) break;
     } else return null;
-    // Every path back to the join passes through b, so the update runs at most once.
-    if (f.predsOf(join).len != 2) return null;
-    for (f.predsOf(join)) |pred| {
-        var at = pred;
-        for (0..cost.sink_steps) |_| {
-            if (at == b) break;
-            const preds = f.predsOf(at);
-            if (preds.len != 1) return null;
-            at = preds[0];
-        } else return null;
+    if (join != b) {
+        // Every path back to the join passes through b, so the update runs at most once.
+        if (f.predsOf(join).len != 2) return null;
+        for (f.predsOf(join)) |pred| {
+            var at = pred;
+            for (0..cost.sink_steps) |_| {
+                if (at == b) break;
+                const preds = f.predsOf(at);
+                if (preds.len != 1) return null;
+                at = preds[0];
+            } else return null;
+        }
     }
-    var at = f.bodyOf(join);
+    var at = if (join == b) id + 1 else f.bodyOf(join);
     var old = false;
     while (at < f.blocks.items[join].inst_end) : (at += 1) {
         var inputs = f.operands(at);
@@ -143,11 +146,16 @@ fn move(a: A, f: *F, scratch: A, moves: []Move) !void {
 }
 
 test "a loop updates its counter after the last store of the old value" {
-    try checkCounter(true);
-    try checkCounter(false);
+    try checkCounter(true, true);
+    try checkCounter(false, true);
 }
 
-fn checkCounter(compare_at_end: bool) !void {
+test "a single block updates its counter after the old value dies" {
+    try checkCounter(true, false);
+    try checkCounter(false, false);
+}
+
+fn checkCounter(compare_at_end: bool, split: bool) !void {
     const t = std.testing;
     const a = t.allocator;
     var b = try ssa.SsaBuilder.init(a, "update", &.{ .ptr, .u64, .u64 }, .u64);
@@ -155,8 +163,8 @@ fn checkCounter(compare_at_end: bool) !void {
     const entry = try b.createBlock();
     const head = try b.createBlock();
     const check = if (compare_at_end) head else try b.createBlock();
-    const slow = try b.createBlock();
-    const join = try b.createBlock();
+    const slow = if (split) try b.createBlock() else head;
+    const join = if (split) try b.createBlock() else check;
     const exit = try b.createBlock();
     b.switchToBlock(entry);
     const p = try b.param(0);
@@ -172,11 +180,13 @@ fn checkCounter(compare_at_end: bool) !void {
         b.switchToBlock(check);
     }
     const next = try b.add(current, one);
-    try b.branch(try b.cmp(.cmp_eq, current, when), slow, join);
-    b.switchToBlock(slow);
-    try b.store64(p, current, 8);
-    try b.jump(join);
-    b.switchToBlock(join);
+    if (split) {
+        try b.branch(try b.cmp(.cmp_eq, current, when), slow, join);
+        b.switchToBlock(slow);
+        try b.store64(p, current, 8);
+        try b.jump(join);
+        b.switchToBlock(join);
+    }
     try b.store64(p, current, 0);
     try b.writeVar(0, join, next);
     if (compare_at_end) try b.branch(try b.cmp(.cmp_ult, next, limit), head, exit) else try b.jump(head);
@@ -189,8 +199,8 @@ fn checkCounter(compare_at_end: bool) !void {
     try t.expect(try run(a, &f, &tree, a));
     try ssa.validateFunc(a, &f, null);
     const info = f.blocks.items[join];
-    const ops: []const ssa.Op = if (compare_at_end) &.{ .block, .store64, .add, .cmp_ult, .branch } else &.{ .block, .store64, .add, .jump };
-    try t.expectEqualSlices(ssa.Op, ops, f.insts.items(.op)[info.inst_start..info.inst_end]);
+    const ops: []const ssa.Op = if (compare_at_end) &.{ .store64, .add, .cmp_ult, .branch } else &.{ .store64, .add, .jump };
+    try t.expectEqualSlices(ssa.Op, ops, f.insts.items(.op)[f.bodyOf(join)..info.inst_end]);
     try t.expect(!try run(a, &f, &tree, a));
 }
 
