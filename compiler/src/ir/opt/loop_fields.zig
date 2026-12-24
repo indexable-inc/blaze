@@ -220,16 +220,74 @@ pub fn room(f: *const ssa.Function, v: Id) ?u64 {
     return if (borrow.exclusive and borrow.whole() != 0) borrow.whole() else null;
 }
 
+test "a loop carries a whole double even when the loads read bits" {
+    const Case = enum { whole, mixed, narrow };
+    for (std.enums.values(Case)) |case| {
+        const t = std.testing;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "bits", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const input = try b.param(0);
+        const count = try b.param(1);
+        const data = try b.stackAlloc(32, 8);
+        const one = try b.constU64(1);
+        try b.store64(data, input, 0);
+        try b.store64(try b.gep(data, count, 8), input, 0);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, count), body, exit);
+        b.switchToBlock(body);
+        const old = if (case == .narrow) try b.load32(data, 0) else try b.load64(data, 0);
+        const next = try b.bitXor(old, one);
+        if (case == .mixed) try b.store64(data, next, 0);
+        const floating = try b.reinterpret(next, .f64);
+        if (case == .narrow) try b.store32(data, floating, 0) else try b.store64(data, floating, 0);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(data, 0));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        const m: ssa.Module = .{};
+        try t.expectEqual(case == .whole, try run(a, &f, &.{}, &m, a));
+        if (case != .whole) continue;
+        try ssa.validateFunc(a, &f, null);
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        for (f.insts.items(.op)[f.blocks.items[body].inst_start..f.blocks.items[body].inst_end]) |op| try t.expectEqual(0, op.accessWidth());
+        for ([_]u64{ 0x8000000000000000, 0x7ff0000000000102 }) |value| for (0..4) |n| {
+            var interp = ssa.Interp.init(a, &m, .{});
+            const result = try interp.run(&f, &.{ .{ .word = value }, .{ .word = n } });
+            try t.expectEqual(value ^ (n & 1), try result.bits());
+        };
+    }
+}
+
 /// The type of a field that is one word for `mem2reg`.
 fn wordOf(f: *const ssa.Function, uses: []const Use) ?ssa.IrType {
     var word: ?ssa.IrType = null;
+    var stored: ?ssa.IrType = null;
     for (uses) |use| {
         const x = f.insts.get(use.at);
         const ty = if (x.op.isStore()) f.insts.items(.ty)[x.rhs] else x.ty;
-        if (use.width > 8 or ty == .i1 or ty.isFloat() or ty.isVector() or ty.isPair() or ty.byteWidth() != 8) return null;
-        if (word == null or !x.op.isStore()) word = ty;
+        if (use.width > 8 or ty == .i1 or ty.isVector() or ty.isPair() or ty.byteWidth() != 8) return null;
+        if (ty.isFloat() and use.width != 8) return null;
+        if (x.op.isStore()) {
+            if (stored) |prior| if (!prior.sameRegister(ty)) return null;
+            stored = ty;
+        }
+        if (!x.op.isStore()) word = ty;
     }
-    return word;
+    // The write on entry must agree with the others. A read can reinterpret the bits.
+    return stored orelse word;
 }
 
 pub fn run(a: Allocator, f: *ssa.Function, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: Allocator) !bool {
