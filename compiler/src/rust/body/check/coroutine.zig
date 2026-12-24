@@ -22,8 +22,13 @@ fn identity(c: anytype) !T {
     return fold.erase(c.ts, try c.q.identity(c.b.owner));
 }
 
-pub fn function(c: anytype, opaque_def: Def, written: T) anyerror!void {
-    const output = try declared(c, written);
+/// The function whose body is checked makes a value of `kind`: `written` is what the future gives, or what each turn of
+/// the walk gets. Gives the type of the body, which for a walk is `()`.
+pub fn function(c: anytype, opaque_def: Def, written: T, kind: Kind) anyerror!T {
+    const said = try declared(c, written);
+    if (kind == .async_gen or kind == .plain) return error.GapCoroutineKind;
+    const each: T = if (kind == .gen) said else .unit;
+    const output: T = if (kind == .gen) .unit else said;
     const owner = c.b.owner;
     const value = try c.ts.make(.{ .coroutine = .{ .def = owner, .args = try identity(c) } });
     try c.hidden.append(c.a, .{ .def = opaque_def, .ty = value });
@@ -41,17 +46,19 @@ pub fn function(c: anytype, opaque_def: Def, written: T) anyerror!void {
         if (p != .bind or p.bind.mode.by_ref or p.bind.sub != .none) return error.AsyncParameterPattern;
         cap.* = .{ .local = p.bind.local, .mode = .by_value, .ty = try declared(c, input.term()), .path = &.{} };
     }
-    try c.table.setCoroutine(owner, .{ .kind = .future, .resume_ty = .unit, .yield_ty = .unit, .output = output });
+    try c.table.setCoroutine(owner, .{ .kind = kind, .resume_ty = .unit, .yield_ty = each, .output = output });
     try c.lambda.index.put(c.a, owner, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, .{
         .def = owner,
         .signature = .{ .regions = 0, .sig = sig },
         .captures = captures,
         .kind = .fn_once,
-        .coroutine = .future,
+        .coroutine = kind,
+        .yield_ty = each,
         .return_ty = output,
     });
-    c.suspension = .{ .kind = .future };
+    c.suspension = .{ .kind = kind, .yield_ty = each };
+    return output;
 }
 
 pub fn begin(c: anytype, x: *const h.Closure, args: []const ty.Arg) anyerror!?Frame {
@@ -79,8 +86,8 @@ pub fn begin(c: anytype, x: *const h.Closure, args: []const ty.Arg) anyerror!?Fr
 }
 
 pub fn yieldValue(c: anytype, e: h.Expr, v: h.Opt(h.Expr)) anyerror!T {
-    const state = c.suspension orelse return error.YieldOutsideCoroutine;
-    if (state.kind == .future) return error.YieldInAsync;
+    const state = c.suspension orelse return c.fault(e, .yield_outside_walk, .err, .err);
+    if (state.kind == .future) return c.fault(e, .yield_outside_walk, .err, .err);
     const target = state.yield_ty;
     const resume_ty = state.resume_ty;
     c.suspension.?.yielded = true;
@@ -150,7 +157,7 @@ test "rust.body async return and generator suspension have separate outputs" {
     c.hidden = .empty;
     c.pending = .empty;
     c.suspension = null;
-    const output = try @import("opaque.zig").output(&c, result, sig.is_async);
+    const output = try @import("opaque.zig").output(&c, result, sig.hides());
     try t.expectEqual(T.bool, output);
     try t.expectEqual(T.bool, (try c.lambda.get(owner)).return_ty);
     const captures = (try c.lambda.get(owner)).captures;

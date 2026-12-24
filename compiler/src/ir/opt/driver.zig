@@ -202,6 +202,11 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             again = true;
         }
         if (runs(.heap_layout) and try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
+        // A caller that has the bytes as values wants to see them read one by one, so not before everything is inlined.
+        if (runs(.gathers) and try @import("gathers.zig").run(allocator, f, local.allocator())) {
+            changes[i] = true;
+            again = true;
+        }
         for (f.insts.items(.op)) |op| switch (op) {
             .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
                 changes[i] = true;

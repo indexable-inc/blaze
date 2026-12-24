@@ -14,6 +14,7 @@ const commands = .{
     .{ "commands", @import("commands.zig") },
     .{ "docs", @import("docs.zig") },
     .{ "ecosystem", @import("ecosystem.zig") },
+    .{ "end-impl", @import("end_impl.zig") },
     .{ "evex-rows", @import("evex_rows.zig") },
     .{ "explanation", @import("explanation.zig") },
     .{ "fast", @import("fast.zig") },

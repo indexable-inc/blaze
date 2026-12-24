@@ -21,7 +21,7 @@
 #![blaze::limit(io)]
 
 use core::fmt;
-use core::iter::FusedIterator;
+use core::iter::{FusedIterator, Walk};
 
 mod items;
 pub use items::Items;
@@ -425,6 +425,14 @@ impl<'a, 'b, A, B> Iterator for ZipExact<'a, 'b, A, B> {
     }
 }
 
+impl<'a, 'b, A, B> Walk for ZipExact<'a, 'b, A, B> {
+    fn run(self) yields (&'a A, &'b B) {
+        for pair in self.left.iter().zip(self.right) {
+            yield pair;
+        }
+    }
+}
+
 impl<A, B> DoubleEndedIterator for ZipExact<'_, '_, A, B> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
@@ -486,6 +494,14 @@ impl<'a, 'b, A, B> Iterator for ZipExactMut<'a, 'b, A, B> {
     }
 }
 
+impl<'a, 'b, A, B> Walk for ZipExactMut<'a, 'b, A, B> {
+    fn run(self) yields (&'a mut A, &'b mut B) {
+        for pair in self.left.iter_mut().zip(self.right) {
+            yield pair;
+        }
+    }
+}
+
 impl<A, B> DoubleEndedIterator for ZipExactMut<'_, '_, A, B> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
@@ -540,6 +556,14 @@ impl<'a, 'b, A, B> Iterator for ZipExactMutLeft<'a, 'b, A, B> {
     #[inline]
     fn last(mut self) -> Option<Self::Item> {
         self.next_back()
+    }
+}
+
+impl<'a, 'b, A, B> Walk for ZipExactMutLeft<'a, 'b, A, B> {
+    fn run(self) yields (&'a mut A, &'b B) {
+        for pair in self.left.iter_mut().zip(self.right) {
+            yield pair;
+        }
     }
 }
 

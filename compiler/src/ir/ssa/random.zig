@@ -192,7 +192,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
-        switch (g.below(36)) {
+        switch (g.below(39)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -216,6 +216,8 @@ const Generator = struct {
             31, 32 => try g.wide(),
             33 => if (g.loops == 0) try g.machine(),
             34, 35 => try g.guarded(),
+            36 => try g.choice(),
+            37, 38 => try g.bytewise(),
             else => unreachable,
         }
     }
@@ -325,6 +327,33 @@ const Generator = struct {
         }
     }
 
+    /// Reads a word by its bytes, most often in the order of memory, and at times with a store among them.
+    fn bytewise(g: *Generator) !void {
+        const b = g.b;
+        const count = ([_]u32{ 2, 3, 4, 4, 8 })[g.below(5)];
+        const from: u32 = @intCast(g.below(array_bytes - 8));
+        const base = if (g.below(2) == 0) g.array else g.own;
+        const swapped = g.below(6) == 0;
+        const up = if (count <= 4 and g.below(4) == 0) 8 * g.below(4) else 0;
+        const store_at = g.below(3 * count);
+        const join = ([_]Op{ .bit_or, .bit_or, .add, .bit_xor })[g.below(4)];
+        var bytes: [8]Id = undefined;
+        for (bytes[0..count], 0..) |*byte, k| {
+            if (k == store_at) try b.store8(if (g.below(2) == 0) g.array else g.own, try g.read(g.operand()), from + @as(u32, @intCast(g.below(count))));
+            const at = from + @as(u32, @intCast(k));
+            byte.* = if (g.below(2) == 0) try b.load8(base, at) else try b.load8(try b.gep(base, try b.constU64(at), 1), 0);
+        }
+        const first = g.below(count);
+        var all: ?Id = null;
+        for (0..count) |n| {
+            const k = (first + n) % count;
+            const part = try b.shl(bytes[k], try b.constU64(up + 8 * (if (swapped) count - 1 - k else k)));
+            all = if (all) |x| try b.binop(join, .u64, x, part) else part;
+        }
+        try g.write(all.?);
+        if (g.below(5) == 0) try g.write(bytes[0]);
+    }
+
     /// Reads an address twice, with something in between that may write there.
     fn again(g: *Generator) !void {
         const b = g.b;
@@ -412,6 +441,15 @@ const Generator = struct {
         try b.jump(both);
         g.enter(both);
         if (g.below(2) == 0) try g.write(tag);
+    }
+
+    /// One of two constants, and the question which one it was. The condition is a comparison or any word.
+    fn choice(g: *Generator) !void {
+        const b = g.b;
+        const c = if (g.below(2) == 0) try g.condition() else try b.bitAnd(try g.read(g.operand()), try b.constU64(3));
+        const arms = [_]u64{ g.below(4), g.below(4) };
+        const one = try b.select(.u64, c, try b.constU64(arms[0]), try b.constU64(arms[1]));
+        try g.write(try b.cmp(compares[g.below(compares.len)], one, try b.constU64(arms[g.below(2)])));
     }
 
     /// A word of which something is known only behind its test, as of a reference made from a tested pointer.

@@ -15,6 +15,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const intrinsics = @import("intrinsics.zig");
 const assembly = @import("assembly.zig");
 const IdMap = @import("../map.zig").Map;
+const walk = @import("walk.zig");
 const Queue = @import("mod.zig").Queue;
 const Body = cfg.Body;
 const Stored = graphs.Stored;
@@ -45,7 +46,17 @@ const Drained = struct {
     }
 };
 
+/// The whole instance, with the walks of its loops in place.
 pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!Body {
+    const g = try raw(queue, stored, args, depth);
+    if (queue.program != null) return g;
+    const out = if (queue.out.cell == null and walk.any(queue, &g)) try walk.run(queue, g, depth) else g;
+    try walk.demand(queue, &out, depth);
+    return out;
+}
+
+/// The instance as its own function says it. What a loop may put in place is called and not demanded: see `walk.asks`.
+pub fn raw(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!Body {
     const a = queue.scratch;
     const shared = stored.questions != null;
     var g: Body = undefined;
@@ -124,7 +135,12 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
     var routines: soft.Set = .empty;
     const row = if (queue.program == null) if (queue.out.target) |target| ssa.convention.of(target) else null else null;
     for (parts) |part| for (part.events) |e| switch (e) {
-        .constant => |at| try value(queue, stored, at.in(cfg.Constant, &starts), args, depth),
+        .constant => |at| {
+            const k = at.in(cfg.Constant, &starts);
+            // Of the constants of a block only its callee can be a function.
+            if (queue.program == null and at.column == .blocks and walk.asks(queue, k.ty)) continue;
+            try value(queue, stored, k, args, depth);
+        },
         .thread_local => |d| try queue.bind(d, depth),
         .callee => |x| switch (blocks[x.block].terminator) {
             inline .call, .tail_call => |*c, tag| {
@@ -137,7 +153,7 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
             },
             else => return error.InvalidQuestion,
         },
-        .drop => |x| if (queue.program == null) try queue.demand(ended[x.ends].?, depth + 1),
+        .drop => |x| if (queue.program == null and !walk.asks(queue, ended[x.ends].?)) try queue.demand(ended[x.ends].?, depth + 1),
         .choice => |first| {
             const op = &operands[first + intrinsics.Rewrite.branch(queue)];
             if (op.* != .constant) continue;
@@ -265,10 +281,7 @@ fn unwind(queue: *const Queue, v: cfg.Unwind) cfg.Unwind {
 
 /// Demands or evaluates what the constant names.
 fn value(queue: *Queue, generic: *const Stored, k: *const cfg.Constant, args: T, depth: u32) !void {
-    if (queue.ts.tag(k.ty) == .fn_def) {
-        if (try queue.dispatch.intrinsic(queue, k.ty)) return;
-        if (queue.program == null) try queue.demand(k.ty, depth + 1);
-    }
+    if (queue.ts.tag(k.ty) == .fn_def and try queue.dispatch.intrinsic(queue, k.ty)) return;
     switch (k.value) {
         .item => |key| if (key.promoted != null) {
             errdefer if (queue.out.constant == @TypeOf(key.def).none) {
@@ -285,6 +298,12 @@ fn value(queue: *Queue, generic: *const Stored, k: *const cfg.Constant, args: T,
         },
         .zero_sized, .assembly => {},
     }
+    return names(queue, k, depth);
+}
+
+/// Demands the function that a constant is, and what code needs to name it.
+pub fn names(queue: *Queue, k: *const cfg.Constant, depth: u32) !void {
+    if (queue.program == null and queue.ts.tag(k.ty) == .fn_def) try queue.demand(k.ty, depth + 1);
     // Functions lower in parallel and cannot add data.
     if (queue.program != null) return;
     if (queue.asks) |asks| if (try code.constants.find(&queue.pool, k.*)) |found| {

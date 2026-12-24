@@ -13,7 +13,10 @@ pub const Pass = enum {
     aligned_slots,
     slots,
     halves,
+    gathers,
     loads,
+    /// A load goes back past writes that cannot change its bytes.
+    disjoint,
     facts,
     threading,
     sinking,
@@ -21,6 +24,8 @@ pub const Pass = enum {
     private_layout,
     periodic,
     unroll,
+    /// One branch asks about the checks of four turns.
+    joined_checks,
     scalar_evolution,
     divisions,
     hoisting,

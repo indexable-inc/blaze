@@ -24,7 +24,33 @@ pub const Roots = struct {
     /// By the expression that a borrowed place starts at: its value before adjustments. The rest of
     /// the place is applied to the constant, so an index in it may be anything.
     base: IdMap(E, Root) = .empty,
+    /// By the expression that a place starts at: the place is one in `base` where all that is done with it is
+    /// to copy what it holds. A write needs a value of its own.
+    copied: IdMap(E, void) = .empty,
 };
+
+/// Whether `e` is a part of another expression's value.
+fn part(ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, e: E) bool {
+    const i = @backingInt(e);
+    return switch (h.exprs[i]) {
+        .field => t.resolution[i] == .field,
+        .index => |x| t.resolution[i] == .builtin and ts.tag(adjust.resultType(t, x.value)) == .array,
+        else => false,
+    };
+}
+/// Where the place `e` starts. Null when a dereference is on the way.
+fn start(ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, e: E) !?E {
+    var at = e;
+    for (0..@import("../../nesting.zig").limit) |_| {
+        if (!part(ts, h, t, at)) return at;
+        at = switch (h.exprs[@backingInt(at)]) {
+            inline .field, .index => |x| x.value,
+            else => unreachable,
+        };
+        if (adjust.stepsOf(t, at).len != 0) return null;
+    }
+    return error.GapExpressionDepth;
+}
 
 pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typed.Typed) !void {
     const a = solver.table.a;
@@ -58,10 +84,11 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
             .match => |m| for (h.list(m.arms)) |arm| {
                 if (!try w.lends(m.value, arm.pat, false)) break;
             } else try w.lent(m.value, h.list(m.arms)),
-            .let_ => |l| if (try w.lends(l.value, l.pat, true)) try w.based(l.value, .not),
+            .let_ => |l| if (try w.lends(l.value, l.pat, true)) try w.based(l.value, .not) else if (try w.lends(l.value, l.pat, false)) try w.seen(l.value),
             .block => |b| for (h.list(b.stmts)) |st| if (st == .let) if (st.let.init.unwrap()) |v| {
-                if (try w.lends(v, st.let.pat, true)) try w.based(v, .not);
+                if (try w.lends(v, st.let.pat, true)) try w.based(v, .not) else if (try w.lends(v, st.let.pat, false)) try w.seen(v);
             },
+            .field, .index => try w.copies(e),
             else => {},
         }
         if (node != .borrow or node.borrow.raw) continue;
@@ -95,28 +122,34 @@ fn Search(comptime S: type) type {
         effects: bool = false,
         named: bool = false,
 
-        /// Whether `e` is a part of another expression's value.
         fn projects(w: *W, e: E) bool {
-            const i = @backingInt(e);
-            return switch (w.h.exprs[i]) {
-                .field => w.t.resolution[i] == .field,
-                .index => |x| w.t.resolution[i] == .builtin and w.solver.ts.tag(adjust.resultType(w.t, x.value)) == .array,
-                else => false,
-            };
+            return part(w.solver.ts, w.h, w.t, e);
         }
-        /// Where the place `e` starts. Null when a dereference is on the way.
         fn root(w: *W, e: E) !?E {
-            var at = e;
-            for (0..limit) |_| {
-                if (!w.projects(at)) return at;
-                at = switch (w.h.exprs[@backingInt(at)]) {
-                    .field => |x| x.value,
-                    .index => |x| x.value,
-                    else => unreachable,
-                };
-                if (adjust.stepsOf(w.t, at).len != 0) return null;
+            return start(w.solver.ts, w.h, w.t, e);
+        }
+        /// What `e` holds may be copied, which needs no copy of the table that `e` is in.
+        fn copies(w: *W, e: E) !void {
+            const at = try w.root(e) orelse return;
+            if (at == e or w.facts.promoted.copied.contains(at) or !try w.lies(at)) return;
+            try w.facts.promoted.copied.put(w.solver.table.a, at, {});
+        }
+        /// A pattern looks at `e` and copies out of it.
+        fn seen(w: *W, e: E) !void {
+            const at = try w.root(e) orelse return;
+            if (at == e or w.facts.promoted.base.contains(at) or !try w.lies(at)) return;
+            try w.facts.promoted.base.put(w.solver.table.a, at, .{});
+        }
+        /// Whether `at` is a constant that needs nothing worked out where it stands.
+        fn lies(w: *W, at: E) !bool {
+            switch (w.h.exprs[@backingInt(at)]) {
+                .path, .array, .repeat => {},
+                else => return false,
             }
-            return error.GapExpressionDepth;
+            w.traps = false;
+            w.effects = false;
+            w.named = false;
+            return try w.constant(at, 0) and try w.unowned(at, 0) and !w.traps and !w.effects and !w.named;
         }
         /// The place `e`, before its adjustments, is borrowed.
         fn based(w: *W, e: E, mut: ty.Mutability) !void {
@@ -132,6 +165,7 @@ fn Search(comptime S: type) type {
         /// Some arm borrows from the matched value, and none asks for more than a constant can give.
         fn lent(w: *W, e: E, arms: []const hir.Arm) !void {
             for (arms) |arm| if (try w.lends(e, arm.pat, true)) return w.based(e, .not);
+            try w.seen(e);
         }
         /// Whether the pattern can look at `e` through a shared reference: it moves nothing out and
         /// borrows nothing to change it. With `wanted`, some binding also has to borrow.
@@ -521,6 +555,14 @@ fn Search(comptime S: type) type {
 /// its local is what the enclosing graph gets.
 pub const Promotions = struct {
     entries: std.ArrayList(*g.Body) = .empty,
+    /// Where the place starts that is being copied from.
+    copied: ?E = null,
+
+    /// Before the place `e` is made: what it holds is copied, and nothing else is done with it.
+    pub fn copies(self: *Promotions, s: anytype, e: E) !void {
+        const at = try start(s.ts, s.h, s.t, e) orelse return;
+        if (s.facts.promoted.copied.contains(at)) self.copied = at;
+    }
 
     pub fn eligible(s: anytype, b: anytype) ?Root {
         if (b.raw) return null;
@@ -541,7 +583,7 @@ pub const Promotions = struct {
 
     /// The place of a constant that other places start at, in a temporary's stead.
     pub fn place(self: *Promotions, s: anytype, e: E) !?g.Place {
-        const r = s.facts.promoted.base.get(e) orelse return null;
+        const r = s.facts.promoted.base.get(e) orelse if (self.copied == e) Root{} else return null;
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const t = try s.ts.make(.{ .ref = .{ .region = .re_erased, .mutability = r.mutability, .ty = s.t.expr_ty[i] } });

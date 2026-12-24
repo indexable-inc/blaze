@@ -129,7 +129,7 @@ impl<T, S, A: Allocator> Set<T, S, A> {
     /// The elements, in the table's order.
     #[inline]
     pub fn iter(&self) -> Iter<'_, T> {
-        Iter(self.0.keys())
+        self.0.keys()
     }
 
     /// Every element taken out; the memory is kept.
@@ -321,29 +321,47 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
 
     /// The elements of either.
     #[inline]
-    pub fn union<'a>(&'a self, other: &'a Self) -> Union<'a, T, S, A> {
+    pub fn union<'a>(&'a self, other: &'a Self) yields &'a T {
         // The larger first, so the rest walked against it is the smaller.
         let (larger, smaller) = if self.len() >= other.len() { (self, other) } else { (other, self) };
-        Union { first: larger.iter(), rest: smaller.difference(larger) }
+        for it in larger {
+            yield it;
+        }
+        for it in smaller.difference(larger) {
+            yield it;
+        }
     }
 
     /// The elements of both, walking the smaller.
     #[inline]
-    pub fn intersection<'a>(&'a self, other: &'a Self) -> Intersection<'a, T, S, A> {
+    pub fn intersection<'a>(&'a self, other: &'a Self) yields &'a T {
         let (smaller, larger) = if self.len() <= other.len() { (self, other) } else { (other, self) };
-        Intersection { walk: smaller.iter(), other: larger }
+        for it in smaller {
+            if larger.contains(it) {
+                yield it;
+            }
+        }
     }
 
     /// The elements of this one not in `other`.
     #[inline]
-    pub fn difference<'a>(&'a self, other: &'a Self) -> Difference<'a, T, S, A> {
-        Difference { walk: self.iter(), other }
+    pub fn difference<'a>(&'a self, other: &'a Self) yields &'a T {
+        for it in self {
+            if !other.contains(it) {
+                yield it;
+            }
+        }
     }
 
     /// The elements of exactly one.
     #[inline]
-    pub fn symmetric_difference<'a>(&'a self, other: &'a Self) -> SymmetricDifference<'a, T, S, A> {
-        SymmetricDifference { first: self.difference(other), second: other.difference(self) }
+    pub fn symmetric_difference<'a>(&'a self, other: &'a Self) yields &'a T {
+        for it in self.difference(other) {
+            yield it;
+        }
+        for it in other.difference(self) {
+            yield it;
+        }
     }
 
     #[inline]
@@ -363,64 +381,10 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
 }
 
 /// A set's elements by reference.
-pub struct Iter<'a, T>(hash_map::Keys<'a, T, ()>);
-
-impl<T> Clone for Iter<'_, T> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Iter(self.0.clone())
-    }
-}
-
-impl<'a, T> Iterator for Iter<'a, T> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a T> {
-        self.0.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<T> ExactSizeIterator for Iter<'_, T> {}
-impl<T> FusedIterator for Iter<'_, T> {}
-
-impl<T: fmt::Debug> fmt::Debug for Iter<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
+pub type Iter<'a, T> = hash_map::Keys<'a, T, ()>;
 
 /// A set's elements by value.
-pub struct IntoIter<T, A: Allocator>(hash_map::IntoKeys<T, (), A>);
-
-impl<T, A: Allocator> Iterator for IntoIter<T, A> {
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<T> {
-        self.0.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {}
-impl<T, A: Allocator> FusedIterator for IntoIter<T, A> {}
-
-/// The elements not yet taken, as hashbrown's set iterator lists them.
-impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
-    }
-}
+pub type IntoIter<T, A> = hash_map::IntoKeys<T, (), A>;
 
 /// A set's elements taken out by [`Set::drain`].
 pub struct Drain<'a, T, A: Allocator>(hash_map::Drain<'a, T, (), A>);
@@ -447,164 +411,6 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for Drain<'_, T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.0.rest_keys()).finish()
     }
-}
-
-// List the remaining elements by walking a clone of each set operation.
-impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
-    for Difference<'_, T, S, A>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
-
-impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
-    for Intersection<'_, T, S, A>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
-
-impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
-    for Union<'_, T, S, A>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
-
-impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
-    for SymmetricDifference<'_, T, S, A>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
-
-/// The elements of one set not in another: [`Set::difference`].
-pub struct Difference<'a, T, S, A: Allocator> {
-    walk: Iter<'a, T>,
-    other: &'a Set<T, S, A>,
-}
-
-/// The elements of both sets: [`Set::intersection`].
-pub struct Intersection<'a, T, S, A: Allocator> {
-    walk: Iter<'a, T>,
-    other: &'a Set<T, S, A>,
-}
-
-impl<T, S, A: Allocator> Clone for Difference<'_, T, S, A> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self { walk: self.walk.clone(), other: self.other }
-    }
-}
-
-impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for Difference<'a, T, S, A> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a T> {
-        let other = self.other;
-        self.walk.find(|it| !other.contains(*it))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.walk.size_hint().1)
-    }
-}
-
-impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for Difference<'_, T, S, A> {}
-
-impl<T, S, A: Allocator> Clone for Intersection<'_, T, S, A> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self { walk: self.walk.clone(), other: self.other }
-    }
-}
-
-impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for Intersection<'a, T, S, A> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a T> {
-        let other = self.other;
-        self.walk.find(|it| other.contains(*it))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.walk.size_hint().1)
-    }
-}
-
-impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for Intersection<'_, T, S, A> {}
-
-/// The elements of either set, each once: [`Set::union`].
-pub struct Union<'a, T, S, A: Allocator> {
-    first: Iter<'a, T>,
-    rest: Difference<'a, T, S, A>,
-}
-
-impl<T, S, A: Allocator> Clone for Union<'_, T, S, A> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Union { first: self.first.clone(), rest: self.rest.clone() }
-    }
-}
-
-impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for Union<'a, T, S, A> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a T> {
-        self.first.next().or_else(|| self.rest.next())
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let (first, _) = self.first.size_hint();
-        (first, self.rest.size_hint().1.and_then(|rest| first.checked_add(rest)))
-    }
-}
-
-impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for Union<'_, T, S, A> {}
-
-/// The elements of exactly one of two sets: [`Set::symmetric_difference`].
-pub struct SymmetricDifference<'a, T, S, A: Allocator> {
-    first: Difference<'a, T, S, A>,
-    second: Difference<'a, T, S, A>,
-}
-
-impl<T, S, A: Allocator> Clone for SymmetricDifference<'_, T, S, A> {
-    #[inline]
-    fn clone(&self) -> Self {
-        SymmetricDifference { first: self.first.clone(), second: self.second.clone() }
-    }
-}
-
-impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator
-    for SymmetricDifference<'a, T, S, A>
-{
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a T> {
-        self.first.next().or_else(|| self.second.next())
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let bounds = self.first.size_hint().1.zip(self.second.size_hint().1);
-        (0, bounds.and_then(|(a, b)| a.checked_add(b)))
-    }
-}
-
-impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator
-    for SymmetricDifference<'_, T, S, A>
-{
 }
 
 /// A set in an allocator that is `Default` (`Global`). The ratchet's: kept for the existing
@@ -638,7 +444,7 @@ impl<T, S, A: Allocator> IntoIterator for Set<T, S, A> {
 
     #[inline]
     fn into_iter(self) -> IntoIter<T, A> {
-        IntoIter(self.0.into_keys())
+        self.0.into_keys()
     }
 }
 
