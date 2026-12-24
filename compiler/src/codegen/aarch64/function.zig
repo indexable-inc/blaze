@@ -115,7 +115,8 @@ const Emitter = struct {
         if (e.mode == .native) selection.block(e.machine, e.func, e.allocation, e.scalars, e.vectors, i, blk.inst_end);
         var held: mir.VReg = .zero;
         while (i < blk.inst_end) : (i += 1) {
-            if (check.on and held == .zero) try e.marks.append(e.scratch, .{ .inst = i, .pos = @intCast(e.code.items.len) });
+            // The `ret` of a tail call is the jump of its call, and the check reads both as one.
+            if (check.on and held == .zero and !(e.func.insts.items(.op)[i] == .ret and rhss[i] == ssa.TAIL)) try e.marks.append(e.scratch, .{ .inst = i, .pos = @intCast(e.code.items.len) });
             if (e.scalars.len != 0) switch (e.scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
@@ -254,7 +255,7 @@ const Emitter = struct {
                 try arithmetic.select(e.allocator, e.code, e.func, e.mode, e.cpu, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
             },
             .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return e.emitMemory(i, blk_end),
-            .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, e.allocation.frame_size, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
+            .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, &e.allocation, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
             .v128 => return error.UnsupportedOp,
             .syscall => try e.calls.syscall(i, e.syscall_target),
@@ -448,8 +449,8 @@ const Emitter = struct {
             },
             .branch => try e.emitBranch(b_idx, i, lhs, rhs, aux, fused),
             .trap => try e.code.append(e.allocator, enc.brk(3)),
-            // A tail call needs its call to be the jump; this backend does not make one yet.
-            .ret => if (rhs == ssa.TAIL) return error.UnsupportedOp else try e.emitRet(lhs),
+            // Its call jumped already. Without the call right before it, the frame would grow.
+            .ret => if (rhs != ssa.TAIL) try e.emitRet(lhs) else if (i == 0 or !e.func.tailCall(i - 1)) return error.TailCallLost,
             else => unreachable,
         }
     }
@@ -542,6 +543,17 @@ const Emitter = struct {
         }, e.syscall_target == .linux) else {};
         if (check.on) try check.verify(e.scratch, proved, e.code.items);
         if (e.mode != .native) return;
+        // The check of the peephole follows a call that comes back, and the jump of a tail call does not, so the words
+        // stay as they are.
+        for (e.func.insts.items(.op), e.func.insts.items(.rhs)) |op, rhs| if (op == .ret and rhs == ssa.TAIL) {
+            if (trace) |t| {
+                const same = try e.scratch.alloc(u32, e.code.items.len);
+                for (same, 0..) |*to, k| to.* = @intCast(k);
+                try @import("../explain.zig").save(t, proved, check.Decoder{ .words = e.code.items }, e.code.items, same, proved.patches);
+                t.length = e.code.items.len;
+            }
+            return;
+        };
 
         const old: []const u32 = if (check.on) try e.scratch.dupe(u32, e.code.items) else &.{};
         const old_landings: []const types.Landing = if (check.on) try e.scratch.dupe(types.Landing, e.landings.items) else &.{};

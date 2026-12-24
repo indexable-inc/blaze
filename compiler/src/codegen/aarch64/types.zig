@@ -34,6 +34,8 @@ pub const CodegenError = error{
     /// place for the tables that lead the unwinder to the pad.
     NoUnwindTables,
     UnallocatedValue,
+    /// A tail call whose jump would need what lies in the frame, or a marked `ret` without its call.
+    TailCallLost,
     WrongAllocation,
     WrongPeephole,
     WorkerPoolUnavailable,

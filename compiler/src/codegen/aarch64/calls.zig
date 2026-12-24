@@ -23,6 +23,8 @@ const emitStoreToLoc = emit.emitStoreToLoc;
 const emitParallelMoves = emit.emitParallelMoves;
 const emitMemchr = emit.emitMemchr;
 const enc = @import("enc.zig");
+const frame = @import("frame.zig");
+const regalloc = @import("regalloc.zig");
 
 const Calls = @This();
 allocator: Allocator,
@@ -96,16 +98,20 @@ fn result(self: Calls, i: ValueId, reg: u5) CodegenError!void {
 
 pub const Target = union(enum) { direct: u32, indirect: ValueId };
 
-pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: Allocator, fuel_trap_patches: *std.ArrayListUnmanaged(u32), patch_allocator: Allocator, call_patches: *std.ArrayListUnmanaged(CallPatch)) CodegenError!void {
+pub fn call(self: Calls, i: ValueId, target: Target, allocation: *const regalloc.Allocation, scratch: Allocator, fuel_trap_patches: *std.ArrayListUnmanaged(u32), patch_allocator: Allocator, call_patches: *std.ArrayListUnmanaged(CallPatch)) CodegenError!void {
     if (target == .indirect and self.mode.isSfi()) return error.UnsupportedOp;
     const all = self.func.callArgsOf(i);
     const pair = self.func.insts.items(.ty)[i].isPair();
+    // `become`: the frame is undone, and the callee returns to this function's caller. What would lie in the frame,
+    // an argument on the stack or a result in memory, refuses instead.
+    const tail = self.func.tailCall(i);
+    if (tail and (self.mode.isSfi() or pair or target == .indirect and self.func.insts.items(.ty)[target.indirect] == .variadic_ptr)) return error.TailCallLost;
     if (pair and (self.mode.isSfi() or all.len == 0 or !self.func.pairSlot(all[0], self.func.insts.items(.ty)[i]))) return error.UnsupportedOp;
     const args = all[@intFromBool(pair)..];
     if (self.mode.isSfi()) {
         // Charge x27 fuel proportional to stack frame size (1 unit per 16 bytes)
         // so recursive calls cannot exhaust the stack before fuel runs out.
-        const call_fuel: u12 = @intCast(@max(@as(u32, 1), @min(@as(u32, 4095), frame_size >> 4)));
+        const call_fuel: u12 = @intCast(@max(@as(u32, 1), @min(@as(u32, 4095), allocation.frame_size >> 4)));
         try emitFuelCheck(self.allocator, self.code, scratch, fuel_trap_patches, call_fuel);
     }
     // Store overflow arguments before shuffling registers. These slots are
@@ -117,7 +123,10 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
     const tys = self.func.insts.items(.ty);
     for (args) |arg| {
         const ty = if (self.mode.isSfi()) .u64 else tys[arg];
-        switch (cursor.next(ty)) {
+        const slot = cursor.next(ty);
+        // A 128-bit float takes both halves of a vector register, which the check of a tail call does not follow.
+        if (tail and (slot == .stack or slot == .high or ty == .quad_lo)) return error.TailCallLost;
+        switch (slot) {
             .gp => |r| {
                 if (r == Cursor.row.indirect.register) {
                     if (sret != null) return error.UnsupportedOp;
@@ -138,10 +147,24 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
             },
         }
     }
+    if (tail and sret != null) return error.TailCallLost;
     try self.argumentsWithResult(gp[0..cursor.gp], switch (target) {
         .direct => null,
         .indirect => |v| v,
     }, sret);
+    if (tail) {
+        // The undoing writes neither the argument registers nor x17. A B in the place of the call stays a B when
+        // the call is linked.
+        try frame.undo(self.allocator, self.code, self.mode, allocation);
+        switch (target) {
+            .indirect => try self.code.append(self.allocator, enc.br(SCR1)),
+            .direct => |callee| {
+                try call_patches.append(patch_allocator, .{ .word_idx = @intCast(self.code.items.len), .callee = callee, .site = i });
+                try self.code.append(self.allocator, enc.b(1));
+            },
+        }
+        return;
+    }
     switch (target) {
         .indirect => try self.code.append(self.allocator, enc.blr(SCR1)),
         .direct => |callee| {

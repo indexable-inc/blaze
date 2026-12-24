@@ -1,7 +1,6 @@
 //! `become` gives the frame of the function to the one that it calls, so calls that go ten million deep take one
 //! frame. Without the jump, each would take a frame of its own, and the stack would overflow long before.
 const std = @import("std");
-const builtin = @import("builtin");
 const programs = @import("programs.zig");
 
 // The lang items of `programs` panic nowhere, so the steps wrap.
@@ -9,8 +8,6 @@ const prefix = "#![feature(explicit_tail_calls, rust_preserve_none_cc)]\n" ++ pr
     "#[rustc_intrinsic] const fn wrapping_add<T>(a: T, b: T) -> T; #[rustc_intrinsic] const fn wrapping_sub<T>(a: T, b: T) -> T;\n";
 
 fn run(source: []const u8, expected: i32) !void {
-    // The programs run on this machine, and aarch64 refuses `become` until it jumps.
-    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     return programs.expectProgram(prefix, source, expected);
 }
 

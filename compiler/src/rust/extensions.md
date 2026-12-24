@@ -83,7 +83,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Reflected types | `const { ROW }` in a type | partial, unverified. [Status](/compiler/design/type-of.md) | [rust.ext_comptime line descriptions](tests/comptime.zig) |
 | Portable SIMD | `#![blaze::simd]`, `native_lanes!()` | pending | — |
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
-| Tail calls | `become f()` of a function or a function pointer, also in `rust-preserve-none`. x86-64 jumps; aarch64 and wasm refuse until they do. Win64 passes four arguments in registers, so a call with more refuses there. | syntax, body, flow, code | [rust.code become calls a function ten million deep in one frame](tests/tail.zig) |
+| Tail calls | `become f()` of a function or a function pointer, also in `rust-preserve-none`. x86-64 and aarch64 jump; wasm refuses until it does. Win64 passes four arguments in registers, so a call with more refuses there. | syntax, body, flow, code | [rust.code become calls a function ten million deep in one frame](tests/tail.zig) |
 
 ## Test footprints
 
