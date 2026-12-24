@@ -113,6 +113,7 @@ pub(crate) fn try_page_size() -> Result<usize, PageSizeError> {
 /// to remove: the end state is the driver's `Aux` handed to blaze-mem at its entry (facts.rs:
 /// "no function looks any of them up"); blaze-mem has no entry that takes one yet.
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "a constant of the machine: every call gives the same")]
 fn query_page_size() -> Result<usize, PageSizeError> {
     use blaze_sys::facts::{Aux, AuxError};
     let aux = match blaze_sys::linux::auxv::prctl_get_auxv(&mut []) {
@@ -126,6 +127,7 @@ fn query_page_size() -> Result<usize, PageSizeError> {
 /// macOS: `sysconf(_SC_PAGESIZE)` through `blaze_sys::facts::Aux::from_system` (libSystem,
 /// checked a power of two).
 #[cfg(target_os = "macos")]
+#[blaze::limit(io, trusted = "a constant of the machine: every call gives the same")]
 fn query_page_size() -> Result<usize, PageSizeError> {
     blaze_sys::facts::Aux::from_system().map(|aux| aux.page_size())
 }
@@ -133,6 +135,7 @@ fn query_page_size() -> Result<usize, PageSizeError> {
 // Other Unix ABIs have different sysconf selectors. Ask for the size directly
 // and apply the same alignment checks as on Linux and macOS.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[blaze::limit(io, trusted = "a constant of the machine: every call gives the same")]
 fn query_page_size() -> Result<usize, PageSizeError> {
     unsafe extern "C" {
         fn getpagesize() -> core::ffi::c_int;
@@ -262,12 +265,12 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
 
 /// A refused reservation, named: on Linux a writable one is charged to the commit limit at once
 /// when the system ignores `MAP_NORESERVE` (`vm.overcommit_memory = 2`), which a reservation of
-/// tens of GiB passes.
-// to remove: callers pass HostMemory (allocator move): this reads the overcommit mode here.
+/// tens of GiB passes. The error does not say the mode: to ask for memory opens no file, and
+/// only [`refused_reservation_in`] is told it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
 fn refused_reservation(bytes: usize, prot: Prot, code: SysCode) -> OsError {
-    refused_reservation_in(bytes, prot, code, overcommit_here())
+    refused_reservation_in(bytes, prot, code, crate::host::Overcommit::Unread)
 }
 
 /// As [`refused_reservation`], worded with the host's `overcommit` mode given (a
@@ -393,6 +396,7 @@ fn pool_here() -> Option<u64> {
 /// A fresh mapping over part of a range (a hugetlb range's `MAP_FIXED`) loses the advice, so
 /// each such mapping is advised again.
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it tells the kernel how to back pages that have no file")]
 fn advise_pages(ptr: NonNull<u8>, bytes: usize, huge: bool) {
     let advice = if huge { Advice::HugePage } else { Advice::NoHugePage };
     // SAFETY: both huge-page hints preserve all bytes and permissions, even
@@ -543,6 +547,7 @@ pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> OsResult<Reserv
 ///
 /// The range is inside one live reservation of [`reserve`]; changing its policy touches no data.
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it tells the kernel in which memory to make pages that have no file")]
 pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> OsResult<()> {
     /// The nodes a mask names: 1024.
     const MASK_WORDS: usize = 16;
@@ -626,6 +631,7 @@ fn whole(bytes: usize) -> OsResult<core::alloc::Layout> {
 /// Committing a range that is already committed is allowed and leaves its contents alone
 /// (a populate never replaces a page that is there).
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it tells the kernel to make pages that have no file")]
 pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     if bytes < crate::HUGE_PAGE {
         return Ok(());
@@ -722,6 +728,7 @@ pub(crate) fn reserved_pool_in(_pages: Option<u64>) -> OsResult<()> {
 /// The range is 2 MiB-aligned at both ends, inside one live reservation of [`reserve`], not
 /// committed, and reached by nothing until `publish` runs. The caller serializes commits.
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it makes the pages by mmap_anonymous and only moves them, so no file is behind them")]
 pub(crate) unsafe fn commit_reserved(
     ptr: NonNull<u8>,
     bytes: usize,
@@ -796,6 +803,7 @@ pub(crate) unsafe fn commit_reserved(
 ///
 /// The range is 2 MiB-aligned, committed, and inside one live reservation of [`reserve`].
 #[cfg(target_os = "linux")]
+#[blaze::limit(io, trusted = "it tells the kernel to make one large page of pages that have no file")]
 pub(crate) unsafe fn collapse(ptr: NonNull<u8>, bytes: usize) {
     // SAFETY: the caller says the range is committed memory of ours; collapsing copies its
     // pages into one, keeping every byte, while other threads may read and write it.
@@ -1086,6 +1094,7 @@ pub(crate) unsafe fn purge(_ptr: NonNull<u8>, _bytes: usize) -> bool {
 ///
 /// As for [`commit`]: the range is inside a live, committed reservation of ours.
 #[cfg(target_os = "macos")]
+#[blaze::limit(io, trusted = "it tells the kernel that pages that have no file are in use again")]
 pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     // SAFETY: the range is still mapped and writable. Do not authorize
     // access to previously discarded pages until Darwin accepts reuse.
@@ -1443,6 +1452,7 @@ pub(crate) fn system_release() -> &'static str {
 /// `res` is exactly what [`reserve`], [`reserve_sparse`] or [`reserve_on`] returned, and nothing
 /// uses the range again.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[blaze::limit(io, trusted = "every reservation is made by mmap_anonymous, so no file is behind its pages")]
 unsafe fn release(res: &Reservation) {
     struct Unmap<'a>(&'a Reservation);
     impl Drop for Unmap<'_> {

@@ -3184,6 +3184,49 @@ test "project.world loops in a function that must not panic" {
     try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
 
+test "project.world a function that takes a lock does no io, though the harness of a test can end there" {
+    try testsPass(
+        \\#![feature(register_tool)] #![register_tool(blaze)]
+        \\use std::sync::Mutex;
+        \\#[blaze::limit(io)] fn next(count: &Mutex<u32>) -> u32 { let mut held = count.lock().unwrap(); *held += 1; *held }
+        \\#[test] fn counts() { let count = Mutex::new(1); assert_eq!((next(&count), next(&count)), (2, 3)); }
+        \\
+    );
+}
+
+test "project.world a function that first uses a value of its thread does no io, though the system is told of its end" {
+    try testsPass(
+        \\#![feature(register_tool)] #![register_tool(blaze)]
+        \\use std::cell::RefCell;
+        \\thread_local! { static SEEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) }; }
+        \\#[blaze::limit(io)] fn note(x: u32) -> usize { SEEN.with_borrow_mut(|seen| { seen.push(x); seen.len() }) }
+        \\#[test] fn counts() { assert_eq!((note(1), note(2)), (1, 2)); }
+        \\
+    );
+}
+
+/// The tests of a package that is this one file build and pass, and they build for Linux, whose library has other ways to the system.
+fn testsPass(source: S) !void {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}\n", .{out.written()});
+    const made = try trial.build(source, &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+
+    if (trial.host == .x86_64_linux) return;
+    var linux: Trial = undefined;
+    try linux.openFor(a, .x86_64_linux);
+    defer linux.close();
+    _ = try linux.build(source, &out.writer);
+}
+
 /// A package whose tests are built and run here, with the library open for all its builds.
 const Trial = struct {
     a: A,
@@ -3194,11 +3237,14 @@ const Trial = struct {
     lib: Library,
 
     fn open(t: *Trial, a: A) !void {
+        return t.openFor(a, Target.host orelse return error.SkipZigTest);
+    }
+    /// Programs for another system than this one are built and cannot run.
+    fn openFor(t: *Trial, a: A, host: Target) !void {
         const io = std.testing.io;
         // Every test runs there each time, and nothing goes on after a panic.
         if (builtin.os.tag == .windows) return error.SkipZigTest;
         confined.supported() catch return error.SkipZigTest;
-        const host = Target.host orelse return error.SkipZigTest;
         const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
         if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
         const source = named orelse try session.pinned(a);

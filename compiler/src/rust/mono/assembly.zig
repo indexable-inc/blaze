@@ -44,7 +44,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const abis = try a.alloc([]const u8, x.clobber_abis.len);
     for (x.clobber_abis, abis) |s, *to| to.* = queue.q.text(s);
 
-    const frame = maker.make(&text.o, target, .{
+    const made = maker.make(&text.o, target, .{
         .template = text.template,
         .operands = text.operands,
         .abis = abis,
@@ -53,7 +53,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .exit = if (labels) (try slot(queue, out.?, @intCast((try code.records_api.lookup(&queue.records, out.?)).fields.len - 1))).offset else null,
     }) catch |err| return refuse(queue, &text.o, err);
     const refs = try text.refs(queue, text.o.refs.items, depth);
-    const machine: ssa.Machine = .{ .code = text.o.bytes.items, .alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err), .refs = refs, .frame = frame };
+    const machine: ssa.Machine = .{ .code = text.o.bytes.items, .alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err), .refs = refs, .frame = made.frame, .text = made.text };
     try invoke(queue, r, block, machine, inputs, in, out, depth);
 }
 
@@ -336,7 +336,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     var name: ?[]const u8 = null;
     if (machine.refs.len == 0) {
-        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.register_only), &.{@intFromBool(machine.one != null)}, machine.code });
+        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.register_only), dense.one(&machine.text), &.{@intFromBool(machine.one != null)}, machine.code });
         if (queue.assembled.get(name.?)) |known| {
             if (queue.asks) |asks| try asks.add(.{ .machine = known });
             return known;
