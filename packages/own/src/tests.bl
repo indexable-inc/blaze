@@ -2512,6 +2512,28 @@ fn inline_under_every_failure() -> Result<(), Broke> {
     Ok(())
 }
 
+#[test]
+fn zeros_follow_what_is_there_and_a_refusal_adds_none() -> Result<(), Broke> {
+    let inline = Inline::<512>::new();
+    every_failure(&&inline, |alloc| {
+        let mut v = Vec::try_with_capacity_in(8, alloc)?;
+        v.try_extend_from_slice(&[7u8; 8])?;
+        v.clear();
+        v.try_extend_from_slice(&[1u8, 2])?;
+        v.try_extend_zeroed(0)?;
+        assert_eq!(v.as_slice(), [1, 2]);
+        // Over the old bytes, then past the capacity.
+        v.try_extend_zeroed(3)?;
+        assert_eq!(v.as_slice(), [1, 2, 0, 0, 0]);
+        let grown = v.try_extend_zeroed(20);
+        assert_eq!(v.len(), if grown.is_ok() { 25 } else { 5 });
+        assert!(v.iter().skip(2).all(|&byte| byte == 0));
+        grown
+    })
+    .map_err(|e| Broke::Oracle(format!("{e}")))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Packed.
 

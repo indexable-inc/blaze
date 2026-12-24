@@ -133,13 +133,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     line("inflate into a slice", into, theirs);
     assert!(out[..] == text[..] && flat == text, "an inflater read the stream wrongly");
-    let careful = rate(text.len(), || {
-        let mut i = InflateInto::careful(limits);
-        i.feed(&stream, &mut flat).expect("inflate");
-        i.finish().expect("ends");
-        black_box(&flat);
-    });
-    line("  its careful twin", careful, theirs);
     let ours_stream = {
         let mut s = Vec::new_in(heap());
         blaze_deflate::deflate(&text, Level::Default, heap(), &mut s).expect("deflate");

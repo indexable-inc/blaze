@@ -1,0 +1,237 @@
+//! The decode tables: one look for every code of at most `WIDTH` bits, one more through a
+//! subtable for a longer one, each entry packed with all its symbol says.
+//!
+//! An entry is a `u64`:
+//!
+//! | bits | hold |
+//! |---|---|
+//! | 0..8 | how far the step moves on: all codes of the entry and their extra bits. Nothing else is in the way of a shift by the entry |
+//! | 8..16 | the code's length: where the extra bits begin. Of a pair, the first code's; of a match, the bits before the distance's extra ones; with [`SUB`] the subtable's index bits |
+//! | 16..32 | the kind, one bit each |
+//! | 32..48 | a length's or distance's base, a literal's byte (a pair's second in 40..48), a reserved symbol, or a subtable's start |
+//! | 48..64 | how many bytes the step writes: a match's length, 1 for a literal, 2 for a pair |
+//!
+//! The kinds: [`LITERAL`] (one or a pair), [`VALUE`] (a length or a distance), [`MATCH`] (both), [`END`],
+//! [`SUB`] (no symbol yet) and [`RESERVED`] (a symbol DEFLATE never sends). None is no code: the length is how many
+//! bits show it.
+//!
+//! Sizes: zlib's `enough` program bounds the main table and its subtables together, over
+//! complete codes of at most 15 bits (the only incomplete codes accepted, a single code of one
+//! bit or none, need less): 2342 entries for 288 literal/length symbols at 11 bits, 402 for 32
+//! distance symbols at 8 bits (the bounds libdeflate also uses).
+
+#![blaze::limit(io)]
+
+use blaze_int::Int;
+
+use crate::{
+    error::{Tree, Why},
+    tables::{DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, reverse},
+};
+
+pub(crate) const LITERAL: u64 = 1 << 16;
+pub(crate) const VALUE: u64 = 1 << 18;
+pub(crate) const MATCH: u64 = 1 << 19;
+pub(crate) const END: u64 = 1 << 20;
+pub(crate) const RESERVED: u64 = 1 << 21;
+pub(crate) const SUB: u64 = 1 << 22;
+
+pub(crate) type Literals = Code<11, 2342>;
+pub(crate) type Distances = Code<8, 402>;
+pub(crate) type Precode = Code<7, 128>;
+
+/// The low `width` bits, of which DEFLATE's fields and the table indices have at most 16.
+#[inline(always)]
+pub(crate) fn field(bits: u64, width: u32) -> usize {
+    (bits & ((1u64 << (width & 31)) - 1)).truncate_to::<u32>().widen_to::<usize>()
+}
+
+/// How far an entry's step moves on.
+#[inline(always)]
+pub(crate) fn step(entry: u64) -> u32 {
+    (entry & 63).truncate_to::<u32>()
+}
+
+/// The length of an entry's code.
+#[inline(always)]
+pub(crate) fn code_len(entry: u64) -> u32 {
+    ((entry >> 8) & 15).truncate_to::<u32>()
+}
+
+/// How many bytes an entry's step writes, if it is of literals or a match.
+#[inline(always)]
+pub(crate) fn written(entry: u64) -> usize {
+    field(entry >> 48, 16)
+}
+
+/// What an entry's code stands for: a base, a symbol, or a subtable's start.
+#[inline(always)]
+pub(crate) fn base(entry: u64) -> usize {
+    field(entry >> 32, 16)
+}
+
+/// A canonical Huffman code: `WIDTH` bits find an entry in the first `1 << WIDTH` slots.
+pub(crate) struct Code<const WIDTH: u32, const SLOTS: usize> {
+    slots: [u64; SLOTS],
+}
+
+impl<const WIDTH: u32, const SLOTS: usize> Code<WIDTH, SLOTS> {
+    pub(crate) const EMPTY: Code<WIDTH, SLOTS> = Code { slots: [0; SLOTS] };
+
+    /// What one look says of the code at the bottom of `bits`: its entry, or of a long code the subtable's.
+    #[inline(always)]
+    pub(crate) fn look(&self, bits: u64) -> u64 {
+        self.slots.get(field(bits, WIDTH)).copied().unwrap_or_default()
+    }
+
+    /// The entry of the code at the bottom of `bits`.
+    #[inline(always)]
+    pub(crate) fn find(&self, bits: u64) -> u64 {
+        let entry = self.look(bits);
+        if entry & SUB == 0 {
+            return entry;
+        }
+        self.slots.get(base(entry) + field(bits >> WIDTH, code_len(entry))).copied().unwrap_or_default()
+    }
+
+    /// Makes the code of `lens`, one length per symbol and 0 for none. An oversubscribed code is refused,
+    /// and an incomplete one too but for zlib's exceptions: one code of length 1 for literals or
+    /// distances, and no code at all for distances (a block of literals only).
+    pub(crate) fn build(&mut self, lens: &[u8], tree: Tree) -> Result<(), Why> {
+        let bad = Why::BadCode(tree);
+        let size = 1usize << WIDTH;
+        let mut counts = [0u32; 16];
+        for &len in lens {
+            *counts.get_mut(usize::from(len)).ok_or(bad)? += 1;
+        }
+        let [none, codes @ ..] = &mut counts;
+        *none = 0;
+        let mut left = 1u32;
+        for &count in codes.iter() {
+            left = (left << 1).checked_sub(count).ok_or(Why::Oversubscribed(tree))?;
+        }
+        if left > 0 {
+            let used: u32 = codes.iter().sum();
+            let [ones, ..] = *codes;
+            let one_short = tree != Tree::Precode && used == 1 && ones == 1;
+            let none = tree == Tree::Distances && used == 0;
+            if !(one_short || none) {
+                return Err(Why::Incomplete(tree));
+            }
+            // What is left has no code: the first bit shows it, and where there are no codes nothing has to.
+            self.slots.get_mut(..size).ok_or(bad)?.fill(u64::from(used | (used << 8)));
+        }
+        let mut next = [0u32; 16];
+        let mut code = 0u32;
+        for (slot, count) in next.iter_mut().skip(1).zip(counts) {
+            code = (code + count) << 1;
+            *slot = code;
+        }
+        if counts.iter().skip(WIDTH.widen_to::<usize>() + 1).any(|&count| count != 0) {
+            self.make_subtables(lens, next, bad)?;
+        }
+        for (symbol, &len) in lens.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let code = next.get_mut(usize::from(len)).ok_or(bad)?;
+            let len = u32::from(len);
+            let at = reverse(*code, len).widen_to::<usize>();
+            *code += 1;
+            let entry = entry(tree, symbol) + u64::from(len + (len << 8));
+            if len <= WIDTH {
+                self.repeat(0, at, size, len, entry);
+            } else {
+                let pointer = *self.slots.get(at & (size - 1)).ok_or(bad)?;
+                self.repeat(base(pointer), at >> WIDTH, 1 << code_len(pointer), len - WIDTH, entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `entry` to the slots `at`, `at + 2^step` and so on below `size`, all counted from `start`.
+    #[inline]
+    fn repeat(&mut self, start: usize, at: usize, size: usize, step: u32, entry: u64) {
+        let slots = self.slots.get_mut(start..start + size).unwrap_or_default();
+        let mut at = at;
+        while let Some(slot) = slots.get_mut(at) {
+            *slot = entry;
+            at += 1 << step;
+        }
+    }
+
+    /// Gives the prefix of each code longer than `WIDTH` a subtable as deep as its longest code. `next` holds the first
+    /// code of each length.
+    fn make_subtables(&mut self, lens: &[u8], next: [u32; 16], bad: Why) -> Result<(), Why> {
+        self.each_long_prefix(lens, next, bad, |slot, _| *slot = SUB)?;
+        self.each_long_prefix(lens, next, bad, |slot, deeper| *slot = (*slot).max(SUB | u64::from(deeper << 8)))?;
+        let mut free = 1usize << WIDTH;
+        self.each_long_prefix(lens, next, bad, |slot, _| {
+            if base(*slot) == 0 {
+                let size = 1 << code_len(*slot);
+                *slot |= free.widen_to::<u64>() << 32;
+                free += size;
+            }
+        })
+    }
+
+    /// Hands `visit` the slot of the first `WIDTH` bits of each code that is longer, and how many bits more it has.
+    #[inline]
+    fn each_long_prefix(&mut self, lens: &[u8], mut next: [u32; 16], bad: Why, mut visit: impl FnMut(&mut u64, u32)) -> Result<(), Why> {
+        for &len in lens {
+            let len = u32::from(len);
+            if len > WIDTH {
+                let code = next.get_mut(len.widen_to::<usize>()).ok_or(bad)?;
+                let prefix = reverse(*code, len) & ((1 << WIDTH) - 1);
+                *code += 1;
+                visit(self.slots.get_mut(prefix.widen_to::<usize>()).ok_or(bad)?, len - WIDTH);
+            }
+        }
+        Ok(())
+    }
+
+    /// Says more in one look wherever `WIDTH` bits hold it: two literals, or a match's length with its distance's
+    /// code. Worth its time in a long block only.
+    pub(crate) fn join(&mut self, distances: &Distances) {
+        // From the last slot down: a slot reads one below it, which still says one thing.
+        for at in (0..1usize << WIDTH).rev() {
+            let entry = self.slots.get(at).copied().unwrap_or_default();
+            let (len, rest) = (step(entry), at >> step(entry));
+            let joined = if entry & LITERAL != 0 {
+                let after = self.slots.get(rest).copied().unwrap_or_default();
+                if after & LITERAL == 0 || written(after) != 1 || len + step(after) > WIDTH {
+                    continue;
+                }
+                (entry | ((after & (0xff << 32)) << 8)) + (1 << 48) + u64::from(step(after))
+            } else if entry & VALUE != 0 && len <= WIDTH {
+                let after = distances.find(rest.widen_to::<u64>());
+                if after & VALUE == 0 || len + code_len(after) > WIDTH {
+                    continue;
+                }
+                let length = base(entry) + (field(at.widen_to::<u64>(), len) >> code_len(entry));
+                // The distance's entry, with the length's bits before its own.
+                (after ^ (VALUE | MATCH)) + u64::from(len + (len << 8)) + (length.widen_to::<u64>() << 48)
+            } else {
+                continue;
+            };
+            if let Some(slot) = self.slots.get_mut(at) {
+                *slot = joined;
+            }
+        }
+    }
+}
+
+/// The entry of `symbol` before its code's length is added. The symbols of the precode are all below 19, so bytes.
+fn entry(tree: Tree, symbol: usize) -> u64 {
+    let upper = symbol.widen_to::<u64>() << 32;
+    let value = |base: Option<&u16>, extra: Option<&u8>| match (base, extra) {
+        (Some(&base), Some(&extra)) => VALUE | (u64::from(base) << 32) | u64::from(extra),
+        (None, _) | (_, None) => RESERVED | upper,
+    };
+    match (tree, symbol) {
+        (Tree::Distances, _) => value(DIST_BASE.get(symbol), DIST_EXTRA.get(symbol)),
+        (Tree::Precode | Tree::Literals, 0..256) => LITERAL | (1 << 48) | upper,
+        (Tree::Precode | Tree::Literals, 256) => END,
+        (Tree::Precode | Tree::Literals, _) => value(LEN_BASE.get(symbol - 257), LEN_EXTRA.get(symbol - 257)),
+    }
+}

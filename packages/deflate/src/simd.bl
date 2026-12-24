@@ -7,8 +7,7 @@
 //!
 //! Both are public only so the cost example can time each against its twin.
 //!
-//! CRC-32 stays slicing-by-eight here: a vector CRC needs carry-less multiply or the CRC
-//! instructions (`core::arch`, rule 2), which is a measured step of its own.
+//! CRC-32 is not here: its step is the CPU's or a table's, never a vector's ([`crate::Crc32`]).
 
 #![blaze::limit(io)]
 
