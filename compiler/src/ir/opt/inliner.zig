@@ -679,6 +679,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
             try local.resize(scratch, body.insts.len);
             last_scope +|= 1;
             const scope = Scope{ .id = last_scope, .last = &last_scope };
+            const first = plan.code.items.len;
             const value = if (eligible.get(target))
                 try stageLeaf(&plan, f, args, local.items, scope)
             else graph: {
@@ -687,6 +688,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                 splits += @intCast(body.blocks.items.len);
                 break :graph try stageGraph(&plan, &tables, &body, args, local.items, base, caller.insts.items(.ty)[i], graphs[target].pair_words, scope, pad);
             };
+            @import("cfg.zig").heapOrigin(module, f.system_heap, plan.code.items[first..]);
             try plan.replace(@intCast(i), value);
             if (pad) |p| {
                 const exception = local.items[body.blocks.items[body.blocks.items.len - 1].inst_start + 1];

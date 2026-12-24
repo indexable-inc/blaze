@@ -76,6 +76,9 @@ pub const Dispatch = struct {
     marks: IdMap(Def, Marks) = .empty,
     trackers: IdMap(Def, bool) = .empty,
     providers: IdMap(Symbol, Provider) = .empty,
+    /// Only the default implementations of the language's allocator hooks can be elided.
+    system_allocate: Def = .none,
+    system_release: Def = .none,
     /// Declarations whose provider has another signature, or needs no code (null).
     forwards: IdMap(T, ?T) = .empty,
     /// Foreign declarations of a language item, which another crate defines.
@@ -252,6 +255,12 @@ pub const Dispatch = struct {
         if (d == Def.none) return error.DuplicateInternalSymbol;
         if (q.kind(d) != .fn_) return error.GapInternalSymbolAbi;
         if (d == f.def) return key;
+        if (direct == null and wanted.kind == .internal and !queue.open) {
+            if (q.lang(.start)) |start| if (d.crate == start.crate) {
+                if (has(q, f.def, .rustc_allocator)) self.system_allocate = d;
+                if (has(q, f.def, .rustc_deallocator)) self.system_release = d;
+            };
+        }
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
         const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
         const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);

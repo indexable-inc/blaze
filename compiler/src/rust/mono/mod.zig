@@ -2293,6 +2293,8 @@ pub const Queue = struct {
                 inline else => |asked| @field(@TypeOf(f.attrs.inlining), @tagName(asked)),
             };
             if (data.hasAttribute(self.q, d, .cold)) f.attrs.cold = true;
+            if (d == self.dispatch.system_allocate) f.system_heap = .allocate;
+            if (d == self.dispatch.system_release) f.system_heap = .release;
         }
         timer.report("mono slices");
         self.out.at = Def.none;

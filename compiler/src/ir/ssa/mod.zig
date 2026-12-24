@@ -434,6 +434,9 @@ pub const Machine = struct {
     };
 };
 
+/// The two default heap operations. A program that supplies its own has neither fact.
+pub const SystemHeap = enum(u32) { allocate, release, unknown = NONE };
+
 pub const Function = struct {
     pub fn physicalArgs(self: *const Function, i: usize) []const ValueId {
         return self.callArgsOf(i)[@intFromBool(self.insts.items(.ty)[i].isPair())..];
@@ -497,6 +500,7 @@ pub const Function = struct {
     param_noalias_mask: u32 = 0,
     /// Applied after restoring the front-end product. Zero means no samples.
     profile_count: u64 = 0,
+    system_heap: SystemHeap = .unknown,
     name: []const u8,
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
     machine: ?*const Machine = null,
