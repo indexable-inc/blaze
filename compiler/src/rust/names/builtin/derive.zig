@@ -300,36 +300,47 @@ fn packedRepr(c: *const Crate, d: Def) bool {
 /// Each field's type must have the trait. The impl may be const although the field's is not.
 const check = "if false{const fn __is<T:__Trait+?__Sized>(_:&T){}";
 
-fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, is_const: bool, copies: bool) !Tokens {
+fn derive(
+    c: *Crate,
+    library: *const Crate,
+    derived_item: Def,
+    name: Str,
+    origin: Tokens.Origin,
+    is_const: bool,
+    copies: bool,
+) !Tokens {
     const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedDerive;
-    const p = c.column(d, .place);
-    const t = c.ast(p.buffer);
-    const g = switch (t.get(p.node)) {
+    const location = c.column(derived_item, .place);
+    const t = c.ast(location.buffer);
+    const generic_params = switch (t.get(location.node)) {
         inline .item_struct, .item_enum, .item_union => |x| x.generics,
         else => return error.InvalidDeriveTarget,
     };
     if (key == .From or key == .Reborrow or key == .CoerceShared) {
-        return @import("extra.zig").expand(c, h, d, name, origin, is_const);
+        return @import("extra.zig").expand(c, library, derived_item, name, origin, is_const);
     }
     if (key == .CoercePointee) {
         if (is_const) return error.ConstPointee;
-        return generics.pointee(c, h, d, p, g, origin);
+        return generics.pointee(c, library, derived_item, location, generic_params, origin);
     }
-    const trait = (if (key == .ConstParamTy) lang(c, h, "const_param_ty") else diagnostic(h, name)) orelse
+    const trait = (if (key == .ConstParamTy) lang(c, library, "const_param_ty") else diagnostic(library, name)) orelse
         return error.MissingDeriveTrait;
-    const equality = if (key == .ConstParamTy) diagnostic(h, "Eq") orelse return error.MissingEquality else Def.none;
-    const union_clone = t.tag(p.node) == .item_union and key == .Clone;
-    const is_packed = union_clone or (packedRepr(c, d) and key != .Default and key != .Copy);
-    const copy = if (is_packed) lang(c, h, "copy") orelse return error.MissingPackedCopy else Def.none;
+    const equality = if (key == .ConstParamTy)
+        diagnostic(library, "Eq") orelse return error.MissingEquality
+    else
+        Def.none;
+    const union_clone = t.tag(location.node) == .item_union and key == .Clone;
+    const is_packed = union_clone or (packedRepr(c, derived_item) and key != .Default and key != .Copy);
+    const copy = if (is_packed) lang(c, library, "copy") orelse return error.MissingPackedCopy else Def.none;
     const marker = if (key == .PartialEq)
-        lang(c, h, "structural_peq") orelse return error.MissingStructuralMarker
+        lang(c, library, "structural_peq") orelse return error.MissingStructuralMarker
     else
         Def.none;
     var spans: construct.SourceMap = .empty;
     var out: Bytes = .empty;
     // `Crate.source` copies what it gives.
     const a = c.work;
-    const ty = c.text(c.column(d, .name));
+    const ty = c.text(c.column(derived_item, .name));
     for (0..@as(usize, if (marker == Def.none) 1 else 2)) |i| {
         const structural = marker != Def.none and i == 0;
         const constant = is_const and !structural;
@@ -337,7 +348,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             a,
             if (constant) "#[automatically_derived] const impl" else "#[automatically_derived] impl",
         );
-        const bound: Str = if (key == .Default and t.tag(p.node) == .item_enum)
+        const bound: Str = if (key == .Default and t.tag(location.node) == .item_enum)
             ""
         else if (key == .ConstParamTy)
             "__Equality+__Trait"
@@ -346,13 +357,13 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         else
             "__Trait";
         const packed_bound: ?Str = if (!structural and is_packed) "__Packed" else null;
-        try generics.write(c, p, g, &out, bound, packed_bound);
+        try generics.write(c, location, generic_params, &out, bound, packed_bound);
         try out.appendSlice(a, if (structural) " __Structural for " else " __Trait for ");
         try out.appendSlice(a, "r#");
         try out.appendSlice(a, ty);
-        try generics.args(c, p, g, &out);
-        try generics.predicates(c, p, g, &out);
-        try generics.projected(c, d, p, g, &out, bound, packed_bound);
+        try generics.args(c, location, generic_params, &out);
+        try generics.predicates(c, location, generic_params, &out);
+        try generics.projected(c, derived_item, location, generic_params, &out, bound, packed_bound);
         if (structural) try out.appendSlice(a, "{}");
     }
     try out.appendSlice(a, " {");
@@ -364,7 +375,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     switch (key) {
         .Copy, .ConstParamTy => {},
         .Clone, .PartialEq, .Default => {
-            method = try required(h, trait);
+            method = try required(library, trait);
             const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}", .{fun});
             try out.appendSlice(a, switch (key) {
@@ -373,13 +384,13 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
                 .Default => "()->Self {",
                 else => unreachable,
             });
-            if (key == .Clone and copies and !union_clone and !generics.types(c, p, g)) {
+            if (key == .Clone and copies and !union_clone and !generics.types(c, location, generic_params)) {
                 try out.appendSlice(a, check);
-                try construct.write(c, p, &out, &spans, .check, is_packed, fun);
+                try construct.write(c, location, &out, &spans, .check, is_packed, fun);
                 try out.appendSlice(a, "}*self");
             } else try construct.write(
                 c,
-                p,
+                location,
                 &out,
                 &spans,
                 if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default,
@@ -389,103 +400,105 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             try out.appendSlice(a, "}");
         },
         .Eq => {
-            method = for (h.diagnosticItems()) |item| {
-                if (eq(h.text(item.name), "assert_receiver_is_total_eq") and h.column(item.def, .parent) == trait) {
+            method = for (library.diagnosticItems()) |item| {
+                if (eq(library.text(item.name), "assert_receiver_is_total_eq") and
+                    library.column(item.def, .parent) == trait)
+                {
                     break item.def;
                 }
             } else return error.MissingEqualityCheck;
             const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}(&self){{{s}", .{ fun, check });
-            try construct.write(c, p, &out, &spans, .check, is_packed, fun);
+            try construct.write(c, location, &out, &spans, .check, is_packed, fun);
             try out.appendSlice(a, "}}");
         },
         .Debug => {
-            method = try required(h, trait);
-            helpers = try formatting(c, h, method);
+            method = try required(library, trait);
+            helpers = try formatting(c, library, method);
             const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}(&self,__fmt:&mut __Fmt<'_>)->__Return{{", .{fun});
             try construct.writeDebug(
                 c,
-                p,
+                location,
                 &out,
                 &spans,
                 is_packed,
-                h.text(h.column(helpers.record, .name)),
-                h.text(h.column(helpers.tuple, .name)),
+                library.text(library.column(helpers.record, .name)),
+                library.text(library.column(helpers.tuple, .name)),
             );
             try out.append(a, '}');
         },
         .Hash => {
-            method = try required(h, trait);
-            state = try stateBound(h, method);
+            method = try required(library, trait);
+            state = try stateBound(library, method);
             const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}<__H:__State>(&self,__state:&mut __H){{", .{fun});
-            try construct.write(c, p, &out, &spans, .hash, is_packed, fun);
+            try construct.write(c, location, &out, &spans, .hash, is_packed, fun);
             try out.append(a, '}');
         },
         .Ord, .PartialOrd => {
-            method = try required(h, trait);
+            method = try required(library, trait);
             const fun = c.text(c.column(method, .name));
-            ordering = lang(c, h, "Ordering") orelse return error.MissingOrdering;
-            if (key == .PartialOrd) option = lang(c, h, "Option") orelse return error.MissingOption;
+            ordering = lang(c, library, "Ordering") orelse return error.MissingOrdering;
+            if (key == .PartialOrd) option = lang(c, library, "Option") orelse return error.MissingOption;
             try out.print(a, "fn {s}(&self,other:&Self)->", .{fun});
             try out.appendSlice(a, if (key == .PartialOrd) "__Option<__Ordering>{" else "__Ordering{");
-            try construct.write(c, p, &out, &spans, .order, is_packed, fun);
+            try construct.write(c, location, &out, &spans, .order, is_packed, fun);
             try out.append(a, '}');
         },
         .CoercePointee, .From, .Reborrow, .CoerceShared => return error.UnsupportedDerive,
     }
     try out.append(a, '}');
-    const v = try tt.lex(a, c.symbols, out.items, origin.edition);
-    const origins = try a.alloc(Tokens.Origin, v.tokens.tags.len);
+    const lexed = try tt.lex(a, c.symbols, out.items, origin.edition);
+    const origins = try a.alloc(Tokens.Origin, lexed.tokens.tags.len);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    const es = try c.intern("__Equality");
+    const equality_name = try c.intern("__Equality");
     const ts = try c.intern("__Trait");
-    const ps = try c.intern("__Packed");
-    const ms = try c.intern("__Structural");
-    const hs = try c.intern("__State");
-    const os = try c.intern("__Ordering");
-    const qs = try c.intern("__Option");
-    const ds = try c.intern("__Disc");
-    const fs = try c.intern("__Fmt");
-    const rs = try c.intern("__Return");
-    const zs = try c.intern("__Sized");
-    const source = c.view(p.buffer);
+    const packed_name = try c.intern("__Packed");
+    const structural_name = try c.intern("__Structural");
+    const state_name = try c.intern("__State");
+    const ordering_name = try c.intern("__Ordering");
+    const option_name = try c.intern("__Option");
+    const discriminant_name = try c.intern("__Disc");
+    const formatter_name = try c.intern("__Fmt");
+    const return_name = try c.intern("__Return");
+    const sized_name = try c.intern("__Sized");
+    const source = c.view(location.buffer);
     var copied = spans.items;
-    for (v.tokens.text.all, origins, 0..) |s, *o, i| {
-        const offset = v.tokens.starts.?.at(i);
+    for (lexed.tokens.text.all, origins, 0..) |spelling, *o, i| {
+        const offset = lexed.tokens.starts.?.at(i);
         // User tokens can spell any of the compiler's private bindings.
         if (copied.len != 0 and copied[0].offset == offset) {
             o.* = source.origin(@backingInt(copied[0].token));
-            o.joint = v.origin(@intCast(i)).joint;
+            o.joint = lexed.origin(@intCast(i)).joint;
             copied = copied[1..];
             continue;
         }
         o.* = origin;
-        o.joint = v.origin(@intCast(i)).joint;
-        if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
-        const def = if (s == ts)
-            (if (v.tokens.tags[i + 1] == .colon_colon) method else trait)
-        else if (s == es)
+        o.joint = lexed.origin(@intCast(i)).joint;
+        if (spelling == .empty or lexed.tokens.tags[i] == .raw_ident) continue;
+        const def = if (spelling == ts)
+            (if (lexed.tokens.tags[i + 1] == .colon_colon) method else trait)
+        else if (spelling == equality_name)
             equality
-        else if (s == ps)
+        else if (spelling == packed_name)
             copy
-        else if (s == ms)
+        else if (spelling == structural_name)
             marker
-        else if (s == hs)
+        else if (spelling == state_name)
             state
-        else if (s == os)
+        else if (spelling == ordering_name)
             ordering
-        else if (s == qs)
+        else if (spelling == option_name)
             option
-        else if (s == ds)
-            try discriminant(c, h)
-        else if (s == fs)
+        else if (spelling == discriminant_name)
+            try discriminant(c, library)
+        else if (spelling == formatter_name)
             helpers.receiver
-        else if (s == rs)
+        else if (spelling == return_name)
             helpers.result
-        else if (s == zs)
-            lang(c, h, "sized") orelse return error.MissingSized
+        else if (spelling == sized_name)
+            lang(c, library, "sized") orelse return error.MissingSized
         else
             continue;
         if (def == Def.none) return error.DeriveBindingCollision;
@@ -493,8 +506,8 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     }
     if (copied.len != 0) return error.InvalidDeriveSpan;
     return .{
-        .tags = v.tokens.tags,
-        .text = v.tokens.text,
+        .tags = lexed.tokens.tags,
+        .text = lexed.tokens.text,
         .origin = .{ .loose = origins },
         .edition = origin.edition,
     };

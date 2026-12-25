@@ -1176,18 +1176,18 @@ impl<'a> LazyVfs<'a> {
             return Err(VfsError::NameTooLong);
         }
         let idx = self.slot(dir_ino)?;
-        let NodeBody::Dir(d) = &self.node(idx)?.body else {
+        let NodeBody::Dir(parent) = &self.node(idx)?.body else {
             return Ok(());
         };
         // A directory moved over a tracked path carries its own hydration
         // base. Compare against the original tree at this path instead.
-        let replacement = original.filter(|oid| Some(*oid) != d.base_tree);
-        if replacement.is_none() && !d.subtree_dirty {
+        let replacement = original.filter(|oid| Some(*oid) != parent.base_tree);
+        if replacement.is_none() && !parent.subtree_dirty {
             return Ok(());
         }
-        if !d.loaded {
+        if !parent.loaded {
             // Hydrate just this level without mutating the mounted inode table.
-            let mut live = LazyVfs::new(d.base_tree, self.opts, alloc);
+            let mut live = LazyVfs::new(parent.base_tree, self.opts, alloc);
             live.ensure_dir_loaded(ROOT_INO, store)?;
             return live.collect_dir_status(
                 ROOT_INO, original, prefix, depth, untracked, store, alloc, counts, emit,
@@ -1198,14 +1198,14 @@ impl<'a> LazyVfs<'a> {
             previous = self.read_base_children(oid, self.opts.limits.most_inodes, store, alloc)?;
             &previous
         } else {
-            &d.base_children
+            &parent.base_children
         };
 
         // Two-pointer merge walk over sorted `base_children` and sorted `children`!
-        let mut bi = 0usize;
-        let mut li = 0usize;
-        while bi < base.len() || li < d.children.len() {
-            let cmp = match (base.get(bi), d.children.get(li)) {
+        let mut base_pos = 0usize;
+        let mut child_pos = 0usize;
+        while base_pos < base.len() || child_pos < parent.children.len() {
+            let cmp = match (base.get(base_pos), parent.children.get(child_pos)) {
                 (Some(b), Some((ln, _))) => b.name.0.as_bytes().cmp(ln.0.as_bytes()),
                 (Some(_), None) => core::cmp::Ordering::Less,
                 (None, Some(_)) => core::cmp::Ordering::Greater,
@@ -1214,7 +1214,7 @@ impl<'a> LazyVfs<'a> {
             match cmp {
                 core::cmp::Ordering::Less => {
                     // Present in base tree, deleted in overlay!
-                    let b = base.get(bi).ok_or(VfsError::Inval)?;
+                    let b = base.get(base_pos).ok_or(VfsError::Inval)?;
                     let path = (with alloc = alloc { join_path(prefix, b.name.0.as_str()) })?;
                     if b.mode == 0o040000 {
                         self.collect_base_tree(
@@ -1236,17 +1236,17 @@ impl<'a> LazyVfs<'a> {
                             unmerged: false,
                         })?;
                     }
-                    bi += 1;
+                    base_pos += 1;
                 }
                 core::cmp::Ordering::Greater => {
                     // Newly added in overlay (untracked)!
-                    let (lname, child_ino) = d.children.get(li).ok_or(VfsError::Inval)?;
+                    let (lname, child_ino) = parent.children.get(child_pos).ok_or(VfsError::Inval)?;
                     let child_ino = *child_ino;
                     if untracked != UntrackedMode::Off {
                         let path = (with alloc = alloc { join_path(prefix, lname.0.as_str()) })?;
                         let c_idx = self.slot(child_ino)?;
                         match &self.node(c_idx)?.body {
-                            NodeBody::Dir(cd) if cd.gitlink.is_none() => {
+                            NodeBody::Dir(subdir) if subdir.gitlink.is_none() => {
                                 if untracked == UntrackedMode::Normal {
                                     if self.dir_has_any_file(child_ino, depth.checked_add(1).ok_or(VfsError::NameTooLong)?, store)? {
                                         let mut path = path;
@@ -1282,18 +1282,18 @@ impl<'a> LazyVfs<'a> {
                             }
                         }
                     }
-                    li += 1;
+                    child_pos += 1;
                 }
                 core::cmp::Ordering::Equal => {
-                    let b = base.get(bi).ok_or(VfsError::Inval)?;
-                    let child_ino = d.children.get(li).ok_or(VfsError::Inval)?.1;
+                    let b = base.get(base_pos).ok_or(VfsError::Inval)?;
+                    let child_ino = parent.children.get(child_pos).ok_or(VfsError::Inval)?.1;
                     let path = (with alloc = alloc { join_path(prefix, b.name.0.as_str()) })?;
                     let c_idx = self.slot(child_ino)?;
                     let base_is_dir = b.mode == 0o040000;
                     let base_is_symlink = (b.mode & 0o170000) == 0o120000;
                     match &self.node(c_idx)?.body {
-                        NodeBody::Dir(cd) if cd.gitlink.is_some() && b.mode == 0o160000 => {
-                            if cd.gitlink != Some(b.oid) {
+                        NodeBody::Dir(subdir) if subdir.gitlink.is_some() && b.mode == 0o160000 => {
+                            if subdir.gitlink != Some(b.oid) {
                                 counts.modified = counts.modified.saturating_add(1);
                                 emit(StatusEntry {
                                     path: Text::from_guard(path),
@@ -1303,8 +1303,8 @@ impl<'a> LazyVfs<'a> {
                                 })?;
                             }
                         }
-                        NodeBody::Dir(cd) if base_is_dir && cd.gitlink.is_none() => {
-                            if cd.subtree_dirty || cd.base_tree != Some(b.oid) {
+                        NodeBody::Dir(subdir) if base_is_dir && subdir.gitlink.is_none() => {
+                            if subdir.subtree_dirty || subdir.base_tree != Some(b.oid) {
                                 self.collect_dir_status(
                                     child_ino,
                                     Some(b.oid),
@@ -1364,8 +1364,8 @@ impl<'a> LazyVfs<'a> {
                             })?;
                         }
                     }
-                    bi += 1;
-                    li += 1;
+                    base_pos += 1;
+                    child_pos += 1;
                 }
             }
         }

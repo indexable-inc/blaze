@@ -167,11 +167,13 @@ fn emitImage(
     const starts_of = compiled.fn_byte_offsets.items;
     switch (kind) {
         .program => |entry| if (entry >= starts_of.len) return error.InvalidEntryFn,
-        .library => |x| {
+        .library => |dylib| {
             // The loader never takes an image with thread-locals out of memory again.
-            if (x.lifetime == .unloadable and compiled.threads.offsets.len != 0) return error.UnsupportedThreadLocal;
-            for (x.functions) |f| if (f.id >= starts_of.len) return error.InvalidEntryFn;
-            for (x.slots) |slot| if (slot.sym >= compiled.extern_syms.items.len) return error.InvalidSymbol;
+            if (dylib.lifetime == .unloadable and compiled.threads.offsets.len != 0) {
+                return error.UnsupportedThreadLocal;
+            }
+            for (dylib.functions) |function| if (function.id >= starts_of.len) return error.InvalidEntryFn;
+            for (dylib.slots) |slot| if (slot.sym >= compiled.extern_syms.items.len) return error.InvalidSymbol;
         },
     }
 
@@ -213,7 +215,10 @@ fn emitImage(
         .frames = code_off + compiled.unwind.frames,
         .frames_size = compiled.unwind.len,
     } else null;
-    const text_seg_size: u64 = wire.alignUp64(if (unwind) |u| u.index + u.index_size else code_end, wire.PAGE_SIZE);
+    const text_seg_size: u64 = wire.alignUp64(
+        if (unwind) |unwind_sections| unwind_sections.index + unwind_sections.index_size else code_end,
+        wire.PAGE_SIZE,
+    );
     if (text_seg_size > math.maxInt(u32)) return error.ImageTooLarge;
 
     // Chained binds have 24-bit ordinals and DYLD_CHAINED_IMPORT has 23-bit name offsets.
@@ -222,8 +227,8 @@ fn emitImage(
     var raw_bss: u64 = wire.PAGE_SIZE;
     if (@hasField(CompiledModule, "bss_size")) raw_bss = @max(raw_bss, @as(u64, compiled.bss_size));
     if (@hasField(CompiledModule, "globals_size")) raw_bss = @max(raw_bss, @as(u64, compiled.globals_size));
-    for (compiled.global_patches.items) |gp| {
-        const offset = switch (gp.target) {
+    for (compiled.global_patches.items) |global_patch| {
+        const offset = switch (global_patch.target) {
             .global => |offset| offset,
             .thread => |number| {
                 _ = try compiled.threads.offset(number);
@@ -282,13 +287,13 @@ fn emitImage(
     const exports_at = wire.alignUp64(names.end(), 8);
     const exports: []const u8 = switch (kind) {
         .program => &.{},
-        .library => |x| blk: {
-            const entries = try allocator.alloc(wire.Exports.Entry, x.functions.len + x.slots.len);
+        .library => |dylib| blk: {
+            const entries = try allocator.alloc(wire.Exports.Entry, dylib.functions.len + dylib.slots.len);
             defer allocator.free(entries);
-            for (x.functions, entries[0..x.functions.len]) |f, *e| {
-                e.* = .{ .name = f.name, .at = code_off + starts_of[f.id] };
+            for (dylib.functions, entries[0..dylib.functions.len]) |function, *e| {
+                e.* = .{ .name = function.name, .at = code_off + starts_of[function.id] };
             }
-            for (x.slots, entries[x.functions.len..]) |slot, *e| {
+            for (dylib.slots, entries[dylib.functions.len..]) |slot, *e| {
                 e.* = .{ .name = slot.name, .at = text_seg_size + @as(u64, slot.sym) * 8 };
             }
             break :blk try wire.Exports.trie(allocator, entries);
@@ -382,10 +387,10 @@ fn emitImage(
 
     // Globals share a base across initialized data and trailing zero fill.
     // Relocate before signing so the page digests include the final addresses.
-    for (compiled.global_patches.items) |gp| {
-        if ((@as(u64, gp.word_idx) + gp.words()) * 4 > payload.len) return error.ImageTooLarge;
-        const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
-        const target_vm = switch (gp.target) {
+    for (compiled.global_patches.items) |global_patch| {
+        if ((@as(u64, global_patch.word_idx) + global_patch.words()) * 4 > payload.len) return error.ImageTooLarge;
+        const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, global_patch.word_idx) * 4;
+        const target_vm = switch (global_patch.target) {
             .global => |offset| globals_vmaddr + offset,
             .thread => |number| data_vmaddr + syms.len * 8 + try plan.?.descriptor(number),
         };
@@ -393,23 +398,30 @@ fn emitImage(
         const target_page: i64 = @intCast(target_vm >> 12);
         const page_delta = math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         const page_off: u12 = @intCast(target_vm & 0xFFF);
-        const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
-        if (gp.part != .site) {
+        const file_off: usize = @intCast(code_off + @as(u64, global_patch.word_idx) * 4);
+        if (global_patch.part != .site) {
             // A descriptor is of a whole thread-local, and its address is all that code can ask for.
-            if (gp.offset != 0 or (gp.part != .page and gp.part != .low)) return error.UnsupportedThreadLocal;
-            try patchHalf(img[file_off..][0..4], gp.part, pc_vm, target_vm);
+            if (global_patch.offset != 0 or (global_patch.part != .page and global_patch.part != .low)) {
+                return error.UnsupportedThreadLocal;
+            }
+            try patchHalf(img[file_off..][0..4], global_patch.part, pc_vm, target_vm);
             continue;
         }
-        mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
-        mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
-        if (gp.target == .thread) {
+        mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(global_patch.rd, page_delta), .little);
+        mem.writeInt(
+            u32,
+            img[file_off + 4 ..][0..4],
+            aarch64.enc.addImm(global_patch.rd, global_patch.rd, page_off, false),
+            .little,
+        );
+        if (global_patch.target == .thread) {
             for (threads.call, 2..) |word, k| mem.writeInt(u32, img[file_off + k * 4 ..][0..4], word, .little);
         }
     }
-    if (unwind) |u| {
+    if (unwind) |unwind_sections| {
         macho_unwind.write(
             &compiled.unwind,
-            img[@intCast(u.index)..][0..@intCast(u.index_size)],
+            img[@intCast(unwind_sections.index)..][0..@intCast(unwind_sections.index_size)],
             @intCast(code_off),
             @intCast(code_off + code_len),
         );

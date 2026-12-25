@@ -493,13 +493,13 @@ where
 
     plan.charge(base_raw.len())?;
     plan.charge(target_raw.len())?;
-    let mut bi = base_tree.map(|oid| TreeIter::new(oid, &base_raw));
-    let mut ti = target_tree.map(|oid| TreeIter::new(oid, &target_raw));
-    let mut next_b = match &mut bi {
+    let mut bases = base_tree.map(|oid| TreeIter::new(oid, &base_raw));
+    let mut targets = target_tree.map(|oid| TreeIter::new(oid, &target_raw));
+    let mut next_b = match &mut bases {
         Some(it) => it.next_entry()?,
         None => None,
     };
-    let mut next_t = match &mut ti {
+    let mut next_t = match &mut targets {
         Some(it) => it.next_entry()?,
         None => None,
     };
@@ -510,52 +510,52 @@ where
         }
         match (next_b, next_t) {
             (None, None) => break,
-            (Some(b), None) => {
-                handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
-                next_b = bi.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
+            (Some(before), None) => {
+                handle_base_only(store, before, prefix, depth, read_disk, opts, plan)?;
+                next_b = bases.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
             }
-            (None, Some(t)) => {
-                handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
-                next_t = ti.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
+            (None, Some(after)) => {
+                handle_target_only(store, after, prefix, depth, read_disk, opts, plan)?;
+                next_t = targets.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
             }
-            (Some(b), Some(t)) => {
-                match git_tree_name_cmp(b.name, b.is_dir(), t.name, t.is_dir()) {
+            (Some(before), Some(after)) => {
+                match git_tree_name_cmp(before.name, before.is_dir(), after.name, after.is_dir()) {
                     Ordering::Less => {
-                        handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
-                        next_b = bi.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
+                        handle_base_only(store, before, prefix, depth, read_disk, opts, plan)?;
+                        next_b = bases.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
                     }
                     Ordering::Greater => {
-                        handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
-                        next_t = ti.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
+                        handle_target_only(store, after, prefix, depth, read_disk, opts, plan)?;
+                        next_t = targets.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
                     }
                     Ordering::Equal => {
-                        if b.oid == t.oid && b.mode == t.mode {
-                            if b.is_dir() {
+                        if before.oid == after.oid && before.mode == after.mode {
+                            if before.is_dir() {
                                 plan.output.subtrees_skipped = plan.output.subtrees_skipped.saturating_add(1);
                             }
-                        } else if b.is_dir() && t.is_dir() {
-                            let sub = join_rel(prefix, b)?;
+                        } else if before.is_dir() && after.is_dir() {
+                            let sub = join_rel(prefix, before)?;
                             diff_trees_for_fs(
                                 store,
-                                Some(b.oid),
-                                Some(t.oid),
+                                Some(before.oid),
+                                Some(after.oid),
                                 sub.as_str(),
                                 depth + 1,
                                 read_disk,
                                 opts,
                                 plan,
                             )?;
-                        } else if b.is_dir() != t.is_dir() {
-                            handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
-                            handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
+                        } else if before.is_dir() != after.is_dir() {
+                            handle_base_only(store, before, prefix, depth, read_disk, opts, plan)?;
+                            handle_target_only(store, after, prefix, depth, read_disk, opts, plan)?;
                         } else {
-                            let path = join_rel(prefix, b)?;
+                            let path = join_rel(prefix, before)?;
                             reconcile_modified_file(
-                                store, path, b, t, read_disk, opts, plan,
+                                store, path, before, after, read_disk, opts, plan,
                             )?;
                         }
-                        next_b = bi.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
-                        next_t = ti.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
+                        next_b = bases.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
+                        next_t = targets.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
                     }
                 }
             }

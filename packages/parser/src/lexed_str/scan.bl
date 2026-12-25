@@ -422,11 +422,11 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
     let mut brackets = 0usize;
     let mut attributes = 0u64;
     // Keep the last token end across blocks. A prefix can start in the previous block.
-    let mut p = at;
+    let mut end = at;
     let mut base = at & !63;
     while base < bytes.len() {
         let chunk = &bytes[base..bytes.len().min(base + 64)];
-        let active = (u64::MAX << (p.max(base) - base)) & (u64::MAX >> (64 - chunk.len()));
+        let active = (u64::MAX << (end.max(base) - base)) & (u64::MAX >> (64 - chunk.len()));
         let cr = classes.cr;
         let block = classes.block(base / 64);
         let special_bits = block[SPECIAL] & active;
@@ -441,8 +441,8 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
                 // A quote or `#` right after an identifier: the token is the prefixed one from the
                 // identifier's start, whose bytes were read above as the simple ones they are.
                 let mut start = s;
-                if s > p && matches!(bytes[s], b'"' | b'\'' | b'#') && ident_byte(bytes[s - 1]) {
-                    while start > p && ident_byte(bytes[start - 1]) {
+                if s > end && matches!(bytes[s], b'"' | b'\'' | b'#') && ident_byte(bytes[s - 1]) {
+                    while start > end && ident_byte(bytes[start - 1]) {
                         start -= 1;
                     }
                 }
@@ -469,11 +469,11 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
                 {
                     return None;
                 }
-                p = start + len;
-                if p >= base + 64 {
+                end = start + len;
+                if end >= base + 64 {
                     break;
                 }
-                bits &= u64::MAX << (p - base);
+                bits &= u64::MAX << (end - base);
                 continue;
             }
             bits &= bits - 1;
@@ -509,7 +509,7 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
                 _ => (),
             }
         }
-        base = (base + 64).max(p & !63);
+        base = (base + 64).max(end & !63);
     }
     None
 }

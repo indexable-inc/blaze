@@ -593,22 +593,22 @@ pub const Render = struct {
         try r.w(after);
     }
 
-    pub fn node(r: *Render, n: I) Error!void {
-        switch (r.edit(n)) {
+    pub fn node(renderer: *Render, node_id: I) Error!void {
+        switch (renderer.edit(node_id)) {
             .keep => {},
             .drop => return,
-            .text => |s| return r.w(s),
-            .child => |c| return r.node(c),
+            .text => |spelling| return renderer.w(spelling),
+            .child => |c| return renderer.node(c),
         }
-        const tr = r.tree;
-        switch (tr.get(n)) {
+        const syntax_tree = renderer.tree;
+        switch (syntax_tree.get(node_id)) {
             .invalid => return error.InvalidTree,
-            .lazy_body => |x| try r.range(x.body),
-            .root => |x| for (tr.list(x.items)) |i| if (!r.gone(i)) {
-                try r.line();
-                try r.node(i);
+            .lazy_body => |x| try renderer.range(x.body),
+            .root => |x| for (syntax_tree.list(x.items)) |item| if (!renderer.gone(item)) {
+                try renderer.line();
+                try renderer.node(item);
             },
-            .attr => try r.attr(n, false),
+            .attr => try renderer.attr(node_id, false),
             .doc, .clause, .condition => {},
             // It prints for rustc.
             .ty_fails,
@@ -619,501 +619,501 @@ pub const Render = struct {
             .expr_handle,
             => return error.UnprintableConstruct,
             .visibility => |x| switch (x.kind) {
-                .public => try r.w("pub"),
-                .crate => try r.w("pub(crate)"),
-                .self => try r.w("pub(self)"),
-                .super => try r.w("pub(super)"),
-                .in_path => try r.wrapped("pub(in ", x.path, ")"),
+                .public => try renderer.w("pub"),
+                .crate => try renderer.w("pub(crate)"),
+                .self => try renderer.w("pub(self)"),
+                .super => try renderer.w("pub(super)"),
+                .in_path => try renderer.wrapped("pub(in ", x.path, ")"),
             },
             .item_use => |x| {
-                try r.attrs(n, x.attrs);
-                try r.vis(x.vis);
-                try r.wrapped("use ", x.tree, ";");
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.vis(x.vis);
+                try renderer.wrapped("use ", x.tree, ";");
             },
             .item_mod => |x| {
-                try r.header(n, x, "mod ");
-                try r.w(" {");
-                r.depth += 1;
+                try renderer.header(node_id, x, "mod ");
+                try renderer.w(" {");
+                renderer.depth += 1;
                 if (x.inline_ == .inline_) {
-                    for (tr.list(x.items)) |i| {
-                        if (!r.gone(i)) {
-                            try r.line();
-                            try r.node(i);
+                    for (syntax_tree.list(x.items)) |item| {
+                        if (!renderer.gone(item)) {
+                            try renderer.line();
+                            try renderer.node(item);
                         }
                     }
-                } else if (r.file(n)) |b| {
-                    try r.module(.none, b);
-                } else if (r.flat == null) {
+                } else if (renderer.file(node_id)) |b| {
+                    try renderer.module(.none, b);
+                } else if (renderer.flat == null) {
                     return error.UnprintableConstruct;
                 }
-                r.depth -= 1;
-                try r.line();
-                try r.w("}");
+                renderer.depth -= 1;
+                try renderer.line();
+                try renderer.w("}");
             },
             .item_extern_crate => |x| {
-                if (r.dependency(@backingInt(x.name))) |p| {
+                if (renderer.dependency(@backingInt(x.name))) |p| {
                     // At the file's root the module already has this name.
-                    const f = r.flat.?;
+                    const f = renderer.flat.?;
                     const at_root = f.crate.options.id == f.root and
                         x.rename == .none and
-                        f.crate.row(f.owners.get(.{ .buffer = r.buffer, .node = n }) orelse
+                        f.crate.row(f.owners.get(.{ .buffer = renderer.buffer, .node = node_id }) orelse
                             return error.InvalidTree).parent.index == 0;
                     if (at_root) return;
-                    try r.vis(x.vis);
-                    try r.w("use ");
-                    try r.w(p);
+                    try renderer.vis(x.vis);
+                    try renderer.w("use ");
+                    try renderer.w(p);
                 } else {
-                    try r.attrs(n, x.attrs);
-                    try r.vis(x.vis);
-                    try r.w("extern crate ");
-                    try r.word(x.name);
+                    try renderer.attrs(node_id, x.attrs);
+                    try renderer.vis(x.vis);
+                    try renderer.w("extern crate ");
+                    try renderer.word(x.name);
                 }
                 if (x.rename != .none) {
-                    try r.w(" as ");
-                    try r.word(x.rename);
+                    try renderer.w(" as ");
+                    try renderer.word(x.rename);
                 }
-                try r.w(";");
+                try renderer.w(";");
             },
             .item_foreign_mod => |x| {
-                try r.attrs(n, x.attrs);
-                try r.flags(x.flags, &.{.{ is_unsafe, unsafe_word }});
-                try r.w("extern ");
-                try r.optWord(x.abi, " ");
-                try r.w("{");
-                try r.lines(x.items, "");
-                try r.w("}");
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.flags(x.flags, &.{.{ is_unsafe, unsafe_word }});
+                try renderer.w("extern ");
+                try renderer.optWord(x.abi, " ");
+                try renderer.w("{");
+                try renderer.lines(x.items, "");
+                try renderer.w("}");
             },
-            .item_fn => try r.function(n),
+            .item_fn => try renderer.function(node_id),
             inline .item_struct, .item_union => |x, tag| {
-                try r.header(n, x, if (tag == .item_struct) "struct " else "union ");
-                const record = tr.tag(x.data) == .data_record;
-                if (record) try r.where(x.generics);
-                try r.node(x.data);
+                try renderer.header(node_id, x, if (tag == .item_struct) "struct " else "union ");
+                const record = syntax_tree.tag(x.data) == .data_record;
+                if (record) try renderer.where(x.generics);
+                try renderer.node(x.data);
                 if (!record) {
-                    try r.where(x.generics);
-                    try r.w(";");
+                    try renderer.where(x.generics);
+                    try renderer.w(";");
                 }
             },
             .item_enum => |x| {
-                try r.header(n, x, "enum ");
-                try r.where(x.generics);
-                try r.w(" {");
-                try r.lines(x.variants, ",");
-                try r.w("}");
+                try renderer.header(node_id, x, "enum ");
+                try renderer.where(x.generics);
+                try renderer.w(" {");
+                try renderer.lines(x.variants, ",");
+                try renderer.w("}");
             },
             .item_trait => |x| {
-                try r.header(n, x, "trait ");
-                try r.colon(x.bounds);
-                try r.where(x.generics);
-                try r.w(" {");
-                try r.lines(x.items, "");
-                try r.w("}");
+                try renderer.header(node_id, x, "trait ");
+                try renderer.colon(x.bounds);
+                try renderer.where(x.generics);
+                try renderer.w(" {");
+                try renderer.lines(x.items, "");
+                try renderer.w("}");
             },
             .item_trait_alias => |x| {
-                try r.header(n, x, "trait ");
-                try r.w(" = ");
-                try r.list(x.bounds, " + ");
-                try r.where(x.generics);
-                try r.w(";");
+                try renderer.header(node_id, x, "trait ");
+                try renderer.w(" = ");
+                try renderer.list(x.bounds, " + ");
+                try renderer.where(x.generics);
+                try renderer.w(";");
             },
             .item_impl => |x| {
-                try r.attrs(n, x.attrs);
-                try r.vis(x.vis);
-                try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ is_unsafe, unsafe_word } });
-                try r.w("impl");
-                try r.generics(x.generics);
-                try r.w(" ");
-                try r.flags(x.flags, &.{.{ is_const, const_word }});
-                if (x.flags.is_negative) try r.w("!");
-                if (!r.gone(x.trait)) {
-                    try r.pathNode(x.trait, false);
-                    try r.w(" for ");
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.vis(x.vis);
+                try renderer.flags(x.flags, &.{ .{ "is_default", "default" }, .{ is_unsafe, unsafe_word } });
+                try renderer.w("impl");
+                try renderer.generics(x.generics);
+                try renderer.w(" ");
+                try renderer.flags(x.flags, &.{.{ is_const, const_word }});
+                if (x.flags.is_negative) try renderer.w("!");
+                if (!renderer.gone(x.trait)) {
+                    try renderer.pathNode(x.trait, false);
+                    try renderer.w(" for ");
                 }
-                try r.node(x.self);
-                try r.where(x.generics);
-                try r.w(" {");
-                try r.lines(x.items, "");
-                try r.w("}");
+                try renderer.node(x.self);
+                try renderer.where(x.generics);
+                try renderer.w(" {");
+                try renderer.lines(x.items, "");
+                try renderer.w("}");
             },
             .item_type => |x| {
-                try r.header(n, x, "type ");
-                try r.colon(x.bounds);
-                try r.opt(" = ", x.ty);
-                try r.where(x.generics);
-                try r.w(";");
+                try renderer.header(node_id, x, "type ");
+                try renderer.colon(x.bounds);
+                try renderer.opt(" = ", x.ty);
+                try renderer.where(x.generics);
+                try renderer.w(";");
             },
             inline .item_const, .item_static => |x, tag| {
-                try r.header(
-                    n,
+                try renderer.header(
+                    node_id,
                     x,
                     if (tag == .item_const) "const " else if (x.flags.is_mut) "static mut " else "static ",
                 );
-                try r.opt(": ", x.ty);
-                try r.opt(" = ", x.value);
-                try r.w(";");
+                try renderer.opt(": ", x.ty);
+                try renderer.opt(" = ", x.value);
+                try renderer.w(";");
             },
             .item_macro_rules => |x| {
-                try r.attrs(n, x.attrs);
-                try r.w("macro_rules! ");
-                try r.name(n, x.name);
-                try r.w(" { ");
-                try r.range(x.body);
-                try r.w(" }");
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.w("macro_rules! ");
+                try renderer.name(node_id, x.name);
+                try renderer.w(" { ");
+                try renderer.range(x.body);
+                try renderer.w(" }");
             },
             .item_macro => |x| {
-                try r.attrs(n, x.attrs);
-                try r.vis(x.vis);
-                try r.w("macro ");
-                try r.name(n, x.name);
-                try r.w(" ");
-                try r.range(x.body);
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.vis(x.vis);
+                try renderer.w("macro ");
+                try renderer.name(node_id, x.name);
+                try renderer.w(" ");
+                try renderer.range(x.body);
             },
             .item_macro_call => |x| {
-                if (r.output(n, x.path)) |out| return r.module(out.node, out.buffer);
-                try r.attrs(n, x.attrs);
-                try r.invocation(x.path, x.args, x.open);
-                if (r.view.tokens.tags[@backingInt(x.open)] != .l_brace) try r.w(";");
+                if (renderer.output(node_id, x.path)) |out| return renderer.module(out.node, out.buffer);
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.invocation(x.path, x.args, x.open);
+                if (renderer.view.tokens.tags[@backingInt(x.open)] != .l_brace) try renderer.w(";");
             },
             .item_reuse => return error.UnprintableConstruct,
             .item_global_asm => |x| {
-                try r.w("global_asm!(");
-                try r.range(x.args);
-                try r.w(");");
+                try renderer.w("global_asm!(");
+                try renderer.range(x.args);
+                try renderer.w(");");
             },
             .use_tree => |x| {
                 const whole = x.kind == .simple and x.prefix != .none;
                 if (whole) {
-                    const segs = tr.list(tr.as(.path, x.prefix).segments);
+                    const segs = syntax_tree.list(syntax_tree.as(.path, x.prefix).segments);
                     if (segs.len == 1) {
-                        if (r.dependency(@backingInt(tr.token(segs[0])))) |p| {
-                            try r.w(p);
+                        if (renderer.dependency(@backingInt(syntax_tree.token(segs[0])))) |p| {
+                            try renderer.w(p);
                             if (x.rename != .none) {
-                                try r.w(" as ");
-                                try r.word(x.rename);
+                                try renderer.w(" as ");
+                                try renderer.word(x.rename);
                             }
                             return;
                         }
                     }
                 }
                 if (x.prefix != .none) {
-                    if (tr.as(.path, x.prefix).segments.len == 0) {
-                        if (tr.as(.path, x.prefix).global == .yes) try r.w("::");
+                    if (syntax_tree.as(.path, x.prefix).segments.len == 0) {
+                        if (syntax_tree.as(.path, x.prefix).global == .yes) try renderer.w("::");
                     } else {
-                        const p = tr.as(.path, x.prefix);
+                        const p = syntax_tree.as(.path, x.prefix);
                         // The separator that follows a one-name prefix makes it a crate path.
-                        const segs = tr.list(p.segments);
+                        const segs = syntax_tree.list(p.segments);
                         if (segs.len == 1 and
                             x.kind != .simple and
-                            r.dependency(@backingInt(tr.token(segs[0]))) != null)
-                            try r.w(r.dependency(@backingInt(tr.token(segs[0]))).?)
+                            renderer.dependency(@backingInt(syntax_tree.token(segs[0]))) != null)
+                            try renderer.w(renderer.dependency(@backingInt(syntax_tree.token(segs[0]))).?)
                         else
-                            try r.node(x.prefix);
-                        if (x.kind != .simple) try r.w("::");
+                            try renderer.node(x.prefix);
+                        if (x.kind != .simple) try renderer.w("::");
                     }
                 }
                 switch (x.kind) {
                     .simple => {},
-                    .glob => try r.w("*"),
+                    .glob => try renderer.w("*"),
                     .nested => {
-                        try r.w("{");
-                        try r.list(x.children, ", ");
-                        try r.w("}");
+                        try renderer.w("{");
+                        try renderer.list(x.children, ", ");
+                        try renderer.w("}");
                     },
                 }
                 if (x.rename != .none) {
-                    try r.w(" as ");
-                    try r.word(x.rename);
+                    try renderer.w(" as ");
+                    try renderer.word(x.rename);
                 }
             },
             .generics => return error.InvalidTree,
             .param_lifetime => |x| {
-                try r.attrs(n, x.attrs);
-                try r.word(x.name);
-                try r.colon(x.bounds);
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.word(x.name);
+                try renderer.colon(x.bounds);
             },
             .param_type => |x| {
-                try r.attrs(n, x.attrs);
-                try r.word(x.name);
-                try r.colon(x.bounds);
-                try r.opt(" = ", x.default);
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.word(x.name);
+                try renderer.colon(x.bounds);
+                try renderer.opt(" = ", x.default);
             },
             .param_const => |x| {
-                try r.attrs(n, x.attrs);
-                try r.w("const ");
-                try r.word(x.name);
-                try r.wrapped(": ", x.ty, "");
-                try r.opt(" = ", x.default);
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.w("const ");
+                try renderer.word(x.name);
+                try renderer.wrapped(": ", x.ty, "");
+                try renderer.opt(" = ", x.default);
             },
             .where_bound => |x| {
-                try r.binder(x.binder);
-                try r.wrapped("", x.ty, ": ");
-                try r.list(x.bounds, " + ");
+                try renderer.binder(x.binder);
+                try renderer.wrapped("", x.ty, ": ");
+                try renderer.list(x.bounds, " + ");
             },
-            .where_const => |x| try r.wrapped("const ", x.value, ""),
+            .where_const => |x| try renderer.wrapped("const ", x.value, ""),
             .where_outlives => |x| {
-                try r.word(x.lifetime);
-                try r.w(": ");
-                try r.list(x.bounds, " + ");
+                try renderer.word(x.lifetime);
+                try renderer.w(": ");
+                try renderer.list(x.bounds, " + ");
             },
             .bound_trait => |x| {
-                try r.binder(x.binder);
-                try r.flags(x.flags, &.{ .{ is_const, const_word }, .{ "maybe_const", "[const]" } });
-                if (x.flags.maybe) try r.w("?");
-                if (x.flags.negative) try r.w("!");
-                try r.flags(x.flags, &.{.{ "is_async", "async" }});
-                try r.pathNode(x.path, false);
+                try renderer.binder(x.binder);
+                try renderer.flags(x.flags, &.{ .{ is_const, const_word }, .{ "maybe_const", "[const]" } });
+                if (x.flags.maybe) try renderer.w("?");
+                if (x.flags.negative) try renderer.w("!");
+                try renderer.flags(x.flags, &.{.{ "is_async", "async" }});
+                try renderer.pathNode(x.path, false);
             },
-            .bound_outlives => |x| try r.word(x.lifetime),
+            .bound_outlives => |x| try renderer.word(x.lifetime),
             .bound_use => |x| {
-                try r.w("use<");
-                try r.list(x.args, ", ");
-                try r.w(">");
+                try renderer.w("use<");
+                try renderer.list(x.args, ", ");
+                try renderer.w(">");
             },
-            .lifetime => try r.word(tr.token(n)),
+            .lifetime => try renderer.word(syntax_tree.token(node_id)),
             .data_unit => {},
             .data_tuple => |x| {
-                try r.w("(");
-                try r.list(x.fields, ", ");
-                try r.w(")");
+                try renderer.w("(");
+                try renderer.list(x.fields, ", ");
+                try renderer.w(")");
             },
             .data_record => |x| {
-                try r.w(" {");
-                if (r.count(x.fields) != 0) try r.lines(x.fields, ",");
-                try r.w("}");
+                try renderer.w(" {");
+                if (renderer.count(x.fields) != 0) try renderer.lines(x.fields, ",");
+                try renderer.w("}");
             },
             .field => |x| {
-                try r.attrs(n, x.attrs);
-                try r.vis(x.vis);
-                try r.flags(x.flags, &.{.{ is_unsafe, unsafe_word }});
-                try r.optWord(x.name, ": ");
-                try r.node(x.ty);
-                try r.opt(" = ", x.default);
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.vis(x.vis);
+                try renderer.flags(x.flags, &.{.{ is_unsafe, unsafe_word }});
+                try renderer.optWord(x.name, ": ");
+                try renderer.node(x.ty);
+                try renderer.opt(" = ", x.default);
             },
             .variant => |x| {
-                try r.attrs(n, x.attrs);
-                try r.word(x.name);
-                try r.node(x.data);
-                try r.opt(" = ", x.discriminant);
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.word(x.name);
+                try renderer.node(x.data);
+                try renderer.opt(" = ", x.discriminant);
             },
             .param => |x| {
-                try r.attrs(n, x.attrs);
-                try r.w(switch (x.mode) {
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.w(switch (x.mode) {
                     .rust, .look => "",
                     .change => mut_word,
                     .keep => "move ",
                 });
-                try r.opt("", x.pat);
+                try renderer.opt("", x.pat);
                 if (x.ty == .none) {
                     // Closures leave the type out; so does `...`.
-                    if (r.view.tokens.tags[@backingInt(tr.token(n))] == .dot_dot_dot) {
-                        try r.w("...");
-                    } else if (x.pat != .none and variadic(r, x.pat)) {
-                        try r.w(": ...");
+                    if (renderer.view.tokens.tags[@backingInt(syntax_tree.token(node_id))] == .dot_dot_dot) {
+                        try renderer.w("...");
+                    } else if (x.pat != .none and variadic(renderer, x.pat)) {
+                        try renderer.w(": ...");
                     }
-                } else try r.wrapped(if (r.gone(x.pat)) "" else ": ", x.ty, "");
+                } else try renderer.wrapped(if (renderer.gone(x.pat)) "" else ": ", x.ty, "");
             },
             .param_self => |x| {
-                try r.attrs(n, x.attrs);
+                try renderer.attrs(node_id, x.attrs);
                 // Foreign receivers still spell the borrow, even in 2027.
-                const pos = @backingInt(tr.token(n));
-                const first = r.view.tokens.tags[pos];
-                if (r.modes(pos) and first == .kw_move) try r.w("move ");
-                if (x.by_ref == .yes and (first == .amp or !r.modes(pos))) {
-                    try r.w("&");
-                    try r.optWord(x.lifetime, " ");
+                const pos = @backingInt(syntax_tree.token(node_id));
+                const first = renderer.view.tokens.tags[pos];
+                if (renderer.modes(pos) and first == .kw_move) try renderer.w("move ");
+                if (x.by_ref == .yes and (first == .amp or !renderer.modes(pos))) {
+                    try renderer.w("&");
+                    try renderer.optWord(x.lifetime, " ");
                 }
-                if (x.mutability == .mut) try r.w(mut_word);
-                try r.w("self");
-                if (tr.tag(x.ty) != .ty_self_implicit) try r.wrapped(": ", x.ty, "");
+                if (x.mutability == .mut) try renderer.w(mut_word);
+                try renderer.w("self");
+                if (syntax_tree.tag(x.ty) != .ty_self_implicit) try renderer.wrapped(": ", x.ty, "");
             },
-            .path => try r.pathNode(n, true),
+            .path => try renderer.pathNode(node_id, true),
             .segment => return error.InvalidTree,
             .angle_args => |x| {
-                try r.w("<");
-                try r.list(x.args, ", ");
-                try r.opt("; ", x.length);
-                try r.w(">");
+                try renderer.w("<");
+                try renderer.list(x.args, ", ");
+                try renderer.opt("; ", x.length);
+                try renderer.w(">");
             },
             .paren_args => |x| {
-                try r.w("(");
-                try r.list(x.inputs, ", ");
-                try r.w(")");
-                try r.opt(" -> ", x.output);
+                try renderer.w("(");
+                try renderer.list(x.inputs, ", ");
+                try renderer.w(")");
+                try renderer.opt(" -> ", x.output);
             },
-            .rtn_args => try r.w("(..)"),
-            .arg_const => |x| try r.node(x.value),
+            .rtn_args => try renderer.w("(..)"),
+            .arg_const => |x| try renderer.node(x.value),
             .assoc_eq => |x| {
-                try r.word(x.name);
-                try r.opt("", x.args);
-                try r.wrapped(" = ", x.value, "");
+                try renderer.word(x.name);
+                try renderer.opt("", x.args);
+                try renderer.wrapped(" = ", x.value, "");
             },
             .assoc_bound => |x| {
-                try r.word(x.name);
-                try r.opt("", x.args);
-                try r.w(": ");
-                try r.list(x.bounds, " + ");
+                try renderer.word(x.name);
+                try renderer.opt("", x.args);
+                try renderer.w(": ");
+                try renderer.list(x.bounds, " + ");
             },
 
-            .ty_path => |x| try r.pathNode(x.path, false),
+            .ty_path => |x| try renderer.pathNode(x.path, false),
             .ty_ref => |x| {
-                try r.w("&");
-                try r.optWord(x.lifetime, " ");
-                if (x.mutability == .mut) try r.w(mut_word);
-                try r.node(x.ty);
+                try renderer.w("&");
+                try renderer.optWord(x.lifetime, " ");
+                if (x.mutability == .mut) try renderer.w(mut_word);
+                try renderer.node(x.ty);
             },
-            .ty_ptr => |x| try r.wrapped(if (x.mutability == .mut) "*mut " else "*const ", x.ty, ""),
-            .ty_slice => |x| try r.wrapped("[", x.elem, "]"),
+            .ty_ptr => |x| try renderer.wrapped(if (x.mutability == .mut) "*mut " else "*const ", x.ty, ""),
+            .ty_slice => |x| try renderer.wrapped("[", x.elem, "]"),
             .ty_array => |x| {
-                try r.wrapped("[", x.elem, "; ");
-                try r.wrapped("", x.len, "]");
+                try renderer.wrapped("[", x.elem, "; ");
+                try renderer.wrapped("", x.len, "]");
             },
-            .ty_tuple => |x| try r.tuple(x.elems),
-            .ty_union => |x| try r.list(x.elems, " | "),
-            .ty_paren => |x| try r.wrapped("(", x.ty, ")"),
-            .ty_never => try r.w("!"),
-            .ty_infer => try r.w("_"),
+            .ty_tuple => |x| try renderer.tuple(x.elems),
+            .ty_union => |x| try renderer.list(x.elems, " | "),
+            .ty_paren => |x| try renderer.wrapped("(", x.ty, ")"),
+            .ty_never => try renderer.w("!"),
+            .ty_infer => try renderer.w("_"),
             .ty_impl => |x| {
-                try r.w("impl ");
-                try r.list(x.bounds, " + ");
+                try renderer.w("impl ");
+                try renderer.list(x.bounds, " + ");
             },
             .ty_dyn => |x| {
-                if (x.bare == .no) try r.w("dyn ");
-                try r.list(x.bounds, " + ");
+                if (x.bare == .no) try renderer.w("dyn ");
+                try renderer.list(x.bounds, " + ");
             },
             .ty_fn => |x| {
-                try r.binder(x.binder);
-                try r.flags(x.flags, &.{ .{ is_unsafe, unsafe_word }, .{ "is_extern", "extern" } });
-                try r.optWord(x.abi, " ");
-                if (x.flags.pure) try r.w("pure ");
-                try r.w("fn(");
-                try r.list(x.params, ", ");
-                try r.w(")");
-                try r.opt(" -> ", x.ret);
+                try renderer.binder(x.binder);
+                try renderer.flags(x.flags, &.{ .{ is_unsafe, unsafe_word }, .{ "is_extern", "extern" } });
+                try renderer.optWord(x.abi, " ");
+                if (x.flags.pure) try renderer.w("pure ");
+                try renderer.w("fn(");
+                try renderer.list(x.params, ", ");
+                try renderer.w(")");
+                try renderer.opt(" -> ", x.ret);
             },
-            .ty_macro => |x| try r.macro(n, x.path, x.args, x.open, "", ""),
+            .ty_macro => |x| try renderer.macro(node_id, x.path, x.args, x.open, "", ""),
             .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder => return error.UnprintableConstruct,
             .ty_pattern => |x| {
-                try r.node(x.ty);
-                if (x.pat == .none) try r.w(" is !null") else try r.wrapped(" is ", x.pat, "");
+                try renderer.node(x.ty);
+                if (x.pat == .none) try renderer.w(" is !null") else try renderer.wrapped(" is ", x.pat, "");
             },
             .ty_self_implicit => {},
 
-            .pat_wild => try r.w("_"),
-            .pat_rest => try r.w(".."),
-            .pat_never => try r.w("!"),
+            .pat_wild => try renderer.w("_"),
+            .pat_rest => try renderer.w(".."),
+            .pat_never => try renderer.w("!"),
             .pat_bind => |x| {
-                if (x.flags.is_mut) try r.w(mut_word);
-                if (x.flags.by_ref) try r.w("ref ");
-                if (x.flags.ref_mut) try r.w(mut_word);
-                try r.binding(n, x.name);
-                try r.opt(" @ ", x.sub);
+                if (x.flags.is_mut) try renderer.w(mut_word);
+                if (x.flags.by_ref) try renderer.w("ref ");
+                if (x.flags.ref_mut) try renderer.w(mut_word);
+                try renderer.binding(node_id, x.name);
+                try renderer.opt(" @ ", x.sub);
             },
-            .pat_path => |x| try r.node(x.path),
-            .pat_lit => |x| try r.node(x.value),
+            .pat_path => |x| try renderer.node(x.path),
+            .pat_lit => |x| try renderer.node(x.value),
             .pat_range => |x| {
-                try r.opt("", x.start);
-                try r.w(if (x.kind == .closed) "..=" else "..");
-                try r.opt("", x.end);
+                try renderer.opt("", x.start);
+                try renderer.w(if (x.kind == .closed) "..=" else "..");
+                try renderer.opt("", x.end);
             },
-            .pat_ref => |x| try r.wrapped(if (x.mutability == .mut) "&mut " else "&", x.pat, ""),
-            .pat_deref => |x| try r.wrapped("builtin # deref(", x.pat, ")"),
-            .pat_box => |x| try r.wrapped("box ", x.pat, ""),
+            .pat_ref => |x| try renderer.wrapped(if (x.mutability == .mut) "&mut " else "&", x.pat, ""),
+            .pat_deref => |x| try renderer.wrapped("builtin # deref(", x.pat, ")"),
+            .pat_box => |x| try renderer.wrapped("box ", x.pat, ""),
             .pat_tuple => |x| {
                 // `(..)` and `(a, ..)` have no last comma to keep.
-                const all = tr.list(x.elems);
-                if (r.count(x.elems) == 1 and all.len == 1 and tr.tag(all[0]) == .pat_rest) {
-                    try r.w("(..)");
+                const all = syntax_tree.list(x.elems);
+                if (renderer.count(x.elems) == 1 and all.len == 1 and syntax_tree.tag(all[0]) == .pat_rest) {
+                    try renderer.w("(..)");
                 } else {
-                    try r.tuple(x.elems);
+                    try renderer.tuple(x.elems);
                 }
             },
             .pat_slice => |x| {
-                try r.w("[");
-                try r.list(x.elems, ", ");
-                try r.w("]");
+                try renderer.w("[");
+                try renderer.list(x.elems, ", ");
+                try renderer.w("]");
             },
             .pat_tuple_struct => |x| {
-                try r.wrapped("", x.path, "(");
-                try r.list(x.elems, ", ");
-                try r.w(")");
+                try renderer.wrapped("", x.path, "(");
+                try renderer.list(x.elems, ", ");
+                try renderer.w(")");
             },
             .pat_struct => |x| {
-                try r.wrapped("", x.path, " { ");
-                try r.list(x.fields, ", ");
-                if (x.rest == .yes) try r.w(if (r.count(x.fields) != 0) ", .." else "..");
-                try r.w(" }");
+                try renderer.wrapped("", x.path, " { ");
+                try renderer.list(x.fields, ", ");
+                if (x.rest == .yes) try renderer.w(if (renderer.count(x.fields) != 0) ", .." else "..");
+                try renderer.w(" }");
             },
             .pat_field => |x| {
-                try r.attrs(n, x.attrs);
-                if (x.shorthand == .no or r.madeName(x.name)) {
-                    try r.word(x.name);
-                    try r.w(": ");
+                try renderer.attrs(node_id, x.attrs);
+                if (x.shorthand == .no or renderer.madeName(x.name)) {
+                    try renderer.word(x.name);
+                    try renderer.w(": ");
                 }
-                try r.node(x.pat);
+                try renderer.node(x.pat);
             },
-            .pat_or => |x| try r.list(x.alts, " | "),
-            .pat_paren => |x| try r.wrapped("(", x.pat, ")"),
+            .pat_or => |x| try renderer.list(x.alts, " | "),
+            .pat_paren => |x| try renderer.wrapped("(", x.pat, ")"),
             .pat_guard => |x| {
-                try r.node(x.pat);
-                try r.wrapped(" if ", x.cond, "");
+                try renderer.node(x.pat);
+                try renderer.wrapped(" if ", x.cond, "");
             },
-            .pat_macro => |x| try r.macro(n, x.path, x.args, x.open, "", ""),
+            .pat_macro => |x| try renderer.macro(node_id, x.path, x.args, x.open, "", ""),
 
             .stmt_let => |x| {
-                try r.attrs(n, x.attrs);
-                if (x.is_super == .yes) try r.w("super ");
-                try r.wrapped("let ", x.pat, "");
-                try r.opt(": ", x.ty);
-                try r.opt(" = ", x.init);
-                try r.opt(" else ", x.else_);
-                try r.w(";");
+                try renderer.attrs(node_id, x.attrs);
+                if (x.is_super == .yes) try renderer.w("super ");
+                try renderer.wrapped("let ", x.pat, "");
+                try renderer.opt(": ", x.ty);
+                try renderer.opt(" = ", x.init);
+                try renderer.opt(" else ", x.else_);
+                try renderer.w(";");
             },
             .stmt_expr => |x| {
-                try r.attrs(n, x.attrs);
-                try r.node(x.value);
-                if (x.semi == .yes) try r.w(";");
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.node(x.value);
+                if (x.semi == .yes) try renderer.w(";");
             },
             .stmt_macro => |x| {
-                if (r.output(n, x.path)) |out| {
-                    const m = r.enter(out.buffer);
-                    defer r.leave(m);
-                    if (r.tree.tag(out.node) == .block) {
-                        return r.statements(r.tree.as(.block, out.node).stmts, x.semi == .yes);
+                if (renderer.output(node_id, x.path)) |out| {
+                    const m = renderer.enter(out.buffer);
+                    defer renderer.leave(m);
+                    if (renderer.tree.tag(out.node) == .block) {
+                        return renderer.statements(renderer.tree.as(.block, out.node).stmts, x.semi == .yes);
                     }
-                    try r.node(out.node);
-                    if (x.semi == .yes) try r.w(";");
+                    try renderer.node(out.node);
+                    if (x.semi == .yes) try renderer.w(";");
                     return;
                 }
-                try r.invocation(x.path, x.args, x.open);
-                if (x.semi == .yes) try r.w(";");
+                try renderer.invocation(x.path, x.args, x.open);
+                if (x.semi == .yes) try renderer.w(";");
             },
-            .stmt_empty => try r.w(";"),
+            .stmt_empty => try renderer.w(";"),
 
-            .block => try r.block(n),
-            .lit => try r.word(tr.token(n)),
-            .expr_path => |x| try r.node(x.path),
-            .expr_unary => |x| try r.wrapped(switch (x.op) {
+            .block => try renderer.block(node_id),
+            .lit => try renderer.word(syntax_tree.token(node_id)),
+            .expr_path => |x| try renderer.node(x.path),
+            .expr_unary => |x| try renderer.wrapped(switch (x.op) {
                 .neg => "-",
                 .not => "!",
                 .deref => "*",
             }, x.value, ""),
             inline .expr_binary, .expr_assign_op => |x| {
-                try r.node(x.lhs);
-                try r.w(" ");
-                try r.w(r.view.word(@backingInt(x.op_token)));
-                try r.w(" ");
-                try r.node(x.rhs);
+                try renderer.node(x.lhs);
+                try renderer.w(" ");
+                try renderer.w(renderer.view.word(@backingInt(x.op_token)));
+                try renderer.w(" ");
+                try renderer.node(x.rhs);
             },
             .expr_assign => |x| {
-                try r.node(x.lhs);
-                try r.wrapped(" = ", x.rhs, "");
+                try renderer.node(x.lhs);
+                try renderer.wrapped(" = ", x.rhs, "");
             },
-            .expr_borrow => |x| try r.wrapped(switch (x.raw) {
+            .expr_borrow => |x| try renderer.wrapped(switch (x.raw) {
                 .not => if (x.mutability == .mut) "&mut " else "&",
                 .raw_const => "&raw const ",
                 .raw_mut => "&raw mut ",
             }, x.value, ""),
-            .expr_mode => |x| try r.wrapped(switch (x.mode) {
+            .expr_mode => |x| try renderer.wrapped(switch (x.mode) {
                 .change => mut_word,
                 .keep => "move ",
                 .rust, .look => return error.InvalidTree,
@@ -1121,190 +1121,192 @@ pub const Render = struct {
             // The parser retains the parentheses that override precedence
             // (including a left-nested `??`) as expr_paren nodes.
             .expr_is => |x| {
-                try r.node(x.value);
-                try r.opt(" is ", x.pat);
+                try renderer.node(x.value);
+                try renderer.opt(" is ", x.pat);
             },
             .expr_default => |x| {
-                try r.node(x.value);
-                try r.opt(" ?? ", x.other);
+                try renderer.node(x.value);
+                try renderer.opt(" ?? ", x.other);
             },
             .expr_text => {
-                try r.w("f");
-                try r.word(tr.token(n));
+                try renderer.w("f");
+                try renderer.word(syntax_tree.token(node_id));
             },
             .from_source => |x| {
-                try r.word(x.name);
+                try renderer.word(x.name);
                 if (x.field.unwrap()) |field| {
-                    try r.w(".");
-                    try r.word(field);
+                    try renderer.w(".");
+                    try renderer.word(field);
                 }
             },
             .expr_cast => |x| {
-                try r.node(x.value);
-                try r.wrapped(" as ", x.ty, "");
+                try renderer.node(x.value);
+                try renderer.wrapped(" as ", x.ty, "");
             },
             .expr_range => |x| {
-                try r.opt("", x.start);
-                try r.w(if (x.kind == .closed) "..=" else "..");
-                try r.opt("", x.end);
+                try renderer.opt("", x.start);
+                try renderer.w(if (x.kind == .closed) "..=" else "..");
+                try renderer.opt("", x.end);
             },
             .expr_call => |x| {
-                try r.wrapped("", x.callee, "(");
-                try r.list(x.args, ", ");
-                try r.w(")");
+                try renderer.wrapped("", x.callee, "(");
+                try renderer.list(x.args, ", ");
+                try renderer.w(")");
             },
             .expr_method => |x| {
-                try r.wrapped("", x.receiver, ".");
-                try r.word(x.name);
-                try r.opt("::", x.generics);
-                try r.w("(");
-                try r.list(x.args, ", ");
-                try r.w(")");
+                try renderer.wrapped("", x.receiver, ".");
+                try renderer.word(x.name);
+                try renderer.opt("::", x.generics);
+                try renderer.w("(");
+                try renderer.list(x.args, ", ");
+                try renderer.w(")");
             },
             .expr_field => |x| {
-                try r.wrapped("", x.value, ".");
-                const s = r.view.word(@backingInt(x.name));
-                const dot = mem.indexOfScalar(u8, s, '.') orelse s.len;
+                try renderer.wrapped("", x.value, ".");
+                const spelling = renderer.view.word(@backingInt(x.name));
+                const dot = mem.indexOfScalar(u8, spelling, '.') orelse spelling.len;
                 switch (x.part) {
-                    .whole => try r.word(x.name),
-                    .first => try r.w(s[0..dot]),
-                    .second => try r.w(s[@min(s.len, dot + 1)..]),
+                    .whole => try renderer.word(x.name),
+                    .first => try renderer.w(spelling[0..dot]),
+                    .second => try renderer.w(spelling[@min(spelling.len, dot + 1)..]),
                 }
             },
             .expr_index => |x| {
-                try r.wrapped("", x.value, "[");
-                try r.wrapped("", x.index, "]");
+                try renderer.wrapped("", x.value, "[");
+                try renderer.wrapped("", x.index, "]");
             },
             .expr_member => return error.UnprintableConstruct,
             .expr_try => |x| {
-                try r.node(x.value);
-                if (tr.tag(x.value) == .expr_try and r.modes(@backingInt(tr.token(n)))) try r.w(" ");
-                try r.w("?");
+                try renderer.node(x.value);
+                if (syntax_tree.tag(x.value) == .expr_try and renderer.modes(@backingInt(syntax_tree.token(node_id)))) {
+                    try renderer.w(" ");
+                }
+                try renderer.w("?");
             },
-            .expr_await => |x| try r.wrapped("", x.value, ".await"),
+            .expr_await => |x| try renderer.wrapped("", x.value, ".await"),
             .expr_if => |x| {
-                try r.wrapped("if ", x.cond, " ");
-                try r.node(x.then);
-                try r.opt(" else ", x.else_);
+                try renderer.wrapped("if ", x.cond, " ");
+                try renderer.node(x.then);
+                try renderer.opt(" else ", x.else_);
             },
             .expr_let => |x| {
-                try r.wrapped("let ", x.pat, " = ");
-                try r.node(x.value);
+                try renderer.wrapped("let ", x.pat, " = ");
+                try renderer.node(x.value);
             },
             .expr_match => |x| {
-                try r.wrapped("match ", x.value, " {");
-                try r.lines(x.arms, ",");
-                try r.w("}");
+                try renderer.wrapped("match ", x.value, " {");
+                try renderer.lines(x.arms, ",");
+                try renderer.w("}");
             },
             .arm => |x| {
-                try r.attrs(n, x.attrs);
-                try r.node(x.pat);
-                try r.opt(" if ", x.guard);
-                try r.wrapped(" => ", x.body, "");
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.node(x.pat);
+                try renderer.opt(" if ", x.guard);
+                try renderer.wrapped(" => ", x.body, "");
             },
             .expr_with => return error.UnprintableConstruct,
             .expr_while => |x| {
-                try r.optWord(x.label, ": ");
-                try r.wrapped("while ", x.cond, " ");
-                try r.node(x.body);
+                try renderer.optWord(x.label, ": ");
+                try renderer.wrapped("while ", x.cond, " ");
+                try renderer.node(x.body);
             },
             .expr_for => |x| {
                 if (x.kind == .@"inline") return error.UnprintableConstruct;
-                try r.optWord(x.label, ": ");
-                try r.wrapped(if (x.kind == .await) "for await " else "for ", x.pat, " in ");
-                try r.wrapped("", x.iter, " ");
-                try r.node(x.body);
+                try renderer.optWord(x.label, ": ");
+                try renderer.wrapped(if (x.kind == .await) "for await " else "for ", x.pat, " in ");
+                try renderer.wrapped("", x.iter, " ");
+                try renderer.node(x.body);
             },
             .expr_loop => |x| {
-                try r.optWord(x.label, ": ");
-                try r.wrapped("loop ", x.body, "");
+                try renderer.optWord(x.label, ": ");
+                try renderer.wrapped("loop ", x.body, "");
             },
             .expr_break => |x| {
-                try r.w("break");
+                try renderer.w("break");
                 if (x.label != .none) {
-                    try r.w(" ");
-                    try r.word(x.label);
+                    try renderer.w(" ");
+                    try renderer.word(x.label);
                 }
-                try r.opt(" ", x.value);
+                try renderer.opt(" ", x.value);
             },
             .expr_continue => |x| {
-                try r.w("continue");
+                try renderer.w("continue");
                 if (x.label != .none) {
-                    try r.w(" ");
-                    try r.word(x.label);
+                    try renderer.w(" ");
+                    try renderer.word(x.label);
                 }
             },
             .expr_return => |x| {
-                try r.w("return");
-                try r.opt(" ", x.value);
+                try renderer.w("return");
+                try renderer.opt(" ", x.value);
             },
             .expr_yield => |x| {
-                try r.w("yield");
-                try r.opt(" ", x.value);
+                try renderer.w("yield");
+                try renderer.opt(" ", x.value);
             },
-            .expr_become => |x| try r.wrapped("become ", x.value, ""),
+            .expr_become => |x| try renderer.wrapped("become ", x.value, ""),
             .expr_yeet => |x| {
-                try r.w("do yeet");
-                try r.opt(" ", x.value);
+                try renderer.w("do yeet");
+                try renderer.opt(" ", x.value);
             },
-            .expr_closure => |x| if (x.flags.row) try r.node(x.body) else {
-                try r.binder(x.binder);
-                try r.flags(
+            .expr_closure => |x| if (x.flags.row) try renderer.node(x.body) else {
+                try renderer.binder(x.binder);
+                try renderer.flags(
                     x.flags,
                     &.{
                         .{ is_const, const_word }, .{ "is_static", "static" }, .{ "is_async", "async" },
                         .{ "is_gen", "gen" },      .{ "is_move", "move" },
                     },
                 );
-                try r.w("|");
-                try r.list(x.params, ", ");
-                try r.w("|");
-                try r.opt(" -> ", x.ret);
-                try r.wrapped(" ", x.body, "");
+                try renderer.w("|");
+                try renderer.list(x.params, ", ");
+                try renderer.w("|");
+                try renderer.opt(" -> ", x.ret);
+                try renderer.wrapped(" ", x.body, "");
             },
-            .expr_tuple => |x| try r.tuple(x.elems),
+            .expr_tuple => |x| try renderer.tuple(x.elems),
             .expr_array => |x| {
-                try r.w("[");
-                try r.list(x.elems, ", ");
-                try r.w("]");
+                try renderer.w("[");
+                try renderer.list(x.elems, ", ");
+                try renderer.w("]");
             },
             .expr_repeat => |x| {
-                try r.wrapped("[", x.value, "; ");
-                try r.wrapped("", x.len, "]");
+                try renderer.wrapped("[", x.value, "; ");
+                try renderer.wrapped("", x.len, "]");
             },
             .expr_struct => |x| {
-                try r.wrapped("", x.path, " { ");
-                try r.list(x.fields, ", ");
-                const comma: S = if (r.count(x.fields) != 0) ", " else "";
-                if (x.rest == .yes or !r.gone(x.base)) try r.w(comma);
-                if (x.rest == .yes) try r.w("..");
-                try r.opt("..", x.base);
-                try r.w(" }");
+                try renderer.wrapped("", x.path, " { ");
+                try renderer.list(x.fields, ", ");
+                const comma: S = if (renderer.count(x.fields) != 0) ", " else "";
+                if (x.rest == .yes or !renderer.gone(x.base)) try renderer.w(comma);
+                if (x.rest == .yes) try renderer.w("..");
+                try renderer.opt("..", x.base);
+                try renderer.w(" }");
             },
             .expr_struct_field => |x| {
-                try r.attrs(n, x.attrs);
+                try renderer.attrs(node_id, x.attrs);
                 // An edited value needs the name it stood for.
-                if (x.shorthand == .no or r.edit(x.value) != .keep or r.madeName(x.name)) {
-                    try r.word(x.name);
-                    try r.w(": ");
+                if (x.shorthand == .no or renderer.edit(x.value) != .keep or renderer.madeName(x.name)) {
+                    try renderer.word(x.name);
+                    try renderer.w(": ");
                 }
-                try r.node(x.value);
+                try renderer.node(x.value);
             },
-            .expr_paren => |x| try r.wrapped("(", x.value, ")"),
-            .expr_infer => try r.w("_"),
+            .expr_paren => |x| try renderer.wrapped("(", x.value, ")"),
+            .expr_infer => try renderer.w("_"),
             .expr_row => {},
             .expr_builtin => |x| {
-                try r.w("builtin # ");
-                try r.word(x.name);
-                try r.w("(");
-                try r.range(x.args);
-                try r.w(")");
+                try renderer.w("builtin # ");
+                try renderer.word(x.name);
+                try renderer.w("(");
+                try renderer.range(x.args);
+                try renderer.w(")");
             },
             // An expansion is one expression whatever stands around it.
-            .expr_macro => |x| try r.macro(n, x.path, x.args, x.open, "(", ")"),
+            .expr_macro => |x| try renderer.macro(node_id, x.path, x.args, x.open, "(", ")"),
             .expr_attrs => |x| {
-                try r.attrs(n, x.attrs);
-                try r.node(x.value);
+                try renderer.attrs(node_id, x.attrs);
+                try renderer.node(x.value);
             },
         }
     }

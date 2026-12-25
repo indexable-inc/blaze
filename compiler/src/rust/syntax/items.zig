@@ -252,21 +252,21 @@ fn functionBody(p: *P) E!I {
     return p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
 }
 
-fn itemIn(p: *P, outer: L, home: Home) E!I {
-    try p.enter();
-    defer p.leave();
-    const at = p.at();
+fn itemIn(parser: *P, outer: L, home: Home) E!I {
+    try parser.enter();
+    defer parser.leave();
+    const item_start = parser.at();
     var attrs = outer;
-    if (p.word("test") and
-        p.tokens.editionAt(p.pos).isBlaze() and
-        (p.identAt(1) or p.peek(1) == .str_lit or p.peek(1) == .raw_str_lit))
+    if (parser.word("test") and
+        parser.tokens.editionAt(parser.pos).isBlaze() and
+        (parser.identAt(1) or parser.peek(1) == .str_lit or parser.peek(1) == .raw_str_lit))
     {
-        if (home != .module) return p.fail("write a test in a module");
-        _ = p.bump();
-        if (!p.ident() or p.peek(1) != .l_brace) return p.fail("write a test as `test name { ... }`");
-        const name = try p.name();
-        const body = try functionBody(p);
-        return p.add(at, .{ .item_fn = .{
+        if (home != .module) return parser.fail("write a test in a module");
+        _ = parser.bump();
+        if (!parser.ident() or parser.peek(1) != .l_brace) return parser.fail("write a test as `test name { ... }`");
+        const name = try parser.name();
+        const body = try functionBody(parser);
+        return parser.add(item_start, .{ .item_fn = .{
             .attrs = attrs,
             .vis = .none,
             .flags = .{ .runner = true },
@@ -278,124 +278,137 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             .body = body,
         } });
     }
-    const vis = try a.vis(p);
-    var f: t.ItemFlags = .{};
-    var ff: t.FnFlags = .{};
+    const vis = try a.vis(parser);
+    var item_flags: t.ItemFlags = .{};
+    var fn_flags: t.FnFlags = .{};
     var abi: t.OptToken = .none;
     var restriction: I = .none;
     var hazards: ?hazard.Set = null;
     while (true) {
-        switch (p.tag()) {
-            .kw_default => if (starts(p)) {
-                f.is_default = true;
+        switch (parser.tag()) {
+            .kw_default => if (starts(parser)) {
+                item_flags.is_default = true;
             } else break,
-            .kw_auto => if (starts(p)) {
-                f.is_auto = true;
+            .kw_auto => if (starts(parser)) {
+                item_flags.is_auto = true;
             } else break,
             .kw_unsafe => {
-                f.is_unsafe = true;
-                if (p.peek(1) == .l_paren) {
-                    _ = p.bump();
-                    hazards = try hazard.grant(p);
+                item_flags.is_unsafe = true;
+                if (parser.peek(1) == .l_paren) {
+                    _ = parser.bump();
+                    hazards = try hazard.grant(parser);
                     continue;
                 }
             },
             .kw_async => {
-                try p.rustWaiting("remove async before fn and call it directly, any function can wait");
-                ff.is_async = true;
+                try parser.rustWaiting("remove async before fn and call it directly, any function can wait");
+                fn_flags.is_async = true;
             },
-            .kw_gen => ff.is_gen = true,
-            .kw_const => switch (p.peek(1)) {
-                .kw_trait, .kw_impl, .kw_fn, .kw_unsafe, .kw_async, .kw_gen, .kw_extern, .kw_auto => f.is_const = true,
+            .kw_gen => fn_flags.is_gen = true,
+            .kw_const => switch (parser.peek(1)) {
+                .kw_trait,
+                .kw_impl,
+                .kw_fn,
+                .kw_unsafe,
+                .kw_async,
+                .kw_gen,
+                .kw_extern,
+                .kw_auto,
+                => item_flags.is_const = true,
                 else => break,
             },
             .kw_impl => {
-                if (p.peek(1) != .l_paren or
-                    !(p.peek(2) == .kw_in or
-                        ((p.peek(2) == .kw_crate or p.peek(2) == .kw_self or p.peek(2) == .kw_super) and
-                            p.peek(3) == .r_paren)))
+                if (parser.peek(1) != .l_paren or
+                    !(parser.peek(2) == .kw_in or
+                        ((parser.peek(2) == .kw_crate or parser.peek(2) == .kw_self or parser.peek(2) == .kw_super) and
+                            parser.peek(3) == .r_paren)))
                 {
                     break;
                 }
-                restriction = try a.restricted(p, p.bump());
+                restriction = try a.restricted(parser, parser.bump());
                 continue;
             },
             .kw_extern => {
-                _ = p.bump();
-                if (p.eat(.kw_crate)) {
-                    const name = if (p.tag() == .kw_self) p.bump() else try p.name();
-                    const rename = try alias(p);
-                    _ = try p.expect(.semi);
-                    return p.add(at, .{ .item_extern_crate = .{
+                _ = parser.bump();
+                if (parser.eat(.kw_crate)) {
+                    const name = if (parser.tag() == .kw_self) parser.bump() else try parser.name();
+                    const rename = try alias(parser);
+                    _ = try parser.expect(.semi);
+                    return parser.add(item_start, .{ .item_extern_crate = .{
                         .attrs = attrs,
                         .vis = vis,
                         .name = name,
                         .rename = rename,
                     } });
                 }
-                ff.is_extern = true;
-                if (p.tag() == .str_lit or p.tag() == .raw_str_lit) abi = p.opt(p.bump());
-                if (p.tag() == .l_brace) {
-                    const list = try members(p, &attrs, .foreign);
-                    return p.add(at, .{ .item_foreign_mod = .{
+                fn_flags.is_extern = true;
+                if (parser.tag() == .str_lit or parser.tag() == .raw_str_lit) abi = parser.opt(parser.bump());
+                if (parser.tag() == .l_brace) {
+                    const list = try members(parser, &attrs, .foreign);
+                    return parser.add(item_start, .{ .item_foreign_mod = .{
                         .attrs = attrs,
                         .vis = vis,
-                        .flags = f,
+                        .flags = item_flags,
                         .abi = abi,
                         .items = list,
                     } });
                 }
                 continue;
             },
-            else => if (p.word("final") and starts(p)) {
-                ff.is_final = true;
-            } else if (p.word("safe") and starts(p)) {
-                f.is_safe = true;
+            else => if (parser.word("final") and starts(parser)) {
+                fn_flags.is_final = true;
+            } else if (parser.word("safe") and starts(parser)) {
+                item_flags.is_safe = true;
             } else break,
         }
-        _ = p.bump();
+        _ = parser.bump();
     }
-    if (types.atPureFn(p)) {
-        ff.pure = true;
-        _ = p.bump();
+    if (types.atPureFn(parser)) {
+        fn_flags.pure = true;
+        _ = parser.bump();
     }
-    if (restriction != .none and p.tag() != .kw_trait) return p.fail("expected trait after impl restriction");
-    if (hazards != null and p.tag() != .kw_fn) return p.fail("only a function or a block names hazards");
-    if (p.eat(.kw_fn)) {
-        ff.names_hazard = f.is_unsafe and hazards != null;
-        ff.is_const = f.is_const;
-        ff.is_safe = f.is_safe;
-        ff.is_unsafe = f.is_unsafe;
-        ff.is_default = f.is_default;
-        if (f.is_unsafe and hazards == null) {
-            hazards = if (p.tokens.editionAt(@backingInt(at)).isBlaze())
-                return p.fail(hazard.unnamed)
+    if (restriction != .none and parser.tag() != .kw_trait) return parser.fail("expected trait after impl restriction");
+    if (hazards != null and parser.tag() != .kw_fn) return parser.fail("only a function or a block names hazards");
+    if (parser.eat(.kw_fn)) {
+        fn_flags.names_hazard = item_flags.is_unsafe and hazards != null;
+        fn_flags.is_const = item_flags.is_const;
+        fn_flags.is_safe = item_flags.is_safe;
+        fn_flags.is_unsafe = item_flags.is_unsafe;
+        fn_flags.is_default = item_flags.is_default;
+        if (item_flags.is_unsafe and hazards == null) {
+            hazards = if (parser.tokens.editionAt(@backingInt(item_start)).isBlaze())
+                return parser.fail(hazard.unnamed)
             else
                 .{ .contract = true };
         }
-        const name = try p.name();
-        const g = try G.begin(p);
-        var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item, abi);
-        const ret: I = if (p.eat(.arrow)) blk: {
-            try types.returned(p);
-            break :blk try types.signed(p);
-        } else if (atYields(p)) try yields(p, &ff) else try types.failing(p, p.at(), .none);
+        const name = try parser.name();
+        const generic_params = try G.begin(parser);
+        var params = try types.parameters(parser, &fn_flags, if (home == .foreign) .foreign else .item, abi);
+        const ret: I = if (parser.eat(.arrow)) blk: {
+            try types.returned(parser);
+            break :blk try types.signed(parser);
+        } else if (atYields(parser)) try yields(parser, &fn_flags) else try types.failing(parser, parser.at(), .none);
         const from: L = if (ret != .none and
-            p.word("from") and
-            @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos))) try sources(p) else .{};
-        var generics: ?I = if (p.tag() == .kw_where) try g.finish(p) else null;
-        const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
-        if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
-        if (using != .none) params = try types.usingParameters(p, params);
-        if (generics == null and p.tag() == .kw_where) generics = try g.finish(p);
-        const effects = try types.effectRow(p);
-        attrs = try a.merge(p, try a.merge(p, attrs, try ranges(p, params, ret)), try clauses(p));
-        const signature = generics orelse try g.finish(p);
-        const body: I = if (p.eat(.semi)) .none else try functionBody(p);
-        return p.add(at, .{ .item_fn = .{
+            parser.word("from") and
+            @import("../edition.zig").enabled(.modes, parser.tokens.editionAt(parser.pos)))
+            try sources(parser)
+        else
+            .{};
+        var generics: ?I = if (parser.tag() == .kw_where) try generic_params.finish(parser) else null;
+        const using: t.OptToken = if (paths.atUsing(parser)) parser.opt(parser.bump()) else .none;
+        if (using != .none and fn_flags.variadic) {
+            return parser.fail("a function takes either `...` or `using` parameters");
+        }
+        if (using != .none) params = try types.usingParameters(parser, params);
+        if (generics == null and parser.tag() == .kw_where) generics = try generic_params.finish(parser);
+        const effects = try types.effectRow(parser);
+        attrs = try a.merge(parser, try a.merge(parser, attrs, try ranges(parser, params, ret)), try clauses(parser));
+        const signature = generics orelse try generic_params.finish(parser);
+        const body: I = if (parser.eat(.semi)) .none else try functionBody(parser);
+        return parser.add(item_start, .{ .item_fn = .{
             .attrs = attrs,
             .vis = vis,
-            .flags = ff,
+            .flags = fn_flags,
             .name = name,
             .abi = abi,
             .hazards = hazards orelse .{},
@@ -408,112 +421,121 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             .body = body,
         } });
     }
-    if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
-    if (p.eat(.kw_mod)) {
-        const name = try p.name();
-        const file = p.eat(.semi);
-        const list: L = if (file) .{} else try members(p, &attrs, .module);
-        return p.add(at, .{ .item_mod = .{
+    if (fn_flags.is_async or fn_flags.is_gen or fn_flags.is_extern) {
+        return parser.fail("expected function after qualifiers");
+    }
+    if (parser.eat(.kw_mod)) {
+        const name = try parser.name();
+        const file = parser.eat(.semi);
+        const list: L = if (file) .{} else try members(parser, &attrs, .module);
+        return parser.add(item_start, .{ .item_mod = .{
             .attrs = attrs,
             .vis = vis,
-            .flags = f,
+            .flags = item_flags,
             .name = name,
             .inline_ = if (file) .file else .inline_,
             .items = list,
         } });
     }
-    if (p.eat(.kw_use)) {
-        const tree = try useTree(p);
-        _ = try p.expect(.semi);
-        return p.add(at, .{ .item_use = .{ .attrs = attrs, .vis = vis, .tree = tree } });
+    if (parser.eat(.kw_use)) {
+        const tree = try useTree(parser);
+        _ = try parser.expect(.semi);
+        return parser.add(item_start, .{ .item_use = .{ .attrs = attrs, .vis = vis, .tree = tree } });
     }
-    if (p.eat(.kw_impl)) {
+    if (parser.eat(.kw_impl)) {
         // Distinguish projected self types from parameter lists.
-        const projection = p.tag() == .lt and switch (p.peek(1)) {
+        const projection = parser.tag() == .lt and switch (parser.peek(1)) {
             .kw_const, .lifetime, .pound, .gt => false,
-            else => switch (p.peek(2)) {
+            else => switch (parser.peek(2)) {
                 .colon, .gt, .comma, .eq => false,
                 else => true,
             },
         };
-        const g: G = if (projection) .{ .at = p.at(), .params = .{}, .explicit = false } else try G.begin(p);
-        if (p.tokens.extensions and p.ident() and p.peek(1) == .colon) {
-            return p.fail("implement the trait on a wrapper type");
+        const generic_params: G = if (projection)
+            .{ .at = parser.at(), .params = .{}, .explicit = false }
+        else
+            try G.begin(parser);
+        if (parser.tokens.extensions and parser.ident() and parser.peek(1) == .colon) {
+            return parser.fail("implement the trait on a wrapper type");
         }
-        if (p.eat(.kw_const)) f.is_const = true;
-        if (p.tag() == .bang and p.peek(1) != .l_brace and p.peek(1) != .kw_where and p.peek(1) != .kw_for) {
-            f.is_negative = p.eat(.bang);
+        if (parser.eat(.kw_const)) item_flags.is_const = true;
+        if (parser.tag() == .bang and
+            parser.peek(1) != .l_brace and
+            parser.peek(1) != .kw_where and
+            parser.peek(1) != .kw_for)
+        {
+            item_flags.is_negative = parser.eat(.bang);
         }
-        var self = try types.ty(p);
+        var self = try types.ty(parser);
         var trait: I = .none;
-        if (p.eat(.kw_for)) {
-            if (p.tree.tag(self) != .ty_path) return p.fail("expected trait path");
-            trait = p.tree.as(.ty_path, self).path;
-            self = try types.ty(p);
+        if (parser.eat(.kw_for)) {
+            if (parser.tree.tag(self) != .ty_path) return parser.fail("expected trait path");
+            trait = parser.tree.as(.ty_path, self).path;
+            self = try types.ty(parser);
         }
-        const generics = try g.finish(p);
-        if (paths.atUsing(p)) return p.fail("store the capability in a field of a wrapper type");
-        const list = try members(p, &attrs, .associated);
-        return p.add(at, .{ .item_impl = .{
+        const generics = try generic_params.finish(parser);
+        if (paths.atUsing(parser)) return parser.fail("store the capability in a field of a wrapper type");
+        const list = try members(parser, &attrs, .associated);
+        return parser.add(item_start, .{ .item_impl = .{
             .attrs = attrs,
             .vis = vis,
-            .flags = f,
+            .flags = item_flags,
             .generics = generics,
             .trait = trait,
             .self = self,
             .items = list,
         } });
     }
-    if (p.tag() == .kw_static or p.tag() == .kw_const) {
-        const is_static = p.tag() == .kw_static;
-        const infer = !is_static and home == .module and p.tokens.editionAt(p.pos) == .blaze2027;
-        _ = p.bump();
-        if (is_static) f.is_mut = p.eat(.kw_mut);
-        const name = try p.name();
-        const g = try G.begin(p);
-        const ty: I = if (infer and p.tag() == .eq) .none else blk: {
-            _ = try p.expect(.colon);
-            break :blk try types.ty(p);
+    if (parser.tag() == .kw_static or parser.tag() == .kw_const) {
+        const is_static = parser.tag() == .kw_static;
+        const infer = !is_static and home == .module and parser.tokens.editionAt(parser.pos) == .blaze2027;
+        _ = parser.bump();
+        if (is_static) item_flags.is_mut = parser.eat(.kw_mut);
+        const name = try parser.name();
+        const generic_params = try G.begin(parser);
+        const ty: I = if (infer and parser.tag() == .eq) .none else blk: {
+            _ = try parser.expect(.colon);
+            break :blk try types.ty(parser);
         };
-        const generics = try g.finish(p);
-        const value: I = if (p.eat(.eq)) try expr.expr(p) else .none;
-        _ = try p.expect(.semi);
+        const generics = try generic_params.finish(parser);
+        const value: I = if (parser.eat(.eq)) try expr.expr(parser) else .none;
+        _ = try parser.expect(.semi);
         if (is_static) {
-            if (generics != .none) return p.fail("generic static");
-            return p.add(at, .{ .item_static = .{
+            if (generics != .none) return parser.fail("generic static");
+            return parser.add(item_start, .{ .item_static = .{
                 .attrs = attrs,
                 .vis = vis,
-                .flags = f,
+                .flags = item_flags,
                 .name = name,
                 .ty = ty,
                 .value = value,
             } });
         }
-        return p.add(at, .{ .item_const = .{
+        return parser.add(item_start, .{ .item_const = .{
             .attrs = attrs,
             .vis = vis,
-            .flags = f,
+            .flags = item_flags,
             .name = name,
             .generics = generics,
             .ty = ty,
             .value = value,
         } });
     }
-    const sealed: t.Seal = if (sealedItem(p)) .yes else .no;
-    if (sealed == .yes) _ = p.bump();
-    const modern = p.tokens.editionAt(p.pos) == .blaze2027;
-    if (p.tag() == .kw_trait or p.tag() == .kw_type) {
-        const is_trait = p.tag() == .kw_trait;
-        _ = p.bump();
-        const name = try p.name();
-        const g = try G.begin(p);
-        const alias_trait = is_trait and p.eat(.eq);
-        const bounds: L = if (alias_trait or p.eat(.colon)) try paths.bounds(p) else .{};
+    const sealed: t.Seal = if (sealedItem(parser)) .yes else .no;
+    if (sealed == .yes) _ = parser.bump();
+    const modern = parser.tokens.editionAt(parser.pos) == .blaze2027;
+    if (parser.tag() == .kw_trait or parser.tag() == .kw_type) {
+        const is_trait = parser.tag() == .kw_trait;
+        _ = parser.bump();
+        const name = try parser.name();
+        const generic_params = try G.begin(parser);
+        const alias_trait = is_trait and parser.eat(.eq);
+        const bounds: L = if (alias_trait or parser.eat(.colon)) try paths.bounds(parser) else .{};
         if (is_trait) {
-            const generics = try g.finish(p);
+            const generics = try generic_params.finish(parser);
             if (alias_trait) {
-                _ = try p.expect(.semi);
-                return p.add(at, .{ .item_trait_alias = .{
+                _ = try parser.expect(.semi);
+                return parser.add(item_start, .{ .item_trait_alias = .{
                     .attrs = attrs,
                     .vis = vis,
                     .name = name,
@@ -521,24 +543,24 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
                     .bounds = bounds,
                 } });
             }
-            const list = try members(p, &attrs, .associated);
-            return p.add(at, .{ .item_trait = .{
+            const list = try members(parser, &attrs, .associated);
+            return parser.add(item_start, .{ .item_trait = .{
                 .attrs = attrs,
                 .vis = vis,
                 .impl_vis = restriction,
                 .name = name,
-                .flags = f,
+                .flags = item_flags,
                 .generics = generics,
                 .bounds = bounds,
                 .items = list,
             } });
         }
-        const before = p.tag() == .kw_where;
-        var generics: I = if (before) try g.finish(p) else .none;
-        if (modern and bounds.len == 0 and p.tag() == .l_paren) {
-            const fields = try data(p, .product);
-            if (!before) generics = try g.finishWhere(p, true);
-            return p.add(at, .{ .item_struct = .{
+        const before = parser.tag() == .kw_where;
+        var generics: I = if (before) try generic_params.finish(parser) else .none;
+        if (modern and bounds.len == 0 and parser.tag() == .l_paren) {
+            const fields = try data(parser, .product);
+            if (!before) generics = try generic_params.finishWhere(parser, true);
+            return parser.add(item_start, .{ .item_struct = .{
                 .attrs = attrs,
                 .vis = vis,
                 .name = name,
@@ -547,11 +569,11 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
                 .sealed = sealed,
             } });
         }
-        if (sealed == .yes) return p.fail("write a sealed type with fields in parentheses");
-        if (modern and bounds.len == 0 and p.tag() == .l_brace) {
-            if (!before) generics = try g.finish(p);
-            const forms = try variants(p, .product);
-            return p.add(at, .{ .item_enum = .{
+        if (sealed == .yes) return parser.fail("write a sealed type with fields in parentheses");
+        if (modern and bounds.len == 0 and parser.tag() == .l_brace) {
+            if (!before) generics = try generic_params.finish(parser);
+            const forms = try variants(parser, .product);
+            return parser.add(item_start, .{ .item_enum = .{
                 .attrs = attrs,
                 .vis = vis,
                 .name = name,
@@ -559,40 +581,40 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
                 .variants = forms,
             } });
         }
-        const ty: I = if (p.eat(.eq)) try types.ty(p) else .none;
-        if (!before) generics = try g.finish(p);
-        _ = try p.expect(.semi);
-        return p.add(at, .{ .item_type = .{
+        const ty: I = if (parser.eat(.eq)) try types.ty(parser) else .none;
+        if (!before) generics = try generic_params.finish(parser);
+        _ = try parser.expect(.semi);
+        return parser.add(item_start, .{ .item_type = .{
             .attrs = attrs,
             .vis = vis,
             .name = name,
-            .flags = f,
+            .flags = item_flags,
             .generics = generics,
             .bounds = bounds,
             .ty = ty,
         } });
     }
-    if (p.tag() == .kw_struct or p.tag() == .kw_enum or (p.tag() == .kw_union and starts(p))) {
-        const kind = p.tag();
+    if (parser.tag() == .kw_struct or parser.tag() == .kw_enum or (parser.tag() == .kw_union and starts(parser))) {
+        const kind = parser.tag();
         const style: Style = if (modern and kind != .kw_union) .upgrade else .rust;
         if (style == .upgrade) {
-            if (p.changes == null) {
+            if (parser.changes == null) {
                 if (kind == .kw_struct) {
-                    return p.fail("write `type S(x: T)`, `type S(T)` or `type S()` instead of `struct`");
+                    return parser.fail("write `type S(x: T)`, `type S(T)` or `type S()` instead of `struct`");
                 }
-                return p.fail("write `type E { A | B(T) | C(x: T) }` instead of `enum`");
+                return parser.fail("write `type E { A | B(T) | C(x: T) }` instead of `enum`");
             }
-            try p.replaceToken(if (kind == .kw_struct) "struct" else "enum", "type");
+            try parser.replaceToken(if (kind == .kw_struct) "struct" else "enum", "type");
         }
-        _ = p.bump();
-        const name = try p.name();
-        const g = try G.begin(p);
-        const tuple = p.tag() == .l_paren;
-        const tup: I = if (tuple) try data(p, style) else .none;
-        const generics = try g.finish(p);
+        _ = parser.bump();
+        const name = try parser.name();
+        const generic_params = try G.begin(parser);
+        const tuple = parser.tag() == .l_paren;
+        const tup: I = if (tuple) try data(parser, style) else .none;
+        const generics = try generic_params.finish(parser);
         if (kind == .kw_enum) {
-            const forms = try variants(p, style);
-            return p.add(at, .{ .item_enum = .{
+            const forms = try variants(parser, style);
+            return parser.add(item_start, .{ .item_enum = .{
                 .attrs = attrs,
                 .vis = vis,
                 .name = name,
@@ -600,14 +622,14 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
                 .variants = forms,
             } });
         }
-        const record = p.tag() == .l_brace;
-        const fields = if (tuple) tup else try data(p, style);
+        const record = parser.tag() == .l_brace;
+        const fields = if (tuple) tup else try data(parser, style);
         if (!record) {
-            if (style == .upgrade) try p.replaceToken(";", if (tuple) "" else "()");
-            _ = try p.expect(.semi);
+            if (style == .upgrade) try parser.replaceToken(";", if (tuple) "" else "()");
+            _ = try parser.expect(.semi);
         }
         if (kind == .kw_union) {
-            return p.add(at, .{ .item_union = .{
+            return parser.add(item_start, .{ .item_union = .{
                 .attrs = attrs,
                 .vis = vis,
                 .name = name,
@@ -616,7 +638,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
                 .sealed = sealed,
             } });
         }
-        return p.add(at, .{ .item_struct = .{
+        return parser.add(item_start, .{ .item_struct = .{
             .attrs = attrs,
             .vis = vis,
             .name = name,
@@ -625,12 +647,12 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             .sealed = sealed,
         } });
     }
-    if (p.word("reuse") and p.peek(1) != .bang and p.peek(1) != .colon_colon) {
-        _ = p.bump();
-        const path = try paths.path(p, .expr);
-        const rename = try alias(p);
-        const body: I = if (p.eat(.semi)) .none else try stmts.block(p, .plain, .none);
-        return p.add(at, .{ .item_reuse = .{
+    if (parser.word("reuse") and parser.peek(1) != .bang and parser.peek(1) != .colon_colon) {
+        _ = parser.bump();
+        const path = try paths.path(parser, .expr);
+        const rename = try alias(parser);
+        const body: I = if (parser.eat(.semi)) .none else try stmts.block(parser, .plain, .none);
+        return parser.add(item_start, .{ .item_reuse = .{
             .attrs = attrs,
             .vis = vis,
             .path = path,
@@ -638,37 +660,42 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             .body = body,
         } });
     }
-    if (p.word("macro")) {
-        _ = p.bump();
-        const name = try p.name();
-        const start = p.at();
-        if (p.tag() == .l_paren) _ = try p.group();
-        if (p.tag() != .l_brace) return p.fail("expected macro definition");
-        _ = try p.group();
-        return p.add(at, .{ .item_macro = .{
+    if (parser.word("macro")) {
+        _ = parser.bump();
+        const name = try parser.name();
+        const start = parser.at();
+        if (parser.tag() == .l_paren) _ = try parser.group();
+        if (parser.tag() != .l_brace) return parser.fail("expected macro definition");
+        _ = try parser.group();
+        return parser.add(item_start, .{ .item_macro = .{
             .attrs = attrs,
             .vis = vis,
             .name = name,
-            .body = .{ .start = start, .end = p.at() },
+            .body = .{ .start = start, .end = parser.at() },
         } });
     }
-    if (vis != .none) return p.fail("expected item after visibility");
-    if (p.tag() == .kw_macro_rules and starts(p)) {
-        _ = p.bump();
-        _ = p.bump();
-        const name = try p.name();
-        const braces = p.tag() == .l_brace;
-        const body = try p.group();
-        if (!braces) _ = try p.expect(.semi);
-        return p.add(at, .{ .item_macro_rules = .{ .attrs = attrs, .name = name, .body = body } });
+    if (vis != .none) return parser.fail("expected item after visibility");
+    if (parser.tag() == .kw_macro_rules and starts(parser)) {
+        _ = parser.bump();
+        _ = parser.bump();
+        const name = try parser.name();
+        const braces = parser.tag() == .l_brace;
+        const body = try parser.group();
+        if (!braces) _ = try parser.expect(.semi);
+        return parser.add(item_start, .{ .item_macro_rules = .{ .attrs = attrs, .name = name, .body = body } });
     }
-    const path = try paths.path(p, .simple);
-    _ = try p.expect(.bang);
-    const braces = p.tag() == .l_brace;
-    const open = p.at();
-    const args = try p.group();
-    if (!braces) _ = try p.expect(.semi);
-    return p.add(at, .{ .item_macro_call = .{ .attrs = attrs, .path = path, .open = open, .args = args } });
+    const path = try paths.path(parser, .simple);
+    _ = try parser.expect(.bang);
+    const braces = parser.tag() == .l_brace;
+    const open = parser.at();
+    const args = try parser.group();
+    if (!braces) _ = try parser.expect(.semi);
+    return parser.add(item_start, .{ .item_macro_call = .{
+        .attrs = attrs,
+        .path = path,
+        .open = open,
+        .args = args,
+    } });
 }
 
 const G = struct {
