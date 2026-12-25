@@ -949,3 +949,126 @@ fn scatter(test_first: bool, start: u64) !void {
         try testing.expectEqualDeep(want.*, got);
     }
 }
+
+test "a 64-bit sum loop interleaves loads with its four vector accumulators" {
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |down| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "sum64", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const mem = try b.param(0);
+        const n = try b.param(3);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, if (down) n else zero);
+        try b.writeVar(1, entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(if (down) try b.cmp(.cmp_ne, i, zero) else try b.cmp(.cmp_ult, i, n), body, done);
+        b.switchToBlock(body);
+        const idx = if (down) try b.sub(i, one) else i;
+        const val = try b.load64(try b.gep(mem, idx, 8), 0);
+        try b.writeVar(1, body, try b.add(acc, val));
+        try b.writeVar(0, body, if (down) idx else try b.add(i, one));
+        try b.jump(head);
+        try b.sealBlock(head);
+        try b.sealBlock(body);
+        try b.sealBlock(done);
+        b.switchToBlock(done);
+        try b.ret(acc);
+        const id = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[id];
+        const lengths = [_]u64{ 0, 1, 2, 3, 7, 15, 16, 31, 32, 33, 64, 97 };
+        var expected: [lengths.len]Outcome = undefined;
+        for (lengths, &expected) |len, *want| {
+            want.* = (try outcome(a, &m, .{ .n = len, .x = 0, .p = 0, .q = 0, .fill = 3 })).?;
+        }
+        try testing.expect(try loop_lanes.run(a, f, a));
+        try ssa.validateModule(a, &m);
+        // The 32-turn unrolled block must interleave each load128 with its vadd_u64x2 (never 2 loads in a row).
+        var found_unrolled = false;
+        for (f.blocks.items) |blk| {
+            var loads: u32 = 0;
+            var prev_load = false;
+            for (blk.inst_start + 1..blk.inst_end) |k| {
+                const inst = f.insts.get(k);
+                if (inst.op == .load128) {
+                    try testing.expect(!prev_load);
+                    prev_load = true;
+                    loads += 1;
+                } else if (inst.op == .v128 and ssa.VectorOp.decode(inst.aux) == .vadd_u64x2) {
+                    prev_load = false;
+                }
+            }
+            if (loads == 16) found_unrolled = true;
+        }
+        try testing.expect(found_unrolled);
+        for (lengths, &expected) |len, *want| {
+            const got = (try outcome(a, &m, .{ .n = len, .x = 0, .p = 0, .q = 0, .fill = 3 })).?;
+            try testing.expectEqualDeep(want.*, got);
+        }
+    }
+    // A load shared by two vector reductions is materialized once and reused by the second sum.
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "sum64_shared", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.declareVar(2, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const mem = try b.param(0);
+    const n = try b.param(3);
+    const k = try b.param(4);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, zero);
+    try b.writeVar(2, entry, zero);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const s1 = try b.readVar(1, head);
+    const s2 = try b.readVar(2, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+    b.switchToBlock(body);
+    const val = try b.load64(try b.gep(mem, i, 8), 0);
+    try b.writeVar(1, body, try b.add(s1, val));
+    try b.writeVar(2, body, try b.add(s2, try b.bitXor(val, k)));
+    try b.writeVar(0, body, try b.add(i, one));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try b.sealBlock(body);
+    try b.sealBlock(done);
+    b.switchToBlock(done);
+    try b.ret(try b.add(s1, s2));
+    const id = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[id];
+    const lengths = [_]u64{ 0, 1, 2, 7, 8, 9, 32, 41 };
+    var expected: [lengths.len]Outcome = undefined;
+    for (lengths, &expected) |len, *want| {
+        want.* = (try outcome(a, &m, .{ .n = len, .x = 0x55aa_1234, .p = 0, .q = 0, .fill = 3 })).?;
+    }
+    try testing.expect(try loop_lanes.run(a, f, a));
+    try ssa.validateModule(a, &m);
+    // 4 loads in the 8-turn vector body + 1 load in the 2-turn vector tail (no duplicate loads for s2).
+    try testing.expectEqual(@as(usize, 5), std.mem.countScalar(Op, f.insts.items(.op), .load128));
+    for (lengths, &expected) |len, *want| {
+        const got = (try outcome(a, &m, .{ .n = len, .x = 0x55aa_1234, .p = 0, .q = 0, .fill = 3 })).?;
+        try testing.expectEqualDeep(want.*, got);
+    }
+}
