@@ -281,6 +281,7 @@ impl<A: Allocator> Nfa<A> {
             // record speculatively: if a later match wins, the next search
             // starts past these positions. Never record the winning end itself.
             if matched && !improved && !vm.failed.is_empty() {
+                vm.has_failures = true;
                 for &state in vm.curr.states.as_slice() {
                     if let Ok(index) = usize::try_from(state.0) {
                         if let Some(run) = vm.failed.get_mut(index) {
@@ -688,6 +689,7 @@ pub(crate) struct PikeVmScratch<S: Allocator> {
     best_slots: Vec<Option<usize>>,
     eps_stack: Vec<EpsFrame>,
     failed: Vec<FailedRun>,
+    has_failures: bool,
 }
 
 impl<S: Allocator> Drop for PikeVmScratch<S> {
@@ -719,6 +721,7 @@ impl<S: Allocator> PikeVmScratch<S> {
             best_slots: Vec::new(),
             eps_stack: Vec::new(),
             failed: Vec::new(),
+            has_failures: false,
         };
         try_fill_vec(&mut vm.work_slots, slots_per_thread, None, alloc)?;
         try_fill_vec(&mut vm.best_slots, slots_per_thread, None, alloc)?;
@@ -736,6 +739,17 @@ impl<S: Allocator> PikeVmScratch<S> {
         let mut vm = Self::new(num_states, slots_per_thread, alloc)?;
         try_fill_vec(&mut vm.failed, num_states, FailedRun::EMPTY, alloc)?;
         Ok(vm)
+    }
+
+    /// Speculative failures apply only after the last match, on the
+    /// same text. Scanners may restart or seek into an earlier match.
+    pub(super) fn forget_before(&mut self, from: Option<usize>) {
+        if !self.has_failures { return; }
+        if let Some(at) = from && self.match_zero().is_some_and(|last| at >= last.end) {
+            return;
+        }
+        self.failed.as_mut_slice().fill(FailedRun::EMPTY);
+        self.has_failures = false;
     }
 
     fn reset_search(&mut self) {
