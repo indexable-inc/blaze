@@ -98,7 +98,7 @@ pub type Attachments(head:math::Vec3, neck:math::Vec3, hands:[math::Vec3;2], fee
 
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub type Material {
-    Plain | Band | Face | Skin | Palm | Finger | Thumb | Curl | Hair | Trousers | Shoe | Metal |
+    Plain | Band | Face | Skin | Ear | Palm | Finger | Thumb | Curl | Hair | Trousers | Shoe | Metal |
     Tricorn | Fold | Shirt(f64) | Sleeve(f64)
 }
 
@@ -109,7 +109,8 @@ impl Material {
     fn code(self) -> f64 {
         match self {
             Self::Plain => 0.0, Self::Band => -1.0, Self::Face => -2.0,
-            Self::Skin => -3.0, Self::Palm => -3.25, Self::Finger => -3.5, Self::Thumb => -3.75,
+            Self::Skin => -3.0, Self::Ear => -3.125,
+            Self::Palm => -3.25, Self::Finger => -3.5, Self::Thumb => -3.75,
             Self::Curl => -4.0, Self::Hair => -5.0, Self::Trousers => -6.0,
             Self::Shoe => -7.0, Self::Metal => -8.0, Self::Tricorn => -9.0,
             Self::Fold => -10.0, Self::Shirt(n) => -11.0-n, Self::Sleeve(n) => n,
@@ -119,6 +120,7 @@ impl Material {
 
 /// End centres a and b with respective radii r and s, in metres.
 /// The radius along the projected side direction is multiplied by flat.
+/// An ear runs from the lobe to the upper rim. Its side points outward.
 /// A palm runs from the hand anchor to the knuckles. Its side points
 /// dorsally. A finger or thumb curves towards its side at the tip.
 /// For a curl the endpoints lie on opposite sides of a cylinder and

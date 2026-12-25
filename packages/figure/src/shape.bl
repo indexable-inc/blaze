@@ -416,8 +416,10 @@ impl<F:FnMut(Part)> Model<F> {
             // the grip can be located independently of the wardrobe.
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
-                let rim = head+ear*(0.083*side)-look*0.009;
-                self.limb(rim-crown*0.024,rim+crown*0.004,HEAD*0.012,HEAD*0.016,body.skin,look,1.03,Material::Skin);
+                let outward = ear*side;
+                let lobe = head+outward*0.083-crown*0.026-look*0.003;
+                let rim = head+outward*0.090+crown*0.006-look*0.012;
+                self.limb(lobe,rim,HEAD*0.010,HEAD*0.014,body.skin,outward,0.90,Material::Ear);
                 self.limb(turn+LEFT*(side*0.043),knot+LEFT*(side*0.007),
                     0.025,0.014,scarf,front,0.31,Material::Fold);
                 let ankle = ankles[i];
@@ -440,6 +442,26 @@ impl<F:FnMut(Part)> Model<F> {
         let k = self.scale;
         Attachments { head:head*k, neck:neck*k, hands:hands.map(|h|h.palm*k),
             feet:ankles.map(|ankle|(ankle-UP*0.08)*k) }
+    }
+}
+
+test both_ears_turn_with_the_skull_and_flare_away_from_the_temples {
+    for yaw in [-1.2,0.0,0.9] {
+        let pose = Pose { yaw, lean:0.49, ..Pose::default() };
+        let [head,front,left,up] = pose.head_frame();
+        let mut count = 0;
+        parts(Body::default(),Clothing::default(),pose,true,|p| {
+            if p.kind==Material::Ear {
+                let side = if count==0 { left } else { -left };
+                assert!(p.side.dot(side)>0.0);
+                assert!((p.a-head).dot(side)>0.0);
+                assert!((p.b-p.a).dot(side)>0.0 && (p.b-p.a).dot(front)<0.0);
+                assert!((p.b-p.a).dot(up)>0.03 && p.s>p.r);
+                assert_eq!(p.instance()[15],-3.125);
+                count += 1;
+            }
+        });
+        assert_eq!(count,2);
     }
 }
 

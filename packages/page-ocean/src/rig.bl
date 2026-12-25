@@ -487,6 +487,34 @@ fn drape(limb: LimbVertex, d: vec3f, s: vec3f, e: vec3f, side: vec3f, len: f32, 
     (*r).furl = cloth.x;
 }
 
+// An ear uses the ten rings from the scalp around the helix and back
+// into the concha. Radius, depth and the two profile normal components.
+const earSections = array<vec4f,10>(
+    vec4f(0.,-1.,0.,-1.),vec4f(.58,-.91,.28,-.96),
+    vec4f(.88,-.52,.82,-.56),vec4f(1.,.18,1.,.04),
+    vec4f(.93,.83,.76,.65),vec4f(.78,.98,-.49,.87),
+    vec4f(.63,.53,-.38,.92),vec4f(.46,.81,.17,.99),
+    vec4f(.27,.46,-.65,.76),vec4f(0.,.31,0.,1.)
+);
+
+fn earShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
+            r: ptr<function,Model>) {
+    let q = earSections[ring];
+    let c = limb.capsule.xy;
+    // Use position on the ear, not angle alone, so both poles close.
+    let height = c.x*q.x;
+    let breadth = mix(limb.a.w,limb.b.w,.5+.5*height);
+    let along = .5*len+breadth;
+    let depth = limb.side.w*breadth;
+    let rim = d*(height*along)-e*(q.x*c.y*1.31*breadth);
+    (*r).l = .5*(limb.a.xyz+limb.b.xyz)+rim+s*(q.y*depth);
+    let radial = d*(c.x*1.31*breadth/along)-e*c.y;
+    (*r).n = u.body*normalize(radial*q.z+s*q.w);
+    let hollow = saturate((.90-q.y)*1.6);
+    (*r).x = vec2f(hollow,-3.);
+    (*r).furl = -.55*hollow;
+}
+
 // The capsule supplies ten rings. A palm spans the wrist, the raised
 // ball of the thumb and a shallow arch across the metacarpals. Each
 // row holds the station, breadth, thickness and axial normal component.
@@ -637,9 +665,10 @@ fn placeMan(limb: LimbVertex) -> Model {
             r.n = u.body*normalize(n+d*(axial*axial*taper+slope*radial));
         }
     }
-    if kind<=-3.25 && kind>=-4. {
+    if kind<=-3.125 && kind>=-4. {
         let ring = u32(round(c.z*2.546479)+4.+c.w);
-        if kind == -3.25 { palmShape(limb,ring,d,s,e,len,&r); }
+        if kind == -3.125 { earShape(limb,ring,d,s,e,len,&r); }
+        else if kind == -3.25 { palmShape(limb,ring,d,s,e,len,&r); }
         else { fingerShape(limb,ring,d,s,e,len,&r); }
         r.w = u.body*r.l+vec3f(0,0,u.lift);
     }
