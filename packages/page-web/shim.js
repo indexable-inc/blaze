@@ -23,25 +23,23 @@ const templates = document.createElement('template');
 // Match by stable ID or by previous index when Blaze supplies an edit script.
 // Read geometry before starting any animations, including on interrupted moves.
 function layout(node, fragment) {
-  const {layout,moveMs,enterMs,scale,easing,threshold,motion} = fragment.dataset;
-  const plan = motion ? JSON.parse(motion) : {};
+  const {layout,threshold,motion} = fragment.dataset;
+  const plan = JSON.parse(motion);
   const measure = () => Array.from(node.querySelectorAll(layout),
       label => ({label,box:label.getBoundingClientRect()}));
   const old = measure();
-  const ids = new Map(old.map(({label},i) => [label.dataset.id,i]));
-  const base = node.getBoundingClientRect();
+  const ids = plan.from ? null : new Map(old.map(({label},i) => [label.dataset.id,i]));
+  const base = plan.leave?.length ? node.getBoundingClientRect() : null;
   node.innerHTML = fragment.innerHTML;
-  const move = plan.move ?? {duration:+moveMs,easing};
-  const enter = plan.enter ?? [[{transform:'scale('+scale+')'}, {transform:'none'}], {duration:+enterMs}];
   for (const [i,{label,box}] of measure().entries()) {
     const prior = old[plan.from ? plan.from[i] : ids.get(label.dataset.id)];
     if (!prior) {
-      label.animate(...enter);
+      label.animate(...plan.enter);
       continue;
     }
     const x = prior.box.left-box.left, y = prior.box.top-box.top;
     if (Math.abs(x)+Math.abs(y) > +threshold) {
-      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], move);
+      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], plan.move);
     }
   }
   for (const [index,frames,timing] of plan.leave ?? []) {

@@ -109,7 +109,9 @@ fn project_motion_follows_definitions_across_renames_and_layouts() {
             assert!(!patch.contains("data-layout="));
             continue;
         }
-        assert!(patch.contains(r#"data-layout=".n[data-id]" data-move-ms="520" data-enter-ms="240" data-scale=".2" data-easing="cubic-bezier(.25,.9,.3,1)" data-threshold="1""#));
+        assert!(patch.contains(r#"data-layout=".n[data-id]" data-threshold="1" data-motion='"#));
+        assert!(patch.contains(r#""move":{"duration":520,"easing":"cubic-bezier(.25,.9,.3,1)"}"#));
+        assert!(patch.contains(r#""enter":[[{"transform":"scale(.2)"},{"transform":"none"}],{"duration":240}]"#));
         for (i, name) in ["price", "tax", "amount", "receipt", "pay", "refund"].iter().enumerate() {
             let key = std::format!("data-id=\"{}\"", i + 1);
             let (_, label) = patch.split_once(key.as_str()).unwrap();
