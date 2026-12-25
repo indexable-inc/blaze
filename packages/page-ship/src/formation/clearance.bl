@@ -1,10 +1,14 @@
 //! Read the same capsule instances as placeMan. Check the solved body
 //! and its equipment in ship space after the watch moves.
-use crate::{Formation,Watch,body::Limb,deck};
+use crate::{Formation, Watch, body::Limb, deck};
 use math::Vec3;
 
-fn start(p:Limb) -> Vec3 { Vec3::new(p[0] as f64,p[1] as f64,p[2] as f64) }
-fn end(p:Limb) -> Vec3 { Vec3::new(p[4] as f64,p[5] as f64,p[6] as f64) }
+fn start(p: Limb) -> Vec3 {
+    Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+}
+fn end(p: Limb) -> Vec3 {
+    Vec3::new(p[4] as f64, p[5] as f64, p[6] as f64)
+}
 
 // The change of watch sent sailors into a split while turning, then
 // put both boots on the same stair. Measure after leg IK and deck tilt.
@@ -12,106 +16,120 @@ test boots_stay_apart_and_within_stride_through_turns_and_stairs {
     let mut crew = Watch::default();
     let mut frame = Formation::default();
     let mut fire = crate::fire::Fire::default();
-    let mut previous = [None;40];
-    let mut palms:[Option<[Vec3;2]>;40] = [None;40];
+    let mut previous = [None; 40];
+    let mut palms: [Option<[Vec3; 2]>; 40] = [None; 40];
     let mut stairs = false;
     let mut turn = false;
     let mut supports = 0;
-    let dt = 1.0/30.0;
+    let dt = 1.0 / 30.0;
     for tick in 0..400 {
-        let (wind,gale) = if tick<75 { (18.0,0.606414) } else { (32.0,1.0) };
-        crew.step(dt,if tick<40 {24} else {40},wind,gale,0.0,0.0);
-        fire.advance(mut crew,0.7,dt);
-        frame.update(crew,dt,0.0,[0.0,-0.17,0.985],1.0);
-        for (id,(q,last)) in crew.hands.iter().zip(previous.iter_mut()).enumerate() {
+        let (wind, gale) = if tick < 75 { (18.0, 0.606414) } else { (32.0, 1.0) };
+        crew.step(dt, if tick < 40 { 24 } else { 40 }, wind, gale, 0.0, 0.0);
+        fire.advance(mut crew, 0.7, dt);
+        frame.update(crew, dt, 0.0, [0.0, -0.17, 0.985], 1.0);
+        let history = previous.iter_mut().zip(palms.iter_mut());
+        for (id, (q, (last, hands))) in crew.hands.iter().zip(move history).enumerate() {
             let before = last.take();
-            let old = palms[id].take();
-            let Some(station) = frame.station(id) else { continue; };
+            let old = hands.take();
+            let Some(station) = frame.station(id) else {
+                continue;
+            };
             // The nearer shoulder can cross a hand on the climb. Test
             // the two solved joints, including transfers on and off deck.
             let now = station.anchors();
             if let Some(from) = old {
                 for j in 0..2 {
-                    let step = (now[j]-from[j]).length();
-                    assert!(step<0.40,"tick {tick}, sailor {id}, palm {j} travelled {step} m");
+                    let step = (now[j] - from[j]).length();
+                    assert!(step < 0.40, "tick {tick}, sailor {id}, palm {j} travelled {step} m");
                 }
             }
-            palms[id] = Some(now);
-            let Some(leg) = q.path.next() else { continue; };
-            if leg.mode>1 { continue; }
-            stairs |= leg.mode==1;
+            *hands = Some(now);
+            let Some(leg) = q.path.next() else {
+                continue;
+            };
+            if leg.mode > 1 {
+                continue;
+            }
+            stairs |= leg.mode == 1;
             let parts = frame.instances.get(station.first..station.end).unwrap();
-            let mut boots = parts.iter().filter(|p|p[15]== -7.0);
+            let mut boots = parts.iter().filter(|p| p[15] == -7.0);
             let a = *boots.next().unwrap();
             let b = *boots.next().unwrap();
             let anchors = frame.poses.get(id).unwrap().gait.planted;
-            let heels = [start(a),start(b)];
-            *last = Some((q.path.facing,anchors,heels));
-            if let Some((angle,old,from)) = before {
-                turn |= math::cos(q.path.facing-angle)<0.998;
+            let heels = [start(a), start(b)];
+            *last = Some((q.path.facing, anchors, heels));
+            if let Some((angle, old, from)) = before {
+                turn |= math::cos(q.path.facing - angle) < 0.998;
                 for i in 0..2 {
                     // The toe can lift while the heel is still supporting
                     // the body. Compare only consecutive identical plants.
-                    if anchors[i].is_none() || anchors[i]!=old[i] { continue; }
-                    let d = heels[i]-from[i];
-                    let drift = math::Vec2::new(d.x,d.y).length();
-                    assert!(drift<=0.01,"tick {tick}, sailor {id}, foot {i}, heel moved {drift} m");
+                    if anchors[i].is_none() || anchors[i] != old[i] {
+                        continue;
+                    }
+                    let d = heels[i] - from[i];
+                    let drift = math::Vec2::new(d.x, d.y).length();
+                    assert!(drift <= 0.01, "tick {tick}, sailor {id}, foot {i}, heel moved {drift} m");
                     supports += 1;
                 }
             }
-            let delta = start(a)-start(b);
-            let span = math::Vec2::new(delta.x,delta.y).length();
-            let (s,c) = math::sin_cos(q.path.facing);
-            let width = c*delta.y-s*delta.x;
+            let delta = start(a) - start(b);
+            let span = math::Vec2::new(delta.x, delta.y).length();
+            let (s, c) = math::sin_cos(q.path.facing);
+            let width = c * delta.y - s * delta.x;
             // Limit horizontal heel span to 55% of the wearer's height.
             // An elevated foot still has to stay on its own side.
-            assert!(span<=0.55*q.body.height && width>0.0,
-                "tick {tick}, sailor {id}, mode {}, span {span}, width {width}, height {}",leg.mode,q.body.height);
-            let (u,v,p,r) = math::closest_points_segment_segment(start(a),end(a),start(b),end(b));
+            assert!(
+                span <= 0.55 * q.body.height && width > 0.0,
+                "tick {tick}, sailor {id}, mode {}, span {span}, width {width}, height {}",
+                leg.mode,
+                q.body.height
+            );
+            let (u, v, p, r) = math::closest_points_segment_segment(start(a), end(a), start(b), end(b));
             // Inscribed radii of the flattened boots at closest approach.
-            let radius = |part:Limb,t:f64| (part[3] as f64+(part[7]-part[3]) as f64*t)*part[11].min(1.0) as f64;
-            let gap = (p-r).length()-radius(a,u)-radius(b,v);
-            assert!(gap>=0.0,"tick {tick}, sailor {id}, mode {}, boot gap {gap} at {p:?}, {r:?}",leg.mode);
+            let radius =
+                |part: Limb, t: f64| (part[3] as f64 + (part[7] - part[3]) as f64 * t) * part[11].min(1.0) as f64;
+            let gap = (p - r).length() - radius(a, u) - radius(b, v);
+            assert!(gap >= 0.0, "tick {tick}, sailor {id}, mode {}, boot gap {gap} at {p:?}, {r:?}", leg.mode);
         }
     }
-    assert!(stairs && turn && supports>0,"stairs {stairs}, turning {turn}, plants {supports}");
+    assert!(stairs && turn && supports > 0, "stairs {stairs}, turning {turn}, plants {supports}");
 }
 
 #[test]
 fn startled_walkers_keep_their_heads_apart_before_their_feet_meet() {
     let mut crew = Watch::default();
     crew.n = 2;
-    for (i,q) in crew.hands.iter_mut().enumerate() {
-        q.away = i>=2;
+    for (i, q) in crew.hands.iter_mut().enumerate() {
+        q.away = i >= 2;
         q.slot = crate::watch::FREE;
         q.path.left = 1;
         q.path.speed = 2.4;
-        q.path.facing = if i==0 { 0.0 } else { core::f64::consts::PI };
+        q.path.facing = if i == 0 { 0.0 } else { core::f64::consts::PI };
         q.path.target = q.path.facing;
     }
-    for scale in [1.0,1.32] {
+    for scale in [1.0, 1.32] {
         let mut frame = Formation::default();
         for tick in 0..10 {
             // Two runners startle at the same time. Neither may step
             // back to dodge the other.
-            let half = 0.34+0.08*(9-tick) as f64;
+            let half = 0.34 + 0.08 * (9 - tick) as f64;
             for i in 0..2 {
                 let q = &mut crew.hands[i];
-                let x = if i==0 { -3.5-half } else { -3.5+half };
-                q.path.at = [x,1.4,2.18];
-                q.start = if tick<2 { 0.0 } else { 0.9 };
+                let x = if i == 0 { -3.5 - half } else { -3.5 + half };
+                q.path.at = [x, 1.4, 2.18];
+                q.start = if tick < 2 { 0.0 } else { 0.9 };
             }
-            frame.update(crew,1.0/30.0,0.0,[0.0,0.0,1.0],scale);
-            let face = |i:usize| {
+            frame.update(crew, 1.0 / 30.0, 0.0, [0.0, 0.0, 1.0], scale);
+            let face = |i: usize| {
                 let s = frame.station(i).unwrap();
-                assert_eq!(s.at,crew.hands.get(i).unwrap().path.at.map(|v|v as f32));
-                *frame.instances.get(s.first+3).unwrap()
+                assert_eq!(s.at, crew.hands.get(i).unwrap().path.at.map(|v| v as f32));
+                *frame.instances.get(s.first + 3).unwrap()
             };
             let a = face(0);
             let b = face(1);
-            let margin = (a[3].max(a[7])*a[11]+b[3].max(b[7])*b[11]) as f64;
-            let (_,_,p,q) = math::closest_points_segment_segment(start(a),end(a),start(b),end(b));
-            assert!((p-q).length()>margin,"tick {tick}, scale {scale}, gap {}",(p-q).length()-margin);
+            let margin = (a[3].max(a[7]) * a[11] + b[3].max(b[7]) * b[11]) as f64;
+            let (_, _, p, q) = math::closest_points_segment_segment(start(a), end(a), start(b), end(b));
+            assert!((p - q).length() > margin, "tick {tick}, scale {scale}, gap {}", (p - q).length() - margin);
         }
     }
 }
@@ -120,39 +138,43 @@ fn startled_walkers_keep_their_heads_apart_before_their_feet_meet() {
 // bound on surface clearance, including both rounded ends. Project the
 // two endpoint ellipses individually so a shirt's shoulder width does
 // not also become its chest depth. The interpolated taper lies between.
-fn clearance(line:Limb, body:Limb) -> f64 {
+fn clearance(line: Limb, body: Limb) -> f64 {
     let a = start(body);
     let b = end(body);
-    let (_,_,p,q) = math::closest_points_segment_segment(start(line),end(line),a,b);
+    let (_, _, p, q) = math::closest_points_segment_segment(start(line), end(line), a, b);
     let rope = line[3].max(line[7]) as f64;
-    let Some(n) = (p-q).normalized() else { return -rope; };
-    let d = (b-a).normalized().unwrap();
-    let side = Vec3::new(body[8] as f64,body[9] as f64,body[10] as f64);
-    let across = side-d*side.dot(d);
+    let Some(n) = (p - q).normalized() else {
+        return -rope;
+    };
+    let d = (b - a).normalized().unwrap();
+    let side = Vec3::new(body[8] as f64, body[9] as f64, body[10] as f64);
+    let across = side - d * side.dot(d);
     let s = across.normalized().unwrap();
-    let x = n.dot(s)*body[11] as f64;
+    let x = n.dot(s) * body[11] as f64;
     let y = n.dot(d.cross(s));
     // The shader's shirt rings expand by at most 16% of the packed
     // draft. The cap height is 52% of the local radius.
-    let (scale,cap) = if body[15]<= -11.0 {
-        let draft = math::Vec2::new(across.length()-1.0,side.dot(d))*4.0;
-        (1.0+0.16*draft.length(),0.52)
-    } else { (1.0,1.0) };
-    let z = cap*n.dot(d);
-    let width = math::sqrt((x*x+y*y)*scale*scale+z*z);
-    let low = a.dot(n)+width*body[3] as f64;
-    let high = b.dot(n)+width*body[7] as f64;
-    start(line).dot(n).min(end(line).dot(n))-rope-low.max(high)
+    let (scale, cap) = if body[15] <= -11.0 {
+        let draft = math::Vec2::new(across.length() - 1.0, side.dot(d)) * 4.0;
+        (1.0 + 0.16 * draft.length(), 0.52)
+    } else {
+        (1.0, 1.0)
+    };
+    let z = cap * n.dot(d);
+    let width = math::sqrt((x * x + y * y) * scale * scale + z * z);
+    let low = a.dot(n) + width * body[3] as f64;
+    let high = b.dot(n) + width * body[7] as f64;
+    start(line).dot(n).min(end(line).dot(n)) - rope - low.max(high)
 }
 
 #[test]
 fn loaded_lines_clear_every_chest_and_head_in_both_views() {
-    for scale in [1.0,1.32] {
+    for scale in [1.0, 1.32] {
         let mut crew = Watch::default();
-        crew.step(0.0,13,18.0,0.60,0.4,0.0);
+        crew.step(0.0, 13, 18.0, 0.60, 0.4, 0.0);
         // Load both files together. Give each station a different
         // sailor with its own height, clothing and phase of the stroke.
-        for (q,spot) in crew.hands[2..12].iter_mut().zip(deck::spots(13)) {
+        for (q, spot) in crew.hands[2..12].iter_mut().zip(deck::spots(13)) {
             q.slot = 13;
             q.activity = 13;
             q.spot = spot;
@@ -171,40 +193,44 @@ fn loaded_lines_clear_every_chest_and_head_in_both_views() {
         let mut frame = Formation::default();
         frame.focus = 2;
         let mut near = false;
-        let mut worst = [f64::INFINITY;2];
-        let mut when = [(0,0,0,0);2];
+        let mut worst = [f64::INFINITY; 2];
+        let mut when = [(0, 0, 0, 0); 2];
         for tick in 0..120 {
-            let dt = 1.0/30.0;
-            let time = tick as f64*dt;
-            crew.step(dt,12,18.0,0.60,0.4,0.0);
-            let roll = 0.23*math::sin(2.0*time);
-            frame.air = Vec3::new(8.0,12.0*math::cos(3.0*time),0.0);
-            frame.update(crew,dt,0.0,[0.0,roll,math::sqrt(1.0-roll*roll)],scale);
+            let dt = 1.0 / 30.0;
+            let time = tick as f64 * dt;
+            crew.step(dt, 12, 18.0, 0.60, 0.4, 0.0);
+            let roll = 0.23 * math::sin(2.0 * time);
+            frame.air = Vec3::new(8.0, 12.0 * math::cos(3.0 * time), 0.0);
+            frame.update(crew, dt, 0.0, [0.0, roll, math::sqrt(1.0 - roll * roll)], scale);
             for i in 2..12 {
                 let hand = crew.hands[i];
-                assert_eq!(hand.slot,13);
-                assert_eq!(hand.path.left,0);
+                assert_eq!(hand.slot, 13);
+                assert_eq!(hand.path.left, 0);
                 let from = frame.station(i).unwrap();
                 for run in 0..2 {
-                    let line = *frame.instances.get(from.end-2+run).unwrap();
-                    assert_eq!((line[3],line[7]),(0.016,0.016));
-                    for (j,station) in frame.stations.iter().enumerate() {
-                        let Some(to) = station else { continue; };
+                    let line = *frame.instances.get(from.end - 2 + run).unwrap();
+                    assert_eq!((line[3], line[7]), (0.016, 0.016));
+                    for (j, station) in frame.stations.iter().enumerate() {
+                        let Some(to) = station else {
+                            continue;
+                        };
                         for k in 0..2 {
-                            let part = *frame.instances.get(to.first+1+2*k).unwrap();
-                            let gap = clearance(line,part);
+                            let part = *frame.instances.get(to.first + 1 + 2 * k).unwrap();
+                            let gap = clearance(line, part);
                             assert!(gap.is_finite());
-                            if j==12 && crew.hands[12].path.speed>0.0 && gap<1.1 { near = true; }
-                            if gap<worst[k] {
+                            if j == 12 && crew.hands[12].path.speed > 0.0 && gap < 1.1 {
+                                near = true;
+                            }
+                            if gap < worst[k] {
                                 worst[k] = gap;
-                                when[k] = (tick,i,j,run);
+                                when[k] = (tick, i, j, run);
                             }
                         }
                     }
                 }
             }
         }
-        assert!(near,"the returning hand never walked near the lines");
-        assert!(worst.iter().all(|&d|d>0.0),"{scale} chest/head clearance {worst:?}, tick/owner/body/run {when:?}");
+        assert!(near, "the returning hand never walked near the lines");
+        assert!(worst.iter().all(|&d| d > 0.0), "{scale} chest/head clearance {worst:?}, tick/owner/body/run {when:?}");
     }
 }
