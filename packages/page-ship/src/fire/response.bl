@@ -102,8 +102,9 @@ impl Watch {
         // displaced reservations before looking for the nearest hand.
         let mut need = [[false;2];SITES];
         for k in 0..2 {
-            for (_,i) in order {
-                if i>=SITES || fire.response.teams[i].id.is_none() { continue; }
+            for &(_,i) in order.iter() {
+                if i>=SITES { continue; }
+                if fire.response.teams[i].id.is_none() { continue; }
                 if free>0 && (k==0 || fire.site(i)[3]>0.0) {
                     need[i][k] = true;
                     free-=1;
@@ -115,8 +116,9 @@ impl Watch {
         // to the next request instead, preserving the order above.
         let mut spare = 0usize;
         for k in 0..2 {
-            for (_,i) in order {
-                if i>=SITES || fire.response.teams[i].id.is_none() { continue; }
+            for &(_,i) in order.iter() {
+                if i>=SITES { continue; }
+                if fire.response.teams[i].id.is_none() { continue; }
                 let [x,y,z,heat,_,_,_,_] = fire.site(i);
                 let at = [x,y,z];
                 let mut team = fire.response.teams[i];
