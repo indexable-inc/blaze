@@ -22,7 +22,7 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     for (name,bounds) in [
         ("desk",page_ship::cabin::navigation::TOP),("sheet",page_ship::cabin::navigation::CHART),
         ("ledger",page_ship::cabin::navigation::LEDGER),("journal",page_ship::cabin::navigation::LOG),
-        ("inkwell",page_ship::cabin::navigation::INKSTAND),("lid",page_ship::cabin::navigation::LID),
+        ("inkwell",page_ship::cabin::navigation::INKSTAND),("bottle",page_ship::cabin::navigation::BOTTLE),
     ] {
         for (end,[x,y,z]) in [("Lo",bounds.lo.to_array()),("Hi",bounds.hi.to_array())] {
             writeln!(out,"const {name}{end} = vec3f({x},{y},{z});")?;
@@ -246,7 +246,7 @@ fn armCover(p: vec2f, ray: vec2f, arm: vec3f) -> f32 {
 }
 
 fn lampVisibility(p: vec3f, n: vec3f, delta: vec3f) -> f32 {
-    if delta.z<=.001 || p.z>=max(lidHi.z,journalHi.z) { return 1.; }
+    if delta.z<=.001 || p.z>=max(bottleHi.z,journalHi.z) { return 1.; }
     let ray = vec3f(delta.xy,1.)/delta.z;
     if p.z<=deskLo.z {
         return 1.-lampCover(p,ray,deskLo,deskHi);
@@ -256,7 +256,7 @@ fn lampVisibility(p: vec3f, n: vec3f, delta: vec3f) -> f32 {
     if p.y>sheetHi.y-.35 {
         shade = max(lampCover(p,ray,ledgerLo,ledgerHi),lampCover(p,ray,journalLo,journalHi));
     } else if p.y<sheetLo.y+.35 {
-        shade = max(lampCover(p,ray,inkwellLo,inkwellHi),lampCover(p,ray,lidLo,lidHi));
+        shade = max(lampCover(p,ray,inkwellLo,inkwellHi),lampCover(p,ray,bottleLo,bottleHi));
     }
     if p.z>=sheetHi.z-.0005 && p.z<=sheetHi.z+.004 && p.y>0. && p.x>hinge.x-.43 {
         let pin = 1.-smoothstep(.022,.043,length(p.xy-hinge.xy+ray.xy*.02));
