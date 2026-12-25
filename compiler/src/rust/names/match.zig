@@ -510,12 +510,35 @@ pub const Input = struct {
     view: View,
     first: u32,
     last: u32,
+    caller: ?*const @import("crate.zig").Crate = null,
     remainder: ?Tag = null,
     projection: ?Projection = null,
 
     fn projected(self: *Input, a: A) !*Projection {
         if (self.projection == null) self.projection = try .init(a, self.view, self.first, self.last);
         return &self.projection.?;
+    }
+
+    // A forwarded expression's invisible parentheses come from the macro. The first
+    // token inside comes from its writer, possibly a .bl file still on a Rust edition.
+    fn callerExtensions(self: *const Input, input: *const tokens.Tokens, start: u32) bool {
+        var first = start;
+        while (first < input.tags.len and input.tags[first] == .open_none) first += 1;
+        if (first == input.tags.len) return false;
+        if (@import("../edition.zig").enabled(.macro_extensions, input.editionAt(first))) return true;
+        const caller = self.caller orelse return false;
+        var writer = caller;
+        var file = self.view.buffer;
+        if (input.origin != .file) {
+            // An argument keeps its span, a template refers to its defining crate's buffers.
+            const origin = input.origin.at(first);
+            if (@import("builtin/scope.zig").definition(caller, origin.context)) |def| writer = caller.home(def);
+            file = origin.span.buffer;
+        }
+        const i = @backingInt(file);
+        if (i >= writer.sources().len) return false;
+        const from = writer.sources()[i].from;
+        return from == .file and std.mem.endsWith(u8, from.file, ".bl");
     }
 };
 
@@ -618,11 +641,10 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     const projection = try whole.projected(a);
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
     // An expression or an item is written whole by the caller. After a type the macro may go on with a `|` of its own.
-    const writer = switch (kind) {
-        .expr, .expr_2021, .stmt, .block, .item => projection.tokens_.editionAt(start),
-        else => edition,
+    projection.tokens_.extensions = switch (kind) {
+        .expr, .expr_2021, .stmt, .block, .item => whole.callerExtensions(&projection.tokens_, start),
+        else => @import("../edition.zig").enabled(.macro_extensions, edition),
     };
-    projection.tokens_.extensions = @import("../edition.zig").enabled(.macro_extensions, writer);
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
     whole.remainder = parsed.remainder;
