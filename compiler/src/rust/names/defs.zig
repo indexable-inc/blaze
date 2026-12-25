@@ -692,6 +692,34 @@ pub const Prim = enum(u32) {
     }
 };
 
+/// Item signatures and body checking must see the same explicit type.
+/// Hexadecimal digits can spell an apparent float suffix, as in 0xf32.
+pub const Number = struct {
+    base: u8,
+    end: usize,
+    primitive: ?Prim = null,
+    width: ?@FieldType(Res, "arbitrary_int") = null,
+};
+
+pub fn number(raw: []const u8, tag: tokens.Tag) Number {
+    std.debug.assert(tag == .int_lit or tag == .float_lit);
+    std.debug.assert(raw.len != 0);
+    const base: u8 = if (raw.len >= 2 and raw[0] == '0') switch (raw[1]) {
+        'x' => 16,
+        'o' => 8,
+        'b' => 2,
+        else => 10,
+    } else 10;
+    inline for (comptime std.meta.fieldNames(Prim)) |s| {
+        if ((s[0] == 'i' or s[0] == 'u' or (s[0] == 'f' and base == 10)) and std.mem.endsWith(u8, raw, s))
+            return .{ .base = base, .end = raw.len - s.len, .primitive = @field(Prim, s) };
+    }
+    if (tag == .float_lit) return .{ .base = base, .end = raw.len };
+    var end = raw.len;
+    const width = suffix(raw, &end);
+    return .{ .base = base, .end = end, .width = width };
+}
+
 /// The width that ends an integer literal, as in `5u7`.
 pub fn suffix(raw: []const u8, end: *usize) ?@FieldType(Res, "arbitrary_int") {
     const start = raw.len -| 4;
