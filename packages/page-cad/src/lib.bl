@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod shader;
-pub use shader::{look, wgsl};
+pub use shader::wgsl;
 
 type V = math::Vec3;
 const STRIPS: usize = 18;
@@ -232,12 +232,9 @@ fn the_last_sample_sleeps_until_the_scene_or_surface_changes() {
 }
 
 #[test]
-fn both_gpu_dialects_use_the_same_field_and_lighting() {
-    let mut gl = std::string::String::new();
+fn the_typed_fullscreen_pass_and_field_share_the_webgpu_frame_layout() {
     let mut gpu = std::string::String::new();
-    look(&mut gl).unwrap();
     wgsl(&mut gpu).unwrap();
-    assert!(gl.starts_with("#version 300 es"));
     let compact: std::string::String = gpu.split_whitespace().collect();
     assert!(compact.contains("@vertexfntriangle("));
     assert!(compact.contains("@fragmentfnpaste("));
@@ -245,16 +242,14 @@ fn both_gpu_dialects_use_the_same_field_and_lighting() {
     assert!(compact.contains("@group(0)@binding(1)var<uniform>frame:Frame;"));
     assert_eq!(compact.matches("@binding(0)").count(), 1);
     assert!(compact.contains("textureLoad("));
-    for source in [&gl, &gpu] {
-        assert!(source.contains("joinRound(body, fins, .055)"));
-        assert!(source.contains("metal(p, ray, light, turn)"));
-        assert!(source.contains("bevel(crown,"));
-        assert!(source.contains("studio(world,"));
-        assert_eq!(source.matches("pow(r / .40, 2.2)").count(), 1);
-        assert!(!source.contains("hub(r +"));
-        assert!(source.contains("i < 130"));
-        assert!(source.contains("texture") || source.contains("uniform float model"));
-    }
+    assert!(compact.contains("structFrame{blades:f32,twist:f32,angle:f32,inlet:f32,splitter:f32,outlet:f32,rootWidth:f32,tipWidth:f32,res:vec2f,jit:vec2f,night:f32,}"));
+    assert!(gpu.contains("joinRound(body, fins, .055)"));
+    assert!(gpu.contains("metal(p, ray, light, turn)"));
+    assert!(gpu.contains("bevel(crown,"));
+    assert!(gpu.contains("studio(world,"));
+    assert_eq!(gpu.matches("pow(r / .40, 2.2)").count(), 1);
+    assert!(!gpu.contains("hub(r +"));
+    assert!(gpu.contains("i < 130"));
 }
 
 #[test]
@@ -306,7 +301,7 @@ fn zoom_rounds_the_canvas_before_computing_the_camera() {
 }
 
 /// CSS dimensions, screen density, and browser preferences for this paint.
-/// A fresh WebGL context has no texture, even if the dimensions are unchanged.
+/// A fresh GPU device has no texture, even if the dimensions are unchanged.
 #[derive(Clone, Copy)]
 type Surface(width: u32, height: u32, density: f64, dark: bool, still: bool, fresh: bool)
 
@@ -493,19 +488,3 @@ impl Motion {
             math::hypot(outlet.root.x, outlet.root.y), gauge + 0.008, gauge - 0.001)
     }
 }
-
-// A single triangle spans the frame, including the edge pixels.
-const VERTEX: &str = r#"#version 300 es
-precision highp float;
-out vec2 v;
-void main() {
-    v = vec2(gl_VertexID << 1 & 2, gl_VertexID & 2);
-    gl_Position = vec4(v * 2. - 1., 0, 1);
-}"#;
-
-const PASTE: &str = r#"#version 300 es
-precision highp float;
-uniform sampler2D image;
-in vec2 v;
-out vec4 o;
-void main() { o = texture(image, v); }"#;
