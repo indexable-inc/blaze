@@ -27,7 +27,7 @@ impl<F:FnMut(Part)> Model<F> {
             // hat both leave the gathered ends visible from the stern.
             cut.lock([-65,0,5],[-87,0,-73],52.0,19.0,0.79);
             for s in [-1,1] {
-                cut.lock([7,72*s,24],[-65,77*s,2],26.0,13.0,1.15);
+                cut.lock([7,72*s,24],[-45,66*s,3],26.0,14.0,1.15);
             }
         }
         if body.style==Hair::Braid { cut.plait(); }
@@ -60,8 +60,8 @@ impl<F:FnMut(Part)> Cut<'_,F> {
             // tufts at the nape. Keep the cheek clear above the beard.
             self.lock([99,16*s,25+s],[79,52*s,20],5.8,3.3,0.84);
             self.lock([37,72*s,39],[27,69*s,-27],29.0,13.0,0.89);
-            self.lock([-32,62*s,34],[-49,59*s,-48],46.0,24.0,1.08);
-            self.lock([-78,38*s,35],[-92,39*s,-71],45.0,20.0,0.86);
+            self.lock([-32,62*s,34],[-56,59*s,-51],46.0,21.0,1.08);
+            self.lock([-82,37*s,35],[-85,32*s,-69],47.0,22.0,0.86);
 
             if beard!=Beard::None {
                 self.lock([88,9*s,-33],[72,40*s,-42],9.3,6.0,0.94);
@@ -70,31 +70,34 @@ impl<F:FnMut(Part)> Cut<'_,F> {
                 self.lock([73,35*s,-43],[76,61*s,-32],7.0,1.7,1.05);
             } else if beard!=Beard::None {
                 // A continuous dark jaw under the brighter cheek tufts.
-                self.lock([10,66*s,-26],[22,51*s,-70],17.0,24.0,0.81);
-                self.lock([35,65*s,-25],[54,42*s,-73],17.0,22.0,1.02);
-                self.lock([34,43*s,-64],[46,8*s,-85],29.0,25.0,0.76);
+                self.lock([9,62*s,-25],[23,49*s,-65],22.0,25.0,0.81);
+                self.lock([29,65*s,-20],[47,44*s,-68],19.0,25.0,0.97);
+                self.lock([32,43*s,-63],[49,8*s,-84],30.0,28.0,0.76);
                 let end = if pointed { [53,15*s,-123] } else { [54,12*s,-89] };
-                self.lock([64,39*s,-56],end,16.0,15.0,1.08);
+                self.lock([60,42*s,-55],end,18.0,20.0,1.02);
             }
         }
         if pointed {
             self.lock([66,0,-87],[67,-4,-145],28.0,8.0,0.94);
         } else if beard==Beard::Short {
-            self.lock([70,0,-81],[56,1,-99],24.0,14.0,0.98);
+            self.lock([68,-11,-82],[68,11,-82],23.0,23.0,0.98);
         }
     }
 
-    // A broken part above the right eye. A short fringe curls against
-    // the direction of the three broad locks swept over the crown.
+    // Overlapping diagonal rows fan out from the part and tuck back
+    // above the ears. Keep the grain running across the whole crown.
     fn swept(mut self) {
-        self.wave([55,-40,74],[78,6,92],[54,76,59],40.0,1.15);
-        self.wave([36,-41,101],[21,33,124],[-58,75,88],43.0,1.02);
-        self.wave([-6,-43,115],[-60,15,127],[-107,38,64],42.0,1.17);
-        self.wave([66,-12,87],[71,-52,75],[21,-89,43],34.0,1.08);
-        self.lock([92,-12,89],[94,38,48],21.0,7.0,1.33);
-        for s in [-1,1] {
-            self.lock([20,74*s,65],[-85,75*s,23],41.0,18.0,1.15);
-        }
+        self.lock([61,36,66],[28,88,38],36.0,17.0,0.89);
+        self.lock([40,49,90],[-78,75,55],38.0,21.0,1.09);
+        self.lock([87,23,77],[74,-52,38],22.0,8.0,1.21);
+        self.lock([78,24,91],[53,-77,47],35.0,18.0,1.06);
+        self.lock([55,34,110],[5,-92,62],42.0,19.0,1.24);
+        self.lock([20,39,126],[-31,-95,85],43.0,18.0,1.11);
+        self.lock([-17,28,140],[-73,-83,88],42.0,17.0,1.24);
+        self.lock([-48,26,129],[-113,-53,61],41.0,19.0,1.07);
+        self.lock([-72,19,102],[-116,41,23],36.0,19.0,1.16);
+        self.lock([32,-70,60],[-85,-72,20],39.0,18.0,1.03);
+        self.lock([22,70,60],[-85,72,20],38.0,17.0,0.98);
     }
 
     fn quiff(mut self) {
