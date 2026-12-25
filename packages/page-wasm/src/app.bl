@@ -98,6 +98,7 @@ type Browser(
     cabin: page_ship::cabin::Cabin,
     helm: page_ship::helm::Helm,
     guns: page_ship::gunnery::Gunnery,
+    standing: page_ship::standing::Standing,
     frame: Frame, wind: u32, crew: u32, flash: f64, mask: u32,
     query: u32, mobile: page_relations::Mobile, width: f64, height: f64,
     city: page_city::Scene, town: page_city::Town,
@@ -653,6 +654,14 @@ pub extern "C" fn gun_mesh() -> usize {
     browser(|s| {
         s.guns.furnish();
         s.guns.vertices.as_ptr() as usize
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn standing_mesh() -> usize {
+    browser(|s| {
+        s.standing.furnish();
+        s.standing.vertices.as_ptr() as usize
     })
 }
 

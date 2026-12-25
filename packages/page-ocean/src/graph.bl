@@ -20,6 +20,7 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let inside = page_ship::cabin::VERTICES;
     let wheel = page_ship::helm::VERTICES;
     let guns = page_ship::gunnery::VERTICES;
+    let standing = page_ship::standing::VERTICES;
     let first = page_ship::gunnery::FIRST;
     let end = page_ship::helm::END;
     // Keep the cathead between the old bower and its strop.
@@ -36,13 +37,14 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   "cabin":[{inside},[3,3,2,2,4]],
   "helm_mesh":[{wheel},[3,3,2,2,4]],
   "gun_mesh":[{guns},[3,3,2,2,4]],
+  "standing_mesh":[{standing},[3,3,2,2,4]],
   "capsule":[{limb},[4],[4,4,4,4],"limbs","limb_count"]
 }},
 "views":{{"lines":["ship",{offset},{lines},{{"arrayStride":112,"stepMode":"instance","attributes":[
   {{"shaderLocation":0,"offset":0,"format":"float32x3"}},
   {{"shaderLocation":1,"offset":56,"format":"float32x3"}}]}}]}},
 "ranges":{{
-  "solid":[["ship",0,{first}],["ship",{end},{glass}],["ship",{deck},{ahead}],["ship",66858,48],["ship",66936,{rest}],["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}]],
+  "solid":[["ship",0,{first}],["ship",{end},{glass}],["ship",{deck},{ahead}],["ship",66858,48],["ship",66936,{rest}],["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}],["standing_mesh",0,{standing}]],
   "anchor":[null,0,"iron"],
   "room":["cabin",0,{inside}],
   "rope":["lines",0,{curve}],
