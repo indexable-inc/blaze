@@ -47,7 +47,7 @@ pub fn write(a: A, w: *Writer, module: *const ssa.Module, f: *const ssa.Function
     var lowered = f.*;
     var body: Body = .{ .w = w, .f = &lowered, .module = module, .layout = layout, .calls = calls, .dispatcher = params };
     // Only reachable instructions have had their operands validated.
-    if (dom.rpo_order.len == f.blocks.items.len) body.counts = try selectCounts(temp, f, &lowered);
+    if (dom.rpo_order.len == f.blocks.items.len) body.choices = try selectOperations(temp, f, &lowered);
     try body.assign(temp, params, structured);
     try body.frames();
     if (structured) try body.nest(temp, &dom) else try body.dispatch();
@@ -67,14 +67,28 @@ pub fn group(t: Type) !u8 {
     return first_type - try wasm.valueType(t);
 }
 
+const Choice = union(enum) { ordinary, dead, mask_input, count: Count, compare: vectors.Comparison };
+
 const Count = enum(u8) {
-    ordinary,
-    dead,
     low_ones,
     clz32 = 0x67,
     popcnt32 = 0x69,
     clz64 = 0x79,
     popcnt64 = 0x7b,
+
+    fn select(pattern: BitCount, i: V, x: *Inst) ?Count {
+        const count = pattern.count(i) orelse return null;
+        const src = if (count.kind == .trailing)
+            (if (count.wide) pattern.source(i, u64) else pattern.source(i, u32)).?
+        else
+            count.src;
+        x.* = .{ .op = .copy, .ty = .u64, .lhs = src };
+        return switch (count.kind) {
+            .ones => if (count.wide) .popcnt64 else .popcnt32,
+            .leading => if (count.wide) .clz64 else .clz32,
+            .trailing => .low_ones,
+        };
+    }
 
     fn emit(count: Count, b: *Body, x: Inst) !void {
         std.debug.assert(x.op == .copy);
@@ -96,11 +110,9 @@ const Count = enum(u8) {
     }
 };
 
-/// Present the unary read to use counting without changing the caller's SSA.
-fn selectCounts(a: A, f: *const ssa.Function, lowered: *ssa.Function) ![]Count {
-    var counts: []Count = &.{};
+fn wordPattern(a: A, f: *const ssa.Function) !BitCount {
     var pattern = BitCount.init(f);
-    if (std.mem.findScalar(ssa.Op, pattern.ops, .lsr) == null) return counts;
+    if (std.mem.findScalar(ssa.Op, pattern.ops, .lsr) == null) return pattern;
     // The identities use word arithmetic with explicit masks. A narrower
     // operation may truncate earlier, so never look through one.
     const ops = try a.dupe(ssa.Op, pattern.ops);
@@ -108,26 +120,37 @@ fn selectCounts(a: A, f: *const ssa.Function, lowered: *ssa.Function) ![]Count {
         if (ty != .u64) op.* = .nop;
     }
     pattern.ops = ops;
-    for (ops, 0..) |op, i| {
-        if (op != .lsr) continue;
-        const count = pattern.count(@intCast(i)) orelse continue;
-        if (counts.len == 0) {
-            counts = try a.alloc(Count, ops.len);
-            @memset(counts, .ordinary);
+    return pattern;
+}
+
+/// Present the actual operands to use counting without changing the caller's SSA.
+fn selectOperations(a: A, f: *const ssa.Function, lowered: *ssa.Function) ![]Choice {
+    var choices: []Choice = &.{};
+    const pattern = try wordPattern(a, f);
+    for (f.insts.items(.op), 0..) |op, i| {
+        if (op != .lsr and op != .v128) continue;
+        var x = f.insts.get(i);
+        const choice: Choice = if (op == .lsr)
+            .{ .count = Count.select(pattern, @intCast(i), &x) orelse continue }
+        else
+            .{ .compare = vectors.comparison(f, &x) orelse continue };
+        if (choices.len == 0) {
+            choices = try a.alloc(Choice, f.insts.len);
+            @memset(choices, .ordinary);
             lowered.insts = try f.insts.clone(a);
         }
-        counts[i] = switch (count.kind) {
-            .ones => if (count.wide) .popcnt64 else .popcnt32,
-            .leading => if (count.wide) .clz64 else .clz32,
-            .trailing => .low_ones,
-        };
-        const src = if (count.kind == .trailing)
-            (if (count.wide) pattern.source(@intCast(i), u64) else pattern.source(@intCast(i), u32)).?
-        else
-            count.src;
-        lowered.insts.set(i, .{ .op = .copy, .ty = .u64, .lhs = src });
+        if (choice == .compare) {
+            // Only the matched splat and difference (or splat and equality) may go.
+            // A matched equality keeps its own selection if another reader needs it.
+            const mask = f.insts.get(i);
+            for ([_]V{ mask.lhs, mask.rhs }) |v| {
+                if (choices[v] == .ordinary) choices[v] = .mask_input;
+            }
+        }
+        choices[i] = choice;
+        lowered.insts.set(i, x);
     }
-    return counts;
+    return choices;
 }
 
 pub const Body = struct {
@@ -141,7 +164,7 @@ pub const Body = struct {
     locals: []u32 = &.{},
     /// How many operands read each value.
     uses: []u32 = &.{},
-    counts: []Count = &.{},
+    choices: []Choice = &.{},
     /// A word of memory that every reader takes for a float is one from the start.
     floats: []bool = &.{},
     /// Two words and a vector for the operations that take several steps.
@@ -156,8 +179,8 @@ pub const Body = struct {
 
     // Locals
 
-    fn countAt(b: *const Body, i: usize) Count {
-        return if (b.counts.len == 0) .ordinary else b.counts[i];
+    fn choiceAt(b: *const Body, i: usize) Choice {
+        return if (b.choices.len == 0) .ordinary else b.choices[i];
     }
 
     fn assign(b: *Body, a: A, params: u32, structured: bool) !void {
@@ -174,7 +197,17 @@ pub const Body = struct {
                 b.uses[input.value] += 1;
             };
         }
-        try BitCount.prune(a, f, b.counts, b.uses);
+        var has_counts = false;
+        for (b.choices, 0..) |*choice, i| {
+            switch (choice.*) {
+                .count => has_counts = true,
+                .compare, .mask_input => if (b.uses[i] == 0) {
+                    choice.* = .dead;
+                },
+                else => {},
+            }
+        }
+        if (has_counts) try BitCount.prune(a, f, b.choices, b.uses);
         try b.findFloats(a);
 
         var counts: [groups]u32 = @splat(0);
@@ -227,7 +260,7 @@ pub const Body = struct {
 
     /// Whether instruction `i` makes a value that has a local of its own.
     fn holds(b: *const Body, i: usize) bool {
-        if (b.countAt(i) == .dead) return false;
+        if (b.choiceAt(i) == .dead) return false;
         const op = b.f.insts.items(.op)[i];
         const t = b.f.insts.items(.ty)[i];
         return op != .param and op != .const_u64 and op.producesValue() and t != .void and t != .pair64;
@@ -535,10 +568,11 @@ pub const Body = struct {
                 else => {},
             }
             b.again = false;
-            switch (b.countAt(i)) {
+            switch (b.choiceAt(i)) {
                 .dead => continue,
-                .ordinary => try b.emit(@intCast(i), x),
-                else => |count| try count.emit(b, x),
+                .ordinary, .mask_input => try b.emit(@intCast(i), x),
+                .count => |count| try count.emit(b, x),
+                .compare => |comparison| try comparison.emit(b, x),
             }
             if (x.op.producesValue() and x.ty != .void and x.ty != .pair64) try b.set(@intCast(i));
         }
