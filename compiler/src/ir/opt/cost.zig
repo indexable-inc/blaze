@@ -12,6 +12,9 @@ pub fn immediate(c: u64) bool {
 /// How many blocks the search for the words of stack slots may visit, for each instruction and edge.
 pub const slot_words = 32;
 
+/// For each possible whole-slot move we check every use and path of the function.
+pub const stack_moves = 16;
+
 /// How many branches down a value may go in one run.
 pub const sink_steps = 8;
 
