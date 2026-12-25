@@ -531,6 +531,9 @@ fn still_controls_trim_the_yards_without_running_the_watch() {
 fn pressure_follows_relative_wind_and_mast_velocity() {
     let mut ship = crate::test_voyage();
     ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    // Compare opposite sweeps of the mast independently of the opening swell.
+    ship.pitch.v = 0.0;
+    ship.roll.v = 0.1;
     let filled = ship.trim(0.0,false);
     assert!(filled[0][0] > 0.6);
     // A second camera samples the identical pose.

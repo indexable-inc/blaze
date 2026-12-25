@@ -30,15 +30,15 @@ pub fn capsule() -> &'static [u8] {
     include_bytes!("capsule.bin")
 }
 
-/// Settled after seventy physics steps in the original sea. The live solver
-/// continues from this lift, pitch, roll, x, y and forward speed.
+/// Water plane under the hull at 46.3 s in the 18 m/s opening sea, followed
+/// by east, north and forward speed. The voyage adds heel from its own rig.
 pub fn start() -> [f32; 6] {
-    [-1.9590594, -0.006382632, -0.16833916, -36.03223, -20.70695, 6.9931507]
+    [-1.6065617, -0.012374704, -0.016858056, -36.03223, -20.70695, 6.9931507]
 }
 
-/// Heave, pitch and roll rates at the same instant as the opening pose.
+/// Rates of the same plane, measured 0.15 s either side along the course.
 pub fn velocity() -> [f32; 3] {
-    [0.5002704, -0.018607324, 0.039601933]
+    [0.4923817, -0.01568751, -0.015548214]
 }
 
 // Foremast and mainmast each carry four courses. The mizzen has no lower course.
@@ -76,11 +76,11 @@ fn draws_the_full_frigate() {
     assert_eq!(capsule().len(), 540 * 4 * 4);
     assert_eq!(sails(0.0, 18.0).iter().sum::<f32>(), 11.0);
     let start = start();
-    // First frame of the live reference, after seventy steps at 18 m/s.
-    assert!((start[0] + 1.9590593).abs() < 0.0001);
-    assert!((start[1] + 0.00638263).abs() < 0.00001);
-    assert!((start[2] + 0.16833916).abs() < 0.00001);
-    assert!((velocity()[0] - 0.5002704).abs() < 0.0001);
+    // The opening trough is rising as the ship sails through it.
+    assert!((start[0]+1.6065617).abs()<0.0001);
+    assert!((start[1]+0.0123747).abs()<0.00001);
+    assert!((start[2]+0.0168581).abs()<0.00001);
+    assert!((velocity()[0]-0.492382).abs()<0.0001);
 }
 
 
