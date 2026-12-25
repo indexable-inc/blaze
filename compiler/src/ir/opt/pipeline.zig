@@ -130,6 +130,9 @@ pub fn optimize(
     const told = to.last and forget(func, .everything);
     try passes.before.check(func, "forget", told);
     if (moved or cheaper or told) try passes.scalar();
+    // Inlined pointer arguments carry borrow copies until `forget` drops them, hiding aligned and local slots from
+    // SROA.
+    if (told and passes.hasSlots() and try passes.slots()) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
     if (told) try passes.narrow(3);
     // Only now do the call and all reads name the same pointer without borrow copies.
@@ -187,6 +190,15 @@ pub fn forget(f: *Function, what: enum { words, everything }) bool {
         }
     }
     return true;
+}
+
+/// Whether `f` still carries any scoped borrow `copy` instructions dropped by `forget(f, .everything)`.
+pub fn hasBorrows(f: *const Function) bool {
+    for (0..f.insts.len) |i| {
+        const x = f.insts.get(i);
+        if (x.op == .copy and ssa.Borrow.decode(x) != null) return true;
+    }
+    return false;
 }
 
 fn says(x: ssa.Inst, borrows: bool) bool {

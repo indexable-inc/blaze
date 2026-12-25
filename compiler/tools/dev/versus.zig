@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const r = @import("run.zig");
 const table = @import("versus_rows.zig");
+const input_files = @import("versus_inputs.zig");
 const Code = @import("versus_code.zig").Index;
 const Dev = r.Dev;
 const S = []const u8;
@@ -207,7 +208,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         const result = try bench.compare(row);
         try results.append(d.a, result);
         if (bench.artifacts) |dir| {
-            try saveResult(d, dir, ordinal, result, &code);
+            try saveResult(&bench, dir, ordinal, result, &code);
             try bench.keepInputs(dir, result.row);
         }
     }
@@ -279,6 +280,7 @@ const Bench = struct {
     space: ?S = null,
     generator: ?S = null,
     artifacts: ?S = null,
+    inputs: input_files.Index = .{},
     /// By the text that `key` gives a program. Null: it did not build, and has said why.
     built: std.StringHashMapUnmanaged(?S),
 
@@ -429,7 +431,7 @@ const Bench = struct {
     /// One directory for each scale, with the same names in it: both sides get the same arguments at every scale.
     fn input(b: *Bench, scale: u64, names: []const S) !S {
         const d = b.d;
-        const dir = try d.makeDir(try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) }));
+        const dir = try d.makeDir(try input_files.directory(d, b.work, scale));
         for (names) |name| {
             const file = try d.path(&.{ dir, name });
             if (try d.exists(file)) continue;
@@ -647,13 +649,14 @@ const Bench = struct {
 
     fn measure(b: *Bench, row: table.Row, programs: [2]S) ![2]Side {
         const d = b.d;
-        const scales = [3]u64{ 0, row.scale, 2 * row.scale };
+        const scales = input_files.scales(row.scale);
         var args: [3][2][]const S = undefined;
         for (scales, &args) |scale, *of| {
             of.* = .{ try b.given(row.our_args orelse row.args, scale), try b.given(row.args, scale) };
         }
-        // The answers first. No time counts before both sides give the same one.
-        for (scales, args) |scale, both| {
+        // The empty input can have a different answer from the measured inputs.
+        var verified: [scales.len]u8 = undefined;
+        for (scales, args, &verified) |scale, both, *exit| {
             const dir = try b.input(scale, row.inputs);
             var outputs: [2]S = undefined;
             var codes: [2]u8 = undefined;
@@ -666,6 +669,7 @@ const Bench = struct {
                 try d.note("{s} at {d}: exit {d}, the rival {d}\n", .{ row.name, scale, codes[0], codes[1] });
                 return error.WrongExit;
             }
+            exit.* = codes[0];
             if (!try b.same(outputs, if (row.any_order) .lines else .bytes)) {
                 try d.note("{s} at {d}: another output than the rival\n", .{ row.name, scale });
                 return error.WrongOutput;
@@ -693,10 +697,16 @@ const Bench = struct {
         }
         for (0..b.runs) |round| {
             for (scales, 0..) |scale, at| {
-                const dir = try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) });
+                const dir = try input_files.directory(d, b.work, scale);
                 for (0..2) |slot| {
                     const side = slot ^ (round % 2);
-                    samples[side][at][round] = try b.sample(programs[side], args[at][side], row, dir, "/dev/null");
+                    const timed = try b.sample(programs[side], args[at][side], row, dir, "/dev/null");
+                    recordSample(&samples[side][at][round], timed, verified[at]) catch |err| {
+                        try d.note("{s} at {d}: {s} exited {d} during timing, verified {d}\n", .{
+                            row.name, scale, programs[side], timed.code, verified[at],
+                        });
+                        return err;
+                    };
                 }
             }
         }
@@ -830,6 +840,11 @@ fn grown(side: Side) f64 {
     const once = @as(f64, @floatFromInt(side.once.instructions)) - base;
     const twice = @as(f64, @floatFromInt(side.twice.instructions)) - base;
     return if (once <= 0) 0 else twice / once;
+}
+
+fn recordSample(slot: *Sample, timed: Sample, verified: u8) error{WrongExit}!void {
+    if (timed.code != verified) return error.WrongExit;
+    slot.* = timed;
 }
 
 /// Of each counter by itself. Alternating sides share what else the machine does.
@@ -975,7 +990,8 @@ fn print(d: *Dev, results: []const Result, s: Standings, runs: usize, compiler: 
 
 /// Save finished rows even when the run stops before the final table. The same executable
 /// often answers several questions, so record both the workload and the two program keys.
-fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result, code: *Code) !void {
+fn saveResult(bench: *Bench, dir: S, ordinal: usize, result: Result, code: *Code) !void {
+    const d = bench.d;
     const row = result.row;
     const label = try d.fmt("row-{d:0>3}", .{ordinal});
     const base = try d.path(&.{ dir, label });
@@ -992,6 +1008,10 @@ fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result, code: *Code) !voi
         .check_args = row.check_args,
         .rival_args = row.args,
         .inputs = row.inputs,
+        .inputs_sha256 = if (result.outcome == .sides)
+            try bench.inputs.digest(d, bench.work, row.scale, row.inputs)
+        else
+            null,
         .stdin = if (row.stdin) row.inputs[0] else null,
         .locale = row.locale,
     };
@@ -1032,6 +1052,20 @@ fn example(start: u64, once: u64, twice: u64) Side {
 
 test {
     _ = Bench;
+    _ = input_files;
+}
+
+test "versus rejects a timed exit that differs from the answer at that scale" {
+    const zero = example(10, 200, 400).start;
+    var one = example(10, 200, 400).once;
+    one.code = 1;
+    var saved: Sample = undefined;
+    try recordSample(&saved, zero, 0);
+    try testing.expectError(error.WrongExit, recordSample(&saved, one, 0));
+    try testing.expectEqual(zero, saved);
+    try recordSample(&saved, one, 1);
+    try testing.expectError(error.WrongExit, recordSample(&saved, zero, 1));
+    try testing.expectEqual(one, saved);
 }
 
 test "versus refuses a run that measures the start of a program or a constant" {

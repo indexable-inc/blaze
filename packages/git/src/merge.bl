@@ -454,7 +454,7 @@ fn myers_diff_hunks<'a>(
     let n_end = isize::try_from(n).ok()?;
     let m_end = isize::try_from(m).ok()?;
     let width = 2 * limit + 1;
-    let mut v = guard(CapVec::from_elem(0isize, width), alloc);
+    let mut furthest_x = guard(CapVec::from_elem(0isize, width), alloc);
     // Store snapshots of V for backtracking: only the active window `[-d..=d]` per step d!
     let mut trace_data = Scratch::new();
     let mut trace_starts = Scratch::with_capacity(limit + 1);
@@ -467,11 +467,11 @@ fn myers_diff_hunks<'a>(
         while k <= d_i {
             let idx = usize::try_from(k + offset).ok()?;
             let mut x = if k == -d_i {
-                *v.0.get(idx + 1)?
+                *furthest_x.0.get(idx + 1)?
             } else {
-                let left = *v.0.get(idx.checked_sub(1)?)?;
-                if k != d_i && left < *v.0.get(idx + 1)? {
-                    *v.0.get(idx + 1)?
+                let left = *furthest_x.0.get(idx.checked_sub(1)?)?;
+                if k != d_i && left < *furthest_x.0.get(idx + 1)? {
+                    *furthest_x.0.get(idx + 1)?
                 } else {
                     left + 1
                 }
@@ -483,7 +483,7 @@ fn myers_diff_hunks<'a>(
                 x += 1;
                 y += 1;
             }
-            *v.0.get_mut(idx)? = x;
+            *furthest_x.0.get_mut(idx)? = x;
             if x >= n_end && y >= m_end {
                 // Backtracking only reads snapshots before the final step.
                 found_d = Some(d);
@@ -491,7 +491,7 @@ fn myers_diff_hunks<'a>(
             }
             k += 2;
         }
-        trace_data.extend_from_slice(v.0.get(limit - d..=limit + d)?);
+        trace_data.extend_from_slice(furthest_x.0.get(limit - d..=limit + d)?);
     }
 
     let final_d = found_d?;
@@ -1063,14 +1063,14 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
 
         // Case 3: Modify/Delete (including exact-OID rename resolution!).
         match (b_e, o_e, t_e) {
-            (Some(b), None, Some(modified)) | (Some(b), Some(modified), None) => {
+            (Some(base_entry), None, Some(modified)) | (Some(base_entry), Some(modified), None) => {
                 // Look for the original OID under a new name on the side that deleted it.
                 let (renames, entries) = if o_e.is_none() {
                     (&ours_renames.0, &o_entries)
                 } else {
                     (&theirs_renames.0, &t_entries)
                 };
-                if let Some(&dst_idx) = renames.get(&b.oid) {
+                if let Some(&dst_idx) = renames.get(&base_entry.oid) {
                     stats.renames_detected = stats.renames_detected.saturating_add(1);
                     let dst = entries.get(dst_idx).ok_or(GitError {
                         file: GitFile::Merge, at: crate::offset(dst_idx), kind: ErrorKind::Malformed,
@@ -1082,17 +1082,17 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
                     result_entries.push(clone_entry(modified));
                 }
             }
-            (base_opt, Some(o), Some(t)) => {
+            (base_opt, Some(ours_entry), Some(theirs_entry)) => {
                 // Both sides present (either modify/modify or add/add).
-                let mode = if o.mode == t.mode {
-                    o.mode
-                } else if base_opt.is_some_and(|b| b.mode == o.mode) {
-                    t.mode
-                } else if base_opt.is_some_and(|b| b.mode == t.mode) {
-                    o.mode
+                let mode = if ours_entry.mode == theirs_entry.mode {
+                    ours_entry.mode
+                } else if base_opt.is_some_and(|base_entry| base_entry.mode == ours_entry.mode) {
+                    theirs_entry.mode
+                } else if base_opt.is_some_and(|base_entry| base_entry.mode == theirs_entry.mode) {
+                    ours_entry.mode
                 } else {
                     conflict_out(conflict(ConflictKind::Mode));
-                    result_entries.push(clone_entry(o));
+                    result_entries.push(clone_entry(ours_entry));
                     continue;
                 };
 
@@ -1100,16 +1100,16 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
                 // Only regular files (`0o100644`/`0o100755`) get line-level 3-way merge.
                 if (mode & 0o170000) != 0o100000 {
                     conflict_out(conflict(content_kind));
-                    result_entries.push(clone_entry(o));
+                    result_entries.push(clone_entry(ours_entry));
                     continue;
                 }
 
                 let base_bytes = match base_opt {
-                    Some(b) => read_blob(store, b.oid)?,
+                    Some(base_entry) => read_blob(store, base_entry.oid)?,
                     None => Scratch::new(),
                 };
-                let ours_bytes = read_blob(store, o.oid)?;
-                let theirs_bytes = read_blob(store, t.oid)?;
+                let ours_bytes = read_blob(store, ours_entry.oid)?;
+                let theirs_bytes = read_blob(store, theirs_entry.oid)?;
 
                 stats.blobs_merged = stats.blobs_merged.saturating_add(1);
                 match merge_blobs_in(&base_bytes, &ours_bytes, &theirs_bytes, opts, plant)
@@ -1127,7 +1127,7 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
                     }
                     BlobMerge::BinaryConflict => {
                         conflict_out(conflict(ConflictKind::Binary));
-                        result_entries.push(clone_entry(o));
+                        result_entries.push(clone_entry(ours_entry));
                     }
                 }
             }

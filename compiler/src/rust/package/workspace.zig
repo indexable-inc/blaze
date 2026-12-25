@@ -197,9 +197,56 @@ fn linkDestination(a: A, name: S, raw: S) !S {
     return path.join(a, names.items);
 }
 
+pub const GitPackage = struct {
+    dir: S,
+    excluded: bool,
+};
+
+fn inHiddenDir(rel: S) bool {
+    const dir_part = path.dirname(rel) orelse return false;
+    var parts = mem.tokenizeAny(u8, dir_part, "/\\");
+    while (parts.next()) |part| if (part[0] == '.') return true;
+    return false;
+}
+
+fn inTargetDir(root: S, folder: S, manifest_dirs: *const StringHashMapUnmanaged(void)) bool {
+    var cur = folder;
+    while (!eq(cur, root)) {
+        const parent = path.dirname(cur) orelse break;
+        if (parent.len >= cur.len) break;
+        if (eq(path.basename(cur), "target") and manifest_dirs.contains(parent)) return true;
+        cur = parent;
+    }
+    return false;
+}
+
+const AncestorWs = struct {
+    dir: S,
+    members: []const S,
+    exclude: []const S,
+
+    fn init(a: A, dir: S, ws: toml.Table) !AncestorWs {
+        const raw_members = ws.list("members") orelse &.{};
+        const members = try a.alloc(S, raw_members.len);
+        for (raw_members, members) |rel, *to| to.* = try path.resolveAlloc(a, &.{ dir, rel });
+        const raw_exclude = ws.list("exclude") orelse &.{};
+        const exclude = try a.alloc(S, raw_exclude.len);
+        for (raw_exclude, exclude) |rel, *to| to.* = try path.resolveAlloc(a, &.{ dir, rel });
+        return .{ .dir = dir, .members = members, .exclude = exclude };
+    }
+
+    fn excludes(self: AncestorWs, folder: S) bool {
+        if (!within(self.dir, folder) or eq(self.dir, folder)) return false;
+        for (self.members) |member| if (within(member, folder)) return false;
+        for (self.exclude) |ex| if (within(ex, folder)) return true;
+        return false;
+    }
+};
+
 /// Cargo locates the package by name anywhere in the pinned tree. Inspect the
 /// entire tree before opening a manifest so a link cannot bypass path checks.
-pub fn gitPackages(a: A, io: Io, root: S) !StringHashMapUnmanaged(?S) {
+pub fn gitPackages(a: A, io: Io, root: S) !StringHashMapUnmanaged([]const GitPackage) {
+    std.debug.assert(path.isAbsolute(root));
     var dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
@@ -215,7 +262,7 @@ pub fn gitPackages(a: A, io: Io, root: S) !StringHashMapUnmanaged(?S) {
             continue;
         }
         if (entry.kind != .file and entry.kind != .directory) return error.UnsupportedGitEntry;
-        if (entry.kind == .file and eq(path.basename(entry.path), cargo_toml)) {
+        if (entry.kind == .file and eq(path.basename(entry.path), cargo_toml) and !inHiddenDir(entry.path)) {
             try manifests.append(a, try path.resolveAlloc(a, &.{ root, path.dirname(entry.path) orelse "" }));
         }
     }
@@ -235,14 +282,37 @@ pub fn gitPackages(a: A, io: Io, root: S) !StringHashMapUnmanaged(?S) {
             return mem.lessThan(u8, x, y);
         }
     }.before);
-    var packages: StringHashMapUnmanaged(?S) = .empty;
+    var workspaces: ArrayList(AncestorWs) = .empty;
+    var manifest_dirs: StringHashMapUnmanaged(void) = .empty;
+    var lists: StringHashMapUnmanaged(ArrayList(GitPackage)) = .empty;
     for (manifests.items) |folder| {
-        const d = try Document.open(a, io, folder);
+        if (inTargetDir(root, folder, &manifest_dirs)) continue;
+        try manifest_dirs.put(a, folder, {});
+        const file = try path.join(a, &.{ folder, cargo_toml });
+        // Propagate filesystem and I/O errors; skip only malformed TOML fixtures inside the checkout.
+        const src = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(16 << 20));
+        const tables = toml.parse(a, src) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        const d: Document = .{ .dir = folder, .tables = tables };
+        var excluded = false;
+        for (workspaces.items) |ws| {
+            if (ws.excludes(folder)) {
+                excluded = true;
+                break;
+            }
+        }
+        if (d.get(workspace_key)) |ws_table| try workspaces.append(a, try AncestorWs.init(a, folder, ws_table));
         const pkg = d.get(package_key) orelse continue;
         const name = pkg.get("name") orelse continue;
-        const entry = try packages.getOrPut(a, name);
-        entry.value_ptr.* = if (entry.found_existing) null else folder;
+        const entry = try lists.getOrPut(a, name);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(a, .{ .dir = folder, .excluded = excluded });
     }
+    var packages: StringHashMapUnmanaged([]const GitPackage) = .empty;
+    var it = lists.iterator();
+    while (it.next()) |entry| try packages.put(a, entry.key_ptr.*, entry.value_ptr.items);
     return packages;
 }
 

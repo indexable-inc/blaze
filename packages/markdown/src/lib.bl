@@ -721,15 +721,15 @@ fn parse_inlines<'a, A: Allocator>(
 
         // Image: ![alt](url)
         if first == b'!' && bytes.get(i + 1) == Some(&b'[') && !no_rbracket {
-            if let Some(rb) = find_closing_bracket(bytes, i + 2) {
-                if let Some(rp) = find_closing_paren(bytes, rb + 1) {
+            if let Some(close_bracket) = find_closing_bracket(bytes, i + 2) {
+                if let Some(close_paren) = find_closing_paren(bytes, close_bracket + 1) {
                     if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                         push_inline(out, Inline::Text(plain), limits)?;
                     }
-                    let alt = text.get(i + 2..rb).unwrap_or("");
-                    let url = text.get(rb + 2..rp).unwrap_or("").trim();
+                    let alt = text.get(i + 2..close_bracket).unwrap_or("");
+                    let url = text.get(close_bracket + 2..close_paren).unwrap_or("").trim();
                     push_inline(out, Inline::Image { alt, url }, limits)?;
-                    i = rp + 1;
+                    i = close_paren + 1;
                     plain_start = i;
                     continue;
                 }
@@ -740,15 +740,15 @@ fn parse_inlines<'a, A: Allocator>(
 
         // Link: [text](url)
         if first == b'[' && !no_rbracket {
-            if let Some(rb) = find_closing_bracket(bytes, i + 1) {
-                if let Some(rp) = find_closing_paren(bytes, rb + 1) {
+            if let Some(close_bracket) = find_closing_bracket(bytes, i + 1) {
+                if let Some(close_paren) = find_closing_paren(bytes, close_bracket + 1) {
                     if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
                         push_inline(out, Inline::Text(plain), limits)?;
                     }
-                    let link_text = text.get(i + 1..rb).unwrap_or("");
-                    let url = text.get(rb + 2..rp).unwrap_or("").trim();
+                    let link_text = text.get(i + 1..close_bracket).unwrap_or("");
+                    let url = text.get(close_bracket + 2..close_paren).unwrap_or("").trim();
                     push_inline(out, Inline::Link { text: link_text, url }, limits)?;
-                    i = rp + 1;
+                    i = close_paren + 1;
                     plain_start = i;
                     continue;
                 }

@@ -883,8 +883,8 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     if let Some(bytes) = idx_data.bytes.take() {
                         self.index = Some(OwnedIndex::parse(bytes, self.opts.limits, self.plant)?);
                     }
-                    if let Some(st) = idx_data.stat {
-                        self.index_mtime = (st.mtime_sec, st.mtime_nsec);
+                    if let Some(file_stat) = idx_data.stat {
+                        self.index_mtime = (file_stat.mtime_sec, file_stat.mtime_nsec);
                     }
                 }
                 self.phase = Phase::ResolveRefs;
@@ -999,10 +999,10 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 let view = owned_idx.view();
                 let pending =
                     core::mem::replace(&mut self.stat_pending_indices, Scratch::new());
-                for (&idx, st) in pending.iter().zip(stats.iter()) {
+                for (&idx, file_stat) in pending.iter().zip(stats.iter()) {
                     let entry = view.entries.get(idx).ok_or_else(|| unexpected_reply(GitFile::Index))?;
                     let path = view.path_bytes(entry);
-                    if !matches!(st.stat.kind, FileKind::Gone | FileKind::File)
+                    if !matches!(file_stat.stat.kind, FileKind::Gone | FileKind::File)
                         && path.rsplit(|&b| b == b'/').next().is_some_and(|name| {
                             !crate::git_name_allows_kind(name, false)
                         })
@@ -1011,7 +1011,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             file: GitFile::Worktree, at: u64::from(entry.path_start), kind: ErrorKind::Malformed,
                         });
                     }
-                    self.check_tracked_stat(idx, entry, path, st.stat);
+                    self.check_tracked_stat(idx, entry, path, file_stat.stat);
                 }
                 self.index = Some(owned_idx);
                 self.phase = Phase::HashFiles;
@@ -1292,8 +1292,8 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
             if prequeued && !non_dir_prefixes.is_empty() {
                 let path = wd.path.0.as_str();
-                if non_dir_prefixes.iter().any(|p| {
-                    let ps = p.0.as_str();
+                if non_dir_prefixes.iter().any(|entry_path| {
+                    let ps = entry_path.0.as_str();
                     path == ps
                         || (path.len() > ps.len()
                             && path.starts_with(ps)
@@ -1559,11 +1559,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             && !entry.is_sparse_dir()
                             && !entry.is_gitlink()
                         {
-                            let p = idx.path_bytes(entry);
+                            let entry_path = idx.path_bytes(entry);
                             self.counts.deleted = self.counts.deleted.saturating_add(1);
                             *self.verified_entries.get_mut(i).ok_or_else(|| unexpected_reply(GitFile::Index))? = true;
-                            self.record_sample_bytes(p, ChangeKind::Deleted);
-                            self.record_worktree_entry(p, FileStatus::Deleted);
+                            self.record_sample_bytes(entry_path, ChangeKind::Deleted);
+                            self.record_worktree_entry(entry_path, FileStatus::Deleted);
                         }
                         i += 1;
                     }

@@ -957,61 +957,71 @@ fn either(
             state.open = state.open and below.open;
             state.lost = state.lost or below.lost;
         }
-        for (c.faults()) |f| {
-            if (f.code.state() == .gap) {
+        for (c.faults()) |problem| {
+            if (problem.code.state() == .gap) {
                 state.whole = false;
             }
         }
-        for (c.faults()) |f| {
+        for (c.faults()) |problem| {
             state.open = false;
             // As rustc, which stops there: names are missing because their file is.
-            if (state.lost and (f.code != .syntax or !c.lost)) continue;
+            if (state.lost and (problem.code != .syntax or !c.lost)) continue;
             // Only this crate's script can supply its env! values. Its refusal is already reported.
-            if (!root.whole and f.code == .missing_env) continue;
+            if (!root.whole and problem.code == .missing_env) continue;
             try out.append(a, .{
-                .cause = .{ .names = f.code },
-                .fixes = if (f.code == .syntax and
-                    (mem.startsWith(u8, f.text, "write record") or mem.startsWith(u8, f.text, "write `type ")))
+                .cause = .{ .names = problem.code },
+                .fixes = if (problem.code == .syntax and
+                    (mem.startsWith(u8, problem.text, "write record") or
+                        mem.startsWith(u8, problem.text, "write `type ")))
                 blk: {
-                    const src = &c.sources()[@backingInt(f.place.buffer)];
+                    const src = &c.sources()[@backingInt(problem.place.buffer)];
                     if (src.from != .file) break :blk &.{};
                     break :blk try recordFix(a, &src.tokens, src.from.file, false);
-                } else if (f.code == .syntax) try waitingFix(a, c, f) else &.{},
-                .state = f.code.state(),
-                .codes = if (f.choices) |choices| switch (choices) {
+                } else if (problem.code == .syntax) try waitingFix(a, c, problem) else &.{},
+                .state = problem.code.state(),
+                .codes = if (problem.choices) |choices| switch (choices) {
                     .type_name => &.{412},
                     .value => &.{425},
                     .prefix => &.{433},
                     .macro => &.{},
-                } else if (f.first != null) &.{428} else nameCodes(f.code),
-                .right = if (f.choices != null) f.text else "",
-                .reason = if (f.word.len != 0) f.word else if (f.text.len != 0) f.text else @tagName(f.code),
-                .at = .{ .crate = c, .place = f.place, .token = @backingInt(f.token) },
-                .related = if (f.first) |d| .{ .crate = c, .place = c.column(d, .place) } else null,
-                .certain = state.whole and f.code.state() == .wrong,
+                } else if (problem.first != null) &.{428} else nameCodes(problem.code),
+                .right = if (problem.choices != null) problem.text else "",
+                .reason = if (problem.word.len != 0)
+                    problem.word
+                else if (problem.text.len != 0)
+                    problem.text
+                else
+                    @tagName(problem.code),
+                .at = .{ .crate = c, .place = problem.place, .token = @backingInt(problem.token) },
+                .related = if (problem.first) |definition|
+                    .{ .crate = c, .place = c.column(definition, .place) }
+                else
+                    null,
+                .certain = state.whole and problem.code.state() == .wrong,
             });
         }
         if (state.open and c.resolved != c.total) return error.UnreportedPath;
         if (edit != null) {
             if (!state.whole) return error.GapInEditedProgram;
             if (!state.open) {
-                for (db.definitions[db.offsets[@backingInt(c.options.id)]..][0..c.rows.len]) |d| {
-                    closed += @intFromBool(d != Def.none and hasBody(c, d, c.column(d, .kind)));
+                for (db.definitions[db.offsets[@backingInt(c.options.id)]..][0..c.rows.len]) |definition| {
+                    closed += @intFromBool(definition != Def.none and
+                        hasBody(c, definition, c.column(definition, .kind)));
                 }
             }
             continue;
         }
         for (c.rows.items(.kind), 0..) |kind, i| {
-            const d = try Def.init(c.options.id, @intCast(i));
-            const has = hasBody(c, d, kind);
+            const definition = try Def.init(c.options.id, @intCast(i));
+            const has = hasBody(c, definition, kind);
             total += @intFromBool(has);
             if (root.known) {
                 known += @intFromBool(has);
                 continue;
             }
             if (!state.open) continue;
-            try all.append(a, d);
-            if (has) try targets.append(a, d);
+            try all.append(a, definition);
+            if (has) try targets.append(a, definition);
         }
     }
     const clean = try a.alloc(bool, roots.len);
@@ -1019,14 +1029,22 @@ fn either(
         const state = states[@backingInt(root.crate.options.id)];
         yes.* = state.whole and state.open;
     }
-    if (edit) |e| {
-        known = e.base.below;
-        own = e.base.bodies;
-        for (e.added) |d| {
-            own += @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
+    if (edit) |change| {
+        known = change.base.below;
+        own = change.base.bodies;
+        for (change.added) |definition| {
+            own += @intFromBool(hasBody(
+                db.crates.unkept[definition.crate],
+                definition,
+                db.crates.unkept[definition.crate].column(definition, .kind),
+            ));
         }
-        for (e.gone) |d| {
-            own -= @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
+        for (change.gone) |definition| {
+            own -= @intFromBool(hasBody(
+                db.crates.unkept[definition.crate],
+                definition,
+                db.crates.unkept[definition.crate].column(definition, .kind),
+            ));
         }
         total = known + own;
     } else if (all.items.len == 0 and (past == null or past.?.also == null)) {
@@ -1043,43 +1061,43 @@ fn either(
     defer db.replays = false;
     const lanes = try a.alloc(Lane, team.size());
     var ready: usize = 0;
-    defer for (lanes[0..ready]) |*l| {
-        bodies.stored.release(&l.q);
-        l.local.deinit();
-        l.scratch.deinit();
-        l.tables.deinit();
+    defer for (lanes[0..ready]) |*lane| {
+        bodies.stored.release(&lane.q);
+        lane.local.deinit();
+        lane.scratch.deinit();
+        lane.tables.deinit();
     };
-    for (lanes, 0..) |*l, i| {
+    for (lanes, 0..) |*lane, i| {
         // Lanes allocate at the same time, so each has an arena of its own in the session's.
         const keep = try a.create(@import("../fast/arena.zig"));
         keep.* = .init(a);
-        l.* = .{
+        lane.* = .{
             .q = db.worker(keep.allocator(), @intCast(i)),
             .keep = keep.allocator(),
             .scratch = .init(backing),
             .tables = .init(backing),
             .depth = depth,
         };
-        l.q.query_scratch = backing;
+        lane.q.query_scratch = backing;
         if (keeping) {
-            l.reads = .{
-                .a = l.keep,
+            lane.reads = .{
+                .a = lane.keep,
                 .offsets = db.offsets,
                 .below = if (db.base) |b| b.definitions.len else 0,
                 .width = reuse.width,
             };
-            l.q.reads = &l.reads;
+            lane.q.reads = &lane.reads;
         }
-        try l.local.init(backing);
-        l.ts = .{ .global = db.types.global, .local = &l.local };
+        try lane.local.init(backing);
+        lane.ts = .{ .global = db.types.global, .local = &lane.local };
         ready += 1;
     }
     var shared: Shared = .{ .db = db, .lanes = lanes, .defs = all.items, .refused = refused };
     // One impl that nobody can place hides what is wrong everywhere. Those of a crate that is not open say nothing new,
     // and no crate that is asked stands above it.
     var open: ArrayList(Def) = .empty;
-    for (db.definitions[if (db.base) |b| b.definitions.len else 0..]) |d| {
-        if (d != Def.none and states[d.crate].open) try open.append(a, d);
+    for (db.definitions[if (db.base) |b| b.definitions.len else 0..]) |definition| {
+        if (definition != Def.none and states[definition.crate].open) try open.append(a, definition);
     }
     lanes[0].q.buildIndexOf(open.items) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -1089,22 +1107,26 @@ fn either(
     // What the index refused can be missing anywhere.
     const indexed = db.indexed and lanes[0].q.faults.items.len == 0;
     const workers = try a.alloc(*Database.Worker, lanes.len);
-    for (workers, lanes) |*w, *l| w.* = &l.q;
+    for (workers, lanes) |*w, *lane| w.* = &lane.q;
     var kept: ?reuse.Reuse = if (keeping and indexed and all_open) try .start(a, backing, db, past.?, team) else null;
-    if (kept) |*k| {
-        try k.verify(workers, team);
-        past.?.facts = k.facts;
-        past.?.world = k.key;
+    if (kept) |*past_answers| {
+        try past_answers.verify(workers, team);
+        past.?.facts = past_answers.facts;
+        past.?.world = past_answers.key;
     }
-    const left: ?[3][]const Def = if (edit) |e| blk: {
-        var k: reuse.Reuse = try .after(a, backing, db, e);
-        var asked = try k.left(e, workers, team);
+    const left: ?[3][]const Def = if (edit) |change| blk: {
+        var past_answers: reuse.Reuse = try .after(a, backing, db, change);
+        var asked = try past_answers.left(change, workers, team);
         for (&asked, [_]reads.Ask{ .answer, .rule, .body }) |*list, ask| {
             var some: ArrayList(Def) = .empty;
-            for (list.*) |d| if (states[d.crate].open) try some.append(a, d);
-            for (e.added) |d| {
-                const c = db.crates.unkept[d.crate];
-                if (states[d.crate].open and (ask != .body or hasBody(c, d, c.column(d, .kind)))) try some.append(a, d);
+            for (list.*) |definition| if (states[definition.crate].open) try some.append(a, definition);
+            for (change.added) |definition| {
+                const c = db.crates.unkept[definition.crate];
+                if (states[definition.crate].open and
+                    (ask != .body or hasBody(c, definition, c.column(definition, .kind))))
+                {
+                    try some.append(a, definition);
+                }
             }
             list.* = some.items;
         }
@@ -1113,7 +1135,7 @@ fn either(
     if (kept != null or left != null) {
         // Whoever asks again hears of what went wrong here.
         db.told.clearRetainingCapacity();
-        for (lanes) |*l| l.q.faults.clearRetainingCapacity();
+        for (lanes) |*lane| lane.q.faults.clearRetainingCapacity();
     }
     var report: Report = .{ .bodies = total, .checked = known, .clean = clean };
     inline for (.{
@@ -1122,19 +1144,19 @@ fn either(
         reads.Ask.body,
     }, .{ Shared.answer, Shared.rule, Shared.typed }) |ask, func| {
         const every: []const Def = if (ask == .body) targets.items else all.items;
-        shared.defs = if (left) |x| x[@backingInt(ask)] else if (kept) |*k| blk: {
+        shared.defs = if (left) |x| x[@backingInt(ask)] else if (kept) |*past_answers| blk: {
             var some: ArrayList(Def) = .empty;
-            for (every) |d| if (!k.stands(d, ask)) try some.append(a, d);
+            for (every) |definition| if (!past_answers.stands(definition, ask)) try some.append(a, definition);
             past.?.counts.asked[@backingInt(ask)] = some.items.len;
             break :blk some.items;
         } else every;
         if (ask == .body) report.checked += (if (edit != null) own - closed else every.len) - shared.defs.len;
         // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
         if (ask == .body) {
-            for (lanes) |*l| {
+            for (lanes) |*lane| {
                 const wide = shared.defs.len > 64 * lanes.len;
-                if (wide) l.cache.wide = try .create(l.tables.allocator());
-                if (keeping) l.cache.sources = try .create(l.tables.allocator(), if (wide) .wide else .small);
+                if (wide) lane.cache.wide = try .create(lane.tables.allocator());
+                if (keeping) lane.cache.sources = try .create(lane.tables.allocator(), if (wide) .wide else .small);
             }
         }
         const whole = shared.defs;
@@ -1145,7 +1167,7 @@ fn either(
             shared.defs = whole[start..end];
             team.each(shared.defs.len, &shared, func);
             // No pause, reuse or later pass should observe an incomplete batch.
-            for (lanes) |*l| if (l.out_of_memory) return error.OutOfMemory;
+            for (lanes) |*lane| if (lane.out_of_memory) return error.OutOfMemory;
             if (end != whole.len) pause.?.call(pause.?.of, shared.defs);
             start = end;
         }
@@ -1153,7 +1175,7 @@ fn either(
     if (past) |p| {
         if (p.also) |also| {
             const heard = try a.alloc(usize, lanes.len);
-            for (heard, lanes) |*n, *l| n.* = l.q.faults.items.len;
+            for (heard, lanes) |*n, *lane| n.* = lane.q.faults.items.len;
             if (kept == null) {
                 lanes[0].q.buildWholeIndex() catch |err| if (err == error.OutOfMemory) return err;
                 if (keeping) {
@@ -1165,27 +1187,31 @@ fn either(
                     p.world = kept.?.key;
                 }
             }
-            try also.run(also.of, db, if (kept) |*k| .{ .reuse = k, .reads = &lanes[0].reads } else null);
+            try also.run(
+                also.of,
+                db,
+                if (kept) |*past_answers| .{ .reuse = past_answers, .reads = &lanes[0].reads } else null,
+            );
             // The check says nothing about what another one asked.
-            for (heard, lanes) |n, *l| l.q.faults.shrinkRetainingCapacity(n);
+            for (heard, lanes) |n, *lane| lane.q.faults.shrinkRetainingCapacity(n);
         }
     }
-    if (kept) |*k| {
+    if (kept) |*past_answers| {
         const all_reads = try a.alloc(*const reads.Reads, lanes.len);
-        for (all_reads, lanes) |*to, *l| {
-            l.reads.finish();
-            l.q.reads = null;
-            to.* = &l.reads;
+        for (all_reads, lanes) |*to, *lane| {
+            lane.reads.finish();
+            lane.q.reads = null;
+            to.* = &lane.reads;
         }
-        past.?.left = try k.save(a, all_reads, workers, team);
+        past.?.left = try past_answers.save(a, all_reads, workers, team);
         past.?.bodies = shared.defs;
         past.?.lanes = all_reads;
-        past.?.counts.compared = k.compared;
+        past.?.counts.compared = past_answers.compared;
     }
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;
-    for (lanes) |*l| {
-        for (l.refused.items) |r| {
+    for (lanes) |*lane| {
+        for (lane.refused.items) |r| {
             try told.put(
                 a,
                 try fmt.allocPrint(a, "{d} {d} {d} {s}", .{ r.crate, r.place.buffer, r.place.node, r.reason }),
@@ -1198,31 +1224,31 @@ fn either(
     var cuts: ArrayList(Fault) = .empty;
     const unsettled = try a.alloc(bool, db.offsets.len);
     @memset(unsettled, false);
-    for (lanes) |*l| {
-        try l.queries();
-        report.checked += l.checked;
-        report.watched += l.watched;
-        report.typed_ns += l.typed_ns;
-        report.flow_ns += l.flow_ns;
-        for (l.faults.items) |f| {
-            if (f.cause == .item) {
-                const at = f.at.?;
+    for (lanes) |*lane| {
+        try lane.queries();
+        report.checked += lane.checked;
+        report.watched += lane.watched;
+        report.typed_ns += lane.typed_ns;
+        report.flow_ns += lane.flow_ns;
+        for (lane.faults.items) |problem| {
+            if (problem.cause == .item) {
+                const location = problem.at.?;
                 const key = try fmt.allocPrint(a, "{d} {d} {d} {s}", .{
-                    at.crate.options.id,
-                    at.place.buffer,
-                    at.place.node,
-                    f.reason,
+                    location.crate.options.id,
+                    location.place.buffer,
+                    location.place.node,
+                    problem.reason,
                 });
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }
-            const site = f.at.?;
-            if (f.watched) {
+            const site = problem.at.?;
+            if (problem.watched) {
                 unsettled[@backingInt(site.crate.options.id)] = true;
             } else {
                 refused[@backingInt(site.crate.options.id)].store(true, .monotonic);
             }
-            if (f.cause == .cut) {
-                try cuts.append(a, f);
+            if (problem.cause == .cut) {
+                try cuts.append(a, problem);
                 continue;
             }
             try spots.put(
@@ -1234,25 +1260,25 @@ fn either(
                 },
                 {},
             );
-            var fault = f;
-            const from = states[@backingInt(f.at.?.crate.options.id)];
-            fault.certain = f.state == .wrong and from.root and from.whole and switch (f.cause) {
+            var fault = problem;
+            const from = states[@backingInt(problem.at.?.crate.options.id)];
+            fault.certain = problem.state == .wrong and from.root and from.whole and switch (problem.cause) {
                 .names, .typed, .flow => true,
                 // Without a number it can be a rule of our own that broke.
-                .item => f.codes.len != 0,
+                .item => problem.codes.len != 0,
                 .script, .failed, .cut => false,
             };
             try out.append(a, fault);
         }
     }
-    for (cuts.items) |f| {
-        const at = f.at.?;
+    for (cuts.items) |problem| {
+        const location = problem.at.?;
         if (!(try spots.getOrPut(a, .{
-            .crate = @backingInt(at.crate.options.id),
-            .buffer = @backingInt(at.place.buffer),
-            .node = @backingInt(at.place.node),
+            .crate = @backingInt(location.crate.options.id),
+            .buffer = @backingInt(location.place.buffer),
+            .node = @backingInt(location.place.node),
         })).found_existing) {
-            try out.append(a, f);
+            try out.append(a, problem);
         }
     }
     const running = try a.alloc(bool, roots.len);

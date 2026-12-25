@@ -1548,10 +1548,10 @@ fn merge_trees_rec<'a>(
         while let Some((side, entry)) = pending.next_if(|(_, e)| e.name.as_slice() == name_sl) {
             *sides.get_mut(side).ok_or(VfsError::Inval)? = Some(entry);
         }
-        let [be, oe, te] = sides;
+        let [base_entry, oe, te] = sides;
 
         let key = |entry: &OwnedB3Entry<'_>| (entry.mode, entry.child_b3);
-        let (base, ours, theirs) = (be.map(key), oe.map(key), te.map(key));
+        let (base, ours, theirs) = (base_entry.map(key), oe.map(key), te.map(key));
         if ours == theirs || base == ours || base == theirs {
             // Prefer ours on ties, including when the SHA-1 metadata differs.
             let keep = if ours != theirs && base == ours { te } else { oe };
@@ -1566,13 +1566,13 @@ fn merge_trees_rec<'a>(
             e.map(|x| (x.mode, DualId { b3: x.child_b3, sha1: x.child_sha1 }))
         };
 
-        let any_dir = [be, oe, te].iter().any(|x| x.is_some_and(|e| e.is_dir()));
-        let any_non_dir = [be, oe, te].iter().any(|x| x.is_some_and(|e| !e.is_dir()));
+        let any_dir = [base_entry, oe, te].iter().any(|x| x.is_some_and(|e| e.is_dir()));
+        let any_non_dir = [base_entry, oe, te].iter().any(|x| x.is_some_and(|e| !e.is_dir()));
 
         if any_dir && !any_non_dir {
             if let Some(sub) = merge_trees_rec(
                 store,
-                be.map(|e| e.child_b3),
+                base_entry.map(|e| e.child_b3),
                 oe.map(|e| e.child_b3),
                 te.map(|e| e.child_b3),
                 path.0.as_str(),
@@ -1608,7 +1608,7 @@ fn merge_trees_rec<'a>(
         let conflict = |kind| MerkleMergeConflict {
             path,
             kind,
-            base: stage(be),
+            base: stage(base_entry),
             ours: stage(oe),
             theirs: stage(te),
         };
@@ -1620,7 +1620,7 @@ fn merge_trees_rec<'a>(
             continue;
         }
 
-        match (be, oe, te) {
+        match (base_entry, oe, te) {
             (Some(_), None, Some(keep)) | (Some(_), Some(keep), None) => {
                 conflicts.push(conflict(ConflictKind::ModifyDelete));
                 result_entries.push(clone_owned_entry(keep));

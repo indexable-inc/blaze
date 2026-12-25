@@ -679,103 +679,103 @@ pub fn copyBounds(facts: *Facts, a: Allocator, ts: ty.Types, q: anytype, owner: 
 pub fn collect(
     a: Allocator,
     ts: ty.Types,
-    q: anytype,
+    queries: anytype,
     cache: *types.solve.Cache,
-    h: *const hir.Body,
-    t: *const typed.Typed,
+    hir_body: *const hir.Body,
+    typed_body: *const typed.Typed,
     output: ty.Ty,
     part: Part,
 ) !Facts {
     var facts: Facts = .{
         .part = part,
         .cache = cache,
-        .args = t.args,
-        .missing_index = !q.db.indexed,
-        .missing_copy = q.lang(.copy) == null,
-        .missing_drop = q.lang(.drop) == null,
-        .offset_of = q.lang(.offset_of),
+        .args = typed_body.args,
+        .missing_index = !queries.db.indexed,
+        .missing_copy = queries.lang(.copy) == null,
+        .missing_drop = queries.lang(.drop) == null,
+        .offset_of = queries.lang(.offset_of),
     };
-    if (comptime @TypeOf(q) == *@import("../../items/mod.zig").CrateDatabase.Worker) {
-        if (h.hasContracts() and part != .clauses) {
-            facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
+    if (comptime @TypeOf(queries) == *@import("../../items/mod.zig").CrateDatabase.Worker) {
+        if (hir_body.hasContracts() and part != .clauses) {
+            facts.contracts = (try @import("../contracts.zig").ask(queries, hir_body.owner)).*;
         }
     }
-    if (h.contracts.len != 0) {
-        const messages = try a.alloc(ids.Symbol, h.contracts.len);
-        for (h.contracts, messages, 0..) |clause, *message, index| {
+    if (hir_body.contracts.len != 0) {
+        const messages = try a.alloc(ids.Symbol, hir_body.contracts.len);
+        for (hir_body.contracts, messages, 0..) |clause, *message, index| {
             message.* = .empty;
             if (!clause.native or facts.contracts.proved(index)) continue;
-            facts.contract_panic = q.lang(.panic);
-            message.* = try q.symbol(try std.fmt.allocPrint(a, "contract failed in {s}: {s}", .{
-                q.text(q.name(h.owner)),
-                q.text(clause.text),
+            facts.contract_panic = queries.lang(.panic);
+            message.* = try queries.symbol(try std.fmt.allocPrint(a, "contract failed in {s}: {s}", .{
+                queries.text(queries.name(hir_body.owner)),
+                queries.text(clause.text),
             }));
         }
         facts.contract_messages = messages;
     }
-    if (q.db.indexed) {
-        if (q.lang(.end)) |tr| {
+    if (queries.db.indexed) {
+        if (queries.lang(.end)) |tr| {
             // A Rust crate seeing only the blanket End for Drop keeps the
             // ordinary cached path. An End-only owner needs abandon at every exit.
-            if (h.edition == .blaze2027) {
+            if (hir_body.edition == .blaze2027) {
                 facts.end_mode = .finish;
             } else {
-                var impls = q.implsOf(if (part == .whole) h.owner.owner() else null, tr, .any);
+                var impls = queries.implsOf(if (part == .whole) hir_body.owner.owner() else null, tr, .any);
                 while (impls.next()) |d| {
-                    if (ts.tag((try q.impl(d)).self) != .adt) continue;
+                    if (ts.tag((try queries.impl(d)).self) != .adt) continue;
                     facts.end_mode = .abandon;
                     break;
                 }
             }
-            if (q.parent(h.owner)) |p| {
-                if (q.kind(p) == .impl) {
-                    if ((try q.impl(p)).trait) |implemented| {
+            if (queries.parent(hir_body.owner)) |p| {
+                if (queries.kind(p) == .impl) {
+                    if ((try queries.impl(p)).trait) |implemented| {
                         if (implemented.def == tr) {
-                            facts.end_receiver = h.owner;
+                            facts.end_receiver = hir_body.owner;
                         }
                     }
                 }
             }
         }
     }
-    facts.classify_frees = h.edition == .blaze2027;
+    facts.classify_frees = hir_body.edition == .blaze2027;
     if (!facts.classify_frees) {
-        for (h.foreign) |token| {
+        for (hir_body.foreign) |token| {
             if (token.edition == .blaze2027) {
                 facts.classify_frees = true;
                 break;
             }
         }
     }
-    var table = part.tableFor(a, ts, h.owner);
-    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
-    const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
+    var table = part.tableFor(a, ts, hir_body.owner);
+    var solver = types.solve.Solver(@TypeOf(queries)).init(queries, &table, cache, .no_args);
+    const columns = [_][]const ty.Ty{ &.{output}, typed_body.local_ty, typed_body.expr_ty, typed_body.pat_ty };
     scan: for (columns) |col| {
         for (col) |v| {
             if (ts.flags(v).has_param) {
-                solver.env = try copyBounds(&facts, a, ts, q, h.owner);
+                solver.env = try copyBounds(&facts, a, ts, queries, hir_body.owner);
                 break :scan;
             }
         }
     }
     // Reflection keys are zero-sized tokens. Their synthetic parameters
     // have no Sized or Copy entries in the owner's declared bounds.
-    if (h.unrolled != 0) {
-        for (h.exprs) |node| {
+    if (hir_body.unrolled != 0) {
+        for (hir_body.exprs) |node| {
             if (node != .inline_for) continue;
-            const key = t.pat_ty[@backingInt(node.inline_for.pat)];
+            const key = typed_body.pat_ty[@backingInt(node.inline_for.pat)];
             if (ts.tag(key) == .param) try facts.behavior.put(a, key, .copy);
         }
     }
     // The solver has to ask the closure's own item: in an instance, a type can hold the same closure
     // with other arguments, as a `map` of a `map` does.
-    for (t.closures, 0..) |closure, index| try facts.closures.put(a, closure.def, index);
+    for (typed_body.closures, 0..) |closure, index| try facts.closures.put(a, closure.def, index);
     for (columns) |col| {
         for (col) |v| {
             _ = try facts.classify(&solver, v, 0);
         }
     }
-    for (t.closures) |*closure| {
+    for (typed_body.closures) |*closure| {
         for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
         if (closure.coroutine != null) {
             _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, closure.captures), 0);
@@ -793,41 +793,41 @@ pub fn collect(
         }
     }
     facts.annotations = .{};
-    try facts.annotations.?.collect(a, h, t);
-    if (t.closures.len != 0) {
-        const mutable = try a.alloc(bool, h.locals.len);
+    try facts.annotations.?.collect(a, hir_body, typed_body);
+    if (typed_body.closures.len != 0) {
+        const mutable = try a.alloc(bool, hir_body.locals.len);
         @memset(mutable, false);
-        for (h.pats) |p| {
+        for (hir_body.pats) |p| {
             if (p == .bind) {
                 mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
             }
         }
         facts.mutable = mutable;
     }
-    for (h.exprs, 0..) |node, i| {
+    for (hir_body.exprs, 0..) |node, i| {
         if (node == .format) {
-            const plan = try facts.formats.collect(a, ts, q, t, i, node.format);
+            const plan = try facts.formats.collect(a, ts, queries, typed_body, i, node.format);
             _ = try facts.classify(&solver, plan.array, 0);
         }
     }
-    for (t.adjusts) |adj| {
+    for (typed_body.adjusts) |adj| {
         if (adj.kind != .deref) continue;
         const mut = adj.kind.deref orelse continue;
         const slot = &facts.deref[@backingInt(mut)];
-        if (slot.* == null) slot.* = try @import("../../types/deref.zig").method(ts, q, mut);
+        if (slot.* == null) slot.* = try @import("../../types/deref.zig").method(ts, queries, mut);
     }
-    for (h.exprs, t.resolution) |node, res| {
-        if (node != .call or res != .item or q.kind(res.item.def) != .assoc_fn) continue;
+    for (hir_body.exprs, typed_body.resolution) |node, res| {
+        if (node != .call or res != .item or queries.kind(res.item.def) != .assoc_fn) continue;
         const args = ts.items(res.item.args);
         if (args.len != 2 or args[1].sort != .ty or ts.tag(args[1].term()) != .tuple) continue;
         _ = try facts.classify(&solver, args[1].term(), 0);
     }
     var indexed: IdMap(ids.Def, void) = .empty;
-    for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
+    for (hir_body.exprs, typed_body.expr_ty, typed_body.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
         if (res.item.literal != .none) {
             const ft = try ts.make(.{ .fn_def = .{ .def = res.item.def, .args = res.item.args } });
-            const call = try @import("../literal.zig").Call.init(ts, q, ft);
+            const call = try @import("../literal.zig").Call.init(ts, queries, ft);
             _ = try facts.classify(&solver, call.input, 0);
             _ = try facts.classify(&solver, call.output, 0);
             try facts.literals.put(a, i, call);
@@ -836,7 +836,7 @@ pub fn collect(
         if (node == .index or (node == .unary and node.unary.op == .deref)) {
             const slot = try facts.projected.getOrPut(a, res.item.def);
             if (slot.found_existing) continue;
-            const sig = try q.signature(res.item.def);
+            const sig = try queries.signature(res.item.def);
             const terms = ts.items(ts.get(sig.sig).sig.tys);
             if (terms.len < 2) return error.GapOperatorSignature;
             const out = ts.get(terms[terms.len - 1].term());
@@ -846,45 +846,56 @@ pub fn collect(
         }
         if (node != .struct_ and node != .path) continue;
         const owner = if (node == .struct_) blk: {
-            const k = ts.get(value);
-            if (k != .adt) return error.GapRecordType;
+            const record_type = ts.get(value);
+            if (record_type != .adt) return error.GapRecordType;
             if (node.struct_.base == .value) {
-                const fields = (try q.adt(k.adt.def)).variants[0].fields;
+                const fields = (try queries.adt(record_type.adt.def)).variants[0].fields;
                 const row = try a.alloc(ty.Ty, fields.len);
                 for (fields, row) |field, *ft| {
-                    ft.* = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
+                    ft.* = try types.fold.erase(
+                        ts,
+                        try types.fold.subst(ts, try queries.typeOf(field), record_type.adt.args),
+                    );
                     if (ts.flags(ft.*).has_alias) _ = try solver.normalize(ft);
                     _ = try facts.classify(&solver, ft.*, 0);
                 }
                 try facts.updates.put(a, i, row);
             }
             if (node.struct_.base == .rest) {
-                const fields = (try q.adt(k.adt.def)).variants[0].fields;
+                const fields = (try queries.adt(record_type.adt.def)).variants[0].fields;
                 const row = try a.alloc(?g.Operand, fields.len);
-                for (fields, row) |field, *op| {
-                    op.* = if (try @import("../../body/check/expected.zig").default(q, field)) |d| .{ .constant = .{
-                        .ty = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args)),
-                        .value = .{ .item = .{ .def = d, .args = k.adt.args } },
-                    } } else null;
+                for (fields, row) |field, *operand| {
+                    operand.* = if (try @import("../../body/check/expected.zig").default(queries, field)) |d|
+                        .{ .constant = .{
+                            .ty = try types.fold.erase(
+                                ts,
+                                try types.fold.subst(ts, try queries.typeOf(field), record_type.adt.args),
+                            ),
+                            .value = .{ .item = .{ .def = d, .args = record_type.adt.args } },
+                        } }
+                    else
+                        null;
                 }
                 try facts.defaults.put(a, i, row);
             }
-            break :blk k.adt.def;
+            break :blk record_type.adt.def;
         } else blk: {
-            if (q.kind(res.item.def) != .constructor) continue;
-            const parent = q.parent(res.item.def) orelse return error.GapConstructorOwner;
-            break :blk if (q.kind(parent) == .variant)
-                q.parent(parent) orelse return error.GapConstructorOwner
+            if (queries.kind(res.item.def) != .constructor) continue;
+            const parent = queries.parent(res.item.def) orelse return error.GapConstructorOwner;
+            break :blk if (queries.kind(parent) == .variant)
+                queries.parent(parent) orelse return error.GapConstructorOwner
             else
                 parent;
         };
         // The fields of a tuple struct have no names of their own, so a literal's numbers are read here.
-        if (node == .struct_) for (h.list(node.struct_.fields)) |f| try facts.number(a, q, res.item.def, f.name);
+        if (node == .struct_) {
+            for (hir_body.list(node.struct_.fields)) |f| try facts.number(a, queries, res.item.def, f.name);
+        }
         if ((try indexed.getOrPut(a, owner)).found_existing) continue;
-        const info = try q.adt(owner);
+        const info = try queries.adt(owner);
         const bare = for (info.variants) |v| {
             const plain = for (v.fields) |field| {
-                const f = try q.typeOf(field);
+                const f = try queries.typeOf(field);
                 if (ts.flags(f).has_param and ts.tag(f) != .param) break false;
             } else true;
             if (!plain) break false;
@@ -910,48 +921,53 @@ pub fn collect(
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) {
                 for (v.fields, 0..) |field, j| {
-                    try facts.field_index.put(a, .{ .def = v.def, .name = q.name(field) }, @intCast(j));
+                    try facts.field_index.put(a, .{ .def = v.def, .name = queries.name(field) }, @intCast(j));
                 }
             }
         }
     }
-    for (t.pat_derefs) |chain| {
-        for (try facts.unions.collect(a, q, &solver, chain)) |arg| {
+    for (typed_body.pat_derefs) |chain| {
+        for (try facts.unions.collect(a, queries, &solver, chain)) |arg| {
             _ = try facts.classify(&solver, arg.term(), 0);
         }
     }
-    for (h.exprs) |node| {
+    for (hir_body.exprs) |node| {
         if (node != .cast) continue;
-        const from = t.expr_ty[@backingInt(node.cast.value)];
+        const from = typed_body.expr_ty[@backingInt(node.cast.value)];
         if (ts.tag(from) != .adt) continue;
-        const info = try q.adt(ts.get(from).adt.def);
+        const info = try queries.adt(ts.get(from).adt.def);
         if (info.kind == .enum_) try facts.tags.put(a, from, .prim(info.repr.int orelse .isize));
     }
-    for (t.pat_resolution, t.pat_ty, 0..) |res, value, i| {
+    for (typed_body.pat_resolution, typed_body.pat_ty, 0..) |res, value, i| {
         if (res == .variant) {
             try facts.variant(&solver, value, res.variant);
-            const pat = h.pats[i];
+            const pat = hir_body.pats[i];
             if (pat == .struct_) {
-                for (h.list(pat.struct_.fields)) |f| {
-                    try facts.number(a, q, facts.variants.get(.{ .t = value, .index = res.variant }).?.def, f.name);
+                for (hir_body.list(pat.struct_.fields)) |f| {
+                    try facts.number(
+                        a,
+                        queries,
+                        facts.variants.get(.{ .t = value, .index = res.variant }).?.def,
+                        f.name,
+                    );
                 }
             }
-        } else try facts.tested(&solver, h, t, i);
+        } else try facts.tested(&solver, hir_body, typed_body, i);
     }
-    for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
-    for (h.exprs) |node| {
+    for (typed_body.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
+    for (hir_body.exprs) |node| {
         if (node == .const_block or node == .asm_) {
-            facts.generics = try types.fold.erase(ts, try q.identity(h.owner));
+            facts.generics = try types.fold.erase(ts, try queries.identity(hir_body.owner));
             break;
         }
     }
-    for (h.exprs) |node| {
+    for (hir_body.exprs) |node| {
         if (node == .asm_) {
-            for (node.asm_.operands) |op| {
-                if (op != .const_) continue;
-                const d = op.const_;
-                try facts.assembly.put(a, d, switch (q.kind(d)) {
-                    .param_const => .{ .term = try q.param(d) },
+            for (node.asm_.operands) |operand| {
+                if (operand != .const_) continue;
+                const d = operand.const_;
+                try facts.assembly.put(a, d, switch (queries.kind(d)) {
+                    .param_const => .{ .term = try queries.param(d) },
                     .anon_const => .{ .item = .{ .def = d, .args = facts.generics } },
                     .const_ => .{ .item = .{ .def = d, .args = .no_args } },
                     else => return error.InvalidConstant,
@@ -959,19 +975,19 @@ pub fn collect(
             }
         }
     }
-    for (h.exprs) |node| {
+    for (hir_body.exprs) |node| {
         if (node == .lit and node.lit == .float) {
             const sym = node.lit.float.text;
             const entry = try facts.floats.getOrPut(a, sym);
-            if (!entry.found_existing) entry.value_ptr.* = q.text(sym);
+            if (!entry.found_existing) entry.value_ptr.* = queries.text(sym);
         }
     }
-    for (t.resolution) |r| {
-        if (r == .item) switch (q.kind(r.item.def)) {
+    for (typed_body.resolution) |r| {
+        if (r == .item) switch (queries.kind(r.item.def)) {
             .static => {
-                const node = q.node(r.item.def);
+                const node = queries.node(r.item.def);
                 if (node != .item_static) return error.GapStaticOrigin;
-                const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, .thread_local);
+                const thread = @import("../../items/data.zig").hasAttribute(queries, r.item.def, .thread_local);
                 try facts.statics.put(a, r.item.def, .{
                     .mutability = if (node.item_static.flags.is_mut) .mut else .not,
                     .thread = thread,
@@ -981,12 +997,12 @@ pub fn collect(
             else => {},
         };
     }
-    switch (q.kind(h.owner)) {
-        .static, .const_, .assoc_const, .anon_const => try keep(&facts, a, h, t, h.value, 0),
+    switch (queries.kind(hir_body.owner)) {
+        .static, .const_, .assoc_const, .anon_const => try keep(&facts, a, hir_body, typed_body, hir_body.value, 0),
         else => {},
     }
-    try @import("promote.zig").collect(&facts, &solver, h, t);
-    facts.linear = try .collect(&solver, &facts, t.resolution, h.owner, output, t.local_ty);
+    try @import("promote.zig").collect(&facts, &solver, hir_body, typed_body);
+    facts.linear = try .collect(&solver, &facts, typed_body.resolution, hir_body.owner, output, typed_body.local_ty);
     facts.settle();
     return facts;
 }

@@ -26,6 +26,12 @@ several rows use one program. Check `same_work` and `fault` before comparing the
 counters. A failed row records the reason and has no TSV. A missing program has no executable.
 Use the listings for instruction selection and the measured counters for work done at run time.
 
+When comparing runs, match the invocation, final scale and `inputs_sha256` in the row JSON.
+For measured rows with declared inputs, this digest covers their names and contents at zero,
+the final scale and twice that scale. Directory inputs include sorted relative names and file
+contents. The digest omits scratch paths and unrelated files. It is null for failed rows and
+rows with no external inputs. An older report without the field cannot attest to input equality.
+
 For each comparable native pair, `row-NNN.code.tsv` puts the two ARM64 listings side by side.
 The first data row counts all the four-byte words in the two text sections. The rows that follow
 count each mnemonic in the listings, including padding and undecoded words such as `.long`.

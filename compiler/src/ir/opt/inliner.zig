@@ -10,6 +10,7 @@ const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const call_graph = @import("call_graph.zig");
+const pipeline = @import("pipeline.zig");
 const ArrayList = std.ArrayList;
 const assert = std.debug.assert;
 const enums = std.enums;
@@ -23,6 +24,14 @@ const Replacement = union(enum) { none, operation: u32, param: u8, forward: u32 
 
 /// The most instructions, besides its parameters, of a function that is always worth more than its call.
 const native_size = 10;
+/// The most instructions, besides its parameters, of a straight-line vector leaf inlined before full optimization.
+const vector_leaf_size = 64;
+/// Bounded bottom-up passes for `nativeExpressions` (leaf -> intrinsic -> `#[inline(always)]` wrapper).
+const native_passes = 3;
+/// Per-caller cumulative instruction growth budgets for `nativeExpressions`.
+const native_scalar_growth_limit = 128;
+const native_growth_limit = 512;
+const native_caller_limit = 8192;
 
 /// Whether `f` ends in a tail call somewhere. Inlined, its frame would become the caller's, and the jump would grow
 /// that frame each time instead of reusing it, so such a body is never inlined, nor is a tail call inlined into one.
@@ -34,7 +43,6 @@ fn tails(f: *const ssa.Function) bool {
 /// A lowered call can leave a jump to its continuation. The linear
 /// remapper can fuse these blocks only in execution order.
 fn nativeResult(f: *const ssa.Function) ?Inst {
-    if (tails(f)) return null;
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or
         f.attrs.cold or
         f.attrs.noreturn_ or
@@ -44,6 +52,7 @@ fn nativeResult(f: *const ssa.Function) ?Inst {
     }
     const n: usize = f.param_count;
     if (f.insts.len < n + 2 or f.insts.len > n + native_size) return null;
+    if (tails(f)) return null;
     return linearResult(f, f.ret_type);
 }
 
@@ -51,7 +60,12 @@ fn linearResult(f: *const ssa.Function, result_type: ssa.IrType) ?Inst {
     const blocks = f.blocks.items;
     if (blocks.len == 0) return null;
     const end = f.insts.get(f.insts.len - 1);
-    if (end.op != .ret or end.lhs == NONE or end.lhs == 0 or f.insts.items(.ty)[end.lhs] != result_type) return null;
+    if (end.op != .ret) return null;
+    if (result_type == .void) {
+        if (end.lhs != NONE) return null;
+    } else if (end.lhs == NONE or end.lhs == 0 or f.insts.items(.ty)[end.lhs] != result_type) {
+        return null;
+    }
     for (blocks[0 .. blocks.len - 1], 1..) |block, next| {
         const jump = f.insts.get(block.inst_end - 1);
         if (jump.op != .jump or jump.aux != next) return null;
@@ -100,6 +114,7 @@ fn substitutable(op: ssa.Op) bool {
 }
 
 fn singleOperation(f: *const ssa.Function) Replacement {
+    if (f.ret_type == .void) return .none;
     const end = nativeResult(f) orelse return .none;
     const n: usize = f.param_count;
     const stop = f.blocks.items[0].inst_end - 1;
@@ -192,49 +207,287 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
     return view;
 }
 
-/// Tiny marked expressions can contain literals, reads and casts as
-/// well as the operation itself. Reuse the SSA remapper only for callers
-/// that need extra slots. The native view borrows all unchanged columns.
+const NativeKind = union(enum) {
+    none,
+    scalar_leaf,
+    vector: struct { has_stack: bool, has_encoded: bool },
+    forwarder,
+};
+
+fn isScalarLeaf(f: *const ssa.Function) bool {
+    const n: usize = f.param_count;
+    if (f.ret_type == .void or f.insts.len < n + 4 or f.insts.len > n + native_size) return false;
+    for (f.blocks.items) |block| {
+        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| {
+            if (op != .param and !substitutable(op)) return false;
+        }
+    }
+    return true;
+}
+
+/// Thin `#[inline(always)]` single-call wrapper forwarding its parameters directly to one callee.
+fn isAlwaysForwarder(f: *const ssa.Function, end: Inst, id: usize, funcs: []const ssa.Function) bool {
+    if (f.attrs.inlining != .always or f.blocks.items.len > 2 or f.insts.len > @as(usize, f.param_count) + 8) {
+        return false;
+    }
+    var call_idx: ?u32 = null;
+    for (f.blocks.items) |block| {
+        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1], block.inst_start + 1..) |op, i| {
+            if (op == .param or op == .copy) continue;
+            if (op == .call and call_idx == null) {
+                call_idx = @intCast(i);
+                continue;
+            }
+            return false;
+        }
+    }
+    const ci = call_idx orelse return false;
+    const target = f.insts.items(.aux)[ci];
+    const ret_ok = if (f.ret_type == .void)
+        f.insts.items(.ty)[ci] == .void
+    else
+        f.original(end.lhs) == ci and f.insts.items(.ty)[ci] == f.ret_type;
+    if (!ret_ok or target >= funcs.len or target == id or funcs[target].attrs.noreturn_) return false;
+    for (f.callArgsOf(ci)) |arg| {
+        const v = f.original(arg);
+        if (v == 0 or v >= f.insts.len or f.insts.items(.op)[v] != .param) return false;
+    }
+    return true;
+}
+
+/// Straight-line vector body (`load128`/`store128`/`v128`/vector `encoded`) with no global addresses or calls.
+fn classifyVectorLeaf(f: *const ssa.Function) ?struct { has_stack: bool, has_encoded: bool } {
+    if (f.insts.len > @as(usize, f.param_count) + vector_leaf_size) return null;
+    var has_vector = false;
+    var has_stack = false;
+    var has_encoded = false;
+    for (f.blocks.items) |block| {
+        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1], block.inst_start + 1..) |op, i| {
+            switch (op) {
+                .param => {},
+                .global_addr, .extern_addr, .thread_addr => return null,
+                .load128, .store128, .v128 => has_vector = true,
+                .encoded => {
+                    if (!f.insts.items(.ty)[i].isVector()) return null;
+                    has_vector = true;
+                    has_encoded = true;
+                },
+                .stack_alloc => {
+                    if (f.insts.items(.aux)[i] != NONE) return null;
+                    has_stack = true;
+                },
+                else => if (!substitutable(op)) return null,
+            }
+        }
+    }
+    if (!has_vector) return null;
+    return .{ .has_stack = has_stack, .has_encoded = has_encoded };
+}
+
+fn nativeCandidate(f: *const ssa.Function, id: usize, funcs: []const ssa.Function) NativeKind {
+    if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or
+        f.attrs.cold or
+        f.attrs.noreturn_ or
+        f.ret_type.isPair())
+    {
+        return .none;
+    }
+    if (f.blocks.items.len == 0 or f.blocks.items.len > 16) return .none;
+    const n: usize = f.param_count;
+    if (f.insts.len < n + 2 or f.insts.len > n + vector_leaf_size) return .none;
+    const end = linearResult(f, f.ret_type) orelse return .none;
+    if (tails(f)) return .none;
+    if (isScalarLeaf(f)) return .scalar_leaf;
+    if (isAlwaysForwarder(f, end, id, funcs)) return .forwarder;
+    if (classifyVectorLeaf(f)) |v| return .{ .vector = .{ .has_stack = v.has_stack, .has_encoded = v.has_encoded } };
+    return .none;
+}
+
+/// Whether `f` is safe to substitute a `.ptr` argument for a `.u64` parameter (or vice versa) without violating SSA
+/// validation.
+fn ptrIntSafe(f: *const ssa.Function) bool {
+    const end = f.insts.get(f.insts.len - 1);
+    if (f.ret_type != .void) {
+        const ret_val = f.original(end.lhs);
+        if (ret_val < f.insts.len and f.insts.items(.op)[ret_val] == .param) return false;
+    }
+    for (f.insts.items(.op), f.insts.items(.ty)) |op, ty| switch (op) {
+        .u64_to_f64, .i64_to_f64, .select => return false,
+        .encoded => if (!ty.isVector()) return false,
+        else => {},
+    };
+    return true;
+}
+
+/// Folds local temporary stack copies out of a straight-line vector candidate.
+/// Returns whether all `stack_alloc`s were eliminated and whether the compacted body still contains `.encoded`.
+fn compactVectorLeaf(a: Allocator, scratch: Allocator, view: *Module, id: usize) !?bool {
+    const f = &view.functions.items[id];
+    var copy = try f.clone(scratch);
+    if (pipeline.forget(&copy, .everything)) {
+        _ = try @import("pass.zig").optimizePass(.dev, scratch, &copy, scratch, &.{}, false, null);
+    }
+    _ = try @import("sroa.zig").runTracked(scratch, &copy, scratch, null);
+    _ = try @import("pass.zig").optimizePass(.release, scratch, &copy, scratch, &.{}, false, null);
+    _ = try @import("cfg.zig").simplify(scratch, &copy, scratch, null);
+    const kind = nativeCandidate(&copy, id, view.functions.items);
+    if (kind != .vector or kind.vector.has_stack) return null;
+    const compacted = try copy.clone(a);
+    if (Trace.get(view, id)) |t| try t.record(&compacted, "sroa");
+    view.functions.items[id] = compacted;
+    return kind.vector.has_encoded;
+}
+
+fn selectNativeSites(
+    tmp: Allocator,
+    caller: *const ssa.Function,
+    id: usize,
+    funcs: []const ssa.Function,
+    leaves: Bitset,
+    scalar_leaves: Bitset,
+    graphs: []const Graph,
+    used_growth: *usize,
+) !struct { sites: []const u16, added: usize } {
+    var selected: ArrayList(u16) = .empty;
+    var added: usize = 0;
+    var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
+    sites: while (edges.next(false)) |site| {
+        if (site > math.maxInt(u16) or caller.unwinds(site)) continue;
+        if (refusal(id, funcs, site, leaves, graphs) != null) continue;
+        const target = caller.insts.items(.aux)[site];
+        const f = &funcs[target];
+        const args = caller.callArgsOf(site);
+        if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
+        var coerced = false;
+        for (args, 0..) |arg, i| {
+            const aty = caller.insts.items(.ty)[arg];
+            const pty = f.param_types[i];
+            if (aty == pty) continue;
+            if ((aty == .ptr and pty == .u64) or (aty == .u64 and pty == .ptr)) {
+                coerced = true;
+                continue;
+            }
+            continue :sites;
+        }
+        if (coerced and !ptrIntSafe(f)) continue;
+        const cost = if (leaves.get(target)) f.insts.len -| 3 else f.insts.len;
+        const limit: usize = if (scalar_leaves.get(target)) native_scalar_growth_limit else native_growth_limit;
+        if (used_growth.* + added + cost > limit or caller.insts.len + added + cost > native_caller_limit) continue;
+        added += cost;
+        try selected.append(tmp, @intCast(site));
+    }
+    used_growth.* += added;
+    return .{ .sites = selected.items, .added = added };
+}
+
+fn collectNativeCandidates(
+    a: Allocator,
+    scratch: *heap.ArenaAllocator,
+    view: *Module,
+    leaves: Bitset,
+    scalar_leaves: Bitset,
+    failed_compact: Bitset,
+    graphs: []Graph,
+) !bool {
+    const funcs = view.functions.items;
+    leaves.clearAll();
+    scalar_leaves.clearAll();
+    @memset(graphs, .{ .refused = .size });
+    var any = false;
+    for (funcs, 0..) |*f, id| switch (nativeCandidate(f, id, funcs)) {
+        .none => {},
+        .scalar_leaf => {
+            leaves.set(id);
+            scalar_leaves.set(id);
+            any = true;
+        },
+        .vector => |v| {
+            var has_encoded = v.has_encoded;
+            if (v.has_stack) {
+                if (failed_compact.get(id)) continue;
+                _ = scratch.reset(.retain_capacity);
+                has_encoded = try compactVectorLeaf(a, scratch.allocator(), view, id) orelse {
+                    failed_compact.set(id);
+                    continue;
+                };
+            }
+            const now = &funcs[id];
+            assert(mem.findScalar(ssa.Op, now.insts.items(.op), .stack_alloc) == null);
+            if (has_encoded) {
+                const g = classify(now, id, funcs);
+                if (g.refused == null) {
+                    graphs[id] = g;
+                    any = true;
+                }
+            } else {
+                leaves.set(id);
+                any = true;
+            }
+        },
+        .forwarder => {
+            const g = classify(f, id, funcs);
+            if (g.refused == null) {
+                graphs[id] = g;
+                any = true;
+            }
+        },
+    };
+    return any;
+}
+
+/// Tiny marked expressions and straight-line vector leaves can contain literals,
+/// reads, casts, vector ops and local temporaries. Reuse the SSA remapper only
+/// for callers that need extra slots. The native view borrows all unchanged columns.
 fn nativeExpressions(a: Allocator, view: *Module) !void {
     const funcs = view.functions.items;
     var leaves = try Bitset.init(a, funcs.len);
     defer leaves.deinit(a);
-    var any = false;
-    candidates: for (funcs, 0..) |*f, id| {
-        _ = nativeResult(f) orelse continue;
-        if (f.insts.len < @as(usize, f.param_count) + 4) continue;
-        for (f.blocks.items) |block| {
-            for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| {
-                if (op != .param and !substitutable(op)) continue :candidates;
-            }
-        }
-        leaves.set(id);
-        any = true;
-    }
-    if (!any) return;
+    var scalar_leaves = try Bitset.init(a, funcs.len);
+    defer scalar_leaves.deinit(a);
+    var failed_compact = try Bitset.init(a, funcs.len);
+    defer failed_compact.deinit(a);
     const graphs = try a.alloc(Graph, funcs.len);
     defer a.free(graphs);
-    @memset(graphs, .{ .refused = .size });
+    const caller_growth = try a.alloc(usize, funcs.len);
+    defer a.free(caller_growth);
+    @memset(caller_growth, 0);
     var scratch = heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    callers: for (funcs, 0..) |*caller, id| {
-        if (caller.insts.len > 8192 or leaves.get(id)) continue;
-        var added: usize = 0;
-        var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
-        while (edges.next(false)) |site| {
-            if (refusal(id, funcs, site, leaves, graphs) != null) continue;
-            if (caller.attrs.cold) continue :callers;
-            const f = &funcs[caller.insts.items(.aux)[site]];
-            const args = caller.callArgsOf(site);
-            if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue :callers;
-            for (args, 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) continue :callers;
-            // Charge even elided parameters against the growth budget.
-            added += f.insts.len - 3;
-            if (added > 128) continue :callers;
-        }
-        if (added == 0) continue;
+
+    var pass: usize = 0;
+    while (pass < native_passes) : (pass += 1) {
+        if (!try collectNativeCandidates(a, &scratch, view, leaves, scalar_leaves, failed_compact, graphs)) return;
         _ = scratch.reset(.retain_capacity);
-        try rewrite(a, scratch.allocator(), view, id, added, leaves, graphs, null, .borrowed);
+        try call_graph.stopCycles(scratch.allocator(), graphs);
+
+        var changed = false;
+        for (funcs, 0..) |*caller, id| {
+            // Never rewrite an eligible callee in the same pass that reads it, keeping output order-independent.
+            if (caller.insts.len > native_caller_limit or
+                caller.attrs.cold or
+                leaves.get(id) or
+                graphs[id].refused == null)
+            {
+                continue;
+            }
+            _ = scratch.reset(.retain_capacity);
+            const tmp = scratch.allocator();
+            const pick = try selectNativeSites(
+                tmp,
+                caller,
+                id,
+                funcs,
+                leaves,
+                scalar_leaves,
+                graphs,
+                &caller_growth[id],
+            );
+            if (pick.sites.len == 0) continue;
+            try rewrite(a, tmp, view, id, pick.added, leaves, graphs, pick.sites, .borrowed);
+            failed_compact.clear(id);
+            changed = true;
+        }
+        if (!changed) return;
     }
 }
 
@@ -715,6 +968,13 @@ fn stageGraph(
     return plan.emit(.{ .op = .phi, .ty = result_type, .lhs = start, .rhs = n, .aux = cont });
 }
 
+fn exactArgs(caller: *const ssa.Function, site: usize, f: *const ssa.Function) bool {
+    const args = caller.callArgsOf(site);
+    if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) return false;
+    for (args, 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return false;
+    return true;
+}
+
 // The trace snapshot owns the old call sites. Read the same final IDs as
 // other rewrite clients, including forwarded results and empty substitutions.
 fn tracePlan(t: *Trace, module: *const Module, plan: *const Plan, eligible: Bitset, map: []const ValueId) !void {
@@ -737,7 +997,7 @@ fn tracePlan(t: *Trace, module: *const Module, plan: *const Plan, eligible: Bits
             start,
             end,
             map[edit.at],
-            eligible.get(target) and !f.ret_type.isPair() and !borrows(f),
+            eligible.get(target) and !f.ret_type.isPair() and !borrows(f) and exactArgs(&caller, edit.at, f),
         );
     }
 }
@@ -2176,4 +2436,320 @@ test "explain inliner says which orders of the source changed a decision" {
     try t.expect(traces[0].asked.decisions == 1 and traces[0].asked.changed == 0);
     try t.expect(traces[1].asked.decisions == 1 and traces[1].asked.changed == 1);
     try t.expect(traces[2].asked.decisions == 1 and traces[2].asked.changed == 0);
+}
+
+test "inliner inlineSingle collapses nested SIMD intrinsic wrappers and compacts local aligned slots" {
+    const t = testing;
+    var saved_arena = heap.ArenaAllocator.init(t.allocator);
+    defer saved_arena.deinit();
+    var baseline: ?ssa.Function = null;
+    // Verify order-independence by comparing normalized IR across forward and reversed function orders.
+    for ([_]bool{ false, true }) |reversed| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: Module = .{};
+
+        const copy_id: ssa.FnId = if (reversed) 3 else 0;
+        const intrin_id: ssa.FnId = if (reversed) 2 else 1;
+        const wrap_id: ssa.FnId = if (reversed) 1 else 2;
+        const caller_id: ssa.FnId = if (reversed) 0 else 3;
+
+        // as_lanes(dst, src) -> void (#[inline], copies 32 bytes as two 128-bit lanes)
+        var copy_b = try ssa.SsaBuilder.init(a, "as_lanes", &.{ .u64, .u64 }, .void);
+        defer copy_b.deinit();
+        copy_b.switchToBlock(try copy_b.createBlock());
+        const cp_dst = try copy_b.param(0);
+        const cp_src = try copy_b.param(1);
+        try copy_b.store128(cp_dst, try copy_b.load128(.u8x16, cp_src, 0), 0);
+        try copy_b.store128(cp_dst, try copy_b.load128(.u8x16, cp_src, 16), 16);
+        try copy_b.ret(null);
+        var copy_f = try copy_b.finish();
+        copy_f.attrs.inlining = .hint;
+
+        // vec_add(dst, lhs, rhs) -> void (#[inline], aligned temps + 2x as_lanes + 2x vadd_u32x4)
+        var intrin_b = try ssa.SsaBuilder.init(a, "vec_add", &.{ .u64, .u64, .u64 }, .void);
+        defer intrin_b.deinit();
+        intrin_b.switchToBlock(try intrin_b.createBlock());
+        const i_dst = try intrin_b.param(0);
+        const i_lhs = try intrin_b.param(1);
+        const i_rhs = try intrin_b.param(2);
+        const c31 = try intrin_b.constU64(31);
+        const cmask = try intrin_b.constU64(~@as(u64, 31));
+        const s0 = try intrin_b.bitAnd(try intrin_b.add(try intrin_b.stackAlloc(48, 16), c31), cmask);
+        const s1 = try intrin_b.bitAnd(try intrin_b.add(try intrin_b.stackAlloc(48, 16), c31), cmask);
+        const s2 = try intrin_b.bitAnd(try intrin_b.add(try intrin_b.stackAlloc(48, 16), c31), cmask);
+        _ = try intrin_b.call(copy_id, .void, &.{ s1, i_lhs });
+        _ = try intrin_b.call(copy_id, .void, &.{ s2, i_rhs });
+        try intrin_b.store128(
+            s0,
+            try intrin_b.v128(.vadd_u32x4, try intrin_b.load128(.u8x16, s1, 0), try intrin_b.load128(.u8x16, s2, 0)),
+            0,
+        );
+        try intrin_b.store128(
+            s0,
+            try intrin_b.v128(.vadd_u32x4, try intrin_b.load128(.u8x16, s1, 16), try intrin_b.load128(.u8x16, s2, 16)),
+            16,
+        );
+        try intrin_b.store128(i_dst, try intrin_b.load128(.u8x16, s0, 0), 0);
+        try intrin_b.store128(i_dst, try intrin_b.load128(.u8x16, s0, 16), 16);
+        try intrin_b.ret(null);
+        var intrin_f = try intrin_b.finish();
+        intrin_f.attrs.inlining = .hint;
+
+        // add_wrap(dst, lhs, rhs) -> void (#[inline(always)] forwarding wrapper)
+        var wrap_b = try ssa.SsaBuilder.init(a, "add_wrap", &.{ .u64, .u64, .u64 }, .void);
+        defer wrap_b.deinit();
+        wrap_b.switchToBlock(try wrap_b.createBlock());
+        _ = try wrap_b.call(intrin_id, .void, &.{ try wrap_b.param(0), try wrap_b.param(1), try wrap_b.param(2) });
+        try wrap_b.ret(null);
+        var wrap_f = try wrap_b.finish();
+        wrap_f.attrs.inlining = .always;
+
+        // caller(dst, lhs, rhs) -> void (passes .ptr args to .u64 params)
+        var caller_b = try ssa.SsaBuilder.init(a, "caller", &.{ .ptr, .ptr, .ptr }, .void);
+        defer caller_b.deinit();
+        caller_b.switchToBlock(try caller_b.createBlock());
+        _ = try caller_b.call(
+            wrap_id,
+            .void,
+            &.{ try caller_b.param(0), try caller_b.param(1), try caller_b.param(2) },
+        );
+        try caller_b.ret(null);
+        const caller_f = try caller_b.finish();
+
+        if (reversed) {
+            _ = try m.addFunction(a, caller_f);
+            _ = try m.addFunction(a, wrap_f);
+            _ = try m.addFunction(a, intrin_f);
+            _ = try m.addFunction(a, copy_f);
+        } else {
+            _ = try m.addFunction(a, copy_f);
+            _ = try m.addFunction(a, intrin_f);
+            _ = try m.addFunction(a, wrap_f);
+            _ = try m.addFunction(a, caller_f);
+        }
+
+        const view = try inlineSingle(a, &m);
+        try ssa.validateModule(a, &view);
+        const got = &view.functions.items[caller_id];
+        const ops = got.insts.items(.op);
+        try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .call));
+        try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .stack_alloc));
+        try t.expectEqual(2, mem.countScalar(ssa.Op, ops, .v128));
+        try t.expectEqual(4, mem.countScalar(ssa.Op, ops, .load128));
+        try t.expectEqual(2, mem.countScalar(ssa.Op, ops, .store128));
+        if (baseline) |*prev| {
+            try t.expectEqualSlices(ssa.Op, prev.insts.items(.op), got.insts.items(.op));
+            try t.expectEqualSlices(ssa.IrType, prev.insts.items(.ty), got.insts.items(.ty));
+            try t.expectEqualSlices(u32, prev.insts.items(.lhs), got.insts.items(.lhs));
+            try t.expectEqualSlices(u32, prev.insts.items(.rhs), got.insts.items(.rhs));
+            try t.expectEqualSlices(u32, prev.insts.items(.aux), got.insts.items(.aux));
+        } else {
+            baseline = try got.clone(saved_arena.allocator());
+        }
+    }
+}
+
+test "inliner inlineSingle enforces stack locality, global exclusion, encoded compaction, coercion safety, and cycle stops" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: #[inline(always)] writing to a global via store128 must NOT inline.
+    var glob_b = try ssa.SsaBuilder.init(a, "store_global", &.{.ptr}, .void);
+    defer glob_b.deinit();
+    glob_b.switchToBlock(try glob_b.createBlock());
+    try glob_b.store128(try glob_b.globalAddr(0), try glob_b.load128(.u8x16, try glob_b.param(0), 0), 0);
+    try glob_b.ret(null);
+    var glob_f = try glob_b.finish();
+    glob_f.attrs.inlining = .always;
+    const glob_id = try m.addFunction(a, glob_f);
+
+    // 1: #[inline(always)] encoded vector leaf WITH over-aligned temp slot MUST compact and inline.
+    var enc_b = try ssa.SsaBuilder.init(a, "encoded_op", &.{ .ptr, .ptr }, .void);
+    defer enc_b.deinit();
+    enc_b.switchToBlock(try enc_b.createBlock());
+    const e_in = try enc_b.param(0);
+    const e_dst = try enc_b.param(1);
+    const e_tmp = try enc_b.bitAnd(
+        try enc_b.add(try enc_b.stackAlloc(48, 16), try enc_b.constU64(31)),
+        try enc_b.constU64(~@as(u64, 31)),
+    );
+    try enc_b.store128(e_tmp, try enc_b.load128(.u8x16, e_in, 0), 0);
+    const e_out = try enc_b.encoded(@bitCast(@as(u32, 0x4e284800)), .u8x16, &.{try enc_b.load128(.u8x16, e_tmp, 0)});
+    try enc_b.store128(e_dst, e_out, 0);
+    try enc_b.ret(null);
+    var enc_f = try enc_b.finish();
+    enc_f.attrs.inlining = .always;
+    const enc_id = try m.addFunction(a, enc_f);
+
+    // 2: #[inline(always)] vector candidate that escapes its local stack slot via a store MUST NOT inline.
+    var esc_b = try ssa.SsaBuilder.init(a, "escape_stack", &.{.ptr}, .void);
+    defer esc_b.deinit();
+    esc_b.switchToBlock(try esc_b.createBlock());
+    const esc_out = try esc_b.param(0);
+    const esc_slot = try esc_b.bitAnd(
+        try esc_b.add(try esc_b.stackAlloc(48, 16), try esc_b.constU64(31)),
+        try esc_b.constU64(~@as(u64, 31)),
+    );
+    const esc_vec = try esc_b.v128(.vsplat64, esc_slot, NONE);
+    try esc_b.store128(esc_out, esc_vec, 0);
+    try esc_b.ret(null);
+    var esc_f = try esc_b.finish();
+    esc_f.attrs.inlining = .always;
+    const esc_id = try m.addFunction(a, esc_f);
+
+    // 3: #[inline(always)] scalar .encoded consuming .u64 must NOT coerce a .ptr argument.
+    var senc_b = try ssa.SsaBuilder.init(a, "scalar_encoded", &.{.u64}, .u64);
+    defer senc_b.deinit();
+    senc_b.switchToBlock(try senc_b.createBlock());
+    const sp = try senc_b.param(0);
+    try senc_b.ret(try senc_b.encoded(@bitCast(@as(u32, 0x9ac05c00)), .u64, &.{sp}));
+    var senc_f = try senc_b.finish();
+    senc_f.attrs.inlining = .always;
+    const senc_id = try m.addFunction(a, senc_f);
+
+    // 4: #[inline(always)] returning its .u64 param directly alongside a vector op must NOT coerce a .ptr arg.
+    var retp_b = try ssa.SsaBuilder.init(a, "ret_param_vec", &.{ .ptr, .u64 }, .u64);
+    defer retp_b.deinit();
+    retp_b.switchToBlock(try retp_b.createBlock());
+    const rp_dst = try retp_b.param(0);
+    const rp_x = try retp_b.param(1);
+    try retp_b.store128(rp_dst, try retp_b.v128(.vsplat64, rp_x, NONE), 0);
+    try retp_b.ret(rp_x);
+    var retp_f = try retp_b.finish();
+    retp_f.attrs.inlining = .always;
+    const retp_id = try m.addFunction(a, retp_f);
+
+    // 5 & 6: mutually recursive #[inline(always)] forwarders must be stopped by cycle detection.
+    var rec_a = try ssa.SsaBuilder.init(a, "rec_a", &.{.ptr}, .void);
+    defer rec_a.deinit();
+    rec_a.switchToBlock(try rec_a.createBlock());
+    _ = try rec_a.call(6, .void, &.{try rec_a.param(0)});
+    try rec_a.ret(null);
+    var rec_af = try rec_a.finish();
+    rec_af.attrs.inlining = .always;
+    const rec_a_id = try m.addFunction(a, rec_af);
+
+    var rec_b = try ssa.SsaBuilder.init(a, "rec_b", &.{.ptr}, .void);
+    defer rec_b.deinit();
+    rec_b.switchToBlock(try rec_b.createBlock());
+    _ = try rec_b.call(rec_a_id, .void, &.{try rec_b.param(0)});
+    try rec_b.ret(null);
+    var rec_bf = try rec_b.finish();
+    rec_bf.attrs.inlining = .always;
+    _ = try m.addFunction(a, rec_bf);
+
+    // 7: caller invoking all of the above (passing .ptr into scalar_encoded & ret_param_vec -> select condition).
+    var call_b = try ssa.SsaBuilder.init(a, "caller", &.{ .ptr, .ptr }, .u64);
+    defer call_b.deinit();
+    call_b.switchToBlock(try call_b.createBlock());
+    const p0 = try call_b.param(0);
+    const p1 = try call_b.param(1);
+    _ = try call_b.call(glob_id, .void, &.{p0});
+    _ = try call_b.call(enc_id, .void, &.{ p0, p1 });
+    _ = try call_b.call(esc_id, .void, &.{p0});
+    const r0 = try call_b.call(senc_id, .u64, &.{p0});
+    const r1 = try call_b.call(retp_id, .u64, &.{ p1, p0 });
+    _ = try call_b.call(rec_a_id, .void, &.{p0});
+    try call_b.ret(try call_b.select(.u64, r1, r0, r1));
+    const caller_id = try m.addFunction(a, try call_b.finish());
+
+    const view = try inlineSingle(a, &m);
+    try ssa.validateModule(a, &view);
+    const caller_v = &view.functions.items[caller_id];
+    const ops = caller_v.insts.items(.op);
+    // Only enc_id inlines (compacted to 0 stack_allocs); the other 5 calls remain intact.
+    try t.expectEqual(5, mem.countScalar(ssa.Op, ops, .call));
+    try t.expectEqual(1, mem.countScalar(ssa.Op, ops, .encoded));
+    try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .stack_alloc));
+    // Only enc_id split a block (1 -> 2); rec_a was stopped by cycle detection rather than expanding to rec_b.
+    try t.expectEqual(2, caller_v.blocks.items.len);
+    var kept_rec_a = false;
+    for (ops, caller_v.insts.items(.aux)) |op, target| {
+        if (op == .call) {
+            try t.expect(target != 6);
+            if (target == rec_a_id) kept_rec_a = true;
+        }
+    }
+    try t.expect(kept_rec_a);
+    // Both mutually recursive forwarders keep their original single call intact.
+    try t.expectEqual(1, mem.countScalar(ssa.Op, view.functions.items[rec_a_id].insts.items(.op), .call));
+    try t.expectEqual(1, mem.countScalar(ssa.Op, view.functions.items[6].insts.items(.op), .call));
+    // Scalar .encoded is NOT classified as a vector candidate (cannot use the 512-inst vector budget).
+    try t.expectEqual(NativeKind.none, nativeCandidate(&m.functions.items[senc_id], senc_id, m.functions.items));
+}
+
+test "inliner optimizeModule eliminates aligned vector temporaries hidden behind inlined borrow copies" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: borrow-annotated leaf with exclusive noalias mask + nonzero alignment so Scope.argument emits ssa.Borrow
+    // copies.
+    var leaf_b = try ssa.SsaBuilder.init(a, "add_borrowed", &.{ .u64, .u64, .u64 }, .void);
+    defer leaf_b.deinit();
+    leaf_b.switchToBlock(try leaf_b.createBlock());
+    const l_dst = try leaf_b.param(0);
+    const l_a = try leaf_b.param(1);
+    const l_b = try leaf_b.param(2);
+    leaf_b.insts.items(.rhs)[l_dst] = @bitCast(ssa.Borrow{
+        .input = 0,
+        .exclusive = true,
+        .alignment = 32,
+        .bytes = 32,
+    });
+    leaf_b.insts.items(.rhs)[l_a] = @bitCast(ssa.Borrow{ .input = 1, .alignment = 32, .bytes = 32 });
+    leaf_b.insts.items(.rhs)[l_b] = @bitCast(ssa.Borrow{ .input = 2, .alignment = 32, .bytes = 32 });
+    try leaf_b.store128(
+        l_dst,
+        try leaf_b.v128(.vadd_u32x4, try leaf_b.load128(.u8x16, l_a, 0), try leaf_b.load128(.u8x16, l_b, 0)),
+        0,
+    );
+    try leaf_b.store128(
+        l_dst,
+        try leaf_b.v128(.vadd_u32x4, try leaf_b.load128(.u8x16, l_a, 16), try leaf_b.load128(.u8x16, l_b, 16)),
+        16,
+    );
+    try leaf_b.ret(null);
+    var leaf_f = try leaf_b.finish();
+    leaf_f.param_noalias_mask = 1;
+    leaf_f.attrs.inlining = .always;
+    const leaf_id = try m.addFunction(a, leaf_f);
+
+    // 1: caller with over-aligned temporary stack slot and NO mul/div ops (driver must still run final forget+slots).
+    var caller_b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64, .u64 }, .void);
+    defer caller_b.deinit();
+    caller_b.switchToBlock(try caller_b.createBlock());
+    const out = try caller_b.param(0);
+    const x = try caller_b.param(1);
+    const y = try caller_b.param(2);
+    const c31 = try caller_b.constU64(31);
+    const cmask = try caller_b.constU64(~@as(u64, 31));
+    const tmp = try caller_b.bitAnd(try caller_b.add(try caller_b.stackAlloc(48, 16), c31), cmask);
+    _ = try caller_b.call(leaf_id, .void, &.{ tmp, x, y });
+    _ = try caller_b.call(leaf_id, .void, &.{ out, tmp, y });
+    try caller_b.ret(null);
+    const caller_id = try m.addFunction(a, try caller_b.finish());
+
+    // First verify on a clone that inlining actually emits scoped borrow copies hiding the aligned slot.
+    var probe = m;
+    probe.functions = try m.functions.clone(a);
+    for (probe.functions.items) |*f| f.* = try f.clone(a);
+    try t.expectEqual(2, try inlineSmallFunctions(a, &probe, 64));
+    try t.expect(pipeline.hasBorrows(&probe.functions.items[caller_id]));
+
+    _ = try driver.optimizeModule(a, &m);
+    try ssa.validateModule(a, &m);
+    const ops = m.functions.items[caller_id].insts.items(.op);
+    try t.expect(!pipeline.hasBorrows(&m.functions.items[caller_id]));
+    try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .call));
+    try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .stack_alloc));
+    try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .bit_and));
+    try t.expectEqual(4, mem.countScalar(ssa.Op, ops, .v128));
 }

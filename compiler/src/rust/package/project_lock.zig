@@ -66,6 +66,21 @@ pub fn preferences(a: A, io: Io, root: S) !@import("lock.zig").Lock {
         const name = fields.first();
         const version = fields.next() orelse continue;
         if (std.mem.startsWith(u8, version, "github:")) continue;
+        if (std.mem.startsWith(u8, version, "git+")) {
+            if (@import("package_source.zig").Source.parse(version) catch null) |s| switch (s) {
+                .git => |g| {
+                    try lock.git.append(a, .{
+                        .name = name,
+                        .version = "",
+                        .source = version[0 .. version.len - g.commit.len - 1],
+                        .url = g.url,
+                        .commit = g.commit,
+                    });
+                },
+                else => {},
+            };
+            continue;
+        }
         const id = lock.registry.count();
         try lock.registry.put(a, .{ .name = name, .version = version }, id);
     }

@@ -490,238 +490,272 @@ pub fn borrowedValue(c: anytype, e: E, target: ?T) anyerror!T {
     return c.hinted(e, want);
 }
 
-pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
-    const hint = if (expected) |v| c.ts.get(c.table.shallow(v)) else null;
-    switch (c.b.exprs[@backingInt(e)]) {
+pub fn infer(checker: anytype, expression: E, expected: ?T) anyerror!T {
+    const hint = if (expected) |v| checker.ts.get(checker.table.shallow(v)) else null;
+    switch (checker.b.exprs[@backingInt(expression)]) {
         .lit => |lit| return switch (lit) {
             .bool => .bool,
             .char => .prim(.char),
             .byte => .prim(.u8),
             .int => |x| if (x.width) |w|
-                try c.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } })
+                try checker.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } })
             else if (x.suffix) |p|
                 .prim(p)
             else
-                try literals.convert(c, e, expected, .number) orelse try c.fresh(.int),
-            .float => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.float),
-            .str => try literals.convert(c, e, expected, .text) orelse try reference(c.ts, .prim(.str), .not),
+                try literals.convert(checker, expression, expected, .number) orelse try checker.fresh(.int),
+            .float => |x| if (x.suffix) |p| .prim(p) else try checker.fresh(.float),
+            .str => try literals.convert(checker, expression, expected, .text) orelse
+                try reference(checker.ts, .prim(.str), .not),
             .byte_str => |s| blk: {
-                const n = std.math.cast(u32, c.q.text(s).len) orelse return error.ByteStringLength;
-                break :blk try reference(c.ts, try array(c.ts, .prim(.u8), n), .not);
+                const n = std.math.cast(u32, checker.q.text(s).len) orelse return error.ByteStringLength;
+                break :blk try reference(checker.ts, try array(checker.ts, .prim(.u8), n), .not);
             },
             .c_str => blk: {
-                const d = c.q.lang(.CStr) orelse return error.CStringLanguageItem;
-                const pointee = try c.q.typeOf(d);
-                if (c.ts.tag(pointee) != .adt or c.ts.flags(pointee).has_param) return error.CStringLanguageType;
-                break :blk try reference(c.ts, pointee, .not);
+                const definition = checker.q.lang(.CStr) orelse return error.CStringLanguageItem;
+                const pointee = try checker.q.typeOf(definition);
+                if (checker.ts.tag(pointee) != .adt or checker.ts.flags(pointee).has_param) {
+                    return error.CStringLanguageType;
+                }
+                break :blk try reference(checker.ts, pointee, .not);
             },
         },
         .unary => |x| {
-            const child = c.b.exprs[@backingInt(x.value)];
+            const child = checker.b.exprs[@backingInt(x.value)];
             if (x.op == .neg and
                 child == .lit and
                 child.lit == .int and
                 child.lit.int.suffix == null and
                 child.lit.int.width == null)
-                if (try literals.convert(c, e, expected, .number)) |v| return v;
-            const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
+                if (try literals.convert(checker, expression, expected, .number)) |v| return v;
+            const v = try calls.known(checker, try checker.hinted(x.value, if (x.op == .deref) null else expected));
             if (v == T.err) return v;
-            if (x.op == .deref and operator.mutating(c, e)) try operator.mutateValue(c, x.value);
-            if (x.op == .deref) return switch (c.ts.get(v)) {
+            if (x.op == .deref and operator.mutating(checker, expression)) try operator.mutateValue(checker, x.value);
+            if (x.op == .deref) return switch (checker.ts.get(v)) {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,
-                .prim => c.fault(e, .not_dereferencable, v, .err),
-                else => operator.contents(c, v) orelse operator.unary(c, e, x, v),
+                .prim => checker.fault(expression, .not_dereferencable, v, .err),
+                else => operator.contents(checker, v) orelse operator.unary(checker, expression, x, v),
             };
-            if (x.op == .neg and c.ts.tag(v) == .arbitrary_int and c.b.exprs[@backingInt(x.value)] == .lit) return v;
-            if (!builtin(c.ts, v)) return operator.unary(c, e, x, v);
+            if (x.op == .neg and
+                checker.ts.tag(v) == .arbitrary_int and
+                checker.b.exprs[@backingInt(x.value)] == .lit)
+            {
+                return v;
+            }
+            if (!builtin(checker.ts, v)) return operator.unary(checker, expression, x, v);
             return v;
         },
         inline .binary, .assign_op => |x, tag| {
             const assign = tag == .assign_op;
-            if (assign and !isPlace(c, x.lhs)) return c.fault(x.lhs, .invalid_changed_place, .err, .err);
+            if (assign and !isPlace(checker, x.lhs)) return checker.fault(x.lhs, .invalid_changed_place, .err, .err);
             const logical = x.op == .and_ or x.op == .or_;
-            const lhs = try c.expr(x.lhs, if (logical) .bool else null);
-            const scalar = comparison(x.op) and c.b.editionAt(c.b.expr_origins[@backingInt(e)]) == .blaze2027;
-            const l = try calls.known(c, lhs);
-            const left = if (scalar) try operator.compared(c, x.lhs, l) else l;
+            const lhs = try checker.expr(x.lhs, if (logical) .bool else null);
+            const scalar = comparison(x.op) and
+                checker.b.editionAt(checker.b.expr_origins[@backingInt(expression)]) == .blaze2027;
+            const l = try calls.known(checker, lhs);
+            const left = if (scalar) try operator.compared(checker, x.lhs, l) else l;
             // A raw pointer compares only with its own type, to which the right side then coerces.
-            const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
+            const same = comparison(x.op) and (checker.ts.tag(left) == .ptr or omitted(checker.b, x.rhs));
             const want: ?T = if (logical)
                 .bool
             else if (same)
                 left
-            else if (left == T.err or builtin(c.ts, left))
+            else if (left == T.err or builtin(checker.ts, left))
                 null
             else
-                try operator.takes(c, x.op, assign, left);
-            const r = try calls.known(c, try c.expr(x.rhs, want));
-            const right = if (scalar) try operator.compared(c, x.rhs, r) else r;
+                try operator.takes(checker, x.op, assign, left);
+            const r = try calls.known(checker, try checker.expr(x.rhs, want));
+            const right = if (scalar) try operator.compared(checker, x.rhs, r) else r;
             if (left == T.err or right == T.err) {
                 return if (assign) .unit else if (logical or comparison(x.op)) .bool else .err;
             }
             // The library's impl for raw pointers compares them with this same operator.
-            const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
+            const raw = comparison(x.op) and checker.ts.tag(left) == .ptr and checker.ts.tag(right) == .ptr;
             // An operand that ends the function is a `bool` too.
             if (logical and (left == T.never or right == T.never)) {
                 for ([_]T{ left, right }) |t| {
-                    if (t != T.never and !try eq(&c.table, t, .bool)) return c.fault(e, .mismatched_types, t, .bool);
+                    if (t != T.never and !try eq(&checker.table, t, .bool)) {
+                        return checker.fault(expression, .mismatched_types, t, .bool);
+                    }
                 }
                 return .bool;
             }
-            if (!raw and (!builtin(c.ts, left) or !builtin(c.ts, right))) {
-                const out = try operator.binary(c, e, x, left, right, assign);
-                if (!assign and !comparison(x.op)) try throughReference(c, e, x.op, left, right, out);
+            if (!raw and (!builtin(checker.ts, left) or !builtin(checker.ts, right))) {
+                const out = try operator.binary(checker, expression, x, left, right, assign);
+                if (!assign and !comparison(x.op)) try throughReference(checker, expression, x.op, left, right, out);
                 return out;
             }
-            if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) {
-                const kinds = .{ number(c.ts, left), number(c.ts, right) };
+            if (x.op != .shl and x.op != .shr and !try eq(&checker.table, left, right)) {
+                const kinds = .{ number(checker.ts, left), number(checker.ts, right) };
                 // On two integers or two floats the operator is the built-in one, whose sides agree.
                 if (logical or comparison(x.op) or (kinds[0] != null and kinds[0] == kinds[1])) {
-                    return c.fault(e, .mismatched_types, right, left);
+                    return checker.fault(expression, .mismatched_types, right, left);
                 }
-                if (!takes(x.op, operandClass(c.ts, left))) {
-                    return c.fault(e, if (assign) .assigned_operand else .invalid_operand, left, right);
+                if (!takes(x.op, operandClass(checker.ts, left))) {
+                    return checker.fault(expression, if (assign) .assigned_operand else .invalid_operand, left, right);
                 }
                 // Core has the operator for this type and for references to it, so rustc names the missing impl.
-                const tr = operator.traitOf(c.q, operator.of(x.op, assign).trait) orelse
-                    return c.fault(e, .mismatched_types, right, left);
-                return c.fault(e, .unsatisfied_bound, try operator.between(c, tr, left, right), .err);
+                const tr = operator.traitOf(checker.q, operator.of(x.op, assign).trait) orelse
+                    return checker.fault(expression, .mismatched_types, right, left);
+                return checker.fault(
+                    expression,
+                    .unsatisfied_bound,
+                    try operator.between(checker, tr, left, right),
+                    .err,
+                );
             }
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
         },
         .assign => |x| {
-            try place(c, x.lhs);
+            try place(checker, x.lhs);
             // `*m.lock().unwrap() = Some(Box::new(f))`: only a goal says what the guard points at.
-            _ = try c.expr(x.rhs, try calls.known(c, try c.expr(x.lhs, null)));
+            _ = try checker.expr(x.rhs, try calls.known(checker, try checker.expr(x.lhs, null)));
             return .unit;
         },
         .borrow => |x| {
-            if (x.raw) try place(c, x.value);
+            if (x.raw) try place(checker, x.value);
             // Borrowing is no coercion site, but what is expected behind the reference is a hint: `&(k, v)` for a `&(&str,
             // u8)` coerces `k`. No value has an unsized type; an array takes the elements of one, a closure its call.
             const target: ?T = if (hint) |k| switch (k) {
                 // `map.get(&(k, v))`: only the bound on the map's key says what the tuple holds.
-                inline .ref, .ptr => |r| try calls.known(c, r.ty),
+                inline .ref, .ptr => |r| try calls.known(checker, r.ty),
                 else => null,
             } else null;
-            const v = try borrowedValue(c, x.value, target);
-            if (x.raw) return pointer(c.ts, v, x.mutability);
-            return reference(c.ts, v, x.mutability);
+            const v = try borrowedValue(checker, x.value, target);
+            if (x.raw) return pointer(checker.ts, v, x.mutability);
+            return reference(checker.ts, v, x.mutability);
         },
         .tuple => |r| {
-            const xs = c.b.list(r);
-            const args = try c.a.alloc(ty.Arg, xs.len);
-            const known = if (expected != null and hint.? != .tuple) c.ts.get(try calls.known(c, expected.?)) else hint;
+            const xs = checker.b.list(r);
+            const args = try checker.a.alloc(ty.Arg, xs.len);
+            const known = if (expected != null and hint.? != .tuple)
+                checker.ts.get(try calls.known(checker, expected.?))
+            else
+                hint;
             const hints: []const ty.Arg = if (known != null and known.? == .tuple and known.?.tuple.names == r.labels)
-                c.ts.items(known.?.tuple.elems)
+                checker.ts.items(known.?.tuple.elems)
             else
                 &.{};
             for (xs, args, 0..) |child, *arg, i| {
-                arg.* = .of(.ty, try c.expr(child, if (hints.len == xs.len) hints[i].term() else null));
+                arg.* = .of(.ty, try checker.expr(child, if (hints.len == xs.len) hints[i].term() else null));
             }
-            const actual = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args), .names = r.labels } });
+            const actual = try checker.ts.make(.{ .tuple = .{
+                .elems = try checker.ts.list(args),
+                .names = r.labels,
+            } });
             if (r.labels != .empty and
                 known != null and
                 known.? == .tuple and
                 known.?.tuple.names != .empty and
                 known.?.tuple.names != r.labels)
-                return c.fault(e, .mismatched_types, actual, try calls.known(c, expected.?));
+                return checker.fault(expression, .mismatched_types, actual, try calls.known(checker, expected.?));
             return actual;
         },
         .array => |r| {
-            const children = c.b.list(r);
+            const children = checker.b.list(r);
             if (hint != null and (hint.? == .adt or hint.? == .ref)) {
-                const len = try arrayLength(c.ts, r.len);
-                if (try literals.convert(c, e, expected, .{ .list = len })) |v| return v;
+                const len = try arrayLength(checker.ts, r.len);
+                if (try literals.convert(checker, expression, expected, .{ .list = len })) |v| return v;
             }
             if (element(hint)) |elem| {
-                for (children) |child| _ = try c.expr(child, elem);
-                return array(c.ts, elem, r.len);
+                for (children) |child| _ = try checker.expr(child, elem);
+                return array(checker.ts, elem, r.len);
             }
-            var elem: Join = .{ .ty = if (r.len == 0) try c.fresh(.general) else .never };
+            var elem: Join = .{ .ty = if (r.len == 0) try checker.fresh(.general) else .never };
             // The first element's type is the hint for the others: `[(1, x as &dyn D), (2, &y)]`.
             var first: ?T = null;
             for (children) |child| {
-                const t = try c.hinted(child, first);
+                const t = try checker.hinted(child, first);
                 if (first == null and t != T.never) first = t;
-                try elem.add(c, child, t);
+                try elem.add(checker, child, t);
             }
-            for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem.ty);
-            return array(c.ts, elem.ty, r.len);
+            for (children) |child| _ = try coerce(checker, child, checker.expr_ty[@backingInt(child)], elem.ty);
+            return array(checker.ts, elem.ty, r.len);
         },
-        .member => |x| return @import("comptime.zig").member(c, e, x),
+        .member => |x| return @import("comptime.zig").member(checker, expression, x),
         .field => |x| {
-            const base = try c.expr(x.value, null);
-            return if (base == T.err) base else operator.field(c, e, x, base);
+            const base = try checker.expr(x.value, null);
+            return if (base == T.err) base else operator.field(checker, expression, x, base);
         },
         .index => |x| {
-            const base = try c.expr(x.value, null);
-            const at = try c.expr(x.index, null);
-            return if (base == T.err or at == T.err) .err else operator.index(c, e, x, base, at);
+            const base = try checker.expr(x.value, null);
+            const at = try checker.expr(x.index, null);
+            return if (base == T.err or at == T.err) .err else operator.index(checker, expression, x, base, at);
         },
         .use_temp => |child| {
-            if (c.b.passed(child)) |mark| switch (mark) {
-                .iterated, .changed => return @import("passing.zig").iteration(c, child, mark == .changed),
+            if (checker.b.passed(child)) |mark| switch (mark) {
+                .iterated, .changed => return @import("passing.zig").iteration(checker, child, mark == .changed),
                 .argument => {},
             };
-            return c.part(child, expected, try c.demand(expected));
+            return checker.part(child, expected, try checker.demand(expected));
         },
         .assign_pat => return error.DestructuringAssignment,
-        .const_block => |d| return c.anonymous(d, try c.demand(expected)),
+        .const_block => |definition| return checker.anonymous(definition, try checker.demand(expected)),
         .become_ => |x| {
-            if (!c.inFunction()) return c.fault(e, .return_outside_function, .err, .err);
+            if (!checker.inFunction()) return checker.fault(expression, .return_outside_function, .err, .err);
             // A closure's frame is not its own to give away.
-            if (c.lambda.scope != null) return error.TailCall;
-            switch (c.b.exprs[@backingInt(x)]) {
+            if (checker.lambda.scope != null) return error.TailCall;
+            switch (checker.b.exprs[@backingInt(x)]) {
                 .call, .method => {},
                 else => {
-                    _ = try c.expr(x, null);
-                    return c.fault(e, .tail_call_operand, .err, .err);
+                    _ = try checker.expr(x, null);
+                    return checker.fault(expression, .tail_call_operand, .err, .err);
                 },
             }
             // The callee gives what the function gives. Code compares the two signatures, which must be the same.
-            _ = try c.expr(x, c.output);
+            _ = try checker.expr(x, checker.output);
             return .never;
         },
         .pin_mut => |child| {
-            const d = c.q.lang(.pin) orelse return error.MissingPin;
-            if ((try c.q.generics(d)).count() != 1) return error.PinParameters;
-            const borrow = try reference(c.ts, try c.expr(child, null), .mut);
-            const args = try c.ts.list(&.{.of(.ty, borrow)});
-            try calls.bounds(c, e, d, args);
-            return c.ts.make(.{ .adt = .{ .def = d, .args = args } });
+            const definition = checker.q.lang(.pin) orelse return error.MissingPin;
+            if ((try checker.q.generics(definition)).count() != 1) return error.PinParameters;
+            const borrow = try reference(checker.ts, try checker.expr(child, null), .mut);
+            const args = try checker.ts.list(&.{.of(.ty, borrow)});
+            try calls.bounds(checker, expression, definition, args);
+            return checker.ts.make(.{ .adt = .{ .def = definition, .args = args } });
         },
         .task_context => {
-            const state = c.suspension orelse return error.AwaitOutsideAsync;
+            const state = checker.suspension orelse return error.AwaitOutsideAsync;
             if (state.kind != .future and state.kind != .async_gen) return error.AwaitOutsideAsync;
-            const d = c.q.lang(.Context) orelse return error.MissingTaskContext;
-            for ((try c.q.generics(d)).own) |p| if (p.sort != .region) return error.TaskContextParameters;
-            const args = try calls.freshArgs(c, d);
-            return reference(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } }), .mut);
+            const definition = checker.q.lang(.Context) orelse return error.MissingTaskContext;
+            for ((try checker.q.generics(definition)).own) |p| {
+                if (p.sort != .region) return error.TaskContextParameters;
+            }
+            const args = try calls.freshArgs(checker, definition);
+            return reference(checker.ts, try checker.ts.make(.{ .adt = .{ .def = definition, .args = args } }), .mut);
         },
         .yield_, .suspend_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
-            const place_ = c.q.column(x.len, .place);
-            const inferred = c.q.node(x.len) == .expr_infer;
-            if (!inferred) _ = try c.anonymous(x.len, .usize);
-            const raw = if (inferred) try c.table.fresh(.const_, .general) else blk: {
-                const saved = c.q.expansion;
-                defer c.q.expansion = saved;
-                c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place_.buffer };
+            const place_ = checker.q.column(x.len, .place);
+            const inferred = checker.q.node(x.len) == .expr_infer;
+            if (!inferred) _ = try checker.anonymous(x.len, .usize);
+            const raw = if (inferred) try checker.table.fresh(.const_, .general) else blk: {
+                const saved = checker.q.expansion;
+                defer checker.q.expansion = saved;
+                checker.q.expansion = .{
+                    .owner = checker.b.owner,
+                    .depth = checker.q.stack.items.len,
+                    .buffer = place_.buffer,
+                };
                 var context: @import("../../items/context.zig").Context = .{};
-                break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
+                break :blk try @import("../../items/lower.zig").constant(
+                    checker.q,
+                    checker.b.owner,
+                    &context,
+                    place_.node,
+                    .usize,
+                );
             };
-            const len = try @import("opaque.zig").declared(c, raw);
-            if (try literals.convert(c, e, expected, .{ .list = len })) |v| return v;
-            const elem = try c.expr(x.value, element(hint));
-            return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
+            const len = try @import("opaque.zig").declared(checker, raw);
+            if (try literals.convert(checker, expression, expected, .{ .list = len })) |v| return v;
+            const elem = try checker.expr(x.value, element(hint));
+            return checker.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },
         .struct_ => return error.RecordConstruction,
-        .offset_of => |x| return @import("builtin.zig").offset(c, e, x),
-        .format => |x| return @import("builtin.zig").format(c, x),
-        .asm_ => |x| return @import("builtin.zig").assembly(c, x),
+        .offset_of => |x| return @import("builtin.zig").offset(checker, expression, x),
+        .format => |x| return @import("builtin.zig").format(checker, x),
+        .asm_ => |x| return @import("builtin.zig").assembly(checker, x),
         .err => return error.LoweringFault,
         .local,
         .path,
