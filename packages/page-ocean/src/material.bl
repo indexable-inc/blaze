@@ -4,85 +4,108 @@ mod chart;
 
 // The brightest part of the deck map must include the camera's feet,
 // a portrait subject and the helm at the start of a walk, at any yaw.
-const AHEAD:f64 = 3.75;
-const EXTENT:[f64;2] = [12.0,10.0];
+const AHEAD: f64 = 3.75;
+const EXTENT: [f64; 2] = [12.0, 10.0];
 
 // Radiance stores camera depth in the alpha channel of rgba16float.
 // A normal half has ten stored fraction bits. Allow half a step for
 // rounding, plus the footprint of a sloping surface inside the texel.
-const DEPTH_ROUNDING:f64 = 0.5/1024.0;
+const DEPTH_ROUNDING: f64 = 0.5 / 1024.0;
+
+// Linear reflectance before skylight, transmitted sun and the display
+// curve. The sheltered laps and hems retain more of the flax colour.
+const LINEN: [f64; 3] = [0.87, 0.80, 0.71];
+const UNBLEACHED: [f64; 3] = [0.72, 0.65, 0.56];
+const BRIGHTEST_WEAVE: f64 = 1.10;
+
+test sunlit_linen_is_warm_and_the_shaded_folds_still_pick_up_the_sky {
+    for [red, green, blue] in [LINEN, UNBLEACHED] {
+        assert!(red > green && green > blue && blue > 0.0);
+        assert!(red * BRIGHTEST_WEAVE < 1.0);
+        // Under the upper hemisphere's diffuse fill in shadeShip,
+        // the same linen should read cooler than neutral.
+        assert!(0.36 * red < 0.45 * green && 0.45 * green < 0.56 * blue);
+    }
+}
 
 test a_telephoto_lens_does_not_turn_depth_rounding_into_occlusion {
     // At this range the stored depths are multiples of 1/256 metre.
     // The same wall, just behind the stored value, must stay unshadowed.
-    let depth:f64 = 5.6581;
+    let depth: f64 = 5.6581;
     let stored = 5.65625;
-    let metres = 2.0*depth*0.056/370.0;
-    let footprint = (0.27*metres).max(0.00045);
-    let bias = footprint+depth*DEPTH_ROUNDING;
-    assert!(depth-stored>footprint);
-    assert!(depth-stored<bias && bias<0.005);
+    let metres = 2.0 * depth * 0.056 / 370.0;
+    let footprint = (0.27 * metres).max(0.00045);
+    let bias = footprint + depth * DEPTH_ROUNDING;
+    assert!(depth - stored > footprint);
+    assert!(depth - stored < bias && bias < 0.005);
     // A gap between a finger and a line at arm's length still resolves.
-    assert!(0.00045+0.5*DEPTH_ROUNDING<0.001);
+    assert!(0.00045 + 0.5 * DEPTH_ROUNDING < 0.001);
 }
 
 test contact_map_covers_the_near_deck_and_the_working_distance {
-    for distance in [0.0,0.32,2.42,2.82,6.2,7.2] {
+    for distance in [0.0, 0.32, 2.42, 2.82, 6.2, 7.2] {
         for width in EXTENT {
             // The mask fades beyond 41% of either axis. Include the
             // contact patch around the receiver, even across the beam.
-            assert!((distance-AHEAD).abs()+0.30 < 0.41*width);
+            assert!((distance - AHEAD).abs() + 0.30 < 0.41 * width);
         }
     }
 }
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
-    writeln!(out,"const contactAhead:f32 = {AHEAD};")?;
-    writeln!(out,"const depthRounding:f32 = {DEPTH_ROUNDING};")?;
-    writeln!(out,"const contactSize = vec2f({},{});",EXTENT[0],EXTENT[1])?;
+    for (name, [r, g, b]) in [("sunBleached", LINEN), ("unbleached", UNBLEACHED)] {
+        writeln!(out, "const {name} = vec3f({r},{g},{b});")?;
+    }
+    writeln!(out, "const brightestWeave:f32 = {BRIGHTEST_WEAVE};")?;
+    writeln!(out, "const contactAhead:f32 = {AHEAD};")?;
+    writeln!(out, "const depthRounding:f32 = {DEPTH_ROUNDING};")?;
+    writeln!(out, "const contactSize = vec2f({},{});", EXTENT[0], EXTENT[1])?;
     // Only the broad falloff on a fitting needs a deck estimate. Sample
     // the centreline slopes once. Receivers use the actual hull triangles.
     out.write_str("const plankCrown = array<f32,5>(")?;
-    for x in [-18.0,-9.0,0.0,9.0,18.0] {
-        let z = page_ship::planks::height(x,0.0).ok_or(core::fmt::Error)?;
-        write!(out,"{},",z as f32)?;
+    for x in [-18.0, -9.0, 0.0, 9.0, 18.0] {
+        let z = page_ship::planks::height(x, 0.0).ok_or(core::fmt::Error)?;
+        write!(out, "{},", z as f32)?;
     }
     out.write_str(");\n")?;
-    let [w,h] = page_ship::gunnery::LOWER_SIZE;
+    let [w, h] = page_ship::gunnery::LOWER_SIZE;
     let battery = page_ship::gunnery::battery();
-    writeln!(out,"const lowerSize = vec2f({w},{h});")?;
-    writeln!(out,"const lowerCount = {}u;",battery.len())?;
+    writeln!(out, "const lowerSize = vec2f({w},{h});")?;
+    writeln!(out, "const lowerCount = {}u;", battery.len())?;
     out.write_str("const battery = array(")?;
     for p in battery {
-        write!(out,"vec2f({},{}),",p.x as f32,p.z as f32)?;
+        write!(out, "vec2f({},{}),", p.x as f32, p.z as f32)?;
     }
     out.write_str(");\n")?;
     let size = page_ship::gunnery::PORT;
-    writeln!(out,"const opening = vec3f({},{},{});",size.x,size.y,size.z)?;
+    writeln!(out, "const opening = vec3f({},{},{});", size.x, size.y, size.z)?;
     let ports = page_ship::gunnery::openings();
-    writeln!(out,"const broadsideCount = {}u;",ports.len())?;
+    writeln!(out, "const broadsideCount = {}u;", ports.len())?;
     out.write_str("const broadside = array(")?;
     for p in ports {
-        write!(out,"vec3f({},{},{}),",p.x as f32,p.y as f32,p.z as f32)?;
+        write!(out, "vec3f({},{},{}),", p.x as f32, p.y as f32, p.z as f32)?;
     }
     out.write_str(");\n")?;
-    for (name,bounds) in [
-        ("desk",page_ship::cabin::navigation::TOP),("sheet",page_ship::cabin::navigation::CHART),
-        ("ledger",page_ship::cabin::navigation::LEDGER),("journal",page_ship::cabin::navigation::LOG),
-        ("inkwell",page_ship::cabin::navigation::INKSTAND),("bottle",page_ship::cabin::navigation::BOTTLE),
+    for (name, bounds) in [
+        ("desk", page_ship::cabin::navigation::TOP),
+        ("sheet", page_ship::cabin::navigation::CHART),
+        ("ledger", page_ship::cabin::navigation::LEDGER),
+        ("journal", page_ship::cabin::navigation::LOG),
+        ("inkwell", page_ship::cabin::navigation::INKSTAND),
+        ("bottle", page_ship::cabin::navigation::BOTTLE),
     ] {
-        for (end,[x,y,z]) in [("Lo",bounds.lo.to_array()),("Hi",bounds.hi.to_array())] {
-            writeln!(out,"const {name}{end} = vec3f({x},{y},{z});")?;
+        for (end, [x, y, z]) in [("Lo", bounds.lo.to_array()), ("Hi", bounds.hi.to_array())] {
+            writeln!(out, "const {name}{end} = vec3f({x},{y},{z});")?;
         }
     }
-    let [left,right] = page_ship::cabin::navigation::ARMS;
-    for (name,pos) in [("hinge",page_ship::cabin::navigation::HINGE),("armA",left),("armB",right)] {
-        let [x,y,z] = pos.to_array();
-        writeln!(out,"const {name} = vec3f({x},{y},{z});")?;
+    let [left, right] = page_ship::cabin::navigation::ARMS;
+    for (name, pos) in [("hinge", page_ship::cabin::navigation::HINGE), ("armA", left), ("armB", right)] {
+        let [x, y, z] = pos.to_array();
+        writeln!(out, "const {name} = vec3f({x},{y},{z});")?;
     }
-    let [wheel,compass] = page_ship::helm::BASES;
-    for (name,[x,y,length,beam]) in [("wheelBase",wheel),("compassBase",compass)] {
-        writeln!(out,"const {name} = vec4f({x},{y},{length},{beam});")?;
+    let [wheel, compass] = page_ship::helm::BASES;
+    for (name, [x, y, length, beam]) in [("wheelBase", wheel), ("compassBase", compass)] {
+        writeln!(out, "const {name} = vec4f({x},{y},{length},{beam});")?;
     }
     chart::emit(mut *out)?;
     crate::bedding::emit(mut *out)
@@ -555,8 +578,8 @@ fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
     canvas *= 1. - weather * wear - .26 * creaseShadow - .19 * (crease - .5) - .24*stain*resolved;
     // Sunlight crossing the linen is warmer than the skylight on its
     // reverse. Seams, reef bands and bundled cloth admit less light.
-    let linenColor = mix(vec3f(.76,.89,1.),vec3f(.75,.69,.65),weather*.23);
-    var f = surface(linenColor * max(.03,canvas), .012);
+    let linenColor = mix(sunBleached,unbleached,weather*.23);
+    var f = surface(linenColor * clamp(canvas,.03,brightestWeave), .012);
     let thin = .54 - .30*weight + .18*(bolt-.5)*bolts;
     f.transmission = thin * (1. - .94 * i.furl) * (1. - .58 * doubler) * (1. - .35 * creaseShadow);
     f.scatter = .13 + .18 * f.transmission;
