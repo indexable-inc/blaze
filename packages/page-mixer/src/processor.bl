@@ -1,4 +1,4 @@
-//! One drum-machine channel from the original mixer, including its room and lookahead.
+//! One channel from the original mixer, including its room and lookahead.
 
 const PI: f64 = core::f64::consts::PI;
 const TAU: f64 = core::f64::consts::TAU;
@@ -70,19 +70,25 @@ fn blep(p: f64, w: f64) -> f64 {
     } else { 0.0 }
 }
 
+fn pan(x: f64) -> (f64, f64) {
+    let angle = (x.clamp(-1.0, 1.0) * 0.7 + 1.0) * PI / 4.0;
+    let (right, left) = math::sin_cos(angle);
+    (left, right)
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy)]
-type Drum { Kick | Snare | Hat | Clap | Bass | Bell }
+type Shot { Kick | Snare | Hat | Clap | Bass | Bell }
 
 #[derive(Clone, Copy)]
 type Voice(
-    kind: Drum, wait: u32, age: u32, end: u32, level: f64, hz: f64,
+    kind: Shot, wait: u32, age: u32, end: u32, level: f64, hz: f64,
     left: f64, right: f64, room: f64, phase: [f64; 6], f: Band, g: Band,
 )
 
 impl Voice {
     const ZERO: Self = Self {
-        kind: Drum::Kick, wait: 0, age: 0, end: 0, level: 0.0, hz: 0.0,
+        kind: Shot::Kick, wait: 0, age: 0, end: 0, level: 0.0, hz: 0.0,
         left: 0.0, right: 0.0, room: 0.0, phase: [0.0; 6], f: Band::ZERO, g: Band::ZERO,
     };
 
@@ -323,24 +329,28 @@ impl Processor {
     pub fn drum(mut self, kind: u32, wait: f64, level: f64, hz: f64) -> bool {
         if self.rate == 0.0 || !wait.is_finite() || !level.is_finite() || !hz.is_finite() { return false; }
         let (sound, duration, room, x) = match kind {
-            0 => (Drum::Kick, 0.6, 0.035, 0.0),
-            1 => (Drum::Snare, 0.5, 0.20, 0.0),
-            2 => (Drum::Hat, 0.22, 0.06, 0.22),
-            3 => (Drum::Clap, 0.5, 0.30, -0.16),
-            4 => (Drum::Bass, 0.5, 0.02, 0.0),
-            5 => (Drum::Bell, 2.2, 0.42, if hz > 800.0 { 0.3 } else { -0.3 }),
+            0 => (Shot::Kick, 0.6, 0.035, 0.0),
+            1 => (Shot::Snare, 0.5, 0.20, 0.0),
+            2 => (Shot::Hat, 0.22, 0.06, 0.22),
+            3 => (Shot::Clap, 0.5, 0.30, -0.16),
+            4 => (Shot::Bass, 0.5, 0.02, 0.0),
+            5 => (Shot::Bell, 2.2, 0.42, if hz > 800.0 { 0.3 } else { -0.3 }),
             _ => return false,
         };
+        self.shot(sound, wait, level, hz, duration, room, x)
+    }
+
+    fn shot(mut self, sound: Shot, wait: f64, level: f64, hz: f64, duration: f64, room: f64, x: f64) -> bool {
         let delay = math::round(wait.max(0.0) * self.rate);
-        if delay > f64::from(u32::MAX) { return false; }
+        let end = math::round(duration * self.rate);
+        if delay > f64::from(u32::MAX) || !(1.0..=f64::from(u32::MAX)).contains(&end) { return false; }
         if self.count == VOICES {
             self.voices.copy_within(1.., 0);
             self.count -= 1;
         }
-        let angle = (x * 0.7 + 1.0) * PI / 4.0;
-        let (right, left) = math::sin_cos(angle);
+        let (left, right) = pan(x);
         let mut voice = Voice {
-            kind: sound, wait: delay as u32, end: math::round(duration * self.rate) as u32,
+            kind: sound, wait: delay as u32, end: end as u32,
             level, hz, left, right, room, ..Voice::ZERO
         };
         voice.init(self.rate, mut self.noise);
