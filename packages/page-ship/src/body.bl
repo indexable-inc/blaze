@@ -61,6 +61,31 @@ impl Watch {
 fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
 
 #[test]
+fn a_gust_changes_only_the_shirt_guide_and_preserves_its_frame() {
+    let mut watch = Watch::default();
+    watch.step(0.0,24,18.0,0.6,0.0,0.0);
+    let mut calm = crate::Formation::default();
+    let mut gust = crate::Formation::default();
+    gust.air = Vec3::new(12.0,-22.0,0.0);
+    for model in [&mut calm,&mut gust] {
+        model.update(watch,0.0,0.0,[0.0,0.0,1.0],1.0);
+    }
+    assert_eq!(calm.count,gust.count);
+    let mut shirts = 0;
+    for (a,b) in calm.instances[..calm.count].iter().zip(gust.instances.iter()) {
+        if a[15]>-11.0 {
+            assert_eq!(a,b);
+            continue;
+        }
+        shirts+=1;
+        assert_eq!(a[..8],b[..8]);
+        assert_eq!(a[11..],b[11..]);
+        assert_ne!(a[8..11],b[8..11]);
+    }
+    assert!(shirts>8);
+}
+
+#[test]
 fn eyes_follow_the_sailors_clock_across_skin_tones_and_detail_levels() {
     let face = |time:f64, scale:f64, skin:Color| {
         let mut q = Sailor::default();
@@ -80,7 +105,8 @@ fn eyes_follow_the_sailors_clock_across_skin_tones_and_detail_levels() {
     assert_eq!(face(1.0,1.0,skin),face(9.0,1.0,skin));
 }
 
-type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool, time:f64)
+type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool, time:f64,
+    draft:math::Vec2)
 
 impl Rig {
     fn new(q: Sailor, up: Vec3, scale: f64) -> Self {
@@ -97,7 +123,8 @@ impl Rig {
         let front = unit(dir-up*dir.dot(up));
         let left = up.cross(front);
         let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
-        Rig { origin, front, left, up, size:q.body.scale()*scale, count:0, close:scale<1.29, time:q.time }
+        Rig { origin, front, left, up, size:q.body.scale()*scale, count:0, close:scale<1.29, time:q.time,
+            draft:math::Vec2::ZERO }
     }
 
     fn direction(self, v: Vec3) -> Vec3 { self.front*v.x+self.left*v.y+self.up*v.z }
@@ -117,6 +144,14 @@ impl Rig {
                 let d = (part.b-part.a)*self.size;
                 world.b = world.a+along*d.x+UP*d.z;
                 world.side = UP;
+            }
+            // placeMan projects side onto the cross section then normalizes
+            // it. Its length and axial component therefore carry the shirt's
+            // two signed draft coefficients without rotating the frame.
+            // The unit slack bound keeps the projected length in [.75,1.25].
+            if let figure::Material::Shirt(_) = part.kind {
+                let axis = unit(world.b-world.a);
+                world.side = world.side*(1.0+0.25*self.draft.x)+axis*(0.25*self.draft.y);
             }
             *item = world.instance();
             // The face owns the interval [-2.5,-2] in the material lane.
@@ -174,6 +209,30 @@ impl Rig {
             EAT => self.tube(mut buf,a+Vec3::new(0.0,0.0,0.04),a+Vec3::new(0.0,0.0,0.07),
                 0.055,0.075,[0.42,0.28,0.15]),
             _ => {}
+        }
+    }
+}
+
+#[test]
+fn packed_draft_recovers_both_coefficients_without_turning_the_shirt() {
+    let q = Sailor::default();
+    for lean in [-0.74,0.0,0.91] {
+        let (sn,cs) = math::sin_cos(lean);
+        let front = Vec3::new(cs,0.0,-sn);
+        let axis = Vec3::new(sn,0.0,cs);
+        for draft in [math::Vec2::ZERO,math::Vec2::new(-1.0,0.0),math::Vec2::new(0.6,-0.8)] {
+            let mut rig = Rig::new(q,UP,1.0);
+            rig.draft = draft;
+            let mut buf = [[0.0;16];1];
+            let shirt = Part { side:front, b:axis, kind:figure::Material::Shirt(7.0), ..Part::default() };
+            rig.part(mut buf,shirt);
+            let v = buf[0];
+            let packed = Vec3::new(v[8] as f64,v[9] as f64,v[10] as f64);
+            let along = packed.dot(axis);
+            let side = packed-axis*along;
+            assert!((unit(side)-front).length()<1e-6);
+            assert!((4.0*(side.length()-1.0)-draft.x).abs()<1e-6);
+            assert!((4.0*along-draft.y).abs()<1e-6);
         }
     }
 }

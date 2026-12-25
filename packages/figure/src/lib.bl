@@ -7,6 +7,8 @@
 mod arm;
 mod shape;
 mod hair;
+mod drape;
+pub use drape::Drape;
 pub use shape::parts;
 pub use hair::{Groom,HairPose};
 

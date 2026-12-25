@@ -412,6 +412,39 @@ fn placeShip(vertex: ShipVertex) -> Model {
     return r;
 }
 
+// The shirt reuses the ten capsule rings. Move two from the caps onto
+// the straight section so the middle can lift between waist and yoke.
+// The shoulder, belt pole and front button strip stay attached. A gust
+// can only add radius to the resting ellipse, never cut into the body.
+fn drape(limb: LimbVertex, d: vec3f, s: vec3f, e: vec3f, side: vec3f, len: f32, r: ptr<function,Model>) {
+    let c = limb.capsule;
+    let ring = round(c.z*2.546479)+4.+c.w;
+    let t = saturate((ring-3.)/3.);
+    let arc = (ring-3.-3.*t)*.5235988;
+    let radial = max(0.,cos(arc));
+    let axial = sin(arc);
+    let radius = mix(limb.a.w,limb.b.w,t);
+    // Undo the length and axial offsets packed by Rig.part.
+    let draft = 4.*vec2f(length(side)-1.,dot(limb.side.xyz,d));
+    let load = dot(c.xy,draft);
+    let release = 1.-smoothstep(.74,.99,c.x);
+    let span = (1.-t)*(.64+2.36*t);
+    let pull = release*radial*max(load,0.);
+    let loose = .16*pull*span;
+    let section = s*c.x*limb.side.w+e*c.y;
+    let point = mix(limb.a.xyz,limb.b.xyz,t);
+    (*r).l = point+radius*(section*radial*(1.+loose)+d*axial*.52);
+    (*r).w = u.body*(*r).l+vec3f(0,0,u.lift);
+    let slope = .16*pull*(1.72-4.72*t)*radius/len;
+    let normal = (s*c.x/limb.side.w+e*c.y)*radial+d*(axial/.52-slope);
+    (*r).n = u.body*normalize(normal);
+    // Interpolate a direction, never an angle across the rear seam.
+    // Its positive length carries the signed panel load to the folds.
+    let cloth = c.xy*(1.+.5*load*release*radial*span);
+    (*r).x = vec2f(cloth.y,limb.color.w+.62*(t-.5)+.15*axial);
+    (*r).furl = cloth.x;
+}
+
 // Limb coordinates use an axial segment and two oriented hemispheres.
 // The endpoint radii interpolate along the shaft. Clothing and helmets
 // may squash a cross section, so the normal needs the inverse scale.
@@ -427,7 +460,6 @@ fn placeMan(limb: LimbVertex) -> Model {
     let kind = limb.color.w;
     var cap = select(1.,.10,kind == -1. || kind == -8. || kind == -9.);
     if kind == -10. { cap = .38; }
-    if kind <= -11. { cap = .52; }
     let radius = mix(limb.a.w,limb.b.w,c.w);
     let radial = cos(c.z);
     let axial = sin(c.z);
@@ -444,8 +476,7 @@ fn placeMan(limb: LimbVertex) -> Model {
     r.w = u.body*r.l+vec3f(0,0,u.lift);
     r.x = vec2f(c.w*len+axial*radius*cap,limb.color.w);
     if kind <= -11. {
-        r.x = vec2f(atan2(c.y,c.x),kind+.62*(c.w-.5)+.15*axial);
-        r.furl = c.x;
+        drape(limb,d,s,e,side,len,&r);
     }
     let face = kind <= -2. && kind >= -2.5;
     if face || kind == -5. {

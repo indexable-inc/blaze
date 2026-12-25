@@ -10,9 +10,9 @@ const NEAR:usize = 8;
 const SHORT:usize = figure::BASE+2+2;
 const MAX:usize = NEAR*crate::body::LIMIT + (40-NEAR)*SHORT;
 #[derive(Clone,Copy,Default)]
-type Locks(id:usize, guide:figure::Groom, at:math::Vec3, speed:math::Vec3)
+type Wear(id:usize, guide:figure::Groom, shirt:figure::Drape, at:math::Vec3, speed:math::Vec3)
 
-impl Locks {
+impl Wear {
     fn move_with(mut self, pose:figure::Pose, rig:Rig, motion:physics::platform::Frame, air:math::Vec3, dt:f64) -> figure::HairPose {
         let root = rig.origin+rig.direction(pose.hair_root())*rig.size;
         let mut accel = math::Vec3::ZERO;
@@ -27,20 +27,19 @@ impl Locks {
             }
             self.at = root;
         }
-        let local = |v:math::Vec3| math::Vec3::new(v.dot(rig.front),v.dot(rig.left),v.dot(rig.up));
         let gravity = math::Vec3::ZERO-motion.support(root,self.speed)-accel;
-        self.guide.advance(pose,local(gravity),local(air-self.speed),dt)
+        self.guide.advance(pose,rig.local_axis(gravity),rig.local_axis(air-self.speed),dt)
     }
 }
 
 type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize,
-    locks:[Locks;NEAR], air:math::Vec3,
+    wear:[Wear;NEAR], air:math::Vec3,
     focus:usize, focus_at:Option<[f64;3]>, motion:physics::platform::Frame)
 
 impl Default for Formation {
     fn default() -> Self {
         Self { stations:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX],
-            locks:[Locks::default();NEAR], air:math::Vec3::ZERO,
+            wear:[Wear::default();NEAR], air:math::Vec3::ZERO,
             count:0, focus:1, focus_at:None, motion:physics::platform::Frame::default() }
     }
 }
@@ -102,14 +101,18 @@ impl Formation {
             if rig.close {
                 // Index by sailor, never distance rank. A second view may
                 // reorder the same set or draw only the distant bodies.
-                let slot = self.locks.iter().position(|l| l.id==i+1)
-                    .or_else(||self.locks.iter().position(|l|l.id==0 || detail & (1u64<<(l.id-1))==0));
-                if let Some(lock) = slot.and_then(|j|self.locks.get_mut(j)) {
-                    if lock.id!=i+1 {
-                        *lock = Locks { id:i+1,at:rig.origin+rig.direction(pose.hair_root())*rig.size,..Locks::default() };
+                let slot = self.wear.iter().position(|l| l.id==i+1)
+                    .or_else(||self.wear.iter().position(|l|l.id==0 || detail & (1u64<<(l.id-1))==0));
+                if let Some(wear) = slot.and_then(|j|self.wear.get_mut(j)) {
+                    if wear.id!=i+1 {
+                        *wear = Wear { id:i+1,at:rig.origin+rig.direction(pose.hair_root())*rig.size,..Wear::default() };
                     }
-                    hair = lock.move_with(pose,rig,self.motion,self.air,dt);
+                    hair = wear.move_with(pose,rig,self.motion,self.air,dt);
+                    rig.draft = wear.shirt.advance(pose,hand.clothing,rig.local_axis(self.air-wear.speed),dt);
                 }
+            } else {
+                let mut shirt = figure::Drape::default();
+                rig.draft = shirt.advance(pose,hand.clothing,rig.local_axis(self.air),0.0);
             }
             rig.draw(mut self.instances[first..],hand,pose,hair);
             self.count += rig.count;
