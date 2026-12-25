@@ -605,8 +605,11 @@ pub(crate) fn rewrite_match_body(
         .and_then(|shape| shape.sub_width_opt(comma.len()));
     // An `if` that fits on one line stays on it: `=> if a > b { a } else { b },`. In a block of its
     // own it is the last expression, so a second run would join it.
-    let body_type =
-        if context.config.is_blaze() { ExprType::SubExpression } else { ExprType::Statement };
+    let body_type = if context.config.is_blaze() && matches!(body.kind, ast::ExprKind::If(..)) {
+        ExprType::SubExpression
+    } else {
+        ExprType::Statement
+    };
     let orig_body = if forbid_same_line || !arrow_comment.is_empty() {
         Err(RewriteError::Unknown)
     } else if let Some(body_shape) = orig_body_shape {

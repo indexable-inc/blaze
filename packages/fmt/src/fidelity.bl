@@ -135,7 +135,7 @@ mod tests {
             ("fn f() {\n    // Why.\n    1\n}", "fn f() {\n    1\n}", 2),
             ("f(a, b)", "f(a)", 1),
             ("f(a - b)", "f(b - a)", 1),
-            ("use a;\nuse b;", "use a;", 1),
+            ("use a;\nuse b;", "use a;", 2),
         ] {
             let difference = compare(source, formatted).expect_err(source);
             assert_eq!(difference.line, line, "{source}: {difference}");

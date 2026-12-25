@@ -1092,6 +1092,16 @@ impl<'a> ControlFlow<'a> {
                 .snippet_provider
                 .span_after(self.span.with_lo(pat.span.hi()), self.connector.trim());
             let comments_span = mk_sp(comments_lo, expr.span.lo());
+            if context.config.is_blaze() && context.snippet(comments_span).trim().is_empty() {
+                // `for x in [` keeps its list under it, not on a line between the head and its `{`.
+                let head = format!("{matcher}{pat_string}{}", self.connector);
+                let list = cond_shape
+                    .offset_left_opt(last_line_width(&head, context.config.tab_spaces()) + 1)
+                    .and_then(|shape| expr.rewrite(context, shape));
+                if let Some(list) = list.filter(|list| first_line_ends_with(list, '[')) {
+                    return Ok(format!("{head} {list}"));
+                }
+            }
             return rewrite_assign_rhs_with_comments(
                 context,
                 &format!("{}{}{}", matcher, pat_string, self.connector),

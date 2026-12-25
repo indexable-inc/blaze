@@ -111,18 +111,23 @@ impl Reader<'_> {
         loop {
             let mut above = Vec::new();
             let mut lines = self.space();
-            let spaced = lines > 1 && !entries.is_empty();
+            let mut spaced = lines > 1;
             while self.kind() == Some(SyntaxKind::COMMENT) {
                 let comment = self.take().trim_end().to_owned();
-                match entries.last_mut() {
-                    Some(last) if lines == 0 && above.is_empty() => last.beside = Some(comment),
-                    Some(_) | None => above.push(comment),
-                }
+                let beside = entries.last_mut().filter(|_| lines == 0 && above.is_empty());
                 lines = self.space();
+                match beside {
+                    Some(last) => {
+                        last.beside = Some(comment);
+                        spaced = lines > 1;
+                    }
+                    None => above.push(comment),
+                }
             }
             if self.kind() == close {
                 return Ok((entries, above));
             }
+            spaced &= !entries.is_empty();
             entries.push(self.entry(spaced, above)?);
             self.space();
             if self.kind() == Some(SyntaxKind::COMMA) {

@@ -214,6 +214,9 @@ mod tests {
     fn files_are_rustfmt_and_the_rest_cargo_fmt() {
         assert!(names_files(&words("src/main.rs")));
         assert!(names_files(&words("--check --edition 2021 a.rs b.rs")));
+        assert!(names_files(&words("src/lib.bl")));
+        assert!(names_files(&words("packages/")));
+        assert!(names_files(&words("--check .")));
         assert!(!names_files(&words("--check -p ripgrep")));
         assert!(!names_files(&words("--all -- --config max_width=60 x.rs")));
         assert!(!names_files(&words("--manifest-path a/Cargo.toml")));

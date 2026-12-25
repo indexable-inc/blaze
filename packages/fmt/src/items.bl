@@ -655,7 +655,8 @@ impl<'a> FmtVisitor<'a> {
         // If one of the variants use multiple lines, use multi-lined formatting for all variants.
         let has_multiline_variant = items.iter().any(|item| item.inner_as_ref().contains('\n'));
         let has_single_line_variant = items.iter().any(|item| !item.inner_as_ref().contains('\n'));
-        if has_multiline_variant && has_single_line_variant {
+        // In Blaze each keeps the lines that it needs, as each record does.
+        if has_multiline_variant && has_single_line_variant && !self.config.is_blaze() {
             items = itemize_list_with(0);
         }
 
