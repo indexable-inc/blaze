@@ -669,11 +669,12 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     };
     var job: worker.Job = .{
         .limits = .{
-            .cpu = 2,
-            .file = 4 << 20,
-            .wall = 3 * std.time.ns_per_s,
-            .all = 60 * std.time.ns_per_s,
-            .memory = 64 << 20,
+            .cpu_s = 2,
+            .file_bytes = 4 << 20,
+            .wall_s = 3,
+            .all_s = 60,
+            .memory_bytes = 64 << 20,
+            .takes_bytes = 64 << 20,
         },
         .grants = &grants,
         .known = &.{ mem.span(p.source), mem.span(p.out) },

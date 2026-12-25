@@ -29,6 +29,11 @@ be left. It samples, so processor time misses a process that lives under 2 ms. T
 no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
 nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
 
+Before a run starts, its worker waits up to a minute for memory: for what such a run takes (`Limits.takes_bytes`, which is
+less than the limit for a tool), and for what the person's own programs
+keep, which is 4 GB on macOS and a quarter of the machine, at most 4 GB, on Linux. After that the script is refused with `HostMachineBusy`.
+`HostWorkerOfAnotherBuild`: the worker beside blaze is from a build that told it other things. `zig build install user` makes both.
+
 Only use these workers with compiler fixtures pending platform validation.
 On Windows nothing here runs yet: `Runner` says `UnsupportedHostProgram`. `windows_box.zig` confines what `blaze run` and
 `blaze test` start there (`windows_acts.zig` tries it), and is the home for scripts and macros too.
@@ -161,7 +166,7 @@ The C toolchain: the driver checks the command (`native_tool.zig`) and runs the 
 - a list of dependencies (`-MD`, `-M`) leaves out the system headers, as `-MMD` does: the script cannot read them
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
-- it has its own limits (`Limits.tool` in `mod.zig`).
+- it has its own limits (`Limits.tool` in `limits.zig`).
 - On Linux the broker runs the two jobs of `cc -c file.S -o file.o` separately under the same confinement.
   The preprocessor writes dependencies for the object and assembly in the tool cache. The assembler runs only
   after success. Clang then needs no child processes. The installed archive test covers both Linux targets.
@@ -230,7 +235,7 @@ once, by this compiler, in one of four processes, the one that most roots wait f
 own script. A run that stops goes on from there when it is started again.
 Checkouts share the store. A run writes beside what is there and moves readers to its outputs by
 replacing one file, `ready-<scheme>`, never to fewer outputs than they had. The scheme is computed from
-the keys this source makes, so a checkout with other keys has its own file.
+the keys this source makes and from what a worker is told, so a checkout where these differ has its own file.
 Host units see `panic="unwind"` whatever the target has, so a target's cfg reruns scripts without
 compiling them.
 The compiler never loads a macro crate. Each becomes a program (`macros.zig`, `macro_program.rs`) that

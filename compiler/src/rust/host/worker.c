@@ -22,15 +22,15 @@ enum { ROOM = 256, NEAR = 64, OWN = 16 };
 
 enum { RUN_NAME = 64 };
 
-// The driver gives them as "CPU,FILE,WALL,ALL,MEMORY", because this file is in the key of every answer and a run
+// The driver gives them as text (limits.zig), because this file is in the key of every answer and a run
 // that ended well ends the same under any other limit. FILES is here, because a guest that cannot open one more
 // file goes on without it.
-struct bounds { unsigned long long cpu, file, wall, all, memory; };
+struct limits { unsigned long long cpu_s, file_bytes, wall_s, all_s, memory_bytes, takes_bytes; };
 enum { FILES = 64, TOOL_FILES = 1024 };
 
-static int bounded(const char *text, struct bounds *b) {
+static int parse_limits(const char *text, struct limits *l) {
     int end = 0;
-    return sscanf(text, "%llu,%llu,%llu,%llu,%llu%n", &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &end) == 5 && !text[end];
+    return sscanf(text, "%llu,%llu,%llu,%llu,%llu,%llu%n", &l->cpu_s, &l->file_bytes, &l->wall_s, &l->all_s, &l->memory_bytes, &l->takes_bytes, &end) == 6 && !text[end];
 }
 
 static pid_t pids[32768];
@@ -44,10 +44,10 @@ static int limit(int kind, rlim_t value) {
 // The pinned C toolchain runs for a script as a guest of its own.
 static int is_tool(int argc, char **argv) { return argc > 6 && !strcmp(argv[4], "+tool"); }
 
-static int guest(int argc, char **argv, const struct bounds *b) {
+static int guest(int argc, char **argv, const struct limits *l) {
     const int tool = is_tool(argc, argv);
-    if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu) ||
-        limit(RLIMIT_FSIZE, b->file) || limit(RLIMIT_NOFILE, tool ? TOOL_FILES : FILES)) {
+    if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, l->cpu_s) ||
+        limit(RLIMIT_FSIZE, l->file_bytes) || limit(RLIMIT_NOFILE, tool ? TOOL_FILES : FILES)) {
         perror("setrlimit");
         return 65;
     }
@@ -279,7 +279,7 @@ static volatile sig_atomic_t stopped;
 static void stop(int signal) { (void)signal; stopped = 1; }
 
 // Never rely on timers or descriptors controlled by the guest.
-static int supervise(pid_t pid, int most, int tool, const struct bounds *b, const char *ask, const char *run, int *gone) {
+static int supervise(pid_t pid, int most, int tool, const struct limits *l, const char *ask, const char *run, int *gone) {
     int queue = kqueue();
     if (queue < 0) return 71;
     struct kevent ev;
@@ -299,8 +299,8 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
         if (failed) return failed;
         if (sum.user + NEAR >= most) crowded = 1;
         if (sum.own > OWN) return 76;
-        if (sum.memory > b->memory) return 74;
-        if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu) return 78;
+        if (sum.memory > l->memory_bytes) return 74;
+        if (sum.cpu / base.denom * base.numer / 1000000000 >= l->cpu_s) return 78;
         int result = waitpid(pid, &status, WNOHANG);
         *gone = result == pid;
         if (result == pid && crowded) return 75;
@@ -323,15 +323,15 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
             used = cpu;
             tools = 0;
         }
-        if (idle > b->wall || now - start > b->all) return 73;
+        if (idle > l->wall_s * 1000000000 || now - start > l->all_s * 1000000000) return 73;
         struct timespec tick = {0, 2000000};
         if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return 71;
     }
 }
 
 int main(int argc, char **argv) {
-    struct bounds limits;
-    if (argc < 5 || !bounded(argv[1], &limits)) return 64;
+    struct limits limits;
+    if (argc < 5 || !parse_limits(argv[1], &limits)) return 64;
     const int confined = argv[0][0] == '@';
     char *path = argv[0], **all = argv;
     argv++;
@@ -339,7 +339,7 @@ int main(int argc, char **argv) {
     if (confined) return guest(argc, argv, &limits);
     const int tool = is_tool(argc, argv);
     // Every guest that runs counts here, whoever started it.
-    for (int waits = 0; available() < limits.memory + SPARE; waits++) {
+    for (int waits = 0; available() < limits.takes_bytes + SPARE; waits++) {
         if (waits == 600) return 75;
         usleep(100000);
     }

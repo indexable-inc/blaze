@@ -21,8 +21,8 @@
 //!   HOME/records/<transcript key>
 //! A reader never compiles or runs anything. Only the holder of HOME/lock writes.
 //! Checkouts share HOME. `ready` changes only once the outputs it names exist, and
-//! a checkout that makes other keys has another scheme, so neither takes the
-//! outputs away from the other.
+//! checkouts that differ in what the function `ready` covers have files of their own,
+//! so neither takes the outputs away from the other.
 const std = @import("std");
 const host = @import("mod.zig");
 const cache = @import("cache.zig");
@@ -439,11 +439,15 @@ fn bridgeFile(a: A, text: S) !S {
     return mem.concat(a, u8, &.{ "bridge-", (try hex(a, digest))[0..16] });
 }
 
-/// Two checkouts that make the same keys for the same input have the same file.
-/// It is named by the key and the environment of a made-up script, so a change
-/// to the target's cfg, to an identity or to a variable shows without a version
-/// that someone has to raise.
+/// Two checkouts that make the same keys for the same input, and tell a worker its limits in the same way, have the
+/// same file. It is named by the key and the environment of a made-up script, and by the form of the limits, because
+/// the store keeps the worker that it was made with. So a change to the target's cfg, to an identity, to a variable, or
+/// to the order or the unit of a limit shows without a version that someone has to raise.
 fn ready(a: A) !S {
+    return readyFor(a, host.Limits.form);
+}
+
+fn readyFor(a: A, form: S) !S {
     const m = @import("../package/model.zig");
     const targets = [_]m.Target{
         .{ .kind = .build, .name = "build", .path = "build.rs" },
@@ -457,7 +461,9 @@ fn ready(a: A) !S {
         .edges = &.{},
     }};
     var h = crypto.hash.Blake3.init(.{});
-    for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
+    for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)), form }) |part| {
+        cache.add(&h, part);
+    }
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .own)) |unit| {
         if (unit.target.kind != .build) continue;
@@ -887,6 +893,15 @@ test "rust.host the C compiler of scripts is the pinned one of the person's home
         try join(arena.allocator(), &.{ "/home", ".blaze", "zig", @import("../../store/pins.zig").zig_version }),
         parts.zig,
     );
+}
+
+test "rust.host a driver does not take a store whose worker reads other limits" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As it was when a worker got its times in nanoseconds and was not told what a run takes.
+    try t.expect(!mem.eql(u8, try ready(a), try readyFor(a, "cpu_s,file_bytes,wall_ns,all_ns,memory_bytes")));
 }
 
 test "rust.host a new macro library keeps the tools and the output directories of scripts" {
