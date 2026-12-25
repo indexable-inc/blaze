@@ -2,7 +2,7 @@
 //! hull rather than projecting the bows and taffrail onto a straight line.
 use math::Vec3;
 use crate::gunnery::point;
-use crate::helm::{Mesh,Color,IRON,OAK,BRONZE,X,Y,Z,turn_count};
+use crate::helm::{Mesh,Color,IRON,WALNUT,BRONZE,X,Y,Z,turn_count};
 use blaze_cad_mesh::bolt_circle::{Plate,Surface};
 use blaze_units::Length;
 
@@ -26,9 +26,12 @@ const TAR: Color = [0.049,0.031,0.018];
 const STRAP: &[(f64,f64,Color)] = &[
     (0.0,0.053,IRON),(0.251,0.039,BRONZE),(0.26,0.0,BRONZE),
 ];
+const SEIZING: &[(f64,f64,Color)] = &[(0.0,0.058,TAR),(0.060,0.055,TAR)];
 const LANYARD: usize = 4*4*6;
-const PAIR: usize = 2*EYE.vertices().unwrap()+EYE.holes*LANYARD+turn_count(6,STRAP);
-pub const VERTICES: usize = 2*6*FANS.len()*PAIR;
+const PAIR: usize = 2*EYE.vertices().unwrap()+EYE.holes*LANYARD+turn_count(6,STRAP)
+    +4*6+2*turn_count(8,SEIZING);
+const CHANNEL: usize = (4*7+2)*6;
+pub const VERTICES: usize = 2*FANS.len()*(6*PAIR+CHANNEL);
 pub type Standing(vertices:[[f32;14];VERTICES])
 
 impl Standing {
@@ -38,6 +41,7 @@ impl Standing {
         for mast in 0..FANS.len() {
             for port in [false,true] {
                 let tip = head(mast,port).unwrap();
+                mesh.channel(mast,port);
                 for line in 0..6 {
                     let base = foot(mast,port,line).unwrap();
                     mesh.shroud(base,tip);
@@ -49,18 +53,62 @@ impl Standing {
 }
 
 impl Mesh<'_> {
+    // One continuous shelf follows the six pins. Leave a short length
+    // beyond each end and close only the two exposed cross sections.
+    fn channel(mut self, mast:usize, port:bool) {
+        let side = if port { 1.0 } else { -1.0 };
+        let mut bow = foot(mast,port,0).unwrap()+X*0.17;
+        let span = math::Aabb3::new(Vec3::new(0.0,-0.32,-0.216),Vec3::new(1.0,0.085,-0.131));
+        for i in 0..7 {
+            let stern = if i==6 { bow-X*0.17 } else { foot(mast,port,i).unwrap() };
+            let place = |v:Vec3| {
+                let at = if v.x>0.0 { bow } else { stern };
+                at+Y*(v.y*side)+Z*v.z
+            };
+            for [a,b,c,d] in span.faces() {
+                if a.x==b.x && a.x==d.x && (if a.x>0.0 { i!=0 } else { i!=6 }) { continue; }
+                let p = place(a);
+                let q = place(if port { b } else { d });
+                let r = place(c);
+                let s = place(if port { d } else { b });
+                let n = (q-p).cross(s-p).normalized().unwrap();
+                for v in [p,q,r,p,r,s] { self.emit(v,n,TAR); }
+            }
+            bow=stern;
+        }
+    }
+
+    // Chainplates transmit the pull to the shell below the channel.
+    // Directly above the battery, stop at the lintel of the gun port.
+    fn chainplate(mut self, base:Vec3) {
+        let mut height = 0.95_f64;
+        for port in crate::gunnery::openings() {
+            if (base.x-port.x).abs()<crate::gunnery::PORT.x+0.105 {
+                height = height.min(base.z-port.z-crate::gunnery::PORT.z-0.06);
+            }
+        }
+        let start = base-Z*0.175;
+        let end = base-Y*(base.y.signum()*0.39)-Z*height;
+        let d = end-start;
+        self.turn(start,d,X,4,&[(0.0,0.055,IRON),(d.length(),0.036,IRON)]);
+    }
+
     fn shroud(mut self, base:Vec3, tip:Vec3) {
         let up = (tip-base).normalized().unwrap();
         let normal = up.cross(X).normalized().unwrap();
         let along = normal.cross(up);
         let top = base+up*DROP;
         let side = base.y.signum();
+        self.chainplate(base);
         self.turn(base-Y*(side*0.205)-Z*0.098,Y*side,Z,6,STRAP);
+        for z in [0.093,0.218] {
+            self.turn(top+up*z,up,along,8,SEIZING);
+        }
         for (origin,sign) in [(base,1.0),(top,-1.0)] {
             let frame = |v:Vec3| up*(v.x*sign)+along*v.y+normal*(v.z*sign);
             let made = EYE.triangles(|p,n,surface| {
                 let color = match surface {
-                    Surface::Face => OAK,
+                    Surface::Face => WALNUT,
                     Surface::Rim => if sign>0.0 { IRON } else { TAR },
                     Surface::Bore => TAR,
                 };
@@ -79,7 +127,7 @@ impl Mesh<'_> {
     // A continuous turn through both bores. Mitre the four corners
     // so the returns meet exactly without open or overlapping tubes.
     fn turn_lanyard(mut self, a:Vec3, b:Vec3, up:Vec3, through:Vec3, along:Vec3) {
-        let reach = through*(EYE.thickness.as_m()*0.5+0.012);
+        let reach = through*(EYE.thickness.as_m()*0.5+0.014);
         let corners = [
             (a-reach,(through+up)*(-1.0),up*(-1.0)),
             (a+reach,through-up,through),
@@ -90,7 +138,7 @@ impl Mesh<'_> {
             let (q,v,_) = corners[(i+1)%4];
             let ring = [(u,v,n),(along,along,along),(u*(-1.0),v*(-1.0),n*(-1.0)),
                 (along*(-1.0),along*(-1.0),along*(-1.0))];
-            let r = 0.010;
+            let r = 0.012;
             for (j,&(s,t,m)) in ring.iter().enumerate() {
                 let (w,x,k) = ring[(j+1)%4];
                 for (point,axis) in [(p+s*r,m),(q+t*r,m),(q+x*r,k),(p+s*r,m),(q+x*r,k),(p+w*r,k)] {
@@ -161,6 +209,22 @@ fn each_shroud_meets_the_rail_on_its_own_side() {
 }
 
 #[test]
+fn channels_continue_past_the_outermost_pins() {
+    let mut data = [[0.0;14];CHANNEL];
+    for mast in 0..3 {
+        for port in [false,true] {
+            let mut mesh = Mesh { vertices:&mut data,cursor:0,material:7.0 };
+            mesh.channel(mast,port);
+            assert_eq!(mesh.cursor,CHANNEL);
+            let bow = foot(mast,port,0).unwrap();
+            let stern = foot(mast,port,5).unwrap();
+            assert!(mesh.vertices.iter().any(|v|(v[0] as f64)>bow.x+0.15));
+            assert!(mesh.vertices.iter().any(|v|(v[0] as f64)<stern.x-0.15));
+        }
+    }
+}
+
+#[test]
 fn deadeyes_match_each_shroud_and_the_lanyards_pass_through_the_bores() {
     // Test a fitting at a time without putting a whole broadside on the stack.
     let mut data = [[0.0;14];PAIR];
@@ -182,7 +246,11 @@ fn deadeyes_match_each_shroud_and_the_lanyards_pass_through_the_bores() {
                     let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
                     assert!((n.length()-1.0).abs()<1e-5);
                     assert_eq!(v[8],7.0);
-                    assert!(v[2]>3.0 && v[2]<6.5);
+                    assert!(v[2]>2.3 && v[2]<6.5);
+                    for p in crate::gunnery::openings() {
+                        let half = crate::gunnery::PORT;
+                        assert!((v[0] as f64-p.x).abs()>half.x || (v[2] as f64-p.z).abs()>half.z);
+                    }
                     if index>=PAIR-EYE.holes*LANYARD {
                         let i = (index-(PAIR-EYE.holes*LANYARD))/LANYARD;
                         let hole = EYE.center(i).unwrap();
@@ -190,7 +258,7 @@ fn deadeyes_match_each_shroud_and_the_lanyards_pass_through_the_bores() {
                         let upper = d.dot(up)>0.5*DROP;
                         let h = if upper { DROP-hole.x } else { hole.x };
                         let r = (d.dot(along)-hole.y).hypot(d.dot(up)-h);
-                        assert!(r<0.011 && d.dot(normal).abs()>EYE.thickness.as_m()*0.5);
+                        assert!(r<0.013 && d.dot(normal).abs()>EYE.thickness.as_m()*0.5);
                         *endpoints.get_mut(i*2+usize::from(upper)).unwrap()+=1;
                     }
                 }
