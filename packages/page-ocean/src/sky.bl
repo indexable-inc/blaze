@@ -4,48 +4,33 @@
 // Centre texels stay 24 m wide. Compress each axis of the 192-square
 // shadow field towards its edge to cover the whole visible ocean.
 const SHADOW_RADIUS: f32 = 2304.0;
-
-#[gpu::helper]
-fn cloud_warp(x: f32, direction: f32) -> f32 {
-    x / (1.0 + 0.90 * direction * x.abs())
-}
-
-#[gpu::helper]
-fn cloud_feather(lod: f32) -> f32 {
-    0.032 + 0.020 * lod
-}
+const COMPRESSION: f32 = 0.90;
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     writeln!(out,"const shadowRadius: f32 = {};",SHADOW_RADIUS)?;
-    let module = gpu::emit::ShaderModule {
-        structs: &[],
-        helpers: &[cloud_warp::IR, cloud_feather::IR],
-        entries: &[],
-    };
-    gpu::emit::emit_wgsl_pipeline(&module, out)
+    writeln!(out,"const shadowCompression: f32 = {};",COMPRESSION)
 }
 
-#[test]
-fn shadow_projection_preserves_deck_resolution_and_reaches_the_horizon() {
-    let step = SHADOW_RADIUS * cloud_warp(2.0/192.0,-1.0);
+test shadow_projection_preserves_deck_resolution_and_reaches_the_horizon {
+    let step = SHADOW_RADIUS * gpu::volume::compress_distance(2.0/192.0,-COMPRESSION);
     assert!(step >= 24.0 && step < 25.0);
     let mut previous = -1.0;
     for metres in [-21000.0,-4100.0,-10.0,0.0,10.0,4100.0,21000.0] {
-        let x = cloud_warp(metres / SHADOW_RADIUS,1.0);
+        let x = gpu::volume::compress_distance(metres / SHADOW_RADIUS,COMPRESSION);
         assert!(x > previous && x < 1.0);
-        assert!((SHADOW_RADIUS * cloud_warp(x,-1.0) - metres).abs() < 0.05);
+        assert!((SHADOW_RADIUS * gpu::volume::compress_distance(x,-COMPRESSION) - metres).abs() < 0.05);
         previous = x;
     }
 }
 
-#[test]
-fn near_cloud_edges_are_sharp_and_distant_banks_stay_filtered() {
-    assert!(cloud_feather(0.0) > 0.0 && cloud_feather(0.0) < 0.04);
-    assert!(cloud_feather(4.0) > 0.10);
+test cloud_shader_uses_one_volume_library_with_a_fixed_ray_budget {
     let mut out = std::string::String::new();
     crate::wgsl(mut out).unwrap();
-    assert!(out.contains("fn cloud_warp("));
-    assert!(out.contains("fn cloud_feather("));
+    assert_eq!(out.matches("fn compress_distance(").count(),1);
+    assert_eq!(out.matches("fn filter_width(").count(),1);
+    assert!(out.contains("let width = filter_width("));
+    assert!(out.contains("compress_distance(axis.x,-shadowCompression)"));
+    assert!(out.contains("compress_distance(axis.x,shadowCompression)"));
     assert!(out.contains("let steps = select(8,14,fine>.5);"));
 }
 
@@ -137,7 +122,7 @@ fn cloudEnvelope(q: vec4f, h: f32, storm: f32) -> f32 {
 
 fn densityAt(q: vec4f, p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
     let gap = cloudEnvelope(q,h,storm);
-    let width = cloud_feather(lod);
+    let width = filter_width(lod,.032,.020);
     let ceiling = 1.-smoothstep(.89,1.,h);
     // The secondary field cannot move a sample by more than .20.
     // Cells wholly inside or outside the cloud need no second fetch.
@@ -180,7 +165,7 @@ fn cloudStep(dir: vec2f, distance: vec2f) -> vec2f {
     let slope = u.S.xy*(bankScale*distance.x);
     let stepXY = cloudStep(u.S.xy,distance);
     let axis = q.v*2.-1.;
-    let offset = vec2f(cloud_warp(axis.x,-1.),cloud_warp(axis.y,-1.));
+    let offset = vec2f(compress_distance(axis.x,-shadowCompression),compress_distance(axis.y,-shadowCompression));
     let origin = weatherOrigin()+slope+offset*(shadowRadius*bankScale/bankHeight);
     // Widen the filter with the projected area of one shadow texel.
     // Otherwise the far corners sparkle as small clouds cross them.
@@ -200,7 +185,7 @@ fn cloudStep(dir: vec2f, distance: vec2f) -> vec2f {
 @group(0) @binding(21) var sunMap: texture_2d<f32>;
 fn sunTransmission(p: vec3f) -> f32 {
     let axis = (p.xy-p.z*u.S.xy/max(.25,u.S.z))/shadowRadius;
-    let uv = .5+.5*vec2f(cloud_warp(axis.x,1.),cloud_warp(axis.y,1.));
+    let uv = .5+.5*vec2f(compress_distance(axis.x,shadowCompression),compress_distance(axis.y,shadowCompression));
     let beam = textureSampleLevel(sunMap,smoothSampler,saturate(uv),0.).r;
     return mix(.28,1.,beam);
 }
