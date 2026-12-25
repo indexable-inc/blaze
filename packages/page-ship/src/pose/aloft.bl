@@ -45,15 +45,49 @@ impl Pose {
         self.frame.hip = 0.79+0.025*math::cos(phase*4.0*PI);
         self.frame.lean = 0.15;
         self.frame.yaw = 0.06*math::sin(phase*2.0*PI);
+        // Resolve a rung number from shoulder height. While the hand
+        // bears weight its number stays constant even on a sloping fan.
+        let fan = crate::standing::Ratlines::at(rig.origin);
+        let mut loaded = 0.0_f64;
+        let mut forward = 0.0_f64;
         for i in 0..2 {
             let k = phase+0.5*i as f64;
             let (foot,heel) = step(k,stride,contact);
             let (hand,release) = step(k+0.5,stride,contact);
+            let mut transfer = release;
             let foot = up*(bias+foot)+across*(sign(i)*0.14)+inward*(0.12-0.10*heel);
-            let hand = up*(3.0*row+bias+hand)+across*(sign(i)*0.18)+inward*(0.12-0.095*release);
             self.frame.feet[i] = rig.local_offset(foot);
-            self.frame.hands[i] = rig.local_offset(hand);
-            self.frame.tangent[i] = rig.local_axis(across);
+            if let Some(lines) = fan {
+                let level = lines.level(rig.origin.z+1.21*rig.size);
+                let k = level*0.5+0.5*i as f64;
+                let (slide,swing) = step(k,2.0,contact);
+                transfer = swing;
+                let target = level+slide+1.0-contact;
+                let (point,axis) = lines.grip(target,rig.origin,across,sign(i));
+                let local = rig.local_offset(point-rig.origin);
+                // At the ends a crew member steps between deck, fan
+                // and yard. Never chase a grip beyond the transfer.
+                if local.x>0.03 && local.x<0.67 && local.y.abs()<0.51 &&
+                    local.y*sign(i)> -0.08 && (0.85..1.72).contains(&local.z) {
+                    self.frame.hands[i] = rig.local_offset(point-rig.origin-inward*(0.075*swing));
+                    if swing==0.0 {
+                        self.frame.tangent[i] = rig.local_axis(axis);
+                        forward += local.x;
+                        loaded += 1.0;
+                    }
+                    continue;
+                }
+            }
+            // Between fans keep the arms open towards the stays. The
+            // chart's lateral correction belongs to the walker's feet.
+            let high = up*(3.0*row+bias+hand);
+            let front = (high.dot(inward)+0.12).clamp(0.31,0.48);
+            let aim = Vec3::new(0.0,0.0,high.z)+across*(sign(i)*0.20)+inward*(front-0.075*release);
+            self.frame.hands[i] = rig.local_offset(aim);
+            if transfer==0.0 { self.frame.tangent[i] = rig.local_axis(across); }
+        }
+        if loaded>0.0 {
+            self.frame.lean = ((forward/loaded-0.30)/0.44).clamp(-0.48,0.48);
         }
     }
 

@@ -317,6 +317,36 @@ fn climbing_up_and_down_holds_the_same_rung() {
     }
 }
 
+test loaded_hands_reach_the_standing_lines_on_either_side {
+    for x in [10.2,-0.5,-11.0] {
+        for side in [1.0,-1.0] {
+            let fan = crate::standing::Ratlines::at(Vec3::new(x,side,8.0)).unwrap();
+            let (a,b) = fan.rung(6);
+            let axis = (a-b).normalized().unwrap();
+            let centre = (a+b)*0.5;
+            let mut q = Sailor::default();
+            q.path.facing = -side*core::f64::consts::FRAC_PI_2;
+            q.path.target = q.path.facing;
+            // Begin just below rung six with the hand on the loaded half
+            // of the cycle. The palm should stay on that same segment.
+            let mut previous:Option<Vec3> = None;
+            for i in 0..8 {
+                let at = centre+Vec3::new(0.0,side*0.32,-1.26+i as f64*0.01);
+                q.path.at = at.to_array();
+                let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+                let mut pose = Pose::default();
+                pose.climb(q,rig,at+Vec3::new(0.0,0.0,1.0));
+                let solved = figure::parts(q.body,q.clothing,pose.frame,false,|_| {});
+                let palm = rig.origin+rig.direction(solved.hands[1]);
+                assert!(rig.direction(pose.frame.tangent[1]).dot(axis).abs()>0.999);
+                assert!((palm-b).cross(axis).length()<1e-5);
+                if let Some(last) = previous { assert!((palm-last).length()<1e-5); }
+                previous = Some(palm);
+            }
+        }
+    }
+}
+
 #[test]
 fn shuffling_along_the_footrope_keeps_a_grip() {
     let mut q = Sailor::default();
