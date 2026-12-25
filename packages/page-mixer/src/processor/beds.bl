@@ -1,0 +1,205 @@
+//! The eight continuous effects in the supplied page processor. Filter settings
+//! and gains change every 32 frames. All eight share one stream of pink noise.
+use super::{Band, Noise, TAU};
+
+#[derive(Clone, Copy)]
+type Bed(
+    level: f64, target: f64, parameter: f64, desired: f64, pan: f64,
+    f: Band, g: Band,
+)
+
+impl Bed {
+    const ZERO: Self = Self {
+        level: 0.0, target: 0.0, parameter: 0.0, desired: 0.0, pan: 0.0,
+        f: Band::ZERO, g: Band::ZERO,
+    };
+}
+
+pub(super) type Beds(
+    channels: [Bed; 8], active: bool, pink: [f64; 3],
+    slow: f64, turn: f64, lap: f64, gust: f64, wash: f64,
+    flutter: f64, cloth_gain: f64, spin_gain: f64,
+)
+
+impl Beds {
+    pub(super) const ZERO: Self = Self {
+        channels: [Bed::ZERO; 8], active: false, pink: [0.0; 3],
+        slow: 0.0, turn: 0.0, lap: 0.0, gust: 0.0, wash: 0.0,
+        flutter: 0.0, cloth_gain: 0.0, spin_gain: 0.0,
+    };
+
+    pub(super) fn set(mut self, index: usize, level: f64, parameter: f64, pan: f64) {
+        let Some(bed) = self.channels.get_mut(index) else { return };
+        bed.target = level;
+        bed.desired = parameter;
+        bed.pan = pan;
+    }
+
+    pub(super) fn hush(mut self) {
+        for bed in &mut self.channels { bed.target = 0.0; }
+    }
+
+    pub(super) fn advance(mut self, sr: f64, ease: f64, lap: f64, mut noise: Noise) -> [Option<(f64, f64, f64)>; 2] {
+        let step = 32.0 / sr;
+        self.slow += step;
+        self.lap = lap;
+        self.active = false;
+        for (index, bed) in self.channels.iter_mut().enumerate() {
+            let speed = if index == 5 { ease * 3.0 } else { ease };
+            bed.level += (bed.target - bed.level) * speed;
+            bed.parameter += (bed.desired - bed.parameter) * ease;
+            if bed.target == 0.0 && bed.level < 1e-5 { bed.level = 0.0; }
+            if bed.level != 0.0 { self.active = true; }
+        }
+        let mut bubbles = [None; 2];
+        if !self.active { return bubbles; }
+        let [water, stir, cloth, roll, spin, tear, gale, surf] = &mut self.channels;
+        let t = self.slow;
+        if gale.level != 0.0 {
+            let gust = 0.55 + 0.45 * math::sin(t * 0.7 + 2.0 * math::sin(t * 0.31)) * math::sin(t * 1.9);
+            self.gust = gust;
+            gale.f.set(260.0 + 420.0 * gale.level * gust, 1.1, sr);
+            gale.g.set(820.0 + 900.0 * gale.level * gust, 5.0, sr);
+        }
+        if surf.level != 0.0 {
+            let wave = 0.5 + 0.5 * math::sin(t * 1.05 + math::sin(t * 0.43) * 1.5);
+            self.wash = wave * wave;
+            surf.f.set(240.0 + 900.0 * self.wash, 0.6, sr);
+        }
+        if water.level != 0.0 {
+            water.f.set(300.0 + 420.0 * lap, 0.8, sr);
+            water.g.set(1300.0 + 900.0 * lap, 0.6, sr);
+            if noise.chance() < step * water.level * (3.0 + 16.0 * lap) {
+                let hz = 420.0 + 1500.0 * math::pow(noise.chance(), 1.6);
+                let strength = noise.chance();
+                bubbles[0] = Some((hz, 0.022 + 0.05 * (strength * strength), noise.next()));
+            }
+        }
+        if stir.level != 0.0 {
+            let v = stir.level.min(1.0);
+            stir.f.set(500.0 + 1500.0 * v, 0.7, sr);
+            if noise.chance() < step * stir.level * 90.0 {
+                let hz = 500.0 + 2300.0 * math::pow(noise.chance(), 1.4);
+                let strength = noise.chance();
+                bubbles[1] = Some((hz, (0.02 + 0.09 * (strength * strength)) * v, stir.pan + noise.next() * 0.15));
+            }
+        }
+        if cloth.level != 0.0 {
+            cloth.f.set(700.0 + 1900.0 * cloth.level.min(1.0), 0.6, sr);
+            cloth.g.set(170.0, 0.7, sr);
+            self.flutter = 0.7 + 0.3 * math::sin(t * 23.0 + math::sin(t * 7.0) * 2.0);
+            self.cloth_gain = math::pow(cloth.level.min(1.4), 1.3);
+        }
+        if roll.level != 0.0 {
+            roll.f.set(620.0 + 700.0 * roll.level.min(1.0), 0.9, sr);
+            roll.g.set(2300.0, 0.8, sr);
+        }
+        if spin.level != 0.0 {
+            spin.f.set(260.0 + 210.0 * spin.level, 1.3, sr);
+            spin.g.set(1500.0 + 260.0 * spin.level, 0.8, sr);
+            self.spin_gain = math::pow((spin.level / 9.0).min(1.0), 1.1);
+        }
+        if tear.level > 0.001 {
+            tear.f.set(3300.0, 0.7, sr);
+            tear.g.set(1400.0, 0.8, sr);
+        }
+        bubbles
+    }
+
+    pub(super) fn sample(mut self, sr: f64, mut noise: Noise) -> f64 {
+        if !self.active { return 0.0; }
+        let w = noise.next();
+        let k = &mut self.pink;
+        k[0] = 0.99765 * k[0] + w * 0.0990460;
+        k[1] = 0.96300 * k[1] + w * 0.2965164;
+        k[2] = 0.57 * k[2] + w * 1.0526913;
+        let n = (k[0] + k[1] + k[2] + w * 0.1848) * 0.28;
+        let [water, stir, cloth, roll, spin, tear, gale, surf] = &mut self.channels;
+        let mut s = 0.0;
+        if gale.level != 0.0 {
+            let bands = gale.f.go(n).1 * 0.26 + gale.g.go(n).1 * 0.07 * self.gust;
+            s += bands * gale.level * (0.4 + 0.6 * self.gust);
+        }
+        if surf.level != 0.0 {
+            s += surf.f.go(n).0 * 0.22 * surf.level * (0.35 + 0.65 * self.wash);
+        }
+        if water.level != 0.0 {
+            let low = water.f.go(n).0 * 0.085 * (0.3 + self.lap);
+            s += (low + water.g.go(n).1 * 0.035 * self.lap * self.lap) * water.level;
+        }
+        if stir.level != 0.0 {
+            s += stir.f.go(n).1 * 0.42 * stir.level.min(1.2);
+        }
+        if cloth.level != 0.0 {
+            let c = cloth.level.min(1.4);
+            s += (cloth.f.go(n).1 * 0.20 * self.cloth_gain + cloth.g.go(n).0 * 0.34 * c * c) * self.flutter;
+        }
+        if roll.level != 0.0 {
+            let click = if noise.chance() < 0.012 { w * 3.0 } else { 0.0 };
+            s += (roll.f.go(n).1 * 0.16 + roll.g.go(click).1 * 0.10) * roll.level.min(1.3);
+        }
+        if spin.level != 0.0 {
+            self.turn = (self.turn + spin.level * spin.parameter / TAU / sr) % 1.0;
+            let phase = 0.5 + 0.5 * math::cos(self.turn * TAU);
+            let pass = 0.35 + 0.65 * (phase * phase * phase);
+            s += (spin.f.go(n).1 * 0.55 + spin.g.go(n).1 * 0.20) * pass * self.spin_gain;
+        }
+        if tear.level > 0.001 {
+            let c = if noise.chance() < 0.05 + 0.10 * tear.level { w * (2.0 + 3.0 * noise.chance()) } else { 0.0 };
+            s += (tear.f.go(c).1 * 0.42 + tear.g.go(c).1 * 0.40) * tear.level.min(1.0);
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_leaves_the_shared_generator_untouched() {
+        let mut beds = Beds::ZERO;
+        let mut noise = Noise { state: 17 };
+        assert_eq!(beds.advance(48000.0, 0.05, 0.5, mut noise), [None; 2]);
+        assert_eq!(beds.sample(48000.0, mut noise), 0.0);
+        assert_eq!(noise.state, 17);
+        assert_eq!(beds.slow, 32.0 / 48000.0);
+    }
+
+    #[test]
+    fn tear_eases_faster_and_hush_keeps_the_fade() {
+        let mut beds = Beds::ZERO;
+        let mut noise = Noise { state: 17 };
+        beds.set(4, 1.0, 2.0, 0.0);
+        beds.set(5, 1.0, 2.0, 0.0);
+        beds.advance(48000.0, 0.125, 0.5, mut noise);
+        assert_eq!(beds.channels[4].level, 0.125);
+        assert_eq!(beds.channels[5].level, 0.375);
+        assert_eq!(beds.channels[5].parameter, 0.25);
+        beds.hush();
+        beds.advance(48000.0, 0.125, 0.5, mut noise);
+        assert_eq!(beds.channels[5].level, 0.375 * 0.625);
+        for _ in 0..90 { beds.advance(48000.0, 0.125, 0.5, mut noise); }
+        assert!(!beds.active);
+        assert_eq!(beds.sample(48000.0, mut noise), 0.0);
+    }
+
+    #[test]
+    fn bubble_requests_keep_water_before_stir() {
+        let mut beds = Beds::ZERO;
+        let mut noise = Noise { state: 17 };
+        beds.set(0, 1.0, 0.0, 0.0);
+        beds.set(1, 1.0, 0.0, 0.25);
+        let mut both = false;
+        for _ in 0..512 {
+            let [water, stir] = beds.advance(8000.0, 0.1, 0.85, mut noise);
+            if let (Some((_, _, x)), Some((_, _, y))) = (water, stir) {
+                assert!((-1.0..=1.0).contains(&x));
+                assert!((0.10..=0.40).contains(&y));
+                both = true;
+                break;
+            }
+        }
+        assert!(both);
+    }
+}

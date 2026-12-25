@@ -204,8 +204,12 @@ fn drag_and_hover_follow_the_same_tag_on_a_phone() {
     let mut svg = std::string::String::new();
     scene.draw(&mut svg, 0.0, 24, 1, 375.0, 773.0).unwrap();
     let ida = scene.tags[FIRST];
+    scene.pointer(1,-20.0,-20.0);
+    assert_eq!(scene.next_effect(),None);
     scene.pointer(1, ida.x, ida.y + 11.0);
+    assert_eq!(scene.next_effect(),Some((3,0.16,1.3,0.0,0.0)));
     scene.pointer(0, 120.0, 150.0);
+    assert_eq!(scene.next_effect(),None);
     svg.clear();
     scene.draw(&mut svg, 0.02, 24, 1, 375.0, 773.0).unwrap();
     assert!(svg.contains("Ida goes to lead"));

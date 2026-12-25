@@ -7,6 +7,35 @@ fn coarse(window:f64,screen:f64)->bool {
 
 type Layout = [f32;15];
 
+/// The first eight floats are one uniform block. The last four give
+/// the vertex count, destination and two source texture indices.
+type Passes = [[f32;12];7];
+
+// Pipeline indices in both browser bindings. The last uniform lane is
+// padding for WebGPU, so the host reads the pipeline choice there.
+type Pipeline { Cast | Blur | Wall | Surface }
+
+fn passes(p:Layout, cloth:usize, all:usize, dark:bool)->Passes {
+    let night=if dark { 1.0 } else { 0.0 };
+    let up=0.0;
+    let scratch=1.0;
+    let sharp=2.0;
+    let soft=3.0;
+    let screen=4.0;
+    let draw=|phase,pipeline:Pipeline,dx,dy,n,target,first,second| {
+        [phase,night,p[9],p[10],dx,dy,p[4],pipeline as u8 as f32,n,target,first,second]
+    };
+    [
+        draw(0.0,Pipeline::Cast,0.0,0.0,cloth as f32,up,scratch,scratch),
+        draw(1.0,Pipeline::Blur,p[11],0.0,3.0,scratch,up,up),
+        draw(2.0,Pipeline::Blur,0.0,p[12],3.0,sharp,scratch,scratch),
+        draw(3.0,Pipeline::Blur,p[13],0.0,3.0,scratch,sharp,sharp),
+        draw(4.0,Pipeline::Blur,0.0,p[14],3.0,soft,scratch,scratch),
+        draw(5.0,Pipeline::Wall,0.0,0.0,3.0,screen,sharp,soft),
+        draw(6.0,Pipeline::Surface,0.0,0.0,all as f32,screen,up,up),
+    ]
+}
+
 // CSS dimensions are nonnegative. Round each dimension once, before
 // using it for a different target or for the projection.
 fn pixels(n:f64)->f64 { (n+0.5) as u32 as f64 }
@@ -54,4 +83,30 @@ fn a_wide_margin_limits_pixels_without_changing_css_size() {
     assert_eq!(&p[..3],&[1320.0,5640.0,4640.0]);
     assert!((p[3]*p[4]-5500000.0).abs()<3000.0);
     assert_eq!(&p[5..9],&[1500.0,1234.0,750.0,617.0]);
+}
+
+#[test]
+fn shadow_reads_only_finished_passes_and_pins_only_reach_the_eye() {
+    let p=plan(805.0,592.0,2.0,0.16,0.9);
+    let draws=passes(p,30,42,true);
+    assert_eq!(draws.map(|row|row[7]),[0.0,1.0,1.0,1.0,1.0,2.0,3.0]);
+    assert_eq!(&draws[0][8..],&[30.0,0.0,1.0,1.0]);
+    assert_eq!(&draws[5][8..],&[3.0,4.0,2.0,3.0]);
+    assert_eq!(&draws[6][8..],&[42.0,4.0,0.0,0.0]);
+    let mut ready=[false;4];
+    for (i,row) in draws.iter().enumerate() {
+        assert_eq!(row[0],i as f32);
+        assert_eq!(&row[1..4],&[1.0,p[9],p[10]]);
+        assert_eq!(row[6],p[4]);
+        for input in &row[10..] {
+            assert_ne!(row[9],*input);
+            if i>0 { assert_eq!(ready.get(*input as usize),Some(&true)); }
+        }
+        let dest=row[9] as usize;
+        if dest<ready.len() { ready[dest]=true; }
+    }
+    assert_eq!(&draws[1][4..6],&[p[11],0.0]);
+    assert_eq!(&draws[2][4..6],&[0.0,p[12]]);
+    assert_eq!(&draws[3][4..6],&[p[13],0.0]);
+    assert_eq!(&draws[4][4..6],&[0.0,p[14]]);
 }

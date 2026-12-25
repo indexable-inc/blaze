@@ -5,9 +5,27 @@
 
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 mod browser;
+mod shaders;
 
 const WIDTH: usize = 1024;
 const CELLS: usize = 220;
+
+#[test]
+fn both_backends_share_the_motion_and_lighting_equations() {
+    let mut gpu = std::string::String::new();
+    shaders::emit(mut gpu, 11).unwrap();
+    let mut gl = std::string::String::new();
+    for part in 0..=10 { shaders::emit(mut gl, part).unwrap(); }
+    for term in ["grad(g.xy)", "r(k+vec2(17.3))", "hill(p+vec2(e,0.))", "smoothstep(-.42,0.,z)"] {
+        assert!(gpu.contains(term) && gl.contains(term));
+    }
+    assert!(gpu.len() <= shaders::CAPACITY);
+    assert_eq!(gpu.matches("@compute").count(), 1);
+    assert_eq!(gpu.matches("@vertex").count(), 5);
+    assert_eq!(gpu.matches("@fragment").count(), 4);
+    assert_eq!(shaders::GROUPS * shaders::LANES, WIDTH * WIDTH);
+    assert!(shaders::emit(mut gl, 12).is_err());
+}
 
 /// The projection measures both axes in units of half the CSS height.
 /// Pointer capture can continue outside the canvas.

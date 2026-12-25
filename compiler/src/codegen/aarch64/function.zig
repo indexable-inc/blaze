@@ -201,8 +201,9 @@ const Emitter = struct {
                 try emitStoreToLoc(e.allocator, e.code, locs[inst.result.id()], rd);
                 return .{ .done = inst.result.id() };
             },
-            .adds_flags, .subs_flags => {
-                const sub = inst.op == .subs_flags;
+            .adds_flags, .subs_flags, .signed_value => {
+                std.debug.assert(ops[i] == .add or ops[i] == .sub);
+                const sub = ops[i] == .sub;
                 const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
                 const rd = dstRegOr(dst, SCR0);
                 const other = locs[rhss[i]];
@@ -217,7 +218,13 @@ const Emitter = struct {
                 if (inst.result != .zero) {
                     const last = inst.result.id();
                     const over = ssa.overflow.group(e.func, i, last).?;
-                    e.says(i, last, if (over) .vs else .vc);
+                    const cond: types.Cond = if (over) .vs else .vc;
+                    if (inst.op == .signed_value) {
+                        const result = dstRegOr(locs[last], SCR0);
+                        try e.code.append(e.allocator, enc.cset(result, cond));
+                        if (locs[last].tag != .reg) try emitStoreToLoc(e.allocator, e.code, locs[last], result);
+                    }
+                    e.says(i, last, cond);
                     return .{ .done = last };
                 }
                 // A sum that wraps has a carry. A difference that wraps has none.
@@ -725,7 +732,10 @@ pub fn compileFunction(
     // Materialize native-only instructions in worker-local storage.
     var loops = if (mode == .native) try @import("../../ir/opt.zig").lowerLoops(scratch, source) else null;
     defer if (loops) |*f| f.deinit(scratch);
-    if (mode == .native) try selection.testBits(scratch, source, &loops);
+    if (mode == .native) {
+        try selection.testBits(scratch, source, &loops);
+        if (cpu.sha3) try selection.maskedXor(scratch, source, &loops);
+    }
     const looped = if (loops) |*f| f else source;
     var homes = try vector_homes.lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
