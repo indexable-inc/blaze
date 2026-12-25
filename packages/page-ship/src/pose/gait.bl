@@ -191,6 +191,29 @@ fn adjacent(at:Vec3, support:Option<Vec3>, lane:Option<f64>) -> Vec3 {
     else { Vec3::new(other.x,at.y,other.z) }
 }
 
+// A runner can aim several treads up the flight while both feet are
+// still on deck. Approach the nearest reachable tread, just as when
+// already on the stairs. The boot keeps its own lateral approach line.
+fn approach(at:Vec3, origin:Vec3) -> Vec3 {
+    let target = landing(at,None);
+    if crate::walk::tread(target.x,target.y)==Some(target.z) {
+        adjacent(target,Some(origin),Some(target.y))
+    } else { target }
+}
+
+test a_running_approach_cannot_aim_two_treads_above_deck {
+    for x in [-7.0,7.0] {
+        let stairs = crate::walk::stairs(x);
+        let mut deck = stairs.first-stairs.pitch*1.5;
+        deck.z = crate::planks::height(deck.x,deck.y).unwrap();
+        let mut aim = stairs.first+stairs.pitch*2.0;
+        aim.z = deck.z;
+        let target = approach(aim,deck);
+        assert!(target.z>=deck.z && target.z-deck.z<=stairs.pitch.z+0.04);
+        assert!((target.x-deck.x).abs()<(aim.x-deck.x).abs());
+    }
+}
+
 // If a passing shoulder delayed the last footfall, the pelvis can
 // already be a tread ahead. On ascent the trailing leg would stretch
 // straight, on descent the ankle would fold up against the hip.
@@ -267,7 +290,10 @@ impl Gait {
         } else { forward };
         let lane = if stair { Some(crate::deck::node(q.path.n)[1]) } else { None };
         let center = stance(rig,lane);
-        let ground = |at:Vec3| over_coils(landing(at,lane),rig,0.0);
+        let ground = |at:Vec3| {
+            let support = if stair { landing(at,lane) } else { approach(at,rig.origin) };
+            over_coils(support,rig,0.0)
+        };
         // A lateral crowd correction is not a new cruising velocity.
         // Aim along the stride and reserve the rest for a short side step.
         // Small differences between pelvis yaw and the travel direction
