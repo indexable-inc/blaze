@@ -1,7 +1,6 @@
 // Bind page-cad's shader sources, frame commands and wheel events to WebGL 2.
-export function cadGraphics(canvas, w, text) {
+export function cadGraphics(canvas, w, text, patch, invalidate) {
   const gl = canvas.getContext('webgl2', {alpha: true, antialias: false, premultipliedAlpha: true});
-  if (!gl) throw Error('The impeller needs WebGL 2.');
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   const dark = matchMedia('(prefers-color-scheme: dark)');
   function read(ptr) {
@@ -52,7 +51,8 @@ export function cadGraphics(canvas, w, text) {
         gl.texImage2D(gl.TEXTURE_2D, 0, fp ? gl.RGBA16F : gl.RGBA8, x, y, 0,
                       gl.RGBA, fp ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
         if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-          throw Error('The browser could not allocate an impeller drawing surface.');
+          paint = null;
+          return;
         }
         fresh = false;
       }
@@ -75,13 +75,40 @@ export function cadGraphics(canvas, w, text) {
     };
   }
 
-  let paint = renderer();
-  canvas.addEventListener('webglcontextlost', event => event.preventDefault());
-  canvas.addEventListener('webglcontextrestored', () => { paint = renderer(); });
+  let paint, overlay;
+  function restore() {
+    try { paint = gl && renderer(); }
+    catch (error) { console.warn(error); paint = null; }
+    invalidate();
+  }
+  canvas.addEventListener('webglcontextlost', event => {
+    event.preventDefault();
+    paint = null;
+    invalidate();
+  });
+  canvas.addEventListener('webglcontextrestored', restore);
+  restore();
   canvas.addEventListener('wheel', event => {
     const r = canvas.getBoundingClientRect();
     if (w.cad_wheel(performance.now(), event.deltaX, event.deltaY, event.deltaMode,
                     +event.ctrlKey, event.clientY - r.top, r.height)) event.preventDefault();
   }, {passive: false});
-  return t => { if (!gl.isContextLost()) paint(t); };
+  return t => {
+    if (paint && !gl.isContextLost()) {
+      paint(t);
+      if (paint) {
+        overlay?.remove();
+        overlay = null;
+        return;
+      }
+    }
+    const source = read(w.cad_picture(t, +still.matches));
+    if (!source) return;
+    if (!overlay) {
+      overlay = document.createElement('span');
+      overlay.style.display = 'contents';
+      canvas.after(overlay);
+    }
+    patch(source, overlay);
+  };
 }

@@ -221,6 +221,44 @@ fn the_last_sample_sleeps_until_the_scene_or_surface_changes() {
 }
 
 #[test]
+fn the_flat_surface_draws_a_drag_and_sleeps_while_the_picture_is_unchanged() {
+    let mut rotor = Motion::default();
+    let mut out = std::string::String::new();
+    rotor.flat(&mut out, 7, 58, 1.0, true).unwrap();
+    assert!(out.starts_with("<svg "));
+    assert!(out.ends_with("</svg>"));
+    let first = out.clone();
+    out.clear();
+    rotor.flat(&mut out, 7, 58, 1.02, true).unwrap();
+    assert!(out.is_empty());
+    rotor.pointer(1, 0.3, 0.7, 1.0);
+    rotor.pointer(0, 0.4, 0.7, 1.0);
+    rotor.flat(&mut out, 7, 58, 1.04, true).unwrap();
+    assert_ne!(out, first);
+    assert!(rotor.speed() > 0.0);
+    rotor.pointer(2, 0.4, 0.7, 1.0);
+    out.clear();
+    rotor.flat(&mut out, 13, 90, 1.06, true).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
+    assert_eq!(out.matches("rgb(").count(), 26 * STRIPS * 3);
+    assert!(out.len() < 256 * 1024);
+}
+
+#[test]
+fn only_returning_to_view_wakes_a_stopped_rotor() {
+    let mut rotor = Motion::default();
+    rotor.advance(7, 58, 1.0, true).unwrap();
+    rotor.advance(7, 58, 8.0, false).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
+    rotor.leave();
+    rotor.advance(7, 58, 8.02, false).unwrap();
+    assert!(rotor.speed() > 3.0);
+    rotor.leave();
+    rotor.advance(7, 58, 9.0, true).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
+}
+
+#[test]
 fn zoom_rounds_the_canvas_before_computing_the_camera() {
     let p = canvas(201, 51, 1.5);
     assert_eq!((p.width, p.height), (302, 77));
@@ -257,13 +295,17 @@ type Scene(width: u32, height: u32, dark: bool, blades: u32, sweep: u32, angle: 
 /// stays the same when the canvas changes shape. All-zero storage starts idle.
 #[derive(Default)]
 type Motion(
-    ready: bool, down: bool, x: f64, angle: f64, speed: f64,
+    ready: bool, resume: bool, down: bool, x: f64, angle: f64, speed: f64,
     twist: f64, time: f64, wheel: f64, coast: f64,
     scrolling: bool, horizontal: bool, last_ms: f64,
     scene: Scene, samples: u32,
 )
 
 impl Motion {
+    fn speed(self) -> f64 { self.speed }
+
+    fn leave(mut self) { self.resume = true; }
+
     /// The first delta after a gap chooses the axis for the whole gesture.
     /// Return true only if the canvas consumed it. Leave pinch zoom to the page.
     fn scroll(mut self, ms: f64, dx: f64, dy: f64, mode: u32, ctrl: bool, y: f64, height: f64) -> bool {
@@ -275,7 +317,9 @@ impl Motion {
         self.last_ms = ms;
         if !self.horizontal { return false; }
         let unit = if mode == 0 { 1.0 } else { 16.0 };
-        self.pointer(3, -dx * unit * 2.0 / height, y / height, 1.0);
+        let pixels = ((height + 0.5) as u32).max(1) as f64;
+        self.pointer(3, -dx * unit * 2.0 / pixels, y / height, 1.0);
+        self.coast = ms * 0.001 + 0.09;
         true
     }
 
@@ -299,7 +343,7 @@ impl Motion {
             },
             3 => {
                 self.wheel += u * 1.3 * sign;
-                self.coast = 0.09;
+                self.coast = self.time + 0.09;
             },
             _ => {},
         }
@@ -308,6 +352,21 @@ impl Motion {
     fn frame(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, still: bool) -> core::fmt::Result {
         let rotor = self.advance(blades, twist, t, still)?;
         self.model(mut *out, rotor)
+    }
+
+    /// Keep the same controls and pose while the GPU is unavailable. A zero
+    /// backing size distinguishes this projection from a restored GPU surface.
+    fn flat(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, still: bool) -> core::fmt::Result {
+        self.advance(blades, twist, t, still)?;
+        let sweep = (self.twist + 0.5) as u32;
+        let scene = Scene { blades, sweep, angle: self.angle, ..Scene::default() };
+        if self.scene == scene { return Ok(()); }
+        out.write_str(r#"<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" viewBox="0 0 640 540" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">"#)?;
+        draw(mut *out, blades, sweep, self.angle)?;
+        out.write_str("</svg>")?;
+        self.scene = scene;
+        self.samples = 0;
+        Ok(())
     }
 
     /// Blend 24 samples for a still image. Only send the changed uniforms,
@@ -336,22 +395,22 @@ impl Motion {
         let rotor = cad_impeller::impeller(blades, twist).ok_or(core::fmt::Error)?;
         if !t.is_finite() { return Err(core::fmt::Error); }
         let elapsed = t - self.time;
-        let dt = if self.ready { elapsed.clamp(0.0, 0.034) } else { 0.016 };
+        let dt = if self.ready && !self.resume { elapsed.clamp(0.0, 0.034) } else { 0.016 };
         if !self.ready {
             self.ready = true;
             self.angle += 0.3;
             self.twist = 58.0;
             if !self.down { self.speed = 3.4; }
-        } else if elapsed > 0.5 && !self.down && self.speed.abs() < 0.4 {
+        } else if self.resume && !self.down && self.speed.abs() < 0.4 {
             self.speed = 3.2;
         }
+        self.resume = false;
         self.time = t;
-        if still { self.speed = 0.0; }
-        if self.coast > 0.0 {
+        if still && !self.down { self.speed = 0.0; }
+        if self.wheel != 0.0 || t < self.coast {
             self.angle += self.wheel;
             self.speed = self.speed * 0.6 + self.wheel / dt.max(0.004) * 0.4;
             self.wheel = 0.0;
-            self.coast -= dt;
         } else if !self.down && self.speed != 0.0 {
             self.angle += self.speed * dt;
             self.speed *= math::exp(-dt);
