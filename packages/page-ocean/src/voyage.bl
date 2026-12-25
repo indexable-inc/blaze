@@ -67,6 +67,7 @@ type Voyage<'a>(
     lift: physics::Motion, pitch: physics::Motion, roll: physics::Motion, heading: f64, rate: f64,
     east: f64, north: f64, origin: [f64; 2], speed: f64,
     sea: Waterline, rising: Waterline, sampled: bool, sampled_at: f64, fixed_hull: bool,
+    paused: bool, probe: u32,
     pan: f64, tilt: f64, board: f64, aim: [f64; 3],
     subject: usize, mark: [f64; 3], exposure: f64,
     spray: [[f32; 4]; 24], next: usize, last_impact: f64, strike: f64, splash: Option<f64>,
@@ -89,6 +90,7 @@ impl<'a> Voyage<'a> {
             lift:Default::default(), pitch:Default::default(), roll:Default::default(), heading:0.0, rate:0.0,
             east:0.0, north:0.0, origin:[0.0;2], speed:0.0,
             sea:Default::default(), rising:Default::default(), sampled:false, sampled_at:0.0, fixed_hull:false,
+            paused:false, probe:0,
             pan:0.0, tilt:0.0, board:0.0, aim:[0.0;3], subject:0, mark:[0.0;3], exposure:0.0,
             spray:[[0.0;4];24], next:0, last_impact:0.0, strike:0.0, splash:None,
         }
@@ -136,9 +138,10 @@ impl<'a> Voyage<'a> {
 
     /// Heights in metres. Two fore, two aft, three each to port and starboard,
     /// and one at the bow. Ignore invalid samples during graphics context loss.
-    fn soundings(mut self, samples: [f32; 11]) {
+    fn soundings(mut self, samples: [f32; 11]) -> bool {
+        if self.paused && (self.sampled || self.fixed_hull) { return false; }
         for h in samples {
-            if !h.is_finite() || h.abs() > 100.0 { return; }
+            if !h.is_finite() || h.abs() > 100.0 { return false; }
         }
         let next = waterline(samples);
         self.bend = (0.5*(samples[0]+samples[2])-samples[4]*0.5-samples[7]*0.5) as f64;
@@ -161,6 +164,22 @@ impl<'a> Voyage<'a> {
         self.sea = next;
         self.sampled_at = self.seconds;
         self.sampled = true;
+        if !self.paused { return false; }
+        // No subsequent integration step runs in reduced motion. Settle
+        // the shared hull once, without advancing the crew or the waves.
+        let (pitch,roll) = self.attitude();
+        self.lift.x = self.sea.lift;
+        self.pitch.x = pitch;
+        self.roll.x = roll;
+        true
+    }
+
+    /// All lenses may have reads in flight. A result from an earlier
+    /// wind or heading must never settle the new still. If the last
+    /// request was dropped while all read buffers were busy, retry it.
+    fn readback(mut self, probe: u32, samples: [f32;11]) -> bool {
+        if probe != self.probe { return self.paused && !self.fixed_hull && !self.sampled; }
+        self.soundings(samples)
     }
 
     fn settle(mut self, wind: f64, physics: bool) {
@@ -183,6 +202,12 @@ impl<'a> Voyage<'a> {
         1.0-crate::storm::ramp(0.05,0.25,self.seconds-self.sampled_at)
     }
 
+    fn attitude(self) -> (f64,f64) {
+        let turn = atan2(self.speed*self.rate,GRAVITY);
+        let roll = ROLL*self.sea.roll - HEEL*self.side_load + 0.65*turn;
+        (self.sea.pitch.clamp(-0.34,0.34),roll.clamp(-0.6,0.6))
+    }
+
     fn float_on_sea(mut self, dt: f64) {
         if !self.sampled { return; }
         let fresh = self.freshness();
@@ -190,9 +215,7 @@ impl<'a> Voyage<'a> {
         // rising surface, with gravity bounding the fall off a crest.
         let heave = (self.sea.lift-self.lift.x)*6.0 + (fresh*self.rising.lift-self.lift.v)*3.5;
         self.lift.accelerate(heave.clamp(-GRAVITY,1.5*GRAVITY),dt);
-        let pitch = self.sea.pitch.clamp(-0.34,0.34);
-        let turn = atan2(self.speed*self.rate,GRAVITY);
-        let roll = (ROLL*self.sea.roll - HEEL*self.side_load + 0.65*turn).clamp(-0.6,0.6);
+        let (pitch,roll) = self.attitude();
         self.pitch.accelerate((pitch-self.pitch.x)*5.4+(fresh*self.rising.pitch-self.pitch.v)*2.7,dt);
         self.roll.accelerate((roll-self.roll.x)*2.5+(ROLL*fresh*self.rising.roll-self.roll.v)*1.4,dt);
     }
@@ -285,6 +308,14 @@ impl<'a> Voyage<'a> {
     fn advance(mut self, t: f64, wind: f64, steer: f64, mask: u32, aboard: bool,
         mouse: f64, scroll: f64, still: bool) -> Result<f64,ecs::EcsError> {
         let physics = mask & 2 == 0;
+        // Every camera shares one water plane. Camera moves and repaints
+        // leave its identity alone, even if their view clocks differ.
+        if still!=self.paused || still && (wind!=self.wind || steer!=self.heading || self.fixed_hull==physics) {
+            self.paused = still;
+            self.probe = self.probe.wrapping_add(1);
+            self.sampled = false;
+            self.rising = Waterline::default();
+        }
         let first = !self.started;
         if first { self.settle(wind,physics); }
         let snap = first || still;
@@ -373,6 +404,39 @@ fn the_opening_waterline_tracks_the_first_gpu_probes() {
         let gun = math::Vec3::new(x,y.min(5.3),1.11);
         assert!(ship.lift.x+ship.axes().apply(gun).z > water[i] as f64+0.5);
     }
+}
+
+#[test]
+fn reduced_motion_refloats_once_after_the_sea_changes() {
+    let mut ship = crate::test_voyage();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
+    let old = ship.probe;
+    let start = ship.lift.x;
+    ship.advance(5.0,3.0,0.0,0,false,0.0,0.0,true).unwrap();
+    let calm = ship.probe;
+    assert!(ship.readback(old,[-1.6;11]));
+    assert_eq!(ship.lift.x,start);
+    assert!(!ship.readback(calm,[f32::NAN;11]));
+    assert!(ship.readback(calm,[0.04;11]));
+    assert!((ship.lift.x-0.04).abs()<0.001);
+    let pose = (ship.lift.x,ship.pitch.x,ship.roll.x);
+    ship.advance(6.0,3.0,0.0,0,true,0.5,0.4,true).unwrap();
+    assert_eq!(ship.probe,calm);
+    assert!(!ship.readback(old,[-1.6;11]));
+    assert!(!ship.readback(calm,[0.05;11]));
+    assert_eq!((ship.lift.x,ship.pitch.x,ship.roll.x),pose);
+    ship.advance(7.0,32.0,0.0,0,false,0.0,0.0,true).unwrap();
+    assert!(ship.readback(ship.probe,[-4.61;11]));
+    assert!((ship.lift.x+4.61).abs()<0.001);
+    assert_eq!(ship.seconds,0.0);
+    ship.advance(8.0,32.0,0.0,2,false,0.0,0.0,true).unwrap();
+    assert!(!ship.readback(ship.probe,[-4.61;11]));
+    assert_eq!(ship.lift.x,0.0);
+    ship.advance(8.1,32.0,0.0,0,false,0.0,0.0,false).unwrap();
+    assert!(!ship.readback(ship.probe,[2.0;11]));
+    assert_eq!(ship.lift.x,0.0);
+    ship.advance(8.2,32.0,0.0,0,false,0.0,0.0,false).unwrap();
+    assert!(ship.lift.x>0.0 && ship.lift.x<2.0);
 }
 
 #[test]

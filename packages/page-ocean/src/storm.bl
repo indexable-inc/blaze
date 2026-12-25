@@ -194,7 +194,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#,eye,f,q,up,sun)?;
     write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
     crate::graph::resized(mut *out, w as u32, h as u32)?;
-    write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"#,body,hull,light,lift)?;
+    write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"probe":{},"#,body,hull,light,lift,ship.probe)?;
     write!(out, r#""close":{},"bounce":{},"over":{},"lean":[{},{}],"night":{},"#,close,close>0.25,over,-3.0*pan,tilt-0.62,night)?;
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
     write!(out, r#""gale":{},"blow":{},"bolt":[{},0.3,47,{}],"#,gale,gale,ship.deck.bolt,flash)?;

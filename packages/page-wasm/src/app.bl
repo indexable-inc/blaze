@@ -696,8 +696,8 @@ pub extern "C" fn limb_count(_t: f32) -> usize { browser(|s| s.voyage.deck.actor
 
 /// Heights from the most recent completed GPU sample across the hull.
 #[unsafe(no_mangle)]
-pub extern "C" fn soundings(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:f32,i:f32,j:f32,k:f32) {
-    browser(|s| s.voyage.soundings([a,b,c,d,e,f,g,h,i,j,k]))
+pub extern "C" fn soundings(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:f32,i:f32,j:f32,k:f32,probe:u32) -> u32 {
+    browser(|s| s.voyage.readback(probe,[a,b,c,d,e,f,g,h,i,j,k]) as u32)
 }
 
 #[unsafe(no_mangle)]
