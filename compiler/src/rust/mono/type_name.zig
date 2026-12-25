@@ -3,6 +3,7 @@ const std = @import("std");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const numbers = @import("../types/numbers.zig");
+const show = @import("../types/show.zig");
 const Def = @import("../ids.zig").Def;
 const T = ty.Term;
 const mem = std.mem;
@@ -413,11 +414,7 @@ pub fn Printer(comptime Queue: type) type {
         fn number(p: *Self, t: T, x: i130) anyerror!void {
             const w = p.w;
             if (t == T.bool) return w.writeAll(if (x != 0) "true" else "false");
-            if (t == T.prim(.char)) {
-                try w.writeByte('\'');
-                try p.escaped(@intCast(x), '\'');
-                return w.writeByte('\'');
-            }
+            if (t == T.prim(.char)) return show.character(w, try printed(@intCast(x)));
             const int = numbers.integer(p.ts, t) orelse return error.GapNonInteger;
             const all = int.range();
             const name = if (x == all.end - 1) "::MAX" else if (int.signed and x == all.lo) "::MIN" else {
@@ -429,29 +426,14 @@ pub fn Printer(comptime Queue: type) type {
 
         fn quoted(p: *Self, text: []const u8) anyerror!void {
             try p.w.writeByte('"');
-            for (text) |c| try p.escaped(c, '"');
+            for (text) |c| try show.letter(p.w, try printed(c), '"');
             try p.w.writeByte('"');
         }
 
-        /// As `escape_debug` does, for ASCII.
-        fn escaped(p: *Self, c: u32, quote: u8) anyerror!void {
-            const w = p.w;
-            // Which others can be printed is a table of Unicode's.
-            if (c >= 0x80) return error.GapTypeNameConstant;
-            const byte: u8 = @intCast(c);
-            switch (byte) {
-                0 => try w.writeAll("\\0"),
-                '\t' => try w.writeAll("\\t"),
-                '\r' => try w.writeAll("\\r"),
-                '\n' => try w.writeAll("\\n"),
-                '\\' => try w.writeAll("\\\\"),
-                else => if (byte == quote)
-                    try w.print("\\{c}", .{byte})
-                else if (std.ascii.isPrint(byte))
-                    try w.writeByte(byte)
-                else
-                    try w.print("\\u{{{x}}}", .{byte}),
-            }
+        /// A program sees this name, so it must be rustc's to the letter. Past ASCII `show.letter` escapes only a part
+        /// of what rustc does.
+        fn printed(c: u21) error{GapTypeNameConstant}!u21 {
+            return if (c < 0x80) c else error.GapTypeNameConstant;
         }
 
         fn bytes(p: *Self, fields: Args) anyerror!void {

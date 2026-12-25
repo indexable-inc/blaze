@@ -848,10 +848,8 @@ pub fn readable(gpa: Allocator, symbol: S) !S {
 }
 
 const escapes = [_][2]S{
-    .{ "$LT$", "<" },  .{ "$GT$", ">" },   .{ "$RF$", "&" },  .{ "$BP$", "*" },  .{ "$LP$", "(" },
-    .{ "$RP$", ")" },  .{ "$C$", "," },    .{ "$u20$", " " }, .{ "$u27$", "'" }, .{ "$u7b$", "{" },
-    .{ "$u7d$", "}" }, .{ "$u5b$", "[" },  .{ "$u5d$", "]" }, .{ "$u3b$", ";" }, .{ "$u23$", "#" },
-    .{ "$u2b$", "+" }, .{ "$u22$", "\"" }, .{ "..", "::" },
+    .{ "$SP$", "@" }, .{ "$BP$", "*" }, .{ "$RF$", "&" }, .{ "$LT$", "<" }, .{ "$GT$", ">" },
+    .{ "$LP$", "(" }, .{ "$RP$", ")" }, .{ "$C$", "," },  .{ "..", "::" },
 };
 
 /// A word of the old way without its escapes.
@@ -865,9 +863,22 @@ fn spelled(gpa: Allocator, word: S, out: *ArrayList(u8)) !void {
                 continue :next;
             }
         }
+        if (numbered(rest)) |escape| {
+            try out.print(gpa, "{u}", .{escape.char});
+            rest = rest[escape.len..];
+            continue;
+        }
         try out.append(gpa, rest[0]);
         rest = rest[1..];
     }
+}
+
+/// The character that `text` starts with, where its number stands for it: `$u2d$` is `-`.
+fn numbered(text: S) ?struct { char: u21, len: usize } {
+    if (!mem.startsWith(u8, text, "$u")) return null;
+    const end = mem.findScalarPos(u8, text, 2, '$') orelse return null;
+    const char = std.fmt.parseInt(u21, text[2..end], 16) catch return null;
+    return if (std.unicode.utf8ValidCodepoint(char)) .{ .char = char, .len = end + 1 } else null;
 }
 
 const digits_62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -880,6 +891,9 @@ test "names lose what a compiler adds" {
     try testing.expectEqualStrings("rows::sum_rows", try readable(a, "_RNvCs8agbAogSGIG_4rows8sum_rows"));
     const old = "_ZN42_$LT$core..fmt..Formatter$u20$as$u20$X$GT$3fmt28_$u7b$$u7b$closure$u7d$$u7d$17h0000000000000001E";
     try testing.expectEqualStrings("<core::fmt::Formatter as X>::fmt::{{closure}}", try readable(a, old));
+    try testing.expectEqualStrings("K<-1>::'\\\u{e9}@", try readable(a, "_ZN15K$LT$$u2d$1$GT$20_$u27$$u5c$$ue9$$SP$E"));
+    // No character has these numbers.
+    try testing.expectEqualStrings("$u$ud800$$uzz$", try readable(a, "_ZN15_$u$ud800$$uzz$E"));
     try testing.expectEqualStrings("rows::main::{closure}", try readable(a, "_RNCNvCs8agbAogSGIG_4rows4main0B3_"));
     try testing.expectEqualStrings("sum_rows", try readable(a, "sum_rows"));
     try testing.expectEqualStrings("Rows", try readable(a, "Rows"));
