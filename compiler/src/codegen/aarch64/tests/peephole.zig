@@ -44,6 +44,7 @@ pub fn harmless(word: u32, bit: u5) bool {
 
 const Rewrite = struct { name: []const u8, old: []const u32, live: u64 = returned, same: u32 = 0 };
 const rewrites = [_]Rewrite{
+    .{ .name = "vector reload", .old = &.{ enc.ldrQ(0, SP, 5), enc.eor16B(16, 16, 0), enc.ldrQ(0, SP, 5), enc.orr16B(17, 17, 0), enc.RET }, .live = returned | 0x3_0001 << 32 },
     .{ .name = "double load", .old = &.{ enc.ldr64Imm(9, 1, 4), enc.fmovGprToD(3, 9), enc.RET }, .live = returned | 1 << 35 },
     .{ .name = "double store", .old = &.{ enc.fmovDToGpr(9, 3), enc.str64Imm(9, 1, 4), enc.RET } },
     .{ .name = "madd", .old = &.{ enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9), enc.RET } },
@@ -155,6 +156,8 @@ test "peephole check refuses each unproved side condition" {
         .{ .name = "a word as two halves", .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(3, 2, 1), enc.RET }, .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "base lost to the upper load", .old = &.{ enc.ldr32Imm(2, 2, 1), enc.ldr32Imm(0, 2, 0), enc.RET }, .new = &.{ enc.ldp32(0, 2, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
         .{ .name = "load dropped", .old = &.{ enc.ldr64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
+        .{ .name = "changed vector slot", .old = &.{ enc.ldrQ(0, SP, 1), enc.strQ(3, SP, 1), enc.ldrQ(0, SP, 1), enc.RET }, .new = &.{ enc.ldrQ(0, SP, 1), enc.strQ(3, SP, 1), enc.RET }, .cuts = &.{ 0, 1, 2, 2 } },
+        .{ .name = "non-stack vector reload", .old = &.{ enc.ldrQ(0, 3, 1), enc.ldrQ(0, 3, 1), enc.RET }, .new = &.{ enc.ldrQ(0, 3, 1), enc.RET }, .cuts = &.{ 0, 1, 1 } },
         .{ .name = "store dropped", .old = &.{ enc.str64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
         .{ .name = "call dropped", .old = &.{ enc.blr(16), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 }, .calls = &.{.{ .pos = 0, .reads = 0, .lost = 0 }} },
         .{ .name = "loop left", .old = &.{enc.b(0)}, .new = &.{enc.RET}, .cuts = &.{0} },
@@ -439,6 +442,22 @@ test "peephole integer, shift and explicitly contracted FP words" {
         try expectStream(&words, &words);
         const n = try ph.optimize(std.testing.allocator, &words, .contract, .{});
         try std.testing.expectEqualSlices(u32, &.{ fused, enc.RET }, words[0..n]);
+    }
+}
+
+test "peephole shares a vector reload until another entry or a clobber" {
+    const load = enc.ldrQ(0, SP, 6);
+    const a = enc.eor16B(19, 19, 0);
+    const b = enc.orr16B(17, 17, 0);
+    const c = enc.eor16B(18, 18, 0);
+    try expectStream(&.{ load, a, load, b, load, c, enc.RET }, &.{ load, a, b, c, enc.RET });
+    for ([_]u32{ enc.eor16B(0, 2, 3), enc.fmovGprToD(0, 9), enc.strQ(7, SP, 6), enc.addImm(SP, SP, 16, false) }) |change| {
+        const keep = [_]u32{ load, change, load, a, enc.RET };
+        try expectStream(&keep, &keep);
+    }
+    for ([_]i19{ 2, 3 }) |target| {
+        const keep = [_]u32{ enc.cbz(2, target), load, a, load, b, enc.RET };
+        try expectStream(&keep, &keep);
     }
 }
 
