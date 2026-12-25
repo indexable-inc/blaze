@@ -10,7 +10,7 @@ const decoder = new TextDecoder('utf-8', {fatal: true});
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 
 import {graphics} from './cloth.js';
-import {ocean} from './gl.js';
+import {ocean} from './ocean.js';
 import {cadGraphics} from './cad.js';
 import {blockGraphics} from './blocks.js';
 import {cityGraphics} from './city.js';
@@ -371,7 +371,13 @@ async function start() {
   }
   // The browser can focus a fragment after popstate. Apply Blaze's focus last.
   addEventListener('popstate',() => requestAnimationFrame(syncLocation));
-  addEventListener('blur',() => { if (w.playing()) send(dialog.dataset.blur); });
+  addEventListener('blur',() => { w.walk_key(2,0); if (w.playing()) send(dialog.dataset.blur); });
+  const deck=document.querySelector('[data-walk]');
+  deck.addEventListener('focusout',() => w.walk_key(2,0));
+  deck.addEventListener('pointerdown',e => {
+    const target=e.target.closest('canvas,button');
+    if (target) target.focus({preventScroll:true});
+  });
   syncLocation();
   document.addEventListener('click',async e => {
     const node = e.target.closest('[data-control],[data-set],[data-copy],[data-id],[data-of]');
@@ -411,6 +417,14 @@ async function start() {
   });
   for (const event of ['keydown','keyup']) document.addEventListener(event,e => {
     const node=e.target;
+    if (deck.contains(node) && !e.ctrlKey && !e.metaKey && !e.altKey && !w.playing()) {
+      input(e.key);
+      if (w.walk_key(+(event==='keydown'),+matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+        e.preventDefault();
+        refresh();
+        return;
+      }
+    }
     if (w.playing()) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'Escape') { if (event==='keydown' && !e.repeat) navigate(dialog.dataset.close,true); return; }

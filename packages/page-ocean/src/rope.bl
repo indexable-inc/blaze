@@ -1,0 +1,154 @@
+//! Every instance reads a pair of the original rigging vertices. Use the
+//! same moving attachment points as the sails. Four spans bound the curve,
+//! then the fragment stage resolves the round surface along the viewing ray.
+
+const SPANS: u32 = 4;
+pub const VERTICES: u32 = 6*SPANS;
+
+pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    write!(out,"const ropeStations = array<vec4f,{}>(",SPANS+1)?;
+    for i in 0..=SPANS {
+        let p = strand::station(i,SPANS,1.0,0.88).ok_or(core::fmt::Error)?;
+        writeln!(out,"vec4f({},{},{},{}),",p.t,p.bend,p.slope,p.radius)?;
+    }
+    out.write_str(");\n")?;
+    out.write_str(SOURCE)
+}
+
+const SOURCE: &str = r#"
+struct RopeVertex {
+    @builtin(position) pos: vec4f,
+    @location(0) axis: vec3f,
+    @location(1) across: vec3f,
+    @location(2) surface: vec4f,
+    @location(3) radial: vec2f,
+}
+
+struct RopePixel {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
+}
+
+// Share the yard's signed apparent wind. A slack sail can backwind and a
+// line can still carry drag while the cloth is catching up with a gust.
+fn lineLoad(head: vec3f, direction: vec3f, span: f32, radius: f32, rung: bool) -> vec3f {
+    let first = select(select(8u,4u,head.x> -5.),0u,head.x>5.);
+    let i = nearestYard(first,min(first+3u,10u),head.z);
+    let fill = clamp(u.trim[i].x,0.,1.);
+    let air = u.body*(ahead*u.flow[i].x+spar*u.flow[i].y);
+    let flow = air-direction*dot(air,direction);
+
+    // Newtons per metre. Drag on a cylinder varies with relative speed
+    // squared and diameter, the weight of the rope with its cross section.
+    let area = 3.141593*radius*radius;
+    let gravity = vec3f(0.,0.,-9.81*720.*area);
+    let force = 1.47*radius*length(flow)*flow+gravity-direction*dot(gravity,direction);
+    // Sheets ease as a sail is reefed. Keep the small-sag approximation
+    // valid under a hard gust by letting the line take up the extra load.
+    let tension = select(area*(.61e6+1.25e6*fill*yard(i).open),130.,rung);
+    return force*(span*span/max(tension,2.*span*length(force)));
+}
+
+@vertex fn ropeVertex(@builtin(vertex_index) vertex: u32,
+                      @builtin(instance_index) line: u32,
+                      @location(0) anchor: vec3f,
+                      @location(1) pin: vec3f) -> RopeVertex {
+    let start = rigging(2u*line,anchor,true);
+    let end = rigging(2u*line+1u,pin,false);
+    let chord = u.body*(end-start);
+    let span = max(length(chord),.0001);
+    let standing = 2u*line < shrouds(29.)+shrouds(33.)+shrouds(25.);
+    let rung = standing && abs(end.z-start.z) < .45*span;
+    let radius = select(mix(.019,.031,smoothstep(1.,4.,span)),select(.048,.018,rung),standing);
+    // The ladder and jib seams meet their supports at intermediate points.
+    // Keep those supports taut. Both ends stay pinned for every trim setting.
+    let jib = anchor.y==0. && anchor.x>0. && pin.x>anchor.x;
+    var bend = vec3f(0.);
+    if rung || (!standing && !jib) {
+        bend = lineLoad(select(start,end,end.z>start.z),chord/span,span,radius,rung);
+    }
+    let corner = vertex%6u;
+    let next = corner==2u || corner==4u || corner==5u;
+    let side = select(-1.,1.,corner==1u || corner==3u || corner==4u);
+    let station = ropeStations[vertex/6u+u32(next)];
+    let center = u.body*start+vec3f(0,0,u.lift)+chord*station.x+bend*station.y;
+    let axis = normalize(chord+bend*station.z);
+    let sight = u.eye-center;
+    let face = cross(axis,sight);
+    let across = face*inverseSqrt(max(1e-10,dot(face,face)));
+    let metres = 2.*u.T*max(4.,-dot(sight,u.F))/u.view.y;
+    let width = radius*station.w;
+    let lateral = side*(max(width,.34*metres)+metres);
+    var item: Model;
+    item.w = center+across*lateral;
+
+    // Measure twist in a frame on the rope, independent of camera roll.
+    let pole = select(u.body[2],u.body[1],abs(dot(chord,u.body[2]))>.94*span);
+    let refAxis = normalize(cross(axis,pole));
+    let radial = vec2f(dot(refAxis,across),dot(refAxis,cross(across,axis)));
+    let phase = f32(line)*2.39996+station.x*span*(6.2831853/(16.*radius));
+    return RopeVertex(projectModel(item,false,false).pos,axis,across,
+        vec4f(lateral,metres,width,phase),radial);
+}
+
+@fragment fn ropeFragment(q: RopeVertex) -> RopePixel {
+    let phase = q.surface.w;
+    let twistPerPixel = fwidth(phase);
+    let coord = vec2f(q.pos.x,u.view.y-q.pos.y);
+    if slash((coord/u.view*2.-1.)*vec2f(u.A,1.)) > u.over { discard; }
+
+    let radius = q.surface.z;
+    let pixels = radius/q.surface.y;
+    let x = q.surface.x/q.surface.y;
+    let outer = max(pixels,.34);
+    let along = normalize(q.axis);
+    let side = normalize(q.across);
+    let face = normalize(cross(side,along));
+    let roundness = smoothstep(.45,1.3,pixels);
+    let resolved = smoothstep(.65,1.8,pixels)*(1.-smoothstep(.38,1.1,twistPerPixel));
+
+    // A distant cable covers a fraction of a pixel. Integrate its projected
+    // width instead of sampling individual fibres below the pixel spacing.
+    let horizontal = clamp(x/outer,-1.,1.);
+    var height = sqrt(max(0.,1.-horizontal*horizontal));
+    var normal = vec2f(horizontal,height);
+    var distanceToEdge = outer-abs(x);
+    var fibre = 1.0;
+    if resolved > 0. {
+        // The three circular strands wind about the axis. The nearest
+        // intersection sets both the geometric normal and the depth.
+        let rotation = vec2f(cos(phase),sin(phase));
+        var offset = .46*vec2f(dot(rotation,q.radial*vec2f(1,-1)),
+                               dot(rotation,q.radial.yx));
+        var depth = -2.;
+        var nearest = vec2f(0.,1.);
+        var edgeDistance = -2.;
+        for (var j=0; j<3; j++) {
+            let dx = horizontal-offset.x;
+            let dy = sqrt(max(0.,.54*.54-dx*dx));
+            let d = offset.y+dy;
+            if abs(dx)<=.54 && d>depth {
+                depth = d;
+                nearest = vec2f(dx,dy)/.54;
+            }
+            edgeDistance = max(edgeDistance,.54-abs(dx));
+            offset = mat2x2f(-.5,.8660254,-.8660254,-.5)*offset;
+        }
+        height = mix(height,max(0.,depth),resolved);
+        normal = mix(normal,nearest,resolved);
+        distanceToEdge = mix(distanceToEdge,edgeDistance*outer-max(0.,abs(x)-outer),resolved);
+        fibre = mix(1.,.69+.31*nearest.y,resolved);
+    }
+    let alpha = saturate(min(2.*outer,distanceToEdge+.5));
+    if alpha<.01 { discard; }
+    // Average a subpixel cylinder across the visible half circle. Sampling
+    // just one side makes the lit edge flash as the rope crosses a pixel.
+    let n = mix(.785398*face,side*normal.x+face*normal.y,roundness);
+    let ambient = mix(vec3f(.095,.12,.15),vec3f(.38,.44,.52),.5+.5*n.z);
+    let sun = sunColor()*(.38*max(dot(u.S,n),0.));
+    let lit = (ambient+sun+vec3f(.21*u.flash))*vec3f(.126,.074,.038)*fibre;
+    let color = tone(lit);
+    let frontDepth = max(nearPlane(),1./q.pos.w-radius*height);
+    return RopePixel(vec4f(color*alpha,alpha),far(frontDepth));
+}
+"#;

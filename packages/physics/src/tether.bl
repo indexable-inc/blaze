@@ -1,0 +1,128 @@
+//! A flexible line between two points. Use its scalar pull along the chord
+//! for a mooring, a towline or a hoist. All inputs are finite SI quantities.
+
+/// Axial stiffness (N/m), damping (N·s/m), effective weight perpendicular
+/// to the chord (N/m of line), and maximum transmitted pull (N).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+type Tether(stiffness: f64, damping: f64, weight: f64, limit: f64)
+
+/// Slack and extension compare paid length to straight-line distance (m).
+/// Sag is the midpoint drop below the chord (m). Tension is the pull toward
+/// the other end along the chord (N), excluding the transverse weight.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+type Load(slack: f64, extension: f64, sag: f64, tension: f64)
+
+impl Tether {
+    /// Length paid out and endpoint distance are in metres. Rate is the
+    /// speed of separation minus payout speed (m/s). Only rate is signed.
+    fn sample(self, length: f64, distance: f64, rate: f64) -> Load {
+        let length = length.max(0.0);
+        let distance = distance.max(0.0);
+        let slack = (length - distance).max(0.0);
+        let extension = (distance - length).max(0.0);
+        let k = self.stiffness.max(0.0);
+        let spring = k * extension;
+        let free = math::sqrt(slack * (length + distance));
+        let load = self.weight.max(0.0) * length * 0.25;
+        let drop = if load > 0.0 && k > 0.0 {
+            twice_sag(length, distance, free, load / k)
+        } else {
+            free
+        };
+        // Resolve the hanging leg's load along the chord. Subtracting
+        // nearly equal stretched and paid lengths loses a stiff line's pull.
+        let pull = if drop > 0.0 && k > 0.0 {
+            spring.max(load * distance / drop)
+        } else {
+            spring
+        };
+        // Limit the damper to the spring load so it engages continuously
+        // at take-up and cannot push when the endpoints move together.
+        let drag = (self.damping.max(0.0) * rate).clamp(-spring, spring);
+        let tension = (pull + drag).clamp(0.0, self.limit.max(0.0));
+        Load(slack: slack, extension: extension, sag: drop * 0.5, tension: tension)
+    }
+}
+
+/// Two straight legs with half the line's weight applied at the midpoint
+/// and the rest at the ends. Each leg carries a quarter of the weight.
+/// Let q be twice the drop, s the stretched length and b that quarter
+/// weight divided by stiffness. Vertical balance gives q (1 - length/s) = b.
+/// The left side increases from zero once the slack is taken up.
+fn twice_sag(length: f64, distance: f64, free: f64, b: f64) -> f64 {
+    let mut lo = free.max(b);
+    let mut hi = length + b;
+    // Both sides are nonnegative. Squaring avoids a root in each step.
+    for _ in 0..44 {
+        let q = (lo + hi) * 0.5;
+        let s2 = distance * distance + q * q;
+        if (q - b) * (q - b) * s2 < length * length * q * q { lo = q; } else { hi = q; }
+    }
+    hi
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rope() -> Tether {
+        Tether(stiffness: 100.0, damping: 10.0, weight: 0.0, limit: 150.0)
+    }
+
+    #[test]
+    fn a_slack_rope_does_not_pull_or_push() {
+        let line = rope();
+        let loose = line.sample(10.0, 6.0, 20.0);
+        assert_eq!(loose.slack, 4.0);
+        assert_eq!(loose.extension, 0.0);
+        assert_eq!(loose.sag, 4.0);
+        assert_eq!(loose.tension, 0.0);
+        assert_eq!(line.sample(10.0, 10.0, 20.0).tension, 0.0);
+        assert!(line.sample(10.0, 10.000001, 20.0).tension < 0.001);
+    }
+
+    #[test]
+    fn stretch_resists_motion_and_limits_the_pull() {
+        let line = rope();
+        let taut = line.sample(10.0, 11.0, 2.0);
+        assert_eq!(taut.slack, 0.0);
+        assert_eq!(taut.extension, 1.0);
+        assert_eq!(taut.sag, 0.0);
+        assert_eq!(taut.tension, 120.0);
+        assert_eq!(line.sample(10.0, 11.0, -2.0).tension, 80.0);
+        assert_eq!(line.sample(10.0, 11.0, -20.0).tension, 0.0);
+        assert_eq!(line.sample(10.0, 15.0, 2.0).tension, 150.0);
+    }
+
+    #[test]
+    fn a_hanging_line_balances_its_midpoint_load() {
+        let line = Tether(stiffness: 100.0, damping: 10.0, weight: 4.0, limit: 1000.0);
+        let loose = line.sample(10.0, 6.0, 0.0);
+        assert!(loose.sag > 4.0);
+        assert!(loose.tension > 0.0 && loose.tension < 10.0);
+        // Each leg supports half the 20 N midpoint load.
+        assert!((loose.tension * loose.sag / 3.0 - 10.0).abs() < 1e-8);
+        let taut = line.sample(10.0, 11.0, 0.0);
+        assert!(taut.sag > 0.0 && taut.sag < loose.sag);
+        assert!(taut.tension > 100.0);
+        assert!((taut.tension * taut.sag / 5.5 - 10.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn tiny_stretch_does_not_erase_the_weight_of_a_stiff_chain() {
+        let line = Tether(stiffness: 1e16, damping: 0.0, weight: 4.0, limit: 1000.0);
+        let load = line.sample(10.0, 6.0, 0.0);
+        assert!((load.sag - 4.0).abs() < 1e-10);
+        assert!((load.tension - 7.5).abs() < 1e-8);
+    }
+
+    #[test]
+    fn coincident_ends_and_zero_coefficients_are_finite() {
+        let line = Tether(stiffness: 100.0, damping: 10.0, weight: 4.0, limit: 1000.0);
+        assert_eq!(line.sample(0.0, 0.0, 8.0), Load::default());
+        let hanging = line.sample(10.0, 0.0, 8.0);
+        assert_eq!(hanging.tension, 0.0);
+        assert!((hanging.sag - 5.05).abs() < 1e-10);
+        assert_eq!(Tether::default().sample(0.0, 0.0, 0.0), Load::default());
+    }
+}

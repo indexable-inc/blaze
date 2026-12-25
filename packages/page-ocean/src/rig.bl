@@ -1,0 +1,520 @@
+//! Ship placement is shared by the shadow map, reflection and both lenses.
+//! The cloth is sampled on the original 24 by 14 grids. One loaded panel
+//! per yard advances on the CPU, independent of the number of vertices.
+use math::{sin,sin_cos};
+
+#[derive(Default)]
+type Rig(panels: [physics::Panel;11], air:[[f32;2];11], settled: bool)
+
+// The spars of page_ship::hull, in metres. Fore and main carry four sails
+// apiece. The mizzen starts one yard higher, with no lower course.
+fn yards() -> [[f64;2];11] {
+    let mut anchors = [[0.0;2];11];
+    let mut slots = anchors.iter_mut();
+    for (x,h,first) in [(10.2,29.0,0),(-0.5,33.0,0),(-11.0,25.0,1)] {
+        let levels = [0.455,0.690,0.855,0.975];
+        for z in levels.into_iter().skip(first) {
+            if let Some(at) = slots.next() { *at = [x-0.9*z+0.45,z*h+0.12]; }
+        }
+    }
+    anchors
+}
+
+impl crate::Voyage {
+    fn trim(mut self, dt: f64, still: bool) -> [[f32;4];11] {
+        let mut trim = [[0.0;4];11];
+        // The spectrum travels at -2.35 radians. Subtract the velocity of
+        // each yard, including the increasing sweep aloft as the ship rolls.
+        let (s,c) = sin_cos(-2.35-crate::voyage::COURSE-self.heading);
+        let (side,fore) = sin_cos(0.42);
+        let along = self.speed;
+        let port = self.leeway;
+        for (((t,panel),flow),[x,z]) in trim.iter_mut().zip(self.rig.panels.iter_mut())
+            .zip(self.rig.air.iter_mut()).zip(yards()) {
+            // A gust crosses the ship from aft, with a smaller disturbance
+            // following it. The different heights feel it at different times.
+            let front = self.seconds-0.12*x+0.055*z;
+            let wind = self.wind*(1.0+0.085*sin(1.52*front)+0.038*sin(3.3*front+0.18*z));
+            let yard = [along-z*self.pitch.v,port+x*self.rate-z*self.roll.v];
+            let air = physics::Airflow::relative([c*wind,s*wind],yard,[fore,side]);
+            *flow = [air.normal as f32,air.tangent as f32];
+            // Shorter panels aloft carry more tension per metre of drop.
+            let tension = 26.0+0.42*z;
+            if still || !self.rig.settled {
+                *panel = physics::Panel::settled(air,tension);
+            } else {
+                panel.step(air,tension,dt);
+            }
+            let [draft,twist] = panel.shape();
+            *t = [draft as f32,twist as f32,x as f32,z as f32];
+        }
+        self.rig.settled = true;
+        trim
+    }
+}
+
+pub const SOURCE: &str = r#"
+// Positions in ship coordinates: forward, port and height above waterline.
+struct ShipVertex {
+    @builtin(vertex_index) index: u32,
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) material: vec2f,
+    @location(4) rig: vec4f,
+}
+struct LimbVertex {
+    @location(0) capsule: vec4f,
+    @location(1) a: vec4f,
+    @location(2) b: vec4f,
+    @location(3) side: vec4f,
+    @location(4) color: vec4f,
+    @builtin(instance_index) index: u32,
+}
+
+const spar = vec3f(-.40776045,.91308894,0.);
+const ahead = vec3f(.91308894,.40776045,0.);
+const vertical = vec3f(0,0,1);
+
+struct Yard {
+    origin: vec3f,
+    scale: f32,
+    span: f32,
+    foot: vec3f,
+    width: f32,
+    open: f32,
+}
+
+fn yard(i: u32) -> Yard {
+    let k = vec3f(1.,1.08,.8)[i/4];
+    let course = i%4 + select(0u,1u,i>=8);
+    let a = vec4f(8.3,7.,5.3,3.8)[course]*k;
+    let b = vec4f(7.7,7.7,6.5,5.)[course]*k;
+    let origin = vec3f(u.trim[i].z,0,u.trim[i].w);
+    let amount = u.sails[i/4][i%4];
+    if course==0 {
+        // The two sheets running to deck terminate at the lower corners.
+        let drop = select(5.8,6.6,i==4);
+        return Yard(origin,k,a,origin+.4*ahead-drop*vertical,a*1.10*.84,amount);
+    }
+    if i==8 {
+        return Yard(origin,k,a,origin+.34*ahead-5.495*vertical,b,amount);
+    }
+    // Land on the tapered spar below. Keep the head seam on the forward face.
+    let below = u.trim[i-1].zw;
+    let foot = vec3f(below.x,0,below.y)+.12*k*ahead+.10*vertical;
+    return Yard(origin,k,a,foot,b,amount);
+}
+
+// Haul the sail up in pleats between the gaskets. The top seam stays on
+// the tapered spar at all stages, even when reefing in the strongest gusts.
+fn bundle(a: Yard, s: f32, v: f32) -> vec3f {
+    let radius = (.19-.09*abs(s)/1.1)*a.scale;
+    let gather = (1.-.57*s*s)*(.83-.17*cos(s*24.))*a.scale;
+    return a.origin+spar*(s*a.span*(1.-.053*v))
+        +ahead*(radius+gather*(.095*sin(v*14.)+.09*v))
+        -vertical*(v*(.115+.46*gather));
+}
+
+fn squareSail(i: u32, uv: vec2f) -> Model {
+    let a = yard(i);
+    let s = 2.*uv.x-1.;
+    let v = uv.y;
+    let height = a.origin.z-a.foot.z;
+    let fill = u.trim[i].x;
+    let side = u.trim[i].y;
+    let width = mix(a.span,a.width,v);
+    let span = 1.-s*s;
+    let bow = 4.*v*(1.-v);
+    // Under load the draft is broad and stable. In oblique, slack flow
+    // the free edges ripple while the span softens. No airflow, no flutter.
+    let drive = min(1.,fill+abs(side));
+    let luff = (1.-fill)*min(1.,2.4*abs(side));
+    let draft = height*(.032+.244*fill);
+    let curve = sin(2.68*v);
+    let twist = 1.+.34*side*s;
+    let billow = draft*curve*span*twist;
+    let phase = u.time*6.4-1.15*a.origin.x+.85*a.origin.z;
+    let wave = phase-8.*v+5.*s;
+    let fold = sin(wave)+.34*sin(1.71*phase-14.*v-9.*s);
+    // The weight and its derivatives respect the fastenings. The lower
+    // corners have no travel even as the folds run out along the foot.
+    let edge = span*v*v*v*v+s*s*bow;
+    let motion = drive*(.014+.059*luff+.037*(1.-a.open));
+    let flutter = motion*edge*fold;
+    let takeup = .018+.029*fill;
+    let tuck = takeup*width*s*bow;
+    let arch = .105*height*span*v*v*v;
+    let top = bundle(a,s,0.);
+    let foot = a.foot+spar*(s*a.width);
+    let full = mix(top,foot,v)+ahead*(billow+flutter)-spar*tuck+vertical*arch;
+    var r: Model;
+    r.l = mix(bundle(a,s,v),full,a.open);
+    // Differentiate the load and the long edge wave. Keep the smaller
+    // ripples out of the normals to avoid sparkle at a distance.
+    let slope = motion*edge*cos(wave);
+    let ds = draft*curve*(.34*side*span-2.*s*twist)
+        +2.*s*motion*(bow-v*v*v*v)*fold+5.*slope;
+    let dv = draft*2.68*cos(2.68*v)*span*twist
+        +4.*motion*(span*v*v*v+s*s*(1.-2.*v))*fold-8.*slope;
+    let along = spar*(width*(1.-takeup*bow))+ahead*ds-vertical*(.21*height*s*v*v*v);
+    let down = foot-top+ahead*dv+vertical*(.315*height*span*v*v)
+        -spar*(takeup*s*((a.width-a.span)*bow+4.*width*(1.-2.*v)));
+    r.n = normalize(mix(-ahead,normalize(cross(along,down)),a.open));
+    r.tint = vec3f(a.span+a.width,height,fill);
+    r.furl = 1.-a.open;
+    return r;
+}
+
+// One fan on each side of each mast. The outer two stays begin aft
+// of the deck ladder. Its six shrouds and the three topmast shrouds
+// carry a ratline every 42 cm. Vary the pitch of the port fan behind
+// the braced yards with one affine transform so each rung stays joined.
+fn ladder(height: f32) -> u32 {
+    return 6u+u32((.58*height-3.)/.42)-1u;
+}
+
+fn shrouds(height: f32) -> u32 {
+    let upper = 3u+u32(.36*height/.42)-1u;
+    return 4u*(ladder(height)+upper+2u);
+}
+
+fn yardTip(i: u32, side: f32) -> vec3f {
+    let a = yard(i);
+    return a.origin+spar*(a.span*1.08*side);
+}
+
+fn nearestYard(start: u32, end: u32, h: f32) -> u32 {
+    var id = start;
+    for (var i=start+1u; i<=end; i++) {
+        if abs(u.trim[i].w-h)<abs(u.trim[id].w-h) { id=i; }
+    }
+    return id;
+}
+
+fn stay(i: u32) -> vec3f { return yard(i).origin+.30*ahead; }
+
+fn rigging(index: u32, p: vec3f, first: bool) -> vec3f {
+    let fore = shrouds(29.);
+    let main = fore+shrouds(33.);
+    let mizzen = main+shrouds(25.);
+    if index<mizzen {
+        if p.y<=0. { return p; }
+        let mast = select(select(0u,1u,index>=fore),2u,index>=main);
+        let base = vec3f(10.2,-.5,-11.)[mast];
+        let height = vec3f(29.,33.,25.)[mast];
+        let start = select(select(0u,fore,mast==1),main,mast==2);
+        let end = select(select(fore,main,mast==1),mizzen,mast==2);
+        let side = (end-start)/2;
+        let k = (index-start)%side;
+        if k>=side-4 { return p; }
+        let upper = k>=2u*ladder(height);
+        let tip = base-select(.6,.85,upper);
+        return vec3f(tip+.50*(p.x-tip)-.47*(p.y-select(.55,.12,upper)),p.yz);
+    }
+    // Match each brace to the nearest exposed yardarm, leaving the aft
+    // attachments of the return braces behind the mainmast.
+    if !first && abs(p.y)==.2 {
+        if p.x< -5. { return yardTip(nearestYard(8u,10u,p.z),sign(p.y)); }
+        if p.x> -1. { return yardTip(nearestYard(4u,7u,p.z),sign(p.y)); }
+    }
+    // The jibs fly from the foremast stays. The other stays lead down
+    // opposite sides of the rig to clear the full belly of the courses.
+    if first && p.y==0. && p.z>11. {
+        if p.x>0. {
+            return stay(nearestYard(0u,3u,p.z));
+        }
+        if p.x< -5. {
+            let i = nearestYard(8u,10u,p.z);
+            return yardTip(i,select(-1.,1.,i==10));
+        }
+        let i = nearestYard(4u,7u,p.z);
+        return yardTip(i,select(-1.,1.,i==7));
+    }
+    if first {
+        // Move the paired sheets with the clew, even mid-reef.
+        let a = yard(select(4u,0u,p.x>5.));
+        let s = sign(p.y);
+        let end = a.foot+spar*(s*a.width);
+        if distance(p,end)<.001 { return mix(bundle(a,s,1.),end,a.open); }
+    }
+    return p;
+}
+
+// Recover the three sail plans from their straight, unwarped height.
+// Each stay runs from the forward side of a yard down to the bowsprit.
+fn headsail(uv: vec2f, z: f32, fill: f32, pulse: f32) -> vec3f {
+    let s = uv.x;
+    let v = uv.y;
+    var i = 1u;
+    var tack = vec3f(22.2,0.,7.2);
+    var clew = vec3f(11.6,1.4,6.6);
+    if abs(z-mix(mix(10.6,8.2,s),26.,v))<.001 {
+        i = 3u;
+        tack = vec3f(28.8,0.,10.4);
+        clew = vec3f(14.5,1.4,8.2);
+    } else if abs(z-mix(mix(8.6,7.4,s),21.5,v))<.001 {
+        i = 2u;
+        tack = vec3f(26.,0.,9.);
+        clew = vec3f(12.6,1.4,7.4);
+    }
+    let top = stay(i);
+    var p = mix(mix(tack,clew,s),top,v);
+    p.x += s*v*(1.-v)*((.60+.20*fill)*(tack.x-clew.x));
+    p.y += 4.*s*(1.-v)*(1.-s+v)*(.22+fill+v*pulse);
+    return p;
+}
+
+fn placeShip(vertex: ShipVertex) -> Model {
+    let p = vertex.p;
+    let uv = vertex.uv;
+    let m = vertex.material.x;
+    var r: Model;
+    r.l = p;
+    r.n = vertex.n;
+    r.tint = vertex.rig.xyz;
+    if m==3. {
+        if vertex.rig.w >= 0. {
+            r = squareSail(u32(vertex.rig.w),uv);
+        } else {
+            let s = uv.x;
+            let v = uv.y;
+            let jib = p.x>0.;
+            let fill = u.trim[select(8,1,jib)].x;
+            let pulse = sin(u.time*6.8-8.*v-p.x*.9)*(.025+.05*u.blow);
+            if jib {
+                // A taut leading edge on the stay and three fixed corners.
+                r.l = headsail(uv,p.z,fill,pulse);
+                r.tint = vec3f(12.,15.,fill);
+            } else {
+                // Follow the actual gaff and boom, including at their tips.
+                let root = mix(vec3f(-11.2,0,16.4),vec3f(-11.2,0,8.3),v);
+                let tip = mix(vec3f(-19.,1.5,19.6),vec3f(-20.6,1.6,9.),v);
+                r.l = mix(root,tip,s);
+                r.l.y += 4.*v*(1.-v)*(sin(s*3.14159265)*(.3+fill)+s*pulse);
+                r.tint = vec3f(8.6,9.35,fill);
+            }
+        }
+    } else if m==5. {
+        r.l = rigging(vertex.index-SOLID,p,uv.x==0.);
+    } else if m==4. {
+        r.l += vec3f(0,sin(u.time*7.-uv.x*8.)*.55*uv.x,sin(u.time*5.-uv.x*6.)*.30*uv.x);
+    } else if m==11. && vertex.rig.w>0. {
+        let k = 2u*(u32(vertex.rig.w)-1u);
+        let pivot = u.lamps[k].xyz;
+        let axis = normalize(pivot-u.lamps[k+1u].xyz);
+        let x = normalize(cross(vec3f(0,1,0),axis));
+        let swing = mat3x3f(x,cross(axis,x),axis);
+        r.l = pivot+swing*(p-pivot);
+        r.n = swing*r.n;
+    } else if m==13. || m==14. {
+        let spin = u.winch;
+        let pivot = vec2f(12.7,0.);
+        let rot = mat2x2f(cos(spin),sin(spin),-sin(spin),cos(spin));
+        r.l = vec3f(pivot+rot*(p.xy-pivot),p.z);
+        r.n = vec3f(rot*r.n.xy,r.n.z);
+        if m==14. && spin==0. { r.l = vec3f(12.7,0.,4.); }
+    } else if m==12. {
+        let pivot = vec3f(-12.25,0.,5.61);
+        let card = mat3x3f(vec3f(.8,0.,.6),vec3f(0.,1.,0.),vec3f(-.6,0.,.8));
+        let d = normalize(u.hull[1].xy);
+        let spin = mat3x3f(vec3f(d,0.),vec3f(-d.y,d.x,0.),vec3f(0.,0.,1.));
+        let rot = card*spin*transpose(card);
+        r.l = pivot+rot*(p-pivot);
+        r.n = rot*r.n;
+    } else if m==8. {
+        let a = sin(u.helm);
+        let b = cos(u.helm);
+        let h = vec2f(0.,5.390);
+        let rot = mat2x2f(b,a,-a,b);
+        r.l = vec3f(p.x,h+rot*(p.yz-h));
+        r.n = vec3f(r.n.x,rot*r.n.yz);
+    }
+    r.w = u.body*r.l+vec3f(0,0,u.lift);
+    r.n = u.body*r.n;
+    r.x = uv;
+    if m==11. { r.x.x = vertex.material.y; }
+    r.m = select(m,7.,m>=12.);
+    return r;
+}
+
+// Limb coordinates use an axial segment and two oriented hemispheres.
+// The endpoint radii interpolate along the shaft. Clothing and helmets
+// may squash a cross section, so the normal needs the inverse scale.
+fn placeMan(limb: LimbVertex) -> Model {
+    let c = limb.capsule;
+    let axis = limb.b.xyz-limb.a.xyz;
+    let len = max(length(axis),1e-4);
+    let d = axis/len;
+    let side = limb.side.xyz-d*dot(limb.side.xyz,d);
+    let across = select(vec3f(0,0,1),vec3f(0,1,0),abs(d.z)>.8);
+    let s = normalize(select(cross(d,across),side,dot(side,side)>1e-6));
+    let e = cross(d,s);
+    let kind = limb.color.w;
+    var cap = select(1.,.10,kind == -1. || kind == -8. || kind == -9.);
+    if kind == -10. { cap = .38; }
+    if kind <= -11. { cap = .52; }
+    let radius = mix(limb.a.w,limb.b.w,c.w);
+    let radial = cos(c.z);
+    let axial = sin(c.z);
+    let point = mix(limb.a.xyz,limb.b.xyz,c.w);
+    let highlighted = f32(limb.index)>=u.highlight.x && f32(limb.index)<u.highlight.y;
+    var r: Model;
+    r.l = point+(s*c.x*limb.side.w+e*c.y)*radius*radial+d*radius*axial*cap;
+    if kind == -9. {
+        // Three turned-up corners, with a shallow dip over the eyes.
+        let corner = c.x * (4.*c.x*c.x-3.);
+        r.l += d*radius*(.24-.24*corner)*radial;
+    }
+    r.n = u.body*normalize((s*c.x/limb.side.w+e*c.y)*radial+d*axial/cap);
+    r.w = u.body*r.l+vec3f(0,0,u.lift);
+    r.x = vec2f(c.w*len+axial*radius*cap,limb.color.w);
+    if kind <= -11. {
+        r.x = vec2f(atan2(c.y,c.x),kind+.62*(c.w-.5)+.15*axial);
+        r.furl = c.x;
+    }
+    if kind == -2. || kind == -5. {
+        // Local longitude turns with the head. The back seam lies under hair.
+        let latitude = .72*axial+.25*(2.*c.w-1.);
+        r.x = vec2f(atan2(c.y,c.x),kind+latitude);
+        if kind == -5. && limb.side.w<.8 && max(limb.a.w,limb.b.w)>.016 {
+            // Run the existing ten rings along a swept lock. The centreline
+            // bows out from the scalp and the cross section tapers at both
+            // ends. Blend the two joined ends into one curl.
+            let t = .5+.5*latitude;
+            let a = limb.a.w;
+            let b = limb.b.w;
+            let lengthwise = len+.74*(a+b);
+            let unit = 4.*t*(1.-t);
+            let arch = .14*max(a,b);
+            let falloff = sqrt(sqrt(max(0.,1.-pow(abs(latitude/.97),3.))));
+            let reach = mix(a,b,smoothstep(.22,.94,t))*falloff;
+            let tip = select(reach,0.,abs(axial)>.999);
+            r.l = limb.a.xyz + d*(t*lengthwise-.74*a) + s*unit*arch
+                + (s*c.x*limb.side.w+e*c.y)*tip;
+            let slope = (a-b-4.*arch*(1.-2.*t)*c.x)/lengthwise;
+            let roll = slope+latitude*smoothstep(.52,.97,abs(latitude))*1.9;
+            r.n = u.body*normalize(s*c.x/limb.side.w+e*c.y+d*roll);
+            r.w = u.body*r.l+vec3f(0,0,u.lift);
+        }
+        if kind == -2. {
+            // A sloping forehead, a broad cheek plane and a projected chin.
+            let jaw = smoothstep(.17,.93,-latitude);
+            let cheek = (1.-abs(latitude))*(1.-abs(latitude));
+            let depth = .07*jaw+.18*jaw*jaw-.07*smoothstep(.23,.9,latitude);
+            r.l += radius*(s*depth+e*(c.y*radial)*(.073*cheek-.047*jaw));
+            r.w = u.body*r.l+vec3f(0,0,u.lift);
+            r.furl = c.x;
+        }
+    }
+    r.m = 10.;
+    r.tint = limb.color.rgb*select(1.,1.5,highlighted);
+    return r;
+}
+
+// Camera depth maps [nearPlane(),3000] to [0,1]. Write homogeneous z directly
+// to stay finite when a sailor or a spar crosses the camera plane.
+fn projectModel(item: Model, mirror: bool, offscreen: bool) -> Model {
+    var r = item;
+    if mirror { r.w.z = -r.w.z; }
+    let q = r.w-u.eye;
+    let f = dot(q,u.F);
+    let y = dot(q,u.U)/u.T;
+    r.pos = vec4f(dot(q,u.Q)/(u.T*u.A),select(y,-y,offscreen),clipDepth(f),f);
+    return r;
+}
+
+fn castModel(item: Model) -> Model {
+    var r = item;
+    let q = u.light*(r.w-vec3f(0,0,14));
+    r.pos = vec4f(q.x/34.,-q.y/34.,.5+q.z/100.,1.);
+    return r;
+}
+
+@vertex fn lookShip(v: ShipVertex) -> Model { return projectModel(placeShip(v),false,false); }
+@vertex fn downShip(v: ShipVertex) -> Model { return projectModel(placeShip(v),true,true); }
+@vertex fn veilShip(v: ShipVertex) -> Model { return projectModel(placeShip(v),false,true); }
+@vertex fn darkShip(v: ShipVertex) -> Model { return castModel(placeShip(v)); }
+@vertex fn lookMan(v: LimbVertex) -> Model { return projectModel(placeMan(v),false,false); }
+@vertex fn downMan(v: LimbVertex) -> Model { return projectModel(placeMan(v),true,true); }
+@vertex fn darkMan(v: LimbVertex) -> Model { return castModel(placeMan(v)); }
+"#;
+
+#[test]
+fn still_controls_trim_the_yards_without_running_the_watch() {
+    let mut ship = crate::Voyage::default();
+    let mut out = std::string::String::new();
+    for wind in [18,32,3] {
+        out.clear();
+        crate::storm::render(mut out,mut ship,0.0,wind,24,0.0,0.0,800.0,600.0,2,0.0,0.0,false,0).unwrap();
+        let set = page_ship::sails(0.0,wind as f32).map(|x| x as f64);
+        assert!(out.contains(&std::format!(r#""set":{:?}"#,set)));
+        assert_eq!(ship.seconds,0.0);
+    }
+}
+
+#[test]
+fn pressure_follows_relative_wind_and_mast_velocity() {
+    let mut ship = crate::Voyage::default();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    let filled = ship.trim(0.0,false);
+    assert!(filled[0][0] > 0.6);
+    // A second camera samples the identical pose.
+    assert_eq!(ship.trim(0.0,false),filled);
+    ship.pitch.v = -0.5;
+    ship.roll.v = -0.3;
+    let falling = ship.trim(0.1,false);
+    assert!(falling[0][0] < filled[0][0] && falling[0][0] > 0.0);
+    assert!(falling[0][1] < filled[0][1]);
+    ship.wind = 3.0;
+    ship.pitch.v = 0.0;
+    for _ in 0..60 { ship.trim(0.1,false); }
+    assert!(ship.trim(0.0,false)[0][0] < 0.001);
+    ship.wind = 32.0;
+    for _ in 0..60 {
+        for [fill,side,_,height] in ship.trim(0.1,false) {
+            assert!((0.0..=1.0).contains(&fill) && side.abs() <= 1.0);
+            assert!(height > 10.0);
+        }
+    }
+}
+
+#[test]
+fn oblique_gust_moves_the_leech_after_the_other_lens_has_drawn() {
+    let mut ship = crate::Voyage::default();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    let initial = ship.trim(0.0,false);
+    ship.roll.v = 0.55;
+    assert_eq!(ship.trim(0.0,false),initial);
+    let moving = ship.trim(0.05,false);
+    let settled = ship.trim(0.0,true);
+    assert!(initial[0][1] < moving[0][1] && moving[0][1] < settled[0][1]);
+}
+
+#[test]
+fn a_gust_crosses_the_masts_at_the_same_rate_on_both_displays() {
+    let mut coarse = crate::Voyage::default();
+    let mut fine = crate::Voyage::default();
+    coarse.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    fine.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    coarse.trim(0.0,false);
+    fine.trim(0.0,false);
+    let mut min = 1.0_f32;
+    let mut max = 0.0_f32;
+    for _ in 0..180 {
+        coarse.seconds += 1.0/30.0;
+        let a = coarse.trim(1.0/30.0,false);
+        for _ in 0..4 {
+            fine.seconds += 1.0/120.0;
+            fine.trim(1.0/120.0,false);
+        }
+        let b = fine.trim(0.0,false);
+        for (x,y) in a.iter().zip(b.iter()) {
+            assert!((x[0]-y[0]).abs() < 0.006);
+            assert!((x[1]-y[1]).abs() < 0.006);
+        }
+        min = min.min(a[0][0]);
+        max = max.max(a[0][0]);
+    }
+    assert!(max-min > 0.05);
+}

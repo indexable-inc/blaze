@@ -1,0 +1,71 @@
+use crate::*;
+
+#[test]
+fn all_wardrobes_fit_the_exported_capacity() {
+    let mut peak = 0;
+    for style in [Hair::Swept,Hair::Quiff,Hair::Braid,Hair::Twists] {
+        for beard in [Beard::None,Beard::Short,Beard::Moustache,Beard::Pointed] {
+            for hat in [Hat::None,Hat::Brim,Hat::Tricorn,Hat::Bandana] {
+                let body = Body { style, beard, ..Body::default() };
+                let outfit = Clothing { hat, coat:true, vest:Some([0.0,0.1,0.2]), ..Clothing::default() };
+                let mut n = 0;
+                parts(body,outfit,Pose::default(),true,|p| {
+                    n += 1;
+                    assert!(p.instance().iter().all(|v|v.is_finite()));
+                });
+                assert!(n<=MAX_PARTS);
+                peak = peak.max(n);
+            }
+        }
+    }
+    assert!(peak>=MAX_PARTS-1);
+}
+
+#[test]
+fn clothing_and_pose_are_independent() {
+    let mut expected = None;
+    for hat in [Hat::None,Hat::Bandana,Hat::Brim,Hat::Tricorn] {
+        for coat in [false,true] {
+            let clothes = Clothing { hat, coat, ..Clothing::default() };
+            let mut count = 0;
+            let mut tricorn = false;
+            let joints = parts(Body::default(),clothes,Pose::default(),true,|part| {
+                let row = part.instance();
+                assert!(row.iter().all(|v|v.is_finite()));
+                assert!(row[3]>0.0 && row[7]>0.0);
+                if part.kind==Material::Tricorn {
+                    assert_eq!(row[15],-9.0);
+                    tricorn = true;
+                }
+                count += 1;
+            });
+            assert!((BASE+25..=MAX_PARTS).contains(&count));
+            assert_eq!(tricorn,hat==Hat::Tricorn);
+            if let Some(first) = expected { assert_eq!(joints,first); }
+            expected = Some(joints);
+        }
+    }
+}
+
+#[test]
+fn returned_joints_fit_the_emitted_parts_at_both_scales() {
+    for scale in [0.8,1.2] {
+        let body = Body { height:HEIGHT*scale, ..Body::default() };
+        let mut pose = Pose::default();
+        pose.hands[0].x = 3.0;
+        let mut model = [Part::default();MAX_PARTS];
+        for detail in [false,true] {
+            let mut count = 0;
+            let joints = parts(body,Clothing::default(),pose,detail,|p| {
+                if let Some(v) = model.get_mut(count) { *v = p; }
+                count += 1;
+            });
+            if detail { assert_eq!(count,BASE+27+19+6); }
+            else { assert_eq!(count,BASE); }
+            assert!(joints.hands[0].x < scale);
+            assert_eq!(joints.hands,[model[12].a,model[18].a]);
+            assert!((joints.head-model[3].a).length()<model[3].r);
+            assert!(joints.feet[0].z.abs()<1e-9);
+        }
+    }
+}

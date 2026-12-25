@@ -208,9 +208,16 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
     /// SGR (stream.zig:1381): every attribute onto the cursor's pen, interned in the screen's
     /// style set (the cursor holds one reference).
     fn sgr(&mut self, csi: &Csi<'_>) {
-        let mut st = self.scr().cursor.style;
+        let screen = self.scr();
+        // A lone reset discards the whole pen. A colon introduces a group,
+        // including a malformed trailing colon, so let the parser handle it.
+        if csi.colons == 0 && matches!(csi.params, [] | [0]) {
+            screen.reset_cursor_style();
+            return;
+        }
+        let mut st = screen.cursor.style;
         crate::sgr::apply_all(csi, &mut st);
-        self.scr().set_cursor_style(st);
+        screen.set_cursor_style(st);
     }
 
     /// DECRQSS (stream_handler.zig `dcsCommand`): the setting from the screen shown.

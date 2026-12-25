@@ -1,0 +1,102 @@
+//! Triangles for surfaces of revolution, with smooth circumferences and
+//! sharp changes of slope. No buffer or renderer is required.
+use crate::Vec3;
+
+/// Count the vertices for [`revolve`]. A strip has two triangles
+/// per side, or one where the profile meets the axis. Invalid profiles
+/// and sizes that do not fit in memory return None.
+pub const fn revolution_vertices<T>(sides: usize, profile: &[(f64,f64,T)]) -> Option<usize> {
+    if sides<3 || profile.len()<2 { return None; }
+    let mut per_side = 0usize;
+    let mut i = 0;
+    while i<profile.len() {
+        let h = profile[i].0;
+        let r = profile[i].1;
+        if !h.is_finite() || !r.is_finite() || r<0.0 { return None; }
+        if i>0 {
+            let dh = h-profile[i-1].0;
+            let last = profile[i-1].1;
+            if !dh.is_finite() || (dh==0.0 && last==r) || (last==0.0 && r==0.0) { return None; }
+            per_side += if r==0.0 || last==0.0 { 3 } else { 6 };
+        }
+        i += 1;
+    }
+    sides.checked_mul(per_side)
+}
+
+/// Sweep (axial distance, radius, tag) around an axis through `origin`.
+/// Project `seam` onto the perpendicular plane to locate the first edge.
+/// Each group of three calls gives a triangle, with position, unit normal
+/// and the tag from the start of its strip. Increasing axial distance
+/// faces out, decreasing distance faces in (a bore). A zero radius closes
+/// an end. Return None before writing for an invalid frame or profile.
+pub fn revolve<T: Copy>(origin: Vec3, axis: Vec3, seam: Vec3, sides: usize,
+    profile: &[(f64,f64,T)], mut emit: impl FnMut(Vec3,Vec3,T)) -> Option<()> {
+    revolution_vertices(sides,profile)?;
+    if !origin.to_array().iter().all(|v| v.is_finite()) { return None; }
+    let axis = axis.normalized()?;
+    let second = axis.cross(seam).normalized()?;
+    let first = second.cross(axis);
+    let mut u = first;
+    for i in 1..=sides {
+        let v = if i==sides { first } else {
+            let (s,c) = crate::sin_cos(i as f64*core::f64::consts::TAU/sides as f64);
+            first*c+second*s
+        };
+        for (&(a,r,tag),&(b,s,_)) in profile.iter().zip(profile.iter().skip(1)) {
+            let h = b-a;
+            let dr = s-r;
+            let slope = Vec3::new(h,dr,0.0).normalized()?;
+            let n = u*slope.x-axis*slope.y;
+            let m = v*slope.x-axis*slope.y;
+            let p = origin+axis*a;
+            let q = origin+axis*b;
+            if r>0.0 {
+                emit(p+u*r,n,tag);
+                emit(p+v*r,m,tag);
+                emit(q+v*s,m,tag);
+            }
+            if s>0.0 {
+                emit(p+u*r,n,tag);
+                emit(q+v*s,m,tag);
+                emit(q+u*s,n,tag);
+            }
+        }
+        u = v;
+    }
+    Some(())
+}
+
+#[test]
+fn capped_cylinder_has_no_collapsed_triangles() {
+    let north = Vec3::new(0.0,0.0,1.0);
+    let seam = Vec3::new(1.0,0.0,0.0);
+    let profile = [(0.0,0.0,0),(0.0,1.0,1),(2.0,1.0,2),(2.0,0.0,3)];
+    let mut counts = [0;3];
+    let mut p = Vec3::ZERO;
+    let mut q = Vec3::ZERO;
+    let mut count = 0;
+    revolve(Vec3::ZERO,north*2.0,seam+north,8,&profile,|v,n,k| {
+        assert!((n.length()-1.0).abs()<1e-12);
+        assert!(k<3);
+        counts[k] += 1;
+        if count%3==0 { p = v; }
+        if count%3==1 { q = v; }
+        if count%3==2 { assert!((q-p).cross(v-p).dot(n)>0.0); }
+        count += 1;
+    }).unwrap();
+    assert_eq!(counts,[24,48,24]);
+    assert_eq!(revolution_vertices(8,&profile),Some(count));
+}
+
+#[test]
+fn invalid_input_emits_nothing() {
+    let up = Vec3::new(0.0,0.0,1.0);
+    let x = Vec3::new(1.0,0.0,0.0);
+    let profile = [(0.0,1.0,()),(1.0,1.0,()),(1.0,-1.0,())];
+    let no_vertex = |_,_,_| panic!();
+    assert!(revolve(Vec3::ZERO,up,x,8,&profile,no_vertex).is_none());
+    assert!(revolve(Vec3::ZERO,up,up,8,&profile[..2],no_vertex).is_none());
+    assert!(revolution_vertices(2,&profile[..2]).is_none());
+    assert!(revolution_vertices(usize::MAX,&profile[..2]).is_none());
+}

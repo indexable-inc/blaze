@@ -34,7 +34,9 @@ pub use kitty::{KittyCells, KittyScreen};
 pub use modes::{Mode, ModeState, MouseEvents, MouseFormat};
 pub(crate) use print::cp_width;
 
-type Widths = [(u32, usize); 32];
+// One slot per possible UTF-8 continuation payload. Width is at most two.
+const WIDTH_SLOTS: usize = 64;
+type Widths = [(u32, u8); WIDTH_SLOTS];
 
 fn clamp_u16(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
@@ -502,7 +504,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             modes: ModeState::new(opts.grapheme_cluster),
             flags: Flags::DEFAULT,
             previous_char: None,
-            widths: [(0, 0); 32],
+            widths: [(0, 0); WIDTH_SLOTS],
             status_display: StatusDisplay::Main,
             title: Vec::new(),
             pwd: Vec::new(),

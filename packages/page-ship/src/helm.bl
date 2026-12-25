@@ -1,0 +1,270 @@
+//! The quarterdeck steering gear, in metres. Replace the old pedestal,
+//! wheel and binnacle in the hull without touching the adjacent skylight.
+use math::Vec3;
+mod capstan;
+mod rose;
+pub use capstan::{CAPSTAN_FIRST,CAPSTAN_END,WINDING_RADIUS};
+
+pub const FIRST: usize = 55200;
+pub const END: usize = 57492;
+const fn turn_count(sides: usize, profile: &[Section]) -> usize {
+    math::revolution_vertices(sides,profile).unwrap()
+}
+const WHEEL: usize = turn_count(40,RIM)+turn_count(24,HUB)
+    +8*(turn_count(8,SPOKE)+turn_count(8,HANDLE)+turn_count(6,BOLT));
+const FITTINGS: usize = 18*36+4*turn_count(6,BOLT)+turn_count(16,BEARING)
+    +turn_count(8,PIN)+turn_count(10,PIN)+2*turn_count(10,GIMBAL)+turn_count(48,BOWL);
+pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT;
+pub type Helm(vertices: [[f32;14];VERTICES])
+
+impl Helm {
+    /// Interleaved hull vertices, baked once before the GPU upload.
+    pub fn furnish(mut self) {
+        let mut mesh = Mesh { vertices: &mut self.vertices, cursor:0, material:8.0 };
+        mesh.furnish();
+    }
+}
+
+type Color = [f32;3];
+type Section = (f64,f64,Color);
+const WALNUT: Color = [0.225,0.069,0.023];
+const OAK: Color = [0.42,0.19,0.058];
+const EBONY: Color = [0.054,0.021,0.013];
+const BRASS: Color = [0.79,0.436,0.096];
+const BRONZE: Color = [0.60,0.233,0.042];
+const IRON: Color = [0.022,0.026,0.034];
+const ENAMEL: Color = [0.92,0.79,0.51];
+const RED: Color = [0.53,0.023,0.012];
+const X: Vec3 = Vec3::new(1.0,0.0,0.0);
+const Y: Vec3 = Vec3::new(0.0,1.0,0.0);
+const Z: Vec3 = Vec3::new(0.0,0.0,1.0);
+const CENTER: Vec3 = Vec3::new(-13.09,0.0,5.39);
+const CARD: Vec3 = Vec3::new(-12.25,0.0,5.61);
+const NORTH: Vec3 = Vec3::new(0.8,0.0,0.6);
+const NORMAL: Vec3 = Vec3::new(-0.6,0.0,0.8);
+
+type Mesh<'a>(vertices: &'a mut [[f32;14]], cursor: usize, material: f32)
+
+fn radial(a: Vec3, b: Vec3, i: usize, sides: usize) -> Vec3 {
+    let (s,c) = math::sin_cos((i%sides) as f64*core::f64::consts::TAU/sides as f64);
+    a*c+b*s
+}
+
+impl Mesh<'_> {
+    fn furnish(mut self) {
+        self.wheel();
+        self.pedestal();
+        self.binnacle();
+        self.capstan();
+        debug_assert_eq!(self.cursor,VERTICES);
+    }
+
+    fn emit(mut self, p: Vec3, n: Vec3, color: Color) {
+        let [x,y,z] = p.to_array().map(|v| v as f32);
+        let [nx,ny,nz] = n.to_array().map(|v| v as f32);
+        let [r,g,b] = color;
+        if let Some(slot) = self.vertices.get_mut(self.cursor) {
+            *slot = [x,y,z,nx,ny,nz,x+y,z,self.material,0.0,r,g,b,-1.0];
+        }
+        self.cursor += 1;
+    }
+
+    fn turn(mut self, origin: Vec3, axis: Vec3, start: Vec3, sides: usize, profile: [Section]) {
+        let result = math::revolve(origin,axis,start,sides,profile,|p,n,color| self.emit(p,n,color));
+        debug_assert!(result.is_some());
+    }
+
+    fn board(mut self, center: Vec3, half: Vec3, color: Color) {
+        let block = math::Aabb3::new(center-half,center+half);
+        for [a,b,c,d] in block.faces() {
+            let n = (b-a).cross(d-a).normalized().unwrap_or(Vec3::ZERO);
+            for p in [a,b,c,a,c,d] { self.emit(p,n,color); }
+        }
+    }
+}
+
+// The rim's aft face meets the palm plane at x=-13.13, radius .575.
+// A bright narrow inlay runs between two bevels in the laminated hoop.
+const RIM: &[Section] = &[
+    (0.026,0.538,EBONY),(-0.027,0.538,OAK),(-0.039,0.549,WALNUT),
+    (-0.039,0.566,BRASS),(-0.040,0.575,OAK),(-0.039,0.601,OAK),
+    (-0.027,0.612,WALNUT),(0.026,0.612,OAK),(0.039,0.599,WALNUT),
+    (0.039,0.55,OAK),(0.026,0.538,EBONY),
+];
+const SPOKE: &[Section] = &[
+    (0.105,0.038,BRONZE),(0.158,0.038,BRASS),(0.166,0.031,OAK),
+    (0.181,0.030,OAK),(0.209,0.041,WALNUT),(0.245,0.040,OAK),
+    (0.342,0.023,OAK),(0.472,0.029,BRASS),(0.482,0.037,WALNUT),
+    (0.551,0.037,WALNUT),
+];
+const HANDLE: &[Section] = &[
+    (0.603,0.034,BRONZE),(0.628,0.034,BRASS),(0.638,0.025,OAK),
+    (0.669,0.022,WALNUT),(0.730,0.033,OAK),(0.758,0.033,OAK),
+    (0.777,0.026,BRASS),(0.784,0.019,BRASS),(0.786,0.0,BRASS),
+];
+const HUB: &[Section] = &[
+    (-0.122,0.0,BRASS),(-0.122,0.041,BRONZE),(-0.109,0.055,EBONY),
+    (-0.096,0.055,BRASS),(-0.096,0.108,BRONZE),(-0.086,0.123,OAK),
+    (0.055,0.123,BRASS),(0.067,0.111,BRONZE),(0.067,0.073,IRON),
+    (0.326,0.073,IRON),(0.326,0.0,IRON),
+];
+const BOLT: &[Section] = &[
+    (0.0,0.014,IRON),(0.008,0.014,BRASS),(0.013,0.011,BRASS),(0.013,0.0,BRASS),
+];
+
+impl Mesh<'_> {
+    fn wheel(mut self) {
+        self.material = 8.0;
+        self.turn(CENTER,X,Y,40,RIM);
+        self.turn(CENTER,X,Y,24,HUB);
+        for i in 0..8 {
+            let ray = radial(Y,Z,i,8);
+            self.turn(CENTER,ray,X,8,SPOKE);
+            self.turn(CENTER,ray,X,8,HANDLE);
+            self.turn(CENTER-X*0.095+ray*0.081,X*(-1.0),ray,6,BOLT);
+        }
+    }
+}
+
+const BEARING: &[Section] = &[
+    (0.0,0.0,IRON),(0.0,0.121,BRONZE),(0.016,0.137,BRASS),
+    (0.053,0.137,BRONZE),(0.053,0.0,IRON),
+];
+const GIMBAL: &[Section] = &[
+    (0.18,0.028,BRONZE),(0.254,0.028,BRASS),(0.254,0.044,BRASS),
+    (0.267,0.044,BRONZE),(0.273,0.031,BRONZE),(0.273,0.0,BRONZE),
+];
+const BOWL: &[Section] = &[
+    (-0.161,0.0,BRONZE),(-0.145,0.106,BRONZE),(-0.085,0.186,BRASS),
+    (-0.012,0.207,BRONZE),(0.004,0.217,BRASS),(0.023,0.217,BRASS),
+    (0.030,0.210,BRASS),(0.030,0.205,BRONZE),(0.027,0.202,IRON),
+    (0.027,0.192,BRASS),(0.031,0.190,BRASS),(0.031,0.187,BRONZE),
+    (0.021,0.184,IRON),(0.004,0.184,BRASS),(0.0,0.181,ENAMEL),(0.0,0.0,ENAMEL),
+];
+const PIN: &[Section] = &[
+    (0.0,0.015,IRON),(0.014,0.015,BRASS),(0.02,0.011,BRASS),(0.02,0.0,BRASS),
+];
+
+impl Mesh<'_> {
+    fn pedestal(mut self) {
+        self.material = 7.0;
+        // The bearing sits forward of the wheel. Leave space between
+        // the deck bolts and the swept volume of the eight handles.
+        let p = Vec3::new(-12.77,0.0,4.36);
+        self.board(p+Z*0.044,Vec3::new(0.164,0.26,0.061),WALNUT);
+        self.board(p+Z*0.119,Vec3::new(0.146,0.199,0.017),BRONZE);
+        self.board(p+Z*0.60,Vec3::new(0.103,0.141,0.47),OAK);
+        self.board(p+Z*0.944,Vec3::new(0.113,0.15,0.023),BRASS);
+        self.board(p+Z*1.079,Vec3::new(0.124,0.163,0.101),WALNUT);
+        self.board(p+Z*1.192,Vec3::new(0.13,0.17,0.013),BRONZE);
+        self.turn(CENTER+X*0.176,X,Y,16,BEARING);
+        for side in [-1.0,1.0] {
+            let end = p+Y*(0.144*side)+Z*0.53;
+            self.board(end,Vec3::new(0.068,0.006,0.31),WALNUT);
+            for x in [-0.12,0.12] {
+                self.turn(p+X*x+Y*(0.226*side)+Z*0.105,Z,X,6,BOLT);
+            }
+        }
+    }
+
+    fn binnacle(mut self) {
+        let p = Vec3::new(-12.25,0.0,4.33);
+        self.board(p+Z*0.04,Vec3::new(0.239,0.308,0.058),EBONY);
+        self.board(p+Z*0.51,Vec3::new(0.19,0.259,0.42),WALNUT);
+        self.board(p+Z*0.91,Vec3::new(0.207,0.273,0.018),BRASS);
+        self.board(p+Z*0.962,Vec3::new(0.244,0.309,0.04),OAK);
+        let panel = p-X*0.194+Z*0.50;
+        self.board(panel,Vec3::new(0.008,0.194,0.34),EBONY);
+        self.board(panel-X*0.012,Vec3::new(0.007,0.17,0.313),OAK);
+        self.turn(panel+Y*0.12-X*0.019,X*(-1.0),Y,8,PIN);
+        for side in [-1.0,1.0] {
+            self.board(p+Y*(side*0.23)+Z*1.154,Vec3::new(0.052,0.021,0.167),BRONZE);
+            self.board(p+Y*(side*0.23)+Z*1.042,Vec3::new(0.073,0.044,0.042),BRASS);
+            self.turn(CARD,Y*side,X,10,GIMBAL);
+        }
+        self.turn(CARD,NORMAL,NORTH,48,BOWL);
+        self.dial();
+    }
+}
+
+#[test]
+fn original_steering_gear_ends_before_the_skylight() {
+    assert_eq!(FIRST%3,0);
+    assert_eq!(END%3,0);
+    let mut wheel = 0;
+    for (i,raw) in crate::hull().chunks_exact(14*4).enumerate() {
+        let x = f32::from_le_bytes(raw[..4].try_into().unwrap());
+        let m = f32::from_le_bytes(raw[32..36].try_into().unwrap());
+        if m==8.0 {
+            assert!((FIRST..END).contains(&i));
+            wheel += 1;
+        }
+        if (FIRST..END).contains(&i) {
+            assert!(m==7.0 || m==8.0);
+            assert!((-13.56..-12.0).contains(&x));
+        }
+        if i==FIRST-1 || i==END { assert!(!(-13.56..-12.0).contains(&x)); }
+    }
+    assert_eq!(wheel,2100);
+}
+
+#[test]
+fn vertices_match_the_hull_and_face_outward() {
+    let mut vertices = [[0.0;14];VERTICES];
+    let mut helm = Mesh { vertices: &mut vertices, cursor:0, material:8.0 };
+    helm.furnish();
+    assert_eq!(helm.cursor,VERTICES);
+    let mut contacts = [false;8];
+    let mut needles = 0;
+    let mut moving = 0;
+    let mut bars = 0;
+    for face in helm.vertices.chunks_exact(3) {
+        let point = |v: &[f32;14]| Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
+        let [a,b,c] = face else { unreachable!() };
+        let normal = (point(b)-point(a)).cross(point(c)-point(a));
+        assert!(normal.length()>1e-9);
+        for v in face {
+            assert!(v.iter().all(|f| f.is_finite()));
+            let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
+            assert!((n.length()-1.0).abs()<1e-5 && normal.dot(n)>0.0);
+            let p = point(v);
+            assert_eq!(v[8],a[8]);
+            if v[8]==8.0 {
+                let r = (p-Vec3::new(p.x,0.0,5.39)).length();
+                assert!(r<0.81);
+                if r>0.2 { assert!(p.x < -13.03); }
+                for (i,contact) in contacts.iter_mut().enumerate() {
+                    let (s,c) = math::sin_cos(i as f64*core::f64::consts::FRAC_PI_4);
+                    let palm = Vec3::new(-13.13,0.575*c,5.39+0.575*s);
+                    *contact |= (p-palm).length()<0.015;
+                }
+            } else if v[8]==12.0 {
+                // A rotation about NORMAL keeps this clearance at every heading.
+                let d = p-CARD;
+                assert!((d.dot(NORMAL)-0.008).abs()<1e-5);
+                assert!(d.length()<0.182);
+                if d.length()>0.1 {
+                    assert_eq!(d.dot(NORTH)>0.0,v[10]==RED[0]);
+                }
+                needles += 1;
+            } else if v[8]==14.0 {
+                let d = p-capstan::AXLE;
+                assert!((0.28..0.74).contains(&d.length()));
+                assert!(d.z.abs()<0.08);
+                bars += 1;
+            } else if v[8]==13.0 {
+                let d = p-capstan::AXLE;
+                assert!(d.x*d.x+d.y*d.y < 1.16*1.16);
+                assert!((4.0..5.22).contains(&p.z));
+                moving += 1;
+            } else {
+                assert_eq!(v[8],7.0);
+                assert!(p.x > -12.95);
+            }
+        }
+    }
+    assert!(contacts.iter().all(|p| *p));
+    assert_eq!(needles,6);
+    assert_eq!(moving,capstan::ROTATING);
+    assert_eq!(bars,capstan::LEVERS);
+}

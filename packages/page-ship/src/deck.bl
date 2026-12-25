@@ -9,6 +9,14 @@ const SPOTS: usize = JOBS+23*8;
 const HATCH: usize = 114;
 type Point = [f64;3];
 
+// Half-width available to the centre of a walker inside the rail.
+fn rail(x:f64) -> f64 {
+    let t = (x+19.0)/36.0;
+    let fraction = if t>0.55 { 1.0-math::pow((t-0.55)/0.45,2.4) }
+        else { let v = (t*2.0).min(1.0); 0.8+0.2*v*v*(3.0-2.0*v) };
+    4.7*0.88*fraction-0.42
+}
+
 fn short(at: usize) -> usize {
     let mut raw = [0;2];
     raw.copy_from_slice(&DATA[at..at+2]);
@@ -33,7 +41,27 @@ fn spots(task: usize) -> core::ops::Range<usize> {
 fn duration(task: usize) -> f64 { short(JOBS+task*8+4) as f64 }
 fn room(task: usize) -> usize { short(JOBS+task*8+6) }
 fn anchor(spot: usize) -> usize { short(SPOTS+26*spot) }
-fn station(spot: usize) -> Point { point(SPOTS+26*spot+2) }
+fn station(spot: usize) -> Point {
+    if spot == 0 { return [-13.53,0.0,4.4915]; }
+    let p = point(SPOTS+26*spot+2);
+    if spots(18).contains(&spot) { shroud(anchor(spot),p) } else { p }
+}
+
+// The navigation graph keeps its original edge costs. For the feet, match
+// the port fan in page-ocean's rigging, leaving the deck and yards fixed.
+// Only points reached entirely by climbing are on the shrouds.
+fn shroud(n: usize, p: Point) -> Point {
+    if p[1] <= 0.0 || deck(n) { return p; }
+    let begin = short(28*n+24);
+    let count = short(28*n+26) & 32767;
+    for e in begin..begin+count {
+        if short(EDGES+12*e+2) != 2 { return p; }
+    }
+    let (base,height) = if p[0] > 5.0 { (10.2,29.0) }
+        else if p[0] > -6.0 { (-0.5,33.0) } else { (-11.0,25.0) };
+    let (tip,y) = if p[2] > height*0.58 { (base-0.85,0.12) } else { (base-0.6,0.55) };
+    [tip+0.50*(p[0]-tip)-0.47*(p[1]-y),p[1],p[2]]
+}
 fn facing(spot: usize) -> f64 {
     let at = SPOTS+191*26+spot*16;
     math::atan2(real(at+8),real(at))
@@ -51,7 +79,9 @@ impl Leg {
     // A work station can be a few steps from its navigation node. Keep
     // that precise target with the leg when the sailor changes direction.
     fn point(self) -> Point {
-        if let Some(spot) = self.spot { station(spot as usize) } else { node(self.n) }
+        if let Some(spot) = self.spot { return station(spot as usize); }
+        let p = node(self.n);
+        if self.mode == 2 { shroud(self.n,p) } else { p }
     }
 }
 #[derive(Clone,Copy,Default)]
@@ -153,25 +183,29 @@ impl Path {
         Some(())
     }
 
-    fn walk(mut self, dt: f64, index: usize, rush: bool) {
-        self.speed = 0.0;
+    fn walk(mut self, dt: f64, index: usize, rush: bool, pace: f64) {
         let mut left = dt;
         while left > 0.0 {
             let Some(leg) = self.next() else { break; };
             let p = leg.point();
             let d = distance(self.at,p);
-            let speed = match leg.mode {
+            let cruise = match leg.mode {
                 0 => if rush { 3.1 } else { 1.35 },
                 1 => if rush { 1.7 } else { 1.0 },
                 2 => if rush { 2.3 } else { 1.2 },
                 _ => 1.1,
             }*(0.92+(index%5) as f64*0.04);
+            // Ease into a stride, brake to a stop at the final station,
+            // and shed speed before transferring onto the ratlines.
+            let limit = if self.left == 1 { cruise.min(math::sqrt(10.0*d)) } else { cruise };
+            let speed = (self.speed+(limit-self.speed)*physics::response(8.0,left)).min(cruise*pace);
+            if speed <= 0.0 && d >= 1e-3 { self.speed = 0.0; break; }
             let go = d.min(left*speed);
             self.stride += go;
             self.speed = speed;
             let dx = p[0]-self.at[0];
             let dy = p[1]-self.at[1];
-            left -= go/speed;
+            if speed > 0.0 { left -= go/speed; }
             if d < 1e-3 || go >= d-1e-4 {
                 self.at = p;
                 self.n = leg.n;
@@ -180,7 +214,7 @@ impl Path {
                 for i in 0..3 { self.at[i] += (p[i]-self.at[i])*(go/d); }
             }
             if leg.mode == 2 {
-                self.target = math::atan2(if self.at[1] > 0.0 { -1.0 } else { 1.0 },-0.25);
+                self.target = if self.at[1] > 0.0 { -core::f64::consts::FRAC_PI_2 } else { core::f64::consts::FRAC_PI_2 };
             } else if leg.mode == 3 {
                 self.target = facing(spots(2).start);
             } else if d <= 0.05 {
@@ -189,6 +223,54 @@ impl Path {
                 self.target = math::atan2(dy,dx);
             }
         }
+        if self.left == 0 { self.speed = 0.0; }
+    }
+}
+
+// The graph measures a single edge from the last deck node to the
+// foot of the shroud. Walk across the planks before stepping over the
+// rail. Descending retraces exactly the same curve.
+#[derive(Clone,Copy)]
+type Landing(inside:Point, foot:Point, progress:f64)
+
+impl Landing {
+    fn point(self) -> Point {
+        let [x,y,z] = self.inside;
+        let [a,b,c] = self.foot;
+        let t = self.progress;
+        let walk = (2.0*t).min(1.0);
+        let lift = (2.0*t-1.0).max(0.0);
+        [x+(a-x)*walk,y+(b-y)*t,z+(c-z)*lift]
+    }
+}
+
+impl Path {
+    fn landing(self) -> Option<Landing> {
+        let leg = self.next()?;
+        if leg.mode!=2 || deck(self.n)==deck(leg.n) { return None; }
+        let (inside,foot) = if deck(self.n) { (node(self.n),leg.point()) }
+            else { (leg.point(),shroud(self.n,node(self.n))) };
+        let progress = ((self.at[1]-inside[1])/(foot[1]-inside[1])).clamp(0.0,1.0);
+        Some(Landing(inside:inside,foot:foot,progress:progress))
+    }
+}
+
+#[test]
+fn wheel_and_port_ratlines_match_the_rig() {
+    // The wheel is 53 cm forward of the helmsman's feet.
+    assert!((station(0)[0]+13.53).abs() < 1e-6);
+    assert_eq!(facing(0),0.0);
+    let mut path = Path::default();
+    path.n = HATCH;
+    path.at = node(HATCH);
+    path.route(spots(2).start).unwrap();
+    let foot = path.legs[..path.left].iter().rev().find(|leg| leg.mode == 2).unwrap();
+    let p = node(foot.n);
+    assert!(p[1] > 3.0);
+    assert!((foot.point()[0]-(9.6+0.5*(p[0]-9.6)-0.47*(p[1]-0.55))).abs() < 1e-8);
+    // The braced yards themselves must stay put.
+    for leg in &path.legs[..path.left] {
+        if leg.mode == 3 { assert_eq!(leg.point(),node(leg.n)); }
     }
 }
 
@@ -202,7 +284,7 @@ fn rerouting_keeps_the_exact_destination_of_the_current_step() {
     let start = path.at;
     let before = distance(start,station(first));
     path.route(spots(18).start).unwrap();
-    path.walk(0.02,1,false);
+    path.walk(0.02,1,false,1.0);
     assert!(distance(path.at,station(first)) < before);
 }
 
@@ -233,7 +315,7 @@ fn every_reachable_node_has_a_route_back_to_the_hatch() {
         path.n = n;
         path.at = node(n);
         path.home().unwrap();
-        path.walk(180.0,0,true);
+        path.walk(180.0,0,true,1.0);
         assert_eq!(path.at,node(HATCH));
     }
 }
@@ -245,7 +327,7 @@ fn every_station_is_reachable_from_the_hatch() {
         path.n = HATCH;
         path.at = node(HATCH);
         path.route(i).unwrap();
-        path.walk(180.0,0,false);
+        path.walk(180.0,0,false,1.0);
         assert_eq!(path.at,station(i));
     }
 }

@@ -1,0 +1,78 @@
+//! The aft cabin sits between the quarterdeck and the gun deck. Stern
+//! lights, quarter galleries and the skylight all look into the same room.
+use math::{Aabb3,Vec3};
+
+mod lights;
+mod joinery;
+mod navigation;
+
+/// Lantern suspension points in ship space, in metres, followed by
+/// each drop from the pivot to the centre of its light.
+pub const PIVOTS: [[f64;3];3] = [[-18.44,0.0,4.35],[-17.29,2.25,4.20],[-17.29,-2.25,4.20]];
+pub const DROPS: [f64;3] = [0.97,0.70,0.70];
+
+// The shader reads a finish from the second material lane. Only the
+// lanterns have a nonzero joint. Their suspension points are fixed.
+type Finish = ([f32;3],f32);
+type Section = (f64,f64,Finish);
+type Point = [f64;3];
+const OAK: Finish = ([0.26,0.115,0.046],0.0);
+const BEAM: Finish = ([0.059,0.023,0.011],0.0);
+const WALNUT: Finish = ([0.139,0.044,0.015],0.0);
+const PAINT: Finish = ([0.009,0.056,0.071],0.0);
+const BRASS: Finish = ([0.54,0.26,0.057],1.0);
+const BRONZE: Finish = ([0.115,0.054,0.022],1.0);
+const INK: Finish = ([0.014,0.012,0.016],2.0);
+const LINEN: Finish = ([0.52,0.45,0.32],2.0);
+const RED: Finish = ([0.18,0.018,0.012],2.0);
+const TEAL: Finish = ([0.012,0.091,0.122],2.0);
+const X: Vec3 = Vec3::new(1.0,0.0,0.0);
+const Y: Vec3 = Vec3::new(0.0,1.0,0.0);
+const Z: Vec3 = Vec3::new(0.0,0.0,1.0);
+
+pub const VERTICES: usize = joinery::COUNT+navigation::COUNT+lights::COUNT;
+pub type Cabin(vertices: [[f32;14];VERTICES])
+type Mesh<'a>(vertices:&'a mut [[f32;14]], cursor:usize, joint:f32)
+
+impl Cabin {
+    /// Same interleaved vertex format as the hull. Bake once per upload.
+    pub fn furnish(mut self) {
+        let mut mesh = Mesh { vertices:&mut self.vertices, cursor:0, joint:0.0 };
+        mesh.joinery();
+        debug_assert_eq!(mesh.cursor,joinery::COUNT);
+        mesh.navigation();
+        debug_assert_eq!(mesh.cursor,joinery::COUNT+navigation::COUNT);
+        mesh.lamps();
+        debug_assert_eq!(mesh.cursor,VERTICES);
+    }
+}
+
+impl Mesh<'_> {
+    fn emit(mut self, p:Vec3, n:Vec3, finish:Finish) {
+        let [x,y,z] = p.to_array().map(|v|v as f32);
+        let [nx,ny,nz] = n.to_array().map(|v|v as f32);
+        let ([r,g,b],kind) = finish;
+        if let Some(slot) = self.vertices.get_mut(self.cursor) {
+            *slot = [x,y,z,nx,ny,nz,x+y,z,11.0,kind,r,g,b,self.joint];
+        }
+        self.cursor += 1;
+    }
+
+    fn face(mut self, p:Vec3, q:Vec3, s:Vec3, t:Vec3, finish:Finish) {
+        let n = (q-p).cross(t-p).normalized().unwrap_or(Vec3::ZERO);
+        for point in [p,q,s,p,s,t] { self.emit(point,n,finish); }
+    }
+
+    fn board(mut self, lo:Point, hi:Point, finish:Finish) {
+        let board = Aabb3::new(Vec3::from_array(lo),Vec3::from_array(hi));
+        for [p,q,s,t] in board.faces() { self.face(p,q,s,t,finish); }
+    }
+
+    fn turn(mut self, p:Vec3, axis:Vec3, seam:Vec3, sides:usize, sections:[Section]) {
+        let valid = math::revolve(p,axis,seam,sides,sections,|v,n,color| self.emit(v,n,color));
+        debug_assert!(valid.is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests;

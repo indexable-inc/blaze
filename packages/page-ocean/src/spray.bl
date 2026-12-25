@@ -1,0 +1,98 @@
+//! The page edge and the spray over the bow. The ghost target is bottom-up,
+//! so the shadow and page mask share the screen triangle's original UVs.
+pub const SOURCE: &str = r#"
+@group(0) @binding(15) var ghost: texture_2d<f32>;
+
+@fragment fn paper(pixel: Quad) -> @location(0) vec4f {
+    let aspect = vec2f(u.A, 1.0);
+    let p = (pixel.v * 2.0 - 1.0) * aspect;
+    let d = slash(p);
+    let width = fwidth(d);
+    let outside = smoothstep(-width, width, d);
+    if (u.part != 1.0) {
+        return vec4f(0.0, 0.0, 0.0, outside);
+    }
+
+    // The silhouette casts a soft shadow only on the page beyond the cut.
+    var shadow = 0.0;
+    if (d > 0.0) {
+        let strength = min(1.0, u.over * 2.4);
+        for (var i = 0u; i < 28u; i++) {
+            let angle = f32(i) * 2.4;
+            let radius = sqrt(f32(i) + 0.5) * 0.0095;
+            let offset = vec2f(cos(angle), sin(angle)) * radius;
+            let uv = (p + vec2f(-0.035, 0.055) + offset) / aspect * 0.5 + 0.5;
+            shadow += strength * textureSampleLevel(ghost, smoothSampler, uv, 0.0).r;
+        }
+    }
+    return vec4f(0.0, 0.0, 0.0, shadow / 28.0 * mix(0.30, 0.50, u.night) * outside);
+}
+
+struct SprayVertex {
+    @builtin(position) pos: vec4f,
+    @location(0) corner: vec2f,
+    @location(1) opacity: f32,
+    @location(2) mist: f32,
+}
+
+@vertex fn drops(@builtin(vertex_index) id: u32) -> SprayVertex {
+    // A launch records the heading, instant, waterline and relative entry
+    // speed. Each pair of drops leaves opposite faces of the same bow.
+    let point = id / 6u;
+    let launch = u.spray[point / 16u];
+    let n = point % 16u;
+    let age = max(0., u.time - 46.3 - launch.y);
+    let impact = min(launch.w, 5.5);
+    let hidden = SprayVertex(vec4f(2, 2, 2, 1), vec2f(0), 0., 0.);
+    if f32(n) >= round((impact - .8) * 5.) { return hidden; }
+
+    let seed = bitcast<u32>(launch.y) + n * 8u;
+    let mist = step(.57, waveRandom(seed));
+    let life = 1. - smoothstep(.22, 1.16 + .44 * waveRandom(seed + 1u), age);
+    if life <= 0. { return hidden; }
+    let along = vec2f(cos(launch.x), sin(launch.x));
+    let across = vec2f(-along.y, along.x) * select(-1., 1., n % 2u == 0u);
+    let x = 16.1 + 1.35 * waveRandom(seed + 2u);
+    let start = x * along + (wide(x) + .54 * waveRandom(seed + 3u)) * across;
+    let eject = across * (2.1 + .55 * impact + 2.7 * waveRandom(seed + 4u))
+              + along * u.speed * (.42 * waveRandom(seed + 5u) - .12);
+    let up = (2.9 + 1.28 * impact) * (.53 + .61 * waveRandom(seed + 6u));
+
+    // Integrate gravity and linear drag against the wind. Finer spray
+    // drifts faster. Subtract the ship's advance in the moving frame.
+    let air = vec2f(cos(u.dir), sin(u.dir)) * (u.wind * .52);
+    let shipSpeed = normalize(u.body[0].xy) * u.speed;
+    let tau = mix(1.75, .74, mist);
+    let terminal = vec3f(air, -9.81 * tau);
+    let transient = vec3f(eject, up) - terminal;
+    let decay = exp(-age / tau);
+    let drift = terminal - vec3f(shipSpeed, 0.);
+    let travel = age * drift + tau * (1. - decay) * transient;
+    let q = vec3f(start, launch.z) + travel - u.eye;
+    let f = dot(q, u.F);
+    if f < 4. { return hidden; }
+
+    // Stretch in the projected direction of flight over a short exposure.
+    // The minimum pixel width keeps small beads visible on a phone.
+    let velocity = drift + decay * transient;
+    let motion = vec2f(dot(velocity, u.Q), dot(velocity, u.U));
+    let axis = motion / max(length(motion), .001);
+    let corner = quadCorners[id % 6u];
+    let meters = 2. * u.T * f / u.view.y;
+    let radius = max(.77 * meters, mix(.045 + .055 * waveRandom(seed + 7u), .20 + .45 * age, mist));
+    let offset = radius * vec2f(-axis.y, axis.x) * corner.x
+               + (radius * axis + motion * .014) * corner.y;
+    let xy = (vec2f(dot(q, u.Q), dot(q, u.U)) + offset) / (u.T * vec2f(u.A, 1.));
+    let opacity = life * mix(.75, .21, mist);
+    return SprayVertex(vec4f(xy, clipDepth(f), f), corner, opacity, mist);
+}
+
+@fragment fn droplet(pixel: SprayVertex) -> @location(0) vec4f {
+    let r = dot(pixel.corner, pixel.corner);
+    let edge = mix(.22, 0., pixel.mist);
+    let alpha = pixel.opacity * (1. - smoothstep(edge, 1., r));
+    let shine = (1. - pixel.mist) * (1. - smoothstep(0., .55, r));
+    let color = mix(vec3f(.69, .80, .88), vec3f(1., .94, .80), shine);
+    return vec4f(color, 1.) * alpha;
+}
+"#;
