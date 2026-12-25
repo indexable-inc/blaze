@@ -5,6 +5,7 @@
 //! be differentially verified bit-for-bit (`Map -> Reduce`) and within `1e-5` (online-softmax
 //! `FusedFlashAttention`).
 
+use blaze_int::Int as _;
 use core::fmt;
 
 use crate::gpu::{
@@ -630,11 +631,6 @@ fn f64_to_i64(value: f64) -> i64 {
     }
 }
 
-fn i64_to_f64(value: i64) -> f64 {
-    let rounded = u64_to_f64(value.unsigned_abs());
-    if value < 0 { -rounded } else { rounded }
-}
-
 /// Pure `#![no_std]` deterministic `exp(x)` for `f32` via `f64` Cody-Waite range reduction and
 /// degree-9 Taylor polynomial (`< 1 ULP` across the entire finite `f32` domain, zero `libm`).
 #[inline]
@@ -686,7 +682,7 @@ fn sin_cos_f64(theta: f64) -> (f64, f64) {
 
     let q_float = theta * INV_HALF_PI;
     let q_i64 = f64_to_i64(if q_float >= 0.0 { q_float + 0.5 } else { q_float - 0.5 });
-    let r = theta - i64_to_f64(q_i64) * HALF_PI;
+    let r = theta - q_i64.round_to::<f64>() * HALF_PI;
 
     let r2 = r * r;
     let s = -1.0 / 39_916_800.0 + r2 * (1.0 / 6_227_020_800.0);

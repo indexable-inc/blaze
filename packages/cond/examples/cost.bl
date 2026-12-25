@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+use blaze_int::Int as _;
 use core::{hint::black_box, time::Duration};
 
 use blaze_cond::{
@@ -175,18 +176,6 @@ fn since(clock: &Clock, from: Instant) -> Result<Duration, Error> {
     clock.now().since(from).ok_or_else(|| Error::new("monotonic clock moved backwards"))
 }
 
-/// Converts a `u64` count to `f64` without numeric `as` casts.
-fn u64_f64(value: u64) -> f64 {
-    let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
-    let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(u32::MAX);
-    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-}
-
-/// Converts a `usize` count to `f64` without numeric `as` casts.
-fn usize_f64(value: usize) -> f64 {
-    u64_f64(u64::try_from(value).unwrap_or(u64::MAX))
-}
-
 /// Elapsed nanoseconds as `f64` without numeric `as` casts.
 fn duration_ns(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1e9
@@ -194,7 +183,7 @@ fn duration_ns(duration: Duration) -> f64 {
 
 /// Nanoseconds from `start` to now, a `n`th each.
 fn ns(clock: &Clock, start: Instant, n: usize) -> Result<f64, Error> {
-    Ok(duration_ns(since(clock, start)?) / usize_f64(n.max(1)))
+    Ok(duration_ns(since(clock, start)?) / n.max(1).round_to::<f64>())
 }
 
 fn measure(cx: &Cx, out: &Out, clock: &Clock, src: &Dir<ReadOnly>, path: &str, mem: &Mem) -> Result<(), Error> {
@@ -272,7 +261,7 @@ using alloc: Alloc<'_>
     let after = bdd.stats();
     let steps = after.steps - before.steps;
     let hits = after.hits - before.hits;
-    let step_ns = duration_ns(since(clock, start)?) / u64_f64((steps + hits).max(1));
+    let step_ns = duration_ns(since(clock, start)?) / (steps + hits).max(1).round_to::<f64>();
 
     let mut distinct = conds;
     sort_unique(&mut distinct);
@@ -385,7 +374,7 @@ using alloc: Alloc<'_>
             bdd.nodes(),
             valid_nodes,
             bdd.bytes() / 1024,
-            usize_f64(total) / usize_f64(distinct.len().max(1)),
+            total.round_to::<f64>() / distinct.len().max(1).round_to::<f64>(),
             most
         ),
     )?;
@@ -471,11 +460,11 @@ using alloc: Alloc<'_>
         cx,
         format_args!(
             "  and/or: {:.2} M ops/s, {:.0} ns/op, {:.1} ite steps + {:.1} hits an op, {:.1} ns per step (a step that missed the cache, the hits' time in it); arena now {} nodes, {} MB",
-            usize_f64(ops) / el.as_secs_f64().max(1e-9) / 1e6,
-            duration_ns(el) / usize_f64(ops),
-            u64_f64(steps) / usize_f64(ops),
-            u64_f64(hits) / usize_f64(ops),
-            duration_ns(el) / u64_f64(steps.max(1)),
+            ops.round_to::<f64>() / el.as_secs_f64().max(1e-9) / 1e6,
+            duration_ns(el) / ops.round_to::<f64>(),
+            steps.round_to::<f64>() / ops.round_to::<f64>(),
+            hits.round_to::<f64>() / ops.round_to::<f64>(),
+            duration_ns(el) / steps.max(1).round_to::<f64>(),
             bdd.nodes(),
             bdd.bytes() >> 20
         ),
@@ -484,8 +473,8 @@ using alloc: Alloc<'_>
         cx,
         format_args!(
             "  implies: {:.2} M ops/s ({held} of {ops} held); restrict: {:.2} M ops/s",
-            usize_f64(ops) / imp.as_secs_f64().max(1e-9) / 1e6,
-            usize_f64(ops) / res.as_secs_f64().max(1e-9) / 1e6
+            ops.round_to::<f64>() / imp.as_secs_f64().max(1e-9) / 1e6,
+            ops.round_to::<f64>() / res.as_secs_f64().max(1e-9) / 1e6
         ),
     )?;
     Ok(())

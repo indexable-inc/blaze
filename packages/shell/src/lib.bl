@@ -35,18 +35,12 @@ pub mod view;
 pub mod yazi;
 pub mod zoxide;
 
+use blaze_int::Int as _;
 use blaze_sys::posix::proc::{WaitFlags, wait_pid};
 
 /// Widen file limits in const contexts where From is unavailable.
 pub(crate) const fn usize_to_u64(value: usize) -> u64 {
-    #[cfg(target_pointer_width = "64")]
-    let bytes = value.to_le_bytes();
-    #[cfg(target_pointer_width = "32")]
-    let bytes = {
-        let [a, b, c, d] = value.to_le_bytes();
-        [a, b, c, d, 0, 0, 0, 0]
-    };
-    u64::from_le_bytes(bytes)
+    blaze_int::Cast::<usize, u64>::widen(value)
 }
 
 pub(crate) fn u32_to_usize(value: u32) -> usize {
@@ -103,9 +97,7 @@ pub fn finite_f32(value: f64) -> f32 {
 
 /// All integer coordinates through 2^24 are represented exactly by f32.
 pub(crate) fn count_f32(value: usize) -> f32 {
-    let count = value.min(1 << f32::MANTISSA_DIGITS);
-    let [a, b, c, d, ..] = count.to_le_bytes();
-    f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
+    value.min(1 << f32::MANTISSA_DIGITS).round_to()
 }
 
 /// The worker closure owns this guard even when thread creation fails and

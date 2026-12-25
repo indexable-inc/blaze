@@ -50,23 +50,12 @@ pub use crate::{
     syntax_kind::SyntaxKind,
 };
 
-/// Expand a token offset or bit count, including in const tables.
-#[inline]
-const fn wide(n: u32) -> usize {
-    let [a, b, c, d] = n.to_le_bytes();
-    #[cfg(target_pointer_width = "64")]
-    { usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0]) }
-    #[cfg(target_pointer_width = "32")]
-    { usize::from_le_bytes([a, b, c, d]) }
-    #[cfg(target_pointer_width = "16")]
-    { usize::from_le_bytes([a, b]) }
-}
+use blaze_int::idx as wide;
 
 /// Extract a kind from a masked word.
 #[inline]
 fn low_u16(word: u32) -> u16 {
-    let [lo, hi, ..] = word.to_le_bytes();
-    u16::from_le_bytes([lo, hi])
+    blaze_int::Cast::<u32, u16>::truncate(word)
 }
 
 /// Borrow a complete fixed-width prefix, leaving short input to the scalar path.

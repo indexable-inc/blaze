@@ -11,6 +11,7 @@
 //! - **Previous-run ledger (`RunRecord` / `RunComparison`)**: deterministic binary persistence
 //!   and run-over-run trend tables (`duration`, `cache hit %`, `memory`, `throughput/core`).
 
+use blaze_int::Int as _;
 use core::fmt;
 
 use crate::palette::{Depth, Ground, Token, sgr};
@@ -51,10 +52,7 @@ fn decorated(text: &str, links: bool) -> std::borrow::Cow<'_, str> {
 
 // Each half and its binary scale are exact. Only the final addition rounds.
 fn display_number(value: u64) -> f64 {
-    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
-    let high = u32::from_le_bytes([e, f, g, h]);
-    let low = u32::from_le_bytes([a, b, c, d]);
-    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+    value.round_to()
 }
 
 /// Formats a byte count cleanly with binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).

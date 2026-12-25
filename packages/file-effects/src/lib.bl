@@ -19,7 +19,7 @@ use blaze_own::Share as _;
 
 use blaze_core::handle::{Dir, File, ReadWrite, Unflushed};
 use blaze_core::request::{
-    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, LockOutcome, OpenOpts,
+    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, OpenOpts,
     RenameFlushedOpts, WriteFromOpts,
 };
 
@@ -105,47 +105,6 @@ enum AtomicPublishState<'io, 'a> {
     ClosingUnexpected {
         extra: Option<FsRequest<'io, 'a>>,
     },
-}
-
-fn cleanup_unexpected_fs_answer<'io, 'a>(answer: FsAnswer<'io, 'a, '_>) -> Option<FsRequest<'io, 'a>> {
-    match answer {
-        FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
-        FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
-        FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
-        FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
-        FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
-        FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
-            filled.buf.release();
-            None
-        }
-        FsAnswer::ReadInto(Err(be))
-        | FsAnswer::ReadAll(Err(be))
-        | FsAnswer::Written(Err(be))
-        | FsAnswer::WrittenDurable(Err(be)) => {
-            be.buf.release();
-            None
-        }
-        FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
-            buf.release();
-            None
-        }
-        FsAnswer::OpenedWrite(Err(_))
-        | FsAnswer::OpenedRead(Err(_))
-        | FsAnswer::Closed(_)
-        | FsAnswer::Read(_)
-        | FsAnswer::Renamed(_)
-        | FsAnswer::SyncedDir(_)
-        | FsAnswer::Stat(_)
-        | FsAnswer::Listed(_)
-        | FsAnswer::Removed(_)
-        | FsAnswer::MadeDir(_)
-        | FsAnswer::RemovedDir(_)
-        | FsAnswer::Truncated(_)
-        | FsAnswer::Locked(Ok(LockOutcome::Contended))
-        | FsAnswer::Locked(Err(_))
-        | FsAnswer::Unlocked(_)
-        | FsAnswer::CopiedData(_) => None,
-    }
 }
 
 /// Explicit sans-IO [`Machine`] that durably publishes bytes to a target path via:
@@ -332,7 +291,7 @@ impl<'io, 'a> Machine for AtomicPublishMachine<'io, 'a> {
                     | AtomicPublishState::ClosingToCleanup { .. }
                     | AtomicPublishState::RemovingTmp { .. } => None,
                 };
-                let second = cleanup_unexpected_fs_answer(answer);
+                let second = answer.release();
                 match (first, second) {
                     (Some(req), extra) => Turn::Ask {
                         request: req,

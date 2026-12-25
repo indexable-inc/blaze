@@ -2,6 +2,7 @@
 
 #![blaze::limit(io)]
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 use core::{cmp::Ordering, fmt, ops::ControlFlow};
 
@@ -71,10 +72,7 @@ impl Int {
         if width.saturating_sub(magnitude.trailing_zeros()) > f64::MANTISSA_DIGITS {
             return None;
         }
-        let [a, b, c, d, e, f, g, h] = magnitude.to_le_bytes();
-        let lo = u32::from_le_bytes([a, b, c, d]);
-        let hi = u32::from_le_bytes([e, f, g, h]);
-        let exact = f64::from(hi) * 4_294_967_296.0 + f64::from(lo);
+        let exact = magnitude.round_to::<f64>();
         Some(if self.is_negative() { -exact } else { exact })
     }
 }

@@ -43,6 +43,11 @@ impl<L: Language> fmt::Debug for SyntaxToken<L> {
 }
 
 impl<L: Language> SyntaxNode<L> {
+    /// This node, borrowed from its tree: `Copy`, and nothing is counted to walk from it.
+    pub fn as_view(&self) -> crate::view::Node<'_, L> {
+        self.raw.as_view()
+    }
+
     pub fn kind(&self) -> L::Kind {
         L::kind_from_raw(self.raw.kind())
     }

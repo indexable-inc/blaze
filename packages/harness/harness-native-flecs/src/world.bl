@@ -723,15 +723,6 @@ fn is_http_tchar(b: u8) -> bool {
         )
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn find_explorer_header_end(raw: &[u8]) -> Result<(usize, usize), ExplorerReject> {
     if raw.is_empty() {
         return Err(ExplorerReject::BadRequest("empty HTTP request"));
@@ -775,7 +766,7 @@ fn validate_percent_encoded(
             let (Some(&h), Some(&l)) = (bytes.get(i.saturating_add(1)), bytes.get(i.saturating_add(2))) else {
                 return Err(ExplorerReject::BadRequest("truncated percent escape in target"));
             };
-            let (Some(hi), Some(lo)) = (hex_nibble(h), hex_nibble(l)) else {
+            let (Some(hi), Some(lo)) = (blaze_hex::nibble(h), blaze_hex::nibble(l)) else {
                 return Err(ExplorerReject::BadRequest("invalid hex in percent escape"));
             };
             let byte = (hi << 4) | lo;

@@ -77,15 +77,7 @@ fn wide(at: u32) -> usize {
 /// Keep the low word of a native count, as in the packed tree format.
 #[inline]
 fn low_word(n: usize) -> u32 {
-    #[cfg(target_pointer_width = "16")]
-    {
-        u32::from(u16::from_le_bytes(n.to_le_bytes()))
-    }
-    #[cfg(not(target_pointer_width = "16"))]
-    {
-        let [a, b, c, d, ..] = n.to_le_bytes();
-        u32::from_le_bytes([a, b, c, d])
-    }
+    blaze_int::Cast::<usize, u32>::truncate(n)
 }
 
 /// Every how many elements a start is kept.
