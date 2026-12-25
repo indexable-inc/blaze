@@ -131,6 +131,35 @@ fn a_turn_takes_the_short_arc_at_the_same_rate_across_frame_sizes() {
 }
 
 #[test]
+fn opposing_traffic_waits_at_the_ends_of_the_channel() {
+    let mut crew = Watch::default();
+    for q in &mut crew.hands { q.away = true; }
+    for i in 0..2 {
+        let q = &mut crew.hands[i];
+        q.slot = FREE;
+        q.away = false;
+        q.path.n = if i==0 { 210 } else { 253 };
+        q.path.legs[0] = deck::Leg(n:if i==0 { 253 } else { 210 },mode:2,spot:None);
+        q.path.left = 1;
+    }
+    // First sailor has rounded the gate, has yet to enter it, or
+    // can set off again after the descending sailor clears it.
+    for (outward,inward,moving) in [(0.7,0.95,[true,false]),(0.15,0.95,[false,true]),(0.15,0.1,[true,true])] {
+        for i in 0..2 {
+            let q = &mut crew.hands[i];
+            let l = q.path.transfer().unwrap();
+            let t = if i==0 { outward } else { inward };
+            for k in 0..3 { q.path.at[k] = l.inside[k]+(l.foot[k]-l.inside[k])*t; }
+        }
+        for i in 0..2 {
+            let mut q = crew.hands[i];
+            crew.walk(mut q,i,1.0/30.0,true);
+            assert_eq!(q.path.speed>0.0,moving[i]);
+        }
+    }
+}
+
+#[test]
 fn the_turn_onto_a_flight_begins_before_the_last_short_link() {
     let crew = Watch::default();
     let mut q = Sailor::default();

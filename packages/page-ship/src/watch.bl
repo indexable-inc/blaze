@@ -317,6 +317,7 @@ impl Watch {
             let stairs = q.path.left.checked_sub(2).and_then(|k|q.path.legs.get(k))
                 .filter(|l| leg.mode==0 && l.mode==1);
             let mut yield_lane = false;
+            let mut yield_gate = false;
             for (i,o) in self.hands.iter().enumerate() {
                 if i == index || o.hidden || o.away { continue; }
                 let x = o.path.at[0]-at[0];
@@ -353,6 +354,19 @@ impl Watch {
                     continue;
                 }
                 if leg.mode == 2 && (p[2]-at[2]).abs() > 0.01 {
+                    // The short turn between gate and shroud is single
+                    // file. A sailor already boarding finishes first.
+                    // Otherwise keep the deck approach open for descent.
+                    if o.path.n==leg.n && o.path.next().is_some_and(|l|l.mode==2 && l.n==q.path.n)
+                        && let Some(a) = q.path.crossing() && let Some(b) = o.path.crossing() {
+                        let (outward,inward) = if up>0.0 { (a,b) } else { (b,a) };
+                        if inward.progress>=0.5 && (up>0.0)==(outward.progress<0.5) {
+                            yield_gate = true;
+                            pace = 0.0;
+                        }
+                        by[0] = up*0.36;
+                        continue;
+                    }
                     if x.abs() > 0.9 || y.abs() > 1.2 || z.abs() > 2.8 { continue; }
                     if let Some(other) = o.path.next() {
                         if other.mode == 2 && (other.point()[2]-o.path.at[2])*up > 0.0 {
@@ -388,7 +402,9 @@ impl Watch {
             if yield_lane {
                 by = [0.32*dy/d,-0.32*dx/d];
             }
-            if leg.mode==2 && deck::deck(q.path.n) && pace<1.0 {
+            if yield_gate && up>0.0 {
+                by = [0.0,-dy.signum()*0.36];
+            } else if leg.mode==2 && deck::deck(q.path.n) && pace<1.0 {
                 // Line up in order of clearance, the first hand nearest
                 // the shroud, the next a half-step back from the rail.
                 let rank = ahead as f64;
@@ -492,10 +508,9 @@ impl Footing {
         let mode = q.path.next().map_or(0,|leg| leg.mode);
         let landing = q.path.landing();
         let aloft = mode>=2 && landing.is_none_or(|s| s.progress>=0.5);
-        let reach = landing.map_or(0.72,|s| {
-            let across = (s.foot[1]-q.path.at[1]).abs()+0.08;
-            math::sqrt((0.79*0.79-across*across).max(0.0)).min(s.lane())
-        });
+        // The lane already accounts for reach at first grip. Applying a
+        // reach circle on the walk out to the line collapses it to zero.
+        let reach = landing.map_or(0.72,|s| s.lane());
         let mut foot = Footing(at:q.path.at,offset:q.offset,moving:q.path.left>0,
             stair:mode==1,aloft:aloft,old:old,reach:reach,limit:limit);
         if foot.moving { foot.bound(); }
@@ -792,7 +807,8 @@ fn a_short_watch_keeps_the_wheel_and_reefs_with_two_hands() {
             assert_eq!(hands,2.0);
         }
     }
-    assert!(worked);
+    assert!(worked,"short watch routes (job, from, to, position, offset, wait) {:?}",
+        [crew.hands[2],crew.hands[3]].map(|q|(q.slot,q.path.n,q.path.next().map(|leg|leg.n),q.path.at,q.offset,q.queued)));
     assert_eq!(crew.set[10],0.0);
 }
 
