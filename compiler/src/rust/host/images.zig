@@ -537,13 +537,19 @@ pub const Parts = struct {
     /// Whether `store` has these, and all of them.
     pub fn same(self: Parts, a: A, store: Store) !bool {
         const other = try installed(a, store) orelse return false;
+        const zig = Dir.cwd().realPathFileAlloc(store.io, self.zig, a) catch |err| switch (err) {
+            // An offline replay may lack the local Zig directory while the store still matches its path.
+            error.FileNotFound => self.zig,
+            else => return err,
+        };
+        if (!mem.eql(u8, zig, other.zig)) return false;
         for ([_][2]S{
             .{ self.worker, other.worker },   .{ self.library, other.library }, .{ self.shim, other.shim },
             .{ self.parents, other.parents },
         }) |pair| {
-            const there = cache.fileHash(store.io, Dir.cwd(), pair[1]) catch |err|
+            const there = Known.file(store.known, store.io, Dir.cwd(), pair[1]) catch |err|
                 if (err == error.FileNotFound) return false else return err;
-            if (!mem.eql(u8, &try cache.fileHash(store.io, Dir.cwd(), pair[0]), &there)) return false;
+            if (!mem.eql(u8, &try Known.file(store.known, store.io, Dir.cwd(), pair[0]), &there)) return false;
         }
         for (host.tool_broker.Tools.names) |name| {
             if (!try exists(store.io, try join(a, &.{ try store.tool(a, bin_folder), name }))) return false;
@@ -950,4 +956,72 @@ test "rust.host a new macro library keeps the tools and the output directories o
     for ([_]Store{ mine, theirs }, [_]S{ bridge.text ++ "2", "3 another bridge" }) |store, bytes| {
         try t.expectEqualStrings(bytes, try Dir.cwd().readFileAlloc(t.io, try store.macroLibrary(a), a, .unlimited));
     }
+}
+
+test "rust.host Parts.same detects any changed host tool, zig toolchain, or missing shim" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{ "zig/lib", "zig2/lib", "home" }) |name| try tmp.dir.createDirPath(t.io, name);
+    for ([_][2]S{
+        .{ "worker", "w1" },
+        .{ "worker2", "w2" },
+        .{ "shim", "s1" },
+        .{ "shim2", "s2" },
+        .{ "parents", "p1" },
+        .{ "parents2", "p2" },
+        .{ "lib", bridge.text ++ "1" },
+        .{ "lib2", bridge.text ++ "2" },
+        .{ "zig/zig", "z1" },
+        .{ "zig2/zig", "z1" },
+    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    const at = struct {
+        fn f(b: A, root: S, name: S) !S {
+            return join(b, &.{ root, name });
+        }
+    }.f;
+    const parts: Parts = .{
+        .worker = try at(a, base, "worker"),
+        .library = try at(a, base, "lib"),
+        .shim = try at(a, base, "shim"),
+        .parents = try at(a, base, "parents"),
+        .zig = try at(a, base, "zig"),
+    };
+    var store = (try Builder.install(a, t.io, try at(a, base, "home"), parts)).store;
+    try t.expect(try parts.same(a, store));
+    var known = try Known.open(a, t.io, try at(a, base, "known"));
+    store.known = &known;
+    try t.expect(try parts.same(a, store));
+
+    var changed = parts;
+    changed.worker = try at(a, base, "worker2");
+    try t.expect(!try changed.same(a, store));
+    changed = parts;
+    changed.shim = try at(a, base, "shim2");
+    try t.expect(!try changed.same(a, store));
+    changed = parts;
+    changed.parents = try at(a, base, "parents2");
+    try t.expect(!try changed.same(a, store));
+    changed = parts;
+    changed.library = try at(a, base, "lib2");
+    try t.expect(!try changed.same(a, store));
+    changed = parts;
+    changed.zig = try at(a, base, "zig2");
+    try t.expect(!try changed.same(a, store));
+
+    try Dir.cwd().deleteFile(t.io, try join(a, &.{ try store.tool(a, "bin"), "cc" }));
+    try t.expect(!try parts.same(a, store));
+
+    // Offline replay: if the local Zig directory is absent, matching path still compares equal while a different path
+    // does not.
+    store = (try Builder.install(a, t.io, try at(a, base, "home"), parts)).store;
+    try tmp.dir.deleteTree(t.io, "zig");
+    try t.expect(try parts.same(a, store));
+    changed = parts;
+    changed.zig = try at(a, base, "zig-other");
+    try t.expect(!try changed.same(a, store));
 }
