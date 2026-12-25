@@ -584,7 +584,7 @@ impl Footing {
     }
 
     fn blocked(self,lines:&[Line]) -> bool {
-        let radius = 0.31;
+        let radius = 0.35;
         self.obstruction(lines,radius).is_some_and(|post| self.held().sweep(post,radius).is_none())
     }
 }
@@ -634,8 +634,8 @@ impl Watch {
         for _ in 0..8 {
             let mut changed = false;
             for foot in visible.iter_mut().flatten() {
-                if let Some(post) = foot.obstruction(lines,0.38) {
-                    let push = foot.correction(post,0.38);
+                if let Some(post) = foot.obstruction(lines,0.42) {
+                    let push = foot.correction(post,0.42);
                     changed |= foot.shift(push);
                 }
             }
@@ -715,6 +715,15 @@ impl Watch {
             let Some(p) = p else { q.queued=0.0; continue; };
             if let Some(step) = old && waiting & (1<<i)!=0 { step.wait(mut *q); }
             else { q.offset = p.offset; }
+            // A sidestep can carry a sailor past the end of the nominal
+            // stride. Resume the deck leg from where the solver placed
+            // the feet. Leave rung and stair coordinates on their rails.
+            if q.offset.iter().any(|v|v.abs()>crate::obstacles::RECOVERY)
+                && q.path.next().is_some_and(|leg|leg.mode==0) {
+                q.path.at[0] += q.offset[0];
+                q.path.at[1] += q.offset[1];
+                q.offset = [0.0;2];
+            }
             q.queued = if q.path.left>0 && q.path.speed==0.0 { q.queued+dt } else { 0.0 };
         }
     }

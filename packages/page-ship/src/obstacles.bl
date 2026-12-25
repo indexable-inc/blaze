@@ -67,13 +67,16 @@ fn contact(x:f64,y:f64,z:f64) -> Option<Block> {
     block(x,y)
 }
 
+// A local recovery step spans at most this far on either axis.
+const RECOVERY:f64 = 0.70;
+
 // Hold the support level on each side of a bulkhead. Only a stair leg
 // may change it. Recheck the swept rail after sliding along a fitting.
 fn support(at:deck::Point, candidate:[f64;2]) -> [f64;2] {
     let [x,y,z] = at;
     let [a,b] = candidate;
-    let mut u = a.clamp(x-0.70,x+0.70).clamp(-18.2,16.0);
-    let v = b.clamp(y-0.70,y+0.70);
+    let mut u = a.clamp(x-RECOVERY,x+RECOVERY).clamp(-18.2,16.0);
+    let v = b.clamp(y-RECOVERY,y+RECOVERY);
     if u.abs()>6.5 && u.abs()<9.0 {
         let ([low,lane,_],[high,_,_]) = walk::flight(u);
         let span = high-low;
@@ -96,7 +99,11 @@ fn project(at:deck::Point, delta:[f64;2]) -> [f64;2] {
 // a corner while the sailor is still sliding along the previous side.
 fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
     let [x,y,z] = at;
-    let mut p = support(at,[x+delta[0],y+delta[1]]);
+    // The route cursor can be ahead of a body yielding to traffic.
+    // Bound a step around the last accepted position. A bound around
+    // the route itself would forbid backing out at the end of its reach.
+    let from = [old[0],old[1],z];
+    let mut p = support(from,[x+delta[0],y+delta[1]]);
     for _ in 0..3 {
         let [u,v] = p;
         let Some(b) = contact(u,v,z) else { break; };
@@ -105,9 +112,9 @@ fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
         let a = [b.x+dx.signum()*(b.half+1e-6),v];
         let c = [u,b.y+dy.signum()*(b.beam+1e-6)];
         let (first,second) = if dy.abs()-b.beam>dx.abs()-b.half { (c,a) } else { (a,c) };
-        p = support(at,first);
+        p = support(from,first);
         if contact(p[0],p[1],z).is_none() { break; }
-        let q = support(at,second);
+        let q = support(from,second);
         if contact(q[0],q[1],z).is_none() { p=q;break; }
     }
     [p[0]-x,p[1]-y]
@@ -157,6 +164,16 @@ fn recovery_steps_along_routes_clear_fittings() {
             start=end;
         }
     }
+}
+
+#[test]
+fn a_hand_at_full_reach_can_back_up_along_a_fitting() {
+    let at = [6.54,1.48,2.18];
+    let old = [at[0]-RECOVERY,1.330001,at[2]];
+    let [a,b] = slide(at,[-RECOVERY-0.10,-0.18],old);
+    assert!((at[0]+a-old[0]+0.10).abs()<1e-7);
+    assert!((at[1]+b-old[1]).abs()<1e-7);
+    assert!(clear(at[0]+a,at[1]+b));
 }
 
 #[test]
