@@ -4,6 +4,8 @@ use crate::{body::Rig, pose::{Pose,cycle,ease,contact::{lift,sign}}, watch::Sail
 use core::f64::consts::TAU;
 use math::{sin,cos,Vec2,Vec3};
 
+mod treads;
+
 // Preserve both ends of a swing in ship space. The support foot is a
 // constraint even as the moving root changes speed, tilt and heading.
 #[derive(Clone,Copy,Default)]
@@ -399,7 +401,7 @@ impl Gait {
                 // One fixed constraint throughout stance, including heel strike.
                 let point = if self.walking { self.planted[i].unwrap_or(self.goal[i]) }
                     else { plan(aim(lead-k*length)) };
-                let point = if supporting { point } else { adjacent(point,other,lane) };
+                let point = if supporting { point } else { treads::contact(adjacent(point,other,lane),rig) };
                 self.planted[i] = Some(point);
                 point
             } else {
@@ -423,7 +425,7 @@ impl Gait {
                     let aim = self.goal[i]+(target-self.goal[i])*k;
                     self.goal[i] = plan(Vec3::new(aim.x,aim.y,target.z));
                 }
-                let end = adjacent(self.goal[i],other,lane);
+                let end = treads::contact(adjacent(self.goal[i],other,lane),rig);
                 let foot = swing(self.lift_off[i],end,u,0.095+0.11*run,stair);
                 over_coils(foot,rig,0.045*lift(u))
             };
@@ -444,7 +446,7 @@ impl Gait {
                 // legs have been separated, sample under the fitted
                 // footprint without redirecting it across the midline.
                 let below = Vec3::new(limited.x,limited.y,rig.origin.z);
-                let support = adjacent(over_coils(landing(below,lane),rig,0.0),other,lane);
+                let support = treads::contact(adjacent(over_coils(landing(below,lane),rig,0.0),other,lane),rig);
                 if self.planted[i].is_some() {
                     if planted {
                         self.planted[i] = None;
@@ -461,6 +463,7 @@ impl Gait {
             };
             if stair && path.z!=0.0 && let Some(next) = catch_up(foot,other,center,lane,path.z) {
                 self.planted[i] = None;
+                let next = treads::contact(next,rig);
                 self.lift_off[i] = next;
                 self.goal[i] = next;
                 foot = fit(next,rig,q,side,center);
@@ -504,6 +507,20 @@ impl Gait {
             pose.frame.hands[i] = Vec3::new(0.10-a*swing,side*(0.23+0.035*a),high-0.055*a);
         }
         if stair && self.walking { feet = self.separate(feet,left,rig.size,supports,pose.soles); }
+        // The speed cap and separation can leave a boot partway through
+        // its intended arc. Check the actual step before accepting contact.
+        for i in 0..2 {
+            if supports[i].is_some() && supports[i]==self.planted[i] { continue; }
+            let p = feet[i];
+            let from = Vec3::from_array(pose.soles[i].map(|v|v as f64));
+            let limit = if stair { 5.0*dt } else { 6.8*dt };
+            feet[i] = if self.walking && dt>0.0 { treads::passing(from,p,rig,limit) }
+                else { treads::contact(p,rig) };
+            if p!=feet[i] && let Some(goal) = self.planted[i].take() {
+                self.goal[i] = treads::contact(goal,rig);
+                self.lift_off[i] = feet[i];
+            }
+        }
         pose.frame.feet = feet.map(|foot|rig.local_offset(foot-rig.origin));
         self.walking = true;
         self.previous = rig.origin;

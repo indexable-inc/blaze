@@ -44,7 +44,7 @@ impl Pose {
                     // Inherit the old footprint, not the rung height. The
                     // platform level comes from the new route segment.
                     let below = Vec3::new(old.x,old.y,rig.origin.z);
-                    let support = gait::over_coils(gait::landing(below,lane),rig,0.0);
+                    let support = gait::treads::contact(gait::over_coils(gait::landing(below,lane),rig,0.0),rig);
                     if (support.z-goal.z).abs()<=0.16 {
                         goal = support;
                         to.gait.planted[i] = Some(goal);
@@ -65,6 +65,14 @@ impl Pose {
                 } else if !walking {
                     at = gait::bound(at,rig,q,sign(i));
                 }
+            }
+            if walking || standing {
+                let clear = gait::treads::passing(from,at,rig,6.0*dt);
+                if clear!=at && let Some(goal) = to.gait.planted[i].take() {
+                    to.gait.goal[i] = goal;
+                    to.gait.lift_off[i] = clear;
+                }
+                at = clear;
             }
             to.frame.feet[i] = rig.local_offset(at-rig.origin);
         }
