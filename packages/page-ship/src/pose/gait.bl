@@ -80,11 +80,16 @@ fn limited_swing(from:Vec3, recovery:Vec3, goal:Vec3, limit:f64) -> Vec3 {
     recovery+d*u.min(1.0)
 }
 
+// Only the nearby planking can support a boot. The higher deck above
+// an open stair is a different surface even at the same x and y.
+fn planking(at:Vec3,size:f64) -> Option<f64> {
+    crate::planks::height(at.x,at.y).filter(|z|(*z-at.z).abs()<=0.20*size)
+}
+
 // When the route turns under a swinging leg, lift over the planking
 // before travelling sideways. Roll down as the boot slows to a stop.
 fn lift_over_deck(from:Vec3, at:Vec3, size:f64, dt:f64) -> Vec3 {
-    let Some(z) = crate::planks::height(at.x,at.y) else { return at; };
-    if (z-at.z).abs()>0.20*size { return at; }
+    let Some(z) = planking(at,size) else { return at; };
     let stride = Vec2::new(at.x-from.x,at.y-from.y).length();
     let speed = stride/dt;
     let clearance = (0.035*speed).min(0.085*size);

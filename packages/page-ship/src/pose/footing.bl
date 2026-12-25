@@ -130,6 +130,35 @@ impl Footing {
             }
         }
         self.catch.place(mut pose,rig,across,self.request,dt);
+        // A work station stores a single height for the body. Its
+        // forward and trailing heels stand on different parts of the
+        // cambered deck. Keep the balance step above its own footprint.
+        if q.slot!=crate::watch::FREE && crate::deck::deck(q.path.n) {
+            for foot in &mut pose.feet {
+                let at = rig.origin+rig.direction(*foot)*rig.size;
+                if let Some(z) = gait::planking(at,rig.size) {
+                    *foot += rig.local_offset(Vec3::new(0.0,0.0,z-rig.origin.z));
+                }
+            }
+        }
+    }
+}
+
+test the_helm_stance_follows_the_slope_without_moving_the_grips {
+    let mut q = Sailor::default();
+    q.path.arrive(crate::deck::spots(q.slot).start);
+    let mut pose = Pose::default();
+    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    pose.advance(q,1,0.0,1.0/60.0,rig);
+    let feet = pose.frame.feet.map(|p|rig.origin+rig.direction(p)*rig.size);
+    assert!(feet[0].z<feet[1].z);
+    for foot in feet {
+        let z = crate::planks::height(foot.x,foot.y).unwrap();
+        assert!((foot.z-z).abs()<1e-7);
+    }
+    for hand in pose.frame.hands {
+        let p = rig.origin+rig.direction(hand)*rig.size;
+        assert!((p.x+13.13).abs()<1e-7);
     }
 }
 
