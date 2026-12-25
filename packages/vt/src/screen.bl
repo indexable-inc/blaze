@@ -1234,15 +1234,20 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
     }
 
+    /// The default style has id zero and owns no references.
+    pub(crate) fn reset_cursor_style(&mut self) {
+        self.styles.release(self.cursor.style_id, 1);
+        self.cursor.style = Style::default();
+        self.cursor.style_id = 0;
+    }
+
     /// The cursor takes `style`.
     pub fn set_cursor_style(&mut self, style: Style) {
         let id = match self.styles.acquire(&style, 1) {
             Ok(id) => id,
             Err(why) => {
                 self.note(why);
-                self.styles.release(self.cursor.style_id, 1);
-                self.cursor.style = Style::default();
-                self.cursor.style_id = 0;
+                self.reset_cursor_style();
                 return;
             }
         };
