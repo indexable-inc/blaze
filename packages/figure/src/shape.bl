@@ -112,10 +112,17 @@ impl Pose {
         [neck+crown*0.137+look*0.022,look,ear,crown]
     }
 
+    fn head_frame(self) -> [Vec3;4] {
+        let (s,c) = math::sin_cos(self.lean);
+        self.skull(Vec3::new(s*0.5,0.0,self.hip+c*0.5))
+    }
+
+    /// Centre of the head in reference metres before body scaling.
+    pub fn head(self) -> Vec3 { self.head_frame()[0] }
+
     /// The tied point at the nape, in reference metres before body scaling.
     pub fn hair_root(self) -> Vec3 {
-        let (s,c) = math::sin_cos(self.lean);
-        let [head,look,_,crown] = self.skull(Vec3::new(s*0.5,0.0,self.hip+c*0.5));
+        let [head,look,_,crown] = self.head_frame();
         head-look*0.128-crown*0.023
     }
 }

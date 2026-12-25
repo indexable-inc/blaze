@@ -6,6 +6,45 @@ use math::Vec3;
 fn start(p:Limb) -> Vec3 { Vec3::new(p[0] as f64,p[1] as f64,p[2] as f64) }
 fn end(p:Limb) -> Vec3 { Vec3::new(p[4] as f64,p[5] as f64,p[6] as f64) }
 
+#[test]
+fn startled_walkers_keep_their_heads_apart_before_their_feet_meet() {
+    let mut crew = Watch::default();
+    crew.n = 2;
+    for (i,q) in crew.hands.iter_mut().enumerate() {
+        q.away = i>=2;
+        q.slot = crate::watch::FREE;
+        q.path.left = 1;
+        q.path.speed = 2.4;
+        q.path.facing = if i==0 { 0.0 } else { core::f64::consts::PI };
+        q.path.target = q.path.facing;
+    }
+    for scale in [1.0,1.32] {
+        let mut frame = Formation::default();
+        for tick in 0..10 {
+            // Two runners startle at the same time. Neither may step
+            // back to dodge the other.
+            let half = 0.34+0.08*(9-tick) as f64;
+            for i in 0..2 {
+                let q = &mut crew.hands[i];
+                let x = if i==0 { -3.5-half } else { -3.5+half };
+                q.path.at = [x,1.4,2.18];
+                q.start = if tick<2 { 0.0 } else { 0.9 };
+            }
+            frame.update(crew,1.0/30.0,0.0,[0.0,0.0,1.0],scale);
+            let face = |i:usize| {
+                let s = frame.station(i).unwrap();
+                assert_eq!(s.at,crew.hands.get(i).unwrap().path.at.map(|v|v as f32));
+                *frame.instances.get(s.first+3).unwrap()
+            };
+            let a = face(0);
+            let b = face(1);
+            let margin = (a[3].max(a[7])*a[11]+b[3].max(b[7])*b[11]) as f64;
+            let (_,_,p,q) = math::closest_points_segment_segment(start(a),end(a),start(b),end(b));
+            assert!((p-q).length()>margin,"tick {tick}, scale {scale}, gap {}",(p-q).length()-margin);
+        }
+    }
+}
+
 // A separating plane normal to the shortest connector gives a lower
 // bound on surface clearance, including both rounded ends. Project the
 // two endpoint ellipses individually so a shirt's shoulder width does

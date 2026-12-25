@@ -7,6 +7,52 @@ mod clearance;
 
 #[derive(Clone,Copy)]
 type Station(at:[f32;3], grip:[f32;3], first:usize, end:usize)
+
+// A walker can straighten the spine without moving either boot. For
+// anyone bearing a load, the actual skull is the fixed point instead.
+#[derive(Clone,Copy)]
+type Head(base:math::Vec3, reach:math::Vec3, radius:f64)
+
+impl Head {
+    fn center(rig:Rig, pose:figure::Pose) -> math::Vec3 {
+        rig.origin+rig.direction(pose.head())*rig.size
+    }
+
+    fn predict(rig:Rig, pose:figure::Pose, q:crate::watch::Sailor) -> Self {
+        let at = Self::center(rig,pose);
+        let free = q.path.next().is_some_and(|leg|leg.mode<=1) && pose.tangent==[math::Vec3::ZERO;2];
+        let base = if free { Self::center(rig,figure::Pose { lean:0.0,..pose }) } else { at };
+        Self { base, reach:at-base, radius:q.body.head_radius() }
+    }
+
+    fn yield_space(self, rig:Rig, mut pose:figure::Pose, heads:[Option<Head>;40]) {
+        if self.reach==math::Vec3::ZERO { return; }
+        let lean = pose.lean;
+        for other in heads.iter().flatten() {
+            // Share the space between upright heads in proportion to
+            // how far each leans towards the other. A lean away costs
+            // nothing. Both walkers use the same predictions.
+            let d = other.base-self.base;
+            let a = self.reach.dot(d);
+            if a<=0.0 { continue; }
+            let b = (-other.reach.dot(d)).max(0.0);
+            let room = (d.dot(d)-d.length()*(self.radius+other.radius)).max(0.0);
+            if a+b<=room { continue; }
+            let limit = room*a/(a+b);
+            // Lean is an angle. Clip the actual arc of the head to the
+            // separating plane rather than translating the skeleton.
+            let mut low = 0.0;
+            let mut high = 1.0;
+            for _ in 0..7 {
+                let k = (low+high)*0.5;
+                let at = Self::center(rig,figure::Pose { lean:k*lean,..pose });
+                if (at-self.base).dot(d)<=limit { low = k; } else { high = k; }
+            }
+            if pose.lean.abs()>lean.abs()*low { pose.lean = lean*low; }
+        }
+    }
+}
+
 // A distant figure needs a body, up to two coat parts and two tools.
 // Keep enough room for fingers and individual locks on the nearest group.
 const NEAR:usize = 8;
@@ -105,6 +151,8 @@ impl Formation {
     fn animate(mut self, crew: Watch, dt:f64, helm:f64, scale:f64) {
         self.count = 0;
         let detail = if scale<1.29 { self.nearest(crew) } else { 0 };
+        let mut heads = [None;40];
+        let mut rigs:[Option<(Rig,f64)>;40] = core::array::from_fn(|_|None);
         for i in 0..40 {
             self.stations[i] = None;
             let mut hand = crew.hands[i];
@@ -113,7 +161,6 @@ impl Formation {
                 self.shirts[i] = Shirt::default();
                 continue;
             }
-            let first = self.count;
             let mut rig = self.poses[i].footing.follow(hand,self.motion,dt,scale);
             rig.close = detail & (1u64<<i) != 0;
             // Every watch clock advances even off duty. Use one clock
@@ -123,6 +170,16 @@ impl Formation {
                 hand.time = crew.hands[0].time;
             }
             self.poses[i].advance(hand,i,helm,dt,rig);
+            heads[i] = Some(Head::predict(rig,self.poses[i].frame,hand));
+            rigs[i] = Some((rig,hand.time));
+        }
+        for i in 0..40 {
+            let Some((mut rig,time)) = rigs[i].take() else { continue; };
+            let Some(head) = heads[i] else { continue; };
+            head.yield_space(rig,mut self.poses[i].frame,heads);
+            let mut hand = crew.hands[i];
+            hand.time = time;
+            let first = self.count;
             let pose = self.poses[i].frame;
             let waist = rig.origin+rig.up*(pose.hip*hand.body.scale());
             let wind = self.shirts[i].relative(waist,self.motion.spin,self.air,dt);
