@@ -138,6 +138,35 @@ fn every_deck_node_can_brace_without_leaving_its_support() {
 }
 
 #[test]
+fn recovery_steps_along_routes_clear_fittings() {
+    for spot in 0..deck::spots(22).end {
+        let mut path = deck::Path::default();
+        path.n = deck::HATCH;
+        path.at = deck::node(path.n);
+        path.route(spot).unwrap();
+        let mut start = path.at;
+        for leg in path.legs[..path.left].iter().rev() {
+            let end = leg.point();
+            if leg.mode==0 {
+                let steps = (deck::distance(start,end)*5.0) as usize+1;
+                for i in 0..=steps {
+                    let mut p = start;
+                    for j in 0..3 { p[j]+=(end[j]-start[j])*i as f64/steps as f64; }
+                    for d in [[0.0,0.0],[0.7,-0.7],[0.7,0.7],[-0.7,-0.7],[-0.7,0.7]] {
+                        let [a,b] = project(p,d);
+                        let x = p[0]+a;
+                        let y = p[1]+b;
+                        assert!(y.abs()<=deck::rail(x)+1e-8);
+                        assert!(contact(x,y,p[2]).is_none(),"spot {spot} from {p:?} by {d:?}, at {x} {y}");
+                    }
+                }
+            }
+            start=end;
+        }
+    }
+}
+
+#[test]
 fn the_mast_stops_normal_motion_but_preserves_the_tangent() {
     let [a,b] = project([-0.5,0.80,2.18],[0.24,-0.6]);
     assert!((a-0.24).abs()<1e-7);
