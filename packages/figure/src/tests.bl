@@ -60,7 +60,7 @@ fn returned_joints_fit_the_emitted_parts_at_both_scales() {
                 if let Some(v) = model.get_mut(count) { *v = p; }
                 count += 1;
             });
-            if detail { assert_eq!(count,BASE+25+19+6); }
+            if detail { assert_eq!(count,BASE+27+19+6); }
             else { assert_eq!(count,BASE); }
             assert!(joints.hands[0].x < scale);
             assert_eq!(joints.hands,[model[12].a,model[18].a]);

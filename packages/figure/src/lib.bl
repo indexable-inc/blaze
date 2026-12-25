@@ -14,7 +14,7 @@ pub type Color = [f64;3];
 pub const HEIGHT: f64 = 1.66;
 pub const BASE: usize = 19;
 // Basic body, coat, close-up parts, the fullest hairstyle and tailoring.
-pub const MAX_PARTS: usize = BASE+2+26+hair::MAX+shape::TAILORING;
+pub const MAX_PARTS: usize = BASE+2+28+hair::MAX+shape::TAILORING;
 const HEAD: f64 = 1.16;
 
 /// Width of the shoulder and hip joints and length of the arm and leg
