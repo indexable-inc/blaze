@@ -1,0 +1,84 @@
+//! Light transport in participating media such as fog, smoke and water.
+
+/// Fraction of light transmitted through a segment of optical depth `depth`.
+#[gpu::helper]
+pub fn transmittance(depth: f32) -> f32 {
+    return gpu::math::exp(-depth.max(0.0));
+}
+
+/// Henyey–Greenstein scattering relative to isotropic light (sphere mean 1).
+/// Use the cosine between incoming and outgoing travel directions. Positive
+/// asymmetry favours forward scattering. Bound its magnitude below 1 to keep
+/// the peak finite even at exact alignment.
+#[gpu::helper]
+pub fn henyey_greenstein(cosine: f32, asymmetry: f32) -> f32 {
+    let g: f32 = asymmetry.clamp(-0.99, 0.99);
+    let mu: f32 = cosine.clamp(-1.0, 1.0);
+    let a: f32 = g.abs();
+    let gap: f32 = 1.0 - a;
+    // Avoid cancellation in 1 + g² - 2gμ near either pole.
+    let d: f32 = gap * gap + 2.0 * (a - g * mu);
+    return gap * (1.0 + a) / (d * gpu::math::sqrt(d));
+}
+
+/// Append both functions without introducing resource bindings.
+pub fn emit_wgsl(out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+    let module = gpu::emit::ShaderModule {
+        structs: &[],
+        helpers: &[transmittance::IR, henyey_greenstein::IR],
+        entries: &[],
+    };
+    gpu::emit::emit_wgsl_pipeline(&module, out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn segments_attenuate_independently() {
+        assert_eq!(super::transmittance(-1.0), 1.0);
+        assert_eq!(super::transmittance(0.0), 1.0);
+        assert!((super::transmittance(1.0) - 0.36787945).abs() < 0.000001);
+        let split = super::transmittance(0.25) * super::transmittance(1.75);
+        assert!((split - super::transmittance(2.0)).abs() < 0.000001);
+        assert_eq!(super::transmittance(1000.0), 0.0);
+    }
+
+    #[test]
+    fn phase_peaks_in_the_scattering_direction_and_stays_finite() {
+        for cosine in [-1.0, -0.1, 0.0, 0.25, 1.0] {
+            assert_eq!(super::henyey_greenstein(cosine, 0.0), 1.0);
+            assert_eq!(super::henyey_greenstein(cosine, -0.6),
+                       super::henyey_greenstein(-cosine, 0.6));
+        }
+        assert_eq!(super::henyey_greenstein(1.0, 0.5), 6.0);
+        let peak = super::henyey_greenstein(1.0, 0.99);
+        assert!((peak - 19900.0).abs() < 0.1);
+        assert_eq!(super::henyey_greenstein(1.000001, 1.0), peak);
+        assert_eq!(super::henyey_greenstein(-1.000001, -1.0), peak);
+    }
+
+    #[test]
+    fn scattering_preserves_energy() {
+        // Uniform solid angle gives a uniform cosine on [-1, 1].
+        for g in [-0.75, 0.35, 0.8] {
+            let mut sum = 0.0;
+            for i in 0..4096u16 {
+                let cosine = (f32::from(i) + 0.5) / 2048.0 - 1.0;
+                sum += super::henyey_greenstein(cosine, g);
+            }
+            assert!((sum / 4096.0 - 1.0).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn emits_standalone_volume_functions() {
+        let mut out = gpu::emit::StackWriter::<2048>::new();
+        super::emit_wgsl(&mut out).unwrap();
+        let code = out.as_str();
+        assert!(code.contains("fn transmittance("));
+        assert!(code.contains("fn henyey_greenstein("));
+        assert!(code.contains("exp("));
+        assert!(code.contains("sqrt("));
+        assert!(!code.contains("@binding"));
+    }
+}
