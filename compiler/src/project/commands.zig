@@ -78,7 +78,7 @@ const Loaded = struct {
 const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
 
 /// What makes a check with no fault the last one until something changes.
-const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *const files.Witness };
+const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -681,11 +681,9 @@ fn openQueries(
     const reading = now();
     var opened_package = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer opened_package.release();
-    if (opened_package.plan.macros) |m| {
-        if (m.sawAll()) {
-            settling = null;
-        }
-    }
+    if (settling != null) try witness.macros(&opened_package.plan);
+    // A macro can be the first to read a package.
+    if (opened_package.plan.macros) |m| if (m.known()) |known| try known.keep();
     if (all) |loaded_library| {
         if (loaded_library.dependencies) |d| {
             if (d.refused) |err| {

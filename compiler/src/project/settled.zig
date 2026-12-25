@@ -3,12 +3,13 @@
 //! fixed table, so they need no cleaning. Losing one costs one check.
 //!
 //! A source file whose tokens are the same as before counts as unchanged, unless something could see more than those:
-//! who asked for a line or included the text. A procedural macro that wants its place asks for the line, and one that
-//! was given all files of its package leaves no record.
+//! who asked for a line or included the text. A procedural macro that wants its place asks for the line. One that was
+//! given all files of its package can answer by any of them, so the record has what the package was.
 const std = @import("std");
 const files = @import("files.zig");
 const project = @import("package.zig");
 const publication = @import("../store/publication.zig");
+const host = @import("../rust/host/cache.zig");
 const Uses = @import("replay.zig").Uses;
 const Team = @import("../fast/team.zig").Team;
 const tokensOf = @import("../rust/syntax/source.zig").digest;
@@ -20,6 +21,7 @@ const Hash = std.crypto.hash.Blake3;
 const Identity = files.Witness.Identity;
 const ArrayList = std.ArrayList;
 const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const fs = std.fs;
 const mem = std.mem;
 const slots = 1 << 12;
 const Head = extern struct {
@@ -55,12 +57,14 @@ const Row = extern struct {
         started,
         /// Code for a running program.
         module,
+        /// The directory of a package. `tokens` stands for all in it.
+        tree,
 
         /// Whether the check goes on from what an earlier one read when only such files changed.
         pub fn editable(k: Kind) bool {
             return switch (k) {
                 .tokens, .lines => true,
-                .missing, .file, .program, .started, .module => false,
+                .missing, .file, .program, .started, .module, .tree => false,
             };
         }
     };
@@ -84,6 +88,8 @@ pub const Settled = struct {
     /// What the record said of each file, for the tokens of those that `keep` finds unchanged. It does not say what
     /// changed: only `Held` does.
     known: StringHashMapUnmanaged(Row) = .empty,
+    /// Digests of files that an earlier command read.
+    hashes: ?*host.Known = null,
     /// What `holds` found that a build wrote.
     built: Programs = .{},
     /// A check with no errors can still owe the user a warning on every hit.
@@ -107,7 +113,7 @@ pub const Settled = struct {
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 7", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
+        for ([_]S{ "settled check 8", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
         for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| {
@@ -119,7 +125,13 @@ pub const Settled = struct {
         }
         var key: [32]u8 = undefined;
         h.final(&key);
-        return .{ .io = io, .home = home, .slot = mem.readInt(u16, first[0..2], .little) % slots, .key = key };
+        return .{
+            .io = io,
+            .home = home,
+            .slot = mem.readInt(u16, first[0..2], .little) % slots,
+            .key = key,
+            .hashes = if (plan.macros) |m| m.known() else null,
+        };
     }
 
     fn text(h: *Hash, s: S) void {
@@ -138,7 +150,10 @@ pub const Settled = struct {
         files: StringHashMapUnmanaged(Row),
         /// Those of `files` that say something else now. Never empty.
         edited: StringHashMapUnmanaged(void),
+        /// Packages that a macro could read, none of which changed.
+        trees: Trees,
     };
+    const Trees = std.StringArrayHashMapUnmanaged([32]u8);
     pub const Held = union(enum) { no, edited: Compared, yes };
 
     /// Whether the check with this key found nothing, and none of its files changed since, or only sources. `corpus`
@@ -152,24 +167,27 @@ pub const Settled = struct {
         s.unchecked_lints = head.unchecked_lints == 1;
         const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
         if (count > bytes.len / @sizeOf(Row)) return error.CorruptCheckRecord;
-        const rows = try a.alloc(struct { file: S, at: usize, row: Row }, count);
-        const looks = try a.alloc(files.Witness.Known, count);
+        var trees: Trees = .empty;
+        const all = try a.alloc(struct { file: S, at: usize, row: Row }, count);
+        const all_looks = try a.alloc(files.Witness.Known, count);
+        var n: usize = 0;
         if (head.uses > bytes.len - @sizeOf(Head)) return error.CorruptCheckRecord;
         var at: usize = @sizeOf(Head) + @as(usize, @intCast(head.uses));
         const uses = std.json.parseFromSliceLeaky(Uses, a, bytes[@sizeOf(Head)..at], .{}) catch
             return error.CorruptCheckRecord;
         if (!try uses.current(a, s.io, corpus)) return .no;
-        for (rows, looks) |*row, *x| {
+        for (0..count) |_| {
             const end = mem.findScalarPos(u8, bytes, at, 0) orelse return error.CorruptCheckRecord;
             if (bytes.len - end - 1 < @sizeOf(Row)) return error.CorruptCheckRecord;
-            row.* = .{
-                .file = bytes[at..end],
-                .at = end + 1,
-                .row = mem.bytesToValue(Row, bytes[end + 1 ..][0..@sizeOf(Row)]),
-            };
-            x.* = .{ .file = row.file, .is = if (row.row.kind == .missing) null else row.row.is };
+            const row = mem.bytesToValue(Row, bytes[end + 1 ..][0..@sizeOf(Row)]);
+            if (row.kind == .tree) try trees.put(a, bytes[at..end], row.tokens) else {
+                all[n] = .{ .file = bytes[at..end], .at = end + 1, .row = row };
+                all_looks[n] = .{ .file = all[n].file, .is = if (row.kind == .missing) null else row.is };
+                n += 1;
+            }
             at = end + 1 + @sizeOf(Row);
         }
+        const rows, const looks = .{ all[0..n], all_looks[0..n] };
         if (at != bytes.len) return error.CorruptCheckRecord;
         try files.Witness.compare(a, s.io, looks, team);
         try s.known.ensureTotalCapacity(a, @intCast(rows.len));
@@ -181,6 +199,7 @@ pub const Settled = struct {
                 if (!row.row.kind.editable()) return .no;
             }
         }
+        for (trees.keys(), trees.values()) |dir, is| if (!try s.same(a, dir, is)) return .no;
         if (!again) {
             var made: ArrayList(S) = .empty;
             var started: ArrayList(S) = .empty;
@@ -190,6 +209,7 @@ pub const Settled = struct {
                 .started => try started.append(a, row.file),
                 .module => try modules.append(a, row.file),
                 .missing, .file, .tokens, .lines => {},
+                .tree => unreachable,
             };
             s.built = .{ .made = made.items, .started = started.items, .modules = modules.items };
             return .yes;
@@ -215,17 +235,24 @@ pub const Settled = struct {
                 bytes[row.at..][0..@sizeOf(Row)].* = mem.toBytes(row.row);
             }
         }
-        if (edited.count() != 0) return .{ .edited = .{ .files = s.known, .edited = edited } };
+        if (edited.count() != 0) return .{ .edited = .{ .files = s.known, .edited = edited, .trees = trees } };
         bytes[0..32].* = sum(bytes[32..]);
         try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{bytes}, .{ .kind = .private, .make_path = true });
         return .yes;
     }
 
+    fn same(s: *const Settled, a: A, dir: S, is: [32]u8) !bool {
+        // Whoever builds it says why it cannot be read.
+        const now = host.ofGrant(a, s.io, dir, s.hashes) catch |err|
+            return if (err == error.OutOfMemory) err else false;
+        return mem.eql(u8, &now, &is);
+    }
+
     /// `bytes` are null where the crate is from an image and nobody read the file.
     const Source = struct { bytes: ?S, lines: bool = false };
 
-    /// The files that their tokens stand for in all of `crates`, but for `lines`, by name. Not for a check with
-    /// `Macros.sawAll`.
+    /// The files that their tokens stand for in all of `crates`, but for `lines`, by name. A macro can see more of
+    /// them, and then their package has a row of its own.
     fn plain(a: A, crates: []const *const Crate) !StringHashMapUnmanaged(Source) {
         var out: StringHashMapUnmanaged(Source) = .empty;
         for (crates) |c| {
@@ -273,7 +300,10 @@ pub const Settled = struct {
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
         try out.appendSlice(a, mem.asBytes(&Head{
             .key = s.key,
-            .count = w.files.count() + if (built) |b| b.made.len + b.started.len + b.modules.len else 0,
+            .count = w.files.count() + w.trees.count() + if (built) |b|
+                b.made.len + b.started.len + b.modules.len
+            else
+                0,
             .uses = library.len,
             .unchecked_lints = @intFromBool(s.unchecked_lints),
         }));
@@ -303,6 +333,14 @@ pub const Settled = struct {
                     }
                 }
             }
+            try out.appendSlice(a, mem.asBytes(&row));
+        }
+        for (w.trees.keys(), w.trees.values()) |dir, is| {
+            try out.appendSlice(a, dir);
+            try out.append(a, 0);
+            var row = mem.zeroes(Row);
+            row.kind = .tree;
+            row.tokens = is;
             try out.appendSlice(a, mem.asBytes(&row));
         }
         if (built) |b| {
@@ -408,7 +446,7 @@ test "rust.check a package is settled until a file that its check read or missed
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         var cache = try project.registry(a, t.io, null);
-        const dir = try std.fs.path.join(a, &.{ root, "app" });
+        const dir = try fs.path.join(a, &.{ root, "app" });
         const o: project.Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
         const before: project.Ready = try .of(a, &cache, null, o);
         const uses: Uses = if (case.asked)
@@ -447,6 +485,62 @@ test "rust.check a package is settled until a file that its check read or missed
     }
 }
 
+test "rust.check a package that a macro could read is settled until any file of it changes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{ "app/src", "dep/src" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_][2]S{
+        .{
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n",
+        },
+        .{ "app/src/main.rs", "fn main() { dep::f() }" },
+        .{ "dep/Cargo.toml", "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" },
+        .{ "dep/src/lib.rs", "pub fn f() {}" },
+    }) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+    const dep = try fs.path.join(a, &.{ root, "dep" });
+    for ([_]struct { write: ?[2]S = null, delete: ?S = null, held: std.meta.Tag(Settled.Held) }{
+        .{ .held = .yes },
+        // No source, and nothing reads it.
+        .{ .write = .{ "dep/notes", "one" }, .held = .no },
+        .{ .write = .{ "dep/notes", "two" }, .held = .no },
+        .{ .delete = "dep/notes", .held = .no },
+        // The tokens are the same, and a macro can read more than those.
+        .{ .write = .{ "dep/src/lib.rs", "// one\npub fn f() {}" }, .held = .no },
+        // The macro cannot see this package.
+        .{ .write = .{ "app/src/main.rs", "// one\nfn main() { dep::f() }" }, .held = .yes },
+        .{ .write = .{ "app/notes", "one" }, .held = .yes },
+        .{ .write = .{ "app/src/main.rs", "fn main() { dep::f(); }" }, .held = .edited },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var cache = try project.registry(a, t.io, null);
+        const dir = try fs.path.join(a, &.{ root, "app" });
+        const o: project.Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
+        const ready: project.Ready = try .of(a, &cache, null, o);
+        var witness: files.Witness = .{ .a = a, .io = t.io };
+        const is = try host.ofGrant(a, t.io, dep, null);
+        try witness.tree(dep, is);
+        var opened = try ready.open(a, null, t.io, o, &witness);
+        opened.release();
+        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, dir, null, "");
+        try record.keep(a, .{}, &witness, try opened.made(a), null);
+        if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+        if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
+        const held = try record.holds(a, root, ready.reader(t.io), .{});
+        try t.expectEqual(case.held, std.meta.activeTag(held));
+        // The next record needs it, also where nobody asks the macro again.
+        if (held == .edited) try t.expectEqual(is, held.edited.trees.get(dep).?);
+        // It was something else for another macro.
+        try witness.tree(dep, @splat(1));
+        try t.expect(witness.unsure);
+    }
+}
+
 test "rust.check a build is settled until a byte of its sources or its program changes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -462,7 +556,7 @@ test "rust.check a build is settled until a byte of its sources or its program c
     });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "fn main() {}" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app", .data = "program" });
-    const program = try std.fs.path.join(a, &.{ root, "app" });
+    const program = try fs.path.join(a, &.{ root, "app" });
     for ([_]struct { file: ?S = null, data: ?S = "", build: S = "one", settled: bool = false }{
         .{ .settled = true },
         .{ .build = "" },

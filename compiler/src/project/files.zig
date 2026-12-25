@@ -13,6 +13,7 @@ const os_fast = @import("../fast/os_fast.zig");
 const below = @import("../rust/paths.zig").below;
 
 pub const Reach = @import("../rust/package/reach.zig").Reach;
+const StringArrayHashMapUnmanaged = std.StringArrayHashMapUnmanaged;
 const heap = std.heap;
 const mem = std.mem;
 
@@ -44,12 +45,7 @@ pub const Reader = struct {
     witness: ?*Witness = null,
 
     /// The files below `dir` that a build read.
-    pub const Seen = struct {
-        a: A,
-        dir: S,
-        lock: Io.Mutex = .init,
-        files: std.StringArrayHashMapUnmanaged(void) = .empty,
-    };
+    pub const Seen = struct { a: A, dir: S, lock: Io.Mutex = .init, files: StringArrayHashMapUnmanaged(void) = .empty };
 
     pub fn contains(self: Reader, file: []const u8) bool {
         return if (self.around(file)) |_| true else |_| false;
@@ -200,7 +196,9 @@ pub const Witness = struct {
     io: Io,
     lock: Io.Mutex = .init,
     /// By the path that was asked for. Null where nothing was.
-    files: std.StringArrayHashMapUnmanaged(?Identity) = .empty,
+    files: StringArrayHashMapUnmanaged(?Identity) = .empty,
+    /// Directories of packages that a macro could read all of, by what was in them. See `host/cache.zig`.
+    trees: StringArrayHashMapUnmanaged([32]u8) = .empty,
     /// Something was refused for a reason that a later look cannot confirm.
     unsure: bool = false,
 
@@ -239,6 +237,24 @@ pub const Witness = struct {
         return w.put(file, try look(w.io, file));
     }
 
+    /// `is` is what the package in `dir` was before a macro could read it.
+    pub fn tree(w: *Witness, dir: S, is: [32]u8) !void {
+        const slot = try w.trees.getOrPut(w.a, dir);
+        if (!slot.found_existing) slot.value_ptr.* = is else if (!mem.eql(u8, slot.value_ptr, &is)) w.unsure = true;
+    }
+
+    /// What the macros of a plan could read, after its crates are built.
+    pub fn macros(w: *Witness, plan: *const Front.Plan) !void {
+        const all = plan.macros orelse return;
+        for (plan.units, plan.needed, 0..) |*u, needed, i| {
+            if (needed) {
+                const read = all.read(i);
+                if (read.changed) w.unsure = true;
+                if (read.package) |is| try w.tree(u.package.dir, is);
+            }
+        }
+    }
+
     fn holds(io: Io, file: S, is: ?Identity) bool {
         return std.meta.eql(look(io, file) catch return false, is);
     }
@@ -248,7 +264,7 @@ pub const Witness = struct {
     /// Marks what changed in `all`. A directory with several of them is read once, instead of a look at each. That also
     /// tells which directories in it are missing, and so all files that were looked for in those.
     pub fn compare(a: A, io: Io, all: []Known, team: Team) !void {
-        var dirs: std.StringArrayHashMapUnmanaged(Dir) = .empty;
+        var dirs: StringArrayHashMapUnmanaged(Dir) = .empty;
         var names: Names = .empty;
         const next = try a.alloc(u32, all.len);
         // Of files, and then of directories.
