@@ -7,6 +7,25 @@ mod chart;
 const AHEAD:f64 = 3.75;
 const EXTENT:[f64;2] = [12.0,10.0];
 
+// Radiance stores camera depth in the alpha channel of rgba16float.
+// A normal half has ten stored fraction bits. Allow half a step for
+// rounding, plus the footprint of a sloping surface inside the texel.
+const DEPTH_ROUNDING:f64 = 0.5/1024.0;
+
+test a_telephoto_lens_does_not_turn_depth_rounding_into_occlusion {
+    // At this range the stored depths are multiples of 1/256 metre.
+    // The same wall, just behind the stored value, must stay unshadowed.
+    let depth:f64 = 5.6581;
+    let stored = 5.65625;
+    let metres = 2.0*depth*0.056/370.0;
+    let footprint = (0.27*metres).max(0.00045);
+    let bias = footprint+depth*DEPTH_ROUNDING;
+    assert!(depth-stored>footprint);
+    assert!(depth-stored<bias && bias<0.005);
+    // A gap between a finger and a line at arm's length still resolves.
+    assert!(0.00045+0.5*DEPTH_ROUNDING<0.001);
+}
+
 test contact_map_covers_the_near_deck_and_the_working_distance {
     for distance in [0.0,0.32,2.42,2.82,6.2,7.2] {
         for width in EXTENT {
@@ -19,6 +38,7 @@ test contact_map_covers_the_near_deck_and_the_working_distance {
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     writeln!(out,"const contactAhead:f32 = {AHEAD};")?;
+    writeln!(out,"const depthRounding:f32 = {DEPTH_ROUNDING};")?;
     writeln!(out,"const contactSize = vec2f({},{});",EXTENT[0],EXTENT[1])?;
     // Only the broad falloff on a fitting needs a deck estimate. Sample
     // the centreline slopes once. Receivers use the actual hull triangles.
@@ -945,11 +965,12 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
     let depth = dot(i.w-u.eye,u.F);
     let metres = 2.*depth*u.T/size.y;
     // Resolve the same small crevices on a sleeve as on a bare wrist.
-    // Bias is in metres, below one sample even in the portrait lens.
     let person = select(0.,1.-smoothstep(.004,.024,metres),i.m==10.);
     let radius = mix(mix(2.4,.82,u.close),.18,person);
     let span = clamp(radius/metres,2.,38.);
-    let bias = max(.00045,.27*metres);
+    // A narrow field of view can make one pixel smaller than the
+    // error in the stored depth. Bound both errors independently.
+    let bias = depthRounding*depth+max(.00045,.27*metres);
     let core = max(2.*metres,.17*radius);
     let axis = u.Q*u.A;
     var rgb = vec3f(0.);
@@ -1209,8 +1230,11 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         // Keep some cool skylight on faces even in the shadow of the sails.
         // Warm light is already accounted for by the planks and neighbours.
         let sky = smoothstep(-.35,.58,n.z);
-        let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*incoming.w
-                   * mix(1.,.46,u.close);
+        // Soft tissue carries some diffuse light into the shaded side
+        // of a cheek. Eyelids and glossy nails keep their local contrast.
+        let fill = mix(incoming.w,1.,.55*f.scatter);
+        let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*fill
+                   * mix(1.,.46+.56*f.scatter,u.close);
         let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
         // A tucked thumb sees little sky at its edge. Preserve the soft
