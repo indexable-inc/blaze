@@ -180,6 +180,7 @@ impl Pose {
             self.frame.hands[j] = self.frame.hands[j]+(to.frame.hands[j]-self.frame.hands[j])*hands;
         }
         self.frame.tangent = to.frame.tangent;
+        self.frame.grip_radius = to.frame.grip_radius;
         self.ready = true;
     }
 }

@@ -5,6 +5,8 @@ use math::{Vec3,sin};
 
 const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
 const BRUSH:f64 = 0.060;
+const HEMP:f64 = 0.016;
+const HANDLE:f64 = 0.023;
 const HAUL_RATE:f64 = 0.66;
 const CONTACT:f64 = 0.59;
 const STROKE:f64 = 0.45;
@@ -38,7 +40,7 @@ impl Line {
             let release = ((phase-CONTACT)/0.065).clamp(0.0,1.0);
             z = z.min(p.z+(next.z-p.z)*crate::pose::ease(release));
         }
-        self.at(z-0.016)
+        self.at(z-HEMP)
     }
 
     // As the bend travels with the hands the return sweeps a triangle.
@@ -140,7 +142,10 @@ impl Pose {
             let (stroke,release) = step(phase+0.5*i as f64,STROKE,CONTACT);
             let hand = middle+(along*stroke+across*(sign(i)*release*0.19))*rig.size;
             self.frame.hands[i] = rig.local_offset(hand-rig.origin);
-            if release==0.0 { self.frame.tangent[i] = rig.local_axis(along); }
+            if release==0.0 {
+                self.frame.tangent[i] = rig.local_axis(along);
+                self.frame.grip_radius[i] = HEMP/rig.size;
+            }
         }
     }
 
@@ -155,6 +160,7 @@ impl Pose {
             let hand = bar.tip+bar.across*(sign(i)*0.145);
             self.frame.hands[i] = rig.local_offset(hand-rig.origin);
             self.frame.tangent[i] = rig.local_axis(bar.across);
+            self.frame.grip_radius[i] = HANDLE/rig.size;
         }
     }
 }

@@ -175,7 +175,11 @@ test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
                     let mut grips = 0;
                     for i in 0..2 {
                         let grip = pose.frame.tangent[i];
-                        if grip==Vec3::ZERO { continue; }
+                        if grip==Vec3::ZERO {
+                            assert_eq!(pose.frame.grip_radius[i],0.0);
+                            continue;
+                        }
+                        assert!((pose.frame.grip_radius[i]*rig.size-bar[3] as f64).abs()<1e-6);
                         assert!((0.194..0.622).contains(&reach(pose,i)),"spot {spot} scale {scale} tick {tick} arm {i}");
                         let d = rig.origin+rig.direction(joints.hands[i])*rig.size-a;
                         assert!(d.dot(axis)>0.0 && d.dot(axis)<(b-a).length());

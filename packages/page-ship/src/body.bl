@@ -192,17 +192,18 @@ impl Rig {
         match q.slot {
             13 => {
                 let rope = [0.36,0.27,0.16];
+                let radius = crate::pose::equipment::HEMP;
                 let line = crate::pose::equipment::line(q);
                 let hands = [a,b].map(|p| self.origin+self.direction(p)*self.size);
                 let bend = line.bend(q.time,hands);
-                self.fixed(mut buf,line.tail,bend,0.016,rope);
-                self.fixed(mut buf,bend,line.high,0.016,rope);
+                self.fixed(mut buf,line.tail,bend,radius,rope);
+                self.fixed(mut buf,bend,line.high,radius,rope);
             }
             PUMP => {
                 let bar = crate::pose::equipment::pump(q);
                 let half = bar.across*0.23;
                 self.fixed(mut buf,bar.pivot,bar.tip,0.029,[0.03,0.03,0.03]);
-                self.fixed(mut buf,bar.tip-half,bar.tip+half,0.023,[0.39,0.20,0.07]);
+                self.fixed(mut buf,bar.tip-half,bar.tip+half,crate::pose::equipment::HANDLE,[0.39,0.20,0.07]);
             }
             15 => {
                 let grip = unit(a-b)*0.10;
