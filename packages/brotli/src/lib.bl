@@ -120,21 +120,37 @@ fn context(mode: u8, bytes: [u8]) -> usize {
     }
 }
 
-fn distance(mut b: Bits, code: usize, recent: [usize; 4], direct: usize, postfix: usize) -> Result<usize, Error> {
-    if code < 4 { return Ok(recent[code]); }
+fn extra_width(high: usize) -> usize { 1 + high / 2 }
+
+fn distance_bits(code: usize, direct: usize, postfix: usize) -> usize {
+    if code < direct + 16 { return 0; }
+    extra_width((code - (direct + 16)) >> postfix)
+}
+
+fn distance(mut b: Bits, tree: Code, recent: [usize; 4], direct: usize, postfix: usize) -> Result<(usize, usize), Error> {
+    // The 15 prefix bits and 24 extra bits of the longest distance fit in one word.
+    let (code, bits, word) = tree.read_fields(mut b)?;
+    if code >= direct + 16 {
+        let adj = code - (direct + 16);
+        let offset = |high: usize| {
+            let width = extra_width(high);
+            let n = bits - width;
+            let base = ((2 + (high & 1)) << width) - 4;
+            let extra = (word >> n) as usize & ((1 << width) - 1);
+            base + extra
+        };
+        if postfix == 0 { return Ok((code, offset(adj) + direct + 1)); }
+        let low = adj & ((1 << postfix) - 1);
+        return Ok((code, (offset(adj >> postfix) << postfix) + low + direct + 1));
+    }
+    if code < 4 { return Ok((code, recent[code])); }
     if code < 16 {
         let delta = SHORT_DELTA[(code - 4) % 6];
         let result = recent[if code < 10 { 0 } else { 1 }] as isize + delta as isize;
         if result < 1 { return Err(Error::Invalid); }
-        return Ok(result as usize);
+        return Ok((code, result as usize));
     }
-    if code < direct + 16 { return Ok(code - 15); }
-    let adj = code - direct - 16;
-    let high = adj >> postfix;
-    let low = adj & ((1 << postfix) - 1);
-    let width = 1 + (high >> 1);
-    let base = ((2 + (high & 1)) << width) - 4;
-    Ok(((base + b.take(width)?) << postfix) + low + direct + 1)
+    Ok((code, code - 15))
 }
 
 fn compressed<A: Allocator + Copy>(
@@ -155,7 +171,9 @@ fn compressed<A: Allocator + Copy>(
     let mut trees = own::Vec::try_with_capacity_in(nlit + cmd.types + ndist, alloc).map_err(|_| Error::Allocation)?;
     for _ in 0..nlit { trees.push(b.code(256)?); }
     for _ in 0..cmd.types { trees.push(b.code(704)?); }
-    for _ in 0..ndist { trees.push(b.code(16 + direct + (48 << postfix))?); }
+    for _ in 0..ndist {
+        trees.push(b.code_with(16 + direct + (48 << postfix), |code| distance_bits(code, direct, postfix))?);
+    }
     let (literal, rest) = trees.split_at(nlit);
     let (command, distance) = rest.split_at(cmd.types);
     let tables = Tables {
@@ -220,16 +238,16 @@ fn decode_body<A: Allocator>(
             out.push(tables.literal.get(index).ok_or(Error::Invalid)?.read(mut b)? as u8);
         }
         if out.len() == end { break; }
-        let code = if symbol < 128 { 0 } else {
+        let (code, back) = if symbol < 128 { (0, recent[0]) } else {
             let kind = dist.next(mut b)?;
             let index = match &tables.distances {
                 .Single => 0,
                 .Block => kind,
                 .Context(map) => *map.get(kind * 4 + (copy - 2).min(3)).ok_or(Error::Invalid)? as usize,
             };
-            tables.distance.get(index).ok_or(Error::Invalid)?.read(mut b)?
+            let tree = tables.distance.get(index).ok_or(Error::Invalid)?;
+            distance(mut b, tree, recent, tables.direct, tables.postfix)?
         };
-        let back = distance(mut b, code, recent, tables.direct, tables.postfix)?;
         let available = out.len().min(window);
         if back > available {
             dictionary(mut out, copy, back - available - 1, end)?;

@@ -253,6 +253,12 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let inter = csi.intermediates;
         let params = csi.params;
         match csi.final_byte {
+            // Style changes can bracket every span of text.
+            b'm' => match inter {
+                [] => self.sgr(csi),
+                [b'>'] => self.xtmodkeys(params),
+                _ => self.unsupported(),
+            },
             b'A' | b'k' if none => match def1(csi) {
                 Some(n) => self.cursor_up(n),
                 None => self.unsupported(),
@@ -415,11 +421,6 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                     }
                 }
             }
-            b'm' => match inter {
-                [] => self.sgr(csi),
-                [b'>'] => self.xtmodkeys(params),
-                _ => self.unsupported(),
-            },
             b'n' => self.device_status(inter, params),
             b'p' => match (inter, params) {
                 ([b'?', b'$'], [n]) => self.request_mode(*n),

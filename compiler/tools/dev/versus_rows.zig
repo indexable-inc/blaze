@@ -157,9 +157,9 @@ pub const rows = [_]Row{
     cli("cli-bawk", "sum a column", "line-script", "bawk2", &.{ "-F", "\\t", "{s+=$3} END{printf \"%.0f\\n\", s}", "rows500k.tsv" }, &.{"rows500k.tsv"}, 8),
     cli("cli-bawk", "count rows", "line-script", "bawk2", &.{ "-F,", "NR>1 && $5==500 {n++} END{print n}", "rows500k.csv" }, &.{"rows500k.csv"}, 8),
     with(cli("cli-bdiff", "unified", "file-diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 160), .{ .exit = 1 }),
-    cli("cli-bwc", "lines", "wc", "bwc", &.{ "-l", log }, &.{log}, 16),
+    cli("cli-bwc", "lines", "wc", "bwc", &.{ "-l", log }, &.{log}, 32),
     // With one byte for each character, the size of the file is the answer.
-    with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16), .{ .locale = "en_US.UTF-8" }),
+    with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 32), .{ .locale = "en_US.UTF-8" }),
     cli("cli-bwc", "words", "wc", "bwc", &.{ "-w", "rows500k.tsv" }, &.{"rows500k.tsv"}, 48),
     cli("bsed", "replace", "line-edit", "bsed", &.{ "s/ERROR/FATAL/g", log }, &.{log}, 16),
     cli("bsed", "delete", "line-edit", "bsed", &.{ "/DEBUG/d", log }, &.{log}, 16),
