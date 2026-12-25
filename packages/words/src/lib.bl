@@ -22,13 +22,15 @@ const FOUND: u32 = 1 << 31;
 const NONE: u32 = u32::MAX;
 
 /// Words to look for, ready to search with. Ends with the allocator it was built with.
+// Keep the columns at offset zero so the set's address indexes them directly.
+#[repr(C)]
 pub type WordSet(
+    columns: Columns,
     /// Rows of `width` entries: where each column leads, then the first word that ends here.
     /// Rows are named by the place of their first entry. The first row is the empty prefix.
     rows: own::cap::Vec<u32>,
     /// For each word, the next one that ends at the same place.
     also: own::cap::Vec<u32>,
-    columns: Columns,
     width: u32,
 )
 
@@ -57,7 +59,7 @@ impl WordSet {
         let (columns, letters) = columns_of(words);
         // The column that no word has, the letters, and the first word of the row.
         let width = letters + 2;
-        let mut set = WordSet { rows: own::cap::Vec::new(), also: own::cap::Vec::new(), columns, width };
+        let mut set = WordSet { columns, rows: own::cap::Vec::new(), also: own::cap::Vec::new(), width };
         let mut queue = own::cap::Vec::new();
         set.fill(words, mut queue)?;
         Ok(set)
@@ -114,7 +116,7 @@ impl WordSet {
     fn join(mut self, mut queue: own::cap::Vec<(u32, u32)>) -> Result<(), WordsError> using alloc: Alloc<'_> {
         queue.try_reserve(self.rows.len() / int::idx(self.width)).map_err(WordsError::Alloc)?;
         queue.push((0, 0));
-        let letters = int::idx(self.width) - 1;
+        let letters = self.output_column();
         let mut taken = 0;
         while let Some(&(row, shorter)) = queue.get(taken) {
             taken += 1;
@@ -158,22 +160,28 @@ impl WordSet {
         self.also[int::idx(word)] = next;
     }
 
+    fn output_column(self) -> usize {
+        int::idx(self.width) - 1
+    }
+
     fn first(self, row: u32) -> u32 {
-        self.rows[int::idx(row) + int::idx(self.width) - 1]
+        self.rows[int::idx(row) + self.output_column()]
     }
 
     fn set_first(mut self, row: u32, word: u32) {
-        let entry = int::idx(row) + int::idx(self.width) - 1;
+        let entry = int::idx(row) + self.output_column();
         self.rows[entry] = word;
     }
 
     /// Calls `each` for every place where a word ends, also where words overlap. In the order of
     /// the text. At one place the longer word comes first, and a word that is in the list twice
     /// comes in the order of the list.
-    #[inline]
+    // Take the table address once, even when the caller keeps the set on its stack.
+    #[inline(never)]
     pub fn each(self, text: [u8], move each: impl FnMut(Found)) {
         let mut each = each;
         let rows = self.rows.as_slice();
+        let output = self.output_column();
         let mut row = 0;
         for (at, &byte) in text.iter().enumerate() {
             let entry = int::idx(row) + usize::from(self.columns[usize::from(byte)]);
@@ -182,7 +190,7 @@ impl WordSet {
             row = rows[entry];
             if row & FOUND != 0 {
                 row &= !FOUND;
-                let mut word = self.first(row);
+                let mut word = self.rows[int::idx(row) + output];
                 while word != NONE {
                     each(Found { word, end: at + 1 });
                     word = self.also[int::idx(word)];
@@ -258,6 +266,16 @@ mod tests {
         assert_eq!(check(&[b"abcd", b"bc", b"c"], b"xabcabcd"), 5);
         let every: std::vec::Vec<u8> = (0..=255).collect();
         assert_eq!(check(&[&every, &[0], &[255, 0]], &every.repeat(2)), 2 + 2 + 1);
+    }
+
+    #[test]
+    fn the_last_byte_column_and_the_output_column_are_distinct() {
+        let bytes: std::vec::Vec<u8> = (0..=255).collect();
+        let mut words: std::vec::Vec<&[u8]> = bytes.chunks(1).collect();
+        assert_eq!(check(&words[1..], &[0, 255, 0]), 1);
+        words.extend_from_slice(&[&[0, 255], &[0, 255], &[255, 0]]);
+        assert_eq!(check(&words, b""), 0);
+        assert_eq!(check(&words, &[0, 255, 0]), 6);
     }
 
     #[test]

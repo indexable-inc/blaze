@@ -134,6 +134,18 @@ jobs:
       - uses: ./.github/actions/library
         with:
           cache: 'true'
+      # A package edit can leave the compiler suite unchanged. Both shards link the same
+      # binary. Keep Zig's manifests and their generated builtin.zig inputs, not test results.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: suite-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.system == 'macos-arm64' && matrix.part == 'suite'
+        with:
+          path: &suite-paths |
+            ${{ runner.temp }}/zig-global/b
+            compiler/.zig-cache/h
+            compiler/.zig-cache/o/*/*
+            !compiler/.zig-cache/o/*/*_zcu.o
+          key: mac-suite-v1-${{ matrix.runner }}-${{ hashFiles('.github/actions/zig/action.yml', 'compiler/src/**', 'compiler/*.zig', 'compiler/*.zon', 'compiler/library.patch', 'project.bl', 'packages/*/package.bl', 'packages/session/src/**', 'packages/rows/src/**', 'packages/channel/src/**', 'packages/view/src/**') }}
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64' && matrix.part == 'tools'
       # LLVM takes 13 GB there for the tests alone, and what does not fit stops the whole machine.
@@ -150,7 +162,14 @@ jobs:
             export BLAZE_EDIT_FUEL=1000
             echo "BLAZE_SEED=$BLAZE_SEED BLAZE_EDIT_FUEL=$BLAZE_EDIT_FUEL"
           fi
+          # Zig expects its scratch directory to exist when restoring a local cache.
+          if [[ -d .zig-cache ]]; then mkdir -p .zig-cache/tmp; fi
           zig build test-${{ matrix.part }} --summary all ${SHARD:+"-Dshard=$SHARD"}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: startsWith(matrix.shard, '1/') && steps.suite-cache.outputs.cache-primary-key != '' && steps.suite-cache.outputs.cache-hit != 'true'
+        with:
+          path: *suite-paths
+          key: ${{ steps.suite-cache.outputs.cache-primary-key }}
 
   # Each pass of the optimizer on many more random programs than `test` has. main tries new ones every time.
   random:
