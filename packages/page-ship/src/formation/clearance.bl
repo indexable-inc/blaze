@@ -15,6 +15,7 @@ test boots_stay_apart_and_within_stride_through_turns_and_stairs {
     let mut previous = [None;40];
     let mut stairs = false;
     let mut turn = false;
+    let mut supports = 0;
     let dt = 1.0/30.0;
     for tick in 0..400 {
         let (wind,gale) = if tick<75 { (18.0,0.606414) } else { (32.0,1.0) };
@@ -27,12 +28,25 @@ test boots_stay_apart_and_within_stride_through_turns_and_stairs {
             let Some(leg) = q.path.next() else { continue; };
             if leg.mode>1 { continue; }
             stairs |= leg.mode==1;
-            if let Some(angle) = before { turn |= math::cos(q.path.facing-angle)<0.998; }
-            *last = Some(q.path.facing);
             let parts = frame.instances.get(station.first..station.end).unwrap();
             let mut boots = parts.iter().filter(|p|p[15]== -7.0);
             let a = *boots.next().unwrap();
             let b = *boots.next().unwrap();
+            let anchors = frame.poses.get(id).unwrap().gait.planted;
+            let heels = [start(a),start(b)];
+            *last = Some((q.path.facing,anchors,heels));
+            if let Some((angle,old,from)) = before {
+                turn |= math::cos(q.path.facing-angle)<0.998;
+                for i in 0..2 {
+                    // The toe can lift while the heel is still supporting
+                    // the body. Compare only consecutive identical plants.
+                    if anchors[i].is_none() || anchors[i]!=old[i] { continue; }
+                    let d = heels[i]-from[i];
+                    let drift = math::Vec2::new(d.x,d.y).length();
+                    assert!(drift<=0.01,"tick {tick}, sailor {id}, foot {i}, heel moved {drift} m");
+                    supports += 1;
+                }
+            }
             let delta = start(a)-start(b);
             let span = math::Vec2::new(delta.x,delta.y).length();
             let (s,c) = math::sin_cos(q.path.facing);
@@ -48,7 +62,7 @@ test boots_stay_apart_and_within_stride_through_turns_and_stairs {
             assert!(gap>=0.0,"tick {tick}, sailor {id}, mode {}, boot gap {gap} at {p:?}, {r:?}",leg.mode);
         }
     }
-    assert!(stairs && turn,"stairs {stairs}, turning {turn}");
+    assert!(stairs && turn && supports>0,"stairs {stairs}, turning {turn}, plants {supports}");
 }
 
 #[test]
