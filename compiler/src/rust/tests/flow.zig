@@ -3338,6 +3338,7 @@ test "rust.flow an opaque result captures and the temporaries of a tail live on 
     try symbols.init(a);
     const ts = try types(a);
     const guard = " struct M; struct G<'a>(&'a M); impl<'a> D for G<'a>{fn release(&mut self){}} impl M{fn g(&self)->G<'_>{G(self)}} impl D for M{fn release(&mut self){}} fn mk()->u8{1} fn two(g:G<'_>,n:u8)->u8{n}";
+    const future = guard ++ " struct Arg(M);" ++ @import("flow/future.zig").tasks;
     const Row = struct { []const u8, bool, bool };
     var failed = false;
     // What a closure names it captures in 2018, though nothing reads it.
@@ -3363,6 +3364,12 @@ test "rust.flow an opaque result captures and the temporaries of a tail live on 
         .{ "fn f(m:M)->u8 {let k=m; two(k.g(),mk())}" ++ guard, true, true },
         .{ "fn f(m:M)->u8 {let k=m; two(k.g(),return 1)}" ++ guard, true, true },
         .{ "fn f(m:M)->u8 {let k=m; (k.g(),mk()).1}" ++ guard, false, true },
+        // A future binds parameter patterns outside the written body. Only a
+        // binding in the body ends before its tail temporaries in Rust 2021.
+        .{ "async fn f(Arg(k):Arg)->u8 {match k.g(){G(_)=>1}}" ++ future, true, true },
+        .{ "async fn f((k,):(M,))->u8 {tick().await; (k.g(),mk()).1}" ++ future, true, true },
+        .{ "async fn f(Arg(m):Arg)->u8 {let k=m; (k.g(),mk()).1}" ++ future, false, true },
+        .{ "fn f(){let c=async |Arg(k):Arg| {(k.g(),mk()).1};}" ++ future, true, true },
     }) |row| for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }, [_]bool{ row[1], row[2] }) |edition, accepted| {
         const r = try loweredIn(edition, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[0], markers }));
         const right = if (r.out) |out| (out == .body) == accepted else |_| false;

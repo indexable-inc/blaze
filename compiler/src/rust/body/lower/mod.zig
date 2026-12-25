@@ -154,8 +154,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
         };
     }
     b.scope.fails = b.success;
-    const inner = try b.expr(body);
-    const whole = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const whole = try sugar.parameterBody(&b, body, deferred);
     const value = if (b.success) try sugar.succeed(&b, body, whole) else whole;
     if (law) |origin| try contracts.append(a, .{ .condition = value, .origin = origin, .ensures = true, .native = false, .law = true });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);

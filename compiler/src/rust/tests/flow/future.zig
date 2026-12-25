@@ -68,7 +68,7 @@ test "rust.flow coroutines are two machines over what they captured" {
     try std.testing.expectEqual(4, seen);
 }
 
-const tasks =
+pub const tasks =
     \\ enum May<T>{#[lang="Some"] Some(T),#[lang="None"] None}
     \\ #[lang="pin"] struct Pin<P>(P); #[lang="Context"] struct Cx<'a>(&'a u8); enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
     \\ #[lang="future_trait"] trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
