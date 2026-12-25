@@ -231,7 +231,12 @@ impl Watch {
         let Some(leg) = q.path.next() else { return; };
         if leg.mode!=0 || !deck::deck(q.path.n) || leg.spot.is_some() { return; }
         let at = [q.path.at[0]+q.offset[0],q.path.at[1]+q.offset[1],q.path.at[2]];
-        if !self.occupied(index,at,leg.point()) { return; }
+        // A direct line can miss the worker by going through a hatch.
+        // Test the actual slide along the fitting as well.
+        let goal = leg.point();
+        let [dx,dy] = crate::obstacles::slide(at,[goal[0]-at[0],goal[1]-at[1]],at);
+        let slide = [at[0]+dx,at[1]+dy,at[2]];
+        if !self.occupied(index,at,goal) && !self.occupied(index,at,slide) { return; }
         let open = |a:deck::Point,b:deck::Point| (a[2]-b[2]).abs()<0.20
             && crate::obstacles::unobstructed(a,b) && !self.occupied(index,a,b);
         if q.path.detour(at,open).is_some() { q.offset = [0.0;2]; }
@@ -875,7 +880,10 @@ test a_worker_closing_the_hatch_lane_can_be_walked_around {
     worker.path.at = [2.45,1.75,2.18];
     crew.hands[1] = worker;
     let start = Step::new(walker).point();
-    assert!(crew.occupied(0,start,deck::node(165)));
+    let goal = deck::node(165);
+    assert!(!crate::obstacles::unobstructed(start,goal));
+    let [dx,dy] = crate::obstacles::slide(start,[goal[0]-start[0],goal[1]-start[1]],start);
+    assert!(crew.occupied(0,start,[start[0]+dx,start[1]+dy,start[2]]));
     crew.around_workers(mut walker,0);
     assert_eq!(Step::new(walker).point(),start);
     assert!(walker.path.left>2);
