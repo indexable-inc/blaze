@@ -10,36 +10,41 @@ const LOWER: [usize;2] = [15300,31224];
 const PORTS: usize = 13;
 pub const FIRST: usize = crate::helm::FIRST-DECK*OLD_GUN;
 
-const IRON: Color = [0.020,0.024,0.027];
-const BAND: Color = [0.040,0.046,0.053];
-const STEEL: Color = [0.085,0.094,0.102];
+const IRON: Color = [0.016,0.019,0.022];
+const BAND: Color = [0.053,0.055,0.056];
+const STEEL: Color = [0.117,0.126,0.133];
 const BORE: Color = [0.002,0.001,0.001];
 const PAINT: Color = [0.23,0.035,0.022];
 const CHEEK: Color = [0.32,0.062,0.031];
 const ELM: Color = [0.32,0.141,0.048];
 
-// The profile turns back inside the muzzle. The last strip closes
-// the bore well behind its bright edge, even when viewed straight on.
+// From the button at the breech, over the base ring and the raised
+// reinforce just behind the pivots, then back inside the muzzle. Turn
+// the brighter shoulders into the light on opposite sides of each ring.
 const BARREL: &[Section] = &[
-    (-0.084,0.0,BAND),(-0.064,0.061,IRON),(-0.013,0.042,IRON),
-    (0.046,0.217,BAND),(0.083,0.204,IRON),(0.86,0.190,BAND),
-    (0.90,0.178,IRON),(1.98,0.126,BAND),(2.035,0.157,IRON),
-    (2.176,0.151,STEEL),(2.201,0.139,BAND),(2.201,0.086,BORE),
+    (-0.084,0.0,BAND),(-0.056,0.061,STEEL),(-0.014,0.039,IRON),
+    (0.034,0.179,BAND),(0.054,0.217,STEEL),(0.086,0.204,IRON),
+    (0.691,0.185,STEEL),(0.711,0.202,BAND),(0.747,0.184,IRON),
+    (1.984,0.126,BAND),(2.047,0.158,IRON),(2.166,0.151,STEEL),
+    (2.201,0.086,BORE),
     (1.955,0.081,BORE),(1.955,0.0,BORE),
 ];
 const LIP: &[Section] = &[
-    (-0.077,0.131,IRON),(0.038,0.146,STEEL),
-    (0.048,0.079,BORE),(-0.211,0.075,BORE),(-0.211,0.0,BORE),
+    (-0.077,0.119,BAND),(0.021,0.153,STEEL),
+    (0.048,0.082,BORE),(-0.211,0.075,BORE),(-0.211,0.0,BORE),
 ];
 const TREAD: f64 = 0.107;
 const fn wheel(r: f64) -> [Section;5] {
-    [(0.0,0.0,ELM),(0.0,r,PAINT),(TREAD,r,ELM),
-     (TREAD,0.052,BAND),(0.142,0.0,BAND)]
+    [(0.0,0.0,ELM),(0.0,r,[0.148,0.064,0.024]),(TREAD,r,ELM),
+     (TREAD,0.052,IRON),(0.142,0.0,IRON)]
 }
 const TRUNNION: &[Section] = &[
-    (0.147,0.066,IRON),(0.313,0.066,BAND),(0.313,0.0,BAND),
+    (0.147,0.066,IRON),(0.313,0.066,STEEL),(0.313,0.0,STEEL),
 ];
-const GUN: usize = 10*36+turn_count(12,BARREL)+4*turn_count(8,&wheel(1.0))+2*turn_count(6,TRUNNION)+4*6;
+const SEATED: usize = 5*6;
+const AXLE: usize = 3*6;
+const GUN: usize = 2*36+6*SEATED+2*AXLE+turn_count(12,BARREL)
+    +4*turn_count(8,&wheel(1.0))+2*turn_count(6,TRUNNION)+4*6;
 const INSERT: usize = turn_count(12,LIP)+14*6;
 pub const VERTICES: usize = DECK*GUN+2*PORTS*INSERT;
 pub type Gunnery(vertices: [[f32;14];VERTICES])
@@ -130,28 +135,42 @@ fn jamb(p: Vec3) -> [Vec3;2] {
     if sign>0.0 { [a,b] } else { [b,a] }
 }
 
-// The muzzle brightens where the coating has rubbed off. Even its
-// brightest face is metal, so don't let the timber finish take over.
-fn barrel(mut mesh: Mesh<'_>, origin: Vec3, axis: Vec3, profile: [Section]) {
+// Rubbed shoulders, pins and lips are all exposed metal. Give them
+// the iron finish even where the underlying steel is bright.
+fn ironwork(mut mesh: Mesh<'_>, origin: Vec3, axis: Vec3, seam: Vec3, sides: usize, profile: [Section]) {
     let previous = mesh.material;
     mesh.material = 7.5;
-    mesh.turn(origin,axis,X,12,profile);
+    mesh.turn(origin,axis,seam,sides,profile);
     mesh.material = previous;
+}
+
+// A seated block is mortised into the piece below it. The bed covers
+// the top of an axle tree and the wheels cap its ends. Omitting the
+// twelve buried faces pays for a full extra turn around the barrel.
+fn seated(mut mesh: Mesh<'_>, center:Vec3, half:Vec3, tint:Color) {
+    let [a,b,c,d,_,top] = math::Aabb3::new(center-half,center+half).faces();
+    for face in [a,b,c,d,top] { panel(mut mesh,face,face[0]-center,tint); }
+}
+
+fn axletree(mut mesh: Mesh<'_>, center:Vec3) {
+    let half = Vec3::new(0.286,0.073,0.058);
+    let [_,_,a,b,bottom,_] = math::Aabb3::new(center-half,center+half).faces();
+    for face in [a,b,bottom] { panel(mut mesh,face,face[0]-center,PAINT); }
 }
 
 fn carriage(mut mesh: Mesh<'_>, i: usize) {
     let (breech,direction) = axis(i);
     let out = Y*direction.y.signum();
     let center = breech+out*0.72;
-    barrel(mut mesh,breech,direction,BARREL);
+    ironwork(mut mesh,breech,direction,X,12,BARREL);
     // The axle trees carry the bed and its elevation block. Preserve
     // the level axles on the cambered deck by fitting the wooden trucks
     // to the higher edge of each tread. The forward pair is larger.
-    mesh.board(center-Z*0.393,Vec3::new(0.279,0.562,0.055),PAINT);
+    mesh.board(center-Z*0.393,Vec3::new(0.286,0.562,0.055),PAINT);
     mesh.board(center-out*0.390-Z*0.258,Vec3::new(0.103,0.122,0.082),ELM);
     for y in [-0.38,0.38] {
         let axle = center+out*y-Z*0.495;
-        mesh.board(axle,Vec3::new(0.286,0.073,0.058),CHEEK);
+        axletree(mut mesh,axle);
         for sign in [-1.0,1.0] {
             let side = X*sign;
             let hub = axle+side*0.286;
@@ -160,16 +179,16 @@ fn carriage(mut mesh: Mesh<'_>, i: usize) {
             mesh.turn(hub,side,Z,8,&wheel(radius));
         }
     }
-    // Stepped red cheeks cradle the pivots. A black iron cap squares
-    // over each seat and the trunnion end projects beyond the ironwork.
+    // Stepped red cheeks cradle the pivots. A black iron cap covers
+    // each seat and the trunnion end projects beyond the ironwork.
     let pivot = breech+direction*(0.826/direction.y.abs());
     for s in [-1.0,1.0] {
         let side = X*s;
-        let cheek = center+side*0.236;
-        mesh.board(cheek-Z*0.246,Vec3::new(0.057,0.546,0.098),CHEEK);
-        mesh.board(cheek+out*0.195-Z*0.065,Vec3::new(0.049,0.329,0.088),PAINT);
-        mesh.board(pivot+side*0.238+Z*0.028,Vec3::new(0.055,0.122,0.047),IRON);
-        mesh.turn(pivot,side,Z,6,TRUNNION);
+        let cheek = center+side*0.229;
+        seated(mut mesh,cheek-Z*0.246,Vec3::new(0.055,0.546,0.098),CHEEK);
+        seated(mut mesh,cheek+out*0.195-Z*0.065,Vec3::new(0.049,0.329,0.088),PAINT);
+        seated(mut mesh,pivot+side*0.229+Z*0.028,Vec3::new(0.046,0.122,0.047),IRON);
+        ironwork(mut mesh,pivot,side,Z,6,TRUNNION);
     }
     // Lining boards cover the whole depth of the curved side. The visible
     // surfaces face inward. Leave the inboard and outboard ends open.
@@ -215,7 +234,7 @@ fn insert(mut mesh: Mesh<'_>, base: usize) {
     // Opposite vertices on each of the two octagonal rims.
     let root = heel(base);
     let mouth = (point(base+2)+point(base+26))*0.5;
-    barrel(mut mesh,mouth,mouth-root,LIP);
+    ironwork(mut mesh,mouth,mouth-root,X,12,LIP);
     let out = Y*root.y.signum();
     let frame = |origin:Vec3,w:f64,h:f64| {
         [origin-X*w-Z*h,origin+X*w-Z*h,origin+X*w+Z*h,origin-X*w+Z*h]
@@ -297,8 +316,9 @@ fn axles_carry_the_bed_and_clamped_pivots_inside_the_gun_station() {
         let bed = part(36);
         assert!(part(36).overlaps(&bed));
         for _ in 0..2 {
-            let axle = part(36);
-            assert!(axle.overlaps(&bed));
+            let axle = part(AXLE);
+            // All four corners of the omitted top must be inside the bed.
+            for corner in axle.faces()[5] { assert!(bed.contains(corner)); }
             for _ in 0..2 {
                 let hub = part(turn_count(8,&wheel(1.0)));
                 assert!(hub.overlaps(&axle));
@@ -306,12 +326,14 @@ fn axles_carry_the_bed_and_clamped_pivots_inside_the_gun_station() {
             }
         }
         for _ in 0..2 {
-            let cheek = part(36);
-            let seat = part(36);
-            let cap = part(36);
+            let cheek = part(SEATED);
+            let seat = part(SEATED);
+            let cap = part(SEATED);
             let pivot = part(turn_count(6,TRUNNION));
-            assert!(bed.overlaps(&cheek) && cheek.overlaps(&seat));
-            assert!(seat.overlaps(&cap) && pivot.overlaps(&seat) && pivot.overlaps(&cap));
+            for (base,block) in [(bed,cheek),(cheek,seat),(seat,cap)] {
+                for corner in block.faces()[4] { assert!(base.contains(corner)); }
+            }
+            assert!(pivot.overlaps(&seat) && pivot.overlaps(&cap));
             let p = pivot.center()-back;
             assert!((p.z-p.y*direction.z/direction.y).abs()<0.00001);
         }
