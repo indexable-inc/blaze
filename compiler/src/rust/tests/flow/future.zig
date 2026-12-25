@@ -275,6 +275,7 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         \\ struct Hi<'a>(&'a u8); impl<'a> Sv for Hi<'a>{type V=&'a u8;} struct Fl<I,G>(I,G); trait Pk{type V;} impl<I:Sv,G:FnOnce(I::V)->bool> Pk for Fl<I,G>{type V=I;} struct Hq<X:Pk>(X::V); impl<X:Pk> Az for Hq<X>{} fn hq<X:Pk>(x:X)->Hq<X>{loop{}} struct Hn<'a>(&'a u8,N); impl<'a> Sv for Hn<'a>{type V=&'a u8;}
     ;
     const ever = " struct Ck<X,Y>(X,Y); impl<X,T:'static> Sv for Ck<X,T>{type V=T;} impl<A:Sv> Sv for &mut A{type V=A::V;} struct Hc<X:Sv>(X::V); fn hc<X:Sv>(x:X)->Hc<X>{loop{}}";
+    const owned = tasks ++ kinds ++ items ++ ever ++ " struct Owned(Hc<Ck<u8,&'static u8>>); fn spawn<F:Future+Send+'static>(_:F){}";
     // What rustc 1.102 says of each, in edition 2024.
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<u8,u8>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
@@ -302,6 +303,13 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a,T:Send+'static>(z:&'a u8,k:T) {send(async move {let mut c=Ck(z,k); let x=hc(&mut c); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 0 },
         .{ "fn f<'a,T:Send+'static>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 0 },
         .{ "fn f<'a,T:'static>(z:&'a u8) {send(async move {let x=hc(mk::<Ck<&'a u8,T>>()); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 277 },
+        // The projected field needs T: 'static even when hidden behind a return type or held over await.
+        .{ "fn f(){send(make())} impl Az for Owned{} fn make()->impl Az{mk::<Owned>()}" ++ owned, 0 },
+        .{ "fn f(x:Owned){spawn(run(x))} async fn run(x:Owned){tick().await; use_(x)}" ++ owned, 0 },
+        .{ "fn f(){spawn(run())} async fn run(){let x=mk::<Owned>(); tick().await; use_(x)}" ++ owned, 0 },
+        .{ "fn f(){spawn(async {let x=mk::<Owned>(); tick().await; use_(x)})}" ++ owned, 0 },
+        .{ "fn f(x:&u8){spawn(run(x))} async fn run(x:&u8){let y=mk::<Owned>(); tick().await; use_((y,x))}" ++ owned, 1 },
+        .{ "fn f(){spawn(async {let y=mk::<(Owned,N)>(); tick().await; use_(y)})}" ++ owned, 277 },
         // The body that made an opaque type proved the projections in it.
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 277 },
