@@ -19,7 +19,12 @@ impl Station {
     // solve. Start each reach at the actual palm in the new body frame.
     fn reach(self, mut pose:Pose, rig:Rig, q:crate::watch::Sailor, dt:f64) {
         if dt<=0.0 { return; }
-        if q.path.left==0 && (matches!(q.slot,0|13|crate::watch::PUMP) || q.responding) { return; }
+        if q.path.left==0 {
+            if matches!(q.slot,0|crate::watch::PUMP) || q.responding { return; }
+            // Both hands approach the fall open. Once either closes,
+            // the overlapping strokes of the haul govern both palms.
+            if q.slot==13 && pose.frame.tangent!=[math::Vec3::ZERO;2] { return; }
+        }
         let travel = 5.0*dt/rig.size;
         let palms = self.anchors();
         for j in 0..2 {
