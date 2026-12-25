@@ -248,6 +248,10 @@ fn both_gpu_dialects_use_the_same_field_and_lighting() {
     for source in [&gl, &gpu] {
         assert!(source.contains("joinRound(body, fins, .055)"));
         assert!(source.contains("metal(p, ray, light, turn)"));
+        assert!(source.contains("bevel(crown,"));
+        assert!(source.contains("studio(world,"));
+        assert_eq!(source.matches("pow(r / .40, 2.2)").count(), 1);
+        assert!(!source.contains("hub(r +"));
         assert!(source.contains("i < 130"));
         assert!(source.contains("texture") || source.contains("uniform float model"));
     }
