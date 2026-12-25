@@ -71,7 +71,7 @@ For native optimisation evidence see [the explanation format](src/ir/explain.md)
 
 ## Design hot code
 
-Pay per item and pipeline: no barrier per crate, no heap allocation per node. Report instructions, cycles, peak memory and an unchanged answer count. Drop complexity that gains nothing. `dev versus` compares whole programs with Blood on Apple silicon: claim only what [its table](tools/dev/bench/README.md) says.
+Pay per item and pipeline: no barrier per crate, no heap allocation per node. Report instructions, cycles, peak memory and an unchanged answer count. Drop complexity that gains nothing. `dev versus` compares whole programs with Blood on Apple silicon: claim only what [its table](tools/dev/bench/README.md) says. `dev asm-diff A B --run "ARGS"`, or a `row-NNN.json` that `dev versus --artifacts DIR` wrote, says where the machine code of the first program is worse than that of the second, the most costly first, with the likely cause. Start there when a program is slower than its rival.
 
 1. Estimate cost from bytes divided by bandwidth and cycles per item. If far above that floor, change the algorithm first. Check shortcuts against the full algorithm on random input.
 2. Compare 10 and 100 equal-sized items. Keep bytes hashed and outlined per item flat.

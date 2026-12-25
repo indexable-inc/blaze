@@ -12,6 +12,7 @@ const zig_name = "zig";
 
 const commands = .{
     .{ "asm-cases", @import("asm_cases.zig") },
+    .{ "asm-diff", @import("asm_diff.zig") },
     .{ "c-oracle", @import("c_oracle.zig") },
     .{ "ci", @import("ci.zig") },
     .{ "claim", @import("claim.zig") },
