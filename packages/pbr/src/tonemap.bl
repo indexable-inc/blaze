@@ -61,7 +61,7 @@ pub fn quantize_u8(v: f64) -> u8 {
     if !v.is_finite() {
         return 0;
     }
-    let scaled = core::f64::math::round_ties_even(unit(v) * 255.0);
+    let scaled = blaze_math::round_ties_even(unit(v) * 255.0);
     u8::try_from(crate::trunc_i64(scaled)).unwrap_or(u8::MAX)
 }
 

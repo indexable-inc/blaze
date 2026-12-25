@@ -54,6 +54,24 @@ impl PartBudget {
         PartBudget::MaxTriangles(TriangleBudget(triangles))
     }
 
+    /// For a part whose thinnest wall, slot or pin is `size`. The mesher looks for a surface at the
+    /// corners of its cells, so it can pass over a wall that is thin against the part's whole
+    /// extent: state the size, and no cell is larger than it.
+    #[inline]
+    pub const fn min_feature(size: Length) -> PartBudget {
+        PartBudget::Detailed { max_triangles: None, tolerance: None, min_feature: Some(size), max_error: None, weight: 1.0 }
+    }
+
+    /// The tolerance and the smallest feature this part is meshed with, where the call asks for
+    /// `tolerance`.
+    pub(crate) fn sampling(self, tolerance: Length) -> Result<(Length, Option<Length>), ModelError> {
+        self.validate()?;
+        Ok(match self {
+            PartBudget::Detailed { tolerance: own, min_feature, .. } => (own.unwrap_or(tolerance), min_feature),
+            PartBudget::Auto | PartBudget::MaxTriangles(_) => (tolerance, None),
+        })
+    }
+
     /// Explicit triangle cap if set on this part.
     #[inline]
     pub const fn explicit_cap(self) -> Option<u32> {
