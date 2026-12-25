@@ -3,7 +3,8 @@
 use crate::helm::{Mesh,Section,Color,turn_count,X,Y,Z};
 use math::Vec3;
 
-const DECK: usize = 12;
+/// Deck guns on both sides, alternating port and starboard.
+pub const DECK: usize = 12;
 const OLD_GUN: usize = 552;
 const LOWER: [usize;2] = [15300,31224];
 const PORTS: usize = 13;
@@ -64,11 +65,14 @@ fn point(i: usize) -> Vec3 {
     Vec3::new(component(0),component(4),component(8))
 }
 
+fn breech(i: usize) -> Vec3 {
+    point(FIRST+i*OLD_GUN+36)
+}
+
 fn axis(i: usize) -> (Vec3,Vec3) {
-    let first = FIRST+i*OLD_GUN+36;
-    let breech = point(first);
-    let direction = point(first+323)-breech;
-    (breech,direction)
+    let back = breech(i);
+    let direction = point(FIRST+i*OLD_GUN+36+323)-back;
+    (back,direction)
 }
 
 /// Half width, depth and height of the opening through both layers of planking.
