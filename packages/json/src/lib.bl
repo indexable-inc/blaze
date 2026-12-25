@@ -7,6 +7,7 @@
 //!   Use it for decimal amounts, large identifiers and round trips through a proxy.
 //! - [`to_string`], [`to_string_in`], [`write_into`]: any [`Tell`](blaze_typed::Tell) type straight to
 //!   text through a [`Writer`], with nothing built in between. A `Value` is one too.
+//! - [`write_string`]: append one quoted JSON string to a text sink.
 //! - [`from_slice`]: bytes straight to a [`Take`](blaze_typed::Take) type, with nothing in between.
 //! - [`from_slice_in`]: bytes to a tree and from it to a
 //!   [`FromValue`](blaze_data::FromValue) type, strict by the type's rules too ([`FromJsonError`]).
@@ -63,7 +64,7 @@ pub use tree::read_in;
 pub use typed::{FromJsonError, from_slice_in};
 pub use write::{
     Buffer, BytesAs, KeyOrder, StreamError, Style, Unwritable, WriteError, WriteOptions, Writer, to_string, to_string_in,
-    to_string_planted, to_string_pretty, write_into,
+    to_string_planted, to_string_pretty, write_into, write_string,
 };
 
 /// What to do with a key an object already has.
