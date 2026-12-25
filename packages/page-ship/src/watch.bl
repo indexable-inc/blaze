@@ -246,8 +246,9 @@ impl Watch {
                 } else if q.path.left == 0 { q.away = true; }
                 if !q.away {
                     q.hidden = false;
+                    let clear = q.turn_on_deck();
                     started[i] = Some(Step::new(q));
-                    self.walk(mut q,i,dt,true);
+                    if clear { self.walk(mut q,i,dt,true); } else { q.path.speed = 0.0; }
                 }
                 self.hands[i] = q;
                 continue;
@@ -290,8 +291,9 @@ impl Watch {
                 self.choose(mut q,i,false);
             }
             let rush = self.worth(q,q.slot) > 0.7;
+            let clear = q.turn_on_deck();
             if !q.hidden { started[i] = Some(Step::new(q)); }
-            self.walk(mut q,i,dt,rush);
+            if clear { self.walk(mut q,i,dt,rush); } else { q.path.speed = 0.0; }
             if q.path.left == 0 {
                 q.activity = q.slot;
             }

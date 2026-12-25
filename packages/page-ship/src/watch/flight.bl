@@ -29,6 +29,52 @@ fn position(q:Sailor) -> deck::Point {
     [q.path.at[0]+q.offset[0],q.path.at[1]+q.offset[1],q.path.at[2]]
 }
 
+// A new job preserves the edge already underfoot. If the next edge
+// retraces that flight, take the turn on open deck, then approach the
+// landing again. An opposing queue can use the flight in between.
+fn turnout(from:usize,to:usize) -> Option<deck::Leg> {
+    let [x,y,z] = deck::node(to);
+    let outward = (x-deck::node(from)[0]).signum();
+    let room = crate::walk::stairs(x).outer(CORE*0.5);
+    let aim = [x+outward*(room+CORE),y-y.signum()*room,z];
+    let mut best = f64::INFINITY;
+    let mut result = None;
+    for n in 0..deck::N {
+        if !deck::deck(n) { continue; }
+        let at = deck::node(n);
+        if (at[2]-z).abs()>0.20 || (at[0]-x)*outward<room
+            || deck::distance(at,[x,y,z])<room+CORE { continue; }
+        let d = deck::distance(at,aim);
+        if d<best && crate::obstacles::clear(at[0],at[1]) && crate::obstacles::unobstructed([x,y,z],at) {
+            result = Some(deck::Leg(n:n,mode:0,spot:None));
+            best = d;
+        }
+    }
+    result
+}
+
+impl Sailor {
+    // Make the route change before taking the snapshot used for a hold.
+    fn turn_on_deck(mut self) -> bool {
+        let path = &mut self.path;
+        let Some(leg) = path.next() else { return true; };
+        if leg.mode!=1 || !path.left.checked_sub(2).and_then(|i|path.legs.get(i))
+            .is_some_and(|next|next.mode==1 && next.n==path.n) { return true; }
+        let Some(turn) = turnout(path.n,leg.n) else { return false; };
+        let Some(links) = path.legs.get_mut(path.left-1..path.left+2) else { return false; };
+        links.copy_from_slice(&[deck::Leg(n:leg.n,mode:0,spot:None),turn,leg]);
+        path.left += 2;
+        true
+    }
+}
+
+test a_turnaround_has_open_deck_at_every_stair_end {
+    for n in 245..253 {
+        let other = if n%2==1 {n+1} else {n-1};
+        assert!(turnout(n,other).is_some(),"no turn from {n} to {other}");
+    }
+}
+
 test opposing_walkers_take_turns_and_both_clear_the_flight {
     for hz in [24,30,60] {
         let mut crew = Watch::default();
@@ -100,6 +146,7 @@ impl Watch {
         // Hold the exit until the last shoulder has left the landing,
         // even when the route has already consumed its first deck link.
         if let Some(p) = q.passage && p.granted && q.path.n!=p.from
+            && q.path.next().is_some_and(|leg|leg.mode==0 && leg.n!=p.to)
             && deck::distance(position(q),deck::node(p.to))<apron {
             return pace;
         }
