@@ -350,6 +350,33 @@ fn climbing_up_and_down_holds_the_same_rung() {
     }
 }
 
+test recalled_deck_hands_release_their_grip_before_swinging_into_stride {
+    use crate::{deck,watch::PUMP};
+    let dt = 1.0/30.0;
+    for job in [13,PUMP,17] {
+        let mut q = Sailor::default();
+        q.slot = job;
+        q.spot = deck::spots(job).start;
+        q.path.arrive(q.spot);
+        let mut pose = Pose::default();
+        let up = Vec3::new(0.0,0.0,1.0);
+        pose.advance(q,0,0.0,dt,Rig::new(q,up,1.0));
+        q.path.left = 1;
+        q.path.legs[0] = deck::Leg(n:q.path.n,mode:0,spot:None);
+        q.path.speed = 3.0;
+        for _ in 0..12 {
+            q.path.at[0] += q.path.speed*dt;
+            let old = pose.frame.hands;
+            pose.advance(q,0,0.0,dt,Rig::new(q,up,1.0));
+            assert_eq!(pose.frame.tangent,[Vec3::ZERO;2]);
+            assert_eq!(pose.frame.grip_radius,[0.0;2]);
+            for i in 0..2 {
+                assert!((pose.frame.hands[i]-old[i]).length()<=5.0*dt+1e-8);
+            }
+        }
+    }
+}
+
 test boarding_and_leaving_the_first_rung_is_one_continuous_reach {
     use crate::deck::{Leg,node};
     for (inside,foot) in [(202,285),(210,253)] {

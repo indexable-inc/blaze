@@ -169,12 +169,9 @@ impl Pose {
         // Ease into a new job. Once grasped, follow the hardware without
         // filtering its angle a second time or sliding a planted foot.
         let contact = k+(1.0-k)*ease((self.held/0.24).min(1.0));
-        let grip = work==0 || (2..=15).contains(&work) || mode.is_some_and(|m| m>=2);
-        let hands = if grip { contact } else { k };
-        // Crossing a top changes supports, sometimes from opposite
-        // sides of the body. Reach with open hands until the new hold
-        // is within this frame's travel. Never smooth a planted grip.
-        let aloft = self.ready && mode.is_some_and(|m| m>=2);
+        let hands = if mode.is_some_and(|m| m>=2) { 1.0 }
+            else if work==0 || (2..=15).contains(&work) { contact }
+            else { k };
         // A change from planking to stairs is still one continuous walk.
         // Blending the old body-space target here drags the anchored heel.
         let feet = if striding { 1.0 } else { contact };
@@ -185,7 +182,9 @@ impl Pose {
             self.frame.feet[j] = self.frame.feet[j]+(to.frame.feet[j]-self.frame.feet[j])*feet;
             let delta = to.frame.hands[j]-self.frame.hands[j];
             let mut weight = hands;
-            if aloft {
+            // Every travelling hand can be coming off a support. Cap
+            // the actual step, retaining the gait's softer arm swing.
+            if self.ready && mode.is_some() {
                 let travel = 5.0*dt.max(0.0);
                 let distance = delta.length();
                 // Two loaded targets can be different rungs. Allow a
@@ -193,12 +192,10 @@ impl Pose {
                 // and turn, but open it for a longer transfer.
                 let loaded = self.frame.tangent[j]!=Vec3::ZERO && to.frame.tangent[j]!=Vec3::ZERO;
                 let limit = if loaded && self.held>=0.24 { 1.5*travel } else { travel };
-                if distance>limit {
+                if distance*weight>limit {
                     weight = travel/distance;
                     to.frame.tangent[j] = Vec3::ZERO;
                     to.frame.grip_radius[j] = 0.0;
-                } else {
-                    weight = 1.0;
                 }
             }
             self.frame.hands[j] = self.frame.hands[j]+delta*weight;
