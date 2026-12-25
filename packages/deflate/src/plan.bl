@@ -17,6 +17,7 @@
 #![blaze::limit(io)]
 
 use core::hint::select_unpredictable;
+use core::simd::{Simd, num::SimdUint};
 
 use blaze_int::Int;
 use blaze_own::{AllocFailure, cap};
@@ -210,8 +211,32 @@ fn looks_random(part: &[u8]) -> bool {
     }
     // The chance that two of the sample's bytes are the same is this sum less the sample, over the sample squared.
     // Its logarithm is never more than the entropy in bits, so bytes that a code makes shorter have a larger sum.
-    let same = counts.literals.iter().fold(0u32, |sum, &count| sum.wrapping_add(count.wrapping_mul(count)));
-    same - SAMPLE < SAMPLE * SAMPLE / 223
+    let (bytes, _) = counts.literals.split_at(256);
+    let mut same = Simd::<u32, 4>::splat(0);
+    for group in bytes.as_chunks::<4>().0 {
+        let count = Simd::from_array(*group);
+        same += count * count;
+    }
+    same.reduce_sum() - SAMPLE < SAMPLE * SAMPLE / 223
+}
+
+#[test]
+fn the_random_sample_cutoff_is_strict() {
+    // Four copies of every byte make 1536 equal pairs. Moving 38 copies to zero adds
+    // 796 pairs. Each transfer of three copies between equal bins adds another nine.
+    let mut data = [0u8; PART];
+    for byte in 0..=255u8 {
+        let bin = usize::from(byte);
+        let start = bin / 16 * 256 + bin % 16 * 4;
+        data[start..start + 4].fill(byte);
+    }
+    data[4..42].fill(0);
+    data[44..47].fill(12);
+    data[52..55].fill(14);
+    assert!(looks_random(&data));
+    // 2351 pairs give 4702 ordered pairs, exactly floor(1024² / 223).
+    data[60] = 16;
+    assert!(!looks_random(&data));
 }
 
 /// Above any part's cost.
