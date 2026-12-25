@@ -125,7 +125,8 @@ impl Writer<'_> {
     #[inline(always)]
     fn add(&mut self, value: u64, n: u32) {
         self.bits.value |= value << (self.bits.n & 63);
-        self.bits.n += n;
+        // A flush leaves at most seven bits. Adding at most 56 never wraps.
+        self.bits.n = self.bits.n.wrapping_add(n);
     }
 
     /// Every whole byte out.
@@ -536,6 +537,9 @@ impl Block<'_> {
                         w.send(literals.get(usize::from(byte)).copied().unwrap_or_default());
                     }
                     w.flush();
+                }
+                if last.is_empty() {
+                    continue;
                 }
                 for &byte in last {
                     w.send(literals.get(usize::from(byte)).copied().unwrap_or_default());

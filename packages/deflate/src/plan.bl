@@ -64,7 +64,8 @@ pub(crate) fn length(step: Step) -> usize {
 /// Its distance less one.
 #[inline(always)]
 pub(crate) fn less_one(step: Step) -> usize {
-    (!step & 0xffff).widen_to::<usize>()
+    // Only the low 15 bits can vary. The farthest legal match is WINDOW.
+    (!step).widen_to::<usize>() & (WINDOW - 1)
 }
 
 /// The slot of a distance less one: those of up to 256 have their own, the others one for each 128.
@@ -611,6 +612,16 @@ fn longer(data: &[u8], here: usize, link: Step, most: usize) -> Step {
 #[cfg(test)]
 mod tests {
     use super::{KEY, NONE, Planner, WINDOW, key, matched, probe};
+
+    #[test]
+    fn every_window_distance_round_trips_through_a_step() {
+        for distance in 1..=WINDOW {
+            let near = 65536 - u32::try_from(distance).expect("window");
+            let back = super::less_one(matched(KEY, near));
+            assert_eq!(back + 1, distance);
+            assert!(super::distance_slot(back) < super::DIST_SLOT_CODE.len());
+        }
+    }
 
     #[test]
     fn links_need_real_history_in_the_window_and_three_bytes_in_the_part() {
