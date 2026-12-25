@@ -98,4 +98,89 @@ mod tests {
         assert_eq!(settled.step,Vec2::ZERO);
         assert!(settled.brace<0.5);
     }
+
+    #[test]
+    fn momentum_can_require_a_step_with_the_mass_still_centred() {
+        let mut state = Balance(lean:Vec2::ZERO, speed:Vec2::new(0.2,-0.2));
+        let support = Support(height:1.0,half:Vec2::new(0.1,0.25),friction:0.7);
+        let up = Vec3::new(0.0,0.0,4.0);
+        let plan = state.step(support,up,0.0);
+        // w = 2/s, giving a capture point at (0.1,-0.1) and a requested
+        // pressure point at (0.2,-0.2). Only the x edge is crossed.
+        assert_eq!(plan.step,Vec2::new(0.1,0.0));
+        let caught = state.step(support,up,0.5);
+        assert_eq!(caught.step,Vec2::ZERO);
+        assert!((caught.lean.x-0.1*math::exp(-1.0)).abs()<1e-12);
+        assert_eq!(caught.lean.x,-caught.lean.y);
+        assert_eq!(state.speed,Vec2::ZERO);
+    }
+
+    #[test]
+    fn friction_bounds_the_resultant_even_inside_the_footprint() {
+        let mut state = Balance::default();
+        let mut floor = stance();
+        floor.friction = 0.25;
+        let plan = state.step(floor,Vec3::new(1.0,1.0,10.0),0.0);
+        // Both requested axes are below the coefficient separately.
+        assert_eq!(plan.brace,1.0);
+        let component = 0.25/math::sqrt(2.0);
+        assert!((plan.step.x+component-0.14).abs()<1e-12);
+        assert!((plan.step.y+component-0.17).abs()<1e-12);
+        floor.friction = 0.0;
+        let slide = state.step(floor,Vec3::new(1.0,0.0,10.0),0.2);
+        assert_eq!(slide.brace,1.0);
+        assert_eq!(slide.lean,Vec2::ZERO);
+        assert_eq!(slide.step,Vec2::ZERO);
+    }
+
+    #[test]
+    fn constant_load_depends_only_on_time_and_lost_contact_holds_state() {
+        let mut one = Balance::default();
+        let mut many = one;
+        let up = Vec3::new(-1.0,2.0,9.0);
+        one.step(stance(),up,0.625);
+        for dt in [0.125,0.0,0.0625,0.1875,0.25] {
+            many.step(stance(),up,dt);
+        }
+        assert!((one.lean-many.lean).length()<1e-12);
+        assert!((one.speed-many.speed).length()<1e-12);
+        let held = many;
+        for normal in [-1.0,0.0] {
+            let airborne = many.step(stance(),Vec3::new(1.0,2.0,normal),0.1);
+            assert_eq!(airborne.brace,1.0);
+            assert_eq!(airborne.step,Vec2::ZERO);
+            assert_eq!(many,held);
+        }
+    }
+
+    #[test]
+    fn alternating_tilt_impulses_and_missed_frames_stay_in_reach() {
+        let mut state = Balance::default();
+        let mut time = 0.0;
+        let mut steps = 0;
+        let mut braces = 0;
+        let mut floor = stance();
+        let frames = [0.0,1.0/120.0,0.02,0.05,1.0/30.0,0.015];
+        for i in 0..24000 {
+            let dt = if i%401==0 { 0.75 } else { frames[i%frames.len()] };
+            time += dt;
+            floor.height = 0.9+0.18*math::sin(time*0.7);
+            floor.friction = if i%47<5 { 0.15 } else { 0.68 };
+            let kick = if i%107==0 { 15.0 } else { 0.0 };
+            let up = Vec3::new(1.8*math::cos(time*1.7)+kick,
+                3.0*math::sin(time*2.1),9.81+10.0*math::cos(time*0.3));
+            let plan = state.step(floor,up,dt);
+            assert!(plan.lean.length()<=0.450000001);
+            assert!(plan.step.length()<=0.500000001*floor.height);
+            assert!((0.0..=1.0).contains(&plan.brace));
+            if plan.step!=Vec2::ZERO { steps += 1; }
+            if plan.brace==1.0 { braces += 1; }
+        }
+        assert!(steps>0 && steps<24000);
+        assert!(braces>0 && braces<24000);
+        let calm = state.step(stance(),Vec3::new(0.0,0.0,9.81),12.0);
+        assert!(calm.lean.length()<1e-10);
+        assert_eq!(calm.step,Vec2::ZERO);
+        assert!(calm.brace<1e-10);
+    }
 }
