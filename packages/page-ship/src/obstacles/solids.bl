@@ -38,15 +38,19 @@ fn mast(first:usize, deck:f64) -> Block {
     padded(bounds)
 }
 
-// Four fixed bars pass through the waist drum. Each straight hexagonal
-// bar has its widest points half a turn apart at both ends. Keep each
-// projection separate so the diagonal approaches remain open.
-fn lever(first:usize) -> Block {
-    let mut bounds = blaze_cad_mesh::Aabb::EMPTY;
-    for i in [0,2,18,20] {
-        bounds.include(gunnery::point(first+i).to_array().map(|v:f64| v as f32));
-    }
-    padded(bounds.as_box())
+// Split each bar at the drum. A single box around both handles
+// fills the empty space beside the opposite tip, closing the aisle.
+// The widest points of each hexagonal end are half a turn apart.
+fn handles(first:usize) -> [Block;2] {
+    let end = |i:usize| {
+        let a = gunnery::point(i);
+        let b = gunnery::point(i+18);
+        Aabb3::new(a.min(b),a.max(b))
+    };
+    let a = end(first);
+    let b = end(first+2);
+    let drum = Aabb3::new((a.lo+b.lo)*0.5,(a.hi+b.hi)*0.5);
+    [padded(a.union(&drum)),padded(b.union(&drum))]
 }
 
 #[test]
@@ -73,15 +77,37 @@ fn each_raked_mast_keeps_clearance_through_head_height() {
 }
 
 #[test]
+fn a_sailor_can_round_the_capstan_beside_the_aft_stairs() {
+    let ([x,lane,z],_) = crate::walk::flight(-1.0);
+    let room = crate::walk::stairs(x).outer(crate::watch::CORE*0.5);
+    let y = lane-room-RADIUS;
+    // One shoulder-width along the aisle, then outboard towards the rail.
+    // The space between the cask and the diagonal bar has to stay open.
+    let start = [x-0.05,y,z];
+    let turn = [start[0]+crate::watch::CORE,y,z];
+    let end = [turn[0],lane,z];
+    for (a,b) in [(start,turn),(turn,end)] {
+        assert!(super::unobstructed(a,b) && super::unobstructed(b,a),"{a:?} to {b:?}");
+        assert!(super::contact(b[0],b[1],b[2]).is_none());
+    }
+}
+
+#[test]
 fn the_bars_stop_a_body_but_leave_both_aisles_open() {
     for i in 0..4 {
         let first = helm::fittings::BARS+i*36;
-        let b = lever(first);
-        for j in first..first+36 {
-            let p = gunnery::point(j);
-            assert!((p.x-b.x).abs()<=b.half-RADIUS+1e-6);
-            assert!((p.y-b.y).abs()<=b.beam-RADIUS+1e-6);
-            assert!(!super::clear(p.x,p.y));
+        let bars = handles(first);
+        for j in (first..first+36).step_by(6) {
+            let a = gunnery::point(j);
+            let b = gunnery::point(j+2);
+            let middle = (a+b)*0.5;
+            for (handle,tip) in bars.into_iter().zip([a,b]) {
+                for p in [middle,tip] {
+                    assert!((p.x-handle.x).abs()<=handle.half-RADIUS+1e-6);
+                    assert!((p.y-handle.y).abs()<=handle.beam-RADIUS+1e-6);
+                    assert!(!super::clear(p.x,p.y));
+                }
+            }
         }
     }
     for side in [-1.0,1.0] {
@@ -89,8 +115,9 @@ fn the_bars_stop_a_body_but_leave_both_aisles_open() {
         assert!(super::unobstructed([-6.65,lane,2.18],[-3.85,lane,2.18]));
         let start = Vec3::new(-5.8,lane,2.18);
         let hit = super::sweep(start,math::Vec2::new(0.0,-side),RADIUS).unwrap();
-        let tip = lever(helm::fittings::BARS+2*36);
-        assert!((lane.abs()-hit.time-tip.beam).abs()<1e-6);
+        let [a,b] = handles(helm::fittings::BARS+2*36);
+        let tip = if a.y*side>0.0 { a } else { b };
+        assert!((lane.abs()-hit.time-tip.y.abs()-tip.beam).abs()<1e-6);
     }
 }
 
@@ -161,7 +188,9 @@ fn visit(x:f64,y:f64,dx:f64,dy:f64,move take:impl FnMut(Block)) {
     if y.abs()<=1.85+dy {
         if (x+3.6).abs()<=1.2+dx { offer(board(GRATING)); }
         if x-dx< -4.0 {
-            for i in [2,1,3,0] { offer(lever(helm::fittings::BARS+i*36)); }
+            for i in [2,1,3,0] {
+                for b in handles(helm::fittings::BARS+i*36) { offer(b); }
+            }
         }
         for i in 0..5 {
             let start = CASKS+i*CASK;
