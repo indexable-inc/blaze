@@ -218,8 +218,9 @@ impl Path {
                 2 => if rush { 2.3 } else { 1.2 },
                 _ => 1.1,
             }*(0.92+(index%5) as f64*0.04);
-            if leg.mode==2 && let Some(crossing) = self.crossing() {
-                cruise *= crossing.scale();
+            if leg.mode==2 && let Some(crossing) = self.transfer() {
+                // The sweep permits twice walking speed during the lift.
+                cruise *= (2.0*crossing.scale()).min(1.0);
             }
             // Ease into a stride, brake to a stop at the final station,
             // and shed speed before transferring onto the ratlines.
@@ -273,17 +274,33 @@ impl Landing {
     // Step right up to the line before hauling up. The approach rises
     // only as far as the toe of the lead boot; hands are still down.
     fn approach(self) -> Point {
-        let [x,_,z] = self.gate();
-        [x,self.foot[1],z+0.04]
+        // With the full passing offset, the line remains within reach.
+        [self.foot[0]+0.45,self.foot[1],self.inside[2]+0.04]
     }
 
-    // Convert speed on the graph chord into speed along the detour.
-    fn scale(self) -> f64 {
+    fn distances(self) -> (f64,f64,f64,f64) {
         let gate = self.gate();
         let toe = self.approach();
         let mid = Self { progress:0.75,..self }.point();
-        let length = distance(self.inside,gate)+distance(gate,toe)+distance(toe,mid)+distance(mid,self.foot);
-        distance(self.inside,self.foot)/length
+        let a = distance(self.inside,gate);
+        let b = a+distance(gate,toe);
+        let c = b+distance(toe,mid);
+        (a,b,c,c+distance(mid,self.foot))
+    }
+
+    fn scale(self) -> f64 {
+        distance(self.inside,self.foot)/self.distances().3
+    }
+
+    // One graph step covers the same physical distance on either side
+    // of a corner. A fast stride cannot jump the narrow gate.
+    fn phase(self, fraction:f64) -> f64 {
+        let (a,b,c,end) = self.distances();
+        let d = end*fraction;
+        if d<=a { 0.5*d/a }
+        else if d<=b { 0.5+0.16*(d-a)/(b-a) }
+        else if d<=c { 0.66+0.09*(d-b)/(c-b) }
+        else { 0.75+0.25*(d-c)/(end-c) }
     }
 
     fn point(self) -> Point {
@@ -292,33 +309,39 @@ impl Landing {
         let [u,v,_] = self.gate();
         let t = self.progress;
         if t<=0.5 { return [x+(u-x)*2.0*t,y+(v-y)*2.0*t,z]; }
-        let toe = self.approach()[2];
+        let [start,_,toe] = self.approach();
         if t<=0.66 {
             let out = (t-0.5)/0.16;
-            return [u,v+(b-v)*out,z+(toe-z)*out];
+            return [u+(start-u)*out,v+(b-v)*out,z+(toe-z)*out];
         }
         let turn = (z+c)*0.5;
         let aft = ((t-0.66)/0.34).clamp(0.0,1.0);
         let height = if t<=0.75 { toe+(turn-toe)*(t-0.66)/0.09 }
             else { turn+(c-turn)*(4.0*t-3.0) };
-        [u+(a-u)*aft,b,height]
+        [start+(a-start)*aft,b,height]
     }
 }
 
 impl Path {
-    fn crossing(self) -> Option<Landing> {
+    fn transfer(self) -> Option<Landing> {
         let leg = self.next()?;
         if leg.mode!=2 || deck(self.n)==deck(leg.n) { return None; }
         let (inside,foot) = if deck(self.n) { (node(self.n),leg.point()) }
             else { (leg.point(),shroud(self.n,node(self.n))) };
-        let progress = ((self.at[1]-inside[1])/(foot[1]-inside[1])).clamp(0.0,1.0);
-        Some(Landing(inside:inside,foot:foot,progress:progress))
+        Some(Landing(inside:inside,foot:foot,progress:0.0))
+    }
+
+    fn crossing(self) -> Option<Landing> {
+        let mut l = self.transfer()?;
+        let fraction = ((self.at[1]-l.inside[1])/(l.foot[1]-l.inside[1])).clamp(0.0,1.0);
+        l.progress = l.phase(fraction);
+        Some(l)
     }
 
     // Pose and queue offsets see the physical path, after the graph
     // cursor has been saved. Invert its walk and lift independently.
     fn landing(self) -> Option<Landing> {
-        let mut l = self.crossing()?;
+        let mut l = self.transfer()?;
         let toe = l.approach()[2];
         let turn = (l.inside[2]+l.foot[2])*0.5;
         let t = if self.at[2]<=l.inside[2] {
