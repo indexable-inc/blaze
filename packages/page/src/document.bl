@@ -81,11 +81,14 @@ pre b[data-set]{cursor:pointer}
 #ocean .says{min-height:1.5em;margin-top:.8em;color:var(--soft)}
 #ocean [data-walk]{grid-column:1/-1;min-width:0}
 #ocean [data-walk] .stage{margin-bottom:0}
-#ocean .orders{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 1.3em;margin:.1em 0 1.6em;font-size:14px}
-#ocean .orders button{color:var(--soft);text-decoration:underline;text-underline-offset:.24em;text-decoration-color:color-mix(in srgb,currentColor 35%,transparent);min-height:42px}
+#ocean :is(.orders,.ship-notes,.wardrobe){display:flex;align-items:baseline;flex-wrap:wrap;gap:0 1.3em;font-size:14px}
+#ocean .orders{margin-top:.1em}
+#ocean .orders button{color:var(--soft);text-decoration:underline;text-underline-offset:.24em;text-decoration-color:color-mix(in srgb,currentColor 35%,transparent);min-height:44px;white-space:nowrap}
 #ocean .orders button:is(:hover,:focus-visible,[aria-pressed=true]){color:var(--ink);text-decoration-color:currentColor}
-#ocean .walk-help{position:absolute;top:7%;left:50%;transform:translateX(-50%);padding:.6em .9em;border-radius:5px;background:#161a20dc;color:#fff6df;text-align:center;font-size:clamp(11px,1vw,14px);pointer-events:none;width:max-content;max-width:82%}
-#ocean .wardrobe{gap:0 1.3em;flex-wrap:wrap}
+#ocean .orders button[aria-disabled=true]{color:var(--soft);text-decoration:none;cursor:default}
+#ocean .ship-notes{min-height:1.5em;margin-bottom:.6em;color:var(--soft)}
+#ocean .ship-status{color:var(--num)}
+#ocean .ship-status:empty{width:0;margin-right:-1.3em}
 s{text-decoration:none;cursor:pointer;color:var(--num);border-bottom:1px solid currentColor;padding:.2em 0 .05em}s:hover{background:color-mix(in srgb,var(--num) 16%,transparent)}s.gone{text-decoration:line-through;color:var(--soft);border-color:transparent}
 #proof .stage{height:clamp(110px,13vw,180px)}#ask .words h2,.pair h2{max-width:none}#speed .code button{margin-left:0!important}
 #grants .stage{margin-bottom:0}.tags{grid-column:1/3;display:grid;grid-template-columns:repeat(4,1fr);margin:6px 0 40px}.tags button{color:var(--ink);text-decoration:none;padding:6px 0}.tags button:hover{color:var(--name)}
@@ -376,10 +379,10 @@ html:has(#play.open){overflow:hidden}#score{color:#151515}#play.night #score{col
 <main>
 
 <section class="pack wide" id="ocean">
-<div data-walk><div class="stage"><canvas tabindex="0" aria-label="A frigate under sail in a storm" style="cursor: grab;" data-surface="1" data-render="ocean" data-leave data-fps="60"></canvas>
-<span class="walk-help" role="status" style="display:none">WASD to walk · Drag to look · Esc to leave</span></div>
-<div class="orders" role="group" aria-label="Ship controls"><button data-do="ocean.aboard" data-control="21">Go aboard</button><button data-control="29" aria-pressed="false">Walk</button><button data-control="30" style="display:none">Cabin</button><button data-control="23">Drop anchor</button>
-<div class="wardrobe" role="group" aria-label="Dress the selected sailor" style="display:none"><button data-control="27" aria-label="Cycle hairstyles">Hair</button><button data-control="28" aria-label="Cycle facial hair">Beard</button><button data-control="24" aria-label="Cycle hats">Hat</button><button data-control="25" aria-label="Toggle coat">Coat</button><button data-control="26" aria-label="Cycle shirt colors">Shirt</button></div></div></div>
+<div data-walk><div class="stage"><canvas tabindex="0" aria-label="A frigate under sail in a storm" aria-describedby="ship-state" style="cursor: grab;" data-surface="1" data-render="ocean" data-leave data-fps="60"></canvas></div>
+<div class="orders" role="group" aria-label="Ship controls"><button data-do="ocean.aboard" data-control="21">Go aboard</button><button data-control="29" aria-pressed="false">Walk</button><button data-control="30" style="display:none">Cabin</button><button data-control="23">Drop anchor</button><button data-control="31">Open ports</button><button data-control="32">Reset ship</button>
+<div class="wardrobe" role="group" aria-label="Dress the selected sailor" style="display:none"><button data-control="27" aria-label="Cycle hairstyles">Hair</button><button data-control="28" aria-label="Cycle facial hair">Beard</button><button data-control="24" aria-label="Cycle hats">Hat</button><button data-control="25" aria-label="Toggle coat">Coat</button><button data-control="26" aria-label="Cycle shirt colors">Shirt</button></div></div>
+<div class="ship-notes"><span class="ship-status" id="ship-state" role="status" aria-atomic="true"></span><span class="walk-help" role="status" style="display:none">WASD to walk · Drag to look · Esc to leave</span></div></div>
 <div class="say"><h2>A storm in a few lines</h2><p>Imagine asking an agent to put a ship to sea in a storm. It picks a frigate, gives it a crew of 24 and sets the wind speed. The ocean package handles the waves.</p><p class="hint">Drag to steer, tap a sailor to go aboard or tap the sky for lightning.</p></div>
 <div class="code"><p class="guide">Drag 18 to 30&nbsp;m/s and watch the crew take in sail. Try switching off a module.</p><pre><span class="q">let</span> <span class="q">mut</span> world <span class="q">=</span> World<span class="q">(</span>
     <span data-part="ocean" tabindex="0" role="switch" aria-checked="true" data-control="18"><a class="p more" data-more="ocean">ocean</a><span class="q">,</span></span>
