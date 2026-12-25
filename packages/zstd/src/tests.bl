@@ -447,6 +447,31 @@ fn declared_size_limits_writes_even_with_a_larger_window() {
 }
 
 #[test]
+fn sequence_lengths_cross_the_extra_bit_boundary_independently() {
+    let h = heap();
+    // 48 RLE-coded sequences. All extra bits are one: the three offset
+    // bits select distance 12, and each length may consume one more bit.
+    for (ll_code, ll) in [(15u8, 15u16), (16, 17)] {
+        for (ml_code, ml) in [(31u8, 34u16), (32, 36)] {
+            let bytes = 6 * (3 + (ll_code - 15) + (ml_code - 31));
+            let block = ((9 + u16::from(bytes)) << 3) | 5;
+            let literals = ((48 * ll) << 4) | 5;
+            let mut frame = [0xff; 48];
+            frame[..6].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0x10]);
+            frame[6..8].copy_from_slice(&block.to_le_bytes());
+            frame[8] = 0;
+            frame[9..11].copy_from_slice(&literals.to_le_bytes());
+            frame[11..17].copy_from_slice(&[b'x', 48, 0x54, ll_code, 3, ml_code]);
+            let end = 17 + usize::from(bytes);
+            frame[end] = 1;
+            let out = decompress_in(&frame[..=end], ZstdLimits::SHIPPED, h.alloc()).unwrap();
+            assert_eq!(out.len(), 48 * usize::from(ll + ml));
+            assert!(out.iter().all(|b| *b == b'x'));
+        }
+    }
+}
+
+#[test]
 fn sequence_budget_includes_literals_and_minimum_match() {
     let h = heap();
     let alloc = h.alloc();
