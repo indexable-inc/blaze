@@ -168,6 +168,61 @@ test "native NEON horizontal double sum keeps scalar rounding and signed zero" {
     }
 }
 
+test "native NEON masked xor shares the inverse without changing other mask users" {
+    const t = std.testing;
+    const a = t.allocator;
+    for (std.enums.values(enum { fuse, baseline, keep_and, keep_mask, keep_word, uneven })) |how| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "toggle", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const x = try b.load128(.u8x16, p, 0);
+        const y = try b.load128(.u8x16, p, 16);
+        const bits: u64 = if (how == .uneven) 0x0102_0304_0506_0708 else 0x5252_5252_5252_5252;
+        const word = try b.constU64(bits);
+        const mask = try b.v128(.vsplat64, word, ssa.NONE);
+        const first = try b.v128(.vand128, y, mask);
+        const left = try b.v128(.vxor128, x, first);
+        const second = try b.v128(.vand128, mask, x);
+        const right = try b.v128(.vxor128, second, y);
+        try b.store128(p, left, 32);
+        try b.store128(p, right, 48);
+        if (how == .keep_and) try b.store128(p, first, 64);
+        if (how == .keep_mask) try b.store128(p, mask, 64);
+        try b.ret(if (how == .keep_word) word else try b.constU64(0));
+        _ = try module.addFunction(a, try b.finish());
+        try ssa.validateModule(a, &module);
+        const enabled = how != .baseline;
+        var image = try compileModule(a, &module, .native, .{ .sha3 = enabled });
+        defer image.deinit(a);
+        var count: usize = 0;
+        for (image.words.items) |w| if (w & 0xffe08000 == 0xce200000) {
+            count += 1;
+        };
+        const expected: usize = switch (how) {
+            .fuse, .keep_word, .keep_mask => 2,
+            .baseline, .keep_and, .uneven => 0,
+        };
+        try t.expectEqual(expected, count);
+        try ssa.validateModule(a, &module);
+        if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) continue;
+        if (enabled and !@import("../../../cpu_features.zig").native().sha3) continue;
+        var data: [80]u8 = @splat(0);
+        for (data[0..32], 0..) |*byte, i| byte.* = @truncate(i * 79);
+        const result = try jit.runJitRaw(image.words.items, @intFromPtr(&data), 0, 0);
+        try t.expectEqual(if (how == .keep_word) bits else 0, result);
+        for (0..16) |i| {
+            const m: u8 = @truncate(bits >> @intCast(8 * (i % 8)));
+            try t.expectEqual(data[i] ^ (data[16 + i] & m), data[32 + i]);
+            try t.expectEqual(data[16 + i] ^ (data[i] & m), data[48 + i]);
+            if (how == .keep_and) try t.expectEqual(data[16 + i] & m, data[64 + i]);
+            if (how == .keep_mask) try t.expectEqual(m, data[64 + i]);
+        }
+    }
+}
+
 test "native NEON bit test joins integer comparisons in either order" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const a = std.testing.allocator;
