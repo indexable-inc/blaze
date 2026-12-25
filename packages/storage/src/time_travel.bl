@@ -4699,62 +4699,40 @@ fn compute_radix_node_hash(level: u8, pba: u64, blk: &Block4K) -> u64 {
     le::get_u64(&digest, 0).unwrap_or(0)
 }
 
-fn compute_data_block_hash(logical_lba: u64, pba: u64, born_txg: u64, blk: &Block4K) -> u64 {
+/// The first word of the digest of a block and the words that say where it stands.
+fn block_hash<const N: usize>(domain: &[u8; 32], place: [u64; N], blk: &Block4K) -> u64 {
     let mut h = Blake3::new();
-    h.update(DOMAIN_DATA_BLOCK);
-    h.update(&logical_lba.to_le_bytes());
-    h.update(&pba.to_le_bytes());
-    h.update(&born_txg.to_le_bytes());
+    h.update(domain);
+    for word in place {
+        h.update(&word.to_le_bytes());
+    }
     h.update(blk.as_bytes());
     let digest = h.finalize();
     le::get_u64(&digest, 0).unwrap_or(0)
+}
+
+fn compute_data_block_hash(logical_lba: u64, pba: u64, born_txg: u64, blk: &Block4K) -> u64 {
+    block_hash(DOMAIN_DATA_BLOCK, [logical_lba, pba, born_txg], blk)
 }
 
 fn compute_delta_data_hash(logical_lba: u64, born_txg: u64, blk: &Block4K) -> u64 {
-    let mut h = Blake3::new();
-    h.update(DOMAIN_DELTA_STREAM);
-    h.update(&logical_lba.to_le_bytes());
-    h.update(&born_txg.to_le_bytes());
-    h.update(blk.as_bytes());
-    let digest = h.finalize();
-    le::get_u64(&digest, 0).unwrap_or(0)
+    block_hash(DOMAIN_DELTA_STREAM, [logical_lba, born_txg], blk)
 }
 
 fn compute_bitmap_dir_hash(pba: u64, blk: &Block4K) -> u64 {
-    let mut h = Blake3::new();
-    h.update(DOMAIN_BITMAP_DIR);
-    h.update(&pba.to_le_bytes());
-    h.update(blk.as_bytes());
-    let digest = h.finalize();
-    le::get_u64(&digest, 0).unwrap_or(0)
+    block_hash(DOMAIN_BITMAP_DIR, [pba], blk)
 }
 
 fn compute_bitmap_leaf_hash(shard: usize, pba: u64, blk: &Block4K) -> u64 {
-    let mut h = Blake3::new();
-    h.update(DOMAIN_BITMAP_LEAF);
-    h.update(&shard.widen_to::<u64>().to_le_bytes());
-    h.update(&pba.to_le_bytes());
-    h.update(blk.as_bytes());
-    let digest = h.finalize();
-    le::get_u64(&digest, 0).unwrap_or(0)
+    block_hash(DOMAIN_BITMAP_LEAF, [shard.widen_to::<u64>(), pba], blk)
 }
 
 fn compute_snap_table_hash(pba: u64, blk: &Block4K) -> u64 {
-    let mut h = Blake3::new();
-    h.update(DOMAIN_SNAP_TABLE);
-    h.update(&pba.to_le_bytes());
-    h.update(blk.as_bytes());
-    let digest = h.finalize();
-    le::get_u64(&digest, 0).unwrap_or(0)
+    block_hash(DOMAIN_SNAP_TABLE, [pba], blk)
 }
 
 fn compute_dead_list_hash(pba: u64, blk: &Block4K) -> u64 {
-    let mut h = Blake3::new();
-    h.update(DOMAIN_DEAD_LIST);
-    h.update(&pba.to_le_bytes());
-    h.update(blk.as_bytes());
-    let digest = h.finalize();
-    le::get_u64(&digest, 0).unwrap_or(0)
+    block_hash(DOMAIN_DEAD_LIST, [pba], blk)
 }
 
 fn emit_delta_chunk<S: DeltaSink>(
