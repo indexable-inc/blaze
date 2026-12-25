@@ -507,24 +507,28 @@ fn claim(step: *Build.Step.Compile, gigabytes: u64) void {
         step.step.max_rss = gigabytes * 1000 * 1000 * 1000;
 }
 
+/// The maintainer's tools, with the files of the compiler that they share.
+fn devModule(b: *Build, target: Build.ResolvedTarget, optimize: ?std.builtin.OptimizeMode) *Build.Module {
+    const tools = b.createModule(.{
+        .root_source_file = b.path("tools/dev/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    for ([_][2][]const u8{
+        .{ "rust_lexer", "src/dev_lexer.zig" },
+        .{ "sample_report", "src/project/sample_report.zig" },
+        .{ "host_limits", "src/rust/host/limits.zig" },
+    }) |shared| {
+        tools.addImport(shared[0], b.createModule(.{ .root_source_file = b.path(shared[1]), .target = target }));
+    }
+    return tools;
+}
+
 /// The maintainer's tools, in compiler/tools/bin of the checkout. `users` bring them along, so that a new checkout has
 /// them after its first build. Returns the step that runs their tests.
 fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) *Build.Step {
-    const root = b.path("tools/dev/main.zig");
-    const host = b.createModule(.{
-        .root_source_file = root,
-        .target = b.graph.host,
-        .optimize = .safe,
-        .link_libc = true,
-    });
-    host.addImport(
-        "rust_lexer",
-        b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }),
-    );
-    host.addImport(
-        "sample_report",
-        b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = b.graph.host }),
-    );
+    const host = devModule(b, b.graph.host, .safe);
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
@@ -548,15 +552,7 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
     b.step("dev", "Install the maintainer's tools in compiler/tools/bin").dependOn(&put.step);
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
-    const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
-    there.addImport(
-        "rust_lexer",
-        b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = target }),
-    );
-    there.addImport(
-        "sample_report",
-        b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = target }),
-    );
+    const there = devModule(b, target, null);
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));

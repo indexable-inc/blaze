@@ -3,6 +3,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const limits = @import("limits.zig");
+const Limits = limits.Limits;
+pub const Status = limits.Status;
 const rules = @import("linux_rules.zig");
 const answers = @import("linux_answers.zig");
 const Tree = linux_tree.Tree;
@@ -16,29 +19,6 @@ const heap = std.heap;
 const mem = std.mem;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
-
-/// As in worker.c.
-pub const Status = enum(u8) {
-    done = 0,
-    arguments = 64,
-    preparation = 65,
-    directory = 66,
-    confinement = 67,
-    variable = 68,
-    image = 69,
-    entry = 70,
-    supervisor = 71,
-    failed = 72,
-    clock = 73,
-    memory = 74,
-    busy = 75,
-    processes = 76,
-    tool_killed = 77,
-    processor = 78,
-    file_size = 79,
-};
-
-pub const Limits = struct { cpu: u64, file: u64, wall: u64, all: u64, memory: u64 };
 
 /// Only a script with tools reads these: libsodium aborts without them.
 pub const random = [_]rules.Grant{
@@ -100,24 +80,12 @@ const libraries = [_]S{ "libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.s
 fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
-    var numbers: [5]u64 = undefined;
-    var it = mem.splitScalar(u8, args[1], ',');
-    for (&numbers) |*n| {
-        n.* = fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
-    }
-    if (it.next() != null) return error.HostArguments;
     const image, const source, const out = args[2..5].*;
     var grants: ArrayList(rules.Grant) = .empty;
     var env: ArrayList(?[*:0]const u8) = .empty;
     var rest = args[5..];
     var job: Job = .{
-        .limits = .{
-            .cpu = numbers[0],
-            .file = numbers[1],
-            .wall = numbers[2],
-            .all = numbers[3],
-            .memory = numbers[4],
-        },
+        .limits = try .parse(args[1]),
         .grants = undefined,
         .known = undefined,
         .cwd = source,
@@ -275,7 +243,7 @@ fn stop(_: linux.SIG) callconv(.c) void {
 /// Nothing of the run is left when this returns.
 pub fn run(a: A, job: Job) !Status {
     const parent = linux.getppid();
-    try room(job.limits.memory);
+    try room(job.limits.takes_bytes);
     const subreaper = 36;
     if (linux.errno(linux.prctl(subreaper, 1, 0, 0, 0)) != .SUCCESS) return error.HostConfinement;
     const act: linux.Sigaction = .{ .handler = .{ .handler = stop }, .mask = linux.sigemptyset(), .flags = 0 };
@@ -319,16 +287,23 @@ pub fn run(a: A, job: Job) !Status {
     return result;
 }
 
-/// What is ready for a new run, as the system estimates it. Every guest that runs counts, whoever started it.
-fn room(memory: u64) !void {
+/// Whether a run that takes so much starts on a machine that has `all` bytes of memory, `free` of them ready.
+fn enough(takes: u64, all: u64, free: u64) bool {
     // What the person's own programs keep, at most.
     const spare = 4 << 30;
+    return free >= takes + @min(spare, all / 4);
+}
+
+/// Waits until so many bytes are ready for a new run, as the system estimates it. Every guest that runs counts, whoever
+/// started it.
+fn room(takes: u64) !void {
     for (0..600) |_| {
         var text: [4096]u8 = undefined;
         const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
+        // A container may show less here than the system calls say, so both numbers are of this file.
         const all = number(said, "MemTotal:") orelse return error.HostMemoryUnknown;
         const free = number(said, "MemAvailable:") orelse return error.HostMemoryUnknown;
-        if (free >= memory + @min(spare, all / 4)) return;
+        if (enough(takes, all, free)) return;
         const pause = linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
     }
@@ -383,7 +358,7 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
         .CPU,
         .FSIZE,
         .NOFILE,
-    }, [_]u64{ 0, job.limits.cpu + 1, job.limits.file, files }) |kind, most| {
+    }, [_]u64{ 0, job.limits.cpu_s + 1, job.limits.file_bytes, files }) |kind, most| {
         if (!ok(linux.setrlimit(kind, &.{ .cur = most, .max = most }))) fail(ends.tell, .preparation);
     }
     const nothing = linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
@@ -446,9 +421,9 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         looked = time;
         const sum = try s.tree.?.look();
         if (sum.count > linux_tree.most) return .processes;
-        if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
+        if (sum.bytes > l.memory_bytes + sum.count * job.copied) return .memory;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
-        if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
+        if (cpu / std.time.ns_per_s >= l.cpu_s) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);
         if (time - second >= std.time.ns_per_s) {
             if (!tools and cpu - used < (time - second) / 100) idle += time - second;
@@ -456,7 +431,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
             used = cpu;
             tools = false;
         }
-        if (idle > l.wall or time - start > l.all) return .clock;
+        if (idle > l.wall_s * std.time.ns_per_s or time - start > l.all_s * std.time.ns_per_s) return .clock;
     }
     var status: i32 = 0;
     if (linux.errno(linux.waitpid(pid, &status, 0)) != .SUCCESS) return error.HostSupervisor;
@@ -502,11 +477,20 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     defer arena.deinit();
     const job = try parse(
         arena.allocator(),
-        &.{ "worker", "1,1,1,1,1", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
+        &.{ "worker", "1,1,1,1,1,1", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
     );
     for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
         for (job.known) |known| {
             if (mem.eql(u8, known, path)) break;
         } else return error.TestExpectedEqual;
     }
+}
+
+test "rust.host with 16 GB a C compiler starts from 5.5 GB ready, and with 4 GB a script from 1.25" {
+    const t = std.testing;
+    const gb = 1 << 30;
+    try t.expect(enough(Limits.tool.takes_bytes, 16 * gb, 11 * gb / 2));
+    try t.expect(!enough(Limits.tool.takes_bytes, 16 * gb, 11 * gb / 2 - 1));
+    try t.expect(enough(Limits.program.takes_bytes, 4 * gb, 5 * gb / 4));
+    try t.expect(!enough(Limits.program.takes_bytes, 4 * gb, 5 * gb / 4 - 1));
 }

@@ -259,7 +259,7 @@ pub const Broker = struct {
         host.Runner.ended(ran.term) catch |err| {
             why.* = try fmt.allocPrint(a, "{s}: {s}", .{
                 request.program,
-                try host.Limits.tool.met(a, ran.term) orelse ran.stderr,
+                try host.Limits.tool.reason(a, ran.term) orelse ran.stderr,
             });
             if (err != error.HostGuestFailed) return err;
             // The words of our own confinement and of a machine that ran out, never of the source. Linux refuses a file
@@ -744,16 +744,16 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
     try testing.expectError(error.HostProcessesExceeded, f.child("swarm"));
     // Four processes, each below the limit that they exceed together.
     var small = host.Limits.program;
-    small.memory = 256 << 20;
+    small.memory_bytes = 256 << 20;
     f.runner.limits = small;
     try testing.expectError(error.HostMemoryExceeded, f.child("grow"));
     small = host.Limits.program;
-    small.cpu = 1;
+    small.cpu_s = 1;
     f.runner.limits = small;
     try testing.expectError(error.HostTimeExceeded, f.child("burn"));
     // Only the seconds that nothing works in count for this one.
     small = host.Limits.program;
-    small.wall = 1;
+    small.wall_s = 1;
     f.runner.limits = small;
     _ = try f.child("work");
     try testing.expectError(error.HostTimeExceeded, f.child("sleep"));
