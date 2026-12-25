@@ -9,6 +9,14 @@ const SPOTS: usize = JOBS+23*8;
 const HATCH: usize = 114;
 type Point = [f64;3];
 
+// Half-width available to the centre of a walker inside the rail.
+fn rail(x:f64) -> f64 {
+    let t = (x+19.0)/36.0;
+    let fraction = if t>0.55 { 1.0-math::pow((t-0.55)/0.45,2.4) }
+        else { let v = (t*2.0).min(1.0); 0.8+0.2*v*v*(3.0-2.0*v) };
+    4.7*0.88*fraction-0.42
+}
+
 fn short(at: usize) -> usize {
     let mut raw = [0;2];
     raw.copy_from_slice(&DATA[at..at+2]);
