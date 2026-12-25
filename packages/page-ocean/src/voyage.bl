@@ -47,10 +47,9 @@ fn waterline(h: [f32; 11]) -> Waterline {
         roll:atan2(patch.slope[1],1.0),bow:h[10] as f64)
 }
 
-#[derive(Default)]
-type Voyage(
+type Voyage<'a>(
     motion:physics::platform::Frame,
-    lamps:[physics::platform::Pendulum;3],
+    cabin:page_ship::cabin::Interior<'a>,
     deck: crate::deck::Deck,
     watch: page_ship::Watch,
     rig: crate::rig::Rig,
@@ -67,7 +66,28 @@ type Voyage(
     spray: [[f32; 4]; 24], next: usize, last_impact: f64, strike: f64, splash: Option<f64>,
 )
 
-impl Voyage {
+impl<'a> Voyage<'a> {
+    /// Register the room once. Advancing, walking and drawing take no allocator.
+    pub fn new() -> Result<Self,ecs::EcsError> using alloc: own::Alloc<'a> {
+        Ok(Self::furnished(page_ship::cabin::Interior::new()?))
+    }
+
+    /// Use an existing room. Only registration needs a fallible result.
+    pub fn furnished(move cabin:page_ship::cabin::Interior<'a>) -> Self {
+        Self {
+            motion:Default::default(), cabin,
+            deck:Default::default(), watch:Default::default(), rig:Default::default(), mooring:Default::default(),
+            flex:Default::default(), joint:0.0, strain_at:0.0, bend:0.0, timber:None, chain:None,
+            wheel:0.0, wheel_speed:0.0, side_load:0.0, leeway:0.0,
+            started:false, last:0.0, seconds:0.0, pose:0.0, wind:0.0,
+            lift:Default::default(), pitch:Default::default(), roll:Default::default(), heading:0.0, rate:0.0,
+            east:0.0, north:0.0, origin:[0.0;2], speed:0.0,
+            sea:Default::default(), rising:Default::default(), sampled:false, sampled_at:0.0, fixed_hull:false,
+            pan:0.0, tilt:0.0, board:0.0, aim:[0.0;3], subject:0, mark:[0.0;3], exposure:0.0,
+            spray:[[0.0;4];24], next:0, last_impact:0.0, strike:0.0, splash:None,
+        }
+    }
+
     pub fn gale(self) -> f64 { crate::storm::ramp(6.0,27.0,self.wind) }
 
     /// Levels for the original wind and surf effects in the page mixer.
@@ -138,9 +158,6 @@ impl Voyage {
     }
 
     fn settle(mut self, wind: f64, physics: bool) {
-        // A browser allocates zeroed storage. The lamps must hang at
-        // their full drop even if reduced motion prevents the first step.
-        self.lamps = [physics::platform::Pendulum::default();3];
         let state = page_ship::start();
         let v = page_ship::velocity();
         let k = if physics { wind/18.0 } else { 0.0 };
@@ -260,7 +277,7 @@ impl Voyage {
     /// Limit integration after resuming a hidden tab. When motion is reduced
     /// keep the clock stopped but apply controls and switch cameras immediately.
     fn advance(mut self, t: f64, wind: f64, steer: f64, mask: u32, aboard: bool,
-        mouse: f64, scroll: f64, still: bool) -> f64 {
+        mouse: f64, scroll: f64, still: bool) -> Result<f64,ecs::EcsError> {
         let physics = mask & 2 == 0;
         let first = !self.started;
         if first { self.settle(wind,physics); }
@@ -285,8 +302,8 @@ impl Voyage {
             self.side_load = forces(self.speed,self.leeway,steer,self.wind,area).1;
         }
         self.fixed_hull = !physics;
+        if first || !physics { scene_physics::reset(mut self.cabin.objects.0)?; }
         if !physics {
-            self.lamps = [physics::platform::Pendulum::default();3];
             self.flex = physics::Motion::default();
             self.joint = 0.0;
             self.lift = physics::Motion::default();
@@ -306,17 +323,17 @@ impl Voyage {
                 if physics {
                     self.float_on_sea(interval);
                     self.stress(interval);
-                    self.load(before,interval);
+                    self.load(before,interval)?;
                 }
             }
         }
-        dt
+        Ok(dt)
     }
 }
 
 #[test]
 fn timber_follows_differential_support_and_stops_at_constant_load() {
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     ship.soundings([1.0;11]);
     for _ in 0..120 { ship.stress(1.0/120.0); }
     assert_eq!(ship.next_effect(),None);
@@ -336,18 +353,18 @@ fn timber_follows_differential_support_and_stops_at_constant_load() {
 
 #[test]
 fn water_under_the_hull_drives_the_springs() {
-    let mut ship = Voyage::default();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    let mut ship = crate::test_voyage();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     let start = page_ship::start();
     assert_eq!(ship.lift.x, start[0] as f64);
     ship.soundings([4.0,4.0,0.0,0.0,6.0,6.0,6.0,-2.0,-2.0,-2.0,4.0]);
     ship.soundings([f32::NAN;11]);
     for i in 1..301 {
-        ship.advance(i as f64/30.0,18.0,0.0,0,false,0.0,0.0,false);
+        ship.advance(i as f64/30.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     }
     assert!((ship.lift.x-2.0).abs() < 0.01);
     assert!(ship.pitch.x > 0.1 && ship.roll.x > 0.1);
-    ship.advance(11.0,18.0,0.0,2,false,0.0,0.0,false);
+    ship.advance(11.0,18.0,0.0,2,false,0.0,0.0,false).unwrap();
     assert_eq!(ship.lift.x,0.0);
     assert_eq!(ship.pitch.x,0.0);
     assert_eq!(ship.roll.x,0.0);
@@ -355,26 +372,26 @@ fn water_under_the_hull_drives_the_springs() {
 
 #[test]
 fn steering_wind_and_boarding_follow_the_clock() {
-    let mut ship = Voyage::default();
-    ship.advance(1.0,18.0,0.0,0,false,0.0,0.0,false);
+    let mut ship = crate::test_voyage();
+    ship.advance(1.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     let speed = ship.speed;
-    ship.advance(1.1,6.0,1.0,4,true,0.0,0.0,false);
+    ship.advance(1.1,6.0,1.0,4,true,0.0,0.0,false).unwrap();
     assert!(ship.wind < 18.0 && ship.wind > 6.0);
     assert!(ship.speed < speed);
     assert!(ship.heading > 0.0 && ship.heading < 1.0);
     assert!(ship.board > 0.0 && ship.board < 1.0);
     assert_eq!(ship.pose,0.0);
-    ship.advance(30.0,6.0,1.0,0,true,0.0,0.0,true);
+    ship.advance(30.0,6.0,1.0,0,true,0.0,0.0,true).unwrap();
     assert_eq!(ship.board,1.0);
     assert_eq!(ship.wind,6.0);
     assert_eq!(ship.pose,0.0);
-    ship.advance(1000.0,6.0,1.0,0,false,0.0,0.0,false);
+    ship.advance(1000.0,6.0,1.0,0,false,0.0,0.0,false).unwrap();
     assert_eq!(ship.pose,0.1);
 }
 
 #[test]
 fn splash_follows_the_bow_not_the_spray_pool_or_camera() {
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
     ship.wind = 16.5;
     assert_eq!(ship.gale(),0.5);
@@ -403,7 +420,7 @@ fn splash_follows_the_bow_not_the_spray_pool_or_camera() {
 
 #[test]
 fn moving_air_and_water_drive_independent_levels() {
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     let [calm,still] = ship.levels();
     ship.wind = 12.0;
     let [breeze,wash] = ship.levels();
@@ -420,7 +437,7 @@ fn moving_air_and_water_drive_independent_levels() {
 
 #[test]
 fn bow_breaks_the_surface_and_the_spray_falls_back() {
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
     ship.soundings([0.0;11]);
     ship.seconds = 1.0;
@@ -436,35 +453,35 @@ fn bow_breaks_the_surface_and_the_spray_falls_back() {
 
 #[test]
 fn helm_changes_course_through_the_water() {
-    let mut ship = Voyage::default();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
-    ship.advance(0.1,18.0,1.0,0,false,0.0,0.0,false);
+    let mut ship = crate::test_voyage();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    ship.advance(0.1,18.0,1.0,0,false,0.0,0.0,false).unwrap();
     assert!(ship.wheel > 0.0 && ship.wheel <= 0.401);
     assert!(ship.heading > 0.0 && ship.heading < ship.wheel);
     let wheel = ship.wheel;
     let yaw = ship.rate;
     let position = [ship.east,ship.north];
-    ship.advance(0.1,18.0,1.0,0,false,0.0,0.0,false);
+    ship.advance(0.1,18.0,1.0,0,false,0.0,0.0,false).unwrap();
     assert_eq!((ship.wheel,ship.rate,[ship.east,ship.north]),(wheel,yaw,position));
     for tick in 2..=12 {
-        ship.advance(tick as f64*0.1,18.0,1.0,0,false,0.0,0.0,false);
+        ship.advance(tick as f64*0.1,18.0,1.0,0,false,0.0,0.0,false).unwrap();
     }
     assert!(ship.rate > 0.07 && ship.rate < 0.4);
     assert!(ship.wheel <= 2.61);
-    ship.advance(1.3,18.0,-1.0,0,false,0.0,0.0,false);
+    ship.advance(1.3,18.0,-1.0,0,false,0.0,0.0,false).unwrap();
     assert!(ship.rate > 0.0);
 }
 
 #[test]
 fn wind_on_opposite_beams_reverses_the_heel() {
-    let mut port = Voyage::default();
-    let mut starboard = Voyage::default();
+    let mut port = crate::test_voyage();
+    let mut starboard = crate::test_voyage();
     port.soundings([0.0;11]);
     starboard.soundings([0.0;11]);
     for tick in 0..=300 {
         let t = tick as f64/30.0;
-        port.advance(t,18.0,-0.4,0,false,0.0,0.0,false);
-        starboard.advance(t,18.0,0.94,0,false,0.0,0.0,false);
+        port.advance(t,18.0,-0.4,0,false,0.0,0.0,false).unwrap();
+        starboard.advance(t,18.0,0.94,0,false,0.0,0.0,false).unwrap();
     }
     assert!(port.roll.x < -0.05 && starboard.roll.x > 0.05);
 }
@@ -477,7 +494,7 @@ fn probes_reconstruct_a_sloping_surface_and_reject_stale_impacts() {
     assert!((plane.pitch-atan2(0.1,1.0)).abs() < 1e-6);
     assert!((plane.roll-atan2(0.2,1.0)).abs() < 1e-6);
 
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     ship.soundings([0.0;11]);
     ship.seconds = 0.1;
     let mut crest = [0.0;11];
@@ -496,7 +513,7 @@ fn probes_reconstruct_a_sloping_surface_and_reject_stale_impacts() {
 
 #[test]
 fn heading_wraps_and_a_stopped_rudder_has_no_authority() {
-    let mut ship = Voyage::default();
+    let mut ship = crate::test_voyage();
     ship.heading = 3.13;
     assert!(ship.course_error(-3.13) > 0.0 && ship.turn_demand(-3.13) < 0.03);
     ship.wind = 0.0;
@@ -512,10 +529,10 @@ fn heading_wraps_and_a_stopped_rudder_has_no_authority() {
 #[test]
 fn steering_and_drift_are_consistent_across_frame_rates() {
     let track = |hz: usize| {
-        let mut ship = Voyage::default();
-        ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+        let mut ship = crate::test_voyage();
+        ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
         for tick in 1..=hz*6 {
-            let dt = ship.advance(tick as f64/hz as f64,18.0,0.7,0,false,0.0,0.0,false);
+            let dt = ship.advance(tick as f64/hz as f64,18.0,0.7,0,false,0.0,0.0,false).unwrap();
             let delta = ship.displacement(dt);
             assert_eq!(delta,[ship.east-ship.origin[0],ship.north-ship.origin[1]]);
         }

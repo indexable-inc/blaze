@@ -23,7 +23,7 @@ fn yards() -> [[f64;2];11] {
     anchors
 }
 
-impl crate::Voyage {
+impl crate::Voyage<'_> {
     fn trim(mut self, dt: f64, still: bool) -> [[f32;4];11] {
         let mut trim = [[0.0;4];11];
         // The spectrum travels at -2.35 radians. Subtract the velocity of
@@ -505,7 +505,7 @@ fn castModel(item: Model) -> Model {
 
 #[test]
 fn still_controls_trim_the_yards_without_running_the_watch() {
-    let mut ship = crate::Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = std::string::String::new();
     for wind in [18,32,3] {
         out.clear();
@@ -518,8 +518,8 @@ fn still_controls_trim_the_yards_without_running_the_watch() {
 
 #[test]
 fn pressure_follows_relative_wind_and_mast_velocity() {
-    let mut ship = crate::Voyage::default();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    let mut ship = crate::test_voyage();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     let filled = ship.trim(0.0,false);
     assert!(filled[0][0] > 0.6);
     // A second camera samples the identical pose.
@@ -544,8 +544,8 @@ fn pressure_follows_relative_wind_and_mast_velocity() {
 
 #[test]
 fn oblique_gust_moves_the_leech_after_the_other_lens_has_drawn() {
-    let mut ship = crate::Voyage::default();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    let mut ship = crate::test_voyage();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     let initial = ship.trim(0.0,false);
     ship.roll.v = 0.55;
     assert_eq!(ship.trim(0.0,false),initial);
@@ -556,10 +556,10 @@ fn oblique_gust_moves_the_leech_after_the_other_lens_has_drawn() {
 
 #[test]
 fn a_gust_crosses_the_masts_at_the_same_rate_on_both_displays() {
-    let mut coarse = crate::Voyage::default();
-    let mut fine = crate::Voyage::default();
-    coarse.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
-    fine.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    let mut coarse = crate::test_voyage();
+    let mut fine = crate::test_voyage();
+    coarse.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    fine.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
     coarse.trim(0.0,false);
     fine.trim(0.0,false);
     let mut min = 1.0_f32;

@@ -1,6 +1,6 @@
-//! One page owns one WebAssembly instance and its sheet. Calls do not overlap.
+//! One page owns one WebAssembly instance, a browser and its sheet. Calls do not overlap.
 //! The host reads the output views between calls and never writes module memory.
-//! Discarding the instance releases the sheet and its fixed allocation together.
+//! Discarding the instance releases both states and their fixed allocations together.
 #![no_std]
 #![blaze::trust(unsafe, reason = "Single-threaded WebAssembly instance storage and exports")]
 #![cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
@@ -13,33 +13,38 @@ fn stop(_: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 type Sheet = cloth::Sheet<'static>;
-type Pool = own::Inline<8388608>;
-type Storage = own::Erased<&'static Pool>;
 type Surface(sheet: Sheet, picture: display::Picture, margin: display::Margin)
-type Page(surface: Surface, store: Storage, pool: Pool)
+type Page<T, const N:usize>(state:T, store:own::Erased<&'static own::Inline<N>>, pool:own::Inline<N>)
 
 static LIVE: core::sync::atomic::AtomicPtr<Surface> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 const RELAXED: core::sync::atomic::Ordering = core::sync::atomic::Ordering::Relaxed;
 const PAGE_BYTES: usize = 65536;
 
-/// Reserve whole, zeroed pages. A failed allocation leaves the instance unusable and returns zero.
-#[unsafe(no_mangle)]
-pub extern "C" fn new_sheet(coarse: u32, n: usize) -> usize {
-    // Non-shared WebAssembly memory and no imports keep exports from overlapping.
-    if !LIVE.load(RELAXED).is_null() { return 0; }
-    let needed = core::mem::size_of::<Page>().div_ceil(PAGE_BYTES);
+/// Reserve stable, disjoint storage for the state and its allocator.
+/// The caller initializes T before taking any reference to it.
+fn reserve<T, const N:usize>() -> Option<(*mut T,own::Alloc<'static>)> {
+    let needed = core::mem::size_of::<Page<T,N>>().div_ceil(PAGE_BYTES);
     let pages = core::arch::wasm32::memory_grow::<0>(needed);
-    if pages == usize::MAX { return 0; }
-    let page = (pages * PAGE_BYTES) as *mut Page;
+    if pages == usize::MAX { return None; }
+    let page = (pages * PAGE_BYTES) as *mut Page<T,N>;
     // SAFETY: the fresh region holds an aligned Page. Only take the addresses
     // of fields until they are initialized. All-zero bytes are a valid empty
     // Inline (a zero cursor and an array of MaybeUninit bytes).
-    let slot = unsafe(ptr) { &raw mut (*page).surface };
+    let slot = unsafe(ptr) { &raw mut (*page).state };
     let store = unsafe(ptr) { &raw mut (*page).store };
     let buffer = unsafe(ptr) { &raw const (*page).pool };
     let pool = unsafe(ptr) { &*buffer };
     unsafe(contract) { store.write(own::Erased::new(pool)); }
     let alloc = unsafe(ptr) { (*store).handle() };
+    Some((slot,alloc))
+}
+
+/// A failed allocation leaves the instance unusable and returns zero.
+#[unsafe(no_mangle)]
+pub extern "C" fn new_sheet(coarse: u32, n: usize) -> usize {
+    // Non-shared WebAssembly memory and no imports keep exports from overlapping.
+    if !LIVE.load(RELAXED).is_null() { return 0; }
+    let Some((slot,alloc)) = reserve::<Surface,8388608>() else { return 0; };
     let linen = if coarse != 0 { cloth::COARSE } else { cloth::FINE };
     let Ok(sheet) = cloth::hang(linen, n.clamp(1, 8), alloc) else { return 0; };
     let Ok(picture) = display::reserve(sheet.corners.len(), alloc) else { return 0; };

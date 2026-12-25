@@ -31,7 +31,7 @@ impl Surface {
         (2.0 * self.top + self.tall - self.viewport) / self.viewport
     }
 
-    fn draw(self, out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, crew: u32,
+    fn draw(self, out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, wind: u32, crew: u32,
         steer: f64, flash: f64, aboard: bool, mask: u32, print: Option<usize>) -> core::fmt::Result {
         // The small live portrait is downsampled to keep fine lines visible.
         let [w,h] = if print.is_some() { self.scaled(2.0) } else { self.resolution() };
@@ -57,7 +57,7 @@ fn ramp(lo: f64, hi: f64, x: f64) -> f64 {
 
 /// A negative clock requests the static render graph. Thereafter the browser
 /// reads the uniforms and returns completed height samples from the GPU.
-fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, crew: u32, steer: f64,
+fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, wind: u32, crew: u32, steer: f64,
     flash: f64, w: f64, h: f64, display: u32, parallax: f64, mouse: f64, aboard: bool,
     mask: u32) -> core::fmt::Result {
     frame(mut *out, mut *ship, t,wind,crew,steer,flash,w,h,display,parallax,mouse,aboard,mask,None)
@@ -65,7 +65,7 @@ fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, win
 
 /// A second lens follows the selected sailor, or frames the whole frigate
 /// for the ship tag. Both lenses share the same clock, heading and sea.
-fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, crew: u32, steer: f64,
+fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, wind: u32, crew: u32, steer: f64,
     flash: f64, w: f64, h: f64, display: u32, parallax: f64, mouse: f64, aboard: bool,
     mask: u32, print: Option<usize>) -> core::fmt::Result {
     if t < 0.0 {
@@ -75,7 +75,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let night = display & 1;
     let repeated = ship.started && ship.last == t;
     let saved = (ship.pan,ship.tilt,ship.board);
-    let dt = ship.advance(t,wind,steer,mask,aboard,mouse,parallax,display & 2 != 0);
+    let dt = ship.advance(t,wind,steer,mask,aboard,mouse,parallax,display & 2 != 0).map_err(|_|core::fmt::Error)?;
     let pose = ship.pose;
     let gale = ship.gale();
     let seconds = if mask & 4 == 0 { dt } else { 0.0 };
@@ -86,7 +86,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
         ship.watch.step(seconds,crew,wind,gale,turn,flash);
     }
     let walking = print.is_none() && ship.deck.walk.is_some();
-    if walking { ship.deck.follow(dt,ship.watch); }
+    if walking { ship.deck.follow(dt,ship.watch,mut ship.cabin).map_err(|_|core::fmt::Error)?; }
     let scale = if walking || print.is_some_and(|i| i>0) { 1.0 } else { 1.32-0.32*ship.board };
     let selected = print.unwrap_or(ship.deck.selected);
     ship.deck.actors.focus = if selected==0 { 1 } else { selected-1 };
@@ -204,7 +204,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     ship.cable(mut *out,still)?;
     write!(out,r#""flow":{:?},"strain":[{},{},{},{}],"#,ship.rig.air.as_flattened(),
         ship.flex.x,ship.flex.v,ship.side_load,ship.mooring.pull)?;
-    write!(out,r#""lamps":{:?},"footprints":{},"#,ship.lights(),if close>0.25 { 6 } else { 0 })?;
+    write!(out,r#""lamps":{:?},"footprints":{},"#,ship.lights()?,if close>0.25 { 6 } else { 0 })?;
     write!(out,r#""winch":{},"#,ship.mooring.length/page_ship::helm::WINDING_RADIUS)?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)

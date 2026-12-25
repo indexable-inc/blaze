@@ -10,6 +10,52 @@ mod navigation;
 /// each drop from the pivot to the centre of its light.
 pub const PIVOTS: [[f64;3];3] = [[-18.44,0.0,4.35],[-17.29,2.25,4.20],[-17.29,-2.25,4.20]];
 pub const DROPS: [f64;3] = [0.97,0.70,0.70];
+pub const FLOOR: f64 = 1.47;
+
+/// One platform frame. The walkable floor is the parent of its fittings.
+pub type Interior<'a>(
+    objects: ecs::guarded::GuardedIn<'a, ecs::World<'a>>,
+    floor: ecs::Entity,
+)
+
+impl<'a> Interior<'a> {
+    pub fn new() -> Result<Self, ecs::EcsError> using alloc: own::Alloc<'a> {
+        let mut objects = ecs::guarded::guard_in(ecs::World::new()?, alloc);
+        let world = &mut objects.0;
+        // Project the floor, chart table, bureau and berth onto the walker's
+        // plane. The bounds already include shoulder clearance from the edges.
+        let footprint = |aft:f64, fore:f64, starboard:f64, port:f64| {
+            let center = Vec3::new((aft+fore)*0.5,(starboard+port)*0.5,FLOOR);
+            let half = Vec3::new((fore-aft)*0.5,(port-starboard)*0.5,0.0);
+            (scene_physics::Body { center },scene_physics::Collider { half })
+        };
+        let floor = world.spawn_bundle(footprint(-18.98,-15.32,-2.88,2.88))?;
+        for part in [
+            footprint(-19.40,-17.32,-1.49,1.49),
+            footprint(-17.22,-15.12,1.84,3.09),
+            footprint(-17.49,-15.12,-3.09,-1.87),
+        ] {
+            let id = world.spawn_bundle(part)?;
+            world.set_parent(id,floor)?;
+        }
+        for (slot, (pivot, drop)) in PIVOTS.into_iter().zip(DROPS).enumerate() {
+            let lamp = scene_physics::hanging(Vec3::from_array(pivot),drop,0.92,slot);
+            let id = world.spawn_bundle(lamp)?;
+            world.set_parent(id,floor)?;
+        }
+        Ok(Self { objects, floor })
+    }
+
+    fn walkable(mut self, x:f64, y:f64) -> Result<bool, ecs::EcsError> {
+        let mut inside = false;
+        let mut blocked = false;
+        let floor = self.floor;
+        scene_physics::containing(mut self.objects.0, Vec3::new(x,y,FLOOR), |id| {
+            if id == floor { inside = true; } else { blocked = true; }
+        })?;
+        Ok(inside && !blocked)
+    }
+}
 
 // The shader reads a finish from the second material lane. Only the
 // lanterns have a nonzero joint. Their suspension points are fixed.
