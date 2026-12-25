@@ -64,13 +64,14 @@ fn edge(d: vec2f) -> vec3f {
     return vec4f(ridge,tuft,fray,swell);
 }
 
-// Cloud base is one height unit above the observer. The summit height
-// varies across the bank. Finer eddies advect faster than the main body.
+// Cloud base is one height unit above the observer. Sample the erosion
+// field along a second axis to break up the sides of rising columns.
 fn densityAt(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
     let q = textureSampleLevel(weatherMap,tileSampler,p,lod);
     let mass = q.r+.087*(q.a-.5)+.11*(q.g-.5)+storm*.13;
     let column = smoothstep(.455,.685,mass);
-    let detail = (q.g-.5)*.84+(q.b-.5)*.42;
+    let curl = textureSampleLevel(weatherMap,tileSampler,p*1.93+h*vec2f(.014,-.023),lod);
+    let detail = (q.g-.5)*.71+(q.b-.5)*.38+(curl.g-.5)*.38+(curl.a-.5)*.21;
     let top = column+detail*.78-h*h*.88;
     let base = h-.06+detail*.29;
     return smoothstep(.0,.30,min(top,base*2.2))*(1.-smoothstep(.78,1.,h))*smoothstep(.42,.55,mass);
@@ -83,7 +84,7 @@ const bankScale = .046;
 const shear = vec2f(.005,.003);
 const shadowSpan = 4608.;
 fn weatherOrigin() -> vec2f {
-    return vec2f(.324,.52)+.00125*u.time*vec2f(.61,-.82)+u.run*(bankScale/bankHeight);
+    return vec2f(.12,.15)+.00125*u.time*vec2f(.61,-.82)+u.run*(bankScale/bankHeight);
 }
 fn cloudPath(d: vec3f) -> vec2f {
     return bankScale*d.xy*inverseSqrt(d.z*d.z+.008);
@@ -144,8 +145,8 @@ fn sky(d: vec3f, fine: f32, pixel: vec2f) -> vec3f {
             let shadow = densityAt(point+.135*lightXY,h+.135,storm,lod+1.)*.92
                        + densityAt(point+.37*lightXY,h+.37,storm,lod+1.8)*1.45;
             let direct = transmittance(shadow);
-            let fill = mix(vec3f(.078,.147,.255),vec3f(.69,.84,.97),h)*(1.-storm*.78);
-            let lit = fill+light*direct*(.88+.36*phase)+u.flash*vec3f(.65,.75,1.);
+            let fill = mix(vec3f(.048,.112,.205),vec3f(.68,.83,.97),h*h)*(1.-storm*.78);
+            let lit = fill+light*direct*(.79+.42*phase)+u.flash*vec3f(.65,.75,1.);
             let through = transmittance(density*tau);
             scatter += trans*(1.-through)*lit;
             trans *= through;
