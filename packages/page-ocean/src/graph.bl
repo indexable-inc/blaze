@@ -51,6 +51,7 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   "crew":["capsule",0,{limb}],
   "soles":["capsule",0,"footprints"],
   "grid":[null,0,"strip","triangle-strip"],
+  "embers":[null,0,"incident_count","triangle-list",6],
   "mist":[null,0,"points","triangle-list",6]
 }},"#)?;
     out.write_str(SETUP)?;
@@ -95,7 +96,7 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
 // Offsets in floats. A mat3 and an array of vec2 use 16-byte column strides.
 // The same layout serves static uniforms, frame values and per-pass overrides.
 const SETUP: &str = r#"
-"floats":344,
+"floats":356,
 "layout":{
   "eye":[0],"A":[3],"F":[4],"T":[7],"Q":[8],"flash":[11],"U":[12],"gale":[15],"S":[16],"time":[19],
   "view":[20],"grid":[22],"body":[24,3],"hull":[36,3],"light":[48,3],
@@ -103,7 +104,8 @@ const SETUP: &str = r#"
   "dt":[68],"high":[69],"speed":[70],"went":[71],"blow":[72],"helm":[73],"close":[74],"dir":[75],
   "bolt":[76],"run":[80],"by":[82],"size":[84],"chop":[87],"cut":[88],
   "stage":[92],"flat_":[93],"layer":[94],"part":[95],"off":[96,2],"spray":[108],"set":[204],"trim":[216],
-  "scope":[260],"cable":[264],"strain":[268],"flow":[272,2],"lamps":[316],"winch":[340]
+  "scope":[260],"cable":[264],"strain":[268],"flow":[272,2],"lamps":[316],"winch":[340],
+  "flood":[344],"fire":[348],"damage":[352]
 },
 "defaults":{"dir":-2.35,"size":[397,61,9.7],"chop":1.12,"cut":[0,0.618018226935697,3.886506375575002,10000]},
 "samplers":{
@@ -146,7 +148,9 @@ const SETUP: &str = r#"
   "frontship":["lookShip","front",[0,6,15,16,17,19,21],"solid",{"blend":["one","one-minus-src-alpha"]}],
   "rope":["ropeVertex","ropeFragment",[0,6,21],"rope",{"blend":["one","one-minus-src-alpha"]}],
   "frontman":["lookMan","front",[0,6,15,16,17,19,21],"crew"],
-  "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}]
+  "incident":["incidentVertex","incidentPixel",[0],"embers",{"blend":["one","one-minus-src-alpha"],"write":false}],
+  "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}],
+  "lightning":["flatScreen","lightning",[0],null,{"blend":["one","one"],"depth":false}]
 },
 "mip":["full","mip",[6,18]],"samples":4,
 "targets":{
@@ -183,11 +187,28 @@ const PASSES: &str = r#"],
   ["draw","radiance",[["litroom"],["litship"],["litman"]],null,0,"bounce"],
   ["draw","mirror",[["mirrorroom"],["mirrorship"],["mirroranchor"],["mirrorman"]]],
   ["draw",null,[["heaven"],["water"],["cut",{"part":0}],["paper",{"part":1}],
-    ["room"],["frontship"],["anchor"],["rope"],["frontman"],["spray"]]],
+    ["room"],["frontship"],["anchor"],["rope"],["frontman"],["incident"],["spray"],["lightning"]]],
   ["swap","past","disp"],
   ["swap","trail","wake"]
 ]
 }"#;
+
+#[test]
+fn incident_particles_and_lightning_share_the_storm_frame() {
+    let mut out = std::string::String::new();
+    write(mut out).unwrap();
+    // The scalar winch ends at 341. Each vec4 starts on a 4-float boundary.
+    assert!(out.contains(r#""floats":356"#));
+    assert!(out.contains(r#""flood":[344],"fire":[348],"damage":[352]"#));
+    assert!(out.contains(r#""embers":[null,0,"incident_count","triangle-list",6]"#));
+    assert!(out.contains(r#"["frontman"],["incident"],["spray"],["lightning"]"#));
+    out.clear();
+    crate::wgsl(mut out).unwrap();
+    assert!(out.contains("flood: vec4f, fire: vec4f, damage: vec4f,"));
+    for name in ["incidentVertex","incidentPixel","incidentLight"] {
+        assert_eq!(out.matches(&std::format!("fn {name}(")).count(),1);
+    }
+}
 
 #[test]
 fn reflection_and_sky_share_one_cloud_field() {

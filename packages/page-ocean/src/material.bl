@@ -790,6 +790,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
     c += f.albedo * vec3f(.65, .78, 1.) * u.flash * (.5 + .7 * flashFacing);
+    c = incidentLight(i,n,view,c);
     let haze = 1. - exp(-pow(length(u.eye - i.w) / mix(2050., 810., u.gale), 1.32));
     return mix(c, edge(i.w.xy - u.eye.xy) * .86, haze);
 }

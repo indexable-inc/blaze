@@ -139,6 +139,7 @@ mod sky;
 mod rig;
 mod rope;
 mod spray;
+mod fire;
 mod material;
 mod portrait;
 mod spectrum;
