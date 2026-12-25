@@ -447,31 +447,38 @@ fn placeShip(vertex: ShipVertex) -> Model {
     return r;
 }
 
-// The shirt reuses the ten capsule rings. Move two from the caps onto
-// the straight section so the middle can lift between waist and yoke.
-// The shoulder, belt pole and front button strip stay attached. A gust
-// can only add radius to the resting ellipse, never cut into the body.
+// Reuse the ten capsule rings. Rings 2 and 3 tuck into the belt, 4 and
+// 5 take the wind and 6 seats the yoke under the collar.
 fn drape(limb: LimbVertex, d: vec3f, s: vec3f, e: vec3f, side: vec3f, len: f32, r: ptr<function,Model>) {
     let c = limb.capsule;
     let ring = round(c.z*2.546479)+4.+c.w;
-    let t = saturate((ring-3.)/3.);
-    let arc = (ring-3.-3.*t)*.5235988;
+    let t = saturate((ring-2.)*.25);
+    let arc = (ring-2.-4.*t)*select(.5235988,.78539816,ring<2.);
     let radial = max(0.,cos(arc));
     let axial = sin(arc);
-    let radius = mix(limb.a.w,limb.b.w,t);
+    // Match the leather ellipse in figure::shape. The first quarter
+    // reaches 151 mm above the hip, clear of the upper roll at 140 mm.
+    // Follow the band's 2% taper at the smaller radius of the shirt.
+    let panel = saturate((t-.25)/.75);
+    let waist = limb.a.w*(1.+.02*min(4.*t,1.));
+    let radius = mix(waist,limb.b.w,panel);
+    let yoke = smoothstep(.75,1.,t)*max(c.x,0.);
+    let depth = mix(.76,limb.side.w,smoothstep(.25,.75,t))-.025*yoke;
     // Undo the length and axial offsets packed by Rig.part.
     let draft = 4.*vec2f(length(side)-1.,dot(limb.side.xyz,d));
     let load = dot(c.xy,draft);
     let release = 1.-smoothstep(.74,.99,c.x);
-    let span = (1.-t)*(.64+2.36*t);
+    // Zero displacement and slope at both attachments.
+    let bow = panel*(1.-panel);
+    let span = 16.*bow*bow;
     let pull = release*radial*max(load,0.);
     let loose = .16*pull*span;
-    let section = s*c.x*limb.side.w+e*c.y;
+    let section = s*c.x*depth+e*c.y;
     let point = mix(limb.a.xyz,limb.b.xyz,t);
     (*r).l = point+radius*(section*radial*(1.+loose)+d*axial*.52);
     (*r).w = u.body*(*r).l+vec3f(0,0,u.lift);
-    let slope = .16*pull*(1.72-4.72*t)*radius/len;
-    let normal = (s*c.x/limb.side.w+e*c.y)*radial+d*(axial/.52-slope);
+    let slope = .16*pull*32.*bow*(1.-2.*panel)*radius/(.75*len);
+    let normal = (s*c.x/depth+e*c.y)*radial+d*(axial/.52-slope);
     (*r).n = u.body*normalize(normal);
     // Interpolate a direction, never an angle across the rear seam.
     // Its positive length carries the signed panel load to the folds.
