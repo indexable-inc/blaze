@@ -92,6 +92,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     ship.deck.actors.focus = if selected==0 { 1 } else { selected-1 };
     ship.deck.actors.focus_at = if walking { ship.deck.walk.as_ref().map(|w| w.eye()) } else { None };
     ship.deck.actors.motion = ship.motion;
+    let (s,c) = math::sin_cos(-2.35-crate::voyage::COURSE-ship.heading);
+    ship.deck.actors.air = math::Vec3::new(c*ship.wind-ship.speed,s*ship.wind-ship.leeway,0.0);
     ship.deck.actors.animate(ship.watch,seconds,ship.wheel,scale);
     if let Some(index) = print {
         (ship.pan,ship.tilt,ship.board) = saved;

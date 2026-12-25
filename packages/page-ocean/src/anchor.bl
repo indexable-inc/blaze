@@ -323,7 +323,7 @@ fn the_stowed_chain_matches_both_ends_of_the_original_strop() {
 
 #[test]
 fn the_raised_eye_clears_the_bow_and_stock() {
-    let ship = crate::Voyage::default();
+    let ship = crate::test_voyage();
     for still in [false,true] {
         let mut out = std::string::String::new();
         ship.cable(mut out,still).unwrap();
