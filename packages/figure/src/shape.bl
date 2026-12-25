@@ -7,11 +7,28 @@ const AHEAD: Vec3 = Vec3::new(1.0,0.0,0.0);
 const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
 const LEATHER: Color = [0.048,0.022,0.013];
 const BRASS: Color = [0.75,0.39,0.08];
-// Shirt front, two scarf tails, two collars, lapels, facings, buttons
-// and rolled cuffs. Only the outer garments need separate lapels.
-pub const TAILORING: usize = 3+2*7;
+// Shirt front, two scarf tails and the second half of the yoke.
+// Each side adds collar, elbow, knee, lapel, facing, strap, buttons and cuff.
+pub const TAILORING: usize = 4+2*9;
 
 fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
+
+// Cut the long panels back from a hinge and span the bend with a taper.
+// On a tight fold keep the outer cloth near the joint instead of taking
+// a chord deep through the inside of the bend.
+#[derive(Clone,Copy,Default)]
+type Seam(a:Vec3, b:Vec3, side:Vec3, r:f64, s:f64, flat:f64)
+
+fn seam(start:Vec3, joint:Vec3, end:Vec3, detailed:bool, r:f64, s:f64, flat:f64) -> Seam {
+    let upper = unit(joint-start);
+    let lower = unit(end-joint);
+    // The hinge axis is transverse to all three panels. Sharing it keeps
+    // their elliptical sections aligned while the limb turns.
+    let side = upper.cross(lower).normalized().unwrap_or(LEFT);
+    if !detailed { return Seam { a:joint,b:joint,side,r,s,flat }; }
+    let open = (upper+lower).length()*0.5;
+    Seam { a:joint-upper*(0.045*open), b:joint+lower*(0.020+0.043*open),side,r,s,flat }
+}
 
 /// The pole fixes which way a knee or elbow bends. Clamp the reach so
 /// that wrists and ankles stay attached even at full extension.
@@ -102,6 +119,12 @@ impl<F:FnMut(Part)> Model<F> {
         self.limb(a,b,r,s,color,LEFT,1.0,Material::Plain);
     }
 
+    fn join(mut self, joint:Seam, color:Color, kind:Material) {
+        // The fold must cover the corners of both panels when the joint
+        // rotates. A ten-sided section loses 4.9% of its radius at a flat.
+        self.limb(joint.a,joint.b,joint.r*1.06,joint.s*1.06,color,joint.side,joint.flat,kind);
+    }
+
     fn flesh(mut self, a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
         self.limb(a,b,r,s,color,LEFT,1.0,Material::Skin);
     }
@@ -128,7 +151,7 @@ impl<F:FnMut(Part)> Model<F> {
         }
     }
 
-    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3, elbows:[Vec3;2], hands:[Hand;2]) -> Vec3 {
+    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3) -> Vec3 {
         let chest = |height:f64, depth:f64| waist+up*height+front*depth;
         let jacket = o.vest.is_some() || o.coat;
         let linen = if o.coat { [0.92,0.82,0.63] } else { o.shirt };
@@ -145,9 +168,6 @@ impl<F:FnMut(Part)> Model<F> {
             let side = if i==0 {LEFT} else {LEFT*(-1.0)};
             self.limb(chest(0.496,0.087)+side*0.088,chest(0.397,0.155)+side*0.081,
                 0.042,0.007,linen,front,0.42,Material::Fold);
-            let arm = hands[i].arm;
-            let cuff = elbows[i]+arm*0.039;
-            self.limb(cuff,cuff+arm*0.021,0.072,0.068,linen,LEFT,1.0,Material::Fold);
             if jacket {
                 let cloth = o.vest.unwrap_or(o.shirt);
                 let face = cloth.map(|v|v*0.67);
@@ -212,9 +232,12 @@ impl<F:FnMut(Part)> Model<F> {
             self.limb(cap+crown*0.021,cap+crown*0.085,HEAD*0.101,HEAD*0.085,hat,look,1.09,Material::Fold);
         }
         let mut hands = [Hand::default();2];
-        let mut elbows = [Vec3::ZERO;2];
+        let mut elbows = [Seam::default();2];
         let mut ankles = [Vec3::ZERO;2];
-        let mut knees = [Vec3::ZERO;2];
+        let mut knees = [Seam::default();2];
+        // Seat the sleeve head inside the outer garment. The bone pivot
+        // remains at the anatomical shoulder used by the reach solver.
+        let armhole = |side:f64| sh+LEFT*(side*p.shoulder()*0.86);
         for i in 0..2 {
             let sign = if i == 0 { 1.0 } else { -1.0 };
             let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
@@ -224,17 +247,20 @@ impl<F:FnMut(Part)> Model<F> {
             let (elbow,palm) = bend(shoulder,z.hands[i],0.305*p.arms,0.333*p.arms,Vec3::new(-0.70,sign*0.55,-0.55));
             let hand = Hand::new(palm,elbow,z.tangent[i],sign);
             let wrist = palm-hand.arm*0.043;
-            self.limb(hip,knee,0.091,0.068,o.legs,AHEAD,1.10,Material::Trousers);
-            self.limb(knee,ankle,0.071,0.045,o.legs,AHEAD,1.05,Material::Trousers);
+            let leg = seam(hip,knee,ankle,self.close,0.073,0.066,0.93);
+            self.limb(hip,leg.a,0.103,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
+            self.limb(leg.b,ankle,leg.s,0.046,o.legs,leg.side,leg.flat,Material::Trousers);
             self.limb(ankle-AHEAD*0.014-UP*0.026,ankle+AHEAD*0.136-UP*0.042,
                 0.058,0.054,LEATHER,UP,0.59,Material::Shoe);
-            self.limb(shoulder,elbow,0.092,0.066,o.shirt,AHEAD,1.06,Material::Sleeve(o.pattern));
-            self.limb(elbow,wrist,0.061,0.040,if o.coat { o.shirt } else { body.skin },LEFT,0.97,
+            let sleeve = seam(armhole(sign),elbow,wrist,self.close,0.066,0.058,0.97);
+            self.limb(armhole(sign),sleeve.a,0.092,sleeve.r,o.shirt,sleeve.side,sleeve.flat,Material::Sleeve(o.pattern));
+            self.limb(sleeve.b,wrist,if o.coat {sleeve.s} else {0.053},0.039,
+                if o.coat { o.shirt } else { body.skin },sleeve.side,sleeve.flat,
                 if o.coat { Material::Plain } else { Material::Skin });
             self.limb(palm,hand.knuckles(sign),0.054,0.047,body.skin,hand.normal,0.62,Material::Skin);
             hands[i] = hand;
-            elbows[i] = elbow;
-            knees[i] = knee;
+            elbows[i] = sleeve;
+            knees[i] = leg;
             ankles[i] = ankle;
         }
         if self.close {
@@ -252,8 +278,7 @@ impl<F:FnMut(Part)> Model<F> {
                 let trim = if o.hat==Hat::Bandana { o.cap } else { dark };
                 self.limb(band,band+crown*0.019,HEAD*0.103,HEAD*0.102,trim,look,1.12,Material::Band);
             }
-            self.limb(sh-LEFT*(0.160*p.shoulders),sh+LEFT*(0.160*p.shoulders),0.079,0.079,outer,front,1.30,Material::Plain);
-            let knot = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs),elbows,hands);
+            let knot = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs));
             self.limb(spine(0.480),spine(0.51),0.094,0.078,scarf,front,1.04,Material::Fold);
             self.tube(knot,knot-front*0.009-UP*0.019,0.030,0.022,scarf);
             self.limb(spine(0.074),spine(0.124),0.161,0.164,LEATHER,front,0.76,Material::Band);
@@ -261,19 +286,38 @@ impl<F:FnMut(Part)> Model<F> {
             self.limb(buckle-LEFT*0.028,buckle+LEFT*0.028,0.026,0.026,BRASS,front,0.43,Material::Metal);
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
+                self.limb(spine(0.464)+LEFT*(0.041*side),armhole(side)-LEFT*(0.010*side),
+                    0.071,0.078,outer,front,1.34,Material::Plain);
+                self.join(knees[i],o.legs,Material::Trousers);
+                self.join(elbows[i],o.shirt,Material::Fold);
+                if o.coat {
+                    // A long sleeve closes over the wrist under its narrow braid.
+                    let reach = hands[i].arm;
+                    let wrist = hands[i].palm-reach*0.043;
+                    self.limb(wrist-reach*0.055,wrist+reach*0.007,0.052,0.048,o.shirt,LEFT,1.0,Material::Fold);
+                }
+            }
+            // Keep the last ten parts of each side in their fixed order so
+            // the grip can be located independently of the wardrobe.
+            for i in 0..2 {
+                let side = if i == 0 { 1.0 } else { -1.0 };
                 let rim = head+ear*(0.083*side)-look*0.009;
                 self.limb(rim-crown*0.024,rim+crown*0.004,HEAD*0.012,HEAD*0.016,body.skin,look,1.03,Material::Skin);
                 self.limb(spine(0.492)+LEFT*(side*0.052)+front*0.116,knot+LEFT*(side*0.009),
                     0.034,0.023,scarf,front,0.83,Material::Plain);
                 let ankle = ankles[i];
-                let shaft = unit(knees[i]-ankle);
+                let shaft = unit(knees[i].b-ankle);
                 self.limb(ankle-shaft*0.025,ankle+shaft*0.16,0.065,0.070,LEATHER,LEFT,1.0,Material::Fold);
                 self.limb(ankle-AHEAD*0.023-UP*0.064,ankle+AHEAD*0.137-UP*0.064,
                     0.059,0.056,dark,UP,0.22,Material::Shoe);
                 let elbow = elbows[i];
                 let reach = hands[i].arm;
-                self.limb(elbow-reach*0.017,elbow+reach*0.051,0.075,0.070,
-                    if o.coat { BRASS } else { o.shirt },LEFT,1.0,Material::Band);
+                if o.coat {
+                    let wrist = hands[i].palm-reach*0.043;
+                    self.limb(wrist-reach*0.024,wrist-reach*0.012,0.052,0.051,BRASS,LEFT,1.0,Material::Band);
+                } else {
+                    self.limb(elbow.b-reach*0.018,elbow.b+reach*0.021,0.067,0.060,o.shirt,elbow.side,1.0,Material::Band);
+                }
                 self.fingers(hands[i],side,body.skin);
             }
         }
