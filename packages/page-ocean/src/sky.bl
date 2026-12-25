@@ -59,7 +59,8 @@ fn cloudBillow(uv: vec2f, count: f32) -> f32 {
     let ridge = foamSoft(p,6.)*.39+foamSoft(p,13.)*.35+foamSoft(p,25.)*.26;
     let fray = foamSoft(uv,142.)*.49+foamSoft(uv,267.)*.32+foamSoft(uv,479.)*.19;
     let warp = p+.007*vec2f(fray-.5,foamSoft(uv,79.)-.5);
-    let tower = cloudBillow(warp,39.);
+    // Height of a hemisphere, not the squared radius of its footprint.
+    let tower = sqrt(cloudBillow(warp,41.));
     let tuft = .64*cloudBillow(warp,81.)+.36*foamSoft(p,157.);
     // Separate the broad weather front from the lobes that grow out
     // of it. A high cirrus layer uses the unmodified front as well.
@@ -72,23 +73,23 @@ fn cloudBillow(uv: vec2f, count: f32) -> f32 {
 fn cloudEnvelope(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
     let q = textureSampleLevel(weatherMap,tileSampler,p,lod);
     let humidity = q.r+storm*.16;
-    let loft = smoothstep(.442,.76,humidity);
-    let lobe = .65*(q.a-.62)+.35*(q.g-.57)+.20*(q.b-.5);
-    let top = loft*(.88+lobe)-h;
-    let floorGap = (h-.073)*2.7+.10*(q.g-.57);
-    return min(min(top,floorGap),2.6*(humidity-.51)+.68*lobe);
+    let loft = smoothstep(.46,.745,humidity);
+    let lobe = .84*(q.a-.75)+.41*(q.g-.57)+.17*(q.b-.5);
+    let top = loft*(.79+lobe)-h;
+    let floorGap = (h-.057)*2.7+.13*(q.g-.57);
+    return min(min(top,floorGap),2.6*(humidity-.527)+.68*lobe);
 }
 
 fn densityAt(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
     let gap = cloudEnvelope(p,h,storm,lod);
-    let width = .086+.026*lod;
+    let width = .077+.028*lod;
     let ceiling = 1.-smoothstep(.89,1.,h);
     // The secondary field cannot move a sample by more than .17.
     // Cells wholly inside or outside the cloud need no second fetch.
     if abs(gap)>width+.17 { return select(0.,ceiling,gap>0.); }
     // An integer rotation and scale keep the second section seamless
     // under a whole-tile translation, even at the top of a column.
-    let xy = vec2f(p.x-p.y,p.x+p.y)+h*vec2f(.018,-.027);
+    let xy = vec2f(p.x-p.y,p.x+p.y)+h*vec2f(.032,-.041);
     let q = textureSampleLevel(weatherMap,tileSampler,xy,lod+.50);
     let erosion = .17*(q.g-.57)+.14*(q.b-.5);
     return smoothstep(-width,width,gap+erosion)*ceiling;
@@ -97,12 +98,13 @@ fn densityAt(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
 fn cloudOcclusion(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
     if h>=1. { return 0.; }
     let gap = cloudEnvelope(p,h,storm,lod);
-    return smoothstep(-.15,.15,gap)*(1.-smoothstep(.89,1.,h));
+    return smoothstep(-.105,.105,gap)*(1.-smoothstep(.89,1.,h));
 }
 
 // All rays share the same slanted cloud columns. The sea plane is the
 // reference for the low-resolution map of transmitted direct sunlight.
 const bankHeight = 920.;
+const bankTop = 1.56;
 const bankScale = .046;
 const shear = vec2f(.004,.002);
 const shadowSpan = 4608.;
@@ -113,7 +115,7 @@ fn weatherOrigin() -> vec2f {
 // base height. Rationalise the small root for rays near the zenith.
 // Even at sea level a horizontal ray reaches the base about 108 km out.
 fn cloudShell(e: f32) -> vec2f {
-    let h = vec2f(1.,1.42);
+    let h = vec2f(1.,bankTop);
     let scale = bankHeight/6371000.;
     let rise = h*(2.+h*scale);
     return rise/(sqrt(e*e+rise*scale)+e);
@@ -167,32 +169,47 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
         // from the cloud interior is much less directional.
         let cosine = dot(d,u.S);
         let phase = .79*henyey_greenstein(cosine,.58)+.21*henyey_greenstein(cosine,-.20);
-        let light = mix(vec3f(2.48,2.39,2.21),vec3f(.32,.37,.43),storm);
-        let beam = light*(.53+.31*phase);
+        let light = mix(vec3f(2.72,2.58,2.39),vec3f(.32,.37,.43),storm);
+        let beam = light*(.55+.31*phase);
+        // Intersect the cloud layer with logarithmically spaced shells
+        // around the observer. At grazing angles, adjacent rays now see
+        // the same column at different heights. Sampling at fixed
+        // altitudes would repeat that column in horizontal streaks.
+        // The layer's far/near ratio never exceeds bankTop. Reserve
+        // one extra cell for the two partially covered boundaries.
         let steps = select(8,14,fine>.5);
-        let stride = 1./f32(steps);
-        let tau = stride*min(15.,3.42/(e+.19));
-        // Integrate the centre of each segment with a mip spanning its
-        // projected footprint. There is no temporal resolve on the ship,
-        // so per-pixel ray offsets leave a visible screen-door pattern.
+        let interval = log2(bankTop)/f32(steps-1);
+        let growth = exp2(interval);
+        var next = exp2(floor(log2(distance.x)/interval)*interval);
+        let inverseDepth = 1./(distance.y-distance.x);
+        let tau = min(16.,3.64/(e+.19))*inverseDepth;
+        // The ray integrates along its projected path. Keep a narrower
+        // filter across it, or the sidelit folds smear into one another.
         let texels = vec2f(textureDimensions(weatherMap));
-        let span = length(stepXY*texels)*stride;
-        let lod = max(1.-fine,log2(max(1.,.68*span)));
+        let span = length(stepXY*texels)/f32(steps);
+        let lod = max(1.-fine,log2(max(1.,.225*span)));
         for(var j=0; j<steps; j++) {
-            let h = (f32(j)+.5)*stride;
+            let lo = max(distance.x,next);
+            next *= growth;
+            let hi = min(distance.y,next);
+            if lo>=distance.y { break; }
+            if hi<=lo { continue; }
+            let h = (.5*(lo+hi)-distance.x)*inverseDepth;
             let point = origin+h*stepXY;
             let density = densityAt(point,h,storm,lod);
             if density<.003 { continue; }
-            let shadow = cloudOcclusion(point+.096*lightXY,h+.096,storm,lod+.65)*1.24
-                       + cloudOcclusion(point+.34*lightXY,h+.34,storm,lod+1.65)*2.06;
+            // Aperture grows with the distance travelled towards the
+            // sun, independently of the view ray's slant through the bank.
+            let shadow = cloudOcclusion(point+.071*lightXY,h+.071,storm,.57*lod+.36)*1.49
+                       + cloudOcclusion(point+.27*lightXY,h+.27,storm,.57*lod+1.76)*2.23;
             let direct = transmittance(shadow);
             // A second, wider scattering order reaches behind the lit
             // edge. Preserve the cooler ambient sky in the deep core.
             let diffuse = transmittance(.33*shadow);
-            let fill = mix(vec3f(.058,.095,.146),vec3f(.51,.70,.92),h*h)*(1.-storm*.78);
+            let fill = mix(vec3f(.045,.073,.138),vec3f(.51,.70,.92),h*h)*(1.-storm*.78);
             let returned = light*((.13+.15*h)*diffuse);
             let lit = fill+beam*direct+returned+u.flash*vec3f(.65,.75,1.);
-            let through = transmittance(density*tau);
+            let through = transmittance(density*tau*(hi-lo));
             scatter += trans*(1.-through)*lit;
             trans *= through;
             if trans<.012 { break; }
