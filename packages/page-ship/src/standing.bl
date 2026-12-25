@@ -2,10 +2,87 @@
 //! hull rather than projecting the bows and taffrail onto a straight line.
 use math::Vec3;
 use crate::gunnery::point;
+use crate::helm::{Mesh,Color,IRON,OAK,X,Y,Z};
+use blaze_cad_mesh::bolt_circle::{Plate,Surface};
+use blaze_units::Length;
 
 const FANS: [usize;3] = [0,260,560];
 const RAIL: usize = 11700;
 const BAYS: usize = 150;
+
+// Two elm deadeyes tension each shroud. Three lanyard turns run through
+// their matching holes. The top strop meets the standing line at 32 cm.
+const EYE: Plate = Plate {
+    radius:Length::nm(102_000_000),
+    thickness:Length::nm(87_000_000),
+    pitch:Length::nm(49_000_000),
+    bore:Length::nm(18_000_000),
+    holes:3, sides:4,
+};
+const DROP: f64 = 0.285;
+const HEMP: Color = [0.37,0.248,0.139];
+const TAR: Color = [0.049,0.031,0.018];
+const LANYARD: usize = 4*6;
+const PAIR: usize = 2*EYE.vertices().unwrap()+3*4*LANYARD+2*36;
+pub const VERTICES: usize = 2*6*FANS.len()*PAIR;
+pub type Standing(vertices:[[f32;14];VERTICES])
+
+impl Standing {
+    /// Bake the complete rigging hardware once at upload.
+    pub fn furnish(mut self) {
+        let mut mesh = Mesh { vertices:&mut self.vertices,cursor:0,material:7.0 };
+        for (mast,&start) in FANS.iter().enumerate() {
+            for port in [false,true] {
+                let p = point(crate::SOLID as usize+start+1);
+                let tip = Vec3::new(p.x,if port { p.y } else { -p.y },p.z);
+                for line in 0..6 {
+                    let base = foot(mast,port,line).unwrap();
+                    mesh.shroud(base,tip);
+                }
+            }
+        }
+        debug_assert_eq!(mesh.cursor,VERTICES);
+    }
+}
+
+impl Mesh<'_> {
+    fn shroud(mut self, base:Vec3, tip:Vec3) {
+        let up = (tip-base).normalized().unwrap();
+        let normal = up.cross(X).normalized().unwrap();
+        let along = normal.cross(up);
+        let top = base+up*DROP;
+        let side = base.y.signum();
+        // A stepped iron strap fastened across the rail. Keep the bolt
+        // head and the shelf above the upper battery's line of fire.
+        self.board(base-Y*(side*0.104)-Z*0.137,Vec3::new(0.085,0.169,0.044),IRON);
+        self.board(base-Y*(side*0.035)-Z*0.067,Vec3::new(0.048,0.032,0.077),TAR);
+        for (origin,sign) in [(base,1.0),(top,-1.0)] {
+            let frame = |v:Vec3| up*(v.x*sign)+along*v.y+normal*(v.z*sign);
+            let made = EYE.triangles(|p,n,surface| {
+                let color = match surface {
+                    Surface::Face => OAK,
+                    Surface::Rim => if sign>0.0 { IRON } else { TAR },
+                    Surface::Bore => TAR,
+                };
+                self.emit(origin+frame(p),frame(n),color);
+            });
+            debug_assert!(made.is_ok());
+        }
+        for i in 0..EYE.holes {
+            let hole = EYE.center(i).unwrap();
+            let a = base+along*hole.y+up*hole.x;
+            let b = top+along*hole.y-up*hole.x;
+            let span = (b-a).length();
+            // One pass down either face and one through each bore.
+            for p in [a,b] {
+                self.turn(p-normal*0.063,normal,X,4,&[(0.0,0.010,HEMP),(0.126,0.010,HEMP)]);
+            }
+            for y in [-0.055,0.055] {
+                self.turn(a+normal*y-up*0.007,up,X,4,&[(0.0,0.010,HEMP),(span+0.014,0.010,HEMP)]);
+            }
+        }
+    }
+}
 
 fn gunwale(x:f64, port:bool) -> Vec3 {
     let mut start = 0;
@@ -43,6 +120,31 @@ fn each_shroud_meets_the_rail_on_its_own_side() {
                 assert!(p.y.abs()>2.8 && p.y.abs()<4.7);
                 assert!(p.z>3.2 && p.z<6.0);
                 previous=p.x;
+            }
+        }
+    }
+}
+
+#[test]
+fn deadeyes_match_each_shroud_and_the_lanyards_pass_through_the_bores() {
+    // Test a fitting at a time without putting a whole broadside on the stack.
+    let mut data = [[0.0;14];PAIR];
+    for (mast,&start) in FANS.iter().enumerate() {
+        for port in [false,true] {
+            let p = point(crate::SOLID as usize+start+1);
+            let tip = Vec3::new(p.x,if port { p.y } else { -p.y },p.z);
+            for line in 0..6 {
+                let base = foot(mast,port,line).unwrap();
+                let mut mesh = Mesh { vertices:&mut data,cursor:0,material:7.0 };
+                mesh.shroud(base,tip);
+                assert_eq!(mesh.cursor,PAIR);
+                for v in mesh.vertices.iter() {
+                    assert!(v.iter().all(|x|x.is_finite()));
+                    let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
+                    assert!((n.length()-1.0).abs()<1e-5);
+                    assert_eq!(v[8],7.0);
+                    assert!(v[2]>3.0 && v[2]<6.5);
+                }
             }
         }
     }
