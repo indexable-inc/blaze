@@ -209,7 +209,8 @@ html:has(#play.open){overflow:hidden}#score{color:#151515}#play.night #score{col
 #audio .notice:empty,#audio .deck:not(.loaded) :is(.cue,.loop,.timeline,.eject){display:none}
 #audio .file-A .track:nth-child(n+2):nth-child(-n+5),#audio .file-B .track:nth-child(n+6),
 #audio .songs :is(.matrix,.strip,.minus,.plus,.readout){display:none}
-#audio .songs .display canvas{grid-area:1/1/2/3}
+#audio .songs .display .scope{grid-area:1/1/2/3!important}
+@media(prefers-reduced-motion:reduce){#audio .deck .record i{transform:none!important}}
 #audio .songs .transport .run{height:2.2em}
 #audio .centre{min-width:0}
 #audio .dial{cursor:ns-resize;position:relative;touch-action:none;display:grid;justify-items:center;gap:.6em;color:#d6d7da;letter-spacing:.12em}
@@ -580,7 +581,7 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
     <label class="channel">Level<input data-reset="" type="range" value="85" aria-label="Deck A level" style="" data-control="211"></label>
     <div class="deck-actions">
       <button class="start" aria-pressed="false" data-control="210">Play A</button>
-      <button class="load" title="Use a local file name as the deck label">Label</button><input hidden="" class="pick" type="file" accept="audio/*" style="" data-control="215">
+      <button class="load" aria-label="Load a local audio file on deck A">Load</button><input hidden class="pick" type="file" accept="audio/*" data-load="215" data-clock="238">
       <button class="cue" title="Set a cue while paused. Return to it while playing." data-control="217">Set cue</button>
       <button class="loop" aria-pressed="false" data-control="218">Loop</button>
     </div>
@@ -616,7 +617,7 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
     <label class="channel">Level<input data-reset="" type="range" value="85" aria-label="Deck B level" style="" data-control="221"></label>
     <div class="deck-actions">
       <button class="start" aria-pressed="false" data-control="220">Play B</button>
-      <button class="load" title="Use a local file name as the deck label">Label</button><input hidden="" class="pick" type="file" accept="audio/*" style="" data-control="225">
+      <button class="load" aria-label="Load a local audio file on deck B">Load</button><input hidden class="pick" type="file" accept="audio/*" data-load="225" data-clock="239">
       <button class="cue" title="Set a cue while paused. Return to it while playing." data-control="227">Set cue</button>
       <button class="loop" aria-pressed="false" data-control="228">Loop</button>
     </div>

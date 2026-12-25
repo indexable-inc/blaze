@@ -1,0 +1,173 @@
+//! Local decks. Only numeric metadata and playhead positions cross the browser boundary.
+use super::{Mixer, SIDES, attr, text};
+
+#[derive(Default)]
+pub type Deck(duration: f32, position: f32, cue: f32, speed: f32, looping: bool, seek: u32)
+
+type Clock(time: f32)
+
+impl core::fmt::Display for Clock {
+    fn fmt(self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let seconds = self.time as u64;
+        write!(out, "{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+pub type Config<'a>(deck: &'a Deck, running: bool)
+
+impl core::fmt::Display for Config<'_> {
+    fn fmt(self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let deck = self.deck;
+        if !deck.loaded() { return out.write_str("null"); }
+        write!(out, r#"{{"play":{},"rate":{},"loop":{},"seek":{},"time":{}}}"#,
+            self.running, deck.speed / 100.0, deck.looping, deck.seek, deck.position)
+    }
+}
+
+impl Deck {
+    pub fn loaded(self) -> bool { self.duration > 0.0 }
+
+    pub fn config(self, running: bool) -> Config<'_> { Config { deck: &self, running } }
+
+    // The browser seeks only when this counter changes. A time report must never cause another seek.
+    fn seek_to(mut self, time: f32) {
+        self.position = time.clamp(0.0, self.duration);
+        self.seek = self.seek.wrapping_add(1);
+    }
+
+    fn draw(self, mut out: impl core::fmt::Write, side: &str) -> core::fmt::Result {
+        attr(mut out, format_args!(".deck-{side} .seek"), "value", self.position)?;
+        text(mut out, format_args!(".deck-{side} .clock span:first-child"), Clock { time: self.position })?;
+        let angle = (self.position % 1.8) * 200.0;
+        attr(mut out, format_args!(".deck-{side} .record i"), "style", format_args!("transform:rotate({angle:.2}deg)"))
+    }
+}
+
+impl Mixer {
+    pub(crate) fn file(mut self, mut out: impl core::fmt::Write, id: u32, value: f32, t: f64) -> core::fmt::Result {
+        let (i, action) = match id {
+            215..=219 => (0, id - 210),
+            225..=229 => (1, id - 220),
+            236 | 237 => ((id - 236) as usize, 10),
+            238 | 239 => ((id - 238) as usize, 11),
+            _ => return Ok(()),
+        };
+        let side = SIDES[i];
+        let deck = &mut self.files[i];
+        match action {
+            // The current track stays installed until its replacement has valid metadata.
+            5 if value <= 0.0 => {
+                let notice = if value == 0.0 { "Loading…" } else { "Cannot read this track. Try MP3 or WAV." };
+                return text(mut out, format_args!(".deck-{side} .notice"), notice);
+            }
+            5 | 6 => {
+                let duration = if action == 5 { value } else { 0.0 };
+                *deck = Deck { duration, speed: 100.0, ..Deck::default() };
+                self.running[i] = false;
+                self.angle[i] = 0.0;
+                text(mut out, format_args!(".deck-{side} .notice"), "")?;
+                attr(mut out, format_args!(".deck-{side} .seek"), "max", duration)?;
+                text(mut out, format_args!(".deck-{side} .clock span:last-child"), Clock { time: duration })?;
+                attr(mut out, format_args!(".deck-{side} .speed"), "value", 100)?;
+                text(mut out, format_args!(".deck-{side} .speed + output"), "100%")?;
+                attr(mut out, format_args!(".deck-{side} .loop"), "aria-pressed", false)?;
+                if action == 6 {
+                    let title = if i == 0 { "Drums" } else { "Bass" };
+                    text(mut out, format_args!(".deck-{side} .title"), title)?;
+                    attr(mut out, format_args!(".deck-{side} .title"), "title", title)?;
+                }
+            }
+            9 => {
+                deck.speed = value.clamp(84.0, 116.0);
+                return text(mut out, format_args!(".deck-{side} .speed + output"), format_args!("{}%", deck.speed));
+            }
+            _ if !deck.loaded() => return Ok(()),
+            7 => {
+                if self.running[i] {
+                    self.running[i] = false;
+                    deck.seek_to(deck.cue);
+                } else {
+                    deck.cue = deck.position;
+                }
+                attr(mut out, ".display", "class", "display editing")?;
+                attr(mut out, ".adjust", "style", if i == 0 { "--lit:var(--amber)" } else { "--lit:var(--ice)" })?;
+                text(mut out, ".adjust span", format_args!("{side} · Cue"))?;
+                text(mut out, ".adjust strong", Clock { time: deck.cue })?;
+                self.adjusting = t + 0.9;
+            }
+            8 => {
+                deck.looping = !deck.looping;
+                return attr(mut out, format_args!(".deck-{side} .loop"), "aria-pressed", deck.looping);
+            }
+            10 => {
+                deck.seek_to(value);
+                return deck.draw(mut out, side);
+            }
+            11 if value >= 0.0 => {
+                deck.position = value.min(deck.duration);
+                return deck.draw(mut out, side);
+            }
+            11 => {
+                self.running[i] = false;
+                if value == -1.0 {
+                    deck.seek_to(deck.cue);
+                } else {
+                    text(mut out, format_args!(".deck-{side} .notice"), "Playback failed. Load another file.")?;
+                }
+            }
+            _ => return Ok(()),
+        }
+        deck.draw(mut out, side)?;
+        self.transport(mut out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mixer;
+
+    fn event(panel: &mut Mixer, id: u32, value: f32) -> std::string::String {
+        let mut html = std::string::String::new();
+        panel.update(mut html, id, value, 1.0).unwrap();
+        html
+    }
+
+    #[test]
+    fn the_playhead_returns_to_the_cue_on_request_and_at_the_end() {
+        let mut panel = Mixer::default();
+        let loaded = event(mut panel, 215, 125.9);
+        assert!(loaded.contains(".deck-A .clock span:last-child\">2:05"));
+        assert!(event(mut panel, 236, 61.5).contains(".deck-A .clock span:first-child\">1:01"));
+        assert!(event(mut panel, 217, 0.0).contains(".adjust strong\">1:01"));
+        event(mut panel, 210, 0.0);
+        event(mut panel, 238, 70.0);
+        let cue = event(mut panel, 217, 0.0);
+        assert!(cue.contains("Play A"));
+        assert!(cue.contains(".seek\" data-attr=\"value\">61.5"));
+        event(mut panel, 210, 0.0);
+        assert!(event(mut panel, 238, -1.0).contains(".seek\" data-attr=\"value\">61.5"));
+    }
+
+    #[test]
+    fn a_clock_report_never_seeks_and_a_failed_replacement_keeps_the_current_track() {
+        let mut panel = Mixer::default();
+        event(mut panel, 225, 10.0);
+        event(mut panel, 229, 200.0);
+        event(mut panel, 228, 0.0);
+        event(mut panel, 237, 20.0);
+        assert_eq!(panel.files[1].position, 10.0);
+        event(mut panel, 239, 3.5);
+        event(mut panel, 220, 0.0);
+        assert!(event(mut panel, 225, -1.0).contains("Cannot read"));
+        let config = std::format!("{}", panel.files[1].config(panel.running[1]));
+        assert_eq!(config, r#"{"play":true,"rate":1.16,"loop":true,"seek":1,"time":3.5}"#);
+        assert!(!panel.files[0].loaded());
+        assert!(event(mut panel, 239, -2.0).contains("Playback failed"));
+        assert!(!panel.running[1]);
+        assert!(event(mut panel, 226, 0.0).contains("Bass"));
+        assert_eq!(std::format!("{}", panel.files[1].config(false)), "null");
+        event(mut panel, 225, 2.0);
+        let deck = &panel.files[1];
+        assert_eq!((deck.cue, deck.position, deck.speed, deck.looping), (0.0, 0.0, 100.0, false));
+    }
+}
