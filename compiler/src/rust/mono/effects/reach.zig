@@ -1195,13 +1195,17 @@ const One = struct {
         const q = o.e.q;
         var def = item.def;
         var own = try o.instance(item.args, args);
-        if (q.parent(def)) |parent| {
-            if (q.kind(parent) == .trait) {
-                const from = o.solver.provider(def, own) catch |err|
-                    return if (err == error.OutOfMemory) err else false;
-                const found = from orelse return false;
-                def = found.def;
-                own = found.args;
+        if (q.kind(def) == .closure) return false;
+        // A promoted one belongs to the body that names it, which is chosen already.
+        if (item.promoted == null) {
+            if (q.parent(def)) |parent| {
+                if (q.kind(parent) == .trait) {
+                    const from = o.solver.provider(def, own) catch |err|
+                        return if (err == error.OutOfMemory) err else false;
+                    const found = from orelse return false;
+                    def = found.def;
+                    own = found.args;
+                }
             }
         }
         const slot = try o.constants.getOrPut(o.a, .{ .def = def, .args = own, .promoted = item.promoted });
@@ -1211,10 +1215,13 @@ const One = struct {
             .family => |family| family,
             .fault, .refused => return false,
         };
-        const whole = try family.body.body(o.a);
-        const body = if (item.promoted) |n| whole.promoted[n] else &whole;
-        var values: choice.Body = .{ .a = o.a, .ts = o.e.ts, .body = body };
-        try flow.scanFiltered(o.a, body, Calls{ .one = o, .args = own, .values = &values }, null);
+        const kept = if (item.promoted) |n| blk: {
+            if (n >= family.body.promoted.len) return false;
+            break :blk family.body.promoted[n];
+        } else &family.body;
+        const body = try kept.body(o.a);
+        var values: choice.Body = .{ .a = o.a, .ts = o.e.ts, .body = &body };
+        try flow.scanFiltered(o.a, &body, Calls{ .one = o, .args = own, .values = &values }, null);
         return true;
     }
 
