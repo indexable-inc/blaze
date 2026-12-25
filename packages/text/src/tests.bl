@@ -309,6 +309,22 @@ fn shortest_matches_core_on_both_sides_of_every_exponent_boundary() {
 }
 
 #[test]
+fn shortest_integer_boundaries_and_adjacent_fractions() {
+    for x in [1.0f64, 90.0, 10_000.0, 1e15, 9_007_199_254_740_992.0, 1e23] {
+        for bits in x.to_bits() - 1..=x.to_bits() + 1 {
+            let y = f64::from_bits(bits);
+            check_f64(y).and_then(|()| check_f64(-y)).unwrap();
+        }
+    }
+    for x in [1.0f32, 90.0, 10_000.0, 1e6, 16_777_216.0, 1e10] {
+        for bits in x.to_bits() - 1..=x.to_bits() + 1 {
+            let y = f32::from_bits(bits);
+            check_f32(y).and_then(|()| check_f32(-y)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn hard_floats_match_core_fmt_and_read_back() {
     for x in HARD_F64 {
         if let Err(broke) = check_f64(x).and_then(|()| check_f64(-x)) {
