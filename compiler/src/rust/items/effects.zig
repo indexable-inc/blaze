@@ -167,7 +167,7 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     const crate = q.db.crates.inReuseKey()[d.crate];
     if (!foreign) if (q.parent(d)) |p| {
         // Tests may report what they saw. Other inherited limits still cover migrated promises.
-        const reporting: Row = if (tested(q, d)) effect.bit(.io) else 0;
+        const reporting: Row = if ((node == .item_fn and node.item_fn.flags.runner) or tested(q, d)) effect.bit(.io) else 0;
         const inherited = (try within(q, p) | crate.options.limit.bits) & ~(attrs.exceptions | reporting);
         allowed &= ~inherited;
         trusted &= ~inherited;

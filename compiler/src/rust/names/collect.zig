@@ -22,8 +22,9 @@ const Context = struct {
     macro_depth: u32 = 0,
 };
 const Snapshot = Crate.Snapshot;
-const Gate = @import("builtin/attributes.zig").Gate;
-const Verdict = @import("builtin/attributes.zig").Verdict;
+const builtin_attrs = @import("builtin/attributes.zig");
+const Gate = builtin_attrs.Gate;
+const Verdict = builtin_attrs.Verdict;
 /// An item whose attributes do not say yet what it becomes.
 const Guarded = struct { snapshot: Snapshot, ctx: Context, place: Place, gate: Gate };
 const Pending = struct {
@@ -413,7 +414,9 @@ const Walk = struct {
             },
         }
         var verdict: Verdict = .now;
-        var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last) orelse switch (verdict) {
+        const runner = node == .item_fn and node.item_fn.flags.runner;
+        const enabled = !runner or builtin_attrs.testing(c);
+        var m = (if (enabled) try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last) else null) orelse switch (verdict) {
             .now => {
                 if (c.options.again) try c.left.append(c.a, p);
                 return c.inactive.put(c.work, p, {});
@@ -451,6 +454,7 @@ const Walk = struct {
             }
         };
         const parent = c.row(ctx.parent);
+        if (runner) try builtin_attrs.registerTest(c, p, .@"test");
         const assoc = parent.kind == .impl or parent.kind == .trait;
         if (c.options.edition != .blaze2027 and vis_node != .none and switch (parent.kind) {
             .enum_, .trait, .variant => true,
@@ -663,7 +667,14 @@ const Walk = struct {
     /// Gives the item at `p` its name, unless another one of the scope has it.
     fn define(w: *Walk, scope: Def, ns: defs.Namespace, name: Symbol, def: Def, vis: Vis, p: Place) !void {
         const c = w.c;
-        const first = c.table.taken(scope, ns, name) orelse return c.table.define(scope, ns, name, def, vis);
+        const runners = &c.builtins.attributes.runners;
+        const tests = ns == .values and c.builtins.tests.items.len != 0;
+        const declared = if (tests) runners.get(.{ .scope = scope, .name = name }) else null;
+        const first = declared orelse c.table.taken(scope, ns, name) orelse {
+            if (tests and c.ast(p.buffer).tag(p.node) == .item_fn and c.ast(p.buffer).as(.item_fn, p.node).flags.runner)
+                return runners.put(c.a, .{ .scope = scope, .name = name }, def);
+            return c.table.define(scope, ns, name, def, vis);
+        };
         try c.fault(p, .duplicate, c.text(name));
         // Of another crate where an `extern crate` gave the name.
         if (first.owner() == c.options.id) c.issues.items[c.issues.items.len - 1].first = first;
