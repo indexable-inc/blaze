@@ -656,13 +656,17 @@ pub(crate) fn parse_ra(
     let mut sink = make_sink();
     let mut complete = entry.parse_into_tree(&input, &lexed, false, &mut sink);
     // Blaze extensions can change the meaning of valid Rust return-type macros.
-    // Retry only grammar errors and keep the Rust diagnostic if both parses fail.
+    // Retry only grammar errors.
     if sink.parse_error && let Some(error) = sink.error.take() {
         let next = named_argument_input(&input).map_err(|cause| (0, cause))?;
         sink = make_sink();
         complete = entry.parse_into_tree(&next, &lexed, false, &mut sink);
         if sink.parse_error {
-            return Err(error);
+            // The parse that went further knows better which form the file is written in.
+            return Err(match sink.error {
+                Some(later) if later.0 > error.0 => later,
+                Some(_) | None => error,
+            });
         }
     }
     match sink.error {

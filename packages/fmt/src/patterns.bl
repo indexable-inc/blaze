@@ -34,6 +34,18 @@ use crate::utils::{
 ///     - `[small, ntp]`
 ///     - unary tuple constructor `([small, ntp])`
 ///     - `&[small]`
+/// More alternatives than this that are names alone fill their lines: the 150 other operations of
+/// a compiler are one thing to a reader, and not 150 lines.
+const MANY_NAMES: usize = 8;
+
+fn is_name(pat: &ast::Pat) -> bool {
+    match &pat.kind {
+        ast::PatKind::Path(..) => true,
+        ast::PatKind::Expr(expr) => matches!(expr.kind, ast::ExprKind::Path(..) | ast::ExprKind::Lit(_)),
+        _ => false,
+    }
+}
+
 pub(crate) fn is_short_pattern(
     context: &RewriteContext<'_>,
     pat: &ast::Pat,
@@ -89,7 +101,10 @@ impl Rewrite for Pat {
                 let use_mixed_layout = pats
                     .iter()
                     .zip(pat_strs.iter())
-                    .all(|(pat, pat_str)| is_short_pattern(context, pat, pat_str));
+                    .all(|(pat, pat_str)| is_short_pattern(context, pat, pat_str))
+                    || (context.config.is_blaze()
+                        && pats.len() > MANY_NAMES
+                        && pats.iter().all(is_name));
                 let items: Vec<_> = pat_strs.into_iter().map(ListItem::from_str).collect();
                 let tactic = if use_mixed_layout {
                     DefinitiveListTactic::Mixed

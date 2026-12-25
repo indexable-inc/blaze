@@ -66,6 +66,20 @@ fn path<S: Sink>(p: &mut Parser<'_, S>, mode: Mode) -> Option<CompletedMarker> {
     Some(path_for_qualifier(p, mode, qual))
 }
 
+/// `.Name`: a member of the type that is expected here.
+pub(super) fn at_short_path<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at(DOT) && p.nth_at(1, IDENT) && p.blaze_enabled_at(0)
+}
+
+pub(super) fn short_path<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    let path = p.start();
+    let segment = p.start();
+    p.bump(DOT);
+    name_ref_mod_path(p);
+    segment.complete(p, PATH_SEGMENT);
+    path.complete(p, PATH)
+}
+
 fn path_for_qualifier<S: Sink>(
     p: &mut Parser<'_, S>,
     mode: Mode,

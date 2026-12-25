@@ -131,7 +131,7 @@ fn comptime_functions_parse_typed_string_parameters() {
 }
 
 #[test]
-fn leading_dot_variants_are_rejected_in_expressions_and_patterns() {
+fn leading_dot_variants_are_blaze_only_in_expressions_and_patterns() {
     let blaze = BlazeEdition::Blaze2026_11.default_extensions();
     for text in [
         "fn f() { let _ = .Precompiled; }",
@@ -146,7 +146,7 @@ fn leading_dot_variants_are_rejected_in_expressions_and_patterns() {
         for edition in Edition::iter() {
             let lexed = LexedStr::new(edition, text);
             let input = lexed.to_input(edition);
-            for extensions in [blaze, Extensions::NONE] {
+            for (extensions, refused) in [(blaze, false), (Extensions::NONE, true)] {
                 let output = TopEntryPoint::SourceFile.parse(input.tokens().with_extensions(extensions));
                 let mut error = false;
                 lexed.intersperse_trivia(&output, &mut |step| {
@@ -154,7 +154,7 @@ fn leading_dot_variants_are_rejected_in_expressions_and_patterns() {
                         error = true;
                     }
                 });
-                assert!(error, "{edition:?} must reject inferred enum syntax: {text}");
+                assert_eq!(error, refused, "{edition:?}: {text}");
             }
         }
     }
