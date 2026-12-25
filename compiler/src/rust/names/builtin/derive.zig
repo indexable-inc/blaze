@@ -451,7 +451,7 @@ fn derive(
     try out.append(a, '}');
     const lexed = try tt.lex(a, c.symbols, out.items, origin.edition);
     const origins = try a.alloc(Tokens.Origin, lexed.tokens.tags.len);
-    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = c.nextBuffer();
     const equality_name = try c.intern("__Equality");
     const ts = try c.intern("__Trait");
     const packed_name = try c.intern("__Packed");

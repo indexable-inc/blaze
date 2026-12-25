@@ -133,7 +133,7 @@ pub fn main(c: *Crate, walk: anytype) !void {
         @backingInt(c.ast(root.buffer).token(root.node)),
         out.items,
     );
-    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = c.nextBuffer();
     for (tokens.text.all, 0..) |word, i| {
         if (tokens.tags[i] == .ident) {
             if (known.get(word)) |d| {

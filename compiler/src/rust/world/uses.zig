@@ -349,13 +349,15 @@ pub const Uses = struct {
         var at: ids.Span = .{ .buffer = b, .token = token };
         while (!u.o.isSource(at.buffer)) {
             const o = c.view(at.buffer).origin(at.token);
-            // The buffers of another crate have numbers of their own.
+            // A procedural macro can give its own word the place of a token of the call.
             if (o.context != .root and
                 !(macros and c.contexts.items[@backingInt(o.context) - 1].macro.owner() == c.options.id))
             {
                 return null;
             }
-            if (@backingInt(o.span.buffer) >= @backingInt(at.buffer)) return null;
+            // A token that stands in this very buffer is one that the macro added.
+            if (o.span.buffer == at.buffer) return null;
+            std.debug.assert(@backingInt(o.span.buffer) < @backingInt(at.buffer));
             at = o.span;
         }
         // A macro can give its own word the place of another one.
@@ -388,4 +390,36 @@ fn named(c: anytype, d: Def) ?Def {
     if (c.column(d, .kind) != .constructor) return null;
     const parent = c.column(d, .parent);
     return if (id.kindOf(c, parent) != null) parent else null;
+}
+
+test "rust.world a word is in the body of the macro that wrote it, if that is of this crate" {
+    const t = std.testing;
+    const places = @import("../names/places_test.zig");
+    const Str = []const u8;
+    // Both crates begin with it, so each of its tokens has the same number in both.
+    const both = "#[macro_export] macro_rules! make { () => { macro_rules! made { () => { struct S(Word); } } } }" ++
+        "#[macro_export] macro_rules! plain { () => { struct S(crate::Word); } }" ++
+        "#[rustc_macro_transparency = \"transparent\"] pub macro clear() { struct S(Word); } struct Word;";
+    for ([_]struct { Str, Str, bool }{
+        .{ "make!(); made!();", "Word", true },
+        .{ "provider::make!(); made!();", "Word", false },
+        .{ "provider::plain!();", "crate", false },
+        .{ "provider::clear!();", "Word", false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const c = try places.client(a, both, try std.mem.concat(a, u8, &.{ both, case[0] }));
+        try t.expectEqual(0, c.faults().len);
+        var o: Outline = try .of(a, c, "", places.read);
+        const u: Uses = try .of(a, &o);
+        const last = places.newest(c);
+        const v = c.view(last);
+        const n: u32 = for (0..v.tokens.tags.len) |i| {
+            if (std.mem.eql(u8, v.word(@intCast(i)), case[1])) break @intCast(i);
+        } else return error.NoSuchWord;
+        try t.expectEqual(null, u.source(last, n));
+        try t.expectEqual(case[2], u.written(last, n) != null);
+    }
 }

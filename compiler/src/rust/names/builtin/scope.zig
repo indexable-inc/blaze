@@ -250,12 +250,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
     const scratch = c.scratch.allocator();
     const normalized = try tt.macroInput(scratch, source, raw_first, raw_last, .raw);
     const input = normalized.view;
-    var whole: @import("../match.zig").Input = .{
-        .view = input,
-        .first = normalized.start,
-        .last = normalized.end,
-        .caller = c,
-    };
+    var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end };
     const v = h.view(r.place.buffer);
     const node = h.ast(r.place.buffer).get(r.place.node);
     const body = switch (node) {
@@ -332,7 +327,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
                     .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
-                    .foreign = if (h == c) null else h.contexts.items,
+                    .foreign = if (h == c) null else .{ .marks = h.contexts.items, .target = c.nextBuffer() },
                 },
             });
         }
@@ -564,61 +559,124 @@ test "rust.names a type may be 200 deep" {
     try testing.expectEqual(0, c.faults().len);
 }
 
-test "rust.names a macro expression in a .bl file can use with before changing edition" {
+test "rust.names the writer of an expression or an item decides whether it can use our extensions" {
     const front = crate;
     const fixture = struct {
         fn read(_: Allocator, file: []const u8) ![]const u8 {
-            if (mem.eql(u8, file, "lib.rs")) return
+            return texts.get(std.fs.path.stem(file)) orelse error.FileNotFound;
+        }
+
+        const dep =
             \\#[macro_export] macro_rules! pair {
-            \\    ($left:expr, $right:expr $(,)?) => { pub struct Expression; };
+            \\    ($left:expr, $right:expr $(,)?) => { pub struct Fragment; };
             \\    ($($tokens:tt)*) => { pub struct Tokens; };
             \\}
             \\#[macro_export] macro_rules! relay {
             \\    ($e:expr) => { $crate::pair!{ $e, 9 } };
             \\    ($($tokens:tt)*) => { pub struct Tokens; };
             \\}
+            \\#[macro_export] macro_rules! after {
+            \\    ($v:vis $word:ident $($tokens:tt)*) => { $crate::item!{ $v $word $($tokens)* } };
+            \\}
+            \\#[macro_export] macro_rules! item {
+            \\    ($item:item) => { pub struct Fragment; };
+            \\    ($($tokens:tt)*) => { pub struct Tokens; };
+            \\}
             \\#[macro_export] macro_rules! generated {
             \\    () => { $crate::pair!{ with rate = credit { paid(2) }, 9 } };
             \\}
-            ;
-            if (mem.eql(u8, file, "generated.bl")) return "dep::generated!();";
-            if (mem.startsWith(u8, file, "forward")) return "dep::relay!(with rate = credit { paid(2) });";
-            return "dep::pair!(with rate = credit { paid(2) }, 9,);";
-        }
+            \\#[macro_export] macro_rules! make {
+            \\    () => { #[macro_export] macro_rules! made { () => { $crate::pair!{ with rate = credit { paid(2) }, 9 } } } };
+            \\}
+            \\#[macro_export] macro_rules! wrap {
+            \\    ($($body:tt)*) => { #[macro_export] macro_rules! wrapped { () => { $($body)* } } };
+            \\}
+            \\#[rustc_macro_transparency = "transparent"] pub macro clear() {
+            \\    $crate::pair!{ with rate = credit { paid(2) }, 9 }
+            \\}
+        ;
+        const include = "#[rustc_builtin_macro(include)] macro_rules! include {()=>{}}";
+        const texts = std.StaticStringMap([]const u8).initComptime(.{
+            .{ "lib", dep },
+            .{ "beside", "#[path=\"other.bl\"] mod other;" ++ dep },
+            .{ "other", "" },
+            .{ "middle", "dep::make!(); dep::wrap!{ dep::pair!{ with rate = credit { paid(2) }, 9 } }" },
+            .{ "main", "dep::pair!(with rate = credit { paid(2) }, 9,);" },
+            .{ "outer", include ++ "include!(\"main.bl\");" },
+            .{ "inner", include ++ "include!(\"main.rs\");" },
+            .{ "forward", "dep::relay!(with rate = credit { paid(2) });" },
+            .{ "after", "dep::after!(type Either = u8 | u16;);" },
+            .{ "generated", "dep::generated!();" },
+            .{ "made", "middle::made!();" },
+            .{ "here", "dep::make!(); made!();" },
+            .{ "wrapped", "middle::wrapped!();" },
+            .{ "clear", "dep::clear!();" },
+        });
     };
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(front.Symbols);
     try syms.init(a);
-    const dep = try front.build(a, .{
-        .symbols = syms,
-        .id = @fromBackingInt(0),
-        .name = "dep",
-        .file = "lib.rs",
-        .read = fixture.read,
-        .edition = .rust2024,
-    });
-    try testing.expectEqual(0, dep.faults().len);
-    for ([_][]const u8{
-        "main.rs",
-        "main.bl",
-        "forward.rs",
-        "forward.bl",
-        "generated.bl",
-    }, [_]bool{ false, true, false, true, false }) |file, expression| {
-        errdefer debug.print("file {s}\n", .{file});
-        const c = try front.build(a, .{
+    // The writer of the expression or item decides: the caller, or the crate whose macro has it in its template.
+    for ([_]struct { []const u8, []const u8, []const u8, bool }{
+        .{ "lib.rs", "middle.rs", "main.rs", false },
+        .{ "lib.rs", "middle.rs", "main.bl", true },
+        // What is included has its own writer.
+        .{ "lib.rs", "middle.rs", "outer.rs", true },
+        .{ "lib.rs", "middle.rs", "inner.bl", false },
+        .{ "lib.rs", "middle.rs", "forward.rs", false },
+        .{ "lib.rs", "middle.rs", "forward.bl", true },
+        // The macro writes the invisible group of the visibility, also of none. The item after it is the caller's.
+        .{ "lib.rs", "middle.rs", "after.bl", true },
+        .{ "lib.rs", "middle.rs", "generated.bl", false },
+        .{ "lib.bl", "middle.rs", "generated.rs", true },
+        // The buffers of the caller say nothing of the files of the other crate.
+        .{ "beside.rs", "middle.rs", "generated.rs", false },
+        // A macro of `dep` writes the macro that is called, in `middle` or in the caller.
+        .{ "lib.rs", "middle.bl", "made.bl", false },
+        .{ "lib.bl", "middle.rs", "made.rs", true },
+        .{ "lib.rs", "middle.rs", "here.bl", false },
+        .{ "lib.bl", "middle.rs", "here.rs", true },
+        // `middle` gives a macro of `dep` the body of that macro.
+        .{ "lib.rs", "middle.bl", "wrapped.rs", true },
+        .{ "lib.bl", "middle.rs", "wrapped.bl", false },
+        // The tokens of a transparent macro have the context of the call.
+        .{ "lib.rs", "middle.rs", "clear.bl", false },
+        .{ "lib.bl", "middle.rs", "clear.rs", true },
+    }) |case| {
+        const lib, const between, const file, const fragment = case;
+        errdefer debug.print("{s} and {s}, called in {s}\n", .{ lib, between, file });
+        const dep = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "dep",
+            .file = lib,
+            .read = fixture.read,
+            .edition = .rust2024,
+        });
+        try testing.expectEqual(0, dep.faults().len);
+        const middle = try front.build(a, .{
             .symbols = syms,
             .id = @fromBackingInt(1),
-            .name = "caller",
-            .file = file,
+            .name = "middle",
+            .file = between,
             .read = fixture.read,
             .edition = .rust2024,
             .deps = &.{.{ .name = "dep", .crate = &dep }},
         });
+        try testing.expectEqual(0, middle.faults().len);
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(2),
+            .name = "caller",
+            .file = file,
+            .read = fixture.read,
+            .edition = .rust2024,
+            .deps = &.{ .{ .name = "dep", .crate = &dep }, .{ .name = "middle", .crate = &middle } },
+        });
         try testing.expectEqual(0, c.faults().len);
-        const expected = if (expression) "Expression" else "Tokens";
+        const expected = if (fragment) "Fragment" else "Tokens";
         try testing.expect(c.lookup(c.table.root, .types, try c.intern(expected)) != null);
     }
 }

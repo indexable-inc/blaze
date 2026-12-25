@@ -757,6 +757,7 @@ test "rust.items hidden region precedes T even when the impl was written by a Ru
         .context = .root,
         .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) },
         .edition = .rust2024,
+        .blaze_file = false,
     };
     origins[@backingInt(crate.source.tree.token(crate.row(p).place.node))].edition = .blaze2027;
     crate.source.tokens.origin = .{ .loose = origins };

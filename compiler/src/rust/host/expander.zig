@@ -348,10 +348,7 @@ const Run = struct {
             if (m.def == call.macro) break i;
         } else return error.UnknownMacro;
         var spans: Spans = .{ .a = r.a };
-        // A macro crate decides the edition of what its macros make.
-        var site = call.site;
-        site.joint = false;
-        site.edition = r.c.home(call.macro).options.edition;
+        var site = siteOf(r.c.home(call.macro), call.site);
         for ([_]ids.Context{ unnamed, site.context, call.context }) |context| {
             site.context = context;
             _ = try spans.add(site);
@@ -965,6 +962,16 @@ const Spans = struct {
     }
 };
 
+/// `site`, of a call, for what a macro of the crate `maker` makes there. The maker decides the edition and is the
+/// writer.
+fn siteOf(maker: *const Crate, site: Tokens.Origin) Tokens.Origin {
+    var out = site;
+    out.joint = false;
+    out.edition = maker.options.edition;
+    out.blaze_file = @import("../paths.zig").isBlazeFile(maker.options.file);
+    return out;
+}
+
 const Fixture = struct {
     const names = @import("../names/crate.zig");
 
@@ -1098,6 +1105,46 @@ fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
         &.{.{ .buffer = @fromBackingInt(0), .src = after }},
     );
     return c;
+}
+
+test "rust.host a macro crate is the writer of what its macros make" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = struct {
+        fn read(_: A, _: S) anyerror!S {
+            return "";
+        }
+    };
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    var crates: [2]Crate = undefined;
+    for (&crates, [_]S{ "lib.rs", "lib.bl" }, [_]ids.Edition{ .rust2018, .rust2021 }, 0..) |*c, file, edition, i| {
+        c.* = try Fixture.names.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(@as(u32, @intCast(i))),
+            .name = "sample",
+            .file = file,
+            .read = files.read,
+            .edition = edition,
+        });
+    }
+    for (&crates, [_]bool{ false, true }) |*maker, blaze| {
+        for ([_]bool{ false, true }) |caller| {
+            const got = siteOf(maker, .{
+                .context = .root,
+                .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
+                .edition = .rust2024,
+                .joint = true,
+                .blaze_file = caller,
+            });
+            try t.expectEqual(blaze, got.blaze_file);
+            try t.expectEqual(maker.options.edition, got.edition);
+            try t.expectEqual(4, got.span.token);
+            try t.expect(!got.joint);
+        }
+    }
 }
 
 test "rust.host a macro call without a program is a gap with its reason" {

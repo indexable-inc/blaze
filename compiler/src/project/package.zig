@@ -377,7 +377,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .target = .{ .kind = .bin, .name = name, .path = file },
         .crate_name = crate_name,
         .root = try path.join(a, &.{ dir, file }),
-        .edition = if (mem.endsWith(u8, file, ".bl")) .blaze2027 else .rust2024,
+        .edition = if (@import("../rust/paths.zig").isBlazeFile(file)) .blaze2027 else .rust2024,
         .features = &.{},
         .cfgs = if (o.testing) try mem.concat(a, S, &.{ flags, &.{"test"} }) else flags,
         .env = &.{},

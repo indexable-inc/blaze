@@ -47,7 +47,7 @@ pub fn run(c: *Crate, walk: anytype, x: Item) !void {
     }
     try c.replaced.put(c.a, x.place, try c.a.dupe(Place, x.places));
     for (held.outputs.items) |out| {
-        const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        const target = c.nextBuffer();
         for (out.direct) |bound| try c.direct.put(c.a, .{ .buffer = target, .token = bound.token }, bound.def);
         try walk.derived(out.scope, out.at, out.tokens);
     }
@@ -68,7 +68,7 @@ fn Held(comptime Walk: type) type {
         pub fn derived(h: *Self, scope: Def, at: Place, tokens: Tokens) !void {
             const c = h.c;
             // A derive binds names in the buffer it expects next. All of them expect the same one here.
-            const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+            const target = c.nextBuffer();
             var direct: std.ArrayList(Bound) = .empty;
             for (0..tokens.tags.len) |i| {
                 const token: u32 = @intCast(i);

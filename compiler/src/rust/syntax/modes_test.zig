@@ -303,6 +303,7 @@ test "rust.syntax modes follow each expansion token" {
         .context = .root,
         .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) },
         .edition = if (i == 8 or i == 15) .blaze2027 else .rust2024,
+        .blaze_file = false,
     };
     tokens.origin = .{ .loose = origins };
     const parsed = try @import("parse.zig").parse(a, &tokens, .file, 0);

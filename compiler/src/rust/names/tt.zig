@@ -97,6 +97,7 @@ pub const View = struct {
             .context = .root,
             .span = .{ .buffer = self.buffer, .token = i },
             .edition = self.tokens.edition,
+            .blaze_file = self.tokens.blaze_file,
             .joint = self.joint(i),
             .spacing = if (self.adjacent(i)) .joined else .alone,
         };

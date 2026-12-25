@@ -493,7 +493,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         Key.unreachable_
     else
         meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
-    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = c.nextBuffer();
     var needs: cfg.Needs = .{};
     var options: Options = .{ .cfg = c.unkeyed.cfg, .needs = &needs, .file = loc.file, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
@@ -528,13 +528,16 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         const a = if (key == .include) c.a else c.work;
         var included: input.Included = undefined;
         options.included = &included;
-        const result = if (last > start + 1) blk: {
+        var result = if (last > start + 1) blk: {
             const path = try input.message(c, scope, p, v, start, last);
             const file_arg = try string(c.work, v, start, path, false);
             break :blk try run(a, name, try tt.index(c.work, c.symbols, file_arg, p.buffer), 0, 1, options);
         } else try run(a, name, v, start, end, options);
         try c.raw.append(c.a, if (key == .include) included.file else try c.a.dupe(u8, included.file));
-        if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
+        if (key == .include) {
+            try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
+            result.blaze_file = @import("../paths.zig").isBlazeFile(included.file);
+        }
         return result;
     }
     if (key == .concat) return string(c.work, v, start, try input.join(c, scope, p, v, start, end, 0), false);

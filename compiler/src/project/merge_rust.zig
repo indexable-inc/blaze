@@ -13,7 +13,7 @@ pub fn read(a: A, path: S, text: S) !?Piece {
     const symbols = try a.create(@import("../rust/symbols.zig").Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const edition: @import("../rust/edition.zig").Edition = if (mem.endsWith(u8, path, ".bl"))
+    const edition: @import("../rust/edition.zig").Edition = if (@import("../rust/paths.zig").isBlazeFile(path))
         .blaze2027
     else
         .rust2024;
