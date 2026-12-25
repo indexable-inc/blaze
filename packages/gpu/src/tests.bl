@@ -2734,7 +2734,7 @@ fn dex_index_set_dps_out_and_dispatch_indexed_e2e() -> Result<(), &'static str> 
     assert_eq!(view.get_copy(probe), Some(212));
 
     // 4. `dispatch_indexed_ix` chains directly into a typed IxSlice.
-    let mut doubled = [None; Space::LEN];
+    let mut doubled = [None; <Space as IndexSet>::LEN];
     let dps2 = DpsOut::<Space, Option<u32>>::new(&mut doubled).ok_or("DpsOut 2 fits")?;
     let doubled_view = dispatch_indexed_ix(dps2, |ix| view.get_copy(ix).map(|value| value * 2));
     assert_eq!(doubled_view.get_copy(probe), Some(Some(424)));
