@@ -40,32 +40,86 @@ fn span(text: &str, ch: char) -> usize {
 // The longest version is the initial one. Only its non-space tokens count.
 const FIRST: usize = 58;
 
-/// Keep the longest common subsequence, just as the moving token example
-/// does. Only its length is needed, so one row of scores is enough.
-fn removed(from: usize, to: usize) -> Result<usize, core::fmt::Error> {
-    let mut old = AGES.get(from).ok_or(core::fmt::Error)?.1.trim_start();
-    let new = AGES.get(to).ok_or(core::fmt::Error)?.1.trim_start();
-    let mut scores = [0usize; FIRST];
+/// The position of every surviving token in the previous source. Trace the
+/// longest common subsequence from the start. When both directions work,
+/// discard the earlier old token so repeated punctuation stays deterministic.
+type Match(from: [Option<usize>; FIRST], kept: [bool; FIRST], before: usize, after: usize)
+
+fn split(source: &'static str, words: &mut [&'static str]) -> Result<usize, core::fmt::Error> {
+    let mut text = source.trim_start();
     let mut count = 0;
-    let mut kept = 0;
-    while let Some(ch) = old.chars().next() {
-        let (word, rest) = old.split_at(span(old, ch));
+    while let Some(ch) = text.chars().next() {
+        let (word, rest) = text.split_at(span(text, ch));
+        *words.get_mut(count).ok_or(core::fmt::Error)? = word;
         count += 1;
-        let mut tail = new;
-        let mut diagonal = 0;
-        kept = 0;
-        for score in &mut scores {
-            let Some(c) = tail.chars().next() else { break; };
-            let (candidate, more) = tail.split_at(span(tail, c));
-            kept = if word == candidate { diagonal + 1 } else { kept.max(*score) };
-            diagonal = *score;
-            *score = kept;
-            tail = more.trim_start();
-        }
-        if !tail.is_empty() { return Err(core::fmt::Error); }
-        old = rest.trim_start();
+        text = rest.trim_start();
     }
-    Ok(count - kept)
+    Ok(count)
+}
+
+fn align(old: &'static str, new: &'static str) -> Result<Match, core::fmt::Error> {
+    let mut a = [""; FIRST];
+    let mut b = [""; FIRST];
+    let before = split(old, mut a)?;
+    let after = split(new, mut b)?;
+    let mut length = [[0u8; FIRST + 1]; FIRST + 1];
+    for (i, left) in a.iter().take(before).enumerate().rev() {
+        let (rows, below) = length.split_at_mut(i + 1);
+        let row = rows.last_mut().ok_or(core::fmt::Error)?;
+        let next = below.first().ok_or(core::fmt::Error)?;
+        let mut right = 0;
+        for (j, token) in b.iter().take(after).enumerate().rev() {
+            right = if left == token { next.get(j + 1).ok_or(core::fmt::Error)? + 1 }
+                else { right.max(*next.get(j).ok_or(core::fmt::Error)?) };
+            *row.get_mut(j).ok_or(core::fmt::Error)? = right;
+        }
+    }
+    let mut result = Match { from: [None; FIRST], kept: [false; FIRST], before, after };
+    let (mut i, mut j) = (0, 0);
+    while i < before && j < after && i < FIRST && j < FIRST {
+        if a[i] == b[j] {
+            result.from[j] = Some(i);
+            result.kept[i] = true;
+            i += 1;
+            j += 1;
+        } else if length[i + 1][j] >= length[i][j + 1] { i += 1; }
+        else { j += 1; }
+    }
+    Ok(result)
+}
+
+/// Horizontal drift in pixels and delay in milliseconds, shared by each
+/// falling token and its contact event.
+fn fall(i: usize) -> (f64, usize) {
+    ((i * 37 % 60) as f64 - 30.0, i * 12)
+}
+
+fn motion(out: &mut impl core::fmt::Write, matched: Match) -> Result<usize, core::fmt::Error> {
+    out.write_str(r##"<template data-target="#change pre" data-layout=":scope > span" data-threshold=".5" data-motion='{"from":["##)?;
+    for (i, slot) in matched.from.iter().take(matched.after).enumerate() {
+        if i != 0 { out.write_str(",")?; }
+        if let Some(old) = slot { write!(out, "{old}")?; } else { out.write_str("null")?; }
+    }
+    out.write_str(r#"],
+        "move":{"duration":420,"delay":160,"fill":"backwards","easing":"cubic-bezier(.3,.9,.3,1)"},
+        "enter":[[{"transform":"scale(0)"},{"transform":"scale(1.12)","offset":0.7},{"transform":"none"}],
+                 {"duration":260,"delay":420,"fill":"backwards"}],
+        "leaveClass":"fallen","leave":["#)?;
+    let mut gone = 0;
+    for (i, &kept) in matched.kept.iter().take(matched.before).enumerate() {
+        if kept { continue; }
+        if gone != 0 { out.write_str(",")?; }
+        let (side, delay) = fall(gone);
+        let drop = 190 + gone * 23 % 90;
+        write!(out, r#"[{i},[
+            {{"transform":"none","easing":"cubic-bezier(.5,0,.9,.6)"}},
+            {{"transform":"translate({side}px,{drop}px) rotate({}deg)","opacity":1,"offset":0.8}},
+            {{"transform":"translate({:.1}px,{drop}px) rotate({:.1}deg)","opacity":0}}],
+            {{"duration":620,"delay":{delay},"fill":"both"}}]"#, side * 2.0, side * 1.2, side * 2.2)?;
+        gone += 1;
+    }
+    out.write_str("]}'>")?;
+    Ok(gone)
 }
 
 fn tokens(out: &mut impl core::fmt::Write, source: &str, wrap: bool) -> Result<usize, core::fmt::Error> {
@@ -92,12 +146,14 @@ fn tokens(out: &mut impl core::fmt::Write, source: &str, wrap: bool) -> Result<u
     Ok(count)
 }
 
-fn show(out: &mut impl core::fmt::Write, age: usize) -> core::fmt::Result {
+fn show(out: &mut impl core::fmt::Write, previous: usize, age: usize) -> Result<usize, core::fmt::Error> {
+    let old = AGES.get(previous).ok_or(core::fmt::Error)?.1;
     let (name, text) = *AGES.get(age).ok_or(core::fmt::Error)?;
-    out.write_str("<template data-target=\"#change pre\">")?;
+    let gone = motion(mut *out, align(old, text)?)?;
     let n = tokens(mut *out, text, true)?;
     write!(out, "</template><template data-target=\"#change output\">{name} · {n} tokens")?;
     if age != 0 { write!(out, " ({} fewer than Rust)", FIRST - n)?; }
     let button = if age == 2 { "Start over" } else { "project.upgrade()" };
-    write!(out, ".</template><template data-target=\"#change button\">{button}</template>")
+    write!(out, ".</template><template data-target=\"#change button\">{button}</template>")?;
+    Ok(gone)
 }
