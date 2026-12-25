@@ -86,11 +86,12 @@ impl Head {
     }
 }
 
-// A distant figure needs a body, up to two coat parts and two tools.
-// Keep enough room for fingers and individual locks on the nearest group.
+// Reserve gear once for the ship. Only ten hauling stations can use a
+// third part, and only occupied work stations contribute any at all.
 const NEAR:usize = 8;
-const SHORT:usize = figure::BASE+2+2;
-const MAX:usize = NEAR*crate::body::LIMIT + (40-NEAR)*SHORT;
+const SHORT:usize = figure::BASE+2+3;
+const GEAR:usize = 80;
+const MAX:usize = NEAR*figure::MAX_PARTS + (40-NEAR)*(figure::BASE+2) + GEAR;
 #[derive(Clone,Copy,Default)]
 type Locks(id:usize, guide:figure::Groom, at:math::Vec3, speed:math::Vec3)
 
@@ -451,7 +452,7 @@ fn every_drawn_limb_belongs_to_one_member_of_the_watch() {
                 assert_eq!(cursor,p.first);
                 let [x,y,z] = q.path.at;
                 assert_eq!(p.at,[(x+q.offset[0]) as f32,(y+q.offset[1]) as f32,z as f32]);
-                assert!((19..=23).contains(&(p.end-p.first)));
+                assert!((figure::BASE..=SHORT).contains(&(p.end-p.first)));
                 cursor = p.end;
             }
             assert_eq!(cursor,frame.count);
@@ -604,7 +605,8 @@ fn head_and_hands_overlap_the_neck_and_wrists_on_both_cameras() {
             for axis in 0..3 {
                 assert!((grip[axis]-0.5*(left[axis]+right[axis])).abs()<0.00001);
             }
-            assert!((size..=size+2).contains(&(p.end-p.first)));
+            let tools = if q.slot==13 { 3 } else { 2 };
+            assert!((size..=size+tools).contains(&(p.end-p.first)));
             for (a,b) in [(2,3),(11+extra,12+extra),(17+extra,18+extra)] {
                 let first = frame.instances.get(p.first+a).unwrap();
                 let next = frame.instances.get(p.first+b).unwrap();
@@ -626,7 +628,9 @@ fn tools_only_appear_when_work_begins() {
     let mut crew = Watch::default();
     let mut frame = Formation::default();
     crew.step(0.0,24,18.0,0.606414,0.0,0.0);
-    for (job,tools) in [(13,2),(14,2),(15,1),(16,2),(20,1)] {
+    let mut required = 0;
+    for (job,tools) in [(13,3),(14,2),(15,1),(16,2),(20,1)] {
+        required += crate::deck::spots(job).len()*tools;
         let mut q = crew.hands[1];
         q.slot = job;
         q.spot = crate::deck::spots(job).start;
@@ -639,4 +643,5 @@ fn tools_only_appear_when_work_begins() {
             assert_eq!(p.end-p.first,19+if left == 0 { tools } else { 0 });
         }
     }
+    assert!(required<=GEAR);
 }

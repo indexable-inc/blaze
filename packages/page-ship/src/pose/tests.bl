@@ -107,7 +107,7 @@ test a_step_can_cross_a_fall_with_both_endpoints_clear {
     for spot in crate::deck::spots(13) {
         let q = Sailor { slot:13, spot, ..Sailor::default() };
         let line = crate::pose::equipment::line(q);
-        let at = Vec3::new(line.low.x,line.low.y,line.tail.z);
+        let at = Vec3::new(line.low.x,line.low.y,line.socket.z);
         let side = Vec3::new(0.0,1.0,0.0);
         assert!(line.crossing(at-side,at-side,0.31).is_none());
         assert!(line.crossing(at+side,at+side,0.31).is_none());
@@ -204,7 +204,9 @@ test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
                         assert!(start.z-slope.abs()*0.13-thickness>3.10);
                     } else {
                         assert!((joint-a).length()<1e-5);
-                        assert!((start-crate::pose::equipment::cleat(spot)).length()<1e-5);
+                        let post = *buf.get(rig.count-3).unwrap();
+                        assert!((end(post,0)-crate::pose::equipment::cleat(spot)).length()<1e-5);
+                        assert!((end(post,4)-start).length()<1e-5);
                         let line = crate::pose::equipment::line(q);
                         let mid = (start+a)*0.5;
                         let at = Vec3::new(mid.x,mid.y,start.z);
