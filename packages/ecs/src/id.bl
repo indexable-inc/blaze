@@ -77,6 +77,88 @@ impl fmt::Display for Entity {
     }
 }
 
+/// Generational identities for a fixed array of components. As in a
+/// [world](crate::World), a handle belongs to the table that issued it.
+/// Two independent tables may issue the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slots<const N: usize> {
+    generation: [u32; N],
+    live: [bool; N],
+}
+
+impl<const N: usize> Default for Slots<N> {
+    fn default() -> Self {
+        Self { generation: [0; N], live: [false; N] }
+    }
+}
+
+impl<const N: usize> Slots<N> {
+    /// The current occupant, if any.
+    pub fn id(&self, i: usize) -> Option<Entity> {
+        if !*self.live.get(i)? { return None; }
+        Some(Entity::from_parts(usize_to_u32(i)?, *self.generation.get(i)?))
+    }
+
+    /// Reject occupied, out-of-range and permanently retired slots.
+    pub fn spawn(&mut self, i: usize) -> Option<Entity> {
+        let slot = usize_to_u32(i)?;
+        let live = self.live.get_mut(i)?;
+        if *live { return None; }
+        let generation = self.generation.get_mut(i)?;
+        *generation = blaze_pool::raw::next(*generation, u32::MAX)?;
+        *live = true;
+        Some(Entity::from_parts(slot, *generation))
+    }
+
+    /// A stale handle cannot release the next occupant.
+    pub fn release(&mut self, id: Entity) -> bool {
+        let i = u32_to_usize(id.slot());
+        if self.id(i) != Some(id) { return false; }
+        let Some(live) = self.live.get_mut(i) else { return false; };
+        *live = false;
+        true
+    }
+
+    /// Vacate every slot. Generations advance on the next spawn.
+    pub fn clear(&mut self) {
+        self.live = [false; N];
+    }
+}
+
+#[test]
+fn a_stale_identity_cannot_delete_a_replacement() {
+    let mut slots = Slots::<2>::default();
+    assert_eq!(slots.spawn(2), None);
+    assert_eq!(slots.id(usize::MAX), None);
+    assert!(!slots.release(Entity::NULL));
+    let first = slots.spawn(0).unwrap();
+    let other = slots.spawn(1).unwrap();
+    assert_eq!(first, Entity::from_parts(0, 1));
+    assert_eq!(slots.spawn(0), None);
+    assert!(slots.release(first));
+    assert!(!slots.release(first));
+    let next = slots.spawn(0).unwrap();
+    assert!(!slots.release(first));
+    assert_eq!(slots.id(0), Some(next));
+    assert_eq!(slots.id(1), Some(other));
+    slots.clear();
+    assert_eq!(slots.id(0), None);
+    assert_eq!(slots.id(1), None);
+    assert_eq!(slots.spawn(0), Some(Entity::from_parts(0, 3)));
+    assert!(!slots.release(next));
+}
+
+#[test]
+fn the_last_generation_retires_even_after_clear() {
+    let mut slots = Slots { generation: [u32::MAX - 1], live: [false] };
+    let last = slots.spawn(0).unwrap();
+    assert_eq!(last.generation(), u32::MAX);
+    slots.clear();
+    assert_eq!(slots.spawn(0), None);
+    assert_eq!(slots.id(0), None);
+    assert!(!slots.release(last));
+}
+
 /// Flecs 4.2 non-fragmenting hierarchy component (`Parent(parent_entity)`).
 ///
 /// Unlike `(ChildOf, parent)` pairs which create one archetype table per parent entity, storing
