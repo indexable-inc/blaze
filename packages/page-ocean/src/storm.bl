@@ -247,7 +247,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     ship.cable(mut *out,still)?;
     write!(out,r#""flow":{:?},"strain":[{},{},{},{}],"#,ship.rig.air.as_flattened(),
         ship.flex.x,ship.flex.v,ship.side_load,ship.mooring.pull)?;
-    write!(out,r#""lamps":{:?},"footprints":{},"#,ship.lights()?,if close>0.25 { 6 } else { 0 })?;
+    // Overhang ends before the contact mask fades in. Share the target
+    // without drawing the distant silhouette or its blurred shadow aboard.
+    let footprints = if close>0.25 { 6 } else { 0 };
+    let page_shadow = if over>0.0 && footprints==0 { 3 } else { 0 };
+    write!(out,r#""lamps":{:?},"footprints":{footprints},"page_shadow":{page_shadow},"#,ship.lights()?)?;
     write!(out,r#""winch":{},"#,ship.mooring.length/page_ship::helm::WINDING_RADIUS)?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
@@ -304,6 +308,18 @@ fn only_live_sites_take_frame_space_and_only_particles_take_draw_space() {
         |i| if i==7 { Some([1.0,2.0,3.0]) } else { None }).unwrap();
     let origins = [0.0f32,0.0,0.0,0.0,1.0,2.0,3.0,1.0];
     assert!(out.contains(&crate::std::format!(r#""nozzles":{:?},"#,origins)));
+}
+
+#[test]
+fn page_and_contact_shadows_never_clear_each_other() {
+    let mut ship = crate::test_voyage();
+    let mut out = crate::std::string::String::new();
+    for aboard in [false,true,false] {
+        out.clear();
+        render(mut out,mut ship,1.0,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,aboard,0).unwrap();
+        assert_eq!(out.contains(r#""page_shadow":3,"#),!aboard);
+        assert_eq!(out.contains(r#""footprints":6,"#),aboard);
+    }
 }
 
 #[test]
