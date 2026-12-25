@@ -50,13 +50,9 @@ impl Rows {
         }
     }
 
-    fn broken(self) -> Option<(usize, usize)> {
-        for i in 0..7 {
-            for j in 0..3 {
-                if self.calls(i, j) && !self.live(j) { return Some((i, j)); }
-            }
-        }
-        None
+    fn broken(self) -> impl Iterator<Item = (usize, usize)> {
+        (0..7).flat_map(|i| (0..i).map(move |j| (i, j)))
+            .filter(move |&(i, j)| self.calls(i, j) && !self.live(j))
     }
 }
 
@@ -151,9 +147,9 @@ impl Project {
         self.len += 1;
     }
 
-    fn event(mut self, out: &mut impl core::fmt::Write, id: u32, value: u32) -> core::fmt::Result {
+    fn event(mut self, out: &mut impl core::fmt::Write, id: u32, value: u32, mut effects: super::Effects) -> core::fmt::Result {
         if id == 100 { return input(mut *out, TRIES[0]); }
-        if (105..=110).contains(&id) { return self.ask(mut *out, TRIES.get((id - 105) as usize).ok_or(core::fmt::Error)?); }
+        if (105..=110).contains(&id) { return self.ask(mut *out, TRIES.get((id - 105) as usize).ok_or(core::fmt::Error)?, mut effects); }
         if id == 131 && (1..=7).contains(&value) {
             let name = self.draft.name(value as usize - 1);
             return write!(out, "<template data-target=\"#ask input\" data-attr=\"value\">code.item(\"{name}\").rename(\"\")</template><template data-target=\"#ask .behind\">code.item(\"{name}\").rename(\"\")</template>");
@@ -163,24 +159,30 @@ impl Project {
         }
         let count = self.changed();
         match id {
-            101..=104 => self.mode = (id - 101) as usize,
-            112 if self.draft.broken().is_none() && self.commands.pending() => {
+            101..=104 => {
+                self.mode = (id - 101) as usize;
+                effects.strike(super::KEY, 0.5, 1.0);
+            }
+            112 if self.draft.broken().next().is_none() && self.commands.pending() => {
                 self.record(count, None, 0);
                 self.main = self.draft;
+                effects.strike(super::WOOD, 0.6, 0.9);
                 self.reset();
                 self.draw(mut *out)?;
                 let plural = if count == 1 { "" } else { "s" };
                 return super::say(mut *out, "ask", true, format_args!("Change {} updated {count} definition{plural} in one transaction.", self.len));
             }
             113 => {
+                effects.strike(super::KEY, 0.5, 0.8);
                 self.reset();
                 self.draw(mut *out)?;
                 return super::say(mut *out, "ask", true, format_args!("Draft discarded. Main is unchanged."));
             }
-            114 if !self.main.gift && self.draft.broken().is_none() && self.draft.live(2) => {
+            114 if !self.main.gift && self.draft.broken().next().is_none() && self.draft.live(2) => {
                 self.record(1, Some("someone else added `gift`"), 0);
                 self.main.gift = true;
                 self.draft.gift = true;
+                effects.strike(super::METAL, 0.2, 0.7);
                 self.draw(mut *out)?;
                 return super::say(mut *out, "ask", true, format_args!("Someone added `gift`, which calls `{}`. Your draft was reapplied to the latest code. Affected definitions · {count} before, {} now.", self.main.name(2), self.changed()));
             }
@@ -190,6 +192,7 @@ impl Project {
                     self.record(item.count, Some("undo"), i + 1);
                     self.changes.get_mut(i).ok_or(core::fmt::Error)?.undone = true;
                     self.main = item.before;
+                    effects.strike(super::KEY, 0.5, 0.8);
                     self.reset();
                     self.draw(mut *out)?;
                     return super::say(mut *out, "ask", true, format_args!("Change {} reversed change {}. Both appear in the history.", self.len, i + 1));
@@ -201,20 +204,26 @@ impl Project {
         self.draw(mut *out)
     }
 
-    fn ask(mut self, out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
+    fn ask(mut self, out: &mut impl core::fmt::Write, query: &str, mut effects: super::Effects) -> core::fmt::Result {
         input(mut *out, query)?;
-        if query == "code.undo()" { return self.event(mut *out, 115, 0); }
-        if query.starts_with("packages") { return super::packages::query(mut *out, query); }
-        if let Err(reason) = self.edit(query) {
-            return super::say(mut *out, "ask", false, format_args!("error: {reason}"));
+        if query == "code.undo()" { return self.event(mut *out, 115, 0, mut effects); }
+        if query.starts_with("packages") { return super::packages::query(mut *out, query, mut effects); }
+        match self.edit(query) {
+            Ok(true) => effects.strike(super::KEY, 0.5, 1.4),
+            Ok(false) => {}
+            Err(reason) => {
+                if !query.is_empty() { effects.strike(super::WOOD, 0.5, 0.7); }
+                return super::say(mut *out, "ask", false, format_args!("error: {reason}"));
+            }
         }
         self.draw(mut *out)
     }
 
-    fn edit(mut self, q: &str) -> Result<(), &'static str> {
+    /// Report whether this query appended an edit to the draft.
+    fn edit(mut self, q: &str) -> Result<bool, &'static str> {
         self.selected = false;
         self.pick = 0;
-        if q == "code" { return Ok(()); }
+        if q == "code" { return Ok(false); }
         if let Some(filter) = q.strip_prefix("code.where(.").and_then(|s| s.strip_suffix(')')) {
             let mut parts = filter.split('"');
             let field = parts.next().unwrap_or("").trim_end_matches(|c| matches!(c, ' ' | '=' | '(')).trim_end_matches(".has");
@@ -230,7 +239,7 @@ impl Project {
                 if found && self.draft.live(i) { self.pick |= 1 << i; }
             }
             self.selected = true;
-            return Ok(());
+            return Ok(false);
         }
         let (name, op) = q.strip_prefix("code.item(\"").and_then(|s| s.split_once("\")"))
             .ok_or("Try code.item(\"total\") or code.where(.using == \"bank\").")?;
@@ -241,7 +250,7 @@ impl Project {
             for j in 0..7 {
                 if if op.is_empty() { i == j } else { self.draft.calls(j, i) } { self.pick |= 1 << j; }
             }
-            return Ok(());
+            return Ok(false);
         }
         let mut next = self.draft;
         if let Some(to) = op.strip_prefix(".rename(\"").and_then(|s| s.strip_suffix("\")")) {
@@ -261,7 +270,7 @@ impl Project {
         self.commands.append(q)?;
         self.draft = next;
         if self.mode == 3 { self.mode = 0; }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -271,7 +280,12 @@ impl Project {
         for (i, tab) in VIEWS.iter().enumerate() {
             write!(out, "<template data-target=\"#ask [data-view={tab}]\" data-attr=\"aria-pressed\">{}</template>", i == self.mode)?;
         }
-        write!(out, "<template data-target=\"#ask .view\" data-attr=\"data-mode\">{mode}</template><template data-target=\"#ask .view\">")?;
+        // A function keeps its definition number through a rename or a move
+        // between columns. History rows have no matching function labels.
+        let motion = if self.mode == 3 { "" } else {
+            r#" data-layout=".n[data-id]" data-move-ms="520" data-enter-ms="240" data-scale=".2" data-easing="cubic-bezier(.25,.9,.3,1)" data-threshold="1""#
+        };
+        write!(out, "<template data-target=\"#ask .view\"{motion}>")?;
         match self.mode {
             0 => self.text(mut *out)?,
             1 => self.table(mut *out)?,
@@ -291,20 +305,27 @@ impl Project {
                 out.write_str("<tr><td>0</td><td>initial import</td><td>6</td></tr></table>")?;
             }
         }
-        out.write_str("</template><template data-target=\"#ask .acts\">")?;
-        let broken = self.draft.broken();
+        write!(out, "</template><template data-target=\"#ask .view\" data-attr=\"data-mode\">{mode}</template><template data-target=\"#ask .acts\">")?;
+        let broken = self.draft.broken().next().is_some();
         if self.commands.pending() {
-            let disabled = if broken.is_some() { " disabled" } else { "" };
+            let disabled = if broken { " disabled" } else { "" };
             write!(out, r#"<button type="button" data-control="112"{disabled}>Apply draft</button><button type="button" data-control="113">Discard</button>"#)?;
-            if !self.main.gift && broken.is_none() && self.draft.live(2) {
+            if !self.main.gift && !broken && self.draft.live(2) {
                 out.write_str(r#"<button type="button" data-control="114">Simulate another edit to main</button>"#)?;
             }
         } else if self.undoable().is_some() {
             out.write_str(r#"<button type="button" data-control="115">Undo last change</button>"#)?;
         }
         out.write_str("</template>")?;
-        if let Some((i, j)) = broken {
-            super::say(mut *out, "ask", false, format_args!("Can’t apply this draft. `{}` still calls `{}`.", self.draft.name(i), self.draft.name(j)))
+        if broken {
+            let calls = core::fmt::from_fn(|out| {
+                for (k, (i, j)) in self.draft.broken().enumerate() {
+                    if k != 0 { out.write_str(", ")?; }
+                    write!(out, "`{}` still calls `{}`", self.draft.name(i), self.main.name(j))?;
+                }
+                Ok(())
+            });
+            super::say(mut *out, "ask", false, format_args!("Can’t apply this draft. {calls}."))
         } else if self.commands.pending() {
             let n = self.changed();
             let plural = if n == 1 { "" } else { "s" };
@@ -330,7 +351,7 @@ impl Project {
     fn reference(self, out: &mut impl core::fmt::Write, i: usize) -> core::fmt::Result {
         let name = self.draft.name(i);
         if !self.draft.live(i) {
-            write!(out, "<u class=\"lost\">{name}</u>")
+            write!(out, "<u class=\"lost\">{}</u>", self.main.name(i))
         } else if name != self.main.name(i) {
             write!(out, "<u>{name}</u>")
         } else { out.write_str(name) }
@@ -434,29 +455,38 @@ impl Project {
         out.write_str("</table>")
     }
 
-    fn y(self, i: usize) -> f64 {
-        let group = if i < 2 { 0..2 } else if i == 2 { 2..3 } else { 3..7 };
-        let rank = group.clone().filter(|&j| j < i && self.draft.live(j)).count();
-        let count = group.filter(|&j| self.draft.live(j)).count();
-        100.0 * (rank + 1) as f64 / (count + 1) as f64
-    }
-
     fn graph(self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        // Definitions follow their callees. Group by the longest live call
+        // chain so removing the last edge in a column also removes its gap.
+        let mut depth = [0usize; 7];
+        for i in 0..depth.len() {
+            for j in 0..i {
+                if self.draft.calls(i, j) && self.draft.live(j) {
+                    depth[i] = depth[i].max(depth[j] + 1);
+                }
+            }
+        }
+        let columns = depth.iter().copied().max().unwrap_or(0) + 1;
+        let group = |d| depth.iter().enumerate().filter_map(move |(i, &k)| (k == d && self.draft.live(i)).then_some(i));
+        let y = |i, d| {
+            let rank = group(d).take_while(|&j| j < i).count();
+            100.0 * (rank + 1) as f64 / (group(d).count() + 1) as f64
+        };
         // Keep space for each name and its arrow even on narrow screens.
         let longest = (0..7).filter(|&i| self.draft.live(i)).map(|i| self.draft.name(i).len()).max().unwrap_or(0);
-        write!(out, r#"<div style="overflow-x:auto"><div class="graph" style="min-width:calc({}ch + 96px)"><svg aria-hidden="true">"#, 3 * longest)?;
-        for i in 2..7 {
-            for j in 0..3 {
+        write!(out, r#"<div style="overflow-x:auto"><div class="graph" style="min-width:calc({}ch + 96px)"><svg aria-hidden="true">"#, columns * longest)?;
+        for i in 0..depth.len() {
+            for j in 0..i {
                 if !self.draft.calls(i, j) || !self.draft.live(j) { continue; }
-                let column = if i == 2 { 1 } else { 0 };
+                let column = columns - depth[i] - 1;
                 let n = self.draft.name(i).len();
-                let a = self.y(i);
-                let b = self.y(j);
+                let a = y(i, depth[i]);
+                let b = y(j, depth[j]);
                 let dim = if self.dim(i) == "" { "" } else { self.dim(j) };
                 // One monospace column per letter. Space-evenly positions the
                 // label centres across a box extended by half a label at each end.
                 // Scale only the curve, keeping the arrowhead in screen pixels.
-                write!(out, r#"<svg class="{dim}" x="calc(100% * {column} / 3 + {n}ch + 10px)" width="calc(100% / 3 - {n}ch - 22px)"
+                write!(out, r#"<svg class="{dim}" x="calc(100% * {column} / {columns} + {n}ch + 10px)" width="calc(100% / {columns} - {n}ch - 22px)"
                     y="calc(-.625em - .5px)" height="calc(100% + 1.25em + 1px)" style="overflow:visible">
                     <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="overflow:visible">
                     <path vector-effect="non-scaling-stroke" d="M0 {a}C50 {a} 50 {b} 100 {b}"/></svg>
@@ -464,11 +494,9 @@ impl Project {
             }
         }
         out.write_str("</svg>")?;
-        for group in [3..7, 2..3, 0..2] {
+        for d in (0..columns).rev() {
             out.write_str("<div>")?;
-            for i in group.start..group.end {
-                if self.draft.live(i) { self.label(mut *out, i)?; }
-            }
+            for i in group(d) { self.label(mut *out, i)?; }
             out.write_str("</div>")?;
         }
         out.write_str("</div></div>")

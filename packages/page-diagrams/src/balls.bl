@@ -2,12 +2,12 @@
 //! samples once so each seek reads the exact contact ticks.
 type Live(
     x: f64, y: f64, u: f64, v: f64, gravity: u32, bounce: u32,
-    off: u32, age: f64, last: f64, edits: u32,
+    off: u32, age: f64, last: f64, edits: u32, edited: bool, remaining: f64,
 )
 
 fn start() -> Live {
     Live(x: 0.1, y: 0.8, u: 0.42, v: 0.0, gravity: 980, bounce: 95,
-        off: 0, age: 0.0, last: -1.0, edits: 0)
+        off: 0, age: 0.0, last: -1.0, edits: 0, edited: false, remaining: 0.0)
 }
 
 fn edit(b: &mut Live, id: u32, n: u32) {
@@ -26,30 +26,46 @@ fn edit(b: &mut Live, id: u32, n: u32) {
         _ => return,
     }
     b.edits = b.edits.saturating_add(1);
+    b.edited = true;
 }
 
-fn step(b: &mut Live, h: f64) {
+fn step(b: &mut Live, h: f64) -> Option<f64> {
+    let mut contact = None;
     if b.off & 1 == 0 { b.v -= b.gravity as f64 * 0.003 * h; }
     b.y += b.v * h;
     b.x += b.u * h;
     if b.y < 0.0 {
         b.y = 0.0;
-        b.v = if b.off & 2 == 0 { b.v.abs() * b.bounce as f64 * 0.01 } else { 0.0 };
+        let speed = b.v.abs();
+        if b.off & 2 == 0 {
+            if speed > 0.25 && b.remaining > 0.0 { contact = Some(speed); }
+            b.v = speed * b.bounce as f64 * 0.01;
+        } else {
+            b.v = 0.0;
+        }
     }
     if b.y > 1.0 { b.y = 1.0; b.v = -b.v.abs() * 0.6; }
     if b.x > 1.0 || b.x < 0.0 { b.u = -b.u; b.x = b.x.clamp(0.0, 1.0); }
     b.v = b.v.clamp(-4.0, 4.0);
+    contact
 }
 
 fn ball(out: &mut impl core::fmt::Write, x: f64, y: f64, color: &str) -> core::fmt::Result {
     write!(out, r##"<defs><radialGradient id="{color}" cx=".36" cy=".30" r=".75"><stop offset="0" stop-color="#ffb070"/><stop offset=".45" stop-color="#ff6a00"/><stop offset="1" stop-color="#a83a00"/></radialGradient></defs><circle class="ball" r="11" fill="url(#{color})" transform="translate({x:.2} {y:.2})"/>"##)
 }
 
-fn live(out: &mut impl core::fmt::Write, b: &mut Live, t: f64) -> core::fmt::Result {
+fn live(out: &mut impl core::fmt::Write, b: &mut Live, effects: &mut super::Effects, t: f64) -> core::fmt::Result {
     let dt = if b.last < 0.0 { 0.0 } else { (t - b.last).clamp(0.0, 0.05) };
     b.last = t;
     b.age += dt;
-    for _ in 0..4 { step(mut *b, dt * 0.25); }
+    // An edit takes effect on this frame, after the preceding time interval.
+    b.remaining = if b.edited { 4.0 } else { (b.remaining - dt).max(0.0) };
+    b.edited = false;
+    for substep in 0..4 {
+        if let Some(speed) = step(mut *b, dt * 0.25) {
+            effects[substep] = Some((super::WOOD, (speed * 0.22).min(0.5), 1.1, 0.0, 0.0));
+        }
+    }
     let x = 12.0 + b.x * 376.0;
     write!(out, r#"<ellipse class="shade" cx="{x:.1}" cy="114" rx="{:.1}" ry="2.4" opacity="{:.2}"/>"#, 9.0 + b.y * 9.0, 0.30 - b.y * 0.22)?;
     ball(mut *out, x, 103.0 - b.y * 86.0, "round")?;
@@ -69,20 +85,28 @@ fn live(out: &mut impl core::fmt::Write, b: &mut Live, t: f64) -> core::fmt::Res
     Ok(())
 }
 
-type Recording = replay::Track<(f64, f64), 1921>;
+// Store the number of contacts through each tick beside its pre-step position.
+// Any scrub across (earlier, later] produces one event, in either direction.
+type Recording = replay::Track<(f64, f64, u32), 1921>;
 
 fn record() -> Recording {
     let h = 1.0 / 240.0;
     let (mut x, mut y, mut u, mut v) = (0.06, 0.9, 0.31, 0.0);
+    let mut contacts = 0;
     Recording::generate(|_| {
         let point = (x, y);
         v -= 2.6 * h;
         x += u * h;
         y += v * h;
-        if y < 0.07 { y = 0.07; v *= -0.80; }
-        if x > 0.97 || x < 0.03 { u = -u; }
-        point
+        if y < 0.07 { y = 0.07; v *= -0.80; contacts += 1; }
+        if x > 0.97 || x < 0.03 { u = -u; contacts += 1; }
+        (point.0, point.1, contacts)
     })
+}
+
+fn crossed(run: Recording, from: u32, to: u32) -> bool {
+    let through = |time: u32| run.at((time * 240 / 100) as usize).map(|point| point.2);
+    through(from) != through(to)
 }
 
 fn seek(out: &mut impl core::fmt::Write, run: Recording, time: u32) -> core::fmt::Result {
@@ -90,12 +114,12 @@ fn seek(out: &mut impl core::fmt::Write, run: Recording, time: u32) -> core::fmt
     let point = run.at(tick as usize).ok_or(core::fmt::Error)?;
     out.write_str(r#"<path fill="none" d=""#)?;
     for i in (0..=1920).step_by(6) {
-        let (x, y) = run.at(i).ok_or(core::fmt::Error)?;
+        let (x, y, _) = run.at(i).ok_or(core::fmt::Error)?;
         let cmd = if i == 0 { "M" } else { "L" };
         write!(out, "{cmd}{:.1} {:.1}", x * 400.0, (1.0 - y) * 110.0)?;
     }
     out.write_str("\"/>")?;
-    let (x, y) = point;
+    let (x, y, _) = point;
     ball(mut *out, x * 400.0, (1.0 - y) * 110.0, "recorded")?;
     write!(out, r##"<template data-target="#replay .says">Position at {:.2} s · ({x:.4}, {y:.4})</template>"##, time as f64 * 0.01)
 }

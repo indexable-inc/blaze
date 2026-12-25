@@ -14,6 +14,12 @@ Each call to `draw` advances one round and emits the inside of an SVG with
 `viewBox="0 0 1000 1000" preserveAspectRatio="none"`. Supply monotonic time in seconds
 and the actual width divided by height. Use the same aspect ratio for pointer input.
 The browser owns the controls. These games have no script, sound or network dependency.
+After each playable draw, call `next_effect(mut games)` until it returns `None`.
+Each event is `(19, hz, level, duration, wait)` in the order of the original
+game callbacks. Durations and delays are in seconds. The host can ignore this
+data. A new frame or `clear_input` discards any unread events. Preparation
+and gallery draws emit none. Effect variation uses its own random stream
+so collecting or ignoring effects cannot change the simulation.
 Sandbox uses [grain](/packages/grain/README.md) for falling materials. The game
 owns the brush controls, preview, frame clock and palette.
 Before a tile comes into view, call `prepare(mut games, id, aspect)` during idle

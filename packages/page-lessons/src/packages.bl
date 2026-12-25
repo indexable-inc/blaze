@@ -146,11 +146,13 @@ fn run(rows: &mut [&'static str], text: &str) -> Option<Selection> {
     Some(Selection { n, count: false, sum: None })
 }
 
-fn query(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
+fn query(out: &mut impl core::fmt::Write, text: &str, mut effects: super::Effects) -> core::fmt::Result {
     let mut rows = [""; COUNT];
     let Some(selection) = run(&mut rows, text) else {
+        effects.strike(super::WOOD, 0.5, 0.7);
         return super::say(mut *out, "ask", false, format_args!("error: Try packages.where(.tests &gt; 100).sort(-.lines).take(5)"));
     };
+    effects.strike(super::KEY, 0.5, 1.4);
     out.write_str("<template data-target=\"#ask .acts\"></template><template data-target=\"#ask .view\">")?;
     let n = selection.n;
     if let Some(sum) = selection.sum {
