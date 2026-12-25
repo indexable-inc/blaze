@@ -48,8 +48,11 @@ impl Pose {
                     self.steer(rig,helm,self.speed,t);
                 }
                 1 => {
-                    self.frame.hands[1] = Vec3::new(0.17,-0.10,1.56);
                     self.frame.yaw = sin(t*0.35)*0.9;
+                    // Shade the eyes on the outside of the cheek as the
+                    // lookout scans the horizon.
+                    let (s,c) = math::sin_cos(self.frame.yaw);
+                    self.frame.hands[1] = Vec3::new(0.016+0.196*c+0.115*s,0.196*s-0.115*c,1.59);
                     self.frame.feet[0].x = 0.14;
                 }
                 2..=12 => {
