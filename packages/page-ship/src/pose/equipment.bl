@@ -10,6 +10,8 @@ const HANDLE:f64 = 0.023;
 const HAUL_RATE:f64 = 0.66;
 const CONTACT:f64 = 0.59;
 const STROKE:f64 = 0.45;
+const HAUL_HIP:f64 = 0.80;
+const HEAVE:f64 = 0.032;
 
 // Seat a removable belaying stake in the deck fitting while hauling.
 // The bent trailing knee advances during the pull. Lead the socket
@@ -196,6 +198,32 @@ test a_hauler_behind_the_mark_leans_into_the_stroke_without_moving_the_feet {
     }
 }
 
+test the_crossed_arm_takes_the_load_before_the_other_releases_on_a_roll {
+    let spot = deck::spots(13).start+2;
+    let mut q = Sailor { slot:13,spot,..Sailor::default() };
+    q.path.arrive(spot);
+    q.offset = [-0.19,0.005];
+    q.body.height = figure::HEIGHT*1.024;
+    let motion = physics::platform::Frame {
+        up:Vec3::new(-0.0544,0.207,0.9768)*9.81,..physics::platform::Frame::default()
+    };
+    let mut pose = Pose::default();
+    // Advance with balance and torso filtering, sampling immediately
+    // on either side of the end of the right hand's loaded stroke.
+    let release = (0.5+CONTACT)/HAUL_RATE;
+    let dt = 1.0/30.0;
+    for tick in 0..=45 {
+        q.time = release+0.001-(45-tick) as f64*dt;
+        let rig = pose.footing.follow(q,motion,dt,1.0);
+        pose.advance(q,spot,0.0,dt,rig);
+        let frame = pose.frame;
+        let hands = figure::parts(q.body,q.clothing,frame,false,|_|{}).hands;
+        let held = |i:usize| frame.holds(i,*hands.get(i).unwrap()*(1.0/rig.size));
+        assert!(held(0) || held(1),"lost the load at {tick}");
+        if tick==45 { assert!(held(0) && !held(1)); }
+    }
+}
+
 // Inspect the submitted two runs and all four curled pads per hand.
 // Straddle the release and catch of each palm, including the initial
 // free fall, first contact, partial take-up and the settled stroke.
@@ -328,22 +356,26 @@ impl Pose {
     // torso forward. The ordinary pose filter still governs the lean.
     fn take_up(mut self, p:figure::Proportions, behind:f64, centre:Vec3, along:Vec3) {
         if behind<=0.0 { return; }
-        let hip = self.frame.hip-self.footing.crouch(false);
+        let seat = HAUL_HIP-self.footing.crouch(false);
         let spine = figure::SHOULDER_HEIGHT;
         let reach = p.reach()*0.98; // Leave room for the filtered torso to follow.
         // Keep the head within the usual working envelope at the mark.
         // Its forward travel is under 60 cm per radian of torso rotation.
         let limit = (self.frame.lean+behind/0.60).min(0.36);
         let end = along*(STROKE*CONTACT*0.5);
-        for hand in [centre-end,centre+end] {
-            // Use the farther shoulder. Its arc intersects the sphere
-            // about the target at x*sin(lean)+z*cos(lean) = projection.
-            let d = Vec3::new(hand.x,hand.y.abs()+p.shoulder(),hand.z-hip);
-            let projection = (d.dot(d)+spine*spine-reach*reach)/(2.0*spine);
-            if d.x<=0.0 || d.z>=projection { continue; }
-            let side = math::sqrt((d.x*d.x+d.z*d.z-projection*projection).max(0.0));
-            let angle = math::atan2(d.x,d.z)-math::atan2(side,projection);
-            self.frame.lean = self.frame.lean.max(angle.min(limit));
+        // A rising pelvis must not take the lean out of the crossed
+        // arm just as the other hand releases. Fit the full hip travel.
+        for hip in [seat-HEAVE,seat+HEAVE] {
+            for hand in [centre-end,centre+end] {
+                // Use the farther shoulder. Its arc intersects the sphere
+                // about the target at x*sin(lean)+z*cos(lean) = projection.
+                let d = Vec3::new(hand.x,hand.y.abs()+p.shoulder(),hand.z-hip);
+                let projection = (d.dot(d)+spine*spine-reach*reach)/(2.0*spine);
+                if d.x<=0.0 || d.z>=projection { continue; }
+                let side = math::sqrt((d.x*d.x+d.z*d.z-projection*projection).max(0.0));
+                let angle = math::atan2(d.x,d.z)-math::atan2(side,projection);
+                self.frame.lean = self.frame.lean.max(angle.min(limit));
+            }
         }
     }
 
@@ -354,7 +386,7 @@ impl Pose {
         let across = Vec3::new(-s,c,0.0);
         let phase = q.time*HAUL_RATE;
         let pull = sin(phase*4.0*core::f64::consts::PI);
-        self.frame.hip = 0.80+pull*0.032;
+        self.frame.hip = HAUL_HIP+pull*HEAVE;
         self.frame.lean = 0.050+pull*0.041;
         self.frame.feet[0].x = 0.20;
         self.frame.feet[1].x = -0.23;
