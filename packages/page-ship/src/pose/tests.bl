@@ -350,6 +350,38 @@ fn climbing_up_and_down_holds_the_same_rung() {
     }
 }
 
+test boarding_and_leaving_the_first_rung_is_one_continuous_reach {
+    use crate::deck::{Leg,node};
+    for (inside,foot) in [(202,285),(210,253)] {
+        for climbing in [true,false] {
+            let mut q = Sailor::default();
+            q.path.n = if climbing { inside } else { foot };
+            q.path.left = 1;
+            q.path.legs[0] = Leg(n:if climbing { foot } else { inside },mode:2,spot:None);
+            let side = if node(inside)[1]<0.0 { 1.0 } else { -1.0 };
+            q.path.facing = side*core::f64::consts::FRAC_PI_2;
+            q.path.target = q.path.facing;
+            q.path.speed = 1.1;
+            let mut crossing = q.path.landing().unwrap();
+            let mut pose = Pose::default();
+            let mut last = [Vec3::ZERO;2];
+            for tick in 0..=40 {
+                let step = if climbing { tick } else { 40-tick };
+                crossing.progress = 0.4+0.005*step as f64;
+                q.path.at = crossing.point();
+                let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+                pose.advance(q,0,0.0,1.0/60.0,rig);
+                let joints = figure::parts(q.body,q.clothing,pose.frame,false,|_|{});
+                for i in 0..2 {
+                    let palm = rig.origin+rig.direction(joints.hands[i])*rig.size;
+                    if tick>0 { assert!((palm-last[i]).length()<0.20); }
+                    last[i] = palm;
+                }
+            }
+        }
+    }
+}
+
 test loaded_hands_reach_the_standing_lines_on_either_side {
     for x in [10.2,-0.5,-11.0] {
         for side in [1.0,-1.0] {

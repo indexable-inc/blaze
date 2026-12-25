@@ -1,6 +1,6 @@
 //! The same distance parameter works in both directions. Moving down
 //! or toward the mast retraces the cycle without popping to another rung.
-use crate::{body::Rig, pose::{Pose,cycle,gait::step,contact::{sign,lift}},watch::Sailor};
+use crate::{body::Rig, pose::{Pose,cycle,ease,gait::step,contact::{sign,lift}},watch::Sailor};
 use math::Vec3;
 use core::f64::consts::PI;
 
@@ -28,6 +28,26 @@ impl Pose {
             let y = sign(i)*0.14;
             self.frame.feet[i] = rig.local_offset(Vec3::new(x*c-y*s,x*s+y*c,speed*heel*0.08));
             self.frame.hands[i] = Vec3::new(0.07-speed*step,sign(i)*0.27,0.82);
+        }
+    }
+
+    // The first half of the landing is on deck in either direction.
+    // Reach while walking, then transfer the weight. At lift-off the
+    // ordinary climbing pose already holds the line without any lag.
+    fn board(mut self, q:Sailor, rig:Rig, end:Vec3, progress:f64) {
+        if progress>=0.5 { self.climb(q,rig,end); return; }
+        self.approach(q,rig);
+        let deck = self.frame;
+        self.climb(q,rig,end);
+        let reach = ease(progress*2.0);
+        let load = ease(((progress-0.25)*4.0).max(0.0));
+        self.frame.hip = deck.hip+(self.frame.hip-deck.hip)*load;
+        self.frame.lean = deck.lean+(self.frame.lean-deck.lean)*reach;
+        self.frame.yaw = deck.yaw+(self.frame.yaw-deck.yaw)*reach;
+        for i in 0..2 {
+            self.frame.hands[i] = deck.hands[i]+(self.frame.hands[i]-deck.hands[i])*reach;
+            self.frame.feet[i] = deck.feet[i]+(self.frame.feet[i]-deck.feet[i])*load;
+            self.frame.tangent[i] = Vec3::ZERO;
         }
     }
 
