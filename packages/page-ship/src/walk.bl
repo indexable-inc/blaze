@@ -63,17 +63,36 @@ pub fn floor(x:f64, y:f64) -> Option<f64> {
     Some(2.1)
 }
 
+const CABIN_FLOOR:f64 = 1.47;
+
 #[derive(Clone,Copy)]
-pub type Walker(x:f64, y:f64, z:f64, yaw:f64, vx:f64, vy:f64, spin:f64)
+pub type Walker(x:f64, y:f64, z:f64, yaw:f64, vx:f64, vy:f64, spin:f64, inside:bool)
 
 impl Default for Walker {
     fn default() -> Self {
         // Stand abaft the wheel looking along the port gangway.
-        Self { x:-16.6, y:1.9, z:4.5625, yaw:0.0, vx:0.0, vy:0.0, spin:0.0 }
+        Self { x:-16.6, y:1.9, z:4.5625, yaw:0.0, vx:0.0, vy:0.0, spin:0.0, inside:false }
     }
 }
 
 impl Walker {
+    /// Start at the cabin door looking aft across the chart to the stern lights.
+    pub fn cabin() -> Self {
+        Self { x:-15.58, y:0.0, z:CABIN_FLOOR, yaw:core::f64::consts::PI,
+            vx:0.0, vy:0.0, spin:0.0, inside:true }
+    }
+
+    fn surface(self, x:f64, y:f64) -> Option<f64> {
+        if !self.inside { return floor(x,y); }
+        // Reserve a shoulder's width at the stern posts and door fittings.
+        // The chart table reaches the stern wall. Its two side passages
+        // open beyond the bureau to port and the bunk to starboard.
+        if !(-18.98..=-15.32).contains(&x) || y.abs()>2.88 { return None; }
+        if x< -17.32 && y.abs()<1.49 { return None; }
+        if x> -17.22 && y>1.84 || x> -17.49 && y< -1.87 { return None; }
+        Some(CABIN_FLOOR)
+    }
+
     pub fn eye(self) -> [f64;3] { [self.x,self.y,self.z+1.62] }
 
     /// Signed controls. Positive forward is ahead. Positive side and
@@ -90,7 +109,8 @@ impl Walker {
         let steps = math::ceil(time*120.0) as usize;
         let h = time/steps as f64;
         let ease = physics::response(15.0,h);
-        let scale = 2.3/math::sqrt(forward*forward+side*side).max(1.0);
+        let pace = if self.inside { 1.27 } else { 2.3 };
+        let scale = pace/math::sqrt(forward*forward+side*side).max(1.0);
         for _ in 0..steps {
             self.spin += (turn.clamp(-1.0,1.0)*1.95-self.spin)*ease;
             self.yaw += h*self.spin;
@@ -107,7 +127,7 @@ impl Walker {
         if dx.abs()+dy.abs()<1e-8 { return; }
         // Remove only the component into a passing sailor. There is
         // always a way back out if the sailor steps onto our position.
-        if crew.n>0 {
+        if !self.inside && crew.n>0 {
             for hand in crew.hands.iter() {
                 if hand.away || hand.hidden { continue; }
                 let [x,y,z] = hand.path.at;
@@ -129,7 +149,7 @@ impl Walker {
     }
 
     fn try_step(mut self, dx:f64, dy:f64) -> bool {
-        let Some(mut z) = floor(self.x+dx,self.y+dy) else { return false; };
+        let Some(mut z) = self.surface(self.x+dx,self.y+dy) else { return false; };
         let rise = z-self.z;
         if rise.abs()>0.06 { return false; }
         // Measure speed along the planking. Use the flight's full pitch
@@ -143,13 +163,39 @@ impl Walker {
         let x = self.x+dx*fraction;
         let y = self.y+dy*fraction;
         if fraction<1.0 {
-            let Some(height) = floor(x,y) else { return false; };
+            let Some(height) = self.surface(x,y) else { return false; };
             z = height;
         }
         self.x = x;
         self.y = y;
         self.z = z;
         true
+    }
+}
+
+#[test]
+fn cabin_passages_reach_both_sides_of_the_chart_table() {
+    let crew = Watch::default();
+    for side in [-1.0,1.0] {
+        let mut w = Walker::cabin();
+        let mut go = |forward:f64,across:f64,steps:usize| {
+            for _ in 0..steps {
+                w.advance(1.0/60.0,forward,across,0.0,crew);
+            }
+            w.eye()
+        };
+        let [x,_,z] = go(1.0,0.0,150);
+        assert!(x> -17.58 && x< -17.25 && (z-3.09).abs()<0.001);
+        let [_,y,_] = go(0.0,side,78);
+        assert!(y.abs()>1.49 && y.abs()<1.85);
+        let [x,_,_] = go(1.0,0.0,150);
+        assert!(x> -19.20 && x< -18.65);
+        let [_,y,_] = go(0.0,-side,90);
+        assert!(y.abs()>=1.49);
+        let [x,_,_] = go(-1.0,0.0,260);
+        assert!(x< -15.15 && x> -15.6);
+        let [_,y,_] = go(0.0,side,120);
+        assert!(y.abs()>1.75 && y.abs()<2.0);
     }
 }
 
