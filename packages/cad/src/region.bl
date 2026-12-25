@@ -1505,7 +1505,8 @@ fn extrude_profile_eroded<P: Planted<CadPlant>>(
         | Profile::Polygon { .. }
         | Profile::Path { .. }
         | Profile::Naca4 { .. }
-        | Profile::Bezier { .. } => {
+        | Profile::Bezier { .. }
+        | Profile::Rounded { .. } => {
             let prof = g.profile(ProfileOpts { profile, name: None })?;
             let prism = g.extrude(prof, ExtrudeOpts { height: total_h, name: None })?;
             let raw_aabb = g.aabb(prism.id());

@@ -254,6 +254,22 @@ impl AccType {
     }
 }
 
+/// The two image formats that glTF embeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageMime {
+    Png,
+    Jpeg,
+}
+
+impl ImageMime {
+    fn name(self) -> &'static str {
+        match self {
+            ImageMime::Png => "image/png",
+            ImageMime::Jpeg => "image/jpeg",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Bounds {
     None,
@@ -1067,13 +1083,13 @@ fn write_glb<'a>(
         };
     }
     let image_count: usize = crate::checked_int(image_count, GlbError::TooLarge { bytes: minimum, most })?;
-    let mut image_views = crate::work_vec::<(u32, &'static str, bool)>(image_count, s)?;
+    let mut image_views = crate::work_vec::<(u32, ImageMime, bool)>(image_count, s)?;
     for (i, &img) in textures.png_images.iter().enumerate() {
         let start = bin.begin_view()?;
         bin.put(img)?;
         let iv = bin.end_view(start, 0, None)?;
         with alloc = s {
-            image_views.try_push((iv, "image/png", png_alpha.get(i).copied().unwrap_or(false)))
+            image_views.try_push((iv, ImageMime::Png, png_alpha.get(i).copied().unwrap_or(false)))
                 .map_err(|r| r.why)?;
         };
     }
@@ -1087,14 +1103,14 @@ fn write_glb<'a>(
                     return Err(GlbError::InvalidPngImage { image });
                 }
                 bin.put(bytes)?;
-                "image/png"
+                ImageMime::Png
             }
             ImageData::Jpeg(bytes) => {
                 if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
                     return Err(GlbError::InvalidJpegImage { image });
                 }
                 bin.put(bytes)?;
-                "image/jpeg"
+                ImageMime::Jpeg
             }
             ImageData::Rgba8 { width, height, pixels } => {
                 let encoded = encode_png(
@@ -1106,7 +1122,7 @@ fn write_glb<'a>(
                 let result = bin.put(&encoded);
                 encoded.drop_with(s);
                 result?;
-                "image/png"
+                ImageMime::Png
             }
         };
         let iv = bin.end_view(start, 0, None)?;
@@ -1181,7 +1197,7 @@ fn write_glb<'a>(
 struct Doc<'d> {
     scene: &'d Scene<'d>,
     material_textures: &'d [MaterialTextures],
-    image_views: &'d [(u32, &'static str, bool)],
+    image_views: &'d [(u32, ImageMime, bool)],
     scene_img_base: u32,
     quantized: bool,
     up: Up,
@@ -1306,7 +1322,7 @@ impl Doc<'_> {
             for &(view, mime, _) in self.image_views {
                 j.map();
                 j.key("bufferView").uint(u64::from(view));
-                j.key("mimeType").str(mime);
+                j.key("mimeType").str(mime.name());
                 j.end_map();
             }
             j.end_list();

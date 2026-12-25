@@ -33,17 +33,29 @@
 //! 3. THE RESIDUAL: with each edge crossing `pᵢ` found to a leaf (below) and its unit normal `nᵢ`
 //!    from `eval_grad`, the vertex `x` (the quadric's minimiser, below, clamped into the cell and
 //!    moved onto the surface by at most two Newton steps) is within a leaf of every crossing's
-//!    tangent plane, `|nᵢ · (x − pᵢ)| ≤ leaf`, and `|f(x)| ≤ leaf`.
+//!    tangent plane, `|nᵢ · (x − pᵢ)| ≤ leaf`, and `|f(x)| ≤ leaf`;
+//! 4. THE SIDES: the middle of each side of the fan's triangles (`x` to a crossing, and across each
+//!    face through its facet point, below) is within a leaf of the surface. A round edge crossing a
+//!    face has no facet point while the cell is large, and this keeps its corner from being cut;
+//! 5. NOTHING UNSEEN: the lattice, and up to 64 probes above and below the fan, are all explained by
+//!    it. No surface is nearer to a point than `|f|` there, so where a crossing's tangent plane is
+//!    no farther than that (and three leaves), it is what the field sees. From any other point a
+//!    walk down the gradient finds the surface that is nearer; if that is in the cell and on none
+//!    of the planes, the fan does not show it: a hole, a pin or the other side of a thin wall.
+//!
+//! A cell whose 27 samples agree in sign has no fan. It stops when the walk from each sample nearer
+//! to a surface than `√3/4 · s`, the farthest a point of the cell is from one, finds none inside.
 //!
 //! The residual is the sagitta of the cell's chord: on a surface of curvature radius `R` a cell of
 //! side `s` spans an arc of chord up to `√2 s`, whose tangent planes miss a common point by about
 //! `s²/(4R)`. So a flat face stops at the feature side whatever the tolerance; a curved one at
 //! `s ≈ √(2 R T)` with `T = 2 leaf`; a crease or a corner stops as soon as the cell is one sheet
 //! (the planes meet at a point, residual zero); only ROUNDS (small `R`) and THIN FEATURES (two
-//! sheets in one cell) go deep. What can be missed: a closed feature that fits between the lattice
-//! samples of a cell that stopped above the leaf, so smaller than half the feature side on every
-//! axis. That is the trade [`MeshOpts::feature`] names; at the feature side equal to the leaf the
-//! walk is the uniform one and misses nothing larger than a leaf.
+//! sheets in one cell) go deep, and a wall of thickness `w` is met by cells of side about `w`: it
+//! costs `A/w²` cells however flat it is. What can be missed: a feature so small that no sample or
+//! probe has it as its nearest surface, or one where the field is far below the distance (a bound,
+//! not a distance), so that the walk does not reach it in eight steps. At the feature side equal
+//! to the leaf the walk is the uniform one and misses nothing larger than a leaf.
 //!
 //! # How many triangles (the expected count, from geometry)
 //!
@@ -85,9 +97,10 @@
 //! - SEGMENTS. On each facet, each inside arc of the border, from the crossing where the walk
 //!   enters the inside (ENTRY) to the next (EXIT), is cut off by one segment: ENTRY to EXIT for the
 //!   cell the facet is the high face of, EXIT to ENTRY for the other. A facet with one segment
-//!   whose two tangent lines (the normals projected into the facet) meet at an angle of 30° or
-//!   more, inside the facet, more than half a leaf off the chord and where `|f| ≤ leaf/2` gets
-//!   that meeting point as a FACET POINT in its segment: a crease crossing the facet is kept.
+//!   whose two tangent lines (the normals projected into the facet) meet at an angle of 3° or
+//!   more, inside the facet, more than half a leaf off the chord and where `|f| ≤ leaf/2` (a
+//!   sixteenth of a leaf below 30°, where a round is as likely as a crease) gets that meeting point
+//!   as a FACET POINT in its segment: a crease crossing the facet is kept.
 //! - CYCLES. A cell's segments chain into cycles: each crossing on its border lies on one grid
 //!   segment, which lies on exactly two of its facets, and is left once and entered once. A cycle
 //!   of two points cuts nothing off and is dropped; each other cycle is a fan from one CENTRE.
@@ -127,7 +140,7 @@
 //! | thing | kept as | key | cost to make | size |
 //! |---|---|---|---|---|
 //! | the skeleton (roots down to pieces) | RECOMPUTED every run | — | one `eval_box` of the root tape per kept cell above the pieces: about `8/7 × pieces` boxes | a list of cell indices |
-//! | a piece's tree (its stopped and split cells) | the session's [`PieceCache`] | [`RegionKey`] with `around` zero: the region's tape, box, leaf, feature, schema | per cell looked at one `eval_box`; per cell tested 27 points, its crossings and normals, a 3×3 eigensolve | 32 bytes a cell |
+//! | a piece's tree (its stopped and split cells) | the session's [`PieceCache`] | [`RegionKey`] with `around` zero: the region's tape, box, leaf, feature, schema | per cell looked at one `eval_box`; per cell tested 27 points, its crossings and normals, a 3×3 eigensolve, and for one that passes up to 88 points more | 32 bytes a cell |
 //! | a piece's triangles | the session's [`PieceCache`]; to disk only at a checkpoint (commit, a passed check, an export) | [`RegionKey`]: the tree's key and `around`, the 26 neighbours' tape digests (their trees cut its facets) | per stopped cell: its facets' borders, a point per border corner, a crossing and a gradient per crossing, a centre | 36 bytes a triangle, about 6 a stopped cell |
 //! | the welded, verified mesh and its levels of detail | CHECKPOINT only (an export or a passed check writes it): rebuilt from pieces by a weld, a sort over its corners | the model's key and the tolerance | a weld and a verify: `O(T log T)` | 12 bytes a vertex, 12 a triangle |
 //!
@@ -158,7 +171,7 @@ use blaze_units::Length;
 use crate::{MeshLimits, item, slot};
 use crate::check::{CheckOpts, CheckedMesh, Defect, Verified};
 use crate::feature::FeatureZone;
-use crate::geom::{D3, M3, P3, add, dot, length_up, narrow, scale, sub, unit};
+use crate::geom::{D3, M3, P3, add, cross, dot, length_up, narrow, scale, sub, unit};
 use crate::ids::{MaterialRole, PartId};
 use crate::mesh::Mesh;
 use crate::plant::{ContourPlant, RedistancePlant};
@@ -167,11 +180,14 @@ use crate::weld::{Soup, Twins, WeldError, WeldOpts, weld};
 
 /// The version of the rules above, held in every [`RegionKey`]: raised when a rule changes, so a
 /// piece made by older rules is never read as a newer one's.
-pub const CONTOUR_SCHEMA: u32 = 3;
+pub const CONTOUR_SCHEMA: u32 = 4;
 
 /// The quadric's rank cut: an eigendirection of `Σ nᵢ nᵢᵀ` whose eigenvalue is below this share of
 /// the largest is left at the crossings' mean (normals within about 14° are one plane).
 pub const QEF_RANK_CUT: f64 = 1.0 / 32.0;
+
+/// The sine of the least angle between two faces that a facet point keeps the crease of: 3°.
+const SHALLOWEST_CREASE: f64 = 0.05;
 
 /// `√3`, a cell's diagonal over its side.
 const SQRT_3: f64 = 1.732_050_807_568_877_3;
@@ -189,8 +205,8 @@ pub struct MeshOpts<'a, 's, 'z> {
     /// least two leaves). 2^24 nm is about 17 mm.
     pub piece: Length = Length::nm(1 << 24),
     /// The largest cell a surface may stop in (rounded down to a power of two of nanometres,
-    /// between the leaf and the piece): a closed feature smaller than half of it on every axis can
-    /// fall between a stopped cell's samples (module documentation). 2^23 nm is about 8.4 mm.
+    /// between the leaf and the piece). Thin walls and small holes are met by smaller cells where
+    /// they are found (module documentation, "Where the walk stops"). 2^23 nm is about 8.4 mm.
     pub feature: Length = Length::nm(1 << 23),
     /// Optional spatial feature zones that tighten local octree refinement (`feature` and settle
     /// tolerance) only in pieces intersecting those regions, keeping the rest of the part coarse.
@@ -481,7 +497,7 @@ pub struct GridSizing {
     /// Side of a cached octree piece (a power of two of nanometres, at least two leaves).
     pub piece: Length,
     /// Largest cell side a surface may stop in (a power of two of nanometres, between leaf and
-    /// piece). Features wider than this on any axis are always hit by the 3×3×3 cell lattice.
+    /// piece).
     pub feature: Length,
 }
 
@@ -1240,9 +1256,21 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
     count_evals(&mut stats.points, &mut stats.work, 27, instrs)?;
     let sign = |n: usize| v.get(n).copied().map(inside).ok_or(MeshError::OutOfRange);
 
-    // Nothing at the samples: the cell stops (and is contoured, should finer neighbours see more).
+    // Nothing at the samples: the cell stops when nothing hides between them either (and is
+    // contoured, should finer neighbours see more).
     let initial = sign(0)?;
     if v.iter().take(27).all(|&x| inside(x) == initial) {
+        // Every point of the cell is within `side √3 / 4` of a sample.
+        let covered = m(side) * SQRT_3 / 4.0;
+        for n in 0..27 {
+            if item(&v, n)?.abs() > covered {
+                continue;
+            }
+            let p = [item(&xs, n)?, item(&ys, n)?, item(&zs, n)?];
+            if hidden(r, p, &Seen { lo, side, leaf_nm, fan: None }, sc, stats)? {
+                return Ok(false);
+            }
+        }
         return Ok(true);
     }
     // An island around the centre.
@@ -1282,6 +1310,8 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
         let (a, b) = item(&EDGES, e)?;
         Ok(sign(corner(a))? != sign(corner(b))?)
     };
+    // The two edges that each face's segment joins.
+    let mut segments = [None::<[usize; 2]>; 6];
     let mut parent = [0u8; 12];
     for (e, p) in parent.iter_mut().enumerate() {
         // Below 12.
@@ -1302,6 +1332,7 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
         if n == 2 {
             let [a, b] = on;
             join(&mut parent, a, b)?;
+            *slot(&mut segments, face)? = Some(on);
         } else if n != 0 {
             return Ok(false);
         }
@@ -1324,6 +1355,7 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
 
     // The residual: lockstep SIMD crossing bisection and batched SIMD gradients.
     let mut states = [CrossingState::ZERO; 12];
+    let mut place_of = [0usize; 12];
     let mut n = 0;
     for e in 0..12 {
         if !crossing(e)? {
@@ -1333,6 +1365,7 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
         let lm = (la + lb) / 2;
         let (from, fa, fb) = if sign(la)? != sign(lm)? { (la, item(&v, la)?, item(&v, lm)?) } else { (lm, item(&v, lm)?, item(&v, lb)?) };
         *slot(&mut states, n)? = CrossingState::new(point(from)?, e / 4, half, fa, fb)?;
+        *slot(&mut place_of, e)? = n;
         n += 1;
     }
     let mut pts = [[0.0f64; 3]; 12];
@@ -1357,7 +1390,180 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
             }
         }
     }
-    Ok(true)
+    // The sides of the fan's triangles: from the vertex to each crossing, and across each face.
+    let mut sides = [(x, x); 24];
+    let mut count = 0;
+    let mut chord = |a: D3, b: D3| -> Result<(), MeshError> {
+        *slot(&mut sides, count)? = (a, b);
+        count += 1;
+        Ok(())
+    };
+    for &p in pts.iter() {
+        chord(x, p)?;
+    }
+    for (face, segment) in (0u8..6).zip(segments) {
+        let Some([a, b]) = segment else { continue };
+        let (a, b) = (item(&place_of, a)?, item(&place_of, b)?);
+        let (u, w) = ((item(pts, a)?, item(nrm, a)?), (item(pts, b)?, item(nrm, b)?));
+        let mut corner = lo;
+        *slot(&mut corner, usize::from(face / 2))? += i64::from(face % 2) * side;
+        match facet_point(r, corner, c.shift, face, u, w, leaf_nm, sc, stats)? {
+            Some(q) => {
+                chord(u.0, q)?;
+                chord(q, w.0)?;
+            }
+            None => chord(u.0, w.0)?,
+        }
+    }
+    if !hugs(r, sides.get(..count).ok_or(MeshError::OutOfRange)?, tol, sc, stats)? {
+        return Ok(false);
+    }
+    let seen = Seen { lo, side, leaf_nm, fan: Some((x, pts, nrm)) };
+    for n in 0..27 {
+        let p = [item(&xs, n)?, item(&ys, n)?, item(&zs, n)?];
+        if seen.unexplained(p, item(&v, n)?) && hidden(r, p, &seen, sc, stats)? {
+            return Ok(false);
+        }
+    }
+    unseen(r, &seen, sc, stats).map(|found| !found)
+}
+
+/// Whether the middle of each of the lines (at most 24) is within `most` of the surface.
+fn hugs(r: &Tape<'_>, lines: &[(D3, D3)], most: f64, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Result<bool, MeshError> {
+    let (mut xs, mut ys, mut zs, mut v) = ([0.0f64; 24], [0.0f64; 24], [0.0f64; 24], [0.0f64; 24]);
+    for (n, &(a, b)) in lines.iter().enumerate() {
+        let [px, py, pz] = scale(add(a, b), 0.5);
+        *slot(&mut xs, n)? = px;
+        *slot(&mut ys, n)? = py;
+        *slot(&mut zs, n)? = pz;
+    }
+    let v = v.get_mut(..lines.len()).ok_or(MeshError::OutOfRange)?;
+    eval_simd(r, &xs, &ys, &zs, v, None, sc)?;
+    count_evals(&mut stats.points, &mut stats.work, eval_count(lines.len())?, eval_count(r.len())?)?;
+    Ok(v.iter().all(|x| x.abs() <= most))
+}
+
+/// What a cell's samples have shown of the surface: nothing, or a fan about a vertex and the
+/// crossings with their normals that it was made from.
+struct Seen<'f> {
+    lo: [i64; 3],
+    side: i64,
+    leaf_nm: i64,
+    fan: Option<(D3, &'f [D3], &'f [Option<D3>])>,
+}
+
+impl Seen<'_> {
+    /// Whether `y` is in the cell, more than half a leaf from its faces.
+    fn holds(&self, y: D3) -> bool {
+        let e = self.leaf_nm / 2;
+        y.iter().zip(self.lo).all(|(&y, lo)| y > m(lo + e) && y < m(lo + self.side - e))
+    }
+
+    /// Whether something nearer than the fan makes the field `value` at `p`: no surface is nearer
+    /// than that value, so where the fan is that near it explains it.
+    fn unexplained(&self, p: D3, value: f64) -> bool {
+        value.abs() < self.off(p) - 3.0 * m(self.leaf_nm)
+    }
+
+    /// The distance from `y` to the nearest of the crossings' tangent planes.
+    fn off(&self, y: D3) -> f64 {
+        let Some((_, pts, nrm)) = self.fan else { return f64::INFINITY };
+        nrm.iter().zip(pts).filter_map(|(n, &p)| Some(dot((*n)?, sub(y, p)).abs())).fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// How far from the cell's middle, in sides, the columns of probes stand along each of the two
+/// directions across the fan. Neighbours are half a side apart, so no point is farther than
+/// 0.36 sides from one.
+const COLUMNS: [f64; 4] = [-0.75, -0.25, 0.25, 0.75];
+/// How far from the fan the probes stand, in sides: the far ones see a hole of any width, the
+/// near ones one that is not deep.
+const DEPTHS: [f64; 4] = [-0.75, -0.3, 0.3, 0.75];
+
+/// Whether the cell holds a piece of the surface that its fan does not show: a hole or a pin
+/// between the samples (module documentation, test 5).
+///
+/// Probes and walks go up to a side outside the cell, and `r` is only exact near its piece. That is
+/// sound: what counts is where a walk ends, and the cell itself is always in the exact part.
+fn unseen(r: &Tape<'_>, seen: &Seen<'_>, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Result<bool, MeshError> {
+    let Some((x, _, nrm)) = seen.fan else { return Ok(false) };
+    let Some(d) = unit(nrm.iter().flatten().fold([0.0; 3], |sum, &n| add(sum, n))) else { return Ok(true) };
+    // Any two directions across `d`, from the axis that `d` is least along.
+    let [ax, ay, az] = d.map(f64::abs);
+    let axis = if ax <= ay && ax <= az { [1.0, 0.0, 0.0] } else if ay <= az { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let Some(u) = unit(cross(d, axis)) else { return Ok(true) };
+    let w = cross(d, u);
+    let side = m(seen.side);
+    let middle = seen.lo.map(|v| m(v + seen.side / 2));
+    // The point of the fan's middle plane over the cell's middle.
+    let base = add(middle, scale(d, dot(d, sub(x, middle))));
+    let (mut xs, mut ys, mut zs) = ([0.0f64; 64], [0.0f64; 64], [0.0f64; 64]);
+    let mut n = 0;
+    for a in COLUMNS {
+        for b in COLUMNS {
+            let foot = add(base, add(scale(u, a * side), scale(w, b * side)));
+            // A column outside the cell looks at another cell's surface.
+            if foot.iter().zip(middle).any(|(&p, q)| (p - q).abs() > 0.6 * side) {
+                continue;
+            }
+            for depth in DEPTHS {
+                let [px, py, pz] = add(foot, scale(d, depth * side));
+                *slot(&mut xs, n)? = px;
+                *slot(&mut ys, n)? = py;
+                *slot(&mut zs, n)? = pz;
+                n += 1;
+            }
+        }
+    }
+    let mut v = [0.0f64; 64];
+    let v = v.get_mut(..n).ok_or(MeshError::OutOfRange)?;
+    eval_simd(r, &xs, &ys, &zs, v, None, sc)?;
+    count_evals(&mut stats.points, &mut stats.work, eval_count(n)?, eval_count(r.len())?)?;
+    for (i, &value) in v.iter().enumerate() {
+        let p = [item(&xs, i)?, item(&ys, i)?, item(&zs, i)?];
+        if seen.unexplained(p, value) && hidden(r, p, seen, sc, stats)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the surface that `p` comes to down the field is one the cell should have shown.
+fn hidden(r: &Tape<'_>, p: D3, seen: &Seen<'_>, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Result<bool, MeshError> {
+    let instrs = eval_count(r.len())?;
+    let leaf = m(seen.leaf_nm);
+    let mut y = p;
+    for _ in 0..8 {
+        let [px, py, pz] = y;
+        let (v, g) = eval_grad(r, Vec3::new(px, py, pz), sc)?;
+        count_evals(&mut stats.grads, &mut stats.work, 1, instrs)?;
+        let g = [g.x, g.y, g.z];
+        let steep = dot(g, g);
+        if !v.is_finite() || !steep.is_finite() {
+            return Err(MeshError::OutOfRange);
+        }
+        if v.abs() <= leaf / 2.0 {
+            if seen.off(y) <= 2.0 * leaf {
+                return Ok(false);
+            }
+            if seen.holds(y) {
+                return Ok(true);
+            }
+            // The side of a hole or a pin outside the cell that runs into it, along the fan's own
+            // direction. (The far side of a thin wall stands across it, and is another cell's.)
+            let (Some((x, _, nrm)), Some(across)) = (seen.fan, unit(g)) else { return Ok(false) };
+            let Some(d) = unit(nrm.iter().flatten().fold([0.0; 3], |sum, &n| add(sum, n))) else { return Ok(false) };
+            return Ok(dot(across, d).abs() < 0.5 && seen.holds(sub(y, scale(d, dot(d, sub(y, x))))));
+        }
+        if steep <= f64::EPSILON {
+            return Ok(false);
+        }
+        y = sub(y, scale(g, v / steep));
+        if dot(sub(y, p), sub(y, p)) > 4.0 * m(seen.side) * m(seen.side) {
+            return Ok(false);
+        }
+    }
+    Ok(false)
 }
 
 /// Eight-wide evaluation with optional gradients. Pad a tail of 2..=7 with its first
@@ -2011,8 +2217,18 @@ struct Link {
 
 /// The facet point of a facet whose one segment joins crossings `u` and `v` (module
 /// documentation), when it has one.
-fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>), leaf_nm: i64, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Result<Option<D3>, MeshError> {
-    let k = usize::from(f.face / 2);
+fn facet_point(
+    r: &Tape<'_>,
+    lo: [i64; 3],
+    shift: u32,
+    face: u8,
+    u: (D3, Option<D3>),
+    v: (D3, Option<D3>),
+    leaf_nm: i64,
+    sc: &mut Scratch<'_>,
+    stats: &mut MeshStats,
+) -> Result<Option<D3>, MeshError> {
+    let k = usize::from(face / 2);
     let (a, b) = ((k + 1) % 3, (k + 2) % 3);
     let (Some(nu), Some(nv)) = (u.1, v.1) else { return Ok(None) };
     let flat = |n: D3| {
@@ -2023,7 +2239,7 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     };
     let (Some([ux, uy]), Some([vx, vy])) = (flat(nu), flat(nv)) else { return Ok(None) };
     let det = ux * vy - uy * vx;
-    if !(det.abs() >= 0.5) {
+    if !(det.abs() >= SHALLOWEST_CREASE) {
         return Ok(None);
     }
     let (pu, pv) = ((item(&u.0, a)?, item(&u.0, b)?), (item(&v.0, a)?, item(&v.0, b)?));
@@ -2031,10 +2247,10 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     let x = (ru * vy - uy * rv) / det;
     let y = (ux * rv - vx * ru) / det;
     let leaf = m(leaf_nm);
-    let side = 1i64 << f.shift;
+    let side = 1i64 << shift;
     let e = leaf_nm / 8;
-    let (alo, ahi) = (m(item(&f.lo, a)? + e), m(item(&f.lo, a)? + side - e));
-    let (blo, bhi) = (m(item(&f.lo, b)? + e), m(item(&f.lo, b)? + side - e));
+    let (alo, ahi) = (m(item(&lo, a)? + e), m(item(&lo, a)? + side - e));
+    let (blo, bhi) = (m(item(&lo, b)? + e), m(item(&lo, b)? + side - e));
     if !(x >= alo && x <= ahi && y >= blo && y <= bhi) {
         return Ok(None);
     }
@@ -2044,7 +2260,7 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
         return Ok(None);
     }
     let mut p = [0.0f64; 3];
-    *slot(&mut p, k)? = m(item(&f.lo, k)?);
+    *slot(&mut p, k)? = m(item(&lo, k)?);
     *slot(&mut p, a)? = x;
     *slot(&mut p, b)? = y;
     let [px, py, pz] = p;
@@ -2053,7 +2269,9 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     if !fv.is_finite() {
         return Err(MeshError::OutOfRange);
     }
-    Ok(if fv.abs() <= leaf / 2.0 { Some(p) } else { None })
+    // Two flat faces meet on the surface itself. On a round their tangents miss it by the sagitta.
+    let near = if det.abs() >= 0.5 { leaf / 2.0 } else { leaf / 16.0 };
+    Ok(if fv.abs() <= near { Some(p) } else { None })
 }
 
 /// One live cell cycle queued for batched 8-wide SIMD Newton `settle`.
@@ -2318,7 +2536,7 @@ fn piece_triangles(
                 // position, so both compute the same bits.
                 let (a, b) = (item(ps.cross.as_slice(), en)?, item(ps.cross.as_slice(), ex)?);
                 let (u, v) = if a.0 < b.0 { (a, b) } else { (b, a) };
-                let mid = if pairs == 1 { facet_point(r, &f, u, v, leaf_nm, sc, stats)? } else { None };
+                let mid = if pairs == 1 { facet_point(r, f.lo, f.shift, f.face, u, v, leaf_nm, sc, stats)? } else { None };
                 push(&mut ps.links, Link { from, to, mid })?;
             }
         }

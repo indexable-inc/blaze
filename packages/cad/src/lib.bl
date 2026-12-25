@@ -18,6 +18,20 @@
 //! assert!(wall.verdict.passed());
 //! ```
 //!
+//! A bracket has a [`Profile::Rounded`](blaze_cad_field::Profile::Rounded) section for its fillet,
+//! holes from [`drill`], and [`measure`] to see how it came out:
+//!
+//! ```ignore
+//! let section = g.profile(ProfileOpts { profile: Profile::Rounded { corners: &corners }, .. })?;
+//! let body = g.extrude(section, ExtrudeOpts { height: Length::mm(80.0), .. })?;
+//! let body = drill(g, body, HoleOpts {
+//!     at: &[mm3(20.0, 6.0, -30.0), mm3(20.0, 6.0, 30.0)], out: [0.0, 1.0, 0.0],
+//!     diameter: Screw::M5.clearance_hole(), depth: HoleDepth::Through, head: Screw::M5.counterbore(), scratch,
+//! })?;
+//! ```
+//!
+//! Five whole parts with their numbers are in `tests/parts.bl`.
+//!
 //! Every argument is named (`T::new(TOpts { .. })`, rule 83), every length is a [`Length`]
 //! (never a bare number of unknown unit), every choice is a field with no default and every
 //! tunable has one, and every error names the function and the argument it refuses
@@ -36,6 +50,8 @@
 //! | [`min_wall`] [`no_interference`] [`no_interference_assembly`] [`fits_within`] | geometric & assembly checks, three-way verdicts with keys | `check` |
 //! | [`overhang_check`] [`draft_angle_check`] | additive (3D printing) & molding/casting DFM checks | `check` |
 //! | [`export_glb`] [`export_stl`] [`export_section_svg`] [`picture`] [`picture_studio`] | GPU-ready glTF, binary STL, 2D SVG engineering sections, and studio pictures | `export` |
+//! | [`drill`] [`Screw`] | plain, counterbored and countersunk holes, and the metric sizes for them | `hole`, `screw` |
+//! | [`measure`] | a part's box, volume, surface, pieces and through holes | `measure` |
 //! | [`Model`] | the graph and its named parts together | here |
 //!
 //! # Records and checkpoints
@@ -58,10 +74,13 @@ mod camera_fidelity;
 mod check;
 mod export;
 mod fidelity;
+mod hole;
 mod lint;
+mod measure;
 mod part;
 mod place;
 mod region;
+mod screw;
 mod surface;
 mod tx;
 
@@ -117,11 +136,14 @@ pub use export::{
     SectionSvgOpts, export_glb, export_section_svg, export_stl, picture, picture_exported_scene, picture_mesh, picture_studio,
     quad_preview_png, quad_preview_solid, transform_of,
 };
+pub use hole::{HoleDepth, HoleHead, HoleOpts, drill};
 pub use lint::{LintFinding, LintKind, LintOpts, LintPlant, LintReport, MAX_LINT_FINDINGS, lint_model, lint_model_planted};
+pub use measure::{MeasureOpts, Measured, measure};
 pub use place::{
     AlignAnchor, AlignAxis, ContactKind, ContactOpts, ContactPair, SectionMetricsOpts, SectionReport, align_part, align_to_part,
     contact_graph, exact_bounds, place_on, section_metrics,
 };
+pub use screw::Screw;
 pub use tx::{CheckpointId, ModelTx};
 pub use fidelity::{
     FeatureKind, FeatureReport, FeatureSpec, FeatureTarget, FeatureTargetOpts, FidelityChecked, FidelityFinding, FidelityMetrics,
@@ -301,6 +323,11 @@ pub enum ModelError {
     InvalidFeatureTarget { part: Name, feature: Name, reason: &'static str },
     /// The asset failed [`PublishCheckOpts`] (budget, part fidelity, or requested feature targets).
     PublishRejected(PublishFailure),
+    /// [`drill`]: hole number `hole` (from 0) starts off the surface, `inside` the part or in the
+    /// air. Its cutter would leave a hidden void or cut nothing.
+    HoleOffSurface { hole: u32, inside: bool },
+    /// [`drill`]: `out` points into the material at hole number `hole`.
+    HoleBackwards { hole: u32 },
     /// A part id the model never gave.
     NoPart { id: u32 },
     /// More parts than the model's cap.
@@ -861,11 +888,11 @@ impl<'a> Model<'a> {
 pub mod prelude {
     pub use blaze_cad_field::{
         AffineOpts, Axis, BendOpts, BezierCurve3, BlendOpts, Bound, BoxOpts, CadError, CapsuleOpts, CircularOpts, CompileOpts,
-        ConeOpts, CylinderOpts, Detail, EdgeSelect, EllipsoidOpts, Exact, ExtrudeOpts, GearOpts, Graph, GraphOpts, GuideRail,
+        ConeOpts, Corner, Cubic, CylinderOpts, Detail, EdgeSelect, EllipsoidOpts, Exact, ExtrudeOpts, GearOpts, Graph, GraphOpts, GuideRail,
         GuidedLoftOpts, GuidedStation, GyroidOpts, HalfSpaceOpts, Inside, Join, LoftContinuity, LoftOpts, MAX_NURBS_DEGREE,
-        MirrorOpts, NurbsCurve3, OffsetOpts, Outside, Placement, Profile, ProfileOpts, ProfileWithHoles, RadiusProfile,
-        RadiusStop, RailPoint, RepeatOpts, RevolveOpts, RoundOpts, ScaleOpts, ShellOpts, Solid, SphereOpts, Station,
-        SuperellipsoidOpts, SweepCrossSection, SweepFrame, SweepFramesOpts, TaperOpts, Text3dOpts, ThreadOpts, ThreadProfile,
+        MirrorOpts, NurbsCurve3, OffsetOpts, Outside, PipeOpts, Placement, Point2, Profile, ProfileOpts, ProfileWithHoles, RadiusProfile,
+        RadiusStop, RailPoint, RepeatOpts, RevolveOpts, RevolvePartOpts, RoundOpts, ScaleOpts, Segment, ShellOpts, Solid, SphereOpts, Station,
+        SuperellipsoidOpts, SweepArcOpts, SweepCrossSection, SweepFrame, SweepFramesOpts, SweepPolylineOpts, TaperOpts, Text3dOpts, ThreadOpts, ThreadProfile,
         TorusOpts, TwistOpts, VariableBlendOpts, VariableOffsetOpts, clamped_uniform_knots, gear_outer_radius,
         gear_pitch_radius, gear_root_radius,
     };
@@ -891,13 +918,13 @@ pub mod prelude {
         FeatureReport, FeatureSpec, FeatureTarget, FeatureTargetOpts, FeatureZone, FidelityChecked, FidelityFinding,
         FidelityMetrics, FidelityOpts, FidelityReport, FieldTransform, FilletKind, FinishAssignment, FinishSample, FitOpts,
         FlecsError, FlecsOpts, GameAsset, GameAssetOpts, GameCameraPreset, GameCameraRig, GlbPreviewOpts, GlbRenderSet,
-        GlbRevisionComparison, GlbRevisionView, GlbViewRender, GridSizing, ImageData, ImageId, InterferenceOpts, LintFinding,
+        GlbRevisionComparison, GlbRevisionView, GlbViewRender, GridSizing, HoleDepth, HoleHead, HoleOpts, ImageData, ImageId, InterferenceOpts, LintFinding,
         LintKind, LintOpts, LintPlant, LintReport, LodProjection, MAX_LINT_FINDINGS, MassProperties, Material, MaterialRegion, MaterialRole,
-        MaterialRule, MaterialTextures, MeshLimits, MeshPartOpts, MinWallOpts, Model, ModelError, ModelOpts, ModelTx,
+        MaterialRule, MaterialTextures, MeasureOpts, Measured, MeshLimits, MeshPartOpts, MinWallOpts, Model, ModelError, ModelOpts, ModelTx,
         NamedCamera, NormalTexture, OcclusionTexture, OverhangFace, OverhangOpts, PanelOpts, Part, PartBudget, PartDecal,
         PartFeature, PartFeatureReport, PartId, PartMaterialRegion, PartOpts, PartReport, PartSocket, PatternOpts,
         PatternResult, PbrMeshOpts, PbrTextures, PieceCache, PieceCacheOpts, ProjectCurveOpts, ProjectUvError, ProjectUvOpts,
-        PublishCheckOpts, PublishFailure, PublishProof, RegionSelector, RoundEdgesOpts, STEEL, STEEL_ONLY, SeamClip, SeamSpec, SeamVisibility,
+        PublishCheckOpts, PublishFailure, PublishProof, RegionSelector, RoundEdgesOpts, STEEL, STEEL_ONLY, Screw, SeamClip, SeamSpec, SeamVisibility,
         SectionMetricsOpts, SectionReport, SectionSvgOpts, SelectedRoundOpts, Sheen, SilhouetteShift, Socket, StlUnit, Stop,
         SurfaceAlphaMode, SurfaceCurve, SurfaceCurvePoint, SurfaceFinish, SurfacePattern, SurfaceRegion, SurfaceRegionOpts,
         SurfaceSweepOpts, SweptSurfaceFeature, TangentOpts, Target, TextureImage, TexturePack, TextureRef, Topology,
@@ -905,9 +932,9 @@ pub mod prelude {
         align_to_part, allocate_budgets, assemble, assign_material_regions, attach_tangents, auto_grid, bake_sdf_mask_map,
         bake_sdf_normal_map, bake_sdf_surface, bake_surface_maps, baked_material, build_game_asset, check_camera_fidelity,
         checked_mass_properties, check_mesh_fidelity, check_mesh_fidelity_report, compare_glb_revisions, compute_tangents, contact_graph, crease_profile,
-        decal_feature_target, decal_stroke_width, decimate_mesh, derive_panel, draft_angle_check, evaluate_decal,
+        decal_feature_target, decal_stroke_width, decimate_mesh, derive_panel, draft_angle_check, drill, evaluate_decal,
         evaluate_finish, exact_bounds, export_glb, export_section_svg, export_stl, fill_region_pattern, fits_within,
-        flecs_prefab, glb_textured, gyroid, intersect_all, lint_model, lint_model_planted, mass_properties, mesh_part, min_wall,
+        flecs_prefab, glb_textured, gyroid, intersect_all, lint_model, lint_model_planted, mass_properties, measure, mesh_part, min_wall,
         mm3, no_interference, no_interference_assembly, overhang_check, parse_svg_path, part_tape, picture,
         picture_exported_scene, picture_mesh, picture_studio, place_on, placed_tape, project_curve_to_surface, project_uvs,
         publish_game_asset, quad_preview_png, quad_preview_solid, read_glb, render_glb_views, resolve_region, round_edges,

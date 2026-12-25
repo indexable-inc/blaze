@@ -26,7 +26,7 @@ use crate::graph::{CanonProfile, CanonSelect, Graph, SplineSpan, delta_m, m, mar
 use crate::node::{Boolean, Detail, Edge, LoftContinuity, Node, NodeId, ProfileId, Shape};
 use crate::placement::LINEAR_GRID;
 use crate::plant::CadPlant;
-use crate::profile::Closed;
+use crate::profile::{Closed, SEG_WIDTH};
 use crate::tape::{self, Emit, Instr, Op, Rw, Source, TableKind, Tape};
 
 type R = Result<u32, CompileError>;
@@ -280,6 +280,30 @@ fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: Prof
             e.push(Instr { op: Op::Path2, args: [u, v, 0, 0], extra: t })
         }
     }
+}
+
+/// The field of profile `pid` turned about an axis `offset` to the left of its origin.
+///
+/// An edge that lies on the axis bounds no material: the solid goes on across it. Its distance
+/// must not count, or the field is zero along the axis of every solid shaft.
+fn turned2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: ProfileId, offset: i64, u: u32, v: u32) -> R {
+    let Closed::Path { start, len } = g.profile_rec(pid).closed else {
+        return profile2d(g, e, pid, u, v);
+    };
+    let axis = -m(offset);
+    let on_axis = |row: &[f64]| matches!(*row, [x0, _, x1, _, _, _, _, b] if x0 == axis && x1 == axis && b == 0.0);
+    let rows = g.seg_rows(start, len);
+    if !rows.chunks_exact(SEG_WIDTH).any(on_axis) {
+        return profile2d(g, e, pid, u, v);
+    }
+    let alloc = e.alloc();
+    let mut open = with alloc = alloc { crate::work_vec::<f64>(rows.len()) }.map_err(CompileError::Alloc)?;
+    for row in rows.chunks_exact(SEG_WIDTH).filter(|row| !on_axis(row)) {
+        with alloc = alloc { open.try_extend_from_slice(row) }.map_err(CompileError::Alloc)?;
+    }
+    // One profile has two tables when a model both extrudes and turns it.
+    let t = e.table(TableKind::Path2, 1 << 32 | u64::from(pid.0), [0.0; 8], &open)?;
+    e.push(Instr { op: Op::Path2, args: [u, v, 0, 0], extra: t })
 }
 
 /// The local coordinates under the rows `k` (a rigid or affine inverse).
@@ -547,7 +571,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
         Node::Revolve { profile, offset } => {
             let q = e.len2(x, y)?;
             let u = e.subk(q, m(offset))?;
-            profile2d(g, e, profile, u, z)
+            turned2d(g, e, profile, offset, u, z)
         }
         Node::Loft { start, len, lipschitz_ppm } => {
             let (z0, p0) = g.station(start);
