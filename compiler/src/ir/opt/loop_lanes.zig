@@ -18,6 +18,7 @@
 //! - What a turn leaves for the next is a counter, or a sum of words, which any order gives.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
+const cfg = @import("cfg.zig");
 const loop_form = @import("loop_form.zig");
 const cost = @import("cost.zig");
 const bit_count = @import("bit_count.zig");
@@ -163,11 +164,11 @@ fn arrange(a: A, f: *F, scratch: A, move: bool) !Result {
     }
     // Only now, as each draft was written about the function as it is.
     if (moves.items.len != 0 and try Move.apply(s, f, r, moves.items)) {
-        try @import("cfg.zig").rebuildPreds(a, f);
+        try cfg.rebuildPreds(a, f);
         return .moved;
     }
     for (drafts.items) |d| try d.commit(a, f);
-    if (drafts.items.len != 0) try @import("cfg.zig").rebuildPreds(a, f);
+    if (drafts.items.len != 0) try cfg.rebuildPreds(a, f);
     if (words.items.len != 0 or fields.items.len != 0) {
         var plan = Rewrite{ .a = s, .base = f.insts.len };
         for (words.items) |p| try p.carry(a, f, &plan);
@@ -1296,18 +1297,7 @@ pub const Draft = struct {
             f.insts.items(.rhs)[s.phi] = @as(u32, @intCast(f.phi_incomings.items.len)) - first;
         }
         for (d.r.f.predsOf(d.form.head)) |p| {
-            if (!d.form.has(p)) {
-                const id = f.blocks.items[p].inst_end - 1;
-                var x = f.insts.get(id);
-                for (x.targets()) |to| {
-                    if (to) |t| {
-                        if (t.* == d.form.head) {
-                            t.* = last;
-                        }
-                    }
-                }
-                f.insts.set(id, x);
-            }
+            if (!d.form.has(p)) cfg.retarget(f, p, d.form.head, last);
         }
     }
 };

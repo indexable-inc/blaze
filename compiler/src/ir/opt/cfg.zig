@@ -90,6 +90,22 @@ pub fn splits(f: *const Function, edge: Edge) bool {
     };
 }
 
+/// Each edge from `from` to `old` goes to `new`, in the terminator alone. The predecessors and phis of both blocks
+/// are left to the caller.
+pub fn retarget(f: *Function, from: ssa.BlockId, old: ssa.BlockId, new: ssa.BlockId) void {
+    const id = f.blocks.items[from].inst_end - 1;
+    var x = f.insts.get(id);
+    var moved = false;
+    for (x.targets()) |target| {
+        const to = target orelse continue;
+        if (to.* != old) continue;
+        to.* = new;
+        moved = true;
+    }
+    std.debug.assert(moved);
+    f.insts.set(id, x);
+}
+
 /// A block at the end of the function for what happens only on this edge.
 pub fn split(a: A, f: *Function, edge: Edge) !ssa.BlockId {
     std.debug.assert(splits(f, edge));
@@ -100,13 +116,7 @@ pub fn split(a: A, f: *Function, edge: Edge) !ssa.BlockId {
     const preds: u32 = @intCast(f.block_preds.items.len);
     try f.block_preds.append(a, edge.from);
     try f.blocks.append(a, .{ .inst_start = start, .inst_end = start + 2, .preds_start = preds, .preds_len = 1 });
-    var end = f.terminator(edge.from);
-    for (end.targets()) |target| {
-        if (target) |t| {
-            if (t.* == edge.to) t.* = new;
-        }
-    }
-    f.insts.set(f.blocks.items[edge.from].inst_end - 1, end);
+    retarget(f, edge.from, edge.to, new);
     renamePred(f, edge.to, edge.from, new);
     return new;
 }
