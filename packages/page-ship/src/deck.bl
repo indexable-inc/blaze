@@ -44,6 +44,16 @@ fn anchor(spot: usize) -> usize { short(SPOTS+26*spot) }
 fn station(spot: usize) -> Point {
     if spot == 0 { return [-13.53,0.0,4.4915]; }
     let p = point(SPOTS+26*spot+2);
+    // A lookout facing outboard needs a clear patch of rail. Keep the
+    // entrance free for the two files stepping onto and off the channel.
+    if spots(17).contains(&spot) {
+        let mast = if p[0]>5.0 { 0 } else if p[0]< -6.0 { 2 } else { 1 };
+        let entry = crate::standing::boarding(mast,p[1]>0.0).x+crate::standing::TURN;
+        if (p[0]-entry).abs()<0.9 {
+            let x = entry+(p[0]-entry).signum()*1.05;
+            return [x,p[1].signum()*rail(x),p[2]];
+        }
+    }
     if spots(18).contains(&spot) { shroud(anchor(spot),p) } else { p }
 }
 
@@ -255,10 +265,9 @@ impl Landing {
         [x,rail(x)*self.foot[1].signum(),self.inside[2]]
     }
 
-    // Single file while turning the corner. Restore both passing lanes
-    // once the torso is outside the ropes.
+    // Leave a passing lane on either side of the turn.
     fn lane(self) -> f64 {
-        0.16+0.56*((self.progress-0.75)*4.0).clamp(0.0,1.0)
+        0.32+0.40*((self.progress-0.75)*4.0).clamp(0.0,1.0)
     }
 
     // Step right up to the line before hauling up. The approach rises
@@ -284,14 +293,15 @@ impl Landing {
         let t = self.progress;
         if t<=0.5 { return [x+(u-x)*2.0*t,y+(v-y)*2.0*t,z]; }
         let toe = self.approach()[2];
-        if t<=0.64 {
-            let out = (t-0.5)/0.14;
+        if t<=0.66 {
+            let out = (t-0.5)/0.16;
             return [u,v+(b-v)*out,z+(toe-z)*out];
         }
         let turn = (z+c)*0.5;
-        if t<=0.75 { return [u,b,toe+(turn-toe)*(t-0.64)/0.11]; }
-        let aft = 4.0*t-3.0;
-        [u+(a-u)*aft,b,turn+(c-turn)*aft]
+        let aft = ((t-0.66)/0.34).clamp(0.0,1.0);
+        let height = if t<=0.75 { toe+(turn-toe)*(t-0.66)/0.09 }
+            else { turn+(c-turn)*(4.0*t-3.0) };
+        [u+(a-u)*aft,b,height]
     }
 }
 
@@ -316,9 +326,9 @@ impl Path {
             let i = if (gate[0]-l.inside[0]).abs()>(gate[1]-l.inside[1]).abs() { 0 } else { 1 };
             0.5*(self.at[i]-l.inside[i])/(gate[i]-l.inside[i])
         } else if self.at[2]<=toe {
-            0.5+0.14*(self.at[2]-l.inside[2])/(toe-l.inside[2])
+            0.5+0.16*(self.at[2]-l.inside[2])/(toe-l.inside[2])
         } else if self.at[2]<=turn {
-            0.64+0.11*(self.at[2]-toe)/(turn-toe)
+            0.66+0.09*(self.at[2]-toe)/(turn-toe)
         } else {
             0.75+0.25*(self.at[2]-turn)/(l.foot[2]-turn)
         };
