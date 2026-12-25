@@ -120,7 +120,7 @@ pub fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
     return definition(c, c.view(p.buffer).tokens.context(@backingInt(tok)));
 }
 
-pub fn definition(c: *Crate, context: ids.Context) ?Def {
+pub fn definition(c: *const Crate, context: ids.Context) ?Def {
     const ctx = @backingInt(context);
     return if (ctx != 0 and ctx <= c.contexts.items.len) c.contexts.items[ctx - 1].macro else null;
 }
@@ -213,7 +213,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
     const scratch = c.scratch.allocator();
     const normalized = try tt.macroInput(scratch, source, raw_first, raw_last, .raw);
     const input = normalized.view;
-    var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end };
+    var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end, .caller = c };
     const v = h.view(r.place.buffer);
     const node = h.ast(r.place.buffer).get(r.place.node);
     const body = switch (node) {
@@ -449,6 +449,44 @@ test "rust.names a type may be 200 deep" {
     const file = try std.mem.concat(a, u8, &.{ "struct W<T>(T); type A = ", std.mem.sliceAsBytes(&open), "u8", std.mem.sliceAsBytes(&close), ";" });
     const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = file, .read = fixture.read, .edition = .rust2021 });
     try std.testing.expectEqual(0, c.faults().len);
+}
+
+test "rust.names a macro expression in a .bl file can use with before changing edition" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, file, "lib.rs")) return
+            \\#[macro_export] macro_rules! pair {
+            \\    ($left:expr, $right:expr $(,)?) => { pub struct Expression; };
+            \\    ($($tokens:tt)*) => { pub struct Tokens; };
+            \\}
+            \\#[macro_export] macro_rules! relay {
+            \\    ($e:expr) => { $crate::pair!{ $e, 9 } };
+            \\    ($($tokens:tt)*) => { pub struct Tokens; };
+            \\}
+            \\#[macro_export] macro_rules! generated {
+            \\    () => { $crate::pair!{ with rate = credit { paid(2) }, 9 } };
+            \\}
+            ;
+            if (std.mem.eql(u8, file, "generated.bl")) return "dep::generated!();";
+            if (std.mem.startsWith(u8, file, "forward")) return "dep::relay!(with rate = credit { paid(2) });";
+            return "dep::pair!(with rate = credit { paid(2) }, 9,);";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    const dep = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "dep", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
+    try std.testing.expectEqual(0, dep.faults().len);
+    for ([_][]const u8{ "main.rs", "main.bl", "forward.rs", "forward.bl", "generated.bl" }, [_]bool{ false, true, false, true, false }) |file, expression| {
+        errdefer std.debug.print("file {s}\n", .{file});
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "caller", .file = file, .read = fixture.read, .edition = .rust2024, .deps = &.{.{ .name = "dep", .crate = &dep }} });
+        try std.testing.expectEqual(0, c.faults().len);
+        const expected = if (expression) "Expression" else "Tokens";
+        try std.testing.expect(c.lookup(c.table.root, .types, try c.intern(expected)) != null);
+    }
 }
 
 test "rust.builtin a generated macro keeps the crate its author wrote through later crates" {
