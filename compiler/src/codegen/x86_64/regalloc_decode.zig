@@ -25,6 +25,7 @@ pub const Emitted = struct {
     frame: u32,
     alignment: u32,
     landings: []const common.Landing = &.{},
+    vectors: []const u5 = &.{},
     pub const Edge = struct { end: usize, block: ?u32 };
 };
 
@@ -140,6 +141,7 @@ pub fn input(
     return .{
         .f = f,
         .locs = locs,
+        .vectors = e.vectors,
         .marks = e.marks,
         .starts = starts,
         .jumps = jumps.items,
@@ -310,10 +312,18 @@ fn instruction(r: *Reader) ?Step {
             // VFMADD213PD, the only VEX instruction.
             const x = r.byte();
             const y = r.byte();
-            if (x != 0xe2 or y & 0x87 != 0x81 or r.byte() != 0xa8) return null;
+            if (x & 0x5f != 0x42 or y & 0x87 != 0x81 or r.byte() != 0xa8) return null;
             const m = modrm(r) orelse return null;
             if (m.rm == NO) return null;
-            return .{ .kind = .op, .rd = vec(m.reg), .a = vec(m.reg), .b = vec(~y >> 3 & 15), .c = vec(m.rm) };
+            const r_bit: u8 = (~x >> 7 & 1) << 3;
+            const b_bit: u8 = (~x >> 5 & 1) << 3;
+            return .{
+                .kind = .op,
+                .rd = vec(m.reg | r_bit),
+                .a = vec(m.reg | r_bit),
+                .b = vec(~y >> 3 & 15),
+                .c = vec(m.rm | b_bit),
+            };
         },
         0x01,
         0x29,
@@ -540,7 +550,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x10 => return m.load(vec(m.reg), 16),
         0x11 => return m.store(vec(m.reg), 16),
         0x2e => return comparison(m),
-        0x58, 0x59, 0x5c, 0x5e => {},
+        0x58, 0x59, 0x5c, 0x5e, 0xc6 => {},
         else => return null,
     };
     const d = vec(m.reg);
@@ -556,6 +566,12 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     switch (op) {
         0x58, 0x59 => return two,
         0x5c, 0x5e => {
+            var s = two;
+            s.order = .arith;
+            return s;
+        },
+        0xc6 => if (prefix == .none) {
+            _ = r.byte();
             var s = two;
             s.order = .arith;
             return s;
@@ -582,8 +598,8 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         },
         0xd7 => return .{ .kind = .op, .rd = gpr(m.reg), .a = n },
         0xef => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = 0 } else two,
-        0x74...0x76, 0xd4, 0xd5, 0xdb, 0xdc, 0xdd, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => return two,
-        0x60...0x62, 0x64...0x66, 0x68...0x6a, 0x6c, 0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => {
+        0x74...0x76, 0xd4, 0xd5, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => return two,
+        0x60...0x62, 0x64...0x6b, 0x6c, 0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => {
             var s = two;
             s.order = .arith;
             s.joins = op == 0x6c;
