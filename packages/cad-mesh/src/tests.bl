@@ -2060,6 +2060,27 @@ fn simplify_coarsens_flat_faces_evenly() {
     assert!(corners <= 200 * maps, "{corners} corners read by {maps} maps");
 }
 
+/// A solid taken down to four triangles ended as two triangles lying on two others: within the
+/// bound, and refused by the verifier for having no volume.
+#[test]
+fn simplify_never_folds_a_solid_flat() {
+    for n in 2..=5u32 {
+        for thick in [1.0, 0.1, 0.001] {
+            for top in [TopRoles::Uniform, TopRoles::Halves] {
+                let mut soup = SoupBuf::default();
+                box_soup(&mut soup, &BoxSpec { lo: [0.0; 3], hi: [1.0, 1.0, thick], n, part: 0, top });
+                let input = ok(soup.weld(Twins::Keep), "weld");
+                let proof = ok(verify(ok(input.view(), "view")), "input");
+                for target in [Target::Triangles(4), Target::Error(blaze_units::Length::mm(20.0))] {
+                    let out = ok(simplified(proof, target, NoPlant), "simplified");
+                    let volume = mass_properties(&some(out.verified(), "proof")).volume.as_m3();
+                    assert!(volume > 0.0, "{n} squares a side, {thick} thick, {target:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn mesher_plants_are_caught() {
     // The adaptive case first: it ignores the key plant and catches the uniform walk.
