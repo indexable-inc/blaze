@@ -179,8 +179,11 @@ What the main commands do (`blaze --help` lists all):
   binding 2. Each invocation uses the same index in all arrays. Float maps support
   constants, negation and `+`, `-`, `*`, `/`. Bind the arrays as read-write storage
   with one 32-bit word per value. The shader bitcasts the words so a `Float32Array`
-  needs no conversion. Dispatch `blaze_map` in groups of 64 along X and pad each
-  array to the dispatched length. Integer maps need only the output at binding 0.
+  needs no conversion. For float maps, bind equal-length arrays and dispatch
+  `blaze_map` in groups of 64 along X, rounding the group count up. Invocations
+  past the output length return before reading inputs. [WGSL floating-point rules](https://www.w3.org/TR/WGSL/#reassociation-and-fusion)
+  allow devices to reorder or fuse arithmetic, so results may differ from the CPU.
+  Integer maps need only the output at binding 0, sized for all dispatched threads.
 - `blaze mcp` serves the REPL to an [agent](/packages/site-web/guides/repl.md#give-it-to-an-agent). `cli/mcp.zig` is the protocol
   without I/O, and `cli/mcp_cmd.zig` runs each cell in a process of its own.
 - `climb` is refused by name.

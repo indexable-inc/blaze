@@ -319,12 +319,33 @@ fn wgBinding(f: *const ssa.Function, ptr: u32) !u32 {
     return error.UnsupportedGpuOp;
 }
 
+// Only the elementwise store out[tid.x] bounds a float map. A kernel with
+// multiple outputs or arbitrary indexing has no such dispatch bound.
+fn floatMapOutput(f: *const ssa.Function) ?u32 {
+    if (f.blocks.items.len != 1) return null;
+    var output: ?u32 = null;
+    for (f.insts.items(.op), 0..) |op, i| {
+        if (op != .store32) continue;
+        const store = f.insts.get(i);
+        if (output != null or store.aux != 0 or f.insts.items(.ty)[store.rhs] != .f32) return null;
+        const addr = f.insts.get(store.lhs);
+        if (addr.op != .gep or addr.aux != 4) return null;
+        const base = f.insts.get(addr.lhs);
+        const index = f.insts.get(addr.rhs);
+        if (base.op != .param or index.op != .param or index.aux != f.param_count - 1) return null;
+        output = base.aux;
+    }
+    return output;
+}
+
 pub fn wgsl(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     for (0..f.param_count - 1) |n|
         try out.print(a, "@group(0) @binding({d}) var<storage, read_write> buf{d}: array<u32>;\n", .{ n, n });
     try out.print(a, "@compute @workgroup_size(64) fn {s}(@builtin(global_invocation_id) tid: vec3<u32>) {{\nvar pc:u32; var pred:u32;\n", .{f.name});
+    if (floatMapOutput(f)) |binding|
+        try out.print(a, "if tid.x >= arrayLength(&buf{d}) {{ return; }}\n", .{binding});
     for (f.insts.items(.ty), 0..) |ty, i| {
         if (ty == .void) continue;
         const name = switch (ty) {

@@ -187,6 +187,8 @@ test "GPU CLI WGSL maps f32 parameters to separate storage buffers" {
     try testing.expectEqual(0, try cli.command(a, io, &.{ "emit", "--target=wgsl", path }, &out.writer));
     const text = out.written();
     try testing.expectEqual(4, std.mem.count(u8, text, "@binding("));
+    const guard = std.mem.find(u8, text, "if tid.x >= arrayLength(&buf3) { return; }") orelse return error.MissingMapBounds;
+    try testing.expect(guard < (std.mem.find(u8, text, "= buf") orelse return error.MissingInput));
     for ([_][]const u8{ "= buf0[", "= buf1[", "= buf2[", "buf3[", ":f32;", " * ", " + ", " / ", " - ", "bitcast<f32>(1073741824u)", "= bitcast<u32>(" }) |part|
         try testing.expect(std.mem.find(u8, text, part) != null);
     try testing.expectEqual(3, std.mem.count(u8, text, "= bitcast<f32>(v"));
@@ -273,6 +275,7 @@ test "GPU CLI emits from disk and reads cached results" {
         for (0..2) |_| try testing.expectEqual(0, try cli.command(a, io, &.{ "emit", arg, path }, &out.writer));
         const bytes = out.written();
         try testing.expect(bytes.len > 0);
+        if (std.mem.eql(u8, arg, "--target=wgsl")) try testing.expect(std.mem.find(u8, bytes, "arrayLength") == null);
         try testing.expectEqualSlices(u8, bytes[0 .. bytes.len / 2], bytes[bytes.len / 2 ..]);
     }
 }
