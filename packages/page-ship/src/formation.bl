@@ -145,6 +145,8 @@ fn hands_follow_the_helm_and_the_lookout() {
                     for digit in frame.instances.get(thumb+1..thumb+5).unwrap() {
                         assert!(radial(*digit) < 0.538);
                         assert!(digit[4] > p[0]+0.055);
+                        let sideways = (digit[5] as f64*z-(digit[6] as f64-5.390)*y)/0.575;
+                        assert!(sideways.abs() > 0.037+digit[7] as f64);
                     }
                 }
             }

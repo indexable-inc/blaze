@@ -13,7 +13,9 @@ const BRASS: Color = [0.75,0.39,0.08];
 // Negative swatches name the shaped surfaces in placeMan and portrait.
 const BAND: f64 = -1.0;
 const FACE: f64 = -2.0;
+const SKIN: f64 = -3.0;
 const HAIR: f64 = -5.0;
+const TROUSERS: f64 = -6.0;
 const SHOE: f64 = -7.0;
 const METAL: f64 = -8.0;
 const HAT: f64 = -9.0;
@@ -74,6 +76,13 @@ type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, clo
 type Hand(palm:Vec3, arm:Vec3, span:Vec3, fingers:Vec3, normal:Vec3, closed:bool)
 
 impl Hand {
+    // Keep the heel of the palm on the target while the knuckles rotate
+    // along the rail. The four fingers can then close beside a spoke.
+    fn knuckles(self, side:f64) -> Vec3 {
+        if self.closed { self.palm+self.fingers*0.031-self.span*(side*0.060) }
+        else { self.palm+self.fingers*0.033 }
+    }
+
     fn new(palm:Vec3, elbow:Vec3, tangent:Vec3, side:f64) -> Self {
         let arm = unit(palm-elbow);
         if let Some(span) = tangent.normalized() {
@@ -122,22 +131,29 @@ impl Rig {
         self.limb(mut buf,a,b,r,s,color,LEFT,1.0,0.0);
     }
 
+    fn flesh(mut self, mut buf:[Limb], a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
+        self.limb(mut buf,a,b,r,s,color,LEFT,1.0,SKIN);
+    }
+
     fn fingers(mut self, mut buf:[Limb], hand:Hand, side:f64, skin:Color) {
         let Hand { palm, span, fingers, normal, closed, .. } = hand;
         let thumb = palm-span*(side*0.030)-fingers*0.008;
         let tip = if closed {
-            palm-fingers*0.044+normal*0.026-span*(side*0.018)
+            palm-fingers*0.043+normal*0.029-span*(side*0.047)
         } else {
             thumb+fingers*0.053+normal*0.026-span*0.014
         };
-        self.tube(mut buf,thumb,tip,0.019,0.013,skin);
+        self.flesh(mut buf,thumb,tip,0.019,0.013,skin);
+        let bend = hand.knuckles(side);
         for digit in 0..4 {
             let index = digit as f64-1.5;
             let length = 0.076-0.006*index.abs();
-            let base = palm+span*(index*0.021)+fingers*0.042;
-            let tip = if closed { base+normal*length }
+            let base = bend+span*(index*0.021);
+            let base = if closed { base+fingers*0.020-span*(side*0.010) }
+                else { base+fingers*0.009 };
+            let tip = if closed { base+normal*length-span*(side*0.011) }
                 else { base+fingers*(length-0.017)+normal*0.015 };
-            self.tube(mut buf,base,tip,0.011,0.009,skin);
+            self.flesh(mut buf,base,tip,0.011,0.009,skin);
         }
     }
 
@@ -153,23 +169,23 @@ impl Rig {
         let look = Vec3::new(c*rise,s*rise,-dip);
         let ear = Vec3::new(-s,c,0.0);
         let crown = look.cross(ear);
-        let head = neck+crown*0.139+look*0.017;
+        let head = neck+crown*0.145+look*0.022;
         let nape = head-look*0.019-crown*0.045;
-        self.limb(mut buf,spine(-0.014),spine(0.086),0.144,0.133,o.legs,front,0.74,0.0);
-        self.limb(mut buf,spine(0.070),spine(0.393),0.137,0.177,o.shirt,front,0.72,SHIRT-o.pattern);
-        self.tube(mut buf,spine(0.406),nape,0.066,0.054,o.skin);
-        self.limb(mut buf,head-crown*0.032,head+crown*0.027,0.078,0.089,o.skin,look,1.12,FACE);
-        self.limb(mut buf,head+look*0.088+crown*0.016,head+look*0.104-crown*0.019,
-            0.011,0.016,o.skin,ear,0.86,0.0);
+        self.limb(mut buf,spine(-0.010),spine(0.086),0.155,0.140,o.legs,front,0.75,FOLD);
+        self.limb(mut buf,spine(0.070),spine(0.393),0.142,0.190,o.shirt,front,0.68,SHIRT-o.pattern);
+        self.flesh(mut buf,spine(0.406),nape,0.062,0.052,o.skin);
+        self.limb(mut buf,head-crown*0.032,head+crown*0.027,0.075,0.088,o.skin,look,1.14,FACE);
+        self.limb(mut buf,head+look*0.087+crown*0.009,head+look*0.100-crown*0.018,
+            0.010,0.014,o.skin,ear,0.86,SKIN);
         if boss {
             self.limb(mut buf,spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.27),
                 0.144,0.19,o.shirt,front,0.80,FOLD);
             self.limb(mut buf,spine(0.16),spine(0.18),0.158,0.158,BRASS,front,0.78,BAND);
         }
-        let cap = head+crown*0.047-look*0.009;
+        let cap = head+crown*0.054-look*0.007;
         if o.hat == 0 {
-            self.limb(mut buf,cap,cap+crown*0.034-look*0.022,0.101,0.088,o.cap,look,1.08,FOLD);
-            self.tube(mut buf,cap-look*0.095,cap-look*0.143+ear*0.015-crown*0.073,0.029,0.013,o.cap);
+            self.limb(mut buf,cap,cap+crown*0.032-look*0.022,0.097,0.086,o.cap,look,1.08,FOLD);
+            self.tube(mut buf,cap-look*0.095,cap-look*0.117+ear*0.034-crown*0.072,0.026,0.014,o.cap);
         } else if o.hat == 3 {
             self.limb(mut buf,cap,cap+crown*0.020-look*0.02,0.095,0.087,o.hair,look,1.12,HAIR);
             self.limb(mut buf,head-look*0.064+crown*0.025,nape-look*0.072,
@@ -194,13 +210,14 @@ impl Rig {
             let (elbow,palm) = bend(shoulder,z.hands[i],0.305,0.333,Vec3::new(-0.70,sign*0.55,-0.55));
             let hand = Hand::new(palm,elbow,z.tangent[i],sign);
             let wrist = palm-hand.arm*0.043;
-            self.tube(mut buf,hip,knee,0.091,0.065,o.legs);
-            self.tube(mut buf,knee,ankle,0.067,0.045,o.legs);
+            self.limb(mut buf,hip,knee,0.091,0.068,o.legs,AHEAD,1.10,TROUSERS);
+            self.limb(mut buf,knee,ankle,0.071,0.045,o.legs,AHEAD,1.05,TROUSERS);
             self.limb(mut buf,ankle-AHEAD*0.014-UP*0.026,ankle+AHEAD*0.136-UP*0.042,
                 0.058,0.054,LEATHER,UP,0.59,SHOE);
-            self.limb(mut buf,shoulder,elbow,0.079,0.060,o.shirt,AHEAD,1.0,o.pattern);
-            self.limb(mut buf,elbow,wrist,0.056,0.037,if boss { o.shirt } else { o.skin },LEFT,0.97,0.0);
-            self.limb(mut buf,palm,palm+hand.fingers*0.033,0.049,0.042,o.skin,hand.normal,0.62,0.0);
+            self.limb(mut buf,shoulder,elbow,0.084,0.064,o.shirt,AHEAD,1.06,o.pattern);
+            self.limb(mut buf,elbow,wrist,0.056,0.037,if boss { o.shirt } else { o.skin },LEFT,0.97,
+                if boss { 0.0 } else { SKIN });
+            self.limb(mut buf,palm,hand.knuckles(sign),0.049,0.042,o.skin,hand.normal,0.62,SKIN);
             hands[i] = hand;
             elbows[i] = elbow;
             knees[i] = knee;
@@ -215,10 +232,10 @@ impl Rig {
             let back = if brim { head-look*0.056+crown*0.008 } else { head-look*0.044-crown*0.018 };
             self.limb(mut buf,nape-look*0.038,back,0.050,0.062,o.hair,ear,1.23,HAIR);
             let band = if brim { cap+crown*0.032 } else { cap };
-            self.limb(mut buf,band,band+crown*0.019,0.103,0.103,trim,look,1.12,BAND);
-            self.limb(mut buf,sh-LEFT*0.160,sh+LEFT*0.160,0.077,0.077,o.shirt,front,1.18,0.0);
+            self.limb(mut buf,band,band+crown*0.019,0.099,0.098,trim,look,1.12,BAND);
+            self.limb(mut buf,sh-LEFT*0.160,sh+LEFT*0.160,0.079,0.079,o.shirt,front,1.30,0.0);
             self.limb(mut buf,spine(0.480),spine(0.51),0.094,0.078,scarf,front,1.04,FOLD);
-            let knot = spine(0.360)+front*0.144;
+            let knot = spine(0.341)+front*0.138;
             self.tube(mut buf,knot,knot-front*0.009-UP*0.040,0.026,0.019,scarf);
             self.limb(mut buf,spine(0.074),spine(0.124),0.150,0.151,LEATHER,front,0.765,BAND);
             let buckle = spine(0.099)+front*0.115;
@@ -226,14 +243,14 @@ impl Rig {
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
                 let rim = head+ear*(0.083*side)-look*0.009;
-                self.limb(mut buf,rim-crown*0.025,rim+crown*0.004,0.012,0.018,o.skin,look,1.03,0.0);
+                self.limb(mut buf,rim-crown*0.024,rim+crown*0.004,0.012,0.016,o.skin,look,1.03,SKIN);
                 let lock = rim+look*0.009;
                 self.limb(mut buf,lock+crown*0.041,lock+crown*0.007,0.019,0.012,o.hair,ear,0.72,HAIR);
-                self.limb(mut buf,spine(0.492)+LEFT*(side*0.072)+front*0.078,knot+LEFT*(side*0.009),
-                    0.028,0.017,scarf,front,0.7,0.0);
+                self.limb(mut buf,spine(0.486)+LEFT*(side*0.076)+front*0.079,knot+LEFT*(side*0.009),
+                    0.031,0.019,scarf,front,0.76,0.0);
                 let ankle = ankles[i];
                 let shaft = unit(knees[i]-ankle);
-                self.limb(mut buf,ankle-UP*0.024,ankle+shaft*0.16,0.060,0.070,LEATHER,LEFT,1.0,FOLD);
+                self.limb(mut buf,ankle-shaft*0.025,ankle+shaft*0.16,0.065,0.070,LEATHER,LEFT,1.0,FOLD);
                 self.limb(mut buf,ankle-AHEAD*0.023-UP*0.064,ankle+AHEAD*0.137-UP*0.064,
                     0.059,0.056,dark,UP,0.22,SHOE);
                 let elbow = elbows[i];
