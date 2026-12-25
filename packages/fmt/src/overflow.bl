@@ -801,8 +801,9 @@ impl<'a> Context<'a> {
                             || (self.context.config.is_blaze()
                                 && self.items.len() > MAX_ROWS
                                 && !list_items.iter().any(ListItem::has_comment)
-                                && no_long_items(list_items, MAX_POINT_WIDTH)
-                                && self.items.iter().all(OverflowableItem::is_point))
+                                && no_long_items(list_items, MAX_PACKED_WIDTH)
+                                && (is_every_expr_simple(&self.items)
+                                    || self.items.iter().all(OverflowableItem::is_point)))
                         {
                             tactic = DefinitiveListTactic::Mixed;
                         }
@@ -993,11 +994,11 @@ fn shape_from_indent_style(
     }
 }
 
-/// Up to this many groups of numbers can be the rows of a matrix, one on each line.
+/// Up to this many values can be the rows of a matrix, one on each line. A longer list fills its lines.
 const MAX_ROWS: usize = 8;
 
-/// The widest group of numbers of which several stand on a line.
-const MAX_POINT_WIDTH: usize = 24;
+/// The widest literal, name or group of numbers of which several stand on a line.
+const MAX_PACKED_WIDTH: usize = 24;
 
 fn no_long_items(list: &[ListItem], short_array_element_width_threshold: usize) -> bool {
     list.iter()
