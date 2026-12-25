@@ -139,6 +139,7 @@ impl Pose {
         }
         let rate = to.target(q,i,helm,rig);
         to.footing.support(mut to.frame,rig,q,dt);
+        footing::inboard(mut to.frame,rig,q);
         self.footing = to.footing;
         let mode = q.path.next().map(|leg| leg.mode);
         self.gait = to.gait;

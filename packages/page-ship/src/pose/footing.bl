@@ -61,6 +61,27 @@ impl Footing {
     }
 }
 
+/// The walker's centre leaves 42 cm clear. Give 15 cm to the ankle and
+/// keep the rest for the toe and boot radius, including the distant lens.
+fn inboard(mut pose:figure::Pose, rig:Rig, q:Sailor) {
+    let mode = q.path.next().map(|leg|leg.mode);
+    if mode.is_some_and(|m|m>=2) || mode.is_none() && !crate::deck::deck(q.path.n) { return; }
+    for boot in &mut pose.feet {
+        let at = rig.origin+rig.direction(*boot)*rig.size;
+        let x = at.x.clamp(-18.35,16.15);
+        let y = if mode==Some(1) {
+            let centre = crate::deck::node(q.path.n)[1];
+            centre+(at.y-centre).clamp(-0.27,0.27)
+        } else {
+            let side = crate::deck::rail(x).max(0.0)+0.15;
+            at.y.clamp(-side,side)
+        };
+        if x!=at.x || y!=at.y {
+            *boot = rig.local_offset(Vec3::new(x,y,at.z)-rig.origin);
+        }
+    }
+}
+
 impl Step {
     fn place(mut self, mut pose:figure::Pose, rig:Rig, across:Vec3, request:Vec2, dt:f64) {
         let magnitude = request.length();
