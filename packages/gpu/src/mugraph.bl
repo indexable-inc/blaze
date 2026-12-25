@@ -1109,6 +1109,7 @@ enum Rewrite {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 enum SuperoptPlant {
     None,
     #[cfg(test)]
@@ -1116,6 +1117,9 @@ enum SuperoptPlant {
     #[cfg(test)]
     WrongReductionAxis,
 }
+
+#[cfg(test)]
+impl blaze_sim::Plants for SuperoptPlant {}
 
 fn single_consumer(graph: &MuGraph, id: NodeId) -> bool {
     graph.output != Some(id)

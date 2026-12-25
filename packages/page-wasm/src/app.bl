@@ -20,8 +20,11 @@ pub extern "C" fn adjust(min: f64, max: f64, step: f64, dial: u32, start: f64, d
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn choice(index: usize, count: u32) -> u32 {
-    browser(|s| s.choices.advance(index, count))
+pub extern "C" fn choice(index: usize, count: u32, keyboard: u32, bidirectional: u32) -> i32 {
+    browser(|s| {
+        let key = if keyboard == 0 { None } else { Some(core::str::from_utf8(&s.search[..s.size]).unwrap_or("")) };
+        s.choices.advance(index, count, key, bidirectional != 0).map_or(-1, |value| value as i32)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -525,7 +528,7 @@ pub extern "C" fn cad_frame(t: f64, width: u32, height: u32, density: f64, dark:
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
+pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64, still: u32) -> usize {
     browser(|s| {
         let out = &mut s.frame;
         out.len = 0;
@@ -553,7 +556,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64) -> usize {
             801 => page_cad::look(mut *out),
             802 => out.write_str(page_cad::PASTE),
             803 => page_cad::wgsl(mut *out),
-            30..=35 | 850..=857 => page_diagrams::draw(mut *out, mut s.diagrams, id, t),
+            30..=35 | 850..=857 => page_diagrams::draw(mut *out, mut s.diagrams, id, t, still != 0),
             40..=47 => {
                 let game = if id == 47 { s.play.game } else { id - 40 };
                 page_games::draw(mut s.games, mut *out, game, t, w / h, id != 47).and_then(|_| {

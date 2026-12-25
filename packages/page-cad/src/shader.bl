@@ -58,21 +58,10 @@ const float PI = 3.14159265;
 }
 
 fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    gpu::fullscreen::emit_wgsl(mut *out)?;
     out.write_str(r#"
-struct Vertex { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
-
-@vertex fn triangle(@builtin(vertex_index) i: u32) -> Vertex {
-    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-    return Vertex(vec4f(uv * 2. - vec2f(1.), 0., 1.), uv);
-}
-
-@group(0) @binding(1) var image: texture_2d<f32>;
-@fragment fn paste(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
-    return textureLoad(image, vec2i(pixel.xy), 0);
-}
-
 struct Frame { section: vec4f, radii: vec4f, res: vec2f, jit: vec2f, night: f32 }
-@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<uniform> frame: Frame;
 var<private> model: array<f32, 8>;
 var<private> night: f32;
 const PI: f32 = 3.14159265;

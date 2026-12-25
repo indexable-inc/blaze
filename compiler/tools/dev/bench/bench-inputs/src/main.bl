@@ -26,6 +26,7 @@ mod toml;
 mod vt;
 mod wasm;
 mod words;
+mod zoekt;
 mod zstd;
 
 fn main() -> Result<(), Failure> {
@@ -41,6 +42,7 @@ fn main() -> Result<(), Failure> {
         "array15m.json" => suites::array(scale),
         "rows500k.tsv" => suites::table(scale, '\t'),
         "rows500k.csv" => suites::table(scale, ','),
+        "quoted500k.csv" => suites::quoted(scale),
         "old50k.txt" => suites::edited(scale, false),
         "new50k.txt" => suites::edited(scale, true),
         "nums500k.txt" => suites::numbers(scale),
@@ -77,6 +79,8 @@ fn main() -> Result<(), Failure> {
         "rand_4mb.bin" => wasm::random(),
         "words-build" => words::build(scale),
         "words-scan" => words::scan(scale),
+        "zoekt-corpus" => zoekt::corpus(scale),
+        "zoekt-queries" => zoekt::queries(scale),
         "zstd" => zstd::make(scale),
         "zstd-frame" => bvr::frame(),
         _ => return Err(format!("no input is called {name}").into()),

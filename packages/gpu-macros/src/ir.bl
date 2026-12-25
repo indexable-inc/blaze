@@ -3,7 +3,7 @@
 //! Powers:
 //! - `#[derive(gpu::ShaderStruct)]` -> emits `pub const IR: ::gpu::emit::IrStruct`
 //! - `#[gpu::helper]` -> keeps the real Rust function and emits `pub mod <name> { pub const IR: ::gpu::emit::IrFn<'static> }`
-//! - `#[gpu::vertex(ir)]` / `#[gpu::fragment(ir)]` / `#[gpu::kernel(threads = ..., ir)]` -> emits `pub const IR_BODY: &'static [::gpu::emit::IrStmt<'static>]`
+//! - Raster and compute entries with `ir` emit `IR_BODY` for the statements and `IR` for the linked entry.
 //!
 //! ShaderStruct shares the derive parser with Pod. Expression lowering uses explicit frame stacks.
 
@@ -333,7 +333,7 @@ fn shader_struct(parsed: super::ParsedStruct) -> Result<TokenStream, super::Erro
 
     let mut out = TokenStream::new();
     p_ident(&mut out, "impl", span);
-    out.extend([TokenTree::Ident(name_id)]);
+    out.extend([TokenTree::Ident(name_id.clone())]);
     let mut impl_body = TokenStream::new();
     p_ident(&mut impl_body, "pub", span);
     p_ident(&mut impl_body, "const", span);
@@ -354,6 +354,23 @@ fn shader_struct(parsed: super::ParsedStruct) -> Result<TokenStream, super::Erro
     p_group(&mut impl_body, Delimiter::Brace, st, span);
     p_punct(&mut impl_body, ';', Spacing::Alone, span);
     p_group(&mut out, Delimiter::Brace, impl_body, span);
+    // The same type can be bound directly as a uniform or through a slice.
+    p_ident(&mut out, "impl", span);
+    p_path(&mut out, &["gpu", "emit", "ShaderType"], span);
+    p_ident(&mut out, "for", span);
+    out.extend([TokenTree::Ident(name_id)]);
+    let mut ty = TokenStream::new();
+    p_ident(&mut ty, "const", span);
+    p_ident(&mut ty, "IR_TYPE", span);
+    p_punct(&mut ty, ':', Spacing::Alone, span);
+    p_path(&mut ty, &["gpu", "emit", "IrTy"], span);
+    p_punct(&mut ty, '=', Spacing::Alone, span);
+    p_path(&mut ty, &["gpu", "emit", "IrTy", "Struct"], span);
+    let mut arg = TokenStream::new();
+    p_str(&mut arg, name_str.as_str().map_err(error)?, span);
+    p_group(&mut ty, Delimiter::Parenthesis, arg, span);
+    p_punct(&mut ty, ';', Spacing::Alone, span);
+    p_group(&mut out, Delimiter::Brace, ty, span);
     Ok(out)
 }
 

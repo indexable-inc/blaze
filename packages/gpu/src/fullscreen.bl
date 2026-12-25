@@ -1,0 +1,77 @@
+//! One triangle covers the viewport. The same vertex stage can feed a
+//! procedural fragment shader and an unfiltered equal-size texture copy.
+#![forbid(unsafe_code)]
+
+use crate::emit::{ShaderModule, emit_wgsl_pipeline};
+use crate::prelude::{Position, Texture2d, Vec2, Vec4, VertexIndex, to_f32, to_u32, uvec2, vec2, vec4};
+use core::fmt;
+
+#[derive(Clone, Copy, gpu::Varyings)]
+struct Surface {
+    pos: Position,
+    uv: Vec2,
+}
+
+#[gpu::vertex(ir)]
+fn triangle(i: VertexIndex) -> Surface {
+    let x: f32 = to_f32((i.get() << 1u32) & 2u32);
+    let y: f32 = to_f32(i.get() & 2u32);
+    return Surface {
+        pos: Position(vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0)),
+        uv: vec2(x, y),
+    };
+}
+
+#[gpu::fragment(ir)]
+fn paste(pixel: Surface, image: &Texture2d) -> Vec4 {
+    return image.load_texel(uvec2(to_u32(pixel.pos.0.x), to_u32(pixel.pos.0.y)));
+}
+
+const MODULE: ShaderModule<'static> = ShaderModule {
+    structs: &[],
+    helpers: &[],
+    entries: &[triangle::IR, paste::IR],
+};
+
+/// Draw three vertices starting at zero with vertex entry `triangle`.
+/// Location 0 gives normalized UVs from the bottom left. Fragment entry
+/// `paste` reads mip zero of the texture at group 0, binding 0 using the
+/// top-left framebuffer coordinates. The destination must match its size.
+pub fn emit_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
+    emit_wgsl_pipeline(&MODULE, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triangle_spans_the_view_and_paste_preserves_top_left() {
+        for (i, x, y) in [(0, 0.0, 0.0), (1, 2.0, 0.0), (2, 0.0, 2.0)] {
+            let v = triangle(VertexIndex(i));
+            assert_eq!(v.pos.0, vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0));
+            assert_eq!(v.uv, vec2(x, y));
+        }
+        let texels = [Vec4::splat(0.1), Vec4::splat(0.2), Vec4::splat(0.3), Vec4::splat(0.4)];
+        let image = Texture2d::from_rgba32f(2, 2, &texels);
+        for (index, expected) in texels.iter().enumerate() {
+            let x = if index % 2 == 0 { 0.5 } else { 1.5 };
+            let y = if index < 2 { 0.5 } else { 1.5 };
+            let pixel = Surface { pos: Position(vec4(x, y, 0.0, 1.0)), uv: vec2(0.0, 0.0) };
+            assert_eq!(paste(pixel, &image), *expected);
+        }
+    }
+
+    #[test]
+    fn emits_an_unfiltered_texture_copy() -> fmt::Result {
+        let mut out = crate::emit::StackWriter::<2048>::new();
+        emit_wgsl(&mut out)?;
+        let code = out.as_str();
+        assert!(code.contains("@builtin(vertex_index) i: u32"));
+        assert!(code.contains("@location(0) uv: vec2<f32>"));
+        assert!(code.contains("@group(0) @binding(0) var image: texture_2d<f32>"));
+        assert!(code.contains("textureLoad(image, "));
+        assert!(!code.contains("sampler"));
+        Ok(())
+    }
+}

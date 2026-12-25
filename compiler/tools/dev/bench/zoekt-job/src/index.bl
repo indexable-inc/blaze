@@ -1,0 +1,150 @@
+//! Positional trigram search in the two independent fields. Every key owns
+//! a sorted range of global byte positions. No trigram can span two documents.
+use super::{Document, Failure, Hit, Query, scan};
+
+pub type Index(content: Field, path: Field)
+type Field(keys: Vec<u32>, starts: Vec<u32>, posts: Vec<u32>, bases: Vec<usize>, wide: Vec<usize>)
+#[derive(Clone, Copy)]
+type Anchor(offset: usize, start: usize, end: usize)
+
+/// A byte search must revisit this text for folds that can change UTF-8 width.
+fn needs_fold(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(|c| !c.is_ascii() && c != unicode::simple_fold(c))
+}
+
+fn trigram(bytes: [u8]) -> u32 {
+    let [a, b, c] = *bytes.first_chunk::<3>().expect("three-byte window");
+    u32::from_be_bytes([0, a.to_ascii_lowercase(), b.to_ascii_lowercase(), c.to_ascii_lowercase()])
+}
+
+impl Index {
+    pub fn build(docs: [Document]) -> Result<Self, Failure> {
+        Ok(Self { content: Field::build(docs, false)?, path: Field::build(docs, true)? })
+    }
+
+    pub fn search(self, docs: [Document], q: Query) -> Vec<Hit> {
+        let pattern = q.pattern.as_str();
+        if pattern.len() < 3 || (q.fold && scan::short(pattern)) { return scan::search(docs, q); }
+        let field = if q.path { &self.path } else { &self.content };
+        let folded;
+        let needle = if q.fold && needs_fold(pattern) {
+            folded = pattern.chars().map(unicode::simple_fold).collect::<String>();
+            folded.as_bytes()
+        } else {
+            pattern.as_bytes()
+        };
+        let hits = field.lookup(docs, q, needle);
+        if !q.fold || field.wide.is_empty() { return hits; }
+
+        // Replace a whole document's hits, since an earlier Unicode match
+        // can cross the start of an ASCII match.
+        let mut out = Vec::new();
+        let mut left = hits.into_iter().peekable();
+        for &doc in &field.wide {
+            while left.peek().is_some_and(|h| h.0 < doc) { out.push(left.next().unwrap()); }
+            while left.peek().is_some_and(|h| h.0 == doc) { left.next(); }
+            scan::wide(docs.get(doc).unwrap().field(q.path), doc, pattern, mut out);
+        }
+        out.extend(move left);
+        out
+    }
+}
+
+impl Field {
+    fn build(docs: [Document], path: bool) -> Result<Self, Failure> {
+        let mut bases = Vec::with_capacity(docs.len() + 1);
+        let mut wide = Vec::new();
+        let mut total = 0usize;
+        let mut grams = 0usize;
+        for (i, doc) in docs.iter().enumerate() {
+            let text = doc.field(path);
+            if needs_fold(text) { wide.push(i); }
+            bases.push(total);
+            total = total.checked_add(text.len()).ok_or("field too long")?;
+            grams += text.len().saturating_sub(2);
+        }
+        if total > u32::MAX as usize { return Err("field exceeds 32-bit positions".into()); }
+        bases.push(total);
+        let mut pairs = Vec::with_capacity(grams);
+        for (doc, &base) in docs.iter().zip(&bases) {
+            for (offset, bytes) in doc.field(path).as_bytes().windows(3).enumerate() {
+                pairs.push(u64::from(trigram(bytes)) << 32 | (base + offset) as u64);
+            }
+        }
+        sort::sort_in(own::Heap::process().alloc(), mut pairs).map_err(|e| format!("sort postings: {e}"))?;
+        let mut keys = Vec::new();
+        let mut starts = Vec::new();
+        let mut posts = Vec::with_capacity(grams);
+        for &pair in &pairs {
+            let key = (pair >> 32) as u32;
+            if keys.last() != Some(&key) {
+                keys.push(key);
+                starts.push(posts.len() as u32);
+            }
+            posts.push(pair as u32);
+        }
+        starts.push(posts.len() as u32);
+        Ok(Self { keys, starts, posts, bases, wide })
+    }
+
+    /// Keep the two shortest posting lists, including the same key at two offsets.
+    fn anchors(self, pattern: [u8]) -> Option<(Anchor, Option<Anchor>)> {
+        let mut first: Option<Anchor> = None;
+        let mut second: Option<Anchor> = None;
+        for (offset, bytes) in pattern.windows(3).enumerate() {
+            let at = sort::binary_search(&self.keys, &trigram(bytes)).ok()?;
+            let start = *self.starts.get(at)? as usize;
+            let end = *self.starts.get(at + 1)? as usize;
+            let item = Anchor { offset, start, end };
+            if first.is_none_or(|a| end - start < a.end - a.start) {
+                second = first;
+                first = Some(item);
+            } else if second.is_none_or(|a| end - start < a.end - a.start) {
+                second = Some(item);
+            }
+        }
+        Some((first?, second))
+    }
+
+    fn lookup(self, docs: [Document], q: Query, pattern: [u8]) -> Vec<Hit> {
+        let mut out = Vec::new();
+        let Some((first, second)) = self.anchors(pattern) else { return out };
+        let mut cursor = second.map_or(0, |other| other.start);
+        let mut next = 0;
+        let mut doc = 0;
+        for &pos in self.posts.get(first.start..first.end).expect("posting range") {
+            let Some(start) = (pos as usize).checked_sub(first.offset) else { continue };
+            if start < next { continue; }
+            if let Some(other) = second {
+                let want = start + other.offset;
+                while cursor < other.end && (*self.posts.get(cursor).unwrap() as usize) < want { cursor += 1; }
+                if cursor == other.end { break; }
+                if *self.posts.get(cursor).unwrap() as usize != want { continue; }
+            }
+            while *self.bases.get(doc + 1).unwrap() <= start { doc += 1; }
+            let offset = start - *self.bases.get(doc).unwrap();
+            let text = docs.get(doc).unwrap().field(q.path).as_bytes();
+            let Some(part) = text.get(offset..offset + pattern.len()) else { continue };
+            let matches = if q.fold { part.eq_ignore_ascii_case(pattern) } else { part == &pattern };
+            if matches {
+                out.push(Hit(doc, offset, pattern.len()));
+                next = start + pattern.len();
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn both_fields_match_scanning_even_for_rare_trigrams_and_crossing_candidates() {
+    let docs = super::documents("abcabc\0ab\0abcde\0\0b\0cdababababa\0c\0KeykeYςΣσﬅſum\0").unwrap();
+    let index = Index::build(&docs).unwrap();
+    for path in [false, true] {
+        for fold in [true, false] {
+            for p in ["a", "ab", "abc", "abcd", "abab", "ababab", "abcabc", "zzz", "KEY", "Key", "ΣΣΣ", "ﬆ", "sum"] {
+                let q = Query { path, fold, pattern: p.to_owned() };
+                assert_eq!(index.search(&docs, &q), scan::search(&docs, &q));
+            }
+        }
+    }
+}
