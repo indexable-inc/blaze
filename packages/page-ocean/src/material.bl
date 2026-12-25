@@ -1,6 +1,7 @@
 //! The frigate's surfaces in direct light and in the water. Panel UVs stay
 //! with the sail as it fills. Wood is measured in ship space as the hull rolls.
 mod chart;
+mod contact;
 
 // The brightest part of the deck map must include the camera's feet,
 // a portrait subject and the helm at the start of a walk, at any yaw.
@@ -84,6 +85,7 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     for (name,[x,y,length,beam]) in [("wheelBase",wheel),("compassBase",compass)] {
         writeln!(out,"const {name} = vec4f({x},{y},{length},{beam});")?;
     }
+    contact::emit(mut *out)?;
     chart::emit(mut *out)?;
     crate::bedding::emit(mut *out)
 }
@@ -975,8 +977,8 @@ fn contactSun(i: Model, n: vec3f, view: vec3f) -> f32 {
     // too, especially when looking nearly into the sun.
     let along = dot(u.S,u.F);
     let stepUV = .5/u.T*vec2f(dot(u.S,u.Q)/u.A,-dot(u.S,u.U))-(uv-.5)*along;
-    let slope = abs(dot(n,u.Q))+abs(dot(n,u.U));
-    let bias = depthRounding*depth+max(.00045,.5*metres*slope/facing);
+    let slope = vec2f(-dot(n,u.Q),dot(n,u.U))*(metres/facing);
+    let bias = depthRounding*depth+.00045;
     let steps = vec4f(.004,.009,.017,.029);
     var transmission = 1.;
     for(var j=0; j<4; j++) {
@@ -987,10 +989,13 @@ fn contactSun(i: Model, n: vec3f, view: vec3f) -> f32 {
         let edge = min(at,size-at);
         let border = min(edge.x,edge.y);
         if border<.5 { break; }
-        let surfaceDepth = textureLoad(radiance,vec2i(at),0).w;
-        if surfaceDepth==0. { continue; }
-        let gap = z-surfaceDepth;
-        let hit = smoothstep(bias,bias+.003,gap)*(1.-smoothstep(.014,.032,gap));
+        // Gather at the centre of the quad, even when the requested
+        // position is very close to the next filtering footprint.
+        let cell = floor(at-.5);
+        let depths = textureGather(3,radiance,smoothSampler,(cell+1.)/size);
+        // Empty pixels store zero. Their gap exceeds the short trace
+        // because this lens clips the scene at least 12 cm from the eye.
+        let hit = contact_coverage(vec4f(z)-depths,at-.5-cell,slope,bias);
         // Fade short or incomplete traces at the image boundary. A
         // nearer blocker carries more weight than the last distant tap.
         let weight = smoothstep(.5,4.,border)*(.68-12.*travel);
