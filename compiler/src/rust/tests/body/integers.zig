@@ -119,14 +119,49 @@ test "rust.body the lint for numbers that do not fit is heard as rustc hears it"
         .{ "fn f(x:u8)->u8{match x{#[allow(overflowing_literals)] 0=>256,_=>0}}", true },
         .{ "fn f(x:u8)->u8{match x{#[allow(overflowing_literals)] 0=>1,_=>256}}", false },
         .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{256=>1,_=>0}}", true },
-        // A range is not a matter of a lint.
-        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{0..=256=>1,_=>0}}", false },
+        // What is left of a range must hold something.
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{0..=256=>1,_=>0}}", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{256..=5=>1,_=>0}}", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{256.. =>1,_=>0}}", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{..=256=>1,_=>0}}", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{0..258=>1,_=>0}}", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{0..256=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{..256=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{3..=257=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:i8)->u8{match x{-129..=1=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:i8)->u8{match x{-129..=127=>1,_=>0}}", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:i8)->u8{match x{0..=255=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{C..=256=>1,_=>0}} const C:u8=5;", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{C..256=>1,_=>0}} const C:u8=0;", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{256..=C=>1,_=>0}} const C:u8=5;", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{C..=261=>1,_=>0}} const C:u8=5;", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{C..261=>1,_=>0}} const C:u8=5;", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:i8)->u8{match x{255..=C=>1,_=>0}} const C:i8=-1;", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:i8)->u8{match x{255..C=>1,_=>0}} const C:i8=-1;", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:usize)->u8{match x{0..=0x1_0000_0000_0000_0000=>1,_=>0}}", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:usize)->u8{match x{1..=0x1_0000_0000_0000_0000=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:isize)->u8{match x{..0x8000_0000_0000_0000=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:isize)->u8{match x{..=0x8000_0000_0000_0000=>1,_=>0}}", true },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{b'a'..=256=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:(u8,u8))->u8{match x{(1,3..=257)=>1,_=>0}}", false },
+        .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{if let 7..=258=x{1}else{0}}", false },
+        .{ "fn f(x:u8)->u8{match x{0..=256=>1,_=>0}}", false },
         .{ "macro_rules! big{()=>{256}} fn f()->u8{big!()}", false },
     }) |case| {
         errdefer debug.print("{s}\n", .{case[0]});
         try testing.expectEqual(if (case[1]) null else wrong, try solve.check(case[0]));
         // Our language has no level for what is wrong.
         try testing.expectEqual(.integer_out_of_range, try solve.checkIn(.blaze, case[0]));
+    }
+    // The first number that does not fit is the one that is wrong.
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "261", "u8", "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{261..=257=>1,_=>0}}" },
+        .{ "257", "u8", "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{3..=257=>1,_=>0}}" },
+        .{ "257", "u8", "#[allow(overflowing_literals)] fn f(x:&u8)->u8{match x{3..=257=>1,_=>0}}" },
+        .{ "129", "i8", "#[allow(overflowing_literals)] fn f(x:i8)->u8{match x{-129..=1=>1,_=>0}}" },
+    }) |case| {
+        errdefer debug.print("{s}\n", .{case[2]});
+        try testing.expectEqual(wrong, try solve.checkAt(case[0], case[1], case[2]));
     }
     // A number of another crate's macro is that crate's. One that is handed to it is not.
     const dep = "#[macro_export] macro_rules! big{()=>{256};($x:expr)=>{$x}}";

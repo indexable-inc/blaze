@@ -213,6 +213,44 @@ pub fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
     }
 }
 
+const Range = @FieldType(hir.PatNode, "range");
+
+/// The number behind a `-`, or `e` itself.
+fn unsigned(b: *const hir.Body, e: hir.Expr) hir.Expr {
+    const n = b.exprs[@backingInt(e)];
+    return if (n == .unary and n.unary.op == .neg) n.unary.value else e;
+}
+
+/// The first number of a range that its type does not hold, if nothing is left of the range after it wraps. As in
+/// rustc, such a number is wrong whatever the lint says.
+fn emptied(
+    a: A,
+    ts: ty.Types,
+    b: *const hir.Body,
+    t: *const typed.Typed,
+    q: anytype,
+    x: Range,
+    of: ty.Ty,
+) !?hir.Expr {
+    const kind = integer(ts, of) orelse return null;
+    const wide = for ([_]hir.Opt(hir.Expr){ x.start, x.end }) |end| {
+        const e = unsigned(b, end.unwrap() orelse continue);
+        const n = b.exprs[@backingInt(e)];
+        if (n == .lit and n.lit == .int and !kind.fits(n.lit.int.value, n.lit.int.negated)) break e;
+    } else return null;
+    var constants: Constants = .{};
+    defer constants.deinit(a);
+    // Not `domain`, which has a cell before the first `isize` that would fill `..isize::MIN`.
+    const all = integers(kind.bits, kind.signed);
+    var m: Matrix = .{ .a = a, .ts = ts, .b = b, .bounds = all, .constants = &constants };
+    defer m.deinit();
+    const span = try m.between(x) orelse known: {
+        try constants.evaluate(a, ts, b, t, q);
+        break :known try m.between(x) orelse return null;
+    };
+    return if (span.lo < span.end) null else wide;
+}
+
 pub const Matrix = struct {
     a: A,
     ts: ty.Types,
@@ -232,23 +270,27 @@ pub const Matrix = struct {
 
     /// Null when the value is not one of the listed ones, or not yet known.
     fn endpoint(m: *Matrix, e: hir.Expr) A.Error!?i130 {
-        const n = m.b.exprs[@backingInt(e)];
-        const negative = n == .unary and n.unary.op == .neg;
-        const x = if (negative) m.b.exprs[@backingInt(n.unary.value)] else n;
+        const x = m.b.exprs[@backingInt(unsigned(m.b, e))];
         if (x != .lit) {
             if (m.constants.values.get(e)) |v| return position(m.ts, v);
             try m.constants.missing.append(m.a, e);
             return null;
         }
-        const v: i130 = switch (x.lit) {
-            .int => |l| l.value,
+        return switch (x.lit) {
+            .int => |l| m.bounds.wrap(if (l.negated) -@as(i130, l.value) else l.value),
             .bool => |l| @intFromBool(l),
             .char => |l| scalar(l),
             .byte => |l| l,
-            .float, .str, .byte_str, .c_str => return null,
+            .float, .str, .byte_str, .c_str => null,
         };
-        const written = if (negative) -v else v;
-        return if (x.lit == .int and !m.bounds.has(written)) m.bounds.wrap(written) else written;
+    }
+
+    /// Null as for `endpoint`. An empty one can end before it starts.
+    fn between(m: *Matrix, x: Range) A.Error!?Span {
+        const lo = if (x.start.unwrap()) |e| try m.endpoint(e) else m.bounds.lo;
+        const end = if (x.end.unwrap()) |e| try m.endpoint(e) else m.bounds.end;
+        const past = @intFromBool(x.closed and x.end != .none);
+        return .{ .lo = lo orelse return null, .end = (end orelse return null) + past };
     }
 
     fn emit(m: *Matrix, arm: usize, span: Span) Error!void {
@@ -274,17 +316,7 @@ pub const Matrix = struct {
                 const v = try m.endpoint(x) orelse return m.opaque_.append(m.a, arm);
                 break :blk .{ .lo = v, .end = v + 1 };
             },
-            .range => |x| blk: {
-                const lo = if (x.start.unwrap()) |s| try m.endpoint(s) else all.lo;
-                const end = if (x.end.unwrap()) |e|
-                    if (try m.endpoint(e)) |v| v + @intFromBool(x.closed) else null
-                else
-                    all.end;
-                break :blk .{
-                    .lo = lo orelse return m.opaque_.append(m.a, arm),
-                    .end = end orelse return m.opaque_.append(m.a, arm),
-                };
-            },
+            .range => |x| try m.between(x) orelse return m.opaque_.append(m.a, arm),
             .path => |x| blk: {
                 const v = try m.endpoint(x.value.unwrap() orelse return error.PatternConstructor) orelse
                     return m.opaque_.append(m.a, arm);
@@ -418,6 +450,15 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
                 }
                 const v = try Constants.value(ts, b, t, q, e) orelse continue;
                 if (try unordered(ts, v, 0)) return .{ .code = .other, .origin = b.pat_origins[i] };
+            }
+        }
+        if (node == .range) {
+            if (try emptied(a, ts, b, t, q, node.range, t.pat_ty[i])) |e| {
+                return .{
+                    .code = .integer_out_of_range,
+                    .origin = b.expr_origins[@backingInt(e)],
+                    .a = t.pat_ty[i],
+                };
             }
         }
     }

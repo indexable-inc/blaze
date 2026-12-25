@@ -16,6 +16,18 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f(x:usize)->u8{match x{0..=0xffff_ffff_ffff_ffff=>1}}", .non_exhaustive },
         .{ "fn f(x:isize)->u8{match x{..0=>1,0=>2,1.. =>3}}", null },
         .{ "fn f(x:isize)->u8{match x{-0x8000_0000_0000_0000..=0x7fff_ffff_ffff_ffff=>1}}", .non_exhaustive },
+        // A number past the end of its type wraps here too.
+        .{
+            "#[allow(overflowing_literals)] fn f(x:usize)->u8{match x{0..=0x1_0000_0000_0000_0000=>1}}",
+            .non_exhaustive,
+        },
+        .{ "#[allow(overflowing_literals)] fn f(x:usize)->u8{match x{0x1_0000_0000_0000_0000.. =>1}}", null },
+        .{
+            "#[allow(overflowing_literals)] fn f(x:usize)->u8{match x{0..=0xffff_ffff_ffff_ffff=>1,0x1_0000_0000_0000_0000=>2}}",
+            .non_exhaustive,
+        },
+        .{ "#[allow(overflowing_literals)] fn f(x:isize)->u8{match x{..=0x8000_0000_0000_0000=>1}}", .non_exhaustive },
+        .{ "#[allow(overflowing_literals)] fn f(x:isize)->u8{match x{-0x8000_0000_0000_0001.. =>1}}", .non_exhaustive },
         .{ "fn f(x:(usize,bool))->u8{match x{(Z,true)=>1,(1..,_)=>2,(_,false)=>3}}", null },
         .{ "fn f(x:&str)->u8{match x{\"a\"|\"b\"=>1,T=>2,_=>3}}", null },
         .{ "fn f(x:&str)->u8{match x{\"a\"=>1,T=>2}}", .non_exhaustive },
