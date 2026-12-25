@@ -20,6 +20,7 @@ const Side = matching.Side;
 const Waste = facts.Waste;
 const assert = std.debug.assert;
 const mem = std.mem;
+const testing = std.testing;
 const AutoArrayHashMapUnmanaged = std.AutoArrayHashMapUnmanaged;
 const enums = std.enums;
 const fmt = std.fmt;
@@ -33,6 +34,9 @@ const spots_shown = 3;
 const proof_max = 6;
 /// A call and its return, the frame, and what the caller must keep.
 const call_instructions = 10;
+/// The model has every value at hand and every branch guessed. A region where it is so many times as fast as the whole
+/// program waits for something that the code does not show.
+const waits_min = 2.5;
 /// Instructions in a turn up to which the chain through turns is believed: in a longer one guessed branches cut it, and
 /// nothing here knows where.
 const tight_max = 64;
@@ -116,17 +120,20 @@ pub const Finding = struct {
     /// Cycles, or the static estimate.
     a: f64,
     b: f64,
-    /// Twice the standard error of the difference, from the number of samples and from run to run.
+    /// Of 100 differences by chance 95 are smaller, by the number of samples and by how runs differ.
     noise: f64,
     sure: f64,
     spots: [2][]const Spot = .{ &.{}, &.{} },
     /// For functions of the system: the places that call them most.
     callers: [2][]const Caller = .{ &.{}, &.{} },
-    causes: []const Cause = &.{},
+    outside: [2][]const Named = .{ &.{}, &.{} },
+    causes: []Cause = &.{},
     /// Both hottest places are the pair itself, so that a turn or an item of the one is one of the other.
     comparable: bool = false,
     /// The code is the same but for its registers.
     same_code: bool = false,
+    /// Instructions in a cycle that the model gives A's side, where the whole program is far from that.
+    model_pace: ?f64 = null,
 
     pub fn gap(finding: Finding) f64 {
         return finding.a - finding.b;
@@ -134,6 +141,9 @@ pub const Finding = struct {
 };
 
 pub const Caller = struct { insn: u32, share: f64 };
+
+/// A function of the system.
+pub const Named = struct { name: S, share: f64 };
 
 /// Instructions that a program runs, by what they are for.
 pub const Mix = struct {
@@ -177,6 +187,8 @@ const Team = struct {
     weights: weighing.Weights,
     /// Of the whole program.
     cycles: f64,
+    /// Measured instructions in a cycle of the whole program.
+    pace: ?f64,
     known: std.AutoHashMapUnmanaged(Place, Facts) = .empty,
     blocks: std.AutoHashMapUnmanaged(u32, []const f32) = .empty,
 
@@ -207,6 +219,21 @@ const Region = struct {
     share: f64 = 0,
     places: AutoArrayHashMapUnmanaged(Place, f64) = .empty,
     callers: AutoArrayHashMapUnmanaged(u32, f64) = .empty,
+    /// Functions of the system.
+    outside: std.StringArrayHashMapUnmanaged(f64) = .empty,
+    /// Its share of all samples, by the run that they are from.
+    by_run: []f64 = &.{},
+
+    fn add(region: *Region, a: Allocator, team: *const Team, stack: weighing.Stack) !void {
+        const share = stack.weight / team.weights.total;
+        region.share += share;
+        if (team.weights.runs.len == 0) return;
+        if (region.by_run.len == 0) {
+            region.by_run = try a.alloc(f64, team.weights.runs.len);
+            @memset(region.by_run, 0);
+        }
+        region.by_run[stack.run] += share;
+    }
 };
 
 const Regions = struct {
@@ -224,6 +251,7 @@ pub fn analyse(a: Allocator, inputs: [2]Input, options: matching.Options) !Repor
         .side = input.side,
         .weights = input.weights,
         .cycles = input.cycles orelse input.weights.total,
+        .pace = if (input.instructions) |ran| ran / input.cycles.? else null,
     };
     var matched = options;
     if (measured) matched.heat = .{
@@ -282,7 +310,8 @@ fn divide(a: Allocator, team: *Team, pairs: []const ?u32, count: usize) !Regions
         const share = stack.weight / team.weights.total;
         if (stack.outside) |name| {
             const region = out.purposes.getPtr(.of(name));
-            region.share += share;
+            try region.add(a, team, stack);
+            try bump(a, &region.outside, name, share);
             if (stack.places.len > 0) try bump(a, &region.callers, stack.places[0].insn, share);
             continue;
         }
@@ -291,7 +320,7 @@ fn divide(a: Allocator, team: *Team, pairs: []const ?u32, count: usize) !Regions
         const place: Place = .{ .function = team.side.parts[top.part].function, .loop = top.loop };
         try bump(a, &out.all, place, share);
         const region = &list[nearest(team.side, stack.places, pairs) orelse continue];
-        region.share += share;
+        try region.add(a, team, stack);
         try bump(a, &region.places, place, share);
     }
     return out;
@@ -304,6 +333,13 @@ fn nearest(side: Side, places: []const weighing.Place, pairs: []const ?u32) ?u32
         while (at) |part| : (at = side.around(part)) if (pairs[part]) |pair| return pair;
     }
     return null;
+}
+
+fn instructionsOf(team: *Team, region: Region) !f64 {
+    var sum: f64 = 0;
+    var it = region.places.iterator();
+    while (it.next()) |entry| sum += try team.instructionsIn(entry.key_ptr.*, entry.value_ptr.*);
+    return sum;
 }
 
 fn mixOf(team: *Team, places: AutoArrayHashMapUnmanaged(Place, f64)) !Mix {
@@ -333,9 +369,10 @@ fn findings(
             .what = .{ .purpose = purpose },
             .a = one.share * report.cycles[0],
             .b = other.share * report.cycles[1],
-            .noise = noiseOf(teams, one.share, other.share, report),
+            .noise = noiseOf(teams, .{ one, other }, report),
             .sure = 1,
             .callers = .{ try callersOf(a, teams[0].side.p, one), try callersOf(a, teams[1].side.p, other) },
+            .outside = .{ try namedOf(a, one), try namedOf(a, other) },
         });
     }
     for (matches.pairs, 0..) |pair, i| {
@@ -351,7 +388,7 @@ fn findings(
             .what = .{ .pair = @intCast(i) },
             .a = one.share * report.cycles[0],
             .b = other.share * report.cycles[1],
-            .noise = noiseOf(teams, one.share, other.share, report),
+            .noise = noiseOf(teams, .{ one, other }, report),
             .sure = pair.sure,
             .spots = .{ try spotsOf(a, &teams[0], one.places, least), try spotsOf(a, &teams[1], other.places, least) },
         };
@@ -359,6 +396,7 @@ fn findings(
         finding.comparable = isOwn(teams[0], finding.spots[0], pair.a) and isOwn(teams[1], finding.spots[1], pair.b);
         if (!report.measured) byItems(&finding);
         if (!finding.same_code) finding.causes = try causesOf(a, teams, one, other, finding, pair);
+        try waits(&teams[0], one, &finding);
         try out.append(a, finding);
     }
     mem.sort(Finding, out.items, {}, struct {
@@ -372,6 +410,17 @@ fn findings(
         }
     }.before);
     return out.items;
+}
+
+/// Notes where the model is far too fast for this program.
+fn waits(team: *Team, region: Region, finding: *Finding) !void {
+    const pace = team.pace orelse return;
+    if (region.share == 0) return;
+    const model = try instructionsOf(team, region) / (region.share * team.cycles);
+    if (model <= waits_min * pace) return;
+    finding.model_pace = model;
+    // What the model counts is only a part of this time, and so is what it would save.
+    for (finding.causes) |*cause| cause.low *= pace / model;
 }
 
 /// Without a run both loops of a pair are taken to handle the same bytes.
@@ -394,16 +443,46 @@ fn isOwn(team: Team, spots: []const Spot, part: u32) bool {
     return team.side.partOf(spots[0].function, spots[0].loop) == part;
 }
 
-/// Two standard errors: of a share counted from samples, and of the cycles from run to run.
-fn noiseOf(teams: *const [2]Team, one: f64, other: f64, report: Report) f64 {
+/// 95 of 100 such differences by chance are smaller: of a share counted from samples, and of the cycles from run to
+/// run.
+fn noiseOf(teams: *const [2]Team, regions: [2]Region, report: Report) f64 {
     if (!report.measured) return 0;
     var sum: f64 = 0;
-    for (teams, [2]f64{ one, other }, report.cycles, report.spread) |team, share, cycles, spread| {
-        const by_count = cycles * @sqrt(share * (1 - share) / team.weights.total);
-        const by_run = cycles * share * spread;
-        sum += by_count * by_count + by_run * by_run;
+    for (teams, regions, report.cycles, report.spread) |team, region, cycles, spread| {
+        const by_count = @sqrt(region.share * (1 - region.share) / team.weights.total);
+        const share = cycles * @max(by_count, betweenRuns(region, team.weights));
+        const by_run = cycles * region.share * spread;
+        sum += share * share + by_run * by_run;
     }
-    return 2 * @sqrt(sum);
+    const least = @min(teams[0].weights.runs.len, teams[1].weights.runs.len);
+    if (least < 2) return 2 * @sqrt(sum);
+    // Student's 95%: from few runs the spread itself is not well known.
+    return (2 + 4.7 / std.math.pow(f64, @floatFromInt(least - 1), 1.2)) * @sqrt(sum);
+}
+
+/// The standard error of a region's share by how it differs from run to run.
+fn betweenRuns(region: Region, weights: weighing.Weights) f64 {
+    const count: f64 = @floatFromInt(region.by_run.len);
+    if (region.by_run.len < 2) return 0;
+    var sum: f64 = 0;
+    for (region.by_run, weights.runs) |part, all| {
+        // Without this run's length: how much of the run the region took, against the mean.
+        const off = part * weights.total - region.share * all;
+        sum += off * off;
+    }
+    return @sqrt(sum * count / (count - 1)) / weights.total;
+}
+
+fn namedOf(a: Allocator, region: Region) ![]const Named {
+    var out: ArrayList(Named) = .empty;
+    var it = region.outside.iterator();
+    while (it.next()) |entry| try out.append(a, .{ .name = entry.key_ptr.*, .share = entry.value_ptr.* });
+    mem.sort(Named, out.items, {}, struct {
+        fn before(_: void, x: Named, y: Named) bool {
+            return x.share > y.share;
+        }
+    }.before);
+    return out.items[0..@min(out.items.len, spots_shown)];
 }
 
 fn callersOf(a: Allocator, p: *const Program, region: Region) ![]const Caller {
@@ -514,7 +593,7 @@ fn causesOf(
     other: Region,
     finding: Finding,
     pair: matching.Pair,
-) ![]const Cause {
+) ![]Cause {
     if (finding.spots[0].len == 0) return &.{};
     var out: ArrayList(Cause) = .empty;
     if (finding.spots[1].len > 0) {
@@ -588,7 +667,7 @@ fn shapes(a: Allocator, p: *const Program, x: Facts, y: Facts, comparable: bool,
                 .text = try fmt.allocPrint(a, "B works on {d} bytes at once with vectors and A on one item. {s}", .{
                     y.width, why.text,
                 }),
-                .low = saved,
+                .low = if (why.may_end_early) 0 else saved,
                 .high = saved,
                 .proof = why.proof,
             });
@@ -708,7 +787,12 @@ fn perItem(x: Facts, y: Facts) ?f64 {
     return if (saved > cause_min) saved else null;
 }
 
-const Why = struct { text: S, proof: []const u32 = &.{} };
+const Why = struct {
+    text: S,
+    proof: []const u32 = &.{},
+    /// So that it may turn less often than a loop that goes to the end.
+    may_end_early: bool = false,
+};
 
 /// What in a loop keeps a compiler from using vectors.
 fn blocker(a: Allocator, p: *const Program, x: Facts) !Why {
@@ -729,8 +813,9 @@ fn blocker(a: Allocator, p: *const Program, x: Facts) !Why {
         }
     }
     if (exits.items.len > 1) return .{
-        .text = "What stops A: more than one way out of the loop",
+        .text = "What stops A: more than one way out of the loop. It may stop before the end, and then it does less than B",
         .proof = first(exits.items),
+        .may_end_early = true,
     };
     const floats = try find(a, p, x, isFloatSum);
     if (floats.len > 0) return .{
@@ -761,4 +846,19 @@ fn find(a: Allocator, p: *const Program, x: Facts, wanted: *const fn (arm.Insn) 
         }
     }
     return first(out.items);
+}
+
+test "a share that differs from run to run is less sure than the number of samples says" {
+    const weights: weighing.Weights = .{
+        .stacks = &.{},
+        .total = 4000,
+        .measured = true,
+        .runs = &.{ 1000, 1000, 2000 },
+    };
+    // 10% of each run, however long it was.
+    var steady = [_]f64{ 0.025, 0.025, 0.05 };
+    try testing.expectApproxEqAbs(0, betweenRuns(.{ .share = 0.1, .by_run = &steady }, weights), 1e-9);
+    // 16%, 4% and 10%: 60 samples too many and 60 too few.
+    var moving = [_]f64{ 0.04, 0.01, 0.05 };
+    try testing.expectApproxEqAbs(0.026, betweenRuns(.{ .share = 0.1, .by_run = &moving }, weights), 0.0001);
 }

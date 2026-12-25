@@ -143,6 +143,16 @@ pub const Writer = struct {
         );
         try w.say("\n", .{});
         for (0..2) |side| try w.sideOf(finding, side);
+        if (finding.model_pace) |model| try w.say(
+            "   A waits: the model gives this code {d:.1} instructions in a cycle and the whole program ran {d:.1}. Much of " ++
+                "the time is\n   then likely memory that is not in the cache or branches guessed wrong, which no cause below removes.\n",
+            .{ model, w.report.instructions.?[0] / all },
+        );
+        if (w.report.measured and total > 0 and finding.gap() > 1.3 * total) try w.say(
+            "   This is more than the whole gap: B does a part of this work elsewhere (see where A is faster), or the match " ++
+                "is wrong.\n",
+            .{},
+        );
         for (finding.causes[0..@min(3, finding.causes.len)], 0..) |cause, i| {
             try w.say("   {s} {s}", .{ if (i == 0) "Likely cause:" else "Also:", cause.text });
             if (cause.most) |spot| {
@@ -187,7 +197,20 @@ pub const Writer = struct {
     fn sideOf(w: *Writer, finding: Finding, side: usize) !void {
         const letter = "AB"[side];
         for (finding.callers[side]) |caller| {
-            try w.say("   {c} {d:4.1}% from {s}\n", .{ letter, 100 * caller.share, try w.place(side, caller.insn) });
+            const p = w.sides[side].p;
+            const called = if (p.callAt(p.functions[p.functionOf(caller.insn).?], caller.insn)) |to|
+                p.importOf(to)
+            else
+                null;
+            try w.say("   {c} {d:4.1}% from {s}{s}{s}\n", .{
+                letter,                                       100 * caller.share, try w.place(side, caller.insn),
+                if (called != null) ", which calls " else "", called orelse "",
+            });
+        }
+        for (finding.outside[side], 0..) |one, i| {
+            if (i == 0) try w.say("   {c} in ", .{letter});
+            try w.say("{s}{s} {d:.1}%", .{ if (i == 0) "" else ", ", one.name, 100 * one.share });
+            if (i + 1 == finding.outside[side].len) try w.say("\n", .{});
         }
         for (finding.spots[side]) |spot| {
             const p = w.sides[side].p;
@@ -202,6 +225,11 @@ pub const Writer = struct {
             if (hot.part < 0.2) continue;
             try w.say("          {d:.0}% of its samples stand at", .{100 * hot.part});
             try w.instruction(side, hot.insn);
+            // A store waits for nothing but its page.
+            if (hot.part > 0.6 and p.insns[hot.insn].kind == .store and spot.facts.turn.cycles >= 3) try w.say(
+                "          A store that takes so long is likely the first use of a page, which counts as allocation elsewhere.\n",
+                .{},
+            );
         }
     }
 
@@ -364,6 +392,7 @@ pub const Writer = struct {
             .noise = finding.noise / r.cycles[0],
             .sure = finding.sure,
             .same_code = finding.same_code,
+            .model_pace = finding.model_pace,
             .cycles = .{ finding.a, finding.b },
             .places = .{ try w.jsonPlaces(0, finding.spots[0]), try w.jsonPlaces(1, finding.spots[1]) },
             .causes = try w.jsonCauses(finding.causes),
@@ -471,6 +500,8 @@ const JsonFinding = struct {
     noise: f64,
     sure: f64,
     same_code: bool,
+    /// Set where the model is far faster than the program: then the time is in waiting.
+    model_pace: ?f64,
     cycles: [2]f64,
     places: [2][]const JsonPlace,
     causes: []const JsonCause,

@@ -12,6 +12,8 @@ const mem = std.mem;
 /// Fewer samples say too little about where the time goes, so a short program runs again.
 const samples_enough = 4000;
 const sample_runs_max = 12;
+/// Shares differ from run to run by more than chance alone explains, and one run cannot show by how much.
+const sample_runs_min = 3;
 
 pub const Counters = struct { cycles: u64 = 0, instructions: u64 = 0, wall_ms: u64 = 0 };
 
@@ -22,12 +24,6 @@ pub const Time = struct {
     low: Counters,
     high: Counters,
     where: []const samples.Samples,
-
-    pub fn sampleCount(time: Time) usize {
-        var n: usize = 0;
-        for (time.where) |one| n += one.list.len;
-        return n;
-    }
 };
 
 pub const Job = struct {
@@ -52,13 +48,14 @@ pub fn measure(d: *Dev, jobs: [2]Job, runs: usize) ![2]Time {
             all[side][round] = try once(d, work, jobs[side], null);
         }
     }
+    const where = try sampled(d, work, jobs, runs);
     var out: [2]Time = undefined;
-    for (&out, jobs, all) |*time, job, list| {
+    for (&out, all, where) |*time, list, one| {
         time.* = .{
             .middle = pick(list, list.len / 2),
             .low = pick(list, list.len / 4),
             .high = pick(list, list.len - 1 - list.len / 4),
-            .where = try sampled(d, work, job),
+            .where = one,
         };
     }
     return out;
@@ -112,34 +109,42 @@ fn once(d: *Dev, work: S, job: Job, sampler: ?S) !Counters {
     };
 }
 
-fn sampled(d: *Dev, work: S, job: Job) ![]const samples.Samples {
+/// In turns too: other work on the machine moves the time from one place in a program to another.
+fn sampled(d: *Dev, work: S, jobs: [2]Job, runs: usize) ![2][]const samples.Samples {
     const library = try d.path(&.{ d.compiler, "tools", "bin", "libdev-sampler.dylib" });
     if (!try d.exists(library)) {
         try d.note("asm-diff: {s} is missing: `zig build dev` in compiler/ makes it\n", .{library});
         return error.Refused;
     }
-    const file = try d.path(&.{ work, "samples" });
-    var out: std.ArrayList(samples.Samples) = .empty;
-    var count: usize = 0;
-    for (0..sample_runs_max) |_| {
-        {
-            const empty = try std.Io.Dir.cwd().createFile(d.io, file, .{});
-            defer empty.close(d.io);
-            try empty.setLength(d.io, samples.file_size);
+    var out: [2]std.ArrayList(samples.Samples) = .{ .empty, .empty };
+    var count: [2]usize = .{ 0, 0 };
+    for (0..@max(sample_runs_max, runs)) |round| {
+        if (round >= @max(sample_runs_min, runs) and @min(count[0], count[1]) >= samples_enough) break;
+        for (0..2) |slot| {
+            const side = slot ^ (round % 2);
+            const got = try sampledOnce(d, work, jobs[side], library);
+            try out[side].append(d.a, got);
+            count[side] += got.list.len;
         }
-        _ = try once(d, work, job, library);
-        const tmp = std.heap.page_allocator;
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(d.io, file, tmp, .limited(samples.file_size + 1));
-        defer tmp.free(bytes);
-        const got = samples.read(d.a, bytes) catch |err| {
-            if (err != error.SamplerDidNotStart) return err;
-            try d.note("asm-diff: {s} refuses the sampler. A hardened program must be signed anew.\n", .{job.exe});
-            return error.Refused;
-        };
-        try out.append(d.a, got);
-        count += got.list.len;
-        if (count >= samples_enough) break;
     }
-    if (count == 0) return error.NoSamples;
-    return out.items;
+    if (@min(count[0], count[1]) == 0) return error.NoSamples;
+    return .{ out[0].items, out[1].items };
+}
+
+fn sampledOnce(d: *Dev, work: S, job: Job, library: S) !samples.Samples {
+    const file = try d.path(&.{ work, "samples" });
+    {
+        const empty = try std.Io.Dir.cwd().createFile(d.io, file, .{});
+        defer empty.close(d.io);
+        try empty.setLength(d.io, samples.file_size);
+    }
+    _ = try once(d, work, job, library);
+    const tmp = std.heap.page_allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(d.io, file, tmp, .limited(samples.file_size + 1));
+    defer tmp.free(bytes);
+    return samples.read(d.a, bytes) catch |err| {
+        if (err != error.SamplerDidNotStart) return err;
+        try d.note("asm-diff: {s} refuses the sampler. A hardened program must be signed anew.\n", .{job.exe});
+        return error.Refused;
+    };
 }

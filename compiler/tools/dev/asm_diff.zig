@@ -24,7 +24,7 @@ pub const usage =
     \\  --run-b "ARGS"  other arguments for B
     \\  --dir DIR       where they run, default here
     \\  --stdin FILE    their input
-    \\  --runs N        timed runs of each, default 5
+    \\  --runs N        timed runs of each, and as many with samples, default 5
     \\  --top N         findings to show, default 5
     \\  --json          the same as rows
     \\

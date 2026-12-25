@@ -33,6 +33,8 @@ pub const Stack = struct {
     places: []const Place,
     /// In samples, or in cycles by the guess.
     weight: f64,
+    /// The run that it was seen in.
+    run: u32 = 0,
     /// The function outside the program that ran, if one did.
     outside: ?S = null,
 };
@@ -41,6 +43,8 @@ pub const Weights = struct {
     stacks: []const Stack,
     total: f64,
     measured: bool,
+    /// Samples in each run.
+    runs: []const f64 = &.{},
 
     /// The time in each part and in all that runs inside it or that it calls, as a share of all.
     pub fn heat(weights: Weights, a: Allocator, side: Side) ![]f32 {
@@ -99,7 +103,9 @@ fn placeOf(side: Side, addr: u64) ?Place {
 
 pub fn measured(a: Allocator, side: Side, runs: []const samples.Samples) !Weights {
     var stacks: ArrayList(Stack) = .empty;
-    for (runs) |one| {
+    const counts = try a.alloc(f64, runs.len);
+    for (counts, runs) |*to, one| to.* = @floatFromInt(one.list.len);
+    for (runs, 0..) |one, run| {
         for (one.list) |sample| {
             var places: ArrayList(Place) = .empty;
             const here = placeOf(side, sample.pc);
@@ -121,11 +127,12 @@ pub fn measured(a: Allocator, side: Side, runs: []const samples.Samples) !Weight
             try stacks.append(a, .{
                 .places = places.items,
                 .weight = 1,
+                .run = @intCast(run),
                 .outside = if (here == null) one.names.get(sample.pc) orelse "?" else null,
             });
         }
     }
-    return .{ .stacks = stacks.items, .total = @floatFromInt(stacks.items.len), .measured = true };
+    return .{ .stacks = stacks.items, .total = @floatFromInt(stacks.items.len), .measured = true, .runs = counts };
 }
 
 fn hasFrame(p: Program, function: flow.Function) bool {
