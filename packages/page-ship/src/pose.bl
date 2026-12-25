@@ -34,7 +34,7 @@ impl Pose {
             } else if go == 2 {
                 let end = Vec3::from_array(leg.point());
                 if let Some(landing) = q.path.landing() {
-                    self.board(q,rig,end,landing.progress);
+                    self.board(q,rig,end,landing);
                 } else {
                     self.climb(q,rig,end);
                 }
@@ -171,6 +171,10 @@ impl Pose {
         let contact = k+(1.0-k)*ease((self.held/0.24).min(1.0));
         let grip = work==0 || (2..=15).contains(&work) || mode.is_some_and(|m| m>=2);
         let hands = if grip { contact } else { k };
+        // Crossing a top changes supports, sometimes from opposite
+        // sides of the body. Reach with open hands until the new hold
+        // is within this frame's travel. Never smooth a planted grip.
+        let aloft = self.ready && mode.is_some_and(|m| m>=2);
         // A change from planking to stairs is still one continuous walk.
         // Blending the old body-space target here drags the anchored heel.
         let feet = if striding { 1.0 } else { contact };
@@ -179,7 +183,21 @@ impl Pose {
         self.frame.yaw += (to.frame.yaw-self.frame.yaw)*k;
         for j in 0..2 {
             self.frame.feet[j] = self.frame.feet[j]+(to.frame.feet[j]-self.frame.feet[j])*feet;
-            self.frame.hands[j] = self.frame.hands[j]+(to.frame.hands[j]-self.frame.hands[j])*hands;
+            let delta = to.frame.hands[j]-self.frame.hands[j];
+            let mut weight = hands;
+            let reaching = self.frame.tangent[j]==Vec3::ZERO && to.frame.tangent[j]!=Vec3::ZERO;
+            if aloft && (self.held<0.24 || reaching) {
+                let travel = 5.0*dt.max(0.0);
+                let distance = delta.length();
+                if distance>travel {
+                    weight = travel/distance;
+                    to.frame.tangent[j] = Vec3::ZERO;
+                    to.frame.grip_radius[j] = 0.0;
+                } else {
+                    weight = 1.0;
+                }
+            }
+            self.frame.hands[j] = self.frame.hands[j]+delta*weight;
         }
         self.frame.tangent = to.frame.tangent;
         self.frame.grip_radius = to.frame.grip_radius;

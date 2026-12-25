@@ -34,13 +34,20 @@ impl Pose {
     // The first half of the landing is on deck in either direction.
     // Reach while walking, then transfer the weight. At lift-off the
     // ordinary climbing pose already holds the line without any lag.
-    fn board(mut self, q:Sailor, rig:Rig, end:Vec3, progress:f64) {
+    fn board(mut self, q:Sailor, rig:Rig, end:Vec3, landing:crate::deck::Landing) {
+        let progress = landing.progress;
         if progress>=0.5 { self.climb(q,rig,end); return; }
         self.approach(q,rig);
+        // A queue can displace the sailor along the rail. Start reaching
+        // only within arm's length of the actual foot of the shroud.
+        let dx = landing.foot[0]-rig.origin.x;
+        let dy = landing.foot[1]-rig.origin.y;
+        let near = ((0.80-math::sqrt(dx*dx+dy*dy))/0.32).clamp(0.0,1.0);
+        if near==0.0 { return; }
         let deck = self.frame;
         self.climb(q,rig,end);
-        let reach = ease(progress*2.0);
-        let load = ease(((progress-0.25)*4.0).max(0.0));
+        let reach = ease((progress*2.0).min(near));
+        let load = ease(((progress-0.25)*4.0).clamp(0.0,near));
         self.frame.hip = deck.hip+(self.frame.hip-deck.hip)*load;
         self.frame.lean = deck.lean+(self.frame.lean-deck.lean)*reach;
         self.frame.yaw = deck.yaw+(self.frame.yaw-deck.yaw)*reach;

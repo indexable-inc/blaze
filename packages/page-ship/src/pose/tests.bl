@@ -382,6 +382,35 @@ test boarding_and_leaving_the_first_rung_is_one_continuous_reach {
     }
 }
 
+test reach_across_the_top_before_grasping_the_yard {
+    use crate::deck::{Leg,node};
+    let mut q = Sailor::default();
+    q.path.at = node(322);
+    q.path.left = 1;
+    q.path.n = 319;
+    q.path.legs[0] = Leg(n:322,mode:2,spot:None);
+    q.path.facing = -core::f64::consts::FRAC_PI_2;
+    q.path.target = q.path.facing;
+    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    let mut pose = Pose::default();
+    pose.advance(q,0,0.0,0.0,rig);
+    q.path.n = 322;
+    q.path.legs[0] = Leg(n:321,mode:3,spot:None);
+    let mut yard = Pose::default();
+    yard.yard(rig,q,true);
+    for _ in 0..30 {
+        let old = pose.frame.hands;
+        pose.advance(q,0,0.0,1.0/60.0,rig);
+        for i in 0..2 {
+            assert!((pose.frame.hands[i]-old[i]).length()<0.084);
+            if pose.frame.tangent[i]!=Vec3::ZERO {
+                assert!((pose.frame.hands[i]-yard.frame.hands[i]).length()<1e-6);
+            }
+        }
+    }
+    assert_eq!(pose.frame.tangent,yard.frame.tangent);
+}
+
 test loaded_hands_reach_the_standing_lines_on_either_side {
     for x in [10.2,-0.5,-11.0] {
         for side in [1.0,-1.0] {
