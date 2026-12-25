@@ -1,0 +1,68 @@
+//! A stance stores a point on the deck. A change in heading, heel,
+//! clothing scale or body sway must not drag that foot across the planks.
+use crate::{body::Rig, pose::{Pose,cycle,ease,contact::{lift,sign}}, watch::Sailor};
+use core::f64::consts::TAU;
+use math::{sin,cos,Vec3};
+
+#[derive(Clone,Copy,Default)]
+type Gait(step:f64, stride:f64, walking:bool, planted:[Option<Vec3>;2])
+
+// The support foot moves back at the same speed as the body travels
+// forward. End the return swing at that same velocity for a soft landing.
+fn step(phase:f64, stride:f64, contact:f64) -> (f64,f64) {
+    let k = cycle(phase);
+    let u = ((k-contact)/(1.0-contact)).max(0.0);
+    (stride*(contact*0.5-k+ease(u)),lift(u))
+}
+
+impl Gait {
+    fn walk(mut self, mut pose: Pose, q: Sailor, rig: Rig, stair: bool) {
+        let run = (q.path.speed-1.8).clamp(0.0,1.0);
+        let length = if stair { 0.78 } else { 1.26+0.68*run };
+        let contact = 0.58-0.15*run;
+        let stride = q.path.stride;
+        if !self.walking {
+            self.step = cycle(stride/length);
+            self.planted = [None;2];
+        } else {
+            self.step = cycle(self.step+(stride-self.stride)/length);
+        }
+        self.walking = true;
+        self.stride = stride;
+        let (s,c) = math::sin_cos(q.path.target);
+        let forward = Vec3::new(c,s,0.0);
+        let left = Vec3::new(-s,c,0.0);
+        let grade = if let Some(leg) = q.path.next() {
+            let d = Vec3::from_array(leg.point())-Vec3::from_array(q.path.at);
+            d.z/d.length().max(0.01)
+        } else { 0.0 };
+        let path = forward*math::sqrt((1.0-grade*grade).max(0.0))+Vec3::new(0.0,0.0,grade);
+        let bob = cos(self.step*TAU*2.0);
+        pose.frame.hip = 0.84-0.035*run-(0.023+0.012*run)*bob;
+        pose.frame.lean = 0.085+0.155*run+0.14*grade.abs()-(0.018+0.017*run)*bob;
+        pose.frame.yaw = -0.075*sin(self.step*TAU);
+        for i in 0..2 {
+            let side = sign(i);
+            let k = cycle(self.step+i as f64*0.5);
+            let (advance,heel) = step(k,length,contact);
+            let high = if stair { 0.16 } else { 0.105+0.12*run };
+            let foot = rig.origin+path*advance+left*(side*(0.115+0.018*heel))
+                +Vec3::new(0.0,0.0,high*heel);
+            let at = if k < contact {
+                let planted = self.planted[i].unwrap_or(foot);
+                // Step again when a diversion would overextend this leg.
+                let at = if (planted-rig.origin).length()<=0.51 { planted } else { foot };
+                self.planted[i] = Some(at);
+                at
+            } else {
+                self.planted[i] = None;
+                foot
+            };
+            pose.frame.feet[i] = rig.local_offset(at-rig.origin);
+            let a = cos(k*TAU+0.46);
+            let swing = 0.20+0.10*run;
+            let high = 0.865+0.205*run;
+            pose.frame.hands[i] = Vec3::new(0.10-a*swing,side*(0.23+0.035*a),high-0.055*a);
+        }
+    }
+}

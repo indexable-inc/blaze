@@ -12,13 +12,35 @@ struct Surface {
     uv: Vec2,
 }
 
+#[gpu::helper]
+fn triangle_uv(i: u32) -> Vec2 {
+    return vec2(to_f32((i << 1u32) & 2u32), to_f32(i & 2u32));
+}
+
 #[gpu::vertex(ir)]
 fn triangle(i: VertexIndex) -> Surface {
-    let x: f32 = to_f32((i.get() << 1u32) & 2u32);
-    let y: f32 = to_f32(i.get() & 2u32);
+    let uv: Vec2 = triangle_uv(i.get());
     return Surface {
-        pos: Position(vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0)),
-        uv: vec2(x, y),
+        pos: Position(vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, 0.0, 1.0)),
+        uv: uv,
+    };
+}
+
+#[gpu::vertex(ir)]
+fn full(i: VertexIndex) -> Surface {
+    let uv: Vec2 = triangle_uv(i.get());
+    return Surface {
+        pos: Position(vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0)),
+        uv: uv,
+    };
+}
+
+#[gpu::vertex(ir)]
+fn flatScreen(i: VertexIndex) -> Surface {
+    let uv: Vec2 = triangle_uv(i.get());
+    return Surface {
+        pos: Position(vec4(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, 1.0, 1.0)),
+        uv: uv,
     };
 }
 
@@ -29,9 +51,22 @@ fn paste(pixel: Surface, image: &Texture2d) -> Vec4 {
 
 const MODULE: ShaderModule<'static> = ShaderModule {
     structs: &[],
-    helpers: &[],
+    helpers: &[triangle_uv::IR],
     entries: &[triangle::IR, paste::IR],
 };
+
+/// Two fullscreen vertex entries with no resource bindings. Draw three
+/// vertices starting at zero. The fragment stage receives normalized UVs
+/// at location 0. `full` starts at the top left at depth zero, `flatScreen`
+/// at the bottom left at depth one.
+pub fn emit_views(out: &mut dyn fmt::Write) -> fmt::Result {
+    let views = ShaderModule {
+        structs: &[],
+        helpers: &[triangle_uv::IR],
+        entries: &[full::IR, flatScreen::IR],
+    };
+    emit_wgsl_pipeline(&views, out)
+}
 
 /// Draw three vertices starting at zero with vertex entry `triangle`.
 /// Location 0 gives normalized UVs from the bottom left. Fragment entry
@@ -44,6 +79,26 @@ pub fn emit_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn views_span_both_origins_without_binding_resources() -> fmt::Result {
+        for (i, x, y) in [(0, 0.0, 0.0), (1, 2.0, 0.0), (2, 0.0, 2.0)] {
+            let texture = full(VertexIndex(i));
+            let screen = flatScreen(VertexIndex(i));
+            assert_eq!(texture.uv, vec2(x, y));
+            assert_eq!(screen.uv, texture.uv);
+            assert_eq!(texture.pos.0, vec4(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0));
+            assert_eq!(screen.pos.0, vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 1.0, 1.0));
+        }
+        let mut out = crate::emit::StackWriter::<2048>::new();
+        emit_views(&mut out)?;
+        let code = out.as_str();
+        assert!(code.contains("fn full("));
+        assert!(code.contains("fn flatScreen("));
+        assert!(!code.contains("@binding("));
+        assert!(!code.contains("@fragment"));
+        Ok(())
+    }
 
     #[test]
     fn triangle_spans_the_view_and_paste_preserves_top_left() {
