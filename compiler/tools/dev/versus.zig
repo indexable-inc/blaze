@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const r = @import("run.zig");
 const table = @import("versus_rows.zig");
+const Code = @import("versus_code.zig").Index;
 const Dev = r.Dev;
 const S = []const u8;
 
@@ -17,7 +18,7 @@ pub const usage =
     \\  --blaze EXE   default compiler/zig-out/bin/blaze
     \\  --runs N      timed runs for each side, alternating. Default 5. With fewer nothing counts as won.
     \\  --tsv FILE    every number behind the table
-    \\  --artifacts DIR   create a new directory for the measured binaries, disassembly and per-row reports
+    \\  --artifacts DIR   save binaries, listings, ARM64 mnemonic comparisons and row reports in a new directory
     \\  Exit 0: every workload was measured and Blaze won each. Otherwise 1.
     \\
 ;
@@ -177,6 +178,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         try d.write(try d.path(&.{ dir, "run.json" }), try std.json.Stringify.valueAlloc(d.a, run_info, .{}));
     }
     var results: std.ArrayList(Result) = .empty;
+    var code: Code = .{};
     for (table.rows, 1..) |row, ordinal| {
         for (asked.suites) |suite| {
             if (named(suite, row)) break;
@@ -184,7 +186,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         try d.note("{s} {s}\n", .{ row.suite, row.name });
         const result = try bench.compare(row);
         try results.append(d.a, result);
-        if (bench.artifacts) |dir| try saveResult(d, dir, ordinal, result);
+        if (bench.artifacts) |dir| try saveResult(d, dir, ordinal, result, &code);
     }
     std.mem.sort(Result, results.items, {}, Result.worse);
     const score = standings(results.items);
@@ -753,7 +755,7 @@ fn print(d: *Dev, results: []const Result, s: Standings, runs: usize, compiler: 
 
 /// Save finished rows even when the run stops before the final table. The same executable
 /// often answers several questions, so record both the workload and the two program keys.
-fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result) !void {
+fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result, code: *Code) !void {
     const row = result.row;
     const label = try d.fmt("row-{d:0>3}", .{ordinal});
     const base = try d.path(&.{ dir, label });
@@ -774,6 +776,8 @@ fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result) !void {
         .locale = row.locale,
     };
     if (result.outcome == .sides) try d.write(try d.fmt("{s}.tsv", .{base}), try numbers(d, &.{result}));
+    if (row.same_work and result.outcome == .sides)
+        try code.write(d, dir, base, record.ours.?, record.theirs.?);
     try d.write(try d.fmt("{s}.json", .{base}), try std.json.Stringify.valueAlloc(d.a, record, .{}));
 }
 
