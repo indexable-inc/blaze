@@ -85,3 +85,49 @@ fn a_recall_and_a_lightning_strike_keep_everyone_clear() {
     assert!(emergency);
     assert!(closest.iter().all(|&d| d>=0.489 && d<10.0),"{closest:?} {moment:?}");
 }
+
+#[test]
+fn a_new_job_cannot_move_the_start_of_the_sweep() {
+    // When leaving a work station for the ratlines the old standing
+    // point remains authoritative, even if the new leg is a shroud.
+    let mut q = Sailor::default();
+    q.path.n = 210;
+    q.path.at = crate::deck::node(q.path.n);
+    q.path.at[0] += 0.8;
+    q.path.at[2] += 0.04;
+    q.path.left = 1;
+    q.path.legs[0] = crate::deck::Leg(n:253,mode:2,spot:None);
+    assert!(q.path.landing().is_some());
+    let before = q.path.at;
+    let step = crate::watch::Step::new(q);
+    assert_eq!(step.point(),before);
+    q.path.walk(1.0/30.0,0,true,1.0);
+    step.wait(mut q);
+    assert_eq!(q.path.at,before);
+    assert_eq!(q.path.left,1);
+}
+
+#[test]
+fn a_change_of_lane_can_take_more_than_one_step() {
+    // A deck approach can leave a hand inside the stair stringer.
+    // It takes several short steps to get the torso into the lane.
+    for start in [245,247,249,251] {
+        let mut q = Sailor::default();
+        q.path.n = start;
+        q.path.at = crate::deck::node(start);
+        q.path.left = 1;
+        q.path.legs[0] = crate::deck::Leg(n:start+1,mode:1,spot:None);
+        let y = q.path.at[1];
+        q.offset = [0.0,-0.64*y.signum()];
+        let mut previous = place(q).unwrap();
+        for _ in 0..5 {
+            let mut foot = Footing::new(q,Some(previous.to_array()),0.10);
+            foot.limit_step();
+            q.offset = foot.offset;
+            let at = place(q).unwrap();
+            assert!((at-previous).length()<=0.100001);
+            previous = at;
+        }
+        assert!((previous.y-y).abs()<=0.320001);
+    }
+}

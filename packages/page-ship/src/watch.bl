@@ -193,10 +193,16 @@ impl Watch {
         // A landing changes the shape of a step, never its path cost.
         let mut previous = [None;40];
         for q in &mut self.hands {
-            if let Some(at) = q.course.take() { q.path.at = at; }
+            // Plan on the straight graph edge. Retain the actual rendered
+            // origin for the sweep even when a new job changes the edge.
+            if let Some(at) = q.course {
+                q.course = Some(q.path.at);
+                q.path.at = at;
+            }
         }
         self.advance(dt,size,wind,gale,turn,flash,mut previous);
         for q in &mut self.hands {
+            q.course = None;
             if let Some(landing) = q.path.landing() {
                 q.course = Some(q.path.at);
                 q.path.at = landing.point();
@@ -255,6 +261,7 @@ impl Watch {
                 q.away = false;
                 q.hidden = false;
                 q.offset = [0.0;2];
+                q.course = None;
                 q.path.n = deck::HATCH;
                 q.path.at = hatch;
                 q.path.left = 0;
@@ -328,7 +335,9 @@ impl Watch {
                     let towards = other.mode==0 && other.n==leg.n;
                     if towards || (other.mode==1 && other.n==stair.n) {
                         let gap = deck::distance(o.path.at,p);
-                        let lead = if towards { d-gap } else { d+gap };
+                        // Order both arrivals by the same distance. Mixing
+                        // horizontal and sloping distances can make both wait.
+                        let lead = if towards { deck::distance(at,p)-gap } else { d+gap };
                         if lead>0.0 || (lead==0.0 && i<index) {
                             pace = pace.min(((lead-0.67)/0.32).max(0.0));
                         }
@@ -361,7 +370,7 @@ impl Watch {
                     // One file on a shared leg. Do not spend a second
                     // lane trying to overtake a hand who cannot advance.
                     if leg.mode==0 && (stairs.is_some() || o.queued>0.0) && ahead>0.0 && across.abs()<CORE
-                        && o.path.next().is_some_and(|l|l.mode==0 && l.n==leg.n) {
+                        && o.path.n==q.path.n && o.path.next().is_some_and(|l|l.mode==0 && l.n==leg.n) {
                         pace = pace.min(((ahead-CORE)/0.45).max(0.0));
                         continue;
                     }
@@ -372,6 +381,10 @@ impl Watch {
                     by[1] += sign*room*dx/d;
                 }
             }
+            // A forecast cannot reserve a corridor indefinitely. A
+            // stalled deck queue probes at walking pace, still subject
+            // to the swept clearance test against every other sailor.
+            if leg.mode==0 && q.queued>1.0 { pace = pace.max(0.35); }
             if yield_lane {
                 by = [0.32*dy/d,-0.32*dx/d];
             }
@@ -406,8 +419,7 @@ type Step(at:deck::Point, course:Option<deck::Point>, offset:[f64;2], n:usize, l
 
 impl Step {
     fn new(q:Sailor) -> Self {
-        let leg = q.path.landing();
-        Step(at:leg.map_or(q.path.at,|s|s.point()),course:leg.map(|_|q.path.at),
+        Step(at:q.course.unwrap_or(q.path.at),course:q.course.map(|_|q.path.at),
             offset:q.offset,n:q.path.n,left:q.path.left,activity:q.activity,stride:q.path.stride)
     }
 
@@ -535,7 +547,7 @@ impl Footing {
         self.offset[0] += d.x;
         self.offset[1] += d.y;
         self.bound();
-        if self.distance()>self.limit+1e-6 { self.offset=before; }
+        self.limit_step();
         self.offset!=before
     }
 
@@ -587,13 +599,22 @@ impl Watch {
             if q.hidden || q.away { continue; }
             let at = old.map(|s|s.point());
             let mut foot = Footing::new(*q,at,limit);
-            // Align with the next tread or rung on the old support
-            // before committing to a step that would teleport sideways.
+            // Set the target on the next support and walk towards
+            // it. Reprojecting the intermediate point back onto the old
+            // deck every frame traps a hand at a discontinuity, such as
+            // the gap between the stairs' outside and inside clearances.
             if let Some(start) = old && foot.distance()>limit+1e-6 {
+                foot.limit_step();
+                let x = foot.at[0]+foot.offset[0];
+                let y = foot.at[1]+foot.offset[1];
+                // Retain approach speed while aligning. Otherwise the
+                // shorter next stride can land back on the old side of
+                // the boundary and undo all of this lateral travel.
+                let speed = q.path.speed;
                 start.wait(mut *q);
-                q.offset = [foot.at[0]+foot.offset[0]-start.at[0],foot.at[1]+foot.offset[1]-start.at[1]];
-                foot = Footing::new(*q,at,limit);
-                if foot.distance()>limit+1e-6 { foot.offset = start.offset; }
+                q.path.speed = speed;
+                foot.at = start.at;
+                foot.offset = [x-start.at[0],y-start.at[1]];
             }
             *p = Some(foot);
         }
@@ -632,7 +653,7 @@ impl Watch {
         // walker behind it. Each pass stops at least one more walker.
         let mut waiting = 0u64;
         for (i,p) in visible.iter_mut().enumerate() {
-            if let Some(foot) = p && foot.blocked(lines) {
+            if let Some(foot) = p.as_mut() && foot.blocked(lines) {
                 *foot = foot.held();
                 waiting |= 1<<i;
             }
@@ -671,8 +692,12 @@ impl Watch {
                 if waiting & (1<<i)==0 { continue; }
                 let Some(old) = previous[i] else { continue; };
                 let mut foot = Footing::new(self.hands[i],Some(old.point()),limit);
-                if !foot.moving || foot.aloft || foot.stair { continue; }
-                let (s,c) = math::sin_cos(self.hands[i].path.target);
+                if !foot.moving { continue; }
+                // On a tread only cross-beam room is available. On a
+                // ratline pass along the rope, never out over the sea.
+                let (s,c) = if foot.aloft { (1.0,0.0) }
+                    else if foot.stair { (0.0,1.0) }
+                    else { math::sin_cos(self.hands[i].path.target) };
                 for side in [0.0,-limit,limit] {
                     foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
                     foot.bound();
