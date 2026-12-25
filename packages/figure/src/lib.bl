@@ -124,8 +124,10 @@ impl Material {
 /// The nose runs from bridge to tip with side pointing toward the left
 /// ear. Each wing runs forward from the cheek with side toward the crown.
 /// An ear runs from the lobe to the upper rim. Its side points outward.
-/// A palm runs from the hand anchor to the knuckles. Its side points
-/// dorsally. A finger or thumb curves towards its side at the tip.
+/// A palm runs from the hand anchor to the knuckles. The projected
+/// side points dorsally. Its axial component is the cylinder radius
+/// divided by r, zero for an open hand or broad grip.
+/// A finger or thumb curves towards its side at the tip.
 /// For a curl the endpoints lie on opposite sides of a cylinder and
 /// the tapered finger sweeps a half turn towards `side`.
 #[derive(Clone,Copy,Debug,Default,PartialEq)]

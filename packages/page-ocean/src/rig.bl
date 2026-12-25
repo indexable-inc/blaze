@@ -90,7 +90,111 @@ fn each_liner_is_a_single_course_of_planking() {
     }
 }
 
+// The hand spans the wrist, thumb pad and metacarpal arch. Each station
+// has breadth, depth and axial normal, then the slope to the next ring.
+// In the cross section perpendicular to the shaft, one tangent plane
+// covers each strip. Both bounding rings must lie beyond that plane so
+// even the diagonals of the triangles will miss the shaft.
+const PALM: [[f64;5];10] = [
+    [-0.91,0.0,0.0,-1.0,-2.4],[-0.73,0.63,0.75,-0.77,-1.3],
+    [-0.43,0.84,1.04,-0.33,-0.20],[-0.10,0.95,1.08,-0.15,0.0],
+    [0.26,1.0,1.0,-0.06,0.65],[0.61,1.03,0.85,0.04,2.4],
+    [0.88,1.04,0.79,0.10,2.4],[1.0,0.99,0.73,0.28,2.4],
+    [1.18,0.76,0.54,0.80,2.4],[1.28,0.0,0.0,1.0,2.4],
+];
+
+fn palm_planes() -> [[f64;4];10] {
+    let mut result = [[0.0;4];10];
+    let mut last = PALM[0][4];
+    for (plane,[_,_,_,_,k]) in result.iter_mut().zip(PALM) {
+        *plane = [math::sqrt(1.0+last*last),-last,math::sqrt(1.0+k*k),-k];
+        last = k;
+    }
+    result
+}
+
+// Distance along a finger, radius multiplier, normal slope and crease.
+const DIGIT: [[f64;4];10] = [
+    [0.0,1.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,1.035,0.04,0.18],
+    [0.23,0.95,-0.04,0.0],[0.42,1.10,0.01,0.51],
+    [0.57,0.93,0.04,0.0],[0.74,1.055,0.06,0.38],
+    [1.0,0.94,0.04,0.0],[1.0,0.94,0.0,0.0],[1.0,0.94,0.0,0.0],
+];
+
+// The pads sweep a half-turn. Circumscribe their longest chord.
+fn pad_scale() -> f64 {
+    let mut gap = 0.0f64;
+    let mut last = 0.0;
+    for [t,_,_,_] in DIGIT {
+        gap = gap.max(t-last);
+        last = t;
+    }
+    1.0/math::cos(gap*core::f64::consts::PI*0.5)-1.0
+}
+
+// Project onto the cross section of the grip. Every triangle lies above
+// the segment joining the two lowest possible vertices of its rings.
+// Check the interior of that segment too, where the worst cut occurs.
+test strip_triangles_circumscribe_the_grip_from_wrist_to_fingertip {
+    use math::Vec3;
+    let up = Vec3::new(0.0,0.0,1.0);
+    let gap = |a:Vec3,b:Vec3| {
+        let (_,_,p,q) = math::closest_points_segment_segment(a,b,-up,up);
+        (p-q).length()
+    };
+    for scale in [0.8,1.0,1.2] {
+        let body = figure::Body { height:figure::HEIGHT*scale,..figure::Body::default() };
+        for radius in [0.008,0.016,0.023,0.030] {
+            let mut pose = figure::Pose::default();
+            pose.tangent = [up,-up];
+            pose.grip_radius = [radius;2];
+            let r = radius*scale;
+            let mut count = 0;
+            figure::parts(body,figure::Clothing::default(),pose,true,|part| {
+                if part.kind!=figure::Material::Palm { return; }
+                count += 1;
+                let len = (part.b-part.a).length();
+                let axis = (part.b-part.a)*(1.0/len);
+                let packed = part.r*axis.dot(part.side);
+                assert!((packed-r).abs()<1e-8);
+                let mut previous:Option<Vec3> = None;
+                let mut closest = f64::INFINITY;
+                for ([x,_,z,_,_],[a,b,c,d]) in PALM.into_iter().zip(palm_planes()) {
+                    let t = x.clamp(0.0,1.0);
+                    let travel = t*len+x.min(0.0)*part.r+(x-1.0).max(0.0)*part.s;
+                    let contact = (a*packed+b*travel).max(c*packed+d*travel);
+                    let depth = 0.42*z*(part.r+(part.s-part.r)*t);
+                    let heel = (0.55*part.r*(1.0-t)).max(contact+depth);
+                    let low = Vec3::new(travel,heel-depth,0.0);
+                    if let Some(p) = previous { closest = closest.min(gap(p,low)); }
+                    previous = Some(low);
+                }
+                assert!((closest-r).abs()<1e-7);
+            });
+            assert_eq!(count,2);
+            let mut previous:Option<Vec3> = None;
+            let mut closest = f64::INFINITY;
+            for [t,_,_,_] in DIGIT {
+                let (s,c) = sin_cos(core::f64::consts::PI*t);
+                let tip = Vec3::new(s,c,0.0)*(r*(1.0+pad_scale()));
+                if let Some(p) = previous { closest = closest.min(gap(p,tip)); }
+                previous = Some(tip);
+            }
+            assert!((closest-r).abs()<1e-7);
+        }
+    }
+}
+
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("const palmSections = array(")?;
+    for [x,y,z,w,_] in PALM { write!(out,"vec4f({x},{y},{z},{w}),")?; }
+    out.write_str(");\nconst palmPlanes = array(")?;
+    for [a,b,c,d] in palm_planes() {
+        write!(out,"vec4f({a},{b},{c},{d}),")?;
+    }
+    out.write_str(");\nconst digitSections = array(")?;
+    for [x,y,z,w] in DIGIT { write!(out,"vec4f({x},{y},{z},{w}),")?; }
+    writeln!(out,");\nconst padScale: f32 = {};",pad_scale() as f32)?;
     out.write_str("fn railLiner(i:u32) -> bool { return ")?;
     for (a,b) in LINERS {
         write!(out,"(i>={a}u && i<{b}u) || ")?;
@@ -515,17 +619,6 @@ fn earShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
     (*r).furl = -.55*hollow;
 }
 
-// The capsule supplies ten rings. A palm spans the wrist, the raised
-// ball of the thumb and a shallow arch across the metacarpals. Each
-// row holds the station, breadth, thickness and axial normal component.
-const palmSections = array<vec4f,10>(
-    vec4f(-.91,0.,0.,-1.),vec4f(-.73,.63,.75,-.77),
-    vec4f(-.43,.84,1.04,-.33),vec4f(-.10,.95,1.08,-.15),
-    vec4f(.26,1.,1.,-.06),vec4f(.61,1.03,.85,.04),
-    vec4f(.88,1.04,.79,.10),vec4f(1.,.99,.73,.28),
-    vec4f(1.18,.76,.54,.80),vec4f(1.28,0.,0.,1.)
-);
-
 fn palmShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
              r: ptr<function,Model>) {
     let q = palmSections[ring];
@@ -533,34 +626,38 @@ fn palmShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32
     let u0 = limb.a.w;
     let u1 = limb.b.w;
     let width = mix(u0,u1,t);
-    let depth = .72*limb.side.w;
+    let held = limb.side.w>.775;
+    let depth = select(.72*limb.side.w,.42,held);
     let travel = t*len+min(0.,q.x)*u0+max(0.,q.x-1.)*u1;
-    let heel = select(0.,.55*u0,limb.side.w>.775);
+    let grip = dot(limb.side.xyz,d);
+    var heel = 0.;
+    var slope = 0.;
+    if held {
+        // Ring axes d and s are perpendicular to the grip. The shaft
+        // axis is e, so lateral shaping cannot reduce the clearance.
+        let planes = palmPlanes[ring];
+        let p = vec2f(grip*u0,travel);
+        let contact = max(dot(planes.xy,p),dot(planes.zw,p));
+        let back = .55*u0*(1.-t);
+        heel = max(back,contact+width*q.z*depth);
+        slope = select(.55*u0/len,-.5*(planes.y+planes.w),heel>back);
+    }
     let c = limb.capsule.xy;
-    // The sign of the thumb is carried by the unprojected side length.
-    let thumb = select(1.,-1.,length(limb.side.xyz)>1.05);
+    let thumb = select(1.,-1.,length(limb.side.xyz-d*grip)>1.05);
     let pad = smoothstep(-.25,.85,thumb*c.y)*(1.-smoothstep(.08,.92,t));
     let inside = max(0.,-c.x);
     let arch = .13*c.y*c.y;
     let lateral = c.y*(1.+.13*c.x*c.x+.06*pad);
-    let dorsal = c.x*(1.+.18*c.y*c.y)-arch-.25*pad*inside;
+    let curve = c.x*(1.+.18*c.y*c.y)-arch-.25*pad*inside;
+    let dorsal = select(curve,max(-1.,curve),held);
     let section = width*(q.y*lateral*e+q.z*depth*dorsal*s);
-    (*r).l = limb.a.xyz+d*travel+s*(heel*(1.-t))+section;
-    let tilt = q.w+heel*c.x*t*(1.-t)*4./max(len,.01);
+    (*r).l = limb.a.xyz+d*travel+s*heel+section;
+    let tilt = q.w+slope*c.x*t*(1.-t)*4.;
     let n = s*(c.x*q.z/depth)+e*(c.y*q.y*(1.+.20*c.x)) + d*tilt;
     (*r).n = u.body*normalize(n);
     (*r).x = vec2f(.44*inside*q.z,-3.);
     (*r).furl = -.18*inside*select(0.,1.,ring==3u || ring==6u);
 }
-
-// Two cap rings at either end leave six stations for the three bones.
-// Station, radius multiplier, slope at the knuckle, crease strength.
-const digitSections = array<vec4f,10>(
-    vec4f(0.,1.,0.,0.),vec4f(0.,1.,0.,0.),vec4f(0.,1.035,.04,.18),
-    vec4f(.23,.95,-.04,0.),vec4f(.42,1.10,.01,.51),
-    vec4f(.57,.93,.04,0.),vec4f(.74,1.055,.06,.38),
-    vec4f(1.,.94,.04,0.),vec4f(1.,.94,0.,0.),vec4f(1.,.94,0.,0.)
-);
 
 fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
                r: ptr<function,Model>) {
@@ -582,14 +679,13 @@ fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f
     var along: vec3f;
     var slope = (limb.a.w-limb.b.w)/len;
     if held {
-        // Keep the inner envelope exactly on the cylinder. An enlarged
-        // joint thickens the back of the finger without lifting its pad.
+        // Keep the inner facets tangent without inflating the nails.
         let radius = max(0.,.5*(len-limb.a.w-limb.b.w));
         let axis = limb.a.xyz+d*(radius+limb.a.w);
         let angle = 3.14159265*t;
         outer = s*sin(angle)-d*cos(angle);
         along = d*sin(angle)+s*cos(angle);
-        center = axis+outer*(radius+thick);
+        center = axis+outer*(radius+thick+radius*padScale*max(-c.x,0.));
         slope = (limb.a.w-limb.b.w)*(1.+c.x)/(3.14159265*(radius+thick));
     } else {
         // Side points into the curl. Arch away from it between the

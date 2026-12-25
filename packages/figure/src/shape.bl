@@ -191,10 +191,13 @@ impl<F:FnMut(Part)> Model<F> {
         let end = hand.knuckles(side);
         let axis = unit(end-hand.palm);
         let dorsal = unit(axis*axis.dot(hand.normal)-hand.normal);
-        // The sign of the thumb side must survive mirroring. Preserve
-        // the dorsal direction and encode handedness in its length.
+        // The projected length carries handedness. Use the remaining
+        // axial component for the grip radius in units of palm width,
+        // so uniform scaling preserves both the hand and its hollow.
         let marker = if axis.cross(dorsal).dot(hand.span)<0.0 { 1.1 } else { 1.0 };
-        self.limb(hand.palm,end,0.036,0.043,skin,dorsal*marker,if hand.radius>0.0 {0.79} else {0.76},Material::Palm);
+        let radius = 0.036;
+        let guide = dorsal*marker+axis*(hand.radius/radius);
+        self.limb(hand.palm,end,radius,0.043,skin,guide,if hand.radius>0.0 {0.79} else {0.76},Material::Palm);
     }
 
     fn fingers(mut self, hand:Hand, side:f64, skin:Color) {
@@ -691,6 +694,39 @@ test reaching_for_a_distant_handle_keeps_the_fingers_open {
     });
     assert!(!pose.holds(0,solved.hands[0]));
     assert!((solved.hands[0]-pose.hands[0]).length()>0.40);
+}
+
+test the_palm_carries_only_the_contact_that_the_fingers_close_on {
+    let mut pose = Pose::default();
+    let targets = pose.hands;
+    let axis = unit(Vec3::new(0.3,0.2,1.0));
+    for radius in [0.016,0.023] {
+        pose.grip_radius = [radius;2];
+        for (guided,near) in [(false,true),(true,false),(true,true),(false,true),(true,true)] {
+            pose.tangent = if guided { [axis,-axis] } else { [Vec3::ZERO;2] };
+            pose.hands = if near { targets } else { [AHEAD*1.5;2] };
+            let held = guided && near;
+            let mut palms = 0;
+            let mut curls = 0;
+            parts(Body::default(),Clothing::default(),pose,true,|p| {
+                if p.kind==Material::Curl { curls += 1; }
+                if p.kind!=Material::Palm { return; }
+                palms += 1;
+                let d = unit(p.b-p.a);
+                let grip = d.dot(p.side);
+                let dorsal = p.side-d*grip;
+                assert_eq!(p.flat>0.775,held);
+                let expected = if held { radius } else { 0.0 };
+                assert!((grip*p.r-expected).abs()<1e-8);
+                if held {
+                    assert!(axis.dot(d).abs()<1e-8 && axis.dot(dorsal).abs()<1e-8);
+                    assert!(axis.cross(d.cross(dorsal)).length()<1e-8);
+                }
+            });
+            assert_eq!(palms,2);
+            assert_eq!(curls,if held {8} else {0});
+        }
+    }
 }
 
 #[test]
