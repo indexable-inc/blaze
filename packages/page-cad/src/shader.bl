@@ -1,0 +1,257 @@
+//! The field, ray march, lighting and shadow are common to the two APIs.
+//! Only signatures, local declarations and the surface bindings differ.
+
+#[derive(Clone, Copy)]
+type Api { Gl | Gpu }
+
+#[derive(Clone, Copy)]
+type Kind { Scalar | Vector | Matrix }
+
+impl Kind {
+    fn spelling(self, api: Api) -> &'static str {
+        match (api, self) {
+            (Api::Gl, Kind::Scalar) => "float",
+            (Api::Gl, Kind::Vector) => "vec3",
+            (Api::Gl, Kind::Matrix) => "mat2",
+            (Api::Gpu, Kind::Scalar) => "f32",
+            (Api::Gpu, Kind::Vector) => "vec3f",
+            (Api::Gpu, Kind::Matrix) => "mat2x2f",
+        }
+    }
+}
+
+impl Api {
+    fn begin(self, out: &mut impl core::fmt::Write, result: Kind, name: &str, args: &[(Kind, &str)]) -> core::fmt::Result {
+        let result = result.spelling(self);
+        match self {
+            Self::Gl => write!(out, "{result} {name}(")?,
+            Self::Gpu => write!(out, "fn {name}(")?,
+        }
+        for (i, (kind, arg)) in args.iter().enumerate() {
+            if i != 0 { out.write_str(", ")?; }
+            let ty = kind.spelling(self);
+            match self {
+                Self::Gl => write!(out, "{ty} {arg}")?,
+                Self::Gpu => write!(out, "{arg}: {ty}")?,
+            }
+        }
+        match self {
+            Self::Gl => out.write_str(") {"),
+            Self::Gpu => write!(out, ") -> {result} {{"),
+        }
+    }
+}
+
+fn look(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str(r#"#version 300 es
+precision highp float;
+precision highp int;
+uniform float model[8];
+uniform float night;
+uniform vec2 res;
+uniform vec2 jit;
+in vec2 v;
+out vec4 o;
+const float PI = 3.14159265;
+"#)?;
+    scene(mut *out, Api::Gl)
+}
+
+fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str(r#"
+struct Vertex { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+
+@vertex fn triangle(@builtin(vertex_index) i: u32) -> Vertex {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return Vertex(vec4f(uv * 2. - vec2f(1.), 0., 1.), uv);
+}
+
+@group(0) @binding(1) var image: texture_2d<f32>;
+@fragment fn paste(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    return textureLoad(image, vec2i(pixel.xy), 0);
+}
+
+struct Frame { section: vec4f, radii: vec4f, res: vec2f, jit: vec2f, night: f32 }
+@group(0) @binding(0) var<uniform> frame: Frame;
+var<private> model: array<f32, 8>;
+var<private> night: f32;
+const PI: f32 = 3.14159265;
+"#)?;
+    scene(mut *out, Api::Gpu)
+}
+
+fn scene(out: &mut impl core::fmt::Write, api: Api) -> core::fmt::Result {
+    use Kind::{Scalar as F, Vector as V, Matrix as M};
+    let (f, v2, v3, m2, int, cast, matrix) = match api {
+        Api::Gl => ("float", "vec2", "vec3", "mat2", "int", "float", "mat2"),
+        Api::Gpu => ("var", "var", "var", "var", "var", "f32", "mat2x2f"),
+    };
+    api.begin(mut *out, F, "hub", &[(F, "r")])?;
+    out.write_str(" return .075 + .70 * exp(-pow(r / .40, 2.2) * 1.15); }\n")?;
+    api.begin(mut *out, F, "rim", &[(F, "r")])?;
+    out.write_str(" return .20 + .60 * exp(-pow(max(r - .40, 0.) / .27, 1.7)); }\n")?;
+    api.begin(mut *out, F, "joinRound", &[(F, "x"), (F, "y"), (F, "k")])?;
+    write!(out, r#"
+    {f} h = max(k - abs(x - y), 0.) / k;
+    return min(x, y) - h * h * k * .25;
+}}
+"#)?;
+    // A reversed smoothstep has undefined results on both APIs.
+    api.begin(mut *out, F, "fade", &[(F, "high"), (F, "low"), (F, "x")])?;
+    write!(out, r#"
+    {f} t = clamp((x - high) / (low - high), 0., 1.);
+    return t * t * (3. - 2. * t);
+}}
+"#)?;
+    // Repeat a tapered section in angle, correcting the width for the spiral's slope.
+    api.begin(mut *out, F, "fin", &[(V, "p"), (F, "r"), (F, "th"), (F, "phase"), (F, "start")])?;
+    write!(out, r#"
+    {f} twist = model[1];
+    {f} lean = .55 * smoothstep(.30, .85, p.z) * fade(.75, .25, r);
+    {f} sweep = twist * (1.35 * (r - .25) - lean);
+    {f} pitch = 2. * PI / model[0];
+    {f} a = th - sweep - phase + pitch * .5;
+    {f} d = a - pitch * floor(a / pitch) - pitch * .5;
+    {f} slope = twist * 1.35 * r;
+    {f} width = mix(model[6], model[7], smoothstep(.1, .75, p.z));
+    {f} edge = abs(d) * r / sqrt(1. + slope * slope) - width;
+    {f} top = (p.z - rim(r) + max(start - r, 0.) * 2.) * .6;
+    return max(max(edge, top), max(r - model[5], start - .05 - r));
+}}
+"#)?;
+    api.begin(mut *out, F, "field", &[(V, "p")])?;
+    let atan = match api { Api::Gl => "atan", Api::Gpu => "atan2" };
+    write!(out, r#"
+    {f} r = length(p.xy);
+    {f} h = hub(r);
+    {f} slope = (hub(r + .001) - h) / .001;
+    {f} body = max(max((p.z - h) / sqrt(1. + slope * slope), r - 1.), -p.z);
+    body = max(body, p.z - .735);
+    if (r > 1.25 || p.z > 1.) {{ return max(body, .05); }}
+    {f} th = {atan}(p.y, p.x);
+    {f} fins = min(fin(p, r, th, 0., model[3]), fin(p, r, th, PI / model[0], model[4]));
+    body = max(joinRound(body, fins, .055), p.z - .86);
+
+    // Raised shaft collar, bored through with a square keyway.
+    {f} collar = max(r - .155, abs(p.z - .42) - .36);
+    body = joinRound(body, collar, .03);
+    body = max(body, .088 + .02 * smoothstep(.76, .785, p.z) - r);
+    {f} key = max(abs(p.x) - .026, abs(p.y - .09) - .035);
+    return max(body, -key);
+}}
+"#)?;
+    api.begin(mut *out, V, "normalAt", &[(V, "p")])?;
+    write!(out, r#"
+    {v2} k = vec2(1., -1.);
+    {f} e = .0012;
+    return normalize(k.xyy * field(p + k.xyy * e) + k.yyx * field(p + k.yyx * e)
+                   + k.yxy * field(p + k.yxy * e) + k.xxx * field(p + k.xxx * e));
+}}
+"#)?;
+    api.begin(mut *out, F, "shadow", &[(V, "p"), (V, "light")])?;
+    write!(out, r#"
+    {f} r = 1.;
+    {f} t = .025;
+    for ({int} i = 0; i < 56; i++) {{
+        {f} d = field(p + light * t);
+        r = min(r, d * 7. / t);
+        t += clamp(d * .55, .007, .09);
+        if (r < .004 || t > 2.2) {{ break; }}
+    }}
+    r = clamp(r, 0., 1.);
+    return r * r * (3. - 2. * r);
+}}
+"#)?;
+    api.begin(mut *out, V, "room", &[(V, "r"), (F, "b")])?;
+    write!(out, r#"
+    {f} s = smoothstep(.30 - b, .62 + b, dot(r, normalize(vec3(-.75, .35, .95))));
+    {f} t = smoothstep(.80 - b, .90 + b * .6, dot(r, normalize(vec3(.95, -.25, .55))));
+    {f} g = smoothstep(-.25, .7, r.z);
+    {f} slit = fade(.10 + b, .02, abs(r.y + .55 + r.x * .15)) * smoothstep(0., .3, r.z);
+    return vec3(.13, .137, .15) + vec3(.30, .31, .33) * g + vec3(1.30, 1.26, 1.20) * s
+         + vec3(.75, .85, 1.) * t * .8 + vec3(slit * .35);
+}}
+"#)?;
+    api.begin(mut *out, V, "metal", &[(V, "p"), (V, "d"), (V, "light"), (M, "turn")])?;
+    write!(out, r#"
+    {v3} n = normalAt(p);
+    {f} r = length(p.xy);
+    // Concentric tool marks catch the light on the lathed, horizontal faces.
+    {v2} q = p.xy / max(r, 1e-3);
+    {v2} cut = q * sin(r * 330.) * .055 * smoothstep(.6, .95, n.z) * smoothstep(.17, .22, r);
+    n = normalize(n + vec3(cut, 0.));
+    {f} ao = 0.;
+    {f} k = 1.;
+    for ({int} i = 1; i < 6; i++) {{
+        {f} s = {cast}(i) * .045;
+        ao += (s - field(p + n * s)) * k;
+        k *= .72;
+    }}
+    ao = clamp(1. - ao * 3.4, 0., 1.);
+    ao *= ao * .6 + .4;
+    {v3} refl = reflect(d, n);
+    {v3} world = vec3(transpose(turn) * refl.xy, refl.z);
+    {f} occ = mix(.22, 1., clamp(field(p + refl * .16) / .16, 0., 1.));
+    {f} shade = shadow(p + n * .004, light);
+    {v3} albedo = vec3(.90, .905, .915);
+    {f} fresnel = pow(1. - clamp(dot(n, -d), 0., 1.), 5.);
+    {v3} color = albedo * room(world, .26) * occ * mix(.45, 1., ao) * .72
+               + albedo * .30 * ao * (.4 + .6 * n.z)
+               + albedo * max(dot(n, light), 0.) * shade * .36 + vec3(fresnel * .25 * ao);
+    color += vec3(pow(max(dot(refl, light), 0.), 70.) * shade * .8);
+    color *= mix(1., .9, night);
+    color = color * (vec3(1.) + color * .15) / (vec3(1.) + color * .42) * 1.22;
+    return pow(max(color, vec3(0.)), vec3(.86));
+}}
+"#)?;
+    match api {
+        Api::Gl => out.write_str("vec4 trace(vec2 pixel) {")?,
+        Api::Gpu => out.write_str(r#"
+@fragment fn look(@location(0) pixel: vec2f) -> @location(0) vec4f {
+    let a = frame.section;
+    let b = frame.radii;
+    model = array<f32, 8>(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+    night = frame.night;
+    let res = frame.res;
+    let jit = frame.jit;"#)?,
+    }
+    write!(out, r#"
+    {v2} u = (pixel * 2. - vec2(1.) + jit / res * 2.) * vec2(res.x / res.y, 1.);
+    {v3} f = vec3(0., sin(.83), -cos(.83));
+    {v3} x = vec3(1., 0., 0.);
+    {v3} y = cross(x, f);
+    {v3} eye = vec3(0., 0., .23) - f * 6.4;
+    {v3} ray = normalize(f * 5. + x * u.x + y * u.y);
+    {v3} light = normalize(vec3(-.62, .42, 1.05));
+    {f} C = cos(model[2]);
+    {f} S = sin(model[2]);
+    {m2} turn = {matrix}(C, -S, S, C);
+    eye = vec3(turn * eye.xy, eye.z);
+    ray = vec3(turn * ray.xy, ray.z);
+    light = vec3(turn * light.xy, light.z);
+    {f} t = max((1.02 - eye.z) / ray.z, 0.);
+    {f} ground = -eye.z / ray.z;
+    for ({int} i = 0; i < 130; i++) {{
+        {v3} p = eye + ray * t;
+        {f} h = field(p);
+        if (h < .0009) {{
+            return vec4(metal(p, ray, light, turn), 1.);
+        }}
+        t += h * .62;
+        if (t > ground) {{ break; }}
+    }}
+
+    {v3} q = eye + ray * ground;
+    {f} r = length(q.xy);
+    {f} s = 1.;
+    if (r < 2.6) {{ s = shadow(q + vec3(0., 0., .002), light); }}
+    {f} ao = mix(.35, 1., smoothstep(.86, 1.32, r));
+    {f} dim = 1. - mix(.42, 1., s) * mix(.72, 1., ao);
+    {f} edge = min(min(pixel.x, 1. - pixel.x), min(pixel.y, 1. - pixel.y));
+    {f} alpha = clamp(dim * mix(.95, 1.25, night), 0., .92);
+    return vec4(0., 0., 0., alpha * fade(2.6, 1.9, r) * smoothstep(0., .10, edge));
+}}
+"#)?;
+    if let Api::Gl = api { out.write_str("void main() { o = trace(v); }\n")?; }
+    Ok(())
+}

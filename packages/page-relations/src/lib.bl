@@ -110,7 +110,7 @@ type Mobile(
     tags: [Tag; FIRST+40], held: usize, over: usize, seen: usize, pressed: usize,
     until: f64, turn: usize, last: f64, font: f64,
     log: watch::Report, order: [usize;JOBS], px: f64, py: f64, dx: f64, dy: f64,
-    paper: Option<Paper>, matching: usize,
+    paper: Option<Paper>, matching: usize, picked_up: bool,
 )
 
 #[derive(Clone, Copy)]
@@ -120,7 +120,12 @@ impl Mobile {
     fn new() -> Mobile {
         Mobile { tags: [Tag::default(); FIRST+40], held: 0, over: 0, seen: 0, pressed: 0, until: 0.0, turn: 0,
             last: 0.0, font: 0.0, log: watch::report(page_ship::Watch::default()),
-            order: [FREE;JOBS], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0, paper: None, matching: 0 }
+            order: [FREE;JOBS], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0, paper: None, matching: 0, picked_up: false }
+    }
+
+    /// A tag can be picked up and released between two paints.
+    pub fn next_effect(mut self) -> Option<(u32,f64,f64,f64,f64)> {
+        core::mem::take(mut self.picked_up).then_some((3,0.16,1.3,0.0,0.0))
     }
 
     fn sync(mut self, crew: page_ship::Watch) { self.log = watch::report(crew); }
@@ -142,6 +147,7 @@ impl Mobile {
                     // A tap can end and leave the element between paints.
                     self.pressed = i;
                     self.held = i;
+                    self.picked_up = true;
                     self.dx = tag.x - x;
                     self.dy = tag.y - y;
                 }

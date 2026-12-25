@@ -53,7 +53,7 @@ impl Balls {
         at
     }
 
-    fn settle(mut self, mut s: Turn, h: f64) {
+    fn settle(mut self, mut s: Turn, h: f64, mut effects: Effects) {
         for b in &mut self.all[..self.len] {
             let vx = (b.x-b.ox)*0.9985;
             let vy = (b.y-b.oy)*0.9985;
@@ -99,6 +99,8 @@ impl Balls {
                         merged = true;
                         self.chain += 1;
                         s.points += a.kind as u32 * self.chain;
+                        let steps=(a.kind-1) as f64*2.0+self.chain as f64;
+                        effects.beep(220.0*math::pow(2.0,steps/6.0),0.2,0.16);
                         break;
                     }
                     let (nx, ny) = (dx/d, dy/d);
@@ -147,7 +149,7 @@ impl Balls {
         }
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         if f.first {
             self.len = 0;
             self.next = 0;
@@ -175,16 +177,17 @@ impl Balls {
                 self.after = (math::pow(s.random(),1.4)*4.4) as usize;
                 self.chain = 0;
                 self.wait = 0.5;
+                effects.beep(180.0,0.12,0.07);
             }
             // Verlet carries the last displacement even when gravity is zero.
             // A repaint with no elapsed time must not advance the pile.
             if f.dt > 0.0 {
-                for _ in 0..5 { self.settle(mut s, f.dt/5.0); }
+                for _ in 0..5 { self.settle(mut s, f.dt/5.0, mut effects); }
             }
             self.sparks.tick(f.dt,true);
             let high = self.all[..self.len].iter().any(|b| b.age > 1.2 && b.y-R[b.kind%9] < -4.6);
             self.high = if high { self.high + f.dt } else { 0.0 };
-            if self.high > 1.6 || self.len > 90 { s.over = 0.001; }
+            if self.high > 1.6 || self.len > 90 { s.over = 0.001; effects.beep(70.0,0.3,0.6); }
         }
         if f.skip { return Ok(()); }
         out.write_str(r##"<rect x="-5.28" y="-4.8" width="10.56" height="11.7" rx=".7" fill="#00000014"/><path d="M-5.1-4.8V6.1Q-5.1 6.7-4.5 6.7H4.5Q5.1 6.7 5.1 6.1V-4.8" fill="none" stroke="#151515" stroke-width=".16" stroke-linecap="round"/>"##)?;
@@ -251,7 +254,7 @@ impl Pile {
         self.count = (self.count+1)%8;
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         if f.first {
             self = Self::default();
             self.blocks[0] = Slab(x:0.0,z:0.0,w:4.0,d:4.0);
@@ -281,10 +284,12 @@ impl Pile {
             if off.abs() >= width {
                 s.over = 0.001;
                 self.release(moving,n);
+                effects.beep(80.0,0.3,0.6);
             } else {
                 if off.abs() < 0.16 {
                     self.streak += 1;
                     self.glow = 1.0;
+                    effects.beep(330.0*math::pow(2.0,self.streak.min(12) as f64/6.0),0.2,0.25);
                     if self.streak > 2 {
                         if z { b.d = (b.d+0.25).min(4.0); } else { b.w = (b.w+0.25).min(4.0); }
                     }
@@ -294,6 +299,7 @@ impl Pile {
                     if z { moving.z += shift; moving.d = off.abs(); b.z += off*0.5; b.d -= off.abs(); }
                     else { moving.x += shift; moving.w = off.abs(); b.x += off*0.5; b.w -= off.abs(); }
                     self.release(moving,n);
+                    effects.beep(200.0,0.15,0.09);
                 }
                 s.points = n;
                 self.blocks[n as usize%32] = b;

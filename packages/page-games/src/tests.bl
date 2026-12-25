@@ -8,6 +8,86 @@ fn gallery() -> std::boxed::Box<Arcade> {
 }
 
 #[test]
+fn only_a_playing_game_reports_effects_and_each_is_consumed_once() {
+    let mut games=gallery();
+    let mut image=std::string::String::new();
+    for id in 0..7 {
+        while !prepare(mut games,id,1.5) {assert_eq!(next_effect(mut games),None);}
+        image.clear();
+        draw(mut games,&mut image,id,0.0,1.5,true).unwrap();
+        assert_eq!(next_effect(mut games),None);
+    }
+    pointer(mut games,0,1,0.5,0.5);
+    pointer(mut games,0,2,0.5,0.5);
+    draw(mut games,&mut image,0,0.0,1.5,false).unwrap();
+    assert_eq!(next_effect(mut games),Some((19,180.0,0.12,0.07,0.0)));
+    assert_eq!(next_effect(mut games),None);
+}
+
+#[test]
+fn swarm_keeps_both_level_events_before_the_bonus_hits() {
+    let mut games=gallery();
+    let mut image=std::string::String::new();
+    draw(mut games,&mut image,1,0.0,1.5,false).unwrap();
+    let crowd=&mut games.crowds[0];
+    crowd.fire=0.5;
+    crowd.xp=9;
+    crowd.foes[0][0].x=3.0;
+    crowd.foes[0][0].y=0.0;
+    draw(mut games,&mut image,1,0.016,1.5,false).unwrap();
+    assert_eq!(next_effect(mut games),Some((19,520.0,0.2,0.12,0.0)));
+    assert_eq!(next_effect(mut games),Some((19,780.0,0.2,0.24,0.0)));
+    let (kind,hz,v,duration,wait)=next_effect(mut games).unwrap();
+    assert_eq!((kind,v,duration,wait),(19,0.05,0.05,0.0));
+    assert!((130.0..190.0).contains(&hz));
+    assert_eq!(next_effect(mut games),None);
+}
+
+#[test]
+fn the_sandbox_reports_only_palette_taps_and_closing_discards_pending_events() {
+    let mut games=gallery();
+    let mut image=std::string::String::new();
+    key(mut games,4,10,true);
+    draw(mut games,&mut image,4,0.0,1.5,false).unwrap();
+    assert_eq!(next_effect(mut games),None);
+    pointer(mut games,4,1,0.5-42.5/207.0,1.0-8.0/138.0);
+    draw(mut games,&mut image,4,0.016,1.5,false).unwrap();
+    assert_eq!(next_effect(mut games),Some((19,360.0,0.15,0.05,0.0)));
+    pointer(mut games,4,1,0.5+42.5/207.0,1.0-8.0/138.0);
+    draw(mut games,&mut image,4,0.032,1.5,false).unwrap();
+    assert_eq!(games.boxes[0].brush,6);
+    clear_input(mut games,4);
+    assert_eq!(next_effect(mut games),None);
+}
+
+#[test]
+fn the_finish_and_the_players_food_report_once() {
+    let mut games=gallery();
+    let mut image=std::string::String::new();
+    draw(mut games,&mut image,5,0.0,1.5,false).unwrap();
+    games.tracks[0].near=223;
+    games.tracks[0].half=true;
+    games.tracks[0].car=games.tracks[0].at(0);
+    draw(mut games,&mut image,5,0.016,1.5,false).unwrap();
+    assert_eq!(next_effect(mut games),Some((19,660.0,0.2,0.2,0.0)));
+    assert_eq!(next_effect(mut games),None);
+    draw(mut games,&mut image,6,0.0,1.5,false).unwrap();
+    let pit=&mut games.snakes[0];
+    pit.food.count=2;
+    for i in 0..2 {
+        let p=pit.worms[i].at(0);
+        let item=&mut pit.food.items[0][i];
+        item.x=p.x;
+        item.y=p.y;
+        item.value=1.0;
+    }
+    let len=pit.worms[0].len;
+    draw(mut games,&mut image,6,0.016,1.5,false).unwrap();
+    assert_eq!(next_effect(mut games),Some((19,500.0+(len+0.7)*3.0,0.06,0.05,0.0)));
+    assert_eq!(next_effect(mut games),None);
+}
+
+#[test]
 fn each_tile_plays_and_its_own_game_survives_a_change_of_tile() {
     let mut games = gallery();
     let mut image = std::string::String::new();
@@ -141,7 +221,7 @@ fn plop_separates_almost_coincident_centers_along_a_unit_normal() {
     let mut turn = Turn::default();
     b.add(0.0,0.0,0,0.0);
     b.add(0.0001,0.0,1,0.0);
-    b.settle(mut turn,0.0);
+    b.settle(mut turn,0.0,&mut Effects::default());
     let distance = b.all[1].x-b.all[0].x;
     // Each of three constraint passes closes 80 percent of the overlap.
     assert!((distance-(0.96-(0.96-0.0001)*0.008)).abs() < 1e-9);
@@ -308,9 +388,18 @@ fn a_quick_tap_releases_the_first_swing() {
     pointer(mut games, 2, 1, 0.5, 0.5);
     draw(mut games, &mut image, 2, 0.0, 1.5, false).unwrap();
     assert_eq!(games.ropes[0].hook, 1);
+    // The initial hook is already attached when a round opens.
+    assert_eq!(next_effect(mut games),None);
     pointer(mut games, 2, 2, 0.5, 0.5);
     draw(mut games, &mut image, 2, 0.016, 1.5, false).unwrap();
     assert_eq!(games.ropes[0].hook, -1);
+    assert_eq!(next_effect(mut games),Some((19,300.0,0.12,0.08,0.0)));
+    pointer(mut games, 2, 1, 0.5, 0.5);
+    draw(mut games, &mut image, 2, 0.048, 1.5, false).unwrap();
+    assert_eq!(next_effect(mut games),None);
+    draw(mut games, &mut image, 2, 0.080, 1.5, false).unwrap();
+    assert!(games.ropes[0].hook>=0);
+    assert_eq!(next_effect(mut games),Some((19,520.0,0.12,0.05,0.0)));
 }
 
 #[test]
@@ -325,6 +414,7 @@ fn overhang_shows_the_next_slab_on_the_frame_of_the_cut() {
     draw(mut games, &mut image, 3, 0.0, 1.5, false).unwrap();
     let top = games.piles[0].blocks[1];
     let cut = games.piles[0].falls[0].block;
+    assert_eq!(next_effect(mut games),Some((19,200.0,0.15,0.09,0.0)));
     assert!((top.d-1.3).abs() < 1e-8);
     assert!((top.z-1.35).abs() < 1e-8);
     assert!((cut.d-2.7).abs() < 1e-8);
