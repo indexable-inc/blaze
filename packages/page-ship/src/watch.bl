@@ -903,7 +903,8 @@ fn squall_then_change_of_course_then_calm() {
         }
     }
     assert!(reefed);
-    assert_eq!(crew.set[..11],[1.0;11]);
+    assert_eq!(crew.set[..11],[1.0;11],"unfinished routes (job, from, to, position, offset, wait) {:?}",
+        crew.hands.map(|q|q.path.next().map(|leg|(q.slot,q.path.n,leg.n,q.path.at,q.offset,q.queued))));
     assert!(crew.water < 0.2,"{}",crew.water);
 }
 
@@ -1004,7 +1005,8 @@ fn hands_wait_on_the_planks_until_they_can_reach_a_shroud() {
                 waiting+=1;
                 assert!((z-inside[2]).abs()<0.08);
                 assert!(pose.hands.iter().all(|p| p.z<1.2));
-                assert!(pose.feet.iter().all(|p| p.z.abs()<0.12));
+                assert!(pose.feet.iter().all(|p| p.z.abs()<0.12),
+                    "lifted boots while waiting {i} tick {tick} at {:?}, feet {:?}",q.path.at,pose.feet);
             }
         }
     }

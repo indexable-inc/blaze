@@ -266,7 +266,10 @@ fn the_crew_walk_to_the_pump_and_the_strike_before_they_can_help() {
             peak = peak.max(fire.site(0)[4]);
             if fire.site(0)[4]==0.0 && fire.site(0)[5]==0.0 { break; }
         }
-        assert!(pumping && water && repaired && peak<1.0,"{at:?} peak {peak}");
+        assert!(pumping && water && repaired && peak<1.0,
+            "{at:?} peak {peak}, pumped {pumping}, threw water {water}, repaired {repaired}, responders {:?}",
+            fire.responders(0).map(|id|id.and_then(|i|watch.hands.get(i))
+                .map(|q|(q.slot,q.path.n,q.path.next().map(|l|l.n),q.path.at,q.offset,q.queued))));
         assert_eq!(fire.site(0)[3..],[0.0;5]);
         assert!(watch.hands.iter().all(|q|!q.responding));
     }
