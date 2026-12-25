@@ -71,8 +71,8 @@ fn leg(root: Vec3, target: Vec3, scale: f64, sign: f64) -> (Vec3,Vec3) {
 const DIGITS: [(f64,f64,f64,f64,f64);4] = [
     (0.030,0.005,0.065,0.0108,0.013),
     (0.009,0.009,0.071,0.0112,0.019),
-    (-0.012,0.005,0.066,0.0103,0.024),
-    (-0.031,-0.005,0.051,0.0090,0.026),
+    (-0.011,0.005,0.066,0.0103,0.024),
+    (-0.029,-0.005,0.051,0.0090,0.026),
 ];
 
 impl Body {
@@ -229,15 +229,18 @@ impl<F:FnMut(Part)> Model<F> {
             // either hand and the pad flattens against the handle.
             let inward = unit((tip-root).cross(span))*(-side);
             self.limb(root,tip,0.019,0.0115,skin,inward,0.82,Material::Thumb);
-            for (offset,arch,_,r,_) in DIGITS {
-                // Roll each knuckle a little around the same line. Its
-                // pad stays tangent to the material throughout the curl.
+            for (offset,arch,length,r,_) in DIGITS {
+                // The pad compresses against the handle. Measure usable
+                // arc at the bone, then stop when the fingertip runs out
+                // of reach or meets the opposing thumb.
                 let center = palm+span*offset;
-                let (sn,cs) = math::sin_cos(-arch/(hand.radius+r));
+                let sweep = (length/(hand.radius+0.76*r)).min(core::f64::consts::PI);
+                let (sn,cs) = math::sin_cos(-(0.5*arch+0.0035)/(hand.radius+r));
                 let outward = fingers*cs+normal*sn;
                 let base = center+outward*(hand.radius+r);
-                let tip = center-outward*(hand.radius+r*0.80);
-                self.limb(base,tip,r,r*0.80,skin,normal*cs-fingers*sn,1.0,Material::Curl);
+                let pad = r*(0.80+4.0*(length-0.060));
+                let opposite = center-outward*(hand.radius+pad);
+                self.limb(base,opposite,r,pad,skin,(normal*cs-fingers*sn)*sweep,1.0,Material::Curl);
             }
             return;
         }
@@ -761,6 +764,7 @@ fn gripping_a_cylinder_wraps_four_fingers_without_moving_the_wrist() {
         let mut count = 0;
         let mut curls = 0;
         let mut grips = 0;
+        let mut sweeps = [0.0;4];
         let loaded = parts(body,clothes,pose,true,|p| {
             count += 1;
             if p.kind==Material::Thumb && p.flat<1.0 {
@@ -770,6 +774,7 @@ fn gripping_a_cylinder_wraps_four_fingers_without_moving_the_wrist() {
                 assert!(p.side.dot(origin-(p.a+p.b)*0.5)>0.0);
             }
             if p.kind==Material::Curl {
+                *sweeps.get_mut(curls).unwrap() = p.side.length();
                 curls += 1;
                 assert_eq!(p.instance()[15],-4.0);
                 let chord = p.b-p.a;
@@ -780,6 +785,8 @@ fn gripping_a_cylinder_wraps_four_fingers_without_moving_the_wrist() {
             }
         });
         assert_eq!(curls,4);
+        assert!(sweeps[1]>sweeps[2] && sweeps[2]>sweeps[0]);
+        assert!(sweeps[0]>sweeps[3]+0.20);
         assert_eq!(grips,1);
         assert_eq!(count,ordinary);
         assert_eq!(loaded,joints);

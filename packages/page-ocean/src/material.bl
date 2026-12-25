@@ -575,8 +575,8 @@ fn wetVarnish(i: Model, pixel: Footprint, height: f32, view: vec3f) -> vec3f {
     return sky * wet * (.008+.04*fresnel+.102*broken) * (.82-.59*u.gale);
 }
 
-// The face owns a separate latitude interval. On exposed limbs the hand
-// mesh stores pad shelter in x and a signed nail or fold weight in furl.
+// The face owns a separate latitude interval. Hand details share the
+// skin lighting of the forearm, including the close contact filter.
 fn limbSkin(i: Model) -> bool {
     return i.m==10. && abs(i.x.y+3.)<.015;
 }
@@ -715,20 +715,7 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
         }
         return light;
     }
-    var finish = dressed(i, pixel, view, n);
-    if limbSkin(i) {
-        let resolve = 1.-smoothstep(.002,.014,max(pixel.local.x,max(pixel.local.y,pixel.local.z)));
-        let nail = resolve*smoothstep(.14,.92,i.furl);
-        let crease = resolve*saturate(-i.furl);
-        let pad = saturate(i.x.x);
-        // The translucent nail plate retains the colour of the bed below
-        // it. Across the folds more red than blue escapes the shadow.
-        finish.albedo = mix(finish.albedo,vec3f(.68,.47,.39),.23*nail);
-        finish.albedo *= vec3f(1.)-vec3f(.22,.38,.43)*crease-vec3f(.16,.22,.24)*pad;
-        finish.sheen = mix(finish.sheen,.23,nail)*(1.-.54*pad);
-        finish.scatter *= 1.-.48*nail;
-    }
-    return finish;
+    return dressed(i, pixel, view, n);
 }
 
 @group(0) @binding(16) var dark: texture_depth_2d;

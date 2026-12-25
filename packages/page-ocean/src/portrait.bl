@@ -218,6 +218,53 @@ fn hemp(i: Model, pixel: Footprint, n:ptr<function,vec3f>) -> Finish {
     return f;
 }
 
+// The back of a finger is zero, its pad one. Follow the moving joints
+// with the interpolated station, including the two rounded caps. Filter
+// the fine folds in units of finger length before changing the albedo.
+fn limbFinish(i: Model, pixel: Footprint, n: vec3f) -> Finish {
+    var skin = complexion(i.tint,n);
+    let metres = max(pixel.local.x,max(pixel.local.y,pixel.local.z));
+    let resolve = 1.-smoothstep(.002,.014,metres);
+    let pad = saturate(i.x.x);
+    var crease = resolve*saturate(-i.furl);
+    var shelter = pad;
+    if i.furl>0. {
+        let thumb = i.furl>2.5;
+        let t = i.furl-select(1.,3.,thumb);
+        let px = max(.006,metres/.065);
+        let flank = 4.*pad*(1.-pad);
+        // The web and the sides between the fingers receive less
+        // skylight. Keep the distal pads round and the knuckles warm.
+        let root = 1.-smoothstep(.07,.34,t);
+        shelter = saturate(.76*pad+.39*flank*(1.-.75*t)+.36*root);
+        let joint = min(abs(t-.44),select(abs(t-.69),1.,thumb));
+        let warmth = 1.-smoothstep(.012,.092,joint);
+        skin.albedo *= vec3f(1.+.046*warmth,1.-.075*warmth,1.-.09*warmth);
+        let fold = t-.438-.041*flank;
+        let distal = t-.687+.032*flank;
+        let middle = stripe(fold,.006,px)+.47*stripe(fold+.026,.004,px);
+        let tip = stripe(distal,.006,px)+.38*stripe(distal-.021,.004,px);
+        crease = resolve*(.23+.55*pad)*(middle+select(tip,0.,thumb));
+
+        // A curved nail bed under a translucent plate, with a darker
+        // cuticle at the root and a narrow pale edge towards the tip.
+        let along = (t-.887)*9.1;
+        let rim = along*along+4.2*pad;
+        let blur = min(.42,px*9.+pixel.uv.x*2.);
+        let plate = resolve*(1.-smoothstep(.77-blur,.94+blur,rim));
+        let edge = smoothstep(.42-blur,.61+blur,along+.52*pad);
+        let bed = mix(skin.albedo*vec3f(1.10,.86,.88),vec3f(.70,.48,.41),.32);
+        skin.albedo = mix(skin.albedo,mix(bed,vec3f(.83,.72,.58),.63*edge),plate);
+        crease += resolve*.48*stripe(rim-1.,.095,blur*2.)*(1.-edge);
+        skin.sheen = mix(skin.sheen,.26,plate);
+        skin.scatter *= 1.-.53*plate;
+    }
+    // More red than blue escapes the shadow in compressed skin.
+    skin.albedo *= vec3f(1.)-vec3f(.22,.38,.43)*crease-vec3f(.20,.29,.32)*shelter;
+    skin.sheen *= 1.-.54*shelter;
+    return skin;
+}
+
 fn dressed(i: Model, pixel: Footprint, view: vec3f, n:ptr<function,vec3f>) -> Finish {
     let kind = i.x.y;
     if abs(kind+.5)<.24 { return hemp(i,pixel,n); }
@@ -225,7 +272,7 @@ fn dressed(i: Model, pixel: Footprint, view: vec3f, n:ptr<function,vec3f>) -> Fi
         if i.furl<0. { return complexion(i.tint,*n); }
         return portrait(i.x+vec2f(0.,2.),pixel.uv,i.tint,pixel.weft,i.furl,view,n);
     }
-    if abs(kind+3.)<.015 { return complexion(i.tint,*n); }
+    if limbSkin(i) { return limbFinish(i,pixel,*n); }
     if abs(kind+3.0625)<.01 {
         let shadow = smoothstep(.44,.95,i.x.x);
         let bridge = mix(vec3f(1.08,1.04,1.02),vec3f(.66,.51,.44),shadow);

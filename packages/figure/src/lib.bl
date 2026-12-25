@@ -128,8 +128,9 @@ impl Material {
 /// side points dorsally. Its axial component is the cylinder radius
 /// divided by r, zero for an open hand or broad grip.
 /// A finger or thumb curves towards its side at the tip.
-/// For a curl the endpoints lie on opposite sides of a cylinder and
-/// the tapered finger sweeps a half turn towards `side`.
+/// For a curl the endpoints describe a full diameter across the pads
+/// and cylinder. Sweep from a towards `side` through `side.length()`
+/// radians, at most a half turn. A short finger ends before b.
 #[derive(Clone,Copy,Debug,Default,PartialEq)]
 pub type Part(a:math::Vec3, b:math::Vec3, r:f64, s:f64, color:Color,
     side:math::Vec3, flat:f64, kind:Material)

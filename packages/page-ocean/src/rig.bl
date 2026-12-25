@@ -113,23 +113,24 @@ fn palm_planes() -> [[f64;4];10] {
     result
 }
 
-// Distance along a finger, radius multiplier, normal slope and crease.
+// Distance along a finger, radius multiplier, normal slope and
+// compression of the back of the finger between knuckles.
 const DIGIT: [[f64;4];10] = [
-    [0.0,1.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,1.035,0.04,0.18],
-    [0.23,0.95,-0.04,0.0],[0.42,1.10,0.01,0.51],
-    [0.57,0.93,0.04,0.0],[0.74,1.055,0.06,0.38],
-    [1.0,0.94,0.04,0.0],[1.0,0.94,0.0,0.0],[1.0,0.94,0.0,0.0],
+    [0.0,1.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,1.035,0.06,0.0],
+    [0.23,0.94,-0.12,0.12],[0.42,1.135,0.03,0.0],
+    [0.57,0.94,-0.04,0.11],[0.74,1.065,0.10,0.0],
+    [1.0,0.95,0.08,0.0],[1.0,0.95,0.0,0.0],[1.0,0.95,0.0,0.0],
 ];
 
-// The pads sweep a half-turn. Circumscribe their longest chord.
-fn pad_scale() -> f64 {
+// The longest chord subtends twice this fraction of the actual sweep.
+fn half_gap() -> f64 {
     let mut gap = 0.0f64;
     let mut last = 0.0;
     for [t,_,_,_] in DIGIT {
         gap = gap.max(t-last);
         last = t;
     }
-    1.0/math::cos(gap*core::f64::consts::PI*0.5)-1.0
+    gap*0.5
 }
 
 // Project onto the cross section of the grip. Every triangle lies above
@@ -150,7 +151,26 @@ test strip_triangles_circumscribe_the_grip_from_wrist_to_fingertip {
             pose.grip_radius = [radius;2];
             let r = radius*scale;
             let mut count = 0;
+            let mut curls = 0;
             figure::parts(body,figure::Clothing::default(),pose,true,|part| {
+                if part.kind==figure::Material::Curl {
+                    curls += 1;
+                    let sweep = part.side.length();
+                    assert!(sweep>0.0 && sweep<=core::f64::consts::PI+1e-8);
+                    let inner = r/math::cos(sweep*half_gap());
+                    let mut previous:Option<Vec3> = None;
+                    let mut closest = f64::INFINITY;
+                    for [t,width,_,_] in DIGIT {
+                        // The pad can flatten at the contact. Its back
+                        // and lateral edges must still stand farther out.
+                        assert!(part.s*width>inner-r);
+                        let (s,c) = sin_cos(sweep*t);
+                        let tip = Vec3::new(s,c,0.0)*inner;
+                        if let Some(p) = previous { closest = closest.min(gap(p,tip)); }
+                        previous = Some(tip);
+                    }
+                    assert!((closest-r).abs()<1e-7);
+                }
                 if part.kind!=figure::Material::Palm { return; }
                 count += 1;
                 let len = (part.b-part.a).length();
@@ -172,15 +192,7 @@ test strip_triangles_circumscribe_the_grip_from_wrist_to_fingertip {
                 assert!((closest-r).abs()<1e-7);
             });
             assert_eq!(count,2);
-            let mut previous:Option<Vec3> = None;
-            let mut closest = f64::INFINITY;
-            for [t,_,_,_] in DIGIT {
-                let (s,c) = sin_cos(core::f64::consts::PI*t);
-                let tip = Vec3::new(s,c,0.0)*(r*(1.0+pad_scale()));
-                if let Some(p) = previous { closest = closest.min(gap(p,tip)); }
-                previous = Some(tip);
-            }
-            assert!((closest-r).abs()<1e-7);
+            assert_eq!(curls,8);
         }
     }
 }
@@ -194,7 +206,7 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     }
     out.write_str(");\nconst digitSections = array(")?;
     for [x,y,z,w] in DIGIT { write!(out,"vec4f({x},{y},{z},{w}),")?; }
-    writeln!(out,");\nconst padScale: f32 = {};",pad_scale() as f32)?;
+    writeln!(out,");\nconst padHalfGap: f32 = {};",half_gap() as f32)?;
     out.write_str("fn railLiner(i:u32) -> bool { return ")?;
     for (a,b) in LINERS {
         write!(out,"(i>={a}u && i<{b}u) || ")?;
@@ -682,11 +694,13 @@ fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f
         // Keep the inner facets tangent without inflating the nails.
         let radius = max(0.,.5*(len-limb.a.w-limb.b.w));
         let axis = limb.a.xyz+d*(radius+limb.a.w);
-        let angle = 3.14159265*t;
+        let sweep = min(length(limb.side.xyz),3.14159265);
+        let angle = sweep*t;
+        let support = radius*(1./cos(sweep*padHalfGap)-1.);
         outer = s*sin(angle)-d*cos(angle);
         along = d*sin(angle)+s*cos(angle);
-        center = axis+outer*(radius+thick+radius*padScale*max(-c.x,0.));
-        slope = (limb.a.w-limb.b.w)*(1.+c.x)/(3.14159265*(radius+thick));
+        center = axis+outer*(radius+thick+support*max(-c.x,0.));
+        slope = (limb.a.w-limb.b.w)*(1.+c.x)/(sweep*(radius+thick));
     } else {
         // Side points into the curl. Arch away from it between the
         // endpoints so the final phalanx flexes towards the palm.
@@ -701,17 +715,21 @@ fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f
     }
     let back = select(-c.x,c.x,held);
     let nail = smoothstep(.51,.94,back)*select(0.,1.,ring==7u || ring==8u);
-    let pad = max(0.,-back);
-    let lateral = .96-.06*t;
+    // Broaden a compressed pad only along the shaft. Stay inside the
+    // width used by figure::Body::grip_extent and keep the inside fixed.
+    let lateral = select(.96-.06*t,min(1./q.y,.96+.14*t),held);
     let cap = select(select(.88,.35,thumb),.73,ring>7u);
     let depth = select(1.,mix(limb.side.w,1.,t),thumb);
-    let section = outer*c.x*depth*(1.-.09*nail)+e*c.y*lateral;
+    let crown = 1.-.11*nail-q.w*max(0.,back);
+    let section = outer*c.x*depth*crown+e*c.y*lateral;
     (*r).l = center+thick*(section*radial+along*(axial*cap));
     let normal = outer*(c.x/depth)+e*(c.y*(1.-.38*nail)/lateral);
     (*r).n = u.body*normalize(normal*radial+along*(axial/cap+(slope+q.z)*radial));
-    (*r).x = vec2f(radial*(.25*abs(c.y)+.55*pad+.16*(1.-t)),-3.);
-    let crease = select(q.w,0.,thumb && ring==6u);
-    (*r).furl = nail-crease*radial*(.31+.69*pad);
+    // Interpolate around the caps as well as along the phalanges.
+    // Zero and negative furl belong to the wrist, palm and ear.
+    let station = .11+.78*t+.11*axial;
+    (*r).x = vec2f(.5-.5*back*radial,-3.);
+    (*r).furl = station+select(1.,3.,thumb);
 }
 
 // Limb coordinates use an axial segment and two oriented hemispheres.
