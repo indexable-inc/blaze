@@ -1,0 +1,258 @@
+//! The same hill, projection and integrator for two graphics APIs. The GL
+//! fragment sees a texel centre. The compute invocation reconstructs that
+//! exact coordinate from its grain index, without a second storage buffer.
+#![forbid(unsafe_code)]
+use page_diagrams::light::{Api, Kind, terms};
+
+const CAPACITY: usize = 12288;
+const LANES: usize = 128;
+const GROUPS: usize = super::WIDTH * super::WIDTH / LANES;
+
+fn emit(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
+    match id {
+        0 => common(mut *out, Api::Gl),
+        1 => out.write_str("void main(){ vec2 v=vec2(gl_VertexID<<1&2,gl_VertexID&2); gl_Position=vec4(v*2.-1.,0,1); }"),
+        2 => advance(mut *out, Api::Gl),
+        3..=10 => draw(mut *out, Api::Gl, id),
+        11 => {
+            common(mut *out, Api::Gpu)?;
+            advance(mut *out, Api::Gpu)?;
+            for part in 3..=10 { draw(mut *out, Api::Gpu, part)?; }
+            Ok(())
+        }
+        _ => Err(core::fmt::Error),
+    }
+}
+
+fn common(out: &mut impl core::fmt::Write, api: Api) -> core::fmt::Result {
+    out.write_str(match api {
+        Api::Gl => r#"#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform vec4 wave, camera, clockData, pour;
+uniform sampler2D grains;
+const vec2 corners[6]=vec2[6]("#,
+        Api::Gpu => r#"struct Frame {
+    wave: vec4f, camera: vec4f, clockData: vec4f, pour: vec4f,
+    screen: vec4f, counts: vec4f, start: f32,
+}
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<storage,read_write> moving: array<vec4f>;
+@group(0) @binding(2) var<storage,read> grains: array<vec4f>;
+struct Face { @builtin(position) pos:vec4f, @location(0) p:vec2f }
+struct Side { @builtin(position) pos:vec4f, @location(0) n:vec3f, @location(1) z:f32 }
+struct Grain { @builtin(position) pos:vec4f, @location(0) speed:f32 }
+const corners=array<vec2f,6>("#,
+    })?;
+    out.write_str("vec2(0.,0.),vec2(1.,0.),vec2(0.,1.),vec2(1.,0.),vec2(1.,1.),vec2(0.,1.));\n")?;
+    out.write_str(match api {
+        Api::Gl => r#"const float span=2., up=.17;
+vec2 pickWave(vec2 a,vec2 b) {return mix(a,b,lessThan(wave.zw,vec2(0.)));}
+vec2 value(vec2 p) {
+"#,
+        Api::Gpu => r#"const span=2.; const up=.17;
+fn pickWave(a:vec2f,b:vec2f)->vec2f {return select(a,b,frame.wave.zw<vec2(0.));}
+fn value(p:vec2f)->vec2f {let wave=frame.wave;
+"#,
+    })?;
+    terms(mut *out, api, &[(Kind::Pair, "t", "wave.xy*p")])?;
+    out.write_str("return pickWave(sin(t),cos(t));}\n")?;
+    out.write_str(match api {
+        Api::Gl => "float hill(vec2 p){\n",
+        Api::Gpu => "fn hill(p:vec2f)->f32 {\n",
+    })?;
+    terms(mut *out, api, &[(Kind::Pair, "v", "value(p)")])?;
+    out.write_str("return v.x*v.y+.2*dot(p,p);}\n")?;
+    out.write_str(match api {
+        Api::Gl => "vec2 grad(vec2 p){\n",
+        Api::Gpu => "fn grad(p:vec2f)->vec2f {let wave=frame.wave;\n",
+    })?;
+    terms(mut *out, api, &[
+        (Kind::Pair, "t", "wave.xy*p"),
+        (Kind::Pair, "slope", "pickWave(cos(t),sin(t))"),
+    ])?;
+    out.write_str("return wave.zw*slope*value(p).yx+.4*p;}\n")?;
+    out.write_str(match api {
+        Api::Gl => "vec3 turn(vec3 p){\n",
+        Api::Gpu => "fn turn(p:vec3f)->vec3f {let camera=frame.camera;\n",
+    })?;
+    terms(mut *out, api, &[(Kind::Scalar,"s","sin(camera.y)"), (Kind::Scalar,"c","cos(camera.y)")])?;
+    out.write_str("return vec3(p.x*c-p.y*s,p.x*s+p.y*c,p.z);}\n")?;
+    out.write_str(match api {
+        Api::Gl => "vec4 see(vec3 w){\n",
+        Api::Gpu => "fn see(w:vec3f)->vec4f {let camera=frame.camera;\n",
+    })?;
+    terms(mut *out, api, &[
+        (Kind::Triple,"p","turn(w)"),
+        (Kind::Scalar,"d","4.6-(p.y*-.62+p.z*.60)*.55"),
+        (Kind::Pair,"q","vec2(p.x,p.y*.66+p.z*1.05+.05)*camera.z*4.6/d"),
+        (Kind::Scalar,"depth","(-p.z*.5+p.y*.62)*.35"),
+    ])?;
+    out.write_str(match api {
+        Api::Gl => "return vec4(q.x/camera.x,q.y,depth,1.);}\n",
+        Api::Gpu => "return vec4(q.x/camera.x,q.y,.5*depth+.5,1.);}\n",
+    })
+}
+
+fn advance(out: &mut impl core::fmt::Write, api: Api) -> core::fmt::Result {
+    out.write_str(match api {
+        Api::Gl => "uniform bool start; out vec4 o;\nfloat r(vec2 seed){\n",
+        Api::Gpu => "fn r(seed:vec2f)->f32 {let clockData=frame.clockData;\n",
+    })?;
+    terms(mut *out, api, &[
+        (Kind::Pair,"v","fract(seed*vec2(.1031,.1030)+vec2(clockData.y*.017))"),
+        (Kind::Pair,"p","v+vec2(dot(v,v.yx+vec2(33.33)))"),
+    ])?;
+    out.write_str("return fract((p.x+p.y)*p.x*7.13+p.y*3.7);}\n")?;
+    out.write_str(match api {
+        Api::Gl => "vec4 stepGrain(vec2 k,vec4 old){vec4 g=old;\n",
+        Api::Gpu => "fn stepGrain(k:vec2f,old:vec4f)->vec4f {let clockData=frame.clockData; let pour=frame.pour; let start=frame.start!=0.; var g=old;\n",
+    })?;
+    out.write_str("if(start){g=vec4((vec2(r(k+vec2(1.)),r(k+vec2(53.)))*2.-vec2(1.))*1.95,0.,0.);}\n")?;
+    terms(mut *out, api, &[
+        (Kind::Scalar, "dt", "clockData.x"),
+        (Kind::Pair, "v", "g.zw+(-grad(g.xy)*1.25-g.zw*2.1)*dt"),
+        (Kind::Pair, "speed", "v+(vec2(r(k),r(k+vec2(91.7)))-vec2(.5))*.10*sqrt(dt)*3."),
+        (Kind::Pair, "p", "g.xy+speed*dt"),
+        (Kind::Scalar, "q", "r(k+vec2(17.3))"),
+    ])?;
+    out.write_str("if(q<pour.w){\n")?;
+    terms(mut *out, api, &[
+        (Kind::Scalar,"t","6.2832*r(k+vec2(3.1))"),
+        (Kind::Scalar,"d",".13*sqrt(r(k+vec2(7.7)))"),
+    ])?;
+    out.write_str(r#"return vec4(pour.xy+vec2(cos(t),sin(t))*d,0.,0.);
+}
+if(q>.9945 || abs(p.x)>1.99 || abs(p.y)>1.99){
+    return vec4((vec2(r(k+vec2(5.)),r(k+vec2(29.)))*2.-vec2(1.))*1.97,0.,0.);
+}
+return vec4(p,speed);
+}
+"#)?;
+    match api {
+        Api::Gl => out.write_str("void main(){o=stepGrain(gl_FragCoord.xy,texelFetch(grains,ivec2(gl_FragCoord.xy),0));}\n"),
+        Api::Gpu => {
+            writeln!(out, "@compute @workgroup_size({LANES}) fn advance(@builtin(global_invocation_id) id:vec3u) {{")?;
+            writeln!(out, "let width={}u;", super::WIDTH)?;
+            out.write_str("let k=vec2(f32(id.x%width),f32(id.x/width))+vec2(.5); moving[id.x]=stepGrain(k,moving[id.x]);}\n")
+        }
+    }
+}
+
+// Fragment inputs have different declarations but the same units.
+fn fragment(out: &mut impl core::fmt::Write, api: Api, gl: &str, gpu: &str,
+    body: &[page_diagrams::light::Term], colour: &str) -> core::fmt::Result {
+    match api {
+        Api::Gl => writeln!(out, "{gl} out vec4 o; void main(){{")?,
+        Api::Gpu => writeln!(out, "@fragment fn {gpu} let camera=frame.camera;")?,
+    }
+    terms(mut *out, api, body)?;
+    let result = match api { Api::Gl => "o=", Api::Gpu => "return " };
+    writeln!(out, "{result}{colour};}}")
+}
+
+fn draw(out: &mut impl core::fmt::Write, api: Api, id: u32) -> core::fmt::Result {
+    match id {
+        3 => {
+            out.write_str(match api {
+                Api::Gl => "out vec2 p; void main(){int id=gl_VertexID;\n",
+                Api::Gpu => "@vertex fn plane(@builtin(vertex_index) id:u32)->Face {\n",
+            })?;
+            terms(mut *out,api,&[
+                (Kind::Pair,"q","(corners[id]*2.-vec2(1.))*1.62"),
+                (Kind::Quad,"pos","see(vec3(q,-.40))"),
+            ])?;
+            out.write_str(match api {
+                Api::Gl => "p=q;gl_Position=vec4(pos.xy,.9,1.);}\n",
+                Api::Gpu => "return Face(vec4(pos.xy,.95,1.),q);}\n",
+            })
+        }
+        4 => fragment(mut *out, api, "in vec2 p;", "shadow(f:Face)->@location(0) vec4f {let p=f.p;", &[
+            (Kind::Pair,"q","abs(p-vec2(.03,-.03))-vec2(.985)"),
+            (Kind::Scalar,"d","length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)"),
+            (Kind::Scalar,"a","exp(-max(d,0.)*7.)*.30+exp(-max(d,0.)*26.)*.16"),
+        ], "vec4(0.,0.,0.,a*mix(1.,1.5,camera.w)*(1.-smoothstep(.12,.56,d)))"),
+        5 => {
+            out.write_str(match api {
+                Api::Gl => "out vec2 p; void main(){int N=int(clockData.w),id=gl_VertexID,i=id/6; vec2 cell=vec2(i%N,i/N);\n",
+                Api::Gpu => "@vertex fn grid(@builtin(vertex_index) id:u32)->Face {let clockData=frame.clockData; let N=u32(clockData.w); let i=id/6; let cell=vec2(f32(i%N),f32(i/N));\n",
+            })?;
+            terms(mut *out,api,&[
+                (Kind::Pair,"at","(cell+corners[id%6])/clockData.w*2.-vec2(1.)"),
+                (Kind::Pair,"sampleAt","at*span"),
+                (Kind::Quad,"pos","see(vec3(at,hill(sampleAt)*up))"),
+            ])?;
+            out.write_str(match api {
+                Api::Gl => "p=sampleAt; gl_Position=pos;}\n",
+                Api::Gpu => "return Face(pos,sampleAt);}\n",
+            })
+        }
+        6 => fragment(mut *out, api, "in vec2 p;", "ground(f:Face)->@location(0) vec4f {let p=f.p;", &[
+            (Kind::Triple,"n","normalize(vec3(-grad(p)*up*1.5,1.))"),
+            (Kind::Scalar,"h","hill(p)"),
+            (Kind::Scalar,"k","max(dot(n,normalize(vec3(-.55,.62,.85))),0.)"),
+            (Kind::Scalar,"e",".05"),
+            (Kind::Scalar,"lap","hill(p+vec2(e,0.))+hill(p-vec2(e,0.))+hill(p+vec2(0.,e))+hill(p-vec2(0.,e))-4.*h"),
+            (Kind::Scalar,"ao","clamp(1.-lap/(e*e)*.028,.62,1.12)"),
+            (Kind::Scalar,"w","fwidth(h*6.)"),
+            (Kind::Scalar,"l","1.-smoothstep(0.,max(.00001,w*1.4),abs(fract(h*6.)-.5))"),
+            (Kind::Triple,"c","mix(vec3(.95,.94,.91),vec3(.42,.42,.43),camera.w)*(.42+.66*k)*ao"),
+        ], "vec4(c*(1.-.10*l),1.)"),
+        7 => {
+            out.write_str(match api {
+                Api::Gl => "out vec3 n; out float z; void main(){int N=int(clockData.w),id=gl_VertexID,i=id/6,side=i/N; float cell=float(i%N); vec2 p; vec2 axis; float height;\n",
+                Api::Gpu => "@vertex fn edge(@builtin(vertex_index) id:u32)->Side {let clockData=frame.clockData; let N=u32(clockData.w); let i=id/6; let side=i/N; let cell=f32(i%N); var p:vec2f; var axis:vec2f; var height:f32;\n",
+            })?;
+            terms(mut *out,api,&[
+                (Kind::Pair,"corner","corners[id%6]"),
+                (Kind::Scalar,"u","(cell+corner.x)/clockData.w*2.-1."),
+            ])?;
+            out.write_str(r#"if(side==0){p=vec2(u,-1.);} else if(side==1){p=vec2(1.,u);}
+else if(side==2){p=vec2(-u,1.);} else {p=vec2(-1.,-u);}
+if(corner.y<.5){height=-.40;} else {height=hill(p*span)*up;}
+if(side%2==1){axis=vec2(sign(p.x),0.);} else {axis=vec2(0.,sign(p.y));}
+"#)?;
+            terms(mut *out,api,&[
+                (Kind::Triple,"normal","turn(vec3(axis,0.))"),
+                (Kind::Quad,"pos","see(vec3(p,height))"),
+            ])?;
+            out.write_str(match api {
+                Api::Gl => "n=normal; z=height; gl_Position=pos;}\n",
+                Api::Gpu => "return Side(pos,normal,height);}\n",
+            })
+        }
+        8 => fragment(mut *out, api, "in vec3 n; in float z;", "wall(f:Side)->@location(0) vec4f {let n=f.n; let z=f.z;", &[
+            (Kind::Scalar,"k","max(dot(n,normalize(vec3(-.55,-.45,.75))),0.)"),
+            (Kind::Triple,"c","mix(vec3(.90,.885,.85),vec3(.36,.36,.37),camera.w)"),
+        ], "vec4(c*(.50+.62*k)*(.78+.22*smoothstep(-.42,0.,z)),1.)"),
+        9 => {
+            out.write_str(match api {
+                Api::Gl => "out float s; void main(){int width=textureSize(grains,0).x; vec4 g=texelFetch(grains,ivec2(gl_VertexID%width,gl_VertexID/width),0);\n",
+                Api::Gpu => "fn grain(index:u32)->Grain {let g=grains[index];\n",
+            })?;
+            terms(mut *out,api,&[
+                (Kind::Scalar,"speed","length(g.zw)"),
+                (Kind::Quad,"pos","see(vec3(g.xy/span,hill(g.xy)*up+.006))"),
+            ])?;
+            // WebGPU has fixed one-pixel points. Larger grains project the
+            // same centre and expand in screen pixels, keeping its depth.
+            out.write_str(match api {
+                Api::Gl => "s=speed; gl_Position=pos; gl_PointSize=clockData.z;}\n",
+                Api::Gpu => r#"return Grain(pos,speed);}
+@vertex fn point(@builtin(vertex_index) id:u32)->Grain {return grain(id);}
+@vertex fn square(@builtin(vertex_index) id:u32)->Grain {
+    let g=grain(id/6);
+    let delta=(corners[id%6]*2.-vec2(1.))*frame.clockData.z/frame.screen.xy;
+    return Grain(g.pos+vec4(delta,0.,0.),g.speed);
+}
+"#,
+            })
+        }
+        10 => fragment(mut *out, api, "in float s;", "orange(f:Grain)->@location(0) vec4f {let s=f.speed;", &[
+            (Kind::Triple,"c","mix(vec3(.80,.24,.0),vec3(1.,.50,.06),clamp(s*1.3,0.,1.))"),
+            (Kind::Scalar,"k","mix(.34,.42,camera.w)"),
+        ], "vec4(c*k,k)"),
+        _ => Err(core::fmt::Error),
+    }
+}

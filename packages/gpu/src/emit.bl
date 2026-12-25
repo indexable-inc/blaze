@@ -108,6 +108,32 @@ impl IrTy {
     }
 }
 
+/// The type stored in one element of a shader binding. Use the host type,
+/// so imports and type aliases cannot rename a struct in the emitted shader.
+pub trait ShaderType {
+    const IR_TYPE: IrTy;
+}
+
+impl<T: crate::Value> ShaderType for T {
+    const IR_TYPE: IrTy = IrTy::from_value_ty(T::TY);
+}
+
+impl<T: ShaderType> ShaderType for [T] {
+    const IR_TYPE: IrTy = T::IR_TYPE;
+}
+
+impl<T: crate::Pod + ShaderType> ShaderType for crate::RawOut<T> {
+    const IR_TYPE: IrTy = T::IR_TYPE;
+}
+
+impl ShaderType for crate::Mat2 { const IR_TYPE: IrTy = IrTy::Mat2; }
+impl ShaderType for crate::Mat3 { const IR_TYPE: IrTy = IrTy::Mat3; }
+impl ShaderType for crate::Mat4 { const IR_TYPE: IrTy = IrTy::Mat4; }
+impl ShaderType for crate::Texture2d { const IR_TYPE: IrTy = IrTy::Void; }
+impl ShaderType for crate::Texture2dWrite { const IR_TYPE: IrTy = IrTy::Void; }
+impl ShaderType for crate::Sampler { const IR_TYPE: IrTy = IrTy::Void; }
+impl ShaderType for crate::Tlas { const IR_TYPE: IrTy = IrTy::Void; }
+
 /// A field in an [`IrStruct`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IrField {

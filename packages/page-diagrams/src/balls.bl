@@ -1,58 +1,88 @@
 //! The live example edits its rules in place. The recording stores all 240 Hz
 //! samples once so each seek reads the exact contact ticks.
+#[derive(Clone, Copy, PartialEq)]
+type Rules(gravity: u32, bounce: u32, off: u32)
+
 type Live(
-    x: f64, y: f64, u: f64, v: f64, gravity: u32, bounce: u32,
-    off: u32, age: f64, last: f64, edits: u32,
+    x: f64, y: f64, u: f64, v: f64, rules: Rules, applied: Rules,
+    age: f64, last: f64, edits: u32, remaining: f64, resting: bool, wake: f64,
 )
 
 fn start() -> Live {
-    Live(x: 0.1, y: 0.8, u: 0.42, v: 0.0, gravity: 980, bounce: 95,
-        off: 0, age: 0.0, last: -1.0, edits: 0)
+    let rules = Rules(gravity: 980, bounce: 95, off: 0);
+    Live(x: 0.1, y: 0.8, u: 0.42, v: 0.0, rules: rules, applied: rules,
+        age: 0.0, last: -1.0, edits: 0, remaining: 0.0, resting: false, wake: 0.0)
 }
 
-fn edit(b: &mut Live, id: u32, n: u32) {
+fn edit(b: &mut Live, id: u32, n: u32, t: f64) {
     match id {
-        157 => {
-            let g = n.min(2000);
-            if g == b.gravity { return; }
-            b.gravity = g;
-        },
-        158 => {
-            let e = n.clamp(50, 110);
-            if e == b.bounce { return; }
-            b.bounce = e;
-        },
-        159 | 160 => b.off ^= 1 << (id - 159),
+        157 => b.rules.gravity = n.min(2000),
+        158 => b.rules.bounce = n.clamp(50, 110),
+        159 | 160 => b.rules.off ^= 1 << (id - 159),
         _ => return,
     }
-    b.edits = b.edits.saturating_add(1);
+    b.wake = t;
 }
 
-fn step(b: &mut Live, h: f64) {
-    if b.off & 1 == 0 { b.v -= b.gravity as f64 * 0.003 * h; }
+fn active(b: Live, t: f64) -> bool {
+    b.rules != b.applied || b.remaining > 0.0 ||
+        b.resting && b.last >= 0.0 && b.age + (t - b.last) >= (b.age as u32) as f64 + 1.0
+}
+
+fn step(b: &mut Live, h: f64) -> Option<f64> {
+    let mut contact = None;
+    if b.rules.off & 1 == 0 { b.v -= b.rules.gravity as f64 * 0.003 * h; }
     b.y += b.v * h;
     b.x += b.u * h;
     if b.y < 0.0 {
         b.y = 0.0;
-        b.v = if b.off & 2 == 0 { b.v.abs() * b.bounce as f64 * 0.01 } else { 0.0 };
+        let speed = b.v.abs();
+        if b.rules.off & 2 == 0 {
+            if speed > 0.25 && b.remaining > 0.0 { contact = Some(speed); }
+            b.v = speed * b.rules.bounce as f64 * 0.01;
+        } else {
+            b.v = 0.0;
+        }
     }
     if b.y > 1.0 { b.y = 1.0; b.v = -b.v.abs() * 0.6; }
     if b.x > 1.0 || b.x < 0.0 { b.u = -b.u; b.x = b.x.clamp(0.0, 1.0); }
     b.v = b.v.clamp(-4.0, 4.0);
+    contact
 }
 
 fn ball(out: &mut impl core::fmt::Write, x: f64, y: f64, color: &str) -> core::fmt::Result {
     write!(out, r##"<defs><radialGradient id="{color}" cx=".36" cy=".30" r=".75"><stop offset="0" stop-color="#ffb070"/><stop offset=".45" stop-color="#ff6a00"/><stop offset="1" stop-color="#a83a00"/></radialGradient></defs><circle class="ball" r="11" fill="url(#{color})" transform="translate({x:.2} {y:.2})"/>"##)
 }
 
-fn live(out: &mut impl core::fmt::Write, b: &mut Live, t: f64) -> core::fmt::Result {
-    let dt = if b.last < 0.0 { 0.0 } else { (t - b.last).clamp(0.0, 0.05) };
+fn live(out: &mut impl core::fmt::Write, b: &mut Live, effects: &mut super::Effects, t: f64, still: bool) -> core::fmt::Result {
+    let first = b.last < 0.0;
+    let elapsed = if first { 0.0 } else { (t - b.last).max(0.0) };
+    // A sleeping ball updates only its clock. When pressed, integrate from
+    // the input time so the previous idle interval cannot move the ball.
+    let dt = if b.resting { (t - b.wake).clamp(0.0, elapsed) } else { elapsed }.min(0.05);
+    b.age += if b.resting { elapsed } else { dt };
     b.last = t;
-    b.age += dt;
-    for _ in 0..4 { step(mut *b, dt * 0.25); }
-    let x = 12.0 + b.x * 376.0;
-    write!(out, r#"<ellipse class="shade" cx="{x:.1}" cy="114" rx="{:.1}" ry="2.4" opacity="{:.2}"/>"#, 9.0 + b.y * 9.0, 0.30 - b.y * 0.22)?;
-    ball(mut *out, x, 103.0 - b.y * 86.0, "round")?;
+    // Multiple input events may produce one rule or cancel out before a frame.
+    if b.rules != b.applied {
+        b.applied = b.rules;
+        b.edits = b.edits.saturating_add(1);
+        b.remaining = 4.0;
+    } else {
+        b.remaining = (b.remaining - dt).max(0.0);
+    }
+    b.resting = still && b.remaining == 0.0;
+    if !b.resting {
+        for substep in 0..4 {
+            if let Some(speed) = step(mut *b, dt * 0.25) {
+                effects[substep] = Some((super::WOOD, (speed * 0.22).min(0.5), 1.1, 0.0, 0.0));
+            }
+        }
+    }
+    if first || !b.resting {
+        let x = 12.0 + b.x * 376.0;
+        write!(out, r#"<ellipse class="shade" cx="{x:.1}" cy="114" rx="{:.1}" ry="2.4" opacity="{:.2}"/>"#, 9.0 + b.y * 9.0, 0.30 - b.y * 0.22)?;
+        ball(mut *out, x, 103.0 - b.y * 86.0, "round")?;
+    }
     let elapsed = b.age as u32;
     out.write_str(r##"<template data-target="#live .says">Running for "##)?;
     if elapsed >= 60 { write!(out, "{} min ", elapsed / 60)?; }
@@ -61,7 +91,7 @@ fn live(out: &mut impl core::fmt::Write, b: &mut Live, t: f64) -> core::fmt::Res
     if b.edits != 0 { out.write_str(" · 0 restarts")?; }
     out.write_str("</template>")?;
     for i in 0..2 {
-        let off = b.off & (1 << i) != 0;
+        let off = b.rules.off & (1 << i) != 0;
         let class = if off { "gone" } else { "" };
         let line = i + 1;
         write!(out, r##"<template data-target="#live s:nth-of-type({line})" data-attr="class">{class}</template><template data-target="#live s:nth-of-type({line})" data-attr="aria-pressed">{off}</template>"##)?;
@@ -69,20 +99,28 @@ fn live(out: &mut impl core::fmt::Write, b: &mut Live, t: f64) -> core::fmt::Res
     Ok(())
 }
 
-type Recording = replay::Track<(f64, f64), 1921>;
+// Store the number of contacts through each tick beside its pre-step position.
+// Any scrub across (earlier, later] produces one event, in either direction.
+type Recording = replay::Track<(f64, f64, u32), 1921>;
 
 fn record() -> Recording {
     let h = 1.0 / 240.0;
     let (mut x, mut y, mut u, mut v) = (0.06, 0.9, 0.31, 0.0);
+    let mut contacts = 0;
     Recording::generate(|_| {
         let point = (x, y);
         v -= 2.6 * h;
         x += u * h;
         y += v * h;
-        if y < 0.07 { y = 0.07; v *= -0.80; }
-        if x > 0.97 || x < 0.03 { u = -u; }
-        point
+        if y < 0.07 { y = 0.07; v *= -0.80; contacts += 1; }
+        if x > 0.97 || x < 0.03 { u = -u; contacts += 1; }
+        (point.0, point.1, contacts)
     })
+}
+
+fn crossed(run: Recording, from: u32, to: u32) -> bool {
+    let through = |time: u32| run.at((time * 240 / 100) as usize).map(|point| point.2);
+    through(from) != through(to)
 }
 
 fn seek(out: &mut impl core::fmt::Write, run: Recording, time: u32) -> core::fmt::Result {
@@ -90,12 +128,12 @@ fn seek(out: &mut impl core::fmt::Write, run: Recording, time: u32) -> core::fmt
     let point = run.at(tick as usize).ok_or(core::fmt::Error)?;
     out.write_str(r#"<path fill="none" d=""#)?;
     for i in (0..=1920).step_by(6) {
-        let (x, y) = run.at(i).ok_or(core::fmt::Error)?;
+        let (x, y, _) = run.at(i).ok_or(core::fmt::Error)?;
         let cmd = if i == 0 { "M" } else { "L" };
         write!(out, "{cmd}{:.1} {:.1}", x * 400.0, (1.0 - y) * 110.0)?;
     }
     out.write_str("\"/>")?;
-    let (x, y) = point;
+    let (x, y, _) = point;
     ball(mut *out, x * 400.0, (1.0 - y) * 110.0, "recorded")?;
     write!(out, r##"<template data-target="#replay .says">Position at {:.2} s · ({x:.4}, {y:.4})</template>"##, time as f64 * 0.01)
 }

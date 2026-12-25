@@ -15,9 +15,44 @@ import {cadGraphics} from './cad.js';
 import {blockGraphics} from './blocks.js';
 import {cityGraphics} from './city.js';
 import {mountHill} from './hill.js';
+import {audio} from './audio.js';
 
 const pick = s => document.querySelector(s);
 const templates = document.createElement('template');
+
+// Match by stable ID or by previous index when Blaze supplies an edit script.
+// Read geometry before starting any animations, including on interrupted moves.
+function layout(node, fragment) {
+  const {layout,threshold,motion} = fragment.dataset;
+  const plan = JSON.parse(motion);
+  const measure = () => Array.from(node.querySelectorAll(layout),
+      label => ({label,box:label.getBoundingClientRect()}));
+  const old = measure();
+  const ids = plan.from ? null : new Map(old.map(({label},i) => [label.dataset.id,i]));
+  const base = plan.leave?.length ? node.getBoundingClientRect() : null;
+  node.innerHTML = fragment.innerHTML;
+  for (const [i,{label,box}] of measure().entries()) {
+    const prior = old[plan.from ? plan.from[i] : ids.get(label.dataset.id)];
+    if (!prior) {
+      label.animate(...plan.enter);
+      continue;
+    }
+    const x = prior.box.left-box.left, y = prior.box.top-box.top;
+    if (Math.abs(x)+Math.abs(y) > +threshold) {
+      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], plan.move);
+    }
+  }
+  for (const [index,frames,timing] of plan.leave ?? []) {
+    const {label,box} = old[index];
+    const copy = label.cloneNode(true);
+    copy.className = plan.leaveClass;
+    copy.setAttribute('aria-hidden','true');
+    copy.style.cssText = 'left:'+(box.left-base.left)+'px;top:'+(box.top-base.top)+'px';
+    node.parentElement.append(copy);
+    const animation = copy.animate(frames,timing);
+    animation.onfinish = animation.oncancel = () => copy.remove();
+  }
+}
 
 // Parse the drawing and the surrounding controls in their respective namespaces.
 function patch(source, surface) {
@@ -66,7 +101,8 @@ function patch(source, surface) {
         const value = fragment.content.textContent;
         if (node.getAttribute(attr) !== value) node.setAttribute(attr,value);
         if (attr === 'value') node.value = value;
-      } else if (node.innerHTML !== fragment.innerHTML) node.innerHTML = fragment.innerHTML;
+      } else if (fragment.dataset.layout && !still.matches) layout(node,fragment);
+      else if (node.innerHTML !== fragment.innerHTML) node.innerHTML = fragment.innerHTML;
     }
   }
 }
@@ -74,7 +110,7 @@ function patch(source, surface) {
 async function start() {
   const response = await fetch('page.wasm');
   if (!response.ok) throw Error('Cannot load Blaze (' + response.status + ').');
-  const {instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
+  const {module,instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
   w.visit(performance.timeOrigin);
   function text(ptr, len = w.length()) {
     if (!ptr) throw Error('A Blaze view could not write its frame.');
@@ -93,8 +129,20 @@ async function start() {
   }
   function send(id, value = 0, query) {
     if (id) patch(control(id,value,query));
+    if (w.mixer_event(id)) mixer.sync();
     refresh();
   }
+  const mixer = audio(w,module,text,send,control,patch);
+  function gesture(kind,target) {
+    const scene = target?.closest?.('section')?.querySelector('[data-surface]');
+    w.effect_input(kind,+(scene?.dataset.surface ?? 0),clock(),+still.matches);
+  }
+  for (const name of ['pointerdown','keydown']) addEventListener(name,e => {
+    mixer.wake();
+    gesture(name === 'pointerdown' ? 1 : 3,e.target);
+  },{capture:true,passive:true});
+  for (const name of ['pointerup','pointercancel','blur'])
+    addEventListener(name,() => gesture(2),{capture:name !== 'blur',passive:true});
   // Blaze positions a hint from the DOM bounds of its owner and the rendered card.
   const card = document.getElementById('card');
   let owner, dismiss, touch, pageX, pageY;
@@ -149,7 +197,10 @@ async function start() {
   const watch = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const view = views.get(entry.target);
-      if (view.visible && !entry.isIntersecting) w.leave_surface(view.id);
+      if (view.visible && !entry.isIntersecting) {
+        w.leave_surface(view.id);
+        if (w.mixer_event(view.id)) mixer.visibility(true);
+      }
       view.visible = entry.isIntersecting;
       view.entered = entry.isIntersecting;
       view.dirty = true;
@@ -157,7 +208,7 @@ async function start() {
   }, {rootMargin:document.body.dataset.margin});
   function hill(el,w,text,patch,invalidate) {
     let draw, last;
-    mountHill(el.closest('section'),'hill.wasm').then(render => {
+    mountHill(el.closest('section'),'hill.wasm',w.pouring).then(render => {
       draw = render;
       invalidate();
     }).catch(report);
@@ -166,14 +217,14 @@ async function start() {
       last = t;
     };
   }
-  const adapters = {ocean,city:cityGraphics,cloth:graphics,cad:cadGraphics,blocks:blockGraphics,hill};
+  const adapters = {ocean,city:cityGraphics,cloth:graphics,cad:cadGraphics,blocks:blockGraphics,hill,mixer:mixer.view};
   for (const el of document.querySelectorAll('[data-surface]')) {
     const id = +el.dataset.surface;
     const {render,pointer} = el.dataset;
     const camera = el.parentElement.querySelector('canvas[data-camera]');
     let last, film, lastFilm = -Infinity;
     const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,link:el.closest('a'),paint(t) {
-      const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
+      const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight,+still.matches));
       if (source !== last) patch(last = source,el);
       if (camera && camera.checkVisibility({visibilityProperty:true}) &&
           (still.matches || t-lastFilm >= 1/+camera.dataset.fps - .0005)) {
@@ -182,10 +233,16 @@ async function start() {
         lastFilm = t;
       }
     }};
-    if (render) view.paint = t => {
-      view.paint = adapters[render](el,w,text,patch,() => { view.dirty = true; });
-      view.paint(t,view.entered);
-    };
+    if (render) {
+      view.mount = () => {
+        view.paint = adapters[render](el,w,text,patch,() => { view.dirty = true; });
+        view.mount = null;
+      };
+      view.paint = t => {
+        view.mount();
+        view.paint(t,view.entered);
+      };
+    }
     views.set(el,view);
     watch.observe(el);
     if (pointer === 'none') continue;
@@ -211,6 +268,8 @@ async function start() {
   function tick(ms) {
     for (const [el,v] of views) {
       if (!v.visible || el.closest('[inert]')) continue;
+      const r = w.listening(v.id,ms/1000) ? el.getBoundingClientRect() : null;
+      w.ambience(v.id,ms/1000,r?.top ?? 0,r?.height ?? 0,innerHeight);
       const period = 1000/v.fps;
       // RAF timestamps are rounded. Keep the cadence across refresh rates,
       // but never replay missed frames after a pause or force a dirty frame to wait.
@@ -220,6 +279,7 @@ async function start() {
       v.last = v.dirty || ms-v.last >= 2*period ? ms : v.last+period;
       v.dirty = false;
     }
+    mixer.flush();
     requestAnimationFrame(tick);
   }
   addEventListener('resize',refresh);
@@ -236,7 +296,11 @@ async function start() {
       const job = pending.shift(), [el,view] = job;
       const small = w.coarse(innerWidth,screen.width);
       if (!w.prepare(view.id,el.clientWidth,el.clientHeight,+still.matches,+small)) pending.push(job);
-      else view.dirty = true;
+      else {
+        // Start asynchronous pipeline creation during idle time. Only tick draws.
+        view.mount?.();
+        view.dirty = true;
+      }
     }
     if (pending.length) idle();
   }
@@ -252,6 +316,8 @@ async function start() {
     const {min,max,step,control,of} = node.dataset;
     const value = w.adjust(+min,+max,+step,+node.matches('.dial'),start,dx,dy,key);
     const label = value.toFixed(w.digits(+step));
+    if (of && !node.hasAttribute('data-silent'))
+      w.slider_tick(+min,+max,+node.getAttribute('aria-valuenow'),value);
     node.setAttribute('aria-valuenow', label);
     if (of) node.textContent = label;
     send(control,value);
@@ -280,11 +346,23 @@ async function start() {
     });
   });
   const choices = [...document.querySelectorAll('[data-set]')];
+  function choose(node,key) {
+    if (key !== undefined) input(key);
+    const options = node.dataset.set.split(' ');
+    const value = w.choice(choices.indexOf(node),options.length,+(key !== undefined),+node.hasAttribute('data-bidirectional'));
+    if (value < 0) return false;
+    gesture(5,node);
+    node.dataset.choice = value;
+    node.textContent = options[value];
+    send(node.dataset.control,value);
+    return true;
+  }
   const dialog = pick('[data-close]');
   const links = [...document.querySelectorAll('[data-route] a[data-control]')];
   const coarse = matchMedia('(pointer: coarse)');
   function navigate(control,clicked) {
     patch(text(w.navigate(control,+clicked,+(history.state?.fromGallery === true),+still.matches,+coarse.matches,clock())));
+    mixer.visibility();
     refresh();
   }
   function syncLocation() {
@@ -296,7 +374,7 @@ async function start() {
   addEventListener('blur',() => { if (w.playing()) send(dialog.dataset.blur); });
   syncLocation();
   document.addEventListener('click',async e => {
-    const node = e.target.closest('[data-control],[data-set],[data-copy],.load,[data-id],[data-of]');
+    const node = e.target.closest('[data-control],[data-set],[data-copy],[data-id],[data-of]');
     if (!node || node.matches('input,form,[data-min]')) return;
     if (node.dataset.copy) {
       const pre = node.parentElement.querySelector(node.dataset.copy);
@@ -307,7 +385,6 @@ async function start() {
       setTimeout(()=>node.textContent=label,+feedbackMs);
       return;
     }
-    if (node.matches('.load')) return node.closest('.deck').querySelector('.pick').click();
     if (node.dataset.id) return send(node.closest('[data-select]')?.dataset.select,+node.dataset.id);
     if (node.closest('[data-route]')) {
       if (node.href && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
@@ -315,14 +392,8 @@ async function start() {
       return navigate(node.dataset.control,true);
     }
     if (node.matches('a[data-control]')) e.preventDefault();
-    let value = node.dataset.value ?? 0;
-    if (node.dataset.set) {
-      const options = node.dataset.set.split(' ');
-      value = w.choice(choices.indexOf(node),options.length);
-      node.dataset.choice = value;
-      node.textContent = options[value];
-    }
-    send(node.dataset.control,value);
+    if (node.dataset.set) return choose(node);
+    send(node.dataset.control,node.dataset.value ?? 0);
   });
   document.addEventListener('submit',e => {
     e.preventDefault();
@@ -331,11 +402,6 @@ async function start() {
   document.addEventListener('input',e => {
     const node=e.target;
     if (!node.dataset.control) return;
-    if (node.type === 'file') {
-      if (!node.files.length) return;
-      node.closest('.deck').querySelector('.title').textContent=node.files[0].name;
-      return send(node.dataset.control,1);
-    }
     if (node.type === 'search') return send(node.dataset.control,0,node.value);
     send(node.dataset.control,+node.value);
   });
@@ -362,7 +428,9 @@ async function start() {
       if (!key) return;
       e.preventDefault();
       adjust(node,+node.getAttribute('aria-valuenow'),0,0,key);
-    } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {
+    } else if (node.dataset.set) {
+      if (choose(node,e.key)) e.preventDefault();
+    } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button]')) {
       e.preventDefault();
       if (node instanceof SVGElement) node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
       else node.click();

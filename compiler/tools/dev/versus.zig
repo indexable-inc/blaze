@@ -18,7 +18,8 @@ pub const usage =
     \\  --blaze EXE   default compiler/zig-out/bin/blaze
     \\  --runs N      timed runs for each side, alternating. Default 5. With fewer nothing counts as won.
     \\  --tsv FILE    every number behind the table
-    \\  --artifacts DIR   save binaries, listings, ARM64 mnemonic comparisons and row reports in a new directory
+    \\  --artifacts DIR   save binaries, listings, ARM64 mnemonic counts, backward branches and row reports
+    \\                    in a new directory
     \\  Exit 0: every workload was measured and Blaze won each. Otherwise 1.
     \\
 ;

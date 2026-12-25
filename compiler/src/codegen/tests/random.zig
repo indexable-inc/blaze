@@ -60,12 +60,29 @@ test "machine code does what random programs do" {
     try random.each(std.testing.allocator, 400, asWritten);
 }
 
+fn optimized(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
+    _ = try @import("../../ir/opt.zig").optimizeModule(a, m);
+    return asWritten(a, m, run);
+}
+
+test "a signed overflow result can reuse an eliminated temporary's register" {
+    try fixture.requireArmJit();
+    try random.replay(std.testing.allocator, 241220269500010, asWritten);
+    try random.replay(std.testing.allocator, 241220269500341, optimized);
+}
+
+test "a signed overflow result can reuse the arithmetic result's register" {
+    try fixture.requireArmJit();
+    try random.replay(std.testing.allocator, 241220269500413, asWritten);
+    try random.replay(std.testing.allocator, 241220269500398, optimized);
+}
+
+test "a spilled signed overflow result reaches its later reader" {
+    try fixture.requireArmJit();
+    try random.replay(std.testing.allocator, 241220269508854, asWritten);
+}
+
 test "machine code of an optimized module does what random programs do" {
     try fixture.requireArmJit();
-    try random.each(std.testing.allocator, 400, struct {
-        fn one(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
-            _ = try @import("../../ir/opt.zig").optimizeModule(a, m);
-            return asWritten(a, m, run);
-        }
-    }.one);
+    try random.each(std.testing.allocator, 400, optimized);
 }

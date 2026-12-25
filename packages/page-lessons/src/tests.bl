@@ -8,6 +8,68 @@ fn step(s: &mut Lessons, id: u32, n: u32) -> String {
 }
 
 #[test]
+fn lesson_events_follow_the_operation_that_actually_happened() {
+    let mut s = Lessons::default();
+    for id in [100, 109, 112, 115, 118, 122, 123, 124, 125, 127, 128, 130, 131] {
+        step(&mut s, id, 1);
+        assert_eq!(next_effect(mut s), None);
+    }
+    for (id, kind, level, size) in [
+        (101,5,0.5,1.0), (105,5,0.5,1.4), (114,4,0.2,0.7),
+        (112,3,0.6,0.9), (115,5,0.5,0.8), (106,5,0.5,1.4), (113,5,0.5,0.8),
+        (110,5,0.5,1.4), (117,5,0.4,1.2), (129,5,0.4,1.2),
+    ] {
+        step(&mut s, id, 1);
+        assert_eq!(next_effect(mut s), Some((kind, level, size, 0.0, 0.0)));
+        assert_eq!(next_effect(mut s), None);
+    }
+    for id in [119,120,121,126] {
+        step(&mut s, id, 0);
+        assert_eq!(next_effect(mut s), Some((3, 0.4, 0.8, 0.0, 0.0)));
+        step(&mut s, id, 0);
+        assert_eq!(next_effect(mut s), Some((5, 0.4, 1.2, 0.0, 0.0)));
+    }
+    let mut html = String::new();
+    for query in ["", "code", "code.item(\"total\").users()"] {
+        s.ask(mut html, query).unwrap();
+        assert_eq!(next_effect(mut s), None);
+    }
+    for query in ["code.item(\"unknown\")", "packages.where(.missing)"] {
+        s.ask(mut html, query).unwrap();
+        assert_eq!(next_effect(mut s), Some((3, 0.5, 0.7, 0.0, 0.0)));
+    }
+}
+
+#[test]
+fn upgrades_match_each_repeated_token_once() {
+    let mut s = Lessons::default();
+    for (first, count) in [("[null,2,null,5,6,7,8,10,11,12", 7), ("[0,1,2,3", 18), ("[null,null,1", 6)] {
+        let patch = step(mut s, 116, 0);
+        assert!(patch.contains(r#"data-layout=":scope > span""#));
+        assert!(patch.contains(&std::format!("\"from\":{first}")));
+        assert_eq!(patch.matches("\"duration\":620").count(), count);
+        assert_eq!(s.effects.removed, count);
+        assert!(patch.contains("\"delay\":160"));
+        assert!(patch.contains("scale(1.12)"));
+    }
+}
+
+#[test]
+fn an_upgrade_marks_every_third_removed_token_in_order() {
+    let mut s = Lessons::default();
+    for removed in [7, 18, 6] {
+        step(mut s, 116, 0);
+        assert_eq!(s.effects.removed, removed);
+        assert_eq!(next_effect(mut s), Some((5, 0.7, 1.4, 0.0, 0.0)));
+        for i in (0..removed).step_by(3) {
+            let side = (i * 37 % 60) as f64 - 30.0;
+            assert_eq!(next_effect(mut s), Some((6, 0.3, 0.8 + (i%5) as f64 * 0.15, side/40.0, 0.5 + i as f64 * 0.012)));
+        }
+        assert_eq!(next_effect(mut s), None);
+    }
+}
+
+#[test]
 fn promises_report_the_first_defined_counterexample() {
     let mut s = Lessons::default();
     for sign in 0..4 {
@@ -39,6 +101,27 @@ fn branches_and_units() {
 }
 
 #[test]
+fn project_motion_follows_definitions_across_renames_and_layouts() {
+    let mut s = Lessons::default();
+    for id in [105, 103, 102, 101, 114, 104, 103] {
+        let patch = step(mut s, id, 0);
+        if id == 104 {
+            assert!(!patch.contains("data-layout="));
+            continue;
+        }
+        assert!(patch.contains(r#"data-layout=".n[data-id]" data-threshold="1" data-motion='"#));
+        assert!(patch.contains(r#""move":{"duration":520,"easing":"cubic-bezier(.25,.9,.3,1)"}"#));
+        assert!(patch.contains(r#""enter":[[{"transform":"scale(.2)"},{"transform":"none"}],{"duration":240}]"#));
+        for (i, name) in ["price", "tax", "amount", "receipt", "pay", "refund"].iter().enumerate() {
+            let key = std::format!("data-id=\"{}\"", i + 1);
+            let (_, label) = patch.split_once(key.as_str()).unwrap();
+            assert_eq!(label.split_once('>').unwrap().1.split_once('<').unwrap().0, *name);
+        }
+        if id == 114 { assert!(patch.contains(r#"data-id="7""#)); }
+    }
+}
+
+#[test]
 fn changes_keep_the_original_calls_through_a_concurrent_edit_and_undo() {
     let mut s = Lessons::default();
     step(mut s, 105, 0);
@@ -66,6 +149,25 @@ fn discarded_and_rejected_edits_do_not_enter_the_next_transaction() {
     let history = step(mut s, 104, 0);
     assert!(!history.contains("rename"));
     assert!(history.contains(r#"code.item("tax").lift(19%, "rate")"#));
+}
+
+#[test]
+fn removing_a_shared_callee_collapses_the_graph_and_names_every_broken_call() {
+    let mut s = Lessons::default();
+    step(mut s, 103, 0);
+    step(mut s, 105, 0);
+    let mut html = String::new();
+    s.ask(mut html, r#"code.item("amount").remove()"#).unwrap();
+    assert_eq!(html.matches("<div>").count(), 1);
+    assert!(html.contains("`receipt` still calls `total`, `pay` still calls `total`, `refund` still calls `total`."));
+    assert!(!html.contains("vector-effect"));
+    assert_eq!(step(mut s, 113, 0).matches("<div>").count(), 3);
+    for name in ["receipt", "pay", "refund"] {
+        html.clear();
+        s.ask(mut html, &std::format!(r#"code.item("{name}").remove()"#)).unwrap();
+    }
+    assert_eq!(html.matches("<div>").count(), 2);
+    assert_eq!(html.matches("vector-effect").count(), 2);
 }
 
 #[test]

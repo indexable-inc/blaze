@@ -4,6 +4,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod shader;
+pub use shader::{look, wgsl};
+
 type V = math::Vec3;
 const STRIPS: usize = 18;
 
@@ -158,6 +161,12 @@ fn reduced_motion_holds_the_wheel_and_the_model_rejects_bad_inputs() {
     assert_eq!(state.angle, 0.3);
     state.frame(&mut out, 13, 90, 1.0, true).unwrap();
     assert_eq!(state.angle, 0.3);
+    assert!(state.twist > 0.0 && state.twist < 90.0);
+    for i in 1..=50 {
+        out.clear();
+        state.frame(&mut out, 13, 90, 1.0 + i as f64 / 60.0, true).unwrap();
+    }
+    assert_eq!(state.angle, 0.3);
     assert_eq!(state.twist, 90.0);
     assert!(state.frame(&mut out, 14, 0, 1.0, true).is_err());
     assert!(state.frame(&mut out, 3, 91, 1.0, true).is_err());
@@ -207,7 +216,9 @@ fn the_last_sample_sleeps_until_the_scene_or_surface_changes() {
     let first = draw(target, 7, 58);
     assert!(first.contains(r#""size":[302,75]"#));
     assert!(first.contains(r#""model":[7,"#));
-    assert_eq!(draw(target, 7, 58), r#"{"pass":2,"weight":0.5}"#);
+    let second = draw(target, 7, 58);
+    assert!(second.starts_with(r#"{"pass":2,"weight":0.5,"jit":[-0.25,0.16"#));
+    assert!(!second.contains("model"));
     for _ in 3..=24 { assert!(!draw(target, 7, 58).is_empty()); }
     assert!(draw(target, 7, 58).is_empty());
     target.dark = true;
@@ -218,6 +229,66 @@ fn the_last_sample_sleeps_until_the_scene_or_surface_changes() {
     assert!(draw(target, 8, 90).contains(r#""size":[402,100]"#));
     target.fresh = true;
     assert!(draw(target, 8, 90).contains(r#""size":[402,100]"#));
+}
+
+#[test]
+fn both_gpu_dialects_use_the_same_field_and_lighting() {
+    let mut gl = std::string::String::new();
+    let mut gpu = std::string::String::new();
+    look(&mut gl).unwrap();
+    wgsl(&mut gpu).unwrap();
+    assert!(gl.starts_with("#version 300 es"));
+    let compact: std::string::String = gpu.split_whitespace().collect();
+    assert!(compact.contains("@vertexfntriangle("));
+    assert!(compact.contains("@fragmentfnpaste("));
+    assert!(compact.contains("@fragmentfnlook("));
+    assert!(compact.contains("@group(0)@binding(1)var<uniform>frame:Frame;"));
+    assert_eq!(compact.matches("@binding(0)").count(), 1);
+    assert!(compact.contains("textureLoad("));
+    for source in [&gl, &gpu] {
+        assert!(source.contains("joinRound(body, fins, .055)"));
+        assert!(source.contains("metal(p, ray, light, turn)"));
+        assert!(source.contains("i < 130"));
+        assert!(source.contains("texture") || source.contains("uniform float model"));
+    }
+}
+
+#[test]
+fn the_flat_surface_draws_a_drag_and_sleeps_while_the_picture_is_unchanged() {
+    let mut rotor = Motion::default();
+    let mut out = std::string::String::new();
+    rotor.flat(&mut out, 7, 58, 1.0, true).unwrap();
+    assert!(out.starts_with("<svg "));
+    assert!(out.ends_with("</svg>"));
+    let first = out.clone();
+    out.clear();
+    rotor.flat(&mut out, 7, 58, 1.02, true).unwrap();
+    assert!(out.is_empty());
+    rotor.pointer(1, 0.3, 0.7, 1.0);
+    rotor.pointer(0, 0.4, 0.7, 1.0);
+    rotor.flat(&mut out, 7, 58, 1.04, true).unwrap();
+    assert_ne!(out, first);
+    assert!(rotor.speed() > 0.0);
+    rotor.pointer(2, 0.4, 0.7, 1.0);
+    out.clear();
+    rotor.flat(&mut out, 13, 90, 1.06, true).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
+    assert_eq!(out.matches("rgb(").count(), 26 * STRIPS * 3);
+    assert!(out.len() < 256 * 1024);
+}
+
+#[test]
+fn only_returning_to_view_wakes_a_stopped_rotor() {
+    let mut rotor = Motion::default();
+    rotor.advance(7, 58, 1.0, true).unwrap();
+    rotor.advance(7, 58, 8.0, false).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
+    rotor.leave();
+    rotor.advance(7, 58, 8.02, false).unwrap();
+    assert!(rotor.speed() > 3.0);
+    rotor.leave();
+    rotor.advance(7, 58, 9.0, true).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
 }
 
 #[test]
@@ -257,13 +328,32 @@ type Scene(width: u32, height: u32, dark: bool, blades: u32, sweep: u32, angle: 
 /// stays the same when the canvas changes shape. All-zero storage starts idle.
 #[derive(Default)]
 type Motion(
-    ready: bool, down: bool, x: f64, angle: f64, speed: f64,
+    ready: bool, resume: bool, down: bool, x: f64, angle: f64, speed: f64,
     twist: f64, time: f64, wheel: f64, coast: f64,
     scrolling: bool, horizontal: bool, last_ms: f64,
     scene: Scene, samples: u32,
 )
 
+/// Subpixel offset in one dimension of the Halton sequence. Compute it
+/// once per frame. The moving picture always uses the centre of each pixel.
+fn jitter(pass: u32, base: u32) -> f64 {
+    if pass < 2 || base < 2 { return 0.0; }
+    let mut pass = pass;
+    let mut f = 1.0;
+    let mut r = 0.0;
+    while pass != 0 {
+        f /= base as f64;
+        r += f * (pass % base) as f64;
+        pass /= base;
+    }
+    r - 0.5
+}
+
 impl Motion {
+    fn speed(self) -> f64 { self.speed }
+
+    fn leave(mut self) { self.resume = true; }
+
     /// The first delta after a gap chooses the axis for the whole gesture.
     /// Return true only if the canvas consumed it. Leave pinch zoom to the page.
     fn scroll(mut self, ms: f64, dx: f64, dy: f64, mode: u32, ctrl: bool, y: f64, height: f64) -> bool {
@@ -275,7 +365,9 @@ impl Motion {
         self.last_ms = ms;
         if !self.horizontal { return false; }
         let unit = if mode == 0 { 1.0 } else { 16.0 };
-        self.pointer(3, -dx * unit * 2.0 / height, y / height, 1.0);
+        let pixels = ((height + 0.5) as u32).max(1) as f64;
+        self.pointer(3, -dx * unit * 2.0 / pixels, y / height, 1.0);
+        self.coast = ms * 0.001 + 0.09;
         true
     }
 
@@ -299,7 +391,7 @@ impl Motion {
             },
             3 => {
                 self.wheel += u * 1.3 * sign;
-                self.coast = 0.09;
+                self.coast = self.time + 0.09;
             },
             _ => {},
         }
@@ -308,6 +400,21 @@ impl Motion {
     fn frame(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, still: bool) -> core::fmt::Result {
         let rotor = self.advance(blades, twist, t, still)?;
         self.model(mut *out, rotor)
+    }
+
+    /// Keep the same controls and pose while the GPU is unavailable. A zero
+    /// backing size distinguishes this projection from a restored GPU surface.
+    fn flat(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, still: bool) -> core::fmt::Result {
+        self.advance(blades, twist, t, still)?;
+        let sweep = (self.twist + 0.5) as u32;
+        let scene = Scene { blades, sweep, angle: self.angle, ..Scene::default() };
+        if self.scene == scene { return Ok(()); }
+        out.write_str(r#"<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" viewBox="0 0 640 540" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">"#)?;
+        draw(mut *out, blades, sweep, self.angle)?;
+        out.write_str("</svg>")?;
+        self.scene = scene;
+        self.samples = 0;
+        Ok(())
     }
 
     /// Blend 24 samples for a still image. Only send the changed uniforms,
@@ -321,6 +428,7 @@ impl Motion {
         let pass = if resize || scene != self.scene { 1 } else { self.samples + 1 };
         if pass > 24 { return Ok(()); }
         write!(out, r#"{{"pass":{pass},"weight":{}"#, 1.0 / pass as f64)?;
+        write!(out, r#","jit":[{},{}]"#, jitter(pass, 2), jitter(pass, 3))?;
         if resize { write!(out, r#","size":[{width},{height}]"#)?; }
         if pass == 1 {
             write!(out, r#","night":{},"model":"#, surface.dark as u32)?;
@@ -336,31 +444,33 @@ impl Motion {
         let rotor = cad_impeller::impeller(blades, twist).ok_or(core::fmt::Error)?;
         if !t.is_finite() { return Err(core::fmt::Error); }
         let elapsed = t - self.time;
-        let dt = if self.ready { elapsed.clamp(0.0, 0.034) } else { 0.016 };
+        let dt = if self.ready && !self.resume { elapsed.clamp(0.0, 0.034) } else { 0.016 };
         if !self.ready {
             self.ready = true;
             self.angle += 0.3;
             self.twist = 58.0;
             if !self.down { self.speed = 3.4; }
-        } else if elapsed > 0.5 && !self.down && self.speed.abs() < 0.4 {
+        } else if self.resume && !self.down && self.speed.abs() < 0.4 {
             self.speed = 3.2;
         }
+        self.resume = false;
         self.time = t;
-        if still { self.speed = 0.0; }
-        if self.coast > 0.0 {
+        if still && !self.down { self.speed = 0.0; }
+        if self.wheel != 0.0 || t < self.coast {
             self.angle += self.wheel;
             self.speed = self.speed * 0.6 + self.wheel / dt.max(0.004) * 0.4;
             self.wheel = 0.0;
-            self.coast -= dt;
         } else if !self.down && self.speed != 0.0 {
             self.angle += self.speed * dt;
             self.speed *= math::exp(-dt);
             if self.speed.abs() < 0.03 { self.speed = 0.0; }
         }
         let target = rotor.twist as f64;
+        // Reduced motion stops free rotation. A direct slider gesture still
+        // eases into the chosen shape, just like a drag turns the wheel.
         if self.twist != target {
             self.twist += (target - self.twist) * (1.0 - math::exp(-dt * 14.0));
-            if still || (target - self.twist).abs() < 0.05 { self.twist = target; }
+            if (target - self.twist).abs() < 0.05 { self.twist = target; }
         }
         self.angle %= core::f64::consts::TAU;
         Ok(rotor)
@@ -373,9 +483,10 @@ impl Motion {
         let splitter = rotor.blade(1, 0.0).ok_or(core::fmt::Error)?;
         let outlet = rotor.blade(0, 1.0).ok_or(core::fmt::Error)?;
         let radians = self.twist * core::f64::consts::PI / 180.0;
-        write!(out, "[{},{},{},{},{},{},{}]", rotor.blades, radians, self.angle,
-            math::hypot(inlet.root.x, inlet.root.y), math::hypot(splitter.root.x, splitter.root.y),
-            math::hypot(outlet.root.x, outlet.root.y), outlet.half.length())
+        let gauge = outlet.half.length();
+        write!(out, "[{},{},{},{},{},{},{},{}]", rotor.blades, radians, self.angle,
+            math::hypot(inlet.root.x, inlet.root.y) + 0.02, math::hypot(splitter.root.x, splitter.root.y),
+            math::hypot(outlet.root.x, outlet.root.y), gauge + 0.008, gauge - 0.001)
     }
 }
 
@@ -394,157 +505,3 @@ uniform sampler2D image;
 in vec2 v;
 out vec4 o;
 void main() { o = texture(image, v); }"#;
-
-/// A signed field in wheel coordinates. March the primary ray to its first
-/// contact, then trace the light and reflected directions from that surface.
-const LOOK: &str = r#"#version 300 es
-precision highp float;
-precision highp int;
-uniform float model[7];
-uniform float night;
-uniform vec2 res;
-uniform int passIndex;
-in vec2 v;
-out vec4 o;
-const float PI = 3.14159265;
-
-float hub(float r) { return .075 + .70 * exp(-pow(r / .40, 2.2) * 1.15); }
-float rim(float r) { return .20 + .60 * exp(-pow(max(r - .40, 0.) / .27, 1.7)); }
-
-float joinRound(float x, float y, float k) {
-    float h = max(k - abs(x - y), 0.) / k;
-    return min(x, y) - h * h * k * .25;
-}
-
-// Repeat a tapered section in angle, correcting the width for the spiral's slope.
-float fin(vec3 p, float r, float th, float phase, float start) {
-    float twist = model[1];
-    float lean = smoothstep(.30, .85, p.z) * (1. - smoothstep(.25, .75, r));
-    float sweep = twist * (1.35 * (r - .25) - .55 * lean);
-    float pitch = 2. * PI / model[0];
-    float d = mod(th - sweep - phase + pitch * .5, pitch) - pitch * .5;
-    float slope = twist * 1.35 * r;
-    float width = model[6] + mix(.008, -.001, smoothstep(.1, .75, p.z));
-    float edge = abs(d) * r / sqrt(1. + slope * slope) - width;
-    float top = (p.z - rim(r) + max(start - r, 0.) * 2.) * .6;
-    return max(max(edge, top), max(r - model[5], start - .05 - r));
-}
-
-float field(vec3 p) {
-    float r = length(p.xy);
-    float h = hub(r), slope = (hub(r + .001) - h) / .001;
-    float body = max(max((p.z - h) / sqrt(1. + slope * slope), r - 1.), -p.z);
-    body = max(body, p.z - .735);
-    if (r > 1.25 || p.z > 1.) return max(body, .05);
-    float th = atan(p.y, p.x);
-    float fins = min(fin(p, r, th, 0., model[3] + .02), fin(p, r, th, PI / model[0], model[4]));
-    body = max(joinRound(body, fins, .055), p.z - .86);
-
-    // Raised shaft collar, bored through with a square keyway.
-    float collar = max(r - .155, abs(p.z - .42) - .36);
-    body = joinRound(body, collar, .03);
-    body = max(body, .088 + .02 * smoothstep(.76, .785, p.z) - r);
-    float key = max(abs(p.x) - .026, abs(p.y - .09) - .035);
-    return max(body, -key);
-}
-
-vec3 normalAt(vec3 p) {
-    vec2 k = vec2(1, -1);
-    float e = .0012;
-    return normalize(k.xyy * field(p + k.xyy * e) + k.yyx * field(p + k.yyx * e)
-                   + k.yxy * field(p + k.yxy * e) + k.xxx * field(p + k.xxx * e));
-}
-
-float shadow(vec3 p, vec3 light) {
-    float r = 1., t = .025;
-    for (int i = 0; i < 56; i++) {
-        float d = field(p + light * t);
-        r = min(r, d * 7. / t);
-        t += clamp(d * .55, .007, .09);
-        if (r < .004 || t > 2.2) break;
-    }
-    return smoothstep(0., 1., r);
-}
-
-vec3 room(vec3 r, float b) {
-    float s = smoothstep(.30 - b, .62 + b, dot(r, normalize(vec3(-.75, .35, .95))));
-    float t = smoothstep(.80 - b, .90 + b * .6, dot(r, normalize(vec3(.95, -.25, .55))));
-    float g = smoothstep(-.25, .7, r.z);
-    float slit = (1. - smoothstep(.02, .10 + b, abs(r.y + .55 + r.x * .15))) * smoothstep(0., .3, r.z);
-    return vec3(.13, .137, .15) + vec3(.30, .31, .33) * g + vec3(1.30, 1.26, 1.20) * s
-         + vec3(.75, .85, 1.) * t * .8 + slit * .35;
-}
-
-vec3 metal(vec3 p, vec3 d, vec3 light, mat2 turn) {
-    vec3 n = normalAt(p);
-    float r = length(p.xy);
-    // Concentric tool marks catch the light on the lathed, horizontal faces.
-    vec2 q = p.xy / max(r, 1e-3);
-    float cut = sin(r * 330.) * .055 * smoothstep(.6, .95, n.z) * smoothstep(.17, .22, r);
-    n = normalize(n + vec3(q * cut, 0.));
-    float ao = 0., k = 1.;
-    for (int i = 1; i < 6; i++) {
-        float s = float(i) * .045;
-        ao += (s - field(p + n * s)) * k;
-        k *= .72;
-    }
-    ao = clamp(1. - ao * 3.4, 0., 1.);
-    ao *= ao * .6 + .4;
-    vec3 refl = reflect(d, n);
-    vec3 world = vec3(transpose(turn) * refl.xy, refl.z);
-    float occ = mix(.22, 1., clamp(field(p + refl * .16) / .16, 0., 1.));
-    float shade = shadow(p + n * .004, light);
-    vec3 albedo = vec3(.90, .905, .915);
-    float fresnel = pow(1. - clamp(dot(n, -d), 0., 1.), 5.);
-    vec3 color = albedo * room(world, .26) * occ * mix(.45, 1., ao) * .72
-               + albedo * .30 * ao * (.4 + .6 * n.z)
-               + albedo * max(dot(n, light), 0.) * shade * .36 + fresnel * .25 * ao;
-    color += pow(max(dot(refl, light), 0.), 70.) * shade * .8;
-    color *= mix(1., .9, night);
-    color = color * (1. + color * .15) / (1. + color * .42) * 1.22;
-    return pow(max(color, 0.), vec3(.86));
-}
-
-float halton(int i, int base) {
-    float f = 1., r = 0.;
-    while (i > 0) {
-        f /= float(base);
-        r += f * float(i % base);
-        i /= base;
-    }
-    return r - .5;
-}
-
-void main() {
-    vec2 jit = passIndex == 1 ? vec2(0.) : vec2(halton(passIndex, 2), halton(passIndex, 3));
-    vec2 u = (v * 2. - 1. + jit / res * 2.) * vec2(res.x / res.y, 1.);
-    vec3 f = vec3(0, sin(.83), -cos(.83)), x = vec3(1, 0, 0), y = cross(x, f);
-    vec3 eye = vec3(0, 0, .23) - f * 6.4;
-    vec3 ray = normalize(f * 5. + x * u.x + y * u.y);
-    vec3 light = normalize(vec3(-.62, .42, 1.05));
-    float C = cos(model[2]), S = sin(model[2]);
-    mat2 turn = mat2(C, -S, S, C);
-    eye.xy = turn * eye.xy;
-    ray.xy = turn * ray.xy;
-    light.xy = turn * light.xy;
-    float t = max((1.02 - eye.z) / ray.z, 0.), ground = -eye.z / ray.z;
-    for (int i = 0; i < 130; i++) {
-        vec3 p = eye + ray * t;
-        float h = field(p);
-        if (h < .0009) {
-            o = vec4(metal(p, ray, light, turn), 1.);
-            return;
-        }
-        t += h * .62;
-        if (t > ground) break;
-    }
-
-    vec3 q = eye + ray * ground;
-    float r = length(q.xy);
-    float s = r < 2.6 ? shadow(q + vec3(0, 0, .002), light) : 1.;
-    float ao = mix(.35, 1., smoothstep(.86, 1.32, r));
-    float dim = 1. - mix(.42, 1., s) * mix(.72, 1., ao);
-    float edge = min(min(v.x, 1. - v.x), min(v.y, 1. - v.y));
-    float alpha = clamp(dim * mix(.95, 1.25, night), 0., .92);
-    o = vec4(0, 0, 0, alpha * (1. - smoothstep(1.9, 2.6, r)) * smoothstep(0., .10, edge));
-}"#;

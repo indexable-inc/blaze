@@ -71,7 +71,7 @@ impl Rope {
         }
     }
 
-    fn advance(mut self, mut s: Turn, f: Frame) {
+    fn advance(mut self, mut s: Turn, f: Frame, mut effects: Effects) {
         self.wait -= f.dt;
         let mut held = s.down();
         if !f.demo && self.far < 1.0 && !self.begun {
@@ -89,6 +89,7 @@ impl Rope {
             if self.hook >= 0 {
                 let post = self.hooks[self.hook as usize%18];
                 self.rope = norm(self.x-post.x,self.y-post.y);
+                effects.beep(520.0,0.12,0.05);
             }
         }
         if !held && self.hook >= 0 {
@@ -96,6 +97,7 @@ impl Rope {
             self.vx += 0.9;
             self.vy -= 0.8;
             self.wait = 0.06;
+            effects.beep(300.0,0.12,0.08);
         }
         for _ in 0..4 { self.move_by(f.dt*0.25); }
         if self.y < -8.2 { self.y = -8.2; self.vy = self.vy.abs()*0.4; }
@@ -110,6 +112,7 @@ impl Rope {
                 else if norm(self.x-x,self.y-y) <= 1.1 {
                     h.jewels &= !(1<<k);
                     self.got += 1;
+                    effects.beep(880.0*math::pow(2.0,(self.got%5) as f64/6.0),0.12,0.1);
                 }
             }
         }
@@ -117,10 +120,10 @@ impl Rope {
         self.more(mut s);
         self.far = self.far.max(self.x);
         s.points = self.far as u32 + self.got*5;
-        if self.y > 8.6 { s.over = 0.001; self.shake = 1.0; }
+        if self.y > 8.6 { s.over = 0.001; self.shake = 1.0; effects.beep(80.0,0.3,0.5); }
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         if f.first {
             self = Self::default();
             self.end = -4.0;
@@ -130,7 +133,7 @@ impl Rope {
             self.vy = -3.0;
             self.rope = norm(self.hooks[1].x,self.hooks[1].y);
         }
-        if s.over == 0.0 { self.advance(mut s,f); } else { self.shake *= 0.9; }
+        if s.over == 0.0 { self.advance(mut s,f,mut effects); } else { self.shake *= 0.9; }
         if f.skip { return Ok(()); }
         let left = self.cam-f.w*0.5;
         let start = -f.w*0.5-2.0;

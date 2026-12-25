@@ -14,8 +14,43 @@ mod tests;
 #[derive(Default)]
 type Lessons(
     project: project::Project, age: usize, sign: u32, n: u32, finish: u32, missing: bool,
-    velocity: u32, time: u32, units: u32,
+    velocity: u32, time: u32, units: u32, effects: Effects,
 )
+
+const WOOD: u32 = 3;
+const METAL: u32 = 4;
+const KEY: u32 = 5;
+const TICK: u32 = 6;
+
+// A control has at most one immediate event. Only an upgrade has later
+// events, indexed by the tokens that fell away in the original example.
+#[derive(Default)]
+type Effects(first: Option<(u32, f64, f64)>, next: usize, removed: usize)
+
+impl Effects {
+    fn strike(mut self, kind: u32, level: f64, size: f64) {
+        self.first = Some((kind, level, size));
+    }
+
+    fn toggle(mut self, gone: bool) {
+        if gone { self.strike(WOOD, 0.4, 0.8); }
+        else { self.strike(KEY, 0.4, 1.2); }
+    }
+}
+
+/// Drain the current control before dispatching another one. Fields are
+/// the original event kind, level, size, horizontal position and delay.
+pub fn next_effect(mut lessons: Lessons) -> Option<(u32, f64, f64, f64, f64)> {
+    let effects = &mut lessons.effects;
+    if let Some((kind, level, size)) = effects.first.take() {
+        return Some((kind, level, size, 0.0, 0.0));
+    }
+    let i = effects.next;
+    if i >= effects.removed { return None; }
+    effects.next += 3;
+    let (side, delay) = upgrade::fall(i);
+    Some((TICK, 0.3, 0.8 + (i % 5) as f64 * 0.15, side / 40.0, 0.5 + delay as f64 * 0.001))
+}
 
 fn say(out: &mut impl core::fmt::Write, id: &str, ok: bool, text: core::fmt::Arguments) -> core::fmt::Result {
     let color = if ok { "yes" } else { "no" };
@@ -36,20 +71,28 @@ const CLAUSES: [&str; 4] = [
 
 impl Lessons {
     fn ask(mut self, out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
-        self.project.ask(mut *out, query.trim())
+        self.effects = Effects::default();
+        self.project.ask(mut *out, query.trim(), mut self.effects)
     }
 
     fn update(mut self, out: &mut impl core::fmt::Write, id: u32, value: f32) -> core::fmt::Result {
         let v = value as u32;
+        self.effects = Effects::default();
         match id {
-            100..=115 | 131 => self.project.event(mut *out, id, v),
+            100..=115 | 131 => self.project.event(mut *out, id, v, mut self.effects),
             116 => {
-                self.age = (self.age + 1) % 3;
-                upgrade::show(mut *out, self.age)
+                let old = self.age;
+                self.age = (old + 1) % upgrade::AGES.len();
+                self.effects.strike(KEY, 0.7, 1.4);
+                self.effects.removed = upgrade::show(mut *out, old, self.age)?;
+                Ok(())
             }
             117 | 118 => {
                 // Encode the initial +1 as zero so the whole page can start in zeroed memory.
-                if id == 117 { self.sign = v % 4; } else { self.n = v.min(5) ^ 1; }
+                if id == 117 {
+                    self.sign = v % 4;
+                    self.effects.strike(KEY, 0.4, 1.2);
+                } else { self.n = v.min(5) ^ 1; }
                 let n = (self.n ^ 1) as usize;
                 // A postcondition constrains returned values. Underflow and
                 // division by zero return none, so check defined results first.
@@ -78,7 +121,9 @@ impl Lessons {
                 let i = id - 119;
                 self.finish ^= 1 << i;
                 let selector = match i { 0 => "#finish s:nth-of-type(1)", 1 => "#finish s:nth-of-type(2)", _ => "#finish s:nth-of-type(3)" };
-                toggle(mut *out, selector, self.finish & (1 << i) != 0)?;
+                let gone = self.finish & (1 << i) != 0;
+                self.effects.toggle(gone);
+                toggle(mut *out, selector, gone)?;
                 let message = match self.finish {
                     0 | 3 => "Every path finishes the transfer exactly once.",
                     2 => "error: this value was moved before.",
@@ -95,6 +140,7 @@ impl Lessons {
             }
             126 => {
                 self.missing = !self.missing;
+                self.effects.toggle(self.missing);
                 toggle(mut *out, "#errors s", self.missing)?;
                 let (more, text) = if self.missing {
                     ("Missing | ", "The caller must now handle Missing as well as BadConfig.")
@@ -107,7 +153,10 @@ impl Lessons {
             127..=129 => {
                 if id == 127 { self.velocity = v.clamp(1, 40); }
                 if id == 128 { self.time = v.clamp(1, 60); }
-                if id == 129 { self.units = v % 3; }
+                if id == 129 {
+                    self.units = v % 3;
+                    self.effects.strike(KEY, 0.4, 1.2);
+                }
                 let speed = if self.velocity == 0 { 18 } else { self.velocity };
                 let time = if self.time == 0 { 4 } else { self.time };
                 match self.units {

@@ -105,6 +105,80 @@ pub fn testBits(a: std.mem.Allocator, original: *const Function, lowered: *?Func
     }
 }
 
+/// BCAX computes a ^ (b & ~c). Invert a uniform mask once at its definition.
+/// Keep the original for unrelated uses only when two folds pay for the extra MOVI.
+pub fn maskedXor(a: std.mem.Allocator, original: *const Function, lowered: *?Function) !void {
+    if (!opt.passes.runs(.masks)) return;
+    const f = if (lowered.*) |*x| x else original;
+    const Match = struct { at: ValueId, base: ValueId, bits: ValueId, mask: ValueId };
+    var sites: std.ArrayList(Match) = .empty;
+    defer sites.deinit(a);
+    var uses: []u32 = &.{};
+    defer if (uses.len != 0) a.free(uses);
+    var masks: []u32 = &.{};
+    defer if (masks.len != 0) a.free(masks);
+    var at: usize = 1;
+    while (std.mem.findScalarPos(u32, f.insts.items(.aux), at, ssa.VectorOp.vxor128.encode())) |i| {
+        at = i + 1;
+        const x = f.insts.get(i);
+        if (x.op != .v128) continue;
+        // Adjacent operations never extend a live range across a call.
+        const both = f.insts.get(i - 1);
+        if (both.op != .v128 or both.aux != ssa.VectorOp.vand128.encode()) continue;
+        const base = if (x.lhs == i - 1) x.rhs else if (x.rhs == i - 1) x.lhs else continue;
+        for ([2]ValueId{ both.lhs, both.rhs }, [2]ValueId{ both.rhs, both.lhs }) |id, bits| {
+            const mask = f.insts.get(id);
+            if (mask.op != .v128 or mask.aux != ssa.VectorOp.vsplat64.encode()) continue;
+            const word = constant(f, mask.lhs) orelse continue;
+            if (@import("enc.zig").moviSplat(0, ~word, 8) == null) continue;
+            if (uses.len == 0) {
+                uses = try vector_homes.useCounts(a, f);
+                masks = try a.alloc(u32, f.insts.len);
+                @memset(masks, 0);
+            }
+            if (uses[i - 1] != 1) continue;
+            masks[id] += 1;
+            try sites.append(a, .{ .at = @intCast(i), .base = base, .bits = bits, .mask = id });
+            break;
+        }
+    }
+    var plan: opt.Rewrite = .{ .a = a, .base = f.insts.len };
+    defer plan.deinit();
+    // Replace counts with the virtual IDs of the inverses. Never rewrite a
+    // scalar mask, which may still feed word operations elsewhere.
+    for (masks, 0..) |*n, id| {
+        if (n.* == 0) continue;
+        std.debug.assert(n.* <= uses[id]);
+        const private = n.* == uses[id];
+        if (!private and n.* == 1) {
+            n.* = 0;
+            continue;
+        }
+        var inverse = f.insts.get(id);
+        inverse.lhs = try plan.emit(ssa.Inst.makeConst(.u64, ~f.constValueAt(inverse.lhs)));
+        inverse.rhs = inverse.lhs;
+        n.* = try plan.emit(inverse);
+        try plan.stage(@intCast(id), if (private) .replace else .insert);
+    }
+    if (plan.edits.items.len == 0) return;
+    if (lowered.* == null) lowered.* = try original.clone(a);
+    const out = &lowered.*.?;
+    for (sites.items) |site| {
+        if (masks[site.mask] == 0) continue;
+        const code: ssa.Encoded = @bitCast(@as(u32, 0xce200000));
+        std.debug.assert(code.takes(3));
+        const start: u32 = @intCast(out.call_args.items.len);
+        try out.call_args.appendSlice(a, &.{ site.base, site.bits, masks[site.mask] });
+        out.insts.set(site.at, .{ .op = .encoded, .ty = out.insts.items(.ty)[site.at], .lhs = start, .rhs = 3, .aux = code.encode() });
+        out.insts.set(site.at - 1, .{ .op = .nop, .ty = .void });
+    }
+    _ = plan.commit(a, out) catch |err| switch (err) {
+        error.OutOfMemory => |full| return full,
+        // Each splat is edited once. Its replacement has a fresh ID.
+        error.InvalidRewrite => unreachable,
+    };
+}
+
 fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
     const ops = func.insts.items(.op);
     const lhs = func.insts.items(.lhs);
@@ -469,7 +543,8 @@ fn joinConditions(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, sca
             if (scalars.len != 0 and scalars[x] != .ordinary) return false;
             if (!joined.isJoin(ops[x]) and !joined.isComparison(ops[x])) return false;
             if (chainOf(m, first, x)) |sum| {
-                // What stands inside a longer chain is written there.
+                // Longer chains own their comparisons. In particular a saved
+                // overflow flag has no XORs or AND left to compare again.
                 if (sum + 1 != x or m.get(sum).result != reg(x)) return false;
                 sums[carries] = sum;
                 carries += 1;
@@ -495,7 +570,7 @@ fn chainOf(m: *const mir.MFunc, first: u32, x: u32) ?u32 {
     while (i > first and x - i < longest_chain) {
         i -= 1;
         switch (m.op(i)) {
-            .adds_adc, .subs_sbc => return if (m.get(i).result.id() >= x) i else null,
+            .adds_adc, .subs_sbc, .signed_value => return if (m.get(i).result.id() >= x) i else null,
             else => {},
         }
     }
@@ -575,16 +650,21 @@ fn change(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []
     }
 }
 
-/// The overflow flag answers the sign test of a sum or difference. Nothing else may read
-/// either XOR, the AND or the comparison, and the arithmetic stays where its operands live.
+/// The overflow flag answers the sign test of a sum or difference. Only the
+/// two XORs and the AND must be private. Save the answer for later readers.
 fn signedCheck(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, i: u32, end: u32) bool {
     if (end - i < 6) return false;
     const cmp = i + 4;
     const user = cmp + 1;
-    if (ssa.overflow.group(f, i, cmp) == null or !reads(f, scalars, user, cmp)) return false;
+    if (ssa.overflow.group(f, i, cmp) == null) return false;
     for (i + 1..user) |j| {
-        if (a.use_count[j] != 1 or whole(m, @intCast(j))) return false;
+        if (j != cmp and a.use_count[j] != 1) return false;
+        if (whole(m, @intCast(j))) return false;
         if (scalars.len != 0 and scalars[j] != .ordinary) return false;
+    }
+    if (a.use_count[cmp] != 1 or !reads(f, scalars, user, cmp)) {
+        m.set(i, .{ .op = .signed_value, .result = reg(cmp) });
+        return true;
     }
     const ops = f.insts.items(.op);
     m.set(i, .{ .op = if (ops[i] == .sub) .subs_flags else .adds_flags, .result = reg(cmp) });
@@ -643,7 +723,7 @@ pub fn keepsFlags(m: *const mir.MFunc, f: *const Function, scalars: []const Scal
     };
     return switch (m.op(i)) {
         .folded, .add, .sub, .and_, .orr, .eor, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .ldr_index, .str_index, .fp => true,
-        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => false,
+        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_flags, .subs_flags, .signed_value, .adds_adc, .subs_sbc => false,
         .expand => switch (f.insts.items(.op)[i]) {
             .nop, .const_u64, .stack_alloc, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .copy, .reinterpret => true,
             .add, .sub, .mul, .umulh, .smulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => true,
@@ -816,7 +896,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 continue;
             },
             .expand => {},
-            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => continue,
+            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .adds_flags, .subs_flags, .signed_value, .adds_adc, .subs_sbc => continue,
         }
         if (joinConditions(m, f, a, scalars, first, i, end)) continue;
         if (joined.isComparison(ops[i]) and share(m, f, a, scalars, &.{i}, end)) continue;

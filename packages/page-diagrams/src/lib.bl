@@ -13,40 +13,100 @@ mod scene;
 mod light;
 mod switches;
 
+// A call can cross both edges of two lanes, or one floor contact per substep.
+// The host drains its batch before sending the next input or frame.
+type Effects = [Option<(u32, f64, f64, f64, f64)>; 4];
+const STONE: u32 = 2;
+const WOOD: u32 = 3;
+const METAL: u32 = 4;
+const KEY: u32 = 5;
+
 type State(
     grants: u32, switches: [f64; 4], switch_time: f64, race: f64,
+    lanes: [blocks::Lane; 2], manual: bool,
     mask: u32, from: u32, to: u32, jump: f64, sequence: u32,
+    hovering: bool, selected: bool,
     keys_time: f64, press: [f64; 24], glow: [f64; 24],
     rows: bool, columns_time: f64, scan: f64, rest: f64, words: [[f64; 3]; 168],
-    scene: scene::Scene,
+    scene: scene::Scene, effects: Effects,
     live: balls::Live, replay: u32, recording: balls::Recording,
 )
 
 fn new() -> State {
     State(
         grants: 1, switches: [1.0, 0.0, 0.0, 0.0], switch_time: -1.0, race: -1.0,
+        lanes: [blocks::Lane::Building; 2], manual: false,
         mask: 15, from: 5, to: 5, jump: -1.0, sequence: 0,
+        hovering: false, selected: false,
         keys_time: -1.0, press: [0.0; 24], glow: [0.0; 24],
         rows: false, columns_time: -1.0, scan: -8.0, rest: 0.0, words: [[0.0; 3]; 168],
-        scene: scene::new(),
+        scene: scene::new(), effects: [None; 4],
         live: balls::start(), replay: 320, recording: balls::record(),
     )
 }
 
+/// Material, strength, size, horizontal position and delay of the next contact.
+fn next_effect(state: &mut State) -> Option<(u32, f64, f64, f64, f64)> {
+    for slot in &mut state.effects {
+        if let Some(event) = slot.take() { return Some(event); }
+    }
+    None
+}
+
+/// Explicit requests can finish even when automatic motion is disabled.
+fn active(s: State, id: u32, t: f64) -> bool {
+    match id {
+        31 => s.manual && t - s.race < 3.2,
+        32 => s.jump >= 0.0 && t - s.jump < 0.38,
+        34 => balls::active(s.live, t),
+        _ => false,
+    }
+}
+
+fn leave(s: &mut State, id: u32) {
+    match id {
+        32 => { s.hovering = false; s.selected = false; }
+        34 => s.live.last = -1.0,
+        _ => {},
+    }
+}
+
 /// Fractional controls cross the browser boundary in hundredths.
 fn control(s: &mut State, id: u32, n: u32, t: f64) {
+    s.effects = [None; 4];
     match id {
-        150..=153 => s.grants ^= 1 << (id - 150),
-        154 => s.race = t,
+        150..=153 => {
+            let i = id - 150;
+            s.grants ^= 1 << i;
+            let on = s.grants & (1 << i) != 0;
+            let x = (i as f64 - 1.5) * 0.5;
+            s.effects[0] = Some((KEY, 0.75, if on { 1.5 } else { 1.8 }, x, 0.0));
+            s.effects[1] = Some((WOOD, 0.3, if on { 0.9 } else { 1.1 }, x, 0.03));
+        }
+        154 => blocks::again(mut *s, t),
         155 => s.mask = n.clamp(1, 23),
-        156 => s.rows = n == 1,
-        157..=160 => balls::edit(mut s.live, id, n),
-        161 => s.replay = n.min(800),
+        156 => {
+            s.rows = n == 1;
+            s.effects[0] = Some((KEY, 0.4, 1.2, 0.0, 0.0));
+        }
+        157..=160 => {
+            balls::edit(mut s.live, id, n, t);
+            if id >= 159 { s.effects[0] = Some((KEY, 0.5, 1.2, 0.0, 0.0)); }
+        }
+        161 => {
+            let next = n.min(800);
+            if balls::crossed(s.recording, s.replay, next) {
+                s.effects[0] = Some((WOOD, 0.35, 1.0, 0.0, 0.0));
+            }
+            s.replay = next;
+        }
         _ => {},
     }
 }
 
 fn pointer(s: &mut State, view: u32, event: u32, u: f64, v: f64, aspect: f64, t: f64) {
+    s.effects = [None; 4];
+    if view == 32 { s.hovering = event != 3; }
     if view == 30 {
         let cell = (u * 4.0) as u32;
         s.scene.over = (0.0..1.0).contains(&u) && (u * 4.0 - cell as f64 - 0.5).abs() * aspect * 0.5 < 0.75
@@ -56,12 +116,21 @@ fn pointer(s: &mut State, view: u32, event: u32, u: f64, v: f64, aspect: f64, t:
     }
     if event != 1 || !(0.0..1.0).contains(&u) { return; }
     match view {
-        31 => if s.race >= 0.0 && t - s.race > 3.2 { s.race = t; },
+        31 => if s.race >= 0.0 && blocks::elapsed(*s, t) > 3.2 { blocks::again(mut *s, t); },
         32 => if aspect > 0.0 {
             let key = (2.0 * u - 1.0) * aspect / blocks::spacing(aspect) + 12.0;
-            if (0.0..24.0).contains(&key) { blocks::go(mut *s, key as u32, t); }
+            if (0.0..24.0).contains(&key) {
+                s.selected = true;
+                if s.mask < 16 { blocks::go(mut *s, key as u32, t); }
+                else { s.effects[0] = Some((STONE, 0.35, 1.2, 2.0 * u - 1.0, 0.0)); }
+            }
         },
-        34 => s.live.v = 2.1,
+        34 => {
+            s.live.v = 2.1;
+            s.live.wake = t;
+            s.live.remaining = 4.0;
+            s.effects[0] = Some((WOOD, 0.4, 1.3, 0.0, 0.0));
+        },
         _ => {},
     }
 }
@@ -78,19 +147,24 @@ fn stage(s: &mut State, id: u32, canvas: page_cad::Canvas, top: f64, height: f64
     b.close = offset.abs() < 0.45 * window;
     b.dark = dark;
     b.still = still;
-    if id == 31 && entered { s.race = -1.0; }
+    if id == 31 && entered {
+        s.race = -1.0;
+        s.manual = false;
+        s.lanes = [blocks::Lane::Building; 2];
+    }
     b.data.as_ptr() as usize
 }
 
 /// Block diagrams fill the scene and write their captions. The remaining
 /// two diagrams write SVG before the caption templates.
-fn draw(out: &mut impl core::fmt::Write, s: &mut State, id: u32, t: f64) -> core::fmt::Result {
+fn draw(out: &mut impl core::fmt::Write, s: &mut State, id: u32, t: f64, still: bool) -> core::fmt::Result {
+    s.effects = [None; 4];
     match id {
         30 => switches::draw(mut *out, mut *s, t),
         31 => blocks::race(mut *out, mut *s, t),
         32 => blocks::proof(mut *out, mut *s, t),
         33 => blocks::crew(mut *out, mut *s, t),
-        34 => balls::live(mut *out, mut s.live, t),
+        34 => balls::live(mut *out, mut s.live, mut s.effects, t, still),
         35 => balls::seek(mut *out, s.recording, s.replay),
         850..=855 => light::gl(mut *out, id),
         856 => scene::mesh(mut *out),

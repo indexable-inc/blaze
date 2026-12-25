@@ -41,6 +41,38 @@ Every workload that shares a binary sees the same static counts, including code 
 the hot loop. Do not sum them across workloads. Use the ordinary row TSV for retired
 instructions and cycles. Missing, failed, unequal-work and WebAssembly rows have no ARM64 table.
 
+## Find a sampled loop in each listing
+
+Each native binary in a comparable pair gets one `NAME.backedges.tsv`, even if it has no
+symbols. A row covers a direct branch to its own address or an earlier address. Both ends
+are inclusive. The address columns use the unslid hex addresses in `NAME.s`, and the line
+numbers start at one. The index skips indirect and symbolic destinations and ranges with
+missing addresses.
+
+Start with an instruction address from a frequently sampled function in the **same executable
+and workload**. For example, after `dev versus packages/bitmap --artifacts bitmap-run`, check
+the image UUID in the sample against `dwarfdump --uuid bitmap-run/job-bitmap`. Replace the two
+addresses below with the sampled PC and the image's load address from the report.
+
+```sh
+exe=bitmap-run/job-bitmap
+sample_pc=0x1029c2e08
+load=0x1029bc000
+base=$(otool -l "$exe" | awk '$1=="segname" && $2=="__TEXT" {text=1} text && $1=="vmaddr" {print $2; exit}')
+pc=$(printf '%016x' "$((sample_pc - load + base))")
+awk -v pc="$pc" 'NR>1 && ("x"$1)<=("x"pc) && ("x"pc)<=("x"$2)' "$exe.backedges.tsv" | sort -k5,5n
+```
+
+For a result with line numbers 6033 and 6043, read `sed -n '6033,6043p' "$exe.s"`.
+Repeat for the other executable with its own sample and load address. Compare how much input
+each pass handles. `words` counts four-byte slots, `branches` counts direct branch instructions
+including forward branches, `calls` counts `bl` and `blr`, and `sp_refs` counts instructions
+addressing memory through `[sp`. A stack reference can be a local variable or an argument.
+Ranges can overlap, include cold paths, or describe jumps between functions. Only the
+profile tells you where the workload spent time.
+
+## Runs and scores
+
 Each run creates a private Blood workspace on the first build cache miss. Concurrent runs
 can use different workspace members and job sources. They share the pinned release and
 completed binaries. Run a failed suite again with a new artifacts directory and keep its
