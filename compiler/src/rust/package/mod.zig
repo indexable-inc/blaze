@@ -79,7 +79,7 @@ pub const Cache = struct {
     home: ?S = null,
     download: ?struct { allocator: A, log: *Io.Writer, env: *const std.process.Environ.Map } = null,
     sources: StringHashMapUnmanaged(m.Package) = .empty,
-    checkouts: StringHashMapUnmanaged(StringHashMapUnmanaged(?S)) = .empty,
+    checkouts: StringHashMapUnmanaged(StringHashMapUnmanaged([]const ws.GitPackage)) = .empty,
     git_sources: StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 
@@ -174,6 +174,50 @@ pub const Cache = struct {
             }
         }
         return p;
+    }
+
+    pub fn resolveGit(c: *Cache, url: S, commit: S, name: S, version: S, req_str: S) !S {
+        const remote = @import("gh_fetch.zig");
+        const sv = @import("semver.zig");
+        std.debug.assert(name.len != 0);
+        const home = c.home orelse return error.MissingGitHome;
+        const checkout = try remote.cachedUrl(c.a, c.io, home, url, commit) orelse blk: {
+            const d = c.download orelse return error.MissingRegistrySource;
+            break :blk try remote.checkoutUrl(c.a, c.io, d.env, home, url, commit, d.log);
+        };
+        const root = try fs.path.resolveAlloc(c.a, &.{checkout});
+        if (!c.checkouts.contains(root)) try c.checkouts.put(c.a, root, try ws.gitPackages(c.a, c.io, root));
+        const packages = c.checkouts.get(root).?;
+        const candidates = packages.get(name) orelse return error.MissingGitPackage;
+        const req = try sv.Req.parse(req_str);
+        var has_primary = false;
+        for (candidates) |cand| {
+            if (!cand.excluded) {
+                has_primary = true;
+                break;
+            }
+        }
+        // Only inspect excluded manifests when the checkout has no non-excluded candidate with `name`.
+        const want_excluded = !has_primary;
+        var matched: ?S = null;
+        var saw_mismatch = false;
+        for (candidates) |cand| {
+            if (cand.excluded != want_excluded) continue;
+            const p = try c.local(cand.dir);
+            const ok = if (version.len != 0)
+                mem.eql(u8, p.version, version)
+            else if (!mem.eql(u8, req_str, "*"))
+                req.matches(try sv.Version.parse(p.version))
+            else
+                true;
+            if (!ok) {
+                saw_mismatch = true;
+                continue;
+            }
+            if (matched != null) return error.AmbiguousGitPackage;
+            matched = cand.dir;
+        }
+        return matched orelse if (saw_mismatch) error.GitVersionMismatch else error.MissingGitPackage;
     }
 };
 
@@ -359,28 +403,8 @@ pub fn missingSources(a: A, c: *Cache, dir: S, opts: Options) ![]const S {
 const Selection = struct {
     c: *Cache,
 
-    pub fn git(s: Selection, pin: Lock.GitPin) !S {
-        const remote = @import("gh_fetch.zig");
-        const c = s.c;
-        if (!mem.startsWith(u8, pin.url, "https://github.com/") or mem.indexOfScalar(u8, pin.url, '@') != null) {
-            return error.UnsupportedGitDependency;
-        }
-        var spec = try remote.parseRemoteSpec(pin.url) orelse return error.InvalidRemoteSpec;
-        if (spec.subpath.len != 0 or !remote.isCommit(pin.commit)) return error.InvalidRemoteSpec;
-        spec.ref = pin.commit;
-        const home = c.home orelse return error.MissingGitHome;
-        const checkout = try remote.cached(c.a, c.io, home, spec) orelse blk: {
-            const d = c.download orelse return error.MissingRegistrySource;
-            break :blk (try remote.checkout(c.a, c.io, d.env, home, spec, d.log)).path;
-        };
-        const root = try fs.path.resolveAlloc(c.a, &.{checkout});
-        if (!c.checkouts.contains(root)) try c.checkouts.put(c.a, root, try ws.gitPackages(c.a, c.io, root));
-        const packages = c.checkouts.get(root).?;
-        const folder = packages.get(pin.name) orelse return error.MissingGitPackage;
-        const dir = folder orelse return error.AmbiguousGitPackage;
-        const p = try c.local(dir);
-        if (!mem.eql(u8, p.version, pin.version)) return error.GitVersionMismatch;
-        return dir;
+    pub fn git(s: Selection, pin: Lock.GitPin, req: S) !S {
+        return s.c.resolveGit(pin.url, pin.commit, pin.name, pin.version, req);
     }
 
     pub fn prepare(
@@ -742,4 +766,191 @@ test "rust.package locked git permits links only to regular files in the same tr
     }
     try tmp.dir.symLink(t.io, "../LICENSE", "repo/impl/Cargo.toml", .{});
     try t.expectError(error.UnsupportedGitEntry, ws.gitPackages(a, t.io, root));
+}
+
+test "rust.package local file git workspace resolves members, excludes fixtures and caches offline" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]S{
+        .{
+            "repo/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"tests/fixtures\"]\n[workspace.package]\nversion = \"0.2.0\"\nedition = \"2021\"\n[workspace.dependencies]\nleaf = { path = \"crates/leaf\" }\n",
+        },
+        .{
+            "repo/crates/leaf/Cargo.toml",
+            "[package]\nname = \"leaf\"\nversion.workspace = true\nedition.workspace = true\n",
+        },
+        .{ "repo/crates/leaf/src/lib.rs", "pub fn val() -> i32 { 1 }\n" },
+        .{
+            "repo/crates/alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\nleaf = { workspace = true }\n",
+        },
+        .{ "repo/crates/alpha/src/lib.rs", "pub fn run() -> i32 { leaf::val() }\n" },
+        .{
+            "repo/crates/beta/Cargo.toml",
+            "[package]\nname = \"beta\"\nversion.workspace = true\nedition.workspace = true\n[lib]\nproc-macro = true\n",
+        },
+        .{ "repo/crates/beta/src/lib.rs", "" },
+        // Excluded fixture workspace with a duplicate package name and a malformed manifest.
+        .{
+            "repo/tests/fixtures/broken/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/alpha\"]\n[workspace.package]\nversion = \"0.2.0\"\n",
+        },
+        .{
+            "repo/tests/fixtures/broken/crates/alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion.workspace = true\n",
+        },
+        .{ "repo/tests/fixtures/broken/crates/alpha/src/lib.rs", "compile_error!(\"fixture\");\n" },
+        .{ "repo/tests/fixtures/bad/Cargo.toml", "[broken" },
+        .{ "app/src/lib.rs", "pub fn go() -> i32 { alpha::run() }\n" },
+    }) |f| {
+        try tmp.dir.createDirPath(io, fs.path.dirname(f[0]) orelse ".");
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    try tmp.dir.createDirPath(io, "home");
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", a);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    const app = try tmp.dir.realPathFileAlloc(io, "app", a);
+    var env = try t.environ.createMap(a);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    for ([_][]const S{
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "init", "--quiet", "-b", "main", "--", repo },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.email", "test@example.invalid" },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.name", "Test" },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "add", "." },
+        &.{
+            "git",                  "-c",     "core.hooksPath=/dev/null",
+            "-C",                   repo,     "-c",
+            "commit.gpgsign=false", "commit", "--quiet",
+            "-m",                   "init",
+        },
+    }) |argv| {
+        const res = try std.process.run(a, io, .{ .argv = argv, .environ_map = &env });
+        try t.expect(res.term == .exited and res.term.exited == 0);
+    }
+    const rev_res = try std.process.run(a, io, .{
+        .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" },
+        .environ_map = &env,
+    });
+    try t.expect(rev_res.term == .exited and rev_res.term.exited == 0);
+    const rev = mem.trimEnd(u8, rev_res.stdout, "\r\n");
+    const url = try fmt.allocPrint(a, "file://{s}", .{repo});
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = try fmt.allocPrint(a,
+        \\[package]
+        \\name = "app"
+        \\version = "0.1.0"
+        \\edition = "2021"
+        \\[dependencies]
+        \\alpha = {{ git = "{s}", branch = "main" }}
+        \\beta_alias = {{ package = "beta", git = "{s}.git", branch = "main" }}
+        \\
+    , .{ url, url }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.lock", .data = try fmt.allocPrint(a,
+        \\version = 4
+        \\[[package]]
+        \\name = "alpha"
+        \\version = "0.2.0"
+        \\source = "git+{s}?branch=main#{s}"
+        \\[[package]]
+        \\name = "beta"
+        \\version = "0.2.0"
+        \\source = "git+{s}?branch=main#{s}"
+        \\
+    , .{ url, rev, url, rev }) });
+
+    var offline: Cache = .{ .until = null, .a = a, .io = io, .home = home, .src_dir = "", .index_dir = "" };
+    try t.expectError(error.MissingRegistrySource, plan(a, &offline, app, .own));
+
+    var log: Io.Writer.Allocating = .init(a);
+    var online: Cache = .{
+        .until = null,
+        .a = a,
+        .io = io,
+        .home = home,
+        .src_dir = "",
+        .index_dir = "",
+        .download = .{ .allocator = a, .log = &log.writer, .env = &env },
+    };
+    const units = try plan(a, &online, app, .own);
+    try t.expectEqual(4, units.len);
+    var found_alpha = false;
+    var found_beta = false;
+    var found_leaf = false;
+    for (units) |u| {
+        if (mem.eql(u8, u.package.name, "alpha")) {
+            found_alpha = true;
+            try t.expect(mem.indexOf(u8, u.package.dir, "tests/fixtures") == null);
+        }
+        if (mem.eql(u8, u.package.name, "beta")) {
+            found_beta = true;
+            try t.expect(u.host and u.target.kind == .proc_macro);
+        }
+        if (mem.eql(u8, u.package.name, "leaf")) found_leaf = true;
+    }
+    try t.expect(found_alpha and found_beta and found_leaf);
+
+    // Warm offline plan succeeds without network or git invocation.
+    var cached: Cache = .{ .until = null, .a = a, .io = io, .home = home, .src_dir = "", .index_dir = "" };
+    const warm = try plan(a, &cached, app, .own);
+    try t.expectEqual(4, warm.len);
+
+    // Explicit 40-char rev in Cargo.toml also plans without Cargo.lock.
+    try tmp.dir.deleteFile(io, "app/Cargo.lock");
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = try fmt.allocPrint(a,
+        \\[package]
+        \\name = "app"
+        \\version = "0.1.0"
+        \\edition = "2021"
+        \\[dependencies]
+        \\alpha = {{ git = "{s}", rev = "{s}" }}
+        \\
+    , .{ url, rev }) });
+    var unlocked: Cache = .{ .until = null, .a = a, .io = io, .home = home, .src_dir = "", .index_dir = "" };
+    const direct_units = try plan(a, &unlocked, app, .own);
+    try t.expectEqual(3, direct_units.len);
+}
+
+test "rust.package locked git rejects ambiguous duplicates and never falls back to excluded fixtures on version mismatch" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const rev = "1111111111111111111111111111111111111111";
+    const root = ".blaze/gh/org/dup/" ++ rev;
+    for ([_][2]S{
+        .{ root ++ "/.blaze-fetched-ok", "" },
+        .{ root ++ "/Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\nexclude = [\"fixtures\"]\n" },
+        .{ root ++ "/a/Cargo.toml", "[package]\nname = \"dup\"\nversion = \"1.0.0\"\n" },
+        .{ root ++ "/a/src/lib.rs", "" },
+        .{ root ++ "/b/Cargo.toml", "[package]\nname = \"dup\"\nversion = \"1.0.0\"\n" },
+        .{ root ++ "/b/src/lib.rs", "" },
+        .{ root ++ "/fixtures/c/Cargo.toml", "[package]\nname = \"dup\"\nversion = \"2.0.0\"\n" },
+        .{ root ++ "/fixtures/c/src/lib.rs", "" },
+    }) |f| {
+        try tmp.dir.createDirPath(io, fs.path.dirname(f[0]) orelse ".");
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var cache: Cache = .{ .until = null, .a = a, .io = io, .home = home, .src_dir = "", .index_dir = "" };
+    // Two non-excluded packages with the same name and version fail loudly.
+    try t.expectError(
+        error.AmbiguousGitPackage,
+        cache.resolveGit("https://github.com/org/dup", rev, "dup", "1.0.0", "*"),
+    );
+    // Version mismatch against non-excluded packages must not fall back to an excluded fixture.
+    try t.expectError(
+        error.GitVersionMismatch,
+        cache.resolveGit("https://github.com/org/dup", rev, "dup", "2.0.0", "*"),
+    );
 }

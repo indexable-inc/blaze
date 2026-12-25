@@ -73,8 +73,7 @@ fn readDep(a: A, t: Table, dir: S, inherited: ?*const Inherited) DepError!m.Dep 
         if (from_workspace or
             t.field("path") != null or
             !url.quoted or
-            url.value.len == 0 or
-            mem.indexOfAny(u8, url.value, "?#") != null)
+            !@import("package_source.zig").isGitUrl(url.value))
         {
             return error.InvalidGitDependency;
         }
