@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..27746eff4aa97ff43477bab893d54e12e16b230e
+index 0000000000000000000000000000000000000000..f0380747ed978f3fca28d6886cbca21c479a5114
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+6c02a9d47651b37cc26655b1a9dadc08a04af35014104dfba580b275df302126
++235e0a0e68bf8ac9d2f488e29e52b43fcdbd7bcb994e1dbbd300d0bdc4fbf055
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -4053,10 +4053,10 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/core/src/str/validations.rs b/core/src/str/validations.rs
-index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..acb242c4ebbaff3ce85e4beb43026bfa29691542 100644
+index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..37791cd5b24a6a283eb845f243256d8bdd92f09a 100644
 --- a/core/src/str/validations.rs
 +++ b/core/src/str/validations.rs
-@@ -119,28 +119,104 @@ const fn contains_nonascii(x: usize) -> bool {
+@@ -119,28 +119,135 @@ const fn contains_nonascii(x: usize) -> bool {
      (x & NONASCII_MASK) != 0
  }
  
@@ -4098,38 +4098,69 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..acb242c4ebbaff3ce85e4beb43026bfa
 +        SHORT, SHORT, SHORT, SHORT,
 +    ]);
 +
-+    /// Bits set where a byte of `block`, which follows `before`, breaks a rule.
++    // The high bit of next marks a required continuation two bytes later. Carry
++    // these bits between vectors so both lead lengths use one two-byte shift.
 +    #[inline(always)]
-+    fn wrong(before: Block, block: Block) -> Block {
++    fn wrong(before: Block, block: Block, pending: &mut Block) -> Block {
 +        let one: Block = simd_swizzle!(before, block, [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]);
-+        let two: Block = simd_swizzle!(before, block, [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
-+        let three: Block = simd_swizzle!(before, block, [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
++        let next = block.saturating_sub(Simd::splat(0xE0 - 0x80)) | one.saturating_sub(Simd::splat(0xF0 - 0x80));
++        let tail: Block = simd_swizzle!(*pending, next, [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
++        *pending = next;
 +        let pair = LEAD.swizzle_dyn(one >> Simd::splat(4))
 +            & LEAD_LOW.swizzle_dyn(one & Simd::splat(15))
 +            & NEXT.swizzle_dyn(block >> Simd::splat(4));
-+        let tail = two.saturating_sub(Simd::splat(0xE0 - 0x80)) | three.saturating_sub(Simd::splat(0xF0 - 0x80));
 +        pair ^ (tail & Simd::splat(0x80))
 +    }
 +
++    #[inline(always)]
++    fn lanes(block: &[u8; 64]) -> [Block; 4] {
++        let (parts, _) = block.as_chunks::<16>();
++        [parts[0], parts[1], parts[2], parts[3]].map(Block::from_array)
++    }
++
++    #[inline(always)]
++    fn check([a, b, c, d]: [Block; 4], before: &mut Block, pending: &mut Block) -> Block {
++        let bad = wrong(*before, a, pending) | wrong(a, b, pending) | wrong(b, c, pending) | wrong(c, d, pending);
++        *before = d;
++        bad
++    }
++
 +    let (blocks, _) = v.as_chunks::<64>();
++    let mut mixed_start = 0;
++    let mut pending = Block::splat(0);
 +    let mut before = Block::splat(0);
 +    let mut at = 0;
-+    for block in blocks {
-+        let (parts, _) = block.as_chunks::<16>();
-+        let [a, b, c, d] = [parts[0], parts[1], parts[2], parts[3]].map(Block::from_array);
-+        let bad = if (a | b | c | d).reduce_max() < 0x80 {
-+            // Only a character that the block before began and did not end is wrong here.
-+            const ENDED: Block = Simd::from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF]);
-+            before.saturating_sub(ENDED)
-+        } else {
-+            wrong(before, a) | wrong(a, b) | wrong(b, c) | wrong(c, d)
-+        };
++    while at < blocks.len() {
++        let [a, b, c, d] = lanes(&blocks[at]);
++        // A high bit in the last three lanes means the next byte must continue
++        // a character. Ignore the other lanes even if the byte was 0xff.
++        const LIMIT: Block = Simd::from_array([128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0x70, 0x60, 0x40]);
++        if (a | b | c | d | before.saturating_sub(LIMIT)).reduce_max() < 0x80 {
++            before = Block::splat(0);
++            at += 1;
++            mixed_start = at;
++            pending = Block::splat(0);
++            continue;
++        }
++
++        // After eight consecutive mixed blocks, check another 2 KiB in pairs before
++        // reducing the error bits. The caller resumes at the start of a bad group
++        // to find the first invalid character. Sparse text keeps the ASCII shortcut.
++        let mut end = at + 1;
++        let mut bad = check([a, b, c, d], &mut before, &mut pending);
++        if end - mixed_start >= 8 && let Some(group) = blocks[end..].first_chunk::<32>() {
++            for [x, y] in group.as_chunks::<2>().0 {
++                bad |= check(lanes(x), &mut before, &mut pending);
++                bad |= check(lanes(y), &mut before, &mut pending);
++            }
++            end += group.len();
++        }
 +        if bad.reduce_max() != 0 {
 +            break;
 +        }
-+        before = d;
-+        at += 64;
++        at = end;
 +    }
++    let at = at * 64;
 +    // The last character may go on behind the last block that was looked at.
 +    let tail = v[..at].iter().rev().take(3).take_while(|&&b| (b as i8) < -64).count();
 +    match v[..at - tail].last() {
@@ -4174,7 +4205,7 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..acb242c4ebbaff3ce85e4beb43026bfa
  
      while index < len {
          let old_offset = index;
-@@ -216,32 +292,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+@@ -216,32 +323,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
              }
              index += 1;
          } else {
