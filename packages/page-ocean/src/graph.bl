@@ -9,8 +9,9 @@ const EDGE: u32 = 256;
 fn resized(out: &mut impl core::fmt::Write, width: u32, height: u32) -> core::fmt::Result {
     let half = |n: u32| (n / 2).max(32);
     let quarter = |n: u32| (n / 4).max(32);
-    write!(out, r#""targets":{{"mirror":[{},{},"rgba16float",1,1,true],"ghost":[{},{},"rgba8unorm"]}},"#,
-        half(width), half(height), quarter(width), quarter(height))
+    let (w,h) = (half(width),half(height));
+    write!(out, r#""targets":{{"mirror":[{w},{h},"rgba16float",1,1,true],"radiance":[{w},{h},"rgba16float",1,1,true],"ghost":[{},{},"rgba8unorm"]}},"#,
+        quarter(width), quarter(height))
 }
 
 fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
@@ -109,7 +110,7 @@ const SETUP: &str = r#"
   "horizon":{"addressModeU":"repeat"},
   "shadow":{"compare":"less-equal"}
 },
-"bindings":[null,"noise","a","b","trail","past","smooth","disp","slope","dome","mirror","foam","wake","tile","horizon","ghost","dark","shadow"],
+"bindings":[null,"noise","a","b","trail","past","smooth","disp","slope","dome","mirror","foam","wake","tile","horizon","ghost","dark","shadow",null,"radiance"],
 "pipelines":{
   "gaussian":["full","gaussian",[]],
   "foam":["full","foam",[]],
@@ -125,7 +126,10 @@ const SETUP: &str = r#"
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
   "shadeanchor":["darkAnchor",null,[0],"anchor",{"bias":3,"slope":2}],
   "mirroranchor":["downAnchor","glass",[0,16,17],"anchor",{"face":"cw"}],
-  "anchor":["lookAnchor","front",[0,6,15,16,17],"anchor"],
+  "litroom":["lookShip","litSurface",[0,16,17],"room"],
+  "litship":["lookShip","litSurface",[0,16,17],"solid"],
+  "litman":["lookMan","litSurface",[0,16,17],"crew"],
+  "anchor":["lookAnchor","front",[0,6,15,16,17,19],"anchor"],
   "shademan":["darkMan",null,[0],"crew",{"bias":3,"slope":2}],
   "mirrorroom":["downShip","glass",[0,16,17],"room",{"face":"cw"}],
   "mirrorship":["downShip","glass",[0,16,17],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
@@ -134,15 +138,16 @@ const SETUP: &str = r#"
   "water":["grid","water",[0,6,7,8,9,10,11,12,13,14],"grid"],
   "cut":["flatScreen","paper",[0,6,15],null,{"blend":["zero","one-minus-src-alpha"],"depth":false}],
   "paper":["flatScreen","paper",[0,6,15],null,{"blend":["one","one"],"depth":false}],
-  "room":["lookShip","front",[0,6,15,16,17],"room"],
-  "frontship":["lookShip","front",[0,6,15,16,17],"solid",{"blend":["one","one-minus-src-alpha"]}],
+  "room":["lookShip","front",[0,6,15,16,17,19],"room"],
+  "frontship":["lookShip","front",[0,6,15,16,17,19],"solid",{"blend":["one","one-minus-src-alpha"]}],
   "rope":["ropeVertex","ropeFragment",[0],"rope",{"blend":["one","one-minus-src-alpha"]}],
-  "frontman":["lookMan","front",[0,6,15,16,17],"crew"],
+  "frontman":["lookMan","front",[0,6,15,16,17,19],"crew"],
   "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}]
 },
 "mip":["full","mip",[6,18]],"samples":4,
 "targets":{
   "mirror":[32,32,"rgba16float",1,1,true],
+  "radiance":[32,32,"rgba16float",1,1,true],
   "ghost":[32,32,"rgba8unorm"],
   "under":[3,1,"rgba32float"],
   "a":[768,256,"rgba32float"],"b":[768,256,"rgba32float"],
@@ -167,6 +172,7 @@ const PASSES: &str = r#"],
   ["draw","dome",[["dome"]]],
   ["mips","dome"],
   ["draw","dark",[["shadeship"],["shadeanchor"],["shademan"]]],
+  ["draw","radiance",[["litroom"],["litship"],["litman"]]],
   ["draw","mirror",[["mirrorroom"],["mirrorship"],["mirroranchor"],["mirrorman"]]],
   ["draw",null,[["heaven"],["water"],["cut",{"part":0}],["paper",{"part":1}],
     ["room"],["frontship"],["anchor"],["rope"],["frontman"],["spray"]]],
@@ -174,6 +180,18 @@ const PASSES: &str = r#"],
   ["swap","trail","wake"]
 ]
 }"#;
+
+#[test]
+fn bounced_light_is_a_half_size_visible_surface_buffer() {
+    let mut out = std::string::String::new();
+    write(mut out).unwrap();
+    let gather = out.find(r#"["draw","radiance","#).unwrap();
+    assert!(gather > out.find(r#"["draw","dark","#).unwrap());
+    assert!(gather < out.find(r#"["draw",null,"#).unwrap());
+    out.clear();
+    resized(mut out,1341,743).unwrap();
+    assert!(out.contains(r#""radiance":[670,371,"rgba16float",1,1,true]"#));
+}
 
 #[test]
 fn deck_contacts_share_the_quarter_size_silhouette() {
@@ -185,7 +203,7 @@ fn deck_contacts_share_the_quarter_size_silhouette() {
     assert!(out.contains(r#"["draw","ghost",[["veil"],["soles"]]]"#));
     // All uses of the same entry point must bind its full resource set.
     for pass in out.lines().filter(|line| line.contains(r#","front","#)) {
-        assert!(pass.contains(r#""front",[0,6,15,16,17]"#));
+        assert!(pass.contains(r#""front",[0,6,15,16,17,19]"#));
     }
     assert!(out.contains(r#""soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}]"#));
     out.clear();

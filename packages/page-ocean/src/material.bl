@@ -509,8 +509,68 @@ fn deckVisibility(p: vec3f) -> f32 {
     return mix(1., ambient, smoothstep(.25, .92, u.close));
 }
 
-fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32) -> vec3f {
-    if i.m>10.5 { return cabinLight(i, view); }
+// Visible-surface irradiance cache, half resolution in both axes. The
+// alpha channel stores forward depth in metres. Empty texels have depth
+// zero. Keep radiance scene-linear until after the receiving material.
+@group(0) @binding(19) var radiance: texture_2d<f32>;
+
+@fragment fn litSurface(i: Model) -> @location(0) vec4f {
+    let view = normalize(u.eye-i.w);
+    if backing(i,view) { discard; }
+    let depth = dot(i.w-u.eye,u.F);
+    if i.m>10.5 {
+        return vec4f(min(cabinLight(i,view),vec3f(2.)),depth);
+    }
+    let n = normalize(select(-i.n,i.n,dot(i.n,view)>=0.));
+    let q = u.light*(i.w+.072*n-vec3f(0,0,14));
+    let sunlit = textureSampleCompareLevel(dark,shadowSampler,q.xy/68.+.5,q.z/100.+.4991);
+    // A low frequency estimate avoids evaluating textured finishes twice.
+    var pigment = clamp(i.tint,vec3f(.018),vec3f(.77));
+    if i.m<.5 { pigment=vec3f(.055,.063,.073); }
+    else if i.m<1.5 { pigment=vec3f(.44,.265,.119); }
+    else if i.m<2.5 { pigment=vec3f(.19,.085,.036); }
+    else if i.m<3.5 { pigment=vec3f(.77,.71,.58); }
+    let open = mix(vec3f(.10,.08,.06),vec3f(.32,.39,.47),.5+.5*n.z);
+    return vec4f(pigment*(open+sunColor()*(sunlit*saturate(dot(n,u.S))*.52)),depth);
+}
+
+// Gather on a spiral fixed to the pixel grid. Project the falloff radius
+// at the receiver depth, then test actual 3D separation. Thin rigging in
+// the foreground must never darken the sail many metres behind it.
+fn indirect(i: Model, n: vec3f) -> vec4f {
+    let size = vec2f(textureDimensions(radiance));
+    let uv = i.pos.xy/u.view;
+    let depth = dot(i.w-u.eye,u.F);
+    let metres = 2.*depth*u.T/size.y;
+    let radius = mix(2.4,.82,u.close);
+    let span = clamp(radius/metres,2.,38.);
+    let bias = max(.003,depth*.00065);
+    let axis = u.Q*u.A;
+    var rgb = vec3f(0.);
+    var cover = 0.;
+    var dir = vec2f(.932,.362);
+    for(var j=0; j<12; j++) {
+        let t = (f32(j)+.5)/12.;
+        let cell = floor(uv*size+dir*(1.+span*t*t));
+        dir = mat2x2f(-.73737,.67549,-.67549,-.73737)*dir;
+        let sample = textureLoad(radiance,vec2i(clamp(cell,vec2f(0),size-1.)),0);
+        let xy = (cell+.5)/size*2.-1.;
+        let delta = u.eye-i.w+sample.w*(u.F+u.T*(axis*xy.x-u.U*xy.y));
+        let d2 = dot(delta,delta);
+        let cosIn = saturate((dot(n,delta)-bias)*inverseSqrt(d2+.0001)-.065);
+        let w = select(0.,cosIn*saturate(1.-d2/(radius*radius)),sample.w>0. && all(cell>=vec2f(0)) && all(cell<size));
+        rgb += w*sample.rgb;
+        cover += w;
+    }
+    return vec4f(rgb*(1.45/12.),1.-min(.61,cover*(1.95/12.)));
+}
+
+fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {
+    if i.m>10.5 {
+        let light = cabinLight(i, view);
+        if i.tint.r>2. { return light; }
+        return light*mix(.38,1.,incoming.w)+incoming.rgb*i.tint;
+    }
     var n = normalize(select(-i.n, i.n, facing));
     if dot(n, view) < 0. { n = -n; }
     let reflected = edge(reflect(-view, n).xy + 1e-4);
@@ -519,8 +579,12 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let k = dot(n, u.S);
     let sun = sunColor();
     let skyFacing = n.z * .5 + .5;
-    let ambient = mix(vec3f(.062, .108, .139), vec3f(.37, .45, .56), skyFacing)
-                * mix(1., .64, u.gale) + vec3f(.05, .039, .031) * u.close;
+    // The hemisphere outside the image is sky above and ocean below.
+    // Warm deck light replaces ocean fill only over the ship itself.
+    let deck = inside(i.l.xy)*exp(-.125*max(0.,i.l.z-3.));
+    let below = mix(vec3f(.053,.128,.17),vec3f(.214,.124,.062),deck);
+    let ambient = mix(below,vec3f(.36,.45,.56),skyFacing)
+                * mix(1.,.64,u.gale)*incoming.w+incoming.rgb;
     let direct = sun * (max(k, 0.) * .47 + vec3f(1., .75, .42) * max(-k, 0.) * f.transmission * .57);
     let rim = pow(1. - clamp(dot(n, view), 0., 1.), 4.);
     var c = f.albedo * (ambient * visibility + direct * s);
@@ -536,7 +600,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         // Cool fill from the sky, warm reflected light from the deck and
         // a narrow edge light keep faces legible in the shadow of the sails.
         let sky = smoothstep(-.35,.58,n.z);
-        let bounce = mix(vec3f(.23,.117,.071),vec3f(.22,.29,.39),sky);
+        let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*incoming.w;
         let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
         let rimWeight = select(1.,.38,abs(i.x.y+5.)<.98);
@@ -560,7 +624,8 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     if u.close > .25 && i.m > .5 && i.m < 1.5 && i.l.z < 5. {
         visibility = deckVisibility(i.l);
     }
-    let c = shadeShip(i, facing, i.w, pixel, view, visibility);
+    let normal = normalize(select(-i.n,i.n,dot(i.n,view)>=0.));
+    let c = shadeShip(i, facing, i.w, pixel, view, visibility, indirect(i,normal));
     return vec4f(tone(c), 1.);
 }
 
@@ -573,6 +638,6 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     if backing(i,view) { discard; }
     let pane = panes(i,pixel.uv,view);
     if pane.a>0. { return pane; }
-    return vec4f(shadeShip(i, facing, p, pixel, view, 1.), 1.);
+    return vec4f(shadeShip(i, facing, p, pixel, view, 1., vec4f(0,0,0,1)), 1.);
 }
 "#;
