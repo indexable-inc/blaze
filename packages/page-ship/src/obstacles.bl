@@ -133,7 +133,8 @@ fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
         let turn = [a[0],c[1]];
         let advancing = if across { (turn[0]-old[0])*(p[0]-old[0])>=0.0 }
             else { (turn[1]-old[1])*(p[1]-old[1])>=0.0 };
-        if !corner && advancing {
+        let touching = if across { (dy.abs()-b.beam).abs()<1e-5 } else { (dx.abs()-b.half).abs()<1e-5 };
+        if !corner && touching && advancing {
             let step = (u-old[0])*(u-old[0])+(v-old[1])*(v-old[1]);
             let x = turn[0]-old[0];
             let y = turn[1]-old[1];
