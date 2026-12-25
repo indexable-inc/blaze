@@ -11,7 +11,7 @@ use crate::SyntaxKind::{
     CARETEQ, CAST_EXPR, COLON, COLON2, COMMA, CONST_KW, CRATE_KW, DOT, DOT2, DOT2EQ, DO_EXPR, DO_KW,
     ELSE_KW, EOF, EQ, EQ2, EXPR_STMT, FAT_ARROW, FIELD_EXPR, FLOAT_NUMBER, FN_KW, GHOST_KW, GTEQ, IDENT,
     INDEX_EXPR, INT_NUMBER, IS_KW, LET_ELSE, LET_EXPR, LET_KW, LET_STMT, LTEQ, L_ANGLE, L_BRACK,
-    L_CURLY, L_PAREN, MACRO_CALL, MACRO_EXPR, MATCH_KW, METHOD_CALL_EXPR, MINUS, MINUSEQ, MOVE_KW, MUT_KW,
+    L_CURLY, L_PAREN, MACRO_CALL, MACRO_EXPR, MATCH_KW, METHOD_CALL_EXPR, MINUS, MINUSEQ, MOVE_KW, MUT_KW, NAME_REF, WHERE_KW,
     NEQ, OUT_KW, PATH_EXPR, PERCENT, PERCENTEQ, PIPE, PIPE2, PIPEEQ, PLUS, PLUSEQ, POUND,
     PREFIX_EXPR, QUESTION, RANGE_EXPR, RAW_KW, RECORD_EXPR, RECORD_EXPR_FIELD,
     RECORD_EXPR_FIELD_LIST, REF_EXPR, REGION_KW, REGION_STMT, R_ANGLE, R_BRACK, R_CURLY, R_PAREN,
@@ -60,6 +60,12 @@ pub(super) fn match_arm_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<(Complete
 pub(super) fn expr_no_struct<S: Sink>(p: &mut Parser<'_, S>) {
     let r = Restrictions { forbid_structs: true, ..Restrictions::EXPR };
     expr_bp(p, None, r, 1);
+}
+
+/// The value of a variant whose list goes on after a `|`: only operators that bind tighter.
+pub(super) fn expr_before_bar<S: Sink>(p: &mut Parser<'_, S>) {
+    const ABOVE_BAR: u8 = 9;
+    expr_bp(p, None, Restrictions::EXPR, ABOVE_BAR);
 }
 
 /// In a generic argument, group comparisons and shifts starting with `>` in parentheses.
@@ -429,7 +435,7 @@ fn expr_bp_here<S: Sink>(
         marker
     });
 
-    if !parser.at_ts(EXPR_FIRST) {
+    if !parser.at_ts(EXPR_FIRST) && !at_mark(parser) {
         parser.err_recover("expected expression", atom::EXPR_RECOVERY_SET);
         marker.abandon(parser);
         return None;
@@ -561,6 +567,11 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
             }
         }
         REF_EXPR
+    } else if at_mark(p) {
+        open_node = p.start();
+        p.bump_any();
+        p.eat(MUT_KW);
+        PREFIX_EXPR
     } else if matches!(p.current(), STAR | BANG | MINUS) {
         // test unary_expr
         // fn foo() {
@@ -668,6 +679,13 @@ fn postfix_dot_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> (CompletedMark
         || p.at(L_PAREN)
     {
         method_call_expr(p, m)
+    } else if p.at(WHERE_KW) && p.nth_at(1, L_PAREN) && p.blaze_enabled_at(0) {
+        // `rows.where(..)`: after a dot no clause can start.
+        let name = p.start();
+        p.bump_remap(IDENT);
+        name.complete(p, NAME_REF);
+        arg_list(p);
+        m.complete(p, METHOD_CALL_EXPR)
     } else if p.eat(L_BRACK) {
         // Reflected field `x.[f]` (blaze_comptime).
         expr(p);
@@ -849,42 +867,40 @@ fn arg_list<S: Sink>(p: &mut Parser<'_, S>) {
         EXPR_FIRST,
         |p| {
             if p.blaze_comptime_enabled() && at_named_arg(p) {
-                let field = p.start();
-                attributes::outer_attrs(p);
-                name_ref(p);
-                // Malformed attribute recovery can leave us short of the predicted colon.
-                if p.at(COLON) {
-                    p.bump(COLON);
-                    argument(p);
-                } else {
-                    p.error("expected `:`");
-                }
-                field.complete(p, RECORD_EXPR_FIELD);
+                labelled_expr(p);
                 true
             } else {
-                argument(p)
+                expr(p).is_some()
             }
         },
     );
     m.complete(p, ARG_LIST);
 }
 
-/// An argument, marked where the call changes or takes the value: `f(mut x)`, `f(move x)`.
-fn argument<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-    let marked = p.blaze_enabled_at(0)
+/// `name: value`, or `name:` alone where the value has the name of its label.
+fn labelled_expr<S: Sink>(p: &mut Parser<'_, S>) {
+    let field = p.start();
+    attributes::outer_attrs(p);
+    name_ref(p);
+    if !p.at(COLON) {
+        p.error("expected `:`");
+    } else {
+        p.bump(COLON);
+        if !(p.blaze_enabled_at(0) && matches!(p.current(), COMMA | R_PAREN)) {
+            expr(p);
+        }
+    }
+    field.complete(p, RECORD_EXPR_FIELD);
+}
+
+/// Whether a value is marked where it is used: `f(mut x)` lets the call change it and `f(move x)`
+/// takes it. A closure has its own `move`.
+fn at_mark<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.blaze_enabled_at(0)
         && (p.at(MUT_KW)
             || (p.at(MOVE_KW)
                 && !matches!(p.nth(1), PIPE | ASYNC_KW | FN_KW)
-                && (p.nth_at(1, MUT_KW) || EXPR_FIRST.contains(p.nth(1)))));
-    if !marked {
-        return expr(p).is_some();
-    }
-    let m = p.start();
-    p.bump_any();
-    p.eat(MUT_KW);
-    let parsed = expr(p).is_some();
-    m.complete(p, PREFIX_EXPR);
-    parsed
+                && (p.nth_at(1, MUT_KW) || EXPR_FIRST.contains(p.nth(1)))))
 }
 
 // test path_expr

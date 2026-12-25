@@ -173,6 +173,8 @@ fn ty_ends_in_bare_fn_effects(ty: &ast::Ty) -> bool {
         | TyKind::FieldOf(..)
         | TyKind::View(..)
         | TyKind::GcaMacro(..)
+        | TyKind::Optional(..)
+        | TyKind::Written(..)
         | TyKind::Dummy
         | TyKind::Err(..) => false,
     }
@@ -952,6 +954,7 @@ fn to_control_flow(expr: &ast::Expr, expr_type: ExprType) -> Option<ControlFlow<
             pat: Some(&f.pat),
             keyword: match f.kind {
                 ForLoopKind::For => "for",
+                ForLoopKind::InlineFor => "inline for",
                 ForLoopKind::ForAwait => "for await",
             },
             connector: " in",
@@ -2535,7 +2538,8 @@ fn choose_rhs<R: Rewrite>(
                     Ok(format!("{before_space_str}{orig_rhs}"))
                 }
                 (Ok(ref orig_rhs), Ok(ref new_rhs))
-                    if prefer_next_line(orig_rhs, new_rhs, rhs_tactics) =>
+                    if prefer_next_line(orig_rhs, new_rhs, rhs_tactics)
+                        && !(context.config.is_blaze() && opens_block(orig_rhs) && opens_block(new_rhs)) =>
                 {
                     Ok(format!("{new_indent_str}{new_rhs}"))
                 }
@@ -2553,6 +2557,11 @@ fn choose_rhs<R: Rewrite>(
             }
         }
     }
+}
+
+/// Whether the first line ends in a `{`. Such a value gains nothing from a line of its own.
+fn opens_block(text: &str) -> bool {
+    first_line_ends_with(text, '{')
 }
 
 fn shape_from_rhs_tactic(

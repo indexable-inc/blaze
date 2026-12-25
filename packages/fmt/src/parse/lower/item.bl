@@ -98,7 +98,8 @@ impl Lower<'_> {
             // typed accessor only returns the first occurrence.
             let repeated = matches!(part, SyntaxKind::UNSAFE_KW | SyntaxKind::ASYNC_KW | SyntaxKind::CONST_KW)
                 && child.into_token() != node.child_token(part);
-            if matches!(part, SyntaxKind::PURE_KW | IMPL_RESTRICTION)
+            if part == IMPL_RESTRICTION
+                || (part == SyntaxKind::PURE_KW && owner != FN)
                 || (part == SyntaxKind::FINAL_KW && owner != FN)
                 || repeated
                 || (part == VISIBILITY && vis.is_none())
@@ -372,7 +373,15 @@ impl Lower<'_> {
         let ident = self.item_name(f.name(), span);
         let params = f.param_list();
         let params_span = params.map(|p| self.nsp(p.syntax())).unwrap_or(ident.span);
-        let mut decl = self.fn_decl(params, f.ret_type(), span);
+        let is_test = f.fn_token().is_none();
+        if is_test && !node.child_token(SyntaxKind::IDENT).is_some_and(|word| word.text() == "test") {
+            self.unsupported(span, "an item that starts with an unknown word");
+        }
+        let mut decl = if is_test {
+            ast::FnDecl::empty(span)
+        } else {
+            self.fn_decl(params, f.ret_type(), span)
+        };
         decl.effects = self.signature_tail(f);
         let decl_end = match &decl.output {
             ast::FnRetTy::Ty(ty) => ty.span,
@@ -381,6 +390,7 @@ impl Lower<'_> {
         let decl_end = decl.effects.as_ref().map_or(decl_end, |row| row.span);
         let generics = self.item_generics(f, ident.span, decl_end);
         let header = ast::FnHeader {
+            is_pure: node.child_token(SyntaxKind::PURE_KW).is_some(),
             constness: match f.const_token() {
                 Some(c) => ast::Const::Yes(self.tsp(c)),
                 None => ast::Const::No,
@@ -443,6 +453,7 @@ impl Lower<'_> {
             None => self.defaultness(f.default_token()),
         };
         let func = ast::Fn {
+            is_test,
             defaultness,
             ident,
             generics,

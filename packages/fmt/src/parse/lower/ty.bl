@@ -92,18 +92,14 @@ impl Lower<'_> {
                 ast::TyKind::Ref(lt, self.opt_ty(t.ty(), span), mutbl)
             }
             ra::Type::TupleType(t) => ast::TyKind::Tup(t.fields().map(|f| self.ty(f)).collect()),
-            ra::Type::PatternType(_) => {
-                self.unsupported(span, "a pattern type");
-                ast::TyKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed())
-            }
-            ra::Type::UnionType(_) => {
-                self.unsupported(span, "an error union (`#![blaze::error_unions]`)");
-                ast::TyKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed())
-            }
-            ra::Type::RecordType(_) => {
-                self.unsupported(span, "a record type (`#![blaze::records]`)");
-                ast::TyKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed())
-            }
+            ra::Type::PatternType(t) => ast::TyKind::Written(self.written(t.syntax())),
+            ra::Type::UnionType(t) => match t.syntax().children().find_map(ra::Type::cast) {
+                Some(inner) if t.syntax().child_token(SyntaxKind::QUESTION).is_some() => {
+                    ast::TyKind::Optional(self.ty(inner))
+                }
+                Some(_) | None => ast::TyKind::Written(self.written(t.syntax())),
+            },
+            ra::Type::RecordType(t) => ast::TyKind::Written(self.written(t.syntax())),
         };
         Box::new(ast::Ty {
             id: DUMMY_NODE_ID,
@@ -256,13 +252,13 @@ impl Lower<'_> {
     }
 
     /// The text of `node` with each run of white space as one space.
-    fn written(&self, node: ra::Node<'_>) -> String {
+    pub(crate) fn written(&self, node: ra::Node<'_>) -> String {
         let mut text = String::new();
         for token in node.descendants_with_tokens().filter_map(NodeOrToken::into_token) {
             match token.kind() {
                 SyntaxKind::WHITESPACE => text.push(' '),
                 SyntaxKind::COMMENT => {
-                    self.unsupported(self.tsp(token), "a comment inside a `using` parameter");
+                    self.unsupported(self.tsp(token), "a comment inside a part that is kept as it is written");
                 }
                 _ => text.push_str(token.text()),
             }
@@ -288,10 +284,8 @@ impl Lower<'_> {
         if let Some(c) = t.const_token().or(t.async_token()) {
             self.unsupported(self.tsp(c), "a `const` or `async` function pointer");
         }
-        if let Some(pure) = t.syntax().child_token(SyntaxKind::PURE_KW) {
-            self.unsupported(self.tsp(pure), "a `pure` function pointer");
-        }
         Box::new(ast::FnPtrTy {
+            is_pure: t.syntax().child_token(SyntaxKind::PURE_KW).is_some(),
             safety,
             ext,
             generic_params,

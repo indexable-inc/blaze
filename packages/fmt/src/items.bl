@@ -255,6 +255,7 @@ pub(crate) struct FnSig<'a> {
     generics: &'a ast::Generics,
     ext: ast::Extern,
     coroutine_marker: &'a Option<ast::CoroutineMarker>,
+    is_pure: bool,
     constness: ast::Const,
     defaultness: ast::Defaultness,
     safety: ast::Safety,
@@ -271,6 +272,7 @@ impl<'a> FnSig<'a> {
         FnSig {
             safety: method_sig.header.safety,
             coroutine_marker: &method_sig.header.coroutine_marker,
+            is_pure: method_sig.header.is_pure,
             constness: method_sig.header.constness,
             defaultness,
             ext: method_sig.header.ext,
@@ -297,6 +299,9 @@ impl<'a> FnSig<'a> {
         // Vis defaultness constness unsafety abi.
         result.push_str(&*format_visibility(context, self.visibility));
         result.push_str(format_defaultness(self.defaultness));
+        if self.is_pure {
+            result.push_str("pure ");
+        }
         result.push_str(format_constness(self.constness));
         self.coroutine_marker
             .map(|coroutine_marker| result.push_str(format_coro(coroutine_marker)));
@@ -2317,6 +2322,8 @@ pub(crate) fn ends_in_callable_without_effects(ty: &ast::Ty) -> bool {
         | TyKind::FieldOf(..)
         | TyKind::View(..)
         | TyKind::GcaMacro(..)
+        | TyKind::Optional(..)
+        | TyKind::Written(..)
         | TyKind::Dummy
         | TyKind::Err(..) => false,
     }

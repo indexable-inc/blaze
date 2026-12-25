@@ -1,0 +1,255 @@
+//! `package.bl` and `project.bl` are the arguments of a call without the call: `name: value,`
+//! for each field, where a value is a word, a string, a list `[..]` or a record `(..)`. So they
+//! have no items for the rest of the formatter to work on, and are laid out here.
+//!
+//! A list or record stands on one line if it did in the source and still fits, and else has one
+//! entry on each line. A comment always keeps the lines around it.
+
+use std::path::Path;
+
+use syntax::{Edition, LexedStr, SyntaxKind};
+
+const MANIFESTS: [&str; 2] = ["package.bl", "project.bl"];
+const INDENT: usize = 4;
+
+/// Whether `path` has the name of a manifest. A module may have it too.
+pub(crate) fn has_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| MANIFESTS.iter().any(|manifest| name == *manifest))
+}
+
+/// Whether `text` is a manifest: a module starts with an item, never with `name:`.
+pub(crate) fn has_fields(text: &str) -> bool {
+    let lexed = LexedStr::new(Edition::Edition2024, text);
+    let mut kinds = (0..lexed.len())
+        .map(|index| lexed.kind(index))
+        .filter(|kind| !matches!(kind, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT));
+    let first = kinds.next();
+    first.is_none()
+        || (matches!(first, Some(SyntaxKind::IDENT | SyntaxKind::STRING))
+            && kinds.next() == Some(SyntaxKind::COLON)
+            && kinds.next() != Some(SyntaxKind::COLON))
+}
+
+/// A manifest that is not `name: value,` fields.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ManifestError {
+    /// The line, from 1.
+    pub line: usize,
+    pub expected: &'static str,
+}
+
+impl core::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "line {}: expected {}", self.line, self.expected)
+    }
+}
+
+/// One entry of a list, a record or the file.
+struct Entry {
+    /// Whether an empty line stands before it.
+    spaced: bool,
+    /// The comments above it.
+    above: Vec<String>,
+    /// Its text before a value in brackets: `name: `, or all of a plain entry.
+    words: String,
+    group: Option<Group>,
+    /// The comment behind it on its line.
+    beside: Option<String>,
+}
+
+struct Group {
+    open: &'static str,
+    close: &'static str,
+    broken: bool,
+    entries: Vec<Entry>,
+    /// The comments after the last entry.
+    below: Vec<String>,
+}
+
+struct Reader<'a> {
+    lexed: LexedStr<'a>,
+    at: usize,
+    text: &'a str,
+}
+
+/// `text` as it should stand, on lines of at most `width` columns.
+pub(crate) fn format(text: &str, width: usize) -> Result<String, ManifestError> {
+    let mut reader = Reader { lexed: LexedStr::new(Edition::Edition2024, text), at: 0, text };
+    let (entries, below) = reader.entries(None)?;
+    let mut out = String::new();
+    write_entries(&entries, &below, 0, width, &mut out);
+    Ok(out)
+}
+
+impl Reader<'_> {
+    fn kind(&self) -> Option<SyntaxKind> {
+        (self.at < self.lexed.len()).then(|| self.lexed.kind(self.at))
+    }
+
+    fn take(&mut self) -> &str {
+        self.at += 1;
+        self.lexed.text(self.at - 1)
+    }
+
+    fn error(&self, expected: &'static str) -> ManifestError {
+        let end = if self.at < self.lexed.len() { self.lexed.text_start(self.at) } else { self.text.len() };
+        ManifestError { line: 1 + self.text.bytes().take(end).filter(|byte| *byte == b'\n').count(), expected }
+    }
+
+    /// Steps over white space and says how many lines end in it.
+    fn space(&mut self) -> usize {
+        let mut lines = 0;
+        while self.kind() == Some(SyntaxKind::WHITESPACE) {
+            lines += self.take().bytes().filter(|byte| *byte == b'\n').count();
+        }
+        lines
+    }
+
+    /// The entries up to `close`, and the comments after the last.
+    fn entries(&mut self, close: Option<SyntaxKind>) -> Result<(Vec<Entry>, Vec<String>), ManifestError> {
+        let mut entries: Vec<Entry> = Vec::new();
+        loop {
+            let mut above = Vec::new();
+            let mut lines = self.space();
+            let spaced = lines > 1 && !entries.is_empty();
+            while self.kind() == Some(SyntaxKind::COMMENT) {
+                let comment = self.take().trim_end().to_owned();
+                match entries.last_mut() {
+                    Some(last) if lines == 0 && above.is_empty() => last.beside = Some(comment),
+                    Some(_) | None => above.push(comment),
+                }
+                lines = self.space();
+            }
+            if self.kind() == close {
+                return Ok((entries, above));
+            }
+            entries.push(self.entry(spaced, above)?);
+            self.space();
+            if self.kind() == Some(SyntaxKind::COMMA) {
+                self.at += 1;
+            } else if self.kind() != close && self.kind() != Some(SyntaxKind::COMMENT) {
+                return Err(self.error("a comma"));
+            }
+        }
+    }
+
+    fn entry(&mut self, spaced: bool, above: Vec<String>) -> Result<Entry, ManifestError> {
+        let mut words = String::new();
+        loop {
+            let (open, close, end) = match self.kind() {
+                Some(SyntaxKind::L_PAREN) => ("(", ")", SyntaxKind::R_PAREN),
+                Some(SyntaxKind::L_BRACK) => ("[", "]", SyntaxKind::R_BRACK),
+                Some(SyntaxKind::WHITESPACE) => {
+                    self.at += 1;
+                    continue;
+                }
+                Some(SyntaxKind::COLON) => {
+                    self.at += 1;
+                    words.push_str(": ");
+                    continue;
+                }
+                Some(SyntaxKind::COMMA | SyntaxKind::COMMENT | SyntaxKind::R_PAREN | SyntaxKind::R_BRACK) | None => {
+                    if words.is_empty() {
+                        return Err(self.error("a name or a value"));
+                    }
+                    return Ok(Entry { spaced, above, words, group: None, beside: None });
+                }
+                Some(_) => {
+                    words.push_str(self.take());
+                    continue;
+                }
+            };
+            self.at += 1;
+            let broken = self.kind() == Some(SyntaxKind::WHITESPACE) && self.lexed.text(self.at).contains('\n');
+            let (entries, below) = self.entries(Some(end))?;
+            self.at += 1;
+            let group = Group { open, close, broken, entries, below };
+            return Ok(Entry { spaced, above, words, group: Some(group), beside: None });
+        }
+    }
+}
+
+fn write_entries(entries: &[Entry], below: &[String], indent: usize, width: usize, out: &mut String) {
+    let margin = " ".repeat(indent);
+    for entry in entries {
+        if entry.spaced {
+            out.push('\n');
+        }
+        for comment in &entry.above {
+            out.extend([&margin, comment.as_str(), "\n"]);
+        }
+        out.extend([margin.as_str(), entry.words.as_str()]);
+        if let Some(group) = &entry.group {
+            // What the comma takes.
+            let room = width.saturating_sub(indent + entry.words.len() + 1);
+            match group.on_one_line().filter(|line| line.len() <= room) {
+                Some(line) => out.push_str(&line),
+                None => {
+                    out.extend([group.open, "\n"]);
+                    write_entries(&group.entries, &group.below, indent + INDENT, width, out);
+                    out.extend([margin.as_str(), group.close]);
+                }
+            }
+        }
+        out.push(',');
+        if let Some(comment) = &entry.beside {
+            out.extend([" ", comment.as_str()]);
+        }
+        out.push('\n');
+    }
+    for comment in below {
+        out.extend([&margin, comment.as_str(), "\n"]);
+    }
+}
+
+impl Group {
+    fn on_one_line(&self) -> Option<String> {
+        if !self.below.is_empty() || (self.broken && !self.entries.is_empty()) {
+            return None;
+        }
+        let entries = self.entries.iter().map(Entry::on_one_line).collect::<Option<Vec<_>>>()?;
+        // alloc: one list of a manifest, a line at most
+        Some(format!("{}{}{}", self.open, entries.join(", "), self.close))
+    }
+}
+
+impl Entry {
+    fn on_one_line(&self) -> Option<String> {
+        if !self.above.is_empty() || self.beside.is_some() {
+            return None;
+        }
+        match &self.group {
+            Some(group) => Some(format!("{}{}", self.words, group.on_one_line()?)),
+            None => Some(self.words.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ManifestError, format, has_fields};
+
+    #[test]
+    fn a_manifest_keeps_its_comments_and_broken_lists() {
+        let source = "// Why.\ntest:[\"runtime/testing\" , \"a\"]\n,\n\n\nfeatures: (\n  // on\n  aro: [], // beside\n\n  \"edge-first\": [ ],\n  // last\n),\n";
+        let expected = "// Why.\ntest: [\"runtime/testing\", \"a\"],\n\nfeatures: (\n    // on\n    aro: [], // beside\n\n    \"edge-first\": [],\n    // last\n),\n";
+        assert_eq!(format(source, 120).as_deref(), Ok(expected));
+        assert_eq!(format(expected, 120).as_deref(), Ok(expected));
+    }
+
+    #[test]
+    fn a_list_that_does_not_fit_has_an_entry_on_each_line() {
+        assert_eq!(format("a: [bb, cc]", 10).as_deref(), Ok("a: [\n    bb,\n    cc,\n],\n"));
+    }
+
+    #[test]
+    fn a_missing_comma_is_named_with_its_line() {
+        assert_eq!(format("a: [1]\nb: 2", 120), Err(ManifestError { line: 2, expected: "a comma" }));
+    }
+
+    #[test]
+    fn a_module_with_the_name_of_a_manifest_is_none() {
+        assert!(has_fields("// c\ntest: [],"));
+        assert!(!has_fields("//! Doc.\nuse a::b;"));
+    }
+}

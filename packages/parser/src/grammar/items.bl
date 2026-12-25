@@ -414,6 +414,12 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
         // `sealed type`. The parser sees kinds only: whoever reads the tree checks the word.
         p.bump(IDENT);
         type_alias(p, m);
+    } else if kind == IDENT && la == IDENT && p.nth_at(2, L_CURLY) && p.blaze_enabled_at(0) {
+        // `test name { .. }`, a function without parameters. The word is checked as above.
+        p.bump(IDENT);
+        name(p);
+        expressions::block_expr(p);
+        m.complete(p, FN);
     } else if kind == STRUCT_KW {
         adt::strukt(p, m);
     } else if kind == ENUM_KW {

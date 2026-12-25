@@ -413,12 +413,16 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     return self.push_rewrite(s, None);
                 };
                 block = b;
-                self.rewrite_fn_before_block(
-                    indent,
-                    ident,
-                    &FnSig::from_fn(function, vis, fd, defaultness),
-                    mk_sp(s.lo(), b.span.lo()),
-                )
+                if function.is_test {
+                    Some((format!("test {ident}"), FnBraceStyle::SameLine))
+                } else {
+                    self.rewrite_fn_before_block(
+                        indent,
+                        ident,
+                        &FnSig::from_fn(function, vis, fd, defaultness),
+                        mk_sp(s.lo(), b.span.lo()),
+                    )
+                }
             }
             visit::FnKind::Closure(..) => {
                 return self.push_rewrite(s, None);
@@ -1099,6 +1103,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             report: self.report.local_share(),
             skip_context: self.skip_context.clone(),
             skipped_range: Rc::clone(&self.skipped_range),
+            pairs: RefCell::default(),
         }
     }
 

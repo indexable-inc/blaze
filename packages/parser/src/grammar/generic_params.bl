@@ -386,6 +386,10 @@ fn where_predicate<S: Sink>(p: &mut Parser<'_, S>) {
                 // { }
                 types::for_binder(p);
             }
+            // `where each T: Wire`: every type of a list.
+            if p.blaze_enabled_at(0) && p.at(IDENT) && p.nth_at(1, IDENT) {
+                p.bump(IDENT);
+            }
             types::type_(p);
         }
         if p.at(COLON) {

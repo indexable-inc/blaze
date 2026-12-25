@@ -64,6 +64,8 @@ impl<T> Setting<T> {
 
 #[derive(Clone)]
 pub struct Config {
+    /// Whether the text is Blaze, where a rule may be better than rustfmt's.
+    is_blaze: bool,
     max_width: Setting<usize>,
     hard_tabs: Setting<bool>,
     tab_spaces: Setting<usize>,
@@ -1557,9 +1559,12 @@ impl Config {
     pub fn make_backup(&self) -> bool { self.make_backup.get() }
     pub fn print_misformatted_file_names(&self) -> bool { self.print_misformatted_file_names.get() }
 
+    pub fn is_blaze(&self) -> bool { self.is_blaze }
+
     pub(super) fn default_with_style_edition(edition: StyleEdition) -> Config {
         let (style_edition, version) = edition.defaults();
         Config {
+            is_blaze: false,
             max_width: Setting::new(100),
             hard_tabs: Setting::new(false),
             tab_spaces: Setting::new(4),
@@ -2126,13 +2131,14 @@ impl Config {
     pub fn for_blaze() -> Config {
         const WIDTH: usize = 120;
         let mut config = Config::default_with_style_edition(StyleEdition::Edition2024);
+        config.is_blaze = true;
         let mut set = config.set();
         set.edition(Edition::Edition2024);
         set.max_width(WIDTH);
         set.use_small_heuristics(Heuristics::Max);
         set.merge_derives(false);
+        set.trailing_semicolon(false);
         set.remove_nested_parens(false);
-        set.force_explicit_abi(false);
         set.match_arm_leading_pipes(MatchArmLeadingPipe::Preserve);
         config
     }

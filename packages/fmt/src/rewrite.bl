@@ -3,9 +3,10 @@
 // A generic trait to abstract the rewriting of an element (of the AST).
 
 use core::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::span::Span;
+use crate::span::{BytePos, Span};
 
 use crate::FormatReport;
 use crate::config::{Config, IndentStyle};
@@ -148,6 +149,23 @@ pub(crate) struct RewriteContext<'a> {
     pub(crate) report: FormatReport,
     pub(crate) skip_context: SkipContext,
     pub(crate) skipped_range: Rc<RefCell<Vec<(usize, usize)>>>,
+    /// The layouts of binary expressions found so far. Each level of `a + b * (c + d * (..))`
+    /// tries its operand in several places, so without this the work doubles with every level.
+    pub(crate) pairs: RefCell<HashMap<PairPlace, RewriteResult>>,
+}
+
+/// A binary expression and all that its layout depends on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PairPlace {
+    pub(crate) lo: BytePos,
+    pub(crate) hi: BytePos,
+    pub(crate) width: usize,
+    pub(crate) block_indent: usize,
+    pub(crate) alignment: usize,
+    pub(crate) offset: usize,
+    pub(crate) force_one_line_chain: bool,
+    pub(crate) use_block: bool,
+    pub(crate) inside_macro: bool,
 }
 
 pub(crate) struct InsideMacroGuard {

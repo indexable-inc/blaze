@@ -6,7 +6,7 @@
 use syntax::view::{self as ra, AstNode, HasArgList as _, HasGenericArgs as _, HasLoopBody as _};
 use syntax::{NodeOrToken, SyntaxKind};
 
-use super::Lower;
+use super::{Lower, Symbol};
 use crate::ast::token::Delimiter;
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
 use crate::span::{BytePos, Ident, Span, Spanned, sym};
@@ -20,8 +20,15 @@ impl Lower<'_> {
         match arg {
             ra::CallArg::Positional(expr) => self.expr(expr),
             ra::CallArg::Named(field) => {
-                let (Some(name), Some(expr)) = (field.name_ref(), field.expr()) else {
-                    return self.expr_err(self.nsp(field.syntax()));
+                let (name, expr) = match (field.name_ref(), field.expr()) {
+                    (Some(name), Some(expr)) => (name, expr),
+                    (Some(name), None) => {
+                        let ident = self.own_label(name.syntax(), field.syntax());
+                        let path = ast::Path::from_ident(ident);
+                        let attrs = self.outer_attrs(field.syntax());
+                        return self.mk_expr(ident.span, ast::ExprKind::Path(None, path), attrs);
+                    }
+                    (None, _) => return self.expr_err(self.nsp(field.syntax())),
                 };
                 let mut value = self.expr(expr);
                 // Field attributes precede the label, even for binary values
@@ -175,10 +182,15 @@ impl Lower<'_> {
                     .comptime_unsupported(span, "`for const` (`#![feature(blaze_comptime)]`)");
             }
             ra::Expr::IndexExpr(i) if i.dot_token().is_some() => {
-                return self.comptime_unsupported(
-                    span,
-                    "a reflected field access `base.[field]` (`#![feature(blaze_comptime)]`)",
-                );
+                // `base.[field]`, a field that a constant names: the brackets are its name.
+                let (Some(base), Some(field)) = (i.base(), i.index()) else {
+                    return self.expr_err(span);
+                };
+                let base = self.expr(base);
+                // alloc: the text of the field
+                let text = format!("[{}]", self.written(field.syntax()));
+                let at = Span::with_root_ctxt(base.span.hi() + BytePos(1), span.hi());
+                ast::ExprKind::Field(base, Ident::new(Symbol::intern(&text), at))
             }
             ra::Expr::ForExpr(f) => {
                 let label = self.label(f.label());
@@ -199,7 +211,10 @@ impl Lower<'_> {
                     iter,
                     body,
                     label,
-                    kind: ast::ForLoopKind::For,
+                    kind: match f.syntax().child_token(SyntaxKind::INLINE_KW) {
+                        Some(_) => ast::ForLoopKind::InlineFor,
+                        None => ast::ForLoopKind::For,
+                    },
                 }))
             }
             ra::Expr::IfExpr(i) => self.if_kind(i, span),
@@ -401,7 +416,8 @@ impl Lower<'_> {
             ra::Expr::ReturnExpr(r) => ast::ExprKind::Ret(r.expr().map(|e| self.expr(e))),
             ra::Expr::TryExpr(t) => ast::ExprKind::Try(self.opt_expr(t.expr(), span)),
             ra::Expr::TupleExpr(t) => {
-                ast::ExprKind::Tup(t.fields().map(|f| self.expr(f)).collect())
+                let fields = t.syntax().children().filter_map(ra::CallArg::cast);
+                ast::ExprKind::Tup(fields.map(|field| self.call_arg(field)).collect())
             }
             ra::Expr::UnderscoreExpr(_) => ast::ExprKind::Underscore,
             ra::Expr::UnsafeBinderCastExpr(c) => {

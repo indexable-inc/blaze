@@ -97,7 +97,7 @@ fn separated_variant_list<S: Sink>(p: &mut Parser<'_, S>, separator: SyntaxKind)
             error_block(p, "expected enum variant");
             continue;
         }
-        variant(p);
+        variant(p, separator);
         if !p.at(R_CURLY) && !p.expect_token(separator) && separator == PIPE {
             break;
         }
@@ -105,7 +105,7 @@ fn separated_variant_list<S: Sink>(p: &mut Parser<'_, S>, separator: SyntaxKind)
     p.expect_token(R_CURLY);
     m.complete(p, VARIANT_LIST);
 
-    fn variant<S: Sink>(p: &mut Parser<'_, S>) {
+    fn variant<S: Sink>(p: &mut Parser<'_, S>, separator: SyntaxKind) {
         let m = p.start();
         attributes::outer_attrs(p);
         if p.at(IDENT) {
@@ -133,7 +133,11 @@ fn separated_variant_list<S: Sink>(p: &mut Parser<'_, S>, separator: SyntaxKind)
         // enum E { X(i32) = 10 }
         if p.eat(EQ) {
             let m = p.start();
-            expressions::expr(p);
+            if separator == PIPE {
+                expressions::expr_before_bar(p);
+            } else {
+                expressions::expr(p);
+            }
             m.complete(p, CONST_ARG);
         }
         m.complete(p, VARIANT);

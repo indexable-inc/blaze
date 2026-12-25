@@ -1,8 +1,9 @@
 use crate::grammar::types::type_;
 
 use super::{
-    EXPR_FIRST, Restrictions, arg_list, at_record_value, expr, expr_block_contents, expr_bp,
-    expr_let, expr_no_struct, match_arm_expr, path_expr, record_expr_field_list,
+    EXPR_FIRST, Restrictions, arg_list, at_named_arg, at_record_value, expr, expr_block_contents,
+    expr_bp, expr_let, expr_no_struct, labelled_expr, match_arm_expr, path_expr,
+    record_expr_field_list,
 };
 use crate::grammar::{
     BlockLike, CompletedMarker, Marker, PATH_NAME_REF_KINDS, Parser, Sink, SyntaxKind, TokenSet,
@@ -130,7 +131,7 @@ pub(super) fn atom_expr<S: Sink>(
     if at_with_numeric_expr(p) {
         return Some((with_numeric_expr(p), BlockLike::Block));
     }
-    if !r.forbid_structs && at_with_expr(p) {
+    if (!r.forbid_structs || p.blaze_enabled_at(0)) && at_with_expr(p) {
         return Some((with_expr(p), BlockLike::Block));
     }
     if at_compute_binder_expr(p) {
@@ -147,6 +148,15 @@ pub(super) fn atom_expr<S: Sink>(
         }
         stmt_list(p);
         return Some((node.complete(p, BLOCK_EXPR), BlockLike::Block));
+    }
+    if paths::at_short_path(p) {
+        let path = paths::short_path(p);
+        if !r.forbid_structs && p.at(L_CURLY) {
+            let record = path.precede(p);
+            record_expr_field_list(p);
+            return Some((record.complete(p, RECORD_EXPR), BlockLike::NotBlock));
+        }
+        return Some((path.precede(p).complete(p, PATH_EXPR), BlockLike::NotBlock));
     }
     if paths::is_path_start(p) {
         let (mut cm, blocklike) = path_expr(p, r);
@@ -317,6 +327,16 @@ fn tuple_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
             p.error("expected expression");
             p.bump(COMMA);
             saw_comma = true;
+            continue;
+        }
+
+        if p.blaze_enabled_at(0) && at_named_arg(p) {
+            labelled_expr(p);
+            // One field with a label is a record already, without a comma.
+            saw_comma = true;
+            if !p.at(R_PAREN) {
+                p.expect_token(COMMA);
+            }
             continue;
         }
 
@@ -1167,8 +1187,7 @@ fn match_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(p.at(MATCH_KW));
     let m = p.start();
     p.bump(MATCH_KW);
-    let r = Restrictions { forbid_structs: true, ..Restrictions::EXPR };
-    expr_bp(p, None, r, 1);
+    expr_no_struct(p);
     finish_match(p, m)
 }
 

@@ -470,6 +470,8 @@ pub enum WherePredicateKind {
     BoundPredicate(WhereBoundPredicate),
     /// A lifetime predicate (e.g., `'a: 'b + 'c`).
     RegionPredicate(WhereRegionPredicate),
+    /// A condition on constants: `where const { N > 0 }`.
+    ConstPredicate(Box<Expr>),
 }
 
 /// A type bound.
@@ -477,6 +479,8 @@ pub enum WherePredicateKind {
 /// E.g., `for<'c> Foo: Send + Clone + 'c`.
 #[derive(Clone, Debug)]
 pub struct WhereBoundPredicate {
+    /// `where each T: Bound`, for every type of the list `T`.
+    pub each: bool,
     /// Any generics from a `for` binding.
     pub bound_generic_params: ThinVec<GenericParam>,
     /// The type being bounded.
@@ -1847,6 +1851,8 @@ pub enum ExprKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForLoopKind {
     For,
+    /// `inline for`, one copy of the body for each element.
+    InlineFor,
     ForAwait,
 }
 
@@ -2397,6 +2403,7 @@ impl Ty {
 
 #[derive(Clone, Debug)]
 pub struct FnPtrTy {
+    pub is_pure: bool,
     pub safety: Safety,
     pub ext: Extern,
     pub generic_params: ThinVec<GenericParam>,
@@ -2409,6 +2416,7 @@ pub struct FnPtrTy {
 impl FnPtrTy {
     pub fn header(&self) -> FnHeader {
         FnHeader {
+            is_pure: self.is_pure,
             constness: Const::No,
             coroutine_marker: None,
             safety: self.safety,
@@ -2494,6 +2502,11 @@ pub enum TyKind {
     View(Box<Ty>, ThinVec<Ident>),
     /// An mGCA `gca!()` expression.
     GcaMacro(Box<Expr>),
+    /// `T?`: a value that may be missing.
+    Optional(Box<Ty>),
+    /// A type that stands as it is written, on one line: `T ! own::Error`, `0..100`,
+    /// `(width: f32, height: f32)`.
+    Written(String),
     /// Sometimes we need a dummy value when no error has occurred.
     Dummy,
     /// Placeholder for a kind that has failed to be defined.
@@ -3705,6 +3718,7 @@ impl Extern {
 /// included in this struct (e.g., `async unsafe fn` or `const extern "C" fn`).
 #[derive(Clone, Copy, Debug)]
 pub struct FnHeader {
+    pub is_pure: bool,
     /// The `const` keyword, if any
     pub constness: Const,
     /// The `async`/`gen`/`gen asyn` marker, if there is one.
@@ -3715,16 +3729,25 @@ pub struct FnHeader {
     pub ext: Extern,
 }
 
+impl FnDecl {
+    /// No parameters and no result.
+    pub fn empty(span: Span) -> FnDecl {
+        FnDecl { effects: None, inputs: ThinVec::new(), output: FnRetTy::Default(span) }
+    }
+}
+
 impl FnHeader {
     /// Does this function header have any qualifiers or is it empty?
     pub fn has_qualifiers(&self) -> bool {
         let Self {
+            is_pure,
             safety,
             coroutine_marker,
             constness,
             ext,
         } = self;
-        matches!(safety, Safety::Unsafe(_))
+        *is_pure
+            || matches!(safety, Safety::Unsafe(_))
             || coroutine_marker.is_some()
             || matches!(constness, Const::Yes(_))
             || !matches!(ext, Extern::None)
@@ -3758,6 +3781,7 @@ impl FnHeader {
 impl Default for FnHeader {
     fn default() -> FnHeader {
         FnHeader {
+            is_pure: false,
             safety: Safety::Default,
             coroutine_marker: None,
             constness: Const::No,
@@ -3838,6 +3862,8 @@ pub struct FnContract {
 
 #[derive(Clone, Debug)]
 pub struct Fn {
+    /// `test name { .. }`.
+    pub is_test: bool,
     pub defaultness: Defaultness,
     pub ident: Ident,
     pub generics: Generics,

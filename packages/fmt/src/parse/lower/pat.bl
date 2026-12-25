@@ -4,7 +4,7 @@
 use syntax::SyntaxKind;
 use syntax::view::{self as ra, AstNode, HasName as _};
 
-use super::Lower;
+use super::{Lower, Symbol};
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
 use crate::span::{Ident, Span, Spanned, sym};
 
@@ -17,6 +17,7 @@ impl Lower<'_> {
         let span = self.nsp(pat.syntax());
         if matches!(pat, ra::Pat::IdentPat(_) | ra::Pat::WildcardPat(_))
             && pat.syntax().child_token(SyntaxKind::COLON).is_some()
+            && pat.syntax().children().any(|child| ra::Type::can_cast(child.kind()))
         {
             self.unsupported(span, "a typed binding pattern");
         }
@@ -30,6 +31,11 @@ impl Lower<'_> {
                     ),
                     None => (ast::ByRef::No, mutbl),
                 };
+                if p.syntax().child_token(SyntaxKind::COLON).is_some() {
+                    let ident = Ident::new(Symbol::intern(&self.written(p.syntax())), span);
+                    let kind = ast::PatKind::Ident(ast::BindingMode::NONE, ident, None);
+                    return ast::Pat { id: DUMMY_NODE_ID, kind, span };
+                }
                 let ident = match p.name() {
                     Some(n) => self.name(n),
                     None => {

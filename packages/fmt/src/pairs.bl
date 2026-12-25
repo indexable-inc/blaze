@@ -6,7 +6,7 @@ use crate::span::Span;
 
 use crate::config::IndentStyle;
 use crate::config::lists::SeparatorPlace;
-use crate::rewrite::{Rewrite, RewriteContext, RewriteErrorExt, RewriteResult};
+use crate::rewrite::{PairPlace, Rewrite, RewriteContext, RewriteErrorExt, RewriteResult};
 use crate::shape::Shape;
 use crate::spanned::Spanned;
 use crate::utils::{
@@ -41,6 +41,26 @@ pub(crate) fn rewrite_all_pairs(
     shape: Shape,
     context: &RewriteContext<'_>,
 ) -> RewriteResult {
+    let place = PairPlace {
+        lo: expr.span.lo(),
+        hi: expr.span.hi(),
+        width: shape.width,
+        block_indent: shape.indent.block_indent,
+        alignment: shape.indent.alignment,
+        offset: shape.offset,
+        force_one_line_chain: context.force_one_line_chain.get(),
+        use_block: context.use_block.get(),
+        inside_macro: context.inside_macro(),
+    };
+    if let Some(known) = context.pairs.borrow().get(&place) {
+        return known.clone();
+    }
+    let result = lay_out_pairs(expr, shape, context);
+    context.pairs.borrow_mut().insert(place, result.clone());
+    result
+}
+
+fn lay_out_pairs(expr: &ast::Expr, shape: Shape, context: &RewriteContext<'_>) -> RewriteResult {
     let list = PairList::flatten(expr, context, shape).unknown_error()?;
     if !list.contains_let() || list.can_rewrite_let_chain_single_line() {
         if let Some(result) = rewrite_pairs_one_line(&list, shape, context) {

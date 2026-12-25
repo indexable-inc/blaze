@@ -603,11 +603,15 @@ pub(crate) fn rewrite_match_body(
     let orig_body_shape = shape
         .offset_left_opt(extra_offset(pats_str, shape) + 4)
         .and_then(|shape| shape.sub_width_opt(comma.len()));
+    // An `if` that fits on one line stays on it: `=> if a > b { a } else { b },`. In a block of its
+    // own it is the last expression, so a second run would join it.
+    let body_type =
+        if context.config.is_blaze() { ExprType::SubExpression } else { ExprType::Statement };
     let orig_body = if forbid_same_line || !arrow_comment.is_empty() {
         Err(RewriteError::Unknown)
     } else if let Some(body_shape) = orig_body_shape {
         let rewrite = nop_block_collapse(
-            format_expr(body, ExprType::Statement, context, body_shape),
+            format_expr(body, body_type, context, body_shape),
             body_shape.width,
         );
 
@@ -630,7 +634,7 @@ pub(crate) fn rewrite_match_body(
     // Try putting body on the next line and see if it looks better.
     let next_line_body_shape = Shape::indented(next_line_indent, context.config);
     let next_line_body = nop_block_collapse(
-        format_expr(body, ExprType::Statement, context, next_line_body_shape),
+        format_expr(body, body_type, context, next_line_body_shape),
         next_line_body_shape.width,
     );
     match (orig_body, next_line_body) {
