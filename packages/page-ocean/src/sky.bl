@@ -68,19 +68,54 @@ fn edge(d: vec2f) -> vec3f {
 // varies across the bank. Finer eddies advect faster than the main body.
 fn densityAt(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
     let q = textureSampleLevel(weatherMap,tileSampler,p,lod);
-    let column = (q.r-.45)*3.35+.37*q.a+.21+storm*.49;
+    let mass = q.r+.087*(q.a-.5)+.11*(q.g-.5)+storm*.13;
+    let column = smoothstep(.455,.685,mass);
     let detail = (q.g-.5)*.84+(q.b-.5)*.42;
-    let top = column+detail-h*h*.88;
+    let top = column+detail*.78-h*h*.88;
     let base = h-.06+detail*.29;
-    return smoothstep(.0,.30,min(top,base*2.2))*(1.-smoothstep(.78,1.,h));
+    return smoothstep(.0,.30,min(top,base*2.2))*(1.-smoothstep(.78,1.,h))*smoothstep(.42,.55,mass);
 }
 
-fn sky(d: vec3f, fine: f32) -> vec3f {
+// All rays share the same slanted cloud columns. The sea plane is the
+// reference for the low-resolution map of transmitted direct sunlight.
+const bankHeight = 920.;
+const bankScale = .046;
+const shear = vec2f(.005,.003);
+const shadowSpan = 4608.;
+fn weatherOrigin() -> vec2f {
+    return vec2f(.324,.52)+.00125*u.time*vec2f(.61,-.82)+u.run*(bankScale/bankHeight);
+}
+fn cloudPath(d: vec3f) -> vec2f {
+    return bankScale*d.xy*inverseSqrt(d.z*d.z+.008);
+}
+fn cloudStep(slope: vec2f) -> vec2f {
+    return .24*slope+shear;
+}
+@fragment fn sunlight(q: Quad) -> @location(0) vec4f {
+    let slope = cloudPath(u.S);
+    let origin = weatherOrigin()+slope+(q.v-.5)*(shadowSpan*bankScale/bankHeight);
+    let storm = smoothstep(.54,1.,u.gale);
+    var mass = 0.;
+    for (var j=0; j<8; j++) {
+        let h = (f32(j)+.5)*.125;
+        mass += densityAt(origin+h*cloudStep(slope),h,storm,1.2);
+    }
+    let beam = transmittance(mass*(.4275/(u.S.z+.19)));
+    return vec4f(beam,0.,0.,1.);
+}
+@group(0) @binding(21) var sunMap: texture_2d<f32>;
+fn sunAt(p: vec3f) -> vec3f {
+    let uv = .5+(p.xy-p.z*u.S.xy/max(.25,u.S.z))/shadowSpan;
+    let beam = textureSampleLevel(sunMap,smoothSampler,saturate(uv),0.).r;
+    return sunColor()*mix(.28,1.,beam);
+}
+
+fn sky(d: vec3f, fine: f32, pixel: vec2f) -> vec3f {
     let e = max(d.z, 0.);
     let s = saturate(dot(d, u.S));
     let storm = smoothstep(.54, 1., u.gale);
-    let haze = exp(-e * 7.8);
-    let blue = mix(vec3f(.035, .238, .67), vec3f(.045, .095, .19), storm);
+    let haze = exp(-e * 11.);
+    let blue = mix(vec3f(.027, .195, .59), vec3f(.045, .095, .19), storm);
     var air = mix(blue, edge(d.xy), haze);
     air += vec3f(.78, .85, .92)*pow(s,22.)*(1.-.83*storm);
 
@@ -90,26 +125,26 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
     var trans = 1.;
     var scatter = vec3f(0.);
     if e>.012 {
-        let projection = .055/sqrt(e*e+.0045);
-        let slope = d.xy*projection;
-        let origin = slope+drift+vec2f(.23,.47);
-        let stepXY = .44*slope+vec2f(.009,-.004);
-        let lightXY = .024*u.S.xy/max(.25,u.S.z);
+        let slope = cloudPath(d);
+        let origin = slope+weatherOrigin();
+        let stepXY = cloudStep(slope);
+        let lightXY = cloudStep(cloudPath(u.S));
         let phase = henyey_greenstein(dot(d,u.S),.57);
         let light = mix(vec3f(2.2,2.07,1.88),vec3f(.32,.37,.43),storm);
         let steps = select(8,14,fine>.5);
         let stride = 1./f32(steps);
         let tau = stride*min(13.,3.42/(e+.19));
-        let lod = mix(1.3,.0,fine)+saturate(1.-e*7.);
+        let lod = max(1.-fine,log2(max(1.,119.*length(stepXY)*stride)));
+        let jitter = fract(52.982*fract(dot(pixel,vec2f(.06711056,.00583715))));
         for(var j=0; j<steps; j++) {
-            let h = (f32(j)+.5)*stride;
+            let h = (f32(j)+.25+.5*jitter)*stride;
             let point = origin+h*stepXY;
             let density = densityAt(point,h,storm,lod);
             if density<.003 { continue; }
             let shadow = densityAt(point+.135*lightXY,h+.135,storm,lod+1.)*.92
                        + densityAt(point+.37*lightXY,h+.37,storm,lod+1.8)*1.45;
             let direct = transmittance(shadow);
-            let fill = mix(vec3f(.137,.245,.39),vec3f(.69,.84,.97),h)*(1.-storm*.78);
+            let fill = mix(vec3f(.078,.147,.255),vec3f(.69,.84,.97),h)*(1.-storm*.78);
             let lit = fill+light*direct*(.88+.36*phase)+u.flash*vec3f(.65,.75,1.);
             let through = transmittance(density*tau);
             scatter += trans*(1.-through)*lit;
@@ -117,7 +152,7 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
             if trans<.012 { break; }
         }
     }
-    let depth = smoothstep(.012,.135,e);
+    let depth = smoothstep(.012,.095,e);
     var k = mix(air,scatter+trans*air,depth);
     let glare = mix(1.,trans,depth);
     k += vec3f(1.43,1.37,1.24)*pow(s,315.)*glare;
@@ -142,14 +177,14 @@ fn tone(k: vec3f) -> vec3f {
     let a = (pixel.v.x - .5) * 6.2831853;
     let z = pixel.v.y * pixel.v.y;
     let d = vec3f(vec2f(cos(a), sin(a)) * sqrt(1. - z * z), z);
-    return vec4f(sky(d, 0.), 1.);
+    return vec4f(sky(d, 0., pixel.pos.xy), 1.);
 }
 
 @fragment fn heaven(pixel: Quad) -> @location(0) vec4f {
     let p = (pixel.v * 2. - 1.) * vec2f(u.A, 1.);
     if slash(p) > .05 { discard; }
     let d = normalize(u.F + (p.x * u.Q + p.y * u.U) * u.T);
-    var k = sky(d, 1.);
+    var k = sky(d, 1., pixel.pos.xy);
     let bolt = u.bolt;
     if bolt.w > 0. && d.z > 0. {
         let x = bolt.x + (fbm(vec2f(p.y * 3.1 + bolt.z, bolt.z)) - .48) * .55

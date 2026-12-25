@@ -112,7 +112,7 @@ const SETUP: &str = r#"
   "horizon":{"addressModeU":"repeat"},
   "shadow":{"compare":"less-equal"}
 },
-"bindings":[null,"noise","a","b","trail","past","smooth","disp","slope","dome","mirror","foam","wake","tile","horizon","ghost","dark","shadow",null,"radiance","weather"],
+"bindings":[null,"noise","a","b","trail","past","smooth","disp","slope","dome","mirror","foam","wake","tile","horizon","ghost","dark","shadow",null,"radiance","weather","sunlight"],
 "pipelines":{
   "gaussian":["full","gaussian",[]],
   "foam":["full","foam",[]],
@@ -125,26 +125,27 @@ const SETUP: &str = r#"
   "veil":["veilShip","veil",[0],"solid"],
   "soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}],
   "weather":["full","weather",[]],
+  "sunlight":["full","sunlight",[0,13,20]],
   "dome":["full","dome",[0,13,20]],
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
   "shadeanchor":["darkAnchor",null,[0],"anchor",{"bias":3,"slope":2}],
-  "mirroranchor":["downAnchor","glass",[0,16,17],"anchor",{"face":"cw"}],
-  "litroom":["lookShip","litSurface",[0,16,17],"room"],
-  "litship":["lookShip","litSurface",[0,16,17],"solid"],
-  "litman":["lookMan","litSurface",[0,16,17],"crew"],
-  "anchor":["lookAnchor","front",[0,6,15,16,17,19],"anchor"],
+  "mirroranchor":["downAnchor","glass",[0,6,16,17,21],"anchor",{"face":"cw"}],
+  "litroom":["lookShip","litSurface",[0,6,16,17,21],"room"],
+  "litship":["lookShip","litSurface",[0,6,16,17,21],"solid"],
+  "litman":["lookMan","litSurface",[0,6,16,17,21],"crew"],
+  "anchor":["lookAnchor","front",[0,6,15,16,17,19,21],"anchor"],
   "shademan":["darkMan",null,[0],"crew",{"bias":3,"slope":2}],
-  "mirrorroom":["downShip","glass",[0,16,17],"room",{"face":"cw"}],
-  "mirrorship":["downShip","glass",[0,16,17],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
-  "mirrorman":["downMan","glass",[0,16,17],"crew",{"face":"cw"}],
+  "mirrorroom":["downShip","glass",[0,6,16,17,21],"room",{"face":"cw"}],
+  "mirrorship":["downShip","glass",[0,6,16,17,21],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
+  "mirrorman":["downMan","glass",[0,6,16,17,21],"crew",{"face":"cw"}],
   "heaven":["flatScreen","heaven",[0,13,20]],
-  "water":["grid","water",[0,6,7,8,9,10,11,12,13,14],"grid"],
+  "water":["grid","water",[0,6,7,8,9,10,11,12,13,14,21],"grid"],
   "cut":["flatScreen","paper",[0,6,15],null,{"blend":["zero","one-minus-src-alpha"],"depth":false}],
   "paper":["flatScreen","paper",[0,6,15],null,{"blend":["one","one"],"depth":false}],
-  "room":["lookShip","front",[0,6,15,16,17,19],"room"],
-  "frontship":["lookShip","front",[0,6,15,16,17,19],"solid",{"blend":["one","one-minus-src-alpha"]}],
-  "rope":["ropeVertex","ropeFragment",[0],"rope",{"blend":["one","one-minus-src-alpha"]}],
-  "frontman":["lookMan","front",[0,6,15,16,17,19],"crew"],
+  "room":["lookShip","front",[0,6,15,16,17,19,21],"room"],
+  "frontship":["lookShip","front",[0,6,15,16,17,19,21],"solid",{"blend":["one","one-minus-src-alpha"]}],
+  "rope":["ropeVertex","ropeFragment",[0,6,21],"rope",{"blend":["one","one-minus-src-alpha"]}],
+  "frontman":["lookMan","front",[0,6,15,16,17,19,21],"crew"],
   "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}]
 },
 "mip":["full","mip",[6,18]],"samples":4,
@@ -158,6 +159,7 @@ const SETUP: &str = r#"
   "foam":[1024,1024,"rgba8unorm",1,11],
   "dome":[512,256,"rgba16float",1,10],
   "weather":[1024,1024,"rgba8unorm",1,11],
+  "sunlight":[192,192,"rgba8unorm"],
   "wake":[640,640,"rgba16float"],"trail":[640,640,"rgba16float"],
   "dark":[2048,2048,"depth24plus"],
 "#;
@@ -174,6 +176,7 @@ const PASSES: &str = r#"],
   ["read","under","soundings",11],
   ["draw","wake",[["churn"]]],
   ["draw","ghost",[["veil"],["soles"]]],
+  ["draw","sunlight",[["sunlight"]]],
   ["draw","dome",[["dome"]]],
   ["mips","dome"],
   ["draw","dark",[["shadeship"],["shadeanchor"],["shademan"]]],
@@ -217,7 +220,7 @@ fn deck_contacts_share_the_quarter_size_silhouette() {
     assert!(out.contains(r#"["draw","ghost",[["veil"],["soles"]]]"#));
     // All uses of the same entry point must bind its full resource set.
     for pass in out.lines().filter(|line| line.contains(r#","front","#)) {
-        assert!(pass.contains(r#""front",[0,6,15,16,17,19]"#));
+        assert!(pass.contains(r#""front",[0,6,15,16,17,19,21]"#));
     }
     assert!(out.contains(r#""soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}]"#));
     out.clear();

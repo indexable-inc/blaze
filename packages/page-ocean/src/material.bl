@@ -625,7 +625,7 @@ fn deckVisibility(p: vec3f) -> f32 {
     else if i.m<2.5 { pigment=vec3f(.19,.085,.036); }
     else if i.m<3.5 { pigment=vec3f(.77,.71,.58); }
     let open = mix(vec3f(.10,.08,.06),vec3f(.32,.39,.47),.5+.5*n.z);
-    return vec4f(pigment*(open+sunColor()*(sunlit*saturate(dot(n,u.S))*.52)),depth);
+    return vec4f(pigment*(open+sunAt(i.w)*(sunlit*saturate(dot(n,u.S))*.52)),depth);
 }
 
 // Gather on a spiral fixed to the pixel grid. Project the falloff radius
@@ -674,7 +674,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let f = coating(i, pixel, p.z, view, &n);
     let s = visibleSun(p, n);
     let k = dot(n, u.S);
-    let sun = sunColor();
+    let sun = sunAt(p);
     let skyFacing = n.z * .5 + .5;
     // The hemisphere outside the image is sky above and ocean below.
     // Warm deck light replaces ocean fill only over the ship itself.

@@ -256,7 +256,7 @@ fn belowDeck(w: vec3f) -> bool {
     let exposure = .32 + .68 * crest;
     let back = pow(max(dot(u.S, -V), 0.), 3.);
     let thin = crest * crest * back * clamp(.48 - .75 * dot(u.S, N), 0., 1.);
-    let direct = sunColor();
+    let direct = sunAt(w);
     let sun = direct * light;
     let ambient = textureSampleLevel(domeTex, horizonSampler, vec2f(.5, .8), 6.).rgb;
     let body = vec3f(.001, .009, .023) * (1. + 1.4 * nv * nv)

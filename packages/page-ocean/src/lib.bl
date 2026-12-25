@@ -235,7 +235,7 @@ fn storm_modules_and_boarding() {
     render(mut out, mut voyage, 2.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();
     assert!(out.contains(r#""wind":2.5"#));
     assert!(out.contains(r#""pose":0,"#));
-    assert!(out.contains(r#""close":1,"over":0"#));
+    assert!(out.contains(r#""close":1,"bounce":true,"over":0"#));
     assert!(!out.contains("NaN"));
     out.clear();
     render(mut out, mut voyage, -1.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();

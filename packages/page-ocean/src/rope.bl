@@ -148,7 +148,7 @@ fn lineLoad(head: vec3f, direction: vec3f, span: f32, radius: f32, rung: bool) -
     // just one side makes the lit edge flash as the rope crosses a pixel.
     let n = mix(.785398*face,side*normal.x+face*normal.y,roundness);
     let ambient = mix(vec3f(.095,.12,.15),vec3f(.38,.44,.52),.5+.5*n.z);
-    let sun = sunColor()*(.38*max(dot(u.S,n),0.));
+    let sun = sunAt(vec3f(0.,0.,14.))*(.38*max(dot(u.S,n),0.));
     let lit = (ambient+sun+vec3f(.21*u.flash))*vec3f(.126,.074,.038)*fibre;
     let color = tone(lit);
     let frontDepth = max(nearPlane(),1./q.pos.w-radius*height);
