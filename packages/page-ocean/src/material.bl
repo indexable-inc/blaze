@@ -1,5 +1,7 @@
 //! The frigate's surfaces in direct light and in the water. Panel UVs stay
 //! with the sail as it fills. Wood is measured in ship space as the hull rolls.
+mod chart;
+
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let [w,h] = page_ship::gunnery::LOWER_SIZE;
     let battery = page_ship::gunnery::battery();
@@ -37,6 +39,7 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     for (name,[x,y,length,beam]) in [("wheelBase",wheel),("compassBase",compass)] {
         writeln!(out,"const {name} = vec4f({x},{y},{length},{beam});")?;
     }
+    chart::emit(mut *out)?;
     crate::bedding::emit(mut *out)
 }
 
@@ -312,6 +315,12 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
     let glow = vec3f(1.65,.83,.32)*warmth+cabinDaylight(p,n);
     if i.m>10.5 && round(i.x.x)>=ticking {
         return bedLight(i,n,view,glow);
+    }
+    // Keep engraving off the dividers, raised route and compass needles.
+    if i.m>10.5 && i.x.x>1.5 && n.z>.98 && abs(p.z-sheetHi.z-.001)<.0014
+        && all(p.xy>=sheetLo.xy) && all(p.xy<=sheetHi.xy) {
+        let pixel = 2.*u.T*length(i.w-u.eye)/(u.view.y*max(.18,abs(dot(n,u.hull*view))));
+        return chartInk(p,i.tint,pixel)*(vec3f(.14,.12,.105)+glow);
     }
     let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
     let boards = timber(grain,vec2f(.016,.06));
