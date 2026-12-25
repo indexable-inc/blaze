@@ -150,6 +150,27 @@ impl<T: Default> Tree<T> {
         self.nodes.len() <= 1
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Replace a leaf block's saved lines with temporary children at the end
+    /// of the arena. Their consecutive indices matter to delimiter matching.
+    pub(crate) fn begin_children(&mut self, parent: TreeIndex) {
+        self[parent].child = None;
+        self.cur = None;
+    }
+
+    pub(crate) fn rewind_children(&mut self, parent: TreeIndex) {
+        self.cur = self[parent].child;
+    }
+
+    /// The parent has been popped and no sibling can name these children.
+    pub(crate) fn release_children(&mut self, parent: TreeIndex, mark: usize) {
+        self[parent].child = None;
+        self.nodes.truncate(mark);
+    }
+
     /// Returns the length of the spine.
     pub(crate) fn spine_len(&self) -> usize {
         self.spine.len()

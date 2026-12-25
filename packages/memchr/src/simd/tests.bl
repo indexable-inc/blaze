@@ -7,6 +7,32 @@ use super::{ByteMask, StructuralMask, scalar_oracle as oracle, swar};
 use crate::simd as native;
 
 #[test]
+fn ascii_table_masks_ignore_non_ascii_and_match_unaligned_bytes() {
+    const ALL: native::AsciiSet = native::AsciiSet::from_table(&[1; 256]);
+    let bytes: [u8; 272] = core::array::from_fn(|i| i as u8);
+    let table: [u8; 256] = core::array::from_fn(|i| if i % 3 == 0 { 0 } else { 255 });
+    for len in [0, 1, 15, 16, 63, 127, 128, 129, 256] {
+        let set = native::AsciiSet::from_table(&table[..len]);
+        for start in 0..256 {
+            let chunk = bytes[start..].first_chunk::<16>().unwrap();
+            let mut expected = 0u64;
+            let mut ascii = 0u64;
+            for (lane, &byte) in chunk.iter().enumerate() {
+                let i = usize::from(byte);
+                if byte.is_ascii() {
+                    ascii |= 1 << lane;
+                    if i < len && table[i] != 0 {
+                        expected |= 1 << lane;
+                    }
+                }
+            }
+            assert_eq!(set.positions(chunk), expected);
+            assert_eq!(ALL.positions(chunk), ascii);
+        }
+    }
+}
+
+#[test]
 fn ascii_masks_match_each_byte_and_ignore_high_bytes() {
     for needle in 0..128u8 {
         let set = native::AsciiSet::new(|b| b == needle);
