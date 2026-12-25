@@ -270,12 +270,7 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
         }
         return light;
     }
-    var crew = surface(tint, .04);
-    if x.y > .5 {
-        let thread = abs(fract(x.x * x.y * 2.2) - .5) * 2.;
-        crew.albedo *= mix(1., .16, smoothstep(.40, .60, thread));
-    }
-    return crew;
+    return dressed(i, pixel);
 }
 
 @group(0) @binding(16) var dark: texture_depth_2d;

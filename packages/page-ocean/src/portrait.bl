@@ -1,0 +1,80 @@
+//! Features are drawn in the sailor's head frame. Fade the smallest contours
+//! as they approach one pixel so distant faces read as one warm shape.
+pub const SOURCE: &str = r#"
+fn softOval(p: vec2f, radius: vec2f, pixel: vec2f) -> f32 {
+    let blur = clamp(.48*length(pixel/radius),.08,1.);
+    return 1.-smoothstep(1.-blur,1.+blur,length(p/radius));
+}
+
+fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f) -> Finish {
+    let p = vec2f(abs(pos.x),pos.y);
+    let ink = vec3f(.021,.012,.009);
+    let eye = p-vec2f(.398,.069);
+    let angle = eye.y+.040*eye.x;
+    let detail = 1.-smoothstep(.060,.30,pixel.y);
+    let socket = 1.-smoothstep(.12,1.,length(eye/vec2f(.46,.27)));
+    let cheek = 1.-smoothstep(.08,1.,length((p-vec2f(.61,-.139))/vec2f(.54,.24)));
+    let beard = (1.-smoothstep(-.64,-.24,p.y)) * (1.-smoothstep(.86,1.35,p.x));
+    var color = skin*(1.-.32*socket-.29*beard);
+    color *= mix(vec3f(1.),vec3f(1.14,.84,.77),cheek);
+    let white = softOval(vec2f(eye.x,angle),vec2f(.167,.051),pixel);
+    let iris = softOval(eye,vec2f(.076,.055),pixel);
+    let lid = softOval(vec2f(eye.x,angle-.017),vec2f(.195,.062),pixel);
+    color = mix(color,ink,lid*.84);
+    color = mix(color,vec3f(.53,.49,.42),white*detail);
+    color = mix(color,ink,iris);
+    let brow = eye.y-.156-.045*eye.x+.70*eye.x*eye.x;
+    let hair = softOval(vec2f(eye.x,brow),vec2f(.22,.031),pixel);
+    color = mix(color,ink,hair*.94);
+    let lip = p.y+.450-.43*p.x*p.x;
+    let mouth = softOval(vec2f(p.x,lip),vec2f(.256,.019),pixel);
+    color = mix(color,skin*vec3f(.90,.60,.54),softOval(vec2f(p.x,lip+.016),vec2f(.26,.044),pixel));
+    color = mix(color,vec3f(.071,.015,.011),mouth*.95);
+    let nose = softOval(p-vec2f(.055,-.228),vec2f(.17,.048),pixel);
+    color *= 1.-.39*nose;
+    let light = softOval(eye-vec2f(.018,.025),vec2f(.030,.019),pixel);
+    var f = surface(color,.055);
+    f.emission = color*vec3f(.114,.099,.072)+vec3f(.42)*light*detail;
+    return f;
+}
+
+fn dressed(i: Model, pixel: Footprint) -> Finish {
+    let kind = i.x.y;
+    if kind < -1.02 && kind > -2.98 {
+        return portrait(i.x+vec2f(0.,2.),pixel.uv,i.tint);
+    }
+    var f = surface(i.tint,.035);
+    if kind < -4. && kind > -6. {
+        let lock = sin(i.x.x*17.+i.x.y*2.);
+        f.albedo *= .76+.19*lock;
+        f.sheen = .11;
+    } else if abs(kind+8.)<.05 {
+        f.metal = .90;
+    } else if abs(kind+7.)<.05 {
+        f.sheen = .26;
+    } else if kind < -10.5 {
+        // The front placket and buttons follow the wearer's lean.
+        let base = round(kind);
+        let t = .5+kind-base;
+        let pattern = -11.-base;
+        let angle = i.x.x;
+        let pleat = sin(15.*angle+6.*t);
+        let placket = stripe(angle,.105,pixel.uv.x);
+        let button = softOval(vec2f(angle,fract(t*6.+.11)-.5),vec2f(.064,.106),pixel.uv*vec2f(1.,6.));
+        let seam = stripe(abs(angle)-.117,.018,pixel.uv.x);
+        f.albedo *= .84+.15*smoothstep(.02,.68,t)+.09*pleat*(1.-t);
+        if pattern > .5 {
+            let weave = abs(fract(t*pattern)-.5)*2.;
+            f.albedo *= mix(1.,.16,smoothstep(.37,.64,weave));
+        }
+        f.albedo *= 1.-.2*placket-.42*seam;
+        f.albedo = mix(f.albedo,vec3f(.54,.32,.11),button);
+        f.metal = button;
+    } else if kind > .5 {
+        let thread = abs(fract(i.x.x*kind*2.2)-.5)*2.;
+        let dark = smoothstep(.37,.64,thread);
+        f.albedo *= mix(1.,.16,dark);
+    }
+    return f;
+}
+"#;

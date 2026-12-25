@@ -307,9 +307,14 @@ fn placeMan(limb: LimbVertex) -> Model {
     let axis = limb.b.xyz-limb.a.xyz;
     let len = max(length(axis),1e-4);
     let d = axis/len;
-    let s = normalize(limb.side.xyz-d*dot(limb.side.xyz,d)+vec3f(1e-4,2e-4,3e-4));
+    let side = limb.side.xyz-d*dot(limb.side.xyz,d);
+    let across = select(vec3f(0,0,1),vec3f(0,1,0),abs(d.z)>.8);
+    let s = normalize(select(cross(d,across),side,dot(side,side)>1e-6));
     let e = cross(d,s);
-    let cap = select(1.,.10,limb.color.w<-.5);
+    let kind = limb.color.w;
+    var cap = select(1.,.10,kind == -1. || kind == -8. || kind == -9.);
+    if kind == -10. { cap = .38; }
+    if kind <= -11. { cap = .52; }
     let radius = mix(limb.a.w,limb.b.w,c.w);
     let radial = cos(c.z);
     let axial = sin(c.z);
@@ -317,9 +322,22 @@ fn placeMan(limb: LimbVertex) -> Model {
     let highlighted = f32(limb.index)>=u.highlight.x && f32(limb.index)<u.highlight.y;
     var r: Model;
     r.l = point+(s*c.x*limb.side.w+e*c.y)*radius*radial+d*radius*axial*cap;
+    if kind == -9. {
+        // Three turned-up corners, with a shallow dip over the eyes.
+        let corner = c.x * (4.*c.x*c.x-3.);
+        r.l += d*radius*(.24-.24*corner)*radial;
+    }
     r.n = u.body*normalize((s*c.x/limb.side.w+e*c.y)*radial+d*axial/cap);
     r.w = u.body*r.l+vec3f(0,0,u.lift);
     r.x = vec2f(c.w*len+axial*radius*cap,limb.color.w);
+    if kind <= -11. {
+        r.x = vec2f(atan2(c.y,c.x),kind+.62*(c.w-.5)+.15*axial);
+    }
+    if kind == -2. || kind == -5. {
+        // Local longitude turns with the head. The back seam lies under hair.
+        let latitude = .72*axial+.25*(2.*c.w-1.);
+        r.x = vec2f(atan2(c.y,c.x),kind+latitude);
+    }
     r.m = 10.;
     r.tint = limb.color.rgb*select(1.,1.5,highlighted);
     return r;
