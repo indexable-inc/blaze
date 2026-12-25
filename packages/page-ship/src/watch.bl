@@ -200,7 +200,7 @@ impl Watch {
                 q.path.at = landing.point();
             }
         }
-        if dt>0.0 { self.separate(previous); }
+        if dt>0.0 { self.separate(previous,dt); }
     }
     fn advance(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64,
         mut started:[Option<Step>;40]) {
@@ -410,10 +410,10 @@ impl Step {
 const CORE:f64 = 0.49;
 
 #[derive(Clone,Copy,Default)]
-type Footing(at:deck::Point, offset:[f64;2], moving:bool, stair:bool, aloft:bool, old:Option<deck::Point>, reach:f64)
+type Footing(at:deck::Point, offset:[f64;2], moving:bool, stair:bool, aloft:bool, old:Option<deck::Point>, reach:f64, limit:f64)
 
 impl Footing {
-    fn new(q:Sailor,old:Option<deck::Point>) -> Self {
+    fn new(q:Sailor,old:Option<deck::Point>,limit:f64) -> Self {
         let mode = q.path.next().map_or(0,|leg| leg.mode);
         let landing = q.path.landing();
         let aloft = mode>=2 && landing.is_none_or(|s| s.progress>=0.5);
@@ -422,12 +422,30 @@ impl Footing {
             math::sqrt((0.79*0.79-across*across).max(0.0)).min(0.72)
         });
         let mut foot = Footing(at:q.path.at,offset:q.offset,moving:q.path.left>0,
-            stair:mode==1,aloft:aloft,old:old,reach:reach);
+            stair:mode==1,aloft:aloft,old:old,reach:reach,limit:limit);
         if foot.moving { foot.bound(); }
+        else { foot.limit_step(); }
         foot
     }
 
+    fn distance(self) -> f64 {
+        let Some(p) = self.old else { return 0.0; };
+        deck::distance(p,[self.at[0]+self.offset[0],self.at[1]+self.offset[1],self.at[2]])
+    }
+
+    fn limit_step(mut self) {
+        let Some(p) = self.old else { return; };
+        let [x,y,z] = self.at;
+        let v = Vec2::new(x+self.offset[0]-p[0],y+self.offset[1]-p[1]);
+        let room = (self.limit*self.limit-(z-p[2])*(z-p[2])).max(0.0);
+        if v.dot(v)>room {
+            let k = math::sqrt(room/v.dot(v));
+            self.offset = [p[0]-x+v.x*k,p[1]-y+v.y*k];
+        }
+    }
+
     fn bound(mut self) {
+        self.limit_step();
         if self.stair {
             // Stay on the same tread, with room for one lane each way.
             self.offset = [0.0,self.offset[1].clamp(-0.32,0.32)];
@@ -495,6 +513,7 @@ impl Footing {
         self.offset[0] += d.x;
         self.offset[1] += d.y;
         self.bound();
+        if self.distance()>self.limit+1e-6 { self.offset=before; }
         self.offset!=before
     }
 
@@ -515,10 +534,24 @@ impl Footing {
 }
 
 impl Watch {
-    fn separate(mut self, previous:[Option<Step>;40]) {
+    fn separate(mut self, previous:[Option<Step>;40],dt:f64) {
+        // The fastest deck run is 3.35 m/s. The final part of mounting
+        // a shroud can double the 2.49 m/s vertical component.
+        let limit = dt*5.5;
         let mut visible = [None;40];
-        for ((p,q),old) in visible.iter_mut().zip(self.hands.iter()).zip(previous) {
-            if !q.hidden && !q.away { *p = Some(Footing::new(q,old.map(|s|s.point()))); }
+        for ((p,q),old) in visible.iter_mut().zip(self.hands.iter_mut()).zip(previous) {
+            if q.hidden || q.away { continue; }
+            let at = old.map(|s|s.point());
+            let mut foot = Footing::new(*q,at,limit);
+            // Align with the next tread or rung on the old support
+            // before committing to a step that would teleport sideways.
+            if let Some(start) = old && foot.distance()>limit+1e-6 {
+                start.wait(mut *q);
+                q.offset = [foot.at[0]+foot.offset[0]-start.at[0],foot.at[1]+foot.offset[1]-start.at[1]];
+                foot = Footing::new(*q,at,limit);
+                if foot.distance()>limit+1e-6 { foot.offset = start.offset; }
+            }
+            *p = Some(foot);
         }
         for _ in 0..8 {
             let mut changed = false;
@@ -738,11 +771,11 @@ fn check_crowd(hz:usize, summon:usize, storm:usize, size:f64) {
 fn walkers_give_way_at_the_landings_and_stay_inside_the_bow() {
     for root in [245,247,249,251] {
         let origin = deck::node(root);
-        let mut a = Footing(at:origin, offset:[0.0;2],moving:true,stair:true,aloft:false,old:None,reach:0.72);
+        let mut a = Footing(at:origin, offset:[0.0;2],moving:true,stair:true,aloft:false,old:None,reach:0.72,limit:2.0);
         let mut b = a;
         assert!(a.separate(mut b));
         assert!(a.offset[1]-b.offset[1]>0.6);
-        let mut passer = Footing(at:origin,offset:[0.0;2],moving:true,stair:false,aloft:false,old:None,reach:0.72);
+        let mut passer = Footing(at:origin,offset:[0.0;2],moving:true,stair:false,aloft:false,old:None,reach:0.72,limit:2.0);
         let lane = a.offset;
         assert!(a.separate(mut passer));
         assert_eq!(a.offset,lane);
@@ -753,7 +786,7 @@ fn walkers_give_way_at_the_landings_and_stay_inside_the_bow() {
     }
     let x = 14.0;
     let y = deck::rail(x);
-    let mut a = Footing(at:[x,y,3.95],offset:[0.70,0.70],moving:true,stair:false,aloft:false,old:None,reach:0.72);
+    let mut a = Footing(at:[x,y,3.95],offset:[0.70,0.70],moving:true,stair:false,aloft:false,old:None,reach:0.72,limit:2.0);
     a.bound();
     assert!(y+a.offset[1]<=deck::rail(x+a.offset[0])+1e-8);
 }

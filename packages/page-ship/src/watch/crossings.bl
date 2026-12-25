@@ -21,7 +21,7 @@ fn gap(a:Vec3,b:Vec3) -> f64 {
 #[test]
 fn a_crossing_inside_one_frame_is_not_a_clear_path() {
     let foot = |x:f64| Footing(at:[x,1.8,2.18],offset:[0.0;2],moving:true,stair:false,
-        aloft:false,old:Some([-x,1.8,2.18]),reach:0.72);
+        aloft:false,old:Some([-x,1.8,2.18]),reach:0.72,limit:2.0);
     let mut a = foot(0.4);
     let mut b = foot(-0.4);
     assert!(a.separate(mut b));
@@ -58,6 +58,10 @@ fn a_recall_and_a_lightning_strike_keep_everyone_clear() {
         emergency |= fire.splash>0.0;
         for (i,q) in crew.hands.iter().enumerate() {
             let Some(a) = place(*q) else { continue; };
+            if let Some(Some(old)) = previous.get(i) {
+                let moved = (a-*old).length();
+                assert!(moved<=5.5*dt+1e-5,"sailor {i} moved {moved} m at tick {tick}");
+            }
             for (j,o) in crew.hands[..i].iter().enumerate() {
                 let Some(b) = place(*o) else { continue; };
                 let end = a-b;
