@@ -583,7 +583,6 @@ const waiting = [_][2]S{
     .{ "gpu", "casts of pointers inside iterators count as state" },
     .{ "shell", "sorting values that have to be used up" },
     .{ "site-gen", "free_in of own's IndexedVec drops values that have to be used up" },
-    .{ "std-convert", "the formatting of an error number in sys may panic" },
 };
 
 fn whyNot(name: S) ?S {
