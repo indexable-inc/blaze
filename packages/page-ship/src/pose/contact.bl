@@ -37,10 +37,19 @@ impl Pose {
             let release = ((phase-0.26)/0.48).clamp(0.0,1.0);
             let angle = (i as f64+0.5+phase-ease(release))*PI*0.5;
             let (s,c) = math::sin_cos(angle);
-            let away = 0.105*speed*lift(release);
+            // Snap the last fraction of a millimetre so the damped
+            // wheel speed can settle into two planted hands at rest.
+            let lift_off = 0.105*speed*lift(release);
+            let away = if lift_off<0.0005 { 0.0 } else { lift_off };
             let grip = Vec3::new(-13.13-away,c*0.575,5.390+s*0.575);
             self.frame.hands[i] = rig.local_offset(grip-rig.origin);
-            self.frame.tangent[i] = rig.local_axis(Vec3::new(0.0,-s,c));
+            if away==0.0 {
+                self.frame.tangent[i] = rig.local_axis(Vec3::new(0.0,-s,c));
+            } else {
+                // Uncurl toward the centre of the wheel, with the tips
+                // drawn aft so they pass over the rim and the next spoke.
+                self.frame.open_axis[i] = rig.local_axis(Vec3::new(-0.55,-c,-s));
+            }
         }
     }
 }

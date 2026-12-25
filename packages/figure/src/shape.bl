@@ -72,6 +72,16 @@ fn leg(root: Vec3, target: Vec3, scale: f64, sign: f64) -> (Vec3,Vec3) {
 type Hand(palm:Vec3, arm:Vec3, span:Vec3, fingers:Vec3, normal:Vec3, closed:bool, radius:f64)
 
 impl Hand {
+    // The wrist follows the lower arm. The open hand can extend along
+    // a surface while the elbow swings behind it.
+    fn guide(self, axis:Vec3, side:f64) -> Self {
+        if self.closed { return self; }
+        let Some(fingers) = axis.normalized() else { return self; };
+        let span = AHEAD.cross(fingers).normalized().unwrap_or(LEFT)*side;
+        let normal = fingers.cross(span)*side;
+        Self { fingers,span,normal,..self }
+    }
+
     // Keep the heel of the palm on the target while the knuckles rotate
     // along the rail. The four fingers can then close beside a spoke.
     fn knuckles(self, side:f64) -> Vec3 {
@@ -373,7 +383,7 @@ impl<F:FnMut(Part)> Model<F> {
             let (knee,ankle) = leg(hip,foot,p.legs,sign);
             let (elbow,palm) = crate::arm::solve(p,sh,front,sign,head,z.hands[i]);
             let tangent = if z.holds(i,palm) { z.tangent[i] } else { Vec3::ZERO };
-            let hand = Hand::new(palm,elbow,tangent,sign,z.grip_radius[i]);
+            let hand = Hand::new(palm,elbow,tangent,sign,z.grip_radius[i]).guide(z.open_axis[i],sign);
             let wrist = palm-hand.arm*0.043;
             let leg = seam(hip,knee,ankle,self.close,KNEE,0.066,0.93);
             self.limb(hip,leg.a,0.103,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
@@ -568,6 +578,21 @@ test a_taut_cross_step_uses_the_outermost_possible_knee {
     assert!((ankle-heel).length()<1e-8);
     assert!(((knee-hip).length()-0.425).abs()<1e-8);
     assert!(((ankle-knee).length()-0.420).abs()<1e-8);
+}
+
+#[test]
+fn open_fingers_can_follow_a_surface_without_turning_the_wrist() {
+    for side in [-1.0,1.0] {
+        let rest = Hand::new(AHEAD,Vec3::ZERO,Vec3::ZERO,side,0.0);
+        let guided = rest.guide(UP*2.0,side);
+        assert!(!guided.closed);
+        assert_eq!(guided.arm,rest.arm);
+        assert_eq!(guided.palm,rest.palm);
+        assert_eq!(guided.fingers,UP);
+        assert!(guided.normal.dot(AHEAD)>0.999);
+        let held = Hand::new(AHEAD,Vec3::ZERO,LEFT,side,0.0);
+        assert_eq!(held.guide(UP,side).fingers,held.fingers);
+    }
 }
 
 #[test]

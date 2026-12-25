@@ -210,6 +210,7 @@ impl Pose {
         }
         self.frame.tangent = to.frame.tangent;
         self.frame.grip_radius = to.frame.grip_radius;
+        self.frame.open_axis = to.frame.open_axis;
         self.ready = true;
     }
 }

@@ -558,12 +558,25 @@ fn hands_follow_the_helm_and_the_lookout() {
                 let y = p[1] as f64;
                 let z = p[2] as f64-5.390;
                 assert!((math::sqrt(y*y+z*z)-0.575).abs()<0.00001);
-                if (p[0]+13.13).abs()<0.00001 { touch = true; }
+                let planted = (p[0]+13.13).abs()<0.00001;
+                let loaded = if n==12 { sailor.loaded[0] } else { sailor.loaded[1] };
+                assert_eq!(loaded,planted);
+                if planted { touch = true; }
                 if scale==1.0 {
-                    // Four fingers curl past the inside bevel. The opposing
-                    // thumb rests beyond the outside edge of the rim.
                     let half = if n==12 {sailor.end-10} else {sailor.end};
                     let thumb = half-5;
+                    if !planted {
+                        // Test the actual mesh after solving the arm. All
+                        // fingertips should pass aft of the wheel face.
+                        assert_eq!(p[15],-3.25);
+                        assert!((p[11]-0.76).abs()<0.00001);
+                        for digit in frame.instances.get(thumb+1..thumb+5).unwrap() {
+                            assert!(digit[4]+digit[7]< -13.13);
+                        }
+                        continue;
+                    }
+                    // Four fingers curl past the inside bevel. The opposing
+                    // thumb rests beyond the outside edge of the rim.
                     let radial = |v:Limb| {
                         let y = v[5] as f64;
                         let z = v[6] as f64-5.390;

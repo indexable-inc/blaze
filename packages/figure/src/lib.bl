@@ -79,16 +79,18 @@ impl Default for Clothing {
 /// cylinder in reference metres to wrap the fingers around its far side.
 /// A zero radius leaves the broad rail grip unchanged. Unreachable targets are
 /// limited at the joint. Use the returned attachments to fit accessories.
+/// With no grip, open_axis can direct the extended fingers independently
+/// of the elbow. Leave it zero for a hand following the forearm.
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub type Pose(hip:f64, lean:f64, yaw:f64, feet:[math::Vec3;2], hands:[math::Vec3;2], tangent:[math::Vec3;2],
-    grip_radius:[f64;2])
+    grip_radius:[f64;2], open_axis:[math::Vec3;2])
 
 impl Default for Pose {
     fn default() -> Self {
         Self { hip:0.90, lean:0.0, yaw:0.0,
             feet:[math::Vec3::new(0.0,0.10,0.0),math::Vec3::new(0.0,-0.10,0.0)],
             hands:[math::Vec3::new(0.04,0.25,0.80),math::Vec3::new(0.04,-0.25,0.80)],
-            tangent:[math::Vec3::ZERO;2], grip_radius:[0.0;2] }
+            tangent:[math::Vec3::ZERO;2], grip_radius:[0.0;2], open_axis:[math::Vec3::ZERO;2] }
     }
 }
 
