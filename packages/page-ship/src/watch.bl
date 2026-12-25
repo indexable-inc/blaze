@@ -599,6 +599,9 @@ impl Watch {
             if q.hidden || q.away { continue; }
             let at = old.map(|s|s.point());
             let mut foot = Footing::new(*q,at,limit);
+            // An arrival is still a step. It only becomes a fixed work
+            // station after the sweep has accepted the last stride.
+            foot.moving |= old.is_some_and(|start|start.left>0);
             // Set the target on the next support and walk towards
             // it. Reprojecting the intermediate point back onto the old
             // deck every frame traps a hand at a discontinuity, such as
@@ -692,14 +695,29 @@ impl Watch {
                 if waiting & (1<<i)==0 { continue; }
                 let Some(old) = previous[i] else { continue; };
                 let mut foot = Footing::new(self.hands[i],Some(old.point()),limit);
+                foot.moving |= old.left>0;
                 if !foot.moving { continue; }
                 // On a tread only cross-beam room is available. On a
                 // ratline pass along the rope, never out over the sea.
                 let (s,c) = if foot.aloft { (1.0,0.0) }
                     else if foot.stair { (0.0,1.0) }
                     else { math::sin_cos(self.hands[i].path.target) };
-                for side in [0.0,-limit,limit] {
-                    foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
+                // Full sidesteps can both hit a fitting in a narrow lane.
+                // Once held, shorten the step and search the arc between
+                // those extremes, checking the same supports and sweeps.
+                let probes:usize = if self.hands[i].queued>0.5 { 11 } else { 3 };
+                for trial in 0..probes {
+                    if trial<3 {
+                        let side = match trial { 0 => 0.0, 1 => -limit, _ => limit };
+                        foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
+                    } else {
+                        let from = old.point();
+                        let along = if trial<7 { 0.5 } else { -0.5 };
+                        let side = if trial%2==0 { 0.5 } else { -0.5 };
+                        let r = if trial%4<2 { limit } else { limit*0.4 };
+                        foot.offset = [from[0]-foot.at[0]+r*(along*c-side*s),
+                            from[1]-foot.at[1]+r*(along*s+side*c)];
+                    }
                     foot.bound();
                     if foot.distance()>limit+1e-6 || foot.blocked(lines) { continue; }
                     if visible.iter().enumerate().all(|(j,o)| j==i || o.is_none_or(|p|foot.sweep(p,CORE).is_none())) {
@@ -806,17 +824,37 @@ fn watch_changes_while_the_ship_sails() {
     let mut low = high;
     let mut pump_ticks = 0.0;
     let mut longest = 0.0_f64;
-    for _ in 600..3600 {
+    let mut blocked = None;
+    let mut nearest = None;
+    for tick in 600..3600 {
         pump_ticks += crew.pumps();
         crew.step(1.0/30.0,24,18.0,gale,0.0,0.0);
         low = low.min(crew.water);
-        for q in &crew.hands[..24] {
-            if q.path.next().is_some_and(|l|l.mode==0) { longest = longest.max(q.queued); }
+        for (i,q) in crew.hands[..24].iter().enumerate() {
+            if q.queued<=longest { continue; }
+            let Some(leg) = q.path.next() else { continue; };
+            if leg.mode!=0 { continue; }
+            longest = q.queued;
+            blocked = Some((tick,i,q.slot,q.path.n,leg.n,q.path.left,q.path.at,q.offset,leg.point()));
+            let center = |hand:Sailor| [hand.path.at[0]+hand.offset[0],hand.path.at[1]+hand.offset[1],hand.path.at[2]];
+            let at = center(*q);
+            let mut closest = f64::INFINITY;
+            nearest = None;
+            for (j,o) in crew.hands.iter().enumerate() {
+                if i==j || o.away || o.hidden { continue; }
+                let p = center(*o);
+                let dz = ((p[2]-at[2]).abs()-1.10).max(0.0);
+                let gap = deck::distance(at,[p[0],p[1],at[2]+dz]);
+                if gap<closest {
+                    closest = gap;
+                    nearest = Some((j,o.slot,o.path.n,o.path.next().map(|l|l.n),o.queued,p,gap));
+                }
+            }
         }
     }
     // A routine queue on deck must clear within the time a walking
     // sailor needs to traverse the entire 36 m ship.
-    assert!(longest<30.0,"stationary deck queue for {longest} seconds");
+    assert!(longest<30.0,"stationary deck queue for {longest} seconds, (tick,hand,job,from,to,left,at,offset,target) {blocked:?}, nearest (hand,job,from,to,wait,position,gap) {nearest:?}");
     assert!(low < 0.22 && crew.water < 0.35,"{low} {} {pump_ticks}",crew.water);
     // Queues change individual arrival times. Balance 100 seconds of
     // leakage against 1.1 percent of the bilge per occupied pump-second.
