@@ -442,42 +442,26 @@ impl Planner {
     #[inline(never)]
     fn link(&mut self, data: &[u8], from: usize, to: usize, base: u64) -> bool {
         let (heads, key_shift, shift) = (self.heads.as_mut_slice(), self.key_shift, self.shift);
-        let place = base.wrapping_add(from.widen_to::<u64>()).truncate_to::<u16>();
-        // The link of the position `at` places into the part, which is its key's last place from now on.
-        let mut look = |at: usize, key: &[u8; KEY]| -> Step {
-            let bytes = u128::from_le_bytes(*key);
-            let (low, high) = (bytes.truncate_to::<u64>(), (bytes >> 64).truncate_to::<u64>());
-            let slot = (low << key_shift).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift;
-            let Some(head) = heads.get_mut(slot.saturate::<usize>()) else { return NONE };
+        let factor = 0x9E37_79B9_7F4A_7C15u64 << key_shift;
+        let place = base.truncate_to::<u16>();
+        // Record this position and return the previous one's displacement modulo 65536.
+        let mut insert = |at: usize, low: u64| -> u16 {
+            let slot = low.wrapping_mul(factor) >> shift;
+            let Some(head) = heads.get_mut(slot.saturate::<usize>()) else { return 0 };
             let here = place.wrapping_add(at.truncate_to::<u16>());
             let near = head.wrapping_sub(here);
             *head = here;
-            let there = (from + at).wrapping_sub(1 << 16).wrapping_add(usize::from(near));
-            let Some(there) = data.array_windows::<KEY>().nth(there) else { return NONE };
-            let there = u128::from_le_bytes(*there);
-            let (low, high) = (low ^ there.truncate_to::<u64>(), high ^ (there >> 64).truncate_to::<u64>());
-            let agree = select_unpredictable(low == 0, 64 + high.trailing_zeros(), low.trailing_zeros()) / 8;
-            let agree = agree.min((to - from - at).truncate_to::<u32>());
-            // The farthest that a match may reach back is half of what 16 bits tell apart.
-            select_unpredictable((usize::from(near) >= WINDOW) & (agree >= SHORTEST), agree << 16 | u32::from(near), NONE)
+            near
         };
-        let rest = data.get(from..).unwrap_or_default();
-        // The bytes at a position, with zeros after the input's end. A match ends with its part, so it has none of them.
-        let key = |at: usize| match rest.array_windows::<KEY>().nth(at) {
-            Some(key) => *key,
-            None => {
-                let mut key = [0; KEY];
-                for (to, &byte) in key.iter_mut().zip(rest.get(at..).unwrap_or_default()) {
-                    *to = byte;
-                }
-                key
-            }
+        let mut look = |at: usize, bytes: u128| {
+            let near = insert(at, bytes.truncate_to::<u64>());
+            probe(data, at, to - at, bytes, near)
         };
         let stride = (1usize << self.quiet.min(MOST_STRIDE.trailing_zeros())).min(MOST_STRIDE);
-        let mut at = 0;
+        let mut at = from;
         let mut found = NONE;
-        while at < to - from {
-            found = look(at, &key(at));
+        while at < to {
+            found = look(at, key(data, at));
             if found != NONE {
                 break;
             }
@@ -486,12 +470,19 @@ impl Planner {
         if found == NONE {
             return false;
         }
-        let Some((before, links)) = self.links.get_mut(..to - from).and_then(|links| links.split_at_mut_checked(at)) else { return false };
+        let Some((before, links)) = self.links.get_mut(..to - from).and_then(|links| links.split_at_mut_checked(at - from)) else { return false };
         before.fill(NONE);
         let Some((first, links)) = links.split_first_mut() else { return false };
         *first = found;
-        for (at, link) in (at + 1..to - from).zip(links) {
-            *link = look(at, &key(at));
+        // The dense scan can read every full key directly. Only the input's tail may need padding.
+        let start = at + 1;
+        let keys = data.get(start..).unwrap_or_default().array_windows::<KEY>();
+        let full = keys.len().min(links.len());
+        for (at, (link, bytes)) in (start..to).zip(links.iter_mut().zip(keys)) {
+            *link = look(at, u128::from_le_bytes(*bytes));
+        }
+        for (at, link) in (start..to).zip(links).skip(full) {
+            *link = look(at, key(data, at));
         }
         true
     }
@@ -514,7 +505,7 @@ impl Planner {
             let there = (from + at).wrapping_sub(1 << 16).wrapping_add((best & 0xffff).widen_to::<usize>());
             let before = data.get(there).copied().unwrap_or(!byte);
             best = select_unpredictable(before == byte, best.wrapping_add(BYTE), NONE);
-            if link >= TOLD && less_one(link) != less_one(best) {
+            if link >= TOLD && (link & 0xffff) != (best & 0xffff) {
                 best = best.max(longer(data, from + at, link, part.len() - at));
             }
             best = best.max(link);
@@ -583,8 +574,78 @@ impl Planner {
     }
 }
 
+/// Pad a final key with zeros. The match ends with its part, before any padding.
+#[inline(always)]
+fn key(data: &[u8], at: usize) -> u128 {
+    if let Some(key) = data.array_windows::<KEY>().nth(at) {
+        return u128::from_le_bytes(*key);
+    }
+    let mut key = [0; KEY];
+    for (to, &byte) in key.iter_mut().zip(data.get(at..).unwrap_or_default()) {
+        *to = byte;
+    }
+    u128::from_le_bytes(key)
+}
+
+/// A hash collision, a stale head or a match shorter than three contributes no link.
+#[inline(always)]
+fn probe(data: &[u8], here: usize, left: usize, bytes: u128, near: u16) -> Step {
+    let there = here.wrapping_sub(1 << 16).wrapping_add(usize::from(near));
+    let Some(there) = data.array_windows::<KEY>().nth(there) else { return NONE };
+    let diff = bytes ^ u128::from_le_bytes(*there);
+    let (low, high) = (diff.truncate_to::<u64>(), (diff >> 64).truncate_to::<u64>());
+    let agree = select_unpredictable(low == 0, 64 + high.trailing_zeros(), low.trailing_zeros());
+    let agree = (agree / 8).min(left.truncate_to::<u32>());
+    // The farthest a match can reach back is half of what 16 bits tell apart.
+    select_unpredictable((usize::from(near) >= WINDOW) & (agree >= SHORTEST), agree << 16 | u32::from(near), NONE)
+}
+
 /// `link` at `here` with its whole length, of `most` bytes or fewer.
 #[inline]
 fn longer(data: &[u8], here: usize, link: Step, most: usize) -> Step {
     matched(match_len(data, here - less_one(link) - 1, here, KEY, most.min(MAX_MATCH)), link)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KEY, NONE, Planner, WINDOW, key, matched, probe};
+
+    #[test]
+    fn links_need_real_history_in_the_window_and_three_bytes_in_the_part() {
+        let here = WINDOW + 1;
+        let mut data = [7u8; WINDOW + KEY + 1];
+        let bytes = key(&data, here);
+        assert_eq!(probe(&data, here, KEY, bytes, 0x8000), matched(KEY, 0x8000));
+        assert_eq!(probe(&data, here, KEY, bytes, 0x7fff), NONE);
+        assert_eq!(probe(&data, 0, KEY, bytes, 0xffff), NONE);
+        assert_eq!(probe(&data, here, 2, bytes, 0x8000), NONE);
+        assert_eq!(probe(&data, here, 3, bytes, 0x8000), matched(3, 0x8000));
+        // A hash collision can agree in only two bytes, or break in the second word.
+        data[10] = 0;
+        assert_eq!(probe(&data, here, KEY, bytes, 0x8000), matched(9, 0x8000));
+        data[3] = 0;
+        assert_eq!(probe(&data, here, KEY, bytes, 0x8000), NONE);
+    }
+
+    #[test]
+    fn equal_length_and_price_keep_the_smaller_step_at_a_distinct_distance() {
+        let mut data = [0u8; 32];
+        for start in [4, 10, 28] {
+            data[start..start + 4].copy_from_slice(b"abcd");
+        }
+        let mut planner = Planner::EMPTY;
+        with alloc = blaze_own::testing::heap().alloc() {
+            planner.prepare(&data, Some(data.len())).expect("planner storage");
+            // The nearer link at offset one extends backwards to cover the same four bytes.
+            let direct = matched(4, 0xffe8);
+            let other = matched(3, 0xffee);
+            planner.links.as_mut_slice()[..4].copy_from_slice(&[direct, other, NONE, NONE]);
+            planner.prices.distances.fill(16);
+            planner.prices.lengths[3] = 16;
+            planner.prices.lengths[4] = 16;
+            planner.plan(&data, 28, &data[28..]);
+            assert_eq!(planner.steps[0], direct);
+            planner.free();
+        }
+    }
 }
