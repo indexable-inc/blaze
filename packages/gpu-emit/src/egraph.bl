@@ -10,6 +10,7 @@
 //! - **Rule 3 (Dead Intermediate Elimination):** marks unreachable intermediate nodes dead so
 //!   eliminated $O(N^2)$ attention matrices and map temporaries drop out of HBM traffic.
 
+use blaze_int::Cast;
 use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, MonoidOp, Shape,
 };
@@ -559,20 +560,12 @@ fn should_run_inline_lax(graph: &ComputeGraph) -> bool {
 
 #[inline]
 const fn u16_to_u32(x: u16) -> u32 {
-    let [b0, b1] = x.to_le_bytes();
-    u32::from_le_bytes([b0, b1, 0, 0])
+    Cast::<u16, u32>::widen(x)
 }
 
 #[inline]
 const fn low_u16_from_u32(x: u32) -> u16 {
-    let [b0, b1, ..] = x.to_le_bytes();
-    u16::from_le_bytes([b0, b1])
-}
-
-#[inline]
-const fn low_u16_from_u64(x: u64) -> u16 {
-    let [b0, b1, ..] = x.to_le_bytes();
-    u16::from_le_bytes([b0, b1])
+    Cast::<u32, u16>::truncate(x)
 }
 
 /// Outer prime field modulus `p = 227` (`p - 1 = 2 * 113`).
@@ -794,8 +787,8 @@ impl LaxFieldEval {
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^= z >> 31;
-            let p = low_u16_from_u64(z) % LAX_FIELD_P;
-            let q = low_u16_from_u64(z >> 16) % LAX_FIELD_Q;
+            let p = Cast::<u64, u16>::truncate(z) % LAX_FIELD_P;
+            let q = Cast::<u64, u16>::truncate(z >> 16) % LAX_FIELD_Q;
             out.push(LaxVal { p, q, is_neg_inf: false });
         }
         Ok(out)

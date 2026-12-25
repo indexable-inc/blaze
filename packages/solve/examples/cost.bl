@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use blaze_int::Int as _;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -29,14 +30,6 @@ fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
         Ok(value) => value,
         Err(error) => panic!("{context}: {error:?}"),
     }
-}
-
-// Both halves convert exactly. Only the final sum can round.
-fn count_f64(count: u64) -> f64 {
-    let [a, b, c, d, e, f, g, h] = count.to_le_bytes();
-    let lo = u32::from_le_bytes([a, b, c, d]);
-    let hi = u32::from_le_bytes([e, f, g, h]);
-    f64::from(hi) * (f64::from(u32::MAX) + 1.0) + f64::from(lo)
 }
 
 fn world() -> World {
@@ -101,7 +94,7 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
     }
     println!(
         "{label:<40} {:>12.0} goals/s  ({n} goals, {:.1} ms; frames {}, cache hits {}, fast path {})",
-        count_f64(n) / dt,
+        n.round_to::<f64>() / dt,
         dt * 1e3,
         stats.frames,
         stats.cache_hits,
@@ -222,7 +215,7 @@ fn main() {
     if a == 0 {
         println!("rescan / wake evaluations: undefined (no wake evaluations)");
     } else {
-        println!("rescan / wake evaluations: {:.1}x", count_f64(b) / count_f64(a));
+        println!("rescan / wake evaluations: {:.1}x", b.round_to::<f64>() / a.round_to::<f64>());
     }
 
     println!();

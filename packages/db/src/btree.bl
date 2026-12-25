@@ -16,9 +16,9 @@ use core::cell::Cell;
 use core::cmp::Ordering;
 
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
-use blaze_digest::Blake3;
 use blaze_storage::{BLOCK_SIZE, Block4K, BlockDriver};
 
+use crate::bytes::{copy_into, page_tag, read_u64_or_zero};
 use crate::error::DbError;
 use crate::pager::{PageRef, Pager};
 use crate::record::{MAX_KEY_BYTES, MAX_ROW_BYTES};
@@ -947,15 +947,6 @@ fn choose_leaf_split_index(entries: &[(Vec<u8>, Vec<u8>)]) -> Option<usize> {
 // Page Serialization & BLAKE3 Integrity Verification
 // ============================================================================
 
-fn compute_btree_tag(header_prefix: &[u8], body: &[u8]) -> u64 {
-    let mut hasher = Blake3::new();
-    hasher.update(BTREE_HASH_DOMAIN);
-    hasher.update(header_prefix);
-    hasher.update(body);
-    let digest = hasher.finalize();
-    read_u64_le(&digest, 0)
-}
-
 pub(crate) fn finalize_btree_page(
     block: &mut Block4K,
     kind: u8,
@@ -970,7 +961,8 @@ pub(crate) fn finalize_btree_page(
     copy_into(raw, 8, &pba.to_le_bytes());
     copy_into(raw, 16, &txg.to_le_bytes());
 
-    let tag = compute_btree_tag(
+    let tag = page_tag(
+        BTREE_HASH_DOMAIN,
         raw.get(0..24).unwrap_or(&[]),
         raw.get(NODE_HEADER_LEN..NODE_HEADER_LEN + NODE_BODY_LEN).unwrap_or(&[]),
     );
@@ -1087,14 +1079,15 @@ fn read_authenticated_page<D: BlockDriver, A: Allocator + Copy>(
         return Err(DbError::CorruptPage { page: expected_pba, reason: "torn B+Tree trailer" });
     }
     let stored_tag = expected.tag;
-    let trailer_tag = read_u64_le(raw, 4088);
+    let trailer_tag = read_u64_or_zero(raw, 4088);
     if stored_tag != trailer_tag {
         return Err(DbError::CorruptPage {
             page: expected_pba,
             reason: "torn B+Tree checksum mirror",
         });
     }
-    let actual_tag = compute_btree_tag(
+    let actual_tag = page_tag(
+        BTREE_HASH_DOMAIN,
         raw.get(0..24).unwrap_or(&[]),
         raw.get(NODE_HEADER_LEN..NODE_HEADER_LEN + NODE_BODY_LEN).unwrap_or(&[]),
     );
@@ -1294,12 +1287,6 @@ fn read_node<'a, D: BlockDriver, A: Allocator + Copy>(
     }
 }
 
-fn copy_into(dst: &mut [u8], off: usize, src: &[u8]) {
-    if let Some(target) = dst.get_mut(off..off + src.len()) {
-        target.copy_from_slice(src);
-    }
-}
-
 fn read_u16_le(src: &[u8], off: usize) -> u16 {
     let Some(slice) = src.get(off..off + 2) else {
         return 0;
@@ -1308,16 +1295,6 @@ fn read_u16_le(src: &[u8], off: usize) -> u16 {
         return 0;
     };
     u16::from_le_bytes(arr)
-}
-
-fn read_u64_le(src: &[u8], off: usize) -> u64 {
-    let Some(slice) = src.get(off..off + 8) else {
-        return 0;
-    };
-    let Ok(arr) = <[u8; 8]>::try_from(slice) else {
-        return 0;
-    };
-    u64::from_le_bytes(arr)
 }
 
 #[cfg(test)]

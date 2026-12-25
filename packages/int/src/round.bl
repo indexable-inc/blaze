@@ -1,0 +1,73 @@
+// `as` from an integer to a float rounds once, to nearest with ties to even. Adding two exact
+// halves by hand gives the same bits and takes more instructions.
+use super::Round;
+
+impl Round<f32> for u32 {
+    #[inline(always)]
+    fn rounded(self) -> f32 {
+        self as f32
+    }
+}
+
+impl Round<f32> for u64 {
+    #[inline(always)]
+    fn rounded(self) -> f32 {
+        self as f32
+    }
+}
+
+impl Round<f32> for usize {
+    #[inline(always)]
+    fn rounded(self) -> f32 {
+        self as f32
+    }
+}
+
+impl Round<f32> for i32 {
+    #[inline(always)]
+    fn rounded(self) -> f32 {
+        self as f32
+    }
+}
+
+impl Round<f32> for i64 {
+    #[inline(always)]
+    fn rounded(self) -> f32 {
+        self as f32
+    }
+}
+
+impl Round<f64> for u64 {
+    #[inline(always)]
+    fn rounded(self) -> f64 {
+        self as f64
+    }
+}
+
+impl Round<f64> for u128 {
+    #[inline(always)]
+    fn rounded(self) -> f64 {
+        self as f64
+    }
+}
+
+impl Round<f64> for usize {
+    #[inline(always)]
+    fn rounded(self) -> f64 {
+        self as f64
+    }
+}
+
+impl Round<f64> for i64 {
+    #[inline(always)]
+    fn rounded(self) -> f64 {
+        self as f64
+    }
+}
+
+impl Round<f64> for i128 {
+    #[inline(always)]
+    fn rounded(self) -> f64 {
+        self as f64
+    }
+}

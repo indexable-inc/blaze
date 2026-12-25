@@ -364,14 +364,6 @@ fn unwrap_meta_box(payload: Prefix<'_>) -> Option<Prefix<'_>> {
     None
 }
 
-// Both halves convert exactly, so only their sum rounds.
-fn ticks_f64(ticks: u64) -> f64 {
-    let [a, b, c, d, e, f, g, h] = ticks.to_le_bytes();
-    let lo = u32::from_le_bytes([a, b, c, d]);
-    let hi = u32::from_le_bytes([e, f, g, h]);
-    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-}
-
 fn parse_mvhd(payload: &[u8], meta: &mut MediaMetadata<'_>) {
     let Some(&version) = payload.first() else {
         return;
@@ -392,7 +384,7 @@ fn parse_mvhd(payload: &[u8], meta: &mut MediaMetadata<'_>) {
         _ => return,
     };
     if timescale > 0 {
-        meta.duration_secs = Some(ticks_f64(duration) / f64::from(timescale));
+        meta.duration_secs = Some(duration.round_to::<f64>() / f64::from(timescale));
     }
 }
 
@@ -638,7 +630,7 @@ fn webm_metadata<'a>(
     }
 
     if let Some(dur) = raw_duration {
-        let secs = dur * (ticks_f64(timestamp_scale_ns) / 1_000_000_000.0);
+        let secs = dur * (timestamp_scale_ns.round_to::<f64>() / 1_000_000_000.0);
         if !secs.is_finite() {
             return Err(MediaError::MalformedHeader);
         }
@@ -1241,13 +1233,6 @@ fn append_stripped_cue_line(
 // 64-dim Perceptual Visual Descriptor (RGBA8 -> L2-normalized [f32; 64])
 // ============================================================================
 
-fn pixel_count_f32(count: u32) -> f32 {
-    let [a, b, c, d] = count.to_le_bytes();
-    let lo = u16::from_le_bytes([a, b]);
-    let hi = u16::from_le_bytes([c, d]);
-    f32::from(hi) * 65_536.0 + f32::from(lo)
-}
-
 /// Compute a 64-dim L2-normalized perceptual feature descriptor from an RGBA8 frame:
 /// - Dims `0..32`: 32-bin joint RGB color histogram (`4 R × 4 G × 2 B`).
 /// - Dims `32..48`: 4×4 spatial grid mean luminance.
@@ -1315,7 +1300,7 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
         .zip(spatial_sum.iter().zip(spatial_cnt.iter()))
     {
         if cnt > 0 {
-            *dst = (sum / pixel_count_f32(cnt)) * 0.25;
+            *dst = (sum / cnt.round_to::<f32>()) * 0.25;
         }
     }
 
@@ -1326,7 +1311,7 @@ pub fn visual_descriptor_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[f
         .zip(grid16_sum.iter().zip(grid16_cnt.iter()))
     {
         if cnt > 0 {
-            *dst = sum / pixel_count_f32(cnt);
+            *dst = sum / cnt.round_to::<f32>();
         }
     }
 

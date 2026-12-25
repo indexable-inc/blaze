@@ -10,6 +10,7 @@
 
 #![blaze::limit(io)]
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 use core::ops::Range;
 use blaze_own::spin::{SpinMutex, SpinMutexOpts, Yield};
@@ -453,11 +454,7 @@ impl core::fmt::Debug for Tape {
 
 /// `SplitMix64::unit_f64`'s scale: the high `UNIT_BITS` bits of a draw over `2^UNIT_BITS`.
 fn unit(bits: u64) -> f64 {
-    // Reassemble the 53-bit draw from two exactly representable integers.
-    let [a, b, c, d, e, f, g, h] = bits.to_le_bytes();
-    let lo = f64::from(u32::from_le_bytes([a, b, c, d]));
-    let hi = f64::from(u32::from_le_bytes([e, f, g, h]));
-    (hi * 4_294_967_296.0 + lo) * (1.0 / 9_007_199_254_740_992.0)
+    bits.round_to::<f64>() * (1.0 / 9_007_199_254_740_992.0)
 }
 
 impl Tape {

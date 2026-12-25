@@ -19,24 +19,13 @@ use core::{
 };
 
 use crate::{
+    counted::{self, try_block, try_slice_block, value_block},
     error::{AllocFailure, MOST_COUNT, abort_count_overflow, fail},
     vec::Refused,
 };
 
-/// The block, as `Arc`'s: `strong` counts the `Rc`s, `weak` the `Weak`s plus one every `Rc`
-/// holds together.
-#[repr(C)]
-struct Inner<T: ?Sized> {
-    strong: Cell<usize>,
-    weak: Cell<usize>,
-    value: T,
-}
-
-fn slice_layout<T>(len: usize) -> Option<Layout> {
-    let values = Layout::array::<T>(len).ok()?;
-    let (layout, _offset) = Layout::new::<Inner<()>>().extend(values).ok()?;
-    Some(layout.pad_to_align())
-}
+/// The block, as `Arc`'s.
+type Inner<T: ?Sized> = counted::Inner<Cell<usize>, T>;
 
 /// A shared `T` in `A`, counted on one thread: one block for value and counts; a clone is a plain increment.
 ///
@@ -92,17 +81,7 @@ impl<T, A: Allocator> Rc<T, A> {
     }
 
     pub fn try_new_in(value: T, alloc: A) -> Result<Rc<T, A>, Refused<T>> {
-        let layout = Layout::new::<Inner<T>>();
-        let ptr = match alloc.allocate(layout) {
-            Ok(block) => block.cast::<Inner<T>>(),
-            Err(_) => {
-                let why = AllocFailure::Refused { what: type_name::<T>(), layout };
-                return Err(Refused { value, why });
-            }
-        };
-        let inner = Inner { strong: Cell::new(1), weak: Cell::new(1), value };
-        // SAFETY: a fresh block of `Inner<T>`'s layout, empty.
-        unsafe { ptr.as_ptr().write(inner) };
+        let ptr = try_block(value, &alloc)?;
         Ok(Rc { ptr, alloc, _owns: PhantomData })
     }
 
@@ -185,7 +164,7 @@ impl<T, A: Allocator> Rc<T, A> {
             // the old block once; the new block is fresh, of `Inner<T>`'s layout.
             unsafe {
                 let value = ptr::read(&(*owner.ptr.as_ptr()).value);
-                block.as_ptr().write(Inner { strong: Cell::new(1), weak: Cell::new(1), value });
+                block.as_ptr().write(Inner::owned_once(value));
             }
             let old = Weak { ptr: owner.ptr, alloc };
             owner.ptr = block;
@@ -214,39 +193,7 @@ impl<T, A: Allocator> Rc<[T], A> {
     where
         T: Clone,
     {
-        let len = values.len();
-        let Some(layout) = slice_layout::<T>(len) else {
-            let what = type_name::<T>();
-            return Err(AllocFailure::CapacityOverflow { what, len: 0, additional: len });
-        };
-        let block = alloc
-            .allocate(layout)
-            .map_err(|_| AllocFailure::Refused { what: type_name::<[T]>(), layout })?
-            .cast::<u8>();
-        let inner = ptr::slice_from_raw_parts_mut(block.as_ptr().cast::<T>(), len) as *mut Inner<[T]>;
-        // SAFETY: the fresh block laid out as `Inner<[T]>` of `len` (`slice_layout`).
-        let first = unsafe {
-            (&raw mut (*inner).strong).write(Cell::new(1));
-            (&raw mut (*inner).weak).write(Cell::new(1));
-            (&raw mut (*inner).value).cast::<T>()
-        };
-        let mut made = DropGuard::new(0usize, |made| {
-            // SAFETY: the first `made` slots hold clones, dropped once; the block is freed once
-            // and no `Rc` was made of it.
-            unsafe {
-                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, made));
-                alloc.deallocate(block, layout);
-            }
-        });
-        for value in values {
-            let clone = value.clone();
-            // SAFETY: slot `made < len` is in the block and empty.
-            unsafe { first.add(*made).write(clone) };
-            *made += 1;
-        }
-        DropGuard::dismiss(made);
-        // SAFETY: from a non-null block.
-        let ptr = unsafe { NonNull::new_unchecked(inner) };
+        let ptr = try_slice_block(values, &alloc)?;
         Ok(Rc { ptr, alloc, _owns: PhantomData })
     }
 }
@@ -335,22 +282,6 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
         let ptr = unsafe { value_block(value) };
         Rc { ptr, alloc, _owns: PhantomData }
     }
-}
-
-/// The block of the value at `value`: the header's size rounded up to the value's alignment
-/// before it, as `repr(C)` places the last field.
-///
-/// # Safety
-///
-/// `value` points to the value of a live block (dropped or not), with metadata valid for it.
-unsafe fn value_block<T: ?Sized>(value: *const T) -> NonNull<Inner<T>> {
-    // SAFETY: the metadata is valid (the caller's promise); only the alignment is read.
-    let align = unsafe { Layout::for_value_raw(value) }.align();
-    let offset = crate::arc::header_offset(Layout::new::<Inner<()>>().size(), align);
-    // SAFETY: the block begins `offset` bytes before its value, in one allocation.
-    let block = unsafe { value.byte_sub(offset) } as *mut Inner<T>;
-    // SAFETY: inside a block, so not null.
-    unsafe { NonNull::new_unchecked(block) }
 }
 
 impl<T: ?Sized, A: AllocatorClone> Clone for Rc<T, A> {

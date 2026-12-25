@@ -31,30 +31,13 @@ use core::{
 #[cfg(test)]
 use crate::plant::{self, Plant};
 use crate::{
+    counted::{self, try_block, try_slice_block, value_block},
     error::{AllocFailure, MOST_COUNT, abort_count_overflow, fail},
     vec::Refused,
 };
 
-/// The block: the two counts, then the value. `repr(C)` so a slice value's block can be laid
-/// out by hand ([`Arc::from_slice_in`]).
-///
-/// `strong` counts the `Arc`s. `weak` counts the `Weak`s plus one that every `Arc` holds
-/// together, given up when the last `Arc` goes; the block is freed when `weak` reaches 0.
-/// `weak` is `usize::MAX` while [`Arc::get_mut`] checks it is alone (`is_unique`).
-#[repr(C)]
-struct Inner<T: ?Sized> {
-    strong: AtomicUsize,
-    weak: AtomicUsize,
-    value: T,
-}
-
-/// The layout of an `Inner<[T]>` of `len` values, as the compiler lays out a `repr(C)` struct
-/// with a slice last.
-fn slice_layout<T>(len: usize) -> Option<Layout> {
-    let values = Layout::array::<T>(len).ok()?;
-    let (layout, _offset) = Layout::new::<Inner<()>>().extend(values).ok()?;
-    Some(layout.pad_to_align())
-}
+/// The block. `weak` is `usize::MAX` while [`Arc::get_mut`] checks it is alone (`is_unique`).
+type Inner<T: ?Sized> = counted::Inner<AtomicUsize, T>;
 
 /// A shared `T` in `A`, counted atomically: one block for value and counts; every clone and drop writes the one shared count line.
 ///
@@ -125,17 +108,7 @@ impl<T, A: Allocator> Arc<T, A> {
 
     /// `value` shared, in `alloc`, or `value` back with the [`AllocFailure`].
     pub fn try_new_in(value: T, alloc: A) -> Result<Arc<T, A>, Refused<T>> {
-        let layout = Layout::new::<Inner<T>>();
-        let ptr = match alloc.allocate(layout) {
-            Ok(block) => block.cast::<Inner<T>>(),
-            Err(_) => {
-                let why = AllocFailure::Refused { what: type_name::<T>(), layout };
-                return Err(Refused { value, why });
-            }
-        };
-        let inner = Inner { strong: AtomicUsize::new(1), weak: AtomicUsize::new(1), value };
-        // SAFETY: a fresh block of `Inner<T>`'s layout, empty.
-        unsafe { ptr.as_ptr().write(inner) };
+        let ptr = try_block(value, &alloc)?;
         Ok(Arc { ptr, alloc, _owns: PhantomData })
     }
 
@@ -247,8 +220,7 @@ impl<T, A: Allocator> Arc<T, A> {
             // of the old block once; the new block is fresh, of `Inner<T>`'s layout.
             unsafe {
                 let value = ptr::read(&(*owner.ptr.as_ptr()).value);
-                let inner = Inner { strong: AtomicUsize::new(1), weak: AtomicUsize::new(1), value };
-                block.as_ptr().write(inner);
+                block.as_ptr().write(Inner::owned_once(value));
             }
             // The owners' shared weak reference to the old block, given up after the switch.
             let old = Weak { ptr: owner.ptr, alloc };
@@ -281,42 +253,7 @@ impl<T, A: Allocator> Arc<[T], A> {
     where
         T: Clone,
     {
-        let len = values.len();
-        let Some(layout) = slice_layout::<T>(len) else {
-            let what = type_name::<T>();
-            return Err(AllocFailure::CapacityOverflow { what, len: 0, additional: len });
-        };
-        let block = alloc
-            .allocate(layout)
-            .map_err(|_| AllocFailure::Refused { what: type_name::<[T]>(), layout })?
-            .cast::<u8>();
-        // A slice's metadata is its length, and a struct with a slice last takes the slice's.
-        let inner = ptr::slice_from_raw_parts_mut(block.as_ptr().cast::<T>(), len) as *mut Inner<[T]>;
-        // SAFETY: `inner` is the fresh block, laid out as `Inner<[T]>` of `len` (`slice_layout`);
-        // its counts are written before anything reads them.
-        let first = unsafe {
-            (&raw mut (*inner).strong).write(AtomicUsize::new(1));
-            (&raw mut (*inner).weak).write(AtomicUsize::new(1));
-            (&raw mut (*inner).value).cast::<T>()
-        };
-        // A panicking clone drops the clones made and frees the block.
-        let mut made = DropGuard::new(0usize, |made| {
-            // SAFETY: the first `made` slots hold clones, dropped once; the block is `alloc`'s,
-            // freed once, and no `Arc` was made of it.
-            unsafe {
-                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, made));
-                alloc.deallocate(block, layout);
-            }
-        });
-        for value in values {
-            let clone = value.clone();
-            // SAFETY: slot `made < len` is in the block and empty.
-            unsafe { first.add(*made).write(clone) };
-            *made += 1;
-        }
-        DropGuard::dismiss(made);
-        // SAFETY: `inner` came from a non-null block.
-        let ptr = unsafe { NonNull::new_unchecked(inner) };
+        let ptr = try_slice_block(values, &alloc)?;
         Ok(Arc { ptr, alloc, _owns: PhantomData })
     }
 }
@@ -465,29 +402,6 @@ impl<T: ?Sized, A: Allocator> Arc<T, A> {
         let ptr = unsafe { value_block(value) };
         Arc { ptr, alloc, _owns: PhantomData }
     }
-}
-
-/// Offset after a sized header for a value with a valid layout alignment.
-/// Both the header size and the padding are at most isize::MAX, so their sum fits.
-pub(crate) const fn header_offset(header: usize, align: usize) -> usize {
-    header + (header.wrapping_neg() & (align - 1))
-}
-
-/// The block of the value at `value`.
-///
-/// # Safety
-///
-/// `value` points to the value of a live block (its value dropped or not), with metadata
-/// valid for it.
-unsafe fn value_block<T: ?Sized>(value: *const T) -> NonNull<Inner<T>> {
-    // SAFETY: the metadata is valid (the caller's promise); only the alignment is read.
-    let align = unsafe { Layout::for_value_raw(value) }.align();
-    let offset = header_offset(Layout::new::<Inner<()>>().size(), align);
-    // SAFETY: the block begins `offset` bytes before its value, in one
-    // allocation; the metadata carries over.
-    let block = unsafe { value.byte_sub(offset) } as *mut Inner<T>;
-    // SAFETY: inside a block, so not null.
-    unsafe { NonNull::new_unchecked(block) }
 }
 
 impl<T: ?Sized, A: AllocatorClone> Clone for Arc<T, A> {

@@ -14,6 +14,7 @@
 #[cfg(test)]
 extern crate alloc;
 
+use blaze_int::Int as _;
 use core::fmt;
 
 use blaze_own::{Alloc, DropWith, LinearGuard};
@@ -26,34 +27,11 @@ pub(crate) const MAX_DEPTH: usize = 32;
 
 // Both halves are exact in binary64. Only the final addition rounds.
 fn int_float(n: i64) -> f64 {
-    let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
-    f64::from(i32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
-        + f64::from(u32::from_le_bytes([a, b, c, d]))
+    n.round_to()
 }
 
 fn wide_len(n: usize) -> u128 {
     u128::try_from(n).unwrap_or(u128::MAX)
-}
-
-fn len_float(n: usize) -> f64 {
-    unsigned_float(wide_len(n))
-}
-
-fn wide_float(n: i128) -> f64 {
-    let magnitude = unsigned_float(n.unsigned_abs());
-    if n < 0 { -magnitude } else { magnitude }
-}
-
-fn unsigned_float(n: u128) -> f64 {
-    // Keep 64 significant bits and fold any lower bits into the low bit
-    // so a value above a rounding midpoint cannot become an exact tie.
-    let shift = 64u32.saturating_sub(n.leading_zeros());
-    let top = n >> shift;
-    let sticky = u128::from((top << shift) != n);
-    let high = u32::try_from(top >> 32).unwrap_or(u32::MAX);
-    let low = u32::try_from((top | sticky) & u128::from(u32::MAX)).unwrap_or(u32::MAX);
-    let scale = f64::from_bits((1023 + u64::from(shift)) << 52);
-    (f64::from(high) * 4_294_967_296.0 + f64::from(low)) * scale
 }
 
 /// Bind a capability owner to the shell lifetime when it crosses a context-free

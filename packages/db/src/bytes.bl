@@ -1,0 +1,26 @@
+//! Little-endian fields of a page, and the tag that seals one.
+
+use blaze_digest::Blake3;
+
+/// Writes `src` at `off`. A range outside `dst` writes nothing.
+pub(crate) fn copy_into(dst: &mut [u8], off: usize, src: &[u8]) {
+    if let Some(target) = dst.get_mut(off..off + src.len()) {
+        target.copy_from_slice(src);
+    }
+}
+
+/// The word at `off`, or 0 where `src` ends before it: a tag that is not there matches none.
+pub(crate) fn read_u64_or_zero(src: &[u8], off: usize) -> u64 {
+    src.get(off..)
+        .and_then(|rest| rest.first_chunk())
+        .map_or(0, |word| u64::from_le_bytes(*word))
+}
+
+/// The first word of the digest of a page's header and body, under the domain of its kind.
+pub(crate) fn page_tag(domain: &[u8; 32], header: &[u8], body: &[u8]) -> u64 {
+    let mut hasher = Blake3::new();
+    hasher.update(domain);
+    hasher.update(header);
+    hasher.update(body);
+    read_u64_or_zero(&hasher.finalize(), 0)
+}

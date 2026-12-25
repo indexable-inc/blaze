@@ -55,6 +55,7 @@
 #![forbid(unsafe_code)]
 #![warn(blaze::default_policy)]
 
+use blaze_int::Cast;
 use core::fmt;
 
 pub use blaze_ed25519 as ed25519;
@@ -312,12 +313,6 @@ const M42: u64 = (1u64 << 42) - 1;
 const M44_128: u128 = (1u128 << 44) - 1;
 const M42_128: u128 = (1u128 << 42) - 1;
 
-#[inline]
-const fn low_u64(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
 struct Poly1305 {
     r0: u64,
     r1: u64,
@@ -388,9 +383,9 @@ impl Poly1305 {
         let next_h0 = t0 & M44_128;
         let carry3 = t0 >> 44;
 
-        self.h0 = low_u64(next_h0);
-        self.h1 = low_u64(next_h1_base + carry3);
-        self.h2 = low_u64(next_h2);
+        self.h0 = Cast::<u128, u64>::truncate(next_h0);
+        self.h1 = Cast::<u128, u64>::truncate(next_h1_base + carry3);
+        self.h2 = Cast::<u128, u64>::truncate(next_h2);
     }
 
     fn update_padded(&mut self, data: &[u8]) {

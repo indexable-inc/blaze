@@ -32,8 +32,7 @@ pub(crate) fn low_word(value: u64) -> usize {
 }
 
 pub(crate) fn low_u32(value: u64) -> u32 {
-    let [a, b, c, d, ..] = value.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
+    blaze_int::Cast::<u64, u32>::truncate(value)
 }
 
 /// Counts its drops, to check each value is dropped exactly once.
@@ -1022,8 +1021,7 @@ fn frame_vec_matches_vec_and_grows_in_place() {
 #[test]
 fn frame_arena_vectors_extend_only_the_newest_block() {
     let frame = ok(Frame::new(Tag::Infer));
-    let other = ok(Frame::new(Tag::Infer));
-    let (arena, elsewhere) = (frame.arena(), other.arena());
+    let arena = frame.arena();
     let mut v = blaze_own::cap::Vec::<u64>::new();
     with alloc = arena.alloc() { v.push(0) };
     let first = v.as_ptr();
@@ -1044,6 +1042,8 @@ fn frame_arena_vectors_extend_only_the_newest_block() {
     let ptr = some(core::ptr::NonNull::new(v.as_mut_ptr())).cast();
     let old = ok(Layout::array::<u64>(v.capacity()));
     let new = ok(Layout::array::<u64>(v.capacity() + 1));
+    let other = ok(Frame::new(Tag::Infer));
+    let elsewhere = other.arena();
     // SAFETY: v owns a nonempty block in the still-live frame, and alignment is unchanged.
     let extension = unsafe { elsewhere.try_extend_top(ptr, old, new) };
     assert!(ok(extension).is_none(), "a foreign block cannot extend here");

@@ -12,6 +12,7 @@
 //! GPU schema & data-profile card with type/pattern chips, presence fill bars, 8-bin
 //! numeric histograms, and clickable `.path` queries.
 
+use blaze_int::Int as _;
 use core::fmt::Write as _;
 
 use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
@@ -691,7 +692,7 @@ fn profile_value_series<'a>(
                 list_min_len = list_min_len.min(len);
                 list_max_len = list_max_len.max(len);
                 list_sum_len += crate::wide_len(len);
-                let lf = crate::len_float(len);
+                let lf = len.round_to::<f64>();
                 nums.push(lf);
                 num_min = num_min.min(lf);
                 num_max = num_max.max(lf);
@@ -863,9 +864,9 @@ fn profile_value_series<'a>(
     } else if !mixed_types && !nums.is_empty()
         && matches!(primary_ty, Some("int" | "float" | "size" | "duration"))
     {
-        let count = crate::len_float(nums.len());
+        let count = nums.len().round_to::<f64>();
         let mean = if primary_ty == Some("int") {
-            crate::wide_float(int_sum) / count
+            int_sum.round_to::<f64>() / count
         } else if num_sum.is_finite() {
             num_sum / count
         } else {
@@ -908,7 +909,7 @@ fn profile_value_series<'a>(
             }
         }
     } else if primary_ty == Some("list") && list_count > 0 {
-        let avg = crate::unsigned_float(list_sum_len) / crate::len_float(list_count);
+        let avg = list_sum_len.round_to::<f64>() / list_count.round_to::<f64>();
         let _ = write!(Writer(&mut sample, alloc), "{list_min_len}..{list_max_len} items · avg {avg:.1}");
         if let Some(ex) = first_list_sample {
             sample.push_str(" · ");

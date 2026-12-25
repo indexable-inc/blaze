@@ -208,8 +208,7 @@ mod x86 {
     /// CRC32Q zero-extends its 32-bit result to the destination register.
     #[inline]
     fn register(value: u64) -> u32 {
-        let [a, b, c, d, ..] = value.to_le_bytes();
-        u32::from_le_bytes([a, b, c, d])
+        blaze_int::Cast::<u64, u32>::truncate(value)
     }
 
     /// The register after `bytes`, starting from `state`.
