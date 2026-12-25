@@ -171,15 +171,16 @@ fn adjacent(at:Vec3, support:Option<Vec3>, lane:Option<f64>) -> Vec3 {
 }
 
 // If a passing shoulder delayed the last footfall, the pelvis can
-// already be below the next step. Release the high trailing heel before
-// the ankle folds up against the hip. Keep the lower foot bearing weight.
-fn descent(at:Vec3, other:Option<Vec3>, center:Vec3, lane:Option<f64>) -> Option<Vec3> {
+// already be a tread ahead. On ascent the trailing leg would stretch
+// straight, on descent the ankle would fold up against the hip.
+fn catch_up(at:Vec3, other:Option<Vec3>, center:Vec3, lane:Option<f64>, direction:f64) -> Option<Vec3> {
     let y = lane?;
+    let up = direction.signum();
     let rise = crate::walk::stairs(center.x).pitch.z.abs();
-    if at.z<=center.z+rise+0.04 || other.is_some_and(|p|p.z>=at.z) { return None; }
+    if (center.z-at.z)*up<=rise+0.04 || other.is_some_and(|p|(p.z-at.z)*up<=0.0) { return None; }
     let below = landing(Vec3::new(center.x,at.y,center.z),Some(y));
     let next = adjacent(below,other,lane);
-    if next.z<at.z-0.04 { Some(next) } else { None }
+    if (next.z-at.z)*up>0.04 { Some(next) } else { None }
 }
 
 test trailing_boot_leaves_the_sill_before_the_ankle_reaches_the_hip {
@@ -187,10 +188,14 @@ test trailing_boot_leaves_the_sill_before_the_ankle_reaches_the_hip {
         let stairs = crate::walk::stairs(x);
         let lower = stairs.first+stairs.pitch*5.0;
         let top = adjacent(lower,Some(stairs.sill),Some(lower.y));
-        let next = descent(stairs.sill,Some(top),lower,Some(lower.y)).unwrap();
+        let next = catch_up(stairs.sill,Some(top),lower,Some(lower.y),-1.0).unwrap();
         assert!(next.z<top.z && top.z<stairs.sill.z);
         assert!((top.z-next.z).abs()<=stairs.pitch.z.abs()+1e-6);
-        assert!(descent(top,Some(stairs.sill),lower,Some(lower.y)).is_none());
+        assert!(catch_up(top,Some(stairs.sill),lower,Some(lower.y),-1.0).is_none());
+        let second = stairs.first+stairs.pitch;
+        let high = second+stairs.pitch*0.5;
+        let up = catch_up(stairs.first,Some(second),high,Some(high.y),1.0).unwrap();
+        assert!(up.z>=second.z && up.z<=second.z+stairs.pitch.z+1e-6);
     }
 }
 
@@ -294,7 +299,14 @@ impl Gait {
                 center+offset+(travel*ahead+left*by)*moving
             };
             let supporting = supports[i].is_some();
-            let other = supports[1-i];
+            // A late heel can already be at tread height while still
+            // settling sideways. Its partner must not skip over it.
+            let other = supports[1-i].or_else(|| {
+                if !self.walking || !stair { return None; }
+                let sole = Vec3::from_array(pose.soles[1-i].map(|x|x as f64));
+                let tread = landing(sole,lane);
+                if (tread.z-sole.z).abs()<0.04 { Some(tread) } else { None }
+            });
             let at = if k < contact {
                 // Kovar et al., Footskate Cleanup for Motion Capture Editing.
                 // One fixed constraint throughout stance, including heel strike.
@@ -353,7 +365,7 @@ impl Gait {
                     Vec3::new(support.x,support.y,support.z.max(at.z))
                 }
             };
-            if path.z<0.0 && let Some(next) = descent(foot,other,center,lane) {
+            if stair && path.z!=0.0 && let Some(next) = catch_up(foot,other,center,lane,path.z) {
                 self.planted[i] = None;
                 self.lift_off[i] = next;
                 self.goal[i] = next;
