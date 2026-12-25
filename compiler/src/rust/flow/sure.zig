@@ -1,4 +1,5 @@
 //! Which constants have a value without being evaluated: most are a literal, or a few put together.
+const std = @import("std");
 const g = @import("graph.zig");
 const ty = @import("../types/ty.zig");
 
@@ -77,8 +78,10 @@ fn operand(q: anytype, b: *const g.Body, o: g.Operand) bool {
         .item => |x| if (x.promoted) |i|
             i < b.promoted.len and x.def == b.owner and sure(q, b.promoted[i])
         else
-            // Whoever checks that one says what is wrong with it. In a cycle at least one names itself or a later one.
-            q.kind(x.def) == .const_ and x.args == ty.Term.no_args and x.def.raw() < b.owner.raw(),
+            // Defer only to a strictly smaller name, so at least one edge of a cycle is checked.
+            // Names survive a move that reuses this proof. Definition numbers do not.
+            q.kind(x.def) == .const_ and x.args == ty.Term.no_args and
+                std.mem.lessThan(u8, q.text(q.name(x.def)), q.text(q.name(b.owner))),
         .assembly => false,
     };
 }
