@@ -1,0 +1,77 @@
+//! Linear control. Match either raw bytes or whole Unicode scalars.
+use super::{Document, Hit, Query};
+
+pub fn search(docs: [Document], q: Query) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let p = q.pattern.as_str();
+    for (i, doc) in docs.iter().enumerate() {
+        let text = doc.field(q.path);
+        if !q.fold {
+            for at in memchr::memmem::find_iter(text.as_bytes(), p.as_bytes()) {
+                hits.push(Hit(i, at, p.len()));
+            }
+        } else if text.is_ascii() && p.is_ascii() {
+            ascii(text.as_bytes(), i, p.as_bytes(), mut hits);
+        } else {
+            wide(text, i, p, mut hits);
+        }
+    }
+    hits
+}
+
+fn ascii(text: [u8], doc: usize, p: [u8], mut hits: Vec<Hit>) {
+    let Some(&first) = p.first() else { return };
+    let (lo, hi) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    let mut at = 0;
+    while let Some(window) = text.get(at..).and_then(|s| s.get(..s.len().checked_sub(p.len())? + 1)) {
+        let Some(delta) = memchr::memchr2(lo, hi, window) else { break };
+        at += delta;
+        if text.get(at..at + p.len()).is_some_and(|part| part.eq_ignore_ascii_case(p)) {
+            hits.push(Hit(doc, at, p.len()));
+            at += p.len();
+        } else {
+            at += 1;
+        }
+    }
+}
+
+pub fn short(p: &str) -> bool {
+    p.len() <= 8 && p.chars().count() < 3
+}
+
+fn peer(c: char) -> bool {
+    if unicode::simple_fold(c) != c { return true; }
+    let upper = c.to_uppercase().next().unwrap_or(c);
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    (upper != c && unicode::simple_fold(upper) == c)
+        || (lower != c && unicode::simple_fold(lower) == c)
+        || matches!(c, 'ß' | 'ΐ' | 'ΰ' | 'ﬆ')
+}
+
+fn prefix(c: char) -> usize {
+    let f = unicode::simple_fold(c);
+    let upper = f.to_uppercase().next().unwrap_or(f);
+    if upper < f && unicode::simple_fold(upper) == f { upper.len_utf8() } else { f.len_utf8() }
+}
+
+/// Short folded patterns with a cased first scalar use the pinned Zoekt
+/// regex engine's fixed-byte prefix. Longer matches may change byte width.
+pub fn wide(text: &str, doc: usize, p: &str, mut hits: Vec<Hit>) {
+    let width = if short(p) && p.chars().next().is_some_and(peer) {
+        Some(p.chars().map(prefix).sum::<usize>())
+    } else { None };
+    let mut next = 0;
+    for (at, _) in text.char_indices() {
+        if at < next { continue; }
+        let mut chars = text.get(at..).expect("scalar boundary").chars();
+        let mut bytes = 0;
+        if p.chars().all(|b| {
+            let Some(a) = chars.next() else { return false };
+            bytes += a.len_utf8();
+            unicode::simple_fold(a) == unicode::simple_fold(b)
+        }) && width.is_none_or(|len| len == bytes) {
+            hits.push(Hit(doc, at, bytes));
+            next = at + bytes;
+        }
+    }
+}
