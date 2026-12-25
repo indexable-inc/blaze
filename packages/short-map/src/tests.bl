@@ -17,6 +17,27 @@ fn a_text_comes_back() {
 }
 
 #[test]
+fn every_length_of_zero_bytes_survives_table_growth() {
+    let data = [0u8;16];
+    let mut counts = ShortMap::with_capacity(0);
+    for len in 0..=Short::MOST {
+        let key = Short::new(&data[..len]).unwrap();
+        assert_eq!(key.0 >> 124, len as u128);
+        assert_ne!(key.0, 0);
+        assert_eq!(key.len(), len);
+        assert_eq!(*counts.get_or_insert_with(key, || len), len);
+    }
+    for len in 0..=Short::MOST {
+        let mut ahead = data;
+        ahead[len] = 255;
+        let key = Short::until(&ahead, 255).unwrap();
+        assert_eq!(counts.get(key), Some(&len));
+        assert_eq!(key.bytes(), data);
+    }
+    assert_eq!(counts.len(), Short::MOST + 1);
+}
+
+#[test]
 fn a_text_ends_at_the_first_end() {
     let base = *b"0123456789abcdef";
     for at in 0..16 {
