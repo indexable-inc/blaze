@@ -1,7 +1,7 @@
 //! Check swept distance independently of the solver. The closest points
 //! on two upright 1.1 m segments are either at a common height or a pair
 //! of opposite ends. Minimise each quadratic over the frame.
-use crate::{deck,watch::{Footing,PUMP,Sailor,Step,Watch}};
+use crate::{deck,watch::{Footing,FREE,PUMP,Sailor,Step,Watch}};
 use math::Vec3;
 
 fn gap(a:Vec3,b:Vec3) -> f64 {
@@ -108,6 +108,50 @@ fn a_new_job_cannot_move_the_start_of_the_sweep() {
 }
 
 #[test]
+fn a_turn_takes_the_short_arc_at_the_same_rate_across_frame_sizes() {
+    let crew = Watch::default();
+    let pi = core::f64::consts::PI;
+    let turn = |frames:usize| {
+        let mut q = Sailor::default();
+        q.slot = FREE;
+        q.path.facing = 1.2;
+        q.path.target = -2.6;
+        let dt = 0.4/frames as f64;
+        for _ in 0..frames {
+            let before = q.path.facing;
+            crew.walk(mut q,0,dt,false);
+            let angle = (q.path.facing-before+3.0*pi)%(2.0*pi)-pi;
+            assert!(angle>0.0 && angle<=2.0*pi*dt+1e-9);
+        }
+        q.path.facing
+    };
+    let angle = turn(4);
+    assert!(angle< -2.6 && angle> -pi);
+    assert!((angle-turn(24)).abs()<1e-8);
+}
+
+#[test]
+fn the_pump_approach_starts_turning_before_the_hands_take_the_bar() {
+    let crew = Watch::default();
+    let mut q = Sailor::default();
+    q.slot = PUMP;
+    q.spot = deck::spots(PUMP).start;
+    q.path.arrive(q.spot);
+    q.path.legs[0] = deck::Leg(n:q.path.n,mode:0,spot:Some(q.spot as u8));
+    q.path.left = 1;
+    q.path.speed = 3.35;
+    q.path.at[1] += 1.0;
+    q.path.facing = 0.0;
+    for _ in 0..60 {
+        crew.walk(mut q,4,1.0/60.0,true);
+        if q.path.left==0 { break; }
+    }
+    assert_eq!(q.path.at,deck::station(q.spot));
+    for _ in 0..14 { crew.walk(mut q,4,1.0/60.0,true); }
+    assert!(math::cos(q.path.facing-deck::facing(q.spot))>0.965);
+}
+
+#[test]
 fn a_held_turn_starts_only_when_the_last_step_is_accepted() {
     let crew = Watch::default();
     let mut q = Sailor::default();
@@ -129,7 +173,7 @@ fn a_held_turn_starts_only_when_the_last_step_is_accepted() {
     }
     crew.walk(mut q,0,1.0/30.0,true);
     let turn = (q.path.facing-0.47).abs();
-    assert!(turn>0.0 && turn<0.9);
+    assert!(turn>0.0 && turn<0.21);
     assert_eq!(q.path.at,deck::station(q.spot));
 }
 

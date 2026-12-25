@@ -397,12 +397,28 @@ impl Watch {
             }
         }
         q.path.walk(dt,index,rush,pace);
-        if q.path.left == 0 && q.slot != FREE && !(q.responding && q.slot==MEND) {
-            q.path.target = deck::facing(q.spot);
+        let mut aim = q.path.target;
+        if q.slot != FREE && !(q.responding && q.slot==MEND) {
+            // Turn into the job during the last stride, including its
+            // approach to the anchor. Keep the route heading for dodging.
+            if q.path.left==0 {
+                aim = deck::facing(q.spot);
+                q.path.target = aim;
+            } else if q.path.left<=2 && q.path.next().is_some_and(|leg| leg.mode==0 && leg.n==deck::anchor(q.spot))
+                && deck::distance(q.path.at,deck::station(q.spot))<=1.0 {
+                aim = deck::facing(q.spot);
+            }
         }
         let pi = core::f64::consts::PI;
-        let delta = (q.path.target-q.path.facing+3.0*pi) % (2.0*pi)-pi;
-        q.path.facing += delta*physics::response(9.0,dt);
+        let delta = (aim-q.path.facing+3.0*pi) % (2.0*pi)-pi;
+        // Integrate a turn limited to one revolution per second. Switch
+        // to exponential easing exactly when its angular speed falls
+        // below the limit, even if that happens partway through a frame.
+        let speed = 2.0*pi;
+        let rate = 9.0;
+        let fast = (delta.abs()/speed-1.0/rate).max(0.0).min(dt);
+        let turn = delta.signum()*speed*fast;
+        q.path.facing += turn+(delta-turn)*physics::response(rate,dt-fast);
         if q.path.facing > pi { q.path.facing -= 2.0*pi; }
         if q.path.facing < -pi { q.path.facing += 2.0*pi; }
         for i in 0..2 {
