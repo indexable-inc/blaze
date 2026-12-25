@@ -1,7 +1,7 @@
 //! Balance acts in ship space, independently of heading and camera scale.
 //! A walking sailor catches a roll on the next swing. A standing one can
 //! step out and back, keeping the opposite boot planted throughout.
-use crate::{body::Rig,pose::{contact::lift,ease},watch::Sailor};
+use crate::{body::Rig,pose::{contact::{lift,sign},ease,gait,Pose},watch::Sailor};
 use math::{Vec2,Vec3};
 use physics::{balance::{Balance,Support},platform::Frame};
 
@@ -10,6 +10,57 @@ type Footing(balance:Balance, brace:f64, request:Vec2, catch:Step)
 
 #[derive(Clone,Copy,Default)]
 type Step(offset:Vec2, foot:usize, phase:f64, returning:bool)
+
+impl Pose {
+    // Kovar, Schreiner & Gleicher (2002), Footskate Cleanup. Transfer
+    // constraints in the support frame, not the turning pelvis frame.
+    // A continuous walk already owns its anchors, including on stairs.
+    fn handoff(self, mut to:Pose, rig:Rig, q:Sailor, dt:f64, change:bool) {
+        let mode = q.path.next().map(|leg|leg.mode);
+        let walking = matches!(mode,Some(0|1));
+        let lane = if mode==Some(1) { Some(crate::deck::node(q.path.n)[1]) } else { None };
+        let standing = mode.is_none() && crate::deck::deck(q.path.n);
+        for i in 0..2 {
+            let from = Vec3::from_array(self.soles[i].map(|x|x as f64));
+            let goal = rig.origin+rig.direction(to.frame.feet[i])*rig.size;
+            // A first sample after teleporting has no nearby support.
+            if (from-rig.origin).length()>1.5*rig.size { continue; }
+            let old = gait::bound(from,rig,q,sign(i));
+            let mut at = old;
+            if walking && to.gait.planted[i].is_some() {
+                if !change { continue; }
+                let support = gait::over_coils(gait::landing(old,lane),rig,0.0);
+                // A tread on another level belongs to the new gait.
+                if (support.z-goal.z).abs()>0.16 { continue; }
+                to.gait.planted[i] = Some(support);
+                at = support;
+            } else if standing {
+                // Settle into work one foot at a time, swinging the
+                // raised foot first. Blend out the remaining distance.
+                let delay = if self.right_first==(i==1) { 0.0 } else { 0.12 };
+                let u = ((self.held-delay)/0.12).clamp(0.0,1.0);
+                let v = ((self.held+dt-delay)/0.12).clamp(0.0,1.0);
+                let k = if v>=1.0 || ease(u)>=1.0 { 1.0 } else { (ease(v)-ease(u))/(1.0-ease(u)) };
+                at += (goal-old)*k;
+                let floor = gait::over_coils(gait::landing(at,None),rig,0.0);
+                let rise = (goal-old).length().min(0.065)*lift(v);
+                at.z = at.z.max(floor.z+rise);
+            } else {
+                if walking && change { to.gait.lift_off[i] = old; }
+                let delta = goal-old;
+                let speed = 6.0*dt.max(0.0);
+                at += delta*(speed/delta.length().max(1e-8)).min(1.0);
+                if walking {
+                    let floor = gait::over_coils(gait::landing(at,lane),rig,0.0);
+                    at.z = at.z.max(floor.z);
+                } else {
+                    at = gait::bound(at,rig,q,sign(i));
+                }
+            }
+            to.frame.feet[i] = rig.local_offset(at-rig.origin);
+        }
+    }
+}
 
 impl Footing {
     fn follow(mut self, q:Sailor, motion:Frame, dt:f64, scale:f64) -> Rig {
@@ -109,5 +160,50 @@ impl Step {
             *foot += rig.local_offset(d);
         }
         pose.hip -= 0.024*rise;
+    }
+}
+
+test a_turn_out_of_work_inherits_the_deck_contact_and_settles_back_in_stages {
+    use crate::{deck,watch::FREE};
+    for hz in [24,60] {
+        let dt = 1.0/hz as f64;
+        let mut q = Sailor::default();
+        q.slot = FREE;
+        q.path.n = deck::HATCH;
+        q.path.at = deck::node(q.path.n);
+        let mut pose = Pose::default();
+        let up = Vec3::new(0.0,0.0,1.0);
+        let rig = Rig::new(q,up,1.0);
+        pose.advance(q,0,0.0,dt,rig);
+        let plant = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
+        q.path.left = 1;
+        q.path.legs[0] = deck::Leg(n:137,mode:0,spot:None);
+        q.path.speed = 1.32;
+        q.path.target = 0.6;
+        q.path.facing = 0.1;
+        q.path.at[0] += dt*q.path.speed;
+        let rig = Rig::new(q,up,1.0);
+        pose.advance(q,0,0.0,dt,rig);
+        let boot = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
+        assert!(pose.gait.planted[0].is_some());
+        assert!((boot.x-plant.x).abs()+(boot.y-plant.y).abs()<1e-5);
+        for _ in 0..hz/3 {
+            q.path.at[0] += dt*q.path.speed;
+            q.path.facing += dt;
+            pose.advance(q,0,0.0,dt,Rig::new(q,up,1.0));
+        }
+        q.path.left = 0;
+        q.path.speed = 0.0;
+        for _ in 0..hz/2 {
+            q.path.facing += dt;
+            let rig = Rig::new(q,up,1.0);
+            pose.advance(q,0,0.0,dt,rig);
+            let solved = figure::parts(q.body,q.clothing,pose.frame,false,|_|{});
+            for i in 0..2 {
+                assert!(pose.frame.feet[i].y*sign(i)>0.055);
+                assert!((solved.feet[i]-pose.frame.feet[i]).length()<1e-6);
+            }
+        }
+        assert!(!pose.transfer);
     }
 }

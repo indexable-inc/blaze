@@ -14,7 +14,7 @@ mod tests;
 
 #[derive(Clone,Copy,Default)]
 type Pose(frame:figure::Pose, gait:gait::Gait, footing:footing::Footing, wheel:f64, speed:f64,
-    ready:bool, work:usize, held:f64)
+    ready:bool, transfer:bool, right_first:bool, work:usize, held:f64, soles:[[f32;3];2])
 
 fn cycle(x: f64) -> f64 { x-math::floor(x) }
 fn ease(x: f64) -> f64 { x*x*(3.0-2.0*x) }
@@ -138,7 +138,15 @@ impl Pose {
         to.footing = self.footing;
         let mode = q.path.next().map(|leg| leg.mode);
         let work = mode.map(|m| crate::watch::FREE+1+m as usize).unwrap_or(q.slot);
+        let walking = matches!(mode,Some(0|1));
+        let striding = self.gait.walking && walking;
+        let change = self.ready && self.work!=work;
+        if change {
+            self.transfer = !striding;
+            self.right_first = self.frame.feet[1].z>self.frame.feet[0].z;
+        }
         self.held = if !self.ready { 1.0 } else if work==self.work { self.held+dt } else { 0.0 };
+        if self.held>=0.24 { self.transfer = false; }
         self.work = work;
         to.held = self.held;
         if dt>0.0 && self.ready {
@@ -149,23 +157,13 @@ impl Pose {
         }
         let rate = to.target(q,i,helm,rig,dt);
         to.footing.support(mut to.frame,rig,q,dt);
+        if self.transfer { self.handoff(mut to,rig,q,dt,change); }
         footing::inboard(mut to.frame,rig,q);
         self.footing = to.footing;
-        let walking = matches!(mode,Some(0|1));
-        let striding = self.gait.walking && walking;
         self.gait = to.gait;
         self.gait.walking = walking;
         self.speed = to.speed;
         self.wheel = helm;
-        // Lower the hips just enough to keep both legs within reach
-        // on a sloping deck. This avoids the IK drawing a floating boot.
-        for j in 0..2 {
-            let p = to.frame.feet[j];
-            let dy = p.y-contact::sign(j)*0.085*q.body.proportions.hips;
-            let length = 0.836*q.body.proportions.legs;
-            let drop = math::sqrt((length*length-p.x*p.x-dy*dy).max(0.0));
-            to.frame.hip = to.frame.hip.min(drop+p.z+0.10);
-        }
         let k = if self.ready { physics::response(rate,dt) } else { 1.0 };
         // Ease into a new job. Once grasped, follow the hardware without
         // filtering its angle a second time or sliding a planted foot.
@@ -180,7 +178,15 @@ impl Pose {
         self.frame.lean += (to.frame.lean-self.frame.lean)*k;
         self.frame.yaw += (to.frame.yaw-self.frame.yaw)*k;
         for j in 0..2 {
-            self.frame.feet[j] = self.frame.feet[j]+(to.frame.feet[j]-self.frame.feet[j])*feet;
+            // Solve reach after placing the actual soles. The hip joint
+            // is 2 cm below the pelvis and the ankle 8 cm above the sole.
+            let p = to.frame.feet[j];
+            self.frame.feet[j] = p;
+            let dy = p.y-contact::sign(j)*0.085*q.body.proportions.hips;
+            let length = 0.836*q.body.proportions.legs;
+            let drop = math::sqrt((length*length-p.x*p.x-dy*dy).max(0.0));
+            self.frame.hip = self.frame.hip.min(drop+p.z+0.10);
+            self.soles[j] = (rig.origin+rig.direction(p)*rig.size).to_array().map(|v|v as f32);
             let delta = to.frame.hands[j]-self.frame.hands[j];
             let mut weight = hands;
             // Every travelling hand can be coming off a support. Cap

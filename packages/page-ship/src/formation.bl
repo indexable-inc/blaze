@@ -86,11 +86,12 @@ impl Head {
     }
 }
 
-// Reserve gear once for the ship. Only ten hauling stations can use a
-// third part, and only occupied work stations contribute any at all.
+// A station has at most one occupant. Walking, dismissal and relief
+// emit no tools until arrival, including emergency pump assignments.
+// Ten hauling stations, four pumps, seven brushes, four leads, four meals.
 const NEAR:usize = 8;
 const SHORT:usize = figure::BASE+2+3;
-const GEAR:usize = 80;
+const GEAR:usize = 10*3+4*2+7+4*2+4;
 const MAX:usize = NEAR*figure::MAX_PARTS + (40-NEAR)*(figure::BASE+2) + GEAR;
 #[derive(Clone,Copy,Default)]
 type Locks(id:usize, guide:figure::Groom, at:math::Vec3, speed:math::Vec3)
@@ -652,5 +653,5 @@ fn tools_only_appear_when_work_begins() {
             assert_eq!(p.end-p.first,19+if left == 0 { tools } else { 0 });
         }
     }
-    assert!(required<=GEAR);
+    assert_eq!(required,GEAR);
 }
