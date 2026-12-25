@@ -29,13 +29,14 @@ fn width_effect(prev: u32, cp: u32) -> WidthEffect {
 }
 
 /// The width a codepoint takes alone: 1 up to 0xFF, else the table's, at most 2.
-pub(crate) fn cp_width(c: u32) -> usize {
+pub(crate) fn cp_width(c: u32) -> u8 {
     if c <= 0xFF {
         return 1;
     }
     match char::from_u32(c).and_then(blaze_unicode::char_width) {
-        Some(w) => w.min(2),
-        None => 1,
+        Some(0) => 0,
+        Some(1) | None => 1,
+        Some(_) => 2,
     }
 }
 
@@ -64,13 +65,14 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         if c <= 0xFF {
             return 1;
         }
-        let [low, ..] = c.to_le_bytes();
-        let i = usize::from(low) % widths.len();
+        // Distinguish scripts whose code points share the same low bits.
+        let [low, block, plane, _] = c.to_le_bytes();
+        let i = usize::from(low ^ block ^ plane) % widths.len();
         let slot = &mut widths[i];
         if slot.0 != c {
             *slot = (c, cp_width(c));
         }
-        slot.1
+        usize::from(slot.1)
     }
 
     /// Decode straight into a blank row suffix. The parser owns the first byte we cannot
