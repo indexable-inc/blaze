@@ -135,12 +135,12 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
         Some(_) => 0.20,
         None => 0.315*(1.55/aspect).max(1.0),
     };
-    let side = if photo { 0.0 } else { (88.0*tall*aspect/1.14-31.5).max(1.0) };
+    let side = if photo { 0.0 } else { (88.0*tall*aspect/1.14-31.5).max(1.0)*0.30 };
     let pan = if photo { 0.0 } else { ship.pan };
     let tilt = if photo { 0.0 } else { ship.tilt };
     // Look past the bowsprit down the face of the sails. A little extra
     // height separates the two rails without looking down the masts.
-    let az = if photo { 0.0 } else { 0.42+pan*0.35 };
+    let az = if photo { 0.0 } else { 0.57+pan*0.35 };
     let close = if photo || walking { 1.0 } else { ramp(0.0,1.0,ship.board) };
     let over = if close > 0.0 { 0.42*(1.0-close*5.0).max(0.0) } else { 9.0 };
     let aim = if photo { ship.mark } else { ship.aim };
@@ -162,7 +162,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     // Orbit on approach, clearing the intervening mast before descending.
     let arc = if photo { 0.0 } else { 19.0*close*(1.0-close) };
     let eye = [blend(side-88.0*sin(az),x)+arc,blend(-88.0*cos(az),y),
-        blend((high*0.46+12.3).max(13.6)-tilt*3.0,z)];
+        blend((high*0.46+15.9).max(17.2)-tilt*3.0,z)];
     let [x,y,z] = local(0.0,0.0,if photo { 1.43 } else { 1.24 });
     let to = [blend(side+sin(az)*10.0,x),blend(0.0,y),
         blend((if photo { 16.0 } else { 15.2 })+lift*0.45,z)];
@@ -195,7 +195,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
     crate::graph::resized(mut *out, w as u32, h as u32)?;
     write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"#,body,hull,light,lift)?;
-    write!(out, r#""close":{},"over":{},"lean":[{},{}],"night":{},"#,close,over,-3.0*pan,tilt-0.62,night)?;
+    write!(out, r#""close":{},"bounce":{},"over":{},"lean":[{},{}],"night":{},"#,close,close>0.25,over,-3.0*pan,tilt-0.62,night)?;
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
     write!(out, r#""gale":{},"blow":{},"bolt":[{},0.3,47,{}],"#,gale,gale,ship.deck.bolt,flash)?;
     write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;

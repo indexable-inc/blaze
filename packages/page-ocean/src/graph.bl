@@ -112,7 +112,7 @@ const SETUP: &str = r#"
   "horizon":{"addressModeU":"repeat"},
   "shadow":{"compare":"less-equal"}
 },
-"bindings":[null,"noise","a","b","trail","past","smooth","disp","slope","dome","mirror","foam","wake","tile","horizon","ghost","dark","shadow",null,"radiance"],
+"bindings":[null,"noise","a","b","trail","past","smooth","disp","slope","dome","mirror","foam","wake","tile","horizon","ghost","dark","shadow",null,"radiance","weather"],
 "pipelines":{
   "gaussian":["full","gaussian",[]],
   "foam":["full","foam",[]],
@@ -124,7 +124,8 @@ const SETUP: &str = r#"
   "churn":["full","churn",[0,4,6,7,13]],
   "veil":["veilShip","veil",[0],"solid"],
   "soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}],
-  "dome":["full","dome",[0]],
+  "weather":["full","weather",[]],
+  "dome":["full","dome",[0,13,20]],
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
   "shadeanchor":["darkAnchor",null,[0],"anchor",{"bias":3,"slope":2}],
   "mirroranchor":["downAnchor","glass",[0,16,17],"anchor",{"face":"cw"}],
@@ -136,7 +137,7 @@ const SETUP: &str = r#"
   "mirrorroom":["downShip","glass",[0,16,17],"room",{"face":"cw"}],
   "mirrorship":["downShip","glass",[0,16,17],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
   "mirrorman":["downMan","glass",[0,16,17],"crew",{"face":"cw"}],
-  "heaven":["flatScreen","heaven",[0]],
+  "heaven":["flatScreen","heaven",[0,13,20]],
   "water":["grid","water",[0,6,7,8,9,10,11,12,13,14],"grid"],
   "cut":["flatScreen","paper",[0,6,15],null,{"blend":["zero","one-minus-src-alpha"],"depth":false}],
   "paper":["flatScreen","paper",[0,6,15],null,{"blend":["one","one"],"depth":false}],
@@ -156,12 +157,14 @@ const SETUP: &str = r#"
   "c":[768,256,"rgba32float"],"d":[768,256,"rgba32float"],
   "foam":[1024,1024,"rgba8unorm",1,11],
   "dome":[512,256,"rgba16float",1,10],
+  "weather":[1024,1024,"rgba8unorm",1,11],
   "wake":[640,640,"rgba16float"],"trail":[640,640,"rgba16float"],
   "dark":[2048,2048,"depth24plus"],
 "#;
 
 const ONCE: &str = r#"],
-"once":[["draw","noise",[["gaussian"]]],["draw","foam",[["foam"]]],["mips","foam"]"#;
+"once":[["draw","noise",[["gaussian"]]],["draw","foam",[["foam"]]],["mips","foam"],
+  ["draw","weather",[["weather"]]],["mips","weather"]"#;
 
 const PASSES: &str = r#"],
 "passes":[
@@ -174,7 +177,7 @@ const PASSES: &str = r#"],
   ["draw","dome",[["dome"]]],
   ["mips","dome"],
   ["draw","dark",[["shadeship"],["shadeanchor"],["shademan"]]],
-  ["draw","radiance",[["litroom"],["litship"],["litman"]]],
+  ["draw","radiance",[["litroom"],["litship"],["litman"]],null,0,"bounce"],
   ["draw","mirror",[["mirrorroom"],["mirrorship"],["mirroranchor"],["mirrorman"]]],
   ["draw",null,[["heaven"],["water"],["cut",{"part":0}],["paper",{"part":1}],
     ["room"],["frontship"],["anchor"],["rope"],["frontman"],["spray"]]],
@@ -182,6 +185,15 @@ const PASSES: &str = r#"],
   ["swap","trail","wake"]
 ]
 }"#;
+
+#[test]
+fn reflection_and_sky_share_one_cloud_field() {
+    let mut out = std::string::String::new();
+    write(mut out).unwrap();
+    assert_eq!(out.matches(r#"["draw","weather","#).count(),1);
+    assert!(out.contains(r#""dome":["full","dome",[0,13,20]]"#));
+    assert!(out.contains(r#""heaven":["flatScreen","heaven",[0,13,20]]"#));
+}
 
 #[test]
 fn bounced_light_is_a_half_size_visible_surface_buffer() {

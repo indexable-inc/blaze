@@ -48,45 +48,81 @@ fn edge(d: vec2f) -> vec3f {
     return haze * mix(1., .29, u.gale * u.gale);
 }
 
+// One periodic weather field for the reflected sky and the view. The
+// channels encode a column's main mass, two scales of edge erosion and
+// correlated high-frequency billows. Bake noise only on device creation.
+@group(0) @binding(20) var weatherMap: texture_2d<f32>;
+
+@fragment fn weather(q: Quad) -> @location(0) vec4f {
+    let uv = q.v;
+    let drift = vec2f(foamSoft(uv,9.),foamSoft(uv+.32,9.))-.5;
+    let p = uv+drift*.026;
+    let ridge = foamSoft(p,6.)*.39+foamSoft(p,13.)*.35+foamSoft(p,25.)*.26;
+    let tuft = foamSoft(p,42.)*.55+foamSoft(p,83.)*.29+foamSoft(p,158.)*.16;
+    let fray = foamSoft(uv,142.)*.53+foamSoft(uv,267.)*.31+foamSoft(uv,479.)*.16;
+    let swell = 1.-abs(2.*foamSoft(p,22.)-1.);
+    return vec4f(ridge,tuft,fray,swell);
+}
+
+// Cloud base is one height unit above the observer. The summit height
+// varies across the bank. Finer eddies advect faster than the main body.
+fn densityAt(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
+    let q = textureSampleLevel(weatherMap,tileSampler,p,lod);
+    let column = (q.r-.45)*3.35+.37*q.a+.21+storm*.49;
+    let detail = (q.g-.5)*.84+(q.b-.5)*.42;
+    let top = column+detail-h*h*.88;
+    let base = h-.06+detail*.29;
+    return smoothstep(.0,.30,min(top,base*2.2))*(1.-smoothstep(.78,1.,h));
+}
+
 fn sky(d: vec3f, fine: f32) -> vec3f {
     let e = max(d.z, 0.);
     let s = saturate(dot(d, u.S));
     let storm = smoothstep(.54, 1., u.gale);
-    let haze = exp(-e * 6.4);
-    let blue = mix(vec3f(.052, .305, .77), vec3f(.045, .095, .19), storm);
+    let haze = exp(-e * 7.8);
+    let blue = mix(vec3f(.035, .238, .67), vec3f(.045, .095, .19), storm);
     var air = mix(blue, edge(d.xy), haze);
-    let forward = pow(s, 22.);
-    air += vec3f(.78, .85, .92) * forward * (1. - .83 * storm);
+    air += vec3f(.78, .85, .92)*pow(s,22.)*(1.-.83*storm);
 
-    // A high, wind-stretched veil drifts behind lower banks of cumulus.
-    // The two layers meet different points along the same viewing ray.
-    let wind = vec2f(.012, -.020) * u.time;
-    let high = d.xy * vec2f(1.9, 5.6) / (e + .23) + wind * .46;
-    let veil = .7 * val(high) + .3 * val(high * 2.7);
-    let frost = smoothstep(.47, .79, veil) * smoothstep(.03, .42, e);
-    air = mix(air, vec3f(1.25, 1.46, 1.68), frost * .18 * (1. - storm));
-
-    let p = d.xy * (2.35 / (e + .16)) + wind;
-    let twist = mat2x2f(1.76, 1.32, -1.32, 1.76);
-    let f = layers(p, twist, .5, .5);
-    let dense = f + .18 * storm;
-    let cover = smoothstep(.47, .64, dense) * smoothstep(.008, .14, e);
-
-    // Sample towards the light to estimate how much of the bank lies
-    // between this point and the sun. Thin edges transmit more light.
-    let l = p + normalize(u.S.xy) * .27;
-    let shadow = .5 * val(l) + .25 * val(twist * l + 3.7) + .115;
-    let light = saturate(.52 + 2.45 * (f - shadow) - .82 * (dense - .55));
-    let bottom = mix(vec3f(.23, .34, .47), vec3f(.048, .080, .133), storm);
-    let top = mix(vec3f(2.75, 2.81, 2.77), vec3f(.49, .58, .69), storm);
-    let bank = mix(bottom, top, mix(light * light, .82, .65 * (1. - cover)));
-    var k = mix(air, bank, cover);
-
-    // Water adds its own direct reflection. Keep the disc out of the map.
-    let glare = 1. - .98 * cover;
-    k += vec3f(1.43, 1.37, 1.24) * pow(s, 315.) * glare;
-    k += sunColor() * smoothstep(.99996, .99999, s) * 4.5 * fine * glare;
-    return k + vec3f(.55, .68, .95) * u.flash * (.20 + cover * .9) * (.35 + .65 * f);
+    let drift = .00125*u.time*vec2f(.61,-.82);
+    let veil = textureSampleLevel(weatherMap,tileSampler,d.xy*vec2f(.08,.25)/(e+.19)+drift*.45,1.).rg;
+    air += vec3f(.21,.24,.27)*smoothstep(.44,.65,dot(veil,vec2f(.7,.3)))*smoothstep(.02,.42,e)*(1.-storm);
+    var trans = 1.;
+    var scatter = vec3f(0.);
+    if e>.012 {
+        let projection = .055/sqrt(e*e+.0045);
+        let slope = d.xy*projection;
+        let origin = slope+drift+vec2f(.23,.47);
+        let stepXY = .44*slope+vec2f(.009,-.004);
+        let lightXY = .024*u.S.xy/max(.25,u.S.z);
+        let phase = henyey_greenstein(dot(d,u.S),.57);
+        let light = mix(vec3f(2.2,2.07,1.88),vec3f(.32,.37,.43),storm);
+        let steps = select(8,14,fine>.5);
+        let stride = 1./f32(steps);
+        let tau = stride*min(13.,3.42/(e+.19));
+        let lod = mix(1.3,.0,fine)+saturate(1.-e*7.);
+        for(var j=0; j<steps; j++) {
+            let h = (f32(j)+.5)*stride;
+            let point = origin+h*stepXY;
+            let density = densityAt(point,h,storm,lod);
+            if density<.003 { continue; }
+            let shadow = densityAt(point+.135*lightXY,h+.135,storm,lod+1.)*.92
+                       + densityAt(point+.37*lightXY,h+.37,storm,lod+1.8)*1.45;
+            let direct = transmittance(shadow);
+            let fill = mix(vec3f(.137,.245,.39),vec3f(.69,.84,.97),h)*(1.-storm*.78);
+            let lit = fill+light*direct*(.88+.36*phase)+u.flash*vec3f(.65,.75,1.);
+            let through = transmittance(density*tau);
+            scatter += trans*(1.-through)*lit;
+            trans *= through;
+            if trans<.012 { break; }
+        }
+    }
+    let depth = smoothstep(.012,.135,e);
+    var k = mix(air,scatter+trans*air,depth);
+    let glare = mix(1.,trans,depth);
+    k += vec3f(1.43,1.37,1.24)*pow(s,315.)*glare;
+    k += sunColor()*smoothstep(.99996,.99999,s)*4.5*fine*glare;
+    return k+vec3f(.13,.16,.19)*u.flash;
 }
 
 fn tone(k: vec3f) -> vec3f {

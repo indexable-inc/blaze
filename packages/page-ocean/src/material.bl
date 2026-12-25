@@ -590,6 +590,8 @@ fn deckVisibility(p: vec3f) -> f32 {
 // at the receiver depth, then test actual 3D separation. Thin rigging in
 // the foreground must never darken the sail many metres behind it.
 fn indirect(i: Model, n: vec3f) -> vec4f {
+    let neutral = vec4f(0,0,0,1);
+    if u.close<=.25 { return neutral; }
     let size = vec2f(textureDimensions(radiance));
     let uv = i.pos.xy/u.view;
     let depth = dot(i.w-u.eye,u.F);
@@ -614,7 +616,8 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
         rgb += w*sample.rgb;
         cover += w;
     }
-    return vec4f(rgb*(1.45/12.),1.-min(.61,cover*(1.95/12.)));
+    let light = vec4f(rgb*(1.45/12.),1.-min(.61,cover*(1.95/12.)));
+    return mix(neutral,light,smoothstep(.25,.85,u.close));
 }
 
 fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {

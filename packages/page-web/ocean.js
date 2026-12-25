@@ -228,7 +228,7 @@ async function renderer(gpu,canvas,wasm,graph,code) {
   }
 
   function run(steps,encoder,frame,after) {
-    for (const [op,name,list,other,layer] of steps) {
+    for (const [op,name,list,other,layer,when] of steps) {
       if (op==='swap') [targets[name],targets[list]] = [targets[list],targets[name]];
       else if (op==='read') read(encoder,name,list,other,after);
       else if (op==='group') {
@@ -244,6 +244,12 @@ async function renderer(gpu,canvas,wasm,graph,code) {
           pass.end();
         }
       } else if (op==='draw') {
+        // Conditional passes still own their uniform and bind group slots.
+        // A later draw must keep its offset when the predicate changes.
+        if (when && !frame[when]) {
+          for (const [key] of list) if (pipes[key].bindings.length) cursor++;
+          continue;
+        }
         const pass = encoder.beginRenderPass(attachment(name,other,layer));
         for (const [key,params] of list) {
           const pipe = pipes[key];
