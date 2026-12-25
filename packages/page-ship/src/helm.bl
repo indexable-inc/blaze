@@ -228,8 +228,8 @@ fn original_steering_gear_ends_before_the_skylight() {
 
 #[test]
 fn vertices_match_the_hull_and_face_outward() {
-    let mut vertices = [[0.0;14];VERTICES];
-    let mut helm = Mesh { vertices: &mut vertices, cursor:0, material:8.0 };
+    let mut vertices = crate::test_vertices(VERTICES);
+    let mut helm = Mesh { vertices:vertices.as_mut_slice(), cursor:0, material:8.0 };
     helm.furnish();
     assert_eq!(helm.cursor,VERTICES);
     let mut contacts = [false;8];

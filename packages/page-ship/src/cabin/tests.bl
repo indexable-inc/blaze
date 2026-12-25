@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn cabin_faces_have_unit_normals_and_sit_below_the_quarterdeck() {
-    let mut data = [[0.0;14];VERTICES];
-    let mut cabin = Mesh { vertices:&mut data, cursor:0, joint:0.0 };
+    let mut data = crate::test_vertices(VERTICES);
+    let mut cabin = Mesh { vertices:data.as_mut_slice(), cursor:0, joint:0.0 };
     cabin.furnish();
     let mut lamps = [0;3];
     let mut p = Vec3::ZERO;
@@ -40,8 +40,8 @@ fn cabin_faces_have_unit_normals_and_sit_below_the_quarterdeck() {
 
 #[test]
 fn the_three_layers_rest_on_the_berth_clear_of_the_walkway() {
-    let mut data = [[0.0;14];VERTICES];
-    let mut cabin = Mesh { vertices:&mut data, cursor:0, joint:0.0 };
+    let mut data = crate::test_vertices(VERTICES);
+    let mut cabin = Mesh { vertices:data.as_mut_slice(), cursor:0, joint:0.0 };
     cabin.furnish();
     let mut supported = [false;3];
     let mut free = [false;3];
