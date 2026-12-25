@@ -115,6 +115,12 @@ jobs that only need downloads or the Git path corpus.
   programs starts before the counters.
 - **Too little work** is a failure: each side must spend 20 times the cycles of starting, measured with the least valid
   input. So is a result that does not grow: twice the input must give at least 1.8 times the instructions.
+  If either side is too short, both grow enough and both clear the cycle minimum at double size,
+  the runner retries the pair once. It checks answers and measures both programs again at zero,
+  twice and four times the original scale. Only the fresh measurements count, under the same rules.
+  Different workloads never qualify for a retry.
+- The table flags retries. The final `scale` column of each TSV of measured counters and the
+  row JSON give the size that was measured. Compare counts across runs only at matching scales.
 - A win needs fewer cycles, fewer instructions, less memory and a smaller program. Blaze wins only if every row does.
 - Wall time is printed and does not decide. On a machine with other work it says who had to wait. Cycles vary there too:
   repeat a run before a difference under 10% means anything.
