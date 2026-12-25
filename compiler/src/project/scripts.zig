@@ -1012,10 +1012,12 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     };
     var new_parts = old_parts;
     new_parts.worker = try at(a, base, "worker2");
-    var making: Making = .{ .a = a, .io = t.io, .w = undefined, .workers = undefined, .home = base };
+    var out_buf: Io.Writer.Allocating = .init(a);
+    var making: Making = .{ .a = a, .io = t.io, .w = &out_buf.writer, .workers = undefined, .home = base };
 
     // 1. Committed ordinary store (`roots == 0`): upgrades in place and commits the new `ready` record.
-    var ordinary = try making.installParts(try at(a, base, "ordinary/host"), old_parts, null);
+    const ordinary_dir = try at(a, base, "ordinary");
+    var ordinary = try making.installParts(try at(a, ordinary_dir, "host"), old_parts, null);
     ordinary.count = 4;
     try making.commit(ordinary);
     const opened_ordinary = (try host.images.Store.open(a, t.io, ordinary.home)).?;
@@ -1049,10 +1051,21 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try making.commit(racing_populated);
     const after_corpus = (try host.images.Store.open(a, t.io, corpus.home)).?;
     try t.expectEqualStrings(ready_before, try after_corpus.readyText(a));
-    // `replacePublished` swaps the replay handle in memory to the new tools while keeping `ready` untouched on disk.
+    // Exercise both provisioning outcomes on every host, including those without a pinned Zig.
+    const Fixture = struct {
+        fn absent(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return null;
+        }
+
+        fn present(_: A, _: Io, parts: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return parts;
+        }
+    };
     var replayed_corpus: Replay = .{ .store = opened_corpus, .cache = try opened_corpus.cached(a, true) };
     defer replayed_corpus.close();
-    try Command.replacePublished(&making, &replayed_corpus, new_parts, null);
+    try Command.prepareLive(&making, &replayed_corpus, new_parts, null, Fixture.absent);
+    try t.expectEqualStrings(opened_corpus.tools, replayed_corpus.store.tools);
+    try Command.prepareLive(&making, &replayed_corpus, new_parts, null, Fixture.present);
     try t.expectEqualStrings(upgraded_corpus.tools, replayed_corpus.store.tools);
     try t.expectEqual(@as(usize, 300), replayed_corpus.store.roots);
     try t.expectEqualStrings(ready_before, try (try host.images.Store.open(a, t.io, corpus.home)).?.readyText(a));
@@ -1075,7 +1088,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     // live execution.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "ordinary/src/demo/build.rs", .data = "fn main() {}\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "ordinary/src/demo/lib.rs", .data = "" });
-    const demo_dir = try at(a, base, "ordinary/src/demo");
+    const demo_dir = try path.join(a, &.{ ordinary_dir, "src", "demo" });
     const script_unit = Unit{
         .package = .{ .dir = demo_dir, .name = "demo", .version = "1.0.0" },
         .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
@@ -1163,8 +1176,6 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
 
     try tmp.dir.deleteTree(t.io, "zig");
     try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts));
-    var out_buf: Io.Writer.Allocating = .init(a);
-    making.w = &out_buf.writer;
     var command: Command = .{
         .published = .{ .store = reopened_ordinary, .cache = try reopened_ordinary.cached(a, true) },
         .making = &making,
