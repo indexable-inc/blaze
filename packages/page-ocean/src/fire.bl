@@ -16,14 +16,12 @@ pub fn still_count(state:[f64;8]) -> u32 {
 
 // Relative wind first accelerates hot gas away from the sheltered base.
 // A constant rise speed gives a quadratic horizontal displacement.
-#[gpu::helper]
 fn flame_drift(rise:f32) -> f32 {
     0.03*rise*rise
 }
 
 // Exact integral of a parabolic density along a chord through an
 // ellipsoid, in metres. Only the breakup of the edge is sampled.
-#[gpu::helper]
 fn plume_depth(radius_squared:f32, half_chord:f32) -> f32 {
     let density:f32 = (1.0-radius_squared).max(0.0);
     (4.0/3.0)*density*half_chord
@@ -31,18 +29,16 @@ fn plume_depth(radius_squared:f32, half_chord:f32) -> f32 {
 
 // Vertical correction for a ballistic throw between two moving stations.
 // The normalised age runs from release to impact, with no frame history.
-#[gpu::helper]
 fn throw_lift(duration:f32, age:f32) -> f32 {
     4.905*duration*duration*age*(1.0-age)
 }
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
-    let module = gpu::emit::ShaderModule {
-        structs: &[],
-        helpers: &[flame_drift::IR,plume_depth::IR,throw_lift::IR],
-        entries: &[],
-    };
-    gpu::emit::emit_wgsl_pipeline(&module,out)
+    // Evaluate the unit plume, central chord and peak lift once per
+    // shader. The GPU scales them by each particle's extent and age.
+    writeln!(out,"const driftFactor: f32 = {};",flame_drift(1.0))?;
+    writeln!(out,"const chordFactor: f32 = {};",plume_depth(0.0,1.0))?;
+    writeln!(out,"const halfGravity: f32 = {};",4.0*throw_lift(1.0,0.5))
 }
 
 pub const SOURCE: &str = r#"
@@ -157,9 +153,9 @@ fn plumeBounds(center: vec3f, axis: vec3f, size: vec2f, corner: vec2f) -> vec4f 
         let width = select(.34-.19*age,.25+.13*c,attached);
         let roll = sin(t*(5.3+2.2*a)+phase+rise*3.);
         let foot = u.body*vec3f(radial*(.09+.32*a),0.);
-        let lean = wind*flame_drift(rise)+radial*(.085*rise*roll);
+        let lean = wind*(driftFactor*rise*rise)+radial*(.085*rise*roll);
         p += scale*(foot+vec3f(lean,rise));
-        velocity = vec3f(wind*(.06*rise)+radial*(.19*roll),1.);
+        velocity = vec3f(wind*(2.*driftFactor*rise)+radial*(.19*roll),1.);
         let lengthwise = select(.42+.22*b,height*(1.07+.12*a),attached);
         size = scale*select(vec2f(width,lengthwise*length(velocity)),vec2f(.48,.33*pulse),root);
         opacity = strength*select(smoothstep(0.,.09,age)*(1.-smoothstep(.52,1.,age)),pulse,attached);
@@ -201,9 +197,8 @@ fn plumeBounds(center: vec3f, axis: vec3f, size: vec2f, corner: vec2f) -> vec4f 
             let spread = u.body*vec3f(radial*(.035+.27*a),.10*b);
             let duration = .46+.08*c;
             age = fract(t/duration+a);
-            let arc = vec3f(-wind*.046,4.905);
-            let drift = arc.xy*(duration*duration*age*(1.-age));
-            p += mix(start,spread,age)+vec3f(drift,throw_lift(duration,age));
+            let arc = vec3f(-wind*.046,halfGravity);
+            p += mix(start,spread,age)+arc*(duration*duration*age*(1.-age));
             velocity = (spread-start)/duration+arc*(duration*(1.-2.*age));
             size = vec2f(.012+.020*b);
         } else {
@@ -271,7 +266,7 @@ fn plumePixel(i: Incident, ray: vec3f) -> IncidentPixel {
     if end<=front { discard; }
     let depth = far(mix(front,end,.12));
     let chord = .5*(end-front)*length(ray);
-    let path = plume_depth(r2,chord)/r;
+    let path = chordFactor*(1.-r2)*chord/r;
     let q = d/r + i.axis*(along*(1./h-1./r));
     // Advect the eddies in the local volume, so orbiting the camera
     // reveals the same flame rather than rotating its pattern with it.
