@@ -74,6 +74,7 @@ packages/cad-mesh		Graphics & maths	Turn solids into triangle meshes
 packages/figure		Graphics & maths	Pose and dress people with articulated hands and feet
 packages/figure-cad		Graphics & maths	Fit solid parts to a moving character in an ECS world
 packages/physics	damped springs and motion integration	Graphics & maths	Move springs, wind-loaded panels and weighted lines
+packages/scene-physics		Graphics & maths	Attach colliders and swinging objects to a moving platform
 packages/strand		Graphics & maths	Trace tapered cables between two attachments
 packages/ocean	deep-water waves and wind	Graphics & maths	Estimate the water surface beneath a moving hull
 packages/npc	npc actions and priority selection	Graphics & maths	Rank available tasks for each character
