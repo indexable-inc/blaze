@@ -4,6 +4,7 @@ pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     gpu::fullscreen::emit_views(mut *out)?;
     gpu::coverage::emit_wgsl(mut *out)?;
     crate::portrait::emit(mut *out)?;
+    crate::material::emit(mut *out)?;
     crate::rope::wgsl(mut *out)?;
     crate::anchor::wgsl(mut *out)?;
     writeln!(out,"const SOLID: u32 = {}u;",page_ship::SOLID)?;
