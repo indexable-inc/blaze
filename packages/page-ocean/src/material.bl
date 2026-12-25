@@ -954,9 +954,8 @@ fn boardLight(p: vec3f, n: vec3f) -> f32 {
     return vec4f(pigment*(open+sunAt(i.w)*(sunlit*saturate(dot(n,u.S))*.52)),depth);
 }
 
-// Gather on a spiral fixed to the pixel grid. Project the falloff radius
-// at the receiver depth, then test actual 3D separation. Thin rigging in
-// the foreground must never darken the sail many metres behind it.
+// Project the falloff radius at the receiver depth, then test actual
+// 3D separation. Thin rigging must not shadow a sail far behind it.
 fn indirect(i: Model, n: vec3f) -> vec4f {
     let neutral = vec4f(0,0,0,1);
     if u.close<=.25 { return neutral; }
@@ -966,8 +965,12 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
     let metres = 2.*depth*u.T/size.y;
     // Resolve the same small crevices on a sleeve as on a bare wrist.
     let person = select(0.,1.-smoothstep(.004,.024,metres),i.m==10.);
-    let radius = mix(mix(2.4,.82,u.close),.18,person);
-    let span = clamp(radius/metres,2.,38.);
+    let reach = mix(mix(2.4,.82,u.close),.18,person);
+    let span = clamp(reach/metres,2.,38.);
+    // At long focal lengths the footprint can cover only centimetres
+    // of a wall. Scale the distance weighting down with that footprint
+    // so every tap on a nearby post is not counted as direct contact.
+    let radius = min(reach,1.5*metres*span);
     // A narrow field of view can make one pixel smaller than the
     // error in the stored depth. Bound both errors independently.
     let bias = depthRounding*depth+max(.00045,.27*metres);
@@ -975,17 +978,25 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
     let axis = u.Q*u.A;
     var rgb = vec3f(0.);
     var cover = 0.;
-    var dir = vec2f(.932,.362);
+    // Five turns in twelve taps visit every 30-degree sector once.
+    // Rotate the sectors together by up to one sector per pixel. The
+    // phase is independent of time. Reusing a single spiral everywhere
+    // prints a copy of each post and sleeve edge at every tap offset.
+    let phase = rnd(floor(i.pos.xy));
+    var dir = normalize(vec2f(1.,.57735027*phase));
     for(var j=0; j<12; j++) {
-        let t = (f32(j)+.5)/12.;
-        let cell = floor(uv*size+dir*(1.+span*t*t));
-        dir = mat2x2f(-.73737,.67549,-.67549,-.73737)*dir;
+        let t = (f32(j)+phase)/12.;
+        let cell = floor(uv*size+dir*(1.+span*t*(.32+.68*t)));
+        dir = mat2x2f(-.8660254,.5,-.5,-.8660254)*dir;
         let sample = textureLoad(radiance,vec2i(clamp(cell,vec2f(0),size-1.)),0);
         let xy = (cell+.5)/size*2.-1.;
         let delta = u.eye-i.w+sample.w*(u.F+u.T*(axis*xy.x-u.U*xy.y));
         let d2 = dot(delta,delta);
-        let cosIn = saturate((dot(n,delta)-bias)*inverseSqrt(d2+bias*bias)-.045);
-        let w = select(0.,cosIn*saturate(1.-d2/(radius*radius)),sample.w>0. && all(cell>=vec2f(0)) && all(cell<size));
+        let cosIn = saturate((dot(n,delta)-bias)*inverseSqrt(d2+bias*bias));
+        // Shading normals vary across a curved sleeve even within one
+        // triangle. Give points close to its tangent a smooth onset.
+        let facing = cosIn*smoothstep(.065,.24,cosIn);
+        let w = select(0.,facing*saturate(1.-d2/(radius*radius)),sample.w>0. && all(cell>=vec2f(0)) && all(cell<size));
         rgb += w*sample.rgb;
         // Keep broad colour transfer but give occluders in contact a
         // larger share of the blocked hemisphere than distant surfaces.
