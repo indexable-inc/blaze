@@ -19,7 +19,7 @@ type Pose(frame:figure::Pose, gait:gait::Gait, footing:footing::Footing, wheel:f
 fn cycle(x: f64) -> f64 { x-math::floor(x) }
 fn ease(x: f64) -> f64 { x*x*(3.0-2.0*x) }
 impl Pose {
-    fn target(mut self, q: Sailor, index: usize, helm: f64, rig: Rig) -> f64 {
+    fn target(mut self, q: Sailor, index: usize, helm: f64, rig: Rig, dt: f64) -> f64 {
         self.frame.lean = 0.03;
         let t = q.time;
         let mode = q.path.next();
@@ -28,7 +28,7 @@ impl Pose {
             let go = leg.mode;
             if go <= 1 {
                 let mut gait = self.gait;
-                gait.walk(mut self,q,rig,go==1);
+                gait.walk(mut self,q,rig,go==1,dt);
                 self.gait = gait;
                 rate = 24.0;
             } else if go==2 && q.path.landing().is_some_and(|s| s.progress<0.5) {
@@ -140,7 +140,7 @@ impl Pose {
         } else {
             to.speed = self.speed;
         }
-        let rate = to.target(q,i,helm,rig);
+        let rate = to.target(q,i,helm,rig,dt);
         to.footing.support(mut to.frame,rig,q,dt);
         footing::inboard(mut to.frame,rig,q);
         self.footing = to.footing;
