@@ -6,8 +6,40 @@ use math::{Vec3,sin};
 const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
 const BRUSH:f64 = 0.060;
 
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Default)]
 type Line(tail:Vec3, low:Vec3, high:Vec3)
+
+impl Line {
+    fn at(self,z:f64) -> Vec3 {
+        let d = self.high-self.low;
+        self.low+d*((z-self.low.z)/d.z).clamp(0.0,1.0)
+    }
+
+    // Project both runs as far as the crown of a passing sailor. Use the
+    // closest point to the whole step, including a crossing between frames.
+    fn crossing(self, from:Vec3, to:Vec3, radius:f64) -> Option<Vec3> {
+        let height = from.z.max(to.z)+1.94;
+        if height<self.tail.z || from.z.min(to.z)>self.low.z { return None; }
+        let top = self.at(height);
+        let far = |a:f64,b:f64,p:f64,q:f64,r:f64| {
+            a.min(b)>p.max(q).max(r)+radius || a.max(b)<p.min(q).min(r)-radius
+        };
+        if far(from.x,to.x,self.tail.x,self.low.x,top.x)
+            || far(from.y,to.y,self.tail.y,self.low.y,top.y) { return None; }
+        let flat = |p:Vec3| Vec3::new(p.x,p.y,to.z);
+        let mut best = radius*radius;
+        let mut hit = None;
+        for end in [self.tail,top] {
+            let (_,_,walk,line) = math::closest_points_segment_segment(flat(from),flat(to),flat(self.low),flat(end));
+            let d = walk-line;
+            if d.dot(d)<best {
+                best = d.dot(d);
+                hit = Some(line);
+            }
+        }
+        hit
+    }
+}
 
 fn line(q:Sailor) -> Line {
     // Two files face each other. Pair each file with its own half of
@@ -15,12 +47,17 @@ fn line(q:Sailor) -> Line {
     let place = q.spot-deck::spots(13).start;
     let spar = deck::spots(6).start+(place^1);
     let (s,c) = math::sin_cos(deck::facing(spar));
-    let yard = Vec3::from_array(deck::station(spar))+Vec3::new(c*0.42,s*0.42,1.0);
+    // Lead the fall between stations aloft. Keep it on the trailing
+    // foot's side on deck, clear of the forward boot and the next head.
+    let outer = spar+2;
+    let middle = (Vec3::from_array(deck::station(spar))+Vec3::from_array(deck::station(outer)))*0.5;
+    let yard = middle+Vec3::new(c*0.42,s*0.42,1.0);
     let base = Vec3::from_array(deck::station(q.spot));
     let front = Vec3::new(-base.y.signum(),0.0,0.0);
-    let centre = base+front*0.47+UP*1.38;
-    let low = centre+(centre-yard)*(0.49/(yard.z-centre.z));
-    Line { tail:base+front*0.52-UP*0.08, low, high:yard }
+    let outside = front.cross(UP);
+    let centre = base+front*0.42+outside*0.10+UP*1.36;
+    let low = centre+(centre-yard)*(0.32/(yard.z-centre.z));
+    Line { tail:base+front*0.30+outside*0.24-UP*0.08, low, high:yard }
 }
 
 #[derive(Clone,Copy)]
@@ -63,15 +100,16 @@ impl Pose {
         let phase = q.time*0.66;
         let pull = sin(phase*4.0*core::f64::consts::PI);
         self.frame.hip = 0.80+pull*0.032;
-        self.frame.lean = 0.14+pull*0.063;
+        self.frame.lean = 0.050+pull*0.041;
         self.frame.feet[0].x = 0.20;
         self.frame.feet[1].x = -0.23;
         // Overlap the two loaded strokes. Open the returning hand and
         // bring it around the planted one on its own side of the line.
-        let middle = (1.22*rig.size-0.89)/along.z;
+        let base = Vec3::from_array(deck::station(q.spot));
+        let middle = line.at(base.z+1.245*rig.size);
         for i in 0..2 {
-            let (stroke,release) = step(phase+0.5*i as f64,0.51,0.59);
-            let hand = line.low+along*(middle+stroke*rig.size)+across*(sign(i)*release*0.19*rig.size);
+            let (stroke,release) = step(phase+0.5*i as f64,0.45,0.59);
+            let hand = middle+(along*stroke+across*(sign(i)*release*0.19))*rig.size;
             self.frame.hands[i] = rig.local_offset(hand-rig.origin);
             if release==0.0 { self.frame.tangent[i] = rig.local_axis(along); }
         }

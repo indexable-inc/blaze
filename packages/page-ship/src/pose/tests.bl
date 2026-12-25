@@ -103,6 +103,21 @@ test pump_handles_share_one_pivot_and_clock_across_watch_changes {
     }
 }
 
+test a_step_can_cross_a_fall_with_both_endpoints_clear {
+    for spot in crate::deck::spots(13) {
+        let q = Sailor { slot:13, spot, ..Sailor::default() };
+        let line = crate::pose::equipment::line(q);
+        let at = Vec3::new(line.low.x,line.low.y,line.tail.z);
+        let side = Vec3::new(0.0,1.0,0.0);
+        assert!(line.crossing(at-side,at-side,0.31).is_none());
+        assert!(line.crossing(at+side,at+side,0.31).is_none());
+        let hit = line.crossing(at-side,at+side,0.31).unwrap();
+        assert!((hit-at).length()<1e-5);
+        let below = Vec3::new(0.0,0.0,2.0);
+        assert!(line.crossing(at-side-below,at+side-below,0.31).is_none());
+    }
+}
+
 test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
     use crate::{body::LIMIT,deck,watch::PUMP};
     for job in [13,PUMP] {
