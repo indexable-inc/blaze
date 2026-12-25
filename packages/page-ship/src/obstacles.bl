@@ -1,0 +1,72 @@
+//! Shoulder clearances in ship space. The walker and crew share the same
+//! fittings. Rails, stairs and the deck height belong to their support.
+use crate::{gunnery,helm};
+
+#[derive(Clone,Copy)]
+type Block(x:f64, y:f64, half:f64, beam:f64)
+
+// Centre and half extents, including room for the torso. The wheel bearing
+// is forward of the wheel, leaving the operator's station clear aft.
+const FITTINGS: &[[f64;4]] = &[
+    [-15.9,0.0,1.10,1.0], [-12.58,0.0,0.88,1.02], [-11.0,0.0,0.58,0.58],
+    [-5.8,0.0,1.23,1.18], [-3.6,0.0,1.13,1.05],
+    [-1.75,0.95,0.40,0.40], [-1.75,-0.95,0.40,0.40],
+    [-0.5,0.0,0.61,0.61], [4.7,0.0,2.78,1.33],
+    [8.75,0.0,0.34,0.81], [10.2,0.0,0.58,0.58],
+    [12.7,0.0,0.82,0.82], [17.4,0.0,2.6,0.7],
+];
+
+// The old hull stream puts the bell frame after the capstan, followed by
+// five turned casks. Opposite points on a hoop give the barrel axis.
+const CASKS: usize = helm::CAPSTAN_END+3*36+3*12*6;
+const CASK: usize = 5*10*6;
+
+fn block(x:f64,y:f64) -> Option<Block> {
+    for &[a,b,w,h] in FITTINGS {
+        if (x-a).abs()<w && (y-b).abs()<h {
+            return Some(Block(x:a,y:b,half:w,beam:h));
+        }
+    }
+    if x.abs()>8.0 { return None; }
+    if y.abs()<1.85 {
+        for i in 0..5 {
+            let start = CASKS+i*CASK;
+            let p = (gunnery::point(start)+gunnery::point(start+5*6))*0.5;
+            if (x-p.x).abs()<0.49 && (y-p.y).abs()<0.49 {
+                return Some(Block(x:p.x,y:p.y,half:0.49,beam:0.49));
+            }
+        }
+    }
+    if y.abs()>1.8 {
+        // A narrower breech projects past the carriage. The planks beyond
+        // the muzzle end at the rail, so there is no passage behind a gun.
+        for i in 0..gunnery::DECK/2 {
+            let p = gunnery::breech(2*i);
+            let dx = (x-p.x).abs();
+            let (width,edge) = if dx<0.30 { (0.30,p.y-0.28) } else { (0.55,p.y+0.04) };
+            if dx<width && y.abs()>edge {
+                return Some(Block(x:p.x,y:y.signum()*(edge+2.0),half:width,beam:2.0));
+            }
+        }
+    }
+    None
+}
+
+fn clear(x:f64,y:f64) -> bool { block(x,y).is_none() }
+
+#[test]
+fn fittings_track_the_rendered_deck() {
+    let [x,y,_] = crate::deck::station(0);
+    assert!(clear(x,y));
+    for i in 0..gunnery::DECK {
+        let p = gunnery::breech(i);
+        assert!(!clear(p.x,p.y));
+        assert!(!clear(p.x+0.41,p.y+p.y.signum()*0.32));
+    }
+    for (i,(a,b)) in [(-6.7,0.55),(-6.6,-0.5),(1.1,1.3),(7.3,0.3),(7.25,-0.6)].into_iter().enumerate() {
+        let start = CASKS+i*CASK;
+        let p = (gunnery::point(start)+gunnery::point(start+5*6))*0.5;
+        assert!((p.x-a).abs()+(p.y-b).abs()<0.00001);
+        assert!(!clear(a,b));
+    }
+}
