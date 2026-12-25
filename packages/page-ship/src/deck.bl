@@ -488,10 +488,9 @@ fn every_reachable_node_has_a_route_back_to_the_hatch() {
 fn deck_shortcuts_clear_the_fitted_ship() {
     for i in 0..191 {
         let mut path = Path::default();
-        path.n = HATCH;
-        path.at = node(HATCH);
-        path.route(i).unwrap();
-        let mut n = HATCH;
+        path.arrive(i);
+        path.home().unwrap();
+        let mut n = path.n;
         let mut from = path.at;
         for leg in path.legs[..path.left].iter().rev() {
             let to = leg.point();
