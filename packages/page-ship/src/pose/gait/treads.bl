@@ -60,17 +60,45 @@ fn contact(at:Vec3,rig:Rig) -> Vec3 {
     p
 }
 
+// Keep the boot clear of the next riser before loading it. At the
+// narrow last tread the ankle still needs to bear on exposed wood.
+// A saved sole is f32 and the shoe rotates slightly with the body.
+// Leave clearance rather than asking for exact tangency each frame.
+const CLEARANCE:f64 = 0.002;
+fn purchase(at:Vec3,rig:Rig) -> Vec3 {
+    let p = contact(at,rig);
+    let Some(s) = near(p,rig) else { return p; };
+    let Some(row) = s.row(p.x) else { return p; };
+    if row==STEPS { return p; }
+    let face = s.exposed(row,p.y);
+    if p.y<face.lo.y || p.y>face.hi.y || (p.z-face.hi.z).abs()>CLEARANCE { return p; }
+    let boot = shoe(rig);
+    let x = if s.pitch.x<0.0 {
+        p.x.max(face.lo.x-boot.lo.x+CLEARANCE).min(face.hi.x-CLEARANCE)
+    } else {
+        p.x.min(face.hi.x-boot.hi.x-CLEARANCE).max(face.lo.x+CLEARANCE)
+    };
+    Vec3::new(x,p.y,p.z)
+}
+
 // Reserve the beam-wise component of the step: the other ankle may
 // already occupy the space beside it. In the longitudinal section a
 // board is a forbidden rectangle expanded by the heel, toe and instep.
 // Climb over it if the step can reach. Otherwise go round its nose,
 // holding the boot below the underside until the whole toe is clear.
 fn passing(from:Vec3,at:Vec3,rig:Rig,limit:f64) -> Vec3 {
-    let Some(s) = near(at,rig) else { return at; };
+    let Some(s) = near(at,rig).or_else(||near(from,rig)) else { return at; };
     let boot = shoe(rig);
     let d = at-from;
-    let room = (limit*limit).max(d.dot(d))-d.y*d.y;
+    let room = (limit*limit-d.y*d.y).max(0.0);
     let mut p = at;
+    let run = d.x*d.x+d.z*d.z;
+    if run>room {
+        let scale = math::sqrt(room/run);
+        p.x = from.x+d.x*scale;
+        p.z = from.z+d.z*scale;
+        p.y = from.y+d.y.clamp(-limit,limit);
+    }
     for row in 0..=STEPS {
         let board = s.board(row,at.y);
         if !over(p,boot,board) { continue; }
@@ -87,17 +115,17 @@ fn passing(from:Vec3,at:Vec3,rig:Rig,limit:f64) -> Vec3 {
             p.z = high;
             continue;
         }
-        let edge = if s.pitch.x<0.0 { board.hi.x-boot.lo.x } else { board.lo.x-boot.hi.x };
+        let edge = if s.pitch.x<0.0 { board.hi.x-boot.lo.x+CLEARANCE }
+            else { board.lo.x-boot.hi.x-CLEARANCE };
         let back = edge-from.x;
         if back*back<=room {
             let span = math::sqrt((room-back*back).max(0.0));
             p.x = edge;
-            p.z = p.z.clamp(from.z-span,from.z+span);
-            if under { p.z = p.z.min(low); }
+            p.z = if under { low.min(from.z+span) } else { high.min(from.z+span) };
         } else {
             // The previous boot is underneath the board. Spend this
             // step drawing it out instead of jamming against the bottom.
-            p.z = from.z.min(low).max(from.z-math::sqrt(room.max(0.0)));
+            p.z = from.z.min(low).max(from.z-math::sqrt(room));
             let dz = p.z-from.z;
             p.x = from.x+back.signum()*math::sqrt((room-dz*dz).max(0.0));
         }
@@ -121,9 +149,22 @@ test a_toe_below_a_nosing_withdraws_before_rising {
         let next = passing(p,p+Vec3::new(0.0,0.0,limit),rig,limit);
         assert!((next-p).length()<=limit+1e-7);
         assert!(!overlap(next,boot,board));
-        p = next;
+        p = Vec3::from_array(next.to_array().map(|v|v as f32 as f64));
     }
     assert!(p.x<start.x && p.z>board.hi.z);
+}
+
+test an_uphill_plant_leaves_room_for_the_next_lift {
+    for end in [-1.0,1.0] {
+        let mut q = crate::watch::Sailor::default();
+        q.path.facing = if end<0.0 { core::f64::consts::PI } else { 0.0 };
+        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let s = stairs(end);
+        let p = purchase(s.first,rig);
+        let saved = Vec3::from_array(p.to_array().map(|v|v as f32 as f64));
+        assert_eq!(s.row(saved.x),Some(0));
+        assert!(!over(saved,shoe(rig),s.board(1,1.0)));
+    }
 }
 
 test a_heel_cannot_plant_inside_the_thicker_sill {

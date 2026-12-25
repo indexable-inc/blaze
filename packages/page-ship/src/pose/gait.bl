@@ -401,7 +401,7 @@ impl Gait {
                 // One fixed constraint throughout stance, including heel strike.
                 let point = if self.walking { self.planted[i].unwrap_or(self.goal[i]) }
                     else { plan(aim(lead-k*length)) };
-                let point = if supporting { point } else { treads::contact(adjacent(point,other,lane),rig) };
+                let point = if supporting { point } else { treads::purchase(adjacent(point,other,lane),rig) };
                 self.planted[i] = Some(point);
                 point
             } else {
@@ -425,7 +425,7 @@ impl Gait {
                     let aim = self.goal[i]+(target-self.goal[i])*k;
                     self.goal[i] = plan(Vec3::new(aim.x,aim.y,target.z));
                 }
-                let end = treads::contact(adjacent(self.goal[i],other,lane),rig);
+                let end = treads::purchase(adjacent(self.goal[i],other,lane),rig);
                 let foot = swing(self.lift_off[i],end,u,0.095+0.11*run,stair);
                 over_coils(foot,rig,0.045*lift(u))
             };
@@ -446,7 +446,7 @@ impl Gait {
                 // legs have been separated, sample under the fitted
                 // footprint without redirecting it across the midline.
                 let below = Vec3::new(limited.x,limited.y,rig.origin.z);
-                let support = treads::contact(adjacent(over_coils(landing(below,lane),rig,0.0),other,lane),rig);
+                let support = treads::purchase(adjacent(over_coils(landing(below,lane),rig,0.0),other,lane),rig);
                 if self.planted[i].is_some() {
                     if planted {
                         self.planted[i] = None;
@@ -463,7 +463,7 @@ impl Gait {
             };
             if stair && path.z!=0.0 && let Some(next) = catch_up(foot,other,center,lane,path.z) {
                 self.planted[i] = None;
-                let next = treads::contact(next,rig);
+                let next = treads::purchase(next,rig);
                 self.lift_off[i] = next;
                 self.goal[i] = next;
                 foot = fit(next,rig,q,side,center);
@@ -492,7 +492,7 @@ impl Gait {
                     if self.planted[i].is_some() { self.goal[i] = foot; }
                     self.planted[i] = None;
                     let mut recovery = fit(from,rig,q,side,base);
-                    if !stair && foot.z>from.z {
+                    if foot.z>from.z {
                         let forced = recovery-from;
                         let rise = math::sqrt((limit*limit-forced.dot(forced)).max(0.0));
                         recovery.z += (foot.z-from.z).min(0.085*rig.size).min(rise);
