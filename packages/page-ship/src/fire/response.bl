@@ -224,7 +224,7 @@ fn the_party_takes_the_closer_ladder_even_when_the_lookout_is_nearer_by_air() {
     // The lookout must descend the mainmast first. A hand on the
     // quarterdeck can start up the mizzen immediately.
     for (i,slot,spot) in [(2,1,deck::spots(1).start),(3,15,deck::spots(15).start+4)] {
-        let q = &mut watch.hands[i];
+        let q = watch.hands.get_mut(i).unwrap();
         q.slot = slot;
         q.spot = spot;
         q.path.arrive(spot);
