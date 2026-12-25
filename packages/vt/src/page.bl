@@ -671,30 +671,32 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         true
     }
 
-    /// Append glyphs to the known blank suffix, stopping before a partial wide pair.
+    /// Append glyphs to the known blank suffix, returning the column count and last
+    /// code point actually written. Stop before a partial wide pair.
     /// No existing cell or reference can be displaced past the row's high water mark.
     pub(crate) fn append_plain(
         &mut self, r: usize, x: usize, limit: usize, like: Cell,
         mut next: impl FnMut(usize) -> Option<(u32, bool)>,
-    ) -> usize {
+    ) -> Option<(usize, u32)> {
         let (row, cells) = self.parts_mut(r);
         if x < row.written(cells.len()) {
-            return 0;
+            return None;
         }
-        let Some(slots) = cells.get_mut(x..limit) else { return 0 };
+        let slots = cells.get_mut(x..limit)?;
         let mut n = 0;
+        let mut last = 0;
         while n < slots.len() {
             let room = slots.len() - n;
             let Some((cp, wide)) = next(room) else { break };
             if wide && room < 2 { break; }
             write_glyph(slots, n, like, cp, wide);
+            last = cp;
             n += if wide { 2 } else { 1 };
         }
-        if n != 0 {
-            row.used = columns(x + n);
-            row.dirty = true;
-        }
-        n
+        if n == 0 { return None; }
+        row.used = columns(x + n);
+        row.dirty = true;
+        Some((n, last))
     }
 
     /// Copies `from` over the first cells of row `r`. The caller has seen to what those held.

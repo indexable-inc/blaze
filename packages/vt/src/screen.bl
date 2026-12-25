@@ -1336,15 +1336,13 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// The cursor holds the style. Only the cells actually appended take further references.
     pub(crate) fn append_plain(
         &mut self, limit: usize, next: impl FnMut(usize) -> Option<(u32, bool)>,
-    ) -> usize {
-        let Some(like) = self.plain_cell() else { return 0 };
+    ) -> Option<(usize, u32)> {
+        let like = self.plain_cell()?;
         let r = self.cursor_r();
-        let n = self.pages.append_plain(r, self.cursor.x, limit, like, next);
-        if n != 0 {
-            // As in tell_held, the whole page fits u32.
-            self.styles.add(self.cursor.style_id, u32::try_from(n).unwrap_or(u32::MAX));
-        }
-        n
+        let (n, last) = self.pages.append_plain(r, self.cursor.x, limit, like, next)?;
+        // As in tell_held, the whole page fits u32.
+        self.styles.add(self.cursor.style_id, u32::try_from(n).unwrap_or(u32::MAX));
+        Some((n, last))
     }
 
     /// Writes text at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
