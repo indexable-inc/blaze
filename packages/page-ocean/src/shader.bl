@@ -39,6 +39,7 @@ struct Frame {
   scope: vec4f, cable: vec4f,
   strain: vec4f, flow: array<vec4f,11>,
   lamps: array<vec4f,6>,
+  winch: f32,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
 struct Quad {

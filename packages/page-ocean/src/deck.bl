@@ -1,5 +1,26 @@
 //! Picking uses the same perspective basis and body transform as the vertex shader.
 //! The selected crew number is one-based. Zero means the distant camera.
+#[test]
+fn exploring_the_ship_does_not_change_the_helm_or_steal_keys_on_exit() {
+    let mut d = Deck::default();
+    assert!(!d.key("w",true));
+    d.explore();
+    d.key("w",true);
+    d.follow(0.1,page_ship::Watch::default());
+    d.change_level();
+    assert_eq!(d.keys,0);
+    assert!(d.walk.as_ref().unwrap().inside);
+    d.pointer(1,0.0,0.0,0.0,0,false);
+    d.pointer(0,0.5,0.2,0.0,0,false);
+    d.pointer(2,0.5,0.2,0.0,0,false);
+    assert_eq!(d.steer,0.0);
+    d.change_level();
+    assert!(!d.walk.as_ref().unwrap().inside);
+    assert!(d.key("Escape",true));
+    assert!(!d.key("ArrowUp",true));
+    assert!(d.walk.is_none());
+}
+
 #[derive(Default)]
 type Lens(eye: [f64;3], forward: [f64;3], right: [f64;3], up: [f64;3],
     body: [f64;9], lift: f64, tall: f64)
@@ -44,11 +65,22 @@ impl Deck {
         self.walk = Some(page_ship::walk::Walker::default());
     }
 
+    fn change_level(mut self) {
+        let Some(w) = self.walk.as_ref() else { return; };
+        if w.inside { self.explore(); } else {
+            self.keys = 0;
+            self.pitch = -0.22;
+            self.walk = Some(page_ship::walk::Walker::cabin());
+        }
+    }
+
     fn key(mut self, label:&str, down:bool) -> bool {
         if self.walk.is_none() { return false; }
         let bit = match label {
-            "w" | "W" | "ArrowUp" => 1,
-            "s" | "S" | "ArrowDown" => 2,
+            "w" | "W" => 1,
+            "s" | "S" => 2,
+            "ArrowUp" => 256,
+            "ArrowDown" => 512,
             "a" | "A" => 4,
             "d" | "D" => 8,
             "ArrowLeft" => 16,
@@ -66,7 +98,7 @@ impl Deck {
         if let Some(walker) = self.walk.as_mut() {
             let bits = self.keys;
             let axis = |bit:u32| (bits&bit!=0) as u32 as f64-(bits&(bit<<1)!=0) as u32 as f64;
-            walker.advance(dt,axis(1),axis(4),axis(16),crew);
+            walker.advance(dt,(axis(1)+axis(256)).clamp(-1.0,1.0),axis(4),axis(16),crew);
             self.pitch = (self.pitch+axis(64)*1.3*dt).clamp(-1.35,1.35);
         }
     }

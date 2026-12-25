@@ -377,8 +377,8 @@ html:has(#play.open){overflow:hidden}#score{color:#151515}#play.night #score{col
 
 <section class="pack wide" id="ocean">
 <div class="stage" data-walk><canvas tabindex="0" aria-label="A frigate under sail in a storm" style="cursor: grab;" data-surface="1" data-render="ocean" data-leave data-fps="60"></canvas>
-<span class="walk-help" role="status" style="display:none">WASD to walk · Drag or use ← → to look · Esc to leave</span>
-<div class="orders" role="group" aria-label="Ship controls"><button data-do="ocean.aboard" data-control="21">Go aboard</button><button data-control="29" aria-pressed="false">Walk</button><button data-control="23">Drop anchor</button>
+<span class="walk-help" role="status" style="display:none">WASD to walk · Drag to look · Esc to leave</span>
+<div class="orders" role="group" aria-label="Ship controls"><button data-do="ocean.aboard" data-control="21">Go aboard</button><button data-control="29" aria-pressed="false">Walk</button><button data-control="30" style="display:none">Cabin</button><button data-control="23">Drop anchor</button>
 <div class="wardrobe" role="group" aria-label="Dress the selected sailor" style="display:none"><button data-control="27" aria-label="Cycle hairstyles">Hair</button><button data-control="28" aria-label="Cycle facial hair">Beard</button><button data-control="24" aria-label="Cycle hats">Hat</button><button data-control="25" aria-label="Toggle coat">Coat</button><button data-control="26" aria-label="Cycle shirt colors">Shirt</button></div></div></div>
 <div class="say"><h2>A storm in a few lines</h2><p>Imagine asking an agent to put a ship to sea in a storm. It picks a frigate, gives it a crew of 24 and sets the wind speed. The ocean package handles the waves.</p><p class="hint">Drag to steer, tap a sailor to go aboard or tap the sky for lightning.</p></div>
 <div class="code"><p class="guide">Drag 18 to 30&nbsp;m/s and watch the crew take in sail. Try switching off a module.</p><pre><span class="q">let</span> <span class="q">mut</span> world <span class="q">=</span> World<span class="q">(</span>
@@ -475,7 +475,7 @@ world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy
 <pre><span class="q">fn</span> settings<span class="q">(</span>path<span class="q">:</span> Path<span class="q">)</span> <span class="q">-&gt;</span> Config <span class="q">!</span> <u></u>BadConfig
     <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> fs<span class="q">:</span> Fs
 <span class="q">{</span>
-    <span class="q">let</span> text <span class="q">=</span> fs<span class="q">.</span>read<span class="q">(</span>path<span class="q">)</span><s tabindex="0" role="button" aria-pressed="true" data-control="126"> else { Missing =&gt; "" }</s><span class="q">?</span>
+    <span class="q">let</span> text <span class="q">=</span> fs<span class="q">.</span>read<span class="q">(</span>path<span class="q">)</span><s tabindex="0" role="button" aria-pressed="true" data-control="126"> else { Missing() =&gt; "" }</s><span class="q">?;</span>
     parse<span class="q">(</span>text<span class="q">)</span><span class="q">?</span>
 <span class="q">}</span></pre><p class="says yes" aria-live="polite">The caller only needs to handle BadConfig.</p></div>
 </section>
@@ -522,7 +522,7 @@ run<span class="q">.</span>at<span class="q">(</span><b data-of="replay.t" data-
 <span class="q">let</span> time <span class="q">=</span> <b data-of="units.t" data-min="1" data-max="60" data-step="1" tabindex="0" role="slider" aria-label="t" aria-valuemin="1" aria-valuemax="60" aria-valuenow="4" data-control="128">4</b> s
 <span class="q">let</span> far<span class="q">:</span> Length <span class="q">=</span> speed <b data-set="* / +" tabindex="0" role="button" aria-label="Change the arithmetic operator" data-control="129">*</b> time</pre><p class="says yes" aria-live="polite">72 m</p></div>
 <div id="early"><h2>Compute a constant</h2><p>Blaze can calculate the primes while it compiles the program. Only the resulting table goes into the binary.</p>
-<pre><span class="q">const</span> PRIMES <span class="q">=</span> primes<span class="q">(</span>below<span class="q">:</span> <b data-of="early.n" data-min="3" data-max="60" data-step="1" tabindex="0" role="slider" aria-label="n" aria-valuemin="3" aria-valuemax="60" aria-valuenow="30" data-control="130">30</b><span class="q">)</span></pre><p class="says yes" aria-live="polite">[2, 3, 5, 7, 11, 13, 17, 19, 23, 29]</p></div>
+<pre><span class="q">const</span> PRIMES<span class="q">:</span> [u32; <span class="count">10</span>] <span class="q">=</span> primes<span class="q">(</span>below<span class="q">:</span> <b data-of="early.n" data-min="3" data-max="60" data-step="1" tabindex="0" role="slider" aria-label="n" aria-valuemin="3" aria-valuemax="60" aria-valuenow="30" data-control="130">30</b><span class="q">);</span></pre><p class="says yes" aria-live="polite">[2, 3, 5, 7, 11, 13, 17, 19, 23, 29]</p></div>
 </section>
 
 <section class="pack wide low" id="proof">

@@ -119,6 +119,9 @@ fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
         if pages == usize::MAX { core::arch::wasm32::unreachable(); }
         p = (pages * PAGE_BYTES) as *mut Browser;
         let s = unsafe(ptr) { &mut *p };
+        // Zero bytes can denote a present option (for instance when
+        // Walker carries a bool). Use the same initial state as native.
+        s.voyage = page_ocean::Voyage::default();
         s.wind = 18;
         s.crew = 24;
         s.flash = -5.0;
@@ -375,6 +378,10 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
             let label = if down { "Weigh anchor" } else { "Drop anchor" };
             write!(out,r##"<template data-target="#ocean [data-control='23']">{label}</template>"##)?;
         }
+        30 => {
+            s.voyage.deck.change_level();
+            s.voyage.panel(mut *out,s.voyage.last)?;
+        },
         29 => {
             if s.voyage.deck.walk.is_some() { s.voyage.deck.choose(0); } else { s.voyage.deck.explore(); }
             s.voyage.panel(mut *out,s.voyage.last)?;

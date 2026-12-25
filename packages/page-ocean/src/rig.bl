@@ -308,7 +308,7 @@ fn placeShip(vertex: ShipVertex) -> Model {
         r.l = pivot+swing*(p-pivot);
         r.n = swing*r.n;
     } else if m==13. || m==14. {
-        let spin = u.lamps[0].w;
+        let spin = u.winch;
         let pivot = vec2f(12.7,0.);
         let rot = mat2x2f(cos(spin),sin(spin),-sin(spin),cos(spin));
         r.l = vec3f(pivot+rot*(p.xy-pivot),p.z);

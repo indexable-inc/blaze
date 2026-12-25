@@ -146,15 +146,17 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     // Frame the subject in hull space so that a change of course cannot
     // put the camera behind the helm. Keep the horizon level in world space.
     let angle = -0.91 + up*0.42 + pan*1.1;
-    let distance = if photo { 5.75 } else { 6.4 };
+    // Stand inside the shrouds to keep the person in view. A wide lens
+    // preserves the framing without cutting away the near rigging.
+    let distance = if photo { 2.42 } else { 2.82 };
     let blend = |a: f64,b: f64| if print == Some(0) { a } else { a+(b-a)*close };
-    let tall = blend(tall,if photo { 0.155 } else { 0.19*(1.1/aspect).max(1.0) });
+    let tall = blend(tall,if photo { 0.37 } else { 0.43*(1.1/aspect).max(1.0) });
     let local = |x: f64,y: f64,z: f64| {
         let (a,b,c) = (aim[0]+x,aim[1]+y,aim[2]+z);
         [a*body[0]+b*body[3]+c*body[6],a*body[1]+b*body[4]+c*body[7],
             a*body[2]+b*body[5]+c*body[8]+lift]
     };
-    let [x,y,z] = local(cos(angle)*distance,sin(angle)*distance,2.18-up*1.25);
+    let [x,y,z] = local(cos(angle)*distance,sin(angle)*distance,1.76-up*0.58);
     // Orbit on approach, clearing the intervening mast before descending.
     let arc = if photo { 0.0 } else { 19.0*close*(1.0-close) };
     let eye = [blend(side-88.0*sin(az),x)+arc,blend(-88.0*cos(az),y),
@@ -201,6 +203,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     write!(out,r#""flow":{:?},"strain":[{},{},{},{}],"#,ship.rig.air.as_flattened(),
         ship.flex.x,ship.flex.v,ship.side_load,ship.mooring.pull)?;
     write!(out,r#""lamps":{:?},"footprints":{},"#,ship.lights(),if close>0.25 { 6 } else { 0 })?;
+    write!(out,r#""winch":{},"#,ship.mooring.length/page_ship::helm::WINDING_RADIUS)?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }

@@ -138,6 +138,9 @@ impl Voyage {
     }
 
     fn settle(mut self, wind: f64, physics: bool) {
+        // A browser allocates zeroed storage. The lamps must hang at
+        // their full drop even if reduced motion prevents the first step.
+        self.lamps = [physics::platform::Pendulum::default();3];
         let state = page_ship::start();
         let v = page_ship::velocity();
         let k = if physics { wind/18.0 } else { 0.0 };

@@ -149,7 +149,10 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
     let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
     let floor = smoothstep(1.46,1.60,p.z);
     let under = 1.-smoothstep(.0,.28,length(max(abs(p.xy-vec2f(-18.38,0))-vec2f(.77,1.23),vec2f(0))));
-    let shade = (1.-.53*under*(1.-floor))*(.55+.45*smoothstep(.0,.24,min(3.26-abs(p.y),p.x+19.46)));
+    let foot = length(abs(p.xy-vec2f(-18.37,0))-vec2f(.595,1.06));
+    let cabinets = length(max(abs(vec2f(p.x+16.15,abs(p.y)-2.60))-vec2f(1.,.50),vec2f(0)));
+    let contact = max(.53*under+.35*(1.-smoothstep(.04,.25,foot)),.66*(1.-smoothstep(.0,.28,cabinets)));
+    let shade = (1.-contact*(1.-floor))*(.55+.45*smoothstep(.0,.24,min(3.26-abs(p.y),p.x+19.46)));
     let base = i.tint*(vec3f(.14,.12,.105)+glow)*shade;
     if i.x.x<.5 { return base*boards; }
     if i.x.x>1.5 { return base; }
