@@ -234,7 +234,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     }
     let trim = ship.trim(dt,still);
     let set = if still { page_ship::sails(0.0,wind as f32).map(|x| x as f64) } else { ship.watch.set };
-    if !photo { ship.deck.canvas(trim,set); }
+    let sheets = crate::lightning::Canvas(trim:trim,set:set,time:(ship.seconds+46.3) as f32,
+        gale:gale as f32,wheel:ship.wheel as f32);
+    // Pointer release belongs to the last main lens, even when a small
+    // portrait has since drawn the same voyage through a different camera.
+    if !photo { ship.deck.sheets = sheets; }
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
     let strip = (2*grid[0]+4)*grid[1];
     let by = ship.displacement(dt);

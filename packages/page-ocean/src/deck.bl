@@ -52,17 +52,14 @@ impl Lens {
 type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, down: bool, x: f64, y: f64,
     walk:Option<page_ship::walk::Walker>, keys:u32, pitch:f64,
     travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64, bolt_y:f64,
-    sheets:crate::lightning::Canvas, contact:Option<[f64;3]>)
+    sheets:crate::lightning::Canvas, contact:Option<crate::lightning::Contact>)
 
 impl Deck {
-    /// The page can draw other cameras between pointer events. Only the
-    /// main lens publishes the rig it showed for the next click.
-    fn canvas(mut self, trim:[[f32;4];11], set:[f64;12]) {
-        self.sheets = crate::lightning::Canvas { trim, set };
+    /// Follow the clicked triangle as the rig moves, without casting
+    /// through a different camera when the view or hull changes.
+    pub fn strike(self) -> Option<[f64;3]> {
+        self.contact?.point(self.sheets)
     }
-
-    /// Ship coordinates at release, even after the next roll of the hull.
-    pub fn strike(self) -> Option<[f64;3]> { self.contact }
 
     fn choose(mut self, sailor: usize) {
         self.walk = None;
@@ -260,7 +257,8 @@ fn the_strike_stays_at_the_clicked_sail_when_the_camera_moves() {
     let mut out = crate::std::string::String::new();
     crate::render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
     let trim = ship.trim(0.0,true);
-    ship.deck.canvas(trim,[1.0;12]);
+    ship.deck.sheets.trim = trim;
+    ship.deck.sheets.set = [1.0;12];
     let mut deck = ship.deck;
     let (x,y) = (-0.42,0.196);
     assert!(!deck.pointer(1,x,y,0.0,24,false));
