@@ -21,9 +21,9 @@ const ELM: Color = [0.32,0.141,0.048];
 // The profile turns back inside the muzzle. The last strip closes
 // the bore well behind its bright edge, even when viewed straight on.
 const BARREL: &[Section] = &[
-    (-0.084,0.0,BAND),(-0.084,0.048,IRON),(-0.013,0.056,IRON),
-    (0.046,0.205,BAND),(0.083,0.205,IRON),(0.86,0.188,BAND),
-    (0.90,0.188,IRON),(1.98,0.126,BAND),(2.035,0.157,IRON),
+    (-0.084,0.0,BAND),(-0.064,0.061,IRON),(-0.013,0.042,IRON),
+    (0.046,0.217,BAND),(0.083,0.204,IRON),(0.86,0.190,BAND),
+    (0.90,0.178,IRON),(1.98,0.126,BAND),(2.035,0.157,IRON),
     (2.176,0.151,STEEL),(2.201,0.139,BAND),(2.201,0.086,BORE),
     (1.955,0.081,BORE),(1.955,0.0,BORE),
 ];
@@ -31,14 +31,15 @@ const LIP: &[Section] = &[
     (-0.077,0.131,BAND),(-0.038,0.148,IRON),(0.038,0.144,STEEL),
     (0.048,0.079,BORE),(-0.211,0.075,BORE),(-0.211,0.0,BORE),
 ];
-const WHEEL: &[Section] = &[
-    (0.0,0.0,ELM),(0.0,0.171,IRON),(0.107,0.171,ELM),
-    (0.107,0.054,BAND),(0.142,0.046,STEEL),(0.142,0.0,STEEL),
-];
+const TREAD: f64 = 0.107;
+const fn wheel(r: f64) -> [Section;5] {
+    [(0.0,0.0,ELM),(0.0,r,PAINT),(TREAD,r,ELM),
+     (TREAD,0.052,BAND),(0.142,0.0,BAND)]
+}
 const TRUNNION: &[Section] = &[
     (0.147,0.066,IRON),(0.313,0.066,BAND),(0.313,0.0,BAND),
 ];
-const GUN: usize = 5*36+turn_count(12,BARREL)+4*turn_count(8,WHEEL)+2*turn_count(6,TRUNNION)+4*6;
+const GUN: usize = 10*36+turn_count(12,BARREL)+4*turn_count(8,&wheel(1.0))+2*turn_count(6,TRUNNION)+4*6;
 const INSERT: usize = turn_count(12,LIP);
 pub const VERTICES: usize = DECK*GUN+2*PORTS*INSERT;
 pub type Gunnery(vertices: [[f32;14];VERTICES])
@@ -137,15 +138,32 @@ fn carriage(mut mesh: Mesh<'_>, i: usize) {
     let out = Y*direction.y.signum();
     let center = breech+out*0.72;
     barrel(mut mesh,breech,direction,BARREL);
-    mesh.board(center-Z*0.408,Vec3::new(0.289,0.566,0.084),PAINT);
+    // The axle trees carry the bed and its elevation block. Preserve
+    // the level axles on the cambered deck by fitting the wooden trucks
+    // to the higher edge of each tread. The forward pair is larger.
+    mesh.board(center-Z*0.393,Vec3::new(0.279,0.562,0.055),PAINT);
+    mesh.board(center-out*0.390-Z*0.258,Vec3::new(0.103,0.122,0.082),ELM);
+    for y in [-0.38,0.38] {
+        let axle = center+out*y-Z*0.495;
+        mesh.board(axle,Vec3::new(0.286,0.073,0.058),CHEEK);
+        for sign in [-1.0,1.0] {
+            let side = X*sign;
+            let hub = axle+side*0.286;
+            let floor = |x:f64| crate::planks::waist(x,hub.y);
+            let radius = hub.z-floor(hub.x).max(floor(hub.x+sign*TREAD));
+            mesh.turn(hub,side,Z,8,&wheel(radius));
+        }
+    }
+    // Stepped red cheeks cradle the pivots. A black iron cap squares
+    // over each seat and the trunnion end projects beyond the ironwork.
+    let pivot = breech+direction*(0.826/direction.y.abs());
     for s in [-1.0,1.0] {
         let side = X*s;
-        let axle = center+side*0.286-Z*0.495;
-        let cheek = center+side*0.235;
-        mesh.board(cheek-Z*0.244,Vec3::new(0.059,0.565,0.113),PAINT);
-        mesh.board(cheek+out*0.163-Z*0.091,Vec3::new(0.055,0.363,0.072),CHEEK);
-        mesh.turn(center+out*0.106+Z*0.026,side,Z,6,TRUNNION);
-        for y in [-0.38,0.38] { mesh.turn(axle+Y*y,side,Z,8,WHEEL); }
+        let cheek = center+side*0.236;
+        mesh.board(cheek-Z*0.246,Vec3::new(0.057,0.546,0.098),CHEEK);
+        mesh.board(cheek+out*0.195-Z*0.065,Vec3::new(0.049,0.329,0.088),PAINT);
+        mesh.board(pivot+side*0.238+Z*0.028,Vec3::new(0.055,0.122,0.047),IRON);
+        mesh.turn(pivot,side,Z,6,TRUNNION);
     }
     // Lining boards cover the whole depth of the curved side. The visible
     // surfaces face inward. Leave the inboard and outboard ends open.
@@ -170,6 +188,71 @@ fn insert(mut mesh: Mesh<'_>, base: usize) {
     let root = (point(base)+point(base+24))*0.5;
     let mouth = (point(base+2)+point(base+26))*0.5;
     barrel(mut mesh,mouth,mouth-root,LIP);
+}
+
+#[test]
+fn every_truck_meets_the_deck_without_cutting_through_it() {
+    let mut vertices = [[0.0;14];GUN];
+    for i in 0..DECK {
+        let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+        carriage(mut mesh,i);
+        let back = breech(i);
+        let mut contact = [false;4];
+        for vertex in &vertices {
+            let p = position(vertex);
+            if p.z>=2.25 { continue; }
+            let height = crate::planks::height(p.x,p.y).unwrap();
+            assert!(p.z>=height-0.00001);
+            if p.z-height<0.00001 {
+                let wheel = 2*(p.x>back.x) as usize+(p.y.abs()>back.y.abs()+0.72) as usize;
+                contact[wheel] = true;
+            }
+        }
+        assert_eq!(contact,[true;4]);
+    }
+}
+
+#[test]
+fn axles_carry_the_bed_and_clamped_pivots_inside_the_gun_station() {
+    let mut vertices = [[0.0;14];GUN];
+    for i in 0..DECK {
+        let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+        carriage(mut mesh,i);
+        let (back,direction) = axis(i);
+        let mut at = turn_count(12,BARREL);
+        let mut part = |count:usize| {
+            let mut bounds = math::Aabb3::EMPTY;
+            for vertex in &vertices[at..at+count] {
+                let p = position(vertex);
+                assert_eq!(crate::walk::floor(p.x,p.y),None);
+                bounds = bounds.union(&math::Aabb3::new(p,p));
+            }
+            at += count;
+            bounds
+        };
+        let bed = part(36);
+        assert!(part(36).overlaps(&bed));
+        for _ in 0..2 {
+            let axle = part(36);
+            assert!(axle.overlaps(&bed));
+            for _ in 0..2 {
+                let hub = part(turn_count(8,&wheel(1.0)));
+                assert!(hub.overlaps(&axle));
+                assert!((hub.center().z-axle.center().z).abs()<0.00001);
+            }
+        }
+        for _ in 0..2 {
+            let cheek = part(36);
+            let seat = part(36);
+            let cap = part(36);
+            let pivot = part(turn_count(6,TRUNNION));
+            assert!(bed.overlaps(&cheek) && cheek.overlaps(&seat));
+            assert!(seat.overlaps(&cap) && pivot.overlaps(&seat) && pivot.overlaps(&cap));
+            let p = pivot.center()-back;
+            assert!((p.z-p.y*direction.z/direction.y).abs()<0.00001);
+        }
+        assert_eq!(at,GUN-24);
+    }
 }
 
 #[test]

@@ -28,6 +28,19 @@ pub fn height(x:f64, y:f64) -> Option<f64> {
         else { (WAIST,24) };
     if !x.is_finite() || !y.is_finite() || x<point(first).x ||
         x>point(first+6*columns-5).x { return None; }
+    let (col,t,width) = station(x,first,columns);
+    if y.abs()>width { return None; }
+    Some(surface(y,col,t,width,columns))
+}
+
+// Fixed fittings inside the waist always have supporting planks.
+fn waist(x:f64, y:f64) -> f64 {
+    let (col,t,width) = station(x,WAIST,24);
+    debug_assert!(t>=0.0 && t<=1.0 && y.abs()<=width);
+    surface(y,col,t,width,24)
+}
+
+fn station(x:f64,first:usize,columns:usize) -> (usize,f64,f64) {
     let (mut lo,mut hi) = (0,columns);
     while hi-lo>1 {
         let mid = (lo+hi)/2;
@@ -37,22 +50,23 @@ pub fn height(x:f64, y:f64) -> Option<f64> {
     let left = point(col);
     let right = point(col+1);
     let t = (x-left.x)/(right.x-left.x);
-    let across = |a:f64,b:f64| a+t*(b-a);
-    let width = -across(left.y,right.y);
-    if y.abs()>width { return None; }
-    let row = (((1.0+y/width)*4.0) as usize).min(ROWS-1);
+    (col,t,-(left.y+t*(right.y-left.y)))
+}
+
+fn surface(y:f64,col:usize,t:f64,width:f64,columns:usize) -> f64 {
+    let row = (((1.0+y/width)*(ROWS/2) as f64) as usize).min(ROWS-1);
     let at = col+row*6*columns;
     let a = corner(at);
     let b = corner(at+1);
     let c = corner(at+2);
     // Interpolate on the rendered triangle, including the sloping
     // diagonal. Bilinear interpolation would round off its ridge.
-    let diagonal = across(c.y,b.y);
+    let diagonal = c.y+t*(b.y-c.y);
     let slope = if y<=diagonal { (c.z-a.z)/(c.y-a.y) } else {
         let d = corner(at+4);
         (d.z-b.z)/(d.y-b.y)
     };
-    Some(across(c.z,b.z)+(y-diagonal)*slope)
+    c.z+t*(b.z-c.z)+(y-diagonal)*slope
 }
 
 #[test]
