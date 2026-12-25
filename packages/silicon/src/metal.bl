@@ -16,7 +16,7 @@ use core::ffi::c_void;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-use blaze_core::lock::Lock;
+use blaze_lock::Lock;
 use blaze_int::Int;
 #[cfg(target_os = "macos")]
 use blaze_safety::FiniteF64;

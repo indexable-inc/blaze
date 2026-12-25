@@ -91,7 +91,7 @@ async function webgpu(gpu, canvas, code) {
   const group = (pipeline, binding, resource) => gpu.createBindGroup({
     layout:pipeline.getBindGroupLayout(0), entries:[{binding,resource}]
   });
-  const uniforms = group(look, 0, {buffer});
+  const uniforms = group(look, 1, {buffer});
   let sum, image, texture;
   return frame => {
     if (frame.size) {
@@ -99,7 +99,7 @@ async function webgpu(gpu, canvas, code) {
       sum = gpu.createTexture({format:'rgba16float', size:frame.size,
         usage:GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
       image = sum.createView();
-      texture = group(paste, 1, image);
+      texture = group(paste, 0, image);
       values.set(frame.size, 8);
     }
     if (frame.model) {

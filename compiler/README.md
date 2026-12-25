@@ -172,6 +172,18 @@ What the main commands do (`blaze --help` lists all):
 - `blaze eval EXPR` (or `-` for stdin) prints a value. A cell can read the working directory; `--grant` gives it more.
   [`blaze repl`](/packages/site-web/guides/repl.md) evaluates one cell after another.
 - `blaze mono` runs every step on one file without std.
+- `blaze gpu emit --target=wgsl FILE` prints a WebGPU compute shader. The file supplies
+  a straight-line `fn kernel(tid: u32) -> u32` or an elementwise function with one or
+  more `f32` arguments and an `f32` result. For example, `pub fn kernel(x: f32, y: f32) -> f32 { x * x + y * y }`
+  reads two arrays at bindings 0 and 1 of group 0 and writes the squared distance at
+  binding 2. Each invocation uses the same index in all arrays. Float maps support
+  constants, negation and `+`, `-`, `*`, `/`. Bind the arrays as read-write storage
+  with one 32-bit word per value. The shader bitcasts the words so a `Float32Array`
+  needs no conversion. For float maps, bind equal-length arrays and dispatch
+  `blaze_map` in groups of 64 along X, rounding the group count up. Invocations
+  past the output length return before reading inputs. [WGSL floating-point rules](https://www.w3.org/TR/WGSL/#reassociation-and-fusion)
+  allow devices to reorder or fuse arithmetic, so results may differ from the CPU.
+  Integer maps need only the output at binding 0, sized for all dispatched threads.
 - `blaze mcp` serves the REPL to an [agent](/packages/site-web/guides/repl.md#give-it-to-an-agent). `cli/mcp.zig` is the protocol
   without I/O, and `cli/mcp_cmd.zig` runs each cell in a process of its own.
 - `climb` is refused by name.

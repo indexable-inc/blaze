@@ -3,7 +3,7 @@
 //! emoji), the general categories `Po` (the formatter's string breaks) and `Nd` (`\d` of
 //! blaze-script's matcher), display width (diagnostics, the screen, the formatter), legacy
 //! grapheme clusters (the formatter's string breaks), NFD for path names and canonical
-//! composition for proc-macro identifiers.
+//! composition for proc-macro identifiers and simple case folding for search.
 //!
 //! The tables are generated data (`src/tables.bl`): sorted lists of disjoint inclusive code point
 //! ranges, read by binary search after an ASCII fast path. See [`UNICODE_VERSION`].
@@ -36,6 +36,34 @@ pub use width::{char_width, str_width};
 /// The Unicode version of the identifier and emoji tables, the lexer's: rustc's pinned
 /// nightly reads `XID_Start`, `XID_Continue` and `Emoji` of this version.
 pub const UNICODE_VERSION: (u8, u8, u8) = tables::UNICODE_VERSION;
+
+/// Unicode 17 simple case folding (the C and S mappings in CaseFolding.txt).
+/// One input scalar yields one scalar, even where full folding would expand it.
+/// The UTF-8 width can change. Keep offsets into the original text.
+pub fn simple_fold(c: char) -> char {
+    if c.is_ascii() { return c.to_ascii_lowercase(); }
+    match c {
+        // Default folding excludes the two Turkic mappings.
+        'ı' | 'İ' => c,
+        // Cherokee folds to uppercase for stability.
+        '\u{13a0}'..='\u{13fd}' | '\u{ab70}'..='\u{abbf}' => c.to_uppercase().next().unwrap_or(c),
+        // A full uppercase expansion hides these one-scalar pairs.
+        '\u{1fd3}' => 'ΐ',
+        '\u{1fe3}' => 'ΰ',
+        'ﬅ' => 'ﬆ',
+        // These letters gained mappings in Unicode 18. The package pins 17.
+        '\u{a7dd}' | '\u{a7e2}' | '\u{ab6c}' | '\u{ab6d}' | '\u{1df40}'..='\u{1df95}' => c,
+        _ => {
+            // Going through uppercase first joins variants such as ς and σ.
+            let mut upper = c.to_uppercase();
+            let first = upper.next().unwrap_or(c);
+            let base = if upper.next().is_none() { first } else { c };
+            let mut lower = base.to_lowercase();
+            let result = lower.next().unwrap_or(c);
+            if lower.next().is_none() { result } else { c }
+        }
+    }
+}
 
 /// Whether `c` is in `set`, a sorted list of disjoint inclusive ranges.
 fn in_set(set: &[(u32, u32)], c: char) -> bool {

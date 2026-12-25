@@ -1,0 +1,121 @@
+//! Whole-program Zoekt range output, the round-zero contract of Blood 0.0.20.
+//! Positions are byte offsets in the original field, including after case folding.
+#![forbid(unsafe_code)]
+
+use core::fmt::Write;
+
+mod index;
+mod scan;
+
+type Failure = Box<dyn std::error::Error>;
+type Document(path: String, content: String)
+type Query(path: bool, fold: bool, pattern: String)
+#[derive(Debug, PartialEq, Eq)]
+type Hit(usize, usize, usize)
+
+impl Document {
+    fn field(self, path: bool) -> &str {
+        if path { &self.path } else { &self.content }
+    }
+}
+
+fn documents(raw: &str) -> Result<Vec<Document>, Failure> {
+    if raw.len() > u32::MAX as usize { return Err("corpus exceeds 32-bit positions".into()); }
+    if !raw.is_empty() && !raw.ends_with('\0') { return Err("unterminated document".into()); }
+    let mut fields = raw.split_terminator('\0');
+    let mut docs: Vec<Document> = Vec::new();
+    while let Some(path) = fields.next() {
+        if path.is_empty() || docs.last().is_some_and(|d| d.path.as_str() >= path) {
+            return Err("paths must be nonempty and strictly increasing".into());
+        }
+        let content = fields.next().ok_or("missing content")?;
+        docs.push(Document { path: path.to_owned(), content: content.to_owned() });
+    }
+    Ok(docs)
+}
+
+fn queries(raw: &str) -> Result<Vec<Query>, Failure> {
+    if !raw.is_empty() && !raw.ends_with('\0') { return Err("unterminated query".into()); }
+    let mut fields = raw.split_terminator('\0');
+    let mut out = Vec::new();
+    while let Some(field) = fields.next() {
+        let path = match field {
+            "file" => true,
+            "content" => false,
+            _ => return Err("expected file or content".into()),
+        };
+        let fold = match fields.next() {
+            Some("fold") => true,
+            Some("exact") => false,
+            None | Some(_) => return Err("expected exact or fold".into()),
+        };
+        let pattern = fields.next().filter(|s| !s.is_empty()).ok_or("missing pattern")?;
+        out.push(Query { path, fold, pattern: pattern.to_owned() });
+    }
+    Ok(out)
+}
+
+fn main() -> Result<(), Failure> {
+    let usage = "usage: zoekt CORPUS QUERIES scan|index 0";
+    let mut args = std::env::args().skip(1);
+    let corpus = args.next().ok_or(usage)?;
+    let workload = args.next().ok_or(usage)?;
+    let engine = args.next().ok_or(usage)?;
+    if args.next().as_deref() != Some("0") || args.next().is_some() { return Err(usage.into()); }
+    let docs = documents(&std::fs::read_to_string(move corpus)?)?;
+    let qs = queries(&std::fs::read_to_string(move workload)?)?;
+    let index = match engine.as_str() {
+        "index" => Some(index::Index::build(&docs)?),
+        "scan" => None,
+        _ => return Err(usage.into()),
+    };
+    let mut out = String::new();
+    let mut stdout = std::io::stdout().lock();
+    for (i, q) in qs.iter().enumerate() {
+        let hits = match &index {
+            Some(tree) => tree.search(&docs, q),
+            None => scan::search(&docs, q),
+        };
+        writeln!(out, "q\t{i}\t{}", hits.len())?;
+        for Hit(doc, offset, length) in hits { writeln!(out, "{doc}\t{offset}\t{length}")?; }
+        if out.len() > 65536 {
+            std::io::Write::write_all(mut stdout, out.as_bytes())?;
+            out.clear();
+        }
+    }
+    std::io::Write::write_all(mut stdout, out.as_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn reject_broken_or_unordered_records() {
+    assert!(documents("a\0\0").is_ok());
+    for bad in ["\0x\0", "a\0", "a\0x", "a\0\0a\0x\0", "b\0\0a\0x\0"] {
+        assert!(documents(bad).is_err());
+    }
+    for bad in ["other\0exact\0a\0", "file\0fold\0\0", "content\0no\0a\0", "file\0exact\0a"] {
+        assert!(queries(bad).is_err());
+    }
+}
+
+#[test]
+fn spans_use_original_bytes_and_never_overlap() {
+    let docs = documents("a\0KeyKEY ςΣσ\0b\0aaaaa\0").unwrap();
+    let lookup = |pattern: &str| scan::search(&docs, &Query { path: false, fold: true, pattern: pattern.to_owned() });
+    assert_eq!(lookup("key"), [Hit(0, 0, 5), Hit(0, 5, 3)]);
+    assert_eq!(lookup("σσσ"), [Hit(0, 9, 6)]);
+    assert_eq!(lookup("aa"), [Hit(1, 0, 2), Hit(1, 2, 2)]);
+    // Below three scalars the pinned engine checks a fixed-width prefix.
+    assert_eq!(lookup("ke"), [Hit(0, 5, 2)]);
+}
+
+#[test]
+fn folded_prefix_width_uses_peers_and_the_shortest_class_member() {
+    let docs = documents("a\0Ⱥⱥ\0b\0ßK\0c\0ıK\0d\0ɷK\0").unwrap();
+    let tree = index::Index::build(&docs).unwrap();
+    let lookup = |p: &str| tree.search(&docs, &Query { path: false, fold: true, pattern: p.to_owned() });
+    assert_eq!(lookup("ⱥ"), [Hit(0, 0, 2)]);
+    assert!(lookup("ßk").is_empty());
+    assert_eq!(lookup("ık"), [Hit(2, 0, 5)]);
+    assert_eq!(lookup("ɷk"), [Hit(3, 0, 5)]);
+}

@@ -40,7 +40,12 @@ The last line removed by sed is the unit result printed by the REPL.
 - [page-hill](/packages/page-hill/README.md) owns particle buffers in a second
   module loaded when the hill enters view.
 - [page-cad](/packages/page-cad/src/shader.bl) emits the impeller's field,
-  lighting and accumulation passes. Check the displayed blade count and
+  lighting and accumulation passes. Its WebGPU path uses the shared
+  [fullscreen pass](/packages/gpu/src/fullscreen.bl). The vertex and
+  texture-copy functions run as typed code on the CPU in tests. The GPU
+  package emits their WGSL into the same module as the field shader.
+  To catch a flipped image, test an asymmetric texture and compare every
+  texel. Check the displayed blade count and
   twist after dragging, both on WebGPU and on WebGL 2. Disable both to test
   the interactive Blaze SVG drawing. The idle queue can start compilation
   for a prepared canvas before scrolling to it. Leave it offscreen and

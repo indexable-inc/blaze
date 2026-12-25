@@ -283,7 +283,10 @@ impl Project {
         // A function keeps its definition number through a rename or a move
         // between columns. History rows have no matching function labels.
         let motion = if self.mode == 3 { "" } else {
-            r#" data-layout=".n[data-id]" data-move-ms="520" data-enter-ms="240" data-scale=".2" data-easing="cubic-bezier(.25,.9,.3,1)" data-threshold="1""#
+            r#" data-layout=".n[data-id]" data-threshold="1" data-motion='{
+                "move":{"duration":520,"easing":"cubic-bezier(.25,.9,.3,1)"},
+                "enter":[[{"transform":"scale(.2)"},{"transform":"none"}],{"duration":240}]
+            }'"#
         };
         write!(out, "<template data-target=\"#ask .view\"{motion}>")?;
         match self.mode {
