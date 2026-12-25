@@ -32,7 +32,7 @@ fn position(q:Sailor) -> deck::Point {
 // A new job preserves the edge already underfoot. If the next edge
 // retraces that flight, take the turn on open deck, then approach the
 // landing again. An opposing queue can use the flight in between.
-fn turnout(from:usize,to:usize) -> Option<deck::Leg> {
+fn turnout(from:usize,to:usize) -> Option<(deck::Leg,Option<deck::Leg>)> {
     let [x,y,z] = deck::node(to);
     let outward = (x-deck::node(from)[0]).signum();
     let room = crate::walk::stairs(x).outer(CORE*0.5);
@@ -45,8 +45,26 @@ fn turnout(from:usize,to:usize) -> Option<deck::Leg> {
         if (at[2]-z).abs()>0.20 || (at[0]-x)*outward<room
             || deck::distance(at,[x,y,z])<room+CORE { continue; }
         let d = deck::distance(at,aim);
-        if d<best && crate::obstacles::clear(at[0],at[1]) && crate::obstacles::unobstructed([x,y,z],at) {
-            result = Some(deck::Leg(n:n,mode:0,spot:None));
+        if d<best && d<room+CORE && crate::obstacles::clear(at[0],at[1]) {
+            // A fitting can stand between the turn and the landing.
+            // Follow the same clear line in both directions.
+            let mut via = None;
+            if !crate::obstacles::unobstructed([x,y,z],at) {
+                let mut length = f64::INFINITY;
+                for k in 0..deck::N {
+                    if !deck::deck(k) { continue; }
+                    let p = deck::node(k);
+                    if (p[2]-z).abs()>0.2 || deck::distance(p,[x,y,z])>room+CORE { continue; }
+                    let cost = deck::distance(p,[x,y,z])+deck::distance(p,at);
+                    if cost<length && crate::obstacles::clear(p[0],p[1])
+                        && crate::obstacles::unobstructed([x,y,z],p) && crate::obstacles::unobstructed(p,at) {
+                        length = cost;
+                        via = Some(deck::Leg(n:k,mode:0,spot:None));
+                    }
+                }
+                if via.is_none() { continue; }
+            }
+            result = Some((deck::Leg(n:n,mode:0,spot:None),via));
             best = d;
         }
     }
@@ -60,10 +78,13 @@ impl Sailor {
         let Some(leg) = path.next() else { return true; };
         if leg.mode!=1 || !path.left.checked_sub(2).and_then(|i|path.legs.get(i))
             .is_some_and(|next|next.mode==1 && next.n==path.n) { return true; }
-        let Some(turn) = turnout(path.n,leg.n) else { return false; };
-        let Some(links) = path.legs.get_mut(path.left-1..path.left+2) else { return false; };
-        links.copy_from_slice(&[deck::Leg(n:leg.n,mode:0,spot:None),turn,leg]);
-        path.left += 2;
+        let Some((turn,via)) = turnout(path.n,leg.n) else { return false; };
+        let entry = deck::Leg(n:leg.n,mode:0,spot:None);
+        let count = if via.is_some() { 4 } else { 2 };
+        let Some(links) = path.legs.get_mut(path.left-1..path.left+count) else { return false; };
+        if let Some(v) = via { links.copy_from_slice(&[entry,v,turn,v,leg]); }
+        else { links.copy_from_slice(&[entry,turn,leg]); }
+        path.left += count;
         true
     }
 }
