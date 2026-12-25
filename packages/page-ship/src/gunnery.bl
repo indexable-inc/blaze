@@ -1,5 +1,5 @@
 //! Deck carriages replace the old run of 12 guns before the wheel.
-//! The lower guns retain their barrels, with new lips and inset bores.
+//! Both batteries have lined openings, turned lips and inset bores.
 use crate::helm::{Mesh,Section,Color,turn_count,X,Y,Z};
 use math::Vec3;
 
@@ -28,7 +28,7 @@ const BARREL: &[Section] = &[
     (1.955,0.081,BORE),(1.955,0.0,BORE),
 ];
 const LIP: &[Section] = &[
-    (-0.077,0.131,BAND),(-0.038,0.148,IRON),(0.038,0.144,STEEL),
+    (-0.077,0.131,IRON),(0.038,0.146,STEEL),
     (0.048,0.079,BORE),(-0.211,0.075,BORE),(-0.211,0.0,BORE),
 ];
 const TREAD: f64 = 0.107;
@@ -40,7 +40,7 @@ const TRUNNION: &[Section] = &[
     (0.147,0.066,IRON),(0.313,0.066,BAND),(0.313,0.0,BAND),
 ];
 const GUN: usize = 10*36+turn_count(12,BARREL)+4*turn_count(8,&wheel(1.0))+2*turn_count(6,TRUNNION)+4*6;
-const INSERT: usize = turn_count(12,LIP);
+const INSERT: usize = turn_count(12,LIP)+14*6;
 pub const VERTICES: usize = DECK*GUN+2*PORTS*INSERT;
 pub type Gunnery(vertices: [[f32;14];VERTICES])
 
@@ -94,11 +94,11 @@ pub fn openings() -> [Vec3;DECK/2] {
 // Intersect one corner with the inner and outer skins. The hull stream
 // before the first lower battery describes one side. Reflect the result
 // for its twin. Measure once per upload, never in the frame loop.
-fn jamb(p: Vec3) -> [Vec3;2] {
-    let mut inside = p.y.abs()+PORT.y;
-    let mut outside = p.y.abs()-PORT.y;
-    let mut i = 0;
-    while i<LOWER[0] {
+fn skins(p: Vec3, depth:f64, start:usize, end:usize) -> (f64,f64) {
+    let mut inside = p.y.abs()+depth;
+    let mut outside = p.y.abs()-depth;
+    let mut i = start;
+    while i<end {
         let a = point(i);
         let b = point(i+1);
         let c = point(i+2);
@@ -112,10 +112,16 @@ fn jamb(p: Vec3) -> [Vec3;2] {
         let v = ab.cross(p-a).y/det;
         if u<0.0 || v<0.0 || u+v>1.0 { continue; }
         let y = a.y+u*ab.y+v*ac.y;
-        if (y-p.y.abs()).abs()>PORT.y { continue; }
+        if (y-p.y.abs()).abs()>depth { continue; }
         inside = inside.min(y);
         outside = outside.max(y);
     }
+    debug_assert!(inside<=outside);
+    (inside,outside)
+}
+
+fn jamb(p: Vec3) -> [Vec3;2] {
+    let (inside,outside) = skins(p,PORT.y,0,LOWER[0]);
     debug_assert!(inside<outside);
     // The straight lining laps the curved skin by one centimetre.
     let sign = p.y.signum();
@@ -183,11 +189,68 @@ fn carriage(mut mesh: Mesh<'_>, i: usize) {
     mesh.material = timber;
 }
 
+/// Half-width and half-height in the plane across a lower gun.
+pub const LOWER_SIZE: [f64;2] = [0.35,0.30];
+
+fn heel(base:usize) -> Vec3 {
+    (point(base)+point(base+24))*0.5
+}
+
+/// Lower gun centres. The hull UV selects a bay, never its aperture.
+pub fn battery() -> [Vec3;PORTS] {
+    core::array::from_fn(|i| heel(LOWER[0]+48*i))
+}
+
+fn panel(mut mesh: Mesh<'_>, corners:[Vec3;4], toward:Vec3, tint:Color) {
+    let [a,b,c,d] = corners;
+    let n = (b-a).cross(d-a).normalized().unwrap_or(Vec3::ZERO);
+    let forward = n.dot(toward)>0.0;
+    let normal = if forward { n } else { -n };
+    for p in if forward { [a,b,c,a,c,d] } else { [a,d,c,a,c,b] } {
+        mesh.emit(p,normal,tint);
+    }
+}
+
 fn insert(mut mesh: Mesh<'_>, base: usize) {
     // Opposite vertices on each of the two octagonal rims.
-    let root = (point(base)+point(base+24))*0.5;
+    let root = heel(base);
     let mouth = (point(base+2)+point(base+26))*0.5;
     barrel(mut mesh,mouth,mouth-root,LIP);
+    let out = Y*root.y.signum();
+    let frame = |origin:Vec3,w:f64,h:f64| {
+        [origin-X*w-Z*h,origin+X*w-Z*h,origin+X*w+Z*h,origin-X*w+Z*h]
+    };
+    let [w,h] = LOWER_SIZE;
+    let throat = frame(root+out*0.13,w,h);
+    // Intersect the four jambs with the lower shell. Only the strakes
+    // crossing the battery can meet a corner. Lap the curved skin.
+    let rim = throat.map(|p| {
+        let (_,y) = skins(p+out*0.36,0.32,10*90*6,16*90*6);
+        Vec3::new(p.x,out.y*(y+0.026),p.z)
+    });
+    let back = frame(root,0.48,0.44);
+    let timber = mesh.material;
+    mesh.material = 7.25;
+    for i in 0..4 {
+        let j = (i+1)%4;
+        let n = [Z,-X,-Z,X][i];
+        let oak = if i==0 { ELM } else { [0.142,0.054,0.024] };
+        panel(mut mesh,[rim[i],rim[j],throat[j],throat[i]],n,oak);
+        panel(mut mesh,[throat[i],throat[j],back[j],back[i]],n,[0.071,0.029,0.016]);
+    }
+    panel(mut mesh,back,out,[0.046,0.019,0.012]);
+    // The root of the barrel meets the dark gun deck. Only the forward
+    // face of the bed and the two stepped cheeks are visible through it.
+    let bed = root+out*0.116-Z*0.31;
+    panel(mut mesh,frame(bed,0.24,0.13),out,[0.121,0.023,0.013]);
+    for sign in [-1.0,1.0] {
+        let cheek = root+X*(sign*0.182)+out*0.115-Z*0.154;
+        panel(mut mesh,frame(cheek,0.049,0.075),out,PAINT);
+        let a = cheek-X*0.049+Z*0.075;
+        let b = a+X*0.098;
+        panel(mut mesh,[a,b,b-out*0.115,a-out*0.115],Z,CHEEK);
+    }
+    mesh.material = timber;
 }
 
 #[test]
@@ -336,6 +399,36 @@ fn bore(vertices: [[f32;14]], breech: Vec3, mouth: Vec3) {
 }
 
 #[test]
+fn the_lower_battery_is_backed_and_lined_on_both_sides() {
+    let lip = turn_count(12,LIP);
+    for base in LOWER {
+        for i in 0..PORTS {
+            let at = base+i*48;
+            let mut vertices = [[0.0;14];INSERT];
+            let mut mesh = Mesh { vertices:&mut vertices, cursor:0, material:7.0 };
+            insert(mut mesh,at);
+            assert_eq!(mesh.cursor,INSERT);
+            assert!(vertices.len()>=lip+9*6);
+            let root = (point(at)+point(at+24))*0.5;
+            let mut wall = [false;4];
+            let mut backing = false;
+            for face in vertices[lip..].chunks_exact(3) {
+                let [a,b,c] = face else { unreachable!() };
+                let n = (position(b)-position(a)).cross(position(c)-position(a));
+                assert!(n.dot(Vec3::new(a[3] as f64,a[4] as f64,a[5] as f64))>0.0001);
+                let p = position(a)-root;
+                if p.y.abs()<0.01 && n.y*root.y>0.0 { backing=true; }
+                for (present,axis) in wall.iter_mut().zip([X,-X,Z,-Z]) {
+                    if n.dot(axis)>0.02 && p.dot(axis) < -0.28 { *present=true; }
+                }
+            }
+            assert_eq!(wall,[true;4]);
+            assert!(backing);
+        }
+    }
+}
+
+#[test]
 fn lower_guns_keep_the_original_axis_and_gain_a_recessed_bore() {
     for base in LOWER {
         for i in 0..PORTS {
@@ -347,7 +440,7 @@ fn lower_guns_keep_the_original_axis_and_gain_a_recessed_bore() {
             let breech = (point(at+6)+point(at+30))*0.5;
             let mouth = (point(at+8)+point(at+32))*0.5;
             assert!((mouth.z-1.33).abs()<0.00001);
-            bore(&vertices,breech,mouth);
+            bore(&vertices[..turn_count(12,LIP)],breech,mouth);
         }
     }
 }
