@@ -54,6 +54,43 @@ fn rows_are_the_same_in_pieces_of_any_size() {
 }
 
 #[test]
+fn text_is_checked_per_field_even_when_the_buffer_ends_inside_a_character() {
+    let input = "a,東京\ncafé,\"a\"\"b\"\n";
+    for size in 1..=input.len() {
+        let mut rows = Rows::new(Drops { rest: input.as_bytes(), size }, Dialect::CSV);
+        let mut seen = Vec::new();
+        rows.each_text(|row: TextRow<'_>| {
+            assert!(row.get(row.len()).unwrap().is_none());
+            for at in 0..row.len() {
+                seen.push(row.get(at).unwrap().unwrap().into_owned());
+            }
+            Ok::<bool, Fault>(true)
+        }).unwrap();
+        assert_eq!(seen, ["a", "東京", "café", "a\"b"]);
+    }
+    let mut rows = Rows::new(b"good,\xff,\"a\"\"\xff\",ok\n".as_slice(), Dialect::CSV);
+    rows.each_text(|row: TextRow<'_>| {
+        assert_eq!(row.get(0).unwrap().unwrap(), "good");
+        assert!(row.get(1).is_err());
+        assert!(row.get(2).is_err());
+        assert_eq!(row.get(3).unwrap().unwrap(), "ok");
+        Ok::<bool, Fault>(true)
+    }).unwrap();
+    // Cutting a valid UTF-8 buffer at a continuation byte leaves an invalid field.
+    let dialect = Dialect { delimiter: 0xa9, ..Dialect::CSV };
+    let text = "caféok\n".repeat(20);
+    let mut rows = Rows::new(text.as_bytes(), dialect);
+    let mut count = 0;
+    rows.each_text(|row: TextRow<'_>| {
+        assert!(row.get(0).is_err());
+        assert_eq!(row.get(1).unwrap().unwrap(), "ok");
+        count += 1;
+        Ok::<bool, Fault>(true)
+    }).unwrap();
+    assert_eq!(count, 20);
+}
+
+#[test]
 fn plain_rows_need_no_field_array() {
     let text = b"a,b,\n\n,\n1,2,3\n".repeat(20);
     let mut rows = Rows::new(text.as_slice(), Dialect::CSV);
