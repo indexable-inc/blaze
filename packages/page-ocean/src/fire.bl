@@ -99,7 +99,8 @@ fn plumeBounds(center: vec3f, axis: vec3f, size: vec2f, corner: vec2f) -> vec4f 
 
 @vertex fn incidentVertex(@builtin(vertex_index) id: u32) -> Incident {
     let particle = id/6u;
-    let site = u.fires[fireIndex(particle)];
+    let index = fireIndex(particle);
+    let site = u.fires[index];
     let point = particle-u32(site.span.x);
     let heat = site.point.w;
     let smoke = site.damage.y;
@@ -185,12 +186,18 @@ fn plumeBounds(center: vec3f, axis: vec3f, size: vec2f, corner: vec2f) -> vec4f 
     } else {
         group = 4u;
         if point<124u {
-            // Throw from inboard toward the hit. Calibrate release to
-            // reach the timber at age one despite gravity and crosswind.
-            let side = vec2f(-1.7,0.)-site.point.xy;
-            let toward = side/max(.4,length(side));
-            let high = smoothstep(5.,9.,site.point.z);
-            let start = u.body*vec3f(toward*(1.6+.12*c),1.14-1.94*high);
+            // Transform the launch-to-hit vector once. Both endpoints
+            // already share the hull lift, including on a rolling deck.
+            let nozzle = u.nozzles[index];
+            var release = nozzle.xyz-site.point.xyz;
+            if nozzle.w<=0. {
+                // A residual splash can outlive the responder's assignment.
+                let side = vec2f(-1.7,0.)-site.point.xy;
+                let toward = side/max(.4,length(side));
+                let high = smoothstep(5.,9.,site.point.z);
+                release = vec3f(toward*(1.6+.12*c),1.14-1.94*high);
+            }
+            let start = u.body*release;
             let spread = u.body*vec3f(radial*(.035+.27*a),.10*b);
             let duration = .46+.08*c;
             age = fract(t/duration+a);
