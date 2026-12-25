@@ -557,7 +557,7 @@ sheet<span class="q">.</span>wind<span class="q">(</span><b data-of="cloth.wind"
 </section>
 
 <section class="pack side turned" id="cad">
-<div class="stage"><canvas aria-label="A machined impeller" data-surface="8" data-render="cad" data-fps="60"></canvas></div>
+<div class="stage"><canvas aria-label="A machined impeller" data-surface="8" data-render="cad" data-prepare data-fps="60"></canvas></div>
 <div class="say"><h2><i>packages/</i>cad</h2><p>Set the number of blades and the twist of each one. Drag the impeller to spin it.</p></div>
 <div class="code"><pre><span class="q">let</span> part <span class="q">=</span> <a class="p more" data-more="cad" href="https://github.com/indexable-inc/blaze/tree/main/packages/cad">cad</a><span class="q">::</span>impeller<span class="q">(</span>
     blades<span class="q">:</span> <b data-of="cad.blades" data-min="3" data-max="13" data-step="1" tabindex="0" role="slider" aria-label="blades" aria-valuemin="3" aria-valuemax="13" aria-valuenow="7" data-control="15">7</b><span class="q">,</span>

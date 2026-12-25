@@ -218,10 +218,16 @@ async function start() {
         lastFilm = t;
       }
     }};
-    if (render) view.paint = t => {
-      view.paint = adapters[render](el,w,text,patch,() => { view.dirty = true; });
-      view.paint(t,view.entered);
-    };
+    if (render) {
+      view.mount = () => {
+        view.paint = adapters[render](el,w,text,patch,() => { view.dirty = true; });
+        view.mount = null;
+      };
+      view.paint = t => {
+        view.mount();
+        view.paint(t,view.entered);
+      };
+    }
     views.set(el,view);
     watch.observe(el);
     if (pointer === 'none') continue;
@@ -275,7 +281,11 @@ async function start() {
       const job = pending.shift(), [el,view] = job;
       const small = w.coarse(innerWidth,screen.width);
       if (!w.prepare(view.id,el.clientWidth,el.clientHeight,+still.matches,+small)) pending.push(job);
-      else view.dirty = true;
+      else {
+        // Start asynchronous pipeline creation during idle time. Only tick draws.
+        view.mount?.();
+        view.dirty = true;
+      }
     }
     if (pending.length) idle();
   }
