@@ -575,16 +575,21 @@ fn change(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []
     }
 }
 
-/// The overflow flag answers the sign test of a sum or difference. Nothing else may read
-/// either XOR, the AND or the comparison, and the arithmetic stays where its operands live.
+/// The overflow flag answers the sign test of a sum or difference. Only the
+/// two XORs and the AND must be private. Save the answer for later readers.
 fn signedCheck(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, i: u32, end: u32) bool {
     if (end - i < 6) return false;
     const cmp = i + 4;
     const user = cmp + 1;
-    if (ssa.overflow.group(f, i, cmp) == null or !reads(f, scalars, user, cmp)) return false;
+    if (ssa.overflow.group(f, i, cmp) == null) return false;
     for (i + 1..user) |j| {
-        if (a.use_count[j] != 1 or whole(m, @intCast(j))) return false;
+        if (j != cmp and a.use_count[j] != 1) return false;
+        if (whole(m, @intCast(j))) return false;
         if (scalars.len != 0 and scalars[j] != .ordinary) return false;
+    }
+    if (a.use_count[cmp] != 1 or !reads(f, scalars, user, cmp)) {
+        m.set(i, .{ .op = .signed_value, .result = reg(cmp) });
+        return true;
     }
     const ops = f.insts.items(.op);
     m.set(i, .{ .op = if (ops[i] == .sub) .subs_flags else .adds_flags, .result = reg(cmp) });
@@ -643,7 +648,7 @@ pub fn keepsFlags(m: *const mir.MFunc, f: *const Function, scalars: []const Scal
     };
     return switch (m.op(i)) {
         .folded, .add, .sub, .and_, .orr, .eor, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .ldr_index, .str_index, .fp => true,
-        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => false,
+        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_flags, .subs_flags, .signed_value, .adds_adc, .subs_sbc => false,
         .expand => switch (f.insts.items(.op)[i]) {
             .nop, .const_u64, .stack_alloc, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .copy, .reinterpret => true,
             .add, .sub, .mul, .umulh, .smulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => true,
@@ -816,7 +821,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 continue;
             },
             .expand => {},
-            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => continue,
+            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .adds_flags, .subs_flags, .signed_value, .adds_adc, .subs_sbc => continue,
         }
         if (joinConditions(m, f, a, scalars, first, i, end)) continue;
         if (joined.isComparison(ops[i]) and share(m, f, a, scalars, &.{i}, end)) continue;

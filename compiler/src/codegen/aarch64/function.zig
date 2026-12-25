@@ -201,8 +201,9 @@ const Emitter = struct {
                 try emitStoreToLoc(e.allocator, e.code, locs[inst.result.id()], rd);
                 return .{ .done = inst.result.id() };
             },
-            .adds_flags, .subs_flags => {
-                const sub = inst.op == .subs_flags;
+            .adds_flags, .subs_flags, .signed_value => {
+                std.debug.assert(ops[i] == .add or ops[i] == .sub);
+                const sub = ops[i] == .sub;
                 const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
                 const rd = dstRegOr(dst, SCR0);
                 const other = locs[rhss[i]];
@@ -217,7 +218,13 @@ const Emitter = struct {
                 if (inst.result != .zero) {
                     const last = inst.result.id();
                     const over = ssa.overflow.group(e.func, i, last).?;
-                    e.says(i, last, if (over) .vs else .vc);
+                    const cond: types.Cond = if (over) .vs else .vc;
+                    if (inst.op == .signed_value) {
+                        const result = dstRegOr(locs[last], SCR0);
+                        try e.code.append(e.allocator, enc.cset(result, cond));
+                        if (locs[last].tag != .reg) try emitStoreToLoc(e.allocator, e.code, locs[last], result);
+                    }
+                    e.says(i, last, cond);
                     return .{ .done = last };
                 }
                 // A sum that wraps has a carry. A difference that wraps has none.
