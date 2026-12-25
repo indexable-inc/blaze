@@ -12,8 +12,9 @@ const check = @import("../regalloc_check.zig");
 const decode = @import("regalloc_decode.zig");
 const Allocator = std.mem.Allocator;
 const Step = check.Step;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const math = std.math;
-const NONE = math.maxInt(u32);
+const NONE = @import("../../ir/ssa/mod.zig").NONE;
 const NOP = 0xD503201F;
 
 /// What a call reads and loses is a fact of its signature, not of its word.
@@ -25,7 +26,7 @@ pub const Input = struct {
     calls: []const Call = &.{},
     /// Registers that the caller reads after a return.
     returned: u64,
-    /// New position of each old word, NONE where the two do not line up.
+    /// For each old word the new place with the state from before it, NONE where there may be none.
     cuts: []const u32,
 };
 pub const Fault = struct {
@@ -119,6 +120,11 @@ const Term = struct {
         return x[0] == y[0] and x[1] == y[1] and x[2] == y[2];
     }
 };
+/// The stores of a path can cost the square of its length, so a block is divided at the first word behind this many
+/// that has a place. Any number is sound: a smaller one compares more often, and a larger one keeps more terms. Few
+/// stores stand in a row without a place, because a rewrite moves a store over a few words at most.
+pub const path_words = 256;
+
 /// Ids below this are what a register or memory held at the cut.
 const FRESH = 256;
 const MEMORY = 200;
@@ -126,6 +132,14 @@ const LOADS = 201;
 
 const Side = struct { r: [LOCS]u32, memory: u32 = MEMORY, loads: u32 = LOADS, pos: u32 };
 const Condition = struct { term: u32, is: bool };
+const Read = struct {
+    load: u32,
+    spill: bool,
+
+    fn before(_: void, x: Read, y: Read) bool {
+        return if (x.load != y.load) x.load < y.load else @intFromBool(x.spill) < @intFromBool(y.spill);
+    }
+};
 const Path = struct {
     side: Side,
     from: u32,
@@ -154,7 +168,9 @@ const Outcome = union(enum) { next, branch: struct { when: Condition, target: u3
 const thread_kind = std.meta.fieldIndex(check.Patches, "thread_addr").?;
 /// Registers that a thread-local's address may change apart from x0: x16, x17, x30, and the vectors from 16 up.
 const thread_lost: u64 = 1 << 16 | 1 << 17 | 1 << 30 | @as(u64, 0xffff_0000) << check.FP;
-const Note = union(enum) { call: u32, address: struct { rd: u8, kind: u32, value: u32 } };
+/// What a patch says of a word. An address is one step of several words: the first says which address, the rest are
+/// `inside`.
+const Note = union(enum) { call: u32, address: struct { rd: u8, kind: u32, value: u32 }, inside };
 
 pub fn prove(a: Allocator, in: Input) Error!void {
     if (@import("builtin").is_test) if (witness) |w| w.see(w, in);
@@ -228,9 +244,11 @@ const Check = struct {
     /// The landing pad of each call, by its place in both lists.
     landing: []u32,
     notes: [2][]const ?Note,
-    terms: std.ArrayListUnmanaged(Term) = .empty,
+    terms: ArrayListUnmanaged(Term) = .empty,
     /// The stores that come after a new one in the one order, the last first.
-    later: std.ArrayListUnmanaged(u32) = .empty,
+    later: ArrayListUnmanaged(u32) = .empty,
+    /// The loads of a side, while `ordered` sorts them.
+    reads: ArrayListUnmanaged(Read) = .empty,
     /// Open addressing over `terms`. Zero is empty: that id is the symbol of a register.
     slots: []u32 = &.{},
     path: *const Path = undefined,
@@ -423,13 +441,11 @@ const Check = struct {
                 const size: u32 = if (kind == 0) 1 else if (kind == thread_kind) 4 else 2;
                 if (p.pos + size > prog.words.len) return c.fail(.wrong_patch);
                 for (p.pos..p.pos + size) |i| if (prog.words[i] != NOP or out[i] != null) return c.fail(.wrong_patch);
-                @memset(
-                    out[p.pos..][0..size],
-                    if (kind == 0)
-                        .{ .call = p.value }
-                    else
-                        .{ .address = .{ .rd = p.rd, .kind = kind, .value = p.value } },
-                );
+                @memset(out[p.pos..][0..size], .inside);
+                out[p.pos] = if (kind == 0)
+                    .{ .call = p.value }
+                else
+                    .{ .address = .{ .rd = p.rd, .kind = kind, .value = p.value } };
             }
         }
         return out;
@@ -506,6 +522,7 @@ const Check = struct {
                 set(s, v.rd, symbol);
                 return .next;
             },
+            .inside => return c.fail(.wrong_patch),
             .call => |callee| {
                 try c.call(new, p, s, pos, used, try c.term(.{ .tag = .call, .k = callee }));
                 return .next;
@@ -743,19 +760,30 @@ const Check = struct {
         while (top.tag == .store and c.apart(top, at, width)) top = c.terms.items[top.a];
         if (top.tag == .store and top.b == at and top.k == 8 and width == 8) return top.c;
         const v = try c.term(.{ .tag = .load, .a = s.memory, .b = at, .k = width });
-        s.loads = try c.seen(s.loads, s.memory, v, spill);
+        s.loads = try c.term(.{ .tag = .seen_load, .a = s.loads, .b = v, .k = @intFromBool(spill) });
         return v;
     }
 
-    /// Loads with nothing written between them have one order here, whatever that in the code is: the processor does
-    /// not keep it either. What needs one is an acquire load, and `memory` counts that as a write.
-    fn seen(c: *Check, loads: u32, memory_in: u32, v: u32, spill: bool) Error!u32 {
-        const last = c.terms.items[loads];
-        // Re-reading a stack vector is one observation. The term includes memory, address and width.
-        if (spill and last.tag == .seen_load and last.b == v) return loads;
-        if (last.tag == .seen_load and last.b > v and c.terms.items[last.b].a == memory_in)
-            return c.term(.{ .tag = .seen_load, .a = try c.seen(last.a, memory_in, v, spill), .b = last.b });
-        return c.term(.{ .tag = .seen_load, .a = loads, .b = v });
+    /// The loads of a side in one order, whatever theirs in the code is: the processor does not keep it either. The
+    /// term of a load names the memory that it read, so the writes between two loads still count. What needs an order
+    /// is an acquire load, and `memory` counts that as a write.
+    fn ordered(c: *Check, s: *const Side) Error!u32 {
+        c.reads.clearRetainingCapacity();
+        var out = s.loads;
+        while (c.terms.items[out].tag == .seen_load) {
+            const t = c.terms.items[out];
+            try c.reads.append(c.a, .{ .load = t.b, .spill = t.k != 0 });
+            out = t.a;
+        }
+        std.mem.sort(Read, c.reads.items, {}, Read.before);
+        var last: u32 = NONE;
+        for (c.reads.items) |x| {
+            // To read a stack vector again is no observation of its own. The term has memory, address and width.
+            if (x.spill and x.load == last) continue;
+            out = try c.term(.{ .tag = .seen_load, .a = out, .b = x.load });
+            last = x.load;
+        }
+        return out;
     }
 
     /// The new words' calls take their facts from the old ones, in order.
@@ -780,7 +808,7 @@ const Check = struct {
             }
         }
         var id = try c.term(.{ .tag = .argument, .a = callee, .b = s.memory, .c = s.r[SP] });
-        id = try c.term(.{ .tag = .argument, .a = id, .b = s.loads });
+        id = try c.term(.{ .tag = .argument, .a = id, .b = try c.ordered(s) });
         var m = facts.reads;
         while (m != 0) : (m &= m - 1) id = try c.term(.{ .tag = .argument, .a = id, .b = s.r[@ctz(m)] });
         s.memory = try c.term(.{ .tag = .after, .a = id, .k = LOCS });
@@ -868,7 +896,7 @@ const Check = struct {
                 if (p.n_calls != 0 and c.landing[p.calls[0]] != NONE) {
                     read |= c.live[c.in.old.landings[c.landing[p.calls[0]]].pad];
                 }
-                if (c.differs(p, &s, read, used)) |kind| {
+                if (try c.differs(p, &s, read, used)) |kind| {
                     c.fault.kind = kind;
                 } else return;
             }
@@ -881,16 +909,16 @@ const Check = struct {
                 .end => |e| {
                     if (!std.meta.eql(e, end)) return c.fail(if (c.fault.kind == .none) .wrong_end else c.fault.kind);
                     const read: Mask = if (e == .ret) @as(Mask, c.in.returned) | 1 << SP else 0;
-                    return c.fail(c.differs(p, &s, read, used) orelse return);
+                    return c.fail(try c.differs(p, &s, read, used) orelse return);
                 },
             }
         }
     }
 
-    fn differs(c: *Check, p: *const Path, s: *const Side, read: Mask, used: u32) ?@FieldType(Fault, "kind") {
+    fn differs(c: *Check, p: *const Path, s: *const Side, read: Mask, used: u32) Error!?@FieldType(Fault, "kind") {
         if (used != p.n_calls) return .wrong_call;
         if (s.memory != p.side.memory) return .wrong_memory;
-        if (s.loads != p.side.loads) return .wrong_loads;
+        if (try c.ordered(s) != try c.ordered(&p.side)) return .wrong_loads;
         var m = read;
         while (m != 0) : (m &= m - 1) {
             if (s.r[@ctz(m)] != p.side.r[@ctz(m)]) {
@@ -905,14 +933,18 @@ const Check = struct {
 
     const Block = struct { first: u32, gen: Mask = 0, kill: Mask = 0, next: [2]u32 = .{ NONE, NONE }, in: Mask = 0 };
 
-    /// The words at which a path of the old words starts, and one more for their end.
+    /// The words at which a block of the old words starts, and one more for their end. A path starts at those that have
+    /// a place.
     fn leaders(c: *Check) Error![]bool {
         const n: u32 = @intCast(c.in.old.words.len);
         const leader = try c.a.alloc(bool, n + 1);
         @memset(leader, false);
         leader[0] = true;
         var pos: u32 = 0;
+        var first: u32 = 0;
         while (pos < n) : (pos += 1) {
+            if (pos - first >= path_words and c.divides(pos)) leader[pos] = true;
+            if (leader[pos]) first = pos;
             const x = try c.fetch(false, pos);
             if (x.kind == .jump or x.kind == .cond) leader[try c.target(false, x)] = true;
             // Cutting after each call keeps a path short, however many calls a block has.
@@ -924,12 +956,19 @@ const Check = struct {
         return leader;
     }
 
+    /// Whether a long block may be divided before the old word `pos`: it starts a step, and both programs are in one
+    /// state.
+    fn divides(c: *const Check, pos: u32) bool {
+        if (c.notes[0][pos]) |x| if (x == .inside) return false;
+        return c.in.cuts[pos] != NONE;
+    }
+
     fn shape(c: *Check) Error!void {
         const n: u32 = @intCast(c.in.old.words.len);
         const leader = try c.leaders();
         c.cut = leader[0..n];
         c.live = try c.a.alloc(Mask, n);
-        var blocks: std.ArrayListUnmanaged(Block) = .empty;
+        var blocks: ArrayListUnmanaged(Block) = .empty;
         const block_at = try c.a.alloc(u32, n + 1);
         @memset(block_at, NONE);
         var pos: u32 = 0;

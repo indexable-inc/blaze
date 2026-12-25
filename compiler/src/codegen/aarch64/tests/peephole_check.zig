@@ -5,6 +5,8 @@ const SP = @import("../../aarch64.zig").SP;
 const ph = @import("../peephole.zig");
 const proof = @import("../peephole_check.zig");
 const Patches = @import("../../regalloc_check.zig").Patches;
+const debug = std.debug;
+const heap = std.heap;
 const testing = std.testing;
 
 /// X0 and everything that a callee keeps.
@@ -57,7 +59,13 @@ pub fn harmless(word: u32, bit: u5) bool {
         word & 0xFF80001F == 0xF200001F and bit < 5 or word & 0xFF20001F == 0xEB00001F and bit < 5;
 }
 
-const Rewrite = struct { name: []const u8, old: []const u32, live: u64 = returned, same: u32 = 0 };
+const Rewrite = struct {
+    name: []const u8,
+    old: []const u32,
+    live: u64 = returned,
+    last_use: []const u32 = &.{},
+    same: u32 = 0,
+};
 const rewrites = [_]Rewrite{
     .{
         .name = "vector reload",
@@ -220,6 +228,18 @@ const rewrites = [_]Rewrite{
         enc.movz(9, 1, 0),  enc.movk(9, 2, 1), enc.movk(9, 3, 2), enc.movk(9, 4, 3), enc.subsImm(0, 0, 1),
         enc.bCond(.ne, -2), enc.movReg(1, 1),  enc.RET,
     } },
+    .{ .name = "carry branch", .last_use = &.{1}, .old = &.{
+        enc.addsReg(1, 1, 2),       enc.adcReg(9, 31, 31), enc.cbnz(9, 3), enc.addImm(1, 1, 1, false),
+        enc.addImm(1, 1, 4, false), enc.movReg(0, 1),      enc.RET,
+    } },
+    .{ .name = "bit branch", .last_use = &.{0}, .old = &.{
+        enc.andImm(9, 1, enc.encodeLogicalImm64(1 << 31).?),
+        enc.cbnz(9, 3),
+        enc.addImm(2, 2, 1, false),
+        enc.addImm(2, 2, 4, false),
+        enc.movReg(0, 2),
+        enc.RET,
+    } },
     // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
     .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
         enc.ldaxp(6, 7, 1),      enc.cmpReg(6, 2),       enc.ccmpReg(7, 3, .eq, 0), enc.csel(9, 4, 6, .eq),
@@ -233,10 +253,10 @@ test "peephole every rewrite is proved and every flipped bit in its words is ref
     var flips: usize = 0;
     var missed: usize = 0;
     for (rewrites) |r| {
-        errdefer std.debug.print("rewrite {s}\n", .{r.name});
-        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer debug.print("rewrite {s}\n", .{r.name});
+        var arena = heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const made = try optimized(arena.allocator(), r.old, .{});
+        const made = try optimized(arena.allocator(), r.old, .{ .last_use = r.last_use });
         const words = made.words;
         var in = made.in;
         in.returned = r.live;
@@ -248,7 +268,7 @@ test "peephole every rewrite is proved and every flipped bit in its words is ref
                 defer words[k] = word;
                 flips += 1;
                 if (!harmless(word, @intCast(bit)) and words[k] != r.same and !try refused(in)) {
-                    std.debug.print("{s}: word {d} 0x{x} passed as 0x{x}\n", .{ r.name, k, word, words[k] });
+                    debug.print("{s}: word {d} 0x{x} passed as 0x{x}\n", .{ r.name, k, word, words[k] });
                     missed += 1;
                 }
             }
@@ -256,6 +276,31 @@ test "peephole every rewrite is proved and every flipped bit in its words is ref
     }
     try testing.expectEqual(0, missed);
     try testing.expect(flips > 1000);
+}
+
+test "peephole check divides a long block before or after a rewrite, never inside of it" {
+    // Whatever word of a rewrite stands where a path should end, the proof holds and a wrong last word is found. Behind
+    // a branch in it a path starts anyway.
+    for (rewrites) |r| {
+        for (0..r.old.len) |back| {
+            errdefer debug.print("rewrite {s}, {d} words back\n", .{ r.name, back });
+            var arena = heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const before = proof.path_words - back;
+            const old = try a.alloc(u32, before + r.old.len);
+            @memset(old, enc.NOP);
+            @memcpy(old[before..], r.old);
+            const last_use = try a.dupe(u32, r.last_use);
+            for (last_use) |*at| at.* += @intCast(before);
+            const made = try optimized(a, old, .{ .last_use = last_use });
+            var in = made.in;
+            in.returned = r.live;
+            try proof.prove(a, in);
+            made.words[made.words.len - 1] = enc.brk(77);
+            try testing.expect(try refused(in));
+        }
+    }
 }
 
 test "peephole check refuses each unproved side condition" {
@@ -268,7 +313,7 @@ test "peephole check refuses each unproved side condition" {
         cuts: []const u32,
         calls: []const proof.Call = &.{},
     };
-    const none = std.math.maxInt(u32);
+    const none = ph.NONE;
     for ([_]Case{
         .{
             .name = "temporary read again",
@@ -414,7 +459,7 @@ test "peephole check refuses each unproved side condition" {
         },
         .{ .name = "wrong exit", .old = &.{enc.brk(3)}, .new = &.{enc.brk(4)}, .cuts = &.{0} },
     }) |c| {
-        errdefer std.debug.print("side condition: {s}\n", .{c.name});
+        errdefer debug.print("side condition: {s}\n", .{c.name});
         const same = proof.Input{
             .old = .{ .words = c.old },
             .new = .{ .words = c.old },
@@ -453,11 +498,61 @@ test "peephole check follows any number of calls in one block" {
     }
 }
 
+test "peephole check never divides the words of an address" {
+    const at = proof.path_words - 1;
+    // The second word of the address is where a path should end.
+    inline for (.{
+        .{ 2, Patches{ .fn_ptr = &.{.{ .pos = at, .rd = 0, .value = 9 }} } },
+        .{ 4, Patches{ .thread_addr = &.{.{ .pos = at, .rd = 0, .value = 9 }} } },
+    }) |case| {
+        const size, const patches = case;
+        const words = @as([at + size]u32, @splat(enc.NOP)) ++ [1]u32{enc.RET};
+        const cuts = identity(words.len);
+        const program = proof.Program{ .words = &words, .patches = patches };
+        try proof.prove(testing.allocator, .{ .old = program, .new = program, .returned = 1, .cuts = &cuts });
+    }
+}
+
+test "peephole check needs little memory for a long block of stores or loads" {
+    const n = 2000;
+    // Each store goes before all others in the order of the check, so a block of them without a border is quadratic.
+    var stores: [n + 1]u32 = undefined;
+    for (stores[0..n], 0..) |*w, i| w.* = enc.str64Imm(3, 2, @intCast(4000 - 2 * i));
+    // Loads that the peephole moved have no place, so nothing divides them.
+    var loads: [n + 1]u32 = undefined;
+    for (loads[0..n], 0..) |*w, i| w.* = enc.ldr64Imm(31, 2, @intCast(2 * i));
+    stores[n] = enc.RET;
+    loads[n] = enc.RET;
+    var turned = loads;
+    std.mem.reverse(u32, turned[0..n]);
+    const places = identity(n + 1);
+    const nowhere = [1]u32{0} ++ @as([n]u32, @splat(ph.NONE));
+    const room = try testing.allocator.alloc(u8, 8 << 20);
+    defer testing.allocator.free(room);
+    for ([_]struct { old: []const u32, new: []const u32, cuts: []const u32, wrong: u32 }{
+        .{ .old = &stores, .new = &stores, .cuts = &places, .wrong = enc.str64Imm(4, 2, 2000) },
+        .{ .old = &loads, .new = &turned, .cuts = &nowhere, .wrong = enc.ldr64Imm(31, 2, 1) },
+    }) |case| {
+        var small = heap.FixedBufferAllocator.init(room);
+        var in = proof.Input{
+            .old = .{ .words = case.old },
+            .new = .{ .words = case.new },
+            .returned = returned,
+            .cuts = case.cuts,
+        };
+        try proof.prove(small.allocator(), in);
+        var other: [n + 1]u32 = case.new[0 .. n + 1].*;
+        other[n / 2] = case.wrong;
+        in.new.words = &other;
+        try testing.expect(try refused(in));
+    }
+}
+
 test "peephole check sees a wrong last use and a relocation left behind" {
     const a = testing.allocator;
     // The claim that word 0 has one reader is false: word 2 reads it too.
     const old = [_]u32{ enc.mulReg(9, 1, 2), enc.addReg(0, 0, 9), enc.addReg(0, 0, 9), enc.RET };
-    var arena = std.heap.ArenaAllocator.init(a);
+    var arena = heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const false_use = try optimized(arena.allocator(), &old, .{ .last_use = &.{0} });
     try testing.expectEqual(3, false_use.words.len);
