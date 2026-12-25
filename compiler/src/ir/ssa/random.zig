@@ -172,6 +172,11 @@ pub const Run = struct {
     loud: bool,
 };
 
+/// Replay a regression through the same generator and interpreter as the random suite.
+pub fn replay(a: Allocator, seed: u64, one: anytype) !void {
+    _ = try single(a, seed, one, false);
+}
+
 fn single(a: Allocator, seed: u64, one: anytype, loud: bool) !usize {
     // A crash says no more than what the runner knows.
     const runner = @import("root");

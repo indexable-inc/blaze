@@ -1713,7 +1713,9 @@ pub fn For(comptime Isa: type) type {
                 written |= @as(u28, 1) << @intCast(k);
             };
 
-            const compared = c.answers();
+            const overflow = ssa.overflow.group(c.in.f, c.first, c.last - 1) != null;
+            const flags = c.s.regs[FLAGS];
+            const compared = c.answers(overflow);
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
@@ -1722,6 +1724,14 @@ pub fn For(comptime Isa: type) type {
                 if (!op.producesValue() or tys[i] == .void) continue;
                 const loc = c.home(i) orelse continue;
                 const cell = c.at(loc);
+                if (overflow) {
+                    // Both results depend on the same operands. The arithmetic
+                    // writes its word and flags together. A boolean written
+                    // after that may reuse any register, even the word's.
+                    if (!compared or cell.tag != .temp) continue;
+                    const result = if (cell.val > flags.val) c.last - 1 else c.first;
+                    if (i != result) continue;
+                }
                 if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1 and !(compared and op != .select)) return c.fail(.result_not_in_home, loc, i, cell);
                 if (op == .load64) loads += 1;
             }
@@ -1732,11 +1742,10 @@ pub fn For(comptime Isa: type) type {
 
         /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on they are
         /// a place of that value.
-        fn answers(c: *Self) bool {
+        fn answers(c: *Self, overflow: bool) bool {
             const i = c.last - 1;
             // Arithmetic can produce its carry or its signed overflow flag alongside its result.
-            if (c.first != i and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub)) and
-                ssa.overflow.group(c.in.f, c.first, i) == null) return false;
+            if (c.first != i and !overflow and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub))) return false;
             const v = switch (c.ops[i]) {
                 .adds_c, .subs_b => i,
                 .select => c.lhs[i],
