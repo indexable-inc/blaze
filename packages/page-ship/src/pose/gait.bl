@@ -290,7 +290,7 @@ impl Gait {
         } else { forward };
         let lane = if stair { Some(crate::deck::node(q.path.n)[1]) } else { None };
         let center = stance(rig,lane);
-        let ground = |at:Vec3| {
+        let plan = |at:Vec3| {
             let support = if stair { landing(at,lane) } else { approach(at,rig.origin) };
             over_coils(support,rig,0.0)
         };
@@ -358,7 +358,7 @@ impl Gait {
                 // Kovar et al., Footskate Cleanup for Motion Capture Editing.
                 // One fixed constraint throughout stance, including heel strike.
                 let point = if self.walking { self.planted[i].unwrap_or(self.goal[i]) }
-                    else { ground(aim(lead-k*length)) };
+                    else { plan(aim(lead-k*length)) };
                 let point = if supporting { point } else { adjacent(point,other,lane) };
                 self.planted[i] = Some(point);
                 point
@@ -367,21 +367,21 @@ impl Gait {
                 let target = aim(lead+length*(1.0-k));
                 if let Some(point) = self.planted[i].take() {
                     self.lift_off[i] = point;
-                    self.goal[i] = ground(target);
+                    self.goal[i] = plan(target);
                 } else if !self.walking {
-                    self.lift_off[i] = ground(aim(lead-k*length));
-                    self.goal[i] = ground(target);
+                    self.lift_off[i] = plan(aim(lead-k*length));
+                    self.goal[i] = plan(target);
                 } else if cycle(previous+i as f64*0.5)<contact {
                     // The last landing was interrupted. The old lift-off
                     // is now a full stride behind the moving boot.
                     self.lift_off[i] = Vec3::from_array(pose.soles[i].map(|x|x as f64));
-                    self.goal[i] = ground(target);
+                    self.goal[i] = plan(target);
                 } else if dt>0.0 && u<0.80 {
                     // Balance corrections change the next landing site, never
                     // the support boot (Hof et al., 2010). Commit before contact.
                     let k = physics::response(12.0,dt);
                     let aim = self.goal[i]+(target-self.goal[i])*k;
-                    self.goal[i] = ground(Vec3::new(aim.x,aim.y,target.z));
+                    self.goal[i] = plan(Vec3::new(aim.x,aim.y,target.z));
                 }
                 let end = adjacent(self.goal[i],other,lane);
                 let foot = swing(self.lift_off[i],end,u,0.095+0.11*run,stair);
@@ -400,12 +400,16 @@ impl Gait {
             let limited = fit(at,rig,q,side,base);
             let keep = planted && (secure(at,side) || stair && base==rig.origin && (at-limited).length()<0.055);
             let mut foot = if limited==at || keep { at } else {
-                let support = adjacent(ground(Vec3::new(limited.x,limited.y,rig.origin.z)),other,lane);
+                // The prediction may choose a nearer tread. Once the
+                // legs have been separated, sample under the fitted
+                // footprint without redirecting it across the midline.
+                let below = Vec3::new(limited.x,limited.y,rig.origin.z);
+                let support = adjacent(over_coils(landing(below,lane),rig,0.0),other,lane);
                 if self.planted[i].is_some() {
                     if planted {
                         self.planted[i] = None;
                         self.lift_off[i] = support;
-                        self.goal[i] = ground(aim(lead*0.5));
+                        self.goal[i] = plan(aim(lead*0.5));
                         support+Vec3::new(0.0,0.0,0.085*rig.size)
                     } else {
                         self.planted[i] = Some(support);
