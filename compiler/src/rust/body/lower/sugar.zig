@@ -246,8 +246,7 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     for (params, pats) |*out, pat| out.pat = pat;
     const ret = try b.optType(x.ret);
     b.scope.fails = b.tree().fails(x.ret) != null;
-    const inner = try b.expr(x.body);
-    const whole = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const whole = try parameterBody(b, x.body, deferred);
     const body = if (b.scope.fails) try succeed(b, x.body, whole) else whole;
     return store(b, .{ .def = def, .moved = moved, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
 }
@@ -281,6 +280,22 @@ pub fn deferredParameters(b: anytype, params: []P, looks: ?[]const h.Look, is_as
         if (look != .moves or (is_async and !b.simple(p.*))) try deferPattern(b, p, look);
     }
     return .{ .start = start, .len = @intCast(b.stmts.items.len - start) };
+}
+
+/// A function and a closure end the temporaries of their body before their
+/// parameters. Keep that boundary when a pattern needs a binding statement.
+pub fn parameterBody(b: anytype, body: I, deferred: h.Range(h.Stmt)) Error!E {
+    const inner = try b.expr(body);
+    if (deferred.len == 0) return inner;
+    std.debug.assert(deferred.start < b.stmts.items.len);
+    std.debug.assert(deferred.len <= b.stmts.items.len - deferred.start);
+    return b.push(body, .{ .block = .{
+        .stmts = deferred,
+        .tail = .of(inner),
+        .is_unsafe = false,
+        .labelled = false,
+        .parameter_scope = true,
+    } });
 }
 
 fn deferPattern(b: anytype, p: *P, look: h.Look) Error!void {

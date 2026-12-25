@@ -122,7 +122,17 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr, look: Look = .moves },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource, look: Look = .moves },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { record_update: bool = false, stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: bool = false },
+    block: struct {
+        record_update: bool = false,
+        stmts: Range(Stmt),
+        tail: Opt(Expr),
+        is_unsafe: bool,
+        grant: @import("../syntax/hazard.zig").Set = .all,
+        labelled: bool,
+        with: bool = false,
+        /// The compiler binds patterns here. The tail is the entire written body.
+        parameter_scope: bool = false,
+    },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },

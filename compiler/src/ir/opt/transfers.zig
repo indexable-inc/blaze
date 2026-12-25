@@ -151,19 +151,28 @@ fn compare(a: Allocator, params: []const ssa.IrType) !ssa.Function {
         b.switchToBlock(done);
         first = end;
     }
-    try b.jump(small);
+    // An incomplete tail fits the last vector. Its overlap with the loop
+    // compared equal, and this way a small input needs no offset or mask.
+    const same = try b.createBlock();
+    const tail = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, n, first), same, tail);
+    b.switchToBlock(same);
+    try b.ret(zero);
+    b.switchToBlock(tail);
+    const at = try b.sub(n, try b.constU64(16));
+    const last = try differences(&b, try b.gep(left, at, 1), try b.gep(right, at, 1), 16);
+    try b.ret(try b.cmp(.cmp_ne, try b.v128(.vsum_u8x16, last, ssa.NONE), zero));
     b.switchToBlock(different);
     try b.ret(try b.constU64(1));
     b.switchToBlock(small);
-    const at = try b.bitAnd(n, try b.constU64(~@as(u64, 15)));
-    try short(&b, try b.gep(left, at, 1), try b.gep(right, at, 1), try b.bitAnd(n, try b.constU64(15)), zero);
+    try short(&b, left, right, n, zero, different);
     for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
     return b.finish();
 }
 
 /// When width <= n < 2 * width, the first and last words cover the range.
-/// They may overlap, but neither load leaves it and OR ignores repeated differences.
-fn short(b: *ssa.SsaBuilder, x: Id, y: Id, n: Id, zero: Id) !void {
+/// Read the overlapping last word only when the first pair agrees.
+fn short(b: *ssa.SsaBuilder, x: Id, y: Id, n: Id, zero: Id, different: ssa.BlockId) !void {
     const B = ssa.SsaBuilder;
     inline for (.{ 8, 4, 2, 1 }, .{ B.load64, B.load32, B.load16, B.load8 }) |width, read| {
         const yes = try b.createBlock();
@@ -171,14 +180,18 @@ fn short(b: *ssa.SsaBuilder, x: Id, y: Id, n: Id, zero: Id) !void {
         const size = try b.constU64(width);
         try b.branch(try b.cmp(.cmp_ult, n, size), less, yes);
         b.switchToBlock(yes);
-        var bits = try b.bitXor(try read(b, x, 0), try read(b, y, 0));
+        const mismatch = try b.cmp(.cmp_ne, try read(b, x, 0), try read(b, y, 0));
         if (width > 1) {
+            const check = try b.createBlock();
+            try b.branch(mismatch, different, check);
+            b.switchToBlock(check);
             const last = try b.sub(n, size);
             const left = try read(b, try b.gep(x, last, 1), 0);
             const right = try read(b, try b.gep(y, last, 1), 0);
-            bits = try b.bitOr(bits, try b.bitXor(left, right));
+            try b.ret(try b.cmp(.cmp_ne, left, right));
+        } else {
+            try b.ret(mismatch);
         }
-        try b.ret(try b.cmp(.cmp_ne, bits, zero));
         b.switchToBlock(less);
     }
     try b.ret(zero);
@@ -431,10 +444,18 @@ test "dynamic byte equality shares one vector loop without losing ordering" {
         right.off = 7;
         const args = [_]ssa.Interp.Value{ .{ .slot = left }, .{ .slot = right }, .{ .word = n } };
         for (0..n) |i| for (args[0..2]) |side| try run_bytes.store(side, @intCast(i), 1, .{ .word = i % 251 });
+        const before = run_bytes.fuel;
         try t.expectEqual(1, try (try run_bytes.call(0, &args)).bits());
+        const equal_steps = before - run_bytes.fuel;
         for ([_]u32{ 0, 15, 16, group - 1, group, n / 2, n -| 1 }) |at| {
             if (at >= n) continue;
             try run_bytes.store(args[1], at, 1, .{ .word = 255 });
+            // A mismatch in the first word of an overlapping pair skips the second.
+            if (at == 0 and n > 1 and n < 16) {
+                const start = run_bytes.fuel;
+                try t.expectEqual(0, try (try run_bytes.call(0, &args)).bits());
+                try t.expect(start - run_bytes.fuel < equal_steps);
+            }
             try t.expectEqual(1, try (try run_bytes.call(1, &args)).bits());
             try run_bytes.store(args[1], at, 1, .{ .word = at % 251 });
         }

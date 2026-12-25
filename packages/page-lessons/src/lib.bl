@@ -48,8 +48,8 @@ pub fn next_effect(mut lessons: Lessons) -> Option<(u32, f64, f64, f64, f64)> {
     let i = effects.next;
     if i >= effects.removed { return None; }
     effects.next += 3;
-    let side = (i * 37 % 60) as f64 - 30.0;
-    Some((TICK, 0.3, 0.8 + (i % 5) as f64 * 0.15, side / 40.0, 0.5 + i as f64 * 0.012))
+    let (side, delay) = upgrade::fall(i);
+    Some((TICK, 0.3, 0.8 + (i % 5) as f64 * 0.15, side / 40.0, 0.5 + delay as f64 * 0.001))
 }
 
 fn say(out: &mut impl core::fmt::Write, id: &str, ok: bool, text: core::fmt::Arguments) -> core::fmt::Result {
@@ -84,8 +84,8 @@ impl Lessons {
                 let old = self.age;
                 self.age = (old + 1) % upgrade::AGES.len();
                 self.effects.strike(KEY, 0.7, 1.4);
-                self.effects.removed = upgrade::removed(old, self.age)?;
-                upgrade::show(mut *out, self.age)
+                self.effects.removed = upgrade::show(mut *out, old, self.age)?;
+                Ok(())
             }
             117 | 118 => {
                 // Encode the initial +1 as zero so the whole page can start in zeroed memory.

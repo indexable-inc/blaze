@@ -89,10 +89,10 @@ pub const Rows = struct {
         r.closed[i] = true;
     }
 };
-const Iterator = struct {
+pub const Iterator = struct {
     words: []const u64,
     at: usize = 0,
-    fn next(it: *Iterator) ?usize {
+    pub fn next(it: *Iterator) ?usize {
         while (it.at < 64 * it.words.len) {
             const word = it.words[it.at / 64] >> @truncate(it.at);
             if (word == 0) {

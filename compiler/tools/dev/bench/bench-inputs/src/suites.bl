@@ -76,6 +76,37 @@ fn table(scale: u64, separator: char) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// The planned bcsv suite has no quoted fixture. Use the same row count and
+/// generator as the tables above, with CRLF records and multiline notes.
+fn quoted(scale: u64) -> Vec<u8> {
+    quoted_rows(rows(scale, 500_000))
+}
+
+fn quoted_rows(count: u64) -> Vec<u8> {
+    let mut lcg = Lcg { a: 73, b: 31 };
+    let mut out = String::from("id,region,amount,note\r\n");
+    for i in 1..=count {
+        let r = lcg.next();
+        let (region, note) = match r % 4 {
+            0 => ("us-east", "\"Portland, ME\""),
+            1 => ("eu-west", ""),
+            2 => ("ap-east", "\"東京\r\n受付\""),
+            _ => ("eu-central", "\"café \"\"West\"\"\""),
+        };
+        out.push_str(&format!("{i},{region},{},{note}\r\n", r % 100_000));
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn quoted_rows_have_crlf_inside_and_between_records() {
+    let first = "id,region,amount,note\r\n1,us-east,77624,\"Portland, ME\"\r\n";
+    assert_eq!(quoted(0), first.as_bytes());
+    let sample = format!("{first}2,eu-central,34875,\"café \"\"West\"\"\"\r\n\
+        3,ap-east,76250,\"東京\r\n受付\"\r\n4,eu-west,4613,\r\n");
+    assert_eq!(quoted_rows(4), sample.as_bytes());
+}
+
 /// `old50k.txt`, or `new50k.txt` with its changed, deleted and inserted lines.
 fn edited(scale: u64, new: bool) -> Vec<u8> {
     let mut out = String::new();

@@ -41,6 +41,20 @@ fn lesson_events_follow_the_operation_that_actually_happened() {
 }
 
 #[test]
+fn upgrades_match_each_repeated_token_once() {
+    let mut s = Lessons::default();
+    for (first, count) in [("[null,2,null,5,6,7,8,10,11,12", 7), ("[0,1,2,3", 18), ("[null,null,1", 6)] {
+        let patch = step(mut s, 116, 0);
+        assert!(patch.contains(r#"data-layout=":scope > span""#));
+        assert!(patch.contains(&std::format!("\"from\":{first}")));
+        assert_eq!(patch.matches("\"duration\":620").count(), count);
+        assert_eq!(s.effects.removed, count);
+        assert!(patch.contains("\"delay\":160"));
+        assert!(patch.contains("scale(1.12)"));
+    }
+}
+
+#[test]
 fn an_upgrade_marks_every_third_removed_token_in_order() {
     let mut s = Lessons::default();
     for removed in [7, 18, 6] {
@@ -95,7 +109,9 @@ fn project_motion_follows_definitions_across_renames_and_layouts() {
             assert!(!patch.contains("data-layout="));
             continue;
         }
-        assert!(patch.contains(r#"data-layout=".n[data-id]" data-move-ms="520" data-enter-ms="240" data-scale=".2" data-easing="cubic-bezier(.25,.9,.3,1)" data-threshold="1""#));
+        assert!(patch.contains(r#"data-layout=".n[data-id]" data-threshold="1" data-motion='"#));
+        assert!(patch.contains(r#""move":{"duration":520,"easing":"cubic-bezier(.25,.9,.3,1)"}"#));
+        assert!(patch.contains(r#""enter":[[{"transform":"scale(.2)"},{"transform":"none"}],{"duration":240}]"#));
         for (i, name) in ["price", "tax", "amount", "receipt", "pay", "refund"].iter().enumerate() {
             let key = std::format!("data-id=\"{}\"", i + 1);
             let (_, label) = patch.split_once(key.as_str()).unwrap();
