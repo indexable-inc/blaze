@@ -10,7 +10,7 @@ const decoder = new TextDecoder('utf-8', {fatal: true});
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 
 import {graphics} from './cloth.js';
-import {ocean} from './gl.js';
+import {ocean} from './ocean.js';
 import {cadGraphics} from './cad.js';
 import {blockGraphics} from './blocks.js';
 import {cityGraphics} from './city.js';

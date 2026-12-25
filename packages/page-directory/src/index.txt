@@ -71,6 +71,12 @@ packages/cad		Graphics & maths	Model solid parts in 3D
 packages/cad-cloth		Graphics & maths	Draft sewing patterns and simulate fabric
 packages/cad-print		Graphics & maths	Check parts for 3D printing
 packages/cad-mesh		Graphics & maths	Turn solids into triangle meshes
+packages/figure		Graphics & maths	Pose and dress people with articulated hands and feet
+packages/figure-cad		Graphics & maths	Fit solid parts to a moving character in an ECS world
+packages/physics	damped springs and motion integration	Graphics & maths	Move springs, wind-loaded panels and weighted lines
+packages/strand		Graphics & maths	Trace tapered cables between two attachments
+packages/ocean	deep-water waves and wind	Graphics & maths	Estimate the water surface beneath a moving hull
+packages/npc	npc actions and priority selection	Graphics & maths	Rank available tasks for each character
 packages/pbr		Graphics & maths	Render materials with physically based lighting
 packages/gpu		Graphics & maths	Write GPU shaders in Blaze
 packages/image	png	Graphics & maths	Read and write PNG images
@@ -312,9 +318,7 @@ packages/miniz
 packages/module_region	module lifetimes and stable backing
 packages/name
 packages/newtype	newtypes and affine offsets
-packages/npc	npc actions and priority selection
 packages/objc
-packages/ocean	deep-water waves and wind
 packages/opener
 packages/order
 packages/output
@@ -339,7 +343,6 @@ packages/path
 packages/paths	blaze home and checkout paths
 packages/pattern_domain	interval, semver and cidr pattern domains
 packages/phf	phf
-packages/physics	damped springs and motion integration
 packages/pieces
 packages/pins
 packages/portable-pgo	portable PGO profiles

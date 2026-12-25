@@ -24,6 +24,53 @@ impl Sea {
     }
 }
 
+/// Least-squares water level at the origin and rise per metre along each axis.
+type Surface(height: f64, slope: [f64;2])
+
+/// Sample a footprint from buoys or a height field. Collinear sites cannot
+/// determine a surface. Center first so the fit also works in world coordinates.
+fn surface<const N: usize>(sites: [[f64;2];N], heights: [f64;N]) -> Option<Surface> {
+    if N < 3 { return None; }
+    let (mut x0,mut y0,mut z0) = (0.0,0.0,0.0);
+    for i in 0..N {
+        x0 += sites[i][0];
+        y0 += sites[i][1];
+        z0 += heights[i];
+    }
+    x0 /= N as f64;
+    y0 /= N as f64;
+    z0 /= N as f64;
+    let (mut xx,mut yy,mut xy,mut xz,mut yz) = (0.0,0.0,0.0,0.0,0.0);
+    for i in 0..N {
+        let x = sites[i][0]-x0;
+        let y = sites[i][1]-y0;
+        let z = heights[i]-z0;
+        xx += x*x;
+        yy += y*y;
+        xy += x*y;
+        xz += x*z;
+        yz += y*z;
+    }
+    let determinant = xx*yy-xy*xy;
+    if determinant <= xx*yy*(16.0*f64::EPSILON) { return None; }
+    let a = (xz*yy-yz*xy)/determinant;
+    let b = (yz*xx-xz*xy)/determinant;
+    let height = z0-a*x0-b*y0;
+    if !height.is_finite() || !a.is_finite() || !b.is_finite() { return None; }
+    Some(Surface(height:height,slope:[a,b]))
+}
+
+#[test]
+fn sample_a_tilted_patch_away_from_the_origin() {
+    let sites = [[2.0,1.0],[3.0,2.0],[2.0,4.0],[4.0,6.0]];
+    let wave = surface(sites,sites.map(|[x,y]| 5.0+x*0.5-y*0.25)).unwrap();
+    assert!((wave.height-5.0).abs()<1e-10);
+    assert!((wave.slope[0]-0.5).abs()<1e-10);
+    assert!((wave.slope[1]+0.25).abs()<1e-10);
+    assert!(surface([[0.0,0.0],[1.0,1.0],[2.0,2.0]],[1.0;3]).is_none());
+    assert!(surface(sites,[0.0,f64::NAN,1.0,0.0]).is_none());
+}
+
 #[test]
 fn two_buoys_sample_the_same_sea() {
     let sea = Sea(wind: 18.0);

@@ -1,0 +1,250 @@
+//! Three 256² patches lie side by side until the final displacement pass.
+//! Each FFT attachment packs two complex transforms, each carrying two real fields.
+//! The wake and the periodic foam mask share the offscreen texture coordinates.
+pub const SOURCE: &str = r#"
+@group(0) @binding(1) var noise: texture_2d<f32>;
+@group(0) @binding(2) var a: texture_2d<f32>;
+@group(0) @binding(3) var b: texture_2d<f32>;
+@group(0) @binding(4) var was: texture_2d<f32>;
+@group(0) @binding(5) var wasArray: texture_2d_array<f32>;
+@group(0) @binding(6) var smoothSampler: sampler;
+
+struct WavePair {
+    @location(0) displacement: vec4f,
+    @location(1) slope: vec4f,
+}
+
+const waveEdge = 256i;
+const waveTau = 6.28318530718;
+
+fn waveRandom(i: u32) -> f32 {
+    let seed = 20261223u + i * 0x6D2B79F5u;
+    var t = (seed ^ (seed >> 15u)) * (1u | seed);
+    t = (t + (t ^ (t >> 7u)) * (61u | t)) ^ t;
+    return f32(t ^ (t >> 14u)) / 4294967296.0;
+}
+
+fn waveNormalPair(i: u32) -> vec2f {
+    let radius = sqrt(-2.0 * log(max(1.0 - waveRandom(i), 1e-9)));
+    let phase = waveTau * waveRandom(i + 1u);
+    return radius * vec2f(cos(phase), sin(phase));
+}
+
+@fragment fn gaussian(q: Quad) -> @location(0) vec4f {
+    let i = 4u * (u32(q.pos.y) * 768u + u32(q.pos.x)) + 1u;
+    return vec4f(waveNormalPair(i), waveNormalPair(i + 2u));
+}
+
+fn waveSquare(x: f32) -> f32 { return x * x; }
+
+fn waveFrequency(k: f32) -> f32 {
+    return sqrt(9.81 * k + 7.4e-5 * k * k * k);
+}
+
+// Wind-driven JONSWAP spectrum with a directional spreading function.
+// The frequency derivative converts energy density to the wave-number grid.
+fn waveVariance(k: vec2f, dk: f32, frequency: f32) -> f32 {
+    let gravity = 9.81;
+    let fetchLength = 130000.0;
+    let peak = 22.0 * pow(gravity * gravity / (u.wind * fetchLength), 1.0 / 3.0);
+    let alpha = 0.076 * pow(u.wind * u.wind / (fetchLength * gravity), 0.22);
+    let width = select(0.09, 0.07, frequency <= peak);
+    let delta = frequency - peak;
+    let crest = exp(-delta * delta / (2.0 * width * width * peak * peak));
+    let energy = (1.0 + 1.6 * smoothstep(12.0, 30.0, u.wind)) * alpha * gravity * gravity
+               / pow(frequency, 5.0) * exp(-1.25 * pow(peak / frequency, 4.0)) * pow(3.3, crest);
+    let magnitude = length(k);
+    let derivative = (gravity + 2.22e-4 * magnitude * magnitude) / (2.0 * frequency);
+    let angle = atan2(k.y, k.x) - u.dir;
+    var spread: f32;
+    if frequency > peak {
+        spread = 9.77 * pow(frequency / peak, -2.33 - 1.45 * (u.wind * peak / gravity - 1.17));
+    } else {
+        spread = 6.97 * pow(frequency / peak, 4.06);
+    }
+    spread = clamp(spread, 1.2, 18.0) + 9.0 * exp(-waveSquare(delta / (peak * 0.35)));
+    let direction = pow(abs(cos(angle * 0.5)), 2.0 * spread) * (0.2821 * sqrt(spread + 0.5) * 1.02 + 0.02);
+    return energy * direction * derivative / magnitude * dk * dk * exp(-magnitude * magnitude * 0.00004);
+}
+
+fn waveProduct(x: vec2f, y: vec2f) -> vec2f {
+    return vec2f(x.x * y.x - x.y * y.y, x.x * y.y + x.y * y.x);
+}
+
+fn wavePack(x: vec2f, y: vec2f) -> vec2f {
+    return vec2f(x.x - y.y, x.y + y.x);
+}
+
+@fragment fn spectrum(q: Quad) -> WavePair {
+    let pixel = vec2i(q.pos.xy);
+    let band = pixel.x / waveEdge;
+    let index = vec2i(pixel.x % waveEdge, pixel.y);
+    let edge = vec2i(waveEdge);
+    let signedIndex = select(index, index - edge, index >= edge / 2);
+    let dk = waveTau / u.size[band];
+    let k = vec2f(signedIndex) * dk;
+    let magnitude = length(k);
+    if u.wind <= 0.0 || magnitude < max(u.cut[band], 1e-6) || magnitude >= u.cut[band + 1]
+        || any(index == edge / 2) {
+        return WavePair();
+    }
+
+    // Combine opposite frequencies with conjugate phases for a real surface.
+    let opposite = (edge - index) % edge + vec2i(band * waveEdge, 0);
+    let frequency = waveFrequency(magnitude);
+    let direct = textureLoad(noise, pixel, 0).xy * sqrt(waveVariance(k, dk, frequency) * 0.25);
+    let reverse = textureLoad(noise, opposite, 0).xy * sqrt(waveVariance(-k, dk, frequency) * 0.25);
+    let phase = frequency * u.time;
+    let rotation = vec2f(cos(phase), -sin(phase));
+    let conjugate = vec2f(1.0, -1.0);
+    let h = waveProduct(direct, rotation) + waveProduct(reverse * conjugate, rotation * conjugate);
+    let ih = vec2f(-h.y, h.x);
+    let hx = ih * k.x;
+    let hy = ih * k.y;
+    let xx = -h * k.x * k.x / magnitude;
+    let yy = -h * k.y * k.y / magnitude;
+    let xy = -h * k.x * k.y / magnitude;
+    return WavePair(vec4f(wavePack(h, hx / magnitude), wavePack(hy / magnitude, xy)),
+                    vec4f(wavePack(hx, hy), wavePack(xx, yy)));
+}
+
+fn waveRotate(z: vec4f, rotation: vec2f) -> vec4f {
+    return vec4f(waveProduct(z.xy, rotation), waveProduct(z.zw, rotation));
+}
+
+// One Stockham butterfly stage. Alternate the texture pairs for each
+// power of two, first across each patch and then down the columns.
+@fragment fn fft(q: Quad) -> WavePair {
+    let pixel = vec2i(q.pos.xy);
+    let horizontal = u.flat_ == 1.0;
+    let column = pixel.x / waveEdge * waveEdge;
+    let i = select(pixel.y, pixel.x - column, horizontal);
+    let span = i32(u.stage);
+    let halfSpan = span / 2;
+    let even = (i / span) * halfSpan + i % halfSpan;
+    let left = select(vec2i(pixel.x, even), vec2i(column + even, pixel.y), horizontal);
+    let right = left + select(vec2i(0, waveEdge / 2), vec2i(waveEdge / 2, 0), horizontal);
+    let angle = waveTau * f32(i % span) / f32(span);
+    let rotation = vec2f(cos(angle), sin(angle));
+    return WavePair(textureLoad(a, left, 0) + waveRotate(textureLoad(a, right, 0), rotation),
+                    textureLoad(b, left, 0) + waveRotate(textureLoad(b, right, 0), rotation));
+}
+
+// A negative displacement Jacobian marks a breaking crest. Its trace
+// fades at a different rate on each spatial scale.
+@fragment fn keep(q: Quad) -> WavePair {
+    let pixel = vec2i(q.pos.xy);
+    let layer = i32(u.layer);
+    let source = pixel + vec2i(layer * waveEdge, 0);
+    let height = textureLoad(a, source, 0);
+    let slopes = textureLoad(b, source, 0);
+    let jacobian = (1.0 + u.chop * slopes.z) * (1.0 + u.chop * slopes.w)
+                 - u.chop * u.chop * height.w * height.w;
+    let previous = textureLoad(wasArray, pixel, layer, 0).w;
+    let recovery = vec3f(0.16, 0.30, 0.9)[layer];
+    let turn = min(jacobian, previous + u.dt * recovery / max(jacobian, 0.5));
+    return WavePair(vec4f(height.x, height.yz * u.chop, min(turn, 1.0)),
+                    vec4f(slopes.xy, slopes.zw * u.chop));
+}
+
+// Distances to the nearest two cells form the seams of a tileable foam mask.
+fn foamHash(point: vec2f, count: f32, seed: f32) -> vec2f {
+    let wrapped = point - floor(point / count) * count + vec2f(seed);
+    var h = fract(wrapped.xyx * vec3f(0.1031, 0.1030, 0.0973));
+    h += vec3f(dot(h, h.yzx + vec3f(33.33)));
+    return fract((h.xx + h.yz) * h.zy);
+}
+
+fn foamCell(uv: vec2f, count: f32, seed: f32) -> f32 {
+    let p = uv * count;
+    let origin = floor(p);
+    let local = p - origin;
+    var nearest = 9.0;
+    var second = 9.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let offset = vec2f(f32(x), f32(y));
+            let delta = offset + foamHash(origin + offset, count, seed) - local;
+            let d = dot(delta, delta);
+            if d < nearest {
+                second = nearest;
+                nearest = d;
+            } else if d < second {
+                second = d;
+            }
+        }
+    }
+    return sqrt(second) - sqrt(nearest);
+}
+
+fn foamSoft(uv: vec2f, count: f32) -> f32 {
+    let p = uv * count;
+    let origin = floor(p);
+    let local = p - origin;
+    let weight = local * local * (vec2f(3.0) - 2.0 * local);
+    let lo = mix(foamHash(origin, count, 7.0).x, foamHash(origin + vec2f(1, 0), count, 7.0).x, weight.x);
+    let hi = mix(foamHash(origin + vec2f(0, 1), count, 7.0).x, foamHash(origin + vec2f(1), count, 7.0).x, weight.x);
+    return mix(lo, hi, weight.y);
+}
+
+@fragment fn foam(q: Quad) -> @location(0) vec4f {
+    let v = q.v;
+    let warp = v + (vec2f(foamSoft(v, 8.0), foamSoft(v + vec2f(0.37), 8.0)) - vec2f(0.5)) * 0.10
+                 + (vec2f(foamSoft(v + vec2f(0.1), 24.0), foamSoft(v + vec2f(0.7), 24.0)) - vec2f(0.5)) * 0.03;
+    let coarse = 1.0 - smoothstep(0.0, 0.30, foamCell(warp, 7.0, 1.0));
+    let medium = 1.0 - smoothstep(0.0, 0.36, foamCell(warp, 17.0, 2.0));
+    let fine = 1.0 - smoothstep(0.0, 0.5, foamCell(v, 43.0, 3.0));
+    let spray = 1.0 - smoothstep(0.0, 0.6, foamCell(v, 97.0, 4.0));
+    let n = foamSoft(v, 5.0) * 0.5 + foamSoft(v, 11.0) * 0.3 + foamSoft(v, 29.0) * 0.2;
+    let pattern = coarse * 0.50 + medium * 0.34 + fine * 0.17 + spray * 0.07;
+    return vec4f(saturate(pattern + (n - 0.5) * 0.74 + 0.10), fine * 0.6 + spray * 0.4, n, 1.0);
+}
+
+// Advect all four channels together as the ship moves. The red channel
+// carries foam. Green and blue are elevation (m) and velocity (m/s).
+// Alpha stores the hull pressure head (m) driving the next wave step.
+@fragment fn churn(q: Quad) -> @location(0) vec4f {
+    let cell = 1.0 / f32(textureDimensions(was).x);
+    let uv = q.v + u.by / 200.0;
+    if any(abs(uv - 0.5) > vec2f(0.5 - cell)) { return vec4f(0); }
+    let old = textureSampleLevel(was, smoothSampler, uv, 0.);
+    if u.dt <= 0. { return old; }
+    let dx = vec2f(cell, 0.);
+    let dy = dx.yx;
+    let lap = textureSampleLevel(was, smoothSampler, uv + dx, 0.)
+            + textureSampleLevel(was, smoothSampler, uv - dx, 0.)
+            + textureSampleLevel(was, smoothSampler, uv + dy, 0.)
+            + textureSampleLevel(was, smoothSampler, uv - dy, 0.) - 4. * old;
+
+    // A damped wave radiates from the changing pressure footprint. Bound
+    // the Courant number c*dt/dx below 1/sqrt(2) even after a slow frame.
+    let rate = min(2.15 / (cell * 200.), .68 / u.dt);
+    let velocity = (old.b + u.dt * rate * rate * (lap.g + lap.a)) * exp(-.70 * u.dt);
+    let height = old.g + velocity * u.dt;
+    let point = (q.v - .5) * 200.;
+    var pressure = 0.;
+    var source = 0.;
+    if dot(point, point) < 625. {
+        // The hull can clear a trough. Evaluate its immersion against the
+        // two long wave bands, excluding its own pressure field.
+        let sea = textureSampleLevel(disp, tileSampler, waveUV(point, 0), 0, 0.).x
+                + textureSampleLevel(disp, tileSampler, waveUV(point, 1), 1, 0.).x;
+        let p = ship(vec3f(point, sea));
+        let beam = wide(p.x);
+        let edge = abs(p.y) - beam;
+        let immersed = smoothstep(-2.45, .45, p.z);
+        let ends = smoothstep(-20.5, -17., p.x) * (1. - smoothstep(15., 18., p.x));
+        let speed = u.speed / 7.;
+        let wet = immersed * ends;
+        pressure = .95 * wet * speed * speed * (1. - smoothstep(-1.7, .4, edge));
+        let stem = smoothstep(6., 15., p.x);
+        let wash = exp(-waveSquare((edge - .18) / (1.15 + .45 * stem)));
+        let stern = exp(-waveSquare((p.x + 18.) / 1.9) - waveSquare(p.y / 2.7));
+        source = speed * (wet * wash * (.48 + 2.5 * stem) + immersed * stern * 1.9);
+    }
+    // Time-based foam diffusion and decay leave two ragged trails instead
+    // of painting a solid stripe everywhere the hull passed.
+    let bubbles = (old.r + u.dt * (.86 * lap.r + source)) * exp(-.17 * u.dt);
+    return vec4f(min(bubbles, 1.35), height, velocity, pressure);
+}
+"#;

@@ -24,9 +24,9 @@ cp packages/page-web/*.js packages/site-prototype/blaze-mono.woff2 "$out"
 ```
 
 Serve only the files in `dist` over HTTP on localhost. The page needs
-WebAssembly SIMD and WebGL 2 for all scenes. The impeller, hillside, linen
-and four block illustrations prefer a shared hardware WebGPU device where
-available. No package manager is involved.
+WebAssembly SIMD. All ten animated canvases share one WebGPU device.
+Blaze supplies WGSL and the simulation. The browser binds the shaders,
+allocates resources and submits work. No package manager is involved.
 The last line removed by sed is the unit result printed by the REPL.
 
 ## Where things live
@@ -46,13 +46,13 @@ The last line removed by sed is the unit result printed by the REPL.
   package emits their WGSL into the same module as the field shader.
   To catch a flipped image, test an asymmetric texture and compare every
   texel. Check the displayed blade count and
-  twist after dragging, both on WebGPU and on WebGL 2. Disable both to test
+  twist after dragging on WebGPU. Disable the adapter to test
   the interactive Blaze SVG drawing. The idle queue can start compilation
   for a prepared canvas before scrolling to it. Leave it offscreen and
   verify that it submits no draw commands.
 - [shim.js](/packages/page-web/shim.js) forwards browser input and applies returned
-  markup and attribute changes. Its WebGPU and WebGL adapters bind the browser's GPU
-  APIs. Keep shader sources, geometry, search and application state in Blaze.
+  markup and attribute changes. Its adapters bind the browser's WebGPU API.
+  Keep shader sources, geometry, search and application state in Blaze.
   The document declares labels, delays, reset behavior and transition parameters.
   Pass raw key names, bounds, wheel deltas and display limits to Blaze. A binding
   must never infer application state by reading a rendered label. Verify a change
@@ -67,7 +67,7 @@ The last line removed by sed is the unit result printed by the REPL.
   Count actual GPU submissions on the preferred device and exercise the
   fallback separately. A matching image can hide a failed shader.
 - [device.js](/packages/page-web/device.js) acquires the shared WebGPU device.
-  Blaze emits WGSL and GLSL from the same lighting models for the
+  Blaze emits WGSL for the
   [cloth](/packages/page-wasm/src/display/shader.bl) and
   [blocks](/packages/page-diagrams/src/light.bl). The browser binds those
   programs to the mesh and render targets. Physics still runs in WebAssembly.
@@ -138,9 +138,9 @@ It shares the ship's task selection and uses a second camera to follow the
 selected sailor. Switching the camera leaves the main view alone.
 The games use vector graphics.
 The city uses the [route](/packages/route/src/lib.bl) A* search and a
-[Blaze scene](/packages/page-city/src/town.bl) with WebGL 2 lighting. The
+[Blaze scene](/packages/page-city/src/town.bl) with WebGPU lighting. The
 browser measures the search separately from drawing. Drag both pins, toggle
 a street with Enter, and check that clearing closures restores the route.
-Without floating-point render targets, the same street graph renders as SVG.
+Without WebGPU, the same street graph renders as SVG.
 The examples include language designs. Check the features panel for tested
 syntax and the boundaries of each example.

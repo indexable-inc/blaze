@@ -1,4 +1,4 @@
-// Browser bindings for the same frame commands and field on both APIs.
+// Browser bindings for the WebGPU field and the static drawing supplied by Blaze.
 import {device} from './device.js';
 
 export function cadGraphics(canvas, w, text, patch, invalidate) {
@@ -8,32 +8,20 @@ export function cadGraphics(canvas, w, text, patch, invalidate) {
     if (!ptr) throw Error('The impeller could not prepare a frame.');
     return text(ptr, w.length());
   }
-  const source = id => read(w.view(id));
   let paint, overlay, fresh;
   function attach(view) {
     paint = view;
     fresh = true;
     invalidate();
   }
-  function fallback() {
-    const gl = canvas.getContext('webgl2', {alpha:true, antialias:false, premultipliedAlpha:true});
-    if (!gl) return attach(null);
-    function restore() {
-      try { attach(webgl(gl, canvas, source)); }
-      catch (error) { console.warn(error); attach(null); }
-    }
-    canvas.addEventListener('webglcontextlost', event => { event.preventDefault(); attach(null); });
-    canvas.addEventListener('webglcontextrestored', restore);
-    restore();
-  }
   async function open() {
     try {
       const gpu = await device();
-      attach(await webgpu(gpu, canvas, source(803)));
+      attach(await webgpu(gpu, canvas, read(w.view(803))));
       gpu.lost.then(() => { attach(null); open(); });
     } catch (error) {
       console.warn('Impeller WebGPU unavailable.', error);
-      fallback();
+      attach(null);
     }
   }
   open();
@@ -52,15 +40,13 @@ export function cadGraphics(canvas, w, text, patch, invalidate) {
       if (!commands) return;
       const frame = JSON.parse(commands);
       if (frame.size) [canvas.width, canvas.height] = frame.size;
-      if (paint(frame)) {
-        fresh = false;
-        overlay?.remove();
-        overlay = null;
-        return;
-      }
-      attach(null);
+      paint(frame);
+      fresh = false;
+      overlay?.remove();
+      overlay = null;
+      return;
     }
-    const svg = read(w.cad_picture(t, +still.matches));
+    const svg = read(w.cad_picture(t, 1));
     if (!svg) return;
     if (!overlay) {
       overlay = document.createElement('span');
@@ -120,66 +106,5 @@ async function webgpu(gpu, canvas, code) {
     draw(look, uniforms, image, frame.pass === 1 ? 'clear' : 'load', frame.weight);
     draw(paste, texture, context.getCurrentTexture().createView(), 'clear');
     gpu.queue.submit([encoder.finish()]);
-    return true;
-  };
-}
-
-function webgl(gl, canvas, source) {
-  function program(vertex, fragment) {
-    const p = gl.createProgram();
-    for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
-      const shader = gl.createShader(kind);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
-      gl.attachShader(p, shader);
-      gl.deleteShader(shader);
-    }
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
-    return p;
-  }
-
-  const vertex = source(800);
-  const look = program(vertex, source(801)), paste = program(vertex, source(802));
-  const field = gl.getUniformLocation(look, 'model[0]');
-  const resolution = gl.getUniformLocation(look, 'res');
-  const night = gl.getUniformLocation(look, 'night');
-  const jit = gl.getUniformLocation(look, 'jit');
-  const fp = gl.getExtension('EXT_color_buffer_float');
-  const target = gl.createFramebuffer(), color = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, color);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, color, 0);
-  return frame => {
-    if (frame.size) {
-      const [x, y] = frame.size;
-      gl.viewport(0, 0, x, y);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-      gl.texImage2D(gl.TEXTURE_2D, 0, fp ? gl.RGBA16F : gl.RGBA8, x, y, 0,
-                    gl.RGBA, fp ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-        return false;
-      }
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-    gl.useProgram(look);
-    if (frame.model) {
-      gl.uniform1fv(field, frame.model);
-      gl.uniform2f(resolution, canvas.width, canvas.height);
-      gl.uniform1f(night, frame.night);
-    }
-    gl.uniform2fv(jit, frame.jit);
-    gl.enable(gl.BLEND);
-    gl.blendColor(0, 0, 0, frame.weight);
-    gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.disable(gl.BLEND);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.useProgram(paste);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    return true;
   };
 }

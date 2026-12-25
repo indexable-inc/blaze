@@ -161,7 +161,7 @@ fn permission_hit_area_is_in_stage_units() {
 }
 
 #[test]
-fn both_apis_draw_the_same_instanced_mesh_and_filter_the_shadow_depth() {
+fn block_pipeline_draws_the_instanced_mesh_and_filters_shadow_depth() {
     let mut s = new();
     let module = frame(mut s, 857, 0.0);
     for entry in ["fromSun", "paper", "surface"] {
@@ -170,10 +170,7 @@ fn both_apis_draw_the_same_instanced_mesh_and_filter_the_shadow_depth() {
     assert_eq!(module.matches("@fragment fn ").count(), 2);
     assert!(module.contains("texture_depth_2d") && module.contains("sampler_comparison"));
     assert!(module.contains("textureSampleCompareLevel"));
-    let gl = frame(mut s, 854, 0.0);
-    for (i, (kind, name)) in light::VERTEX.iter().chain(light::INSTANCE.iter()).enumerate() {
-        let width = kind.width();
-        assert!(gl.contains(&std::format!("layout(location={i}) in vec{width} {name};")));
+    for (i, (width, name)) in light::VERTEX.iter().chain(light::INSTANCE.iter()).enumerate() {
         assert!(module.contains(&std::format!("@location({i}) {name}: vec{width}f,")));
     }
 }
@@ -187,9 +184,6 @@ fn camera_and_mesh_fit_the_host() {
     assert_eq!(vertices.split(',').count(), 6 * 12 * 12 * 6);
     assert_eq!(indices.split(',').count(), 6 * 11 * 11 * 6);
     assert!(indices.split(',').all(|i| i.parse::<usize>().unwrap() < 6 * 12 * 12));
-    for id in 850..=855 {
-        assert!(frame(mut s, id, 0.0).starts_with("#version 300 es"));
-    }
     for (id, count) in [(30, 36), (31, 10), (32, 17), (33, 168)] {
         stage(mut s, id, page_cad::canvas(300, 100, 3.0), 850.0, 100.0, 900.0, true, true, true);
         let captions = frame(mut s, id, 2.0);
