@@ -17,7 +17,7 @@ const WHEEL: usize = turn_count(40,RIM)+turn_count(24,HUB)
     +8*(turn_count(8,SPOKE)+turn_count(8,HANDLE)+turn_count(6,BOLT));
 const FITTINGS: usize = 18*36+4*turn_count(6,BOLT)+turn_count(16,BEARING)
     +turn_count(8,PIN)+turn_count(10,PIN)+2*turn_count(10,GIMBAL)+turn_count(48,BOWL);
-pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT+stairs::COUNT;
+pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT+stairs::COUNT+fittings::COUNT;
 pub type Helm(vertices: [[f32;14];VERTICES])
 
 impl Helm {
@@ -60,6 +60,7 @@ impl Mesh<'_> {
         self.binnacle();
         self.capstan();
         self.stairs();
+        self.fittings();
         debug_assert_eq!(self.cursor,VERTICES);
     }
 
