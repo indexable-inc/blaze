@@ -1714,19 +1714,24 @@ pub fn For(comptime Isa: type) type {
             };
 
             const overflow = ssa.overflow.group(c.in.f, c.first, c.last - 1) != null;
+            const flags = c.s.regs[FLAGS];
             const compared = c.answers(overflow);
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
             while (i < c.last) : (i += 1) {
-                // A fused signed check defines only the arithmetic result
-                // and the comparison. The eliminated XORs and AND have the
-                // same dependencies and may share the comparison's home.
-                if (overflow and i != c.first and i + 1 != c.last) continue;
                 const op = c.ops[i];
                 if (!op.producesValue() or tys[i] == .void) continue;
                 const loc = c.home(i) orelse continue;
                 const cell = c.at(loc);
+                if (overflow) {
+                    // Both results depend on the same operands. The arithmetic
+                    // writes its word and flags together. A boolean written
+                    // after that may reuse any register, even the word's.
+                    if (!compared or cell.tag != .temp) continue;
+                    const result = if (cell.val > flags.val) c.last - 1 else c.first;
+                    if (i != result) continue;
+                }
                 if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1 and !(compared and op != .select)) return c.fail(.result_not_in_home, loc, i, cell);
                 if (op == .load64) loads += 1;
             }
