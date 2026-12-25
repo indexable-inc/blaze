@@ -742,6 +742,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             // The evaluator says why after the number.
             if (code == 38 and std.mem.eql(u8, f.reason, "E0038 callback")) return w.writeAll("a method compiled per callback cannot be called through `dyn`. Use a concrete receiver");
             if (code == 80 and f.reason.len > "E0080 ".len) return w.print("this cannot be evaluated: {s}", .{f.reason["E0080 ".len..]});
+            if (code == 282) return w.writeAll("the initializer does not determine the constant's type. Write `: Type` after its name");
             // `items/error_set.zig` says what to write.
             if (f.reason.len > "E0121 ".len and (code == 121 or code == 391 and !std.mem.eql(u8, f.reason, "E0391 ConstantCycle"))) return w.writeAll(f.reason["E0121 ".len..]);
             return w.writeAll(if (rule(code)) |r| r.text else "this item breaks a rule of the language");
@@ -844,6 +845,13 @@ fn rule(code: u16) ?Rule {
         801 => .{ .text = "`self` cannot have a type parameter of the method as its type", .example = "struct S; impl S { fn f<T>(self: T) {} }" },
         else => null,
     };
+}
+
+test "project. inferred named constants show where to write the type" {
+    var buffer: [200]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    try sentence(&w, .{ .cause = .item, .state = .wrong, .codes = &.{282}, .reason = "E0282", .at = null });
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "Write `: Type` after its name") != null);
 }
 
 test "project. a constant without a value is told with what its evaluation did" {
