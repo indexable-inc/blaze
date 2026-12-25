@@ -1,7 +1,10 @@
-//! Scalar motion in a fixed time step. Use one axis for height, a wheel's
-//! angle or a camera rail. Times are in seconds and mass is normalized to one.
+//! Motion along one axis and the response of a tensioned panel to wind.
+//! Times are in seconds and mass is normalized to one.
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod panel;
+pub use panel::{Airflow,Panel};
 
 /// Position and velocity along one axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
