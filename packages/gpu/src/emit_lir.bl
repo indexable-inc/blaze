@@ -702,9 +702,10 @@ pub fn compile_bound_kernel_verified(
     if want_spirv {
         let spv = emit_spirv(&module, safe.verified(), safe.func_idx(), emit_opts)
             .map_err(LowerGpuError::Emit)?;
-        let spv = output.spirv.insert(spv);
-        let stats = validate_spirv(spv.as_words()).map_err(LowerGpuError::SpirvValidation)?;
-        output.spirv_stats = Some(stats);
+        let stats = validate_spirv(spv.as_words());
+        // Give the guard ownership before propagating a validation failure.
+        replace_linear(&mut output.spirv, Some(spv)).drop_with(alloc);
+        output.spirv_stats = Some(stats.map_err(LowerGpuError::SpirvValidation)?);
     }
 
     if want_ptx {
