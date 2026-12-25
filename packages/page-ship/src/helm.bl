@@ -49,6 +49,12 @@ const CENTER: Vec3 = Vec3::new(-13.09,0.0,5.39);
 const CARD: Vec3 = Vec3::new(-12.25,0.0,5.61);
 const NORTH: Vec3 = Vec3::new(0.8,0.0,0.6);
 const NORMAL: Vec3 = Vec3::new(-0.6,0.0,0.8);
+/// Wheel and compass soles in deck coordinates (x, y, half length, half beam).
+pub const BASES: [[f64;4];2] = [[-12.734,0.0,0.213,0.260],[-12.25,0.0,0.239,0.308]];
+// Level bearing surfaces, with at least 30 mm of timber above the
+// highest point of the camber under each fitting.
+const SOLE:f64 = 4.498;
+const PLINTH:f64 = 4.475;
 
 type Mesh<'a>(vertices: &'a mut [[f32;14]], cursor: usize, material: f32)
 
@@ -176,16 +182,23 @@ const FIELD: blaze_cad_mesh::panel::Panel = blaze_cad_mesh::panel::Panel {
     thickness:blaze_units::Length::nm(22_000_000), rim:blaze_units::Length::nm(38_000_000),
     slope:blaze_units::Length::nm(24_000_000), rise:blaze_units::Length::nm(12_000_000),
 };
+const CHEEK:f64 = 0.239;
+const HALF:f64 = 0.015;
 
 impl Mesh<'_> {
+    fn foundation(mut self, base:[f64;4], top:f64, tint:Color) {
+        let [x,y,length,beam] = base;
+        self.board(Vec3::new(x,y,top-0.050),Vec3::new(length,beam,0.050),tint);
+    }
+
     fn pedestal(mut self) {
         self.steering_drum();
         self.material = 7.0;
         // A single oak sole carries both the bearing post and the two
         // bushings where the tiller rope passes below the quarterdeck.
-        let p = Vec3::new(-12.68,0.0,drum::SOLE-0.105);
-        self.board(p-X*0.054+Z*0.044,Vec3::new(0.213,0.26,0.061),WALNUT);
-        self.board(p+Z*0.119,Vec3::new(0.146,0.199,0.017),BRONZE);
+        let p = Vec3::new(-12.68,0.0,4.36);
+        self.foundation(BASES[0],SOLE,WALNUT);
+        self.board(Vec3::new(p.x,0.0,SOLE+0.014),Vec3::new(0.146,0.199,0.017),BRONZE);
         self.board(p+Z*0.60,Vec3::new(0.103,0.141,0.47),OAK);
         self.board(p+Z*0.944,Vec3::new(0.113,0.15,0.023),BRASS);
         self.board(p+Z*1.079,Vec3::new(0.124,0.163,0.101),WALNUT);
@@ -194,34 +207,55 @@ impl Mesh<'_> {
         for side in [-1.0,1.0] {
             let end = p+Y*(0.144*side)+Z*0.53;
             self.board(end,Vec3::new(0.068,0.006,0.31),WALNUT);
-            for x in [-0.12,0.12] {
-                self.turn(p+X*x+Y*(0.226*side)+Z*0.105,Z,X,6,BOLT);
+            for x in [-0.16,0.16] {
+                self.turn(Vec3::new(BASES[0][0]+x,0.226*side,SOLE),Z,X,6,BOLT);
             }
         }
     }
 
     fn binnacle(mut self) {
-        let p = Vec3::new(-12.25,0.0,4.33);
-        self.board(p+Z*0.04,Vec3::new(0.239,0.308,0.058),EBONY);
+        let p = Vec3::new(CARD.x,0.0,4.33);
+        self.foundation(BASES[1],PLINTH,EBONY);
         self.board(p+Z*0.51,Vec3::new(0.19,0.259,0.42),WALNUT);
         self.board(p+Z*0.91,Vec3::new(0.207,0.273,0.018),BRASS);
         self.board(p+Z*0.962,Vec3::new(0.244,0.309,0.04),OAK);
-        let panel = p-X*0.188+Z*0.50;
-        self.raised(FIELD,panel,-Y);
-        let door = panel-X*FIELD.thickness.as_m();
-        self.turn(door+Y*0.145,-X,Y,8,PIN);
+        let panel = p+Z*0.515;
+        self.raised(FIELD,panel-X*0.188,-Y);
+        // The bearing post blocks an aft-facing door. Open to port instead.
+        let door = panel+Y*(0.257+FIELD.thickness.as_m());
+        self.turn(door-X*0.145,Y,X,8,PIN);
         for side in [-1.0,1.0] {
-            self.raised(FIELD,p+Y*(side*0.257)+Z*0.50,X*(-side));
-            let hinge = door-Y*0.164+Z*(side*0.328);
-            self.board(hinge+Y*0.043-X*0.002,Vec3::new(0.003,0.043,0.012),BRONZE);
-            self.board(hinge-X*0.006,Vec3::new(0.007,0.007,0.027),BRASS);
-            self.board(p+Y*(side*0.23)+Z*1.154,Vec3::new(0.052,0.021,0.167),BRONZE);
+            self.raised(FIELD,panel+Y*(side*0.257),X*(-side));
+            let hinge = door+X*0.164+Z*(side*0.328);
+            self.board(hinge-X*0.043+Y*0.002,Vec3::new(0.043,0.003,0.012),BRONZE);
+            self.board(hinge+Y*0.006,Vec3::new(0.007,0.007,0.027),BRASS);
+            self.board(p+Y*(side*CHEEK)+Z*1.154,Vec3::new(0.052,HALF,0.167),BRONZE);
             self.board(p+Y*(side*0.23)+Z*1.042,Vec3::new(0.073,0.044,0.042),BRASS);
             self.turn(CARD,Y*side,X,10,GIMBAL);
         }
         self.turn(CARD,NORMAL,NORTH,48,BOWL);
         self.dial();
     }
+}
+
+#[test]
+fn deck_solids_are_bedded_and_the_gimbal_can_swing() {
+    for (base,top) in [(BASES[0],SOLE),(BASES[1],PLINTH)] {
+        let [x,y,length,beam] = base;
+        for u in [-length,0.0,length] {
+            for v in [-beam,0.0,beam] {
+                let deck = crate::planks::height(x+u,y+v).unwrap();
+                assert!(deck>top-0.100 && deck<top-0.030);
+                assert_eq!(crate::walk::floor(x+u,y+v),None);
+            }
+        }
+    }
+    // Swinging about Y leaves the transverse extent of every rim unchanged.
+    for &(_,radius,_) in BOWL { assert!(radius+0.006<CHEEK-HALF); }
+    assert!((CHEEK+HALF-GIMBAL[1].0).abs()<1e-6);
+    // Door, hinge and pull swing away from the bearing and stay in
+    // the existing transverse clearance even when fully open.
+    assert!(0.257+FIELD.thickness.as_m()+FIELD.width.as_m()+0.020<0.82);
 }
 
 #[test]

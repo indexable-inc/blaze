@@ -1,9 +1,8 @@
 //! A tiller rope laid across the helm shaft. The oak barrel turns under
 //! the rope. The two falls stay in their deck bushings as the wheel turns.
-use super::{Mesh,Section,Color,turn_count,radial,CENTER,X,Y,Z,BRASS,BRONZE,IRON,WALNUT,OAK};
+use super::{Mesh,Section,Color,turn_count,radial,CENTER,SOLE,X,Y,Z,BRASS,BRONZE,IRON,WALNUT,OAK};
 use math::Vec3;
 
-const SOLE:f64 = 4.465;
 const HUB:f64 = 0.116;
 const HEMP:f64 = 0.0095;
 const START:f64 = 0.167;
