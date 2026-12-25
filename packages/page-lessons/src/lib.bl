@@ -175,14 +175,16 @@ impl Lessons {
                 }
             }
             130 => {
+                let mut count = 0;
                 out.write_str("<template data-target=\"#early .says\">[")?;
                 for p in 2..v.clamp(3, 60) {
                     if (2..p).all(|d| p % d != 0) {
+                        count += 1;
                         if p != 2 { out.write_str(", ")?; }
                         write!(out, "{p}")?;
                     }
                 }
-                out.write_str("]</template>")
+                write!(out,"]</template><template data-target=\"#early .count\">{count}</template>")
             }
             _ => Ok(()),
         }

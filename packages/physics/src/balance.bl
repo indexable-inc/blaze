@@ -1,0 +1,186 @@
+//! Balance in the frame of a moving surface. A rider on a turning vehicle,
+//! a walking robot and a character crossing a bridge all need the same
+//! correction relative to their planned motion.
+//!
+//! Linear inverted pendulum with capture point feedback (Englsberger et al.,
+//! IROS 2011). For a rectangular footprint, check centre of pressure and
+//! Coulomb friction separately (Caron et al., ICRA 2015). There is no yaw
+//! torque in this model. It plans a recovery assuming the controller can
+//! step or brace when requested. It does not simulate a fall.
+use math::{Vec2,Vec3};
+
+/// Height of the centre of mass above the plane and half extents of the
+/// loaded footprint in metres. Friction is the static coefficient.
+#[derive(Clone,Copy,Debug,PartialEq)]
+type Support(height:f64, half:Vec2, friction:f64)
+
+/// Horizontal displacement divided by height and its time derivative.
+/// Keep both in the same surface axes between calls. Start at rest.
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+type Balance(lean:Vec2, speed:Vec2)
+
+/// Aim the body along (lean.x, lean.y, 1). Move the support by step metres
+/// in the plane. Brace ranges from zero at rest to one at full effort.
+#[derive(Clone,Copy,Debug,PartialEq)]
+type Recovery(lean:Vec2, step:Vec2, brace:f64)
+
+fn limit(v:Vec2, radius:f64) -> Vec2 {
+    let square = v.dot(v);
+    if square>radius*radius { v*(radius/math::sqrt(square)) } else { v }
+}
+
+impl Balance {
+    /// Supply the acceleration of the support minus gravity, expressed
+    /// in its local axes (m/s²). For example, (0,0,9.81) on level ground.
+    /// Use finite SI inputs. Zero time samples the current state.
+    fn step(mut self, support:Support, up:Vec3, dt:f64) -> Recovery {
+        let height = support.height;
+        if height<=0.0 || up.z<=0.0 {
+            // No compressive contact. Do not seek a foothold in mid-air.
+            return Recovery(lean:self.lean, step:Vec2::ZERO, brace:1.0);
+        }
+        let friction = support.friction.max(0.0);
+        let slope = Vec2::new(up.x/up.z,up.y/up.z);
+        // A deeper lean needs a change of stance or a handhold.
+        let target = limit(slope,friction.min(0.45));
+        let w = math::sqrt(up.z/height);
+        if dt>0.0 {
+            // For lean error e and pressure offset p, e'' = w²(e - p/h).
+            // Set p/h = 2(e + e'/w). The capture error e + e'/w then
+            // decays at rate w. Integrate exactly over each constant input.
+            let error = self.lean-target;
+            let drift = (self.speed+error*w)*dt;
+            let decay = math::exp(-w*dt);
+            self.speed = (self.speed-drift*w)*decay;
+            self.lean = target+(error+drift)*decay;
+            let reach = self.lean.dot(self.lean);
+            if reach>0.45*0.45 {
+                let outward = self.speed.dot(self.lean).max(0.0)/reach;
+                self.speed -= self.lean*outward;
+                self.lean = limit(self.lean,0.45);
+            }
+        }
+        // The horizontal contact force divided by normal force includes
+        // both the platform motion and the requested change of lean.
+        let force = slope+(target-self.lean)-self.speed*(2.0/w);
+        let traction = limit(force,friction);
+        let pressure = (self.lean-traction)*height;
+        let x = support.half.x.max(0.0);
+        let y = support.half.y.max(0.0);
+        let edge = Vec2::new(pressure.x.clamp(-x,x),pressure.y.clamp(-y,y));
+        let step = pressure-edge;
+        let grip = if force.dot(force)==0.0 { 0.0 } else if friction==0.0 { 1.0 }
+            else { force.length()/friction };
+        let brace = grip.max(step.length()/(0.2*height)).min(1.0);
+        Recovery(lean:self.lean, step:limit(step,0.5*height), brace:brace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stance() -> Support {
+        Support(height:1.0, half:Vec2::new(0.14,0.17), friction:0.65)
+    }
+
+    #[test]
+    fn sudden_acceleration_calls_for_a_step_before_the_body_leans() {
+        let mut state = Balance::default();
+        let up = Vec3::new(2.0,0.0,10.0);
+        let start = state.step(stance(),up,0.0);
+        assert_eq!(state,Balance::default());
+        assert_eq!(start.lean,Vec2::ZERO);
+        assert!((start.step.x+0.26).abs()<1e-12);
+        assert_eq!(start.step.y,0.0);
+        let settled = state.step(stance(),up,10.0);
+        assert!((settled.lean.x-0.2).abs()<1e-11);
+        assert_eq!(settled.step,Vec2::ZERO);
+        assert!(settled.brace<0.5);
+    }
+
+    #[test]
+    fn momentum_can_require_a_step_with_the_mass_still_centred() {
+        let mut state = Balance(lean:Vec2::ZERO, speed:Vec2::new(0.2,-0.2));
+        let support = Support(height:1.0,half:Vec2::new(0.1,0.25),friction:0.7);
+        let up = Vec3::new(0.0,0.0,4.0);
+        let plan = state.step(support,up,0.0);
+        // w = 2/s, giving a capture point at (0.1,-0.1) and a requested
+        // pressure point at (0.2,-0.2). Only the x edge is crossed.
+        assert_eq!(plan.step,Vec2::new(0.1,0.0));
+        let caught = state.step(support,up,0.5);
+        assert_eq!(caught.step,Vec2::ZERO);
+        assert!((caught.lean.x-0.1*math::exp(-1.0)).abs()<1e-12);
+        assert_eq!(caught.lean.x,-caught.lean.y);
+        assert_eq!(state.speed,Vec2::ZERO);
+    }
+
+    #[test]
+    fn friction_bounds_the_resultant_even_inside_the_footprint() {
+        let mut state = Balance::default();
+        let mut floor = stance();
+        floor.friction = 0.25;
+        let plan = state.step(floor,Vec3::new(1.0,1.0,10.0),0.0);
+        // Both requested axes are below the coefficient separately.
+        assert_eq!(plan.brace,1.0);
+        let component = 0.25/math::sqrt(2.0);
+        assert!((plan.step.x+component-0.14).abs()<1e-12);
+        assert!((plan.step.y+component-0.17).abs()<1e-12);
+        floor.friction = 0.0;
+        let slide = state.step(floor,Vec3::new(1.0,0.0,10.0),0.2);
+        assert_eq!(slide.brace,1.0);
+        assert_eq!(slide.lean,Vec2::ZERO);
+        assert_eq!(slide.step,Vec2::ZERO);
+    }
+
+    #[test]
+    fn constant_load_depends_only_on_time_and_lost_contact_holds_state() {
+        let mut one = Balance::default();
+        let mut many = one;
+        let up = Vec3::new(-1.0,2.0,9.0);
+        one.step(stance(),up,0.625);
+        for dt in [0.125,0.0,0.0625,0.1875,0.25] {
+            many.step(stance(),up,dt);
+        }
+        assert!((one.lean-many.lean).length()<1e-12);
+        assert!((one.speed-many.speed).length()<1e-12);
+        let held = many;
+        for normal in [-1.0,0.0] {
+            let airborne = many.step(stance(),Vec3::new(1.0,2.0,normal),0.1);
+            assert_eq!(airborne.brace,1.0);
+            assert_eq!(airborne.step,Vec2::ZERO);
+            assert_eq!(many,held);
+        }
+    }
+
+    #[test]
+    fn alternating_tilt_impulses_and_missed_frames_stay_in_reach() {
+        let mut state = Balance::default();
+        let mut time = 0.0;
+        let mut steps = 0;
+        let mut braces = 0;
+        let mut floor = stance();
+        let frames = [0.0,1.0/120.0,0.02,0.05,1.0/30.0,0.015];
+        for i in 0..24000 {
+            let dt = if i%401==0 { 0.75 } else { frames[i%frames.len()] };
+            time += dt;
+            floor.height = 0.9+0.18*math::sin(time*0.7);
+            floor.friction = if i%47<5 { 0.15 } else { 0.68 };
+            let kick = if i%107==0 { 15.0 } else { 0.0 };
+            let up = Vec3::new(1.8*math::cos(time*1.7)+kick,
+                3.0*math::sin(time*2.1),9.81+10.0*math::cos(time*0.3));
+            let plan = state.step(floor,up,dt);
+            assert!(plan.lean.length()<=0.450000001);
+            assert!(plan.step.length()<=0.500000001*floor.height);
+            assert!((0.0..=1.0).contains(&plan.brace));
+            if plan.step!=Vec2::ZERO { steps += 1; }
+            if plan.brace==1.0 { braces += 1; }
+        }
+        assert!(steps>0 && steps<24000);
+        assert!(braces>0 && braces<24000);
+        let calm = state.step(stance(),Vec3::new(0.0,0.0,9.81),12.0);
+        assert!(calm.lean.length()<1e-10);
+        assert_eq!(calm.step,Vec2::ZERO);
+        assert!(calm.brace<1e-10);
+    }
+}

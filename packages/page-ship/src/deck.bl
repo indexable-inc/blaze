@@ -9,6 +9,14 @@ const SPOTS: usize = JOBS+23*8;
 const HATCH: usize = 114;
 type Point = [f64;3];
 
+// Half-width available to the centre of a walker inside the rail.
+fn rail(x:f64) -> f64 {
+    let t = (x+19.0)/36.0;
+    let fraction = if t>0.55 { 1.0-math::pow((t-0.55)/0.45,2.4) }
+        else { let v = (t*2.0).min(1.0); 0.8+0.2*v*v*(3.0-2.0*v) };
+    4.7*0.88*fraction-0.42
+}
+
 fn short(at: usize) -> usize {
     let mut raw = [0;2];
     raw.copy_from_slice(&DATA[at..at+2]);
@@ -216,6 +224,34 @@ impl Path {
             }
         }
         if self.left == 0 { self.speed = 0.0; }
+    }
+}
+
+// The graph measures a single edge from the last deck node to the
+// foot of the shroud. Walk across the planks before stepping over the
+// rail. Descending retraces exactly the same curve.
+#[derive(Clone,Copy)]
+type Landing(inside:Point, foot:Point, progress:f64)
+
+impl Landing {
+    fn point(self) -> Point {
+        let [x,y,z] = self.inside;
+        let [a,b,c] = self.foot;
+        let t = self.progress;
+        let walk = (2.0*t).min(1.0);
+        let lift = (2.0*t-1.0).max(0.0);
+        [x+(a-x)*walk,y+(b-y)*t,z+(c-z)*lift]
+    }
+}
+
+impl Path {
+    fn landing(self) -> Option<Landing> {
+        let leg = self.next()?;
+        if leg.mode!=2 || deck(self.n)==deck(leg.n) { return None; }
+        let (inside,foot) = if deck(self.n) { (node(self.n),leg.point()) }
+            else { (leg.point(),shroud(self.n,node(self.n))) };
+        let progress = ((self.at[1]-inside[1])/(foot[1]-inside[1])).clamp(0.0,1.0);
+        Some(Landing(inside:inside,foot:foot,progress:progress))
     }
 }
 

@@ -1,0 +1,30 @@
+//! A conical vent over the glass, retaining rings and four cage bars.
+//! The chains and all parts below them turn together about the deck beams.
+use super::*;
+
+const GLOW: Finish = ([4.9,1.83,0.42],2.0);
+const LANTERN: &[Section] = &[
+    (-0.236,0.0,BRONZE),(-0.232,0.045,BRASS),(-0.202,0.036,BRONZE),
+    (-0.171,0.148,BRASS),(-0.145,0.148,BRONZE),(-0.144,0.114,GLOW),
+    (0.141,0.124,BRONZE),(0.143,0.16,BRASS),(0.173,0.16,BRONZE),
+    (0.231,0.061,BRASS),(0.262,0.061,BRONZE),(0.268,0.0,BRONZE),
+];
+const BARS: usize = 4;
+const SIDES: usize = 8;
+pub const COUNT: usize = PIVOTS.len()*(
+    math::revolution_vertices(SIDES,LANTERN).unwrap()+(1+BARS)*36);
+
+impl Mesh<'_> {
+    fn lamps(mut self) {
+        for (i,(pivot,drop)) in PIVOTS.into_iter().zip(DROPS).enumerate() {
+            self.joint = (i+1) as f32;
+            let [x,y,top] = pivot;
+            let z = top-drop;
+            self.board([x-0.011,y-0.011,z+0.259],[x+0.011,y+0.011,top],BRONZE);
+            self.turn(Vec3::new(x,y,z),Z,X,SIDES,LANTERN);
+            for [dx,dy] in [[0.132,0.0],[0.0,0.132],[-0.132,0.0],[0.0,-0.132]] {
+                self.board([x+dx-0.009,y+dy-0.009,z-0.153],[x+dx+0.009,y+dy+0.009,z+0.15],BRONZE);
+            }
+        }
+    }
+}
