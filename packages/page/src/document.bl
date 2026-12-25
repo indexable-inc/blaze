@@ -369,8 +369,8 @@ html:has(#play.open){overflow:hidden}#score{color:#151515}#play.night #score{col
 <main>
 
 <section class="pack wide" id="ocean">
-<div class="stage"><canvas aria-label="A frigate under sail in a storm. Use plus and minus to zoom, zero to reset." tabindex="0" aria-keyshortcuts="Plus - 0" style="cursor: grab;" data-surface="1" data-render="ocean" data-pinch data-leave data-fps="60"></canvas></div>
-<div class="say"><h2>A storm in a few lines</h2><p>Imagine asking an agent to put a ship to sea in a storm. It picks a frigate, gives it a crew of 24 and sets the wind speed. The ocean package handles the waves.</p><p class="hint">Pinch to zoom, drag to steer or tap a sailor to go aboard. Tap the sky for lightning.</p></div>
+<div class="stage"><canvas aria-label="A frigate under sail in a storm" style="cursor: grab;" data-surface="1" data-render="ocean" data-leave data-fps="60"></canvas></div>
+<div class="say"><h2>A storm in a few lines</h2><p>Imagine asking an agent to put a ship to sea in a storm. It picks a frigate, gives it a crew of 24 and sets the wind speed. The ocean package handles the waves.</p><p class="hint">Drag to steer, tap a sailor to go aboard or tap the sky for lightning.</p></div>
 <div class="code"><p class="guide">Drag 18 to 30&nbsp;m/s and watch the crew take in sail. Try switching off a module.</p><pre><span class="q">let</span> <span class="q">mut</span> world <span class="q">=</span> World<span class="q">(</span>
     <span data-part="ocean" tabindex="0" role="switch" aria-checked="true" data-control="18"><a class="p more" data-more="ocean">ocean</a><span class="q">,</span></span>
     <span data-part="physics" tabindex="0" role="switch" aria-checked="true" data-control="19"><a class="p more" data-more="physics">physics</a><span class="q">,</span></span>

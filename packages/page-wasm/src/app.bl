@@ -580,11 +580,6 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64, still: u32) -> usize {
 pub extern "C" fn length() -> usize { browser(|s| s.frame.len) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sea_zoom(kind: u32, value: f64, x: f64, y: f64) -> u32 {
-    browser(|s| s.voyage.deck.zoom(kind,value,x,y) as u32)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn sea(t: f32, width: u32, height: u32, dark: u32, still: u32, pointer: f64, camera: u32,
     density: f64, limit: u32, left: f64, top: f64, wide: f64, tall: f64, viewport: f64) -> usize {
     browser(|s| {

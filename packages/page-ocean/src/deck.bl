@@ -26,45 +26,10 @@ impl Lens {
 
 #[derive(Default)]
 type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, down: bool, x: f64, y: f64,
-    travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64,
-    magnification: f64, gesture: f64, focus: [f64;2])
+    travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64)
 
 impl Deck {
-    // The host zero-initializes every view. Store the change from the normal lens.
-    fn zoom_scale(self) -> f64 { 1.0+self.magnification }
-
-    /// Wheel deltas are relative. A WebKit gesture reports a cumulative scale
-    /// and may also emit wheel events for the same movement.
-    fn zoom(mut self, kind: u32, value: f64, x: f64, y: f64) -> bool {
-        if !value.is_finite() || !x.is_finite() || !y.is_finite() { return false; }
-        let old = self.zoom_scale();
-        let next = match kind {
-            0 if self.gesture > 0.0 => return true,
-            0 => old*math::exp((-value*0.01).clamp(-2.0,2.0)),
-            1 => { self.gesture = old; return true; }
-            2 if self.gesture > 0.0 && value > 0.0 => self.gesture*value,
-            3 => { self.gesture = 0.0; return true; }
-            4 => old*1.25,
-            5 => old/1.25,
-            6 => 1.0,
-            _ => return false,
-        }.clamp(0.75,4.0);
-        let travel = 1.0/old-1.0/next;
-        let edge = (1.0-1.0/next).max(0.0);
-        for (offset,point) in self.focus.iter_mut().zip([x,y]) {
-            *offset = (*offset + point*travel).clamp(-edge,edge);
-        }
-        self.magnification = next-1.0;
-        self.down = false;
-        self.hover = 0;
-        self.dirty = true;
-        true
-    }
-
     fn choose(mut self, sailor: usize) {
-        self.magnification = 0.0;
-        self.gesture = 0.0;
-        self.focus = [0.0;2];
         self.selected = sailor;
         self.hover = 0;
         self.dirty = true;
@@ -134,39 +99,6 @@ impl Deck {
     fn pending(self, t: f64) -> bool {
         self.dirty || (self.selected != 0 && t >= self.next)
     }
-}
-
-#[test]
-fn pinch_keeps_the_sailor_under_the_pointer_and_resets_on_boarding() {
-    let mut ship = crate::Voyage::default();
-    let mut out = crate::std::string::String::new();
-    let draw = |ship: &mut crate::Voyage, out: &mut crate::std::string::String| {
-        crate::render(mut *out,mut *ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
-    };
-    draw(mut ship,mut out);
-    let at = ship.deck.actors.station(0).unwrap().at;
-    let [x,y] = ship.deck.lens.project(at).unwrap();
-    let tall = ship.deck.lens.tall;
-    // Picking uses height units on both axes. Gestures span -1 to 1 on each.
-    let u = x/2.0;
-    assert!(ship.deck.zoom(1,1.0,u,y));
-    assert!(ship.deck.zoom(2,1.5,u,y));
-    assert!(ship.deck.zoom(2,2.0,u,y));
-    assert!(ship.deck.zoom(0,-100.0,u,y));
-    assert!(ship.deck.zoom(3,2.0,u,y));
-    draw(mut ship,mut out);
-    assert_eq!(ship.deck.lens.tall,tall/2.0);
-    let [a,b] = ship.deck.lens.project(at).unwrap();
-    assert!((a-x).abs()+(b-y).abs()<1e-8);
-    assert_eq!(ship.deck.hit(x,y,0.07),1);
-    ship.deck.choose(1);
-    assert_eq!(ship.deck.zoom_scale(),1.0);
-    assert!(!ship.deck.zoom(0,f64::NAN,x,y));
-    assert!(ship.deck.zoom(0,-10000.0,x,y));
-    assert_eq!(ship.deck.zoom_scale(),4.0);
-    assert!(ship.deck.zoom(0,10000.0,x,y));
-    assert_eq!(ship.deck.zoom_scale(),0.75);
-    assert_eq!(ship.deck.focus,[0.0,0.0]);
 }
 
 #[test]
