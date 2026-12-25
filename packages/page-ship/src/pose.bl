@@ -149,8 +149,10 @@ impl Pose {
         footing::inboard(mut to.frame,rig,q);
         self.footing = to.footing;
         let mode = q.path.next().map(|leg| leg.mode);
+        let walking = matches!(mode,Some(0|1));
+        let striding = self.gait.walking && walking;
         self.gait = to.gait;
-        self.gait.walking = matches!(mode,Some(0|1));
+        self.gait.walking = walking;
         self.speed = to.speed;
         self.wheel = helm;
         // Lower the hips just enough to keep both legs within reach
@@ -171,7 +173,9 @@ impl Pose {
         let contact = k+(1.0-k)*ease((self.held/0.24).min(1.0));
         let grip = work==0 || (2..=PUMP).contains(&work) || mode.is_some_and(|m| m>=2);
         let hands = if grip { contact } else { k };
-        let feet = contact;
+        // A change from planking to stairs is still one continuous walk.
+        // Blending the old body-space target here drags the anchored heel.
+        let feet = if striding { 1.0 } else { contact };
         self.frame.hip += (to.frame.hip-self.frame.hip)*feet;
         self.frame.lean += (to.frame.lean-self.frame.lean)*k;
         self.frame.yaw += (to.frame.yaw-self.frame.yaw)*k;

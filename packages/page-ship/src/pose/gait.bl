@@ -25,11 +25,16 @@ fn stride(speed:f64) -> f64 {
     (0.62+0.60*speed).min(0.32+0.95*speed).min(1.94)
 }
 
-fn ground(at:Vec3) -> Vec3 {
-    let height = crate::walk::tread(at.x,at.y).or_else(||crate::planks::height(at.x,at.y));
+fn landing(at:Vec3, lane:Option<f64>) -> Vec3 {
+    // Guide each new landing between the stringers. The support foot
+    // on the deck must stay still when the body enters the stair lane.
+    let y = lane.unwrap_or(at.y);
+    let step = crate::walk::tread(at.x,y);
+    let across = if step.is_some() { y+(at.y-y).clamp(-0.27,0.27) } else { at.y };
+    let height = step.or_else(||crate::planks::height(at.x,at.y));
     // At a gap between surfaces the path still supplies a support level.
     let z = height.filter(|z|(*z-at.z).abs()<0.7).unwrap_or(at.z-0.08);
-    Vec3::new(at.x,at.y,z)
+    Vec3::new(at.x,across,z)
 }
 
 fn swing(start:Vec3, end:Vec3, u:f64, height:f64, stair:bool) -> Vec3 {
@@ -63,7 +68,9 @@ impl Gait {
             self.step = cycle(q.path.stride/length);
             self.planted = [None;2];
         } else if dt>0.0 {
-            let mut advance = distance/length;
+            // A crowd correction can cross a lane in one frame. Even then
+            // allow time to swing the other leg before lifting this one.
+            let mut advance = (distance/length).min(3.0*dt);
             // In a queue finish the current swing, then wait in double support.
             if distance<0.12*dt && self.planted.contains(&None) {
                 let remaining = 0.5-cycle(self.step*2.0)*0.5;
@@ -81,6 +88,8 @@ impl Gait {
         } else if distance>0.001 {
             Vec3::new(delta.x,delta.y,0.0).normalized().unwrap_or(forward)
         } else { forward };
+        let lane = if stair { Some(crate::deck::node(q.path.n)[1]) } else { None };
+        let ground = |at:Vec3| landing(at,lane);
         let bob = cos(self.step*TAU*2.0);
         pose.frame.hip = 0.84-0.035*run-(0.023+0.012*run)*bob;
         pose.frame.lean = 0.085+0.155*run+0.14*path.z.abs()-(0.018+0.017*run)*bob;
@@ -187,6 +196,39 @@ mod tests {
             }
             assert!(peak < 1e-7,"{hz} Hz drift {peak} m");
             assert!((5..=7).contains(&plants),"{plants} contacts across 3.96 m");
+        }
+    }
+
+    #[test]
+    fn a_boot_on_the_deck_stays_there_during_the_first_step_off_the_landing() {
+        for start in 245..253 {
+            let mut q = walking();
+            q.path.n = start;
+            let end = if start%2==1 { start+1 } else { start-1 };
+            let here = Vec3::from_array(crate::deck::node(start));
+            let travel = Vec3::from_array(crate::deck::node(end))-here;
+            q.path.target = math::atan2(travel.y,travel.x);
+            q.path.facing = q.path.target;
+            q.path.speed = 1.0;
+            let inboard = if here.y>0.0 { -1.0 } else { 1.0 };
+            q.offset[1] = 0.42*inboard;
+            q.path.stride = 0.50;
+            q.path.at = here.to_array();
+            q.path.legs[0] = crate::deck::Leg { n:end, mode:0, spot:None };
+            let mut pose = Pose::default();
+            let up = Vec3::new(0.0,0.0,1.0);
+            let rig = Rig::new(q,up,1.0);
+            pose.advance(q,2,0.0,1.0/60.0,rig);
+            let anchor = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
+            q.path.legs[0].mode = 1;
+            q.offset[1] = 0.32*inboard;
+            for tick in 1..=4 {
+                q.path.at = (here+travel*(tick as f64/(60.0*travel.length()))).to_array();
+                let rig = Rig::new(q,up,1.0);
+                pose.advance(q,2,0.0,1.0/60.0,rig);
+                let foot = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
+                assert!((foot-anchor).length()<1e-7,"{start} step {tick} at {foot:?} expected {anchor:?}");
+            }
         }
     }
 
