@@ -75,8 +75,9 @@ fn inboard(mut pose:figure::Pose, rig:Rig, q:Sailor) {
         let x = at.x.clamp(-18.35,16.15);
         let side = crate::deck::rail(x).max(0.0)+0.15;
         let y = at.y.clamp(-side,side);
-        if x!=at.x || y!=at.y {
-            *boot = rig.local_offset(Vec3::new(x,y,at.z)-rig.origin);
+        if mode.is_none() || x!=at.x || y!=at.y {
+            let support = crate::pose::gait::over_coils(Vec3::new(x,y,at.z),rig,0.0);
+            if support!=at { *boot = rig.local_offset(support-rig.origin); }
         }
     }
 }

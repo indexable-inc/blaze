@@ -2,7 +2,7 @@
 //! clothing scale or body sway must not drag that foot across the planks.
 use crate::{body::Rig, pose::{Pose,cycle,ease,contact::{lift,sign}}, watch::Sailor};
 use core::f64::consts::TAU;
-use math::{sin,cos,Vec3};
+use math::{sin,cos,Vec2,Vec3};
 
 // Preserve both ends of a swing in ship space. The support foot is a
 // constraint even as the moving root changes speed, tilt and heading.
@@ -35,6 +35,44 @@ fn landing(at:Vec3, lane:Option<f64>) -> Vec3 {
     // At a gap between surfaces the path still supplies a support level.
     let z = height.filter(|z|(*z-at.z).abs()<0.7).unwrap_or(at.z-0.08);
     Vec3::new(at.x,across,z)
+}
+
+// The six coils follow the barrels in the hull mesh. Each turn has
+// fourteen sides and four strips forming a diamond cross section.
+const COILS:usize = crate::obstacles::CASKS+5*crate::obstacles::CASK;
+const TURN:usize = 14*6*4;
+
+// Project the heel-to-toe capsule onto each turn. A boot can bridge
+// turns, while an ankle beside a coil stays on the actual planking.
+fn over_coils(at:Vec3, rig:Rig, clearance:f64) -> Vec3 {
+    use crate::gunnery::point;
+    for i in 0..6 {
+        let start = COILS+i*3*TURN;
+        let rim = point(start);
+        if (at.y-rim.y).abs()>0.65 || (at.x-rim.x).abs()>1.0 || (at.z-rim.z).abs()>0.6 { continue; }
+        let centre = (rim+point(start+7*6))*0.5;
+        let axis = Vec2::new(rig.front.x,rig.front.y);
+        let along = axis*(1.0/axis.length().max(1e-6));
+        let heel = Vec2::new(at.x-centre.x,at.y-centre.y)-along*(0.023*rig.size);
+        let length = 0.16*rig.size;
+        let toe = heel+along*length;
+        let near = (heel-along*(-heel.dot(along)).clamp(0.0,length)).length()-0.06*rig.size;
+        let far = heel.length().max(toe.length())+0.06*rig.size;
+        if near>rim.x-centre.x { continue; }
+        let mut z = at.z;
+        for turn in 0..3 {
+            let edge = start+turn*TURN;
+            let crown = point(edge+2);
+            let radius = crown.x-centre.x;
+            // The inner edge of a facet lies at radius*cos(pi/14).
+            let drop = (near-radius).max(radius*0.974927912-far).max(0.0);
+            if drop<=crown.z-point(edge).z {
+                z = z.max(crown.z-drop+clearance);
+            }
+        }
+        return Vec3::new(at.x,at.y,z);
+    }
+    at
 }
 
 fn swing(start:Vec3, end:Vec3, u:f64, height:f64, stair:bool) -> Vec3 {
@@ -89,7 +127,7 @@ impl Gait {
             Vec3::new(delta.x,delta.y,0.0).normalized().unwrap_or(forward)
         } else { forward };
         let lane = if stair { Some(crate::deck::node(q.path.n)[1]) } else { None };
-        let ground = |at:Vec3| landing(at,lane);
+        let ground = |at:Vec3| over_coils(landing(at,lane),rig,0.0);
         let bob = cos(self.step*TAU*2.0);
         pose.frame.hip = 0.84-0.035*run-(0.023+0.012*run)*bob;
         pose.frame.lean = 0.085+0.155*run+0.14*path.z.abs()-(0.018+0.017*run)*bob;
@@ -123,7 +161,8 @@ impl Gait {
                     let aim = self.goal[i]+(target-self.goal[i])*k;
                     self.goal[i] = ground(Vec3::new(aim.x,aim.y,target.z));
                 }
-                swing(self.lift_off[i],self.goal[i],u,0.095+0.11*run,stair)
+                let foot = swing(self.lift_off[i],self.goal[i],u,0.095+0.11*run,stair);
+                over_coils(foot,rig,0.045*lift(u))
             };
             pose.frame.feet[i] = rig.local_offset(at-rig.origin);
             let a = cos(k*TAU+0.46);
@@ -148,6 +187,22 @@ mod tests {
         q.path.at = [-3.5,1.4,2.18];
         q.path.speed = 1.32;
         q
+    }
+
+    #[test]
+    fn a_sole_bridges_the_top_turn_and_lifts_clear_in_swing() {
+        use crate::{gunnery::point,pose::gait::{COILS,TURN,landing,over_coils}};
+        let rig = Rig::new(walking(),Vec3::new(0.0,0.0,1.0),1.0);
+        for i in 0..6 {
+            let start = COILS+i*3*TURN;
+            let top = point(start+2*TURN+2);
+            let ankle = landing(top-Vec3::new(0.10*rig.size,0.0,0.0),None);
+            assert!(ankle.z<top.z);
+            assert_eq!(over_coils(ankle,rig,0.0).z,top.z);
+            assert!(over_coils(ankle,rig,0.045).z>top.z+0.04);
+            let clear = landing(point(start)+Vec3::new(0.22,0.0,0.0),None);
+            assert_eq!(over_coils(clear,rig,0.0),clear);
+        }
     }
 
     #[test]
