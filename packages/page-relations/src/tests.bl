@@ -1,6 +1,97 @@
 use super::*;
 
 #[test]
+fn motion_updates_paths_and_transforms_without_replacing_the_paper() {
+    let mut mobile = Mobile::new();
+    let mut svg = std::string::String::new();
+    for n in [24, 40] {
+        for query in [0, 2] {
+            svg.clear();
+            mobile.draw(&mut svg, 1.0, n, query, 1175.0, 435.0).unwrap();
+            let full = svg.len();
+            assert_eq!(svg.matches("data-sailor=").count(), n as usize);
+            svg.clear();
+            mobile.draw(&mut svg, 1.016, n, query, 1175.0, 435.0).unwrap();
+            std::println!("{n} sailors, query {query}, full {full}, motion {} bytes", svg.len());
+            assert!(svg.starts_with("<template "));
+            assert!(!svg.contains("<filter") && !svg.contains("<rect") && !svg.contains("<text"));
+            assert!(svg.contains("watch-tag") && svg.contains("watch-line"));
+            assert!(svg.len() * 4 < full);
+        }
+    }
+}
+
+#[test]
+fn a_drag_patch_has_the_same_threads_and_transforms_as_a_fresh_drawing() {
+    let mut moving = Mobile::new();
+    let mut fresh = Mobile::new();
+    let mut patch = std::string::String::new();
+    let mut full = std::string::String::new();
+    for (scene, query) in [(&mut moving, 2), (&mut fresh, 1)] {
+        scene.draw(&mut full, 1.0, 24, query, 1175.0, 435.0).unwrap();
+        let tag = scene.tags[FIRST];
+        scene.pointer(1, tag.x, tag.y + 10.0);
+        scene.draw(&mut full, 1.016, 24, query, 1175.0, 435.0).unwrap();
+        scene.pointer(0, 321.0, 234.0);
+    }
+    full.clear();
+    moving.draw(&mut patch, 1.032, 24, 2, 1175.0, 435.0).unwrap();
+    fresh.draw(&mut full, 1.032, 24, 2, 1175.0, 435.0).unwrap();
+    for (attr, prefix, between) in [("d", "watch-line", ""), ("transform", "watch-tag", " style=\"will-change:transform\"")] {
+        let head = std::format!("<template data-attrs=\"{attr}\">");
+        let rows = patch.split_once(head.as_str()).unwrap().1.split_once("</template>").unwrap().0;
+        let id = std::format!("id=\"{prefix}");
+        assert_eq!(rows.lines().count(), full.matches(id.as_str()).count());
+        for row in rows.lines() {
+            let (key, value) = row.split_once(' ').unwrap();
+            let exact = std::format!("id=\"{key}\"{between} {attr}=\"{value}\"");
+            assert!(full.contains(exact.as_str()));
+        }
+    }
+}
+
+#[test]
+fn the_answer_sees_new_assignments_before_the_next_paint() {
+    let mut scene = Mobile::new();
+    let mut text = std::string::String::new();
+    scene.draw(&mut text, 0.0, 24, 0, 1175.0, 435.0).unwrap();
+    text.clear();
+    scene.answer(&mut text, 24, 0).unwrap();
+    assert_eq!(text, "24 of 24 sailors have a job.");
+    scene.log.roles[0].slot = FREE;
+    text.clear();
+    scene.answer(&mut text, 24, 0).unwrap();
+    assert_eq!(text, "23 of 24 sailors have a job.");
+    text.clear();
+    scene.draw(&mut text, 0.016, 24, 0, 1175.0, 435.0).unwrap();
+    assert!(text.starts_with("<defs>"));
+    text.clear();
+    scene.answer(&mut text, 24, 0).unwrap();
+    assert_eq!(text, "23 of 24 sailors have a job.");
+}
+
+#[test]
+fn changing_watch_adds_jobs_at_the_top_and_sailors_at_the_bottom() {
+    let mut scene = Mobile::new();
+    let mut svg = std::string::String::new();
+    scene.draw(&mut svg, 2.0, 4, 0, 1175.0, 435.0).unwrap();
+    let before = scene.tags;
+    svg.clear();
+    scene.draw(&mut svg, 2.016, 24, 0, 1175.0, 435.0).unwrap();
+    let mut arriving = 0;
+    for (old, new) in before[2..FIRST].iter().zip(&scene.tags[2..FIRST]) {
+        if old.width == 0.0 && new.width > 0.0 {
+            assert!(new.y > 9.0 && new.y < 12.0 && new.vy > 0.0);
+            arriving += 1;
+        }
+    }
+    assert!(arriving > 0);
+    for tag in &scene.tags[FIRST+4..FIRST+24] {
+        assert_eq!(tag.y, 435.0 - scene.font * 1.75 - 17.0);
+    }
+}
+
+#[test]
 fn each_query_answers_even_without_a_drawing_frame() {
     let scene = Mobile::new();
     for (query, count) in [(0,24), (1,4), (2,21), (3,18)] {

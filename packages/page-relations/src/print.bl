@@ -2,6 +2,7 @@
 use super::{Roster, FIRST, NAMES};
 use core::fmt::Write;
 
+#[derive(Clone, Copy, PartialEq)]
 type Caption(bytes: [u8;256], len: usize)
 
 impl Write for Caption {
@@ -13,8 +14,7 @@ impl Write for Caption {
     }
 }
 
-fn caption(out: &mut impl core::fmt::Write, seen: usize, all: Roster, width: f64, h: f64, size: f64) -> core::fmt::Result {
-    let limit = (width / (size * super::ADVANCE)) as usize;
+fn words(seen: usize, all: Roster) -> Result<Caption, core::fmt::Error> {
     let mut words = Caption(bytes:[0;256],len:0);
     if seen < FIRST {
         write!(words,"The ship, with {} people aboard.",all.n)?;
@@ -23,6 +23,11 @@ fn caption(out: &mut impl core::fmt::Write, seen: usize, all: Roster, width: f64
         write!(words,"{} ",NAMES.get(i).ok_or(core::fmt::Error)?)?;
         all.log.tell(mut words,i)?;
     }
+    Ok(words)
+}
+
+fn caption(out: &mut impl core::fmt::Write, words: Caption, width: f64, h: f64, size: f64) -> core::fmt::Result {
+    let limit = (width / (size * super::ADVANCE)) as usize;
     let text = core::str::from_utf8(&words.bytes[..words.len]).map_err(|_|core::fmt::Error)?;
     let mut used = 0;
     let mut line = 0;
@@ -42,13 +47,13 @@ fn caption(out: &mut impl core::fmt::Write, seen: usize, all: Roster, width: f64
     out.write_str("</text>")
 }
 
-fn show(out: &mut impl core::fmt::Write, x: f64, y: f64, w: f64, size: f64, seen: usize, all: Roster) -> core::fmt::Result {
+fn show(out: &mut impl core::fmt::Write, x: f64, y: f64, w: f64, size: f64, words: Caption) -> core::fmt::Result {
     let fw = w - 18.0;
     let h = fw * 0.75;
     let total = h + 22.0 + size * 6.0;
     write!(out, r##"<svg overflow="hidden"><g id="watch-print" transform="translate({x:.3} {y:.3})" font-family="Blaze Mono,monospace" font-size="{size:.0}" fill="#1b1b1a">
 <rect width="{w:.1}" height="{total:.1}" rx="2" fill="light-dark(#fbf9f3,#d9d4c7)" filter="url(#print-shadow)"/>
 <circle cx="{:.1}" cy="4" r="3" fill="#ff6a00"/>"##, w * 0.5)?;
-    caption(mut *out, seen, all, fw, super::paper::baseline(9.0 + h + size * 1.5 * 0.85, size), size)?;
+    caption(mut *out, words, fw, super::paper::baseline(9.0 + h + size * 1.5 * 0.85, size), size)?;
     write!(out, r##"</g></svg><template data-target="#watch-film" data-attr="style">position:absolute;pointer-events:none;overflow:hidden;outline:1px solid #0003;outline-offset:-1px;left:{:.3}px;top:{:.3}px;width:{fw:.3}px;height:{h:.3}px</template>"##, x+9.0, y+9.0)
 }
