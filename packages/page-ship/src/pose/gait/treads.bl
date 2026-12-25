@@ -138,14 +138,46 @@ fn passing(from:Vec3,at:Vec3,rig:Rig,limit:f64) -> Vec3 {
             p.x = edge;
             p.z = if under { low.min(from.z+span) } else { high.min(from.z+span) };
         } else {
-            // The previous boot is underneath the board. Spend this
-            // step drawing it out instead of jamming against the bottom.
-            p.z = from.z.min(low).max(from.z-math::sqrt(room));
+            // Withdraw under the nose. A sideways approach from deck
+            // can put the previous sole below the preceding tread.
+            // Keep the lift up to the underside before spending the
+            // remaining travel on retreat over that earlier board.
+            let span = math::sqrt(room);
+            p.z = low.clamp(from.z-span,from.z+span);
             let dz = p.z-from.z;
             p.x = from.x+back.signum()*math::sqrt((room-dz*dz).max(0.0));
         }
     }
     p
+}
+
+test a_side_step_under_the_second_board_clears_the_first {
+    let mut q = crate::watch::Sailor::default();
+    q.body.height = 1.09*figure::HEIGHT;
+    let limit = 6.8/24.0;
+    for end in [-1.0,1.0] {
+        q.path.facing = if end<0.0 { core::f64::consts::PI } else { 0.0 };
+        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.32);
+        let boot = shoe(rig);
+        let s = stairs(end);
+        for side in [-1.0,1.0] {
+            let first = s.board(0,side);
+            let second = s.board(1,side);
+            // Start on deck beside the flight. The foot has room to
+            // reach across the stringer but cannot clear the second
+            // nose in one frame, either above it or lengthwise.
+            let x = s.first.x+s.pitch.x*0.96;
+            let y = side*(s.first.y-s.half.y-0.11);
+            let start = Vec3::new(x,y,crate::planks::height(x,y).unwrap());
+            let to = Vec3::new(x-end*0.12,y+side*0.13,second.hi.z);
+            let p = passing(start,to,rig,limit);
+            assert!((p-start).length()<=limit+1e-7);
+            assert!(p.y==to.y && (p.x-start.x)*end<0.0);
+            assert!(over(p,boot,first) && !overlap(p,boot,first));
+            assert!(over(p,boot,second) && !overlap(p,boot,second));
+            assert!(p.z>=first.hi.z-boot.lo.z && p.z<=second.lo.z-boot.hi.z);
+        }
+    }
 }
 
 test a_toe_below_a_nosing_withdraws_before_rising {
