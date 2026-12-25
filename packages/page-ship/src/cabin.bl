@@ -64,22 +64,33 @@ const BOARDS: &[Board] = &[
 pub const VERTICES: usize = BOARDS.len()*36;
 pub type Cabin(vertices: [[f32;14];VERTICES])
 
+type Mesh<'a>(vertices:&'a mut [[f32;14]], cursor:usize)
+
 impl Cabin {
     /// Same interleaved vertex format as the hull. Bake once per upload.
     pub fn furnish(mut self) {
-        let mut cursor = 0;
-        for &(lo,hi,[r,g,b]) in BOARDS {
-            let board = Aabb3::new(Vec3::from_array(lo),Vec3::from_array(hi));
-            for [p,q,s,t] in board.faces() {
-                let n = (q-p).cross(t-p).normalized().unwrap_or(Vec3::ZERO);
-                let [nx,ny,nz] = n.to_array().map(|v| v as f32);
-                for point in [p,q,s,p,s,t] {
-                    let [x,y,z] = point.to_array().map(|v| v as f32);
-                    let vertex = [x,y,z,nx,ny,nz,x+y,z,11.0,0.0,r,g,b,0.0];
-                    if let Some(slot) = self.vertices.get_mut(cursor) { *slot = vertex; }
-                    cursor += 1;
-                }
-            }
+        let mut mesh = Mesh { vertices:&mut self.vertices, cursor:0 };
+        for &(lo,hi,color) in BOARDS { mesh.board(lo,hi,color); }
+        debug_assert_eq!(mesh.cursor,VERTICES);
+    }
+}
+
+impl Mesh<'_> {
+    fn emit(mut self, p:Vec3, n:Vec3, color:[f32;3]) {
+        let [x,y,z] = p.to_array().map(|v|v as f32);
+        let [nx,ny,nz] = n.to_array().map(|v|v as f32);
+        let [r,g,b] = color;
+        if let Some(slot) = self.vertices.get_mut(self.cursor) {
+            *slot = [x,y,z,nx,ny,nz,x+y,z,11.0,0.0,r,g,b,0.0];
+        }
+        self.cursor += 1;
+    }
+
+    fn board(mut self, lo:[f64;3], hi:[f64;3], color:[f32;3]) {
+        let board = Aabb3::new(Vec3::from_array(lo),Vec3::from_array(hi));
+        for [p,q,s,t] in board.faces() {
+            let n = (q-p).cross(t-p).normalized().unwrap_or(Vec3::ZERO);
+            for point in [p,q,s,p,s,t] { self.emit(point,n,color); }
         }
     }
 }
