@@ -188,8 +188,10 @@ fn fall(spot:usize) -> Line {
     // steepest diagonal cut through the next sailor's shoulder.
     // Keep the top of the pin outside the forward thigh. A small
     // diagonal take-up keeps even the far palm within reach.
-    let free = centre+front*0.008-outside*0.008;
-    let tail = free+(free-yard)*(0.40/(yard.z-free.z));
+    let free = centre+front*0.016-outside*0.008;
+    // End the pin just below the lowest bend. Following the slope of
+    // the free line brings its head forward clear of the shirt.
+    let tail = free+(free-yard)*((free.z-low.z+0.015)/(yard.z-free.z));
     Line { socket:cleat(spot), tail, low, high:yard }
 }
 
