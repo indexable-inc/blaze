@@ -16,24 +16,26 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-/// More than the bytes of a row whose name is a [`Short`].
-const ROW: usize = 32;
+/// Look for the delimiter in two blocks, with a word left to read the number.
+const BLOCK: usize = Short::MOST + 1;
+const ROW: usize = 2 * BLOCK + 8;
 
-/// A number with one digit after the point, as the count of its tenths.
-type Tenths = i32;
+/// Temperatures, extrema and totals use the same unit and width. The wider
+/// extrema still fit the same short-map slot alongside the key and count.
+type Tenths = i64;
 
 /// What is known of one station.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type Summary(least: Tenths, most: Tenths, sum: i64, count: u64)
+pub type Summary(least: Tenths, most: Tenths, sum: Tenths, count: u64)
 
 impl Summary {
-    /// Of no number at all.
-    pub const NONE: Summary = Summary { least: Tenths::MAX, most: Tenths::MIN, sum: 0, count: 0 };
+    /// Of no number at all. Keep the displayed empty extrema stable.
+    pub const NONE: Summary = Summary { least: i32::MAX as Tenths, most: i32::MIN as Tenths, sum: 0, count: 0 };
 
     fn add(mut self, value: Tenths) {
         self.least = self.least.min(value);
         self.most = self.most.max(value);
-        self.sum += i64::from(value);
+        self.sum += value;
         self.count += 1;
     }
 
@@ -99,9 +101,17 @@ impl Stations {
     pub fn add_rows(mut self, rows: &[u8]) -> Result<(), BadRow> {
         let mut rest = rows;
         while !rest.is_empty() {
-            if let Some(ahead) = rest.first_chunk() && let Some(len) = self.add_known(ahead) {
-                rest = &rest[len..];
-                continue;
+            if let Some(ahead) = rest.first_chunk() {
+                // A known name contains neither a semicolon nor a newline. A delimiter
+                // from a later row cannot produce a match in either map.
+                if let Some(len) = self.add_known_short(ahead) {
+                    rest = &rest[len..];
+                    continue;
+                }
+                if let Some(len) = self.add_known_long(ahead) {
+                    rest = &rest[len..];
+                    continue;
+                }
             }
             let end = blaze_memchr::memchr(b'\n', rest).unwrap_or(rest.len());
             self.add_row(&rest[..end])?;
@@ -110,16 +120,18 @@ impl Stations {
         Ok(())
     }
 
-    /// Adds the row that starts `ahead` and gives its length with the `\n`, if its name is short and was seen before.
-    ///
-    /// All but some of the rows of a file are such. The others are for [`add_row`](Stations::add_row), which also
-    /// says what is wrong with one: no name that was seen has a `\n` in it.
-    fn add_known(mut self, ahead: &[u8; ROW]) -> Option<usize> {
+    fn add_known_short(mut self, ahead: &[u8; ROW]) -> Option<usize> {
         let name = Short::until(ahead.first_chunk().unwrap(), b';')?;
-        let number = name.len() + 1;
-        let (value, len) = tenths_line(u64::from_le_bytes(*ahead[number..].first_chunk().unwrap()))?;
+        let (value, len) = reading(ahead, name.len() + 1)?;
         self.short.get_mut(name)?.add(value);
-        Some(number + len)
+        Some(len)
+    }
+
+    fn add_known_long(mut self, ahead: &[u8; ROW]) -> Option<usize> {
+        let end = BLOCK + blaze_memchr::memchr(b';', &ahead[BLOCK..2 * BLOCK])?;
+        let (value, len) = reading(ahead, end + 1)?;
+        self.long.get_mut(&ahead[..end])?.add(value);
+        Some(len)
     }
 
     fn add_row(mut self, row: &[u8]) -> Result<(), BadRow> {
@@ -171,6 +183,12 @@ fn tenths(text: &[u8]) -> Option<Tenths> {
         _ => return None,
     };
     Some(sign * (tens * 100 + ones * 10 + tenth))
+}
+
+/// The temperature and the length of the whole row, including the newline.
+fn reading(ahead: &[u8; ROW], number: usize) -> Option<(Tenths, usize)> {
+    let (value, len) = tenths_line(u64::from_le_bytes(*ahead.get(number..)?.first_chunk()?))?;
+    Some((value, number + len))
 }
 
 /// The value of `-?D?D.D\n` in the low bytes of `text`, and its length with the `\n`.

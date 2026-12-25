@@ -48,6 +48,54 @@ fn repeated_long_names_join_at_every_row_boundary() {
 }
 
 #[test]
+fn known_long_names_use_the_second_block() {
+    let mut all = Stations::new();
+    for len in BLOCK..2 * BLOCK {
+        let name = format!("ø{}", "x".repeat(len - 2));
+        all.add_row(format!("{name};-99.9").as_bytes()).unwrap();
+        let row = format!("{name};99.9\n");
+        let mut ahead = [0; ROW];
+        ahead[..row.len()].copy_from_slice(row.as_bytes());
+        assert_eq!(all.add_known_long(&ahead), Some(row.len()), "{name}");
+        *ahead.get_mut(len + 1).unwrap() = b'+';
+        assert_eq!(all.add_known_long(&ahead), None);
+        let summary = all.long.get(name.as_bytes()).unwrap();
+        assert_eq!((summary.least, summary.most, summary.sum, summary.count), (-999, 999, 0, 2));
+    }
+}
+
+#[test]
+fn repeated_names_and_failures_match_individual_rows() {
+    // The two short names start in the same slot. The longer pair shares its first 32 bytes.
+    let prefix = "ø".repeat(16);
+    let rows = format!("place23;-99.9\nplace60;99.9\n{prefix};1.0\n{prefix}a;2.0\nplace60;1.2\n{prefix};-0.0\nplace23;0.2");
+    let mut one = Stations::new();
+    for row in rows.lines() {
+        one.add_row(row.as_bytes()).unwrap();
+    }
+    let mut out = Vec::new();
+    one.write(mut out).unwrap();
+    assert_eq!(stations(&rows).unwrap().as_bytes(), out.as_slice());
+    let name = "ø".repeat(10);
+    for bad in [format!("{name};+1.0"), format!("{name};1.00"), name.clone()] {
+        let input = format!("{name};0.0\n{bad}\n{rows}");
+        assert_eq!(stations(&input), Err(BadRow { text: bad }));
+    }
+}
+
+#[test]
+fn a_second_delimiter_cannot_hide_a_bad_row() {
+    let name = "weather station 1";
+    let mut all = Stations::new();
+    all.add_row(format!("{name};-2.0").as_bytes()).unwrap();
+    for bad in ["weather", "weather;station 1;2.0", "weather station 1;1.0\r"] {
+        let rows = format!("{bad}\nstation 1;2.0\n{name};3.0\n");
+        assert_eq!(all.add_rows(rows.as_bytes()), Err(BadRow { text: bad.to_string() }));
+        assert_eq!(all.long.get(name.as_bytes()).unwrap().count, 1);
+    }
+}
+
+#[test]
 fn a_bad_row_is_refused_wherever_it_is() {
     let good = "Abidjan;12.3\nA;1.0\n".repeat(5);
     for bad in ["x", "A;1", "A;100.0", "A;", "", ";1.0", "A;1.0\r", "A;-1.25", "A;1,5", "A;B;1.2", "A;--1.0", "A;1.:", "A;/.0", "A;+1.0", "A;1.0 "] {
