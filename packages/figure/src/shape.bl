@@ -66,6 +66,26 @@ fn leg(root: Vec3, target: Vec3, scale: f64, sign: f64) -> (Vec3,Vec3) {
 }
 
 
+// Index to little finger: distance from the midline, knuckle projection,
+// length, pad radius and resting curl, in reference metres.
+const DIGITS: [(f64,f64,f64,f64,f64);4] = [
+    (0.030,0.005,0.065,0.0108,0.013),
+    (0.009,0.009,0.071,0.0112,0.019),
+    (-0.012,0.005,0.066,0.0103,0.024),
+    (-0.031,-0.005,0.051,0.0090,0.026),
+];
+
+impl Body {
+    /// Distance along a gripped cylinder from the hand anchor to the
+    /// outermost finger pad, in metres. Leave this much straight shaft
+    /// on both sides of the anchor before a bend or a fitting.
+    pub fn grip_extent(self) -> f64 {
+        let mut extent = 0.0f64;
+        for (offset,_,_,radius,_) in DIGITS { extent = extent.max(offset.abs()+radius); }
+        extent*self.scale()
+    }
+}
+
 /// The palm, thumb and all four fingers share a frame. A tangent supplied by
 /// the pose runs along the object in hand. Otherwise let the arm hang loose.
 #[derive(Clone,Copy,Default)]
@@ -202,14 +222,6 @@ impl<F:FnMut(Part)> Model<F> {
 
     fn fingers(mut self, hand:Hand, side:f64, skin:Color) {
         let Hand { palm, span, fingers, normal, guided, opening, .. } = hand;
-        // Across the arch from index to little finger: distance from the
-        // midline, knuckle projection, length, pad radius and resting curl.
-        let digits = [
-            (0.030,0.005,0.065,0.0108,0.013),
-            (0.009,0.009,0.071,0.0112,0.019),
-            (-0.012,0.005,0.066,0.0103,0.024),
-            (-0.031,-0.005,0.051,0.0090,0.026),
-        ];
         if hand.radius>0.0 {
             let root = palm+span*0.026-normal*0.030-fingers*0.006;
             let tip = palm+span*0.006+normal*0.011-fingers*(hand.radius+0.023);
@@ -217,7 +229,7 @@ impl<F:FnMut(Part)> Model<F> {
             // either hand and the pad flattens against the handle.
             let inward = unit((tip-root).cross(span))*(-side);
             self.limb(root,tip,0.019,0.0115,skin,inward,0.82,Material::Thumb);
-            for (offset,arch,_,r,_) in digits.iter().copied() {
+            for (offset,arch,_,r,_) in DIGITS {
                 // Roll each knuckle a little around the same line. Its
                 // pad stays tangent to the material throughout the curl.
                 let center = palm+span*offset;
@@ -234,7 +246,7 @@ impl<F:FnMut(Part)> Model<F> {
             let root = palm+span*0.022-fingers*0.012+normal*0.007;
             let tip = palm+span*0.055+fingers*0.041+normal*0.021;
             self.limb(root,tip,0.019,0.0115,skin,span*(-1.0),1.0,Material::Thumb);
-            for (offset,arch,length,r,curl) in digits.iter().copied() {
+            for (offset,arch,length,r,curl) in DIGITS {
                 let base = bend+span*offset+fingers*arch;
                 let tip = base+fingers*length+normal*curl+span*(offset*0.14);
                 self.limb(base,tip,r,r*0.78,skin,normal,1.0,Material::Finger);

@@ -49,7 +49,7 @@ impl Line {
     // The lowest closed hand takes the bend. When it releases, let
     // tension straighten the short section up to the other grip over
     // the first part of the return, without snapping between palms.
-    fn bend(self, time:f64, hands:[Vec3;2]) -> Vec3 {
+    fn bend(self, time:f64, hands:[Vec3;2], body:figure::Body) -> Vec3 {
         let mut z = f64::INFINITY;
         let [a,b] = hands;
         for (i,(p,next)) in [(a,b),(b,a)].into_iter().enumerate() {
@@ -57,7 +57,10 @@ impl Line {
             let release = ((phase-CONTACT)/0.065).clamp(0.0,1.0);
             z = z.min(p.z+(next.z-p.z)*crate::pose::ease(release));
         }
-        self.at(z-HEMP)
+        // Keep the lower segment's rounded end below the outer pad.
+        // The grip is measured along the loaded run, not vertically.
+        let axis = (self.high-self.low).normalized().unwrap_or(UP);
+        self.at(z-(body.grip_extent()+HEMP)*axis.z)
     }
 
     // Project the swept fan through head height. The return can reach
@@ -162,6 +165,72 @@ test a_hauler_can_grasp_the_free_fall_and_pull_it_clear_of_both_legs {
                     assert!(loaded>0,"lost grip at {spot}, height {height}, phase {phase}, age {held}");
                 }
             }
+        }
+    }
+}
+
+// Inspect the submitted two runs and all four curled pads per hand.
+// Straddle the release and catch of each palm, including the initial
+// free fall, first contact, partial take-up and the settled stroke.
+test a_fall_stays_straight_through_the_last_pad_during_each_handoff {
+    use crate::pose::tests::end;
+    for spot in deck::spots(13) {
+        let mut q = Sailor { slot:13,activity:13,spot,..Sailor::default() };
+        q.path.arrive(spot);
+        let rope = line(q);
+        for height in [1.0,1.145] {
+            q.body.height = figure::HEIGHT*height;
+            let mut seen = [false;4];
+            let release = CONTACT-0.5;
+            for phase in [0.0,0.5] {
+                for delta in [-0.001,0.001,release-0.001,release+0.001,release+0.03,release+0.066] {
+                    q.time = (1.0+phase+delta)/HAUL_RATE;
+                    for held in [0.23,0.24,0.36,0.48] {
+                        let mut rig = Rig::new(q,UP,1.0);
+                        let mut pose = Pose { work:13,ready:true,held,..Pose::default() };
+                        pose.advance(q,spot,0.0,0.0,rig);
+                        let mut buf = [[0.0;16];crate::body::LIMIT];
+                        let hands = rig.draw(mut buf,q,pose.frame,figure::HairPose::default());
+                        let lower = *buf.get(rig.count-2).unwrap();
+                        let upper = *buf.get(rig.count-1).unwrap();
+                        let start = end(lower,0);
+                        let bend = end(upper,0);
+                        let axis = (end(upper,4)-bend).normalized().unwrap();
+                        assert!((start-rope.tail).length()<1e-5);
+                        assert!((end(lower,4)-bend).length()<1e-5);
+                        assert!((bend-start).dot(axis)>0.0);
+                        // Both runs must stay inside the obstacle swept by
+                        // the crowd solver, even at a partial take-up.
+                        for point in [(start+bend)*0.5,bend+axis*0.12] {
+                            let at = Vec3::new(point.x,point.y,start.z);
+                            assert!(rope.crossing(at,at,0.001).is_some());
+                        }
+                        let mut mask = 0usize;
+                        for i in 0..2 {
+                            let palm = hands[i];
+                            let local = rig.local_offset(palm-rig.origin);
+                            if !pose.frame.holds(i,local) { continue; }
+                            mask |= 1<<i;
+                            assert!((palm-bend).cross(axis).length()<1e-5);
+                            // The two ten-part hand groups precede the post
+                            // and two runs. Each ends with four curled pads.
+                            let first = rig.count-3-14+10*i;
+                            for digit in buf.get(first..first+4).unwrap() {
+                                assert_eq!(digit[15],-4.0);
+                                let pad = digit[3].max(digit[7]) as f64;
+                                for offset in [0,4] {
+                                    let below = (end(*digit,offset)-bend).dot(axis);
+                                    assert!(below+1e-5>=pad+HEMP,
+                                        "spot {spot}, height {height}, time {}, held {held}, hand {i}",q.time);
+                                }
+                            }
+                        }
+                        assert_eq!(mask==0,held<0.24);
+                        *seen.get_mut(mask).unwrap() = true;
+                    }
+                }
+            }
+            assert_eq!(seen,[true;4]);
         }
     }
 }

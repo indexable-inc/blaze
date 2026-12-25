@@ -201,7 +201,7 @@ impl Rig {
                 let line = crate::pose::equipment::line(q);
                 let line = line.through(grip.unwrap_or(line.tail));
                 let hands = [a,b].map(|p| self.origin+self.direction(p)*self.size);
-                let bend = line.bend(q.time,hands);
+                let bend = line.bend(q.time,hands,q.body);
                 self.tube(mut buf,self.local_offset(line.socket-self.origin),
                     self.local_offset(line.tail-self.origin),0.029/self.size,0.045/self.size,[0.225,0.069,0.023]);
                 self.fixed(mut buf,line.tail,bend,radius,rope);
