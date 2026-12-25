@@ -466,14 +466,12 @@ fn to_u32(v: usize) -> u32 {
 
 #[inline]
 const fn trunc_u32(v: u64) -> u32 {
-    let [b0, b1, b2, b3, ..] = v.to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
+    blaze_int::Cast::<u64, u32>::truncate(v)
 }
 
 #[inline]
 fn trunc_u64(v: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = v.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+    blaze_int::Cast::<u128, u64>::truncate(v)
 }
 
 #[inline]

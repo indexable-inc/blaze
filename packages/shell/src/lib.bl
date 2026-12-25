@@ -39,14 +39,7 @@ use blaze_sys::posix::proc::{WaitFlags, wait_pid};
 
 /// Widen file limits in const contexts where From is unavailable.
 pub(crate) const fn usize_to_u64(value: usize) -> u64 {
-    #[cfg(target_pointer_width = "64")]
-    let bytes = value.to_le_bytes();
-    #[cfg(target_pointer_width = "32")]
-    let bytes = {
-        let [a, b, c, d] = value.to_le_bytes();
-        [a, b, c, d, 0, 0, 0, 0]
-    };
-    u64::from_le_bytes(bytes)
+    blaze_int::Cast::<usize, u64>::widen(value)
 }
 
 pub(crate) fn u32_to_usize(value: u32) -> usize {

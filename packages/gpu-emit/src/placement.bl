@@ -5,6 +5,7 @@
 //! `IOSurface` unified memory) and discrete PCIe GPUs (explicit host↔device transfer latency
 //! over `transfer_bw_gb_s`).
 
+use blaze_int::Cast;
 use crate::gpu::{ComputeGraph, ComputeOp, IndexSpace, ScalarTy};
 
 use crate::lower_ane::{NpuIneligibleReason, check_npu_eligible};
@@ -228,7 +229,7 @@ pub fn estimate_energy_nj(est_ns: u64, power_mw: u32) -> u64 {
     }
     let pj = u128::from(est_ns).saturating_mul(u128::from(power_mw));
     let nj = crate::numeric::ceil_div_u128(pj, 1_000);
-    if nj >= u128::from(u64::MAX) { u64::MAX } else { low_u64_from_u128(nj) }
+    if nj >= u128::from(u64::MAX) { u64::MAX } else { Cast::<u128, u64>::truncate(nj) }
 }
 
 /// Estimates end-to-end execution latency on an NPU (`npu`) in nanoseconds using the same
@@ -452,39 +453,13 @@ const fn max_u64(a: u64, b: u64) -> u64 {
 }
 
 #[inline]
-const fn u32_to_u64(x: u32) -> u64 {
-    let [b0, b1, b2, b3] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-}
-
-#[inline]
 const fn u32_to_u128(x: u32) -> u128 {
-    let [b0, b1, b2, b3] = x.to_le_bytes();
-    u128::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-}
-
-#[inline]
-const fn u64_to_u128(x: u64) -> u128 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7] = x.to_le_bytes();
-    u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
+    Cast::<u32, u128>::widen(x)
 }
 
 #[inline]
 const fn low_u32_from_u128(x: u128) -> u32 {
-    let [b0, b1, b2, b3, ..] = x.to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
-}
-
-#[inline]
-const fn low_u64_from_u128(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-#[inline]
-const fn low_u32_from_u64(x: u64) -> u32 {
-    let [b0, b1, b2, b3, ..] = x.to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
+    Cast::<u128, u32>::truncate(x)
 }
 
 /// Fixed-point unity in parts per million (`1_000_000 == 100.0%`).
@@ -522,7 +497,7 @@ impl SparsityEstimate {
             return Self::DENSE;
         }
         let m = u32_to_u128(PPM_ONE);
-        let ratio = (u64_to_u128(nnz) * m) / u64_to_u128(domain);
+        let ratio = (Cast::<u64, u128>::widen(nnz) * m) / Cast::<u64, u128>::widen(domain);
         let nnz_ratio_ppm = if ratio == 0 {
             1
         } else if ratio > m {
@@ -577,8 +552,8 @@ impl SparsityEstimate {
                 }
             }
             IndexSpace::Sparse { rows, nnz } => {
-                let rows_u64 = u32_to_u64(rows);
-                let nnz_u64 = u32_to_u64(nnz);
+                let rows_u64 = Cast::<u32, u64>::widen(rows);
+                let nnz_u64 = Cast::<u32, u64>::widen(nnz);
                 let domain = max_u64(rows_u64.saturating_mul(rows_u64), nnz_u64);
                 Self::from_nnz(nnz_u64, domain, 16, false)
             }
@@ -593,9 +568,13 @@ impl SparsityEstimate {
         }
         let m = u32_to_u128(PPM_ONE);
         let p = if self.nnz_ratio_ppm > PPM_ONE { m } else { u32_to_u128(self.nnz_ratio_ppm) };
-        let prod = u64_to_u128(domain_elems).saturating_mul(p);
+        let prod = Cast::<u64, u128>::widen(domain_elems).saturating_mul(p);
         let est = crate::numeric::ceil_div_u128(prod, m);
-        if est > u64_to_u128(domain_elems) { domain_elems } else { low_u64_from_u128(est) }
+        if est > Cast::<u64, u128>::widen(domain_elems) {
+            domain_elems
+        } else {
+            Cast::<u128, u64>::truncate(est)
+        }
     }
 }
 
@@ -940,7 +919,7 @@ fn evaluate_single_hw_cap(
             flops = flops.saturating_mul(ratio) / u64::from(PPM_ONE);
             hbm_bytes = hbm_bytes.saturating_mul(ratio) / u64::from(PPM_ONE);
             let speedup = ((u64::from(PPM_ONE) * 100) / ratio).min(2_000);
-            sparsity_speedup_x100 = low_u32_from_u64(speedup);
+            sparsity_speedup_x100 = Cast::<u64, u32>::truncate(speedup);
         }
     }
 

@@ -15,6 +15,7 @@
 //!
 //! Pure sans-IO, `#![forbid(unsafe_code)]`, explicit allocator only.
 
+use blaze_int::Cast;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
@@ -2751,12 +2752,6 @@ fn u32_of(v: usize) -> u32 {
 }
 
 #[inline]
-fn trunc_u32(v: u64) -> u32 {
-    let [a, b, c, d, ..] = v.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
-}
-
-#[inline]
 fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
 }
@@ -2844,7 +2839,7 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
                 func.ops.push(Op::Iconst.to_byte());
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
-                func.data.push(trunc_u32(const_val));
+                func.data.push(Cast::<u64, u32>::truncate(const_val));
             } else if let Ok(v32) = i32::try_from(i64::from_ne_bytes(const_val.to_ne_bytes())) {
                 func.ops.push(Op::Iconst.to_byte());
                 func.flags.push(Flags::NONE.0);
@@ -2852,8 +2847,8 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
                 func.data.push(u32::from_ne_bytes(v32.to_ne_bytes()));
             } else {
                 let extra_at = u32_of(func.extra.len());
-                func.extra.push(trunc_u32(const_val));
-                func.extra.push(trunc_u32(const_val >> 32));
+                func.extra.push(Cast::<u64, u32>::truncate(const_val));
+                func.extra.push(Cast::<u64, u32>::truncate(const_val >> 32));
                 func.ops.push(Op::IconstWide.to_byte());
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
